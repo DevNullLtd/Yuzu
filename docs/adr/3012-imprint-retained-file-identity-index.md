@@ -6,9 +6,8 @@ deciders: >-
   @Doomgoose (author and product owner for this decision). Ratified by PR approval from the engineering
   colleagues under the dev-branch protection rule (at least one non-author approval).
 effective: >-
-  Binding on merge for the Imprint capability (a new agent plugin, its local index, the identity tag it
-  writes to files, and the server search that queries it) and for the digest-matching walk action it
-  relies on (D13).
+  Binding on merge for the Imprint capability: a new agent plugin, its local index, the identity tag it
+  writes to files, and the server search that queries it. The disk walk is outside this ADR.
 scope: >-
   agent, server: why each device keeps a retained index of the identity of every file it holds, what that
   index and the tag on each file carry, how the index is kept current and bounded, how it is queried
@@ -16,7 +15,7 @@ scope: >-
 builds-on: >-
   ADR-3008 (bounded OS calls in agent core), ADR-0033 (access-control spine)
 related: ["3010-on-demand-certificate-discovery", "0016-agent-daily-sync-framework", "0028-agent-component-inventory-collection"]
-context-refs: ["agents/plugins/file_search/README.md", "agents/plugins/filesystem/README.md", "agents/plugins/echo/README.md"]
+context-refs: ["agents/plugins/file_search/README.md", "agents/plugins/echo/README.md"]
 ---
 
 # ADR-3012: Imprint — a retained file identity index on every device
@@ -27,9 +26,7 @@ During an incident the first question is often: **which devices hold this exact 
 responder has a sample, or a hash from an advisory, a supplier or a threat report, and needs every copy on
 the estate, quickly.
 
-Today every answer to that question is a disk walk. `file_search` walks on demand, within budgets, and
-resumes from a cursor; `filesystem.find_by_hash` reads and hashes the files a walk turns up. Both are
-correct and bounded, but the cost of a question is proportional to the disks it covers, on every device,
+Today every answer to that question is a disk walk. The walk is correct and bounded, but the cost of a question is proportional to the disks it covers, on every device,
 every time it is asked. An estate-wide exact-file question is the most expensive question Yuzu can be
 asked, and it is asked under the most time pressure.
 
@@ -53,11 +50,10 @@ journal. Both cache identity on the file and trust it only while the file is pro
 
 ## Decision
 
-**Goal.** Yuzu must always be able to find every copy of a known file on the estate. Imprint and the disk
-walk do that together: Imprint answers most of the question from its index at once, and names exactly
-what it did not cover; a targeted walk covers that remainder. Neither alone is the answer. Together they
-leave nothing unaccounted for: every scope on every device in the search is either covered or reported as
-unresolved with its reason, and is never silently assumed empty (D13).
+**Goal.** Yuzu must always be able to find every copy of a known file on the estate, through the index
+and the disk walk together. Imprint's part, and the whole of this ADR, is to answer from its index at once
+and to name exactly what it did not cover, so that a walk can be targeted at that remainder (D13). The
+walk's own design is decided elsewhere.
 
 ### D1. Imprint is a retained index of file identity, kept on each device
 
@@ -77,11 +73,8 @@ disk.
 | Answer | Exact at the time of the walk | As of the observation times it states (D7) |
 
 Imprint does not replace the walk, and never answers a question it cannot answer exactly: name, pattern,
-package and version searches stay with the walk. Where Imprint's coverage is incomplete, the answer names
-the uncovered devices and scopes. No walk runs unless the request asked for one: a request may ask up
-front for the uncovered remainder to be walked, and that walk runs under the walk's own approval gate and
-budgets (one approval covers it; none is added), concurrency-bounded, with unfinished work reported as
-partial. Offline devices stay unknown, and deferred work expires.
+package and version searches stay with the walk. Where Imprint's coverage is incomplete, its answer names
+the uncovered scopes (D13). Imprint never starts a walk itself.
 
 ### D3. Scope is every file on local volumes, less what an operator excludes
 
@@ -151,7 +144,7 @@ observation times and coverage generation it states, never to the instantaneous 
 of the disk. A partial answer gives its reasons, with counts where known: hashes pending, files
 unreadable or unstable, directories excluded, volumes unsupported, reconciling, capped or detached, work
 timed out or failed. "Not present" is only ever said within stated complete coverage. A partial answer
-also states its **remainder** as walkable scopes (D13).
+also states its **remainder** (D13).
 
 Size, where the requester supplies it, is untrusted narrowing information, never a prerequisite: files of
 that size not yet hashed are hashed within a budget, and an answer that has not finished them is partial.
@@ -232,36 +225,25 @@ is trustworthy in that case and Imprint does not claim otherwise. A search can a
 rehashed before they are reported, which defends against a stale or tampered entry below that bar, not
 against an administrator.
 
-### D13. Imprint and the walk work as one search
+### D13. Imprint hands the walk a precise remainder
 
-- **The remainder is everything without verified coverage**, stated as concrete roots a walk can take:
-  excluded directories; evicted or unadmitted subtrees; unsupported volumes; volumes or subtrees being
-  reconciled, or whose records reconciliation invalidated; scopes whose work timed out or failed; and the
-  files Imprint knew but had not finished hashing when its query budget ran out. Imprint first hashes the
-  pending files it can within its budget (D7), so the walk covers only what is left, which keeps it
-  targeted. Where a precise gap cannot be represented, the remainder names the enclosing subtree or volume
-  instead, erring wide, never narrow.
-- **Not everything partial is walkable.** A detached volume stays `detached` and unknown until it is
-  attached; a walk never completes it. A file that could not be read or would not stay stable stays
-  partial with its reason; a walk does not pretend to resolve it. A truncated result is resolved by
-  continuing the result, not by walking again.
-- **The walk matches the digest.** The disk-walk family gains one action that walks the given scopes on
-  the `file_search` engine (the one walker, its budgets, its resumable cursor, its NTFS source and its
-  coverage rows) and matches files by SHA-256. It takes several roots in one request, the SHA-256, and an
-  optional exact size, so only files of that size are ever read. It covers every content stream and every
-  path that D4 counts. It runs only when the request asked for it, under one walk approval, with bounded
-  concurrency, and its deferred work expires (D2). It is a new action with its own catalogue
-  row and approval gate, under the disk-walk banner; `file_search.search` keeps its rule of never hashing.
-- **Size makes it cheap, but is never required.** Where the requester does not supply the size, the
-  server takes it from the first match confirmed by rehashing (never from an unconfirmed tag lead or an
-  unverified entry) and narrows later walks with it. With no size, the walk reads every file in its
-  scopes.
-- **One verdict.** The server merges Imprint answers and walk answers per device into one result. A device
-  is `complete` only when Imprint's coverage and the walk's coverage, at compatible observation times,
-  together leave nothing out and every result was delivered; anything
-  else is `partial` with the reasons of whichever side left it, and offline devices are unknown.
-- **The walk stays read-only.** A walk never writes to Imprint's index or tags. Imprint indexes those
-  files itself in due course, so the two never contend for one store or one authority.
+Imprint's side of the combined search is a contract on what its answers say; how the walk consumes it is
+decided with the walk.
+
+- **The remainder is everything without verified coverage**, stated as concrete scopes: excluded
+  directories; evicted or unadmitted subtrees; unsupported volumes; volumes or subtrees being reconciled,
+  or whose records reconciliation invalidated; scopes whose work timed out or failed; and files Imprint
+  knew but had not finished hashing when its query budget ran out. Imprint first hashes the pending files
+  it can within its budget (D7), so the remainder is only what is left. Where a precise gap cannot be
+  represented, the remainder names the enclosing subtree or volume, erring wide, never narrow.
+- **Not everything partial is in the remainder.** A detached volume stays `detached` and unknown until it
+  is attached. A file that could not be read or would not stay stable stays partial with its reason. A
+  truncated result is resolved by continuing the result.
+- **A confirmed match carries its size**, so a search elsewhere can be narrowed by it. Size from an
+  unconfirmed tag lead or an unverified entry is never offered for narrowing.
+- **A device is `complete` only when nothing is left out.** Imprint reports its own coverage; it never
+  marks a scope covered on the strength of work it did not do.
+- **Imprint's index and tags have one writer.** Nothing outside Imprint writes them.
 
 ## Open questions
 
@@ -278,9 +260,6 @@ against an administrator.
 - **An index without tags.** Workable, and what Imprint does when tags are switched off.
 - **Upload every digest to the server.** Rows grow as devices times files, and the server would hold a
   path list of every device. Questions are asked in place instead.
-- **Extending `filesystem.find_by_hash` as the remainder walk.** It walks one directory to a fixed depth
-  in one bounded slice with no cursor, so it cannot cover a remainder; the `file_search` engine already
-  can.
 - **A compact per-device summary on the server** (a probabilistic filter) to route searches and answer
   for offline devices. It needs every insert and delete streamed centrally, cannot prove presence, and
   risks stale negatives; revisit only with measured fan-out pressure.
@@ -303,8 +282,8 @@ against an administrator.
   agent's own protection must be strong enough to hold that capability.
 - Linux keeps no persistent change journal, so a restart is followed by a reconcile; the best macOS route
   needs an entitlement the operating system restricts, with a fallback.
-- The walk keeps every search Imprint cannot answer, and covers what Imprint reports as uncovered when a
-  request asks it to, through one new digest-matching action on the `file_search` engine.
+- The walk keeps every search Imprint cannot answer. Using Imprint's remainder to target a walk is work
+  for the disk walk, outside this ADR.
 
 ## Review record
 
@@ -313,8 +292,7 @@ other, then confirming a synthesis. Adopted from that review: explicit freshness
 (D7); provenance-not-freshness for tags and rehash-backed rebuilds (D10); the NTFS extended attribute as
 the tag carrier; a byte budget with reserved headroom (D8); gap-free baseline with transactional notification positions (D6); handle-based hashing and
 tagging; per-volume state; frozen search membership with per-device terminal outcomes (D11); no
-server-side summary; change-notification readers kept inside Imprint until a second consumer exists. The owner then removed
-every digest but SHA-256 and made the combined search an explicit decision (D13); both reviewers
-reviewed it in a fourth round: both accepted the combined search and supplied the remainder rules adopted
-in D13 (verified coverage, not index records, defines the remainder; detached, unreadable and truncated
-scopes are not walk work; size narrows only from a confirmed match).
+server-side summary; change-notification readers kept inside Imprint until a second consumer exists. The owner then made SHA-256 the only digest and
+asked for the combined search to be stated; a fourth review round supplied the remainder rules in D13
+(verified coverage defines the remainder; detached, unreadable and truncated scopes are not in it; size
+is offered only from a confirmed match). The walk's side of that search is left to the disk-walk work.
