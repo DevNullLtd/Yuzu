@@ -87,13 +87,14 @@ sh::MacFdSource bind_libproc(std::vector<proc_fdinfo>& descriptors) {
     source.list_fds = [&descriptors](std::uint32_t pid, std::size_t capacity) {
         sh::MacFdListing out;
         descriptors.resize(capacity);
-        // libproc answers 0 both for an error and for an empty list: errno tells them apart.
+        // libproc answers 0 both for an error and for an empty list: errno tells them apart. A
+        // negative answer is an error whatever errno holds.
         errno = 0;
         const int filled =
             ::proc_pidinfo(static_cast<int>(pid), PROC_PIDLISTFDS, 0, descriptors.data(),
                            static_cast<int>(capacity * PROC_PIDLISTFD_SIZE));
         if (filled <= 0) {
-            out.err = errno;
+            out.err = filled < 0 ? failed_errno() : errno;
             return out;
         }
         const std::size_t count =
