@@ -597,11 +597,13 @@ class CertificatesScanDefinition(unittest.TestCase):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, card)
 
-    def test_the_reference_description_says_why_a_secret_is_not_delivered_and_that_a_value_is_refused(self):
-        # 9745: secret_not_delivered gives no cause by itself, and a value typed into the field is refused.
+    def test_the_reference_description_says_why_a_secret_is_not_delivered_and_what_the_server_checks(self):
+        # 9745: secret_not_delivered gives no cause by itself, and the server checks only that the value is a
+        # well-formed key: a password is never to be typed into the field.
         text = _words(_scan_definition()["spec"]["parameters"]["properties"][SECRET_PARAM]["description"])
         for phrase in ("secret_not_delivered", "three usual causes", "is mistyped", "no secret is configured",
-                       "not directly connected", "before anything is stored", "a password typed here is refused"):
+                       "not directly connected", "before anything is stored", "recorded as the reference",
+                       "never type a password here"):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)
 

@@ -1090,7 +1090,8 @@ spec:
           plugin, or the dispatch reached an agent that is not directly connected with its own certificate.
           The server refuses a value that is not a well-formed key (dot-separated parts that each start with
           a lower-case letter and hold lower-case letters, digits and underscores, at most 128 bytes in all)
-          before anything is stored, so a password typed here is refused and never kept.
+          before anything is stored. A value that is a well-formed key is recorded as the reference, and the
+          dispatch is refused when no secret is stored under it: never type a password here.
         validation:
           maxLength: 128
       issuer:
