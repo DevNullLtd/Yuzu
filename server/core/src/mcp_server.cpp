@@ -8808,9 +8808,9 @@ dispatch_pairs_for(const std::string& tool_name, const nlohmann::json& args) {
                     pairs.emplace_back(s.plugin, s.action);
             }
             // A parse failure here is NOT this helper's problem to report —
-            // execute_bundle's own handler re-runs validate_bundle_steps and
-            // returns ITS OWN, more precise error. Empty pairs here just
-            // means "nothing to pre-check yet".
+            // the C8 block and execute_bundle's own handler both answer it
+            // through bundle_steps_or_refuse, so a bundle that does not
+            // validate never reaches a ticket mint with empty pairs.
         }
         return pairs;
     }
@@ -10209,6 +10209,71 @@ McpServer::HandlerFn McpServer::build_handler(
                                     "application/json");
                 };
 
+            // ADR-3011: the ONE check of a call's secret-reference parameter before a ticket, for the
+            // three sites whose ticket subject carries the call's parameters (the result-set
+            // producer, execute_instruction and execute_bundle). A value typed into the row's
+            // secret-reference field is stored nowhere unless it is a well-formed reference. A call
+            // that carries parameters and cannot be judged does not mint: with the classifier
+            // unwired the answer is the classifier-unavailable refusal. A pair the catalogue does
+            // not hold declares no such field; the dry run or the dispatch refuses it. Returns true
+            // when the call was refused (the answer is written).
+            auto refuse_secret_reference_before_ticket =
+                [&](const std::string& plugin, const std::string& action,
+                    const std::unordered_map<std::string, std::string>& params) {
+                    if (params.empty())
+                        return false;
+                    if (!classify_fn_) {
+                        const std::string cid = yuzu::server::detail::make_correlation_id();
+                        mcp_audit("denied", std::string("capability classifier unavailable "
+                                                        "correlation_id=") +
+                                                cid);
+                        res.set_content(
+                            a4_error(kInternalError,
+                                     "capability classification is unavailable; " + tool_name +
+                                         " is refused until it is restored",
+                                     kClassifierUnavailableRemediation, -1, cid),
+                            "application/json");
+                        return true;
+                    }
+                    const auto cap = classify_fn_(plugin, action);
+                    if (!cap)
+                        return false;
+                    const auto refused =
+                        yuzu::server::detail::secret_reference_refusal(*cap, params);
+                    if (!refused)
+                        return false;
+                    deny_dispatch_authorization(plugin, action, *refused);
+                    return true;
+                };
+
+            // The `steps` of an execute_bundle call, judged ONCE: the C8 block (before any ticket is
+            // minted or consumed) and the handler both call this, so a bundle that does not validate
+            // is answered the same way on both paths. Returns the validated steps, or writes the
+            // invalid-params refusal and returns nothing.
+            auto bundle_steps_or_refuse =
+                [&](const nlohmann::json& bundle_args) -> std::optional<std::vector<BundleStepSpec>> {
+                if (!bundle_args.contains("steps")) {
+                    res.set_content(error_response(id, kInvalidParams, "steps is required"),
+                                    "application/json");
+                    return std::nullopt;
+                }
+                auto specs = validate_bundle_steps_typed(bundle_args["steps"].dump());
+                if (!specs) {
+                    if (specs.error().kind == BundleStepsError::Kind::kParamKeyInvalid) {
+                        // sg10 / UP-1: counted and audited like every other ingress refusal.
+                        count_param_key_invalid(metrics, "bundle");
+                        (void)audit_fn(req, "bundle.dispatch", "denied", "Execution", "",
+                                       std::string("reason=") +
+                                           std::string(kReasonParamKeyInvalid));
+                    }
+                    res.set_content(
+                        error_response(id, kInvalidParams, "steps: " + specs.error().message),
+                        "application/json");
+                    return std::nullopt;
+                }
+                return std::move(*specs);
+            };
+
             // Deny a fleet-wide tool call to a service-scoped API token, with
             // a denial audit. MCP sibling of REST's
             // deny_fleet_wide_service_scoped (rest_api_v1.cpp) — same
@@ -11344,17 +11409,28 @@ McpServer::HandlerFn McpServer::build_handler(
                         // The set's source parameters are stored with the ticket's subject: a
                         // value typed into the row's secret-reference field is refused before a
                         // ticket is minted unless it is a well-formed reference (ADR-3011).
-                        if (rs_pair && tool_name == "create_result_set_from_instruction_result" &&
-                            classify_fn_) {
-                            if (const auto cap = classify_fn_(rs_pair->first, rs_pair->second)) {
-                                if (const auto refused =
-                                        yuzu::server::detail::secret_reference_refusal(
-                                            *cap, string_params_of(args))) {
-                                    deny_dispatch_authorization(rs_pair->first, rs_pair->second,
-                                                                *refused);
-                                    return;
-                                }
+                        // Parameters that name no stored definition cannot be judged, so they mint
+                        // nothing either (schedule create refuses them the same way).
+                        if (tool_name == "create_result_set_from_instruction_result") {
+                            const auto rs_params = string_params_of(args);
+                            if (!rs_pair && !rs_params.empty()) {
+                                const std::string cid =
+                                    yuzu::server::detail::make_correlation_id();
+                                const bool audit_ok = mcp_audit(
+                                    "denied", "reason=definition_unknown correlation_id=" + cid);
+                                res.set_content(
+                                    a4_error(kInvalidParams,
+                                             "the parameters cannot be checked: instruction_id "
+                                             "names no stored definition",
+                                             "check instruction_id and re-call; no approval ticket "
+                                             "was created or consumed",
+                                             -1, cid, audit_ok, "definition_unknown"),
+                                    "application/json");
+                                return;
                             }
+                            if (rs_pair && refuse_secret_reference_before_ticket(
+                                               rs_pair->first, rs_pair->second, rs_params))
+                                return;
                         }
                         canon = *ticket_bound_effect + args_canon;
                     }
@@ -11636,15 +11712,10 @@ McpServer::HandlerFn McpServer::build_handler(
                         // nowhere unless it is a well-formed reference (ADR-3011): refused BEFORE a
                         // ticket is minted or consumed, because the ticket's subject carries the
                         // call's arguments and a card shows the reference to the approver.
-                        if (const auto cap = classify_fn_(param_str(args, "plugin"),
-                                                          param_str(args, "action"))) {
-                            if (const auto refused = yuzu::server::detail::secret_reference_refusal(
-                                    *cap, string_params_of(args))) {
-                                deny_dispatch_authorization(param_str(args, "plugin"),
-                                                            param_str(args, "action"), *refused);
-                                return;
-                            }
-                        }
+                        if (refuse_secret_reference_before_ticket(
+                                param_str(args, "plugin"), param_str(args, "action"),
+                                string_params_of(args)))
+                            return;
                         // One approval for a whole multi-slice read (approval_continuation.hpp).
                         // A row that declares a continuation parameter binds the ticket to the call
                         // WITHOUT it, so every slice of one search carries the same subject and the
@@ -11808,6 +11879,16 @@ McpServer::HandlerFn McpServer::build_handler(
                     // ...) is completely unaffected: no pairs, no
                     // fail-closed check, mint proceeds exactly as before
                     // this round.
+                    // execute_bundle: the steps are judged BEFORE any ticket is minted or consumed.
+                    // The ticket's subject carries every step's parameters, so a bundle whose
+                    // steps do not validate (a parameter check cannot be run on a step that is not
+                    // parsed) is refused here with the handler's own answer, never minted.
+                    std::optional<std::vector<BundleStepSpec>> bundle_specs;
+                    if (tool_name == "execute_bundle") {
+                        bundle_specs = bundle_steps_or_refuse(args);
+                        if (!bundle_specs)
+                            return;
+                    }
                     if (const auto pairs = dispatch_pairs_for(tool_name, args);
                         !pairs.empty()) {
                         if (!authorize_dispatch_fn_) {
@@ -11840,31 +11921,24 @@ McpServer::HandlerFn McpServer::build_handler(
                                 return;
                             }
                         }
-                        // A bundle step's parameters are stored with the ticket's subject: a
-                        // value typed into a step's secret-reference field is refused before a
-                        // ticket is minted unless it is a well-formed reference (ADR-3011).
-                        if (tool_name == "execute_bundle" && classify_fn_) {
-                            if (const auto specs = validate_bundle_steps(args["steps"].dump())) {
-                                for (const auto& step : *specs) {
-                                    if (const auto cap = classify_fn_(step.plugin, step.action)) {
-                                        const std::unordered_map<std::string, std::string>
-                                            step_params(step.params.begin(), step.params.end());
-                                        if (const auto refused =
-                                                yuzu::server::detail::secret_reference_refusal(
-                                                    *cap, step_params)) {
-                                            deny_dispatch_authorization(step.plugin, step.action,
-                                                                        *refused);
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
-                        }
                         // Every pair either succeeded or is ApprovalRequired
                         // (the reason a ticket is about to be minted — same
                         // carve-out as before, now applied per-pair): fall
                         // through to the existing mint/recall logic below
                         // unchanged.
+                    }
+                    // A bundle step's parameters are stored with the ticket's subject: a value typed
+                    // into a step's secret-reference field is refused before a ticket is minted
+                    // unless it is a well-formed reference (ADR-3011). Every validated step is
+                    // judged, whatever the dispatch dry run above had to say about the pairs.
+                    if (bundle_specs) {
+                        for (const auto& step : *bundle_specs) {
+                            if (refuse_secret_reference_before_ticket(
+                                    step.plugin, step.action,
+                                    std::unordered_map<std::string, std::string>(
+                                        step.params.begin(), step.params.end())))
+                                return;
+                        }
                     }
 
                     if (supplied_id.empty()) {
@@ -29473,23 +29547,9 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 if (refuse_unsafe_agent_id(agent_id))
                     return;
-                if (!args.contains("steps")) {
-                    res.set_content(error_response(id, kInvalidParams, "steps is required"),
-                                    "application/json");
+                const auto specs = bundle_steps_or_refuse(args);
+                if (!specs)
                     return;
-                }
-                auto specs = validate_bundle_steps_typed(args["steps"].dump());
-                if (!specs) {
-                    if (specs.error().kind == BundleStepsError::Kind::kParamKeyInvalid) {
-                        // sg10 / UP-1: counted and audited like every other ingress refusal.
-                        count_param_key_invalid(metrics, "bundle");
-                        (void)audit_fn(req, "bundle.dispatch", "denied", "Execution", "",
-                                       std::string("reason=") + std::string(kReasonParamKeyInvalid));
-                    }
-                    res.set_content(error_response(id, kInvalidParams, "steps: " + specs.error().message),
-                                    "application/json");
-                    return;
-                }
                 // Per-step audit ("bundle.<plugin>.<action>", target_type=Agent —
                 // the works-council device-access lens, identical to the REST path)
                 // bound to this request; the orchestrator stays req-free.
