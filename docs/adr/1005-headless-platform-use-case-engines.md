@@ -2790,6 +2790,41 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        route with its MCP twin owed"). Wire reference:
        `docs/user-manual/rest-api.md`; audit rows: `docs/user-manual/audit-log.md`.
      - Recorded by the change author; ADR-owner acceptance pending.
+   - **2026-12-11 - the four file search job tools land, and the four file
+     search job exception rows are retired.** `create_file_search_job`,
+     `get_file_search_job`, `cancel_file_search_job` and
+     `get_file_search_job_results` are the MCP twins of `POST
+     /api/v1/file-search/jobs`, `GET /api/v1/file-search/jobs/{id}`, `POST
+     /api/v1/file-search/jobs/{id}/cancel` and `GET
+     /api/v1/file-search/jobs/{id}/results`. #10065 tracks all four. The
+     v1-keyed rows `post.api-v1-file-search-jobs`,
+     `get.api-v1-file-search-jobs-param`,
+     `post.api-v1-file-search-jobs-param-cancel` and
+     `get.api-v1-file-search-jobs-param-results` and their pins are removed, and
+     `BASELINE_UNTWINNED` falls by four (196 to 192). The 2026-12-08 and
+     2026-12-10 entries are not edited; this entry supersedes their statements
+     that the tools are owed. The tools call the same ports as the routes, so
+     there is one create sequence, one place an approval is minted or spent and
+     one set of `file_search_job.*` audit rows.
+     - **Three owner rulings.** At the supervised tier a create needs exactly
+       one approval, the job's own; a supervised-tier administrator needs it
+       too, and no MCP ticket is minted. The operator tier is unchanged. Cancel
+       needs no approval at the supervised tier. Status and results need no
+       approval at the supervised tier; they take the same permissions as the
+       routes (results `Forensics:Read` too), and `readonly` is refused as on
+       the routes.
+     - **The gate model.** `kApprovalExemptTools` (`mcp_policy.hpp`) holds
+       three names: `cancel_execution`, `create_file_search_job` and
+       `cancel_file_search_job`. The two reads are declared
+       `{Execution, Read}` in the tool security table with the
+       `Execution:Execute` check in the handler, so `--mcp-read-only` serves
+       them and refuses create and cancel. The routes refuse a supervised-tier
+       token on all four, so for that tier the tools admit more than the routes:
+       a recorded difference.
+     - **MCP page budget.** An MCP results page is cut at 1 MiB of stored row
+       bytes (the route: 4 MiB), always holds its first entry, and one answer is
+       at most 4 MiB, not counting the caller's request id.
+     - Recorded by the change author; ADR-owner acceptance pending.
 
 ## Interim rules (until the named follow-ups ship)
 

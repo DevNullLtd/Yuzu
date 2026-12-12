@@ -2022,6 +2022,7 @@ if build_server
       'unit/server/test_file_search_job_runner.cpp', # file search job: the runner and its production stored-answer read
       'unit/server/test_file_search_job_real_stack.cpp', # file search job: the production chokepoint, ingest and approval cover, end to end
       'unit/server/test_file_search_job_routes.cpp', # file search job: the REST routes (pure parse, refusal table, route matrix over fake ports)
+      'unit/server/test_mcp_file_search_job.cpp', # file search job: the MCP call sequences over fake ports. Tags [mcp][file_search_job]; no [pg].
       'unit/server/test_forensics_visibility_stored.cpp', # Forensics visibility for a stored principal (no session)
       'unit/server/test_preflight_routes.cpp',
       'unit/server/test_deployment_parse.cpp',

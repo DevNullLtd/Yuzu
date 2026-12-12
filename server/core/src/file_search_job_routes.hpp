@@ -43,6 +43,7 @@
 #include "approval_manager.hpp"
 #include "audit_store.hpp"
 #include "audited_write.hpp"
+#include "file_search_job_api.hpp"
 #include "file_search_job_runner.hpp"
 #include "file_search_job_store.hpp"
 #include "forensics_visibility.hpp"
@@ -56,6 +57,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace yuzu::server {
@@ -152,6 +154,53 @@ struct Deps {
     ForensicsVisibilityFn forensics_visibility_fn;
     Ports ports;
 };
+
+// ---- what the REST routes and the MCP tools share ----
+
+/// The audit verbs and target type of the rows both surfaces write.
+inline constexpr const char* kCreateVerb = "file_search_job.create";
+inline constexpr const char* kCancelVerb = "file_search_job.cancel";
+inline constexpr const char* kViewVerb = "file_search_job.view";
+inline constexpr const char* kResultsVerb = "file_search_job.results";
+inline constexpr const char* kTargetType = "FileSearchJob";
+
+/// What `start` answered.
+struct StartOutcome {
+    using Kind = file_search_job_api::StartKind;
+    Kind kind;
+    std::string id;    ///< the job id (started, joined) or the approval id (pending_approval)
+    std::string token; ///< the refusal token (refused)
+};
+
+/// Writes one `file_search_job.create` row of the approval mint or spend: `result`, then its
+/// detail. Answers whether the row persisted.
+using CreateAudit = std::function<bool(std::string_view result, const std::string& detail)>;
+
+/// Who needs an approval for a create that names none. Both rules treat a create that names one the
+/// same way.
+enum class ApprovalRule {
+    /// `create` decides: only a creator it answers `creator_not_administrator` is asked for one.
+    role_or_approval,
+    /// Every creator is asked for one, and `create` is never called without an id. The one approval
+    /// is this job's own.
+    approval_always,
+};
+
+/// The ONE create sequence: a job, or the approval mint and spend of a creator who needs one (THE
+/// APPROVAL FLOW above, and `ApprovalRule`). A null `metrics` counts nothing.
+[[nodiscard]] StartOutcome start(const Ports& ports, yuzu::MetricsRegistry* metrics,
+                                 ApprovalRule rule, const file_search_job_api::CreateRequest& rq,
+                                 const std::string& username,
+                                 const FileSearchJobRunner::Origin& origin, const CreateAudit& audit);
+
+/// Who asked and from where, copied from the one audit-event builder a session-bound row uses.
+[[nodiscard]] FileSearchJobRunner::Origin
+make_origin(const Deps::EventForSessionFn& event_for_session, const httplib::Request& req,
+            const auth::Session& session);
+
+/// Counts one answer of the results read, whichever surface served it. A null registry counts
+/// nothing.
+void count_results(yuzu::MetricsRegistry* metrics, std::string_view result);
 
 /// Registers the four routes.
 void register_file_search_job_routes(HttpRouteSink& sink, Deps deps);

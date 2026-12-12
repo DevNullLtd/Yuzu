@@ -372,6 +372,18 @@ TEST_CASE("file search job routes: the status body holds the request, the state 
     CHECK(ended.at("completed_at_ms") == 5000);
 }
 
+TEST_CASE("file search job routes: the create and cancel bodies hold the fields each answer has",
+          "[file_search_job][routes]") {
+    CHECK(api::start_json(api::StartKind::started, "job-1") ==
+          json{{"status", "started"}, {"job_id", "job-1"}});
+    CHECK(api::start_json(api::StartKind::joined, "job-1") ==
+          json{{"status", "joined"}, {"job_id", "job-1"}});
+    CHECK(api::start_json(api::StartKind::pending_approval, "A1B2") ==
+          json{{"status", "pending_approval"}, {"approval_id", "A1B2"}});
+    CHECK(api::cancel_json("job-1", {"cancelled", "cancelled", true}) ==
+          json{{"job_id", "job-1"}, {"status", "cancelled"}, {"reason", "cancelled"}, {"changed", true}});
+}
+
 // ── the routes over fake ports ──────────────────────────────────────────────
 
 namespace {
@@ -950,6 +962,61 @@ TEST_CASE("file search job routes: the approval mint refuses by its bounds and c
         CHECK(rig->post(create_body())->status == 202);
         CHECK(rig->post(create_body())->status == 202);
         CHECK(rig->mints.size() == 2);
+    }
+}
+
+TEST_CASE("file search job routes: under approval_always a request with no id mints and never calls "
+          "create",
+          "[file_search_job][routes]") {
+    Rig rig;
+    const auto request = api::parse_create_request(create_body());
+    REQUIRE(request.has_value());
+    std::vector<std::pair<std::string, std::string>> rows; // result, detail
+    const routes::CreateAudit audit = [&](std::string_view result, const std::string& detail) {
+        rows.emplace_back(std::string(result), detail);
+        return true;
+    };
+    const auto run = [&](routes::ApprovalRule rule) {
+        return routes::start(rig.ports(), &rig.metrics, rule, *request, "alice", {}, audit);
+    };
+    using Calls = std::vector<std::string>;
+
+    SECTION("an administrator is asked too: one mint, no create") {
+        const auto out = run(routes::ApprovalRule::approval_always);
+        CHECK(out.kind == routes::StartOutcome::Kind::pending_approval);
+        CHECK(out.id == "A1B2C3D4E5F6G7H8");
+        CHECK(rig.calls == Calls{"precheck", "pending_count_for", "mint"});
+        CHECK(rig.mints.size() == 1);
+        REQUIRE(rows.size() == 2);
+        CHECK(rows.front().first == "attempted");
+        CHECK(rows.back().first == "pending");
+    }
+    SECTION("a refusal of the caller's own is one denied row and no mint") {
+        rig.precheck_answer = std::unexpected(std::string("file_retrieval_read_required"));
+        const auto out = run(routes::ApprovalRule::approval_always);
+        CHECK(out.kind == routes::StartOutcome::Kind::refused);
+        CHECK(out.token == "file_retrieval_read_required");
+        CHECK(rig.calls == Calls{"precheck"});
+        REQUIRE(rows.size() == 1);
+        CHECK(rows.front() == std::pair<std::string, std::string>{
+                                  "denied", "reason=file_retrieval_read_required targets=2"});
+    }
+    SECTION("a fault of the server writes no row and mints nothing") {
+        rig.precheck_answer = std::unexpected(std::string("unavailable"));
+        const auto out = run(routes::ApprovalRule::approval_always);
+        CHECK(out.token == "unavailable");
+        CHECK(rig.mints.empty());
+        CHECK(rows.empty());
+    }
+    SECTION("role_or_approval: create decides, and only a creator it refuses is asked") {
+        CHECK(run(routes::ApprovalRule::role_or_approval).kind == routes::StartOutcome::Kind::started);
+        CHECK(rig.calls == Calls{"create"});
+        CHECK(rig.mints.empty());
+        rig.calls.clear();
+        rig.create_answer = std::unexpected(std::string("creator_not_administrator"));
+        CHECK(run(routes::ApprovalRule::role_or_approval).kind ==
+              routes::StartOutcome::Kind::pending_approval);
+        CHECK(rig.calls == Calls{"create", "precheck", "pending_count_for", "mint"});
     }
 }
 
@@ -1559,9 +1626,17 @@ std::string server_source(const char* file) {
 TEST_CASE("file search job routes: the route source asks no role, builds no caller and intersects "
           "no visibility",
           "[file_search_job][routes]") {
-    const std::string source = server_source("file_search_job_routes.cpp");
-    for (const char* forbidden : {"Role::admin", "admin_for", "DispatchCaller{", "filter_to_scope"})
-        CHECK(source.find(forbidden) == std::string::npos);
+    for (const char* file : {"file_search_job_routes.cpp", "mcp_file_search_job.cpp"}) {
+        INFO(file);
+        const std::string source = server_source(file);
+        for (const char* forbidden : {"Role::admin", "admin_for", "DispatchCaller{", "filter_to_scope"})
+            CHECK(source.find(forbidden) == std::string::npos);
+    }
+    // The MCP tools mint and spend through `routes::start` and read through the ports alone.
+    const std::string tools = server_source("mcp_file_search_job.cpp");
+    for (const char* forbidden :
+         {"submit_typed", "consume_ticket", "->results(", "FileSearchJobStore", "ApprovalManager"})
+        CHECK(tools.find(forbidden) == std::string::npos);
 }
 
 // The status route says its job row and device counts are one snapshot. That holds by the SHAPE of

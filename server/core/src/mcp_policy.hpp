@@ -290,7 +290,7 @@ inline bool is_valid_tier(std::string_view tier) {
 /// the boot-time and metric-seeding derivations that must agree with it) via
 /// `requires_approval_for_tool()`, so the REST mirror is untouched: a supervised-tier MCP token
 /// that calls the REST twin of an exempt tool is still refused there. That asymmetry (MCP looser
-/// than REST for this one tool) is deliberate and is documented in docs/mcp-server.md.
+/// than REST for these tools) is deliberate and is documented in docs/mcp-server.md.
 ///
 ///   cancel_execution (Execution:Execute): owner ruling 2026-10-30 (Dave). It only marks a
 ///     tracker row cancelled: it sends NOTHING to any device and does not stop or recall a
@@ -299,7 +299,19 @@ inline bool is_valid_tier(std::string_view tier) {
 ///     safe on a device. The handler still gates on
 ///     Execution:Execute then Execution:Read, admits a confined caller only with COMPLETE cohort
 ///     visibility, and audits an `attempted` row before the effect.
-inline constexpr std::array<std::string_view, 1> kApprovalExemptTools = {"cancel_execution"};
+///
+///   create_file_search_job (Execution:Execute): owner ruling 2026-12-11. A create takes exactly
+///     ONE approval, and it is the job's own, which names the search and its device list: a
+///     generic `mcp.<tool>` ticket on top would be a second one. The handler passes
+///     `ApprovalRule::approval_always` at the supervised tier, so every create there, an
+///     administrator's included, asks for the job's approval; at the operator tier the job runner
+///     decides as on REST.
+///
+///   cancel_file_search_job (Execution:Execute): owner ruling 2026-12-11. It stops further work
+///     and sends nothing to a device. The handler gates on Execution:Execute, the job's own lookup
+///     admits only its creator or an administrator, and a row is stored before the change.
+inline constexpr std::array<std::string_view, 3> kApprovalExemptTools = {
+    "cancel_execution", "create_file_search_job", "cancel_file_search_job"};
 
 [[nodiscard]] constexpr bool tool_exempt_from_approval(std::string_view tool) {
     for (const auto t : kApprovalExemptTools) {
