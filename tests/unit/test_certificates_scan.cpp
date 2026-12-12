@@ -3740,19 +3740,23 @@ TEST_CASE("scan roots: a root that starts inside a dedicated key directory leave
 TEST_CASE("scan roots: the key directory names are one table, and a directory is left to a dedicated root on a component boundary",
           "[certificates_scan][roots][ssh][openpgp][general_root]") {
     // the outermost component that names a key directory decides, in ASCII lower case
-    CHECK(scan::user_key_dir_of("/alice/.ssh") == 0u);
-    CHECK(scan::user_key_dir_of("/alice/.gnupg/private-keys-v1.d") == 1u);
-    CHECK(scan::user_key_dir_of("/.SSH") == 0u);
-    CHECK(scan::user_key_dir_of("/a/.GnuPG/b") == 1u);
-    CHECK(scan::user_key_dir_of(".ssh") == 0u);
-    CHECK(scan::user_key_dir_of("/a/.ssh/.gnupg") == 0u);
-    CHECK(scan::user_key_dir_of("/a/.gnupg/.ssh") == 1u);
-    CHECK_FALSE(scan::user_key_dir_of("").has_value());
-    CHECK_FALSE(scan::user_key_dir_of("/alice/ssh").has_value());
-    CHECK_FALSE(scan::user_key_dir_of("/alice/.sshx/keys").has_value());
-    CHECK_FALSE(scan::user_key_dir_of("/alice/x.ssh").has_value());
+    const auto key_rule_of = [](std::string_view path) {
+        const auto key = scan::outermost_key_dir(path);
+        return key ? std::optional<std::size_t>(key->rule) : std::nullopt;
+    };
+    CHECK(key_rule_of("/alice/.ssh") == 0u);
+    CHECK(key_rule_of("/alice/.gnupg/private-keys-v1.d") == 1u);
+    CHECK(key_rule_of("/.SSH") == 0u);
+    CHECK(key_rule_of("/a/.GnuPG/b") == 1u);
+    CHECK(key_rule_of(".ssh") == 0u);
+    CHECK(key_rule_of("/a/.ssh/.gnupg") == 0u);
+    CHECK(key_rule_of("/a/.gnupg/.ssh") == 1u);
+    CHECK_FALSE(key_rule_of("").has_value());
+    CHECK_FALSE(key_rule_of("/alice/ssh").has_value());
+    CHECK_FALSE(key_rule_of("/alice/.sshx/keys").has_value());
+    CHECK_FALSE(key_rule_of("/alice/x.ssh").has_value());
     for (std::size_t i = 0; i < scan::kLinuxUserKeyRoots.size(); ++i)
-        CHECK(scan::user_key_dir_of(std::string("/h/") + std::string(scan::kLinuxUserKeyRoots[i].path)) == i);
+        CHECK(key_rule_of(std::string("/h/") + std::string(scan::kLinuxUserKeyRoots[i].path)) == i);
     // at or below, on a component boundary
     CHECK(scan::at_or_below("/srv/alice/.ssh", "/srv/alice/.ssh"));
     CHECK(scan::at_or_below("/srv/alice/.ssh/sub", "/srv/alice/.ssh"));

@@ -927,13 +927,13 @@ inline constexpr std::array<RootSpec, 3> kWindowsSystemDriveRoots = {{
 /// Below each local user's home (Linux only): the SSH and GnuPG directories, read by name only (never a private key
 /// file) and only for a file that root or the home's own account owns, with one link. A separate table so the browser and NSS table
 /// above keeps its two-member entries. These two names are the one spelling of the directories: linux_roots builds the
-/// dedicated roots from them, and user_key_dir_of finds them below every other root.
+/// dedicated roots from them, and outermost_key_dir finds them below every other root.
 inline constexpr std::array<RootSpec, 2> kLinuxUserKeyRoots = {{
     {".ssh", 1},
     {".gnupg", 1},
 }};
 
-static_assert(kLinuxUserKeyRoots.size() == 2, "general_dir_rule holds one DirRule per entry, in this order: .ssh, .gnupg");
+static_assert(kLinuxUserKeyRoots.size() == 2, "scan_dir_rule holds one DirRule per entry, in this order: .ssh, .gnupg");
 
 /// Where the OUTERMOST key directory of a path ends: `rule` indexes kLinuxUserKeyRoots and `path.substr(0, end)` is the key
 /// directory itself. The components are compared in ASCII lower case.
@@ -952,13 +952,6 @@ struct KeyDirAt {
         at = end + 1;
     }
     return std::nullopt;
-}
-
-/// The key directory a directory below a root (its path from the root, `/` separated) is or sits in: the index into
-/// kLinuxUserKeyRoots of the OUTERMOST component that is one of its names, compared in ASCII lower case, or nothing.
-[[nodiscard]] inline std::optional<std::size_t> user_key_dir_of(std::string_view dir_below_root) {
-    const auto key = outermost_key_dir(dir_below_root);
-    return key ? std::optional<std::size_t>(key->rule) : std::nullopt;
 }
 
 /// True when `path` is `base` or lies below it, on a component boundary (`/a/b` is below `/a`; `/ab` is not).
