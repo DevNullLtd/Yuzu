@@ -666,7 +666,7 @@ std::string reason_word(const std::string& t, SectionFault fault) {
     if (t == "agent:action_absent")
         return "The agent does not provide this collection action";
     if (t == "agent:truncated")
-        return "The agent cut the list at its own row limit";
+        return "The collector's output exceeded the agent's capture limit, so the agent read none of it";
     if (t == "agent:mount_points_redacted")
         return "Mount points under protected locations are redacted by the agent";
     constexpr std::string_view kPlanned = ":planned";
@@ -678,6 +678,16 @@ std::string reason_word(const std::string& t, SectionFault fault) {
     constexpr std::string_view kRc = "agent:rc=";
     if (t.starts_with(kRc) && is_numeric_dec(t.substr(kRc.size())))
         return "The agent's collector exited with code " + t.substr(kRc.size());
+    // `agent_cap:<kept>/<total>` (sync_source_device_ci.hpp): the agent's own row limit.
+    constexpr std::string_view kAgentCap = "agent_cap:";
+    if (t.starts_with(kAgentCap)) {
+        const std::string counts = t.substr(kAgentCap.size());
+        const auto slash = counts.find('/');
+        if (slash != std::string::npos && is_numeric_dec(counts.substr(0, slash)) &&
+            is_numeric_dec(counts.substr(slash + 1)))
+            return "The agent kept the first " + counts.substr(0, slash) + " of " + counts.substr(slash + 1) +
+                   " rows";
+    }
     constexpr std::string_view kCap = "server_cap:";
     if (t.starts_with(kCap) && is_numeric_dec(t.substr(kCap.size())))
         return "The server stored at most " + t.substr(kCap.size()) + " rows";

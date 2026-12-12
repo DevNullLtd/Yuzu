@@ -1119,12 +1119,36 @@ TEST_CASE("hardware overview: reason tokens are worded, split on ; and , and unk
          ci_sec("disk", "unavailable", "agent:rc=abc;agent:mount_points_redacted")}));
     const auto cpu = section_slice(html, "cpu");
     CHECK(has(cpu, "The agent's collector exited with code 3"));
-    CHECK(has(cpu, "The agent cut the list at its own row limit"));
+    CHECK(has(cpu, "The collector's output exceeded the agent's capture limit"));
     CHECK(has(cpu, "<code>odd:&lt;x&gt;</code>"));
     CHECK(has(section_slice(html, "dimm"), "The hardware plugin is not loaded on the agent"));
     const auto disk = section_slice(html, "disk");
     CHECK(has(disk, "<code>agent:rc=abc</code>"));
     CHECK(has(disk, "Mount points under protected locations are redacted by the agent"));
+}
+
+// agent:truncated is a section with NO rows (the collector's output overran the capture buffer);
+// agent_cap:<kept>/<total> is a section that kept the first rows and says how many there were.
+TEST_CASE("hardware overview: agent:truncated and agent_cap are worded as what the agent did",
+          "[hardware][ui]") {
+    const auto html = overview_of(sections_detail(
+        {ci_sec("cpu", "unavailable", "agent:truncated"),
+         ci_sec("dimm", "constrained", "agent_cap:1/9", {{"DIMM 0", "8192", "DDR4", "3200", "m", "p", "s"}}),
+         ci_sec("disk", "constrained", "agent_cap:x/9;agent_cap:3/"),
+         ci_sec("swap", "unavailable", "agent:plugin_not_loaded;agent:truncated")}));
+    const auto cpu = section_slice(html, "cpu");
+    CHECK(has(cpu, "The collector's output exceeded the agent's capture limit, so the agent read none of it"));
+    CHECK_FALSE(has(cpu, "row limit"));
+    CHECK_FALSE(has(cpu, "<table"));
+    const auto dimm = section_slice(html, "dimm");
+    CHECK(has(dimm, "The agent kept the first 1 of 9 rows"));
+    CHECK(has(dimm, "<td>DIMM 0</td>"));
+    const auto disk = section_slice(html, "disk");
+    CHECK(has(disk, "<code>agent_cap:x/9</code>"));
+    CHECK(has(disk, "<code>agent_cap:3/</code>"));
+    CHECK_FALSE(has(disk, "The agent kept"));
+    const auto swap = section_slice(html, "swap");
+    CHECK(has(swap, "The hardware plugin is not loaded on the agent; The collector's output exceeded"));
 }
 
 TEST_CASE("hardware overview: markup in a cell is escaped", "[hardware][ui]") {
