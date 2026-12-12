@@ -4,6 +4,7 @@
 #include "command_capability.hpp"        // CommandCapability / ClassificationError / CommandCapabilityRegistry
 #include "compliance_eval.hpp"
 #include "query_int_parse.hpp" // strict_stoi/strict_stoll (#4644)
+#include "stream_authority_api.hpp" // #7815: the stream authority seam of GET /sse/executions/{id}
 #include "dispatch_denial_text.hpp" // describe_dispatch_denial: the shared wording of a build-time denial (ADR-3011)
 #include "dispatch_destructive_gate.hpp" // BR-001: evaluate_destructive_targeting / requires_explicit_targets
 #include "dispatch_target_shape.hpp" // check_targeting_shape — the omitted-vs-supplied rule (#2500)
@@ -1492,11 +1493,23 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     // first-load remains on /fragments/executions/{id}/detail's
     // `execution.detail.view`.
     auto* stream_budget = deps.stream_budget;
+    const auto stream_authority_api = deps.stream_authority_api;
     sink.Get(R"(/sse/executions/([A-Za-z0-9_-]{1,128}))",
              [auth_fn, fleet_read_fn, audit_fn, execution_tracker, execution_event_bus,
-              stream_budget](const httplib::Request& req, httplib::Response& res) {
+              stream_budget, stream_authority_api](const httplib::Request& req,
+                                                   httplib::Response& res) {
                  if (!fleet_read_fn) {
                      spdlog::error("/sse/executions/{{id}}: fleet_read_fn unwired");
+                     res.status = 503;
+                     res.set_content("live updates not available", "text/plain; charset=utf-8");
+                     return;
+                 }
+                 // #7815: the stream authority seam is the only thing that ends this stream when
+                 // the caller's authority changes. An unwired seam must not mean "never
+                 // rechecked": refuse before the gate, the lease and the bus subscription (a
+                 // lexical test pins this check).
+                 if (!stream_authority_api) {
+                     spdlog::error("/sse/executions/{{id}}: stream_authority_api unwired");
                      res.status = 503;
                      res.set_content("live updates not available", "text/plain; charset=utf-8");
                      return;

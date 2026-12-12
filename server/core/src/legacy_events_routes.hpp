@@ -71,11 +71,15 @@
 #include <httplib.h>
 
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 
 namespace yuzu::server {
 class HttpRouteSink;
+namespace stream_revalidate {
+struct StreamAuthorityApi; // #7815: stream_authority_api.hpp
+} // namespace stream_revalidate
 namespace detail {
 class EventBus;
 class StreamBudget;
@@ -137,6 +141,11 @@ struct Deps {
     /// httplib pool. Null disables admission control for this route (same
     /// posture as every other streaming surface's null-budget fallback).
     yuzu::server::detail::StreamBudget* stream_budget{nullptr};
+    /// #7815: the stream authority seam of this stream (recheck, close audit, clock, cadence).
+    /// Unwired (null) fails CLOSED: the route answers 503 at attach, before the lease and the
+    /// bus subscription, because an unwired seam must never mean "the stream is never
+    /// rechecked". server.cpp always wires it (a lexical gate pins that).
+    std::shared_ptr<const yuzu::server::stream_revalidate::StreamAuthorityApi> stream_authority_api;
 };
 
 /// Register the legacy `GET /events` SSE route against `sink`.

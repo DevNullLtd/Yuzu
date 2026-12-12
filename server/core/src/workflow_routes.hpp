@@ -41,6 +41,9 @@
 #include <vector>
 
 namespace yuzu::server {
+namespace stream_revalidate {
+struct StreamAuthorityApi; // #7815: stream_authority_api.hpp
+} // namespace stream_revalidate
 
 class CommandCapabilityRegistry;
 
@@ -257,6 +260,11 @@ public:
         /// `WorkflowExecuteRequest::reauthorize`). Unset == the run makes no per-step credential
         /// check: a test seam only, server.cpp always wires it (a lexical gate pins that).
         RevalidateFn revalidate;
+        /// #7815: the stream authority seam of `GET /sse/executions/{id}` (recheck, close audit,
+        /// clock, cadence). Unwired (null) fails CLOSED: the route answers 503 at attach, before
+        /// it takes a lease or a bus subscription, because an unwired seam must never mean "the
+        /// stream is never rechecked". server.cpp always wires it (a lexical gate pins that).
+        std::shared_ptr<const stream_revalidate::StreamAuthorityApi> stream_authority_api;
         /// ADR-0031 WS-A4 (seventh family): the schedule-read seam — replaces
         /// a direct `ScheduleEngine*` reach for `GET /fragments/schedules` /
         /// `GET /api/v1/schedules` (the seamed read triad; the unversioned

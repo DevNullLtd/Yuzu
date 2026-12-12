@@ -26,6 +26,7 @@
 
 #include "legacy_events_routes.hpp"
 #include "test_route_sink.hpp"
+#include "test_stream_authority_api_helpers.hpp" // #7815: inert stream authority seam
 
 #include "event_bus.hpp"
 #include "stream_budget.hpp"
@@ -73,6 +74,7 @@ struct Harness {
 
     // WP06 F11: fake `require_fleet_read`. Default = admitted with TOP scope.
     bool fleet_wired{true};
+    bool stream_authority_wired{true}; // #7815: false = the unwired-seam 503 case
     bool fleet_admit{true};
     int fleet_deny_status{403};
     yuzu::server::authz::VisibleSet fleet_scope{std::nullopt};
@@ -87,6 +89,8 @@ struct Harness {
         legacy_events::Deps deps;
         deps.event_bus = bus;
         deps.stream_budget = budget;
+        if (stream_authority_wired)
+            deps.stream_authority_api = yuzu::test::inert_stream_authority_api(); // #7815
         deps.deny_service_scoped_fn =
             [this](const httplib::Request&, httplib::Response& res, const std::string& action,
                    const std::string& message, const std::string& target_type,

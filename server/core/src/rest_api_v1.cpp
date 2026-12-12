@@ -55,6 +55,7 @@
 #include "event_bus.hpp"
 #include "execution_event_bus.hpp"
 #include "execution_event_scope.hpp"
+#include "stream_authority_api.hpp" // #7815: the stream authority seam of GET /api/v1/events
 #include "execution_model.hpp" // #4030: shared execution list/agent/kpi/response row builders
 #include "me_response.hpp" // shared GET /api/v1/me + /api/me + MCP get_me body builder
 #include "response_query_model.hpp" // #2146 A2-R2: shared instruction/command-ID-keyed
@@ -4192,7 +4193,8 @@ void RestApiV1::register_routes(
     std::shared_ptr<const VerifyApi> verify_api, std::shared_ptr<const DeviceApi> device_api,
     std::shared_ptr<const DexApi> dex_api, std::shared_ptr<const DexPerfApi> dex_perf_api,
     std::shared_ptr<const GuardianApi> guardian_api, TierPolicyFn tier_policy_fn,
-    AuthorizeDispatchFn authorize_dispatch_fn) {
+    AuthorizeDispatchFn authorize_dispatch_fn,
+    std::shared_ptr<const stream_revalidate::StreamAuthorityApi> stream_authority_api) {
     HttplibRouteSink sink(svr);
     register_routes(sink, std::move(auth_fn), std::move(perm_fn), std::move(audit_fn), rbac_store,
                     mgmt_store, token_store, quarantine_store, response_store, instruction_store,
@@ -4210,7 +4212,8 @@ void RestApiV1::register_routes(
                     std::move(response_visible_set_fn),
                     std::move(verify_api), std::move(device_api),
                     std::move(dex_api), std::move(dex_perf_api), std::move(guardian_api),
-                    std::move(tier_policy_fn), std::move(authorize_dispatch_fn));
+                    std::move(tier_policy_fn), std::move(authorize_dispatch_fn),
+                    std::move(stream_authority_api));
 }
 
 void RestApiV1::register_routes(
@@ -4237,7 +4240,8 @@ void RestApiV1::register_routes(
     std::shared_ptr<const VerifyApi> verify_api, std::shared_ptr<const DeviceApi> device_api,
     std::shared_ptr<const DexApi> dex_api, std::shared_ptr<const DexPerfApi> dex_perf_api,
     std::shared_ptr<const GuardianApi> guardian_api, TierPolicyFn tier_policy_fn,
-    AuthorizeDispatchFn authorize_dispatch_fn) {
+    AuthorizeDispatchFn authorize_dispatch_fn,
+    std::shared_ptr<const stream_revalidate::StreamAuthorityApi> stream_authority_api) {
 
     spdlog::info("REST API v1: registering routes");
 
@@ -25676,15 +25680,25 @@ void RestApiV1::register_routes(
     // events; the dashboard sibling emits raw `ev.data` because the
     // browser already knows the channel from the URL path.
     sink.Get("/api/v1/events", [auth_fn, fleet_read_fn, audit_fn, execution_tracker,
-                                execution_event_bus, metrics_registry,
-                                stream_budget](const httplib::Request& req,
-                                               httplib::Response& res) {
+                                execution_event_bus, metrics_registry, stream_budget,
+                                stream_authority_api](const httplib::Request& req,
+                                                      httplib::Response& res) {
         // A4 correlation id binds every error / audit row / spdlog
         // line on this request to a single grep token. Generated
         // once up-front so 4xx branches and the audit row share it.
         const auto cid = detail::make_correlation_id();
         if (!fleet_read_fn) {
             spdlog::error("api.v1.events.subscribe: fleet_read_fn unwired cid={}", cid);
+            res.status = 503;
+            res.set_content(detail::error_json_a4(503, "service unavailable", cid),
+                            "application/json");
+            return;
+        }
+        // #7815: the stream authority seam is the only thing that ends this stream when the
+        // caller's authority changes. An unwired seam must not mean "never rechecked": refuse
+        // before the gate, the lease and the bus subscription (a lexical test pins this check).
+        if (!stream_authority_api) {
+            spdlog::error("api.v1.events.subscribe: stream_authority_api unwired cid={}", cid);
             res.status = 503;
             res.set_content(detail::error_json_a4(503, "service unavailable", cid),
                             "application/json");

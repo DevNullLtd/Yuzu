@@ -5,6 +5,7 @@
 #include "principal_quota_gate.hpp" // adopt_quota_slot_into_stream
 #include "rest_a4_envelope.hpp"
 #include "rest_a4_envelope_http.hpp" // a4_denial: body + X-Correlation-Id header together
+#include "stream_authority_api.hpp" // #7815: the stream authority seam of GET /events
 #include "stream_budget.hpp"
 
 #include <httplib.h>
@@ -59,6 +60,17 @@ void register_legacy_events_routes(HttpRouteSink& sink, Deps deps) {
         // lease and the subscribe so a refused caller pins nothing.
         if (!deps.fleet_read_fn) {
             spdlog::error("/events: fleet_read_fn unwired -- misconfigured call site; "
+                          "failing closed");
+            res.status = 503;
+            res.set_content(detail::a4_denial(res, 503, "service unavailable"),
+                            "application/json");
+            return;
+        }
+        // #7815: the stream authority seam is the only thing that ends this stream when the
+        // caller's authority changes. An unwired seam must not mean "never rechecked": refuse
+        // before the gate, the lease and the subscribe (a lexical test pins this check).
+        if (!deps.stream_authority_api) {
+            spdlog::error("/events: stream_authority_api unwired -- misconfigured call site; "
                           "failing closed");
             res.status = 503;
             res.set_content(detail::a4_denial(res, 503, "service unavailable"),

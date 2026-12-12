@@ -333,6 +333,7 @@
 #include "mcp_stream_bridge.hpp" // progress bridge core (2f PR 3a)
 #include "mfa_entropy_signal.hpp" // #6995 — the MFA CSPRNG-failure counter names (boot pre-seed)
 #include "stream_budget.hpp" // shared held-open-SSE admission budget (2f PR 2, Decision 15(h))
+#include "stream_authority_api.hpp" // #7815: the stream authority seam + its close counters
 #include "notification_routes.hpp"
 #include "integrations_sync_routes.hpp"
 #include "offload_routes.hpp"
@@ -5655,6 +5656,10 @@ public:
                           "had already evicted events the client requested via ?since "
                           "or Last-Event-ID.",
                           "counter");
+        // #7815: server-initiated SSE stream closes (the authority recheck and the lifetime cap)
+        // and the close rows that could not be saved. Described and every (surface, reason)
+        // series created at zero here, so a rate() over them reads zero, not "no data".
+        yuzu::server::stream_revalidate::describe_and_seed_stream_close_metrics(metrics_);
         // Fleet visualization observability (PR 3 + PR 6 of feat/viz-engine).
         // gov R6 SRE OBS-1: every metric has a describe() so /metrics
         // includes # HELP and # TYPE lines for Prometheus / Grafana scrapers.
@@ -19264,6 +19269,17 @@ private:
                                     const std::string& op) -> yuzu::server::authz::FleetReadGate {
             return require_fleet_read(req, res, type, op);
         };
+        // #7815: THE stream authority seam, shared by the three SSE execution surfaces (REST
+        // GET /api/v1/events, the dashboard GET /sse/executions/{id}, the legacy GET /events).
+        // The real AuthRoutes::stream_authority recheck and the real explicit-principal audit
+        // function, the fixed cadence constants (tick, grace, lifetime), the steady clock. Passed
+        // to all three sites below; a lexical gate pins that none is left on the null default,
+        // which every route answers with a 503.
+        const auto stream_authority_api =
+            yuzu::server::stream_revalidate::make_stream_authority_api(
+                yuzu::server::stream_revalidate::recheck_via_auth_routes(*auth_routes_),
+                yuzu::server::stream_revalidate::principal_audit_via_auth_routes(*auth_routes_),
+                &metrics_);
         // Groups and enrolment page (Phase 2 UI): GET /groups, its script and the read-only
         // management-group fragments. The enrolment panels are the existing
         // /fragments/settings/{tokens,pending,auto-approve}. Registered here, after
@@ -20204,6 +20220,7 @@ private:
                              .resolve_session_fn = resolve_session_fn,
                              .event_bus = &event_bus_,
                              .stream_budget = stream_budget_.get(),
+                             .stream_authority_api = stream_authority_api, // #7815
                          });
 
         // #2542 PR-12: the 2-route Instructions HTMX fragment pair,
@@ -24990,6 +25007,7 @@ private:
         // subscribes per-connection.
         wf_deps.execution_event_bus = execution_event_bus_.get();
         wf_deps.stream_budget = stream_budget_.get(); // ADR-0034: one budget, every surface
+        wf_deps.stream_authority_api = stream_authority_api; // #7815: /sse/executions/{id} recheck seam
         wf_deps.draining = [this] {
             return draining_.load(std::memory_order_acquire) ||
                    stop_requested_.load(std::memory_order_acquire);
@@ -26608,7 +26626,10 @@ private:
             // #6065 PR-Q: POST and DELETE /api/v1/quarantine's dispatch-chokepoint pre-check --
             // a copy of the SAME closure MCP's set_authorize_dispatch_fn receives
             // below, never a route-local one. Unwired would make those routes answer 500.
-            authorize_dispatch);
+            authorize_dispatch,
+            // #7815: the SAME stream authority seam the dashboard and legacy streams hold.
+            // Unwired would make GET /api/v1/events answer 503.
+            stream_authority_api);
 
         // POST /api/v1/commands (#2146): the REST v1 twin of POST /api/command and of MCP
         // execute_instruction. Every closure below is the SAME one the sibling surfaces hold --
