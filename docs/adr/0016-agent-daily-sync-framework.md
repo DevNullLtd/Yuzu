@@ -814,7 +814,8 @@ only because the writer minimises it: before the blob is built, every entry that
 ignores case, reads `\` as `/`, ignores a leading drive letter and looks through a
 `/System/Volumes/Data` prefix, which macOS can use to spell the firmlinked user tree. The boot volume's label is user-chosen, so every
 `/Volumes` entry goes. The Linux removable-media roots `/media` and `/run/media`
-(`/media/<user>/<label>`) are matched the same way, so every entry under them goes. A piece that is
+(`/media/<user>/<label>`) are matched the same way, on every OS, so every entry under them goes,
+and so does a Windows folder mount such as `D:\Media\<name>`. A piece that is
 not a path (the tail of a label that held a comma) is replaced with it. A section in which any entry was replaced is `constrained` with
 `agent:mount_points_redacted`, placed before any plugin reason so the reason clamp cannot drop it.
 Drive letters, `/`, the `/System/Volumes/*` volumes themselves and any other folder mount pass

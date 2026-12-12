@@ -585,6 +585,7 @@ TEST_CASE("redact_mount_points: user-profile and /Volumes entries are replaced a
     CHECK(run("/media/alice/stick") == R{"[redacted]", true});
     CHECK(run("/run/media/alice/stick") == R{"[redacted]", true});
     CHECK(run("/media") == R{"[redacted]", true});
+    CHECK(run("D:\\Media\\Photos") == R{"[redacted]", true}); // the same roots on every OS
     CHECK(run("/data,/run/media/bob/disk") == R{"/data,[redacted]", true});
 
     // macOS can spell the firmlinked user tree under the Data volume; the bare volume stays.
