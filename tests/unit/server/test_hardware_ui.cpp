@@ -876,7 +876,8 @@ void check_golden(const std::string& cell, const std::string& actual) {
 
 const char* kHeadings[][2] = {{"cpu", "Processors"},       {"dimm", "Memory"},       {"disk", "Disks"},
                               {"swap", "Swap"},            {"volume", "Volumes"},    {"partition", "Partitions"},
-                              {"topology", "Storage topology"}};
+                              {"topology", "Storage topology"}, {"fc_hba", "Fibre Channel adapters"},
+                              {"iscsi", "iSCSI sessions"}};
 
 } // namespace
 

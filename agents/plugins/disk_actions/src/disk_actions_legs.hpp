@@ -17,11 +17,11 @@
  *   partition|<disk>|<partition>|<size_bytes>|<type>|<mount_points>|<detail>
  *   topology|<kind>|<name>|<uuid>|<members>|<detail>
  *
- * `partitions` is read on Windows (disk_actions_partitions.hpp builds its rows); on Linux and
- * macOS, and `topology` everywhere, are PLANNED: until their leg PRs land they answer one
- * `status|<action>|unsupported|<os>:planned` row (agents/shared/planned_leg.hpp). The leg PR
- * that fills one adds its row formatter; the columns are declared in
- * content/definitions/disk_actions.yaml.
+ * `partitions` is read on Windows (disk_actions_partitions.hpp builds its rows) and on macOS,
+ * and `topology` on macOS (disk_actions_macos_parsers.hpp builds both). `partitions` on Linux and
+ * `topology` on Windows and Linux are PLANNED: until their leg PRs land they answer one
+ * `status|<action>|unsupported|<os>:planned` row (agents/shared/planned_leg.hpp). The columns are
+ * declared in content/definitions/disk_actions.yaml.
  *
  * `health`, `bus` and `media` are FIXED vocabularies emitted verbatim (they are
  * derived from enums, never from parsed text); every other field is untrusted

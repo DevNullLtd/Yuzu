@@ -782,6 +782,8 @@ std::string_view section_heading(std::string_view kind) {
     if (kind == "volume") return "Volumes";
     if (kind == "partition") return "Partitions";
     if (kind == "topology") return "Storage topology";
+    if (kind == "fc_hba") return "Fibre Channel adapters";
+    if (kind == "iscsi") return "iSCSI sessions";
     return kind;
 }
 
