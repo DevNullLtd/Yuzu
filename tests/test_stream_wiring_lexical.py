@@ -49,7 +49,7 @@ SRC = "server/core/src/"
 
 # The surfaces whose recheck loop has landed (check B). Add a key here in the SAME commit that adds
 # the watch call to that route. Keys are the ROUTES keys below.
-WATCH_CHECKED_SURFACES: tuple = ()
+WATCH_CHECKED_SURFACES: tuple = ("api_events", "dashboard_exec", "legacy_events")
 
 # key -> (file, a substring of the route's registration line as lexed with strings kept,
 #         the seam spelling in the block, whether the lambda captures it by name)
@@ -304,10 +304,16 @@ def selftest():
     mutate("frame gains an id line", SRC + "stream_authority_api.cpp",
            'std::string frame = "event: stream-closed\\nretry: "',
            'std::string frame = "id: 1\\nevent: stream-closed\\nretry: "')
-    # check B is live: listing a surface that lacks the watch call must fail
-    files = dict(base)
-    if not check(files, ("api_events",)):
-        failures.append("check B is vacuous: listing api_events (no watch call yet) did not fail")
+    # check B is live: for every listed surface, a source whose block lost the watch call must fail
+    for key in WATCH_CHECKED_SURFACES:
+        rel = ROUTES[key][0]
+        if ".on_pass(" not in base[rel]:
+            failures.append("check B selftest cannot find .on_pass( in %s for %s" % (rel, key))
+            continue
+        files = dict(base)
+        files[rel] = base[rel].replace(".on_pass(", ".on_pass_removed(")
+        if not check(files):
+            failures.append("check B is vacuous: %s without its .on_pass( call did not fail" % key)
     if failures:
         print("\n".join(failures))
         return 1

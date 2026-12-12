@@ -25945,6 +25945,36 @@ void RestApiV1::register_routes(
             *lease = std::move(admitted.lease);
         }
 
+        // #7815: the authority watch this stream's provider ticks. Built once, here, after the
+        // gate admitted and the lease was taken (a refused attach builds nothing) and BEFORE the
+        // gauge bump and the bus subscription below, so a construction failure leaves no
+        // listener or gauge behind. `gate.scope` is the scope the stream is admitted with: the
+        // watch compares every recheck with it and closes on any difference; the listener's own
+        // by-value copy keeps classifying frames between rechecks and is never swapped. The
+        // provider must not read `req` (it dies when this handler returns), so it holds this
+        // shared copy, which is also what the close audit row is handed.
+        const auto attach_request = std::make_shared<const httplib::Request>(req);
+        const auto watch = std::make_shared<stream_revalidate::StreamAuthorityWatch>(
+            stream_revalidate::make_stream_watch(
+                stream_authority_api, attach_request, session->username,
+                std::vector<stream_revalidate::ScopeTarget>{{"Execution", "Read"}},
+                std::vector<stream_revalidate::ScopeSet>{gate.scope}));
+        // The actor a close row names, captured now while the credential is still good (the
+        // row is written at teardown, by when a revoked credential no longer resolves). Role
+        // and class are derived as the MCP stream's close row derives them. This route is per
+        // execution (`execution_id` is mandatory above), so the frame's `execution_id` and the
+        // audit row's target are both `exec_id`, the same raw id the subscribe row names.
+        stream_revalidate::StreamCloseInfo close_info;
+        close_info.surface = detail::SseSurface::kApiEvents;
+        close_info.request = attach_request.get();
+        close_info.principal = {session->username,
+                                auth::role_to_string(auth::effective_role(*session)),
+                                session->is_engine() ? std::string("engine") : std::string{}};
+        close_info.target_type = "Execution";
+        close_info.target_id = exec_id;
+        close_info.correlation_id = cid;
+        close_info.execution_id = exec_id;
+
         // Endpoint-scoped metric: subscription count.
         // Incremented BEFORE subscribe to avoid a race where a
         // listener fires and modifies the gauge before this line
@@ -26036,6 +26066,12 @@ void RestApiV1::register_routes(
                 }
             });
 
+        // #7815: a server-initiated close ends the body cleanly (sink.done() then true), and
+        // `Connection: close` makes httplib close the socket with it; without it the socket
+        // would sit in keep-alive holding a worker no lease counts (the close helper's header
+        // states the same contract).
+        res.set_header("Connection", "close");
+
         // UP-1: adopt any pending engine QuotaSlot into this stream's
         // resource-releaser so the concurrency reservation survives for the
         // stream's actual lifetime instead of releasing early at
@@ -26043,63 +26079,96 @@ void RestApiV1::register_routes(
         // in principal_quota_gate.hpp).
         res.set_chunked_content_provider(
             "text/event-stream",
-            [sink_state, exec_id_for_capture, metrics_registry, stream_budget](
-                size_t /*offset*/, httplib::DataSink& s) -> bool {
-                std::unique_lock<std::mutex> lk(sink_state->mu);
-                // Wait condition includes pre_emit so the provider wakes
-                // immediately if the handler stashed a synthetic (the
-                // handler-thread path may pre-attach a pre_emit before
-                // the first publish notify lands). #2703 Gate 7 item 2:
-                // also includes the shutdown close-signal — see
-                // StreamBudget::closing()'s doc comment.
-                sink_state->cv.wait_for(lk, std::chrono::seconds(3), [&] {
-                    return !sink_state->queue.empty() || sink_state->closed.load() ||
-                           sink_state->pre_emit.has_value() ||
-                           (stream_budget && stream_budget->closing());
-                });
-                if (sink_state->closed.load() || (stream_budget && stream_budget->closing()))
+            [sink_state, exec_id_for_capture, metrics_registry, stream_budget, watch,
+             api = stream_authority_api, attach_request,
+             close_info](size_t /*offset*/, httplib::DataSink& s) -> bool {
+                // One pass: (a) wait and swap everything the pass will act on out of the shared
+                // state under the sink mutex, (b) release it, (c) run the authority watch with NO
+                // mutex held, (d) either close or (e) write. The sink mutex is never held across
+                // the recheck, the audit row, the close frame or a socket write: a publisher holds
+                // the bus channel mutex when it takes the sink mutex, so a provider that wrote to
+                // a stalled socket under it would stall every publish for the execution.
+                // Nothing follows a close: httplib does not call a provider again after it ended
+                // the body, and a second call must not write a second frame, audit row or count.
+                if (watch->closed())
                     return false;
+                std::optional<detail::SseEvent> pre_emit;
+                std::deque<detail::SseEvent> batch;
+                std::uint64_t dropped_now = 0;
+                {
+                    std::unique_lock<std::mutex> lk(sink_state->mu);
+                    // Wait the smaller of the existing 3 s and the time to the watch's next
+                    // recheck or its lifetime deadline, sampled inside the lock (a contended
+                    // acquisition would otherwise size the wait from a stale reading). The
+                    // predicate includes pre_emit so the provider wakes immediately if the
+                    // handler stashed a synthetic, and the shutdown close-signal (#2703 Gate 7
+                    // item 2, see StreamBudget::closing()'s doc comment).
+                    sink_state->cv.wait_for(lk, watch->wait_hint(std::chrono::seconds(3)), [&] {
+                        return !sink_state->queue.empty() || sink_state->closed.load() ||
+                               sink_state->pre_emit.has_value() ||
+                               (stream_budget && stream_budget->closing());
+                    });
+                    if (sink_state->closed.load() || (stream_budget && stream_budget->closing()))
+                        return false;
+                    // The pre-emit synthetic (the replay-gap signal set at handler setup) is
+                    // taken out-of-band of the bounded queue, so a publisher burst cannot evict
+                    // it, and is written FIRST.
+                    if (sink_state->pre_emit.has_value()) {
+                        pre_emit = std::move(sink_state->pre_emit);
+                        sink_state->pre_emit.reset();
+                    }
+                    batch.swap(sink_state->queue);
+                    // Read-and-zero the dropped total atomically with the swap, so the report
+                    // is consistent with the queue the pass took and a worker that disconnects
+                    // mid-burst does not see the same drop reported on its next reconnect.
+                    dropped_now = sink_state->dropped_total.exchange(0);
+                }
+                // Counted even if this pass ends in a close: the overflow happened either way.
+                if (dropped_now > 0 && metrics_registry) {
+                    metrics_registry
+                        ->counter("yuzu_server_sse_api_queue_overflow_total", {{"route", "events"}})
+                        .increment(static_cast<double>(dropped_now));
+                }
 
-                // Pre-emit synthetic — drained FIRST and out-of-band of
-                // the bounded queue so a publisher burst cannot evict
-                // it. Currently only used by the replay-gap signal at
-                // handler setup. If multiple synthetics ever need this
-                // slot, promote `pre_emit` to a small deque. Releases
-                // and re-acquires the mutex around the write so the
-                // socket I/O doesn't hold the listener path open.
-                lk.unlock();
-                if (auto pre = sink_state->take_pre_emit(); pre.has_value()) {
+                // #7815: the authority watch runs the recheck only when it is due (once per
+                // tick, not once per wake) and judges the lifetime cap. A close decision DROPS
+                // what this pass swapped out (the pre-emit synthetic, the dropped-frames report
+                // and the queued frames) unwritten: they were admitted under authority the
+                // caller may no longer hold. The frames stay in the bus ring, so an authorised
+                // reconnect replays them under its own scope. close_stream writes the audit row,
+                // the one stream-closed frame and ends the body; the lease and the bus
+                // subscription go back through the releaser below, as on every other end.
+                // close_stream already counts a close whose frame could not be written (the peer
+                // left), so no client-disconnect count is added on this path.
+                auto& authority = *watch;
+                const auto decision = authority.on_pass();
+                if (decision.action == stream_revalidate::StreamAuthorityWatch::Action::kClose) {
+                    return stream_revalidate::close_stream(s, *api, close_info, decision);
+                }
+
+                // A write that fails means the client left (the existing end of a stream).
+                const auto client_gone = [&api]() noexcept {
+                    stream_revalidate::note_client_disconnect(*api, detail::SseSurface::kApiEvents);
+                    return false;
+                };
+
+                if (pre_emit.has_value()) {
                     std::string id_part;
                     std::string data_part;
-                    if (auto nl = pre->data.find('\n'); nl != std::string::npos) {
-                        id_part = pre->data.substr(0, nl);
-                        data_part = pre->data.substr(nl + 1);
+                    if (auto nl = pre_emit->data.find('\n'); nl != std::string::npos) {
+                        id_part = pre_emit->data.substr(0, nl);
+                        data_part = pre_emit->data.substr(nl + 1);
                     } else {
-                        data_part = std::move(pre->data);
+                        data_part = std::move(pre_emit->data);
                     }
-                    std::string out = "id: " + id_part + "\n" + "event: " + pre->event_type + "\n" +
-                                      "data: " + data_part + "\n\n";
+                    std::string out = "id: " + id_part + "\n" + "event: " + pre_emit->event_type +
+                                      "\n" + "data: " + data_part + "\n\n";
                     if (!s.write(out.data(), out.size()))
-                        return false;
+                        return client_gone();
                 }
-                lk.lock();
 
-                // Dropped-events synthetic envelope. Read the
-                // current dropped total under the queue mutex so
-                // the report is consistent with the queue state
-                // the provider is about to drain. Emit ONCE per
-                // batch of drops (we snapshot, then zero the
-                // counter atomically with the report) so a worker
-                // that disconnects mid-burst doesn't see the
-                // same drop reported on the next reconnect.
-                auto dropped_now = sink_state->dropped_total.exchange(0);
+                // Dropped-events synthetic envelope: emitted ONCE per batch of drops.
                 if (dropped_now > 0) {
-                    if (metrics_registry) {
-                        metrics_registry
-                            ->counter("yuzu_server_sse_api_queue_overflow_total",
-                                      {{"route", "events"}})
-                            .increment(static_cast<double>(dropped_now));
-                    }
                     auto dropped_payload =
                         JObj()
                             .add("execution_id", exec_id_for_capture)
@@ -26109,13 +26178,10 @@ void RestApiV1::register_routes(
                             .str();
                     std::string out = "event: events-dropped\ndata: " + dropped_payload + "\n\n";
                     if (!s.write(out.data(), out.size()))
-                        return false;
+                        return client_gone();
                 }
 
-                while (!sink_state->queue.empty()) {
-                    auto ev = std::move(sink_state->queue.front());
-                    sink_state->queue.pop_front();
-
+                for (auto& ev : batch) {
                     // Split <id>\n<envelope_json>. The listener
                     // queued in that shape; peel back here to
                     // emit the SSE `id:` line the spec requires
@@ -26137,7 +26203,7 @@ void RestApiV1::register_routes(
                     while (rem > 0) {
                         auto n = std::min(rem, kMaxSlice);
                         if (!s.write(p, n))
-                            return false;
+                            return client_gone();
                         p += n;
                         rem -= n;
                     }
@@ -26152,7 +26218,7 @@ void RestApiV1::register_routes(
                 // tolerate sub-3s heartbeats.
                 static const char* keepalive = "event: heartbeat\ndata: \n\n";
                 if (!s.write(keepalive, std::strlen(keepalive)))
-                    return false;
+                    return client_gone();
                 return true;
             },
             detail::adopt_quota_slot_into_stream(
