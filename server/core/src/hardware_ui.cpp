@@ -634,8 +634,8 @@ const std::string* json_str(const nlohmann::json& j, const char* key) {
 
 bool is_blank(std::string_view s) { return s.find_first_not_of(" \t\r\n") == std::string_view::npos; }
 
-// A `;` joined reason, one token per element (the agent, the ingest path and the model all join
-// with `;`).
+// A `;` joined reason, one token per element (the agent, the ingest path and the model join with
+// `;`). Plugin status-row tokens are comma-joined, so a comma-joined group stays one token here.
 std::vector<std::string> reason_tokens(const std::string& reason) {
     std::vector<std::string> out;
     for (const auto part : std::views::split(std::string_view(reason), ';')) {
