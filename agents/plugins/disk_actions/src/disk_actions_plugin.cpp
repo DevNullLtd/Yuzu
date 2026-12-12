@@ -121,7 +121,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 1, "/proc/self/mountinfo + /sys/class/block/<name>/{dev,size,partition}",
          "one row per block device that has a partition number, with its disk, size, the mounted "
          "filesystem type and mount points; the partition type is the mounted filesystem or '-' "
-         "(no partition table is read). A source or attribute that cannot be read answers a "
+         "(no partition table is read); the partitions of a loop device are not listed. A source or attribute that cannot be read answers a "
          "constrained or unsupported status row, never an empty success"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_PLANNED, 1, "diskutil list + getmntinfo",

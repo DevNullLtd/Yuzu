@@ -35,7 +35,8 @@
  * mounts (name loop*) and the partitions of a loop device, device-mapper targets other than LVM and
  * multipath, the internal layers of an LVM thin pool, snapshot or cache (their uuid carries a layer
  * suffix; they constrain topology instead), zfs datasets, and a physical volume with no active
- * logical volume (sysfs has no volume-group object).
+ * logical volume (sysfs has no volume-group object). A loop device is never listed, so an attribute
+ * of its own that cannot be read does not constrain any action.
  *
  *   volume|<volume>|<mount_points>|<device>|<fstype>|<total_bytes>|<detail>
  *   partition|<disk>|<partition>|<size_bytes>|<type>|<mount_points>|<detail>

@@ -256,7 +256,8 @@ metadata:
     Linux from /proc/self/mountinfo and /sys/class/block: one row per block device
     that carries a partition number, whose type is the mounted filesystem (or "-"
     when unmounted; no partition table is read) and whose mount points are those
-    of the device, with no privilege and nothing under a mount point opened. Not
+    of the device, with no privilege and nothing under a mount point opened; the
+    partitions of a loop device are not listed. Not
     read yet on macOS: a dispatch there answers one unsupported status row
     (macos:planned) until its leg lands. It is dispatched by the daily
     device-record sync, so its status is recorded as the partition section of the
