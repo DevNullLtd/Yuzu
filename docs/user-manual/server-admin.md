@@ -2232,16 +2232,21 @@ step separately from `poison_excluded`/`parse_error_excluded`.** `poison_exclude
 excluded - they are DIFFERENT causes (over-nested `data_json` vs. `data_json` that fails to parse
 as JSON at all), each with its own reason so an operator can tell which guard excluded a record,
 but the same "per-record, self-healing" runbook shape applies to both. `query_truncated` fires
-whenever the generic-inventory read backing both producer routes exceeds the hard-coded 5,000-row
-cap or the 8 MiB aggregate payload cap - there is no pagination on this path today. On a fleet
-whose inventory has grown past either cap, EVERY subsequent call to
-`POST /api/v1/result-sets/from-inventory-query` or its MCP twin refuses with `query_truncated`,
-and the alert never clears on its own. If you need to silence `YuzuDispatchTargetRejected` on such
-a fleet before the fix lands, scope the Alertmanager silence to `reason="query_truncated"` AND
-`route="result_set_inventory_query"` specifically - never the bare alertname, which would also
-hide `poison_excluded`/`parse_error_excluded`, genuine near-miss signals that must stay visible.
-Tracked fix: **#2633** (`InventoryStore::query` row cap (5000): keyset pagination +
-`limit+1` truncation probe).
+whenever the generic-inventory read backing both producer routes is cut at the hard-coded 5,000-row
+cap or the 8 MiB aggregate payload cap (a read of exactly 5,000 rows is whole and does not fire: the
+read asks for one row more than the cap to tell the two apart). The refusal message starts with
+`INVENTORY_QUERY_TRUNCATED: row_cap` or `INVENTORY_QUERY_TRUNCATED: byte_cap`, naming which cap, and
+carries no retry hint. The read covers every generic inventory record the caller may see, before the
+request's conditions or parent set apply, and these two routes do not page, so changing the request
+does not shorten it. On a fleet whose inventory has grown past either cap, EVERY call to
+`POST /api/v1/result-sets/from-inventory-query` or its MCP twin by a caller who may see that much
+refuses with `query_truncated`, and the alert does not clear while such calls continue. If you need
+to silence `YuzuDispatchTargetRejected` on such a fleet, scope the Alertmanager silence to
+`reason="query_truncated"` AND `route="result_set_inventory_query"` specifically - never the bare
+alertname, which would also hide `poison_excluded`/`parse_error_excluded`, genuine near-miss signals
+that must stay visible. Tracked as **#2633** (`InventoryStore::query` row cap (5000): keyset
+pagination + `limit+1` truncation probe): the probe is in this build and the paged query reads use
+keyset paging, but these two producer routes do not page.
 
 ### vNEXT - result-set `instruction_id`/`params` fields are now bound-checked (#4373) (intentional compatibility break, no supported flow affected)
 

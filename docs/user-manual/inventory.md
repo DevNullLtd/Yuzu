@@ -1966,7 +1966,9 @@ ingest is failing. Four further series sharpen the picture:
   skipping, so a zero gauge does not establish that all collectors are healthy.
 - `yuzu_inventory_ingest_dropped_total{reason}` (counter, reason ∈ `store_not_open` /
   `pool_acquire_timeout` / `query_error` / `invalid_key` / `stale`) — generic-store
-  (ADR-0037) upsert calls that did not persist. Ingest is fail-soft (the next
+  (ADR-0037) upsert calls that did not persist. `invalid_key` is a blank key, or a
+  plugin name over 128 bytes (or an agent id over 256 bytes), which is dropped with a
+  sampled `WARN` while the report's other entries are stored. Ingest is fail-soft (the next
   changed/full report re-sends the blob, bounded by the weekly full floor), so alert on a
   **sustained rate**, never on presence;
   `reason="stale"` in particular spikes benignly for the duration of a server clock
@@ -1986,10 +1988,12 @@ ingest is failing. Four further series sharpen the picture:
   stray rows stay unreadable meanwhile. Any non-zero value after a boot is worth a look at the
   Postgres pool, not a page. Readiness does not depend on the pass.
 - `yuzu_inventory_query_truncated_total` (counter) — generic-store reads that hit their
-  row cap or 8 MiB aggregate payload cap. A non-zero rate on the result-set
-  producer path pairs with 503s from
+  row limit (which includes an ordinary full page of the paged query) or the 8 MiB
+  aggregate payload cap. On the result-set producer path a cut read pairs with 503s
+  (`INVENTORY_QUERY_TRUNCATED: row_cap` or `byte_cap`) from
   `POST /api/v1/result-sets/from-inventory-query` (see #2633); on
-  `/inventory/evaluate` it pairs with `result_truncated_by_cap: true` responses.
+  `/inventory/evaluate` it pairs with `truncated: true` and `truncated_reason`
+  (and `result_truncated_by_cap: true`) responses.
 
 
 The **catalogue rollup** (the `/software` page's precomputed counts, refreshed

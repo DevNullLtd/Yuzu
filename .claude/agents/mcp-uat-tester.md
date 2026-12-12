@@ -28,7 +28,7 @@ Systematically exercise all MCP tools, dispatch every non-destructive plugin com
 
 1. Use `get_agent_details` with the discovered agent_id.
 2. Use `get_tags` for the agent.
-3. Use `get_agent_inventory` for the agent. The result is one object: `results` (each row's `data` is a JSON value, not a string), `next_offset`, `result_truncated_by_cap` and `results_excluded_by_poison`. Where the store holds a row, verify `data` is an object, not a string, and that `next_offset` is `null` on a short device; an empty `results` is normal on a stock deployment.
+3. Use `get_agent_inventory` for the agent. The result is one object: `results` (each row's `data` is a JSON value, not a string), `next_cursor`, `result_truncated_by_cap` and `results_excluded_by_poison`. Where the store holds a row, verify `data` is an object, not a string, and that `next_cursor` is `null` on a short device; an empty `results` is normal on a stock deployment.
 4. Use `search_agents_by_tag` with a known tag key.
 5. Use `validate_scope` with expression `*` (match all).
 6. Use `preview_scope_targets` with expression `*`.
