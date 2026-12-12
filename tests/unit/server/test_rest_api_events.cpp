@@ -855,7 +855,7 @@ TEST_CASE("OpenAPI spec declares ExecutionSseEvent and A4ErrorEnvelope schemas",
             std::string::npos);
 }
 
-TEST_CASE("OpenAPI spec describes the stream-closed final frame (#7815)",
+TEST_CASE("OpenAPI spec describes the stream-closed and stream-renew final frames (#7815)",
           "[pg][events][discovery][a2]") {
     RestEventsHarness h;
     auto res = h.sink.Get("/api/v1/openapi.json");
@@ -870,16 +870,22 @@ TEST_CASE("OpenAPI spec describes the stream-closed final frame (#7815)",
     for (const auto& alt : sse.at("oneOf"))
         in_one_of = in_one_of || alt.value("$ref", "") == "#/components/schemas/ExecutionStreamClosedEvent";
     CHECK(in_one_of);
+    bool renew_in_one_of = false;
+    for (const auto& alt : sse.at("oneOf"))
+        renew_in_one_of = renew_in_one_of ||
+                          alt.value("$ref", "") == "#/components/schemas/ExecutionStreamRenewEvent";
+    CHECK(renew_in_one_of);
     CHECK(sse.at("discriminator").at("mapping").at("stream-closed") ==
           "#/components/schemas/ExecutionStreamClosedEvent");
+    CHECK(sse.at("discriminator").at("mapping").at("stream-renew") ==
+          "#/components/schemas/ExecutionStreamRenewEvent");
 
     // Its fields and closed reason set match the frame the server writes (build_close_frame in
     // stream_authority_api.cpp; close_reason_text in stream_revalidate.cpp).
     const auto& frame = schemas.at("ExecutionStreamClosedEvent");
     CHECK(frame.at("properties").at("type").at("enum") == nlohmann::json::array({"stream-closed"}));
     CHECK(frame.at("properties").at("reason").at("enum") ==
-          nlohmann::json::array(
-              {"credential_revoked", "authority_changed", "auth_unavailable", "lifetime_expired"}));
+          nlohmann::json::array({"credential_revoked", "authority_changed", "auth_unavailable"}));
     for (const char* field :
          {"type", "reason", "retry_after_ms", "correlation_id", "execution_id"}) {
         INFO(field);
@@ -887,6 +893,22 @@ TEST_CASE("OpenAPI spec describes the stream-closed final frame (#7815)",
         CHECK(std::find(frame.at("required").begin(), frame.at("required").end(), field) !=
               frame.at("required").end());
     }
+    // The 30 minute lifetime end is a different event: stream-renew, reason lifetime_expired only.
+    const auto& renew = schemas.at("ExecutionStreamRenewEvent");
+    CHECK(renew.at("properties").at("type").at("enum") == nlohmann::json::array({"stream-renew"}));
+    CHECK(renew.at("properties").at("reason").at("enum") ==
+          nlohmann::json::array({"lifetime_expired"}));
+    for (const char* field :
+         {"type", "reason", "retry_after_ms", "correlation_id", "execution_id"}) {
+        INFO(field);
+        CHECK(renew.at("properties").contains(field));
+        const auto& req = renew.at("required");
+        CHECK(std::find(req.begin(), req.end(), field) != req.end());
+    }
+    const auto renew_desc = renew.at("description").get<std::string>();
+    CHECK(renew_desc.find("NO `id:` line") != std::string::npos);
+    CHECK(renew_desc.find("reconnect") != std::string::npos);
+
     const auto desc = frame.at("description").get<std::string>();
     CHECK(desc.find("NO `id:` line") != std::string::npos);
     CHECK(desc.find("`retry:`") != std::string::npos);
@@ -895,6 +917,7 @@ TEST_CASE("OpenAPI spec describes the stream-closed final frame (#7815)",
     const auto path_desc =
         doc.at("paths").at("/events").at("get").at("description").get<std::string>();
     CHECK(path_desc.find("`stream-closed`") != std::string::npos);
+    CHECK(path_desc.find("`stream-renew`") != std::string::npos);
     CHECK(path_desc.find("30 minutes") != std::string::npos);
 }
 
