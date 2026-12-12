@@ -144,12 +144,13 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
 
             // Read tier (#4654): resolved ONCE per request, whatever the rows are (a list of
             // history alone needs it too), through the same non-auditing probe as the JSON
-            // surfaces. An unwired probe or an RBAC outage is the degraded note with no rows:
-            // never a reduced list on an unknown answer.
+            // surfaces. An unwired probe or an RBAC outage is its own degraded note
+            // (`data-degraded="tier"`, not the store's) with no rows: never a reduced list on an
+            // unknown answer.
             const auto authority = resolve_tier_authority(deps.tier_fn, req);
             if (!authority) {
-                res.set_content(note("data-degraded=\"store\"",
-                                     operate_pages::kApprovalsDegradedNote),
+                res.set_content(note("data-degraded=\"tier\"",
+                                     operate_pages::kApprovalsTierUnavailableNote),
                                 "text/html; charset=utf-8");
                 return;
             }

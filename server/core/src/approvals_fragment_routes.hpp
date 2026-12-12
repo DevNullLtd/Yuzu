@@ -43,7 +43,7 @@
 /// READ TIER (#4654): each row is FULL or REDUCED (`approval_read_tier.hpp`), decided per row
 /// from the submitter match and ONE request-level `Approval:Approve` answer resolved through
 /// `deps.tier_fn` after the store read. An unwired or unavailable `tier_fn` renders the
-/// `data-degraded` note and no rows (never a reduced list on an unknown answer). A reduced row
+/// `data-degraded="tier"` note (distinct from the store's `"store"`) and no rows (never a reduced list on an unknown answer). A reduced row
 /// hides the four withheld fields everywhere (cells and `data-*`), shows the confined
 /// placeholder where the scope would be, carries `data-redacted="1"`, and offers no decision
 /// controls (the reader cannot see what would be decided). The tier is NOT `can_decide`: that

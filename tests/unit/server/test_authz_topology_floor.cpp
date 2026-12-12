@@ -2503,7 +2503,7 @@ struct ApprovalTierSurfaces {
                 break;
             }
             return std::nullopt;
-        }; 
+        };
     }
 
     /// The production owner-admission probe shape (server.cpp's `approval_read_probe_fn`).

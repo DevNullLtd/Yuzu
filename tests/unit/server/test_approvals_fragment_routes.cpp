@@ -1402,9 +1402,13 @@ TEST_CASE("read tier: an unwired or unavailable tier probe renders the "
             auto res = h.sink.Get(url);
             REQUIRE(res);
             CHECK(res->status == 200);
+            // Its own note: the store read succeeded, the reviewer-permission check did not.
             CHECK(res->body ==
-                  "<div class=\"empty-state\" data-degraded=\"store\">" +
-                      html_escape(std::string(operate_pages::kApprovalsDegradedNote)) + "</div>");
+                  "<div class=\"empty-state\" data-degraded=\"tier\">" +
+                      html_escape(std::string(operate_pages::kApprovalsTierUnavailableNote)) +
+                      "</div>");
+            CHECK(res->body.find("data-degraded=\"store\"") == std::string::npos);
+            CHECK(res->body.find("Approval store unavailable") == std::string::npos);
         }
         SECTION(std::string("unavailable, ") + url) {
             Harness h;
@@ -1414,7 +1418,10 @@ TEST_CASE("read tier: an unwired or unavailable tier probe renders the "
             auto res = h.sink.Get(url);
             REQUIRE(res);
             CHECK(res->status == 200);
-            CHECK(res->body.find("data-degraded=\"store\"") != std::string::npos);
+            CHECK(res->body.find("data-degraded=\"tier\"") != std::string::npos);
+            CHECK(res->body.find("data-degraded=\"store\"") == std::string::npos);
+            CHECK(res->body.find("reviewer-permission check could not be completed") !=
+                  std::string::npos);
             CHECK(res->body.find(f.id) == std::string::npos);
             CHECK(res->body.find("<tr") == std::string::npos);
             CHECK(res->body.find("No approval requests.") == std::string::npos);

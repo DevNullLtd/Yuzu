@@ -181,6 +181,12 @@ struct ApprovalListView {
 
 inline constexpr std::string_view kApprovalsDegradedNote =
     "Approval store unavailable, retry shortly. This is not an empty queue.";
+/// The store read succeeded but the reader's Approval:Approve answer (the read tier) could not
+/// be decided, so no rows are shown: a different fault from the store note above (`data-degraded
+/// ="tier"`, not `"store"`).
+inline constexpr std::string_view kApprovalsTierUnavailableNote =
+    "The reviewer-permission check could not be completed, retry shortly. This is not an empty "
+    "queue.";
 inline constexpr std::string_view kApprovalsDeniedNote =
     "You do not have permission to view approvals.";
 inline constexpr std::string_view kApprovalsUnknownFilterNote = "Unknown filter.";
