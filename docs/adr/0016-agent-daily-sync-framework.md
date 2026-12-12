@@ -821,7 +821,7 @@ not a path (the tail of a label that held a comma) is replaced with it. A sectio
 Drive letters, `/`, the `/System/Volumes/*` volumes themselves and any other folder mount pass
 through as the OS reported them, so the column can still name a folder an administrator chose; it is
 minimised, not proven free of names. Not covered by this paragraph: those other folder mounts;
-free text in the other columns once a leg fills them with user-chosen labels (the Linux `topology` leg does: its `name`, `uuid` and `members` columns carry logical-volume, volume-group and md array names and their uuids, sent as read); and the v1 `hostname`,
+free text in the other columns once a leg fills them with user-chosen labels (the Linux `topology` leg does: its `name` column carries the logical-volume, volume-group, md array or multipath map name, with a multipath alias or WWID; its `uuid` column the uuid or WWID; and its `detail` column `vg=<volume group name>` or `level=<md level>`; its `members` column holds kernel block device names only, never logical-volume, volume-group or md names; all are sent as read); and the v1 `hostname`,
 `domain` and `ou` fields, which name a machine and are frozen. Redaction removes one route to a personal
 name. It does not change the stable-identifier capability (serial, UUID, MAC, chassis, board) that makes
 works-council review applicable, and it is not a consent mechanism: `--inventory-disable` remains the only
