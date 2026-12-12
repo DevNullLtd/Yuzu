@@ -860,6 +860,7 @@ yuzu_server_core_lib = static_library(
     'src/mcp_stream.cpp',
     'src/mcp_stream_bridge.cpp',
     'src/stream_revalidate.cpp', # #7815: neutral per-tick credential grace machine (moved from mcp_stream)
+    'src/stream_authority_api.cpp', # #7815: StreamAuthorityApi seam, shared stream-closed close helper, production recheck/audit adapters
     'src/mcp_tools_hardware.cpp',
     'src/mcp_tools_containment.cpp',
     'src/mcp_tools_crypto.cpp',

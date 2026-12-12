@@ -1,0 +1,208 @@
+#pragma once
+
+/// @file stream_authority_api.hpp
+/// The route seam of the SSE execution streams' authority recheck (#7815), and the ONE close
+/// helper the three surfaces share.
+///
+/// Three held-open surfaces use it: `GET /api/v1/events` (`SseSurface::kApiEvents`),
+/// `GET /sse/executions/{id}` (`kDashboardExec`) and the legacy `GET /events`
+/// (`kLegacyEvents`). Each gets ONE `std::shared_ptr<const StreamAuthorityApi>` (a trailing
+/// parameter of `RestApiV1::register_routes`, a field on `WorkflowRoutes::Deps` and on
+/// `legacy_events::Deps`) and nothing else, so the three cannot drift on cadence, audit shape or
+/// close frame.
+///
+/// Invariants this header owns (governance: security-guardian / cpp-safety):
+///   * Fail CLOSED when unwired: a route whose seam is null answers 503 at attach, before it
+///     takes a lease or a bus subscription. A null seam never means "no recheck".
+///   * `close_stream` is the only writer of the `stream-closed` frame. The frame is a
+///     route-level synthetic: it is never published on a bus, never passed through
+///     `classify_execution_event_for_scope`, and carries NO `id:` line, so a client's
+///     `Last-Event-ID` is not advanced past a frame the bus never numbered.
+///   * Audit only the server-initiated closes that change what a caller may see
+///     (`credential_revoked`, `authority_changed`, `auth_unavailable`). `lifetime_expired` and a
+///     client disconnect are counted, not audited (volume; a reconnect already writes a
+///     subscribe row). The row names the ATTACH-TIME principal, role and class, because the
+///     credential that produced them may no longer resolve.
+///   * `close_stream` never throws, never holds a lock, and releases nothing: the lease and the
+///     bus subscription go back through the provider's existing `noexcept` releaser.
+///
+/// The recheck is NOT a request: it writes no audit row of its own and slides no idle window
+/// (see `AuthRoutes::stream_authority`). This header only carries the callable.
+
+#include "stream_budget.hpp"
+#include "stream_revalidate.hpp"
+
+#include <httplib.h>
+
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace yuzu {
+class MetricsRegistry;
+}  // namespace yuzu
+
+namespace yuzu::server {
+class AuthRoutes;
+}  // namespace yuzu::server
+
+namespace yuzu::server::stream_revalidate {
+
+/// One fleet-read pair a stream is admitted on. `StreamRecheck::scopes[i]` answers `targets[i]`.
+/// The two execution routes use one (`Execution:Read`); the legacy `/events` stream uses two
+/// (`Response:Read`, then `Execution:Read`).
+struct ScopeTarget {
+    std::string securable;
+    std::string operation;
+};
+
+/// The actor a close row names, captured at attach while the credential was still good.
+struct StreamClosePrincipal {
+    std::string id;    ///< the session's username, the stable authorization principal
+    std::string role;  ///< the effective role AS OF ATTACH
+    std::string cls;   ///< principal class (`engine` for an engine principal), else by credential
+};
+
+/// Audit verbs, one per surface, written beside the surface's subscribe verb.
+inline constexpr char kAuditApiEventsClose[] = "api.v1.events.close";
+inline constexpr char kAuditDashboardExecClose[] = "execution.live_close";
+inline constexpr char kAuditLegacyEventsClose[] = "events.stream.close";
+
+/// The close counter and the audit-failure counter. Labels: `surface` is
+/// `detail::to_string(SseSurface)` for the three surfaces above; `reason` is
+/// `close_reason_text(...)` or `kClientDisconnectReason`. Both are pre-seeded at zero by
+/// `describe_and_seed_stream_close_metrics`.
+inline constexpr char kMetricStreamCloses[] = "yuzu_server_sse_stream_closes_total";
+inline constexpr char kMetricStreamCloseAuditFailed[] =
+    "yuzu_server_sse_stream_close_audit_failed_total";
+/// The metric-only reason for a stream that ended because its client left (never a wire reason,
+/// never audited).
+inline constexpr char kClientDisconnectReason[] = "client_disconnect";
+
+/// What the close frame's `retry_after_ms` (and its SSE `retry:` line) asks of the client: a
+/// delay drawn per stream, uniformly from `[min, min + jitter_max]`, so streams closed together
+/// do not reconnect together. The default is 1000 to 5000 ms.
+inline constexpr std::chrono::milliseconds kCloseRetryAfterMin{1000};
+inline constexpr std::chrono::milliseconds kCloseRetryAfterJitterMax{4000};
+
+/// The seam. Immutable once built; shared by every stream of every surface.
+struct StreamAuthorityApi {
+    /// What a recheck needs to re-ask: the stream's OWN copy of the attach request (its
+    /// credential headers), the principal it was admitted for, and the pairs to read. It must
+    /// not throw (`AuthRoutes::stream_authority` never does); a throw is treated as an unreadable
+    /// store by the watch.
+    using RecheckFn = std::function<StreamRecheck(const httplib::Request& attach_request,
+                                                  const std::string& expected_principal,
+                                                  const std::vector<ScopeTarget>& targets)>;
+
+    /// The explicit-principal audit sink (`AuthRoutes::audit_log_for_principal`): stamps the
+    /// principal passed in, never re-derives it from the request. An EMPTY function is an
+    /// audit-off test seam: the close proceeds and no failure is counted.
+    using PrincipalAuditFn = std::function<bool(
+        const httplib::Request&, const std::string& action, const std::string& result,
+        const StreamClosePrincipal& principal, const std::string& target_type,
+        const std::string& target_id, const std::string& detail)>;
+
+    RecheckFn recheck;
+    PrincipalAuditFn audit_for_principal;
+    /// Empty = `steady_clock`. Tests inject a fake.
+    StreamAuthorityWatch::Clock clock;
+    /// Cadence, grace and lifetime. Defaults are the fixed constants in `stream_revalidate.hpp`;
+    /// only a test changes them (zero tick for an immediate recheck).
+    StreamAuthorityWatch::Config watch;
+    std::chrono::milliseconds retry_after_min = kCloseRetryAfterMin;
+    std::chrono::milliseconds retry_after_jitter_max = kCloseRetryAfterJitterMax;
+    /// Null = no counters (a test that does not read them).
+    yuzu::MetricsRegistry* metrics = nullptr;
+};
+
+/// The one constructor-style factory. A null `recheck` is refused by returning null, which every
+/// route turns into its 503, so a half-built seam can never read as "wired".
+[[nodiscard]] std::shared_ptr<const StreamAuthorityApi>
+make_stream_authority_api(StreamAuthorityApi::RecheckFn recheck,
+                          StreamAuthorityApi::PrincipalAuditFn audit_for_principal,
+                          yuzu::MetricsRegistry* metrics, StreamAuthorityWatch::Clock clock = {},
+                          StreamAuthorityWatch::Config watch = {});
+
+/// The production recheck: one `AuthRoutes::stream_authority` call per target (stopping at the
+/// first target whose credential no longer holds), folded into one `StreamRecheck`. The worst
+/// credential verdict wins (revoked, then indeterminate, then stale, then valid). The gate's
+/// failure kinds map as: Forbidden and Unauthenticated -> `kForbidden`, Degraded -> `kDegraded`,
+/// InvariantViolated -> `kInvariantViolated`. `auth` must outlive the returned callable.
+[[nodiscard]] StreamAuthorityApi::RecheckFn recheck_via_auth_routes(AuthRoutes& auth);
+
+/// The production audit sink: `AuthRoutes::audit_log_for_principal` with the attach-time
+/// principal, role and class. `auth` must outlive the returned callable.
+[[nodiscard]] StreamAuthorityApi::PrincipalAuditFn principal_audit_via_auth_routes(AuthRoutes& auth);
+
+/// `describe` the two counters and create every (surface, reason) series at zero, so the series
+/// exist before the first close (a rate() over an absent series reads as no data, not zero).
+/// Surfaces: `api_events`, `dashboard_exec`, `legacy_events`. Reasons: the four
+/// `close_reason_text` values and `kClientDisconnectReason`. The audit-failure counter is
+/// seeded per surface.
+void describe_and_seed_stream_close_metrics(yuzu::MetricsRegistry& metrics);
+
+/// The watch a stream's provider owns: its recheck calls `api->recheck(*attach_request,
+/// principal, targets)` with the stream's own copy of the request. `attach_scopes[i]` is the
+/// scope the stream was admitted with on `targets[i]`. `api` is kept alive by the callable.
+/// `api` must be non-null (a null seam is refused at attach, before this is reached).
+[[nodiscard]] StreamAuthorityWatch
+make_stream_watch(std::shared_ptr<const StreamAuthorityApi> api,
+                  std::shared_ptr<const httplib::Request> attach_request, std::string principal,
+                  std::vector<ScopeTarget> targets, std::vector<ScopeSet> attach_scopes);
+
+/// What a close names. `request` is the stream's own copy of the attach request (the audit sink
+/// is handed it; it must outlive the call).
+struct StreamCloseInfo {
+    detail::SseSurface surface = detail::SseSurface::kApiEvents;
+    const httplib::Request* request = nullptr;
+    StreamClosePrincipal principal;  ///< attach-time
+    /// The audit row's target: `Execution` and the execution id on the two execution routes,
+    /// both empty on the legacy stream.
+    std::string target_type;
+    std::string target_id;
+    /// The attach request's correlation id: in the frame and in the audit detail.
+    std::string correlation_id;
+    /// Placed in the frame only when non-empty (`/api/v1/events`, whose every envelope names
+    /// its execution).
+    std::string execution_id;
+};
+
+/// Whether `reason` is a close that writes an audit row (all but `lifetime_expired`).
+[[nodiscard]] bool close_reason_is_audited(StreamCloseReason reason) noexcept;
+
+/// The audit verb for a surface; empty for a surface that has none.
+[[nodiscard]] const char* close_audit_action(detail::SseSurface surface) noexcept;
+
+/// The exact bytes of the final frame: `event: stream-closed`, a `retry:` line, then one `data:`
+/// line of JSON `{"type":"stream-closed","reason":...,"retry_after_ms":N,"correlation_id":...}`
+/// plus `"execution_id"` when `info.execution_id` is non-empty. No `id:` line. Pure.
+[[nodiscard]] std::string build_close_frame(const StreamCloseInfo& info, StreamCloseReason reason,
+                                            std::chrono::milliseconds retry_after);
+
+/// End a stream on a server-initiated decision. In this order: write the audit row (only for an
+/// audited reason; a failed or throwing sink is logged, counted in
+/// `kMetricStreamCloseAuditFailed` and does not stop the close), bump `kMetricStreamCloses`,
+/// write the one final frame, call `sink.done()`.
+///
+/// Returns what the chunked content provider must return: `true` after `done()` (the body ends
+/// with a clean chunked terminator; the response must carry `Connection: close`, set at attach,
+/// so the socket closes with it), and `false` when the frame could not be written (the peer is
+/// gone, there is nothing to end cleanly). It does not touch the provider's queue: the caller
+/// drops the frames it had swapped out BEFORE calling it. Never throws; an internal failure
+/// returns `false`.
+///
+/// `decision.action` must be `kClose`; a `kContinue` decision is a caller bug and returns `false`
+/// having written nothing.
+[[nodiscard]] bool close_stream(httplib::DataSink& sink, const StreamAuthorityApi& api,
+                                const StreamCloseInfo& info,
+                                const StreamAuthorityWatch::Decision& decision) noexcept;
+
+/// Count a stream that ended because its client left. Metric only: never audited, never a frame.
+/// A null `api.metrics` is a no-op.
+void note_client_disconnect(const StreamAuthorityApi& api, detail::SseSurface surface) noexcept;
+
+}  // namespace yuzu::server::stream_revalidate
