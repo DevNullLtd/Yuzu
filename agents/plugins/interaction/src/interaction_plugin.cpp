@@ -24,7 +24,10 @@
  *             input and survey (interaction_form_mac.mm, on the same form model) and a transient
  *             panel for notify, drawn in the helper the daemon starts in the console user's
  *             session. No interpreter and no subprocess.
- *   Linux   — notify-send, zenity
+ *   Linux   — the same bridge, the helper a systemd user unit starts in the signed-in user's
+ *             session: zenity for message_box, input and survey (interaction_form_linux.cpp, on
+ *             the same form model, its argv in interaction_form_tools.hpp) and notify-send for
+ *             notify. A survey is shown now; there is no answer-later collector on Linux.
  *
  * Input validation: title/message/prompt fields are sanitized before they reach a
  * form, a panel or a zenity/notify-send argument. On Linux every spawn goes through
@@ -44,7 +47,6 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
-#include <cstdlib>
 #include <format>
 #include <span>
 #include <string>
@@ -62,8 +64,12 @@
 #include <shellapi.h>
 #include <win_str.hpp>  // shared yuzu::win wide<->UTF-8 helpers (#1681)
 #elif defined(__linux__)
-#include <yuzu/agent/runner_status.hpp>     // yuzu::agent::forward_runner_failure (ABI4 result seam)
-#include <yuzu/agent/subprocess_runner.hpp> // yuzu::agent::run_bounded_subprocess (arch-L1)
+#include "interaction_form_tools.hpp" // show_notify_tool, notify_provenance
+#endif
+
+// The OSes that draw message_box, input and survey from the shared form model.
+#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
+#define YUZU_INTERACTION_FORMS 1
 #endif
 
 namespace {
@@ -124,93 +130,6 @@ bool require_param(yuzu::CommandContext& ctx, std::string_view value,
     }
     return true;
 }
-
-#if defined(__linux__)
-// A generous per-call wall-clock bound for the interaction dialog spawns.
-// zenity/notify-send calls are interactive and can legitimately block on a
-// user, so this is deliberately long — it only fires on a genuinely wedged
-// invocation.
-constexpr std::chrono::seconds kInteractionCmdDeadline{120};
-
-// zenity/notify-send ship at one of these paths across the mainstream
-// Linux distros this agent targets.
-const std::vector<std::string> kZenityPaths = {"/usr/bin/zenity", "/usr/local/bin/zenity"};
-const std::vector<std::string> kNotifySendPaths = {"/usr/bin/notify-send",
-                                                   "/usr/local/bin/notify-send"};
-
-/**
- * Whether this process has a plausible GUI session to talk to. zenity fails
- * to connect ("Failed to open display", exit 1) when neither an X11 DISPLAY
- * nor a Wayland WAYLAND_DISPLAY is set -- the normal state for a headless
- * daemon, which is the ordinary deployment posture for a Linux Yuzu agent
- * (docs/agent-privilege-model.md). zenity's own exit-code contract cannot
- * distinguish that delivery failure from a real user decline -- `--info`
- * has no decline at all, so ANY nonzero exit there is a delivery failure
- * with no legitimate alternate reading, and `--question`/`--entry` collapse
- * a real Cancel/No onto the exact same exit code a display failure produces
- * (verified live: `DISPLAY= zenity --question/--info/--entry ...` -> exit 1,
- * "Failed to open display", indistinguishable from rc=1 on a real display).
- * Checking this UPFRONT, before ever spawning zenity, closes that honest-
- * status gap at its root instead of trying to infer it from an ambiguous
- * exit code after the fact.
- */
-bool has_linux_display_session() {
-    const char* display = std::getenv("DISPLAY");
-    const char* wayland = std::getenv("WAYLAND_DISPLAY");
-    return (display && *display) || (wayland && *wayland);
-}
-
-/**
- * Result of run_tool(): the captured output plus the process exit code,
- * from a single run_bounded_subprocess round trip.
- */
-struct CommandResult {
-    std::string output;
-    int exit_code = -1;
-    // Full runner result, kept alongside output/exit_code so a caller can
-    // forward a genuine runner-level failure (spawn error/deadline/cancel/
-    // signal death) through the ABI4 result seam (runner_status.hpp) before
-    // ever trusting exit_code/output as a real dialog outcome -- see
-    // classify_posix_capture in interaction_parsers.hpp.
-    yuzu::agent::SubprocessResult res;
-};
-
-/**
- * Run a tool via clean argv through the bounded, fork-lock-covered,
- * CLOEXEC-pipe runner (arch-L1) -- no shell involved, so there is nothing to
- * quote or escape. `merge_stderr` folds the tool's stderr into `output`
- * (the old shell string's `2>&1`); the default (false) discards it, the
- * runner's native equivalent of the old `2>/dev/null`.
- *
- * Captures output and exit status in ONE invocation (unlike calling two
- * separate runner calls, which would run an interactive dialog twice), so a caller can tell "the tool ran and
- * produced this text" apart from "the tool failed" (non-zero exit, e.g. no
- * reachable GUI session for the daemon to display a dialog on) without a
- * second round trip.
- *
- * An empty argv[0] (a probe_tool_path miss) is rejected before ever
- * attempting an OS call, reporting the same shape run_bounded_subprocess
- * uses for its own runtime-reject (tool_ran=false) -- the same idiom
- * users_plugin.cpp's run_tool() uses.
- */
-CommandResult run_tool(std::vector<std::string> argv, bool merge_stderr = false) {
-    if (argv.empty() || argv.front().empty()) {
-        return CommandResult{};
-    }
-    auto res = yuzu::agent::run_bounded_subprocess(
-        argv, yuzu::agent::SubprocessOptions{.deadline = kInteractionCmdDeadline,
-                                             .merge_stderr = merge_stderr});
-    CommandResult result;
-    result.output = res.output;
-    result.exit_code = res.exit_code;
-    while (!result.output.empty() &&
-           (result.output.back() == '\n' || result.output.back() == '\r')) {
-        result.output.pop_back();
-    }
-    result.res = std::move(res);
-    return result;
-}
-#endif // __linux__
 
 // ── Platform: notify ──────────────────────────────────────────────────────────
 
@@ -319,37 +238,21 @@ int platform_notify(yuzu::CommandContext& ctx, const std::string& title,
 
 #elif defined(__linux__)
 
+/// notify-send in the user's session (interaction_form_linux.cpp), for the shorter of kNotifyShow and
+/// what the call has left less the form return margin. A notification the tool did not show is reported
+/// as such, with the reason as its provenance: the tool is not installed, or it did not exit cleanly.
 int platform_notify(yuzu::CommandContext& ctx, const std::string& title,
                     const std::string& message, const std::string& type) {
-    std::string safe_title = sanitize(title);
-    std::string safe_msg = sanitize(message);
-
-    // Map type to urgency
-    std::string urgency = "normal";
-    if (type == "error") urgency = "critical";
-    else if (type == "warning") urgency = "normal";
-    else urgency = "low";
-
-    // sink: interaction/posix_notify_send#1 -- notify-send is a plain
-    // binary with no interpreter role; clean argv, no shell (ADR-3002
-    // Decision 1: rung-2 candidate).
-    auto notify_send_path = yuzu::agent::probe_tool_path(kNotifySendPaths);
-    // ADR-3002 Decision 6 argv hygiene: title/message are positional (no
-    // preceding --summary/--body flag), so sanitize()'s allowed leading '-'
-    // could otherwise be parsed as a notify-send option instead of data
-    // (e.g. a title of "-i" reads as --icon) -- "--" ends option parsing.
-    auto result = run_tool({notify_send_path, "-u", urgency, "--", safe_title, safe_msg});
-
-    if (result.exit_code == 0) {
-        ctx.write_output("status|ok");
-        return 0;
-    }
-    // A consumer keying off the command's execution-level return code
-    // (rather than parsing the status|error text) must not read a failed
-    // notification as a successful command -- matches the macOS leg above.
-    yuzu::agent::forward_runner_failure(ctx, result.res);
-    ctx.write_output("status|error|notify-send not available or failed");
-    return 1;
+    using namespace yuzu::interaction;
+    constexpr std::chrono::seconds kNotifyShow{5};
+    const NotifyToolEnd end =
+        show_notify_tool(title, message, type, form_wait(kNotifyShow, ctx.time_left_ms()));
+    const auto decision = classify_notify_add(end == NotifyToolEnd::shown);
+    if (decision.unavailable)
+        ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              notify_provenance(end));
+    ctx.write_output(decision.output_line);
+    return decision.rc;
 }
 
 #else
@@ -364,7 +267,7 @@ int platform_notify(yuzu::CommandContext& ctx, const std::string& /*title*/,
 
 // ── Platform: message_box ─────────────────────────────────────────────────────
 
-#if defined(_WIN32) || defined(__APPLE__)
+#ifdef YUZU_INTERACTION_FORMS
 
 /// Show `spec` for at most `fixed` (or what the call has left, less the margin), and report how it
 /// ended: the rows, the return code and the typed status come from the pure model.
@@ -400,71 +303,6 @@ int platform_message_box(yuzu::CommandContext& ctx, const std::string& title,
     return run_form_call(ctx, spec, std::chrono::seconds{270});
 }
 
-#elif defined(__linux__)
-
-int platform_message_box(yuzu::CommandContext& ctx, const std::string& title,
-                         const std::string& message, const std::string& buttons) {
-    if (!has_linux_display_session()) {
-        // Closes the round-2 review blocker at its root: zenity's own exit
-        // code cannot distinguish "no display" from a real button press
-        // (--info has no legitimate nonzero reading at all), so check
-        // upfront rather than spawn and guess.
-        ctx.write_output("status|unavailable|no reachable GUI session");
-        return 1;
-    }
-
-    std::string safe_title = sanitize(title);
-    std::string safe_msg = sanitize(message);
-    auto zenity_path = yuzu::agent::probe_tool_path(kZenityPaths);
-
-    // sink: interaction/posix_zenity_message_box#1 -- zenity is a plain
-    // binary with no interpreter role; clean argv, no shell (ADR-3002
-    // Decision 1: rung-2 candidate).
-    if (buttons == "yesno") {
-        auto result = run_tool({zenity_path, "--question", "--title", safe_title, "--text",
-                                safe_msg});
-        // zenity's own contract: 0=Yes, 1=No, 5=timeout/ESC. -1 is the
-        // runner's documented sentinel for a genuine spawn error/deadline/
-        // signal death -- never to be misread as the user clicking No, the
-        // same honest-status gap already closed on the input/survey legs.
-        if (result.exit_code == -1) {
-            yuzu::agent::forward_runner_failure(ctx, result.res);
-            ctx.write_output("status|unavailable|zenity dialog failed to complete");
-            return 1;
-        }
-        ctx.write_output(result.exit_code == 0 ? "response|yes" : "response|no");
-    } else if (buttons == "okcancel") {
-        auto result = run_tool({zenity_path, "--question", "--title", safe_title, "--text",
-                                safe_msg, "--ok-label", "OK", "--cancel-label", "Cancel"});
-        if (result.exit_code == -1) {
-            yuzu::agent::forward_runner_failure(ctx, result.res);
-            ctx.write_output("status|unavailable|zenity dialog failed to complete");
-            return 1;
-        }
-        ctx.write_output(result.exit_code == 0 ? "response|ok" : "response|cancel");
-    } else {
-        auto result = run_tool({zenity_path, "--info", "--title", safe_title, "--text",
-                                safe_msg});
-        if (result.exit_code == -1) {
-            yuzu::agent::forward_runner_failure(ctx, result.res);
-            ctx.write_output("status|unavailable|zenity dialog failed to complete");
-            return 1;
-        }
-        // `--info` has no button to decline -- there is no legitimate
-        // reading of a nonzero exit here other than a delivery failure
-        // (e.g. a DISPLAY that is set but stale/unreachable, since the
-        // has_linux_display_session() check above only catches the unset
-        // case). Never fabricate response|ok on a dialog that may never
-        // have been shown.
-        if (result.exit_code != 0) {
-            ctx.write_output("status|unavailable|zenity dialog did not complete");
-            return 1;
-        }
-        ctx.write_output("response|ok");
-    }
-    return 0;
-}
-
 #else
 
 int platform_message_box(yuzu::CommandContext& ctx, const std::string& /*title*/,
@@ -477,7 +315,7 @@ int platform_message_box(yuzu::CommandContext& ctx, const std::string& /*title*/
 
 // ── Platform: input ───────────────────────────────────────────────────────────
 
-#if defined(_WIN32) || defined(__APPLE__)
+#ifdef YUZU_INTERACTION_FORMS
 
 int platform_input(yuzu::CommandContext& ctx, const std::string& title,
                    const std::string& prompt, const std::string& default_value) {
@@ -487,45 +325,6 @@ int platform_input(yuzu::CommandContext& ctx, const std::string& title,
     spec.body = prompt;
     spec.default_value = default_value;
     return run_form_call(ctx, spec, std::chrono::seconds{120});
-}
-
-#elif defined(__linux__)
-
-int platform_input(yuzu::CommandContext& ctx, const std::string& title,
-                   const std::string& prompt, const std::string& default_value) {
-    if (!has_linux_display_session()) {
-        ctx.write_output("status|unavailable|no reachable GUI session");
-        return 1;
-    }
-
-    std::string safe_title = sanitize(title);
-    std::string safe_prompt = sanitize(prompt);
-    std::string safe_default = sanitize(default_value);
-
-    // sink: interaction/posix_zenity_input#1 -- zenity is a plain binary
-    // with no interpreter role; clean argv, no shell (ADR-3002 Decision 1:
-    // rung-2 candidate).
-    auto zenity_path = yuzu::agent::probe_tool_path(kZenityPaths);
-    auto result = run_tool({zenity_path, "--entry", "--title", safe_title, "--text", safe_prompt,
-                            "--entry-text", safe_default});
-
-    switch (yuzu::interaction::classify_posix_capture(result.exit_code)) {
-    case yuzu::interaction::PosixCaptureOutcome::runner_failure:
-        // exit_code == -1: the runner itself never produced a real zenity
-        // exit status (spawn error, deadline, or signal death) -- report it
-        // honestly instead of misreading it as the user clicking Cancel.
-        yuzu::agent::forward_runner_failure(ctx, result.res);
-        ctx.write_output("status|unavailable|zenity dialog failed to complete");
-        return 1;
-    case yuzu::interaction::PosixCaptureOutcome::cancelled:
-        // zenity's own contract: a real nonzero exit here is Cancel/dismiss.
-        ctx.write_output("cancelled|true");
-        break;
-    case yuzu::interaction::PosixCaptureOutcome::real_output:
-        ctx.write_output(std::format("response|{}", result.output));
-        break;
-    }
-    return 0;
 }
 
 #else
@@ -617,7 +416,7 @@ std::vector<SurveyQuestion> parse_questions_json(std::string_view json) {
 
 // ── Platform: survey ──────────────────────────────────────────────────────────
 
-#if defined(_WIN32) || defined(__APPLE__)
+#ifdef YUZU_INTERACTION_FORMS
 
 /// The form of a survey: the same sanitised text every leg shows.
 yuzu::interaction::FormSpec survey_spec(const std::string& title,
@@ -644,117 +443,6 @@ int platform_survey(yuzu::CommandContext& ctx, const std::string& title,
     return run_form_call(ctx, survey_spec(title, questions), std::chrono::seconds{600});
 }
 
-#elif defined(__linux__)
-
-int platform_survey(yuzu::CommandContext& ctx, const std::string& title,
-                    const std::vector<SurveyQuestion>& questions) {
-    // Linux: sequential zenity dialogs for each question. "cancelled|false"
-    // is emitted only after every question below has succeeded (see the tail
-    // of this function) — matching macOS/Windows; emitting it up front here
-    // would contradict a later "status|unavailable" or "cancelled|true" for
-    // the very same survey.
-    if (!has_linux_display_session()) {
-        ctx.write_output("status|unavailable|no reachable GUI session");
-        return 1;
-    }
-
-    auto zenity_path = yuzu::agent::probe_tool_path(kZenityPaths);
-
-    for (size_t i = 0; i < questions.size(); ++i) {
-        const auto& q = questions[i];
-        std::string safe_prompt = sanitize(q.prompt);
-        std::string safe_title = sanitize(title);
-
-        if (q.type == "yesno") {
-            // sink: interaction/posix_zenity_survey_yesno#1 -- zenity is a
-            // plain binary with no interpreter role; clean argv, no shell
-            // (ADR-3002 Decision 1: rung-2 candidate).
-            //
-            // Not classify_posix_capture: zenity's yesno leg has a genuine
-            // three-way exit-code contract (0=Yes, 1=No, 5=timeout/ESC) that
-            // classifier's two-way real_output/cancelled split would collapse
-            // (a real "No" click, rc=1, would misclassify as "cancelled").
-            // The runner-failure sentinel is still checked explicitly first
-            // -- without it, a genuine spawn/deadline failure (exit_code=-1)
-            // fell into the rc!=0 branch and reported a fabricated "no" (the
-            // same honest-status gap this PR closes on the sibling
-            // choice/text legs below).
-            auto result = run_tool({zenity_path, "--question", "--title", safe_title, "--text",
-                                    safe_prompt});
-            if (result.exit_code == -1) {
-                yuzu::agent::forward_runner_failure(ctx, result.res);
-                ctx.write_output("status|unavailable|zenity dialog failed to complete");
-                return 1;
-            }
-            if (result.exit_code == 5) { // zenity returns 5 for timeout/ESC
-                ctx.write_output("cancelled|true");
-                return 0;
-            }
-            ctx.write_output(std::format("answer_{}|{}", i, result.exit_code == 0 ? "yes" : "no"));
-
-        } else if (q.type == "choice" && !q.choices.empty()) {
-            // sink: interaction/posix_zenity_survey_choice#1 -- zenity is a
-            // plain binary with no interpreter role; clean argv, no shell
-            // (ADR-3002 Decision 1: rung-2 candidate). Each choice is its own
-            // trailing positional argv element (zenity --list's own contract)
-            // rather than a space-joined, individually-quoted shell string.
-            std::vector<std::string> argv = {zenity_path,  "--list", "--title",
-                                             safe_title,   "--text", safe_prompt,
-                                             "--column=Option"};
-            // ADR-3002 Decision 6 argv hygiene: the choices are trailing
-            // positional argv elements with no preceding flag, so a choice
-            // starting with '-' (sanitize() allows a leading hyphen) could
-            // otherwise be parsed as a zenity option instead of a list item
-            // (e.g. "-timeout" -> "This option is not available") -- "--"
-            // ends option parsing before the first positional element.
-            argv.push_back("--");
-            for (const auto& ch : q.choices) {
-                argv.push_back(sanitize(ch));
-            }
-            auto result = run_tool(argv);
-
-            switch (yuzu::interaction::classify_posix_capture(result.exit_code)) {
-            case yuzu::interaction::PosixCaptureOutcome::runner_failure:
-                yuzu::agent::forward_runner_failure(ctx, result.res);
-                ctx.write_output("status|unavailable|zenity dialog failed to complete");
-                return 1;
-            case yuzu::interaction::PosixCaptureOutcome::cancelled:
-                ctx.write_output("cancelled|true");
-                return 0;
-            case yuzu::interaction::PosixCaptureOutcome::real_output:
-                ctx.write_output(std::format("answer_{}|{}", i, result.output));
-                break;
-            }
-
-        } else {
-            // text entry
-            // sink: interaction/posix_zenity_survey_text#1 -- zenity is a
-            // plain binary with no interpreter role; clean argv, no shell
-            // (ADR-3002 Decision 1: rung-2 candidate).
-            auto result = run_tool({zenity_path, "--entry", "--title", safe_title, "--text",
-                                    safe_prompt});
-
-            switch (yuzu::interaction::classify_posix_capture(result.exit_code)) {
-            case yuzu::interaction::PosixCaptureOutcome::runner_failure:
-                yuzu::agent::forward_runner_failure(ctx, result.res);
-                ctx.write_output("status|unavailable|zenity dialog failed to complete");
-                return 1;
-            case yuzu::interaction::PosixCaptureOutcome::cancelled:
-                ctx.write_output("cancelled|true");
-                return 0;
-            case yuzu::interaction::PosixCaptureOutcome::real_output:
-                ctx.write_output(std::format("answer_{}|{}", i, result.output));
-                break;
-            }
-        }
-    }
-    // All questions completed without failure or cancellation — only now is
-    // it accurate to report the survey as not cancelled.
-    ctx.write_output("cancelled|false");
-    ctx.write_output(std::format("question_count|{}", questions.size()));
-    return 0;
-}
-
 #else
 
 int platform_survey(yuzu::CommandContext& ctx, const std::string& /*title*/,
@@ -769,11 +457,13 @@ int platform_survey(yuzu::CommandContext& ctx, const std::string& /*title*/,
 //
 // Per-OS rung split (docs/agent-spawn-sink-manifest.md is the authoritative
 // evidence ledger; this table must stay consistent with it):
-// linux: notify/message_box/input/survey spawn notify-send/zenity via clean
-// argv through run_bounded_subprocess -- rung 2 (plain binaries, no
-// interpreter role; ADR-3002 Decision 1). has_linux_display_session() checks
-// DISPLAY/WAYLAND_DISPLAY upfront before ever spawning, but that is a
-// runtime honest-degrade path, not a change to the platform's rung.
+// linux: all four run in the signed-in user's session, in the user-session
+// helper, reached through the agent's user-session bridge. notify spawns
+// notify-send and message_box/input/survey spawn zenity, via clean argv
+// through run_bounded_subprocess -- rung 2 (plain binaries, no interpreter
+// role; ADR-3002 Decision 1). The form tools check the session's display
+// socket before spawning, but that is a runtime honest-degrade path, not a
+// change to the platform's rung.
 // windows: all four run in the signed-in user's session, in the user-session
 // helper, reached through the agent's user-session bridge. message_box,
 // input and survey are one native Win32 form (interaction_form_win.cpp) and
@@ -783,7 +473,8 @@ int platform_survey(yuzu::CommandContext& ctx, const std::string& /*title*/,
 // (interaction_form_mac.mm) and notify is a transient panel; no interpreter
 // and no subprocess, rung 1.
 // survey_result and survey_cancel are answered by the agent core from its
-// store on Windows and macOS; on Linux they are planned with the bridge.
+// store on Windows and macOS; on Linux they are planned (a survey there is
+// shown now, with no answer-later collector).
 // set_dnd is a pure in-process KV-store write on every OS (rung 1).
 constexpr const char* kWindowsSessionNote =
     "runs in the signed-in user's session; not_reachable when nobody is signed in or the "
@@ -795,28 +486,32 @@ constexpr const char* kMacSessionNote =
     "runs in the console user's session; not_reachable when nobody is signed in on the console, "
     "when the session helper is not installed, or when this build carries no signing identity "
     "for it";
+constexpr const char* kLinuxSessionNote =
+    "runs in the signed-in user's graphical session; not_reachable when nobody is signed in to one, "
+    "on a kernel without SO_PEERPIDFD, or when the session helper units are not installed; "
+    "unavailable when the dialog tool is not installed or the display cannot be reached";
 
 const YuzuActionDescriptor kActionDescriptors[] = {
     {"notify",
-     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "notify_send", nullptr},
+     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "user_session_bridge+notify_send", kLinuxSessionNote},
      /* macos   = */
      {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+native_panel", kMacSessionNote},
      /* windows = */
      {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+shell_notifyicon", kWindowsNotifyNote}},
     {"message_box",
-     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "zenity", nullptr},
+     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "user_session_bridge+zenity", kLinuxSessionNote},
      /* macos   = */
      {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+native_form", kMacSessionNote},
      /* windows = */
      {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+native_form", kWindowsSessionNote}},
     {"input",
-     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "zenity", nullptr},
+     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "user_session_bridge+zenity", kLinuxSessionNote},
      /* macos   = */
      {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+native_form", kMacSessionNote},
      /* windows = */
      {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+native_form", kWindowsSessionNote}},
     {"survey",
-     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "zenity", nullptr},
+     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "user_session_bridge+zenity", kLinuxSessionNote},
      /* macos   = */
      {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+native_form", kMacSessionNote},
      /* windows = */
@@ -837,27 +532,31 @@ const YuzuActionDescriptor kActionDescriptors[] = {
 
 // ── Session bridge declarations (ABI v5) ────────────────────────────────────
 //
-// Never #ifdef'd on the target OS: os_mask says where each entry applies. On Windows and macOS the
-// four dialog actions run in the user's session, in the helper, never in the agent daemon; a survey
-// may be answered later, by the `survey` collector, which the core serves through survey_result and
-// survey_cancel. Linux declares nothing yet, so its legs are untouched. The longest one call may take
-// is each action's form time (270 s, 120 s, 600 s) with room to return the answer.
+// Never #ifdef'd on the target OS: os_mask says where each entry applies. On every OS the four dialog
+// actions run in the user's session, in the helper, never in the agent daemon. On Windows and macOS a
+// survey may be answered later, by the `survey` collector, which the core serves through survey_result
+// and survey_cancel; on Linux a survey is shown at once, so its entry names no collector and the
+// collector is declared for Windows and macOS only. The longest one call may take is each action's
+// form time (270 s, 120 s, 600 s) with room to return the answer.
 // do-not-disturb is read from storage in the helper, so a change made in the daemon is seen there.
 
-constexpr std::uint32_t kBridgeOs = YUZU_SESSION_OS_WINDOWS | YUZU_SESSION_OS_MACOS;
+constexpr std::uint32_t kDialogOs =
+    YUZU_SESSION_OS_LINUX | YUZU_SESSION_OS_MACOS | YUZU_SESSION_OS_WINDOWS;
+constexpr std::uint32_t kCollectorOs = YUZU_SESSION_OS_MACOS | YUZU_SESSION_OS_WINDOWS;
 
 int survey_collect(YuzuPluginContext* plugin, YuzuStreamContext* stream, const YuzuParam* params,
                    size_t count);
 
 const YuzuSessionAction kSessionActions[] = {
-    {"notify", kBridgeOs, 30, nullptr},
-    {"message_box", kBridgeOs, 300, nullptr},
-    {"input", kBridgeOs, 150, nullptr},
-    {"survey", kBridgeOs, 630, "survey"},
+    {"notify", kDialogOs, 30, nullptr},
+    {"message_box", kDialogOs, 300, nullptr},
+    {"input", kDialogOs, 150, nullptr},
+    {"survey", kCollectorOs, 630, "survey"},
+    {"survey", YUZU_SESSION_OS_LINUX, 630, nullptr},
 };
 
 const YuzuSessionCollector kSessionCollectors[] = {
-    {"survey", kBridgeOs, &survey_collect, "survey_result", "survey_cancel"},
+    {"survey", kCollectorOs, &survey_collect, "survey_result", "survey_cancel"},
 };
 
 const char* const kSessionStorageKeys[] = {yuzu::interaction::kDndStateKey, nullptr};
@@ -965,7 +664,7 @@ public:
     }
 
     void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {
-#if defined(_WIN32) || defined(__APPLE__)
+#ifdef YUZU_INTERACTION_FORMS
         yuzu::interaction::release_form_resources();
 #endif
     }

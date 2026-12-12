@@ -75,6 +75,7 @@ tus=(
     agents/plugins/process_introspect/src/process_introspect_plugin.cpp # the Windows descriptor and dispatch; checks the portable parsers and seam headers
     agents/plugins/process_introspect/src/process_introspect_windows.cpp
     agents/core/src/proc_snapshot_read.cpp # the Windows reader behind the process_introspect leg
+    agents/core/src/process_detail_read.cpp # the Windows process listing: snapshot walk and the limited-handle facts
     agents/plugins/file_search/src/file_search_plugin.cpp # the Windows descriptor and pin; checks the portable driver, plan and row headers
     agents/plugins/file_search/src/file_search_shell.cpp # the OS-neutral shell (slot, worker runner, live slice), compiled on every OS
     agents/plugins/certificates/src/protocols_win.cpp # the Windows shell of the protocols report
@@ -103,6 +104,7 @@ tus=(
      agents/plugins/license_scan/src/licensing_win.cpp agents/plugins/registry/src/registry_plugin.cpp agents/plugins/registry/src/registry_win.cpp agents/plugins/installed_apps/src/installed_apps_plugin.cpp agents/plugins/echo/src/echo_mapdrive_collector.cpp agents/plugins/users/src/users_plugin.cpp
     agents/plugins/ioc/src/ioc_plugin.cpp # DnsCacheTableOwner / once-per-command resolver-cache read (WP12)
     agents/plugins/network_config/src/network_config_plugin.cpp # do_dns_cache's Windows block (WP12)
+    agents/plugins/echo/src/echo_proc_perf.cpp # the Windows process snapshot read and the version resolver
 )
 [ "$#" -gt 0 ] && tus+=("$@")
 
