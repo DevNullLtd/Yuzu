@@ -2155,6 +2155,9 @@ if build_server
       'unit/server/test_stream_authority_watch.cpp', # #7815: StreamAuthorityWatch state machine (injected clock, no store, no sleeps)
       'unit/server/test_stream_authority.cpp', # #7815: AuthRoutes::stream_authority (credential + fleet-read scope of a held-open stream), no idle slide, no audit row, injection cannot leak
       'unit/server/test_stream_authority_api.cpp', # #7815: StreamAuthorityApi seam + the shared close helper (frame bytes, audit policy, counters), production adapters on the real-gate rig
+      'unit/server/test_stream_events_api.cpp', # #7815: GET /api/v1/events stream authority recheck (unwired seam is 503; recheck cases follow)
+      'unit/server/test_stream_executions_sse.cpp', # #7815: GET /sse/executions/{id} stream authority recheck (unwired seam is 503; recheck cases follow)
+      'unit/server/test_stream_legacy_events.cpp', # #7815: legacy GET /events stream authority recheck (unwired seam is 503; recheck cases follow)
       'unit/server/test_execution_mutation_owner_key.cpp', # #5557: cancel/rerun admission keys on ExecutionOwnerKey; username stays the audit principal
       'unit/server/test_workflow_executions_list_authz.cpp', # #3526: /fragments/executions real fleet-read confinement
       'unit/server/test_workflow_executions_real_gate_authz.cpp', # GET /api/v1/workflow-executions real fleet-read confinement
@@ -6892,6 +6895,24 @@ test('stream authority injection lexical selftest (#7815)',
   args: [files('test_stream_authority_injection_lexical.py'), '--selftest'],
   suite: 'docs',
   timeout: 60,
+)
+
+# #7815: the three SSE execution streams stay wired to the stream authority seam: each route block
+# opens with the fail-closed seam check (before the gate, the lease and the subscription), server.cpp
+# builds the seam once and passes it at all three sites, the close frame has no id: line. The
+# per-surface "contains the watch call" check is enabled by WATCH_CHECKED_SURFACES in the script.
+# Best-effort lexical tripwire plus a selftest that mutates the sources in memory.
+test('stream wiring lexical (#7815)',
+  _python3_test,
+  args: [files('test_stream_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+test('stream wiring lexical selftest (#7815)',
+  _python3_test,
+  args: [files('test_stream_wiring_lexical.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 120,
 )
 
 # #4665 lockstep: the #4606-pinned format_arm_committed_line shape
