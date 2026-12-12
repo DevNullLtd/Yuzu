@@ -1864,6 +1864,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 | power_health | Y | 🟡 | Y | System Info |
 | disk_actions | Y | - | 🟡 | Disk |
 | disk_space | Y | Y | Y | Disk |
+| san_inventory | - | - | - | Disk |
 | processes | Y | Y | Y | Process/Service |
 | procfetch | Y | Y | Y | Process/Service |
 | services | Y | Y | Y | Process/Service |
@@ -1932,7 +1933,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 | chargen | Y | Y | Y | Test/Debug |
 | example | Y | Y | Y | Test/Debug |
 
-**75 plugin directories: 73 production plugins plus the two test/debug plugins (`chargen`, `example`)**, which appear in the table but are excluded from the headline count (`ls -d agents/plugins/*/` = 75 at HEAD, 2026-11-21, after the earlier device-containment plugin was removed: containment is now the `firewall` plugin's four actions). Coverage spans hardware, peripherals, network, security posture, filesystem, registry, WMI, WiFi, WoL, IOC, device containment, certificates, content distribution, user interaction and more, across cross-platform and Windows-only plugins. Corrections in this pass: `pkg_inventory` Windows is supported (was shown `-`); constrained legs are now shown `🟡` instead of `Y`; and the former `software_usage` "planned" row is removed — usage metering shipped as `app_usage` (§27.2, §35.6). The previous recount history (51 → 71 between 2026-09-15 and 2026-11) is in git history.
+**76 plugin directories: 74 production plugins plus the two test/debug plugins (`chargen`, `example`)**, which appear in the table but are excluded from the headline count (`ls -d agents/plugins/*/` = 76 at HEAD, 2026-12-11; device containment is the `firewall` plugin's four actions). Coverage spans hardware, peripherals, network, security posture, filesystem, registry, WMI, WiFi, WoL, IOC, device containment, certificates, content distribution, user interaction and more, across cross-platform and Windows-only plugins. `pkg_inventory` Windows is supported, constrained legs are shown `🟡`, and usage metering is `app_usage` (§27.2, §35.6). The recount history (51 → 71 between 2026-09-15 and 2026-11) is in git history.
 ---
 
 ## Appendix B: Foundation Tier Status

@@ -20,6 +20,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "agent.pb.h"
 
@@ -240,6 +241,77 @@ TEST_CASE("[dispatch_secrets] a bad reference or a value holding NUL is not conf
     CHECK(nul.error().reason == DispatchDenialReason::SecretNotConfigured);
 }
 
+TEST_CASE("[dispatch_secrets] a stored value that is not valid UTF-8 is refused as secret_not_utf8 "
+          "and nothing is attached",
+          "[server][dispatch_secrets][utf8]") {
+    // Every shape the UTF-8 rule rejects: a stray continuation, an overlong lead, a truncated
+    // sequence, a surrogate and a code point above U+10FFFF.
+    for (const std::string bad : {std::string("ab\x80", 3), std::string("\xC0\x80", 2),
+                                  std::string("pw\xE2\x82", 4), std::string("\xED\xA0\x80", 3),
+                                  std::string("\xF4\x90\x80\x80", 4), std::string("\xFF", 1)}) {
+        Opener op;
+        op.value = bad;
+        auto r = finalize(kSecretRow, {{"secret_ref", "it_a"}}, op.fn());
+        INFO(bad.size());
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().reason == DispatchDenialReason::SecretNotUtf8);
+        CHECK(op.calls == 1);
+    }
+    // NUL keeps its own reason, and a valid non-ASCII value is delivered byte for byte.
+    Opener nul;
+    nul.value = std::string("ab\0cd", 5);
+    auto n = finalize(kSecretRow, {{"secret_ref", "it_a"}}, nul.fn());
+    REQUIRE_FALSE(n.has_value());
+    CHECK(n.error().reason == DispatchDenialReason::SecretNotConfigured);
+
+    Opener ok;
+    ok.value = std::string("p\xC3\xA4ss \xE2\x82\xAC \xF0\x9F\x94\x91");
+    auto good = finalize(kSecretRow, {{"secret_ref", "it_a"}}, ok.fn());
+    REQUIRE(good.has_value());
+    REQUIRE(good->wire().secrets_size() == 1);
+    CHECK(good->wire().secrets(0).value() == *ok.value);
+}
+
+TEST_CASE("[dispatch_secrets] secret_reference_refusal accepts and rejects exactly what "
+          "parse_plugin_key does",
+          "[server][dispatch_secrets]") {
+    const std::string too_long(129, 'a');
+    for (const std::string& value : std::vector<std::string>{
+             "it_a", "keystore.prod_1", "a-b", too_long, "Upper", "has space", "1lead", "../x",
+             "a..b", ".a", "a.", "Bad Key!"}) {
+        INFO(value);
+        const bool grammar_ok = plugin_config::parse_plugin_key("example", value).has_value();
+        const auto refusal = secret_reference_refusal(kSecretRow, {{"secret_ref", value}});
+        CHECK(refusal.has_value() == !grammar_ok);
+        if (refusal)
+            CHECK(refusal->reason == DispatchDenialReason::SecretNotConfigured);
+    }
+    // The pinned verdicts, so a grammar change that moves both sides together still shows here.
+    CHECK_FALSE(secret_reference_refusal(kSecretRow, {{"secret_ref", "it_a"}}).has_value());
+    CHECK(secret_reference_refusal(kSecretRow, {{"secret_ref", "Has Space"}}).has_value());
+    CHECK(secret_reference_refusal(kSecretRow, {{"secret_ref", too_long}}).has_value());
+    CHECK(secret_reference_refusal(kSecretRow, {{"secret_ref", "1lead"}}).has_value());
+}
+
+TEST_CASE("[dispatch_secrets] an absent or empty reference, or a row without secret_param, is no "
+          "refusal",
+          "[server][dispatch_secrets]") {
+    CHECK_FALSE(secret_reference_refusal(kSecretRow, {}).has_value());
+    CHECK_FALSE(secret_reference_refusal(kSecretRow, {{"secret_ref", ""}}).has_value());
+    // A row that declares no secret_param never reads the parameter, whatever it holds.
+    CHECK_FALSE(secret_reference_refusal(kPlainRow, {{"secret_ref", "Has Space!"}}).has_value());
+}
+
+TEST_CASE("[dispatch_secrets] attach_dispatch_secrets refuses through the same function and never "
+          "opens",
+          "[server][dispatch_secrets]") {
+    Opener op;
+    auto r = finalize(kSecretRow, {{"secret_ref", "Not A Key"}}, op.fn());
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().reason == DispatchDenialReason::SecretNotConfigured);
+    CHECK(op.calls == 0);
+}
+
 TEST_CASE("[dispatch_secrets] the value is nowhere but the secrets field", "[server][dispatch_secrets]") {
     Opener op;
     const Params params{{"secret_ref", "it_a"}, {"other", "x"}};
@@ -291,11 +363,12 @@ TEST_CASE("[dispatch_secrets] a ClassifiedCommand is not assignable, and a copy 
     CHECK(r->wire().secrets(0).value() == kSecretValue);
 }
 
-TEST_CASE("[dispatch_secrets] both new reasons have a label and an operator-readable text (class 18)",
+TEST_CASE("[dispatch_secrets] every secret reason has a label and an operator-readable text (class 18)",
           "[server][dispatch_secrets]") {
     CHECK(to_string(DispatchDenialReason::SecretNotConfigured) == "secret_not_configured");
     CHECK(to_string(DispatchDenialReason::SecretUnavailable) == "secret_unavailable");
-    CHECK(kAllDispatchDenialReasons.size() == 8);
+    CHECK(to_string(DispatchDenialReason::SecretNotUtf8) == "secret_not_utf8");
+    CHECK(kAllDispatchDenialReasons.size() == 9);
 
     const DispatchDenial nc{DispatchDenialReason::SecretNotConfigured, "PluginSecret",
                             authz::Operation::Read};
@@ -309,6 +382,17 @@ TEST_CASE("[dispatch_secrets] both new reasons have a label and an operator-read
     CHECK(t1.message.find("no secret is configured") == std::string::npos);
     CHECK(t1.message.find("deliverable") != std::string::npos);
     CHECK(t1.remediation.find("NUL byte") != std::string::npos);
+    // 9572: the field takes a reference name, never the secret itself.
+    CHECK(t1.remediation.find("never the secret itself") != std::string::npos);
+
+    const DispatchDenial u8{DispatchDenialReason::SecretNotUtf8, "PluginSecret",
+                            authz::Operation::Read};
+    const auto t3 = describe_dispatch_denial(u8.reason, "example", "secret_check", u8,
+                                             DenialSurface::kRest);
+    CHECK(t3.cls == DispatchDenialClass::kInvalidParams);
+    CHECK(t3.message.find("UTF-8") != std::string::npos);
+    CHECK(t3.message.find("permission denied") == std::string::npos);
+    CHECK_FALSE(t3.remediation.empty());
 
     const DispatchDenial un{DispatchDenialReason::SecretUnavailable, "PluginSecret",
                             authz::Operation::Read};
