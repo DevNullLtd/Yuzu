@@ -228,13 +228,14 @@ struct AsyncHarness {
     /// to the catalogue row the dry run answers (static storage: its names are string_views).
     const CommandCapability* authorize_row{nullptr};
     int authorize_calls{0};
-    bool wire_authorize{true}; ///< false: the authorizer is left unwired at registration
+    bool wire_authorize{true}; ///< false: left unwired at registration (constructor argument)
 
     explicit AsyncHarness(pg::PgPool& pool, bool with_dispatch = true,
                           InventoryStore* inv = nullptr, bool with_exec_visible = true,
                           bool with_fleet_read_fn = true, bool with_all_agent_ids_fn = true,
-                          bool with_forensics_set = false, bool with_instruction_store = true)
-        : inventory(inv), wire_dispatch(with_dispatch), wire_exec_visible(with_exec_visible),
+                          bool with_forensics_set = false, bool with_instruction_store = true,
+                          bool with_authorize = true)
+        : inventory(inv), wire_authorize(with_authorize), wire_dispatch(with_dispatch), wire_exec_visible(with_exec_visible),
           wire_fleet_read_fn(with_fleet_read_fn), wire_all_agent_ids_fn(with_all_agent_ids_fn) {
         permit_exec = true; // each harness starts permissive
 
@@ -5996,18 +5997,30 @@ TEST_CASE("from-instruction-result: a well-formed secret reference still creates
     CHECK(h.tracker->query_executions({}).size() == 1);
 }
 
-TEST_CASE("from-instruction-result: an unwired dispatch authorizer fails closed and writes nothing",
+TEST_CASE("result-set producers: an unwired dispatch authorizer fails closed and writes nothing",
           "[pg][result_set][async][security][dispatch_secrets]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     REQUIRE(pool.valid());
-    AsyncHarness h(pool);
-    h.wire_authorize = false;
+    // One rule for both producers: the dry run is consulted whatever the request carries, so a
+    // request with parameters and one with none are refused alike when it is unwired.
+    AsyncHarness h(pool, true, nullptr, true, true, true, false, true, /*with_authorize=*/false);
     const auto instruction_id = make_instruction(*h.instr);
-    const nlohmann::json body = {{"instruction_id", instruction_id}, {"name", "s"}};
-    int status = 0;
-    (void)h.post("/api/v1/result-sets/from-instruction-result", body.dump(), status);
-    CHECK(status == 500);
+    const std::vector<std::pair<std::string, nlohmann::json>> requests = {
+        {"/api/v1/result-sets/from-instruction-result",
+         {{"instruction_id", instruction_id}, {"name", "s"}}},
+        {"/api/v1/result-sets/from-instruction-result",
+         {{"instruction_id", instruction_id}, {"name", "s"}, {"params", {{"secret_ref", "it_ks"}}}}},
+        {"/api/v1/result-sets/from-echo-query", {{"name", "s"}, {"sql", "SELECT 1"}}},
+    };
+    for (const auto& [path, body] : requests) {
+        CAPTURE(path, body.dump());
+        int status = 0;
+        (void)h.post(path, body.dump(), status);
+        CHECK(status == 500);
+    }
+    CHECK(h.authorize_calls == 0);
     CHECK(h.calls.empty());
     CHECK(h.tracker->query_executions({}).empty());
+    CHECK(h.store->count_for_owner("operator-1") == 0);
 }
