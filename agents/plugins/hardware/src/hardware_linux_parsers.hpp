@@ -289,7 +289,7 @@ namespace detail {
 
 /// Groups /proc/cpuinfo blocks (blank-line separated) by "physical id" and returns one package per id,
 /// ascending. Never throws: a numeric field that does not parse reads as absent (0). A block with no
-/// "physical id" belongs to package 0, as it always has (non-x86 kernels print none). A block that
+/// "physical id" belongs to package 0 (non-x86 kernels print none). A block that
 /// carries none of model name, cpu cores, siblings or stepping makes no package, so a kernel whose
 /// cpuinfo has none of them yields {} and the caller writes the sentinel row. The live "cpu MHz" line
 /// is deliberately not read (#6863).
