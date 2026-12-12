@@ -1044,10 +1044,30 @@ poll_metric_at_least() {
 # every directory the run created, removed at the end of the block and again on any exit.
 KS_SEEDED_FILES=()
 KS_CREATED_DIRS=()
+# Files, directories and one account that only root can create (a machine directory under /opt, a service account whose
+# home is below /srv): made by ks_priv, removed by it, newest first.
+KS_PRIV_FILES=()
+KS_PRIV_DIRS=()
+KS_PRIV_ACCOUNTS=()
+ks_priv() {   # run a command as root: directly for root, through a passwordless sudo otherwise; 1 when neither exists
+    if [[ "$(id -u)" == "0" ]]; then
+        "$@"
+    elif command -v sudo > /dev/null 2>&1 && sudo -n true > /dev/null 2>&1; then
+        sudo -n "$@"
+    else
+        return 1
+    fi
+}
 remove_ks_seed() {
     local item
     for item in ${KS_SEEDED_FILES[@]+"${KS_SEEDED_FILES[@]}"}; do rm -f -- "$item"; done
     KS_SEEDED_FILES=()
+    for item in ${KS_PRIV_FILES[@]+"${KS_PRIV_FILES[@]}"}; do ks_priv rm -f -- "$item" > /dev/null 2>&1 || true; done
+    KS_PRIV_FILES=()
+    for item in ${KS_PRIV_DIRS[@]+"${KS_PRIV_DIRS[@]}"}; do ks_priv rmdir -- "$item" > /dev/null 2>&1 || true; done
+    KS_PRIV_DIRS=()
+    for item in ${KS_PRIV_ACCOUNTS[@]+"${KS_PRIV_ACCOUNTS[@]}"}; do ks_priv userdel -- "$item" > /dev/null 2>&1 || true; done
+    KS_PRIV_ACCOUNTS=()
     # newest first: a directory this run created is removed only when it is empty again
     local idx
     for ((idx = ${#KS_CREATED_DIRS[@]} - 1; idx >= 0; idx--)); do rmdir -- "${KS_CREATED_DIRS[$idx]}" 2>/dev/null || true; done
@@ -2881,11 +2901,11 @@ SECRETPY
     # Two secrets under the certificates plugin: it_ks (the password of the seeded keystores) and it_ks_other (a
     # different value). A PKCS#12 (and a JKS when a real keytool exists) is seeded under the run account's NSS
     # directory, a per-user root, with a random non-default password and a throwaway certificate; no private key is
-    # written under the home. A per-user root is never given the delivered password (ADR-3010 D10c), so the file
-    # there stays locked in every scan, provided the run account's home is not itself below a machine root (a home
-    # under /srv, /opt, /usr/local/etc or /etc is also walked as that root, ADR-3010 D10c). When the run account is root, a second PKCS#12 is seeded under /opt, a
-    # machine root, where the delivered password opens it. Three scans, each followed to its end and judged per
-    # occurrence: A names it_ks, B names nothing, C names it_ks_other.
+    # written under the home. A home is a user directory wherever it sits (ADR-3010 D10c), so the file there stays
+    # locked in every scan. A second PKCS#12 is seeded under /opt, a machine directory, where the delivered password
+    # opens it, by root or through a passwordless sudo; a third sits in the home of a service account below /srv
+    # (a machine root), which is also a user directory, so it stays locked too. Three scans, each followed to its end
+    # and judged per occurrence: A names it_ks, B names nothing, C names it_ks_other.
     KS_PW="$(openssl rand -hex 12)"
     KS_PW_OTHER="$(openssl rand -hex 12)"
     KS_A=not-asserted
@@ -2936,17 +2956,40 @@ SECRETPY
         KS_MACHINE_SEEDED=0
         KS_MACHINE_DIR="/opt/yuzu_test_${KS_SALT}"
         KS_P12_MACHINE_NAME="yuzu_test_${KS_SALT}_machine.p12"
-        if [[ "$KS_SEEDED" -eq 1 && "$KS_UID" == "0" ]]; then
-            if mkdir -p "$KS_MACHINE_DIR" 2> /dev/null; then
-                KS_CREATED_DIRS+=("$KS_MACHINE_DIR")
-                if KS_SEED_PW="$KS_PW" openssl pkcs12 -export -nokeys -in "$KS_PEM" -out "$KS_MACHINE_DIR/$KS_P12_MACHINE_NAME" \
-                       -passout env:KS_SEED_PW > /dev/null 2>&1; then
-                    KS_SEEDED_FILES+=("$KS_MACHINE_DIR/$KS_P12_MACHINE_NAME")
-                    KS_MACHINE_SEEDED=1
+        KS_SRV_SEEDED=0
+        KS_SRV_ACCOUNT="yuzu_test_${KS_SALT}"
+        KS_SRV_HOME="/srv/yuzu_test_${KS_SALT}"
+        KS_P12_SRV_NAME="yuzu_test_${KS_SALT}_srv.p12"
+        if [[ "$KS_SEEDED" -eq 1 ]]; then
+            # the certificate only, once, in the work directory: the privileged copies below are world readable
+            KS_P12_SRC="$WORK_DIR/ks_machine_seed.p12"
+            if KS_SEED_PW="$KS_PW" openssl pkcs12 -export -nokeys -in "$KS_PEM" -out "$KS_P12_SRC" \
+                   -passout env:KS_SEED_PW > /dev/null 2>&1; then
+                if ks_priv mkdir -p "$KS_MACHINE_DIR" 2> /dev/null; then
+                    KS_PRIV_DIRS+=("$KS_MACHINE_DIR")
+                    if ks_priv install -m 0644 "$KS_P12_SRC" "$KS_MACHINE_DIR/$KS_P12_MACHINE_NAME" 2> /dev/null; then
+                        KS_PRIV_FILES+=("$KS_MACHINE_DIR/$KS_P12_MACHINE_NAME")
+                        KS_MACHINE_SEEDED=1
+                    fi
                 fi
+                # the home of a service account below /srv: a user directory inside a machine root
+                if command -v useradd > /dev/null 2>&1 \
+                   && ks_priv useradd --system --no-create-home --home-dir "$KS_SRV_HOME" --shell /usr/sbin/nologin \
+                          "$KS_SRV_ACCOUNT" > /dev/null 2>&1; then
+                    KS_PRIV_ACCOUNTS+=("$KS_SRV_ACCOUNT")
+                    if ks_priv mkdir -p "$KS_SRV_HOME" 2> /dev/null; then
+                        KS_PRIV_DIRS+=("$KS_SRV_HOME")
+                        if ks_priv install -m 0644 "$KS_P12_SRC" "$KS_SRV_HOME/$KS_P12_SRV_NAME" 2> /dev/null; then
+                            KS_PRIV_FILES+=("$KS_SRV_HOME/$KS_P12_SRV_NAME")
+                            KS_SRV_SEEDED=1
+                        fi
+                    fi
+                fi
+                rm -f -- "$KS_P12_SRC"
             fi
         fi
-        [[ "$KS_MACHINE_SEEDED" -eq 1 ]] || log "  No machine-root PKCS#12 seeded (it needs a run account that is root and a writable /opt): the delivered password is asserted refused on the per-user root only"
+        [[ "$KS_MACHINE_SEEDED" -eq 1 ]] || log "  No machine-directory PKCS#12 seeded (it needs root or a passwordless sudo and a writable /opt): the delivered password is asserted refused in the home only"
+        [[ "$KS_SRV_SEEDED" -eq 1 ]] || log "  No home-below-/srv PKCS#12 seeded (it needs root or a passwordless sudo and useradd): the user-directory rule is asserted on the run account's home only"
         if [[ "$KS_SEEDED" -ne 1 ]]; then
             log "  certificates operator password: the seeded PKCS#12 could not be written under $KS_DIR: not asserted"
             remove_ks_seed
@@ -2999,6 +3042,16 @@ SECRETPY
                     else
                         eval "KS_$scan_label=fail"
                         fail "scan $scan_label: the per-user JKS reads '${JKS_X:-no occurrence}', not 'jks not_verified'"
+                    fi
+                fi
+                if [[ "$KS_SRV_SEEDED" -eq 1 ]]; then
+                    P12_S="$(ks_occ "$KS_P12_SRV_NAME" "${!scan_result}")"
+                    TESTS=$((TESTS + 1))
+                    if [[ -z "$P12_S" ]]; then
+                        pass "scan $scan_label: the PKCS#12 in a home below /srv stays locked (a home is a user directory inside the machine root)"
+                    else
+                        eval "KS_$scan_label=fail"
+                        fail "scan $scan_label: the PKCS#12 in a home below /srv reads '$P12_S', not locked"
                     fi
                 fi
                 if [[ "$KS_MACHINE_SEEDED" -eq 1 ]]; then
