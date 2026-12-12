@@ -2988,7 +2988,13 @@ SECRETPY
                 rm -f -- "$KS_P12_SRC"
             fi
         fi
-        [[ "$KS_MACHINE_SEEDED" -eq 1 ]] || log "  No machine-directory PKCS#12 seeded (it needs root or a passwordless sudo and a writable /opt): the delivered password is asserted refused in the home only"
+        if [[ "$KS_MACHINE_SEEDED" -ne 1 ]]; then
+            log "  No machine-directory PKCS#12 seeded (it needs root or a passwordless sudo and a writable /opt): the delivered password is asserted refused in the home only"
+            if [[ -n "${CI:-}${GITHUB_ACTIONS:-}" ]]; then   # a CI run account can always seed it: its absence there is a failure
+                TESTS=$((TESTS + 1))
+                fail "the machine-directory PKCS#12 could not be seeded on a CI run account (root or a passwordless sudo is required)"
+            fi
+        fi
         [[ "$KS_SRV_SEEDED" -eq 1 ]] || log "  No home-below-/srv PKCS#12 seeded (it needs root or a passwordless sudo and useradd): the user-directory rule is asserted on the run account's home only"
         if [[ "$KS_SEEDED" -ne 1 ]]; then
             log "  certificates operator password: the seeded PKCS#12 could not be written under $KS_DIR: not asserted"
