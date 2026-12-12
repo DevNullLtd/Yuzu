@@ -92,6 +92,7 @@
 #include "rest_a4_envelope.hpp"
 #include "sensitive_instruction_params.hpp" // redact_sensitive_instruction_params (#3136 blocker)
 #include "dispatch_denial_text.hpp" // #6065 PR-Q: describe_dispatch_denial (shared with MCP)
+#include "dispatch_secrets.hpp"     // secret_reference_refusal: the one reference check (ADR-3011)
 #include "rest_a4_envelope_http.hpp" // detail::a4_error/a4_denial — #1470 error_json migration
 #include "service_scope_policy.hpp" // authz::service_scope_may_mutate_tag_key — #3289
 #include "rest_admin_session_denials.hpp" // the ONE copy of the service-scoped / engine / MCP-tier denials
@@ -16407,7 +16408,7 @@ void RestApiV1::register_routes(
         // re-eval can synthesise a body. Writes the 202 (or an error) on res.
         auto run_async = [result_set_store, execution_tracker, command_dispatch_fn, audit_fn,
                           metrics_registry, rs_to_json, rs_err, resolve_owned_parent,
-                          exec_visible_fn, forensics_plugins](
+                          exec_visible_fn, forensics_plugins, authorize_dispatch_fn](
                              const httplib::Request& req, httplib::Response& res,
                              const auth::Session& session, const std::string& plugin,
                              const std::string& action,
@@ -16501,6 +16502,43 @@ void RestApiV1::register_routes(
                 .principal = session.username,
                 .principal_role = auth::role_to_string(session.role),
                 .exec_visible = exec_visible};
+            // A value typed into the row's secret-reference field is stored nowhere unless it is a
+            // well-formed reference (ADR-3011): the dispatch dry run resolves the row, and the one
+            // shared check judges the parameters BEFORE the execution row and the result-set row
+            // (whose source payload carries the caller's params) are written. A caller the dry run
+            // refuses is refused here too, so its literal is never stored either. An unwired
+            // authorizer is a misconfiguration, never "no gate".
+            if (!authorize_dispatch_fn) {
+                bool audit_ok = true;
+                if (audit_fn)
+                    audit_ok = audit_fn(req, "result_set.create", "failure", "ResultSet", "",
+                                        std::string("reason=authorizer_unwired source_kind=") +
+                                            std::string(src_kind));
+                if (!audit_ok)
+                    res.set_header("Sec-Audit-Failed", "true");
+                rs_err(res, 500,
+                       "RESULT_SET_GATE_UNCONFIGURED: dispatch authorizer not configured");
+                return;
+            }
+            const auto decision = authorize_dispatch_fn(caller, plugin, action);
+            const auto refused =
+                decision ? yuzu::server::detail::secret_reference_refusal(*decision, params)
+                         : std::optional<yuzu::server::detail::DispatchDenial>(decision.error());
+            if (refused) {
+                const auto text = describe_dispatch_denial(refused->reason, plugin, action,
+                                                           *refused, DenialSurface::kRest);
+                const std::string_view reason_label = detail::to_string(refused->reason);
+                bool audit_ok = true;
+                if (audit_fn)
+                    audit_ok = audit_fn(req, "result_set.create", "denied", "ResultSet", "",
+                                        "reason=" + std::string(reason_label) +
+                                            " source_kind=" + std::string(src_kind));
+                if (!audit_ok)
+                    res.set_header("Sec-Audit-Failed", "true");
+                rs_err(res, denial_http_status(text.cls), text.message,
+                       {.remediation = text.remediation, .reason = reason_label});
+                return;
+            }
             // Resolve the parent scope. parent_id present → dispatch is scoped
             // to that set's CURRENT members via the `from_result_set:` scope
             // kind; absent → broadcast to all connected agents (__all__).
