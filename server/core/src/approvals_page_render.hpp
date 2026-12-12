@@ -19,6 +19,16 @@
 /// reviewer comment appear ONLY there (`data-scope`, `data-comment`); the visible cell shows a
 /// shorter clipped copy.
 ///
+///
+/// READ TIER (#4654): a row with `redacted` set is a REDUCED row (`approval_read_tier.hpp`): the
+/// four withheld fields (the scope, the reviewer comment, the frozen request, the excluded roots)
+/// appear NOWHERE in it, neither in a cell nor in a `data-*` attribute (`data-scope`,
+/// `data-comment`, `data-request`, `data-scope-clipped`, `data-shortened` are all absent), the
+/// scope cell shows `kApprovalRedactedPlaceholder`, and the row carries `data-redacted="1"`.
+/// The renderer ignores those fields on a redacted row even if the caller filled them, so a
+/// mapping slip in the route cannot leak them. A redacted bound row is told by a non-empty
+/// `request_digest` (kept, as the JSON surfaces keep it) and carries `data-digest`.
+///
 /// A BOUND ticket (#6062: `request_json` non-empty) also carries `data-request`, a
 /// plain-text rendering of what the reviewer is approving (definition name + hash,
 /// targets, parameters, any other field), built by `summarize_bound_request` and escaped
@@ -60,6 +70,9 @@ static_assert(kScopeAttrBytes > kMaxRequestJsonBytes,
     return scope.size() > kScopeAttrBytes;
 }
 
+/// Shown where a reduced row's scope would be (the text the confined execution views use).
+inline constexpr std::string_view kApprovalRedactedPlaceholder = "(redacted - confined view)";
+
 struct ApprovalRowView {
     std::string id;
     std::string definition_id;
@@ -84,6 +97,8 @@ struct ApprovalRowView {
     /// unverifiable request, unreadable excluded roots): the controller offers Reject only.
     /// Emitted as `data-unreadable="1"`, alongside the same flag derived from the request.
     bool unapprovable{false};
+    /// REDUCED row (#4654, see the contract above): the withheld fields are not rendered.
+    bool redacted{false};
 };
 
 /// Plain-text rendering of a bound ticket's frozen request, for the detail panel and the

@@ -20258,6 +20258,9 @@ private:
                                      httplib::Response scratch;
                                      return perm_fn(req, scratch, type, op);
                                  },
+                             // #4654: the SAME read-tier closure as the JSON surfaces (defined
+                             // above, writes no audit row); never a second probe lambda.
+                             .tier_fn = approval_tier_fn,
                              .approval_manager = approval_manager_.get(),
                              .instruction_store = instruction_store_.get(),
                          });

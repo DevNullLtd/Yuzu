@@ -894,3 +894,70 @@ TEST_CASE("approvals_page_render: an authoring ticket's plain fields are in the 
     CHECK(shown.find("&quot;plugin&quot;:&quot;os_info&quot;") != std::string::npos);
     CHECK(shown.find("&quot;action&quot;:&quot;os_name&quot;") != std::string::npos);
 }
+
+// ── Read tier (#4654): the REDUCED row ───────────────────────────────────
+
+namespace {
+
+ApprovalRowView populated_row() {
+    ApprovalRowView r = make_row("rt1", "pending");
+    r.scope_expression = "SecretScopeExpr";
+    r.review_comment = "SecretComment";
+    r.request_json = R"({"definition":{"name":"SecretDefName","hash":"h1"},)"
+                     R"("params":{"p":"SecretParamValue"},"targets":["SecretHost-1"]})";
+    r.request_digest = std::string(64, 'a');
+    r.excluded = true; // would say "you are named in the excluded roots"
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("approvals_page_render: a redacted row carries none of the four withheld fields, in a "
+          "cell or an attribute, even when the caller fills them",
+          "[ui][approvals][render][read_tier]") {
+    auto r = populated_row();
+    r.redacted = true;
+    r.mine = false;
+    r.mcp = true;
+    r.reviewed_by = "reviewer9";
+    const auto html = render_approvals_page(make_view({r}));
+
+    for (const char* needle : {"SecretScopeExpr", "SecretComment", "SecretDefName",
+                               "SecretParamValue", "SecretHost-1", "data-scope", "data-comment",
+                               "data-request", "data-shortened", "data-scope-clipped"})
+        CHECK(html.find(needle) == std::string::npos);
+    CHECK(html.find(" data-redacted=\"1\"") != std::string::npos);
+    CHECK(html.find("(redacted - confined view)") != std::string::npos);
+    // The excluded flag would disclose the excluded roots, so it is not honoured (the route
+    // also withholds it; the renderer must not depend on that).
+    CHECK(html.find(" data-excluded=\"0\"") != std::string::npos);
+    // Kept: id, definition, name, submitter, timestamps, status, reviewer, mine, mcp, digest.
+    CHECK(html.find(" data-id=\"rt1\"") != std::string::npos);
+    CHECK(html.find(" data-def=\"def-rt1\"") != std::string::npos);
+    CHECK(html.find(" data-name=\"Name rt1\"") != std::string::npos);
+    CHECK(html.find(" data-by=\"alice\"") != std::string::npos);
+    CHECK(html.find(" data-status=\"pending\"") != std::string::npos);
+    CHECK(html.find(" data-rev-by=\"reviewer9\"") != std::string::npos);
+    CHECK(html.find(" data-mine=\"0\"") != std::string::npos);
+    CHECK(html.find(" data-mcp=\"1\"") != std::string::npos);
+    CHECK(html.find(" data-digest=\"" + std::string(64, 'a') + "\"") != std::string::npos);
+    CHECK(html.find("<span class=\"tag\">Bound</span>") != std::string::npos);
+}
+
+TEST_CASE("approvals_page_render: a redacted unbound row is not tagged Bound and has no digest; "
+          "a full row is unchanged and has no redacted marker",
+          "[ui][approvals][render][read_tier]") {
+    auto r = make_row("rt2", "approved");
+    r.scope_expression = "group:x";
+    r.redacted = true;
+    auto html = render_approvals_page(make_view({r}));
+    CHECK(html.find("Bound") == std::string::npos);
+    CHECK(html.find("data-digest") == std::string::npos);
+    CHECK(html.find("data-redacted=\"1\"") != std::string::npos);
+
+    r.redacted = false;
+    html = render_approvals_page(make_view({r}));
+    CHECK(html.find("data-redacted") == std::string::npos);
+    CHECK(html.find(" data-scope=\"group:x\"") != std::string::npos);
+    CHECK(html.find("redacted - confined view") == std::string::npos);
+}
