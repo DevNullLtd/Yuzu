@@ -119,8 +119,8 @@ covers the wait for the slot and the call together.
 
 ### D5. The plugin boundary
 
-- Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp` and
-  `process_detail_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
+- Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`,
+  `process_detail_read.hpp` and `open_descriptor_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
   `file_content_read.hpp`, `efi_variable_read.hpp` and the `win_*.hpp` headers only. It does not include
   `bounded_single_flight.hpp`.
 - One transitive exception: `process_introspect` includes `proc_snapshot_read.hpp` for its status
@@ -252,6 +252,20 @@ resource-usage reads, the task and BSD info, the descriptor list and the archite
 snapshot and for each process one limited open, its times, its token queries and its machine query. A listing that
 stops at the row cap is `Completed` with `truncated` set and its rows; a listing whose OS enumeration did not finish
 is `Completed` with `listed` false and no rows. The measured worst healthy time is reported in the pull request.
+
+`yuzu::agent::read_open_descriptors` (`agents/core/include/yuzu/agent/open_descriptor_read.hpp`,
+`kOpenDescriptorsDeadline` 30000 ms, `g_open_descriptor_slot`) bounds one listing of what one process, or every
+process up to 16,384, has open, on Linux and macOS; on Windows it answers `Completed` with `unsupported` and starts
+no worker. One deadline covers the wait for the slot and, on Linux, the `/proc` walk, the agent's own four network
+tables once, for a named pid whose directory is absent one read of this process's own mount table (1 MiB at most),
+and for each process the two directory opens, two `stat` reads and, for each descriptor, one
+`readlinkat` and one `statx`; on macOS, the one pid listing and for each process the two resource-usage reads, the
+descriptor list and one libproc record per descriptor. The worker takes no new process or descriptor after three
+quarters of the deadline, so a listing the budget cut returns `Completed` with `cut_time_budget` and the rows it
+has, while a call that did not complete returns an empty list with outcome `failed`. Its test seam is declared in
+`agents/core/src/open_descriptor_read_seam.hpp`; no plugin may name the seam or the reader, and
+`tests/test_open_descriptors_lexical.py` fails on any plugin text that does. The measured worst healthy
+time is reported in the pull request. What a listing proves, and what it does not, is ADR-3012.
 
 The time of `read_usn_enum_page` grows with the unused records one call passes, not with its buffer,
 so its constant covers a limited gap only: the header states how large, and a caller that must cover

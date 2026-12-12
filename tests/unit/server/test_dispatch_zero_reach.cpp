@@ -307,7 +307,7 @@ TEST_CASE("zero_reach: denied wins over every other flag", "[dispatch_zero_reach
 // GOV-B1 / CF-1-1: a denial is answered by its CLASS, not as one permanent authorization verdict.
 // Every reason is in the table, so a reason added to the enum without a row here fails the size
 // check below; a reason added without a class already fails the build in dispatch_denial_class.
-TEST_CASE("zero_reach_denial: all eight reasons answer by their class, token and retry flag",
+TEST_CASE("zero_reach_denial: all nine reasons answer by their class, token and retry flag",
           "[dispatch_zero_reach][security]") {
     using R = DispatchDenialReason;
     struct Row {
@@ -317,7 +317,7 @@ TEST_CASE("zero_reach_denial: all eight reasons answer by their class, token and
         bool retryable;
         std::string_view token;
     };
-    constexpr std::array<Row, 8> table{{
+    constexpr std::array<Row, 9> table{{
         {R::Unclassified, DispatchDenialClass::kInvalidParams, 400, false, "unclassified"},
         {R::Ambiguous, DispatchDenialClass::kInvalidParams, 400, false, "ambiguous"},
         {R::AnonymousOperator, DispatchDenialClass::kPermissionDenied, 403, false, "dispatch_denied"},
@@ -327,6 +327,7 @@ TEST_CASE("zero_reach_denial: all eight reasons answer by their class, token and
         {R::SecretNotConfigured, DispatchDenialClass::kInvalidParams, 400, false,
          "secret_not_configured"},
         {R::SecretUnavailable, DispatchDenialClass::kInternal, 500, true, "secret_unavailable"},
+        {R::SecretNotUtf8, DispatchDenialClass::kInvalidParams, 400, false, "secret_not_utf8"},
     }};
     for (const auto reason : yuzu::server::detail::kAllDispatchDenialReasons) {
         const auto it = std::find_if(table.begin(), table.end(),
@@ -345,4 +346,5 @@ TEST_CASE("zero_reach_denial: all eight reasons answer by their class, token and
     // verdict and never a "will not help" 403.
     CHECK(zero_reach_denial(R::SecretUnavailable).status != 403);
     CHECK(zero_reach_denial(R::SecretNotConfigured).status != 403);
+    CHECK(zero_reach_denial(R::SecretNotUtf8).status != 403);
 }

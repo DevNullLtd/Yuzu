@@ -113,10 +113,20 @@ describe_dispatch_denial(yuzu::server::detail::DispatchDenialReason reason,
         return {cls,
                 "dispatch refused: no deliverable secret is configured for the reference named in "
                 "this dispatch of " + plugin + "." + action,
-                "check the secret reference parameter against the secrets configured for this "
-                "plugin (PUT /api/v1/plugin-config/<plugin>/<key>/secret), then re-call; a stored "
+                "the secret reference parameter takes the NAME of a secret configured for this "
+                "plugin (PUT /api/v1/plugin-config/<plugin>/<key>/secret), never the secret "
+                "itself: name one, then re-call; a stored "
                 "secret whose value holds a NUL byte cannot be delivered as a string and must be "
                 "set again as text"};
+    case Reason::SecretNotUtf8:
+        // ADR-3011: the secret was read but is not text (its bytes are not valid UTF-8), so the
+        // plugin would try it as a different password. The invalid-parameters class, like a value
+        // holding NUL: retrying cannot help, and the reference is not echoed.
+        return {cls,
+                "dispatch refused: the secret for " + plugin + "." + action +
+                    " is not valid UTF-8 and cannot be delivered as text",
+                "set the secret again as UTF-8 text (PUT /api/v1/plugin-config/<plugin>/<key>/"
+                "secret), then re-call"};
     case Reason::SecretUnavailable:
         // ADR-3011: a failed READ, never worded as absent (#2394 class). Server-side fault. It also
         // answers a delivery whose evidence row could not be stored (nothing is sent without it),
