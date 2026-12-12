@@ -1,22 +1,22 @@
-captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-03 · euid 0 · leg-hash 0c4a37a8c7f5
+captured: linux Ubuntu 26.04.1 LTS aarch64 · container · 2026-12-10 · euid 0 · leg-hash 159074deb606
 == action=notify
-status|error|missing required parameter: title
-[result_status] UNDECLARED / UNKNOWN / 
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
 [rc] 1
 
 == action=message_box
-status|error|missing required parameter: title
-[result_status] UNDECLARED / UNKNOWN / 
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
 [rc] 1
 
 == action=input
-status|error|missing required parameter: title
-[result_status] UNDECLARED / UNKNOWN / 
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
 [rc] 1
 
 == action=survey
-status|error|missing required parameter: title
-[result_status] UNDECLARED / UNKNOWN / 
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
 [rc] 1
 
 == action=set_dnd

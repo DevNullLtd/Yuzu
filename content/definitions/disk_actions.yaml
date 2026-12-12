@@ -240,9 +240,11 @@ metadata:
     Reports the partitions of each physical disk with size, partition type and
     mount points. Read on Windows (Win32_DiskPartition with the drive letters from
     Win32_LogicalDiskToPartition; the 16 MiB Microsoft Reserved partition is not
-    listed by that class, and a folder mount point shows no mount point). Not read
-    yet on Linux or macOS: a dispatch there answers one unsupported status row
-    (linux:planned or macos:planned) until its leg lands. It is dispatched by the
+    listed by that class, and a folder mount point shows no mount point). Read on
+    macOS through diskutil list: the partitions of internal physical disks only; a
+    failed read is constrained with macos:diskutil_list:<cause>. Not read yet on
+    Linux: a dispatch there answers one unsupported status row (linux:planned)
+    until its leg lands. It is dispatched by the
     daily device-record sync, so its status is recorded as the partition section
     of the record.
   tags: [storage, disk, partitions]
@@ -275,29 +277,31 @@ spec:
       - name: disk
         type: string
         description: >-
-          Physical disk the partition belongs to (Windows: PhysicalDrive<N>, the spelling
-          smart and volumes use). Status rows: the action name.
+          Physical disk the partition belongs to (Windows: PhysicalDrive<N>; macOS: disk<N>;
+          the spelling smart and volumes use). Status rows: the action name.
         example: "disk0"
         platforms: [windows, linux, darwin]
       - name: partition
         type: string
         description: >-
           Partition identifier (Windows: the provider's DeviceID, e.g. "Disk #0, Partition
-          #1", 0-based). Status rows: the level (supported, constrained or unsupported).
+          #1", 0-based; macOS: disk<N>s<M>). Status rows: the level (supported, constrained or unsupported).
         example: "disk0s2"
         platforms: [windows, linux, darwin]
       - name: size_bytes
         type: string
         description: >-
           Partition size in bytes, or "-" when unread. Status rows: the reason token(s),
-          comma-separated (windows:partitions:..., or <os>:planned), or "-" when clean.
+          comma-separated (windows:partitions:..., macos:partitions:...,
+          macos:diskutil_list:<cause> or linux:planned), or "-" when clean.
         example: "494384795648"
         platforms: [windows, linux, darwin]
       - name: type
         type: string
         description: >-
           Partition type or filesystem hint, or "-" (Windows: the Win32_DiskPartition.Type
-          string, e.g. "GPT: Basic Data"). Absent on status rows.
+          string, e.g. "GPT: Basic Data"; macOS: the diskutil content type, e.g. "Apple_APFS").
+          Absent on status rows.
         example: "apfs"
         platforms: [windows, linux, darwin]
       - name: mount_points
@@ -307,14 +311,16 @@ spec:
           drive letter was mapped, unless detail says mount_points_unread or
           mount_points_partial, in which case the mapping could not be fully read or trusted
           (including a local fixed drive letter no partition was associated with). Windows
-          shows drive letters only (a folder mount shows "-"). Absent on status rows.
+          shows drive letters only (a folder mount shows "-"). On macOS a partition that backs
+          an APFS container shows "-": its volumes are mounted from the synthesized disk, which
+          volumes reports. Absent on status rows.
         example: "/"
         platforms: [windows, linux, darwin]
       - name: detail
         type: string
         description: >-
           Free text, or "-" (Windows: the fixed token wmi, wmi,mount_points_unread or
-          wmi,mount_points_partial).
+          wmi,mount_points_partial; macOS: diskutil).
           Absent on status rows.
         example: "-"
         platforms: [windows, linux, darwin]
@@ -336,9 +342,18 @@ metadata:
   description: >
     Reports the logical storage layers above the physical disks: LVM volume
     groups and logical volumes, md arrays, multipath maps and APFS containers.
-    Not read yet on any OS: every dispatch answers one unsupported status row
-    (windows:planned, linux:planned or macos:planned) until its leg lands;
-    Windows has no source ruled yet and stays planned. It is dispatched by the daily
+    Read on macOS only: one row per APFS container on internal physical disks,
+    naming its physical store partitions (containers on external disks and disk
+    images are omitted). It is constrained with
+    macos:topology:apfs_store_uncovered when a listed APFS partition is the store
+    of no reported container or a container that is not reported has a whole
+    listed disk as a store, with macos:topology:no_partitions when the disk list
+    holds no partition, with macos:topology:non_apfs_set_unread when an
+    AppleRAID or CoreStorage partition is present (that set is not read), and with
+    macos:diskutil_apfs_list:<cause> or macos:diskutil_list:<cause> when a read
+    failed. Linux and Windows do not read it yet: every dispatch answers one
+    unsupported status row (linux:planned or windows:planned); Windows has no
+    source ruled yet and stays planned. It is dispatched by the daily
     device-record sync, so its status (including the planned one) is recorded as the
     topology section of the record.
   tags: [storage, disk, topology]
@@ -357,7 +372,7 @@ spec:
     properties: {}
 
   result:
-    # status|topology|<level>|<reason>   (always first; the only row until a leg lands)
+    # status|topology|<level>|<reason>   (always first; the only row where the leg is planned)
     # topology|<kind>|<name>|<uuid>|<members>|<detail>
     columns:
       - name: row_kind
@@ -377,13 +392,15 @@ spec:
       - name: name
         type: string
         description: >-
-          Layer name. Status rows: the level (unsupported).
+          Layer name (macOS: the container reference, disk<N>). Status rows: the level (supported,
+          constrained or unsupported).
         example: "vg0"
         platforms: [windows, linux, darwin]
       - name: uuid
         type: string
         description: >-
-          Layer UUID, or "-". Status rows: the reason token (<os>:planned).
+          Layer UUID, or "-". Status rows: the reason token(s), comma-separated, or "-" when
+          clean.
         example: "-"
         platforms: [windows, linux, darwin]
       - name: members
@@ -395,7 +412,7 @@ spec:
       - name: detail
         type: string
         description: >-
-          Free text, or "-". Absent on status rows.
+          Free text, or "-" (macOS: diskutil). Absent on status rows.
         example: "-"
         platforms: [windows, linux, darwin]
 

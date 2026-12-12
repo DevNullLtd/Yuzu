@@ -1,4 +1,4 @@
-captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-03 · NT SERVICE virtual service account (not an administrator); serial numbers, UUID and machine-id hash replaced with synthetic values; the drivers_inventory block was captured 2026-11-04 as an interactive user (elevated) with the computer-device GUID and peripheral BLE addresses redacted; the disks block was captured 2026-11-27 under the same virtual service account, on a host with a different drive · leg-hash fb22eb119f13
+captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-03 · NT SERVICE virtual service account (not an administrator); serial numbers, UUID and machine-id hash replaced with synthetic values; the drivers_inventory block was captured 2026-11-04 as an interactive user (elevated) with the computer-device GUID and peripheral BLE addresses redacted; the disks block was captured 2026-11-27 under the same virtual service account, on a host with a different drive · leg-hash 84d76679f289
 == action=manufacturer
 manufacturer|Micro Computer (HK) Tech Limited
 [result_status] UNDECLARED / UNKNOWN / 

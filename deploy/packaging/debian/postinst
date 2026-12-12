@@ -66,6 +66,21 @@ case "$1" in
             systemctl daemon-reload
             systemctl enable "${SVC_NAME}.service" || true
             echo "$SVC_NAME installed. Start with: systemctl start $SVC_NAME"
+
+            # The agent's user-session helper (docs/user-session-bridge.md, "Linux"): a user manager that is
+            # already running reads the new user units only after a reload, so each signed-in user's manager
+            # is reloaded and its path unit started. runuser is util-linux, on every supported distribution,
+            # and finds the manager through XDG_RUNTIME_DIR; `systemctl --user -M` needs systemd 248. Every
+            # step is best effort: a manager that cannot be reached starts the path unit at that user's next
+            # sign-in, because the package links it into paths.target.wants.
+            if [[ "$COMPONENT" == "yuzu-agent" ]]; then
+                loginctl list-users --no-legend 2>/dev/null | while read -r uid name _; do
+                    case "$uid" in ''|0|*[!0-9]*) continue ;; esac
+                    case "$name" in ''|-*) continue ;; esac
+                    runuser -u "$name" -- env XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user daemon-reload </dev/null || true
+                    runuser -u "$name" -- env XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user start yuzu-session-helper.path </dev/null || true
+                done || true
+            fi
         fi
         ;;
 esac

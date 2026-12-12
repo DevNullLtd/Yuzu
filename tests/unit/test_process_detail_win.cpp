@@ -1,0 +1,348 @@
+/**
+ * test_process_detail_win.cpp -- the Windows side of the process detail read over fixture buffers:
+ * the snapshot walk and its three ends, the settling of each handle-fact call's error, and the list
+ * assembly. No Windows header, so it runs on every host.
+ */
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <process_detail_win.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <vector>
+
+using yuzu::shared::Field;
+using yuzu::shared::FieldCause;
+using yuzu::shared::ProcAccessTally;
+using yuzu::shared::ProcArch;
+using yuzu::shared::ProcessDetail;
+using yuzu::shared::SysProcRow;
+using yuzu::shared::SysProcWalk;
+using yuzu::shared::WalkEnd;
+using yuzu::shared::WinHandleFacts;
+namespace sp = yuzu::shared::sysproc;
+
+namespace {
+
+constexpr std::uint64_t kBase = 0x10000;
+constexpr std::int64_t kEpoch = 116'444'736'000'000'000; // 1970-01-01 as a FILETIME
+constexpr std::int64_t kCreated = kEpoch + 12'345 * 10'000;
+
+struct Entry {
+    std::uint32_t pid{0};
+    std::int64_t created{kCreated};
+    std::u16string name;
+};
+
+template <typename T> void put(std::vector<unsigned char>& buf, std::size_t off, T value) {
+    std::memcpy(buf.data() + off, &value, sizeof value);
+}
+
+/// Each entry is its header, then its name padded to 8 bytes; the last one ends the list.
+std::vector<unsigned char> snapshot(const std::vector<Entry>& entries) {
+    std::vector<unsigned char> buf;
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const Entry& e = entries[i];
+        const std::size_t at = buf.size();
+        const std::size_t name_bytes = e.name.size() * 2;
+        const std::size_t total = sp::kHeaderSize + (name_bytes + 7) / 8 * 8;
+        buf.resize(at + total, 0);
+        put<std::uint32_t>(buf, at + sp::kNextEntryOffset,
+                           i + 1 == entries.size() ? 0 : static_cast<std::uint32_t>(total));
+        put<std::uint32_t>(buf, at + sp::kNumberOfThreads, 11);
+        put<std::int64_t>(buf, at + sp::kCreateTime, e.created);
+        put<std::uint64_t>(buf, at + sp::kUserTime, 300);
+        put<std::uint64_t>(buf, at + sp::kKernelTime, 40);
+        put<std::uint16_t>(buf, at + sp::kImageNameLength,
+                           static_cast<std::uint16_t>(name_bytes));
+        put<std::uint64_t>(buf, at + sp::kImageNameBuffer, kBase + at + sp::kHeaderSize);
+        put<std::uint64_t>(buf, at + sp::kUniqueProcessId, e.pid);
+        put<std::uint64_t>(buf, at + sp::kParentProcessId, 4);
+        put<std::uint32_t>(buf, at + sp::kHandleCount, 77);
+        put<std::uint32_t>(buf, at + sp::kSessionId, 2);
+        put<std::uint64_t>(buf, at + sp::kWorkingSetSize, 8192);
+        put<std::uint64_t>(buf, at + sp::kPrivatePageCount, 4096);
+        put<std::uint64_t>(buf, at + sp::kReadTransferCount, 500);
+        put<std::uint64_t>(buf, at + sp::kWriteTransferCount, 600);
+        std::memcpy(buf.data() + at + sp::kHeaderSize, e.name.data(), name_bytes);
+    }
+    return buf;
+}
+
+SysProcWalk walk(const std::vector<unsigned char>& buf, std::size_t max_rows = 100) {
+    return yuzu::shared::parse_system_process_buffer(buf, kBase, max_rows);
+}
+
+SysProcRow entry() {
+    SysProcRow e;
+    e.pid = 900;
+    e.create_time_100ns = kCreated;
+    return e;
+}
+
+WinHandleFacts good_facts() {
+    WinHandleFacts f;
+    f.creation_filetime = static_cast<std::uint64_t>(kCreated);
+    f.integrity_rid = 0x2000;
+    f.native_machine = yuzu::shared::kMachineAmd64;
+    return f;
+}
+
+struct Settled {
+    ProcessDetail row;
+    ProcAccessTally tally;
+};
+
+Settled settle(const WinHandleFacts& facts) {
+    Settled s;
+    yuzu::shared::settle_windows_row(entry(), &facts, s.row, s.tally);
+    return s;
+}
+
+template <typename T> std::optional<T> got(const Field<T>& field) {
+    return field ? std::optional<T>{*field} : std::nullopt;
+}
+
+template <typename T> std::optional<FieldCause> cause(const Field<T>& field) {
+    return field ? std::nullopt : std::optional<FieldCause>{field.error()};
+}
+
+bool all_three_are(const ProcessDetail& row, FieldCause expected) {
+    return cause(row.integrity_rid) == expected && cause(row.elevated) == expected &&
+           cause(row.arch) == expected;
+}
+
+} // namespace
+
+TEST_CASE("walk: a two-entry buffer yields every field and ends at the last entry",
+          "[process_detail][agent]") {
+    const auto w = walk(snapshot({{.pid = 4, .name = u"System"}, {.pid = 900, .name = u"a.exe"}}));
+    CHECK(w.end == WalkEnd::end_of_list);
+    REQUIRE(w.rows.size() == 2);
+    const SysProcRow& row = w.rows[1];
+    CHECK(row.pid == 900u);
+    CHECK(row.ppid == 4u);
+    CHECK(row.threads == 11u);
+    CHECK(row.handles == 77u);
+    CHECK(row.session == 2u);
+    CHECK(row.create_time_100ns == kCreated);
+    CHECK(row.cpu_100ns == 340u);
+    CHECK(row.working_set == 8192u);
+    CHECK(row.private_bytes == 4096u);
+    CHECK(row.io_read_bytes == 500u);
+    CHECK(row.io_write_bytes == 600u);
+    CHECK(row.name == u"a.exe");
+}
+
+TEST_CASE("walk: a header that straddles the end is malformed and keeps earlier rows",
+          "[process_detail][agent]") {
+    auto buf = snapshot({{.pid = 1}, {.pid = 2}});
+    buf.resize(buf.size() - 1);
+    const auto w = walk(buf);
+    CHECK(w.end == WalkEnd::malformed);
+    CHECK(w.rows.size() == 1);
+}
+
+TEST_CASE("walk: a next offset inside the header or past the buffer is malformed",
+          "[process_detail][agent]") {
+    for (const std::uint32_t next : {8u, 255u, 1u << 20}) {
+        auto buf = snapshot({{.pid = 1}, {.pid = 2}});
+        put<std::uint32_t>(buf, sp::kNextEntryOffset, next);
+        const auto w = walk(buf);
+        CHECK(w.end == WalkEnd::malformed);
+        CHECK(w.rows.size() == 1);
+    }
+}
+
+TEST_CASE("walk: a name outside the buffer or of odd length is empty and the row is kept",
+          "[process_detail][agent]") {
+    // The last pointer lies inside the buffer, and its length runs past the end.
+    for (const std::uint64_t pointer :
+         {kBase - 2, kBase + 100'000, kBase + sp::kHeaderSize + 8}) {
+        auto buf = snapshot({{.pid = 1, .name = u"x.exe"}});
+        put<std::uint64_t>(buf, sp::kImageNameBuffer, pointer);
+        const auto w = walk(buf);
+        REQUIRE(w.rows.size() == 1);
+        CHECK(w.rows[0].name.empty());
+    }
+    auto odd = snapshot({{.pid = 1, .name = u"x.exe"}});
+    put<std::uint16_t>(odd, sp::kImageNameLength, 3);
+    const auto w = walk(odd);
+    REQUIRE(w.rows.size() == 1);
+    CHECK(w.rows[0].name.empty());
+}
+
+TEST_CASE("walk: the row cap is not malformed input", "[process_detail][agent]") {
+    const auto buf = snapshot({{.pid = 1}, {.pid = 2}});
+    const auto capped = walk(buf, 1);
+    CHECK(capped.end == WalkEnd::row_cap);
+    CHECK(capped.rows.size() == 1);
+    CHECK(walk(buf, 2).end == WalkEnd::end_of_list);
+    const auto empty = walk({});
+    CHECK(empty.end == WalkEnd::malformed);
+    CHECK(empty.rows.empty());
+}
+
+TEST_CASE("windows list: row cap is truncated, end of list is not, malformed has no rows",
+          "[process_detail][agent]") {
+    const auto buf = snapshot({{.pid = 1}, {.pid = 2}});
+    const auto facts = [](std::uint32_t) { return good_facts(); };
+
+    const auto capped = yuzu::shared::assemble_windows_list(walk(buf, 1), facts);
+    CHECK(capped.listed);
+    CHECK(capped.truncated);
+    CHECK(capped.rows.size() == 1);
+
+    const auto whole = yuzu::shared::assemble_windows_list(walk(buf), facts);
+    CHECK(whole.listed);
+    CHECK_FALSE(whole.truncated);
+    CHECK(whole.rows.size() == 2);
+
+    auto cut = buf;
+    cut.resize(cut.size() - 1);
+    const auto bad = yuzu::shared::assemble_windows_list(walk(cut), facts);
+    CHECK_FALSE(bad.listed);
+    CHECK(bad.list_error == 13);
+    CHECK(bad.rows.empty());
+}
+
+TEST_CASE("windows list: pid 0 is skipped and facts are read once per row with a create time",
+          "[process_detail][agent]") {
+    const auto buf = snapshot({{.pid = 0}, {.pid = 1, .created = 0}, {.pid = 2}});
+    std::vector<std::uint32_t> asked;
+    const auto list = yuzu::shared::assemble_windows_list(walk(buf), [&](std::uint32_t pid) {
+        asked.push_back(pid);
+        return good_facts();
+    });
+    REQUIRE(list.rows.size() == 2);
+    CHECK(list.rows[0].pid == 1u);
+    CHECK(list.rows[1].pid == 2u);
+    CHECK(asked == std::vector<std::uint32_t>{2});
+}
+
+TEST_CASE("settle: the open error names the three handle fields' cause",
+          "[process_detail][agent]") {
+    const std::vector<std::pair<std::uint32_t, FieldCause>> cases{
+        {87, FieldCause::exited}, {5, FieldCause::permission_denied}, {6, FieldCause::unreadable}};
+    for (const auto& [err, expected] : cases) {
+        WinHandleFacts facts;
+        facts.open_err = err;
+        const auto s = settle(facts);
+        CHECK(all_three_are(s.row, expected));
+        CHECK(s.tally.refused == (err == 5 ? 1u : 0u));
+    }
+}
+
+TEST_CASE("settle: a different creation time attaches no handle value",
+          "[process_detail][agent]") {
+    auto facts = good_facts();
+    facts.creation_filetime += 1;
+    CHECK(all_three_are(settle(facts).row, FieldCause::exited));
+}
+
+TEST_CASE("settle: a failed GetProcessTimes keeps its own cause", "[process_detail][agent]") {
+    for (const std::uint32_t err : {5u, 6u}) {
+        auto facts = good_facts();
+        facts.times_err = err;
+        facts.creation_filetime = 0;
+        const auto s = settle(facts);
+        CHECK(all_three_are(s.row, err == 5 ? FieldCause::permission_denied
+                                            : FieldCause::unreadable));
+        CHECK(s.tally.refused == (err == 5 ? 1u : 0u));
+    }
+}
+
+TEST_CASE("settle: a refused token marks integrity and elevation, not architecture",
+          "[process_detail][agent]") {
+    auto facts = good_facts();
+    facts.token_err = 5;
+    const auto s = settle(facts);
+    CHECK(cause(s.row.integrity_rid) == FieldCause::permission_denied);
+    CHECK(cause(s.row.elevated) == FieldCause::permission_denied);
+    CHECK(got(s.row.arch) == ProcArch::x64);
+    CHECK(s.tally.refused == 1);
+}
+
+TEST_CASE("settle: an integrity or elevation error alone marks only its own field",
+          "[process_detail][agent]") {
+    auto integrity = good_facts();
+    integrity.integrity_err = 6;
+    const auto a = settle(integrity);
+    CHECK(cause(a.row.integrity_rid) == FieldCause::unreadable);
+    CHECK(got(a.row.elevated) == false);
+
+    auto elevation = good_facts();
+    elevation.elevation_err = 5;
+    const auto b = settle(elevation);
+    CHECK(got(b.row.integrity_rid) == 0x2000u);
+    CHECK(cause(b.row.elevated) == FieldCause::permission_denied);
+    CHECK(b.tally.refused == 1);
+}
+
+TEST_CASE("settle: an IsWow64Process2 error marks only the architecture",
+          "[process_detail][agent]") {
+    for (const std::uint32_t err : {5u, 6u}) {
+        auto facts = good_facts();
+        facts.wow64_err = err;
+        const auto s = settle(facts);
+        CHECK(cause(s.row.arch) ==
+              (err == 5 ? FieldCause::permission_denied : FieldCause::unreadable));
+        CHECK(got(s.row.integrity_rid) == 0x2000u);
+        CHECK(got(s.row.elevated) == false);
+        CHECK(s.tally.refused == (err == 5 ? 1u : 0u));
+    }
+}
+
+TEST_CASE("settle: the machine table", "[process_detail][agent]") {
+    using namespace yuzu::shared;
+    CHECK(windows_arch(kMachineI386, kMachineAmd64) == ProcArch::x86);
+    CHECK(windows_arch(kMachineUnknown, kMachineAmd64) == ProcArch::x64);
+    CHECK(windows_arch(kMachineUnknown, kMachineI386) == ProcArch::x86);
+    CHECK(windows_arch(kMachineUnknown, kMachineArm64) == ProcArch::unknown);
+    CHECK(windows_arch(kMachineArmNt, kMachineArm64) == ProcArch::arm);
+    CHECK(windows_arch(0x1234, kMachineAmd64) == ProcArch::unknown);
+}
+
+TEST_CASE("settle: integrity RIDs pass through and elevated false is a value",
+          "[process_detail][agent]") {
+    for (const std::uint32_t rid : {0x2000u, 0x3000u, 0x4000u}) {
+        auto facts = good_facts();
+        facts.integrity_rid = rid;
+        facts.elevated = rid != 0x2000u;
+        const auto s = settle(facts);
+        CHECK(got(s.row.integrity_rid) == rid);
+        CHECK(got(s.row.elevated) == (rid != 0x2000u));
+    }
+}
+
+TEST_CASE("settle: a create time of 0 leaves the start fields and handle facts unreadable",
+          "[process_detail][agent]") {
+    SysProcRow e = entry();
+    e.create_time_100ns = 0;
+    const auto facts = good_facts();
+    ProcessDetail row;
+    ProcAccessTally tally;
+    yuzu::shared::settle_windows_row(e, &facts, row, tally);
+    CHECK(cause(row.start_token) == FieldCause::unreadable);
+    CHECK(cause(row.start_unix_ms) == FieldCause::unreadable);
+    CHECK(all_three_are(row, FieldCause::unreadable));
+}
+
+TEST_CASE("settle: FILETIME becomes Unix milliseconds", "[process_detail][agent]") {
+    CHECK(got(settle(good_facts()).row.start_unix_ms) == 12'345);
+    CHECK(got(yuzu::shared::filetime_to_unix_ms(kEpoch)) == 0);
+    CHECK(cause(yuzu::shared::filetime_to_unix_ms(kEpoch - 1)) == FieldCause::unreadable);
+}
+
+TEST_CASE("settle: state, terminal and uids are unsupported on a Windows row",
+          "[process_detail][agent]") {
+    const auto s = settle(good_facts());
+    CHECK(cause(s.row.state) == FieldCause::unsupported);
+    CHECK(cause(s.row.controlling_tty) == FieldCause::unsupported);
+    CHECK(cause(s.row.real_uid) == FieldCause::unsupported);
+    CHECK(cause(s.row.effective_uid) == FieldCause::unsupported);
+}

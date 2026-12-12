@@ -444,6 +444,8 @@ agent_test_exe = executable(
     'unit/test_ioc_parsers.cpp',  # #7710: exact hostname-column match of /etc/hosts (pure)
     'unit/test_disk_actions_local_dispatcher.cpp', # Wave 6 PR6.1-a-1: real disk_actions dylib/.so/.dll
     'unit/test_disk_actions_partitions.cpp', # H.5b: pure layer of the Windows partitions leg (runs on every host)
+    'unit/test_disk_actions_macos_parsers.cpp', # pure layer of the macOS partitions and topology answers; plist bridge on Apple
+    'unit/test_subprocess_degradation.cpp', # shared run-failure cause (agents/shared/subprocess_degradation.hpp), pure
     'unit/test_disk_actions_volumes_win.cpp', # portable half of the Windows volumes leg: rows, cause texts, typed status and token, denial precedence (runs on every host)
     'unit/test_firewall_local_dispatcher.cpp',
     'unit/test_firewall_quarantine_parsers.cpp', # PRQ.1: pure quarantine core (allow set, exception grammar, verify/rollback, generations, phases, TTL, state, argv plans), fake seam, unguarded on every OS
@@ -487,6 +489,7 @@ agent_test_exe = executable(
                                               # same pattern as test_users_posix_actions.cpp
     'unit/test_interaction_parsers.cpp',
     'unit/test_interaction_form_model.cpp',  # interaction native forms: the pure model (validation, layout at a DPI, scroll, answer cleaning, outcome rows, deadlines), every OS
+    'unit/test_interaction_form_tools.cpp',  # interaction Linux dialogs: the pure rules of the zenity and notify-send legs (environment, display test, command lines, what each ending means, a form run against a scripted runner), every OS
     'unit/test_session_bridge_wire.cpp',   # user-session bridge: frame codec, helper-row checks against the server's parser, payload budgets
     'unit/test_session_bridge_route.cpp',  # user-session bridge: pure declaration, routing, targeting and aggregation decisions
     'unit/test_session_bridge.cpp',        # user-session bridge: the daemon side over a scripted backend and pipe (no process, pipe or file)
@@ -495,6 +498,9 @@ agent_test_exe = executable(
     'unit/test_session_bridge_win_rules.cpp',  # user-session bridge, Windows: SID and SDDL rules, pipe suffix and owner, service SID, session resolution (pure, every OS)
     'unit/test_session_bridge_mac_rules.cpp',  # user-session bridge, macOS: uid key, session resolution, peer requirement, XPC message and reply classes, launchctl trigger plan, provenance (pure, every OS)
     'unit/test_session_bridge_mac_state.cpp',  # user-session bridge, macOS: frame inbox, acknowledgement and peer waiters, contained() (every OS)
+    'unit/test_session_bridge_linux_rules.cpp',  # user-session bridge, Linux: the pure rules (paths, session ids, kernel gate, cgroup and peer checks, provenance), every OS
+    'unit/test_session_unix_channel.cpp',  # user-session bridge: UnixChannel over a socket pair (POSIX; an empty unit on Windows)
+    'unit/test_session_bridge_linux.cpp',  # user-session bridge, Linux: the rendezvous socket, accept and peer verdicts, the SO_PEERPIDFD probe and the backend's start order (Linux only; an empty unit elsewhere)
     'unit/test_hardware_disks_macos.cpp',
     'unit/test_hardware_disks_win.cpp',  # portable half of the Windows disks leg: tokens, row, the drive read (fake reader or a stub that did not complete), the re-check of its answers and the written answer with its typed status; runs on every host
     'unit/test_certificates_macos.cpp',  # A-1.11 (INT-2 handoff): existed unregistered on the branch;
@@ -674,12 +680,17 @@ agent_test_exe = executable(
     'unit/test_installed_apps_registry_walk.cpp', # #4711: Uninstall-hive walk against a process-suffixed scratch key: ok/absent/failed/mixed (Windows-only; no-op TU elsewhere)
     'unit/test_bundle_id_read.cpp',            # #4710: agent-core bounded bundle-id pass driver (portable; the CF reader is injected)
     'unit/test_proc_snapshot_read.cpp',        # SRE-1: agent-core bounded process snapshot driver (portable; the reader is injected; one real-API case on Windows)
+    'unit/test_process_detail_linux.cpp',      # process detail read: /proc parsers, row assembly over an injected source, pid list (agents/shared/process_detail.hpp), fixtures; [process_detail][agent]
+    'unit/test_process_detail_win.cpp',        # process detail read: Windows snapshot walk, handle-facts settle and list over fixture buffers (agents/shared/process_detail_win.hpp), portable; [process_detail][agent]
+    'unit/test_process_detail_macos.cpp',      # process detail read: libproc record mapping, rusage bracket, descriptor count and pid list over plain mirrors (agents/shared/process_detail.hpp), portable; [process_detail][agent]
+    'unit/test_process_detail_read.cpp',       # process detail read: a spent deadline on the real function, and one real listing (agents/core process_detail_read.hpp); [process_detail][bounded_os_call][agent]
     'unit/test_bounded_single_flight.cpp',      # the shared single-flight slot, bounded driver and status mapping (portable; the call is injected)
     'unit/test_binary_version_read.cpp',        # agent-core bounded binary version read: the driver over an injected reader, and real files under a temp tree (POSIX; Windows drive and Volume GUID roots); [bounded_os_call][agent]
     'unit/test_win_wts_sessions.cpp',           # agent-core bounded WTS session read (injected reader on every OS; one real-API case on Windows)
     'unit/test_win_account_sid.cpp',            # agent-core bounded account-name to SID lookup (injected reader on every OS; one real-API case on Windows)
     'unit/test_win_session_task.cpp',           # agent-core bounded Task Scheduler calls for the session helper (injected runner on every OS; one real-API case on a task nobody registered)
     'unit/test_mac_gui_sessions.cpp',           # agent-core bounded macOS graphical-session read for the session bridge (injected reader on every OS; the real read answers Rejected off macOS)
+    'unit/test_linux_login_sessions.cpp',       # agent-core bounded Linux login-session read for the session bridge (injected reader on every OS; the real read answers Rejected off Linux and is skipped by name without logind or libsystemd)
     'unit/test_win_share_enum.cpp',             # agent-core bounded share enumeration
     'unit/test_win_ntfs_enum.cpp',              # agent-core bounded NTFS enumeration (injected readers and the names loop on every OS; real-API cases on Windows)
     'unit/test_ntfs_usn_parsers.cpp',           # NTFS USN record and hard-link decoders, volume-name grammar (agents/shared/ntfs_usn_parsers.hpp, [ntfs_usn], portable)
@@ -770,6 +781,7 @@ agent_test_exe = executable(
     'unit/test_sha256.cpp',             # shared in-memory SHA-256 (agents/shared/sha256.hpp), portable
     'unit/test_hmac_sha256.cpp',        # H.5: shared HMAC-SHA-256 (RFC 4231 vectors) + the machine-id hash contract (agents/shared/machine_id_hash.hpp), portable
     'unit/test_hardware_estate_parsers.cpp', # H.5: pure chassis/baseboard/swap/machine_id row formatters + outcome contract (hardware_estate_parsers.hpp), portable
+    'unit/test_hardware_macos_estate.cpp', # the pure macOS answers (hardware_macos_estate.hpp), portable
     'unit/test_base64.cpp',             # shared strict RFC 4648 base64 (agents/shared/base64.hpp), portable
     'unit/test_email_redaction.cpp',    # shared [redacted-email] helper (agents/shared/email_redaction.hpp), portable
     'unit/test_wire_utf8.cpp',          # shared strict-UTF-8 scrubber (agents/shared/wire_utf8.hpp), portable
@@ -5297,6 +5309,16 @@ test('plugin bounded OS call lexical gate (ADR-3008)',
   timeout: 30,
 )
 
+# The full-listing process detail reader looks at every process: one limited open, a token query,
+# a libproc flavour allow-list, the no-follow /proc route and no plugin include are pinned in source
+# text. Lexical; carries its own mutation self-test.
+test('process detail reader lexical gate',
+  _python3_test,
+  args: [files('test_process_detail_read_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
 # #8985: the Spark mechanism test-control exports (`*_for_test` in spark_mechanism.hpp) are
 # YUZU_EXPORT; no production file may name one except the three that define them. Lexical; carries
 # its own mutation self-test.
@@ -6507,6 +6529,24 @@ test('session route wiring lexical',
 test('session route wiring lexical selftest',
   _python3_test,
   args: [files('test_session_route_wiring_lexical.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# The Linux user-session helper's units and the agent unit's runtime directory against the constants in
+# agents/core/src/session_bridge_linux_rules.hpp: the path unit watches the daemon's per-user socket, the
+# service switches its start limit off and holds one second after every exit, each unit has its closed key
+# set, the agent unit makes the directory, and the build installs the helper where the service names it.
+# The self-test mutates the files in memory and requires each mutation to be named.
+test('linux session units',
+  _python3_test,
+  args: [files('test_linux_session_units.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+test('linux session units selftest',
+  _python3_test,
+  args: [files('test_linux_session_units.py'), '--selftest'],
   suite: 'docs',
   timeout: 60,
 )
