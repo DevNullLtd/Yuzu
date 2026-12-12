@@ -4188,12 +4188,19 @@ never every agent at once. Measured again in the scale suite's
 `server_crash` case after that change (2026-12-10, three runs, 5,000 agents, one
 32-core Linux host, a fake server that lists unknown sessions and never reports
 directory-unknown ones, so recovery is by targeted replay only): the last of the
-4,500 held sessions was replayed 34.8, 35.6 and 35.6 s after the new server
-started, 24 in flight, no full replay, no `DISCONNECTED` lost, with the breaker
-open during the outage. That is a little over one 30 s heartbeat interval, against
-13.2 s before the trigger change: until its replay, an agent cannot be sent a
-command. The fake server has no Postgres, no command dispatch and one replica, so
-the figure shows the gateway's replay path, not a real server's recovery time.
+4,500 held sessions (of 5,000 agents; the other 500 were flapped and
+reconnected on their own), on one gateway node, were replayed 34.8, 35.6 and
+35.6 s after the new server started, 24 in flight, no full replay, no
+`DISCONNECTED` lost. That is a little over one 30 s heartbeat interval (the
+suite's agent heartbeat; the time is expected to scale with the interval the
+agents are configured to use). The 13.2 s that stood here before came from a different
+recovery path (a full replay of every session), so the two are not like for
+like, and that path (`trigger="server_lost_state"`) was not exercised by this
+run and has not been re-measured. The suite counts a session as recovered when
+its replay reaches the server; it does not measure when a command can be
+dispatched to it. The fake server has no Postgres, no command dispatch and one
+replica, so the figure shows the gateway's replay path, not a real server's
+recovery time. Multi-gateway behaviour is not measured.
 Details: `docs/testing/gateway-scale-tests.md`.
 
 The gateway-side counters move as follows: `yuzu_gw_registration_replay_triggered_total{trigger="heartbeat"}`
