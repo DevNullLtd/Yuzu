@@ -686,6 +686,7 @@ agent_test_exe = executable(
     'unit/test_process_detail_macos.cpp',      # process detail read: libproc record mapping, rusage bracket, descriptor count and pid list over plain mirrors (agents/shared/process_detail.hpp), portable; [process_detail][agent]
     'unit/test_process_detail_read.cpp',       # process detail read: a spent deadline on the real function, and one real listing (agents/core process_detail_read.hpp); [process_detail][bounded_os_call][agent]
     'unit/test_open_descriptors_linux.cpp',    # open descriptors: one Linux process over an injected /proc source, the socket endpoint join, the list (agents/shared/open_descriptors.hpp), portable; [open_descriptors][agent]
+    'unit/test_open_descriptors_macos.cpp',    # open descriptors: one macOS process over plain mirrors of the libproc answers, the two rusage samples, socket endpoints (agents/shared/open_descriptors.hpp), portable; [open_descriptors][agent]
     'unit/test_bounded_single_flight.cpp',      # the shared single-flight slot, bounded driver and status mapping (portable; the call is injected)
     'unit/test_binary_version_read.cpp',        # agent-core bounded binary version read: the driver over an injected reader, and real files under a temp tree (POSIX; Windows drive and Volume GUID roots); [bounded_os_call][agent]
     'unit/test_win_wts_sessions.cpp',           # agent-core bounded WTS session read (injected reader on every OS; one real-API case on Windows)
