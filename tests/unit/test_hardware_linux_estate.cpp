@@ -5,7 +5,7 @@
  *
  * Portable: runs on every OS and reads no real hardware. Readers are injected; the SMBIOS shapes a
  * capture cannot hold (a malformed structure, a capped list) are hand-built tables, and the table
- * ladder is fed the scrubbed real capture (tests/unit/fixtures/hardware-estate/smbios/kingsley-rsmb.bin).
+ * ladder is fed the scrubbed Windows RSMB capture (tests/unit/fixtures/hardware-estate/smbios).
  */
 #include <catch2/catch_test_macros.hpp>
 
