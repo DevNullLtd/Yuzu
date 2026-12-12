@@ -201,14 +201,27 @@ static std::string oidc_bind_cookie_clear(bool https) {
 // (`denial_row_may_be_withheld`). The decision therefore rests on the one lookup that also
 // decided the verdict: a second lookup (at probe entry, or at the write) can disagree with the
 // gate when a request carries both a cookie and a bearer token and a store flaps in between, and a
-// token caller's denial row must never be withheld. thread_local because httplib serves a request
-// start to finish on one thread and the gates are synchronous, so a probe never leaks into
-// another request's audit writes.
+// token caller's denial row must never be withheld by a probe. thread_local because httplib serves
+// a request start to finish on one thread and the gates are synchronous, so a probe never leaks
+// into another request's audit writes.
+//
+// ONE exception to "a token caller's row is never withheld", and it is not a probe: a stream
+// recheck (#7815). `AuthRoutes::fleet_read_for_stream_recheck` sets `stream_recheck` and an
+// `injected_session`; while the marker is set, `require_auth` returns the injected session
+// instead of resolving the request (so the recheck does not slide a cookie session's idle window
+// and does not read the credential twice), and `audit_log` withholds EVERY row for every caller
+// class (a recheck that ran once per stream per tick would otherwise write a row per tick on a
+// degraded store, and after a revoke could not resolve who to attribute it to). The stream's own
+// close row, written with the attach-time principal, replaces them. The marker is set in that one
+// function and nowhere else, and this type is file-local: nothing outside this file can build a
+// scope, so no request path can reach the injection.
 struct AuditProbeScope;
 thread_local AuditProbeScope* g_probe_scope = nullptr;
 
 struct AuditProbeScope {
     std::optional<auth::Session> session; ///< what the gate's `require_auth` resolved, once
+    std::optional<auth::Session> injected_session; ///< stream recheck only: see above
+    bool stream_recheck = false;                   ///< stream recheck only: see above
     AuditProbeScope* prev;
     AuditProbeScope() : prev(g_probe_scope) { g_probe_scope = this; }
     ~AuditProbeScope() { g_probe_scope = prev; }
@@ -722,6 +735,17 @@ auth::CredentialCheck AuthRoutes::engine_credential_state(const ApiToken& token,
 auth::CredentialCheck AuthRoutes::revalidate_stream(const httplib::Request& req,
                                                     const std::string& expected_principal,
                                                     auth::CredentialReadMode mode) {
+    // The MCP stream pump and the workflow run's step boundary: a cookie read counts as activity
+    // (the documented caveat in the header), and nobody wants the resolved session.
+    return stream_credential_core(req, expected_principal, mode, auth::SessionTouch::kSlide,
+                                  nullptr);
+}
+
+auth::CredentialCheck AuthRoutes::stream_credential_core(const httplib::Request& req,
+                                                         const std::string& expected_principal,
+                                                         auth::CredentialReadMode mode,
+                                                         auth::SessionTouch touch,
+                                                         std::optional<auth::Session>* resolved) {
     using R = auth::CredentialCheck;
 
     // The invariant: a stream lives iff a FRESH request carrying these same headers
@@ -746,12 +770,15 @@ auth::CredentialCheck AuthRoutes::revalidate_stream(const httplib::Request& req,
         return R::kRevoked;
     }
     if (!cookie.empty()) {
-        if (auto session = auth_mgr_.validate_session(cookie, auth::SessionTouch::kSlide)) {
+        if (auto session = auth_mgr_.validate_session(cookie, touch)) {
             // A credential that now resolves to a DIFFERENT principal is a rebind, and
             // a rebind revokes the stream's authority: the stream carries the original
             // principal's messages and must not survive the change.
-            if (session->username == expected_principal)
+            if (session->username == expected_principal) {
+                if (resolved)
+                    *resolved = std::move(session);
                 return R::kValid;
+            }
             return R::kRevoked;
         }
         // Cookie present but dead — fall through to the token headers, exactly as
@@ -793,7 +820,18 @@ auth::CredentialCheck AuthRoutes::revalidate_stream(const httplib::Request& req,
                 // this closes for engine principals. Pre-existing; tracked as
                 // #2447. Under kAuthoritative the token row was just read from
                 // Postgres, so there is no cache residency to model.
-                return engine_credential_state(*checked.token, mode);
+                const auto state = engine_credential_state(*checked.token, mode);
+                if (resolved && (state == R::kValid || state == R::kValidStale)) {
+                    // The caller wants the session this token authenticates as. Built from the
+                    // row just read, by the one synthesis a fresh request uses. A refusal here is
+                    // an engine principal that went away, or a store that stopped answering,
+                    // between the two reads: not a definitive revocation, so indeterminate.
+                    auto synthesized = synthesize_token_session(*checked.token);
+                    if (!synthesized)
+                        return R::kIndeterminate;
+                    *resolved = std::move(synthesized);
+                }
+                return state;
             }
             break; // a valid token for SOMEONE ELSE is not authority for this stream
         case ApiTokenStore::TokenCheck::kUnavailable:
@@ -815,6 +853,13 @@ auth::CredentialCheck AuthRoutes::revalidate_stream(const httplib::Request& req,
 
 std::optional<auth::Session> AuthRoutes::require_auth(const httplib::Request& req,
                                                       httplib::Response& res) {
+    // A stream recheck (#7815) hands the gate the session it already validated; see
+    // AuditProbeScope. Only the one function that sets the marker can arm this branch.
+    if (g_probe_scope && g_probe_scope->stream_recheck && g_probe_scope->injected_session) {
+        if (!g_probe_scope->session)
+            g_probe_scope->session = g_probe_scope->injected_session;
+        return g_probe_scope->injected_session;
+    }
     if (auto session = resolve_session(req)) {
         if (g_probe_scope && !g_probe_scope->session)
             g_probe_scope->session = session; // the gate's own session; see AuditProbeScope
@@ -955,6 +1000,54 @@ AuthRoutes::probe_fleet_read(const httplib::Request& req, httplib::Response& res
                              const std::string& securable_type, const std::string& operation) {
     AuditProbeScope probe; // not const: require_auth records the gate's session into it
     return require_fleet_read(req, res, securable_type, operation);
+}
+
+std::expected<authz::ListAuthority, authz::GateFailure>
+AuthRoutes::fleet_read_for_stream_recheck(const httplib::Request& req, httplib::Response& res,
+                                          const auth::Session& session,
+                                          const std::string& securable_type,
+                                          const std::string& operation) {
+    AuditProbeScope probe; // restores the enclosing scope on every exit, including a throw
+    probe.injected_session = session;
+    probe.stream_recheck = true; // the ONLY place this marker is set; see AuditProbeScope
+    return require_fleet_read(req, res, securable_type, operation);
+}
+
+StreamAuthority AuthRoutes::stream_authority(const httplib::Request& req,
+                                             const std::string& expected_principal,
+                                             const std::string& securable_type,
+                                             const std::string& operation) {
+    StreamAuthority out; // defaults: indeterminate credential, Degraded scope
+    try {
+        std::optional<auth::Session> session;
+        out.credential = stream_credential_core(req, expected_principal,
+                                                auth::CredentialReadMode::kAuthoritative,
+                                                auth::SessionTouch::kNone, &session);
+        if (out.credential == auth::CredentialCheck::kRevoked) {
+            out.scope = std::unexpected(authz::GateFailure::Unauthenticated);
+            return out;
+        }
+        const bool valid = out.credential == auth::CredentialCheck::kValid ||
+                           out.credential == auth::CredentialCheck::kValidStale;
+        if (!valid || !session) {
+            // Unreadable, or a verdict this function does not interpret: no session to ask the
+            // gate about, so the scope stays Degraded and the consumer rides its grace.
+            return out;
+        }
+        httplib::Response scratch; // the gate's 401/403/503 body goes nowhere
+        auto gate = fleet_read_for_stream_recheck(req, scratch, *session, securable_type, operation);
+        if (gate)
+            out.scope = gate->visible_for_query();
+        else
+            out.scope = std::unexpected(gate.error());
+    } catch (const std::exception& e) {
+        spdlog::warn("stream_authority: recheck threw ({})", e.what());
+        out = StreamAuthority{};
+    } catch (...) {
+        spdlog::warn("stream_authority: recheck threw (unknown exception)");
+        out = StreamAuthority{};
+    }
+    return out;
 }
 
 bool AuthRoutes::require_permission(const httplib::Request& req, httplib::Response& res,
@@ -1929,6 +2022,8 @@ void AuthRoutes::reap_mfa_pending_locked() {
 bool AuthRoutes::audit_log(const httplib::Request& req, const std::string& action,
                            const std::string& result, const std::string& target_type,
                            const std::string& target_id, const std::string& detail) {
+    if (g_probe_scope && g_probe_scope->stream_recheck)
+        return true; // a stream recheck, any caller class: the stream's close row replaces these
     if (g_probe_scope && g_probe_scope->session &&
         denial_row_may_be_withheld(*g_probe_scope->session))
         return true; // an interactive cookie session's probe: nothing was attempted
