@@ -4498,12 +4498,13 @@ test('network_config routes definition',
 # reach: the one caller of PluginConfigStore::open_secret_for_dispatch, the plugin-config codec's
 # audit hook and its clear in stop(), the refusal before every gateway queue push, the identity flag
 # passed to the one set_stream call, no log line that formats a value, the stale sentences, and the
-# gateway's vendored proto not declaring the secrets field. Carries its own mutation self-test.
+# gateway's vendored proto not declaring the secrets field, and the secret-reference check ahead of
+# every site that stores caller parameters (#9745). Carries its own mutation self-test.
 test('secret delivery wiring lexical gate (ADR-3011)',
   _python3_test,
   args: [files('test_secret_delivery_wiring_lexical.py')],
   suite: 'docs',
-  timeout: 60,
+  timeout: 120,
 )
 
 # #1398 data-gate: every capability-catalogue row's authored ExecuteGate

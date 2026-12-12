@@ -1053,6 +1053,15 @@ remove_ks_seed() {
     for ((idx = ${#KS_CREATED_DIRS[@]} - 1; idx >= 0; idx--)); do rmdir -- "${KS_CREATED_DIRS[$idx]}" 2>/dev/null || true; done
     KS_CREATED_DIRS=()
 }
+# The two secrets the same phase stores under the certificates plugin: deleted when the block ends and on any exit,
+# so a reused stack does not keep them. `sd` is defined where the phase runs; the flag is "yes" only after the PUTs.
+KS_SECRETS_STORED=no
+remove_ks_secrets() {
+    [[ "$KS_SECRETS_STORED" == "yes" ]] || return 0
+    KS_SECRETS_STORED=no
+    local key
+    for key in it_ks it_ks_other; do sd delete certificates "$key" > /dev/null || true; done
+}
 
 # ── Cleanup on exit ──────────────────────────────────────────────────
 cleanup() {
@@ -1065,6 +1074,7 @@ cleanup() {
     # script's.
     [[ "$BASHPID" == "$$" ]] || return 0
     remove_ks_seed
+    remove_ks_secrets
     # A second signal must not cut the teardown short (it would skip the KILL stage and the
     # DROP DATABASE): ignore them from here, the exit is already under way (#7538 G8-N20).
     trap '' TERM INT HUP
@@ -2526,10 +2536,12 @@ if $USE_TLS && ! $REUSE_STACK; then
 #   secret_driver.py <web-port> <user> <password> delete <plugin> <key>
 #   secret_driver.py <web-port> <user> <password> wait-agent <agent-id> <seconds>
 #   secret_driver.py <web-port> <user> <password> dispatch <agent-id> <plugin> <action> [<secret_ref> | <k>=<v>]...
+#   secret_driver.py <web-port> <user> <password> dispatch_v1 <agent-id> <plugin> <action> [<secret_ref> | <k>=<v>]...
+#       (the same call through POST /api/v1/commands, the route that records an execution row)
 #   secret_driver.py <web-port> <user> <password> scan <agent-id> <fingerprint> [<keystore_secret_ref>]
 # `scan` runs certificates.scan with a fingerprint filter and follows its cursor to the end (or to the deadline in
 # YUZU_IT_SCAN_DEADLINE seconds, default 600), then prints SLICES, STATUS, DONE, BUSY_ONLY, one OCC line per occurrence
-# (tab separated: place, container.format, ks.opened_with, joined per occ_id) and one COV line per coverage row.
+# (tab separated: place, container.format, ks.opened_with, joined per occ_id) and one COV line per coverage row (source id, state, reason).
 # Prints KEY=value lines (STATUS, REASON, MESSAGE, OUTPUT, AGENTS_REACHED); exits 0 whenever it
 # got an HTTP answer, 1 when it could not (login, connect).
 import http.client, json, os, sys, time, urllib.parse
@@ -2596,13 +2608,13 @@ elif cmd == "wait-agent":
         if not found:
             time.sleep(1)
     print("FOUND=%s" % ("yes" if found else "no"))
-elif cmd == "dispatch":
+elif cmd in ("dispatch", "dispatch_v1"):
     agent, plugin, action = args[0], args[1], args[2]
     body = {"plugin": plugin, "action": action, "agent_ids": [agent]}
     if len(args) > 3:
         # a bare word is the secret_ref of example.secret_check; k=v is any other parameter
         body["params"] = dict(a.split("=", 1) if "=" in a else ("secret_ref", a) for a in args[3:])
-    status, resp, raw = call("POST", "/api/command", json.dumps(body))
+    status, resp, raw = call("POST", "/api/v1/commands" if cmd == "dispatch_v1" else "/api/command", json.dumps(body))
     print("STATUS=%d" % status)
     err = resp.get("error", {}) if isinstance(resp, dict) else {}
     print("REASON=%s" % flat(err.get("reason", "")))
@@ -2684,7 +2696,7 @@ elif cmd == "scan":
     for r in rows:
         c = r.split("|")
         if c[0] == "coverage" and len(c) > 4:
-            print("COV\t%s\t%s" % (flat(c[3]), flat(c[4])))
+            print("COV\t%s\t%s\t%s" % (flat(c[1]), flat(c[3]), flat(c[4])))
 SECRETPY
 
     sd() { python3 "$SECRET_DRIVER" "$SERVER_WEB_PORT" admin adminpassword1 "$@" 2>&1 || true; }
@@ -2795,6 +2807,21 @@ SECRETPY
         fail "An unknown key is worded as 'permission denied' ($(sd_field MESSAGE "$RESULT"))"
     else
         pass "An unknown key is never worded as 'permission denied'"
+    fi
+
+    # A literal typed into the reference field (spaces and upper case, so not a key) is refused before anything is
+    # stored; the data-only dump of the run database below proves no execution or audit row holds it.
+    KS_LITERAL="It Ks Literal-$(openssl rand -hex 4)"
+    RESULT="$(sd dispatch_v1 "$SECRET_AGENT_ID" example secret_check "$KS_LITERAL")"
+    assert_eq "A literal typed into the reference field is refused with 400 on POST /api/v1/commands" "400" \
+        "$(sd_field STATUS "$RESULT")"
+    assert_eq "A literal typed into the reference field carries reason secret_not_configured" "secret_not_configured" \
+        "$(sd_field REASON "$RESULT")"
+    TESTS=$((TESTS + 1))
+    if grep -qaF -- "$KS_LITERAL" <<< "$RESULT"; then
+        fail "The refusal of a literal in the reference field echoes the literal"
+    else
+        pass "The refusal of a literal in the reference field does not echo it"
     fi
 
     RESULT="$(sd dispatch "$SECRET_AGENT_ID" example secret_check)"
@@ -2954,6 +2981,7 @@ SECRETPY
             assert_eq "PUT secret certificates/it_ks answers 200" "200" "$(sd_field STATUS "$(sd put certificates it_ks "$KS_PW")")"
             assert_eq "PUT secret certificates/it_ks_other answers 200" "200" \
                 "$(sd_field STATUS "$(sd put certificates it_ks_other "$KS_PW_OTHER")")"
+            KS_SECRETS_STORED=yes
             KS_SCANS_RAN=yes
             # The tab-separated OCC line of the seeded file whose place ends with $1 (name, format, ks.opened_with).
             ks_occ() { awk -F'\t' -v n="$1" '$1 == "OCC" && substr($2, length($2) - length(n) + 1) == n { print $3 " " $4; exit }' <<< "$2"; }
@@ -2977,19 +3005,20 @@ SECRETPY
                 grep -aE '^COV' <<< "${!scan_result}" | sort | uniq -c | while read -r cov_line; do log "    coverage $cov_line"; done || true
             done
             # The seeded file under the per-user root stays locked in every scan, judged by two signals: no occurrence
-            # of it (a locked PKCS#12 yields no certificate) and a keystore_locked coverage line. A JKS there reads
-            # not_verified. The machine-root file, when seeded, opens with the delivered password in A only.
+            # of it (a locked PKCS#12 yields no certificate) and a keystore_locked coverage line of THE source that
+            # holds it (scan:$KS_DIR, partial), so an unread directory or a walk that stopped early cannot pass as
+            # "locked". A JKS there reads not_verified. The machine-root file, when seeded, opens with the delivered password in A only.
             for scan_label in A B C; do
                 scan_result="RESULT_$scan_label"
                 ks_done "$scan_label" "${!scan_result}" || { [[ "$(sd_field BUSY_ONLY "${!scan_result}")" == "yes" ]] || eval "KS_$scan_label=fail"; continue; }
                 P12_X="$(ks_occ "$KS_P12_NAME" "${!scan_result}")"
                 TESTS=$((TESTS + 1))
-                if [[ -z "$P12_X" ]] && grep -qaF keystore_locked <<< "${!scan_result}"; then
+                if [[ -z "$P12_X" ]] && grep -qaxF -- "$(printf 'COV\tscan:%s\tpartial\tkeystore_locked' "$KS_DIR")" <<< "${!scan_result}"; then
                     eval "KS_$scan_label=pass"
                     pass "scan $scan_label: the per-user PKCS#12 stays locked (keystore_locked, no occurrence), the delivered password is not used there"
                 else
                     eval "KS_$scan_label=fail"
-                    fail "scan $scan_label: the per-user PKCS#12 reads '${P12_X:-no occurrence}' or no keystore_locked coverage line is present"
+                    fail "scan $scan_label: the per-user PKCS#12 reads '${P12_X:-no occurrence}' or no keystore_locked coverage line for scan:$KS_DIR is present"
                 fi
                 if [[ "$KS_JKS_SEEDED" -eq 1 ]]; then
                     JKS_X="$(ks_occ "$KS_JKS_NAME" "${!scan_result}")"
@@ -3020,6 +3049,7 @@ SECRETPY
                 fi
             done
             remove_ks_seed
+            remove_ks_secrets
             [[ -e "$KS_DIR/$KS_P12_NAME" ]] && fail "the seeded PKCS#12 is still under $KS_DIR after removal"
         fi
     fi
@@ -3029,7 +3059,7 @@ SECRETPY
     # audit table holds a plugin_secret.deliver row that names the key.
     stop_secret_agent
     LEAKS=0
-    for v in "$SEC_A" "$SEC_B" "$SEC_S" "$SEC_A2" "$KS_PW" "$KS_PW_OTHER"; do
+    for v in "$SEC_A" "$SEC_B" "$SEC_S" "$SEC_A2" "$KS_PW" "$KS_PW_OTHER" "$KS_LITERAL"; do
         if grep -rqF -- "$v" "$WORK_DIR"/*.log 2>/dev/null; then LEAKS=$((LEAKS + 1)); fi
     done
     assert_eq "No secret value appears in the server, agent or gateway logs" "0" "$LEAKS"
@@ -3052,7 +3082,7 @@ SECRETPY
         fail "COPY of the run database table(s) failed:$DUMP_FAILED (the data-only non-disclosure check is incomplete)"
     else
         DB_LEAKS=0
-        for v in "$SEC_A" "$SEC_B" "$SEC_S" "$SEC_A2" "$KS_PW" "$KS_PW_OTHER"; do
+        for v in "$SEC_A" "$SEC_B" "$SEC_S" "$SEC_A2" "$KS_PW" "$KS_PW_OTHER" "$KS_LITERAL"; do
             if grep -qF -- "$v" "$DUMP"; then DB_LEAKS=$((DB_LEAKS + 1)); fi
         done
         if [[ "$DB_LEAKS" -eq 0 && -s "$DUMP" ]]; then
