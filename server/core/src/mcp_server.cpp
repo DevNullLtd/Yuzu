@@ -11338,6 +11338,21 @@ McpServer::HandlerFn McpServer::build_handler(
                                           rs_pair->first, rs_pair->second, "", "")
                                     : std::string(yuzu::server::instruction_execute::
                                                       kUnresolvedEffect);
+                        // The set's source parameters are stored with the ticket's subject: a
+                        // value typed into the row's secret-reference field is refused before a
+                        // ticket is minted unless it is a well-formed reference (ADR-3011).
+                        if (rs_pair && tool_name == "create_result_set_from_instruction_result" &&
+                            classify_fn_) {
+                            if (const auto cap = classify_fn_(rs_pair->first, rs_pair->second)) {
+                                if (const auto refused =
+                                        yuzu::server::detail::secret_reference_refusal(
+                                            *cap, string_params_of(args))) {
+                                    deny_dispatch_authorization(rs_pair->first, rs_pair->second,
+                                                                *refused);
+                                    return;
+                                }
+                            }
+                        }
                         canon = *ticket_bound_effect + args_canon;
                     }
                     // #2146 execute_workflow: the caller-level half of the sequence (prepare:
@@ -11820,6 +11835,26 @@ McpServer::HandlerFn McpServer::build_handler(
                                         ApprovalRequired) {
                                 deny_dispatch_authorization(p, a, authz_decision.error());
                                 return;
+                            }
+                        }
+                        // A bundle step's parameters are stored with the ticket's subject: a
+                        // value typed into a step's secret-reference field is refused before a
+                        // ticket is minted unless it is a well-formed reference (ADR-3011).
+                        if (tool_name == "execute_bundle" && classify_fn_) {
+                            if (const auto specs = validate_bundle_steps(args["steps"].dump())) {
+                                for (const auto& step : *specs) {
+                                    if (const auto cap = classify_fn_(step.plugin, step.action)) {
+                                        const std::unordered_map<std::string, std::string>
+                                            step_params(step.params.begin(), step.params.end());
+                                        if (const auto refused =
+                                                yuzu::server::detail::secret_reference_refusal(
+                                                    *cap, step_params)) {
+                                            deny_dispatch_authorization(step.plugin, step.action,
+                                                                        *refused);
+                                            return;
+                                        }
+                                    }
+                                }
                             }
                         }
                         // Every pair either succeeded or is ApprovalRequired
@@ -29616,6 +29651,14 @@ McpServer::HandlerFn McpServer::build_handler(
                         else
                             deny_dispatch_authorization(step.plugin, step.action,
                                                         authz_decision.error());
+                        return;
+                    } else if (const auto refused = yuzu::server::detail::secret_reference_refusal(
+                                   *authz_decision, std::unordered_map<std::string, std::string>(
+                                                        step.params.begin(), step.params.end()))) {
+                        // A value typed into a step's secret-reference field is stored nowhere
+                        // unless it is a well-formed reference (ADR-3011); all-or-nothing, like
+                        // the denials above.
+                        deny_dispatch_authorization(step.plugin, step.action, *refused);
                         return;
                     }
                 }
