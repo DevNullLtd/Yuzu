@@ -15,7 +15,7 @@ scope: >-
 builds-on: >-
   ADR-3008 (bounded OS calls in agent core), ADR-0033 (access-control spine)
 related: ["3010-on-demand-certificate-discovery", "0016-agent-daily-sync-framework", "0028-agent-component-inventory-collection"]
-context-refs: ["agents/plugins/file_search/README.md", "agents/plugins/filesystem/README.md", "agents/plugins/echo/README.md", "agents/core/include/yuzu/agent/guard_file.hpp"]
+context-refs: ["agents/plugins/file_search/README.md", "agents/plugins/filesystem/README.md", "agents/plugins/echo/README.md"]
 ---
 
 # ADR-3012: Imprint — a retained file identity index on every device
@@ -40,9 +40,9 @@ Software bills of materials point the same way. A supplier's SBOM can list the S
 ships. It says **what** a product contains; nothing today says **where** on the estate those exact files
 are.
 
-Filesystems can store small metadata beside a file (extended attributes on Linux and macOS, named streams
-on NTFS), but none of them can be asked "which files carry this value" without visiting every file. A tag
-alone is not an index.
+Filesystems can store small metadata beside a file (extended attributes on Linux, macOS and NTFS), but
+none of them can be asked "which files carry this value" without visiting every file. A tag alone is not
+an index.
 
 The operating systems already use the pattern this ADR adopts. Linux's integrity subsystem keeps a file's
 content hash in an extended attribute and protects it with a keyed MAC over the file's metadata, inode
@@ -55,169 +55,224 @@ journal. Both cache identity on the file and trust it only while the file is pro
 ### D1. Imprint is a retained index of file identity, kept on each device
 
 Each device keeps a local index of the files on its local volumes: where each file is, its basic metadata,
-and the SHA-256 of its content. The index is built once, kept current from the operating system's own
-change notifications, and queried in place. It is retained: a question asked today and the same question
-asked next week cost the same, and neither walks the disk.
+and the digest of its content. The index is built once, kept current from the operating system's own
+change notifications and from reconciliation, and queried in place. A question is answered by index
+lookup, with an explicit statement of how fresh and how complete the answer is (D7); it does not walk the
+disk.
 
 ### D2. The disk walk stays; the two have distinct roles
 
 | | Disk walk (`file_search` and the related plugins) | Imprint |
 |---|---|---|
 | Role | Point in time; granular, rough-and-ready searches | Retained; fast; estate-wide |
-| Matches on | Name, glob, extension, package, version metadata | Exact content identity (SHA-256), narrowed by size |
+| Matches on | Name, glob, extension, package, version metadata | Exact content digest, optionally narrowed by size |
 | Cost | Paid on every search | Paid once to build, then per changed file |
-| Answer | Exact at the time of the walk | Current to within the settle delay (D6) |
+| Answer | Exact at the time of the walk | As of the observation times it states (D7) |
 
-Imprint does not replace the walk. Where Imprint's coverage is incomplete for a question (D7), the server
-walks the remainder. Imprint never answers a question it cannot answer exactly: name, pattern, package and
-version searches stay with the walk.
+Imprint does not replace the walk, and never answers a question it cannot answer exactly: name, pattern,
+package and version searches stay with the walk. Where Imprint's coverage is incomplete, the answer names
+the uncovered devices and scopes. No walk runs unless the request asked for one: a request may ask up
+front for the uncovered remainder to be walked, and that walk runs under the walk's own approval gate and
+budgets (one approval covers it; none is added), concurrency-bounded, with unfinished work reported as
+partial. Offline devices stay unknown, and deferred work expires.
 
 ### D3. Scope is every file on local volumes, less what an operator excludes
 
-Imprint does not judge which files matter: an incident can hunt any file. It covers every file on the
-device's local volumes, except:
+Imprint does not judge which files matter: an incident can hunt any file. It covers every file on each
+eligible local volume, each volume enumerated in its own right, except:
 
-- directories an operator has excluded (D8);
+- directories an operator has excluded from indexing (D8), which is distinct from forbidding a search
+  there;
 - remote and network mounts, which belong to the device that serves them;
 - cloud placeholder files, which are never recalled to be read;
-- pseudo-filesystems that expose no stored content.
+- pseudo-filesystems that expose no stored content;
+- Imprint's own store.
 
-### D4. Identity is the SHA-256 of a file's content; meaning lives centrally
+A removable volume is indexed while attached. While detached it reports `detached` and its retained
+entries are labelled historical; it is never reported as "not present", and Imprint never spins up media
+to read it.
 
-The contract is exact match. Imprint does not infer product, version, vulnerability or similarity from a
-file. Which product, which SBOM, which advisory a hash belongs to is held centrally; a device holds only
-the identity of its own files. One hash can belong to many products, and that many-to-many relation is
-the server's to keep.
+### D4. Identity is a content digest; SHA-256 is canonical; meaning lives centrally
 
-### D5. Three layers: the tag caches, the device index finds, the server explains
+- **Identity.** A file's identity is the digest of its content, keyed by file, not by path: one identity
+  per file on a volume (including its incarnation, so a reused file id is not mistaken for the old file),
+  with every path that names it. Where a filesystem keeps more than one content stream, each is its own
+  identity. Imprint's own tag is never part of content identity.
+- **Digests.** SHA-256 is canonical. MD5 and SHA-1 are computed in the same read where platform policy
+  permits, because many threat feeds still publish only those; they are on by default, an operator can
+  switch them off, and they are never computed on a host held to a strict FIPS policy. They are labelled
+  weak, select candidates only, and never authenticate anything. A lookup is by algorithm-qualified
+  digest equality, and an answer states which algorithms its coverage includes.
+- **The contract** is digest equality. Imprint does not infer product, version, vulnerability or
+  similarity. Which product, SBOM or advisory a digest belongs to is held centrally; a device holds only
+  the identity of its own files.
+
+### D5. Three layers: the tag carries provenance, the device index finds, the server explains
 
 | Layer | Holds | Role |
 |---|---|---|
-| Tag on the file | The file's hash, authenticated and bound to that file | A cache: the identity survives loss or rebuild of the device index, so a rebuild reads tags instead of every byte |
-| Device index | Every indexed file's location, metadata, hash and state | Discoverability: answers "which of my files have this hash" by index lookup |
-| Server | What hashes mean; which devices to ask | Meaning, and the estate-wide search |
+| Tag on the file | The file's SHA-256, authenticated and bound to that file | Provenance: a digest this agent computed for this file |
+| Device index | Every indexed file's location, metadata, digests, continuity record and state | Discoverability and freshness: the authority on the device |
+| Server | What digests mean; which devices to ask | Meaning, and the estate-wide search |
 
-The device index is authoritative on the device. The tag is never the only evidence for an answer.
+### D6. The index is kept current by notification and established by reconciliation
 
-### D6. The index is kept current from operating-system change notification
-
-- **Build:** one baseline pass over each volume records every file; hashing follows in the background.
-- **Keep current:** each platform's change notification (the change journal on Windows, file events on
-  macOS, filesystem-wide notification on Linux) marks changed files. A file is hashed once it is closed
-  and has stopped changing (the settle delay), never on every write.
-- **Recover:** where notification is lost (the stream overflowed, a journal wrapped, the agent was not
-  running and the platform keeps no journal), the volume is reconciled against the index and every
-  difference is re-examined. The gap is recorded, never hidden.
-- **Safety net:** a slow periodic reconcile runs even when notification reports no gap, so an event
-  the platform dropped without saying so is found within a bounded time.
-- **Cost:** hashing runs at low priority within a budget, and yields to the device's load and power
-  state. The first build reads every byte once; after
-  that only changed files are read.
+- **Notification accelerates; reconciliation establishes coverage.** Each platform's change notification
+  (the change journal on Windows, file events on macOS, filesystem-wide notification on Linux) marks
+  changed files promptly. Coverage is established by reconciliation, which rehashes wherever metadata
+  cannot show the content unchanged.
+- **Build without a gap.** Notification capture starts before baseline enumeration, changes made during
+  enumeration are replayed, and the notification position is committed in the same transaction as the
+  index updates it covers.
+- **Recover.** Where notification is lost (an overflow, a wrapped journal, a platform that keeps no
+  journal across an agent restart), the volume is reconciled and the gap recorded. A slow periodic
+  reconcile also runs when no gap is reported, to bound the life of an event the platform dropped without
+  saying so.
+- **Hash safely.** Files are read and tagged through held handles, never by re-resolving a path; the
+  file's identity and stability are checked across hashing and tagging, and a failed check leaves the work
+  pending. Imprint never changes a file's permissions to read or tag it. A file is hashed after it closes
+  and stops changing; under backlog that delay grows, and answers say so.
+- **Bound everything.** Every blocking call (enumeration, opens, reads, metadata writes, notification
+  reads, store waits) is bounded under ADR-3008, queues are bounded, and hashing runs at low priority
+  within a budget that yields to the device's load and power state. A crash resumes from the last
+  committed position. A policy change (exclusions, algorithms, the cap) takes effect by invalidating what
+  it affects.
+- **State.** Each volume reports one of `building`, `current`, `reconciling`, `capped`, `unsupported` or
+  `detached` to the server.
 
 ### D7. Every answer states its coverage
 
-An Imprint answer is matches **plus** what it did not cover: volumes being reconciled, files of the
-requested size not yet hashed, excluded directories, and whether the index is at its cap (D8). An empty
-answer with incomplete coverage is never presented as "not present". Files of the requested size that are
-not yet hashed are hashed when the question arrives, so the size narrows the work to a handful of files.
+An Imprint answer is matches **plus** an explicit verdict: `complete` or `partial`, relative to the
+observation times, coverage generation and digest algorithms it states, never to the instantaneous state
+of the disk. A partial answer gives its reasons, with counts where known: hashes pending, files
+unreadable or unstable, directories excluded, volumes unsupported, reconciling, capped or detached, work
+timed out or failed. "Not present" is only ever said within stated complete coverage.
 
-### D8. The index is bounded by operator exclusions and a hard cap
+Size, where the requester supplies it, is untrusted narrowing information, never a prerequisite: files of
+that size not yet hashed are hashed within a budget, and an answer that has not finished them is partial.
+A query may carry many digests (an advisory or SBOM carries thousands); the digests per query and the
+paths returned per device are bounded, and truncation is reported as partial. Results are retained for a
+bounded time, and a submitted digest list is treated as sensitive.
+
+### D8. The index is bounded by operator exclusions and a hard byte budget
 
 Like Echo, Imprint's storage is operator-configurable. The lever is **directories**, not file size:
 
-1. **Excluded directories.** An operator can name directories Imprint must not index, to reduce its size
-   or keep it out of places it should not be. Excluded directories are reported in coverage (D7), so a
-   search can walk them.
-2. **A hard cap on indexed entries**, which an operator can raise or lower. At the cap Imprint stops
-   admitting new files and reports itself `capped`, with a count of what it could not admit. It never
-   evicts entries to make room: eviction would turn into silent false negatives. Lowering the cap below
-   the current size rebuilds the index within the new cap, reading tags rather than content where they
-   are valid.
-
-The cap is counted in entries because an entry has a predictable size; the index also reports its size on
-disk.
+1. **Excluded directories.** An operator names directories Imprint must not index, to reduce its size or
+   keep it out of places it should not be. They are reported in coverage (D7), so a search can walk them.
+2. **A hard byte budget** on the store, which an operator can raise or lower, reported with the entry
+   count. It covers the database, its log and its temporary space, and keeps reserved headroom for
+   correctness maintenance (invalidation, deletion, coverage records) that is never spent on admission.
+   A free-disk floor pauses admission when the volume is nearly full.
+3. **While the budget binds**, a new or changed file is admitted by evicting the entry whose file has been
+   unchanged longest, ties broken in a stable order, so the index is never blinded to newly dropped files.
+   If eviction cannot keep pace with churn, admission stops and the volume reports `capped`. Evicted and
+   unadmitted scope is always reported, so every answer is partial while the cap binds. This eviction
+   order is an operator-visible default, not a judgement of which files matter.
+4. **Lowering the budget** trims in the same order in bounded background batches until physical usage
+   complies, and reports the reduction as pending until it does. A budget below the smallest workable
+   store disables indexing explicitly.
 
 ### D9. Imprint is its own plugin with its own store, distinct from Echo
 
 Echo is a time-series record: it folds changes into hourly, daily and monthly tiers, trims them to a byte
-budget, and exposes them to SQL queries. Imprint shares none of that:
+budget by age, and exposes them to SQL queries. Imprint shares none of that:
 
-- an index cannot be trimmed: a trimmed index gives false negatives;
+- an index's coverage cannot be cut silently: every eviction is reported (D8);
 - the index lists every path on the device, so it sits behind its own action and access control, not
   Echo's SQL surface;
 - building and refreshing an index writes heavily, and must not contend with Echo's collectors for one
   database;
-- the index is a rebuildable cache, where Echo's history is not, so it can be deleted and rebuilt without
-  touching Echo.
+- the index is derived state that can be rebuilt, where Echo's history cannot, so it can be deleted and
+  rebuilt without touching Echo.
 
 Imprint therefore has its own plugin, its own database file with owner-only permissions, and its own
-enable switch. It reuses the agent's shared primitives (the one walker, bounded hashing, bounded OS
-calls); the per-platform change-notification readers it needs are built as shared code, because the
-agent's file guard needs the same readers.
+enable switch. It reuses the agent's existing primitives (the one walker, bounded hashing, bounded OS
+calls, command fan-out). Its change-notification readers live inside Imprint; they move to shared code
+only when a second consumer needs the same reader.
 
 ### D10. The tag is on by default, authenticated, and never trusted alone
 
-- Imprint writes a small tag to each file it indexes, on filesystems that support one. It is on by
-  default; an operator can switch it off, and Imprint then works from the device index alone.
-- The tag changes a file's metadata, never its content or its content hash. File-integrity monitoring
-  will see that metadata change; that is an accepted consequence.
-- The tag is authenticated with a key held only by the agent on that device, protected by the
-  platform's hardware-backed key store where one exists, and bound to the file it was written for (its
-  volume, its file id and its metadata), so it cannot be forged without the key or copied to another file.
-- After writing a tag the device index records the operating system's change marker for the file, which
-  the file's owner cannot set back. A tag whose file has changed since is treated as stale and the file
-  is re-hashed.
-- A tag found without a matching device-index record is a lead, confirmed by re-hashing before it is
-  reported as a match, and never used to report a file absent.
-- The tag is small enough to stay inside the filesystem's own per-file metadata record, so it adds no
-  storage allocation per file.
+- Imprint writes a small tag to each file it indexes, as an extended attribute on filesystems that
+  support one (an ordinary extended attribute on NTFS, not an alternate data stream, so the change journal
+  records an attribute change rather than a data change). It is on by default; an operator can switch it
+  off, and Imprint then works from the device index alone.
+- The tag changes a file's metadata, never its content or its digests. File-integrity monitoring will see
+  that metadata change; that is an accepted consequence.
+- The tag is authenticated with a key held only by the agent on that device, in the agent's protected
+  secret store, and bound to the file it was written for (its volume, file id and incarnation), so it
+  cannot be forged without the key, and a copied tag fails on the copy. Losing or rotating the key fails
+  closed to rehashing.
+- **A tag proves provenance, not freshness.** It is relied on only where the device index holds a
+  continuity record that binds content, file incarnation and volume, captured around hashing and
+  tagging, and that record still holds. A tag without one, as after the index is lost, is a lead that
+  surfaces a likely match early and is confirmed by rehashing; complete coverage after a rebuild comes
+  from rehashing.
+- A failure to write a tag never stops a file being indexed; it is reported.
 
 ### D11. Searching the estate
 
-The server sends a search (hash, and size where known) to the devices in scope. Each device answers from
-its index under D7. The server merges the answers and walks, with `file_search`, the devices and volumes
-whose coverage was incomplete, including devices that were offline. Results carry file paths, which can
-identify people, so Imprint results are access-controlled like walk results under ADR-0033.
+The server sends a search (one or more digests, and size where known) to the devices in scope through the
+existing fan-out. The target membership is fixed when the search starts and each device is tracked to a
+terminal outcome (answered complete, answered partial, failed) or a deadline; devices that do not answer
+are unknown, never absent. There is no server-side summary of device contents: every search is asked in
+place. Results carry file paths, which can identify people, so Imprint results are access-controlled like
+walk results under ADR-0033.
 
 ### D12. Trust boundary
 
-Imprint's answers hold against a standard user on the device and against tampering with tags. An attacker
-with administrative control of the device can alter any local record, including the index; for that case
-the search can require candidates to be re-hashed before they are reported, at the cost of reading them.
+Imprint's answers hold against a standard user on the device and against forged or copied tags. An
+attacker with administrative control of the device controls the agent's environment, so no local record
+is trustworthy in that case and Imprint does not claim otherwise. A search can ask for matches to be
+rehashed before they are reported, which defends against a stale or tampered entry below that bar, not
+against an administrator.
 
 ## Open questions
 
-- **Q1. Default cap.** The default hard cap (D8) and whether it scales with the device's disk size.
-- **Q2. Trust bar.** Whether D12's bar (a standard user; administrators need forced re-hashing) is the
-  one the product commits to.
-- **Q3. Removable volumes.** Whether a removable volume is indexed while attached, and kept while
-  detached.
+- **Q1. Default budget.** Recommended: 1 GiB, provisional until measured on representative devices,
+  operator-tunable, not scaled by disk size.
+- **Q2. Eviction order at the cap.** Recommended: longest-unchanged first (D8.3), so new files stay
+  visible. The alternative, stopping admission at the cap, keeps old coverage and loses new files.
 
 ## Alternatives considered
 
 - **Walk for every question (today).** Kept as the fallback and for pattern searches; rejected as the
   primary route for exact-file questions because its cost is paid on every question.
 - **Tags without an index.** Filesystems cannot find files by tag value without visiting every file.
-- **An index without tags.** Workable, and what Imprint does when tags are switched off; tags are kept on
-  by default because they make rebuilds cheap.
-- **Upload every hash to the server.** Rows grow as devices times files, and the server would hold a
+- **An index without tags.** Workable, and what Imprint does when tags are switched off.
+- **Upload every digest to the server.** Rows grow as devices times files, and the server would hold a
   path list of every device. Questions are asked in place instead.
+- **A compact per-device summary on the server** (a probabilistic filter) to route searches and answer
+  for offline devices. It needs every insert and delete streamed centrally, cannot prove presence, and
+  risks stale negatives; revisit only with measured fan-out pressure.
+- **An alternate data stream as the NTFS tag.** Its writes are journalled as data changes and are more
+  visible to tools; an extended attribute is not.
 - **Inside Echo.** Rejected under D9.
-- **The operating system's own search indexer.** It indexes names and words, not hashes; it skips system
-  locations by default and a user can reconfigure or disable it.
+- **The operating system's own search indexer.** It indexes names and words, not digests; it skips
+  system locations by default and a user can reconfigure or disable it.
 - **Executables only.** Rejected: an incident can hunt any file.
 
 ## Consequences
 
-- An estate-wide exact-file question becomes an index lookup on each device instead of a disk walk.
+- An estate-wide exact-file question becomes an index lookup on each device instead of a disk walk, with
+  an explicit verdict on its coverage.
 - Each device holds the index on disk: measured at about 230 bytes per file on a synthetic million-file
-  index, so roughly 100 to 300 MB for a typical end-user device.
-- The first build reads every byte on the device once, within a budget; steady state reads only changed
-  files.
+  index, so roughly 100 to 300 MB for a typical end-user device, within the default budget.
+- The first build reads every byte on the device once, within a budget; afterwards only changed files are
+  read, plus what reconciliation must rehash.
 - The agent writes metadata to files it does not own. File-integrity monitoring will report it, and the
   agent's own protection must be strong enough to hold that capability.
-- Per-platform change notification is new shared work. Linux keeps no persistent change journal, so a
-  restart is followed by a reconcile; the best macOS route needs an entitlement the operating system
-  restricts, with a fallback.
-- Answers lag changes by the settle delay; a file still being written is reported as not yet hashed.
-- The walk keeps every search Imprint cannot answer.
+- Linux keeps no persistent change journal, so a restart is followed by a reconcile; the best macOS route
+  needs an entitlement the operating system restricts, with a fallback.
+- The walk keeps every search Imprint cannot answer, and covers what Imprint reports as uncovered when a
+  request asks it to.
+
+## Review record
+
+Two independent architecture reviews, in three rounds, each reviewing alone, then cross-examining the
+other, then confirming a synthesis. Adopted from that review: explicit freshness and coverage verdicts
+(D7); provenance-not-freshness for tags and rehash-backed rebuilds (D10); the NTFS extended attribute as
+the tag carrier; a byte budget with reserved headroom (D8); MD5 and SHA-1 as policy-permitted candidate
+digests (D4); gap-free baseline with transactional notification positions (D6); handle-based hashing and
+tagging; per-volume state; frozen search membership with per-device terminal outcomes (D11); no
+server-side summary; change-notification readers kept inside Imprint until a second consumer exists.
