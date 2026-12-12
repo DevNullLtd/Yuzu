@@ -565,8 +565,9 @@ TEST_CASE("a store name is any legal local name and nothing that names a compute
         INFO("name of " << name.size() << " bytes");
         CHECK_FALSE(win::valid_cert_store_name(name));
     }
-    // accepted: the stores a configuration names, the legal spellings the old allow-list refused, and the 255-unit edge
-    // (a supplementary character is two units)
+    // accepted: the stores a configuration names, the legal spellings a store can carry (parentheses, an ampersand, a plus, a
+    // hash, a slash, a colon, letters of any script, leading and trailing dots), and the 255-unit edge (a supplementary
+    // character is two units)
     for (const std::string& name :
          {"My"s, "Root"s, "Remote Desktop"s, "WebHosting"s, "a-b_c.d"s, "Intranet (Prod)"s, "R&D"s, "Web+Mail"s, "Team #1"s,
           "a/b"s, "a:b"s, "caf\xC3\xA9"s, "\xE5\x95\x86\xE5\xBA\x97"s, std::string(255, 'a'),
@@ -591,7 +592,8 @@ TEST_CASE("the shipped find refuses a store name before any worker starts, on ev
         CHECK_FALSE(r.found);
     }
 #ifndef _WIN32
-    // the control: a legal name reaches the worker, the ASCII ones and the ones the allow-list refused
+    // the control: a legal name reaches the worker, the plain ASCII ones and the ones with a separator, a bracket or a letter of
+    // another script
     for (const std::string& name : {std::string("My"), std::string("Intranet (Prod)"), std::string("R&D"), std::string("a/b"),
                                     std::string("a:b"), std::string("caf\xC3\xA9"), std::string(255, 'a')}) {
         const auto reached = win::read_cert_store_item_by_sha1(win::CertStoreLocation::LocalMachine, name, thumb,
