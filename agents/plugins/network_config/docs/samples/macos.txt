@@ -1,4 +1,4 @@
-captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-12 · euid 501 (addresses redacted) · leg-hash a1b69bcf0a2c
+captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-12 · euid 501 (addresses redacted) · leg-hash 7b82b6fe771d
 == action=adapters
 adapter|lo0|-|0|up
 adapter|gif0|-|0|down

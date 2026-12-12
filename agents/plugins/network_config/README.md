@@ -5,9 +5,9 @@
 |---|---|
 | **What it does** | Reports network adapter configuration, IP addresses, DNS servers, proxy settings, and the routing table |
 | **Version** | 1.0.0 |
-| **Kind** | Collector · read-only · gathered (device.network_config.adapters, device.network_config.ip_addresses, device.network_config.dns_servers, device.network_config.proxy, device.network_config.dns_cache, device.network_config.arp, device.network_config.routes) |
+| **Kind** | Collector · read-only · gathered (device.network_config.adapters, device.network_config.ip_addresses, device.network_config.dns_servers, device.network_config.proxy, device.network_config.dns_cache, device.network_config.arp, device.network_config.routes, device.network_config.mapped_drives) |
 | **Platforms** | Windows ✅ · macOS ✅ · Linux ✅ |
-| **Actions** | `adapters` (definition `device.network_config.adapters`) · `arp` (definition `device.network_config.arp`) · `dns_cache` (definition `device.network_config.dns_cache`) · `dns_servers` (definition `device.network_config.dns_servers`) · `ip_addresses` (definition `device.network_config.ip_addresses`) · `proxy` (definition `device.network_config.proxy`) · `routes` (definition `device.network_config.routes`) |
+| **Actions** | `adapters` (definition `device.network_config.adapters`) · `arp` (definition `device.network_config.arp`) · `dns_cache` (definition `device.network_config.dns_cache`) · `dns_servers` (definition `device.network_config.dns_servers`) · `ip_addresses` (definition `device.network_config.ip_addresses`) · `mapped_drives` (definition `device.network_config.mapped_drives`) · `proxy` (definition `device.network_config.proxy`) · `routes` (definition `device.network_config.routes`) |
 | **Security** | securable `Infrastructure` · operation Read · risk Low · dispatch ReadOnly · approval gate None |
 | **Roles** | execute: endpoint-admin, endpoint-operator · author: content-author |
 <!-- END GENERATED -->
@@ -100,7 +100,8 @@ On macOS and Linux a host with several default routes still shows a single gatew
 | `dns_cache` | ✅ supported · rung 1 · DnsGetCacheDataTable (dnsapi.dll) | ⛔ unsupported | 🟡 constrained · rung 2 · resolvectl via direct-argv runner |
 | `dns_servers` | ✅ supported · rung 1 · GetAdaptersAddresses | ✅ supported · rung 1 · SCDynamicStore | ✅ supported · rung 1 · /etc/resolv.conf read |
 | `ip_addresses` | ✅ supported · rung 1 · GetAdaptersAddresses | ✅ supported · rung 1 · getifaddrs + PF_ROUTE sysctl | ✅ supported · rung 1 · rtnetlink (RTM_GETADDR/RTM_GETROUTE) |
-| `proxy` | ✅ supported · rung 1 · WinHttpGetIEProxyConfigForCurrentUser | 🟡 constrained · rung 1 · SCDynamicStoreCopyProxies | 🟡 constrained · rung 1 · environment variables |
+| `mapped_drives` | ✅ supported · rung 1 · user_session_bridge+wnet_enum | ⛔ unsupported | ⛔ unsupported |
+| `proxy` | ✅ supported · rung 1 · user_session_bridge+winhttp_ie_proxy_config | 🟡 constrained · rung 1 · SCDynamicStoreCopyProxies | 🟡 constrained · rung 1 · environment variables |
 | `routes` | 🟡 constrained · rung 1 · GetIpForwardTable2 | 🟡 constrained · rung 1 · PF_ROUTE sysctl NET_RT_DUMP | 🟡 constrained · rung 1 · rtnetlink RTM_GETROUTE (AF_UNSPEC) |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
@@ -108,6 +109,8 @@ On macOS and Linux a host with several default routes still shows a single gatew
 - **`arp` / macOS** — ip and mac only; the interface name and static/dynamic type are not carried by the RTF_LLINFO dump and are emitted as '-'
 - **`arp` / Linux** — IPv4 ARP entries only; /proc/net/arp carries no IPv6 neighbours (they live in the RTM_GETNEIGH table), and non-Ethernet or incomplete entries are not reported
 - **`dns_cache` / Linux** — falls back to systemd-resolve statistics, or reports unavailable, when resolvectl is absent
+- **`mapped_drives` / Windows** — runs in each signed-in user's session; not_reachable when nobody is signed in or the installer task is absent; answers that user's setting
+- **`proxy` / Windows** — runs in each signed-in user's session; not_reachable when nobody is signed in or the installer task is absent; answers that user's setting
 - **`proxy` / macOS** — reports the HTTP proxy and PAC URL, checking the primary network service first and then each scoped per-interface service; HTTPS/SOCKS/FTP proxies are not reported, so a host configured with only those reads as none
 - **`proxy` / Linux** — reads the *_proxy variables from the agent process's own environment only; a system-wide, desktop-session or package-manager proxy the agent did not inherit is not reported
 - **`routes` / Windows** — IPv4 and IPv6; the host's own and broadcast addresses (Protocol Local, full-length prefix) and the multicast prefixes are not reported, connected-subnet routes are; the metric is the route metric alone, without the interface metric
@@ -132,7 +135,10 @@ Binaries and subprocesses: only the Linux `dns_cache` leg spawns a process, `res
 ### Inputs
 
 <!-- BEGIN GENERATED: plugin-doc-gen inputs -->
-No action takes parameters.
+| Definition | Parameter | Type | Required | Default | Constraints | Description |
+|---|---|---|---|---|---|---|
+| `device.network_config.mapped_drives` | `session_user` | string | no | - | - | Reach only the signed-in account with this name, as the device names it (usually DOMAIN\name), compared without regard to ASCII case. Omit to reach every active session, so the answer holds one set of rows per signed-in user. An account that is not signed in is answered status\|not_reachable. |
+| `device.network_config.proxy` | `session_user` | string | no | - | - | Windows only: reach only the signed-in account with this name, as the device names it (usually DOMAIN\name), compared without regard to ASCII case. Omit to reach every active session, so the answer holds one set of rows per signed-in user. An account that is not signed in is answered status\|not_reachable. Linux and macOS read the agent's own view and ignore it. |
 <!-- END GENERATED -->
 
 ### Outputs
@@ -188,11 +194,25 @@ distinguished from failure by the typed result status).
 | `prefix_length` | int32 | - | Windows, Linux, macOS | `24` | CIDR prefix length of the address's subnet. Values: integer, 0-32 (IPv4) or 0-128 (IPv6). |
 | `gateway` | string | - | Windows, Linux, macOS | `203.0.113.1` | Default gateway address for this row. Windows resolves it per-adapter (FirstGatewayAddress); Linux/macOS resolve a single system-wide default gateway and repeat it on every row. Values: IPv4 literal, or '-' when none or unresolved. |
 
-**`device.network_config.proxy` — `proxy_type|proxy_address|bypass`**
+**`device.network_config.mapped_drives` — `user|session|local|remote|provider|status`**
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `proxy_type` | string | - | Windows, Linux, macOS | `auto_detect` | Proxy mode. Windows and macOS emit a normalized type; Linux instead emits the literal environment-variable name it read (e.g. 'http_proxy', 'HTTPS_PROXY'), and can emit several proxy_type/proxy_address row pairs in one response if more than one variable is set — see Caveats. Values: none, http, pac, auto_detect (Windows); none, http, pac (macOS); none, or a literal *_proxy/ALL_PROXY variable name (Linux). |
+| `user` | string | - | Windows | `CORP\alice` | The account of each session the call reached, one user row per session, written by the agent and never by the plugin; the session row after it names the session and the rows after that are that session's answer. Values: account name (usually DOMAIN\name). |
+| `session` | int64 | - | Windows | `2` | The id of the session named by the user row before it. Values: integer. |
+| `local` | string | - | Windows | `Z:` | The local drive name of a drive\|<local>\|<remote>\|<provider> row, or '-' for a connection with no drive letter. The rows drive\|none (no connected drive), drive\|unavailable\|<token> (the read failed; token is windows:wnet:open_failed or windows:wnet:enum_failed) and drive\|unsupported\|<reason> (Linux and macOS) carry no further columns. Values: a drive letter and colon such as Z:, or '-'. |
+| `remote` | string | - | Windows | `\\fileserver\projects` | The remote path the drive is connected to, as the user connected it; a pipe, CR or LF in it is escaped, and a trailing backslash is shown as '/'. Values: UNC path, free text. |
+| `provider` | string | - | Windows | `Microsoft Windows Network` | The name of the network provider that holds the connection, or '-' when the OS gave none. Values: free text. |
+| `status` | string | - | Windows | `not_reachable` | Present only when a session could not be answered: not_reachable (nobody signed in, or the installer task is absent), busy (four calls already run on that helper, try again later), or timeout (the call was sent and its time ran out). Values: not_reachable, busy, timeout. |
+
+**`device.network_config.proxy` — `user|session|status|proxy_type|proxy_address|bypass`**
+
+| Field | Type | Values | Available | Example | Description |
+|---|---|---|---|---|---|
+| `user` | string | - | Windows | `CORP\alice` | The account of each session the call reached, one user row per session, written by the agent and never by the plugin; the session row after it names the session and the rows after that are that session's answer. Windows only. Values: account name (usually DOMAIN\name). |
+| `session` | int64 | - | Windows | `2` | The id of the session named by the user row before it. Windows only. Values: integer. |
+| `status` | string | - | Windows | `not_reachable` | Present only when a session could not be answered: not_reachable (nobody signed in, or the installer task is absent), busy (four calls already run on that helper, try again later), or timeout (the call was sent and its time ran out). Windows only. Values: not_reachable, busy, timeout. |
+| `proxy_type` | string | - | Windows, Linux, macOS | `auto_detect` | Proxy mode. Windows and macOS emit a normalized type; Linux instead emits the literal environment-variable name it read (e.g. 'http_proxy', 'HTTPS_PROXY'), and can emit several proxy_type/proxy_address row pairs in one response if more than one variable is set — see Caveats. Values: none, http, pac, auto_detect, unavailable (Windows; unavailable means WinHttpGetIEProxyConfigForCurrentUser failed, with the typed status UNAVAILABLE/PARTIAL and provenance windows:winhttp:ie_proxy_config_failed); none, http, pac (macOS); none, or a literal *_proxy/ALL_PROXY variable name (Linux). |
 | `proxy_address` | string | - | Windows, Linux, macOS | `not observed in the captured samples — omitted whenever proxy_type is none or auto_detect` | The proxy host:port (http), the PAC URL (pac), or the environment-variable value (Linux), credential-scrubbed and fail-closed: when the value contains any '@', everything up to the last '@' is replaced by REDACTED@ before the row leaves the endpoint (so a scheme or an earlier entry of a Windows proxy list is dropped too). Row is omitted entirely when proxy_type is none/auto_detect. Values: 'host:port', or 'REDACTED@host:port' when the configured value carried userinfo. |
 | `bypass` | string | - | Windows, Linux, macOS | `*.local,169.254/16` | Comma-separated proxy-exception/bypass list; the row is omitted entirely when the list is empty. Values: comma-separated free text. |
 
@@ -298,56 +318,56 @@ Windows sets a typed status on `proxy` only when the WinHTTP call failed and nev
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-10-03 · LocalSystem (elevated; addresses redacted) · leg-hash 440c7ee170cd
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-12 · elevated administrator session (non-interactive scheduled task) · leg-hash 7b82b6fe771d
 
 ```
 == action=adapters
+adapter|Ethernet 4|00:00:5e:00:53:01|18446744073709|down
 adapter|Tailscale|-|100000|up
-adapter|Ethernet|00:00:5e:00:53:01|1000|up
-adapter|VPN Adapter|-|1000|down
-adapter|Local Area Connection|00:00:5e:00:53:02|1000|down
-adapter|WiFi|00:00:5e:00:53:03|18446744073709|down
-adapter|Local Area Connection* 1|00:00:5e:00:53:04|18446744073709|down
-adapter|Local Area Connection* 2|00:00:5e:00:53:05|18446744073709|down
+adapter|Ethernet 3|00:00:5e:00:53:02|1000|up
+adapter|Wi-Fi 2|00:00:5e:00:53:03|18446744073709|down
+adapter|Local Area Connection* 3|00:00:5e:00:53:04|18446744073709|down
+adapter|Local Area Connection* 4|00:00:5e:00:53:05|18446744073709|down
 adapter|Bluetooth Network Connection|00:00:5e:00:53:06|3|down
-adapter|Ethernet 2|00:00:5e:00:53:07|0|down
+adapter|vEthernet (WSL (Hyper-V firewall))|00:00:5e:00:53:07|10000|up
 [result_status] UNDECLARED / UNKNOWN
 
 == action=ip_addresses
-ip|Tailscale|fd7a:115c:a1e0::77|128|-
-ip|Tailscale|fe80::200:5eff:fe00:5381|64|-
-ip|Tailscale|198.51.100.121|32|-
-ip|Ethernet|fe80::200:5eff:fe00:5382|64|203.0.113.1
-ip|Ethernet|203.0.113.131|24|203.0.113.1
-ip|VPN Adapter|fe80::200:5eff:fe00:5381|64|-
-ip|VPN Adapter|169.254.133.126|16|-
-ip|Local Area Connection|fe80::200:5eff:fe00:5383|64|-
-ip|Local Area Connection|169.254.70.46|16|-
-ip|WiFi|fe80::200:5eff:fe00:5384|64|-
-ip|WiFi|169.254.225.27|16|-
-ip|Local Area Connection* 1|fe80::200:5eff:fe00:5385|64|-
-… 12 of 19 rows shown
+ip|Ethernet 4|fe80::200:5eff:fe00:5301|64|-
+ip|Ethernet 4|169.254.100.1|16|-
+ip|Tailscale|fd7a:115c:a1e0::20|128|-
+ip|Tailscale|fe80::200:5eff:fe00:5302|64|-
+ip|Tailscale|198.51.100.11|32|-
+ip|Ethernet 3|fe80::200:5eff:fe00:5303|64|203.0.113.1
+ip|Ethernet 3|203.0.113.149|24|203.0.113.1
+ip|Wi-Fi 2|fe80::200:5eff:fe00:5304|64|-
+ip|Wi-Fi 2|169.254.101.38|16|-
+ip|Local Area Connection* 3|fe80::200:5eff:fe00:5305|64|-
+ip|Local Area Connection* 3|169.254.102.75|16|-
+ip|Local Area Connection* 4|fe80::200:5eff:fe00:5306|64|-
+… 12 of 17 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=dns_servers
+dns|Ethernet 4|192.0.2.109|IPv4
+dns|Ethernet 4|192.0.2.110|IPv4
 dns|Tailscale|fec0:0:0:ffff::1|IPv6
 dns|Tailscale|fec0:0:0:ffff::2|IPv6
 dns|Tailscale|fec0:0:0:ffff::3|IPv6
-dns|Ethernet|192.0.2.100|IPv4
-dns|Ethernet|192.0.2.101|IPv4
-dns|VPN Adapter|fec0:0:0:ffff::1|IPv6
-dns|VPN Adapter|fec0:0:0:ffff::2|IPv6
-dns|VPN Adapter|fec0:0:0:ffff::3|IPv6
-dns|Local Area Connection|fec0:0:0:ffff::1|IPv6
-dns|Local Area Connection|fec0:0:0:ffff::2|IPv6
-dns|Local Area Connection|fec0:0:0:ffff::3|IPv6
-dns|WiFi|192.0.2.100|IPv4
-… 12 of 24 rows shown
+dns|Ethernet 3|192.0.2.111|IPv4
+dns|Ethernet 3|192.0.2.112|IPv4
+dns|Wi-Fi 2|fec0:0:0:ffff::1|IPv6
+dns|Wi-Fi 2|fec0:0:0:ffff::2|IPv6
+dns|Wi-Fi 2|fec0:0:0:ffff::3|IPv6
+dns|Local Area Connection* 3|fec0:0:0:ffff::1|IPv6
+dns|Local Area Connection* 3|fec0:0:0:ffff::2|IPv6
+… 12 of 22 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=proxy
-proxy_type|auto_detect
-[result_status] UNDECLARED / UNKNOWN
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
+[rc] 1
 
 == action=dns_cache
 dns_cache|not_available|query failed
@@ -355,69 +375,75 @@ dns_cache|not_available|query failed
 
 == action=arp
 arp|Loopback Pseudo-Interface 1|224.0.0.22|-|static
-arp|Loopback Pseudo-Interface 1|224.0.0.252|-|static
 arp|Loopback Pseudo-Interface 1|239.255.255.250|-|static
-arp|VPN Adapter|224.0.0.22|-|static
-arp|VPN Adapter|224.0.0.252|-|static
-arp|WiFi|224.0.0.22|01:00:5e:00:00:16|static
-arp|WiFi|224.0.0.252|01:00:5e:00:00:fc|static
-arp|Local Area Connection|224.0.0.22|01:00:5e:00:00:16|static
-arp|Local Area Connection|224.0.0.252|01:00:5e:00:00:fc|static
 arp|Tailscale|100.100.100.100|-|incomplete
-arp|Tailscale|198.51.100.77|-|dynamic
+arp|Tailscale|169.254.105.186|-|dynamic
+arp|Tailscale|169.254.169.254|-|incomplete
 arp|Tailscale|224.0.0.22|-|static
-… 12 of 101 rows shown
+arp|Tailscale|224.0.0.251|-|static
+arp|Tailscale|239.255.255.250|-|static
+arp|Ethernet 3|169.254.105.186|00:00:00:00:00:00|incomplete
+arp|Ethernet 3|169.254.255.255|00:00:00:00:00:00|incomplete
+arp|Ethernet 3|203.0.113.1|00:00:5e:00:53:08|dynamic
+arp|Ethernet 3|203.0.113.61|00:00:5e:00:53:09|dynamic
+… 12 of 124 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=routes
-route|ipv4|0.0.0.0|0|203.0.113.1|Ethernet|0|-|unicast|netmgmt
-route|ipv4|198.51.100.98|32|-|Tailscale|0|-|unicast|netmgmt
+route|ipv4|0.0.0.0|0|203.0.113.1|Ethernet 3|0|-|unicast|netmgmt
+route|ipv4|198.51.100.12|32|-|Tailscale|0|-|unicast|netmgmt
 route|ipv4|100.100.100.100|32|-|Tailscale|0|-|unicast|netmgmt
-route|ipv4|198.51.100.77|32|-|Tailscale|0|-|unicast|netmgmt
-route|ipv4|198.51.100.37|32|-|Tailscale|0|-|unicast|netmgmt
+route|ipv4|198.51.100.13|32|-|Tailscale|0|-|unicast|netmgmt
+route|ipv4|198.51.100.14|32|-|Tailscale|0|-|unicast|netmgmt
+route|ipv4|198.51.100.15|32|-|Tailscale|0|-|unicast|netmgmt
 route|ipv4|127.0.0.0|8|-|Loopback Pseudo-Interface 1|256|-|unicast|local
-route|ipv4|203.0.113.0|24|-|Ethernet|256|-|unicast|local
-route|ipv6|fd7a:115c:a1e0::|48|fd7a:115c:a1e0::53|Tailscale|0|-|unicast|netmgmt
-route|ipv6|fd7a:115c:a1e0::53|128|-|Tailscale|0|-|unicast|netmgmt
-route|ipv6|fe80::|64|-|VPN Adapter|256|-|unicast|local
-route|ipv6|fe80::|64|-|Local Area Connection|256|-|unicast|local
-route|ipv6|fe80::|64|-|Ethernet 2|256|-|unicast|local
-… 12 of 17 rows shown
+route|ipv4|198.18.32.0|20|-|vEthernet (WSL (Hyper-V firewall))|256|-|unicast|local
+route|ipv4|203.0.113.0|24|-|Ethernet 3|256|-|unicast|local
+route|ipv6|fd7a:115c:a1e0::|48|fd7a:115c:a1e0::21|Tailscale|0|-|unicast|netmgmt
+route|ipv6|fd7a:115c:a1e0::21|128|-|Tailscale|0|-|unicast|netmgmt
+route|ipv6|fe80::|64|-|Ethernet 3|256|-|unicast|local
+… 12 of 18 rows shown
 [result_status] OK / FULL
+
+== action=mapped_drives
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
+[rc] 1
 ```
 
-**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-10-03 · euid 501 (addresses redacted) · leg-hash 440c7ee170cd
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-12 · euid 501 (addresses redacted) · leg-hash 7b82b6fe771d
 
 ```
 == action=adapters
 adapter|lo0|-|0|up
 adapter|gif0|-|0|down
 adapter|stf0|-|0|down
-adapter|anpi0|00:00:5e:00:53:01|0|up
-adapter|anpi1|00:00:5e:00:53:02|0|up
-adapter|anpi3|00:00:5e:00:53:03|0|up
+adapter|anpi3|00:00:5e:00:53:01|0|up
+adapter|anpi0|00:00:5e:00:53:02|0|up
+adapter|anpi1|00:00:5e:00:53:03|0|up
 adapter|en0|00:00:5e:00:53:04|1000|up
 adapter|en5|00:00:5e:00:53:05|0|up
 adapter|en6|00:00:5e:00:53:06|0|up
 adapter|en7|00:00:5e:00:53:07|0|up
 adapter|en2|00:00:5e:00:53:08|0|up
 adapter|en3|00:00:5e:00:53:09|0|up
-… 12 of 25 rows shown
+… 12 of 31 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=ip_addresses
-ip|en0|fe80::200:5eff:fe00:5381|64|203.0.113.1
 ip|en0|203.0.113.66|24|203.0.113.1
+ip|en0|fe80::200:5eff:fe00:5380|64|203.0.113.1
+ip|en1|fe80::200:5eff:fe00:5381|64|203.0.113.1
+ip|en1|203.0.113.200|24|203.0.113.1
+ip|awdl0|fe80::200:5eff:fe00:5382|64|203.0.113.1
 ip|llw0|fe80::200:5eff:fe00:5382|64|203.0.113.1
 ip|utun0|fe80::200:5eff:fe00:5383|64|203.0.113.1
 ip|utun1|fe80::200:5eff:fe00:5384|64|203.0.113.1
 ip|utun2|fe80::200:5eff:fe00:5385|64|203.0.113.1
 ip|utun3|fe80::200:5eff:fe00:5386|64|203.0.113.1
-ip|utun4|fe80::200:5eff:fe00:5387|64|203.0.113.1
-ip|utun5|fe80::200:5eff:fe00:5388|64|203.0.113.1
-ip|utun6|fe80::200:5eff:fe00:5389|64|203.0.113.1
-ip|utun6|198.51.100.77|32|203.0.113.1
-ip|utun6|fd7a:115c:a1e0::77|48|203.0.113.1
+ip|bridge100|198.51.100.2|24|203.0.113.1
+ip|bridge100|fe80::200:5eff:fe00:5387|64|203.0.113.1
+… 12 of 21 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=dns_servers
@@ -437,60 +463,39 @@ dns_cache|unsupported|macOS does not expose DNS resolver cache contents
 [result_status] UNDECLARED / UNKNOWN
 
 == action=arp
-arp|-|203.0.113.1|00:00:5e:00:53:0e|-
-arp|-|203.0.113.30|00:00:5e:00:53:0f|-
-arp|-|203.0.113.60|00:00:5e:00:53:10|-
-arp|-|203.0.113.61|00:00:5e:00:53:11|-
-arp|-|203.0.113.66|00:00:5e:00:53:04|-
-arp|-|203.0.113.71|00:00:5e:00:53:12|-
-arp|-|203.0.113.131|00:00:5e:00:53:13|-
-arp|-|203.0.113.140|00:00:5e:00:53:14|-
-arp|-|203.0.113.197|00:00:5e:00:53:15|-
-arp|-|203.0.113.210|00:00:5e:00:53:16|-
-arp|-|203.0.113.237|00:00:5e:00:53:17|-
-arp|-|203.0.113.238|00:00:5e:00:53:18|-
-… 12 of 16 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=routes
 route|ipv4|0.0.0.0|0|203.0.113.1|en0|-|-|unicast|static
-route|ipv4|0.0.0.0|0|-|utun6|-|-|unicast|static
-route|ipv4|100.64.0.0|10|-|utun6|-|-|unicast|static
-route|ipv4|100.100.100.100|32|-|utun6|-|-|unicast|static
+route|ipv4|0.0.0.0|0|203.0.113.1|en1|-|-|unicast|static
+route|ipv4|0.0.0.0|0|-|bridge100|-|-|unicast|static
+route|ipv4|0.0.0.0|0|-|bridge101|-|-|unicast|static
+route|ipv4|0.0.0.0|0|-|utun4|-|-|unicast|static
+route|ipv4|192.0.2.0|24|-|bridge101|-|-|unicast|other
+route|ipv4|198.51.100.0|24|-|bridge100|-|-|unicast|other
+route|ipv4|100.64.0.0|10|-|utun4|-|-|unicast|static
+route|ipv4|100.100.100.100|32|-|utun4|-|-|unicast|static
 route|ipv4|127.0.0.0|8|127.0.0.1|lo0|-|-|unicast|static
 route|ipv4|169.254.0.0|16|-|en0|-|-|unicast|static
-route|ipv4|203.0.113.0|24|-|en0|-|-|unicast|static
-route|ipv4|203.0.113.1|32|-|en0|-|-|unicast|static
-route|ipv4|203.0.113.66|32|-|en0|-|-|unicast|static
-route|ipv4|255.255.255.255|32|-|en0|-|-|unicast|static
-route|ipv4|255.255.255.255|32|-|utun6|-|-|unicast|static
-route|ipv6|::|0|fe80::|utun0|-|-|unicast|other
-… 12 of 29 rows shown
+route|ipv4|169.254.0.0|16|-|en1|-|-|unicast|static
+… 12 of 44 rows shown
 [result_status] OK / FULL
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-10-03 · euid 0 · leg-hash 440c7ee170cd
+**Linux** — captured: linux Ubuntu 26.04 x86_64 (WSL2 VM) · vm · 2026-12-12 · euid 0 (root; lane session in a WSL2 VM; addresses, names and MACs redacted) · leg-hash 7b82b6fe771d
 
 ```
 == action=adapters
-adapter|tunl0|-|0|down
-adapter|gre0|-|0|down
-adapter|gretap0|00:00:00:00:00:00|0|down
-adapter|erspan0|00:00:00:00:00:00|0|down
-adapter|ip_vti0|-|0|down
-adapter|ip6_vti0|-|0|down
-adapter|sit0|-|0|down
-adapter|ip6tnl0|-|0|down
-adapter|ip6gre0|-|0|down
-adapter|eth0|00:00:5e:00:53:01|10000|up
+adapter|eth0|00:00:5e:00:53:01|0|up
 [result_status] UNDECLARED / UNKNOWN
 
 == action=ip_addresses
-ip|eth0|172.17.0.3|16|172.17.0.1
+ip|eth0|192.0.2.10|30|192.0.2.1
+ip|eth0|fe80::200:5eff:fe00:5301|64|192.0.2.1
 [result_status] UNDECLARED / UNKNOWN
 
 == action=dns_servers
-dns|system|192.168.65.7|IPv4
+dns|system|192.0.2.53|IPv4
 [result_status] UNDECLARED / UNKNOWN
 
 == action=proxy
@@ -505,9 +510,14 @@ dns_cache|not_available|no systemd-resolved
 [result_status] UNDECLARED / UNKNOWN
 
 == action=routes
-route|ipv4|0.0.0.0|0|172.17.0.1|eth0|0|main|unicast|boot
-route|ipv4|172.17.0.0|16|-|eth0|0|main|unicast|kernel
+route|ipv4|0.0.0.0|0|192.0.2.1|eth0|0|main|unicast|boot
+route|ipv4|192.0.2.0|30|-|eth0|0|main|unicast|kernel
+route|ipv6|fe80::|64|-|eth0|256|main|unicast|kernel
 [result_status] OK / FULL
+
+== action=mapped_drives
+drive|unsupported|mapped drives are read on Windows only
+[result_status] UNDECLARED / UNKNOWN
 ```
 <!-- END GENERATED -->
 

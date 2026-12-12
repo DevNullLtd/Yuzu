@@ -5,11 +5,11 @@
 |---|---|
 | **What it does** | Printer/job inventory plus a single narrowly-scoped clear_queue cancellation |
 | **Version** | 1.0.0 |
-| **Kind** | Action · mutating · gathered (crossplatform.printing.printers, crossplatform.printing.jobs, crossplatform.printing.clear_queue) |
+| **Kind** | Action · mutating · gathered (crossplatform.printing.printers, crossplatform.printing.jobs, crossplatform.printing.printer_connections, crossplatform.printing.clear_queue) |
 | **Platforms** | Windows ✅ · macOS ✅ · Linux ✅ |
-| **Actions** | `clear_queue` (definition `crossplatform.printing.clear_queue`) · `jobs` (definition `crossplatform.printing.jobs`) · `printers` (definition `crossplatform.printing.printers`) |
-| **Security** | `printers`: securable `Inventory` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `jobs`: securable `Inventory` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `clear_queue`: securable `Infrastructure` · operation Write · risk Medium · dispatch Destructive · approval gate AdminOrApproval |
-| **Roles** | execute: `printers`: endpoint-admin, endpoint-operator; `jobs`: endpoint-admin, endpoint-operator; `clear_queue`: endpoint-admin · author: content-author |
+| **Actions** | `clear_queue` (definition `crossplatform.printing.clear_queue`) · `jobs` (definition `crossplatform.printing.jobs`) · `printer_connections` (definition `crossplatform.printing.printer_connections`) · `printers` (definition `crossplatform.printing.printers`) |
+| **Security** | `printers`: securable `Inventory` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `jobs`: securable `Inventory` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `printer_connections`: securable `Inventory` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `clear_queue`: securable `Infrastructure` · operation Write · risk Medium · dispatch Destructive · approval gate AdminOrApproval |
+| **Roles** | execute: `printers`: endpoint-admin, endpoint-operator; `jobs`: endpoint-admin, endpoint-operator; `printer_connections`: endpoint-admin, endpoint-operator; `clear_queue`: endpoint-admin · author: content-author |
 <!-- END GENERATED -->
 
 ## How it works
@@ -107,6 +107,7 @@ Use this tree to read the table below: `canceled` is the only success, `not_foun
 |---|---|---|---|
 | `clear_queue` | ✅ supported · rung 1 · winspool SetJobW JOB_CONTROL_CANCEL on one job id | 🟡 constrained · rung 1 · IPP Cancel-Job on one job id over the CUPS Unix socket with Authorization: PeerCred | 🟡 constrained · rung 1 · IPP Cancel-Job on one job id over the CUPS Unix socket with Authorization: PeerCred |
 | `jobs` | ✅ supported · rung 1 · winspool EnumJobsW level 2 | ✅ supported · rung 1 · IPP Get-Jobs (which-jobs=not-completed) over the CUPS Unix socket | ✅ supported · rung 1 · IPP Get-Jobs (which-jobs=not-completed) over the CUPS Unix socket |
+| `printer_connections` | ✅ supported · rung 1 · user_session_bridge+winspool EnumPrintersW level 2 | ⛔ unsupported | ⛔ unsupported |
 | `printers` | ✅ supported · rung 1 · winspool EnumPrintersW level 2 | ✅ supported · rung 1 · IPP CUPS-Get-Printers over the CUPS Unix socket (cpp-httplib) | ✅ supported · rung 1 · IPP CUPS-Get-Printers over the CUPS Unix socket (cpp-httplib) |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
@@ -114,8 +115,13 @@ Use this tree to read the table below: `canceled` is the only success, `not_foun
 - **`clear_queue` / Windows** — cancel measured only under Administrators and SYSTEM (SYSTEM is today's agent identity, #1442); a least-privileged identity cancelling any job (its own or another user's) is unmeasured, and that a PRINTER_ACCESS_USE handle suffices for it is an extrapolation - see docs/agent-privilege-model.md
 - **`clear_queue` / macOS** — PROVISIONAL — cupsd.conf Cancel-Job policy requires @OWNER/@AUTHKEY(system.print.operator)/@admin/@lpadmin (no @SYSTEM); header accepted by cupsd, authorisation outcome for a non-owned job UNMEASURED
 - **`clear_queue` / Linux** — measured in a Debian/Ubuntu cupsd container: container root/@SYSTEM (SystemGroup root lpadmin) cancelling another user's job succeeds (status 0x0000, I93-7) — but the production Linux agent runs unprivileged (docs/agent-privilege-model.md), never root or @SYSTEM, so an ordinary non-owning cancel is correctly refused (403) before Cancel-Job is ever reached; reliable only for a job the agent's own identity owns
+- **`jobs` / Windows** — local printers only; a signed-in user's printer connections are answered by printer_connections
 - **`jobs` / macOS** — localhost:631 fallback for reads when no socket is found
 - **`jobs` / Linux** — localhost:631 fallback for reads when no socket is found
+- **`printer_connections` / Windows** — runs in each signed-in user's session, never in the agent service; rows name that user; not_reachable when nobody is signed in
+- **`printer_connections` / macOS** — Windows only: a CUPS queue belongs to the system and is listed by printers
+- **`printer_connections` / Linux** — Windows only: a CUPS queue belongs to the system and is listed by printers
+- **`printers` / Windows** — local printers only; a signed-in user's printer connections are answered by printer_connections
 - **`printers` / macOS** — localhost:631 fallback for reads when no socket is found
 - **`printers` / Linux** — localhost:631 fallback for reads when no socket is found
 <!-- END GENERATED -->
@@ -142,6 +148,7 @@ No external binaries, no subprocesses and no shell-out. The IPP codec talks to c
 | `crossplatform.printing.clear_queue` | `printer` | string | yes | - | minLength 1 · maxLength 256 | The printer's name, as shown by `printers`. The job must be on this printer: a job id that belongs to a different printer, or a printer that does not exist, is reported as not_found and nothing is cancelled. On macOS/Linux the destination URI that `jobs` prints (`ipp://localhost:631/printers/NAME`) is also accepted, a job submitted to a printer class is addressed by the class name, and a name over 127 bytes, containing control characters, or not valid UTF-8 (for example a pasted `%FF`) is refused (invalid_printer), as is, on Windows, a name containing a comma, a control character or invalid UTF-8. macOS/Linux match the name case-insensitively, as cupsd does. |
 | `crossplatform.printing.clear_queue` | `job_id` | string | yes | - | pattern: ^[1-9][0-9]{0,8}$ | The job identifier to cancel, from the jobs action's job_id column. |
 | `crossplatform.printing.jobs` | `printer` | string | no | - | maxLength 256 | Optional printer name to filter to. When omitted, jobs across every printer are listed. |
+| `crossplatform.printing.printer_connections` | `session_user` | string | no | - | - | Reach only the signed-in account with this name, as the device names it (usually DOMAIN\name), compared without regard to ASCII case. Omit to reach every active session; the rows of each session then follow that session's own user row. An account that is not signed in is answered status\|not_reachable. |
 <!-- END GENERATED -->
 
 ### Outputs
@@ -169,6 +176,21 @@ Every row is pipe-delimited, one row per printer/job. `printer_connections` rows
 | `status` | string | - | Windows, Linux, macOS | `processing` | Job status. Values: pending, held, processing, stopped, canceled, aborted, completed, unknown. |
 | `submitted_at` | string | - | Windows, Linux, macOS | `2026-09-08T12:00:00Z` | ISO-8601 UTC submission timestamp, or "-" when unavailable. |
 | `size_bytes` | int64 | - | Windows, Linux, macOS | `1024` | Job size in bytes, or -1 (unknown). |
+
+**`crossplatform.printing.printer_connections` — `user|session|name|state|state_reasons|is_default|make_model|uri|queued_jobs|status`**
+
+| Field | Type | Values | Available | Example | Description |
+|---|---|---|---|---|---|
+| `user` | string | - | Windows | `CORP\alice` | The account of each session the call reached, one user row per session, written by the agent and never by the plugin; the session row after it names the session and the printer rows after that are that session's printer connections. Values: account name (usually DOMAIN\name). |
+| `session` | int64 | - | Windows | `2` | The id of the session named by the user row before it. Values: integer. |
+| `name` | string | - | Windows | `//printsrv/Office-LaserJet` | Printer connection name as the spooler reports it (a network printer reads //server/queue), or "-" when unavailable. |
+| `state` | string | - | Windows | `idle` | Reported printer state. Values: idle, processing, stopped, unknown. |
+| `state_reasons` | string | - | Windows | `-` | Always "-": winspool has no printer-state-reasons vocabulary. |
+| `is_default` | boolean | - | Windows | `1` | Whether this is that user's default printer. Values: 1, 0 — a digit, never true/false. |
+| `make_model` | string | - | Windows | `HP Universal Printing PCL 6` | The winspool driver name, or "-" when unavailable. |
+| `uri` | string | - | Windows | `//printsrv/Office-LaserJet` | The winspool port name, or "-" when unavailable. |
+| `queued_jobs` | int64 | - | Windows | `0` | Number of jobs currently queued on this printer. Values: 0 or greater, or -1 (unknown — the mechanism did not report a count). |
+| `status` | string | - | Windows | `not_reachable` | Why a session gave no printer rows: not_reachable (nobody is signed in, or the session helper is not installed), busy (four calls already run on that helper, try again later), timeout (the call was sent and its time ran out), or error\|<reason>. A session that answered has no status row; a read that failed inside the session is a printer\|unavailable\|<token> row instead. Values: not_reachable, busy, timeout, error\|<reason> (reason is free text). |
 
 **`crossplatform.printing.printers` — `name|state|state_reasons|is_default|make_model|uri|queued_jobs`**
 
@@ -206,25 +228,27 @@ Every row is pipe-delimited, one row per printer/job. `printer_connections` rows
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-09-08 · LocalSystem (elevated) · leg-hash a6ac30dd4945
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-12 · elevated administrator session (non-interactive scheduled task) · leg-hash 22f933212437
 
 ```
 == action=printers
-printer|OneNote (Desktop)|idle|-|0|Send to Microsoft OneNote 16 Driver|nul:|0
-printer|Microsoft XPS Document Writer|idle|-|0|Microsoft XPS Document Writer v4|PORTPROMPT:|0
 printer|Microsoft Print to PDF|idle|-|1|Microsoft Print To PDF|PORTPROMPT:|0
-printer|Fax|idle|-|0|Microsoft Shared Fax Driver|SHRFAX:|0
-[result_status] UNDECLARED / UNKNOWN
+[result_status] OK / FULL
 
 == action=jobs
 job|none
-[result_status] UNDECLARED / UNKNOWN
+[result_status] OK / FULL
 
 == action=clear_queue
 [not captured] Destructive/Irreversible: mutating action, not executed in a docs capture
+
+== action=printer_connections
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
+[rc] 1
 ```
 
-**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-14 · euid 501 · leg-hash a6ac30dd4945
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-12 · euid 501 · leg-hash 22f933212437
 
 ```
 == action=printers
@@ -236,19 +260,26 @@ job|none
 [result_status] OK / FULL
 
 == action=clear_queue
-[not captured] Destructive/Irreversible: mutating action, not executed in a docs capture
+clear_queue|-|0|error|missing_printer
+[result_status] UNAVAILABLE / PARTIAL / missing required param 'printer'
+[rc] 1
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-14 · euid 0 · leg-hash a6ac30dd4945
+**Linux** — captured: linux Ubuntu 26.04 x86_64 (WSL2 VM) · vm · 2026-12-12 · euid 0 (root; lane session in a WSL2 VM; addresses, names and MACs redacted) · leg-hash 22f933212437
 
 ```
 == action=printers
-printer|yuzu_test|stopped|paused|0|Local Raw Printer|ipp://localhost:631/printers/yuzu_test|1
-[result_status] OK / FULL
+printer|unavailable|linux:cups:connect_failed
+[result_status] CONSTRAINED / PARTIAL / CUPS-Get-Printers: transport failed
 
 == action=jobs
-job|ipp://localhost:631/printers/yuzu_test|1|-|-|pending|2026-09-14T17:27:40Z|1024
-[result_status] OK / FULL
+job|unavailable|linux:cups:connect_failed
+[result_status] CONSTRAINED / PARTIAL / Get-Jobs: transport failed
+
+== action=printer_connections
+printer|unsupported|windows_only
+[result_status] UNAVAILABLE / PARTIAL / printer_connections is Windows only
+[rc] 1
 
 == action=clear_queue
 [not captured] Destructive/Irreversible: mutating action, not executed in a docs capture

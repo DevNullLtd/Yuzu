@@ -91,17 +91,21 @@ flowchart LR
 | Action | Windows | macOS | Linux |
 |---|---|---|---|
 | `config_scan` | ✅ supported · rung 1 · win32_registry | 🟡 constrained · rung 2 · argv(spctl/fdesetup/csrutil/socketfilterfw/systemsetup/defaults) | ✅ supported · rung 3 · popen(iptables/nft/ufw)+procfs |
-| `cve_scan` | ✅ supported · rung 1 · win32_registry | 🟡 constrained · rung 2 · argv(system_profiler) | ✅ supported · rung 3 · popen(dpkg-query/rpm/pacman/apk) |
-| `inventory` | ✅ supported · rung 1 · win32_registry | 🟡 constrained · rung 2 · argv(system_profiler) | ✅ supported · rung 3 · popen(dpkg-query/rpm/pacman/apk) |
-| `scan` | ✅ supported · rung 1 · win32_registry | 🟡 constrained · rung 2 · argv(system_profiler+security-checks) | ✅ supported · rung 3 · popen(pkg-manager+iptables/nft/ufw) |
-| `summary` | ✅ supported · rung 1 · win32_registry | 🟡 constrained · rung 2 · argv(system_profiler+security-checks) | ✅ supported · rung 3 · popen(pkg-manager+iptables/nft/ufw) |
+| `cve_scan` | 🟡 constrained · rung 1 · win32_registry | 🟡 constrained · rung 2 · argv(system_profiler) | ✅ supported · rung 3 · popen(dpkg-query/rpm/pacman/apk) |
+| `inventory` | 🟡 constrained · rung 1 · win32_registry | 🟡 constrained · rung 2 · argv(system_profiler) | ✅ supported · rung 3 · popen(dpkg-query/rpm/pacman/apk) |
+| `scan` | 🟡 constrained · rung 1 · win32_registry | 🟡 constrained · rung 2 · argv(system_profiler+security-checks) | ✅ supported · rung 3 · popen(pkg-manager+iptables/nft/ufw) |
+| `summary` | 🟡 constrained · rung 1 · win32_registry | 🟡 constrained · rung 2 · argv(system_profiler+security-checks) | ✅ supported · rung 3 · popen(pkg-manager+iptables/nft/ufw) |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
 
 - **`config_scan` / macOS** — output parsing unverified on macOS 13-15; unreadable tools report Unknown/UNREADABLE
+- **`cve_scan` / Windows** — per-user installs are read for users whose registry hive is loaded; signed-out profiles are counted and not read
 - **`cve_scan` / macOS** — Homebrew formulae and casks are not scanned
+- **`inventory` / Windows** — per-user installs are read for users whose registry hive is loaded; signed-out profiles are counted and not read
 - **`inventory` / macOS** — Homebrew formulae and casks are not scanned
+- **`scan` / Windows** — per-user installs are read for users whose registry hive is loaded; signed-out profiles are counted and not read
 - **`scan` / macOS** — Homebrew formulae and casks are not scanned
+- **`summary` / Windows** — per-user installs are read for users whose registry hive is loaded; signed-out profiles are counted and not read
 - **`summary` / macOS** — Homebrew formulae and casks are not scanned
 <!-- END GENERATED -->
 
@@ -199,46 +203,32 @@ A Linux config check whose file read fails (EACCES, EIO, ...) emits `UNREADABLE|
 The Linux and Windows samples were captured on 2026-09-06 and 2026-09-07 and carry the current leg hash. The macOS sample was captured on 2026-11-18 as an interactive user (euid 501), not as the root LaunchDaemon.
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM · leg-hash e452c8f620c9
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-12 · elevated administrator session (non-interactive scheduled task) · leg-hash 2a66d9271297
 
 ```
 == action=scan
-CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Microsoft Windows Desktop Runtime - 6.0.11 (x64) 6.0.11.31823 (fixed in KB5004945)
-CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Microsoft Windows Desktop Runtime - 6.0.20 (x86) 6.0.20.32621 (fixed in KB5004945)
-CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Microsoft Windows Desktop Runtime - 8.0.28 (x64) 8.0.28.36119 (fixed in KB5004945)
-CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Microsoft Windows Desktop Runtime - 8.0.28 (x86) 8.0.28.36119 (fixed in KB5004945)
-CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Update for x64-based Windows Systems (KB5001716) 8.94.0.0 (fixed in KB5004945)
-CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Windows 11 Installation Assistant 1.4.19041.5003 (fixed in KB5004945)
-CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Windows PC Health Check 3.6.2204.08001 (fixed in KB5004945)
-CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Windows Subsystem for Linux 2.6.3.0 (fixed in KB5004945)
-CRITICAL|cve|CVE-2021-1675: Print Spooler privilege escalation|Microsoft Windows Desktop Runtime - 6.0.11 (x64) 6.0.11.31823 (fixed in KB5003637)
-CRITICAL|cve|CVE-2021-1675: Print Spooler privilege escalation|Microsoft Windows Desktop Runtime - 6.0.20 (x86) 6.0.20.32621 (fixed in KB5003637)
-CRITICAL|cve|CVE-2021-1675: Print Spooler privilege escalation|Microsoft Windows Desktop Runtime - 8.0.28 (x64) 8.0.28.36119 (fixed in KB5003637)
-CRITICAL|cve|CVE-2021-1675: Print Spooler privilege escalation|Microsoft Windows Desktop Runtime - 8.0.28 (x86) 8.0.28.36119 (fixed in KB5003637)
-… 12 of 24 rows shown
-[result_status] UNDECLARED / UNKNOWN
+CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Windows Subsystem for Linux 192.0.2.109 (fixed in KB5004945)
+CRITICAL|cve|CVE-2021-1675: Print Spooler privilege escalation|Windows Subsystem for Linux 192.0.2.109 (fixed in KB5003637)
+INFO|config|UAC (User Account Control)|Enabled
+CRITICAL|config|SMBv1 Protocol|Enabled - vulnerable to EternalBlue/WannaCry (MS17-010)
+INFO|config|Auto-Logon|Disabled
+INFO|config|Windows Defender Real-Time Protection|Enabled
+INFO|config|Windows Firewall|Domain profile: Enabled
+INFO|config|Windows Firewall|Private profile: Enabled
+INFO|config|Windows Firewall|Public profile: Enabled
+INFO|scan|Coverage|per-user installs of 11 signed-out profile(s) were not read
+[result_status] CONSTRAINED / PARTIAL / windows:vuln_scan:user_hives_signed_out_not_read
 
 == action=cve_scan
-CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Microsoft Windows Desktop Runtime - 6.0.11 (x64) 6.0.11.31823 (fixed in KB5004945)
-CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Microsoft Windows Desktop Runtime - 6.0.20 (x86) 6.0.20.32621 (fixed in KB5004945)
-CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Microsoft Windows Desktop Runtime - 8.0.28 (x64) 8.0.28.36119 (fixed in KB5004945)
-CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Microsoft Windows Desktop Runtime - 8.0.28 (x86) 8.0.28.36119 (fixed in KB5004945)
-CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Update for x64-based Windows Systems (KB5001716) 8.94.0.0 (fixed in KB5004945)
-CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Windows 11 Installation Assistant 1.4.19041.5003 (fixed in KB5004945)
-CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Windows PC Health Check 3.6.2204.08001 (fixed in KB5004945)
-CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Windows Subsystem for Linux 2.6.3.0 (fixed in KB5004945)
-CRITICAL|cve|CVE-2021-1675: Print Spooler privilege escalation|Microsoft Windows Desktop Runtime - 6.0.11 (x64) 6.0.11.31823 (fixed in KB5003637)
-CRITICAL|cve|CVE-2021-1675: Print Spooler privilege escalation|Microsoft Windows Desktop Runtime - 6.0.20 (x86) 6.0.20.32621 (fixed in KB5003637)
-CRITICAL|cve|CVE-2021-1675: Print Spooler privilege escalation|Microsoft Windows Desktop Runtime - 8.0.28 (x64) 8.0.28.36119 (fixed in KB5003637)
-CRITICAL|cve|CVE-2021-1675: Print Spooler privilege escalation|Microsoft Windows Desktop Runtime - 8.0.28 (x86) 8.0.28.36119 (fixed in KB5003637)
-… 12 of 16 rows shown
-[result_status] UNDECLARED / UNKNOWN
+CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Windows Subsystem for Linux 192.0.2.109 (fixed in KB5004945)
+CRITICAL|cve|CVE-2021-1675: Print Spooler privilege escalation|Windows Subsystem for Linux 192.0.2.109 (fixed in KB5003637)
+INFO|scan|Coverage|per-user installs of 11 signed-out profile(s) were not read
+[result_status] CONSTRAINED / PARTIAL / windows:vuln_scan:user_hives_signed_out_not_read
 
 == action=config_scan
 INFO|config|UAC (User Account Control)|Enabled
 CRITICAL|config|SMBv1 Protocol|Enabled - vulnerable to EternalBlue/WannaCry (MS17-010)
 INFO|config|Auto-Logon|Disabled
-INFO|config|RDP Network Level Authentication|Enabled
 INFO|config|Windows Defender Real-Time Protection|Enabled
 INFO|config|Windows Firewall|Domain profile: Enabled
 INFO|config|Windows Firewall|Private profile: Enabled
@@ -246,32 +236,34 @@ INFO|config|Windows Firewall|Public profile: Enabled
 [result_status] UNDECLARED / UNKNOWN
 
 == action=summary
-summary|TOTAL|24 findings (17 issues)
-summary|CRITICAL|17
+summary|TOTAL|9 findings (3 issues)
+summary|CRITICAL|3
 summary|HIGH|0
 summary|MEDIUM|0
 summary|LOW|0
-summary|INFO|7
-[result_status] UNDECLARED / UNKNOWN
+summary|INFO|6
+summary|UNREADABLE|0
+summary|COVERAGE|per-user installs of 11 signed-out profile(s) were not read
+[result_status] CONSTRAINED / PARTIAL / windows:vuln_scan:user_hives_signed_out_not_read
 
 == action=inventory
-7-Zip 26.02 (x64)|26.02
-Age of Empires II: Definitive Edition|
-Application Verifier x64 External Package (DesktopEditions)|10.1.26100.7705
-Application Verifier x64 External Package (OnecoreUAP)|10.1.26100.7705
-Baldur's Gate 3|
-Battle.net|
-CCleaner 7|7.10.1464.1889
-CMake|4.3.3
-Cities: Skylines II|
-Crusader Kings III|
-DayZ|
-Defraggler|2.22
-… 12 of 226 rows shown
-[result_status] UNDECLARED / UNKNOWN
+7-Zip 26.04 (x64 edition)|192.0.2.110
+7-Zip 26.05 (x64)|26.05
+AMD Chipset Software|5.11.14.2053
+AMD DVR64|1.0.2
+AMD GPIO2 Driver|192.0.2.111
+AMD Install Manager|26.20.26316.0352
+AMD Interface Driver|192.0.2.112
+AMD MicroPEP Driver|192.0.2.113
+AMD PSP Driver|192.0.2.114
+AMD Settings|2025.0526.0334.2068
+AMD Software|25.6.1
+AMD WVR64|1.0.2
+… 12 of 163 rows shown
+[result_status] CONSTRAINED / PARTIAL / windows:vuln_scan:user_hives_signed_out_not_read
 ```
 
-**macOS** — captured: macos macOS 27.0.1 arm64 · bare-metal · 2026-11-18 · euid 501 (interactive user) · leg-hash e452c8f620c9
+**macOS** — captured: macos macOS 27.0.1 arm64 · bare-metal · 2026-11-18 · euid 501 (interactive user) · leg-hash 2a66d9271297
 
 ```
 == action=config_scan
@@ -340,7 +332,7 @@ summary|COVERAGE|One or more macOS configuration checks could not be read; each 
 [result_status] CONSTRAINED / PARTIAL / macos:vuln_scan:config_unreadable
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash e452c8f620c9
+**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash 2a66d9271297
 
 ```
 == action=scan

@@ -1,4 +1,4 @@
-captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-12 · elevated administrator session (non-interactive scheduled task) · leg-hash eedc02ab41c8
+captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-12 · elevated administrator session (non-interactive scheduled task) · leg-hash 22f933212437
 == action=printers
 printer|Microsoft Print to PDF|idle|-|1|Microsoft Print To PDF|PORTPROMPT:|0
 [result_status] OK / FULL / 
@@ -9,3 +9,9 @@ job|none
 
 == action=clear_queue
 [not captured] Destructive/Irreversible: mutating action, not executed in a docs capture
+
+== action=printer_connections
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
+[rc] 1
+

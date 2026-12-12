@@ -1,4 +1,4 @@
-captured: linux Ubuntu 26.04 x86_64 (WSL2 VM) · vm · 2026-12-12 · euid 0 (root; lane session in a WSL2 VM; addresses, names and MACs redacted) · leg-hash eedc02ab41c8
+captured: linux Ubuntu 26.04 x86_64 (WSL2 VM) · vm · 2026-12-12 · euid 0 (root; lane session in a WSL2 VM; addresses, names and MACs redacted) · leg-hash 22f933212437
 == action=printers
 printer|unavailable|linux:cups:connect_failed
 [result_status] CONSTRAINED / PARTIAL / CUPS-Get-Printers: transport failed

@@ -1,4 +1,4 @@
-captured: linux Ubuntu 26.04 x86_64 (WSL2 VM) · vm · 2026-12-12 · euid 0 (root; lane session in a WSL2 VM; addresses, names and MACs redacted) · leg-hash a1b69bcf0a2c
+captured: linux Ubuntu 26.04 x86_64 (WSL2 VM) · vm · 2026-12-12 · euid 0 (root; lane session in a WSL2 VM; addresses, names and MACs redacted) · leg-hash 7b82b6fe771d
 == action=adapters
 adapter|eth0|00:00:5e:00:53:01|0|up
 [result_status] UNDECLARED / UNKNOWN / 

@@ -1,4 +1,4 @@
-captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-12 · euid 501 · leg-hash eedc02ab41c8
+captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-12 · euid 501 · leg-hash 22f933212437
 == action=printers
 printer|none
 [result_status] OK / FULL / 
