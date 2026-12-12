@@ -152,9 +152,8 @@ to read it.
 
 An Imprint answer is matches **plus** an explicit verdict: `complete` or `partial`, relative to the
 observation times and coverage generation it states, never to the instantaneous state of the disk. A
-partial answer gives its reasons, with counts where known: hashes pending, files
-unreadable or unstable, directories excluded, volumes unsupported, reconciling, capped or detached, work
-timed out or failed. "Not present" is only ever said within stated complete coverage. A partial answer
+partial answer gives its reasons, with counts where known: hashes pending, files unreadable or unstable,
+directories excluded, volumes unsupported, reconciling, capped or detached, work timed out or failed. "Not present" is only ever said within stated complete coverage. A partial answer
 also states its **remainder** (D13).
 
 Size, where the requester supplies it, is untrusted narrowing information, never a prerequisite: files of
