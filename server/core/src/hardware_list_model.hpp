@@ -186,9 +186,9 @@ struct HardwareListPage {
 
 /// What a `CiDetailFn` caller asks the record composition to read (#7162; it replaced a
 /// `bool with_sections`). `WithSections` reads the v2 per-section statuses and rows in the SAME
-/// snapshot as the record; ONLY the REST record route and the MCP tool `get_hardware_ci` ask for
-/// it. `RecordOnly` (the dashboard fragment, its sync-now poll, the actions lens) leaves
-/// `HardwareCiDetail::ci_sections` NOT READ.
+/// snapshot as the record; the REST record route, the MCP tool `get_hardware_ci` and the dashboard
+/// fragment's overview lens (the page render, not a sync-now poll tick) ask for it. `RecordOnly`
+/// (every other lens, a poll tick, the actions lens) leaves `HardwareCiDetail::ci_sections` NOT READ.
 enum class CiRead : std::uint8_t { RecordOnly, WithSections };
 
 /// The full CI record composition — identity + CI blob + installed software + tags.
@@ -204,8 +204,8 @@ struct HardwareCiDetail {
     /// The v2 per-section statuses and list rows, in registry order, read in the SAME
     /// REPEATABLE READ snapshot as `ci` (`DeviceInventoryStore::get_device_ci_with_sections`; see
     /// `apply_ci_with_sections_read`). THREE states, which the type keeps apart (#7162):
-    ///  - `std::nullopt` = NOT READ: the caller asked for `CiRead::RecordOnly` (the dashboard
-    ///    fragment and the actions lens do), or the record read itself failed so none was made.
+    ///  - `std::nullopt` = NOT READ: the caller asked for `CiRead::RecordOnly` (every lens but
+    ///    the overview, a sync-now poll tick and the actions lens do), or the record read itself failed so none was made.
     ///    This is the default-constructed state.
     ///  - a value holding a vector = READ. An EMPTY vector means "no section stored" (a v1 agent,
     ///    a record that carries none, or no record), never "the device has none".

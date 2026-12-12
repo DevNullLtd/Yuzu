@@ -385,8 +385,13 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             }
         }
 
-        // No sections: the fragment (and its sync-now poll) never renders them.
-        const HardwareCiDetail detail = deps_.ci_detail_fn(id, CiRead::RecordOnly);
+        // Only the overview lens renders the stored sections, so only it reads them (one snapshot
+        // with the record, the same read and verdict as the REST record). A sync-now poll tick reads
+        // the record alone; the sections are read once, when the record proves newer and the page
+        // is rendered. Every other lens stays record-only.
+        const bool overview_lens = lens == "overview" || lens.empty();
+        HardwareCiDetail detail =
+            deps_.ci_detail_fn(id, overview_lens && !await_since ? CiRead::WithSections : CiRead::RecordOnly);
         HwCiAffordances aff = affordances_for(req, id, detail);
         if (lens == "tags")
             aff.can_delete_tags = deps_.scoped_probe_fn && deps_.scoped_probe_fn(req, "Tag", "Delete", id);
@@ -407,7 +412,7 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
 
         if (await_since) {
             bool newer = true;
-            if (lens == "overview" || lens.empty())
+            if (overview_lens)
                 newer = detail.ci.has_value() && detail.ci->has_value() &&
                         (**detail.ci).last_seen > *await_since;
             else if (lens == "software")
@@ -438,6 +443,8 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 send_html(res, render_hardware_sync_pending(id, lens, *await_since, attempt + 1, command_id));
                 return;
             }
+            if (overview_lens)
+                detail = deps_.ci_detail_fn(id, CiRead::WithSections);
         }
 
         if (lens_only) {
