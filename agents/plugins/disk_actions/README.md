@@ -6,7 +6,7 @@
 | **What it does** | Reports physical drive health and the mapping between drives and the logical volumes they back |
 | **Version** | 1.0.0 |
 | **Kind** | Collector · read-only · on-demand |
-| **Platforms** | Windows ✅ · macOS 🟡 constrained · Linux 🟡 planned |
+| **Platforms** | Windows ✅ · macOS 🟡 constrained · Linux ✅ |
 | **Actions** | `partitions` (definition `crossplatform.storage.partitions`) · `smart` (definition `crossplatform.storage.smart`) · `topology` (definition `crossplatform.storage.topology`) · `volumes` (definition `crossplatform.storage.volumes`) |
 | **Security** | securable `Inventory` · operation Read · risk Low · dispatch ReadOnly · approval gate None |
 | **Roles** | execute: endpoint-admin, endpoint-operator · author: content-author |
@@ -90,25 +90,25 @@ On Windows the physical drive comes from the volume's disk extents, so a spanned
 <!-- BEGIN GENERATED: plugin-doc-gen capability -->
 | Action | Windows | macOS | Linux |
 |---|---|---|---|
-| `partitions` | 🟡 constrained · rung 1 · WMI Win32_DiskPartition + Win32_LogicalDiskToPartition + Win32_LogicalDisk (bounded) | 🟡 planned · rung 1 · diskutil list + getmntinfo | 🟡 planned · rung 1 · /proc/self/mountinfo + /sys/block/*/<part> |
+| `partitions` | 🟡 constrained · rung 1 · WMI Win32_DiskPartition + Win32_LogicalDiskToPartition + Win32_LogicalDisk (bounded) | 🟡 planned · rung 1 · diskutil list + getmntinfo | ✅ supported · rung 1 · /proc/self/mountinfo + /sys/class/block/<name>/{dev,size,partition} |
 | `smart` | ✅ supported · rung 1 · IOCTL_STORAGE_QUERY_PROPERTY (StorageDeviceProperty + StorageDeviceSeekPenaltyProperty + StorageDeviceProtocolSpecificProperty, NVMe log page 0x02) | 🟡 constrained · rung 1 · IOKit IOBlockStorageDevice device characteristics | ⛔ unsupported |
-| `topology` | 🟡 planned · rung 1 · no source ruled; stays planned | 🟡 planned · rung 1 · diskutil apfs list | 🟡 planned · rung 1 · /sys/block/dm-*/dm/{name,uuid}, md*/md, slaves |
-| `volumes` | 🟡 constrained · rung 1 · FindFirstVolumeW + IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS + GetVolumePathNamesForVolumeNameW | 🟡 constrained · rung 1 · IOKit IOMedia provider walk + getmntinfo_r_np(3) MNT_NOWAIT | ⛔ unsupported |
+| `topology` | 🟡 planned · rung 1 · no source ruled; stays planned | 🟡 planned · rung 1 · diskutil apfs list | 🟡 constrained · rung 1 · /sys/class/block/dm-*/dm/{name,uuid}, md*/md/{level,uuid}, slaves |
+| `volumes` | 🟡 constrained · rung 1 · FindFirstVolumeW + IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS + GetVolumePathNamesForVolumeNameW | 🟡 constrained · rung 1 · IOKit IOMedia provider walk + getmntinfo_r_np(3) MNT_NOWAIT | ✅ supported · rung 1 · /proc/self/mountinfo + /sys/class/block/<name>/{dev,size,partition,slaves,dm/name} |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
 
 - **`partitions` / Windows** — one row per partition Windows exposes through Win32_DiskPartition, with its drive letters; the 16 MiB Microsoft Reserved partition is not listed by that class, and a volume mounted on a folder rather than a drive letter shows no mount point
 - **`partitions` / macOS** — not read yet: one unsupported status row, macos:planned
-- **`partitions` / Linux** — not read yet: one unsupported status row, linux:planned
+- **`partitions` / Linux** — one row per block device that has a partition number, with its disk, size, the mounted filesystem type and mount points; the partition type is the mounted filesystem or '-' (no partition table is read); the partitions of a loop device are not listed. A source or attribute that cannot be read answers a constrained or unsupported status row, never an empty success
 - **`smart` / Windows** — the device handle is opened with zero access rights, which an unprivileged service account may do; wear and spare figures come from the NVMe SMART/Health log and are therefore reported only for NVMe devices, with SATA and USB drives reporting identity and media type but 'unknown' health
 - **`smart` / macOS** — reports device identity (model, medium type) and whether the device advertises NVMe SMART, but NOT the health attributes themselves: wear, available spare and the critical-warning flag are reachable only through Apple's private IONVMeSMARTUserClient selector interface, which is undocumented and version-fragile, so health reports 'unknown' on this platform rather than a guess
 - **`smart` / Linux** — not implemented in this change: no mechanism could be bound, because every Linux host available for the spike exposed virtualised disks only (WSL2 reports four 'Virtual Disk' SCSI nodes and no /dev/nvme* character devices), and shipping an NVME_IOCTL_ADMIN_CMD path written from documentation but never exercised is exactly how a dead leg reaches production. Binding it needs a Linux host with real storage, or a VM with disk passthrough; neither was reachable when this shipped
 - **`topology` / Windows** — not read yet: one unsupported status row, windows:planned
 - **`topology` / macOS** — not read yet: one unsupported status row, macos:planned
-- **`topology` / Linux** — not read yet: one unsupported status row, linux:planned
+- **`topology` / Linux** — LVM logical volumes and volume groups, md arrays and multipath maps, from sysfs only; constrained because no LVM, md or multipath layout has been captured on real hardware. Other device-mapper targets are not listed, and a physical volume with no active logical volume is not listed (sysfs has no volume-group object)
 - **`volumes` / Windows** — maps volumes to the physical drives backing them; a volume spanning several drives (a spanned or striped dynamic volume) reports every drive it touches, and a volume with no assigned drive letter or mount point reports '-' for mount points rather than being omitted
 - **`volumes` / macOS** — one row per IOMedia object, keyed on that object's BSD name, carrying the physical whole disk that backs it and any mount points it serves; the physical disk is resolved by walking the IOKit provider chain, so a volume inside a synthesized APFS container correctly reports the underlying drive rather than the container; a media object that maps nothing -- a whole disk serving no mount point -- is omitted, because this action carries only the physical-to-logical join and such a row has no join to carry
-- **`volumes` / Linux** — not implemented in this change: the physical-to-logical join is only meaningful alongside a bound smart leg, and the Linux smart leg is deferred with it
+- **`volumes` / Linux** — one row per mounted block device, with the whole disks under it (a partition's disk; the disks under a logical volume or md array, walked through slaves) and every mount point; total_bytes is the raw media size from sysfs. Network mounts, pseudo filesystems, loop-backed image mounts and zfs datasets are not listed, and nothing under a mount point is opened. A source or attribute that cannot be read answers a constrained or unavailable status, never an empty success
 <!-- END GENERATED -->
 
 ## Privileges and prerequisites
@@ -206,24 +206,24 @@ Surfaced as `plugin_result_status` on the command response.
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-04 · NT SERVICE virtual service account (not an administrator) · leg-hash a036c570424f
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-12 · interactive user (elevated) · leg-hash 174ef738ec1d
 
 ```
 == action=smart
-smart|PhysicalDrive0|KINGSTON OM8TAP41024K1-A00|nvme|ssd|ok|0|100|-
+smart|PhysicalDrive0|YMTC PC41Q-1TB-B|nvme|ssd|ok|5|100|-
 [result_status] UNDECLARED / UNKNOWN
 
 == action=volumes
-volume|//?/Volume{f0d50cbb-4686-4831-8413-6819dc7636e6}/|C:/|PhysicalDrive0|NTFS|1021818437632|-
-volume|//?/Volume{65a27b4e-fa40-42ef-9a10-e7a2e3d6ad7e}/|-|PhysicalDrive0|NTFS|1299185664|-
-volume|//?/Volume{b084ef68-3082-4402-9bd7-ec218bbe28a5}/|-|PhysicalDrive0|FAT32|1073741824|-
+volume|//?/Volume{a80e25ce-9c06-43bb-bd6b-727c3c3922e2}/|C:/|PhysicalDrive0|NTFS|1021712531456|-
+volume|//?/Volume{b2d7db63-dbd0-4f29-bf6f-7c804e1a42c3}/|-|PhysicalDrive0|NTFS|1405091840|-
+volume|//?/Volume{2c02618e-7e80-4207-ab5a-9e1ce9ac75ad}/|-|PhysicalDrive0|FAT32|1073741824|-
 [result_status] UNDECLARED / UNKNOWN
 
 == action=partitions
 status|partitions|supported|-
 partition|PhysicalDrive0|Disk #0, Partition #0|1073741824|GPT: System|-|wmi
-partition|PhysicalDrive0|Disk #0, Partition #1|1021818437632|GPT: Basic Data|C:/|wmi
-partition|PhysicalDrive0|Disk #0, Partition #2|1299185664|GPT: Unknown|-|wmi
+partition|PhysicalDrive0|Disk #0, Partition #1|1021712531456|GPT: Basic Data|C:/|wmi
+partition|PhysicalDrive0|Disk #0, Partition #2|1405091840|GPT: Unknown|-|wmi
 [result_status] UNDECLARED / UNKNOWN
 
 == action=topology
@@ -231,28 +231,27 @@ status|topology|unsupported|windows:planned
 [result_status] UNAVAILABLE / UNKNOWN / windows:planned
 ```
 
-**macOS** — captured: macos macOS 27.0.1 arm64 · bare-metal · 2026-11-04 · euid 501 · leg-hash a036c570424f
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-12 · euid 501; per-user temp path component redacted · leg-hash 174ef738ec1d
 
 ```
 == action=smart
-smart|disk0|APPLE SSD AP1024Z|nvme|ssd|unknown|-|-|device advertises SMART; health attributes are not read on macOS (they require Apple's private IONVMeSMARTUserClient interface)
-smart|-|Built In SDXC Reader|unknown|unknown|unknown|-|-|device does not advertise SMART capability
+smart|disk0|APPLE SSD AP0512Z|nvme|ssd|unknown|-|-|device advertises SMART; health attributes are not read on macOS (they require Apple's private IONVMeSMARTUserClient interface)
 smart|disk4|Disk Image|virtual|unknown|unknown|-|-|device does not advertise SMART capability
-[result_status] CONSTRAINED / PARTIAL / macos:iokit:no_bsd_name
+[result_status] CONSTRAINED / PARTIAL / macos:iokit:health_unread
 
 == action=volumes
-volume|disk0s1|-|disk0|-|576716800|-
-volume|disk0s2|-|disk0|-|994610155520|-
+volume|disk0s1|-|disk0|-|524288000|-
+volume|disk0s2|-|disk0|-|494384795648|-
 volume|disk0s3|-|disk0|-|5368664064|-
-volume|disk1|-|disk0|-|576716800|-
-volume|disk3|-|disk0|-|994610155520|-
+volume|disk1|-|disk0|-|524288000|-
+volume|disk3|-|disk0|-|494384795648|-
 volume|disk2|-|disk0|-|5368664064|-
-volume|disk5|-|disk4|-|16000000000000|-
-volume|disk1s1|/System/Volumes/iSCPreboot|disk0|apfs|576716800|-
-volume|disk1s2|/System/Volumes/xarts|disk0|apfs|576716800|-
-volume|disk1s3|/System/Volumes/Hardware|disk0|apfs|576716800|-
-volume|disk1s4|-|disk0|-|576716800|-
+volume|disk1s1|/System/Volumes/iSCPreboot|disk0|apfs|524288000|-
+volume|disk1s2|/System/Volumes/xarts|disk0|apfs|524288000|-
+volume|disk1s3|/System/Volumes/Hardware|disk0|apfs|524288000|-
+volume|disk1s4|-|disk0|-|524288000|-
 volume|disk2s1|-|disk0|-|5368664064|-
+volume|disk2s2|-|disk0|-|5368664064|-
 … 12 of 21 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
@@ -265,7 +264,7 @@ status|topology|unsupported|macos:planned
 [result_status] UNAVAILABLE / UNKNOWN / macos:planned
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · bare-metal · 2026-11-04 · euid 1000 (unprivileged) · leg-hash a036c570424f
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-12 · euid 0; whole-disk filesystems only, so partitions and topology list no rows · leg-hash 174ef738ec1d
 
 ```
 == action=smart
@@ -273,16 +272,17 @@ smart|-|-|unknown|unknown|unsupported|-|-|drive health is not implemented on Lin
 [result_status] UNAVAILABLE / PARTIAL / linux:smart
 
 == action=volumes
-volume|-|-|-|-|-|physical-to-logical volume mapping is not implemented on Linux in this release; it ships with the smart leg it exists to support
-[result_status] UNAVAILABLE / PARTIAL / linux:volumes
+volume|sdb|/usr/src/linux-headers-6.18.58.1-microsoft-standard-WSL2|sdb|ext4|102121472|sysfs
+volume|sdd|/,/mnt/wslg/distro,/tmp,/var/lib/docker|sdd|ext4|1099511627776|sysfs
+[result_status] UNDECLARED / UNKNOWN
 
 == action=partitions
-status|partitions|unsupported|linux:planned
-[result_status] UNAVAILABLE / UNKNOWN / linux:planned
+status|partitions|supported|-
+[result_status] UNDECLARED / UNKNOWN
 
 == action=topology
-status|topology|unsupported|linux:planned
-[result_status] UNAVAILABLE / UNKNOWN / linux:planned
+status|topology|supported|-
+[result_status] UNDECLARED / UNKNOWN
 ```
 <!-- END GENERATED -->
 
