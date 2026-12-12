@@ -3943,7 +3943,7 @@ TEST_CASE("run outcome counter: the closed (outcome, reason) set is reachable-on
                          WorkflowRunOutcome::kAborted})
         tokens.emplace(std::string(workflow_run_outcome_token(o)));
     CHECK(outcomes == tokens);
-    CHECK(series.size() == 39);
+    CHECK(series.size() == 41);
     // Each zero-reach cause the dispatch can note is a `failed` AND an `aborted` reason; `invalid_scope`
     // is not (a workflow names its agents).
     for (const auto cause : {ZeroReachCause::Denied, ZeroReachCause::ContainmentUnreadable,
@@ -3956,7 +3956,8 @@ TEST_CASE("run outcome counter: the closed (outcome, reason) set is reachable-on
         CHECK(seen.count({"failed", std::string(t)}) == 1);
         CHECK(seen.count({"aborted", std::string(t)}) == 1);
     }
-    for (const char* t : {"unclassified", "ambiguous", "secret_not_configured", "secret_unavailable"}) {
+    for (const char* t : {"unclassified", "ambiguous", "secret_not_configured", "secret_unavailable",
+                          "secret_not_utf8"}) {
         INFO(t);
         CHECK(seen.count({"failed", t}) == 1);
         CHECK(seen.count({"aborted", t}) == 1);

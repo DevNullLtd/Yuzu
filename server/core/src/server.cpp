@@ -2153,10 +2153,11 @@ public:
                           "`forbidden` authorization verdict. `POST` and `DELETE "
                           "/api/v1/quarantine` (#6065) are a third emitter: each runs the "
                           "same pre-dispatch check before writing or releasing a record. "
-                          "`secret_not_configured` and `secret_unavailable` (ADR-3011) are a "
-                          "refusal to attach the secret a dispatch named: the reference is not a "
-                          "configured secret, or the secret could not be read (or its evidence "
-                          "row could not be stored).",
+                          "`secret_not_configured`, `secret_unavailable` and `secret_not_utf8` "
+                          "(ADR-3011) are a refusal to attach the secret a dispatch named: the "
+                          "reference is not a configured secret, the secret could not be read (or "
+                          "its evidence row could not be stored), or the stored value is not "
+                          "valid UTF-8.",
                           "counter");
         for (auto reason : yuzu::server::detail::kAllDispatchDenialReasons) {
             metrics_.counter("yuzu_server_dispatch_denied_total",
