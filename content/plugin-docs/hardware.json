@@ -1434,7 +1434,7 @@
     {
       "grant": "`system` reads `/sys/class/dmi/id/product_serial` + `product_uuid` (mode `0400`), and `chassis` and `baseboard` read `chassis_serial` and `board_serial` (also `0400`) and the live SMBIOS table (`0400`) the same way; the packaged systemd unit grants the agent `CAP_DAC_READ_SEARCH` as an ambient capability (in the bounding set beside `CAP_SYS_PTRACE`, `NoNewPrivileges` kept), and the dev/UAT launcher (`scripts/start-UAT.sh --as-user`) grants it ambiently with `setpriv` instead (the install script sets no file capability, WP13/F21) (the capability comment in `do_system`, `hardware_plugin.cpp`). The agent clears its inheritable and ambient sets at start, so an exec'd child such as `dmidecode` does not inherit the capability (the in-process read is deliberate). Without the capability (an operator opt-out of the packaged unit's grant, a dev run not launched through `start-UAT.sh --as-user`, or a manual launch) both fields read back `unknown`. The unit also keeps a root-made copy of the firmware tables under `/var/lib/yuzu-agent/dmi/`; `chassis`, `baseboard`, `memory` and `processors` read its `DMI` file (the start-up snapshot) when the live table is refused, and a snapshot that is a link, not a regular file or over 1 MiB is ignored. Not yet tested on systemd 239 (RHEL 8). `memory`'s `dmidecode` branch typically needs root and fails EPERM unprivileged, silently falling through to the `/proc/meminfo` total (the EPERM-fallback comment in `do_memory`, `hardware_plugin.cpp`).",
       "if_refused": "file read fails, action emits `unknown`",
-      "measured": "2026-11-03, bare-metal, euid 1000 (sample stamp — unprivileged, so the `cap_dac_read_search` gate is exercised: `system` reads `unknown`, while the world-readable DMI `manufacturer`/`model`/`bios` read real values)",
+      "measured": "2026-12-12, vm, euid 65534 with `cap_dac_read_search` as an ambient capability (sample stamp). The VM exposes no DMI, so `system` reads `unknown`, `chassis` and `baseboard` read `unavailable` with `linux:dmi:absent`, and the serial, table and snapshot paths were not exercised; the same seven actions read identically without the capability on that VM. `swap` and `machine_id` read `ok`, and `processors` read a clock of 0 (no `@` figure in the model name and no cpufreq directory on that VM). The `manufacturer`, `model`, `bios`, `disks` and `drivers` blocks were measured 2026-11-03 on bare metal as euid 1000",
       "os": "Linux",
       "runs_as": "agent daemon, default, except `system` needs `cap_dac_read_search` (the `hardware.system` row of `docs/agent-privilege-model.md`)"
     }
@@ -1555,7 +1555,7 @@
           },
           "row_count": 1,
           "rows": [
-            "cpu|0|AMD RYZEN AI MAX+ 395 w/ Radeon 8060S|16|32|2000|-|-"
+            "cpu|0|AMD Ryzen 9 PRO 8945HS w/ Radeon 780M Graphics|8|16|0|-|2"
           ],
           "truncated": false
         },
@@ -1571,7 +1571,7 @@
           },
           "row_count": 1,
           "rows": [
-            "dimm|total|125125|unknown|0|-|-|-"
+            "dimm|total|15993|unknown|0|-|-|-"
           ],
           "truncated": false
         },
@@ -1636,12 +1636,12 @@
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
-            "provenance": "linux:planned",
+            "provenance": "linux:dmi:absent",
             "status": "UNAVAILABLE"
           },
           "row_count": 1,
           "rows": [
-            "status|chassis|unsupported|linux:planned"
+            "status|chassis|unsupported|linux:dmi:absent"
           ],
           "truncated": false
         },
@@ -1652,12 +1652,12 @@
           "rc": 0,
           "result_status": {
             "completeness": "UNKNOWN",
-            "provenance": "linux:planned",
+            "provenance": "linux:dmi:absent",
             "status": "UNAVAILABLE"
           },
           "row_count": 1,
           "rows": [
-            "status|baseboard|unsupported|linux:planned"
+            "status|baseboard|unsupported|linux:dmi:absent"
           ],
           "truncated": false
         },
@@ -1667,13 +1667,14 @@
           "params": "",
           "rc": 0,
           "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "linux:planned",
-            "status": "UNAVAILABLE"
+            "completeness": "FULL",
+            "provenance": "",
+            "status": "OK"
           },
-          "row_count": 1,
+          "row_count": 2,
           "rows": [
-            "status|swap|unsupported|linux:planned"
+            "status|swap|supported|-",
+            "swap|/dev/sda2|8192|145|/proc/swaps"
           ],
           "truncated": false
         },
@@ -1683,13 +1684,14 @@
           "params": "",
           "rc": 0,
           "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "linux:planned",
-            "status": "UNAVAILABLE"
+            "completeness": "FULL",
+            "provenance": "",
+            "status": "OK"
           },
-          "row_count": 1,
+          "row_count": 2,
           "rows": [
-            "status|machine_id|unsupported|linux:planned"
+            "status|machine_id|supported|-",
+            "machine_id|3f8a1c5e9b2d47706ae1d4c0b8e5f2a97c3d6b1e4a8f09d25c7b3e6a1d9f4c82|hmac-sha256-app-v1|/etc/machine-id"
           ],
           "truncated": false
         },
@@ -1715,12 +1717,12 @@
         }
       ],
       "stamp": {
-        "date": "2026-11-03",
-        "host_class": "bare-metal",
-        "leg_hash": "fb22eb119f13",
+        "date": "2026-12-12",
+        "host_class": "vm",
+        "leg_hash": "a314312f6a56",
         "os": "linux",
         "os_version": "Ubuntu 26.04.1 LTS x86_64",
-        "privilege": "euid 1000; the drivers_inventory block was captured 2026-11-04 on a vm as euid 0"
+        "privilege": "euid 65534 with CAP_DAC_READ_SEARCH (ambient); the system, chassis, baseboard, swap, machine_id, processors and memory blocks were captured on this VM, which exposes no DMI (so chassis and baseboard read linux:dmi:absent and the serial and table paths were not exercised); the manufacturer, model, bios, disks and drivers blocks were captured 2026-11-03 on bare metal as euid 1000; the drivers_inventory block was captured 2026-11-04 on a vm as euid 0; the machine-id hash and the swap device name are synthetic values"
       }
     },
     "macos": {
@@ -2349,7 +2351,7 @@
   "where_the_data_goes": [
     "**Instruction result, plus a daily-sync consumer for eleven of the thirteen actions.** Rows travel over the agent's mTLS gRPC channel as the command response and land in the ResponseStore, queryable at `/api/responses/{id}`. The `device_ci` daily-sync source (ADR-0016) additionally invokes `manufacturer`, `model`, `system`, `bios`, `processors`, `memory`, `disks`, `chassis`, `baseboard`, `machine_id` and `swap` in-process via `LocalDispatcher` and folds their output into its canonical CI record (`agents/core/src/sync_source_device_ci.hpp`), which the server reconstructs field-for-field (`server/core/src/device_ci_ingestion.cpp`). The four newest actions (`chassis`, `baseboard`, `swap`, `machine_id`) are optional sections of that record: each contributes its own status, the planned one included, and a failure in one never stops the report. `drivers` and `drivers_inventory` are not part of the record. `drivers_inventory` is its own section of the `installed_software` daily-sync source (ADR-0016, kind `driver`): the agent invokes it in-process (120 s limit) and reports each driver as a software row, ecosystem `windows` on Windows and `kernel_module` on Linux (macOS is `not_collected`). On Linux the fixed provider `kernel` is not carried as a publisher, so a module reads `via:kernel_module`. the `device.hardware.system` description in `content/definitions/hardware.yaml` documents this for the `system` action specifically.",
     "**Not consumed by** Echo, DEX, or metrics. `manufacturer`/`model`/`bios`/`processors`/`memory`/`disks` gather on a 3600s TTL; `drivers` and `system` on an 86400s TTL (`content/definitions/hardware.yaml`); nothing polls continuously.",
-    "**Sensitivity.** `system` rows carry the hardware serial number and SMBIOS/firmware UUID — direct, stable device identifiers; on Windows and Linux `chassis`, `baseboard` and `memory` rows now also carry the chassis, board and per-DIMM serial numbers and the asset tag, and `machine_id` carries a stable hash of the OS machine identifier. These identify a device, not a person: by owner ruling (2026-10-30) serial numbers and asset tags are device identifiers, not personal data, and the `machine_id` hash is an HMAC under a fixed public label, so anyone who already holds the raw identifier can recompute it. That ruling covered serial numbers and asset tags, not the hash: the `machine_id` hash is a permanent pseudonym for the device that links to any other data set holding the same `MachineGuid` or `/etc/machine-id` (which any local user can read and other software collects), so treat it as a stable device identifier in a privacy review; `manufacturer`/`model`/`bios`/`disks` name the specific hardware but not a person; `drivers` and `drivers_inventory` rows name installed driver software (`name`/`provider`, plus `signer`, INF name and hardware id on `drivers_inventory`) — a software inventory by another route. No row carries a username or account name.",
+    "**Sensitivity.** `system` rows carry the hardware serial number and SMBIOS/firmware UUID — direct, stable device identifiers; on Windows and Linux `chassis`, `baseboard` and `memory` rows carry the chassis, board and per-DIMM serial numbers and the asset tag, and `machine_id` carries a stable hash of the OS machine identifier. These identify a device, not a person: by owner ruling (2026-10-30) serial numbers and asset tags are device identifiers, not personal data, and the `machine_id` hash is an HMAC under a fixed public label, so anyone who already holds the raw identifier can recompute it. That ruling covered serial numbers and asset tags, not the hash: the `machine_id` hash is a permanent pseudonym for the device that links to any other data set holding the same `MachineGuid` or `/etc/machine-id` (which any local user can read and other software collects), so treat it as a stable device identifier in a privacy review; `manufacturer`/`model`/`bios`/`disks` name the specific hardware but not a person; `drivers` and `drivers_inventory` rows name installed driver software (`name`/`provider`, plus `signer`, INF name and hardware id on `drivers_inventory`) — a software inventory by another route. No row carries a username or account name.",
     "**Siblings:** `device_identity` (domain/OU join state, same Wave 3 native-acquisition migration), `disk_actions` (SMART health and volume-to-drive mapping — `hardware.disks` reports the drive inventory, `disk_actions` reports its health and logical mounts).",
     "**MCP / REST.** Discover: `discover_plugins` (summary) → `yuzu://plugin-docs` (this page as data) → `discover_instructions` / `get_definition(\"device.hardware.system\")`. Run: `execute_instruction {definition_id, parameters}`. Read: `/api/responses/{id}`."
   ]
