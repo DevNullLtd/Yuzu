@@ -141,11 +141,11 @@ WindowsFacts read_windows_facts() {
     out.profiles.at_cap = listing.records.size() >= yuzu::win::kMaxProfiles;
     out.profiles.truncated = listing.truncated;
     out.profiles.record_failures = listing.record_failures.size();
-    const cd::FileLeg leg = cd::make_win_file_leg({});
+    const fsw::DriveClassTest drive_class = fsw::live_drive_class;
     for (const auto& rec : listing.records) {
         ProfileFact fact{rec.sid, rec.profile_image_path, rec.profile_image_path_unreadable, ProfileRoot::unknown};
-        if (!rec.profile_image_path.empty())
-            fact.root = profile_root_of(leg.root_state(fsw::walk_path_from_native(rec.profile_image_path)));
+        if (!rec.profile_image_path.empty()) // the root state of the directory: one no-reparse open, nothing listed
+            fact.root = profile_root_of(root_state_of(fsw::walk_path_from_native(rec.profile_image_path), drive_class));
         out.profiles.records.push_back(std::move(fact));
     }
     return out;
