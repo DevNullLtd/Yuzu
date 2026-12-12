@@ -41,7 +41,7 @@ flowchart LR
 | What it covers | Applications winget can match to one of its sources | Apple's own software-update list; no third-party, Homebrew or other app query is made | OS packages known to the host's apt or yum/dnf; no snap, flatpak or language-package query |
 | Where it works | In each signed-in user's session through the user-session bridge; winget is installed per user, and that launcher does not exist for LocalSystem (the built-in all-powerful Windows service account), so nobody signed in answers `not_reachable` | Measured as an ordinary user; nothing in the plugin needs more | Measured as root in a container; the plugin uses no `sudo` |
 | Row shape | name, current version, available version | Apple's update label, with `-` for both versions | apt: name, current, available. yum or dnf: name, `-`, available |
-| `installed_count` counts | Subkeys of the 64-bit `Uninstall` registry key (captured: 124) | Installer receipts listed by `pkgutil --pkgs` (captured: 68) | Installed packages from `dpkg-query` (including held ones), else lines of `rpm -qa` (captured: 206) |
+| `installed_count` counts | Subkeys of the 64-bit `Uninstall` registry key (captured: 65) | Installer receipts listed by `pkgutil --pkgs` (captured: 68) | Installed packages from `dpkg-query` (including held ones), else lines of `rpm -qa` (captured: 206) |
 
 | Question | Use | Answer and limits |
 |---|---|---|
@@ -80,19 +80,19 @@ apt is the only source consulted on a Debian-family host that runs it cleanly, s
 | Action | Windows | macOS | Linux |
 |---|---|---|---|
 | `installed_count` | ✅ supported · rung 1 · native Reg*W subkey count of the Uninstall key | ✅ supported · rung 2 · pkgutil --pkgs via bounded argv runner | ✅ supported · rung 2 · dpkg-query/rpm via bounded argv runner |
-| `list_upgradable` | 🟡 constrained · rung 2 · winget via bounded argv runner | ✅ supported · rung 2 · softwareupdate -l via bounded argv runner | ✅ supported · rung 2 · apt/yum check-update via bounded argv runner |
+| `list_upgradable` | ✅ supported · rung 2 · user_session_bridge+winget via bounded argv runner | ✅ supported · rung 2 · softwareupdate -l via bounded argv runner | ✅ supported · rung 2 · apt/yum check-update via bounded argv runner |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
 
 - **`installed_count` / Windows** — reads only the default (64-bit) registry view, matching the powershell payload it replaced; 32-bit applications registered under WOW6432Node are not counted
-- **`list_upgradable` / Windows** — winget is a PER-USER App Execution Alias under %LOCALAPPDATA%; under the shipped LocalSystem service account that path does not exist, so this leg resolves only when the agent runs in a user-session context. An unresolvable winget reports UNAVAILABLE, never a clean empty result
+- **`list_upgradable` / Windows** — runs in each signed-in user's session; not_reachable when nobody is signed in; rows are that user's winget view. An unresolvable winget reports UNAVAILABLE, never a clean empty result
 <!-- END GENERATED -->
 
 ## Privileges and prerequisites
 
 | OS | Runs as | Extra grant needed | Measured | If the read is refused |
 |---|---|---|---|---|
-| Windows | Agent service account: LocalSystem today, not yet the intended virtual service account (`docs/agent-privilege-model.md`); no row for this plugin there | `installed_count` reads `HKLM\...\Uninstall` natively and needs nothing extra. `list_upgradable` runs in the signed-in user's session, where `%LOCALAPPDATA%` is that user's: it needs the installer-registered task `YuzuSessionHelper` and `yuzu-session-helper.exe` beside the agent, and winget installed for that user (a per-user launcher stub, a Windows "App Execution Alias", that does not exist for LocalSystem). No privilege is added to the agent | 2026-09-07 on bare metal as `SYSTEM`: `installed_count` returned 124. The signed-in-user `list_upgradable` figures are recorded in the pull request that put it on the bridge | `list_upgradable`: `status\|not_reachable` when nobody is signed in or the task or helper is absent; `UNAVAILABLE` / partial with `subprocess_runner:spawn_error`, `software_actions:localappdata_unset` or `software_actions:no_time_left`. `installed_count`: `UNAVAILABLE` / partial with `software_actions:registry_query_failed` |
+| Windows | Agent service account: LocalSystem today, not yet the intended virtual service account (`docs/agent-privilege-model.md`); no row for this plugin there | `installed_count` reads `HKLM\...\Uninstall` natively and needs nothing extra. `list_upgradable` runs in the signed-in user's session, where `%LOCALAPPDATA%` is that user's: it needs the installer-registered task `YuzuSessionHelper` and `yuzu-session-helper.exe` beside the agent, and winget installed for that user (a per-user launcher stub, a Windows "App Execution Alias", that does not exist for LocalSystem). No privilege is added to the agent | 2026-12-12 on bare metal in an elevated administrator session: `installed_count` returned 65. The signed-in-user `list_upgradable` figures are recorded in the pull request that put it on the bridge | `list_upgradable`: `status\|not_reachable` when nobody is signed in or the task or helper is absent; `UNAVAILABLE` / partial with `subprocess_runner:spawn_error`, `software_actions:localappdata_unset` or `software_actions:no_time_left`. `installed_count`: `UNAVAILABLE` / partial with `software_actions:registry_query_failed` |
 | macOS | Agent daemon as root: the shipped LaunchDaemon has no `UserName` key (`docs/agent-privilege-model.md`). The plugin does not drop privilege | None: `softwareupdate -l` and `pkgutil --pkgs` ran for an ordinary user | 2026-09-07 on macOS 26.6.2 as an ordinary non-root user, below the production identity | `UNAVAILABLE` / partial with `software_actions:softwareupdate_not_present` or `software_actions:softwareupdate_failed`; `installed_count`: `software_actions:pkgutil_not_present` or `software_actions:pkgutil_query_failed` |
 | Linux | Agent daemon, dedicated unprivileged account (`yuzu-agent` on the packaged unit), never root by design (`docs/agent-privilege-model.md`) | None in the plugin: it uses no `sudo`. `apt list --upgradable`, `dpkg-query` and `rpm -qa` are local reads. `yum` or `dnf check-update` can contact repositories, and whether an unprivileged account may refresh their metadata is the tool's own behaviour, not measured here | 2026-09-06 in a container as root (`euid 0`), a more privileged identity than production | `list_upgradable`: `UNAVAILABLE` / partial with `software_actions:no_supported_package_manager`, `software_actions:apt_list_upgradable_failed` or `software_actions:yum_check_update_failed`; `installed_count`: `software_actions:dpkg_query_failed`, `software_actions:rpm_query_failed` or `software_actions:no_supported_package_manager` |
 
@@ -103,7 +103,9 @@ Subprocesses, all run as a plain argument list through the agent's subprocess ru
 ### Inputs
 
 <!-- BEGIN GENERATED: plugin-doc-gen inputs -->
-Neither action takes parameters.
+| Definition | Parameter | Type | Required | Default | Constraints | Description |
+|---|---|---|---|---|---|---|
+| `device.software_actions.list_upgradable` | `session_user` | string | no | - | - | Windows only: reach only the signed-in account with this name, as the device names it (usually DOMAIN\name), compared without regard to ASCII case. Omit to reach every active session. An account that is not signed in is answered status\|not_reachable. Ignored on Linux and macOS. |
 <!-- END GENERATED -->
 
 ### Outputs
@@ -117,10 +119,13 @@ Pipe-delimited rows, one literal-discriminator field followed by the action's ow
 |---|---|---|---|---|---|
 | `count` | int32 | - | Windows, Linux, macOS | `124` | Non-negative count of installed packages or applications; the line is omitted entirely (never emitted as 0) when the underlying query failed. Values: non-negative integer. |
 
-**`device.software_actions.list_upgradable` — `package_name|current_version|available_version`**
+**`device.software_actions.list_upgradable` — `user|session|status|package_name|current_version|available_version`**
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
+| `user` | string | - | Windows | `CORP\alice` | Windows: the account of each session the call reached, one user row per session, written by the agent and never by the plugin; the session row after it names the session and the rows after that are that session's answer. Values: account name (usually DOMAIN\name). |
+| `session` | int64 | - | Windows | `2` | Windows: the id of the session named by the user row before it. Values: integer. |
+| `status` | string | - | Windows | `not_reachable` | Windows: written by the agent instead of upgradable rows when a session's list could not be read: not_reachable (nobody signed in, or the installer task or helper is absent), busy (four calls already run on that helper, try again later), timeout (the call was sent and its time ran out), or error\|<text> (the call was not made, for example more than 32 sessions are active). A winget failure inside a reached session writes no status row: it sets only the typed result status (for example software_actions:winget_failed or software_actions:no_time_left). Values: not_reachable, busy, timeout, error\|<text>. |
 | `package_name` | string | - | Windows, Linux, macOS | `none` | The package or application name; the literal 'none' on the clean-scan sentinel row when nothing is upgradable. Values: free text, or the literal `none`. |
 | `current_version` | string | - | Windows, Linux, macOS | `System is up to date` | The currently installed version, or '-' when not read; on the up-to-date sentinel row this field carries the literal sentence 'System is up to date' instead of a version. Values: free text, or `-`, or the literal `System is up to date`. |
 | `available_version` | string | - | Windows, Linux, macOS | `-` | The version available to upgrade to, or '-' when not applicable or not read. Values: free text, or `-`. |
@@ -157,19 +162,20 @@ A clean read sets no result status (the agent records `UNDECLARED` / `UNKNOWN`, 
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM · leg-hash c95c61957b6f
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-12 · elevated administrator session (non-interactive scheduled task) · leg-hash d43b5c76faa2
 
 ```
 == action=list_upgradable
-[result_status] UNAVAILABLE / PARTIAL / subprocess_runner:spawn_error
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
 [rc] 1
 
 == action=installed_count
-count|124
+count|65
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith) · leg-hash c95c61957b6f
+**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith) · leg-hash d43b5c76faa2
 
 ```
 == action=list_upgradable
@@ -181,7 +187,7 @@ count|68
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash c95c61957b6f
+**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash d43b5c76faa2
 
 ```
 == action=list_upgradable
