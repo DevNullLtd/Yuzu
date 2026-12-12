@@ -57,6 +57,9 @@ static_assert(sh::kMachineArm64 == IMAGE_FILE_MACHINE_ARM64);
 static_assert(sh::kWinAccessDenied == ERROR_ACCESS_DENIED);
 static_assert(sh::kWinInvalidParameter == ERROR_INVALID_PARAMETER);
 static_assert(sh::kWinInvalidData == ERROR_INVALID_DATA);
+#if defined(NTDDI_WIN10_CO) && NTDDI_VERSION >= NTDDI_WIN10_CO && !defined(__MINGW32__)
+static_assert(sh::kProcessMachineTypeInfo == ProcessMachineTypeInfo);
+#endif
 
 using KernelHandle = detail::ScopedWinHandle<&detail::close_handle_>;
 
@@ -125,6 +128,28 @@ sh::WinHandleFacts read_handle_facts(std::uint32_t pid) {
     } else {
         facts.process_machine = process_machine;
         facts.native_machine = native_machine;
+        // A process that is not WoW64 on a host that is neither x64 nor x86 (ARM64) is native or an
+        // emulated x64 one: ask which. No entry point or a failed call leaves machine_info 0, which
+        // reads unknown; an x64 host makes no extra call.
+        if (process_machine == sh::kMachineUnknown && native_machine != sh::kMachineAmd64 &&
+            native_machine != sh::kMachineI386) {
+            using GetProcessInformationFn =
+                BOOL(WINAPI*)(HANDLE, PROCESS_INFORMATION_CLASS, LPVOID, DWORD);
+            static const GetProcessInformationFn get_process_information =
+                []() -> GetProcessInformationFn {
+                const HMODULE kernel32 = ::GetModuleHandleW(L"kernel32.dll");
+                return kernel32 ? reinterpret_cast<GetProcessInformationFn>(
+                                      ::GetProcAddress(kernel32, "GetProcessInformation"))
+                                : nullptr;
+            }();
+            sh::WinProcessMachineInfo info;
+            if (get_process_information &&
+                get_process_information(process.get(),
+                                        static_cast<PROCESS_INFORMATION_CLASS>(
+                                            sh::kProcessMachineTypeInfo),
+                                        &info, sizeof info))
+                facts.machine_info = info.process_machine;
+        }
     }
     return facts;
 }
