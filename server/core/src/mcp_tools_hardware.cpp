@@ -722,7 +722,7 @@ constexpr ToolRecord kToolRecords[] = {
      "give identity. Today chassis, baseboard, machine_id and swap are read only by Windows "
      "agents, partition by Windows and Linux agents and topology by Linux agents only: on every "
      "other OS those sections read status unavailable with reason <os>:planned; "
-     "volume has rows on Linux and macOS today. For software across many "
+     "volume has rows on Windows, Linux and macOS. For software across many "
      "devices use query_installed_software instead. The CI blob and software are the last daily-sync "
      "snapshot; identity, online state and agent version are current. Read-only. "
      "identity_state and ci_state are each found, absent or degraded: absent means the store "
