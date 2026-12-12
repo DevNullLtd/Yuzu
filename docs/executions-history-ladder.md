@@ -386,9 +386,10 @@ such a command as a source), and bundle collation applies the caller's own decis
 The file search job tick, which has no request, resolves the job creator's authority with
 `resolve_forensics_visible_stored`, reads each `file_search` slice's rows through
 `ResponseTierFilter::exclude` with that answer, and copies the match rows to
-`file_search_job_store.job_match`. Its one reader is `GET /api/v1/file-search/jobs/{id}/results`
-(`FileSearchJobRunner::results`), which serves a page only to a global `Forensics:Read` grant and
-writes one `response.forensics.read` row (`surface=rest`) for it.
+`file_search_job_store.job_match`. Its one reader is `FileSearchJobRunner::results`, served by
+`GET /api/v1/file-search/jobs/{id}/results` and the MCP tool `get_file_search_job_results`, which
+serves a page only to a global `Forensics:Read` grant and writes one `response.forensics.read` row
+(`surface=rest` or `surface=mcp`) for it.
 `tests/test_forensics_tier_wiring_lexical.py` pins that `server.cpp`
 wires the plugin set and the resolver into each of these.
 

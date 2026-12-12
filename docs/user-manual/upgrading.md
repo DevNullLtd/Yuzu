@@ -2299,9 +2299,9 @@ What an operator should know:
   row says so (`reason=invalid_definition_id`), while a valid id of the second kind has the same `target_id`,
   `definition=` and `reason` as the legitimate folded name. A client that sends ids exactly as `GET /api/v1/definitions`
   lists them is unaffected.
-- **Supervised MCP tokens.** `cancel_execution` is exempt from the supervised-tier approval ticket (it only
-  updates the tracker record), the one tool on a closed exempt list; the REST route still refuses a
-  supervised-tier token. `record_execution_rerun` and `execute_instruction_definition` need a ticket as any
+- **Supervised MCP tokens.** `cancel_execution` (it only updates the tracker record), `create_file_search_job`
+  and `cancel_file_search_job` are exempt from the supervised-tier approval ticket, the three tools on a closed
+  exempt list; the `cancel_execution` REST route still refuses a supervised-tier token. `record_execution_rerun` and `execute_instruction_definition` need a ticket as any
   other `Execution:Execute` write does. A definition whose own `approval_mode` is not `auto` still cannot be
   run through the execute routes or tools: its approval can be recorded but nothing redeems it (#6064).
 - **Pending-approval cap.** `POST /api/v1/instructions/{id}/execute` refuses a principal that already holds about

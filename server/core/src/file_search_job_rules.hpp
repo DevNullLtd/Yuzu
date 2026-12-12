@@ -86,8 +86,9 @@ inline constexpr std::size_t kMaxAnswerBytes = 16u * 1024 * 1024;
 inline constexpr std::size_t kMaxMatchRowBytes = 192u * 1024;
 
 /// The results reader's page: entries (a match row, or a device with no match row) served by default
-/// and at most, and the bytes of one response page. The 4 MiB cap bounds the stored row bytes in the
-/// store's one statement (memory) and the whole serialized response body in the runner (wire).
+/// and at most, and the bytes of one response page. A surface's byte budget (`kResultsPageBytes` for
+/// REST, `kMcpResultsPageBytes` for MCP) bounds the stored row bytes in the store's one statement
+/// (memory) and the serialized page in the runner (wire).
 inline constexpr int kResultsDefaultRows = 200;
 inline constexpr int kResultsMaxRows = 1000;
 inline constexpr std::size_t kResultsPageBytes = 4u * 1024 * 1024;
@@ -104,16 +105,31 @@ static_assert(kResultsDefaultRows >= 1 && kResultsDefaultRows <= kResultsMaxRows
               "the default page is inside the allowed range");
 static_assert(kMaxMatchRowBytes < kResultsPageBytes,
               "the one entry a page always holds fits the page's byte cap");
-// One longest entry always fits a page with its envelope. A byte or character of text is at worst
+// One longest entry always fits a REST page with its envelope. A byte or character of text is at worst
 // six bytes on the wire (a control character's JSON escape); the row is capped by the table's CHECK
 // (kMaxMatchRowBytes), the agent id by the longest id the server accepts (256 bytes), the reason by
 // the SQL cut, the state by its CHECK (`in_flight` is the longest value) and the coverage is written only as `complete`,
 // `partial` or empty. A row's comma is one more byte, and the job id (at most 128 bytes) is
 // subtracted by `results_fit`.
-static_assert(6 * (kMaxMatchRowBytes + 256 + std::size_t{kResultsReasonChars} + 9 + 8) + 1 +
-                      kResultsDeviceFixedBytes + kResultsEnvelopeBytes + 6 * 128 <=
-                  kResultsPageBytes,
+inline constexpr std::size_t kResultsLongestEntryBytes =
+    6 * (kMaxMatchRowBytes + 256 + std::size_t{kResultsReasonChars} + 9 + 8) + 1 +
+    kResultsDeviceFixedBytes + kResultsEnvelopeBytes + 6 * 128;
+static_assert(kResultsLongestEntryBytes <= kResultsPageBytes,
               "one longest entry plus the envelope fits a results page");
+
+/// The byte budget of an MCP results page. A page is cut to it, and a page always holds its first
+/// entry, which may be larger.
+inline constexpr std::size_t kMcpResultsPageBytes = 1u * 1024 * 1024;
+/// The most bytes one MCP results answer holds, besides the request id the caller chose. A page
+/// payload is at most the larger of the budget and one longest entry (about 1.13 MiB when a row of
+/// kMaxMatchRowBytes is all control bytes: over the budget, and served alone). `structuredContent`
+/// carries the payload once. The text copy is a JSON string of a compact dump, which holds no raw
+/// control byte, so only its quotes and backslashes grow (`detail::json_escape`, mcp_jsonrpc.hpp):
+/// at most twice the payload. The last 8 KiB is the envelope around both.
+inline constexpr std::size_t kMcpResultsAnswerMaxBytes =
+    3 * std::max(kMcpResultsPageBytes, kResultsLongestEntryBytes) + 8u * 1024;
+static_assert(kMcpResultsAnswerMaxBytes <= kResultsPageBytes,
+              "an MCP results answer is never larger than a REST results page");
 
 /// True once a tick that began at `started_ms` has spent its budget at `now_ms` (the same monotonic
 /// clock for both; zero is a valid reading).
@@ -266,6 +282,15 @@ enum class SpecDecision { ok, invalid_root, invalid_pattern, invalid_kinds };
 
 /// The definition id every file search job approval carries (a ticket's `definition_id`).
 inline constexpr std::string_view kApprovalDefinitionId = "file_search_job.create";
+/// A job id as a caller may name one: 1 to 128 of `A-Z a-z 0-9 _ -`, the path segment the REST
+/// routes accept.
+[[nodiscard]] constexpr bool is_valid_job_id(std::string_view id) noexcept {
+    return !id.empty() && id.size() <= 128 && std::ranges::all_of(id, [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '_' || c == '-';
+    });
+}
+
 /// The longest approval id `create` accepts.
 inline constexpr std::size_t kMaxApprovalIdBytes = 128;
 
