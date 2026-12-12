@@ -6391,6 +6391,8 @@ and served. A replacement of the same size or smaller is accepted. The limit bou
 accepted data only (rows stored before it are kept), and one agent only: eight agents at the
 limit reach the 8 MiB read budget.
 
+A refused entry also changes what inventory queries see: `evaluate` and a result set created from an inventory query judge that device on the previously stored row, or as having no data from that source, and nothing in the answer says so.
+
 **Find the agent.** `yuzu_inventory_ingest_dropped_total{reason="quota"}` counts refusals, and
 the `YuzuInventoryReportEntriesRefused` alert fires on one. A write that waited more than 250 ms
 for the agent's quota lock is counted `query_error` instead. The server log carries
@@ -6455,6 +6457,8 @@ DELETE FROM inventory_store.inventory_data
 WHERE agent_id = convert_from(decode('<agent_hex>', 'hex'), 'UTF8')
   AND plugin = convert_from(decode('<source_hex>', 'hex'), 'UTF8');
 ```
+
+This SQL is unsupported and not audited, so record it in the change ticket.
 
 The server acknowledges a report whose entry it refused or whose row you later delete, so an
 agent using the built-in sync scheduler sends that source in full again only when its content
