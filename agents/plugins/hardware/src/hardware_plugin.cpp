@@ -419,15 +419,12 @@ int do_processors(yuzu::CommandContext& ctx, [[maybe_unused]] std::string_view d
 #ifdef __linux__
     // The pure parser groups /proc/cpuinfo by physical id and reads the nominal clock (never the live
     // "cpu MHz" sample: #6863); the two cpufreq attributes it may use come through read_file_fn.
-    std::ifstream cpuinfo("/proc/cpuinfo");
-    const std::string cpuinfo_text =
-        cpuinfo ? std::string((std::istreambuf_iterator<char>(cpuinfo)), std::istreambuf_iterator<char>())
-                : std::string{};
     const auto read_file_fn = [](const std::string& path) -> std::string {
         std::ifstream f(path, std::ios::binary);
         return f ? std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>())
                  : std::string{};
     };
+    const std::string cpuinfo_text = read_file_fn("/proc/cpuinfo");
     // The socket designation comes from the SMBIOS type 4 structures, paired by ordinal with the
     // packages; socket_designations answers {} (every socket "-") when the two lists do not agree.
     std::vector<std::string> sockets;
