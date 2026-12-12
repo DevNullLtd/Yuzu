@@ -53,6 +53,7 @@
 #include <httplib.h>
 #include <libpq-fe.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -852,6 +853,49 @@ TEST_CASE("OpenAPI spec declares ExecutionSseEvent and A4ErrorEnvelope schemas",
             std::string::npos);
     REQUIRE(compact.find(R"("$ref":"#/components/schemas/A4ErrorEnvelope")") !=
             std::string::npos);
+}
+
+TEST_CASE("OpenAPI spec describes the stream-closed final frame (#7815)",
+          "[pg][events][discovery][a2]") {
+    RestEventsHarness h;
+    auto res = h.sink.Get("/api/v1/openapi.json");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto doc = nlohmann::json::parse(res->body);
+    const auto& schemas = doc.at("components").at("schemas");
+
+    // The envelope is one of ExecutionSseEvent's alternatives and is mapped by its discriminator.
+    const auto& sse = schemas.at("ExecutionSseEvent");
+    bool in_one_of = false;
+    for (const auto& alt : sse.at("oneOf"))
+        in_one_of = in_one_of || alt.value("$ref", "") == "#/components/schemas/ExecutionStreamClosedEvent";
+    CHECK(in_one_of);
+    CHECK(sse.at("discriminator").at("mapping").at("stream-closed") ==
+          "#/components/schemas/ExecutionStreamClosedEvent");
+
+    // Its fields and closed reason set match the frame the server writes (build_close_frame in
+    // stream_authority_api.cpp; close_reason_text in stream_revalidate.cpp).
+    const auto& frame = schemas.at("ExecutionStreamClosedEvent");
+    CHECK(frame.at("properties").at("type").at("enum") == nlohmann::json::array({"stream-closed"}));
+    CHECK(frame.at("properties").at("reason").at("enum") ==
+          nlohmann::json::array(
+              {"credential_revoked", "authority_changed", "auth_unavailable", "lifetime_expired"}));
+    for (const char* field :
+         {"type", "reason", "retry_after_ms", "correlation_id", "execution_id"}) {
+        INFO(field);
+        CHECK(frame.at("properties").contains(field));
+        CHECK(std::find(frame.at("required").begin(), frame.at("required").end(), field) !=
+              frame.at("required").end());
+    }
+    const auto desc = frame.at("description").get<std::string>();
+    CHECK(desc.find("NO `id:` line") != std::string::npos);
+    CHECK(desc.find("`retry:`") != std::string::npos);
+
+    // The path entry tells a client the stream is bounded and what the last frame is.
+    const auto path_desc =
+        doc.at("paths").at("/events").at("get").at("description").get<std::string>();
+    CHECK(path_desc.find("`stream-closed`") != std::string::npos);
+    CHECK(path_desc.find("30 minutes") != std::string::npos);
 }
 
 // ── A4 envelope retry_after_ms overload ─────────────────────────────────────
