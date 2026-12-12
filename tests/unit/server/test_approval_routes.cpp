@@ -405,7 +405,10 @@ TEST_CASE("approval_routes: list/pending-count/approve round-trip over HTTP, wit
     REQUIRE(h.events.size() == 1);
     CHECK(h.events[0].event_type == "approval.approved");
     CHECK(h.events[0].attrs["reviewer"] == "reviewer1");
-    CHECK(h.events[0].payload_data["approval_id"] == id);
+    // #4654 R9: no approval id anywhere in the analytics event.
+    CHECK_FALSE(h.events[0].attrs.contains("approval_id"));
+    CHECK_FALSE(h.events[0].payload_data.contains("approval_id"));
+    CHECK(h.events[0].payload_data.empty());
 
     // pending/count drops back to zero.
     auto count_after = h.sink.Get("/api/approvals/pending/count");
@@ -448,8 +451,13 @@ TEST_CASE("approval_routes: reject round-trip over HTTP, with the real audit row
     REQUIRE(h.events.size() == 1);
     CHECK(h.events[0].event_type == "approval.rejected");
     CHECK(h.events[0].attrs["reviewer"] == "reviewer1");
-    CHECK(h.events[0].attrs["comment"] == "nope");
-    CHECK(h.events[0].payload_data["approval_id"] == id);
+    // #4654 R9: neither the review comment nor the approval id reaches analytics.
+    CHECK_FALSE(h.events[0].attrs.contains("comment"));
+    CHECK_FALSE(h.events[0].attrs.contains("approval_id"));
+    CHECK_FALSE(h.events[0].payload_data.contains("approval_id"));
+    CHECK(h.events[0].payload_data.empty());
+    CHECK(h.events[0].attrs.dump().find("nope") == std::string::npos);
+    CHECK(h.events[0].payload_data.dump().find("nope") == std::string::npos);
 
     auto row = mgr->get(id);
     REQUIRE(row.has_value());

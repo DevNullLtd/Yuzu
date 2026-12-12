@@ -367,14 +367,16 @@ void handle_review(const Deps& deps, const httplib::Request& req, httplib::Respo
     }
     (void)deps.audit_fn(req, audit_action, "success", "approval", audit_id, kAssuranceDetail);
     if (is_approve) {
-        deps.emit_event_fn("approval.approved", req, {{"reviewer", reviewer}},
-                           {{"approval_id", id}});
+        // #4654 R9 (2026-12-12): analytics is readable under Infrastructure:Read and
+        // exportable to sinks, so these events carry the reviewer only: never the review
+        // comment or the approval id. The audit rows keep both.
+        deps.emit_event_fn("approval.approved", req, {{"reviewer", reviewer}}, {});
         res.set_header("HX-Trigger",
                        R"({"showToast":{"message":"Approved","level":"success"},"refreshApprovals":true})");
         res.set_content(R"({"status":"approved"})", "application/json");
     } else {
-        deps.emit_event_fn("approval.rejected", req,
-                           {{"reviewer", reviewer}, {"comment", comment}}, {{"approval_id", id}});
+        // Same R9 rule as approval.approved above: no comment, no approval id.
+        deps.emit_event_fn("approval.rejected", req, {{"reviewer", reviewer}}, {});
         res.set_header("HX-Trigger",
                        R"({"showToast":{"message":"Rejected","level":"warning"},"refreshApprovals":true})");
         res.set_content(R"({"status":"rejected"})", "application/json");

@@ -63,7 +63,9 @@ Every event contains:
 |------|------|----------------------|
 | `approval.approved` | Approval granted | reviewer |
 | `approval.created` | An instruction execute call created a pending approval: `POST /api/instructions/{id}/execute`, `POST /api/v1/instructions/{id}/execute` or MCP `execute_instruction_definition` | none |
-| `approval.rejected` | Approval denied | reviewer, comment |
+| `approval.rejected` | Approval denied | reviewer |
+
+`approval.approved` and `approval.rejected` carry the reviewer only. They never carry the review comment or the approval id (#4654): analytics is readable under `Infrastructure:Read` and exportable to sinks. The audit log keeps both.
 
 ### Instruction Lifecycle
 
