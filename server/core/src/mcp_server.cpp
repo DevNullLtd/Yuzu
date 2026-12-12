@@ -1914,7 +1914,7 @@ static const ToolDef kTools[] = {
 
     {"get_pending_approval_count", "Count pending approval requests (REST v1 twin: GET "
      "/api/v1/approvals/pending/count; also matches the legacy GET "
-     "/api/approvals/pending/count — #2146 A2-R4). Approval:Read admits the fleet count "
+     "/api/approvals/pending/count, #2146 A2-R4). Approval:Read admits the fleet count "
      "(pending_count_checked); a caller without it who has submitted tickets is answered their "
      "own pending count, counted the same way (owner admission: an ordinary signed-in session, "
      "never a service-scoped or engine credential). A store/pool failure, or a tier or "
