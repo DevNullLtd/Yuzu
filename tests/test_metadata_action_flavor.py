@@ -841,8 +841,9 @@ class StallMeter:
     thread, not the caller's, so it can be wrong both ways: the caller stalled alone reads as no
     stall (a failed check then fails: a false red), and this thread stalled alone reads as one
     (a failed check is then retried, which can hide an intermittent fault for one attempt). A
-    process starved in many slices shorter than the drain records each as its own short stall and
-    never sums them, so it does not reach the drain. `clock` is for the meter's own test.
+    process starved in many short slices records each late wake-up as its own short stall and
+    never sums them, so a run of them never reads as one stall as long as the drain. `clock` is
+    for the meter's own test.
     """
     TICK = 0.02
 
@@ -883,15 +884,16 @@ def overrun_verdict(ready, faults, stall, drain):
 
     `ready` says the case could check what it checks: the child's marker was there by the
     timeout (it had done what the case checks), and for the late-write case the drain read also
-    ended at the pipes' close, not at its time limit (the writer had written and exited);
-    `faults` are the checks that failed, and a check that needs the case ready is made only when
-    it was; `stall` is the StallMeter's longest stall between the kill and
-    the call's return. That window holds run_bounded's drain of what the child wrote, and after a
-    drain that ran out also its wait for the child. A failed check is retried only when that
-    stall was at least the drain, which could explain it; otherwise it fails at once, marker or
-    not. With no failed check, a case not ready proves nothing: retried. A child starved on its
-    own, left exiting past the wait, is not measured, so its reap check reads as a fault (a
-    false red, #10158).
+    ended at the pipes' close, not at its time limit (every holder of the pipes had exited, the
+    writer normally after writing); `faults` are the checks that failed, and a check that needs
+    the case ready is made only when it was; `stall` is the StallMeter's longest stall between
+    the kill and the call's return. That window holds run_bounded's drain of what the child
+    wrote, and after a drain that ran out also its wait for the child. A failed check is retried
+    only when that stall was at least the drain, which could explain it; otherwise it fails at
+    once, ready or not. With no failed check, a case not ready proves nothing: retried. Two
+    causes are not measured and read as a fault (a false red): a child starved on its own, so
+    still exiting when the wait ends (its reap check, #10158), and a late writer that died before
+    writing (the stderr check).
     """
     if faults:
         return "retry" if stall >= drain else "fail"
@@ -1502,9 +1504,10 @@ class SelfTest(unittest.TestCase):
                 history.append(f"{timeout} s timeout: the case was not ready (its child's marker was late, "
                                "or the late-write drain read ran out of time)")
             if verdict == "fail":
-                self.fail("a fault in run_bounded, or a child starved on its own or the test's thread stalled alone "
-                          "(neither is measured: a re-run tells them apart), as no stall the meter measured as long "
-                          "as the drain explains it: " + " | ".join(history))
+                self.fail("a fault in run_bounded, or a child starved on its own, a late writer that died before "
+                          "writing, or the test's thread stalled alone (none is measured: a re-run tells them "
+                          "apart), as no stall the meter measured as long as the drain explains it: "
+                          + " | ".join(history))
         self.fail("not conclusive: on every attempt the case was not ready or the meter measured a stall as long "
                   "as the drain (a loaded runner, or a fault that coincided with such a stall; re-run): "
                   + " | ".join(history))
@@ -1563,35 +1566,38 @@ class SelfTest(unittest.TestCase):
             self.assertLess(returned - start, GRANDCHILD_LIFE - 5)
             self.assertEqual(len(procs), 1)
             self.assertEqual(len(kills), 1, "run_bounded did not kill the overrunning child once")
-            # Timing-free: the read after the kill waits the whole drain, never less.
-            self.assertEqual(waits, [timeout, drain], "run_bounded's reads did not wait the timeout, then the drain")
+            # Timing-free: the reads are given the timeout, then the whole drain, never less.
+            self.assertEqual(waits, [timeout, drain], "run_bounded's reads were not given the timeout, then the drain")
             # Nor may a read fail with anything but its time running out while run_bounded goes on.
-            self.assertNotIn("raised", outcomes, "a read run_bounded made raised an error, and run_bounded went on")
-            # And the drain read came after the kill, on pipes nothing had closed: so a run_bounded
-            # that kills late, or closes the pipes itself first, does not pass by luck. (A read of
-            # its own that throws bytes away is not seen here: the late-write case catches it only
-            # when that read took bytes the drain should have had.)
+            self.assertNotIn("raised", outcomes, f"a read run_bounded made raised an error, and run_bounded went on "
+                                                 f"(how each read ended: {outcomes})")
+            # And the drain read came after the kill, on a stderr nothing had closed (not checked on
+            # Windows, above): so a run_bounded that kills late, or closes the pipes itself first,
+            # does not pass by luck. (A read of its own that throws bytes away is not seen here: the
+            # late-write case catches it only when that read took bytes the drain should have had.)
             self.assertEqual(order, [(0, True), (1, True)],
-                             "run_bounded did not read, then kill, then read the still-open pipes")
+                             f"run_bounded did not read, then kill, then read the still-open stderr: got {order}, "
+                             "each read as (kills so far, stderr still open); want (0, True) then (1, True)")
             return cm.exception.stderr, meter.longest(kills[0], returned)
 
         # A child that overruns: killed and reaped, and its stderr so far kept. Each case runs at
         # most twice, and overrun_verdict() decides from facts run_bounded cannot change:
         # - the child's own marker file, created once it has flushed its stderr or started its
-        #   grandchild. A check of what the child wrote is made only when the marker exists: no
-        #   marker by the timeout (a slow start) proves nothing and is retried with more time.
+        #   grandchild. A check of what the child wrote is made only when the case is ready (the
+        #   marker exists, see overrun_verdict()): no marker by the timeout (a slow start) proves
+        #   nothing and is retried with more time.
         #   The child normally starts in well under a second, so the retry costs time only then.
         # - a StallMeter's longest stall between the kill and the return, the window in which
         #   run_bounded drains the pipes. A failed check is retried only when that stall was at
         #   least the drain: the test process may then not have run to read what was written
-        #   (UP-9728-3). Any other failure, marker or not, fails at once, so a retry does not hide
+        #   (UP-9728-3). Any other failure, ready or not, fails at once, so a retry does not hide
         #   an intermittent loss of the stderr (bci-9692-2) unless it coincides with such a stall;
         #   the late-write case below catches a lost drain read with no stall at all.
         # The timing checks fail at once. A stall cannot make a call return early, so the lower
         # bound holds under any load; the upper bound leaves the longest correct attempt (a 5 s
         # timeout and two 2 s drains) 6 s of margin, so only a stall of over 6 s inside one call
-        # trips it. overrun() also checks, without timing, that the read after the kill was given
-        # the whole drain.
+        # trips it. overrun() also checks, without timing, that the reads came before and after the
+        # kill on open pipes, that the one after it was given the whole drain, and that none raised.
         def killed_child(timeout, drain):
             with tempfile.TemporaryDirectory(prefix="yuzu_test_flavor_") as tmp:
                 marker = os.path.join(tmp, "ready")
@@ -1654,8 +1660,8 @@ class SelfTest(unittest.TestCase):
         # A child whose stderr gets more after the kill: its grandchild, holding the pipes, writes
         # once the test sees run_bounded kill the child, then exits, closing them. Only the drain
         # can read those bytes, so a run_bounded that skips its drain read, or ends it before that
-        # close, fails here with no stall involved (one that cuts its time short fails the check in
-        # overrun()). A correct drain read ends at that close, after the write, and the stderr
+        # close, fails here with no stall involved (one that cuts its time short, kills late, or
+        # closes the pipes itself fails in overrun()). A correct drain read ends at that close, after the write, and the stderr
         # check is made only when it did: a drain read that ran out of time (the writer starved
         # past it, or the test process stalled for it) proves nothing and is retried.
         def late_write(timeout, drain):
