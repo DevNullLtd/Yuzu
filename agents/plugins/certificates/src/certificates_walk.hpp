@@ -385,7 +385,7 @@ inline void retype_pruned(const std::string& dir, std::vector<fsw::DirEntry>& en
     // a `.ssh` or `.gnupg` directory on a disk, the unit's root included (a disk mounted in or below one), is read by
     // file name only, under the owner and one-link rule (ADR-3010 D4), the rule a `scan` root applies: no owner of its
     // own, so the owner is that of the file's own directory
-    fr.dir_rule = scan::general_dir_rule(unit.walk_root);
+    fr.dir_rule = scan::scan_dir_rule({unit.walk_root, kWalkDiskDepth}, leg.stop, nullptr, nullptr);
     fr.sniff_hit = scan::sniff_hit;
     fr.parse_signature = scan::signature_parser(); // a signed image on a disk is read by range, as a `scan` root reads it
     fr.verify_multi_chunk = true;

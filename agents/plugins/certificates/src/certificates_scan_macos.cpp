@@ -21,9 +21,11 @@ std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx, const char* 
     const bool table_ok = mounts.has_value();
     const cd::FileLeg leg =
         cd::paced(cd::make_posix_file_leg(table_ok ? std::move(*mounts) : std::vector<std::string>{}, ctx.stop), ctx.pace);
+    const auto accounts = std::make_shared<Accounts>(); // a macOS home is a path rule: no account list
+    accounts->os = fsr::Os::macos;
     for (const RootSpec& spec : kMacosRoots) {
         const ScanRoot root{std::string(spec.path), spec.depth};
-        plan.push_back(table_ok ? scan_source(root, leg, operator_password) : status_source("scan:" + root.path, {"inaccessible", "read_failed"}));
+        plan.push_back(table_ok ? scan_source(root, leg, operator_password, accounts) : status_source("scan:" + root.path, {"inaccessible", "read_failed"}));
     }
     plan.push_back(container_layers_unsupported_source());
     plan.push_back(user_profiles_source());

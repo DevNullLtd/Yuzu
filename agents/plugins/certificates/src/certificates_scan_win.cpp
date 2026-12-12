@@ -107,8 +107,10 @@ std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx, const char* 
     if (const auto windows = known_folder(FOLDERID_Windows); windows && windows->size() >= 2 && (*windows)[1] == ':')
         system_drive = windows->substr(0, 2);
     const cd::FileLeg leg = cd::paced(cd::make_win_file_leg(ctx.stop), ctx.pace);
+    const auto accounts = std::make_shared<Accounts>();
+    accounts->os = fsr::Os::windows;
     for (const ScanRoot& root : windows_roots(program_data, program_files, program_files_x86, system_drive))
-        plan.push_back(scan_source(root, leg, operator_password));
+        plan.push_back(scan_source(root, leg, operator_password, accounts));
     // a lookup that failed walks nothing and says so, once, never as "no certificates there"
     if (!program_data || !program_files || !program_files_x86 || !system_drive)
         plan.push_back(status_source("scan:known_folders", {"inaccessible", "read_failed"}));

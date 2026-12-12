@@ -846,17 +846,13 @@ struct WipeProfileOnExit {
 struct ScanRoot {
     std::string path;
     std::size_t depth = 0;
-    std::string user{}; ///< the local account a per-user root belongs to (Linux); empty for a machine root
+    std::string user{}; ///< the local account a per-user root belongs to (Linux), which the rows say; empty for any other root
     /// A directory read by name only (ssh.hpp's key directories): the rule that opens a file, empty for the general
     /// candidate rule, which also selects the key-file parser; `key_sibling` asks for the presence answer of a `.pub`
     /// file; `owner` is the account whose files are accepted besides root's (ADR-0070 D8: owner and one link).
     std::function<cd::Admit(const std::string&)> admit{};
     bool key_sibling = false;
     std::optional<std::uint64_t> owner{};
-    /// Directories (absolute, in the walker's form) that another root of the plan reads by itself, so this root opens
-    /// nothing at or below one of them: a file is read by ONE source. A root with no `admit` rule gets the dedicated key
-    /// roots that lie below it (linux_roots); empty for every other root.
-    std::vector<std::string> left_to{};
 };
 
 struct RootSpec {
@@ -1004,7 +1000,6 @@ struct LocalUser {
     std::vector<ScanRoot> out;
     for (const RootSpec& r : kLinuxRoots)
         out.push_back({std::string(r.path), r.depth});
-    std::vector<std::string> key_roots; // the dedicated roots: the one reading of each of those directories
     for (const LocalUser& u : users) {
         for (const RootSpec& r : kLinuxUserRoots)
             out.push_back({u.home + "/" + std::string(r.path), r.depth, u.name});
@@ -1012,14 +1007,7 @@ struct LocalUser {
                        ssh::ssh_user_dir_admit, true, u.uid});
         out.push_back({u.home + "/" + std::string(kLinuxUserKeyRoots[1].path), kLinuxUserKeyRoots[1].depth, u.name,
                        ssh::gnupg_dir_admit, false, u.uid});
-        key_roots.push_back(out[out.size() - 2].path);
-        key_roots.push_back(out.back().path);
     }
-    for (ScanRoot& r : out)
-        if (!r.admit)
-            for (const std::string& k : key_roots)
-                if (at_or_below(k, r.path))
-                    r.left_to.push_back(k);
     return out;
 }
 
@@ -1243,47 +1231,79 @@ struct DirVerdict {
     return status_source("scan:user_profiles", {"not_attempted", "user_dir_unmeasured"});
 }
 
-/// FileRoot::dir_rule of a root that reads files by the general candidate rule (a `scan` root with no `admit` rule and
-/// every `walk` disk unit): a directory named `.ssh` or `.gnupg` (compared in ASCII lower case) at or below it, or a
-/// directory inside one, is read as the dedicated roots read theirs, by file name only, never by the candidate rule or
-/// the sniff, and under the owner and one-link rule with the owner of the file's own directory (ADR-3010 D4). The
-/// root's own path counts: a root that is itself in or below such a directory (a disk mounted there) reads every
-/// directory under that directory's rule, since its components are the outermost. A directory at or below one of `left_to`
-/// is another root's: nothing in it is opened. The one definition of that rule for both actions.
-[[nodiscard]] inline std::function<const cd::DirRule*(std::string_view)> general_dir_rule(std::string_view root,
-                                                                                          std::vector<std::string> left_to = {}) {
-    return [base = std::string(root), at_root = user_key_dir_of(root), left = std::move(left_to), skip = cd::DirRule{.skip = true},
-            rules = std::array<cd::DirRule, 2>{{{false, ssh::ssh_user_dir_admit, ssh::key_dir_parser(), ssh::ssh_key_sibling, true},
+/// `leg` with `retype` applied to every listing it gives (a directory and its entries): the way a walk keeps out of a
+/// directory is to type its entry `other`, which the walker completes by name with no visit, no listing and no gap.
+[[nodiscard]] inline cd::FileLeg
+retyped_listings(cd::FileLeg leg, std::function<void(const std::string& dir, std::vector<cd::fsw::DirEntry>&)> retype) {
+    if (leg.fs.list)
+        leg.fs.list = [inner = std::move(leg.fs.list), retype](const std::string& dir, std::size_t cap) {
+            cd::fsw::ListResult r = inner(dir, cap);
+            retype(dir, r.entries);
+            return r;
+        };
+    if (leg.fs.list_page)
+        leg.fs.list_page = [inner = std::move(leg.fs.list_page), retype](const std::string& dir, const cd::fsw::ListFloor& floor,
+                                                                        std::size_t cap, const std::function<bool()>& stop) {
+            cd::fsw::ListResult r = inner(dir, floor, cap, stop);
+            retype(dir, r.entries);
+            return r;
+        };
+    return leg;
+}
+
+/// FileRoot::dir_rule of a scan root and of a walk unit: the verdict of classify_dir for the directory, turned into what
+/// the file source does there, in ONE place for candidate selection, the parser, the delivered password, the owner and
+/// link rule and the skip.
+///  - key: a dedicated root reads only a directory of its own account's key directory (`account` is that account and the
+///    key directory is the root); every other directory of a dedicated root is skipped. A general root skips a key
+///    directory a dedicated root reads (so a file is read by one source, in either nesting) and reads any other key
+///    directory by file name under the owner of its containing directory (ADR-3010 D4).
+///  - user: read with no password on Linux (a home is read: ADR-3010 D10a); never entered on Windows and macOS.
+///  - machine: a dedicated root reads nothing here; a general root reads by the candidate rule, with the delivered password
+///    when there is one (`operator_password`; none for a container layer and for the walk).
+/// `accounts` null: a device whose account list names no account.
+[[nodiscard]] inline std::function<const cd::DirRule*(std::string_view)>
+scan_dir_rule(const ScanRoot& root, const std::function<bool()>& stop, const char* operator_password,
+              std::shared_ptr<const Accounts> accounts) {
+    if (!accounts)
+        accounts = std::make_shared<const Accounts>();
+    cd::DirRule with_password;
+    if (operator_password != nullptr)
+        with_password.parse = scan_parser(stop, operator_password);
+    return [path = root.path, dedicated = static_cast<bool>(root.admit), accounts = std::move(accounts), skip = cd::DirRule{.skip = true},
+            with_password = std::move(with_password), password = operator_password != nullptr,
+            keys = std::array<cd::DirRule, 2>{{{false, ssh::ssh_user_dir_admit, ssh::key_dir_parser(), ssh::ssh_key_sibling, true},
                                                {false, ssh::gnupg_dir_admit, ssh::key_dir_parser(), {}, true}}}](
                std::string_view dir) -> const cd::DirRule* {
-        if (std::ranges::any_of(left, [&](const std::string& k) { return at_or_below(dir, k); }))
-            return &skip;
-        const auto i = at_root ? at_root : user_key_dir_of(dir.substr((std::min)(dir.size(), base.size())));
-        return i ? &rules[*i] : nullptr;
+        const DirVerdict v = classify_dir(dir, *accounts);
+        switch (v.cls) {
+        case DirClass::key:
+            if (dedicated)
+                return v.account && v.key_root == path ? nullptr : &skip;
+            return v.account ? &skip : &keys[*v.key_rule];
+        case DirClass::user: return dedicated || accounts->os != fsr::Os::linux_os ? &skip : nullptr;
+        case DirClass::machine: return dedicated ? &skip : password ? &with_password : nullptr;
+        }
+        return &skip;
     };
 }
 
 /// The file source of one root: the shared file source with the scan's candidate rule, sniff, parser and the #9364
-/// control, under the id `scan:<path>`. A root with no `admit` rule reads a per-user key directory below it by file name
-/// only and under the owner and one-link rule (FileRoot::dir_rule), and leaves to a dedicated root of the plan the key
-/// directory that root reads (ScanRoot::left_to). The root's path must be valid (valid_root): the callers check it.
-[[nodiscard]] inline cd::FileRoot scan_file_root(const ScanRoot& root, const cd::FileLeg& leg, const char* operator_password) {
+/// control, under the id `scan:<path>`. The parser holds no password: only a directory the classifier calls machine is
+/// handed the delivered one (scan_dir_rule). A dedicated root (an `admit` rule: a per-user `.ssh` or `.gnupg`) reads its
+/// key files by name. The root's path must be valid (valid_root): the callers check it.
+[[nodiscard]] inline cd::FileRoot scan_file_root(const ScanRoot& root, const cd::FileLeg& leg, const char* operator_password,
+                                                 std::shared_ptr<const Accounts> accounts = nullptr) {
     cd::FileRoot fr;
     fr.id = "scan:" + root.path;
     fr.kind = std::string(cd::kScanSourceKinds[0]);
     fr.root = root.path;
     fr.store_id = root.path;
-    // A per-user root (a non-empty `user`; local_user_homes admits no account without a name) never gets the delivered
-    // password (ADR-3010 D10c): its owner can plant a keystore there and time the rejection.
-    fr.parse = root.admit ? ssh::key_dir_parser()
-                          : scan_parser(leg.stop, root.user.empty() ? operator_password : nullptr);
+    fr.parse = root.admit ? ssh::key_dir_parser() : scan_parser(leg.stop, nullptr);
     fr.depth = root.depth;
     fr.user = root.user;
     fr.admit = root.admit ? root.admit : std::function<cd::Admit(const std::string&)>(candidate);
-    // a directory a dedicated root of the plan reads is left to it, and any other key directory below the root is read as
-    // the dedicated roots read theirs: each file is read by one source
-    if (!root.admit)
-        fr.dir_rule = general_dir_rule(root.path, root.left_to);
+    fr.dir_rule = scan_dir_rule(root, leg.stop, operator_password, std::move(accounts));
     fr.owner = root.owner;
     if (root.key_sibling)
         fr.key_sibling = ssh::ssh_key_sibling;
@@ -1295,15 +1315,25 @@ struct DirVerdict {
 
 /// The source of one root: a walk over scan_file_root. A root that is not a valid root (a `..` component, a relative
 /// path) opens nothing: it is a failed source, never a walk of wherever it resolves.
-[[nodiscard]] inline cd::Source scan_source(const ScanRoot& root, const cd::FileLeg& leg, const char* operator_password) {
+[[nodiscard]] inline cd::Source scan_source(const ScanRoot& root, const cd::FileLeg& leg, const char* operator_password,
+                                            std::shared_ptr<const Accounts> accounts = nullptr) {
     const std::string id = "scan:" + root.path;
     if (!valid_root(root.path))
         return status_source(id, {"inaccessible", "read_failed"});
-    cd::FileRoot fr = scan_file_root(root, leg, operator_password);
+    // a user directory of Windows or macOS is never entered, whatever root reaches it (ADR-3010 D10a)
+    cd::FileLeg walked = leg;
+    if (accounts && accounts->os != fsr::Os::linux_os)
+        walked = retyped_listings(std::move(walked), [accounts](const std::string& dir, std::vector<cd::fsw::DirEntry>& entries) {
+            for (cd::fsw::DirEntry& e : entries)
+                if (e.type == cd::fsw::DirEntry::Type::dir && !e.gap &&
+                    classify_dir(cd::fsw::walk_detail::join(dir, e.name), *accounts).cls == DirClass::user)
+                    e.type = cd::fsw::DirEntry::Type::other;
+        });
+    cd::FileRoot fr = scan_file_root(root, walked, operator_password, std::move(accounts));
     cd::Source s;
     s.id = id;
     s.kind = fr.kind;
-    s.read = cd::file_reader(std::move(fr), leg);
+    s.read = cd::file_reader(std::move(fr), walked);
     return s;
 }
 
@@ -1610,8 +1640,11 @@ linux_scan_plan(const std::optional<std::string>& mountinfo, const std::optional
         users_gap = status_source("scan:users", {"inaccessible", "read_failed"});
     }
 
+    // the accounts every root is classified against: every passwd account, a service account's home included, and the
+    // accounts the plan reads; a passwd that is not whole makes no directory machine
+    const auto accounts = std::make_shared<const Accounts>(linux_accounts(passwd, users.users));
     for (const ScanRoot& root : linux_roots(users.users))
-        plan.push_back(table_ok ? scan_source(root, leg, operator_password)
+        plan.push_back(table_ok ? scan_source(root, leg, operator_password, accounts)
                                 : status_source("scan:" + root.path, {"inaccessible", "read_failed"}));
     // The two container stores, always: their ids do not depend on what a store holds (a cursor names the plan), and the
     // stores' own metadata is read under the leg's mount rule like every other root.
