@@ -1729,6 +1729,17 @@ struct ProfileJudgement {
     return out;
 }
 
+/// The drives and the ProfileList of a Windows device as the ONE shell function (read_windows_facts) reads them: the walk's
+/// drive plan (windows_volumes) and the scan plan judge the same facts, through judge_profile_list.
+struct WindowsFacts {
+    std::vector<WinDrive> drives;
+    ProfileListFacts profiles;
+};
+
+/// Where a plan gets the Windows facts when it is built inside a walk: the snapshot the walk already read, so one slice reads
+/// the ProfileList once. Empty: the shell reads them itself. Returning nothing: the facts could not be had.
+using WindowsFactsFn = std::function<std::optional<WindowsFacts>()>;
+
 /// What the shell of an OS read for a scan plan, and nothing it decided: every decision (which roots, which are refused,
 /// which accounts, the delivered password) is `scan_plan`'s (ADR-3010 D10a). A field another OS reads stays empty.
 struct ScanInputs {
@@ -1747,15 +1758,18 @@ struct ScanInputs {
     std::optional<std::string> program_files;
     std::optional<std::string> program_files_x86;
     std::optional<std::string> system_drive;
+    /// Windows: the drives and the ProfileList. The plan requires them: without them no root is walked.
+    std::optional<WindowsFacts> windows;
 };
 
-/// The sources of `roots` over `leg`, appended to `plan`: the ONE place the delivered password reaches a source. `table_ok`
-/// false (the mount table could not be had in full) refuses every root rather than read it as "no network mounts".
-inline void push_root_sources(std::vector<cd::Source>& plan, const std::vector<ScanRoot>& roots, bool table_ok, const cd::FileLeg& leg,
-                              const char* operator_password, const std::shared_ptr<const Accounts>& accounts) {
+/// The sources of `roots` over `leg`, appended to `plan`: the ONE place the delivered password reaches a source. A `refusal`
+/// (the mount table could not be had in full, or the profile list is not whole) walks no root and reports each with that state
+/// and reason, never as "no network mounts" or "no profiles".
+inline void push_root_sources(std::vector<cd::Source>& plan, const std::vector<ScanRoot>& roots,
+                              const std::optional<cd::SourceStatus>& refusal, const cd::FileLeg& leg, const char* operator_password,
+                              const std::shared_ptr<const Accounts>& accounts) {
     for (const ScanRoot& root : roots)
-        plan.push_back(table_ok ? scan_source(root, leg, operator_password, accounts)
-                                : status_source("scan:" + root.path, {"inaccessible", "read_failed"}));
+        plan.push_back(refusal ? status_source("scan:" + root.path, *refusal) : scan_source(root, leg, operator_password, accounts));
 }
 
 /// The Linux plan over the two tables its shell read, each as text or `nullopt` for a read that failed (ADR-3010 D10a).
@@ -1788,7 +1802,8 @@ linux_scan_plan(const std::optional<std::string>& mountinfo, const std::optional
     // the accounts every root is classified against: every passwd account, a service account's home included, and the
     // accounts the plan reads; a passwd that is not whole makes no directory machine
     const auto accounts = std::make_shared<const Accounts>(linux_accounts(passwd, users.users));
-    push_root_sources(plan, linux_roots(users.users), table_ok, leg, operator_password, accounts);
+    push_root_sources(plan, linux_roots(users.users), table_ok ? std::nullopt : std::optional<cd::SourceStatus>(cd::SourceStatus{"inaccessible", "read_failed"}),
+                      leg, operator_password, accounts);
     // The two container stores, always: their ids do not depend on what a store holds (a cursor names the plan), and the
     // stores' own metadata is read under the leg's mount rule like every other root.
     for (const LayerStore& store : kLayerStores)
@@ -1812,21 +1827,31 @@ macos_scan_plan(const std::optional<std::vector<std::string>>& network_mounts,
     std::vector<ScanRoot> roots;
     for (const RootSpec& spec : kMacosRoots)
         roots.push_back({std::string(spec.path), spec.depth});
-    push_root_sources(plan, roots, table_ok, leg, operator_password, accounts);
+    push_root_sources(plan, roots, table_ok ? std::nullopt : std::optional<cd::SourceStatus>(cd::SourceStatus{"inaccessible", "read_failed"}),
+                      leg, operator_password, accounts);
     plan.push_back(container_layers_unsupported_source());
     plan.push_back(user_profiles_source());
     return plan;
 }
 
-/// The Windows plan over the known folders its shell resolved. A lookup that failed walks nothing and says so, once, never
-/// as "no certificates there". The per-user profile directories are not read (ADR-3010 D10a).
+/// The Windows plan over the known folders and the drives and ProfileList its shell read. A lookup that failed walks nothing
+/// and says so, once, never as "no certificates there". The per-user profile directories are not read (ADR-3010 D10a): a
+/// profile directory is user class wherever the ProfileList keeps it, and is not entered. The list is judged whole before
+/// any root is walked (judge_profile_list, the walk's judgement): a list that is not whole, or facts that were not read,
+/// walk no root, and each root reports the state and reason the walk reports for that list.
 [[nodiscard]] inline std::vector<cd::Source>
 windows_scan_plan(const ScanInputs& in, const std::function<cd::FileLeg(std::vector<std::string>)>& make_leg, const char* operator_password) {
     std::vector<cd::Source> plan;
     const cd::FileLeg leg = make_leg({});
     const auto accounts = std::make_shared<Accounts>();
     accounts->os = fsr::Os::windows;
-    push_root_sources(plan, windows_roots(in.program_data, in.program_files, in.program_files_x86, in.system_drive), true, leg,
+    std::optional<cd::SourceStatus> refusal = cd::SourceStatus{"inaccessible", "read_failed"}; // no facts: no root is walked
+    if (in.windows && !in.windows->drives.empty()) { // no drive letter is a drive list that could not be read
+        ProfileJudgement judged = judge_profile_list(in.windows->drives, in.windows->profiles);
+        refusal = judged.status();
+        accounts->profile_roots = std::move(judged.roots);
+    }
+    push_root_sources(plan, windows_roots(in.program_data, in.program_files, in.program_files_x86, in.system_drive), refusal, leg,
                       operator_password, accounts);
     if (!in.program_data || !in.program_files || !in.program_files_x86 || !in.system_drive)
         plan.push_back(status_source("scan:known_folders", {"inaccessible", "read_failed"}));
@@ -1846,14 +1871,20 @@ windows_scan_plan(const ScanInputs& in, const std::function<cd::FileLeg(std::vec
     return linux_scan_plan(in.mountinfo, in.passwd, in.make_leg, operator_password);
 }
 
+/// The drives and the ProfileList of this device, read once: the ONE Windows shell function the walk (read_walk_volumes) and the
+/// scan (read_scan_inputs) both call. Copies the facts over whole and filters nothing. Defined by the Windows shell only.
+[[nodiscard]] WindowsFacts read_windows_facts();
+
 /// What the shell compiled for this OS reads for a scan plan: names and listings only, plus the size-capped /etc/passwd
-/// read on Linux and the known-folder lookups on Windows, neither with a deadline of its own (ADR-3008 D7). Defined by
-/// certificates_scan_{linux,macos,win}.cpp. It decides nothing.
-[[nodiscard]] ScanInputs read_scan_inputs(const cd::PlatformCtx& ctx);
+/// read on Linux and the known-folder lookups and the Windows facts on Windows (neither with a deadline of its own, ADR-3008
+/// D7). Defined by certificates_scan_{linux,macos,win}.cpp. It decides nothing. `facts` is the snapshot of a walk that
+/// already read the Windows facts (see WindowsFactsFn); only the Windows shell asks it.
+[[nodiscard]] ScanInputs read_scan_inputs(const cd::PlatformCtx& ctx, const WindowsFactsFn& facts);
 
 /// The sources of this OS, in plan order.
-[[nodiscard]] inline std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx, const char* operator_password) {
-    return scan_plan(read_scan_inputs(ctx), operator_password);
+[[nodiscard]] inline std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx, const char* operator_password,
+                                                             const WindowsFactsFn& facts = {}) {
+    return scan_plan(read_scan_inputs(ctx, facts), operator_password);
 }
 
 } // namespace yuzu::certificates_scan

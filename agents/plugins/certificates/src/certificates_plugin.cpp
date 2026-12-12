@@ -2420,10 +2420,14 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
         env.decode = yuzu::certificates_ssh_openpgp::decode_object;
         env.cursor = cw::kWalkCursor;
         env.busy_reason = [&] { return cw::walk_busy(in_progress, [&] { return load.precheck(sleep); }); };
+        // one read of the disks per slice, shared by the scan stage (which judges the same Windows ProfileList) and the volume stage
+        const cw::VolumesFn volumes = cw::read_once([] { return cw::read_walk_volumes(); });
         env.stages = cw::walk_stages(
             walk, [&walk] { return cd::build_platform_plan(walk.platform); },
-            [&walk] { return yuzu::certificates_scan::build_scan_plan(walk.platform, nullptr); }, // the walk names no secret
-            [] { return cw::read_walk_volumes(); },
+            [&walk, volumes] { // the walk names no secret
+                return yuzu::certificates_scan::build_scan_plan(walk.platform, nullptr, [volumes] { return volumes().windows; });
+            },
+            volumes,
             [](const cw::WalkUnit& unit, const std::function<bool()>& unit_stop) { return cw::make_walk_leg(unit, unit_stop); });
         return cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); }).exit_code;
     });

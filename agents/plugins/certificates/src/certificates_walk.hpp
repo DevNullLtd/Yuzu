@@ -133,6 +133,9 @@ struct WalkVolumes {
     std::vector<WalkUnit> units;
     std::vector<WalkNote> notes;
     std::vector<std::string> user_roots; ///< Windows: the labels of the profile directories (`/D:/Profiles/alice`)
+    /// Windows: the drives and ProfileList these volumes were judged from, so a scan stage of the same slice judges the same
+    /// facts (read_once) instead of reading the list again.
+    std::optional<scan::WindowsFacts> windows;
 };
 
 /// A macOS path below a volume mounted at `/Volumes/<name>`, spelled as that volume spells it (its own root is `/`):
@@ -344,6 +347,16 @@ struct WalkCtx {
 
 using PlanFn = std::function<std::vector<cd::Source>()>;
 using VolumesFn = std::function<WalkVolumes()>;
+
+/// `read` wrapped so it runs once: the scan stage and the volume stage of one slice share one read of the disks and, on
+/// Windows, one ProfileList.
+[[nodiscard]] inline VolumesFn read_once(VolumesFn read) {
+    return [read = std::move(read), cache = std::make_shared<std::shared_ptr<const WalkVolumes>>()] {
+        if (!*cache)
+            *cache = std::make_shared<const WalkVolumes>(read());
+        return **cache;
+    };
+}
 using LegFn = std::function<cd::FileLeg(const WalkUnit&, const std::function<bool()>& stop)>;
 
 /// The stages of one walk slice. `discover_plan` and `scan_plan` are those actions' own plans; `read_volumes` reads the

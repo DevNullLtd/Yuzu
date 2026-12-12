@@ -22,7 +22,7 @@ constexpr std::size_t kPasswdCap = 4u * 1024 * 1024;
 
 } // namespace
 
-ScanInputs read_scan_inputs(const cd::PlatformCtx& ctx) {
+ScanInputs read_scan_inputs(const cd::PlatformCtx& ctx, const WindowsFactsFn& /*facts*/) {
     const auto table = yuzu::shared::read_file_no_follow("/proc/self/mountinfo", kMountTableCap);
     // The local users: a size-capped no-follow read of /etc/passwd, with no deadline of its own.
     const auto passwd = yuzu::shared::read_file_no_follow("/etc/passwd", kPasswdCap);

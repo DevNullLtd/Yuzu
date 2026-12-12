@@ -24,6 +24,7 @@
 
 #include <fs_walk_win.hpp>
 #include <win_no_reparse_open.hpp>
+#include <win_profiles.hpp>
 
 #include <yuzu/agent/file_content_read.hpp>
 
@@ -32,6 +33,8 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 namespace yuzu::certificates_scan {
 
@@ -68,6 +71,26 @@ namespace fsw = ::yuzu::shared::fs_walk;
     return fsw::RootState::other;
 }
 
+[[nodiscard]] DriveClass drive_class_of(fsw::DriveClass c) noexcept {
+    switch (c) {
+    case fsw::DriveClass::fixed: return DriveClass::fixed;
+    case fsw::DriveClass::not_fixed: return DriveClass::not_fixed;
+    case fsw::DriveClass::unknown: break;
+    }
+    return DriveClass::unknown;
+}
+
+[[nodiscard]] ProfileRoot profile_root_of(fsw::RootState s) noexcept {
+    switch (s) {
+    case fsw::RootState::ok: return ProfileRoot::ok;
+    case fsw::RootState::not_found: return ProfileRoot::absent;
+    case fsw::RootState::is_link: return ProfileRoot::link;
+    case fsw::RootState::not_a_directory:
+    case fsw::RootState::other: break;
+    }
+    return ProfileRoot::unknown;
+}
+
 } // namespace
 
 } // namespace yuzu::certificates_scan
@@ -98,9 +121,43 @@ FileLeg make_win_file_leg(std::function<bool()> stop) {
 
 namespace yuzu::certificates_scan {
 
-ScanInputs read_scan_inputs(const cd::PlatformCtx& ctx) {
+WindowsFacts read_windows_facts() {
+    // The drive letters, each upper case ('A' plus the bit index), each with the type the shared leg asks again at every
+    // open. An empty mask (GetLogicalDrives failed) is an empty list, which the plan reads as a failed read.
+    WindowsFacts out;
+    const DWORD mask = ::GetLogicalDrives();
+    for (unsigned bit = 0; bit < 26; ++bit) {
+        if ((mask & (1u << bit)) == 0)
+            continue;
+        const char letter = static_cast<char>('A' + bit);
+        out.drives.push_back({letter, drive_class_of(fsw::live_drive_class(letter))});
+    }
+
+    // The profile list, whole: the plan judges it before it drops any record.
+    const auto listing = yuzu::win::enumerate_profile_list();
+    out.profiles.root_rc = listing.root_rc;
+    out.profiles.last_rc = listing.last_rc;
+    out.profiles.probe_rc = listing.probe_rc;
+    out.profiles.at_cap = listing.records.size() >= yuzu::win::kMaxProfiles;
+    out.profiles.truncated = listing.truncated;
+    out.profiles.record_failures = listing.record_failures.size();
+    const cd::FileLeg leg = cd::make_win_file_leg({});
+    for (const auto& rec : listing.records) {
+        ProfileFact fact{rec.sid, rec.profile_image_path, rec.profile_image_path_unreadable, ProfileRoot::unknown};
+        if (!rec.profile_image_path.empty())
+            fact.root = profile_root_of(leg.root_state(fsw::walk_path_from_native(rec.profile_image_path)));
+        out.profiles.records.push_back(std::move(fact));
+    }
+    return out;
+}
+
+ScanInputs read_scan_inputs(const cd::PlatformCtx& ctx, const WindowsFactsFn& facts) {
     ScanInputs in;
     in.os = fsr::Os::windows;
+    if (facts)
+        in.windows = facts(); // the snapshot the walk already read
+    else
+        in.windows = read_windows_facts();
     in.program_data = known_folder(FOLDERID_ProgramData);
     in.program_files = known_folder(FOLDERID_ProgramFilesX64);
     in.program_files_x86 = known_folder(FOLDERID_ProgramFilesX86);

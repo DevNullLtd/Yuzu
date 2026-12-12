@@ -14,7 +14,7 @@
 
 namespace yuzu::certificates_scan {
 
-ScanInputs read_scan_inputs(const cd::PlatformCtx& ctx) {
+ScanInputs read_scan_inputs(const cd::PlatformCtx& ctx, const WindowsFactsFn& /*facts*/) {
     ScanInputs in;
     in.os = fsr::Os::macos;
     // A mount table that cannot be read stays empty: the plan refuses every root rather than read it as "no network mounts".

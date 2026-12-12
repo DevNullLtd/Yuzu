@@ -130,10 +130,12 @@ struct FakeTree {
     std::map<std::string, std::uint64_t> link_counts; ///< path -> the hard-link count its stamp reports (absent: none)
     std::map<std::string, std::uint64_t> dir_owners;  ///< directory -> the uid its listing reports (absent: none)
     std::set<std::string> links;                      ///< file paths a listing types as a link
+    std::vector<std::string> listed;                  ///< every directory a listing was asked for, in order
 
     [[nodiscard]] cd::FileLeg leg() {
         cd::FileLeg l;
         l.fs.list = [this](const std::string& dir, std::size_t) {
+            listed.push_back(dir);
             cd::fsw::ListResult r;
             std::vector<std::string> dirs;
             for (const auto& [path, bytes] : files) {
@@ -4321,6 +4323,7 @@ TEST_CASE("scan plan: the delivered password reaches a machine root of the plan 
     windows_in.program_files = "C:/Program Files";
     windows_in.program_files_x86 = "C:/Program Files (x86)";
     windows_in.system_drive = "C:";
+    windows_in.windows = scan::WindowsFacts{{{'C', scan::DriveClass::fixed}}, {}}; // a whole, empty ProfileList
     for (const auto& [name, in, file] : {std::tuple<const char*, scan::ScanInputs, std::string>{"linux", linux_in, "/opt/app/k.p12"},
                                          {"macos", macos_in, "/opt/app/k.p12"},
                                          {"windows", windows_in, "C:/ProgramData/k.p12"}}) {
@@ -4878,4 +4881,149 @@ TEST_CASE("scan sniff: a card verifiable certificate is a hit by its tag, and no
     REQUIRE(w.items.size() == 1);
     CHECK(w.items[0].kind == sc::Kind::cvc);
     CHECK(w.gaps.empty());
+}
+
+// ---- the Windows plan: the profile directories and a list that is not whole ----
+
+namespace {
+
+scan::ProfileFact profile_fact(std::string sid, std::string path, scan::ProfileRoot root = scan::ProfileRoot::ok) {
+    scan::ProfileFact f;
+    f.sid = std::move(sid);
+    f.path = std::move(path);
+    f.root = root;
+    return f;
+}
+
+/// A ProfileList read whole: the system profile, and one profile kept below ProgramData (outside any `Users` directory).
+scan::ProfileListFacts whole_profile_list() {
+    scan::ProfileListFacts f;
+    f.records = {profile_fact("S-1-5-18", "C:\\WINDOWS\\system32\\config\\systemprofile"),
+                 profile_fact("S-1-5-21-1-1000", "C:\\ProgramData\\Profiles\\alice")};
+    return f;
+}
+
+scan::ScanInputs windows_inputs(const scan::ProfileListFacts& facts) {
+    scan::ScanInputs in;
+    in.os = scan::fsr::Os::windows;
+    in.program_data = "C:/ProgramData";
+    in.program_files = "C:/Program Files";
+    in.program_files_x86 = "C:/Program Files (x86)";
+    in.system_drive = "C:";
+    in.windows = scan::WindowsFacts{{{'C', scan::DriveClass::fixed}}, facts};
+    return in;
+}
+
+}  // namespace
+
+TEST_CASE("scan plan: a profile directory outside Users is not entered, and a keystore beside it gets the password",
+          "[certificates_scan][passwords][plan][windows]") {
+    const std::string sealed = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    FakeTree tree;
+    tree.files["C:/ProgramData/Profiles/alice/k.p12"] = sealed;
+    tree.files["C:/ProgramData/Profiles/alice/AppData/k.pem"] = pem_of(kOpLeaf);
+    tree.files["C:/ProgramData/App/k.p12"] = sealed;
+    scan::ScanInputs in = windows_inputs(whole_profile_list());
+    in.make_leg = [&tree](std::vector<std::string>) { return tree.leg(); };
+    const Slice slice = run_slice_rows(scan::scan_plan(in, op::kPassword), request_with({}, cd::kScanSourceKinds));
+    CHECK(any_row_has(slice, "operator_password"));
+    CHECK(std::ranges::none_of(tree.listed, [](const std::string& d) { return d.starts_with("C:/ProgramData/Profiles/alice"); }));
+    CHECK_FALSE(tree.reads.contains("C:/ProgramData/Profiles/alice/k.p12"));
+    CHECK_FALSE(tree.reads.contains("C:/ProgramData/Profiles/alice/AppData/k.pem"));
+    CHECK(tree.reads.contains("C:/ProgramData/App/k.p12"));
+    // the control: with no profile named there, the same directory is read, with the password
+    scan::ScanInputs open = windows_inputs(scan::ProfileListFacts{});
+    FakeTree control;
+    control.files = tree.files;
+    open.make_leg = [&control](std::vector<std::string>) { return control.leg(); };
+    (void)run_slice_rows(scan::scan_plan(open, op::kPassword), request_with({}, cd::kScanSourceKinds));
+    CHECK(control.reads.contains("C:/ProgramData/Profiles/alice/k.p12"));
+}
+
+TEST_CASE("scan plan: a ProfileList that is not whole walks no root, and each root says why",
+          "[certificates_scan][passwords][plan][windows]") {
+    const std::string sealed = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    struct Case {
+        const char* what;
+        std::function<void(scan::ProfileListFacts&)> change;
+        const char* state;
+        const char* reason;
+    };
+    const std::vector<Case> cases = {
+        {"the key did not open", [](scan::ProfileListFacts& f) { f.root_rc = 5; }, "inaccessible", "read_failed"},
+        {"the walk ended on another code", [](scan::ProfileListFacts& f) { f.last_rc = 5; }, "inaccessible", "read_failed"},
+        {"a SID key or a path read failed", [](scan::ProfileListFacts& f) { f.record_failures = 1; }, "inaccessible", "read_failed"},
+        {"a path could not be read", [](scan::ProfileListFacts& f) { f.records[1].unreadable = true; }, "inaccessible", "read_failed"},
+        {"a path with no label", [](scan::ProfileListFacts& f) { f.records[1].path = "alice"; }, "inaccessible", "read_failed"},
+        {"a profile directory whose state is unknown", [](scan::ProfileListFacts& f) { f.records[1].root = scan::ProfileRoot::unknown; },
+         "inaccessible", "read_failed"},
+        {"a profile directory that is a link", [](scan::ProfileListFacts& f) { f.records[1].root = scan::ProfileRoot::link; },
+         "not_attempted", "root_is_link"},
+        {"a truncated list", [](scan::ProfileListFacts& f) { f.truncated = true; }, "partial", "walk_budget"},
+        {"the cap, with a further record", [](scan::ProfileListFacts& f) {
+             f.at_cap = true;
+             f.probe_rc = scan::kErrorSuccess;
+         }, "partial", "walk_budget"},
+    };
+    for (const Case& c : cases) {
+        INFO(c.what);
+        scan::ProfileListFacts facts = whole_profile_list();
+        c.change(facts);
+        FakeTree tree;
+        tree.files["C:/ProgramData/App/k.p12"] = sealed;
+        scan::ScanInputs in = windows_inputs(facts);
+        in.make_leg = [&tree](std::vector<std::string>) { return tree.leg(); };
+        const std::vector<cd::Source> plan = scan::scan_plan(in, op::kPassword);
+        std::size_t roots = 0;
+        for (const cd::Source& s : plan) {
+            if (!s.id.starts_with("scan:C:")) // the roots: the profile and container rows of the plan are not walks
+                continue;
+            ++roots;
+            const cd::Chunk chunk = s.read("", 256, 1u << 20);
+            CHECK_FALSE(chunk.ok);
+            CHECK(chunk.failure.state == c.state);
+            CHECK(chunk.failure.reason == c.reason);
+        }
+        CHECK(roots == scan::windows_roots(in.program_data, in.program_files, in.program_files_x86, in.system_drive).size());
+        CHECK(tree.reads.empty());     // no root was walked, so no parser held the pointer
+        CHECK(tree.listed.empty());
+    }
+    // no facts at all, and a drive list that could not be read, are the same: nothing is walked
+    for (const bool no_drives : {false, true}) {
+        scan::ScanInputs in = windows_inputs(whole_profile_list());
+        if (no_drives)
+            in.windows->drives.clear();
+        else
+            in.windows.reset();
+        FakeTree tree;
+        tree.files["C:/ProgramData/App/k.p12"] = sealed;
+        in.make_leg = [&tree](std::vector<std::string>) { return tree.leg(); };
+        (void)run_slice_rows(scan::scan_plan(in, op::kPassword), request_with({}, cd::kScanSourceKinds));
+        CHECK(tree.reads.empty());
+    }
+}
+
+TEST_CASE("scan plan: a macOS user directory below a scan root is not entered, on the boot volume or another",
+          "[certificates_scan][roots][macos]") {
+    const auto accounts = std::make_shared<scan::Accounts>();
+    accounts->os = scan::fsr::Os::macos;
+    FakeTree tree;
+    tree.files["/Volumes/X/Users/alice/k.pem"] = pem_of(kOpLeaf);
+    tree.files["/Volumes/X/Users/Shared/k.pem"] = pem_of(kOpLeaf);
+    tree.files["/Volumes/X/opt/k.pem"] = pem_of(kOpLeaf);
+    std::vector<cd::Source> plan;
+    plan.push_back(scan::scan_source({"/Volumes/X", 4}, tree.leg(), nullptr, accounts));
+    (void)run_slice_rows(std::move(plan), request_with({}, cd::kScanSourceKinds));
+    CHECK_FALSE(tree.reads.contains("/Volumes/X/Users/alice/k.pem"));
+    CHECK(tree.reads.contains("/Volumes/X/Users/Shared/k.pem")); // the control: a directory beside the homes is read
+    CHECK(tree.reads.contains("/Volumes/X/opt/k.pem"));
+    CHECK(std::ranges::none_of(tree.listed, [](const std::string& d) { return d.starts_with("/Volumes/X/Users/alice"); }));
+    FakeTree boot;
+    boot.files["/Users/alice/k.pem"] = pem_of(kOpLeaf);
+    boot.files["/Users/Shared/k.pem"] = pem_of(kOpLeaf);
+    std::vector<cd::Source> boot_plan;
+    boot_plan.push_back(scan::scan_source({"/Users", 4}, boot.leg(), nullptr, accounts));
+    (void)run_slice_rows(std::move(boot_plan), request_with({}, cd::kScanSourceKinds));
+    CHECK_FALSE(boot.reads.contains("/Users/alice/k.pem")); // a scan root that is the users directory itself
+    CHECK(boot.reads.contains("/Users/Shared/k.pem"));
 }
