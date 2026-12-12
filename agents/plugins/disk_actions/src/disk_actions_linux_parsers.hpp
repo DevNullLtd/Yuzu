@@ -14,7 +14,9 @@
  * errno, an over-cap read, or text that does not parse); the two are never merged. The snapshot
  * also says whether the /sys/class/block listing was cut short. Per action, with ConstraintAccumulator
  * tokens `linux:<action>:<token>`:
- *   mountinfo_unread / sysfs_unread   the source could not be read: UNAVAILABLE, no rows.
+ *   mountinfo_unread / sysfs_unread   the source could not be read: UNAVAILABLE, no rows. A mount
+ *                                     table with a line that does not parse is unread; topology
+ *                                     reads no mount table and never emits mountinfo_unread.
  *   enumeration_incomplete            the listing was cut short: rows read are kept, CONSTRAINED.
  *   attr_unread                       a device attribute is unread (or dev/size does not parse):
  *                                     CONSTRAINED; a device without a usable dev and size has no row.
