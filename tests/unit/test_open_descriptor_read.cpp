@@ -1,0 +1,345 @@
+/**
+ * test_open_descriptor_read.cpp -- yuzu::agent::read_open_descriptors (open_descriptor_read.hpp).
+ *
+ * The injected-reader cases run on every OS and share the production process-wide slot, so the one
+ * that blocks a reader opens its gate with a ScopeExit and waits for the slot to recover. Ordering
+ * comes from promises; anything an abandonable reader touches is captured BY VALUE. The real-process
+ * cases ask the shipped reader about this process, a held-unreaped child and a pid that cannot exist:
+ * what the OS answers for each is the property under test and no fixture stands in for it.
+ *
+ * TEST-EFFICIENCY JUSTIFICATION (runtime depends on a clock, descriptors and a child process): the
+ * deadline on a detached worker is the property under test (one 200 ms wait); the real listing of
+ * one pid needs a handful of real descriptors (a temp file, a pipe, three sockets, /dev/null) and one
+ * forked child that exits at once; neither reads a /proc or libproc table of the whole host.
+ */
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <yuzu/agent/open_descriptor_read.hpp>
+
+#include "open_descriptor_read_seam.hpp"
+#include "test_helpers.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <future>
+#include <memory>
+#include <optional>
+#include <string>
+
+#ifndef _WIN32
+#include <yuzu/agent/scoped_fd.hpp>
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+using namespace std::chrono_literals;
+using yuzu::agent::BoundedStatus;
+using yuzu::agent::OpenDescriptorRead;
+using yuzu::agent::read_open_descriptors;
+using yuzu::agent::read_open_descriptors_for_test;
+namespace sh = yuzu::shared;
+
+namespace {
+
+sh::OpenDescriptorList listed_with_one_process() {
+    sh::OpenDescriptorList list;
+    list.outcome = sh::ListOutcome::listed;
+    sh::ProcessDescriptors process;
+    process.pid = 7;
+    process.outcome = sh::ProcessOutcome::complete;
+    list.processes.push_back(std::move(process));
+    return list;
+}
+
+} // namespace
+
+TEST_CASE("a default OpenDescriptorRead is not a listing", "[open_descriptors][bounded_os_call][agent]") {
+    const OpenDescriptorRead read;
+    CHECK(read.status != BoundedStatus::Completed);
+    CHECK(read.list.outcome == sh::ListOutcome::failed);
+    CHECK(read.list.list_error == 0);
+    CHECK(read.list.processes.empty());
+}
+
+TEST_CASE("the time budget is spent at three quarters of the deadline",
+          "[open_descriptors][bounded_os_call][agent]") {
+    const auto t0 = std::chrono::steady_clock::time_point{};
+    const auto at = [&](std::chrono::milliseconds elapsed, std::chrono::milliseconds deadline) {
+        return sh::time_budget_spent(t0, deadline, t0 + elapsed);
+    };
+    CHECK_FALSE(at(749ms, 1000ms));
+    CHECK(at(750ms, 1000ms));
+    CHECK(at(1000ms, 1000ms));
+    CHECK(at(0ms, 0ms)); // a spent deadline takes no work
+    CHECK_FALSE(at(0ms, 1ms));
+    CHECK(at(1ms, 1ms));
+    // No deadline overflows the comparison: the largest one is not spent after an hour.
+    CHECK_FALSE(at(1h, std::chrono::milliseconds::max()));
+}
+
+TEST_CASE("read_open_descriptors_for_test hands back the injected list as Completed",
+          "[open_descriptors][bounded_os_call][agent]") {
+    const auto read = read_open_descriptors_for_test(5000ms, [] { return listed_with_one_process(); });
+    REQUIRE(read.status == BoundedStatus::Completed);
+    CHECK(read.list.outcome == sh::ListOutcome::listed);
+    REQUIRE(read.list.processes.size() == 1);
+    CHECK(read.list.processes[0].pid == 7);
+}
+
+// The driver's spent-budget rule: no wait, no reader, and the production slot stays free.
+TEST_CASE("a spent deadline lists nothing and keeps the slot free",
+          "[open_descriptors][bounded_os_call][agent]") {
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    const auto spent = read_open_descriptors_for_test(0ms, [calls] {
+        ++*calls;
+        return listed_with_one_process();
+    });
+    CHECK(spent.status == BoundedStatus::TimedOut);
+    CHECK(spent.list.outcome == sh::ListOutcome::failed); // never "listed, nothing found"
+    CHECK(spent.list.processes.empty());
+    CHECK(calls->load() == 0);
+    CHECK(read_open_descriptors_for_test(5000ms, [] { return listed_with_one_process(); }).status ==
+          BoundedStatus::Completed);
+}
+
+TEST_CASE("a never-returning descriptor reader times out, then Abandoned, then recovers",
+          "[open_descriptors][bounded_os_call][agent]") {
+    std::promise<void> gate;
+    bool gate_open = false;
+    const auto release = [&] {
+        if (!gate_open) {
+            gate_open = true;
+            gate.set_value();
+        }
+    };
+    // A failing REQUIRE must not leave a worker wedged: it holds the process-wide slot.
+    yuzu::test::ScopeExit opener{release};
+    auto entered = std::make_shared<std::promise<void>>();
+    auto entered_f = entered->get_future();
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    const std::function<sh::OpenDescriptorList()> stalled = [opened = gate.get_future().share(), entered,
+                                                              calls] {
+        if (++*calls == 1)
+            entered->set_value();
+        opened.wait();
+        return listed_with_one_process();
+    };
+
+    const auto first = read_open_descriptors_for_test(200ms, stalled);
+    CHECK(first.status == BoundedStatus::TimedOut);
+    CHECK(first.list.outcome == sh::ListOutcome::failed);
+    CHECK(first.list.processes.empty());
+    REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
+
+    const auto second = read_open_descriptors_for_test(5000ms, stalled);
+    CHECK(second.status == BoundedStatus::Abandoned);
+    CHECK(calls->load() == 1);
+#ifndef _WIN32
+    // The shipped function shares the slot: it answers Abandoned and starts no reader of its own.
+    const auto shipped = read_open_descriptors(std::nullopt, 5000ms);
+    CHECK(shipped.status == BoundedStatus::Abandoned);
+    CHECK(shipped.list.outcome == sh::ListOutcome::failed);
+    CHECK(shipped.list.processes.empty());
+#endif
+
+    release();
+    CHECK(yuzu::test::spin_until([] {
+        return read_open_descriptors_for_test(5000ms, [] { return listed_with_one_process(); }).status ==
+               BoundedStatus::Completed;
+    }));
+}
+
+#ifdef _WIN32
+
+TEST_CASE("Windows answers unsupported and starts no worker", "[open_descriptors][bounded_os_call][agent]") {
+    using Pid = std::optional<std::uint32_t>;
+    for (const Pid pid : {Pid{}, Pid{4}}) {
+        const auto read = read_open_descriptors(pid, yuzu::agent::kOpenDescriptorsDeadline);
+        CHECK(read.status == BoundedStatus::Completed);
+        CHECK(read.list.outcome == sh::ListOutcome::unsupported);
+        CHECK(read.list.processes.empty());
+    }
+    // A spent deadline changes nothing: there is no wait to spend.
+    CHECK(read_open_descriptors(std::nullopt, 0ms).list.outcome == sh::ListOutcome::unsupported);
+}
+
+#else
+
+namespace {
+
+const sh::OpenDescriptor* row_numbered(const sh::ProcessDescriptors& process, int fd) {
+    const auto it = std::find_if(process.rows.begin(), process.rows.end(), [fd](const sh::OpenDescriptor& r) {
+        return r.number == static_cast<std::uint64_t>(fd);
+    });
+    return it == process.rows.end() ? nullptr : &*it;
+}
+
+/// A bound 127.0.0.1 datagram or stream socket; the port the kernel chose.
+struct LocalSocket {
+    yuzu::agent::ScopedFd fd;
+    std::uint16_t port{0};
+    sockaddr_in addr{};
+};
+
+LocalSocket local_socket(int type) {
+    LocalSocket s;
+    s.fd.reset(::socket(AF_INET, type, 0));
+    REQUIRE(s.fd.valid());
+    s.addr.sin_family = AF_INET;
+    s.addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    s.addr.sin_port = 0;
+    REQUIRE(::bind(s.fd.get(), reinterpret_cast<sockaddr*>(&s.addr), sizeof s.addr) == 0);
+    socklen_t len = sizeof s.addr;
+    REQUIRE(::getsockname(s.fd.get(), reinterpret_cast<sockaddr*>(&s.addr), &len) == 0);
+    s.port = ntohs(s.addr.sin_port);
+    return s;
+}
+
+} // namespace
+
+TEST_CASE("a real listing of this process names each kind of descriptor it holds, and reads none",
+          "[open_descriptors][open_descriptors_real][bounded_os_call][agent]") {
+    // A regular file at offset 5, a pipe holding 4 unread bytes, a listener, a connected UDP
+    // socket, a UNIX socket and /dev/null.
+    const auto path = yuzu::test::unique_temp_path("yuzu_test_open_descriptors-");
+    yuzu::test::ScopeExit remove_file{[&] {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }};
+    yuzu::agent::ScopedFd file(::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600));
+    REQUIRE(file.valid());
+    REQUIRE(::write(file.get(), "0123456789abcdef", 16) == 16);
+    REQUIRE(::lseek(file.get(), 5, SEEK_SET) == 5);
+
+    int pipe_ends[2];
+    REQUIRE(::pipe(pipe_ends) == 0);
+    yuzu::agent::ScopedFd pipe_read(pipe_ends[0]), pipe_write(pipe_ends[1]);
+    REQUIRE(::write(pipe_write.get(), "wxyz", 4) == 4);
+
+    LocalSocket listener = local_socket(SOCK_STREAM);
+    REQUIRE(::listen(listener.fd.get(), 1) == 0);
+    LocalSocket peer = local_socket(SOCK_DGRAM);
+    LocalSocket caller = local_socket(SOCK_DGRAM);
+    REQUIRE(::connect(caller.fd.get(), reinterpret_cast<sockaddr*>(&peer.addr), sizeof peer.addr) == 0);
+
+    int pair[2];
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    yuzu::agent::ScopedFd unix_a(pair[0]), unix_b(pair[1]);
+    yuzu::agent::ScopedFd null_device(::open("/dev/null", O_RDONLY));
+    REQUIRE(null_device.valid());
+
+    const auto read = read_open_descriptors(static_cast<std::uint32_t>(::getpid()),
+                                            yuzu::agent::kOpenDescriptorsDeadline);
+    REQUIRE(read.status == BoundedStatus::Completed);
+    REQUIRE(read.list.outcome == sh::ListOutcome::listed);
+    REQUIRE(read.list.processes.size() == 1);
+    const auto& self = read.list.processes[0];
+    REQUIRE(self.pid == static_cast<std::uint32_t>(::getpid()));
+    REQUIRE(self.outcome == sh::ProcessOutcome::complete);
+    CHECK(self.start_token != 0);
+    CHECK(read.list.endpoint_tables_complete);
+
+    const auto* f = row_numbered(self, file.get());
+    REQUIRE(f != nullptr);
+    CHECK(f->kind == sh::DescriptorKind::file);
+    CHECK(f->link_state == sh::LinkState::linked);
+    REQUIRE(f->name.has_value());
+    CHECK(*f->name == std::filesystem::canonical(path).string());
+
+    for (const int pipe_fd : {pipe_read.get(), pipe_write.get()}) {
+        const auto* p = row_numbered(self, pipe_fd);
+        REQUIRE(p != nullptr);
+        CHECK(p->kind == sh::DescriptorKind::pipe);
+        CHECK(p->name.has_value());
+    }
+
+    const auto* l = row_numbered(self, listener.fd.get());
+    REQUIRE(l != nullptr);
+    CHECK(l->kind == sh::DescriptorKind::socket);
+    REQUIRE(l->endpoint_state == sh::EndpointState::joined);
+    REQUIRE(l->endpoint_index < read.list.endpoints.size());
+    const auto& listening = read.list.endpoints[l->endpoint_index];
+    CHECK(listening.local_addr == "127.0.0.1");
+    CHECK(listening.local_port == listener.port);
+    CHECK(listening.state == "LISTEN");
+
+    const auto* u = row_numbered(self, caller.fd.get());
+    REQUIRE(u != nullptr);
+    CHECK(u->kind == sh::DescriptorKind::socket);
+    REQUIRE(u->endpoint_state == sh::EndpointState::joined);
+    REQUIRE(u->endpoint_index < read.list.endpoints.size());
+    const auto& datagram = read.list.endpoints[u->endpoint_index];
+    CHECK(datagram.local_port == caller.port);
+    CHECK(datagram.remote_addr == "127.0.0.1");
+    CHECK(datagram.remote_port == peer.port);
+    CHECK(datagram.state.empty()); // UDP has no state name
+
+    for (const int unix_fd : {unix_a.get(), unix_b.get()}) {
+        const auto* x = row_numbered(self, unix_fd);
+        REQUIRE(x != nullptr);
+        CHECK(x->kind == sh::DescriptorKind::socket);
+        CHECK(x->endpoint_state == sh::EndpointState::not_ip);
+    }
+
+    const auto* n = row_numbered(self, null_device.get());
+    REQUIRE(n != nullptr);
+    CHECK(n->kind == sh::DescriptorKind::device);
+    REQUIRE(n->name.has_value());
+    CHECK(*n->name == "/dev/null");
+
+    // Describing is not reading: the pipe still delivers its bytes and the file kept its offset.
+    char bytes[8] = {};
+    REQUIRE(::read(pipe_read.get(), bytes, sizeof bytes) == 4);
+    CHECK(std::string(bytes, 4) == "wxyz");
+    CHECK(::lseek(file.get(), 0, SEEK_CUR) == 5);
+}
+
+TEST_CASE("a pid that cannot exist is one exited entry with no rows",
+          "[open_descriptors][open_descriptors_real][bounded_os_call][agent]") {
+    const auto read = read_open_descriptors(0x7fffffffu, yuzu::agent::kOpenDescriptorsDeadline);
+    REQUIRE(read.status == BoundedStatus::Completed);
+    CHECK(read.list.outcome == sh::ListOutcome::listed);
+    REQUIRE(read.list.processes.size() == 1);
+    CHECK(read.list.processes[0].pid == 0x7fffffffu);
+    CHECK(read.list.processes[0].outcome == sh::ProcessOutcome::exited);
+    CHECK(read.list.processes[0].rows.empty());
+}
+
+TEST_CASE("a child that has exited and is not yet reaped is one exited entry with no rows",
+          "[open_descriptors][open_descriptors_real][bounded_os_call][agent]") {
+    const pid_t child = ::fork();
+    if (child == 0)
+        ::_exit(0); // nothing else runs in the forked copy
+    REQUIRE(child > 0);
+    bool reaped = false;
+    yuzu::test::ScopeExit reap{[&] {
+        if (!reaped)
+            ::waitpid(child, nullptr, 0);
+    }};
+    // Wait for the exit without reaping it: the pid stays a zombie until waitpid.
+    siginfo_t info{};
+    REQUIRE(::waitid(P_PID, static_cast<id_t>(child), &info, WEXITED | WNOWAIT) == 0);
+
+    const auto read = read_open_descriptors(static_cast<std::uint32_t>(child),
+                                            yuzu::agent::kOpenDescriptorsDeadline);
+    REQUIRE(read.status == BoundedStatus::Completed);
+    REQUIRE(read.list.processes.size() == 1);
+    CHECK(read.list.processes[0].pid == static_cast<std::uint32_t>(child));
+    CHECK(read.list.processes[0].outcome == sh::ProcessOutcome::exited);
+    CHECK(read.list.processes[0].rows.empty());
+
+    CHECK(::waitpid(child, nullptr, 0) == child);
+    reaped = true;
+}
+
+#endif

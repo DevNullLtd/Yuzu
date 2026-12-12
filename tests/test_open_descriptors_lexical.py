@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""Lexical gate for the open-descriptor reader (agent core, ADR-3012).
+
+The reader describes what a process has open and never reads it, so what it may call is pinned in
+source text:
+  * macOS: libproc only, every call naming an allow-listed flavour (the descriptor list, the vnode,
+    pipe and socket records of one descriptor, rusage V2); no task port, no Mach VM, no path call;
+  * Linux: /proc is walked and read through held descriptors only (the no-follow route); the one
+    link-text call is readlinkat and the one type/inode/link-count call is statx, each made once and
+    asking only for the fields the assembly uses; nothing opens, reads, receives, maps or controls a
+    descriptor's target, and no /proc entry that holds contents is named;
+  * Windows: the TU answers `unsupported`: it names no process, handle or file call;
+  * one bounded read, on the TU's own slot, with the caller's deadline;
+  * the public header includes exactly the six headers named here and keeps std::function, default
+    arguments and the test seam out;
+  * no plugin is spelled in the files, and no plugin spells the test seam.
+
+Best-effort: a name built by a macro or through a function pointer is not seen. Every check has a
+planted mutant in self_check(), so a check that stops matching fails the gate.
+"""
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import cpp_lex_helper as lexh  # noqa: E402
+
+TU = "agents/core/src/open_descriptor_read.cpp"
+PUBLIC = "agents/core/include/yuzu/agent/open_descriptor_read.hpp"
+SHARED = ("agents/shared/open_descriptors.hpp", "agents/shared/proc_net_sockets.hpp")
+PLUGINS = "agents/plugins"
+PLUGIN_SUFFIXES = {".cpp", ".hpp", ".h", ".mm", ".m"}
+
+BANS = re.compile(
+    r"\b(task_for_pid|task_read_for_pid|task_inspect_for_pid|task_name_for_pid|"
+    r"processor_set_tasks\w*|task_threads|task_info|(?:mach_)?vm_\w+|ptrace|"
+    r"proc_pidpath|proc_regionfilename|proc_name|proc_listpids|proc_listpidspath|"
+    r"proc_pidfileportinfo|proc_regionfilename|sysctl|sysctlbyname|"
+    r"OpenProcess\w*|DuplicateHandle|PROCESS_\w+|(?:Nt|Zw)[A-Z]\w*|CreateFile\w*|ReadFile\w*|"
+    r"DeviceIoControl|ReadProcessMemory|CreateToolhelp32Snapshot|"
+    r"process_vm_readv|pidfd_getfd|pidfd_open)\b")
+MACH_INCLUDE = re.compile(r"#\s*(?:include|import)\s*[<\"](mach/[^>\"]*)[>\"]")
+PROC_PID = re.compile(r"\bPROC_PID\w*")
+PROC_PID_ALLOWED = {"PROC_PIDLISTFDS", "PROC_PIDLISTFD_SIZE", "PROC_PIDFDVNODEPATHINFO",
+                    "PROC_PIDFDPIPEINFO", "PROC_PIDFDSOCKETINFO"}
+RUSAGE = re.compile(r"\bRUSAGE_INFO_\w+")
+RUSAGE_ALLOWED = {"RUSAGE_INFO_V2"}
+# Every use of a libproc read is a call whose flavour argument is an allowed one, so a number, a
+# variable or a bare reference to the function is a finding.
+LIBPROC_NAME = re.compile(r"\b(proc_pidinfo|proc_pidfdinfo|proc_pid_rusage)\b")
+ARGUMENT = r"(?:static_cast\s*<\s*int\s*>\s*\(\s*\w+\s*\)|\w+)"
+LIBPROC_CALL = {
+    "proc_pidinfo": re.compile(rf"proc_pidinfo\s*\(\s*{ARGUMENT}\s*,\s*PROC_PIDLISTFDS\s*,"),
+    "proc_pidfdinfo": re.compile(
+        rf"proc_pidfdinfo\s*\(\s*{ARGUMENT}\s*,\s*{ARGUMENT}\s*,\s*"
+        r"(?:PROC_PIDFDVNODEPATHINFO|PROC_PIDFDPIPEINFO|PROC_PIDFDSOCKETINFO)\s*,"),
+    "proc_pid_rusage": re.compile(rf"proc_pid_rusage\s*\(\s*{ARGUMENT}\s*,\s*RUSAGE_INFO_V2\s*,"),
+}
+# A call to the syscall or stdio name, qualified (any file) or bare (the TU and the public header,
+# which hold no callable of that name). `read(` as a member or a parameter's call is not matched.
+LINUX_SYSCALL = r"(?:openat2?|open|creat|fopen|freopen|read|pread|pread64|readv|preadv|recv|recvfrom|recvmsg|ioctl|mmap|readlink)"
+LINUX_QUALIFIED = re.compile(rf"(?<![\w>])::\s*({LINUX_SYSCALL})\s*\(")
+LINUX_BARE = re.compile(rf"(?<![\w.>:])({LINUX_SYSCALL})\s*\(")
+LINUX_STREAMS = re.compile(r"\b(ifstream|ofstream|fstream|FILE)\b")
+OWN_WALK = re.compile(r"\b(opendir|fdopendir|readdir|readdir_r|closedir|scandir|ftw|nftw)\b")
+# A literal that is one of these /proc entries, or a path that ends in one.
+LINUX_LITERALS = re.compile(r'"(?:[^"\n]*/)?(exe|cmdline|environ|maps|mem|fdinfo)"')
+READLINKAT_CALL = re.compile(r"\breadlinkat\s*\(")
+STATX_CALL = re.compile(r"\bstatx\s*\(")
+STATX_NAME = re.compile(r"\b(?:AT_)?STATX_\w+")
+STATX_ALLOWED = {"STATX_TYPE", "STATX_INO", "STATX_NLINK", "AT_STATX_DONT_SYNC"}
+INCLUDE = re.compile(r"#\s*(?:include|import)\s*[<\"]([^>\"\n]+)[>\"]")
+HEADER_BANS = re.compile(r"\b(std\s*::\s*function|\w+_for_test)\b")
+DEFAULT_ARGUMENT = re.compile(r"\bread_open_descriptors\s*\([^;{]*=")
+NEEDED = ("proc_pidinfo", "proc_pidfdinfo", "proc_pid_rusage", "proc_listallpids",
+          "bind_proc_dir", "open_dir_no_follow_at", "walk_dir_capped", "readlinkat", "statx",
+          "stx_mask", "run_bounded_read")
+PUBLIC_INCLUDES = {"chrono", "cstdint", "optional", "open_descriptors.hpp",
+                   "yuzu/agent/bounded_status.hpp", "yuzu/plugin.h"}
+BOUNDED_READ = re.compile(r"\brun_bounded_read\s*<")
+BOUNDED_READ_CALL = re.compile(r"\brun_bounded_read\s*<\s*OpenDescriptorRead\s*>\s*\(\s*"
+                               r"g_open_descriptor_slot\s*,\s*deadline\s*,")
+SLOT_DEFINITION = re.compile(r"\bSingleFlightSlot\s*&\s*g_open_descriptor_slot\s*=")
+SEAM = re.compile(r"\b(?:read_open_descriptors_for_test|open_descriptor_read_seam)\b")
+
+
+def findings(tu: str, public: str, shared: dict[str, str], plugins: dict[str, str]) -> list[str]:
+    """One message per violation. The arguments are source texts; comments are not matched."""
+    out = []
+    sources = {TU: tu, PUBLIC: public, **shared}
+    for name, src in sources.items():
+        code = lexh.lex(src)
+        ident = lexh.lex(src, keep_strings=False)
+        for m in BANS.finditer(ident):
+            out.append(f"{name}: names {m.group(1)}")
+        for m in MACH_INCLUDE.finditer(code):
+            out.append(f"{name}: includes <{m.group(1)}>")
+        for m in PROC_PID.finditer(ident):
+            if m.group(0) not in PROC_PID_ALLOWED:
+                out.append(f"{name}: libproc flavour {m.group(0)} is not on the allow-list")
+        for m in RUSAGE.finditer(ident):
+            if m.group(0) not in RUSAGE_ALLOWED:
+                out.append(f"{name}: rusage flavour {m.group(0)} is not on the allow-list")
+        for m in LIBPROC_NAME.finditer(ident):
+            if not LIBPROC_CALL[m.group(1)].match(ident, m.start()):
+                out.append(f"{name}: {m.group(1)} is not called with an allowed flavour")
+        for m in LINUX_QUALIFIED.finditer(ident):
+            out.append(f"{name}: calls ::{m.group(1)} (a descriptor is described, never opened or read)")
+        for m in LINUX_STREAMS.finditer(ident):
+            out.append(f"{name}: names {m.group(1)} (/proc is read descriptor-relative only)")
+        for m in LINUX_LITERALS.finditer(code):
+            out.append(f'{name}: names the /proc entry "{m.group(1)}"')
+        for m in STATX_NAME.finditer(ident):
+            if m.group(0) not in STATX_ALLOWED:
+                out.append(f"{name}: asks statx for {m.group(0)}")
+        for m in INCLUDE.finditer(code):
+            path = m.group(1)
+            if "plugins/" in path or path.rsplit("/", 1)[-1].startswith("echo_"):
+                out.append(f"{name}: includes a plugin header ({path})")
+        if name in SHARED:
+            for m in SEAM.finditer(code):
+                out.append(f"{name}: names the test seam ({m.group(0)})")
+
+    ident = lexh.lex(tu, keep_strings=False)
+    for src_name, src in ((TU, tu), (PUBLIC, public)):
+        for m in LINUX_BARE.finditer(lexh.lex(src, keep_strings=False)):
+            out.append(f"{src_name}: calls {m.group(1)} (a descriptor is described, never opened or read)")
+    for m in OWN_WALK.finditer(ident):
+        out.append(f"{TU}: walks a directory itself ({m.group(1)})")
+    if not re.search(r"\b(read_file_no_follow_at|bind_proc_dir)\b", ident):
+        out.append(f"{TU}: reads /proc without the no-follow descriptor-relative route")
+    if len(READLINKAT_CALL.findall(ident)) != 1:
+        out.append(f"{TU}: readlinkat must be called exactly once")
+    if len(STATX_CALL.findall(ident)) != 1:
+        out.append(f"{TU}: statx must be called exactly once")
+    if len(BOUNDED_READ.findall(ident)) != 1 or not BOUNDED_READ_CALL.search(ident):
+        out.append(f"{TU}: not exactly one bounded read on its slot with the caller's deadline")
+    if len(SLOT_DEFINITION.findall(ident)) != 1:
+        out.append(f"{TU}: g_open_descriptor_slot is not defined exactly once")
+    for needed in NEEDED:
+        if not re.search(rf"\b{needed}\b", ident):
+            out.append(f"{TU}: does not contain {needed}: the gate would pass vacuously")
+
+    included = set(INCLUDE.findall(lexh.lex(public)))
+    if included != PUBLIC_INCLUDES:
+        out.append(f"{PUBLIC}: includes {sorted(included)}, not exactly {sorted(PUBLIC_INCLUDES)}")
+    public_ident = lexh.lex(public, keep_strings=False)
+    for m in HEADER_BANS.finditer(public_ident):
+        out.append(f"{PUBLIC}: names {m.group(1)}")
+    if DEFAULT_ARGUMENT.search(public_ident):
+        out.append(f"{PUBLIC}: read_open_descriptors has a default argument")
+
+    for name, src in plugins.items():
+        for m in SEAM.finditer(lexh.lex(src)):
+            out.append(f"{name}: a plugin names the test seam ({m.group(0)})")
+    return out
+
+
+def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
+    """Every planted mutant must be flagged by the check it is planted for."""
+    opened = SHARED[0]
+    net = SHARED[1]
+
+    def add(text: str):
+        return lambda src: src + "\n" + text + "\n"
+
+    def swap(old: str, new: str):
+        def apply(src: str) -> str:
+            if old not in src:
+                raise AssertionError(f"self-check anchor {old!r} not found")
+            return src.replace(old, new)
+        return apply
+
+    plugin = {"agents/plugins/x/src/x.cpp": "int f() { return 0; }\n"}
+    tu_mutants = [
+        ("an extra libproc flavour", add("proc_pidinfo(1, PROC_PIDVNODEPATHINFO, 0, 0, 0);"),
+         "PROC_PIDVNODEPATHINFO"),
+        ("a path flavour", add("int f = PROC_PIDPATHINFO;"), "PROC_PIDPATHINFO"),
+        ("a different fd flavour", swap("PROC_PIDFDPIPEINFO", "PROC_PIDFDKQUEUEINFO"),
+         "PROC_PIDFDKQUEUEINFO"),
+        ("another rusage flavour", swap("RUSAGE_INFO_V2", "RUSAGE_INFO_V4"), "RUSAGE_INFO_V4"),
+        ("a numeric libproc flavour", add("proc_pidinfo(1, 9, 0, 0, 0);"), "allowed flavour"),
+        ("a variable libproc flavour", add("proc_pidfdinfo(1, 2, flavour, 0, 0);"),
+         "allowed flavour"),
+        ("a bare libproc reference", add("auto* fn = &proc_pidfdinfo;"), "allowed flavour"),
+        ("a numeric rusage flavour", add("proc_pid_rusage(1, 2, &info);"), "allowed flavour"),
+        ("a mach VM include", add("#include <mach/mach_vm.h>"), "mach/mach_vm.h"),
+        ("a task port", add("task_for_pid(a, b, &t);"), "names task_for_pid"),
+        ("a Mach VM read", add("mach_vm_read(t, a, n, &p, &c);"), "names mach_vm_read"),
+        ("a path call", add("proc_pidpath(1, b, n);"), "names proc_pidpath"),
+        ("a sysctl", add("sysctlbyname(n, 0, 0, 0, 0);"), "names sysctlbyname"),
+        ("a ptrace", add("ptrace(0, 1, 0, 0);"), "names ptrace"),
+        ("an open", add("int fd = ::open(p, 0);"), "calls ::open"),
+        ("an openat", add("int fd = ::openat(d, p, 0);"), "calls ::openat"),
+        ("a bare open", add("int fd = open(p, 0);"), "calls open"),
+        ("a read", add("::read(fd, b, n);"), "calls ::read"),
+        ("a bare read", add("read(fd, b, n);"), "calls read"),
+        ("a pread", add("::pread(fd, b, n, 0);"), "calls ::pread"),
+        ("a recv", add("::recv(fd, b, n, 0);"), "calls ::recv"),
+        ("an ioctl", add("::ioctl(fd, 1, 0);"), "calls ::ioctl"),
+        ("a mmap", add("::mmap(0, n, 1, 1, fd, 0);"), "calls ::mmap"),
+        ("a path readlink", add("::readlink(p, b, n);"), "calls ::readlink"),
+        ("a stream read", add('std::ifstream f("/proc/1/stat");'), "names ifstream"),
+        ("a stdio read", add('FILE* f = nullptr;'), "names FILE"),
+        ("an own directory open", add("DIR* d = opendir(p);"), "walks a directory itself (opendir)"),
+        ("an own walk", add("while (readdir(d)) {}"), "walks a directory itself (readdir)"),
+        ("the fdinfo entry", add('open_dir_no_follow_at(d, "fdinfo");'), 'entry "fdinfo"'),
+        ("the exe entry", add('x = "/proc/1/exe";'), 'entry "exe"'),
+        ("the cmdline entry", add('x = "cmdline";'), 'entry "cmdline"'),
+        ("the environ entry", add('x = "/proc/1/environ";'), 'entry "environ"'),
+        ("the maps entry", add('x = "maps";'), 'entry "maps"'),
+        ("the mem entry", add('x = "/proc/1/mem";'), 'entry "mem"'),
+        ("a second readlinkat", add("::readlinkat(d, n, b, 1);"), "readlinkat must be called exactly once"),
+        ("a second statx", add("::statx(d, n, 0, 0, &s);"), "statx must be called exactly once"),
+        ("a wider statx", swap("STATX_TYPE | STATX_INO | STATX_NLINK", "STATX_ALL"),
+         "asks statx for STATX_ALL"),
+        ("a size field", add("auto m = STATX_SIZE;"), "asks statx for STATX_SIZE"),
+        ("a syncing statx", swap("AT_STATX_DONT_SYNC", "AT_STATX_FORCE_SYNC"),
+         "asks statx for AT_STATX_FORCE_SYNC"),
+        ("no mask use", swap("stx_mask", "stx_unused"), "stx_mask"),
+        ("no no-follow route", swap("bind_proc_dir", "bind_path"), "no-follow"),
+        ("no libproc listing", swap("proc_listallpids", "list_all"), "vacuously"),
+        ("no fd walk", swap("walk_dir_capped", "walk_all"), "vacuously"),
+        ("an open process", add("OpenProcess(0, FALSE, pid);"), "names OpenProcess"),
+        ("a duplicated handle", add("DuplicateHandle(a, b, c, &d, 0, 0, 0);"),
+         "names DuplicateHandle"),
+        ("a process right", add("DWORD r = PROCESS_QUERY_INFORMATION;"),
+         "names PROCESS_QUERY_INFORMATION"),
+        ("an Nt call", add("NtQuerySystemInformation(1, 0, 0, 0);"), "names NtQuerySystemInformation"),
+        ("a Zw call", add("ZwQueryObject(h, 1, 0, 0, 0);"), "names ZwQueryObject"),
+        ("a file open", add("CreateFileW(p, 0, 0, 0, 0, 0, 0);"), "names CreateFileW"),
+        ("a file read", add("ReadFile(h, b, n, &r, 0);"), "names ReadFile"),
+        ("a device control", add("DeviceIoControl(h, 1, 0, 0, 0, 0, 0, 0);"), "names DeviceIoControl"),
+        ("a plugin include", add('#include "../../plugins/echo/src/echo_proc_perf.hpp"'),
+         "plugin header"),
+        ("a constant deadline",
+         swap("g_open_descriptor_slot, deadline,",
+              "g_open_descriptor_slot, kOpenDescriptorsDeadline,"), "one bounded read"),
+        ("another slot",
+         swap("g_open_descriptor_slot, deadline,", "g_other_slot, deadline,"), "one bounded read"),
+        ("a second bounded read",
+         add("run_bounded_read<OpenDescriptorRead>(g_open_descriptor_slot, deadline, \"x\", f);"),
+         "one bounded read"),
+        ("a second slot definition",
+         add("SingleFlightSlot& g_open_descriptor_slot = other;"), "defined exactly once"),
+    ]
+
+    errs = []
+    got = findings(tu, public, shared, plugin)
+    if got:
+        errs.append(f"self-check: the real sources are not clean: {got}")
+    for name, mutate, expected in tu_mutants:
+        if not any(expected in f for f in findings(mutate(tu), public, shared, plugin)):
+            errs.append(f"self-check: did not flag the mutant: {name}")
+    for name, mutate, expected in (
+            ("driver include", add("#include <yuzu/agent/bounded_single_flight.hpp>"), "not exactly"),
+            ("a seventh include", add("#include <vector>"), "not exactly"),
+            ("std::function", add("std::function<void()> hook;"), "std::function"),
+            ("default argument",
+             swap("milliseconds deadline);", "milliseconds deadline = kOpenDescriptorsDeadline);"),
+             "default argument"),
+            ("test seam", add("void read_open_descriptors_for_test();"), "_for_test"),
+            ("a bare open", add("void f() { open(p, 0); }"), "calls open"),
+            ("a plugin include", add('#include "echo_proc_perf.hpp"'), "plugin header")):
+        if not any(expected in f for f in findings(tu, mutate(public), shared, plugin)):
+            errs.append(f"self-check: did not flag the header mutant: {name}")
+    for name, path, mutate, expected in (
+            ("a read in the assembly", opened, add("::read(fd, b, n);"), "calls ::read"),
+            ("an open in the net parser", net, add("::open(p, 0);"), "calls ::open"),
+            ("a task port in the assembly", opened, add("task_for_pid(a, b, &t);"),
+             "names task_for_pid"),
+            ("a libproc flavour in the assembly", opened, add("PROC_PIDVNODEPATHINFO;"),
+             "PROC_PIDVNODEPATHINFO"),
+            ("a plugin include in the assembly", opened, add('#include "echo_proc_perf.hpp"'),
+             "plugin header"),
+            ("the seam in the net parser", net, add("read_open_descriptors_for_test();"),
+             "names the test seam"),
+            ("an open process in the net parser", net, add("OpenProcess(0, FALSE, 1);"),
+             "names OpenProcess")):
+        mutated = dict(shared, **{path: mutate(shared[path])})
+        if not any(expected in f for f in findings(tu, public, mutated, plugin)):
+            errs.append(f"self-check: did not flag the shared mutant: {name}")
+    for name, text in (
+            ("a plugin spelling the seam", "auto r = read_open_descriptors_for_test(d, f);"),
+            ("a plugin including the seam", '#include "open_descriptor_read_seam.hpp"')):
+        mutated = {"agents/plugins/x/src/x.cpp": text}
+        if not any("a plugin names the test seam" in f
+                   for f in findings(tu, public, shared, mutated)):
+            errs.append(f"self-check: did not flag the plugin mutant: {name}")
+    return errs
+
+
+def plugin_texts() -> dict[str, str]:
+    """The plugin sources that mention the reader at all; the others cannot name its seam."""
+    found = {}
+    for path in sorted((ROOT / PLUGINS).rglob("*")):
+        if path.suffix not in PLUGIN_SUFFIXES or not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if "open_descriptor" in text:
+            found[str(path.relative_to(ROOT))] = text
+    return found
+
+
+def main() -> int:
+    missing = [p for p in (TU, PUBLIC, *SHARED) if not (ROOT / p).is_file()]
+    if missing:
+        print(f"FAIL: not found, the gate would pass vacuously: {missing}")
+        return 1
+
+    def read(path: str) -> str:
+        return (ROOT / path).read_text(encoding="utf-8", errors="replace")
+
+    tu, public = read(TU), read(PUBLIC)
+    shared = {p: read(p) for p in SHARED}
+    errs = findings(tu, public, shared, plugin_texts()) or self_check(tu, public, shared)
+    for e in errs:
+        print("FAIL:", e)
+    return 1 if errs else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
