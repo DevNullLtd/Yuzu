@@ -1,7 +1,8 @@
 // certificates_scan_macos.cpp -- the macOS shell of the certificates `scan` action (ADR-3010): the roots of
 // certificates_scan.hpp's table, each a walk source over the shared file source with the network mounts the OS
 // reports refused. The per-user profile directories are not read (ADR-3010 D10a: nothing measured them): one coverage row,
-// `not_attempted` with `user_dir_unmeasured`.
+// `not_attempted` with `user_dir_unmeasured`. The container stores are not read here either: one coverage row,
+// `unsupported` with `not_supported_here`.
 
 #include "certificates_scan.hpp"
 
@@ -24,6 +25,7 @@ std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx, const char* 
         const ScanRoot root{std::string(spec.path), spec.depth};
         plan.push_back(table_ok ? scan_source(root, leg, operator_password) : status_source("scan:" + root.path, {"inaccessible", "read_failed"}));
     }
+    plan.push_back(container_layers_unsupported_source());
     plan.push_back(user_profiles_source());
     return plan;
 }

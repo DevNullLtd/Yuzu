@@ -29,8 +29,11 @@
 #include "file_search_job_runner.hpp"
 #include "file_search_job_store.hpp"
 #include "forensics_visibility.hpp"
+#include "key_provider.hpp"
 #include "leader_elector.hpp"
 #include "pg/pg_pool.hpp"
+#include "pg/secret_codec.hpp"
+#include "plugin_config_store.hpp"
 #include "response_store.hpp"
 #include "schedule_arming_check.hpp"
 #include "sha256_hex.hpp"
@@ -71,6 +74,7 @@ using yuzu::server::ApprovalOrigin;
 using yuzu::server::ApprovalProvenance;
 using yuzu::server::AuditEvent;
 using yuzu::server::AuthDBError;
+using yuzu::server::FileKeyProvider;
 using yuzu::server::CommandCapabilityRegistry;
 using yuzu::server::ConfinedDispatchOutcome;
 using yuzu::server::DispatchCaller;
@@ -79,9 +83,11 @@ using yuzu::server::FileSearchJobRunner;
 using yuzu::server::FileSearchJobStore;
 using yuzu::server::ForensicsVisibility;
 using yuzu::server::LeaderElector;
+using yuzu::server::PluginConfigStore;
 using yuzu::server::ResponseStore;
 using yuzu::server::StoredUserRead;
 using yuzu::server::pg::PgPool;
+using yuzu::server::pg::SecretCodec;
 using yuzu::server::detail::AgentRegistry;
 using yuzu::server::detail::AgentServiceImpl;
 using yuzu::server::detail::DispatchDenialReason;
@@ -96,7 +102,13 @@ yuzu::test::PgTestTemplate real_stack_tpl{
         ResponseStore responses{pool};
         yuzu::server::ExecutionTracker tracker{pool};
         ApprovalManager approvals{pool};
-        if (!jobs.is_open() || !responses.is_open() || !tracker.is_open() || !approvals.is_open())
+        // The kill switch reads need the schema only: no key is initialised.
+        yuzu::test::TempDir keys{"yuzu_test_keys_"};
+        FileKeyProvider provider{keys.path};
+        SecretCodec codec{provider};
+        PluginConfigStore config{pool, codec};
+        if (!jobs.is_open() || !responses.is_open() || !tracker.is_open() || !approvals.is_open() ||
+            !config.is_open())
             throw std::runtime_error("file_search_real_stack template: a store failed to migrate");
         LeaderElector le{LeaderElector::Config{.dsn = dsn, .holder_id = "template"}};
         if (!le.is_open())
@@ -152,6 +164,9 @@ public:
     std::function<void()> after_admin_check;
     /// Securables the permission binder refuses (the chokepoint's permission refusal).
     std::set<std::string> refused_securables;
+    /// The one kill switch store the chokepoint and the runner's confirming read share; null = none.
+    const PluginConfigStore* kill_store{nullptr};
+    PgPool& pool() { return *pool_; }
     std::vector<DispatchCaller> callers_seen; ///< every caller the chokepoint judged
     std::vector<DispatchDenialReason> denials; ///< the reason of every dispatch it refused
     std::int64_t now{1'000'000};
@@ -258,8 +273,13 @@ public:
             return ConfinedDispatchOutcome{.command_id = command_id, .denied = decision.error()};
         }
         const auto arm = yuzu::server::classify_dispatch_arm(!agent_ids.empty(), "");
+        yuzu::server::detail::KillSwitchFn kill_switch;
+        if (kill_store != nullptr)
+            kill_switch = [this](std::string_view p, std::string_view a) {
+                return kill_store->kill_switch_decision(p, a);
+            };
         auto classified = yuzu::server::detail::finalize_classified_command(
-            *decision, yuzu::server::detail::KillSwitchFn{}, plugin, action, command_id, params, {},
+            *decision, kill_switch, plugin, action, command_id, params, {},
             0, 0, std::string(yuzu::server::dispatch_arm_label(arm)), execution_id);
         if (!classified) {
             denials.push_back(classified.error().reason);
@@ -319,6 +339,11 @@ public:
                 [this](const std::string&, const std::string&, const std::string&,
                        const std::unordered_map<std::string, std::string>&)
                     -> std::expected<bool, std::string> { return arming_permits; },
+            .kill_switch_allows =
+                [this](std::string_view plugin, std::string_view action) {
+                    return yuzu::server::file_search_job_kill_switch_allows(kill_store, plugin,
+                                                                            action);
+                },
         }};
     }
 
@@ -500,7 +525,8 @@ TEST_CASE("a creator demoted between the turn's administrator check and the call
     const auto row = fx.device(*made);
     CHECK(row.state == "pending"); // the claim was reverted
     CHECK(row.slices == 1);        // and its execution id is never reused
-    CHECK(fx.job(*made).status == "running"); // a refusal never ends the job
+    // An approval refusal asks no follow-up read: the job is held.
+    CHECK(fx.job(*made).status == "running");
 
     // At the next tick the administrator check itself answers false.
     fx.now += 1000;
@@ -510,7 +536,9 @@ TEST_CASE("a creator demoted between the turn's administrator check and the call
     CHECK(fx.sent().empty());
 }
 
-TEST_CASE("a chokepoint permission refusal reverts the claim and ends nothing", "[pg][file_search_job]") {
+TEST_CASE("a chokepoint permission refusal the arming check does not confirm reverts the claim and "
+          "ends nothing",
+          "[pg][file_search_job]") {
     Stack fx;
     auto runner = fx.make_runner();
     const auto made = runner.create(spec(), {kAgent}, false, "alice");
@@ -531,6 +559,66 @@ TEST_CASE("a chokepoint permission refusal reverts the claim and ends nothing", 
     runner.tick();
     CHECK(fx.sent().size() == 1);
     CHECK(fx.device(*made).state == "in_flight");
+}
+
+TEST_CASE("a chokepoint permission refusal the arming check confirms ends the job "
+          "file_retrieval_read_denied, with its end row",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    const auto made = runner.create(spec(), {kAgent}, false, "alice");
+    REQUIRE(made.has_value());
+    fx.refused_securables.insert("FileRetrieval");
+    fx.arming_permits = false;
+
+    runner.tick();
+    REQUIRE(fx.denials.size() == 1);
+    CHECK(fx.denials.front() == DispatchDenialReason::Forbidden);
+    CHECK(fx.sent().empty());
+    CHECK(fx.job(*made).status == "failed");
+    CHECK(fx.job(*made).reason == "file_retrieval_read_denied");
+    CHECK(fx.in_flight_total() == 0);
+    CHECK(std::ranges::count(fx.audit_rows, std::string("file_search_job.end"),
+                             &AuditEvent::action) == 1);
+}
+
+TEST_CASE("the chokepoint and the confirming read share one kill switch store: switched off ends the "
+          "job, an unopened store holds it",
+          "[pg][file_search_job]") {
+    Stack fx;
+    yuzu::test::TempDir keys{"yuzu_test_keys_"};
+    FileKeyProvider provider{keys.path};
+    SecretCodec codec{provider};
+    PgPool bad_pool{{.conninfo = "host=127.0.0.1 port=1 dbname=nonexistent connect_timeout=1",
+                     .size = 1,
+                     .connect_timeout_s = 1}};
+    std::optional<PluginConfigStore> config;
+    bool switched_off = false;
+    SECTION("switched off for the pair") {
+        config.emplace(fx.pool(), codec);
+        REQUIRE(config->is_open());
+        REQUIRE(config->set_kill_switch("file_search", "search", false, "stop", "ops").has_value());
+        switched_off = true;
+    }
+    SECTION("unopened store") {
+        config.emplace(bad_pool, codec);
+        REQUIRE_FALSE(config->is_open());
+    }
+    fx.kill_store = &*config;
+    auto runner = fx.make_runner();
+    const auto made = runner.create(spec(), {kAgent}, false, "alice");
+    REQUIRE(made.has_value());
+
+    runner.tick();
+    REQUIRE(fx.denials.size() == 1);
+    CHECK(fx.denials.front() == DispatchDenialReason::KillSwitched);
+    CHECK(fx.sent().empty());
+    CHECK(fx.job(*made).status == (switched_off ? "failed" : "running"));
+    CHECK(fx.job(*made).reason == (switched_off ? "kill_switched" : ""));
+    // No store wired is unanswerable, never a definite "off".
+    CHECK_FALSE(
+        yuzu::server::file_search_job_kill_switch_allows(nullptr, "file_search", "search")
+            .has_value());
 }
 
 TEST_CASE("a real ticket covers a job: create succeeds for a non-administrator and the slice is sent "

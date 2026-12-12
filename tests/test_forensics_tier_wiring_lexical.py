@@ -274,6 +274,19 @@ REQUIRED: list[tuple[str, str, str]] = [
      r",execution_id,agent_id,visible\);)",
      "the file search job's stored-answer read must be read_slice_chunks with the plugin set and "
      "the resolver's answer (never a stub or a literal visibility)"),
+    ("file-search-job-creator-exists",
+     r"FileSearchJobRunner::Deps\{.{0,10000}?\.creator_exists=\[this\]\(const std::string&username\)\{"
+     r"(?P<k>return yuzu::server::stored_creator_exists\(username,stored_user_read\(\),"
+     r"std::unexpected\(std::string\(\"auth store not wired\"\)\)\);)\}",
+     "the read that confirms a slice refused as anonymous must ask the shared helper over the ONE "
+     "auth-store read (an unwired auth store is unavailable; a literal false would end the job)"),
+    ("file-search-job-kill-switch",
+     r"FileSearchJobRunner::Deps\{.{0,10000}?\.kill_switch_allows=\[this\]\(std::string_view plugin,"
+     r"std::string_view action\)\{"
+     r"(?P<k>return yuzu::server::file_search_job_kill_switch_allows\(plugin_config_store_\.get\(\),"
+     r"plugin,action\);)\}",
+     "the read that confirms a slice refused as kill-switched must ask the production adapter with "
+     "the server's own plugin config store (a literal false would end the job)"),
 ]
 
 # Lifetime orderings. Each row's key statement must appear BEFORE its anchor in the file; the
@@ -602,7 +615,7 @@ PROVENANCE_EXACT: dict[str, list[tuple[str, str, int, str]]] = {
          r"int sent=0;yuzu::server::DispatchRecordLatch record_latch\{\"operator Guardian push\"\};"
          r"for\(const auto&aid:targets\)\{.{0,1500}?build_classified_command\("
          r"yuzu::server::DispatchCaller\{\.system=true\},\"__guard__\",\"push_rules\",push_command_id,"
-         r"\{\},push\.SerializeAsString\(\),0,0,\{\},\{\},&record_latch\);", 1,
+         r"\{\},\*push_payload,0,0,\{\},\{\},&record_latch\);", 1,
          "the operator Guardian push declares its latch immediately before the per-target loop, "
          "inside the scope of that one push, and hands it to every per-target dispatch"),
         ("prov-no-old-record-api",

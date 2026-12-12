@@ -5,6 +5,7 @@ Release:        1%{?dist}
 Summary:        Yuzu endpoint management agent
 License:        AGPL-3.0-or-later
 URL:            https://github.com/DevNullLtd/Yuzu
+Suggests:       zenity libnotify
 
 %description
 Enterprise endpoint management platform — agent component.
@@ -20,6 +21,13 @@ install -D -m 0755 %{_sourcedir}/yuzu-agent-dmi-snapshot.sh %{buildroot}%{_datad
 install -D -m 0644 %{_sourcedir}/yuzu-fw-snapshot.socket %{buildroot}%{_unitdir}/yuzu-fw-snapshot.socket
 install -D -m 0644 %{_sourcedir}/yuzu-fw-snapshot@.service %{buildroot}%{_unitdir}/yuzu-fw-snapshot@.service
 install -D -m 0755 %{_sourcedir}/yuzu-fw-snapshot.sh %{buildroot}%{_datadir}/yuzu/scripts/yuzu-fw-snapshot.sh
+# User-session helper (docs/user-session-bridge.md, "Linux"): the program each user's own systemd manager
+# runs, the path and service units that start it, and the link that has every manager watch for it.
+install -D -m 0755 %{_sourcedir}/yuzu-session-helper %{buildroot}/usr/libexec/yuzu/yuzu-session-helper
+install -D -m 0644 %{_sourcedir}/yuzu-session-helper.path %{buildroot}/usr/lib/systemd/user/yuzu-session-helper.path
+install -D -m 0644 %{_sourcedir}/yuzu-session-helper.service %{buildroot}/usr/lib/systemd/user/yuzu-session-helper.service
+install -d -m 0755 %{buildroot}/usr/lib/systemd/user/paths.target.wants
+ln -s ../yuzu-session-helper.path %{buildroot}/usr/lib/systemd/user/paths.target.wants/yuzu-session-helper.path
 install -d -m 0755 %{buildroot}%{_libdir}/yuzu/plugins
 install -d -m 0750 %{buildroot}/var/lib/yuzu-agent
 # OTA update trust anchor (#416/#3807), at parity with debian/postinst. root-owned
@@ -57,9 +65,30 @@ getent passwd yuzu-agent >/dev/null 2>&1 || useradd -r -g yuzu-agent -d /var/lib
 %post
 %systemd_post yuzu-agent.service
 ldconfig
+# A user manager that is already running reads the new user units only after a reload, so each signed-in
+# user's manager is reloaded and its path unit started. runuser is util-linux, on every supported
+# distribution, and finds the manager through XDG_RUNTIME_DIR; `systemctl --user -M` needs systemd 248.
+# Every step is best effort: a manager that cannot be reached starts the path unit at that user's next
+# sign-in, because the package links it into paths.target.wants.
+if [ -d /run/systemd/system ]; then
+    loginctl list-users --no-legend 2>/dev/null | while read -r uid name _; do
+        case "$uid" in ''|0|*[!0-9]*) continue ;; esac
+        case "$name" in ''|-*) continue ;; esac
+        runuser -u "$name" -- env XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user daemon-reload </dev/null || true
+        runuser -u "$name" -- env XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user start yuzu-session-helper.path </dev/null || true
+    done || true
+fi
 
 %preun
 %systemd_preun yuzu-agent.service
+# On erase, stop the helper's path unit, and a helper it started, in each signed-in user's manager.
+if [ "$1" -eq 0 ] && [ -d /run/systemd/system ]; then
+    loginctl list-users --no-legend 2>/dev/null | while read -r uid name _; do
+        case "$uid" in ''|0|*[!0-9]*) continue ;; esac
+        case "$name" in ''|-*) continue ;; esac
+        runuser -u "$name" -- env XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user stop yuzu-session-helper.path yuzu-session-helper.service </dev/null || true
+    done || true
+fi
 
 %postun
 %systemd_postun_with_restart yuzu-agent.service
@@ -72,6 +101,12 @@ ldconfig
 %{_unitdir}/yuzu-fw-snapshot.socket
 %{_unitdir}/yuzu-fw-snapshot@.service
 %{_datadir}/yuzu/scripts/yuzu-fw-snapshot.sh
+%dir /usr/libexec/yuzu
+/usr/libexec/yuzu/yuzu-session-helper
+/usr/lib/systemd/user/yuzu-session-helper.path
+/usr/lib/systemd/user/yuzu-session-helper.service
+%dir /usr/lib/systemd/user/paths.target.wants
+/usr/lib/systemd/user/paths.target.wants/yuzu-session-helper.path
 %dir %{_libdir}/yuzu
 %{_libdir}/yuzu/libyuzu_agent_core.so*
 %dir %{_libdir}/yuzu/plugins
