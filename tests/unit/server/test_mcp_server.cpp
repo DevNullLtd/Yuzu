@@ -71040,6 +71040,29 @@ TEST_CASE("MCP owner admission: get_pending_approval_count is the caller's OWN p
     CHECK(has_audit_detail(ts, "surface=count count=2 admission=owner"));
 }
 
+TEST_CASE("MCP owner admission: the own pending count is not capped at 100 rows and counts "
+          "expired-but-pending rows like the fleet count (#4654 C1)",
+          "[pg][mcp][approval][owner_admission]") {
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    yuzu::test::seed_pending_for(appr_bundle.pool(), "mine-", "carol", 101, 60);
+    yuzu::test::seed_pending_for(appr_bundle.pool(), "stale-", "carol", 4,
+                                 yuzu::server::kApprovalTicketTtlSeconds + 60);
+    yuzu::test::seed_pending_for(appr_bundle.pool(), "theirs-", "dave", 7, 60);
+
+    McpTestServer ts;
+    ts.approval_manager_for_test = &appr;
+    as_mcp_owner_mode_caller(ts, "carol");
+    ts.start("operator");
+
+    auto res = ts.call(mcp_call_json("get_pending_approval_count"));
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("result"));
+    CHECK(body["result"]["structuredContent"]["count"] == 105);
+    CHECK(has_audit_detail(ts, "surface=count count=105 admission=owner"));
+}
+
 TEST_CASE("MCP owner admission: a service-scoped or engine session is refused and the probe is "
           "never asked",
           "[pg][mcp][approval][owner_admission]") {

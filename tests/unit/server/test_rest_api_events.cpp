@@ -2418,6 +2418,24 @@ TEST_CASE("owner admission: GET /api/v1/approvals/pending/count is the caller's 
     CHECK(std::get<2>(h.audit_calls[0]) == "surface=count count=2 admission=owner");
 }
 
+TEST_CASE("owner admission: the v1 own pending count is not capped at 100 rows and counts "
+          "expired-but-pending rows like the fleet count (#4654 C1)",
+          "[pg][events][approvals][owner_admission]") {
+    RestApprovalsHarness h;
+    as_owner_mode_caller(h, "carol");
+    yuzu::test::seed_pending_for(h.approvals_bundle->pool(), "mine-", "carol", 101, 60);
+    yuzu::test::seed_pending_for(h.approvals_bundle->pool(), "stale-", "carol", 4,
+                                 yuzu::server::kApprovalTicketTtlSeconds + 60);
+    yuzu::test::seed_pending_for(h.approvals_bundle->pool(), "theirs-", "dave", 7, 60);
+
+    auto res = h.sink.Get("/api/v1/approvals/pending/count");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    CHECK(nlohmann::json::parse(res->body)["data"]["count"] == 105);
+    REQUIRE(h.audit_calls.size() == 1);
+    CHECK(std::get<2>(h.audit_calls[0]) == "surface=count count=105 admission=owner");
+}
+
 TEST_CASE("owner admission: a service-scoped or engine session is refused on every v1 approval "
           "read, and the probe is never asked",
           "[pg][events][approvals][owner_admission]") {

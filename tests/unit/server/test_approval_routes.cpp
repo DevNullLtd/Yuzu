@@ -2754,6 +2754,25 @@ TEST_CASE("owner admission: GET /api/approvals/pending/count is the caller's OWN
     CHECK(h.audits.empty()); // the legacy count route writes no row
 }
 
+TEST_CASE("owner admission: the legacy own pending count is not capped at 100 rows and counts "
+          "expired-but-pending rows like the fleet count (#4654 C1)",
+          "[server][routes][approval_routes][pg][owner_admission]") {
+    yuzu::test::ApprovalManagerPg mgr;
+    yuzu::test::seed_pending_for(mgr.pool(), "mine-", "carol", 101, 60);
+    yuzu::test::seed_pending_for(mgr.pool(), "stale-", "carol", 4,
+                                 yuzu::server::kApprovalTicketTtlSeconds + 60);
+    yuzu::test::seed_pending_for(mgr.pool(), "theirs-", "dave", 7, 60);
+    Harness h;
+    h.approval_manager = mgr.get();
+    as_legacy_owner_mode_caller(h, "carol");
+    h.wire();
+
+    auto count = h.sink.Get("/api/approvals/pending/count");
+    REQUIRE(count);
+    REQUIRE(count->status == 200);
+    CHECK(body(count->body)["count"] == 105);
+}
+
 TEST_CASE("owner admission: a service-scoped or engine session is refused on both legacy reads and "
           "the probe is never asked",
           "[server][routes][approval_routes][pg][owner_admission]") {

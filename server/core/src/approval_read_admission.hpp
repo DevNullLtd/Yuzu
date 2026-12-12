@@ -130,24 +130,16 @@ inline void refuse_owner_request(const httplib::Request& req, httplib::Response&
     }
 }
 
-/// An owner-mode caller's own pending count: a checked query for status `pending` and
-/// `submitted_by` = `username`, in SQL. A principal holds at most a few dozen pending tickets, far
-/// under the 100-row list cap, so a truncated answer is never expected; if it ever happens it is a
-/// store error (the caller answers 503), never an undercount.
+/// An owner-mode caller's own pending count: `ApprovalManager::pending_count_by_submitter_checked`,
+/// the fleet count's predicate (`pending_count_checked`, expired-but-unswept rows included)
+/// narrowed to `submitted_by` = `username`, as a SQL `COUNT(*)` with no row cap. A store fault is
+/// an error (the caller answers 503), never an undercount or a zero.
 [[nodiscard]] inline std::expected<int, StoreReadError>
 own_pending_count(const ApprovalManager& mgr, const std::string& username) {
     // An empty `submitted_by` is "no filter" to the store: never let it reach the query.
     if (username.empty())
         return std::unexpected(StoreReadError{"own pending approval count: empty username", ""});
-    ApprovalQuery q;
-    q.status = "pending";
-    q.submitted_by = username;
-    auto r = mgr.query_checked(q);
-    if (!r)
-        return std::unexpected(std::move(r.error()));
-    if (r->truncated)
-        return std::unexpected(StoreReadError{"own pending approval list truncated", ""});
-    return static_cast<int>(r->approvals.size());
+    return mgr.pending_count_by_submitter_checked(username);
 }
 
 } // namespace yuzu::server
