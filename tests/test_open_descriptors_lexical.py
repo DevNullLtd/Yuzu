@@ -87,6 +87,13 @@ DEFAULT_ARGUMENT = re.compile(r"\bread_open_descriptors\s*\([^;{]*=")
 # The one /proc file the TU names outside a pid directory's stat: this process's own mount table,
 # the input of the hidepid judge (proc_visibility).
 MOUNTINFO_NAME = re.compile(r'"mountinfo"')
+# A named pid /proc answers "no such file" for is judged by the mount options only when the pid
+# was asked for by name (`only`) and the answer was "absent"; a listed pid was shown to the agent.
+NAMED_PID_HIDEPID = re.compile(
+    r"const\s+bool\s+absent\s*=\s*sh::linux_errno_cause\s*\(\s*dir\.err\s*\)\s*==\s*"
+    r"sh::FieldCause::exited\s*;\s*return\s+sh::settle_unopened_pid\s*\(\s*pid\s*,\s*dir\.err\s*,\s*"
+    r"only\s*&&\s*absent\s*\?\s*own_proc_visibility\s*\(\s*proc\.dir\.fd\s*\(\s*\)\s*\)\s*:\s*"
+    r"sh::ProcVisibility::visible\s*\)\s*;")
 NEEDED = ("proc_pidinfo", "proc_pidfdinfo", "proc_pid_rusage", "proc_listallpids",
           "bind_proc_dir", "open_dir_no_follow_at", "walk_dir_capped", "readlinkat", "statx",
           "stx_mask", "run_bounded_read", "proc_visibility")
@@ -184,6 +191,9 @@ def findings(tu: str, public: str, shared: dict[str, str], plugins: dict[str, st
         out.append(f"{TU}: g_open_descriptor_slot is not defined exactly once")
     if len(MOUNTINFO_NAME.findall(lexh.lex(tu))) != 1:
         out.append(f'{TU}: "mountinfo" must be named exactly once, as the input of the hidepid judge')
+    if len(NAMED_PID_HIDEPID.findall(ident)) != 1:
+        out.append(f"{TU}: an unopened pid must be settled with `only && absent ? own_proc_visibility(...) "
+                   ": visible`, written once (a named pid is judged by the mount options, a listed one is not)")
     for needed in NEEDED:
         if not re.search(rf"\b{needed}\b", ident):
             out.append(f"{TU}: does not contain {needed}: the gate would pass vacuously")
@@ -275,6 +285,13 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         ("a second mountinfo", add('x = "mountinfo";'), "exactly once"),
         ("no mountinfo", swap('"mountinfo"', '"mounts"'), "exactly once"),
         ("no hidepid judge", swap("sh::proc_visibility(", "sh::visible_of("), "vacuously"),
+        ("the named-pid hidepid judge always visible",
+         swap("only && absent ? own_proc_visibility(proc.dir.fd())", "only && absent ? sh::ProcVisibility::visible"),
+         "unopened pid must be settled"),
+        ("the named-pid hidepid judge ignoring absence",
+         swap("only && absent ?", "only ?"), "unopened pid must be settled"),
+        ("the named-pid hidepid judge on every pid",
+         swap("only && absent ?", "absent ?"), "unopened pid must be settled"),
         ("no libproc listing", swap("proc_listallpids", "list_all"), "vacuously"),
         ("no fd walk", swap("walk_dir_capped", "walk_all"), "vacuously"),
         ("an open process", add("OpenProcess(0, FALSE, pid);"), "names OpenProcess"),
