@@ -20,7 +20,6 @@
 #include "bundle_orchestrator.hpp" // live-query bundle (ADR-0011): dispatch + collate
 #include "bundle_service.hpp"      // validate_bundle_steps / aggregate_to_json
 #include "engine_principal_store.hpp" // PR 4.2: engine role-assignment authoring surface
-#include "mgmt_group_owner_gate.hpp" // the one management-group owner-arm predicate
 #include "rbac_admin_predicate.hpp" // A2: is_rbac_administrator / is_self_target — global human role assignment gate
 #include "rbac_assignable_roles.hpp" // A2: kRbacAssignableRoles / is_rbac_assignable_role — closed 7-role set
 #include "rbac_assignable_principal.hpp" // A2: is_rbac_assignable_principal: username or exact oidc:/saml: id
@@ -5853,32 +5852,14 @@ void RestApiV1::register_routes(
     // writes above (ADR-0033 section 9, "no audit row, no mutation"): every check that needs no
     // row, then the `attempted` row (503 + Sec-Audit-Failed when it cannot be stored), then the
     // session and the permission decided AGAIN, then the change, then the outcome row. The
-    // permission is the one the route started with: fleet-wide ManagementGroup:Write, or
-    // ITServiceOwner of THIS group (the shared `group_owner_admits` predicate). Failure rows
-    // carry a fixed token and the `principal_id:role_name` key the `attempted` row carries.
-    //
-    // The re-check is never wider than the first decision. `admitted_fleet_wide` says the first
-    // gate admitted the caller through the fleet-wide permission, which is then asked again; a
-    // caller admitted only as ITServiceOwner of this group is not asked for the fleet-wide
-    // permission a second time (that would write a second `auth.*` denied row for nothing). The
-    // owner arm admits only a role the owner may delegate (Operator, Viewer), so a caller whose
-    // fleet-wide grant is lost in the window cannot finish removing a role it may not touch.
-    // `role_name` is the raw value (the audit key may carry the `~` cut marker).
-    const auto mgmt_role_recheck = [auth_fn, perm_fn, mgmt_store](
+    // permission is the one the route started with: fleet-wide ManagementGroup:Write, asked
+    // AGAIN here. Failure rows carry a fixed token and the `principal_id:role_name` key the
+    // `attempted` row carries (the audit key may carry the `~` cut marker).
+    const auto mgmt_role_recheck = [auth_fn, perm_fn](
                                        const httplib::Request& req, httplib::Response& res,
                                        const char* action, const std::string& group_id,
                                        const std::string& key, const AuditFn& bound_audit,
-                                       const std::string& original_username,
-                                       bool admitted_fleet_wide, const std::string& role_name) {
-        if (!mgmt_store) { // callers refuse a null store first; the precondition is explicit
-            // Past the `attempted` row every path writes an outcome row, this one included.
-            (void)detail::emit_behavioral_audit(bound_audit, req, res, action, "failure",
-                                                "ManagementGroup", group_id,
-                                                mgmt_group_failure_detail("store_error", key));
-            res.status = 503;
-            res.set_content(detail::a4_error(res, "service unavailable"), "application/json");
-            return false;
-        }
+                                       const std::string& original_username) {
         const auto fresh = auth_fn(req, res);
         if (!fresh || fresh->username != original_username) {
             (void)detail::emit_behavioral_audit(bound_audit, req, res, action, "failure",
@@ -5891,13 +5872,8 @@ void RestApiV1::register_routes(
             }
             return false;
         }
-        httplib::Response probe; // throwaway: the fleet-wide arm, never sent
-        const bool role_delegable = role_name == "Operator" || role_name == "Viewer";
-        const bool allowed =
-            (admitted_fleet_wide && perm_fn(req, probe, "ManagementGroup", "Write")) ||
-            (role_delegable &&
-             group_owner_admits(*mgmt_store, group_id, *fresh, RbacAdminSurface::kRest));
-        if (!allowed) {
+        httplib::Response probe; // throwaway: the permission probe, never sent
+        if (!perm_fn(req, probe, "ManagementGroup", "Write")) {
             (void)detail::emit_behavioral_audit(
                 bound_audit, req, res, action, "failure", "ManagementGroup", group_id,
                 mgmt_group_failure_detail("permission_revoked", key));
@@ -6111,7 +6087,7 @@ void RestApiV1::register_routes(
     // ── Management Group Roles (/api/v1/management-groups/:id/roles) ────
 
     sink.Get(R"(/api/v1/management-groups/([a-f0-9]+)/roles)",
-             [auth_fn, perm_fn, mgmt_store](const httplib::Request& req, httplib::Response& res) {
+             [perm_fn, mgmt_store](const httplib::Request& req, httplib::Response& res) {
                  if (!perm_fn(req, res, "ManagementGroup", "Read"))
                      return;
                  if (!mgmt_store) {
@@ -6132,31 +6108,12 @@ void RestApiV1::register_routes(
                  // in this change — the floor SET is derived from the DATA a route emits,
                  // never from the securable it happens to be gated on.
                  //
-                 // Authorized by EITHER the floored `UserManagement:Read` (the fleet-wide
-                 // right, which already gates /api/v1/rbac/roles) OR being an
-                 // `ITServiceOwner` OF THIS GROUP — the group-scoped admin. The second arm
-                 // is not a weakening: it mirrors the ITServiceOwner fallback the POST and
-                 // DELETE handlers on this same path already use, and without it a group
-                 // admin could WRITE role assignments it may not READ, which is both a
-                 // broken workflow and an incoherent posture. It is a DATA check
-                 // (assignment rows), so it holds with RBAC off, and it is scoped to the
-                 // one group rather than the fleet.
-                 httplib::Response probe; // throwaway: the fleet-wide arm, never sent
-                 bool authorized = perm_fn(req, probe, "UserManagement", "Read");
-                 if (!authorized) {
-                     auto session = auth_fn(req, res);
-                     if (!session)
-                         return;
-                     // The ITServiceOwner-of-this-group fallback checks GROUP
-                     // MEMBERSHIP only, so it is decided in ONE place
-                     // (mgmt_group_owner_gate.hpp): a service-scoped token
-                     // (guardian-confinement-2298 PR3 §3e), an MCP-tier session and
-                     // an engine-classed session must go through the fleet-wide arm
-                     // above only, never this membership fallback.
-                     authorized = group_owner_admits(*mgmt_store, group_id, *session,
-                                                     RbacAdminSurface::kRest);
-                 }
-                 if (!authorized) {
+                 // Authorized by the fleet-wide, floored `UserManagement:Read` (which
+                 // already gates /api/v1/rbac/roles) on top of `ManagementGroup:Read`
+                 // above. There is no group-scoped route to this read: a role row held on
+                 // this group does not admit the caller.
+                 httplib::Response probe; // throwaway: the permission probe, never sent
+                 if (!perm_fn(req, probe, "UserManagement", "Read")) {
                      res.status = 403;
                      res.set_content(detail::a4_error(res, "forbidden"), "application/json");
                      return;
@@ -6229,15 +6186,9 @@ void RestApiV1::register_routes(
                   // routed through perm_fn's probe-response form (matches the
                   // GET handler above) so a service-scoped token gets the
                   // flip's default-deny instead of an unfiltered role check.
-                  httplib::Response probe; // throwaway: the fleet-wide arm, never sent
-                  bool authorized = perm_fn(req, probe, "ManagementGroup", "Write");
-                  const bool fleet_wide = authorized; // asked again at the re-check
-                  // The ITServiceOwner-of-this-group fallback is decided by the one
-                  // shared predicate — same reasoning as the GET handler above.
-                  if (!authorized)
-                      authorized = group_owner_admits(*mgmt_store, group_id, *session,
-                                                      RbacAdminSurface::kRest);
-                  if (!authorized) {
+                  httplib::Response probe; // throwaway: the permission probe, never sent
+                  // Fleet-wide ManagementGroup:Write only; asked again at the re-check.
+                  if (!perm_fn(req, probe, "ManagementGroup", "Write")) {
                       res.status = 403;
                       res.set_content(detail::a4_error(res, "forbidden"), "application/json");
                       return;
@@ -6329,7 +6280,7 @@ void RestApiV1::register_routes(
                                                "ManagementGroup", group_id, key))
                       return;
                   if (!mgmt_role_recheck(req, res, "management_group.assign_role", group_id, key,
-                                         bound_audit, session->username, fleet_wide, role_name))
+                                         bound_audit, session->username))
                       return;
 
                   GroupRoleAssignment assignment;
@@ -6425,26 +6376,12 @@ void RestApiV1::register_routes(
 
             // guardian-confinement-2298 PR3 §3e: same fix as the POST handler
             // above — routed through perm_fn instead of a direct
-            // rbac_store->check_permission call, and the ITServiceOwner
-            // membership fallback is the one shared predicate.
-            httplib::Response probe; // throwaway: the fleet-wide arm, never sent
-            const bool fleet_wide = perm_fn(req, probe, "ManagementGroup", "Write");
-            const bool owner_only =
-                !fleet_wide &&
-                group_owner_admits(*mgmt_store, group_id, *session, RbacAdminSurface::kRest);
-            if (!fleet_wide && !owner_only) {
+            // rbac_store->check_permission call. Fleet-wide ManagementGroup:Write is the one
+            // authority, and it removes a row of ANY role name (a stale row is removable).
+            httplib::Response probe; // throwaway: the permission probe, never sent
+            if (!perm_fn(req, probe, "ManagementGroup", "Write")) {
                 res.status = 403;
                 res.set_content(detail::a4_error(res, "forbidden"), "application/json");
-                return;
-            }
-            // A caller admitted ONLY as owner of this group may remove only the roles POST lets
-            // it delegate (Operator, Viewer): it cannot remove a peer owner's row.
-            if (owner_only && role_name != "Operator" && role_name != "Viewer") {
-                res.status = 403;
-                res.set_content(
-                    detail::a4_error(res, "an ITServiceOwner of this group can remove only Operator and "
-                                          "Viewer roles"),
-                    "application/json");
                 return;
             }
 
@@ -6483,7 +6420,7 @@ void RestApiV1::register_routes(
                                          "ManagementGroup", group_id, key))
                 return;
             if (!mgmt_role_recheck(req, res, "management_group.unassign_role", group_id, key,
-                                   bound_audit, session->username, fleet_wide, role_name))
+                                   bound_audit, session->username))
                 return;
 
             const auto unassigned =
@@ -6895,7 +6832,7 @@ void RestApiV1::register_routes(
              });
 
     sink.Post("/api/v1/tokens", [auth_fn, perm_fn, audit_fn, step_up_fn, token_store, rbac_store,
-                                 mgmt_store, tag_store, metrics_registry](
+                                 tag_store, metrics_registry](
                                     const httplib::Request& req, httplib::Response& res) {
         if (!perm_fn(req, res, "ApiToken", "Write"))
             return;
@@ -7044,23 +6981,15 @@ void RestApiV1::register_routes(
             // consistency — behavior-identical to the old call for an
             // ordinary RBAC-on caller, since both resolve to the same
             // rbac_store->check_permission under require_permission's
-            // RBAC-enforced branch. The owner arm below is the shared predicate
-            // (mgmt_group_owner_gate.hpp), which refuses a service-scoped session
-            // exactly as the roles routes do, guarding against a future change
-            // that grants ITServiceOwner an ApiToken permission.
-            httplib::Response probe; // throwaway: the fleet-wide arm, never sent
-            bool authorized = perm_fn(req, probe, "ManagementGroup", "Write");
-            if (!authorized && mgmt_store) {
-                auto svc_group = mgmt_store->find_group_by_name("Service: " + scope_service);
-                if (svc_group)
-                    authorized = group_owner_admits(*mgmt_store, svc_group->id, *session,
-                                                    RbacAdminSurface::kRest);
-            }
-            if (!authorized) {
+            // RBAC-enforced branch. Minting is gated by fleet-wide
+            // ManagementGroup:Write alone: a role row held on a group does not admit.
+            httplib::Response probe; // throwaway: the permission probe, never sent
+            if (!perm_fn(req, probe, "ManagementGroup", "Write")) {
                 res.status = 403;
-                res.set_content(detail::a4_error(res, "ITServiceOwner authority required for service '" +
-                                           scope_service + "'"),
-                                "application/json");
+                res.set_content(
+                    detail::a4_error(res, "minting a service-scoped token requires the "
+                                          "ManagementGroup:Write permission"),
+                    "application/json");
                 return;
             }
         }
@@ -10097,13 +10026,11 @@ void RestApiV1::register_routes(
             // 6-role set but the code previously accepted ANY existing
             // role, including a pre-existing is_system=false custom role).
             // Covers BOTH the ITServiceOwner named exclusion (delivery plan
-            // §2 "A2 excludes ITServiceOwner" — its confinement is enforced
-            // entirely by ManagementGroupStore::get_visible_agents, which
-            // reads ONLY management_group_roles, never principal_roles (A2's
-            // only write target) — a fleet-wide grant would resolve
-            // type-level checks unconfined/global while any per-device list
-            // read through that confinement returns ZERO visible devices for
-            // the holder) AND a genuinely unknown/custom role name, with the
+            // §2 "A2 excludes ITServiceOwner": it is the service-token
+            // ceiling role and is assignable nowhere (not fleet-wide here,
+            // and the store refuses it at group scope), so a fleet-wide grant
+            // would hand a human the whole ceiling permission set unconfined)
+            // AND a genuinely unknown/custom role name, with the
             // SAME uniform client message either way — no role-catalog
             // oracle, and no "which of these two things is wrong" oracle
             // either.

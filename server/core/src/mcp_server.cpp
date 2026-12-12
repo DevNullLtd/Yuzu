@@ -87,7 +87,6 @@
 // handler's pre-validation can never diverge from what the store accepts.
 #include "upload_grant_parsers.hpp"
 #include "engine_principal_store.hpp"     // PR 4.2: engine role-assignment MCP twins
-#include "mgmt_group_owner_gate.hpp"        // the one management-group owner-arm predicate
 #include "rbac_admin_predicate.hpp"       // A2: is_rbac_administrator/is_self_target — global human role assignment gate
 #include "rbac_assignable_roles.hpp"      // A2: kRbacAssignableRoles/is_rbac_assignable_role — closed 7-role set
 #include "rbac_assignable_principal.hpp"  // A2: is_rbac_assignable_principal: username or exact oidc:/saml: id
@@ -6464,18 +6463,15 @@ static const ToolSecurityEntry kToolSecurityRows[] = {
     {"get_management_group", {"ManagementGroup", "Read"}},
     {"update_management_group", {"ManagementGroup", "Write"}},
     {"add_management_group_member", {"ManagementGroup", "Write"}},
-    // list_management_group_roles: mapped to the REST route's PRIMARY gate arm
-    // (UserManagement:Read) — the ITServiceOwner-of-this-group fallback is a
-    // DATA check the handler runs itself, not an RBAC op this generic C8 tier
-    // gate can see. UserManagement is in the "authorization-topology reads"
+    // list_management_group_roles: mapped to the REST route's second gate
+    // (UserManagement:Read); the handler also asks ManagementGroup:Read first,
+    // exactly as the REST route does. UserManagement is in the "authorization-topology reads"
     // category mcp_policy.hpp's tier_allows() explicitly keeps reachable at
     // every MCP tier (never in the #520/#4031 server-administration deny list).
     {"list_management_group_roles", {"UserManagement", "Read"}},
-    // assign_management_group_role: mapped to the REST route's PRIMARY gate arm
-    // (ManagementGroup:Write) — same reasoning as list_management_group_roles
-    // above; the handler's own perm_fn call mirrors the SAME compound gate the
-    // REST route runs (fleet-wide ManagementGroup:Write OR ITServiceOwner-of-
-    // this-group).
+    // assign_management_group_role: mapped to the REST route's gate
+    // (ManagementGroup:Write); the handler's own perm_fn call asks the SAME
+    // single fleet-wide permission the REST route does.
     {"assign_management_group_role", {"ManagementGroup", "Write"}},
     // #1634 (adversarial-review K3/D3 follow-up) — both migrated onto
     // fleet_read_fn_ alongside the response tools above; same reclassification
@@ -17031,12 +17027,12 @@ McpServer::HandlerFn McpServer::build_handler(
             }
 
             // ── list_management_group_roles (B4, #2146 API-parity) ────────
-            // Gate is COMPOUND, mirrored exactly from GET /api/v1/management-groups/
-            // {id}/roles: authorized by the fleet-wide UserManagement:Read
-            // permission OR by the caller holding ITServiceOwner on THIS group
-            // (skipped for a service-scoped token — same as the REST route's own
-            // guardian-confinement-2298 PR3 §3e fix). NOT ManagementGroup:Read —
-            // this response is authorization TOPOLOGY, not group metadata.
+            // Gate is mirrored exactly from GET /api/v1/management-groups/
+            // {id}/roles: ManagementGroup:Read, then the fleet-wide
+            // UserManagement:Read permission (a role row held on this group does
+            // not admit). The second gate is UserManagement:Read, not
+            // ManagementGroup:Read alone: this response is authorization
+            // TOPOLOGY, not group metadata.
             if (tool_name == "list_management_group_roles") {
                 if (!tier_allows(tier, "UserManagement", "Read")) {
                     res.set_content(
@@ -17046,13 +17042,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 // #2376 (gov security-guardian finding, B4 fix round): the REST
                 // twin (GET /api/v1/management-groups/{id}/roles) requires
-                // ManagementGroup:Read as a LEADING gate, on top of the compound
-                // UserManagement:Read-OR-ITServiceOwner check below -- "the
+                // ManagementGroup:Read as a LEADING gate, on top of the
+                // UserManagement:Read check below -- "the
                 // caller must be allowed to see the group AND allowed to see
-                // role assignments." This tool was missing that first gate,
-                // letting a caller with group-scoped ITServiceOwner but no
-                // ManagementGroup:Read/UserManagement:Read read the role graph
-                // via MCP where REST would 403 them.
+                // role assignments."
                 if (!perm_fn(req, res, "ManagementGroup", "Read"))
                     return;
                 const auto group_id_arg = mg_string_arg("group_id");
@@ -17080,12 +17073,8 @@ McpServer::HandlerFn McpServer::build_handler(
                                     "application/json");
                     return;
                 }
-                httplib::Response probe; // throwaway: the fleet-wide arm, never sent
-                bool authorized = perm_fn(req, probe, "UserManagement", "Read");
-                if (!authorized)
-                    authorized = group_owner_admits(*mgmt_store, group_id, *session,
-                                                    RbacAdminSurface::kMcp);
-                if (!authorized) {
+                httplib::Response probe; // throwaway: the permission probe, never sent
+                if (!perm_fn(req, probe, "UserManagement", "Read")) {
                     mcp_audit("denied", "forbidden");
                     res.set_content(a4_error(kPermissionDenied, "forbidden"), "application/json");
                     return;
@@ -17111,10 +17100,9 @@ McpServer::HandlerFn McpServer::build_handler(
             }
 
             // ── assign_management_group_role (B4, #2146 API-parity) ───────
-            // Gate is COMPOUND, mirrored exactly from POST /api/v1/management-groups/
-            // {id}/roles: fleet-wide ManagementGroup:Write OR the caller already
-            // holding ITServiceOwner on THIS group (skipped for a service-scoped
-            // token). role_name restricted to Operator/Viewer ONLY, matching REST's
+            // Gate is mirrored exactly from POST /api/v1/management-groups/
+            // {id}/roles: fleet-wide ManagementGroup:Write only. role_name restricted
+            // to Operator/Viewer ONLY, matching REST's
             // own explicit check — no other role, including ITServiceOwner itself,
             // can be delegated here. The store's assign_role() ALSO runs
             // RbacStore::validate_assignment - Gate 4 happy-path fix: the protection
@@ -17171,13 +17159,9 @@ McpServer::HandlerFn McpServer::build_handler(
                                     "application/json");
                     return;
                 }
-                httplib::Response probe; // throwaway: the fleet-wide arm, never sent
-                bool authorized = perm_fn(req, probe, "ManagementGroup", "Write");
-                const bool fleet_wide = authorized; // asked again at the re-check
-                if (!authorized)
-                    authorized = group_owner_admits(*mgmt_store, group_id, *session,
-                                                    RbacAdminSurface::kMcp);
-                if (!authorized) {
+                httplib::Response probe; // throwaway: the permission probe, never sent
+                // Asked again at the re-check below.
+                if (!perm_fn(req, probe, "ManagementGroup", "Write")) {
                     mcp_audit("denied", "forbidden");
                     res.set_content(a4_error(kPermissionDenied, "forbidden"), "application/json");
                     return;
@@ -17272,12 +17256,10 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 // The attempted row can wait on the audit pool: authenticate and authorise
                 // again, so a credential revoked or a grant removed meanwhile adds nothing. The
-                // permission is the one the call started with (fleet-wide Write, or
-                // ITServiceOwner of this group).
+                // permission is the one the call started with (fleet-wide Write).
                 // A request that carries two credentials of one user resolves the other one once
                 // the first is revoked: the user name still matches, so the MCP tier is compared
-                // too (the tier gate at the top of this tool was decided on the first credential,
-                // and the owner arm below has no tier rule of its own).
+                // too (the tier gate at the top of this tool was decided on the first credential).
                 const auto fresh = auth_fn(req, res);
                 if (!fresh || fresh->username != session->username ||
                     fresh->mcp_tier != session->mcp_tier ||
@@ -17294,13 +17276,9 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 {
-                    httplib::Response again; // throwaway: the fleet-wide arm, never sent
-                    // Never wider than the first decision: the fleet-wide permission is asked
-                    // again only when it admitted the call, as on the REST twin.
-                    const bool still_allowed =
-                        (fleet_wide && perm_fn(req, again, "ManagementGroup", "Write")) ||
-                        group_owner_admits(*mgmt_store, group_id, *fresh, RbacAdminSurface::kMcp);
-                    if (!still_allowed) {
+                    httplib::Response again; // throwaway: the permission probe, never sent
+                    // The fleet-wide permission is asked again, as on the REST twin.
+                    if (!perm_fn(req, again, "ManagementGroup", "Write")) {
                         (void)mg_audit_bound("management_group.assign_role", "failure", group_id,
                                              mgmt_group_failure_detail("permission_revoked", key));
                         res.set_content(a4_error(kPermissionDenied, "forbidden"),
@@ -36292,9 +36270,9 @@ McpServer::HandlerFn McpServer::build_handler(
             // Mirrors POST /api/v1/tokens: always self-issued (create_token's
             // principal_id argument is ALWAYS session->username, never caller-
             // supplied), the mcp_tier/scope_service expiry rules, the 90-day
-            // MCP-tier TTL cap, the length caps, and the multi-store
-            // (rbac_store + mgmt_store) ITServiceOwner-of-service-group check for
-            // a scope_service token. Does NOT mirror the REST route's MFA
+            // MCP-tier TTL cap, the length caps, and the fleet-wide
+            // ManagementGroup:Write check for a scope_service token.
+            // Does NOT mirror the REST route's MFA
             // step-up gate -- no MCP tool in this file calls step_up_fn. Unlike
             // that gap, this one IS closed by a compensating control: ApiToken:Write
             // is approval-gated at the supervised MCP tier (mcp_policy.hpp's
@@ -36460,24 +36438,15 @@ McpServer::HandlerFn McpServer::build_handler(
                             "application/json");
                         return;
                     }
-                    // Same multi-store (rbac_store + mgmt_store) authority check as
-                    // the REST route: fleet-wide ManagementGroup:Write OR the caller
-                    // already holding ITServiceOwner on the 'Service: <scope_service>'
-                    // management group (the owner arm skips a service-scoped or
-                    // engine-classed session: mgmt_group_owner_gate.hpp).
-                    httplib::Response probe; // throwaway: the fleet-wide arm, never sent
-                    bool authorized = perm_fn(req, probe, "ManagementGroup", "Write");
-                    if (!authorized && mgmt_store) {
-                        auto svc_group = mgmt_store->find_group_by_name("Service: " + scope_service);
-                        if (svc_group)
-                            authorized = group_owner_admits(*mgmt_store, svc_group->id, *session,
-                                                            RbacAdminSurface::kMcp);
-                    }
-                    if (!authorized) {
-                        mcp_audit("denied", "ITServiceOwner authority required");
+                    // Same authority check as the REST route: fleet-wide
+                    // ManagementGroup:Write only; a role row held on a management
+                    // group does not admit.
+                    httplib::Response probe; // throwaway: the permission probe, never sent
+                    if (!perm_fn(req, probe, "ManagementGroup", "Write")) {
+                        mcp_audit("denied", "ManagementGroup:Write required");
                         res.set_content(
-                            a4_error(kPermissionDenied, "ITServiceOwner authority required for service '" +
-                                                       scope_service + "'"),
+                            a4_error(kPermissionDenied, "minting a service-scoped token requires the "
+                                                       "ManagementGroup:Write permission"),
                             "application/json");
                         return;
                     }
