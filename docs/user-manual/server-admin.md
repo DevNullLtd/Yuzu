@@ -921,7 +921,10 @@ command not delivered`:
 |---|---|---|
 | `gateway_unauthenticated` | The gateway's mgmt-plane peer authorization (the SPKI pin, #1422, the server identity, #6016, or the gateway's CRL check, `mgmt_crl_source`: `crl_revoked`, `revocation_unknown`, `revocation_stale`) rejected this server's certificate | The server's mgmt-plane leaf cert and the gateway's `mgmt_peer_auth_mode` / `mgmt_peer_pins` / `mgmt_crl_source` configuration agree, and the certificate is not one the CA withdrew (see [Withdrawing a server certificate](gateway.md#withdrawing-a-server-certificate)); the reason is on the gateway's `yuzu_gw_mgmt_auth_rejected_total{reason}` (see [Authorizing the server by its identity](gateway.md#authorizing-the-server-by-its-identity)) |
 | `gateway_unknown_cluster` | No `--gateway-cluster-addr` is configured for the agent's cluster | Server startup flags / the compose/env configuration for that cluster |
-| `gateway_unavailable` | The gateway was unreachable after 3 retry attempts | Gateway process health, network path between server and gateway |
+| `gateway_unavailable` | The gateway connection failed after the command was sent; it is not re-sent, and it may have run on the agent | Gateway process health, network path between server and gateway |
+| `gateway_unreachable` | The connection to the gateway never became ready in 3 attempts; nothing was sent | Gateway process health, network path between server and gateway |
+| `gateway_no_response` | The gateway ended the command without a terminal answer from this agent (its 300 s time limit ran out); the command may have run | The agent's own state; the gateway's `yuzu_gw_command_timeout` telemetry |
+| `gateway_forward_shutdown` | The server stopped before this command was sent to the gateway | Re-dispatch after the server is back |
 | `gateway_agent_mismatch` | The gateway answered for a different agent than the one this command targeted | Possible cross-cluster response forgery or a stale cluster resolution — treat as a security-relevant signal, not routine noise |
 | `gateway_forward_failed` | Any other gateway `SendCommand` RPC failure | The gateway's own logs for the specific gRPC error |
 | `gateway_forward_spawn_failed` | The server could not set up or start the thread that forwards this command to the gateway (the operating system refused a thread, or an allocation failed while the command was being set up: resource exhaustion). The command that failed to spawn, and each later command drained in the same pass whose own spawn also fails, is resolved as failed on a best-effort basis (the terminal write can itself fail under the same pressure; that is logged at error level, and the execution then stays `running` until an operator cancels it); a later command whose spawn succeeds is forwarded normally. No `yuzu_server_gateway_forward_total` status is added for it | The server's thread and memory limits (`ulimit -u`, the container pids limit, memory pressure); the server log line `forwarding could not be set up` (thread creation or allocation failed) |
@@ -930,8 +933,9 @@ command not delivered`:
 quarantine reconciler re-drives a stored quarantine or release (by code reading, once the
 management address reaches a live node) — for anything else, re-dispatch the
 command once the underlying cause is fixed. Automatic durable retry is tracked as a follow-up
-in #4690. One case is not yet covered by this fix: a gateway response stream that closes
-cleanly with zero frames still leaves the command stuck at RUNNING (tracked separately, #4691).
+in #4690. A gateway response stream that closes cleanly without a terminal answer for an agent
+(#4691) now resolves that agent as `gateway_no_response` (batched forwarding; see
+[upgrading.md](upgrading.md)).
 
 ### vNEXT — human API-token self-rotation is now reachable under the default config, and covers your own MCP-tiered/scoped tokens (#2963; NOT breaking)
 

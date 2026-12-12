@@ -182,6 +182,23 @@ To check that delivery works end to end: (1) set a secret for the example plugin
 A refusal at send time (a gateway-routed or unbound target) reads as the generic "no agents reached" answer on the surfaces that classify zero reach; the counter, the audit row and the server's warning, which names the agent and command id only, are the signal.
 
 
+## Behaviour change: commands to gateway-connected agents are forwarded in batches, and a forward is never re-sent
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+The server used to start one thread per queued command for each gateway-connected agent, each thread calling the gateway's `SendCommand` with one agent id and waiting for its answer (19,637 threads for a 20,000-agent command in a load test). It now groups the queued commands by gateway cluster and identical command, and sends each group in calls of up to 1,000 agent ids (and about 1 MiB of request, a quarter of the gateway's 4 MiB `max_message_bytes`). At most 64 calls are in flight; the rest wait in a queue (`yuzu_server_gateway_forward_queued_batches`, `yuzu_server_gateway_forward_inflight_batches`). The gateway already fanned one call out to every id it was given.
+
+**In short.** Affected: every deployment with `--gateway-command-addr` or `--gateway-cluster-addr`. To do: nothing in advance; the gateway needs no change. Read the changed failure outcomes below if you alert on `yuzu_server_gateway_forward_total` or read the `[reason]` prefix of a failed gateway command.
+
+- **No re-send.** A call is retried only while the connection to the gateway has never become ready (three attempts, as before), when nothing has been sent. Once the call is sent it is never sent again: a call that fails part-way resolves every agent that had not answered as failed, `[gateway_unavailable]` (status `unavailable`) or `[gateway_forward_failed]` (status `other`), and the command may have run on those agents. Before, a forward that failed after delivery was sent up to 3 times.
+- **A gateway that is never reachable** now reads `[gateway_unreachable] Gateway unreachable after 3 connection attempts — command not delivered` (status `unavailable`, outcome `not_delivered`) instead of `[gateway_unavailable]`.
+- **An agent that does not answer before the gateway's time limit** (300 s) is now resolved as failed, `[gateway_no_response]` (status `no_response`, outcome `unknown`). Before, the gateway's stream ended without a frame for it and the command stayed `RUNNING` (#4691).
+- **Refused frames.** A frame naming an agent the call did not target is refused and counted `agent_mismatch` as before; a frame naming another command (`command_mismatch`) or arriving after that agent's terminal answer (`duplicate`) is now refused too.
+- **`ok` is counted per agent** whose own terminal answer arrived, so one 1,000-agent call adds up to 1,000.
+- **Shutdown.** The forwarding calls are now joined on shutdown: each in-flight call is cancelled (its unanswered agents are resolved `[gateway_forward_failed]`) and each call still queued is resolved `[gateway_forward_shutdown]` (status `shutdown`, outcome `not_delivered`).
+
+Not measured: the 20,000-agent load test has not been re-run with this build; nor has a gateway node killed during a large batch.
+
 ## Behaviour change: a command send that an agent does not accept is cancelled after a deadline
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.

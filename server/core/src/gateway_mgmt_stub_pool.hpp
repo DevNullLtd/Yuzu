@@ -291,6 +291,9 @@ public:
 
     struct Resolution {
         Stub* stub = nullptr;
+        /// The channel under `stub` (null exactly when `stub` is): the batched forwarder waits
+        /// on it for a ready connection before it sends anything (gateway_forward_executor.hpp).
+        grpc::Channel* channel = nullptr;
         /// Resolved metric-label value — the matched config key, or
         /// `kUnknownGatewayClusterLabel`. NEVER the raw wire cluster_id.
         std::string label;
@@ -307,9 +310,10 @@ public:
         }
         auto it = entries_.find(key);
         if (it == entries_.end()) {
-            return {nullptr, multi_cluster_mode_ ? std::string(kUnknownGatewayClusterLabel) : key};
+            return {nullptr, nullptr,
+                    multi_cluster_mode_ ? std::string(kUnknownGatewayClusterLabel) : key};
         }
-        return {it->second.stub.get(), key};
+        return {it->second.stub.get(), it->second.channel.get(), key};
     }
 
 private:

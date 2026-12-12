@@ -716,6 +716,7 @@ yuzu_server_core_lib = static_library(
     'src/agent_registry.cpp',
     'src/agent_service_impl.cpp',
     'src/gateway_service_impl.cpp',
+    'src/gateway_forward_executor.cpp', # batched, bounded, joined gateway command forwarding (one SendCommand per batch)
     'src/gateway_peer_cert.cpp', # gateway-upstream peer authorization: SPKI pin + EKU + validity facts
     'src/gateway_peer_pinset.cpp', # gateway-upstream peer authorization: boot-fixed pin set + loader
     'src/gateway_peer_guard.cpp', # gateway-upstream peer authorization: the guarded service wrapper

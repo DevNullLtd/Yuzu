@@ -24,10 +24,16 @@
 
 namespace yuzu::server {
 
-inline constexpr std::array<std::string_view, 3> kGatewayNotDeliveredCodes{
-    "gateway_forward_spawn_failed", "gateway_unauthenticated", "gateway_unknown_cluster"};
-inline constexpr std::array<std::string_view, 3> kGatewayUndeterminedCodes{
-    "gateway_agent_mismatch", "gateway_forward_failed", "gateway_unavailable"};
+// `gateway_unreachable` (no connection was ever ready, nothing sent) and
+// `gateway_forward_shutdown` (the server stopped before sending) come from the batched forwarder
+// (gateway_forward_batch.hpp), as does `gateway_no_response` (the gateway ended the fan-out with
+// no terminal answer from the agent: its time limit ran out).
+inline constexpr std::array<std::string_view, 5> kGatewayNotDeliveredCodes{
+    "gateway_forward_spawn_failed", "gateway_unauthenticated", "gateway_unknown_cluster",
+    "gateway_unreachable", "gateway_forward_shutdown"};
+inline constexpr std::array<std::string_view, 4> kGatewayUndeterminedCodes{
+    "gateway_agent_mismatch", "gateway_forward_failed", "gateway_unavailable",
+    "gateway_no_response"};
 
 /// The stored outcome of a made-up failure frame: "not_delivered", "undetermined", or empty
 /// when the frame is a device's answer.

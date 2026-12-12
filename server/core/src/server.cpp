@@ -372,6 +372,8 @@
 #include "cidr_match.hpp"
 #include "gateway_forward_guard.hpp"
 #include "gateway_mgmt_stub_pool.hpp"
+#include "gateway_forward_batch.hpp"
+#include "gateway_forward_executor.hpp"
 #include "gateway_route_store.hpp"
 #include "gateway_peer_audit.hpp"
 #include "gateway_peer_guard.hpp"
@@ -10428,6 +10430,38 @@ public:
             if (gw_creds) {
                 gw_mgmt_pool_ = std::make_unique<yuzu::server::GatewayMgmtStubPool>(
                     cfg_.gateway_command_address, cfg_.gateway_cluster_addresses, gw_creds);
+                // The bounded, joined forwarder (gateway_forward_executor.hpp). Its I/O reaches
+                // agent_service_ and metrics_, both declared before it (destroyed after it), and
+                // stop() stops it before any store process_gateway_response touches is released.
+                metrics_.describe("yuzu_server_gateway_forward_queued_batches",
+                                  "Gateway command batches waiting for a forwarding worker",
+                                  "gauge");
+                metrics_.describe("yuzu_server_gateway_forward_inflight_batches",
+                                  "Gateway command batches being forwarded right now (one "
+                                  "SendCommand call each)",
+                                  "gauge");
+                gw_forward_executor_ = std::make_unique<yuzu::server::GatewayForwardExecutor>(
+                    yuzu::server::kGatewayForwardDefaultWorkers,
+                    yuzu::server::GatewayForwardIo{
+                        .apply =
+                            [svc = &agent_service_](const std::string& agent_id,
+                                                    const ::yuzu::agent::v1::CommandResponse& r) {
+                                svc->process_gateway_response(agent_id, r);
+                            },
+                        .count =
+                            [m = &metrics_](const std::string& label, std::string_view status,
+                                            double n) {
+                                m->counter("yuzu_server_gateway_forward_total",
+                                           {{"cluster_id", label}, {"status", std::string(status)}})
+                                    .increment(n);
+                            },
+                        .depth =
+                            [m = &metrics_](std::size_t queued, std::size_t in_flight) {
+                                m->gauge("yuzu_server_gateway_forward_queued_batches")
+                                    .set(static_cast<double>(queued));
+                                m->gauge("yuzu_server_gateway_forward_inflight_batches")
+                                    .set(static_cast<double>(in_flight));
+                            }});
                 if (gw_mgmt_pool_->multi_cluster_mode()) {
                     spdlog::info(
                         "Gateway command forwarding enabled: multi-cluster mode, {} cluster(s) "
@@ -13103,6 +13137,20 @@ public:
         // explicitly, then release the tracker — still true here: the drain
         // (and now the four joins too) both precede this section.
 
+        // Gateway forwarding workers (gateway_forward_executor.hpp) call
+        // process_gateway_response, which reaches the execution tracker and every store unwired
+        // below. Every producer that queues gateway commands (gRPC handlers, the web listener, the
+        // background loops) has stopped by here; stop() cancels each in-flight SendCommand,
+        // JOINS every worker (each resolves its batch's unanswered agents first, while the stores
+        // are still wired) and resolves what was still queued as not delivered. A later
+        // forward_gateway_pending call gets `submit == false` and resolves on its own thread.
+        if (gw_forward_executor_) {
+            spdlog::info("Shutting down server: stopping gateway command forwarding ({} batch(es) "
+                         "queued, {} in flight)...",
+                         gw_forward_executor_->queued(), gw_forward_executor_->in_flight());
+            gw_forward_executor_->stop();
+        }
+
         // Now safe: gRPC streams have either completed or been cancelled,
         // so no thread is inside notify_exec_tracker holding the borrowed
         // pointer. Null it before reset for belt-and-braces.
@@ -13568,6 +13616,14 @@ public:
         // unbounded-thread-creation risk on a mass-reconnect burst (Gate 4
         // unhappy-path UP-2/UP-8), since the pool caps concurrent thread
         // creation, not just concurrent HTTP work.
+        //
+        // UPDATE (batched gateway forwarding): the detached per-command forward thread
+        // described below no longer exists. forward_gateway_pending() now queues batches on
+        // gw_forward_executor_ (gateway_forward_executor.hpp), whose workers are cancelled and
+        // JOINED in stop() before execution_tracker_ and every store below is unwired, so the
+        // #3279 reach set described here is closed for that producer. The text is kept as the
+        // record of why; the registry-audit rundown gate stays (it is harmless and also covers
+        // an inline resolution made after the executor stopped).
         //
         // KNOWN GAP, filed as #3279, NOT fixed here (Gate 8 re-review):
         // forward_gateway_pending()'s outbound-forward thread is a
@@ -16673,6 +16729,16 @@ private:
 
     /// Forward any commands queued for gateway-connected agents.
     ///
+    /// BATCHED (2026-12-12 load test: one detached thread per queued per-agent command reached
+    /// 19,637 threads at 20,000 agents). The drained entries are planned into batches
+    /// (gateway_forward_batch.hpp) and sent by the bounded, joined `gw_forward_executor_`
+    /// (gateway_forward_executor.hpp), one SendCommand per batch. Where the text below speaks of
+    /// the per-command retry loop and the detached thread, read: the executor's pre-send
+    /// connection retry (the only retry: a sent batch is never re-sent) and its joined workers.
+    /// The terminal-resolution contract it describes (every command resolves exactly once,
+    /// immediately, through process_gateway_response) is unchanged and now also covers a clean
+    /// stream end with no answer for an agent (#4691, `gateway_no_response`).
+    ///
     /// #4672 (durable resolution of the terminal-failure branches — this
     /// function's own catastrophic-if-violated gap before this change: a
     /// command hitting `unauthenticated`, exhausted `unavailable`,
@@ -16753,7 +16819,7 @@ private:
         auto gw_pending = registry_.drain_gateway_pending();
         if (gw_pending.empty())
             return;
-        if (!gw_mgmt_pool_ || gw_mgmt_pool_->empty()) {
+        if (!gw_mgmt_pool_ || gw_mgmt_pool_->empty() || !gw_forward_executor_) {
             // unhappy-path Gate 4 finding (UP-1): this shape (drain, then
             // silently drop everything if the pool/stub isn't usable) is
             // PRE-EXISTING — not introduced by HA WS-4 4.3 — but was already
@@ -16821,409 +16887,102 @@ private:
             }
             return;
         }
-        // The per-command body runs under `yuzu::server::guarded_forward`
-        // (gateway_forward_guard.hpp): everything from the first allocating statement (the
-        // resolution's label copy, the id copies, the closure captures) through the thread spawn
-        // can throw bad_alloc / system_error under exactly the resource pressure that makes a
-        // spawn fail, and an escape would unwind this loop and destroy every not-yet-forwarded
-        // drained command with no terminal response (dispatch already counted each as SENT).
-        // The guard's `ForwardAttempt` holds the three values that must OUTLIVE the body so its
-        // handler can name the command it is resolving; the body below reaches them through
-        // the `cmd_id` / `expected_agent_id` references and `attempt.resolve_attempted`.
-        yuzu::server::ForwardAttempt fwd_attempt;
-        const auto forward_one = [&](yuzu::server::ForwardAttempt& attempt, auto& gp) {
-            std::string& cmd_id = attempt.cmd_id;
-            std::string& expected_agent_id = attempt.agent_id;
-            // HA WS-4 4.3: resolve per-command, against the eager pool built
-            // at boot — see GatewayMgmtStubPool's file header for the
-            // two-mode resolution rule (single-cluster mode ignores
-            // gp.cluster_id entirely; multi-cluster mode resolves it, with
-            // an unmapped cluster_id treated as a config defect below,
-            // mirroring the pre-existing UNAUTHENTICATED "retry cannot help"
-            // treatment).
-            auto resolution = gw_mgmt_pool_->resolve(gp.cluster_id);
-            cmd_id = gp.cmd.command_id();
-            if (!resolution.stub) {
+        // Batched forwarding (gateway_forward_batch.hpp, gateway_forward_executor.hpp): the drained
+        // entries are grouped by cluster and identical command bytes and chunked into batches of
+        // up to 1000 agents; each batch is ONE SendCommand call run by the bounded, joined
+        // `gw_forward_executor_` (no detached thread, no per-command thread). The executor's header
+        // states the invariants: no re-send once a batch is sent, one terminal outcome per agent,
+        // foreign frames refused, shutdown joins.
+        //
+        // Planning only READS `gw_pending` (it copies ids and commands), so if it throws (an
+        // allocation failure) every drained entry is still intact and none has been sent: each
+        // is resolved as not delivered, one guarded resolution at a time, exactly like the
+        // unusable-pool branch above. Dispatch has already counted each one as SENT.
+        yuzu::server::GatewayForwardPlan plan;
+        try {
+            yuzu::server::plan_gateway_forward(
+                gw_pending,
+                [this](const std::optional<std::string>& cluster_id) {
+                    auto r = gw_mgmt_pool_->resolve(cluster_id);
+                    return yuzu::server::GatewayForwardRoute{r.stub, r.channel,
+                                                             std::move(r.label)};
+                },
+                yuzu::server::GatewayForwardLimits{}, plan);
+        } catch (...) {
+            spdlog::error("Gateway forwarding: planning {} queued command(s) failed (allocation "
+                          "failure); each is resolved as not delivered",
+                          gw_pending.size());
+            yuzu::server::for_each_resolution_guarded(
+                gw_pending,
+                [&](auto& gp) {
+                    apply_gateway_forward_terminal_failure(
+                        &agent_service_, gp.agent_id, gp.cmd.command_id(),
+                        std::string(yuzu::server::kGatewayForwardSpawnFailedReason),
+                        std::string(yuzu::server::kGatewayForwardSpawnFailedDetail));
+                },
+                [&](auto& gp) {
+                    spdlog::error("Gateway SendCommand for agent {} command {}: the terminal "
+                                  "write threw; not retried, so the execution can stay running "
+                                  "until an operator cancels it",
+                                  ::yuzu::log_id_token(gp.agent_id),
+                                  ::yuzu::log_id_token(gp.cmd.command_id()));
+                });
+            return;
+        }
+
+        // An entry whose cluster has no configured mgmt address: a definite config gap (resolved
+        // against boot-time config, not a degraded read), so it is resolved now rather than left
+        // stuck, and not worth a retry: only an operator adding --gateway-cluster-addr fixes it.
+        for (const auto& u : plan.unroutable) {
+            const auto& gp = gw_pending[u.index];
+            try {
                 spdlog::error(
                     "Gateway SendCommand for {} DROPPED: no configured mgmt address for "
                     "cluster_id '{}' (--gateway-cluster-addr) — command forwarding to this "
                     "cluster is DOWN until it is added",
-                    cmd_id, ::yuzu::log_id_token(gp.cluster_id.value_or("<none>")));
+                    ::yuzu::log_id_token(gp.cmd.command_id()),
+                    ::yuzu::log_id_token(gp.cluster_id.value_or("<none>")));
                 metrics_
                     .counter("yuzu_server_gateway_forward_total",
-                             {{"cluster_id", resolution.label}, {"status", "unknown_cluster"}})
+                             {{"cluster_id", u.label}, {"status", "unknown_cluster"}})
                     .increment();
-                // #4672: a definite config gap (this cluster_id has no
-                // configured mgmt address AT ALL, resolved deterministically
-                // against boot-time config) — not a degraded read, so this is
-                // the "answered no" case dispatch_confined_arms.hpp's
-                // route_unreadable doc comment distinguishes from "the read
-                // itself could not answer", and not worth a durable backoff
-                // retry: it self-heals only via an operator adding
-                // --gateway-cluster-addr, which time alone does not fix.
-                // Resolve the command_id terminally now rather than leaving
-                // it stuck forever.
-                // Every allocation (the detail text, the protobuf) happens BEFORE the flag is set:
-                // a bad_alloc there leaves the flag false, so the handler below still resolves
-                // the command. The flag goes up immediately before the one non-idempotent step,
-                // process_gateway_response, whose partial failure is NOT retried by the handler.
-                yuzu::server::resolve_with_flag(
-                    attempt,
-                    [&] {
-                        return yuzu::server::build_gateway_forward_terminal_failure(
-                            cmd_id, "gateway_unknown_cluster",
-                            "No configured mgmt address for cluster '" +
-                                gp.cluster_id.value_or("<none>") + "' — command not delivered");
-                    },
-                    [&](const auto& unknown_cluster_response) {
-                        apply_gateway_forward_terminal_response(&agent_service_, gp.agent_id,
-                                                                unknown_cluster_response);
-                    });
-                return;
+            } catch (...) { // NOLINT(bugprone-empty-catch): observability must not block the write
             }
-            auto* stub = resolution.stub;
-            auto* svc = &agent_service_;
-            auto* metrics = &metrics_;
-            expected_agent_id = gp.agent_id;
-            auto cluster_label = resolution.label;
-            spdlog::debug("Forwarding command {} to gateway (cluster '{}') for agent {}", cmd_id,
-                         cluster_label, gp.agent_id);
-            // The worker is a NAMED closure so the spawn can be guarded below without
-            // re-indenting the body: std::thread's constructor throws std::system_error when the
-            // OS refuses a thread (or bad_alloc), and an unguarded throw here would unwind this
-            // loop, destroying every not-yet-spawned drained command with no terminal response.
-            auto forward_worker = [stub, svc, metrics, gp = std::move(gp), cmd_id,
-                                   expected_agent_id, cluster_label]() {
-                ::yuzu::server::v1::SendCommandRequest req;
-                req.add_agent_ids(gp.agent_id);
-                *req.mutable_command() = gp.cmd;
-                req.set_timeout_seconds(300);
-
-                // #4672 Gate-2/Gate-3 fix (security-guardian HIGH + cpp-safety
-                // BLOCKING, independently confirmed): this MUST live outside
-                // the retry loop, not per-attempt. `process_gateway_response`
-                // is not idempotent — a second terminal write for the same
-                // command_id is a silent tracker overwrite plus a duplicate
-                // response_store row, not a safe no-op. A real terminal frame
-                // can be legitimately applied in one attempt (e.g. `Read()`
-                // delivers it) and THAT SAME attempt's `Finish()` can still
-                // report a transport-level non-OK status (stream fault after
-                // the last frame, before a clean close) or an earlier attempt
-                // can apply a response while a LATER attempt independently
-                // hits UNAUTHENTICATED/other/exhausted-UNAVAILABLE. Every
-                // synthesizing call site below must be gated on this,
-                // cumulative across the whole command's attempts — only the
-                // `agent_mismatch` site (status.ok() branch) was gated
-                // before this fix; the other three (UNAUTHENTICATED, the
-                // generic "other" branch, and exhausted-retries) were not,
-                // which could clobber an already-applied real SUCCESS/FAILURE
-                // with a synthetic FAILURE — a worse defect than the
-                // stuck-forever bug this issue set out to close.
-                bool applied_terminal = false;
-
-                // Retry up to 3 times on transient connection failures
-                for (int try_no = 0; try_no < 3; ++try_no) {
-                    if (try_no > 0) {
-                        spdlog::info("Retrying gateway SendCommand for {} (attempt {})", cmd_id,
-                                     try_no + 1);
-                        std::this_thread::sleep_for(std::chrono::seconds(1 << try_no));
-                    }
-
-                    grpc::ClientContext ctx;
-                    ctx.set_deadline(std::chrono::system_clock::now() +
-                                     std::chrono::seconds(300));
-                    auto reader = stub->SendCommand(&ctx, req);
-
-                    ::yuzu::server::v1::SendCommandResponse resp;
-                    int resp_count = 0;
-                    // pr-rev finding (FortitudeEtc/Codex+Kimi, SHOULD 1):
-                    // Finish() still returns OK regardless of what the
-                    // stream's individual responses classified as, so a
-                    // not_connected/agent_mismatch response was ALSO
-                    // counted "ok" below unconditionally — a misconfigured
-                    // cluster read as a healthy ok rate for commands that
-                    // never ran, contradicting gateway_mgmt_stub_pool.hpp's
-                    // own "instead of / rather than ok" doc claim for both
-                    // outcomes. Track whether this attempt saw a non-apply
-                    // outcome and gate the terminal "ok" increment on it.
-                    bool saw_non_apply = false;
-                    while (reader->Read(&resp)) {
-                        ++resp_count;
-                        // HA WS-4 4.3: classification is a pure function
-                        // (gateway_mgmt_stub_pool.hpp) — see its doc comment
-                        // for the two Fable pre-implementation review
-                        // findings (6a agent-mismatch/forgery, 1a
-                        // not_connected) it implements.
-                        auto outcome = yuzu::server::classify_gateway_forward_response(
-                            resp, expected_agent_id);
-                        if (outcome == yuzu::server::GatewayForwardOutcome::kAgentMismatch) {
-                            saw_non_apply = true;
-                            spdlog::error(
-                                "Gateway SendCommand for {} received a response for agent "
-                                "'{}' but this request targeted '{}' — REFUSING to apply it "
-                                "(possible cross-cluster response forgery)",
-                                cmd_id, ::yuzu::log_id_token(resp.agent_id()),
-                                expected_agent_id);
-                            metrics
-                                ->counter("yuzu_server_gateway_forward_total",
-                                         {{"cluster_id", cluster_label},
-                                          {"status", "agent_mismatch"}})
-                                .increment();
-                            continue;
-                        }
-                        if (outcome == yuzu::server::GatewayForwardOutcome::kNotConnected) {
-                            saw_non_apply = true;
-                            metrics
-                                ->counter("yuzu_server_gateway_forward_total",
-                                         {{"cluster_id", cluster_label},
-                                          {"status", "not_connected"}})
-                                .increment();
-                            // pr-rev finding (FortitudeEtc/Codex+Kimi, SHOULD
-                            // 4, "mixed-version correlation"): a gateway
-                            // still running a PRE-4.3 build (rolling
-                            // upgrade window) sends this same not_connected
-                            // shape with command_id == "" — the Erlang fix
-                            // (yuzu_gw_mgmt_service.erl's stream_responses/3)
-                            // only threads the real id through a build that
-                            // HAS it. Core already knows the real command_id
-                            // (cmd_id, from the request it sent) regardless
-                            // of gateway version — repair the response
-                            // before it reaches process_gateway_response so
-                            // execution-tracker correlation works
-                            // independent of which gateway build answered.
-                            if (resp.response().command_id().empty()) {
-                                auto repaired = resp.response();
-                                repaired.set_command_id(cmd_id);
-                                svc->process_gateway_response(resp.agent_id(), repaired);
-                                // kNotConnected's classify_gateway_forward_response
-                                // contract guarantees this repaired frame is ALWAYS
-                                // FAILURE (exit_code=-1, output="not_connected"/
-                                // "agent_disconnected") -- unconditionally terminal,
-                                // safe to mark without a status() check.
-                                applied_terminal = true;
-                                continue;
-                            }
-                        }
-                        // pr-rev finding (FortitudeEtc/Codex+Kimi, BLOCKER,
-                        // 2026-09-22, empirically confirmed by both
-                        // reviewers independently): a kApply frame is NOT
-                        // guaranteed terminal -- `process_gateway_response`
-                        // also accepts a RUNNING progress frame. The
-                        // previous unconditional `applied_terminal = true`
-                        // here meant a single RUNNING frame, followed by a
-                        // stream fault and exhausted retries, permanently
-                        // suppressed every synthetic terminal-failure site
-                        // below (all four gate on `!applied_terminal`) --
-                        // the command_id stayed RUNNING forever, exactly
-                        // the bug #4672 exists to close, reintroduced via
-                        // this guard's own over-broad predicate. Only a
-                        // TERMINAL status (anything but RUNNING) may
-                        // suppress the synthetic-failure sites; a RUNNING
-                        // frame is real progress, not a resolution.
-                        svc->process_gateway_response(resp.agent_id(), resp.response());
-                        if (yuzu::server::is_terminal_command_status(resp.response().status()))
-                            applied_terminal = true;
-                    }
-                    auto status = reader->Finish();
-                    if (status.ok()) {
-                        spdlog::debug("Gateway SendCommand for {} completed: {} response(s)",
-                                      cmd_id, resp_count);
-                        // Retrying cannot help either outcome any more than
-                        // it could the pre-existing UNAUTHENTICATED branch
-                        // below (not_connected/agent_mismatch are not
-                        // transient) — still return (no retry) regardless
-                        // of saw_non_apply, just don't ALSO claim "ok".
-                        if (!saw_non_apply) {
-                            metrics
-                                ->counter("yuzu_server_gateway_forward_total",
-                                         {{"cluster_id", cluster_label}, {"status", "ok"}})
-                                .increment();
-                        } else if (!applied_terminal) {
-                            // #4672: every frame this stream carried (if any)
-                            // was agent_mismatch — never not_connected/apply,
-                            // both of which already resolve the command_id
-                            // above. Nothing legitimate ever answered for
-                            // OUR agent. Treated as a security-relevant
-                            // anomaly (possible cross-cluster response
-                            // forgery / stale cluster resolution), not a
-                            // transient condition worth retrying — resolve
-                            // now rather than leaving the command_id stuck.
-                            apply_gateway_forward_terminal_failure(
-                                svc, expected_agent_id, cmd_id, "gateway_agent_mismatch",
-                                "Gateway forwarding produced no legitimate response for this "
-                                "agent (agent mismatch) — command not delivered");
-                        }
-                        return; // success — done
-                    }
-                    // #1422: the gateway's mgmt-plane peer pin rejects with
-                    // UNAUTHENTICATED and, from a gateway built before the yuzu_grpc
-                    // listener, an EMPTY message (the old listener sent no
-                    // grpc-message when an auth_fun rejected; the current one
-                    // sends "unauthenticated") — the generic
-                    // warn below would render as "failed:  (16)", which is
-                    // invisible as the fleet-wide forwarding outage it
-                    // actually is. Name the cause and the fix.
-                    if (status.error_code() == grpc::StatusCode::UNAUTHENTICATED) {
-                        spdlog::error(
-                            "Gateway SendCommand for {} REJECTED by the gateway's "
-                            "mgmt-plane peer pin (UNAUTHENTICATED): the cert this "
-                            "server presents does not satisfy the gateway's "
-                            "mgmt_peer_pins posture (rotated leaf? BYO cert "
-                            "without repointing the pin, or without the "
-                            "serverAuth EKU?). The gateway log's reason atom "
-                            "names the exact cause. Command forwarding to "
-                            "gateway-connected agents is DOWN until the pin and "
-                            "the server leaf agree. Command dropped.",
-                            cmd_id);
-                        // #4672 (fixed post-Gate-2/3: security-guardian HIGH
-                        // + cpp-safety/cpp-expert independently confirmed) —
-                        // gate on `applied_terminal`: an earlier attempt, or
-                        // this same attempt's `Read()` loop, may already have
-                        // applied a real terminal frame before `Finish()`
-                        // surfaced this UNAUTHENTICATED status. Synthesizing
-                        // here anyway would silently overwrite that real
-                        // result (tracker last-write-wins) and insert a
-                        // duplicate response_store row.
-                        //
-                        // Gate 4 happy-path SHOULD (2026-09-21): the metric
-                        // increment is gated TOO, symmetric with the write —
-                        // a command that already resolved SUCCESS on an
-                        // earlier attempt must not also bump
-                        // {"status","unauthenticated"} on a later attempt's
-                        // Finish(), which would tell an operator a command
-                        // failed when it actually succeeded.
-                        if (!applied_terminal) {
-                            metrics
-                                ->counter("yuzu_server_gateway_forward_total",
-                                         {{"cluster_id", cluster_label},
-                                          {"status", "unauthenticated"}})
-                                .increment();
-                            apply_gateway_forward_terminal_failure(
-                                svc, expected_agent_id, cmd_id, "gateway_unauthenticated",
-                                "Gateway REJECTED by the gateway's mgmt-plane peer pin "
-                                "(UNAUTHENTICATED) — command not delivered");
-                        }
-                        return; // config defect — retry cannot help
-                    }
-                    // Only retry on UNAVAILABLE (connection refused / not ready)
-                    if (status.error_code() != grpc::StatusCode::UNAVAILABLE) {
-                        spdlog::warn("Gateway SendCommand RPC for {} failed: {} ({})", cmd_id,
-                                     ::yuzu::log_key_token(status.error_message()),
-                                     static_cast<int>(status.error_code()));
-                        // #4672: same "resolve now, don't leave the
-                        // command_id stuck" posture as every other terminal
-                        // branch here — this one is not among the issue's
-                        // four named branches, but the shape (and the fix)
-                        // is identical, and leaving it unresolved while every
-                        // sibling branch resolves would just move the bug
-                        // rather than close it. Same `applied_terminal` guard
-                        // (write AND metric, see the UNAUTHENTICATED branch
-                        // above) as every other branch here.
-                        //
-                        // Gate 4 consistency-auditor SHOULD (2026-09-21): the
-                        // metric label ("other") intentionally does NOT match
-                        // the reason code ("gateway_forward_failed") below —
-                        // this branch covers every non-UNAVAILABLE grpc
-                        // status OTHER than UNAUTHENTICATED (which has its
-                        // own label/code pair above), so "other" is the
-                        // correct, deliberately generic metric bucket for a
-                        // more specific, per-occurrence reason code. Every
-                        // other branch's label and code DO match 1:1; this is
-                        // the one deliberate exception.
-                        if (!applied_terminal) {
-                            metrics
-                                ->counter("yuzu_server_gateway_forward_total",
-                                         {{"cluster_id", cluster_label}, {"status", "other"}})
-                                .increment();
-                            // pr-rev finding (FortitudeEtc/Codex+Kimi, MINOR,
-                            // 2026-09-22): the raw status.error_message()
-                            // (peer addresses, TLS/HTTP2 transport text) is
-                            // not what the stored row should carry; the other
-                            // four synthesis sites all use a curated, static
-                            // message; match that convention here instead of
-                            // persisting raw transport text into error_detail.
-                            // The spdlog::warn a few lines up prints that text
-                            // control-folded and shortened to
-                            // kGuardianLogIdMaxBytes (log_key_token), so a
-                            // very long message is cut there too. The numeric
-                            // grpc status code (also logged above) is enough
-                            // to correlate a stored row back to that line.
-                            apply_gateway_forward_terminal_failure(
-                                svc, expected_agent_id, cmd_id, "gateway_forward_failed",
-                                "Gateway SendCommand RPC failed with grpc status " +
-                                    std::to_string(static_cast<int>(status.error_code())) +
-                                    " — see server logs for the transport error detail");
-                        }
-                        return; // non-transient error — don't retry
-                    }
-                    spdlog::warn("Gateway SendCommand for {} unavailable (attempt {}): {}",
-                                 cmd_id, try_no + 1,
-                                 ::yuzu::log_key_token(status.error_message()));
-                }
-                spdlog::error("Gateway SendCommand for {} failed after 3 attempts", cmd_id);
-                // #4672: retries exhausted (3 attempts, exponential backoff)
-                // — a transient-LOOKING failure that has, for THIS dispatch,
-                // behaved exactly like a permanent one. Resolve the
-                // command_id terminally now. See forward_gateway_pending's
-                // own doc comment for why this is immediate-terminal rather
-                // than a durable outbox re-drive (granularity mismatch +
-                // #3279 — deliberately scoped out, not silently dropped;
-                // tracked as #4690).
-                // Same `applied_terminal` guard (write AND metric) as the two
-                // branches above — an earlier attempt in this same 3-try
-                // loop may have already applied a real terminal frame before
-                // a later attempt exhausted on UNAVAILABLE.
-                if (!applied_terminal) {
-                    metrics
-                        ->counter("yuzu_server_gateway_forward_total",
-                                 {{"cluster_id", cluster_label}, {"status", "unavailable"}})
-                        .increment();
-                    apply_gateway_forward_terminal_failure(
-                        svc, expected_agent_id, cmd_id, "gateway_unavailable",
-                        "Gateway unreachable after 3 attempts — command not delivered");
-                }
-            };
-            std::thread(std::move(forward_worker)).detach();
-        };
-        for (auto& gp : gw_pending) {
-            yuzu::server::guarded_forward(
-                fwd_attempt,
-                [&](yuzu::server::ForwardAttempt& attempt) { forward_one(attempt, gp); },
-                [&]() -> const std::string& { return gp.cmd.command_id(); },
-                [&]() -> const std::string& { return gp.agent_id; },
-                // Best effort, and honest about it. Dispatch has already counted this command as
-                // SENT (send_to returned true at the queue push), so an unresolved command_id
-                // here leaves its execution row `running` with a targeted count it can never
-                // complete (the reaper skips rows with agents_targeted > 0). The guard resolves
-                // it terminally now, exactly like every other no-delivery branch of this
-                // function, and keeps going: every later drained command gets its own attempt.
-                // The resolver allocates too, so under the same pressure it can fail as well;
-                // that is logged at error level (with the ids) rather than swallowed, because a
-                // command left unresolved here is only closed by an operator cancel. A command
-                // whose unknown-cluster resolution already ran (`resolve_attempted`) is never
-                // resolved a second time: process_gateway_response is not idempotent.
-                [&](const std::string& aid, const std::string& cid, std::string_view reason,
-                    std::string_view detail) {
-                    apply_gateway_forward_terminal_failure(&agent_service_, aid, cid,
-                                                           std::string(reason),
-                                                           std::string(detail));
-                },
-                [&](const std::string& aid, const std::string& cid, bool resolved) {
-                    spdlog::error("Gateway SendCommand for agent {} command {}: forwarding could "
-                                  "not be set up (thread creation or allocation failed); {}",
-                                  ::yuzu::log_id_token(aid), ::yuzu::log_id_token(cid),
-                                  resolved ? "the command was resolved as failed"
-                                           : "the terminal write ALSO failed, so the execution "
-                                             "stays running until an operator cancels it");
-                },
-                [&](const std::string& cid) {
+            try {
+                apply_gateway_forward_terminal_response(
+                    &agent_service_, gp.agent_id,
+                    yuzu::server::build_gateway_forward_terminal_failure(
+                        gp.cmd.command_id(), "gateway_unknown_cluster",
+                        "No configured mgmt address for cluster '" +
+                            gp.cluster_id.value_or("<none>") + "' — command not delivered"));
+            } catch (...) {
+                try {
                     spdlog::error("Gateway SendCommand for command {}: the unknown-cluster "
-                                  "terminal write threw part-way; not retried "
-                                  "(process_gateway_response is not idempotent), so the command "
-                                  "may be left unresolved and its execution can stay running "
-                                  "until an operator cancels it",
-                                  ::yuzu::log_id_token(cid));
-                });
+                                  "terminal write threw; not retried (process_gateway_response "
+                                  "is not idempotent), so the command may be left unresolved "
+                                  "and its execution can stay running until an operator "
+                                  "cancels it",
+                                  ::yuzu::log_id_token(gp.cmd.command_id()));
+                } catch (...) { // NOLINT(bugprone-empty-catch): last resort
+                }
+            }
+        }
+
+        for (auto& batch : plan.batches) {
+            bool queued = false;
+            try {
+                queued = gw_forward_executor_->submit(batch);
+            } catch (...) { // NOLINT(bugprone-empty-catch): not queued; resolved just below
+            }
+            if (queued)
+                continue;
+            // Not queued: the executor is stopping (the server is shutting down) or no worker
+            // thread could be started. Nothing was sent, so every agent of the batch is resolved
+            // as not delivered, on this thread.
+            gw_forward_executor_->resolve_all(batch,
+                                              gw_forward_executor_->stopped()
+                                                  ? yuzu::server::GatewayBatchEnd::kShutdownNotSent
+                                                  : yuzu::server::GatewayBatchEnd::kNotStarted);
         }
     }
 
@@ -27951,6 +27710,10 @@ private:
     // HA WS-4 4.3: replaces the pre-4.3 single gw_mgmt_channel_/gw_mgmt_stub_
     // pair — see the construction site's comment.
     std::unique_ptr<yuzu::server::GatewayMgmtStubPool> gw_mgmt_pool_;
+    // Declared AFTER gw_mgmt_pool_ (its workers hold the pool's stubs and channels) and after
+    // agent_service_ / metrics_ (its I/O), so it is destroyed before all three. stop() stops it
+    // explicitly, much earlier; the destructor's stop() is the backstop.
+    std::unique_ptr<yuzu::server::GatewayForwardExecutor> gw_forward_executor_;
     std::shared_ptr<spdlog::logger> file_logger_;
     std::unique_ptr<grpc::Server> agent_server_;
     std::unique_ptr<grpc::Server> mgmt_server_;
