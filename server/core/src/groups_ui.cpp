@@ -42,7 +42,7 @@ extern const char* const kGroupsTemplate =
         <div class="hd"><h2>Management groups</h2></div>
         <p class="hint pad">Loading...</p>
       </section>
-      <section class="panel" hx-ext="sse" sse-connect="/events">
+      <section class="panel" hx-ext="sse" sse-connect="/events" sse-close="stream-closed">
         <div class="hd"><h2>Agents waiting for approval</h2></div>
         <div id="pending-section" hx-get="/fragments/settings/pending"
              hx-trigger="load, sse:pending-agent, refreshPending from:body" hx-swap="innerHTML"

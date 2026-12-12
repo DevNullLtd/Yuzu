@@ -447,7 +447,8 @@ const char* const kSettingsPageTemplate =
     <!-- ── Pending Agents ─────────────────────────────────── -->
     <div class="section"
          hx-ext="sse"
-         sse-connect="/events">
+         sse-connect="/events"
+         sse-close="stream-closed">
       <div class="section-header">Pending Agent Approvals</div>
       <div class="section-body">
         <p class="section-intro">

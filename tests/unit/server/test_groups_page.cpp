@@ -188,7 +188,7 @@ TEST_CASE("groups page: the group list and the existing enrolment fragments are 
                            "id=\"token-section\""})
         CHECK_THAT(t, ContainsSubstring(id));
     // Pending refreshes live, as the Settings panel does.
-    CHECK_THAT(t, ContainsSubstring("sse-connect=\"/events\""));
+    CHECK_THAT(t, ContainsSubstring("sse-connect=\"/events\" sse-close=\"stream-closed\""));
     CHECK_THAT(t, ContainsSubstring("sse:pending-agent"));
 }
 

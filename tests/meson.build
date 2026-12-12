@@ -6915,6 +6915,22 @@ test('stream wiring lexical selftest (#7815)',
   timeout: 120,
 )
 
+# #7815: every server-rendered legacy `/events` htmx SSE consumer carries sse-close="stream-closed",
+# so the htmx SSE extension stops at the server's final frame instead of retrying a closed stream
+# forever (backing off to once a minute). Best-effort lexical tripwire plus a selftest.
+test('legacy events sse-close lexical (#7815)',
+  _python3_test,
+  args: [files('test_legacy_events_sse_close_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+test('legacy events sse-close lexical selftest (#7815)',
+  _python3_test,
+  args: [files('test_legacy_events_sse_close_lexical.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 60,
+)
+
 # #4665 lockstep: the #4606-pinned format_arm_committed_line shape
 # (tests/unit/fixtures/spark/arm_committed_line.json) still parses through the #3990
 # driver's own T2_RE, and the driver's evidence regexes still refuse a forged rule-id/Spark-key

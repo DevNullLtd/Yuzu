@@ -434,7 +434,7 @@ constexpr char kDashBodyConsole[] = R"HTM(  </section>
     <div id="filter-bar"></div>
     <!-- Loading indicator for HTMX filter/sort requests -->
     <div id="results-loading" class="htmx-indicator">Loading...</div>
-    <div class="table-wrap" hx-ext="sse" sse-connect="/events">
+    <div class="table-wrap" hx-ext="sse" sse-connect="/events" sse-close="stream-closed">
       <table id="results-table">
         <thead id="results-thead"><tr></tr></thead>
         <tbody id="results-tbody">
