@@ -23,15 +23,18 @@ Invariants:
 
   agent_service_impl.cpp
     4. Exactly four `response_store_->store(` calls (a fifth output-storing site needs a hook, or
-       a ruling that it owes none) and exactly four `audit_registry_frame(agent_id, resp, <plugin>)`
-       calls, where `<plugin>` is `plugin` or `prov.plugin` and nothing else (#4990).
+       a ruling that it owes none) and exactly five `audit_registry_frame(agent_id, resp, <plugin>)`
+       calls, where `<plugin>` is `plugin` or `prov.plugin` and nothing else (#4990): one beside
+       each store, and `return audit_registry_frame(agent_id, resp, prov.plugin);` in
+       audit_registry_frame_past_gate, for a frame the response ingest gate dropped (its wiring at
+       the two drop sites is pinned by tests/test_response_ingest_gate_wiring_lexical.py).
     4a. The plugin argument is the one the SERVER recorded at dispatch, never one parsed from the
        command id the agent echoes: `prov.plugin` is only legal when the nearest preceding `prov`
        declaration is `const ResponseProvenance prov = resolve_response_provenance(resp.command_id()`
        and a bare `plugin` only when the nearest preceding `plugin` declaration is
        `const std::string& plugin = prov.plugin;` and `plugin` is never assigned afterwards. That
-       alias is declared exactly twice (the two RUNNING sites) and `prov` is resolved exactly four
-       times (one per frame arm, the keepalive pair included).
+       alias is declared exactly twice (the two RUNNING sites) and `prov` is resolved exactly five
+       times (one per frame arm, the keepalive pair included, and one for the dropped frame).
     5. Each hook is a whole statement (never the body of an `if`/`else`) IMMEDIATELY followed by its
        failure signal and then by `notify_exec_tracker(resp.command_id(), agent_id, resp, prov);`:
        the audit row is written before the execution advances. Two Subscribe forms, which add the
@@ -136,6 +139,8 @@ PLUGIN_ALIAS = "const std::string& plugin = prov.plugin;"
 PROV_DECL = "const ResponseProvenance prov = resolve_response_provenance(resp.command_id()"
 FLAG_DECL = "bool audit_failed_signalled = false;"
 HOOK_SIG = "bool AgentServiceImpl::audit_registry_frame("
+PAST_GATE_SIG = "bool AgentServiceImpl::audit_registry_frame_past_gate("
+PAST_GATE_HOOK = "return audit_registry_frame(agent_id, resp, prov.plugin);"
 FORWARDER_SIG = "void AgentServiceImpl::process_gateway_response("
 WEAK_LOCK = "const auto store = registry_audit_store_.lock();"
 ENTER = "const auto in_flight = registry_audit_gate_.try_enter();"
@@ -201,9 +206,9 @@ def plugin_binding_problems(t):
             bad.append(f"`{arg}` at a hook whose nearest `prov` is not the resolver's")
         if arg == "plugin" and last_decl(before, r"(?:const )?(?:std::string|auto)", "plugin") != alias:
             bad.append("a bare `plugin` whose nearest declaration is not the `prov.plugin` alias")
-    if t.count(alias) != 2 or t.count(normalise(PROV_DECL)) != 4:
+    if t.count(alias) != 2 or t.count(normalise(PROV_DECL)) != 5:
         bad.append(
-            f"expected two `{PLUGIN_ALIAS}` aliases and four `{PROV_DECL}` resolutions"
+            f"expected two `{PLUGIN_ALIAS}` aliases and five `{PROV_DECL}` resolutions"
             f" (found {t.count(alias)} and {t.count(normalise(PROV_DECL))})"
         )
     if re.search(r"(?<![\w.>])plugin ?= ", t.replace(alias, "")):
@@ -347,9 +352,18 @@ def server_problems(src):
             " (a new output-storing site needs an audit_registry_frame hook before its notify)"
         )
     hooks = t.count(normalise(HOOK_HEAD))
-    if hooks != 4:
+    if hooks != 5:
         out.append(
-            f"agent_service_impl.cpp: expected exactly 4 `{HOOK_HEAD}<plugin>)` hook calls, found {hooks}"
+            f"agent_service_impl.cpp: expected exactly 5 `{HOOK_HEAD}<plugin>)` hook calls, found {hooks}"
+        )
+    past = t.find(normalise(PAST_GATE_SIG))
+    past_end = t.find("AgentServiceImpl::AgentServiceImpl(", past) if past >= 0 else -1
+    past_body = t[past:past_end] if past >= 0 and past_end >= 0 else ""
+    if past_body.count(normalise(PAST_GATE_HOOK)) != 1 or past_body.count(normalise(PROV_DECL)) != 1:
+        out.append(
+            f"agent_service_impl.cpp: the fifth hook is `{PAST_GATE_HOOK}` in"
+            " audit_registry_frame_past_gate (the frame the ingest gate dropped), after its own"
+            f" `{PROV_DECL}`"
         )
     bad = plugin_binding_problems(t)
     if bad:
@@ -411,7 +425,11 @@ SERVER_MUTATIONS = [
         r"\1 (void)0;",
     ),
     # the once-per-stream flag never set
-    (r"\n\s*audit_failed_signalled = true;", ""),
+    (
+        r"(if \(!audit_registry_frame\(agent_id, resp, (?:prov\.)?plugin\) && !audit_failed_signalled\) \{\s*"
+        r"signal_grpc_audit_failed\(context\);)\s*audit_failed_signalled = true;",
+        r"\1",
+    ),
     # the flag declared inside the loop: re-armed for every frame
     (
         r"bool audit_failed_signalled = false;\s*while \(stream->Read\(&resp\)\) \{",

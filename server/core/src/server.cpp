@@ -983,12 +983,15 @@ public:
         // registry.write audit evidence NOT recorded (plugin_result_audit.hpp). Pre-seeded so an
         // alert or dashboard sees zero, not "no data". Units differ by reason: rows for
         // `suppressed` (refused by the per-agent budget) and `persist_failed`; whole frames for
-        // `unmintable_id` (ignored) and `truncated` (a bound was hit).
+        // `unmintable_id` (ignored) and `truncated` (a bound was hit); rows for
+        // `ingest_gate_timeout` (a frame outside an ingest permit that got no audit bypass slot).
         metrics_.describe("yuzu_server_registry_audit_dropped_total",
                           "registry.write audit evidence not recorded, by reason: rows for "
-                          "suppressed and persist_failed, frames for unmintable_id and truncated",
+                          "suppressed, persist_failed and ingest_gate_timeout, frames for "
+                          "unmintable_id and truncated",
                           "counter");
-        for (auto reason : {"suppressed", "persist_failed", "unmintable_id", "truncated"})
+        for (auto reason :
+             {"suppressed", "persist_failed", "unmintable_id", "truncated", "ingest_gate_timeout"})
             metrics_.counter("yuzu_server_registry_audit_dropped_total", {{"reason", reason}});
 
         metrics_.describe("yuzu_ota_download_peers_tracked",

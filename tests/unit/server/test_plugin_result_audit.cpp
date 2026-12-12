@@ -8,6 +8,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <format>
@@ -19,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <grpcpp/grpcpp.h>
@@ -1741,4 +1743,191 @@ TEST_CASE("registry audit live ingest: a close mid-frame sets the audit-failed t
     REQUIRE(rows->size() == 1);
     CHECK((*rows)[0].target_id == rid(0xe2));
     CHECK(h.svc.wait_registry_audit_idle(std::chrono::milliseconds{0}));
+}
+
+// ── a frame the response ingest gate DROPS still owes its audit rows ─────
+//
+// The gate (response_ingest_gate.hpp) drops a frame that waits past its budget, on both ingest
+// paths, so the response database work never starts. Its registry.write rows are SOC 2 evidence:
+// they are written past the gate inside a bounded bypass slot, or counted on
+// registry_audit_dropped_total{reason="ingest_gate_timeout"} and reported failed (the
+// audit-failed trailer on the direct session). Each case saturates a one-permit gate from the
+// test thread and sends the frame from another.
+
+namespace {
+
+/// Holds the only permit of a one-permit gate with a short budget, so every frame times out.
+struct SaturatedGate {
+    std::optional<yuzu::server::ResponseIngestGate::Permit> held;
+    explicit SaturatedGate(AgentServiceImpl& svc) {
+        svc.set_response_ingest_capacity(1);
+        svc.set_response_ingest_wait_budget(std::chrono::milliseconds{50});
+        held.emplace(svc.response_ingest_gate().enter(yuzu::server::IngestPath::kDirect));
+        REQUIRE(held->admitted());
+    }
+};
+
+void gateway_frame_on_other_thread(IngestHarness& h, const apb::CommandResponse& frame) {
+    std::thread t([&] { h.svc.process_gateway_response("agent-1", frame); });
+    t.join();
+}
+
+double ingest_dropped(yuzu::MetricsRegistry& m) {
+    return m.counter("yuzu_server_response_ingest_dropped_total", {{"reason", "ingest_gate_timeout"}})
+        .value();
+}
+
+} // namespace
+
+TEST_CASE("registry audit past the ingest gate: a dropped gateway frame still writes its rows",
+          "[pg][server][registry_audit][ingest_gate]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, registry_audit_tpl);
+    IngestHarness h(db.dsn());
+    SaturatedGate gate(h.svc);
+    gateway_frame_on_other_thread(
+        h, IngestHarness::frame(rid(0xf1), apb::CommandResponse::RUNNING, "set_value",
+                                std::string{kOkLine} + "\n" + std::string{kOkLine}));
+    CHECK(ingest_dropped(h.metrics) == 1); // the response itself was dropped ...
+    const auto rows = h.rows();            // ... and its evidence was not
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].target_id == rid(0xf1));
+    CHECK(h.dropped("ingest_gate_timeout") == 0.0);
+    CHECK(h.svc.wait_registry_audit_idle(std::chrono::milliseconds{0}));
+}
+
+TEST_CASE("registry audit past the ingest gate: with no bypass slot the owed rows are counted",
+          "[pg][server][registry_audit][ingest_gate]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, registry_audit_tpl);
+    IngestHarness h(db.dsn());
+    h.svc.set_registry_audit_bypass_slots(0, std::chrono::milliseconds{0});
+    SaturatedGate gate(h.svc);
+    gateway_frame_on_other_thread(
+        h, IngestHarness::frame(rid(0xf2), apb::CommandResponse::RUNNING, "delete_value",
+                                std::string{kOkLine} + "\n" + std::string{kOkLine} + "\n" +
+                                    std::string{kOkLine}));
+    CHECK(h.rows().empty());
+    CHECK(h.dropped("ingest_gate_timeout") == 3.0); // rows, one per owed line
+    CHECK(h.dropped("persist_failed") == 0.0);
+}
+
+TEST_CASE("registry audit past the ingest gate: a failed provenance read counts the rows rather "
+          "than minting none",
+          "[pg][server][registry_audit][ingest_gate]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, registry_audit_tpl);
+    IngestHarness h(db.dsn());
+    h.svc.override_command_record_lookup(
+        [](const std::string&, std::string* degrade) -> std::optional<yuzu::server::CommandRecord> {
+            if (degrade)
+                *degrade = "pool_exhausted";
+            return std::nullopt;
+        });
+    SaturatedGate gate(h.svc);
+    gateway_frame_on_other_thread(
+        h, IngestHarness::frame(rid(0xf3), apb::CommandResponse::RUNNING, "set_value",
+                                std::string{kOkLine}));
+    CHECK(h.rows().empty());
+    CHECK(h.dropped("ingest_gate_timeout") == 1.0);
+}
+
+TEST_CASE("registry audit past the ingest gate: a dropped frame that owes no row does no work",
+          "[pg][server][registry_audit][ingest_gate]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, registry_audit_tpl);
+    IngestHarness h(db.dsn());
+    int lookups = 0; // the provenance read is database work: never reached for these frames
+    h.svc.override_command_record_lookup(
+        [&lookups](const std::string& id, std::string*) -> std::optional<yuzu::server::CommandRecord> {
+            ++lookups;
+            return yuzu::server::CommandRecord{id.substr(0, id.find('-')), std::string{}};
+        });
+    h.svc.set_registry_audit_bypass_slots(0, std::chrono::milliseconds{0});
+    SaturatedGate gate(h.svc);
+    // A read action, a mutating action with no audit line, another plugin's id, the keepalive.
+    gateway_frame_on_other_thread(h, IngestHarness::frame(rid(0xf4), apb::CommandResponse::RUNNING,
+                                                          "get_value", std::string{kOkLine}));
+    gateway_frame_on_other_thread(h, IngestHarness::frame(rid(0xf5), apb::CommandResponse::RUNNING,
+                                                          "set_value", "status|ok"));
+    gateway_frame_on_other_thread(h, IngestHarness::frame(rid(0xf6, "echo"),
+                                                          apb::CommandResponse::RUNNING, "set_value",
+                                                          std::string{kOkLine}));
+    gateway_frame_on_other_thread(h, IngestHarness::frame(rid(0xf7), apb::CommandResponse::RUNNING,
+                                                          "set_value", "__keepalive__"));
+    CHECK(ingest_dropped(h.metrics) == 4);
+    CHECK(lookups == 0);
+    CHECK(h.rows().empty());
+    CHECK(h.dropped("ingest_gate_timeout") == 0.0);
+}
+
+TEST_CASE("registry audit past the ingest gate: a thread that lost its slot writes through one "
+          "re-entrant bypass slot",
+          "[pg][server][registry_audit][ingest_gate]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, registry_audit_tpl);
+    IngestHarness h(db.dsn());
+    // ONE slot: the dropped-frame path takes it for the provenance read and the hook it calls
+    // must reuse it (a second acquire on the same thread would wait out the budget and count).
+    h.svc.set_registry_audit_bypass_slots(1, std::chrono::milliseconds{0});
+    h.svc.set_response_ingest_capacity(1);
+    h.svc.set_response_ingest_wait_budget(std::chrono::milliseconds{150});
+    auto& g = h.svc.response_ingest_gate();
+    std::atomic<bool> rival_admitted{false};
+    std::atomic<bool> frame_done{false};
+    std::thread t([&] {
+        auto mine = g.enter(yuzu::server::IngestPath::kGateway);
+        REQUIRE(mine.admitted());
+        // The rival keeps the permit on ITS thread (a permit is released by the thread that
+        // holds it) until our frame is done, well past our deadline.
+        std::thread w([&] {
+            auto rival = g.enter(yuzu::server::IngestPath::kGateway);
+            rival_admitted = rival.admitted();
+            while (!frame_done)
+                std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        });
+        while (g.waiting() == 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        // As a store retry does: the permit goes to the rival and is not regained in time.
+        CHECK_FALSE(g.yield_for_retry());
+        CHECK(g.this_thread_lost_slot());
+        h.svc.process_gateway_response(
+            "agent-1", IngestHarness::frame(rid(0xf8), apb::CommandResponse::RUNNING, "set_value",
+                                            std::string{kOkLine}));
+        frame_done = true;
+        w.join();
+    });
+    t.join();
+    CHECK(rival_admitted);
+    CHECK(h.rows().size() == 1);
+    CHECK(h.dropped("ingest_gate_timeout") == 0.0);
+}
+
+TEST_CASE("registry audit past the ingest gate: a dropped Subscribe frame writes its rows, and with "
+          "no slot sets the audit-failed trailer",
+          "[pg][server][registry_audit][subscribe][ingest_gate]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, registry_audit_tpl);
+    SECTION("a free slot: written, no trailer") {
+        LiveHarness h(db.dsn());
+        SaturatedGate gate(h.svc);
+        CHECK(subscribe_with(h, "agent-g1",
+                             {IngestHarness::frame(rid(0xf9), apb::CommandResponse::RUNNING,
+                                                   "set_value", std::string{kOkLine})}) == 0U);
+        CHECK(ingest_dropped(h.metrics) == 1);
+        AuditQuery q;
+        q.action = "registry.write";
+        const auto rows = h.audit->query(q);
+        REQUIRE(rows.has_value());
+        CHECK(rows->size() == 1);
+    }
+    SECTION("no slot: counted, and the trailer is set once") {
+        LiveHarness h(db.dsn(), [](AgentServiceImpl& svc) {
+            svc.set_registry_audit_bypass_slots(0, std::chrono::milliseconds{0});
+        });
+        SaturatedGate gate(h.svc);
+        CHECK(subscribe_with(h, "agent-g2",
+                             {IngestHarness::frame(rid(0xfa), apb::CommandResponse::RUNNING,
+                                                   "set_value", std::string{kOkLine}),
+                              IngestHarness::frame(rid(0xfb), apb::CommandResponse::FAILURE,
+                                                   "delete_key", std::string{kOkLine})}) == 1U);
+        CHECK(h.metrics
+                  .counter("yuzu_server_registry_audit_dropped_total",
+                           {{"reason", "ingest_gate_timeout"}})
+                  .value() == 2.0);
+    }
 }

@@ -91,6 +91,11 @@ static_assert(kRegistryAuditBudgetKeyBytes >= auth::kMaxAgentIdLength,
 static_assert(UnverifiedFrameRegistry::kMaxAgentIdBytes == auth::kMaxAgentIdLength,
               "the unverified-frame registry must keep every enrolled agent id whole");
 
+namespace {
+// This thread holds a registry audit bypass slot (AgentServiceImpl::enter_registry_audit_bypass).
+thread_local bool registry_audit_bypass_held = false;
+} // namespace
+
 // Persists the `registry.write` audit rows one stored output frame owes (see
 // plugin_result_audit.hpp for the binding: a minted registry command id AND an agent-stamped
 // mutating action, any of the kRegistryMutatingActions: the hook is action-generic). Called at every
@@ -160,6 +165,20 @@ bool AgentServiceImpl::audit_registry_frame(const std::string& agent_id,
         if (frame.events.empty() && !frame.truncated && !frame.unmintable_id)
             return true;
         owed = frame.events.size(); // known before anything below can throw (see the catch arms)
+        // Outside an ingest permit (the frame's store lost its slot, or the gate dropped the
+        // frame and audit_registry_frame_past_gate called in), the rows are still written, but
+        // only inside a bypass slot, so audit-bearing frames cannot reopen the pool starvation
+        // the gate closes. A frame with no slot has every owed row counted and reports failure.
+        // Declared first: the slot is released after everything below.
+        std::optional<RegistryAuditBypassSlot> bypass;
+        if (owed != 0 && !ingest_gate_.this_thread_holds_slot()) {
+            bypass.emplace(enter_registry_audit_bypass());
+            if (!bypass->admitted()) {
+                book_registry_audit_ingest_timeout(agent_id, resp.command_id(), owed);
+                owed = 0; // booked: the catch arms must not book the same rows again
+                return false;
+            }
+        }
         // Declared BEFORE `store`: locals die in reverse order, so the strong reference is
         // released first and the count falls after it, on every exit including a throw.
         const auto in_flight = registry_audit_gate_.try_enter();
@@ -238,6 +257,74 @@ bool AgentServiceImpl::audit_registry_frame(const std::string& agent_id,
     }
 }
 
+
+AgentServiceImpl::RegistryAuditBypassSlot::~RegistryAuditBypassSlot() {
+    if (owner_ == nullptr)
+        return;
+    {
+        std::lock_guard lock(owner_->registry_audit_bypass_mu_);
+        --owner_->registry_audit_bypass_in_use_;
+    }
+    owner_->registry_audit_bypass_cv_.notify_one();
+    registry_audit_bypass_held = false;
+}
+
+AgentServiceImpl::RegistryAuditBypassSlot AgentServiceImpl::enter_registry_audit_bypass() {
+    if (registry_audit_bypass_held)
+        return RegistryAuditBypassSlot{nullptr, true}; // re-entry on this thread: reuse its slot
+    std::unique_lock lock(registry_audit_bypass_mu_);
+    if (!registry_audit_bypass_cv_.wait_for(lock, registry_audit_bypass_wait_, [this] {
+            return registry_audit_bypass_in_use_ < registry_audit_bypass_cap_;
+        }))
+        return RegistryAuditBypassSlot{nullptr, false};
+    ++registry_audit_bypass_in_use_;
+    registry_audit_bypass_held = true;
+    return RegistryAuditBypassSlot{this, true};
+}
+
+void AgentServiceImpl::book_registry_audit_ingest_timeout(const std::string& agent_id,
+                                                          const std::string& command_id,
+                                                          std::size_t rows) {
+    metrics_
+        .counter("yuzu_server_registry_audit_dropped_total", {{"reason", "ingest_gate_timeout"}})
+        .increment(static_cast<double>(rows));
+    static RefusalLogThrottle log_throttle(std::chrono::seconds(60));
+    if (log_throttle.should_warn(agent_id))
+        spdlog::error("[audit] registry.write: {} row(s) of a frame not recorded: the database is "
+                      "saturated and no audit slot was free past the response ingest gate "
+                      "(agent={}, command={}; counted on "
+                      "registry_audit_dropped_total{{reason=ingest_gate_timeout}}, this line is "
+                      "throttled per agent)",
+                      rows, yuzu::log_id_token(agent_id), yuzu::log_id_token(command_id));
+}
+
+bool AgentServiceImpl::audit_registry_frame_past_gate(const std::string& agent_id,
+                                                      const pb::CommandResponse& resp) {
+    // Pure: a frame that cannot owe a row whatever its recorded plugin does no work at all, so a
+    // flood of ordinary dropped frames costs nothing here.
+    if (resp.output().empty() || !is_registry_mutating_action(resp.action()) ||
+        !is_minted_registry_command_id(resp.command_id()))
+        return true;
+    // What the frame owes if its record says `registry` (an upper bound until the record is
+    // read). A frame with no audit line owes nothing and takes no slot.
+    const std::size_t owed_unread = extract_registry_audit_lines(resp.output()).lines.size();
+    if (owed_unread == 0)
+        return true;
+    // The provenance read is database work too: it runs inside the slot the hook then reuses.
+    const auto bypass = enter_registry_audit_bypass();
+    if (!bypass.admitted()) {
+        book_registry_audit_ingest_timeout(agent_id, resp.command_id(), owed_unread);
+        return false;
+    }
+    const ResponseProvenance prov = resolve_response_provenance(resp.command_id());
+    if (prov.outcome == ProvenanceOutcome::kLookupDegraded) {
+        // On the admitted path such a frame is stored `~unverified` and its pair reported; here
+        // nothing is stored, so the rows it may owe are counted rather than silently unminted.
+        book_registry_audit_ingest_timeout(agent_id, resp.command_id(), owed_unread);
+        return false;
+    }
+    return audit_registry_frame(agent_id, resp, prov.plugin);
+}
 
 // -- Constructor --------------------------------------------------------------
 
@@ -1740,6 +1827,12 @@ grpc::Status AgentServiceImpl::Subscribe(
         const auto ingest_permit = ingest_gate_.enter(IngestPath::kDirect);
         if (!ingest_permit.admitted()) {
             note_ingest_gate_timeout(resp.command_id(), agent_id);
+            // The frame's registry audit rows are still owed: written past the gate (bounded),
+            // or counted and reported on this stream's audit-failed trailer.
+            if (!audit_registry_frame_past_gate(agent_id, resp) && !audit_failed_signalled) {
+                signal_grpc_audit_failed(context);
+                audit_failed_signalled = true;
+            }
             continue;
         }
 
@@ -2232,6 +2325,9 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
     const auto ingest_permit = ingest_gate_.enter(IngestPath::kGateway);
     if (!ingest_permit.admitted()) {
         note_ingest_gate_timeout(resp.command_id(), agent_id);
+        // Registry audit rows are still owed (see the Subscribe twin); no trailer on this path,
+        // so the hook's counter and log line are the signal.
+        (void)audit_registry_frame_past_gate(agent_id, resp);
         return;
     }
     if (resp.status() == pb::CommandResponse::RUNNING) {

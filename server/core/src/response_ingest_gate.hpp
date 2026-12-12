@@ -201,6 +201,12 @@ public:
     [[nodiscard]] bool this_thread_lost_slot() const noexcept {
         return tls_.gate == this && tls_.lost;
     }
+    /// True on a thread that holds a permit of this gate now: neither outside it (never admitted,
+    /// or admission timed out) nor after a lost slot. Database work charged to the frame outside
+    /// a permit must be bounded some other way (the registry audit bypass in agent_service_impl).
+    [[nodiscard]] bool this_thread_holds_slot() const noexcept {
+        return tls_.gate == this && !tls_.lost;
+    }
 
     [[nodiscard]] std::size_t capacity() const {
         std::lock_guard lock(mu_);

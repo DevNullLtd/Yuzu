@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <fstream>
 #include <functional>
@@ -273,6 +274,14 @@ public:
     /// plugin_result_audit.hpp.
     void set_registry_audit_budget(std::unique_ptr<DenialAuditBudget> budget) {
         registry_audit_budget_ = std::move(budget);
+    }
+    /// Test seam: the number of frames that may write registry audit rows outside an ingest
+    /// permit at once (0 = none: every such frame's rows are counted as not recorded), and how
+    /// long one waits for a slot. Call before the service is shared.
+    void set_registry_audit_bypass_slots(std::size_t cap, std::chrono::milliseconds wait) {
+        std::lock_guard lock(registry_audit_bypass_mu_);
+        registry_audit_bypass_cap_ = cap;
+        registry_audit_bypass_wait_ = wait;
     }
     void set_health_store(AgentHealthStore* store) { health_store_ = store; }
     void set_mgmt_group_store(ManagementGroupStore* store) { mgmt_group_store_ = store; }
@@ -728,6 +737,52 @@ private:
     RundownGate registry_audit_gate_;
     /// Per-agent row budget for the `registry.write` hook; built in the constructor.
     std::unique_ptr<DenialAuditBudget> registry_audit_budget_;
+    /// Registry audit OUTSIDE an ingest permit (a frame the gate did not admit, or one whose store
+    /// lost its slot): the rows are still written, but at most `registry_audit_bypass_cap_` such
+    /// frames do database work at once, and a frame waits at most `registry_audit_bypass_wait_`
+    /// for one of those slots. A frame that gets none has its owed rows counted
+    /// (`yuzu_server_registry_audit_dropped_total{reason="ingest_gate_timeout"}`) and its audit
+    /// reported failed. The cap is what keeps audit-bearing frames from reopening the pool
+    /// starvation the ingest gate closes; the per-agent row budget still applies inside it.
+    static constexpr std::size_t kRegistryAuditBypassSlots = 2;
+    static constexpr std::chrono::milliseconds kRegistryAuditBypassWait{1000};
+    class RegistryAuditBypassSlot {
+    public:
+        RegistryAuditBypassSlot() = default;
+        RegistryAuditBypassSlot(RegistryAuditBypassSlot&& o) noexcept
+            : owner_(std::exchange(o.owner_, nullptr)), admitted_(o.admitted_) {}
+        RegistryAuditBypassSlot& operator=(RegistryAuditBypassSlot&&) = delete;
+        RegistryAuditBypassSlot(const RegistryAuditBypassSlot&) = delete;
+        RegistryAuditBypassSlot& operator=(const RegistryAuditBypassSlot&) = delete;
+        ~RegistryAuditBypassSlot();
+        [[nodiscard]] bool admitted() const noexcept { return admitted_; }
+
+    private:
+        friend class AgentServiceImpl;
+        RegistryAuditBypassSlot(AgentServiceImpl* owner, bool admitted) noexcept
+            : owner_(owner), admitted_(admitted) {}
+        AgentServiceImpl* owner_ = nullptr; // set only when this object took a slot
+        bool admitted_ = false;
+    };
+    /// Re-entrant on one thread (the drop path takes a slot for its provenance read and the hook
+    /// it then calls reuses it).
+    [[nodiscard]] RegistryAuditBypassSlot enter_registry_audit_bypass();
+    std::mutex registry_audit_bypass_mu_;
+    std::condition_variable registry_audit_bypass_cv_;
+    std::size_t registry_audit_bypass_in_use_ = 0;
+    std::size_t registry_audit_bypass_cap_ = kRegistryAuditBypassSlots;
+    std::chrono::milliseconds registry_audit_bypass_wait_ = kRegistryAuditBypassWait;
+    /// Counts `rows` owed by a frame that could not be audited past the ingest gate, and logs.
+    void book_registry_audit_ingest_timeout(const std::string& agent_id,
+                                            const std::string& command_id, std::size_t rows);
+    /// The registry audit of a frame the ingest gate DROPPED (both ingest paths): bounded by the
+    /// bypass slots, it resolves the frame's provenance and runs audit_registry_frame. Pure
+    /// pre-filter first, so a frame that cannot owe a row (no output, a non-mutating action, an id
+    /// that is not a minted registry id) does no work at all. Returns false when owed rows were
+    /// not written (counted), true otherwise; the Subscribe drop site turns false into the
+    /// audit-failed trailer.
+    [[nodiscard]] bool audit_registry_frame_past_gate(const std::string& agent_id,
+                                                      const pb::CommandResponse& resp);
     AgentHealthStore* health_store_{nullptr};
     ManagementGroupStore* mgmt_group_store_{nullptr};
     NotificationStore* notification_store_{nullptr};
