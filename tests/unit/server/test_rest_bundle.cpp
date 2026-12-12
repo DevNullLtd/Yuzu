@@ -451,6 +451,7 @@ TEST_CASE("POST /api/v1/bundles refuses the whole bundle when a step's secret re
                     status);
     CHECK(status == 400);
     CHECK(h.calls.empty()); // the first, admitted step was NOT sent either
+    CHECK(j["error"]["reason"] == "secret_not_configured");
     REQUIRE(h.audits.size() == 1);
     CHECK(h.audits[0].verb == "bundle.dispatch");
     CHECK(h.audits[0].result == "denied");

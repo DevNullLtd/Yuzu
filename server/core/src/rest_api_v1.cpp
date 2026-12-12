@@ -4714,7 +4714,7 @@ void RestApiV1::register_routes(
                               }
                           }
                           res.set_content(
-                              detail::a4_error(res, text.message, {.remediation = text.remediation}),
+                              detail::a4_error(res, text.message, {.remediation = text.remediation, .reason = reason_label}),
                               "application/json");
                           (void)audit_fn(req, "bundle.dispatch", "denied", "Execution", "",
                                          "agent=" + agent_id + " reason=" + std::string(reason_label) +
