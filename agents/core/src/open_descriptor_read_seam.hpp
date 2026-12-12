@@ -1,10 +1,10 @@
 #pragma once
 
 /**
- * open_descriptor_read_seam.hpp -- the test seam of read_open_descriptors. It lives in agent-core's
- * src/, which no plugin's include path reaches, so a plugin cannot call it. Same driver and the same
- * process-wide slot as the production function; the injected reader replaces the whole read, and it
- * must own everything it touches.
+ * open_descriptor_read_seam.hpp -- the test seam of read_open_descriptors. No plugin may name it or
+ * the reader: tests/test_open_descriptors_lexical.py fails on any plugin text that does. Same driver
+ * and the same process-wide slot as the production function; the injected reader replaces the whole
+ * read, and it must own everything it touches.
  */
 
 #include <chrono>

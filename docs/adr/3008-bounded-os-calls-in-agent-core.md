@@ -263,7 +263,8 @@ and for each process the two directory opens, two `stat` reads and, for each des
 descriptor list and one libproc record per descriptor. The worker takes no new process or descriptor after three
 quarters of the deadline, so a listing the budget cut returns `Completed` with `cut_time_budget` and the rows it
 has, while a call that did not complete returns an empty list with outcome `failed`. Its test seam is declared in
-`agents/core/src/open_descriptor_read_seam.hpp`, which no plugin include path reaches. The measured worst healthy
+`agents/core/src/open_descriptor_read_seam.hpp`; no plugin may name the seam or the reader, and
+`tests/test_open_descriptors_lexical.py` fails on any plugin text that does. The measured worst healthy
 time is reported in the pull request. What a listing proves, and what it does not, is ADR-3012.
 
 The time of `read_usn_enum_page` grows with the unused records one call passes, not with its buffer,
