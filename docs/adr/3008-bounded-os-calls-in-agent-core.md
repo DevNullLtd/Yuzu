@@ -119,9 +119,10 @@ covers the wait for the slot and the call together.
 
 ### D5. The plugin boundary
 
-- Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`
-  (which itself includes only `bounded_status.hpp` of this decision's headers), `file_content_read.hpp`,
-  `efi_variable_read.hpp` and the `win_*.hpp` headers only. It does not include `bounded_single_flight.hpp`.
+- Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp` and
+  `process_detail_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
+  `file_content_read.hpp`, `efi_variable_read.hpp` and the `win_*.hpp` headers only. It does not include
+  `bounded_single_flight.hpp`.
 - One transitive exception: `process_introspect` includes `proc_snapshot_read.hpp` for its status
   type, and that header includes the driver. Instantiating the driver there does not compile
   (`YUZU_AGENT_CORE_CONSUMER`).
@@ -242,6 +243,15 @@ gate refuses any spelling of `read_efi_variable` in a plugin except `certificate
 consumer, ADR-3010) and polices its `_for_test` seams. `O_NONBLOCK` keeps a FIFO at a variable's path from blocking the
 open. A hang inside an open that the filesystem itself blocks abandons the worker and holds `g_efi_slot` until the OS
 returns, and every call in between answers `Abandoned`.
+
+`yuzu::agent::read_process_details` (`agents/core/include/yuzu/agent/process_detail_read.hpp`,
+`kProcessDetailDeadline` 10000 ms, `g_process_detail_slot`) bounds one listing of every process on every OS, up to
+16,384 rows. One deadline covers, on Linux, the `/proc` walk and for each process the directory open, the two `stat`
+reads, `status`, `io` and the descriptor count; on macOS, the one pid listing and for each process the bracketing
+resource-usage reads, the task and BSD info, the descriptor list and the architecture; on Windows, the one system
+snapshot and for each process one limited open, its times, its token queries and its machine query. A listing that
+stops at the row cap is `Completed` with `truncated` set and its rows; a listing whose OS enumeration did not finish
+is `Completed` with `listed` false and no rows. The measured worst healthy time is reported in the pull request.
 
 The time of `read_usn_enum_page` grows with the unused records one call passes, not with its buffer,
 so its constant covers a limited gap only: the header states how large, and a caller that must cover

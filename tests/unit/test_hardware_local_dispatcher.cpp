@@ -30,16 +30,14 @@ namespace {
 
 #if defined(_WIN32)
 constexpr const char* kPluginExt = ".dll";
-constexpr const char* kPlanned = "windows:planned";
 #elif defined(__APPLE__)
 constexpr const char* kPluginExt = ".dylib";
-constexpr const char* kPlanned = "macos:planned";
 #else
 constexpr const char* kPluginExt = ".so";
 constexpr const char* kPlanned = "linux:planned";
 #endif
 
-constexpr const char* kPlannedActions[] = {"chassis", "baseboard", "swap", "machine_id"};
+constexpr const char* kEstateActions[] = {"chassis", "baseboard", "swap", "machine_id"};
 
 std::vector<std::string> captured_rows(const std::string& captured) {
     std::vector<std::string> out;
@@ -113,23 +111,27 @@ const YuzuActionDescriptor* find_descriptor(const YuzuPluginDescriptor* d, std::
 
 } // namespace
 
-TEST_CASE("hardware plugin: the four estate actions are SUPPORTED on Windows, PLANNED elsewhere",
-          "[hardware][descriptors]") {
+TEST_CASE("hardware plugin: the estate action descriptors on each OS", "[hardware][descriptors]") {
     auto plugin = load_plugin();
     if (!plugin) return require_plugin_or_skip();
 
     CHECK(plugin->descriptor->action_descriptor_count == 13);
-    for (const char* name : kPlannedActions) {
+    for (const char* name : kEstateActions) {
         INFO("action: " << name);
         const auto* d = find_descriptor(plugin->descriptor, name);
         REQUIRE(d != nullptr);
-        // Linux (H.11) and macOS (H.13) legs have not landed: still the planned answer.
-        for (const auto* leg : {&d->linux_leg, &d->macos_leg}) {
-            CHECK(leg->support == YUZU_SUPPORT_PLANNED);
-            CHECK(leg->rung == 1);
-            CHECK(leg->mechanism != nullptr);
-            CHECK(leg->fallback != nullptr);
-        }
+        // The Linux leg (H.11) has not landed: still the planned answer.
+        CHECK(d->linux_leg.support == YUZU_SUPPORT_PLANNED);
+        CHECK(d->linux_leg.rung == 1);
+        CHECK(d->linux_leg.mechanism != nullptr);
+        CHECK(d->linux_leg.fallback != nullptr);
+        // macOS reads swap; the other three name the absent source.
+        const bool read_on_macos = std::string_view{name} == "swap";
+        CHECK(d->macos_leg.support ==
+              (read_on_macos ? YUZU_SUPPORT_SUPPORTED : YUZU_SUPPORT_UNSUPPORTED));
+        CHECK(d->macos_leg.rung == (read_on_macos ? 1 : 0));
+        CHECK((d->macos_leg.mechanism != nullptr) == read_on_macos);
+        CHECK((d->macos_leg.fallback == nullptr) == read_on_macos);
         // Windows (H.5) reads them in-process (rung 1); a supported leg declares no fallback.
         CHECK(d->windows_leg.support == YUZU_SUPPORT_SUPPORTED);
         CHECK(d->windows_leg.rung == 1);
@@ -144,6 +146,7 @@ TEST_CASE("hardware plugin: the four estate actions are SUPPORTED on Windows, PL
     REQUIRE(mem != nullptr);
     CHECK(mem->linux_leg.support == YUZU_SUPPORT_CONSTRAINED);
     CHECK(mem->macos_leg.support == YUZU_SUPPORT_CONSTRAINED);
+    CHECK(mem->macos_leg.rung == 2);
 }
 
 TEST_CASE("hardware plugin: the actions list names exactly the thirteen actions",
@@ -160,14 +163,14 @@ TEST_CASE("hardware plugin: the actions list names exactly the thirteen actions"
     CHECK(got == want);
 }
 
-#if !defined(_WIN32)
+#if defined(__linux__)
 TEST_CASE("hardware plugin: each estate action answers one typed planned status row",
           "[hardware][actions]") {
     auto plugin = load_plugin();
     if (!plugin) return require_plugin_or_skip();
 
     yuzu::agent::LocalDispatcher dispatcher;
-    for (const char* name : kPlannedActions) {
+    for (const char* name : kEstateActions) {
         INFO("action: " << name);
         auto result = dispatcher.run(plugin->descriptor, name);
         CHECK(result.rc == 0);
@@ -180,7 +183,57 @@ TEST_CASE("hardware plugin: each estate action answers one typed planned status 
         CHECK(result.result_provenance == kPlanned);
     }
 }
+#endif // __linux__
 
+#if defined(__APPLE__)
+TEST_CASE("hardware plugin (macos): chassis baseboard and machine_id name their absent source",
+          "[hardware][actions]") {
+    auto plugin = load_plugin();
+    if (!plugin) return require_plugin_or_skip();
+
+    struct Case {
+        const char* action;
+        const char* token;
+    };
+    yuzu::agent::LocalDispatcher dispatcher;
+    for (const Case c : {Case{"chassis", "macos:public_smbios_api:absent"},
+                         Case{"baseboard", "macos:public_smbios_api:absent"},
+                         Case{"machine_id", "macos:os_machine_id:absent"}}) {
+        INFO("action: " << c.action);
+        auto result = dispatcher.run(plugin->descriptor, c.action);
+        CHECK(result.rc == 0);
+        const auto rows = captured_rows(result.captured);
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0] == std::string{"status|"} + c.action + "|unsupported|" + c.token);
+        CHECK(result.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
+        CHECK(result.result_provenance == c.token);
+    }
+}
+
+TEST_CASE("hardware plugin (macos): swap is read from the sysctl", "[hardware][actions]") {
+    auto plugin = load_plugin();
+    if (!plugin) return require_plugin_or_skip();
+
+    yuzu::agent::LocalDispatcher dispatcher;
+    auto result = dispatcher.run(plugin->descriptor, "swap");
+    CHECK(result.rc == 0);
+    const auto rows = captured_rows(result.captured);
+    REQUIRE_FALSE(rows.empty());
+    // A native sysctl has no environmental failure: any other answer is a broken read.
+    CHECK(rows[0] == "status|swap|supported|-");
+    CHECK(result.result_status == YUZU_RESULT_STATUS_OK);
+    CHECK(result.result_provenance.empty());
+    for (std::size_t i = 1; i < rows.size(); ++i) {
+        INFO("row: " << rows[i]);
+        const auto f = split_pipes(rows[i]);
+        REQUIRE(f.size() == 5);
+        CHECK(f[0] == "swap");
+        CHECK(f[4] == "sysctl");
+    }
+}
+#endif // __APPLE__
+
+#if !defined(_WIN32)
 TEST_CASE("hardware plugin: cpu and dimm rows carry the appended columns as '-'",
           "[hardware][actions]") {
     auto plugin = load_plugin();
@@ -210,10 +263,18 @@ TEST_CASE("hardware plugin: cpu and dimm rows carry the appended columns as '-'"
         const auto f = split_pipes(r);
         REQUIRE(f.size() == 8);
         CHECK(f[0] == "dimm");
-        CHECK(f[5] == "-");
+#if !defined(__APPLE__)
+        CHECK(f[5] == "-"); // macOS fills the manufacturer from system_profiler
+#endif
         CHECK(f[6] == "-");
         CHECK(f[7] == "-");
     }
+#if defined(__APPLE__)
+    // Structure only: what system_profiler answered is asserted once, in
+    // test_hardware_device_identity_posix_actions.cpp.
+    CHECK(mem_rows.size() == 1);
+    CHECK(mem.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
+#endif
 }
 #endif // !_WIN32
 
