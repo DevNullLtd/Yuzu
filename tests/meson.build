@@ -455,6 +455,7 @@ agent_test_exe = executable(
     'unit/test_tls_policy.cpp', # #4722: shared TLS cipher policy (common/include/yuzu/tls_policy.hpp), pure
     'unit/test_enrollment_token_file.cpp', # --enrollment-token-file: shared token shape + text parser (common/include/yuzu/enrollment_token_shape.hpp), the no-follow reader and source precedence (agents/core/include/yuzu/agent/enrollment_token_file.hpp)
     'unit/test_protective_actions.cpp', # shared protective-action predicate (common/include/yuzu/protective_actions.hpp), pure
+    'unit/test_status_tag_digest.cpp', # ADR-0073 D1/D3: shared tag classes, caps and v1 state digest (common/include/yuzu/status_tag_{classes,digest}.hpp), pure; ALSO compiled into yuzu_server_tests so both suites read the same golden vectors (tests/unit/fixtures/status-tags/)
     'unit/test_cert_discovery.cpp',
     'unit/test_env_util.cpp',
     'unit/test_inventory_sync.cpp',
@@ -2129,6 +2130,8 @@ if build_server
       'unit/server/test_command_outbox_store.cpp', # WS-3 3.3: transactional command outbox
       'unit/server/test_command_outbox_delivery.cpp', # WS-3 3.3: leader-gated delivery loop
       'unit/server/test_command_replay_horizon.cpp', # #3678: outbox redelivery horizon < agent dedup ring (compile-time cross-component pin)
+      'unit/test_status_tag_digest.cpp', # ADR-0073 D1/D3: the agent suite's file, compiled here too so the server checks the same golden vectors
+      'unit/server/test_status_tag_classes_server_pins.cpp', # ADR-0073 D1: interval keys == kPerfTag*/kNetTag* (compile-time pin)
       'unit/server/test_gateway_route_store.cpp', # HA WS-4 4.1: fenced agent->cluster routing directory
       'unit/server/test_gateway_route_reap_rules.cpp', # HA WS-4 4.2a: PURE decide_reap decision set (PR #4299 round-3 decide/apply split)
       'unit/server/test_guardian_directory_route.cpp', # HA WS-5 #5685: the route-directory decision behind the Guardian reconcile send (real registry + real GatewayRouteStore)
@@ -5584,6 +5587,17 @@ test('agent clock-offset heartbeat wiring lexical gate',
 test('agent kv_store owner test wiring lexical gate',
   _python3_test,
   args: [files('test_kv_store_owner_test_wiring_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
+# ADR-0073 D1 completeness: every `"yuzu.` key literal in agents/core is listed in
+# common/include/yuzu/status_tag_classes.hpp (exactly, or as a declared dynamic prefix), so the
+# STATE default never hides a core key. Carries its own in-memory mutation self-test. No build
+# required.
+test('status-tag class table completeness lexical gate (ADR-0073 D1)',
+  _python3_test,
+  args: [files('test_status_tag_classes_complete.py')],
   suite: 'agent',
   timeout: 30,
 )

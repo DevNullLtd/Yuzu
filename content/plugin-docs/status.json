@@ -1506,7 +1506,11 @@
       "agents/plugins/status/src/status_plugin.cpp"
     ],
     "privilege_row": false,
-    "tests": []
+    "tests": [
+      "tests/test_status_tag_classes_complete.py",
+      "tests/unit/server/test_status_tag_classes_server_pins.cpp",
+      "tests/unit/test_status_tag_digest.cpp"
+    ]
   },
   "version": "-",
   "where_the_data_goes": [
