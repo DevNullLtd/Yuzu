@@ -252,20 +252,9 @@ inline void retype_pruned(const std::string& dir, std::vector<fsw::DirEntry>& en
 }
 
 [[nodiscard]] inline cd::FileLeg pruned(cd::FileLeg leg, std::shared_ptr<const WalkVolumes> volumes) {
-    if (leg.fs.list)
-        leg.fs.list = [inner = std::move(leg.fs.list), volumes](const std::string& dir, std::size_t cap) {
-            fsw::ListResult r = inner(dir, cap);
-            retype_pruned(dir, r.entries, *volumes);
-            return r;
-        };
-    if (leg.fs.list_page)
-        leg.fs.list_page = [inner = std::move(leg.fs.list_page), volumes](const std::string& dir, const fsw::ListFloor& floor,
-                                                                         std::size_t cap, const std::function<bool()>& stop) {
-            fsw::ListResult r = inner(dir, floor, cap, stop);
-            retype_pruned(dir, r.entries, *volumes);
-            return r;
-        };
-    return leg;
+    return scan::retyped_listings(std::move(leg), [volumes = std::move(volumes)](const std::string& dir, std::vector<fsw::DirEntry>& entries) {
+        retype_pruned(dir, entries, *volumes);
+    });
 }
 
 // ---- the sources ----
