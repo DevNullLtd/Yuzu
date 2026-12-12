@@ -5,7 +5,8 @@
  * Everything here is data in, rows and a typed outcome out: no OS call, no I/O. The Windows TU
  * (hardware_estate_win.cpp) does the reads -- RSMB, the registry, bounded WMI -- and hands the
  * results to these functions; tests inject fixtures (tests/unit/test_hardware_estate_parsers.cpp).
- * H.11 (Linux) and H.13 (macOS) add their own readers and reuse the formatters.
+ * The macOS answers are built in hardware_macos_estate.hpp from the same formatters; H.11 (Linux)
+ * adds its own reader.
  *
  * THE OUTCOME CONTRACT (one place, so every leg agrees):
  *
@@ -140,6 +141,7 @@ inline constexpr std::size_t kMaxIdentityBytes = 256;
 inline constexpr std::string_view kSourceSmbios = "smbios";
 inline constexpr std::string_view kSourceRegistry = "registry";
 inline constexpr std::string_view kSourceWmi = "wmi";
+inline constexpr std::string_view kSourceSysctl = "sysctl";
 
 // -- SMBIOS-backed legs (chassis, baseboard) ------------------------------------------------
 

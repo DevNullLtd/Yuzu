@@ -60,6 +60,7 @@ ENABLEMENT = os.path.join(SRC, "enablement_units.hpp")
 STORE_CPP = os.path.join(SRC, "file_search_job_store.cpp")
 RUNNER_CPP = os.path.join(SRC, "file_search_job_runner.cpp")
 ROUTES_CPP = os.path.join(SRC, "file_search_job_routes.cpp")
+MCP_CPP = os.path.join(SRC, "mcp_file_search_job.cpp")
 DESCRIPTIONS = os.path.join(SRC, "agent_registry.cpp")
 HINT = (" (this gate pins where the file_search and interaction stored rows are read; if the rule was legitimately "
         "changed, update docs/authz-model.md section 4 and the routed-concerns Forensics-tier row first, "
@@ -141,18 +142,24 @@ ONE_SITE: list[tuple[str, str, str, str]] = [
 ORDER: list[tuple[str, str, str, str, list[str], str]] = [
     ("results-order-runner", RUNNER_CPP, "FileSearchJobRunner::results(", "FileSearchJobRunner::view(",
      ["if (!d_.audit)", "if (!reader)", "reader->has_value()", "find_for(job_id, actor)", "->read_results_page(",
-      "results_fit(page.entries, job_id)", "d_.audit(row(kForensicsReadVerb", "return page;"],
+      "results_fit(page.entries, job_id, request.page_bytes)", "d_.audit(row(kForensicsReadVerb", "return page;"],
      "no row is read before the audit sink and the Forensics answer are judged, and no page is returned before its read row"),
     ("results-order-route", ROUTES_CPP, "void handle_results(", "void handle_cancel(",
      ["if (!wired(d) || !d.forensics_visibility_fn || !d.ports.results)", "admit(d, req, res, kResultsVerb",
       "parse_results_query(", "d.forensics_visibility_fn(req)", "d.ports.results("],
      "the unwired answer comes first, the gate runs before the query is read, the resolver is asked once and "
      "after the query, and the port is last"),
+    ("results-order-mcp", MCP_CPP, "std::optional<Answer> results(", "std::optional<Answer> cancel(",
+     ["if (!wired(d, c) || !c.forensics || !d.ports.results)", "admit(c, rows, routes::kResultsVerb",
+      "parse_results_query(", "c.forensics()", "d.ports.results("],
+     "the same order on the MCP tool: unwired, gate, query, resolver, port"),
 ]
 # Spellings counted inside one function (id, file, start marker, end marker, snippet, count, why).
 IN_FUNCTION: list[tuple[str, str, str, str, str, int, str]] = [
     ("results-resolver-once", ROUTES_CPP, "void handle_results(", "void handle_cancel(",
      "d.forensics_visibility_fn(req)", 1, "the resolver is asked once per request"),
+    ("results-mcp-resolver-once", MCP_CPP, "std::optional<Answer> results(", "std::optional<Answer> cancel(",
+     "c.forensics()", 1, "the resolver is asked once per tool call"),
 ]
 
 # A "row-" statement is required once in EACH catalogue row, not once in the fragment. A row is an
@@ -194,7 +201,8 @@ _SRC_EXTS = (".cpp", ".hpp", ".h", ".cc")
 
 def load(root: str = REPO_ROOT) -> dict[str, str]:
     """{path relative to the repo: canonical text} for every file that matters to a check."""
-    wanted = {CAP_HPP, SET_HPP, FRAGMENT, INTERACTION_FRAGMENT, CERT_FRAGMENT, STORE_CPP, RUNNER_CPP, ROUTES_CPP}
+    wanted = {CAP_HPP, SET_HPP, FRAGMENT, INTERACTION_FRAGMENT, CERT_FRAGMENT, STORE_CPP, RUNNER_CPP, ROUTES_CPP,
+              MCP_CPP}
     out: dict[str, str] = {}
     for dirpath, _dirs, files in os.walk(os.path.join(root, SRC)):
         for name in files:
