@@ -1014,6 +1014,41 @@ struct LocalUser {
     return out;
 }
 
+/// One /etc/passwd line, split ONCE for both readers of the file (local_user_homes, the accounts the plan scans, and
+/// linux_accounts, the accounts the classifier knows): `parsed` is false for a line of fewer than seven fields or a uid that
+/// is no number (at most ten digits). `home` has ONE trailing `/` stripped and is empty for an account with no home (an empty
+/// field, `/` and `/nonexistent`).
+struct PasswdLine {
+    bool parsed = false;
+    std::string_view name{};
+    std::uint64_t uid = 0;
+    std::string_view home{};
+};
+
+[[nodiscard]] inline PasswdLine parse_passwd_line(std::string_view line) {
+    std::array<std::string_view, 7> f{};
+    std::size_t n = 0;
+    while (n < f.size()) {
+        const std::size_t colon = line.find(':');
+        f[n++] = line.substr(0, colon);
+        if (colon == std::string_view::npos)
+            break;
+        line = line.substr(colon + 1);
+    }
+    PasswdLine out;
+    if (n < 7 || f[2].empty() || f[2].size() > 10 || !std::ranges::all_of(f[2], [](char c) { return c >= '0' && c <= '9'; }))
+        return out;
+    out.parsed = true;
+    out.name = f[0];
+    out.uid = std::stoull(std::string(f[2]));
+    std::string_view home = f[5];
+    if (home.size() > 1 && home.back() == '/')
+        home.remove_suffix(1);
+    if (!home.empty() && home != "/" && home != "/nonexistent")
+        out.home = home;
+    return out;
+}
+
 /// The local users of an /etc/passwd text: uid 0 and every uid from 1000, each home once. A home is stripped of ONE
 /// trailing `/`; `/`, `//` (stripped to `/`), `/nonexistent` and an empty home are accounts with no home and stay
 /// silent; any other home that is not a valid root (relative, a `.` or `..` component, an empty component inside the
@@ -1030,42 +1065,26 @@ struct LocalUsers {
     LocalUsers out;
     while (!passwd.empty()) {
         const std::size_t eol = passwd.find('\n');
-        std::string_view line = passwd.substr(0, eol);
+        const std::string_view line = passwd.substr(0, eol);
         passwd = eol == std::string_view::npos ? std::string_view{} : passwd.substr(eol + 1);
-        std::array<std::string_view, 7> f{};
-        std::size_t n = 0;
-        while (n < f.size()) {
-            const std::size_t colon = line.find(':');
-            f[n++] = line.substr(0, colon);
-            if (colon == std::string_view::npos)
-                break;
-            line = line.substr(colon + 1);
-        }
-        if (n < 7 || f[2].empty() || f[2].size() > 10 || !std::ranges::all_of(f[2], [](char c) { return c >= '0' && c <= '9'; }))
-            continue;
-        const unsigned long long uid = std::stoull(std::string(f[2]));
-        if (uid != 0 && uid < 1000)
-            continue;
-        std::string_view home = f[5];
-        if (home.size() > 1 && home.back() == '/')
-            home.remove_suffix(1);
-        if (home.empty() || home == "/" || home == "/nonexistent")
-            continue; // an account with no home
-        if (f[0].empty()) {
+        const PasswdLine acct = parse_passwd_line(line);
+        if (!acct.parsed || (acct.uid != 0 && acct.uid < 1000) || acct.home.empty())
+            continue; // an unreadable line, a system account, or an account with no home
+        if (acct.name.empty()) {
             ++out.dropped; // no name: its roots could not say they are a user's, so the delivered password would reach them
             continue;
         }
-        if (!valid_root(home)) {
+        if (!valid_root(acct.home)) {
             ++out.dropped;
             continue;
         }
-        if (std::ranges::any_of(out.users, [&](const LocalUser& u) { return u.home == home; }))
+        if (std::ranges::any_of(out.users, [&](const LocalUser& u) { return u.home == acct.home; }))
             continue;
         if (out.users.size() >= max_users) {
             out.truncated = true;
             break;
         }
-        out.users.push_back({std::string(f[0]), std::string(home), uid});
+        out.users.push_back({std::string(acct.name), std::string(acct.home), acct.uid});
     }
     return out;
 }
@@ -1187,33 +1206,15 @@ struct DirVerdict {
     std::string_view rest = *passwd;
     while (!rest.empty()) {
         const std::size_t eol = rest.find('\n');
-        std::string_view line = rest.substr(0, eol);
+        const std::string_view line = rest.substr(0, eol);
         rest = eol == std::string_view::npos ? std::string_view{} : rest.substr(eol + 1);
         if (line.empty())
             continue;
-        std::array<std::string_view, 7> f{};
-        std::size_t n = 0;
-        while (n < f.size()) {
-            const std::size_t colon = line.find(':');
-            f[n++] = line.substr(0, colon);
-            if (colon == std::string_view::npos)
-                break;
-            line = line.substr(colon + 1);
-        }
-        if (n < 7 || f[2].empty() || f[2].size() > 10 || !std::ranges::all_of(f[2], [](char c) { return c >= '0' && c <= '9'; })) {
+        const PasswdLine acct = parse_passwd_line(line);
+        if (!acct.parsed || (!acct.home.empty() && !valid_root(acct.home)))
             out.complete = false;
-            continue;
-        }
-        std::string_view home = f[5];
-        if (home.size() > 1 && home.back() == '/')
-            home.remove_suffix(1);
-        if (home.empty() || home == "/" || home == "/nonexistent")
-            continue;
-        if (!valid_root(home)) {
-            out.complete = false;
-            continue;
-        }
-        out.homes.emplace(home);
+        else if (!acct.home.empty())
+            out.homes.emplace(acct.home);
     }
     return out;
 }
