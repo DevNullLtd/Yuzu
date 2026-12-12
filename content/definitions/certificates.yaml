@@ -38,7 +38,9 @@ metadata:
     PEM files in /etc/ssl/certs/. On macOS it reads System.keychain and
     SystemRootCertificates.keychain, plus the current console user's login
     keychain when one is logged in. Results can be filtered by store name
-    and by expiration window.
+    and by expiration window. The certificates-by-issuer chart reads the
+    stored certificates results, which are served only with a global
+    Forensics:Read: a reader without it sees that chart empty.
   tags: [security, certificates, compliance, inventory]
 
 spec:

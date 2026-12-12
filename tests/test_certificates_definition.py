@@ -977,6 +977,23 @@ def seeds_result_set_from_certificates(doc: dict) -> bool:
     return any(s == "certificates" or s.startswith("security.certificates.") for s in _walk_strings(doc))
 
 
+class CertificatesChartNeedsForensicsRead(unittest.TestCase):
+    """9410: the issuer chart reads stored certificates results, which are served only with a global
+    Forensics:Read. The list definition owns the chart and the demo pack ships it, so both say so."""
+
+    def test_the_list_definition_and_the_demo_pack_state_the_requirement(self):
+        listing = _definitions()[0]
+        self.assertEqual(listing["metadata"]["id"], "security.certificates.list")
+        self.assertIn("pie", listing["spec"]["visualization"]["type"], "the list definition carries the chart")
+        pack = next(d for d in yaml.safe_load_all(_text(CONTENT / "packs" / "visualization-demo-pack.yaml")) if d)
+        for label, text in (("list definition", listing["metadata"]["description"]),
+                            ("demo pack", pack["metadata"]["description"])):
+            with self.subTest(source=label):
+                words = _words(text)
+                self.assertIn("global forensics:read", words)
+                self.assertIn("sees that chart empty", words)
+
+
 class CertificatesNeverSeedsAResultSet(unittest.TestCase):
     """Roadmap PR 2 acceptance: no shipped definition, set or pack uses `certificates` as a result-set
     source. A result set cannot be built from a Forensics-tier plugin (RESULT_SET_SOURCE_NOT_SUPPORTED), and
