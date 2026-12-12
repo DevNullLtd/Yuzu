@@ -26,14 +26,27 @@
 #include <vector>
 
 #if defined(_WIN32)
+// The two macros are defined only for these includes, and only when the includer has not: a header
+// must not leave a macro of its own defined (a later `#define NOMINMAX` in the includer would
+// redefine it).
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#define YUZU_PROCESS_DETAIL_WIN_LEAN
 #endif
 #ifndef NOMINMAX
 #define NOMINMAX
+#define YUZU_PROCESS_DETAIL_WIN_NOMINMAX
 #endif
 #include <windows.h>
 #include <winternl.h> // SYSTEM_PROCESS_INFORMATION (public/partial), NTSTATUS
+#ifdef YUZU_PROCESS_DETAIL_WIN_LEAN
+#undef WIN32_LEAN_AND_MEAN
+#undef YUZU_PROCESS_DETAIL_WIN_LEAN
+#endif
+#ifdef YUZU_PROCESS_DETAIL_WIN_NOMINMAX
+#undef NOMINMAX
+#undef YUZU_PROCESS_DETAIL_WIN_NOMINMAX
+#endif
 #endif
 
 namespace yuzu::shared {
