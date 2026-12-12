@@ -4,11 +4,14 @@
 /// SSE event pub/sub bus for server-side events.
 /// Header-only — small enough that a separate TU adds no value.
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -204,29 +207,72 @@ inline std::string format_sse(const SseEvent& ev) {
 
 // -- SSE content provider callback --------------------------------------------
 
+/// The per-pass authority hooks of `sse_content_provider` (#7815). All three are optional; an
+/// empty hook is skipped. They are `std::function`s so this header needs nothing from the stream
+/// authority seam: the one caller (`GET /events`, legacy_events_routes.cpp) builds them from its
+/// `StreamAuthorityWatch`.
+struct SseProviderWatch {
+    /// The longest the provider may wait this pass, given the provider's own cap. Called with
+    /// the sink mutex HELD, so it must only read state the provider thread owns.
+    std::function<std::chrono::milliseconds(std::chrono::milliseconds cap)> wait_cap;
+    /// Called once per pass with NO mutex held, after the queue was swapped out and before any
+    /// frame is written. `std::nullopt` continues. A value ends the stream: the hook has already
+    /// written the closing frame and ended the body, and the value is what the provider returns.
+    /// The frames swapped out for this pass are dropped unwritten.
+    std::function<std::optional<bool>(httplib::DataSink&)> end_if_due;
+    /// A sink write failed: the client left. Called once, with no mutex held, just before the
+    /// provider returns false. NOT called on a close the hook itself ended.
+    std::function<void()> on_client_gone;
+};
+
 // `budget` is nullable (matches the existing metrics_-pointer convention in
 // this file) — a null budget means "no shutdown close-signal available",
 // never a crash. #2703 Gate 7 merge-slice item 2: checking `budget->closing()`
 // in the SAME predicate the provider already re-evaluates at least every 3s
 // (the keep-alive tick) closes an idle stream within one tick on server
 // shutdown, with no new cv-plumbing.
+//
+// `watch` is nullable too (#7815). With it, the wait is shortened to the time to the watch's
+// next check, and every pass offers the watch the chance to end the stream BEFORE anything is
+// written. The queue is swapped out under the mutex and written with it released, so a slow
+// socket never holds a publisher (which calls the listener under the bus mutex, then takes this
+// mutex) and the watch's recheck never runs under either mutex.
 inline bool sse_content_provider(const std::shared_ptr<SseSinkState>& state, size_t /*offset*/,
-                                 httplib::DataSink& sink, const StreamBudget* budget = nullptr) {
-    std::unique_lock<std::mutex> lk(state->mu);
-    // Keep the interval well under httplib's Keep-Alive timeout (5s)
-    // to prevent the browser from closing the SSE connection due to
-    // inactivity.
-    state->cv.wait_for(lk, std::chrono::seconds(3), [&state, budget] {
-        return !state->queue.empty() || state->closed.load() || (budget && budget->closing());
-    });
+                                 httplib::DataSink& sink, const StreamBudget* budget = nullptr,
+                                 const SseProviderWatch* watch = nullptr) {
+    std::deque<SseEvent> batch;
+    {
+        std::unique_lock<std::mutex> lk(state->mu);
+        // Keep the interval well under httplib's Keep-Alive timeout (5s)
+        // to prevent the browser from closing the SSE connection due to
+        // inactivity.
+        constexpr std::chrono::milliseconds kPassWait{3000};
+        auto wait = kPassWait;
+        if (watch && watch->wait_cap)
+            wait = std::min(kPassWait, watch->wait_cap(kPassWait));
+        state->cv.wait_for(lk, wait, [&state, budget] {
+            return !state->queue.empty() || state->closed.load() || (budget && budget->closing());
+        });
 
-    if (state->closed.load() || (budget && budget->closing())) {
-        return false;
+        if (state->closed.load() || (budget && budget->closing())) {
+            return false;
+        }
+        batch.swap(state->queue);
     }
 
-    while (!state->queue.empty()) {
-        auto& ev = state->queue.front();
-        std::string sse = format_sse(ev);
+    if (watch && watch->end_if_due) {
+        if (const auto ended = watch->end_if_due(sink))
+            return *ended;
+    }
+
+    const auto client_gone = [watch] {
+        if (watch && watch->on_client_gone)
+            watch->on_client_gone();
+        return false;
+    };
+
+    for (const auto& ev : batch) {
+        const std::string sse = format_sse(ev);
         // httplib's chunked provider assembles each sink.write() into a
         // single HTTP chunk frame (hex-size + CRLF + data + CRLF) and
         // flushes it in one send() call — the browser processes each chunk
@@ -238,16 +284,15 @@ inline bool sse_content_provider(const std::shared_ptr<SseSinkState>& state, siz
         while (rem > 0) {
             auto n = std::min(rem, kMaxSlice);
             if (!sink.write(p, n))
-                return false;
+                return client_gone();
             p += n;
             rem -= n;
         }
-        state->queue.pop_front();
     }
 
     const char* keepalive = "event: heartbeat\ndata: \n\n";
     if (!sink.write(keepalive, std::strlen(keepalive))) {
-        return false;
+        return client_gone();
     }
     return true;
 }

@@ -11,13 +11,37 @@
 #include <httplib.h>
 #include <spdlog/spdlog.h>
 
+#include <chrono>
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace yuzu::server::legacy_events {
+
+namespace {
+
+/// Everything one `GET /events` stream's authority recheck owns: the watch, the stream's own copy
+/// of the attach request (the recheck re-reads its credential headers; the close audit row is
+/// handed it) and what the close names. Shared between the provider's hooks and nothing else;
+/// the provider runs one pass at a time on one httplib worker, so no lock is needed.
+struct StreamWatchState {
+    StreamWatchState(stream_revalidate::StreamAuthorityWatch w,
+                     std::shared_ptr<const httplib::Request> r)
+        : watch(std::move(w)), request(std::move(r)) {}
+
+    stream_revalidate::StreamAuthorityWatch watch;
+    std::shared_ptr<const httplib::Request> request;
+    stream_revalidate::StreamCloseInfo close_info;
+    /// Set once the closing frame has been attempted. A later pass (httplib does not make one
+    /// after `done()`, but nothing here relies on that) writes, audits and counts nothing.
+    bool ended = false;
+};
+
+} // namespace
 
 void register_legacy_events_routes(HttpRouteSink& sink, Deps deps) {
     // SSE endpoint
@@ -77,6 +101,10 @@ void register_legacy_events_routes(HttpRouteSink& sink, Deps deps) {
                             "application/json");
             return;
         }
+        // The two reads this stream is admitted on, in the order the recheck re-asks them, and the
+        // scope each gate returned (always unrestricted here: an engaged scope is refused below).
+        std::vector<stream_revalidate::ScopeTarget> watch_targets;
+        std::vector<stream_revalidate::ScopeSet> attach_scopes;
         for (const char* type : {"Response", "Execution"}) {
             const auto gate = deps.fleet_read_fn(req, res, type, "Read");
             if (!gate.admitted)
@@ -93,14 +121,22 @@ void register_legacy_events_routes(HttpRouteSink& sink, Deps deps) {
                     "application/json");
                 return;
             }
+            watch_targets.push_back({type, "Read"});
+            attach_scopes.push_back(gate.scope);
         }
 
         std::string principal = "anonymous";
         std::size_t per_principal = detail::kPerPrincipalAnonymous;
+        // Who the close audit row names, captured now while the credential is good (the row is
+        // written after it may have been revoked). Empty role and class for the anonymous
+        // fallback, which the route keeps only as defence in depth.
+        stream_revalidate::StreamClosePrincipal close_principal{"anonymous", "", ""};
         if (deps.resolve_session_fn) {
             if (auto sess = deps.resolve_session_fn(req)) {
                 principal = sess->username;
                 per_principal = detail::kPerPrincipalDashboard;
+                close_principal = {sess->username, auth::role_to_string(auth::effective_role(*sess)),
+                                   sess->is_engine() ? "engine" : ""};
             }
         }
         auto lease = std::make_shared<detail::StreamBudget::Lease>();
@@ -118,6 +154,47 @@ void register_legacy_events_routes(HttpRouteSink& sink, Deps deps) {
 
         res.set_header("Cache-Control", "no-cache");
         res.set_header("X-Accel-Buffering", "no");
+        // A stream ended by the server writes its closing frame, a clean chunked terminator, and
+        // then must close the socket: without this the connection would sit in keep-alive holding
+        // an httplib worker that no lease counts (#7815).
+        res.set_header("Connection", "close");
+
+        // #7815: the stream lives only while a fresh request carrying the same credential would
+        // still be admitted as the same principal with the same (unrestricted) scope on both
+        // reads. The watch is built once, here, after the gate and the lease and BEFORE the bus
+        // subscription, so none of these allocations sits between the subscribe and the provider
+        // registration that installs its releaser; the provider ticks it on its own worker. The
+        // principal is the string the lease was taken for, so the recheck and the lease name one
+        // identity.
+        auto attach_request = std::make_shared<const httplib::Request>(req);
+        auto watch_state = std::make_shared<StreamWatchState>(
+            stream_revalidate::make_stream_watch(deps.stream_authority_api, attach_request,
+                                                 principal, std::move(watch_targets),
+                                                 std::move(attach_scopes)),
+            attach_request);
+        watch_state->close_info.surface = detail::SseSurface::kLegacyEvents;
+        watch_state->close_info.request = watch_state->request.get();
+        watch_state->close_info.principal = std::move(close_principal);
+        // Both target fields stay empty and there is no execution id: this stream is fleet-wide.
+        watch_state->close_info.correlation_id = detail::ensure_correlation_id(res);
+
+        detail::SseProviderWatch provider_watch;
+        provider_watch.wait_cap = [watch_state](std::chrono::milliseconds cap) {
+            return watch_state->watch.wait_hint(cap);
+        };
+        provider_watch.end_if_due = [watch_state, api = deps.stream_authority_api](
+                                        httplib::DataSink& out) -> std::optional<bool> {
+            if (watch_state->ended)
+                return false;
+            const auto decision = watch_state->watch.on_pass();
+            if (decision.action != stream_revalidate::StreamAuthorityWatch::Action::kClose)
+                return std::nullopt;
+            watch_state->ended = true;
+            return stream_revalidate::close_stream(out, *api, watch_state->close_info, decision);
+        };
+        provider_watch.on_client_gone = [api = deps.stream_authority_api] {
+            stream_revalidate::note_client_disconnect(*api, detail::SseSurface::kLegacyEvents);
+        };
 
         auto sink_state = std::make_shared<detail::SseSinkState>();
         sink_state->sub_id = deps.event_bus->subscribe([sink_state](const detail::SseEvent& ev) {
@@ -142,9 +219,10 @@ void register_legacy_events_routes(HttpRouteSink& sink, Deps deps) {
         // of releasing early at post-routing.
         res.set_chunked_content_provider(
             "text/event-stream",
-            [sink_state, budget = deps.stream_budget](size_t offset,
-                                                       httplib::DataSink& sink) -> bool {
-                return detail::sse_content_provider(sink_state, offset, sink, budget);
+            [sink_state, budget = deps.stream_budget,
+             provider_watch](size_t offset, httplib::DataSink& sink) -> bool {
+                return detail::sse_content_provider(sink_state, offset, sink, budget,
+                                                    &provider_watch);
             },
             detail::adopt_quota_slot_into_stream(
                 [sink_state, bus, lease](bool success) noexcept {
