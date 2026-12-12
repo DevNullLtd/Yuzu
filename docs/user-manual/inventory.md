@@ -1203,6 +1203,8 @@ Confinement of these reads to a caller's own devices applies only while RBAC enf
 
 Reads of this store are confined to the caller's own devices (the scope is applied inside the query, on every page and before `limit`), the MCP tools are gated on `Inventory:Read`, and a row whose stored text nests deeper than the shared depth bound is left out of a read and counted (see Troubleshooting below).
 
+**Per-agent quota.** One agent can hold at most 32 sources and 1 MiB in this store. A row counts its stored data, the agent id, the source name and 8 bytes, the same measure the 8 MiB read budget uses. The limits are fixed; there is no server flag. A write is refused when it would add a 33rd source, or would leave the agent over 1 MiB while being larger than the row it replaces. A replacement of the same size or smaller is accepted even when the agent is over. Rows stored before the limit are kept and nothing is deleted. A refusal drops only that entry: the report's other sources are stored, the row already stored for that source stays as it was, and the server logs a sampled `WARN` and counts `yuzu_inventory_ingest_dropped_total{reason="quota"}`. The limit stops one agent from filling the fleet read budget, not several together: eight agents at the limit reach 8 MiB. See "Generic inventory quota" in the server administration guide.
+
 ### Exporting the installed-software inventory
 
 `GET /api/v1/inventory/software/export?format=jsonl|csv|xlsx` writes every installed-software row
@@ -1965,8 +1967,10 @@ ingest is failing. Four further series sharpen the picture:
   rollout, or in a mixed-version fleet) contributes zero even when its collector is
   skipping, so a zero gauge does not establish that all collectors are healthy.
 - `yuzu_inventory_ingest_dropped_total{reason}` (counter, reason ∈ `store_not_open` /
-  `pool_acquire_timeout` / `query_error` / `invalid_key` / `stale`) — generic-store
-  (ADR-0037) upsert calls that did not persist. `invalid_key` is a blank key, or a
+  `pool_acquire_timeout` / `query_error` / `invalid_key` / `stale` / `quota`) — generic-store
+  (ADR-0037) upsert calls that did not persist. `quota` is the per-agent limit (see
+  "Per-agent quota" under "Generic inventory blobs"): the entry is refused again while it does
+  not fit. `invalid_key` is a blank key, or a
   plugin name over 128 bytes (or an agent id over 256 bytes), which is dropped with a
   sampled `WARN` while the report's other entries are stored. That refusal is permanent: an
   over-bound key is refused on every report, and a row an earlier build stored under one is

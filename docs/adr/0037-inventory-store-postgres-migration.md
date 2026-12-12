@@ -262,3 +262,18 @@ data, not lost security state — an operator who needs it gone must delete the 
 `inventory_data` instead of the backfill — WARN-only, never refuse-boot, same posture as every
 other store in this retirement batch. No dedicated backfill metric or alert existed for this
 store, so none is removed.
+
+## Update (2026-12-12) — per-agent quota
+
+`upsert` enforces 32 rows and 1 MiB per agent (owner ruling; fixed constants, no flag). A row
+counts as the read byte budget counts it: the data, both ids and 8. Typed-source rows are not
+counted. Existing data over a limit is kept; only a write that adds a row beyond the limit, or
+leaves the agent over the byte limit while growing a row, is refused (`reason="quota"`).
+
+The check and the write are one transaction under
+`pg_advisory_xact_lock(hashtextextended('yuzu.inventory.quota:' || agent_id, 0))`, with a
+250 ms `lock_timeout`: a writer that cannot get the lock in that time is dropped and counted
+`query_error`. `delete_agent` and the typed drain do not take the lock.
+
+The limit bounds one agent. It does not bound the fleet: eight agents at the limit reach the
+8 MiB read budget, so a fleet-wide read can still be cut.

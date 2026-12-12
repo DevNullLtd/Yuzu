@@ -2319,6 +2319,19 @@ TEST_CASE("ProxyInventory: device_ci is NOT double-stored into the generic Inven
     auto custom_row = inv.get("agent-gw-inv", "custom_source", std::nullopt);
     REQUIRE(custom_row.has_value());
     CHECK(custom_row->has_value()); // generic source still works
+
+    // A source over the per-agent quota is dropped alone; the report's other sources are stored.
+    apb::InventoryReport over;
+    over.set_session_id(session_id);
+    (*over.mutable_plugin_data())["a_huge_source"] =
+        std::string(static_cast<std::size_t>(yuzu::server::kMaxBytesPerAgent), 'x');
+    (*over.mutable_plugin_data())["b_small"] = "{}";
+    (*over.mutable_plugin_data())["c_small"] = "{}";
+    apb::InventoryAck over_ack;
+    REQUIRE(gateway_svc.ProxyInventory(/*context=*/nullptr, &over, &over_ack).ok());
+    CHECK_FALSE(generic_row_exists(pool, "agent-gw-inv", "a_huge_source"));
+    CHECK(generic_row_exists(pool, "agent-gw-inv", "b_small"));
+    CHECK(generic_row_exists(pool, "agent-gw-inv", "c_small"));
 }
 
 TEST_CASE("ProxyInventory: software_licensing is NOT double-stored into the generic "

@@ -54178,8 +54178,20 @@ TEST_CASE("MCP inventory tools: get_agent_inventory defaults to a page of 1000, 
     REQUIRE(pool.valid());
     yuzu::server::InventoryStore inventory{pool};
     REQUIRE(inventory.is_open());
-    for (int i = 0; i < 150; ++i)
-        inventory.upsert("agent-many", "src_" + std::to_string(1000 + i), R"({"n":1})", 1000 + i);
+    {
+        // 150 sources for one agent is over the ingest quota, as data stored before it can be, so
+        // the rows are written directly.
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto seeded = yuzu::server::pg::exec_params(
+            lease.get(),
+            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, "
+            "collected_at) "
+            "SELECT 'agent-many', 'src_' || (1000 + g), '{\"n\":1}', 1000 + g "
+            "FROM generate_series(0, 149) AS g",
+            std::vector<std::string>{});
+        REQUIRE(seeded.status() == PGRES_COMMAND_OK);
+    }
     McpTestServer ts;
     ts.inventory_store_for_test = &inventory;
     ts.start();

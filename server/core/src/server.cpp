@@ -2844,7 +2844,9 @@ public:
         metrics_.describe(
             "yuzu_inventory_ingest_dropped_total",
             "Generic InventoryStore upsert calls that did not persist, by reason "
-            "(store_not_open/pool_acquire_timeout/query_error/invalid_key/stale). invalid_key "
+            "(store_not_open/pool_acquire_timeout/query_error/invalid_key/stale/quota). quota "
+            "is the per-agent limit (32 rows, 1 MiB): refused again until the entry fits. "
+            "invalid_key "
             "is permanent: a blank or over-bound key is refused on every report, and a stored "
             "over-bound row is never refreshed. For the other reasons the next changed/full "
             "report re-sends the blob (weekly full floor), but a sustained non-zero rate means "
@@ -2854,7 +2856,7 @@ public:
         // newly-started server exports zeros and absent-series alerting remains
         // distinguishable from a scrape/configuration failure.
         for (const auto reason : {"store_not_open", "pool_acquire_timeout", "query_error",
-                                  "invalid_key", "stale"})
+                                  "invalid_key", "stale", "quota"})
             metrics_.counter("yuzu_inventory_ingest_dropped_total", {{"reason", reason}});
         metrics_.describe("yuzu_inventory_typed_purge_rows_total",
                           "Stray typed-source rows removed from the generic InventoryStore by the "

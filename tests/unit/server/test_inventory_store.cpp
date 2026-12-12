@@ -36,6 +36,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <string_view>
 #include <vector>
 
@@ -1567,5 +1568,172 @@ TEST_CASE("InventoryStore upsert: a negative collected_at takes the server recei
         REQUIRE(row->has_value());
         CHECK((*row)->collected_at >= before);
         CHECK((*row)->collected_at <= after);
+    }
+}
+
+// ── Per-agent quota ──────────────────────────────────────────────────────────
+
+namespace {
+constexpr std::int64_t kRowLimit = yuzu::server::kMaxRowsPerAgent;
+constexpr std::int64_t kByteLimit = yuzu::server::kMaxBytesPerAgent;
+
+// The stored rows of one agent as "plugin=datalength", in plugin byte order.
+std::vector<std::string> stored_of(PgPool& pool, const std::string& agent) {
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    auto res = pg::exec_params(lease.get(),
+                               "SELECT plugin, octet_length(data_json) "
+                               "FROM inventory_store.inventory_data WHERE agent_id = $1 "
+                               "ORDER BY plugin COLLATE \"C\"",
+                               std::vector<std::string>{agent});
+    REQUIRE(res.status() == PGRES_TUPLES_OK);
+    std::vector<std::string> out;
+    for (int i = 0; i < PQntuples(res.get()); ++i)
+        out.push_back(std::string(PQgetvalue(res.get(), i, 0)) + "=" + PQgetvalue(res.get(), i, 1));
+    return out;
+}
+
+std::string blob(std::int64_t bytes) {
+    return std::string(static_cast<std::size_t>(bytes), 'x');
+}
+
+double dropped(yuzu::MetricsRegistry& metrics, const char* reason) {
+    return metrics.counter("yuzu_inventory_ingest_dropped_total", {{"reason", reason}}).value();
+}
+
+// The bytes a row counts against the quota: the data, both ids and 8.
+std::int64_t counted(const std::string& agent, const std::string& plugin, std::int64_t data) {
+    return data + static_cast<std::int64_t>(agent.size() + plugin.size()) + 8;
+}
+} // namespace
+
+TEST_CASE(
+    "InventoryStore quota: an agent holds at most 32 sources, a replacement is not a new one, "
+    "typed rows and other agents do not count",
+    "[pg][inventory][inventory_quota]") {
+    INVENTORY_SHARED(store, pool);
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+    seed_blob(pool, "a", "app_usage", 10, 100); // a stray typed row: invisible, not counted
+    for (std::int64_t i = 0; i < kRowLimit; ++i)
+        store.upsert("a", "src-" + std::to_string(100 + i), "{}", 1000);
+    CHECK(stored_of(pool, "a").size() == static_cast<std::size_t>(kRowLimit) + 1);
+    CHECK(dropped(metrics, "quota") == 0.0);
+
+    store.upsert("a", "one-too-many", "{}", 1000);
+    CHECK(stored_of(pool, "a").size() == static_cast<std::size_t>(kRowLimit) + 1);
+    CHECK(dropped(metrics, "quota") == 1.0);
+
+    store.upsert("a", "src-100", R"({"v":2})", 2000); // at the row limit, a replacement
+    store.upsert("b", "one-too-many", "{}", 1000);    // another agent is unaffected
+    CHECK(stored_of(pool, "a")[1] == "src-100=7");
+    CHECK(stored_of(pool, "b") == std::vector<std::string>{"one-too-many=2"});
+    CHECK(dropped(metrics, "quota") == 1.0);
+}
+
+TEST_CASE("InventoryStore quota: the byte limit is exact and counts data, both ids and 8",
+          "[pg][inventory][inventory_quota]") {
+    INVENTORY_SHARED(store, pool);
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+    const auto fits = kByteLimit - counted("a", "p", 0);
+
+    store.upsert("a", "p", blob(fits + 1), 1000); // one byte past: refused
+    CHECK(stored_of(pool, "a").empty());
+    CHECK(dropped(metrics, "quota") == 1.0);
+    store.upsert("a", "p", blob(fits), 1000); // exactly the limit
+    CHECK(stored_of(pool, "a") == std::vector<std::string>{"p=" + std::to_string(fits)});
+
+    // Across two rows: the second fills the agent to the byte.
+    store.upsert("c", "p", blob(1000000), 1000);
+    const auto rest = kByteLimit - counted("c", "p", 1000000) - counted("c", "q", 0);
+    store.upsert("c", "q", blob(rest + 1), 1000);
+    CHECK(stored_of(pool, "c").size() == 1);
+    store.upsert("c", "q", blob(rest), 1000);
+    CHECK(stored_of(pool, "c") ==
+          std::vector<std::string>{"p=1000000", "q=" + std::to_string(rest)});
+    store.upsert("c", "q", blob(rest + 1), 2000); // growing a row past the limit: refused
+    CHECK(stored_of(pool, "c")[1] == "q=" + std::to_string(rest));
+    CHECK(dropped(metrics, "quota") == 3.0);
+}
+
+TEST_CASE("InventoryStore quota: data already over a limit is kept; only a write that adds or "
+          "grows is refused",
+          "[pg][inventory][inventory_quota]") {
+    INVENTORY_SHARED(store, pool);
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+    seed_blob(pool, "a", "big-1", 800000, 1000);
+    seed_blob(pool, "a", "big-2", 800000, 1000);
+    for (int i = 0; i < 40; ++i)
+        seed_blob(pool, "a", "s-" + std::to_string(100 + i), 10, 1000);
+    const auto before = stored_of(pool, "a");
+    REQUIRE(before.size() == 42);
+
+    store.upsert("a", "new-row", "{}", 2000);       // a new row: refused
+    store.upsert("a", "big-1", blob(800001), 2000); // growth: refused
+    CHECK(stored_of(pool, "a") == before);
+    CHECK(dropped(metrics, "quota") == 2.0);
+
+    // A stale report stays `stale`, whatever its size.
+    store.upsert("a", "big-1", blob(900000), 500);
+    CHECK(stored_of(pool, "a") == before);
+    CHECK(dropped(metrics, "stale") == 1.0);
+    CHECK(dropped(metrics, "quota") == 2.0);
+
+    store.upsert("a", "big-1", blob(800000), 2000); // same size: accepted
+    store.upsert("a", "big-2", blob(5), 2000);      // smaller: accepted
+    CHECK(dropped(metrics, "quota") == 2.0);
+    auto after = before;
+    after[1] = "big-2=5";
+    CHECK(stored_of(pool, "a") == after);
+}
+
+TEST_CASE("InventoryStore quota: concurrent writers for one agent cannot both pass the check",
+          "[pg][inventory][inventory_quota]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, inventory_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 12}};
+    InventoryStore store{pool};
+    REQUIRE(store.is_open());
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+
+    SECTION("a writer waits for the agent's lock and gives up after the bounded wait") {
+        auto holder = pool.acquire();
+        REQUIRE(holder);
+        auto begin = pg::exec_params(holder.get(), "BEGIN", std::vector<std::string>{});
+        REQUIRE(begin.status() == PGRES_COMMAND_OK);
+        auto lock = pg::exec_params(
+            holder.get(), "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            std::vector<std::string>{std::string(yuzu::server::kQuotaLockPrefix) + "a"});
+        REQUIRE(lock.status() == PGRES_TUPLES_OK);
+
+        store.upsert("a", "p", "{}", 1000);
+        CHECK(stored_of(pool, "a").empty());
+        CHECK(dropped(metrics, "query_error") == 1.0);
+        store.upsert("b", "p", "{}", 1000); // another agent does not wait on it
+        CHECK(stored_of(pool, "b").size() == 1);
+
+        auto commit = pg::exec_params(holder.get(), "COMMIT", std::vector<std::string>{});
+        REQUIRE(commit.status() == PGRES_COMMAND_OK);
+        store.upsert("a", "p", "{}", 1000);
+        CHECK(stored_of(pool, "a").size() == 1);
+    }
+    SECTION("eight writers race for the last two sources") {
+        for (std::int64_t i = 0; i < kRowLimit - 2; ++i)
+            seed_blob(pool, "a", "seed-" + std::to_string(100 + i), 2, 1000);
+        std::vector<std::thread> writers;
+        for (int i = 0; i < 8; ++i)
+            writers.emplace_back(
+                [&store, i] { store.upsert("a", "new-" + std::to_string(i), "{}", 2000); });
+        for (auto& w : writers)
+            w.join();
+        const auto rows = static_cast<std::int64_t>(stored_of(pool, "a").size());
+        const auto contended =
+            dropped(metrics, "query_error") + dropped(metrics, "pool_acquire_timeout");
+        CHECK(rows <= kRowLimit);
+        CHECK(static_cast<double>(rows - (kRowLimit - 2)) + dropped(metrics, "quota") + contended ==
+              8.0);
+        CHECK((rows == kRowLimit || contended > 0.0));
     }
 }

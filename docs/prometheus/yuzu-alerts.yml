@@ -7234,7 +7234,8 @@ groups:
             Generic inventory writes have been dropped for 15 minutes. Check
             yuzu_pg_pool_* for saturation or connection failures and the server
             InventoryStore warnings. The alert excludes reason="stale"; firing
-            reasons indicate unavailable storage, bad keys, or query failures.
+            reasons indicate unavailable storage, bad keys, query failures, or an
+            agent over its per-agent quota (reason="quota").
           runbook_url: "https://docs.yuzu.io/runbooks/inventory-ingest"
       - alert: YuzuInventoryReadDegraded
         # An AUTHORITATIVE inventory read (query_software / get_agent_software)

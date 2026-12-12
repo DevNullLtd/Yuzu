@@ -6380,6 +6380,46 @@ Every figure is a typed read of an existing source and keeps its own gate. A fig
 
 ---
 
+## Generic inventory quota
+
+The generic inventory store (not the typed software, device, performance, usage, licence or
+certificate stores) holds at most 32 sources and 1 MiB per agent. A row counts its stored data,
+the agent id, the source name and 8 bytes. There is no flag to change the limits. A write that
+would add a 33rd source, or would leave the agent over 1 MiB while growing a row, is refused;
+nothing already stored is deleted. A replacement of the same size or smaller is accepted. The
+limit bounds one agent only: eight agents at the limit reach the 8 MiB read budget.
+
+**Find the agent.** `yuzu_inventory_ingest_dropped_total{reason="quota"}` counts refusals. The
+server log carries `InventoryStore: upsert refused by the per-agent quota: agent=... plugin=...`,
+sampled across all agents, so one line does not mean one agent. The stored totals are:
+
+```sql
+SELECT agent_id, COUNT(*) AS sources,
+       SUM(octet_length(data_json) + octet_length(agent_id) + octet_length(plugin) + 8) AS bytes
+FROM inventory_store.inventory_data
+WHERE plugin NOT IN ('installed_software', 'app_perf', 'device_ci', 'software_licensing',
+                     'app_usage', 'certificate_inventory')
+GROUP BY agent_id
+ORDER BY bytes DESC
+LIMIT 20;
+```
+
+A refused entry is not stored, so an agent can be refused while its stored total is below the
+limit.
+
+**Clear by hand.** Stop the agent first: a running agent can write the rows again with its next
+report. Then list its rows and delete the ones you do not want:
+
+```sql
+SELECT plugin, octet_length(data_json) AS bytes, to_timestamp(collected_at) AS collected
+FROM inventory_store.inventory_data
+WHERE agent_id = '<agent id>'
+ORDER BY bytes DESC;
+
+DELETE FROM inventory_store.inventory_data
+WHERE agent_id = '<agent id>' AND plugin = '<source name>';
+```
+
 ## Agent OTA pull bounds
 
 Runbook for the `yuzu-ota` alert group. The agent OTA path (`DownloadUpdate`) is

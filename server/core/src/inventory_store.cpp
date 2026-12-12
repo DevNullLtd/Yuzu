@@ -36,6 +36,9 @@ constexpr const char* kStoreName = "inventory_store";
 // since they back interactive REST/MCP/dashboard callers.
 constexpr std::chrono::milliseconds kIngestAcquireTimeout{500};
 constexpr std::chrono::milliseconds kQueryAcquireTimeout{3000};
+// Bounds the wait for the per-agent quota lock (and for a row lock the insert meets), so writers
+// contending for one agent give their pooled connections back quickly.
+constexpr const char* kIngestLockTimeout = "SET LOCAL lock_timeout = '250ms'";
 // Bound bytes returned by libpq as well as row count. Generic plugin blobs can
 // be multi-MiB; a row-only cap still permits a single query to OOM the server.
 constexpr std::int64_t kQueryByteCap = 8 * 1024 * 1024;
@@ -46,6 +49,7 @@ constexpr const char* kReasonStoreNotOpen = "store_not_open";
 constexpr const char* kReasonPoolTimeout = "pool_acquire_timeout";
 constexpr const char* kReasonQueryError = "query_error";
 constexpr const char* kReasonInvalidKey = "invalid_key";
+constexpr const char* kReasonQuota = "quota"; // the per-agent limit, see the header
 constexpr const char* kReasonStale = "stale"; // conflict-predicate suppression (H2)
 constexpr const char* kDegradeSource = "generic";
 // Sample the per-site degrade WARN (leading edge of an episode, then every Nth)
@@ -271,6 +275,67 @@ void InventoryStore::upsert(const std::string& agent_id, const std::string& plug
         note_ingest_dropped(metrics_, kReasonPoolTimeout);
         return;
     }
+    const auto failed = [&] {
+        spdlog::warn("InventoryStore: upsert failed for agent={} plugin={}: {}", token(agent_id),
+                     token(plugin), PQerrorMessage(lease.get()));
+        note_ingest_dropped(metrics_, kReasonQueryError);
+    };
+    // The quota check and the write are one transaction under a per-agent advisory lock, so two
+    // writers for one agent cannot both pass the check. The check is a SEPARATE statement after
+    // the lock: under READ COMMITTED it then sees what the previous holder committed.
+    // `delete_agent` and the typed drain never take this lock, so no cycle can form with them.
+    pg::PgResult begin{PQexec(lease.get(), "BEGIN")};
+    if (begin.status() != PGRES_COMMAND_OK)
+        return failed();
+    pg::PgTxn txn{lease.get()};
+    pg::PgResult timeout{PQexec(lease.get(), kIngestLockTimeout)};
+    if (timeout.status() != PGRES_COMMAND_OK)
+        return failed();
+    pg::PgResult lock =
+        pg::exec_params(lease.get(), "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                        std::vector<std::string>{std::string(kQuotaLockPrefix) + agent_id});
+    if (lock.status() != PGRES_TUPLES_OK)
+        return failed();
+    // A typed source's row is invisible to the generic reads, so it neither counts nor is limited.
+    if (!is_typed_inventory_source(plugin)) {
+        pg::PgResult use = pg::exec_params(
+            lease.get(),
+            "SELECT COUNT(*) FILTER (WHERE plugin <> $2),"
+            " COALESCE(SUM(octet_length(data_json)::bigint + octet_length(agent_id) +"
+            " octet_length(plugin) + 8) FILTER (WHERE plugin <> $2), 0),"
+            " MAX(octet_length(data_json)::bigint + octet_length(agent_id) +"
+            " octet_length(plugin) + 8) FILTER (WHERE plugin = $2),"
+            " MAX(collected_at) FILTER (WHERE plugin = $2)"
+            " FROM inventory_store.inventory_data"
+            " WHERE agent_id = $1 AND plugin <> ALL($3::text[])",
+            std::vector<std::string>{agent_id, plugin, typed_sources_param()});
+        if (use.status() != PGRES_TUPLES_OK || PQntuples(use.get()) != 1)
+            return failed();
+        const bool replaces = !PQgetisnull(use.get(), 0, 2);
+        // A stale report is left to the conflict predicate below, which counts it as `stale`.
+        if (!replaces || collected_at >= result_i64(use, 0, 3)) {
+            const auto other_rows = result_i64(use, 0, 0);
+            const auto other_bytes = result_i64(use, 0, 1);
+            const auto old_bytes = replaces ? result_i64(use, 0, 2) : std::int64_t{0};
+            // What `octet_length` would report; a value holding a NUL is refused by the bind.
+            const auto new_bytes =
+                static_cast<std::int64_t>(data_json.size() + agent_id.size() + plugin.size() + 8);
+            const bool over_rows = !replaces && other_rows >= kMaxRowsPerAgent;
+            const bool over_bytes =
+                other_bytes + new_bytes > kMaxBytesPerAgent && new_bytes > old_bytes;
+            if (over_rows || over_bytes) {
+                static DegradeSampler sampler;
+                if (const auto d = sample_log(sampler); d.should_log)
+                    spdlog::warn("InventoryStore: upsert refused by the per-agent quota: agent={} "
+                                 "plugin={} holds {} other rows and {} bytes, this entry is {} "
+                                 "bytes (limits {} rows, {} bytes) (occurrence {})",
+                                 token(agent_id), token(plugin), other_rows, other_bytes, new_bytes,
+                                 kMaxRowsPerAgent, kMaxBytesPerAgent, d.occurrence);
+                note_ingest_dropped(metrics_, kReasonQuota);
+                return;
+            }
+        }
+    }
     // Stale-overwrite guard (IS6/UP-8): a reordered/duplicate OLDER report
     // must never clobber a newer row — the WHERE clause on the conflict
     // action only fires the UPDATE when the incoming row is at least as
@@ -284,12 +349,11 @@ void InventoryStore::upsert(const std::string& agent_id, const std::string& plug
         "data_json = EXCLUDED.data_json, collected_at = EXCLUDED.collected_at "
         "WHERE EXCLUDED.collected_at >= inventory_store.inventory_data.collected_at",
         std::vector<std::string>{agent_id, plugin, data_json, std::to_string(collected_at)});
-    if (res.status() != PGRES_COMMAND_OK) {
-        spdlog::warn("InventoryStore: upsert failed for agent={} plugin={}: {}", token(agent_id),
-                     token(plugin), PQerrorMessage(lease.get()));
-        note_ingest_dropped(metrics_, kReasonQueryError);
-        return;
-    }
+    if (res.status() != PGRES_COMMAND_OK)
+        return failed();
+    const auto written = affected_rows(res);
+    if (!txn.commit())
+        return failed();
     // Governance H2, observability half: a conflict-predicate suppression
     // (stored row is newer) updates ZERO rows but still returns
     // PGRES_COMMAND_OK — without this check a suppressed write is invisible
@@ -297,7 +361,7 @@ void InventoryStore::upsert(const std::string& agent_id, const std::string& plug
     // With the clamp above this now only fires for genuinely-reordered older
     // reports (and any row pinned ahead by a PRE-clamp deployment — those
     // drain as their stored collected_at ages past now).
-    if (affected_rows(res) == 0) {
+    if (written == 0) {
         note_ingest_dropped(metrics_, kReasonStale);
         spdlog::debug("InventoryStore: upsert suppressed stale report for agent={} plugin={} "
                       "(incoming collected_at={} older than stored)",

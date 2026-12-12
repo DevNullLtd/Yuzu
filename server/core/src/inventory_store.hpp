@@ -82,6 +82,18 @@ namespace yuzu::server {
 /// `kMaxCursorChars`); a longer name is refused at ingest.
 inline constexpr std::size_t kMaxPluginBytes = 128;
 
+/// Per-agent quota on the generic store, enforced by `upsert`. One agent may hold at most
+/// `kMaxRowsPerAgent` rows (one per source) and `kMaxBytesPerAgent` bytes, a row counting as the
+/// read byte budget counts it: the data, both ids and 8. Typed-source rows are not counted. Data
+/// already over a limit is kept. A write is refused when it would add a row beyond the row limit,
+/// or would leave the agent over the byte limit while being larger than the row it replaces. It
+/// bounds ONE agent: several agents together can still exceed the fleet read budget.
+inline constexpr std::int64_t kMaxBytesPerAgent = 1024 * 1024;
+inline constexpr std::int64_t kMaxRowsPerAgent = 32;
+/// Prefix of the per-agent advisory lock key that serialises the quota check with the write
+/// (`hashtextextended(prefix || agent_id, 0)`).
+inline constexpr std::string_view kQuotaLockPrefix = "yuzu.inventory.quota:";
+
 /// Hard ceiling on the rows one `query` materialises, whatever `limit` the caller names, so the
 /// store can never allocate an unbounded result set.
 inline constexpr int kInventoryQueryRowCap = 100000;
@@ -211,6 +223,12 @@ public:
     /// decreases while it exists, so a re-report can only move it AHEAD of a cursor. A future
     /// writer of this table must keep that property (a delete followed by a re-create with an
     /// older `collected_at` can still repeat a row).
+    ///
+    /// The per-agent quota (`kMaxRowsPerAgent`, `kMaxBytesPerAgent` above) is checked and the row
+    /// written in one transaction under an advisory lock on the agent. A refused write changes
+    /// nothing, is counted `quota` and logged sampled; a stale report is counted `stale` as
+    /// before, not `quota`. Waiting for the lock is bounded (250 ms), after which the write is
+    /// dropped and counted `query_error`.
     void upsert(const std::string& agent_id, const std::string& plugin,
                 const std::string& data_json, int64_t collected_at = 0);
 
