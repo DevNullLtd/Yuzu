@@ -1371,7 +1371,8 @@ int do_mapped_drives(yuzu::CommandContext& ctx) {
 // proxy and mapped_drives answer one signed-in user's setting, so on Windows they run in that user's
 // session through the agent's session bridge, never in the agent's own account. The table is not
 // #ifdef'd: os_mask says where it applies, and on Linux and macOS both actions stay in the daemon.
-// 30 s is the longest healthy read with room to return the rows.
+// 30 s is the call deadline: it bounds the read end to end, and a read that has not returned by then is
+// answered status|timeout.
 constexpr const char* kWindowsSessionNote =
     "runs in each signed-in user's session; not_reachable when nobody is signed in or the "
     "installer task is absent; answers that user's setting";
