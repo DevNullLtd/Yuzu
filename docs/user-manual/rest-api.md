@@ -15288,9 +15288,8 @@ no audit row is written for this refusal.
 A `parameters` value in the secret-reference field of the definition's action is checked as a key
 before the schedule is stored (ADR-3011). A value that is not a key is `400` with `reason`
 `secret_not_configured` and the shared message; non-empty `parameters` for a definition that
-does not exist is `400` with `reason` `definition_unknown`; parameters that cannot be checked (the
-definition lookup fails or is not wired, or the parameters do not decode) answer `503`
-(`retry_after_ms`) and nothing is stored. Each refusal is audited as `schedule.create` with the
+does not exist is `400` with `reason` `definition_unknown`; a definition lookup that fails answers
+`503` (`retry_after_ms`) and nothing is stored. Each refusal is audited as `schedule.create` with the
 reason token only, never the value (see [audit-log.md](audit-log.md)). Empty `parameters` are
 accepted whatever the lookup says. The check judges the grammar of the key, so a value that is a
 well-formed key is stored as the reference and each fire is refused `secret_not_configured` when no
