@@ -1368,8 +1368,10 @@ place, **Hardware** and **Software**, each its own page:
     **Constrained** (rows shown, with the reason), **Unavailable** or **Permission denied**
     (the reason, no table), **Status not reported**, **Unrecognised status** (the value shown
     verbatim) and **Rows withheld**. A reason the page has words for is written in words; any
-    other reason is shown as its token, and the tokens are listed in the Result status table of
-    the hardware plugin README (`agents/plugins/hardware/README.md`). A section whose stored rows fail the server's integrity
+    other reason is shown as its token: the plugin's own tokens are listed in the Result status
+    table of the hardware plugin README (`agents/plugins/hardware/README.md`), and a server or
+    agent integrity token the section's own verdict does not back is shown verbatim (the server's
+    tokens are described under Versioned record (v2) below). A section whose stored rows fail the server's integrity
     check (a row-count or content-digest mismatch) reads **Rows withheld** and shows no rows;
     one the server could not verify shows its rows with the note **Integrity not verified**.
     **No rows reported** is printed only for an OK or Constrained section with an empty row
