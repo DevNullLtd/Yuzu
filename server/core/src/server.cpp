@@ -23328,8 +23328,9 @@ private:
                 detail.ci = std::unexpected(CiReadError::kDegraded);
             } else if (ci_read == CiRead::WithSections) {
                 // The v2 per-section statuses and rows (H.7): the REST record route, the MCP tool
-                // and the dashboard's overview lens ask for them (the other lenses, a sync-now
-                // poll tick and the actions lens do not render them). The record and its sections
+                // and the dashboard's overview lens ask for them (the other lenses and the actions
+                // lens do not render them; a sync-now poll tick asks once, when its record proves
+                // newer and the overview page renders). The record and its sections
                 // come from ONE REPEATABLE READ snapshot, so the scalars and the rows are always the
                 // same replace generation; the pure mapping keeps a failed sections read as the
                 // error (the REST route 503s and the MCP tool answers a retryable error on it; the

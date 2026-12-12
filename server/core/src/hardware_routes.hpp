@@ -263,9 +263,11 @@ public:
     /// `mcp::ToolDeps`, so the REST and MCP records cannot diverge.
     /// `CiRead::WithSections` asks for the v2 per-section statuses and rows (read in the SAME
     /// snapshot as the record: no extra lease, one more set of statements in the same single-lease
-    /// transaction): ONLY the REST record route and the MCP tool pass it. The dashboard fragment
-    /// (including the 1-2 s sync-now poll) and the actions lens pass `CiRead::RecordOnly` and get
-    /// `ci_sections` NOT READ (`std::nullopt`), so they never pay for rows they do not render.
+    /// transaction): the REST record route, the MCP tool and the dashboard fragment's overview lens
+    /// pass it; a sync-now poll tick passes it once, when its record proves newer and the overview
+    /// page renders. Every other lens, a poll tick whose record is not newer and the actions lens
+    /// pass `CiRead::RecordOnly` and get `ci_sections` NOT READ (`std::nullopt`), so they never pay
+    /// for rows they do not render.
     using CiDetailFn = std::function<HardwareCiDetail(const std::string& agent_id, CiRead read)>;
 
     /// One connected agent's advertised plugins/actions — `nullopt` when the agent
