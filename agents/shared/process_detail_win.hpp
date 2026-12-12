@@ -9,7 +9,9 @@
  * set, private bytes (PrivatePageCount), thread and handle counts and all-transfer I/O bytes. Only
  * integrity, elevation and architecture need a handle, and they are attached only when that handle's
  * creation time equals the entry's. Process state, controlling terminal and uids are `unsupported`.
- * The offsets are the x64 layout.
+ * The offsets are the x64 layout. The snapshot is bounded at 64 MiB (`kMaxSystemProcessSnapshotBytes`,
+ * less 64 KiB of headroom for processes that start meanwhile): a table the system reports as larger
+ * is refused, never read in part.
  */
 
 #include <binary_header_pe.hpp> // utf16_to_utf8
