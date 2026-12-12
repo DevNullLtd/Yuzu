@@ -635,6 +635,16 @@ TEST_CASE("device_ci v2: a redacted mount point marks the section constrained an
         CHECK(level_of(p, "partition") == "constrained");
         CHECK(reason_of(p, "partition") == "agent:mount_points_redacted;macos:partial");
     }
+    SECTION("volume: a /media/<user>/<label> entry, and the plugin's own reason is kept after the token") {
+        in.volumes = cap("volume|sdb1|/media/alice/USB|sdb|vfat|1000|sysfs", YUZU_RESULT_STATUS_CONSTRAINED,
+                         "linux:volumes:enumeration_incomplete");
+        const auto p = parse_blob(device_ci_canonical_blob_v2(sample(), in));
+        REQUIRE(p.rows.at("volume").size() == 1);
+        CHECK(p.rows.at("volume")[0][1] == "[redacted]");
+        CHECK(level_of(p, "volume") == "constrained");
+        CHECK(reason_of(p, "volume") ==
+              "agent:mount_points_redacted;linux:volumes:enumeration_incomplete");
+    }
     SECTION("a framing byte inside a root segment cannot hide a personal path") {
         in.volumes = cap(std::string("volume|A|/Us\x1f") + "ers/alice|d1|apfs|1|-\n" +
                          "volume|B|/Vol" + '\0' + "umes/x|d2|apfs|1|-");
