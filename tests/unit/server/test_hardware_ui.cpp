@@ -1272,6 +1272,9 @@ TEST_CASE("hardware overview: goldens", "[hardware][ui][golden]") {
         return render_hardware_ci_fragment("agent-42", d, "", 3000, HwCiAffordances{});
     };
     auto win = sample_record();
+    // A real machine-ID hash is 64 hex characters with no break point: the golden carries one so the
+    // smoke scenario's overflow check sees the width the page really gets.
+    win.machine_id_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     win.domain = "syn.example";
     win.cpu_model = "Synthetic CPU";
     win.cpu_cores = "8";
