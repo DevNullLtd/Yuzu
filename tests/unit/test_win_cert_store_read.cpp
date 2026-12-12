@@ -27,8 +27,12 @@
  *    ampersand, a plus, a slash, a colon, letters of any script, 255 units) refused; or a shipped find that opens
  *    before it checks, fails the store-name cases (the shipped one shows it off Windows: a refused name answers 123,
  *    a worker that ran answers 120).
- *  - find body (Windows only, the last case): CERT_FIND_SHA1_HASH, the open flags, the open and the find
- *    errors kept apart, or the id taken from other bytes, fails the last case's find checks on that OS.
+ *  - find body (Windows only, "the shipped reads answer with this OS's answer"): CERT_FIND_SHA1_HASH, the open
+ *    flags, the open and the find errors kept apart, or the id taken from other bytes, fails that case's find
+ *    checks on that OS.
+ *  - store names against the real store API (Windows only, the last case): a spelling valid_cert_store_name admits
+ *    that a LocalMachine store cannot be created or found under, or a refused name that reaches the store API
+ *    (its answer is not kStoreNameRefusedError), fails that case on that OS.
  *
  * TEST-EFFICIENCY JUSTIFICATION: the deadline on a detached worker is the property under test (200 ms waits);
  * the paging runs over vectors, no store, no file, no process.
@@ -44,6 +48,15 @@
 
 #ifdef _WIN32
 #include <openssl/evp.h> // the find case computes a SHA-1 thumbprint
+
+#include "win_str.hpp" // yuzu::win::to_wide (agents/shared): the salted-store case names its stores in UTF-16
+
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <wincrypt.h> // after OpenSSL: wincrypt.h defines names the OpenSSL headers also use
 #endif
 
 #include <algorithm>
@@ -51,6 +64,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <future>
 #include <map>
@@ -58,6 +72,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -757,3 +772,78 @@ TEST_CASE("the shipped reads answer with this OS's answer", "[bounded_os_call][a
     CHECK_FALSE(find.found);
 #endif
 }
+
+#ifdef _WIN32
+namespace {
+
+/// The same rule as skip_or_fail in test_registry_win_internals.cpp: CI's Windows job sets YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS,
+/// so a store that cannot be created there is a failure, never a silent skip.
+void skip_or_fail(const std::string& why) {
+    const char* req = std::getenv("YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS");
+    if (req != nullptr && req[0] != '\0' && std::string_view{req} != "0")
+        FAIL(why + " (YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS is set)");
+    SKIP(why);
+}
+
+/// A LocalMachine store of a salted name, removed when the guard goes out of scope; built before the store is created, so a
+/// store that was only half made is removed too. CertUnregisterSystemStore of a name that does not exist is a no-op.
+struct ScratchStore {
+    std::wstring name;
+    explicit ScratchStore(std::wstring n) : name(std::move(n)) {}
+    ScratchStore(const ScratchStore&) = delete;
+    ScratchStore& operator=(const ScratchStore&) = delete;
+    ~ScratchStore() { CertUnregisterSystemStore(name.c_str(), CERT_SYSTEM_STORE_LOCAL_MACHINE); }
+};
+
+} // namespace
+
+TEST_CASE("a store name the validator admits names a real LocalMachine store, and a refused name never reaches the store API (Windows)",
+          "[bounded_os_call][agent][cert_store][windows]") {
+    // one certificate of the Root store, copied into a salted store of each spelling the validator admits beyond the plain ones
+    const auto page = win::read_cert_store_page(win::CertStoreLocation::LocalMachine, "Root", "", 8, 1u << 20, win::kCertStorePageDeadline);
+    REQUIRE(page.status == BoundedStatus::Completed);
+    const auto with_der = std::ranges::find_if(page.items, [](const win::CertStoreItem& it) { return !it.der.empty(); });
+    REQUIRE(with_der != page.items.end());
+    std::array<std::uint8_t, 20> thumb{};
+    unsigned int thumb_len = 0;
+    REQUIRE(EVP_Digest(with_der->der.data(), with_der->der.size(), thumb.data(), &thumb_len, EVP_sha1(), nullptr) == 1);
+
+    using std::string_literals::operator""s;
+    const std::string salt = "YuzuTest-" + std::to_string(GetCurrentProcessId()) + "-";
+    int index = 0;
+    for (const std::string& spelling : {"a/b"s, "a:b"s, "Intranet (Prod)"s, "R&D"s, "Web+Mail"s, "Team #1"s, "caf\xC3\xA9"s}) {
+        const std::string name = salt + std::to_string(index++) + "-" + spelling;
+        INFO("store name " << name);
+        REQUIRE(win::valid_cert_store_name(name));
+        const ScratchStore guard(yuzu::win::to_wide(name));
+        HCERTSTORE created = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, guard.name.c_str());
+        if (created == nullptr) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_ACCESS_DENIED)
+                skip_or_fail("cannot create a LocalMachine certificate store (not elevated)");
+            // a spelling the store API refuses at creation must be refused by valid_cert_store_name too
+            FAIL("the store API refuses to create this name (error " << error << "): valid_cert_store_name admits it");
+        }
+        const BOOL added = CertAddEncodedCertificateToStore(created, X509_ASN_ENCODING, with_der->der.data(),
+                                                             static_cast<DWORD>(with_der->der.size()), CERT_STORE_ADD_ALWAYS, nullptr);
+        const DWORD add_error = GetLastError();
+        CertCloseStore(created, 0);
+        INFO("add error " << add_error);
+        REQUIRE(added);
+        const auto found = win::read_cert_store_item_by_sha1(win::CertStoreLocation::LocalMachine, name, thumb, win::kCertStoreFindDeadline);
+        REQUIRE(found.status == BoundedStatus::Completed);
+        CHECK(found.open_error == 0);
+        CHECK(found.find_error == 0);
+        CHECK(found.found);
+        CHECK(found.id == with_der->id);
+    }
+    // a refused name is answered before the store API: kStoreNameRefusedError, never "no such store" or a find
+    for (const std::string& name : {"\\\\host\\My"s, "My\\.."s, "a\\b"s, "a\nb"s, ".."s, ""s}) {
+        INFO("refused name of " << name.size() << " bytes");
+        const auto refused = win::read_cert_store_item_by_sha1(win::CertStoreLocation::LocalMachine, name, thumb, win::kCertStoreFindDeadline);
+        REQUIRE(refused.status == BoundedStatus::Completed);
+        CHECK(refused.open_error == win::kStoreNameRefusedError);
+        CHECK_FALSE(refused.found);
+    }
+}
+#endif
