@@ -1,0 +1,113 @@
+# Design record: session injection for SSE stream rechecks (#7815)
+
+Written with the documentation commit of the change that makes the three execution SSE streams
+(`GET /api/v1/events`, `GET /sse/executions/{id}`, `GET /events`) revalidate the caller's authority while
+open. The user-facing rule, the bound and the close protocol are in
+`docs/executions-history-ladder.md` ("SSE stream revalidation and lifetime"); this note records one
+design decision inside it and the controls that pin it.
+
+## Provenance and limits (read before relying on it)
+
+- Written from the delivery plan and the rulings recorded against it (decision "Q9: option 1"), before
+  the governance run on the change. It is an author record, not an independent review. The
+  `security-guardian` sign-off the ruling requires is a governance deliverable, not a fact stated here.
+- The function and type names below (`stream_authority`, the stream-recheck marker, the injected session)
+  are the names the plan uses. Check them against the code at governance time; a rename changes the names
+  and not the argument.
+
+## The problem
+
+A recheck must answer "would a fresh request with this credential be admitted with the same fleet-read
+scope?" without being a request. The only thing that answers it is `require_fleet_read`, which
+authenticates through `require_auth(req)`, re-runs the RBAC, management-group and (for a service-scoped
+token) tag reads, and renders a refusal into a response and an audit row. A recheck needs the same answer
+and none of the side effects: it must not slide a cookie session's idle window, must not render, and must
+not write the gate's denial row once per stream per tick.
+
+## What the injection is
+
+`AuthRoutes::probe_fleet_read` already runs `require_fleet_read` unchanged under a thread-local
+`AuditProbeScope`, against a scratch response; `require_auth` records the session the gate authenticated
+into that scope, and `audit_log` consults it. The change extends that scope with two things, both private
+to `auth_routes.cpp`:
+
+1. a **pre-resolved session**, which `require_auth` returns instead of resolving the request, and
+2. a **stream-recheck marker**, which makes `audit_log` withhold the gate's own refusal row for every caller
+   class while it is set.
+
+A new entry point, `AuthRoutes::stream_authority`, validates the credential first (always through the
+authoritative read; a cookie session through the non-touching session mode), builds the session it
+resolved, opens the scope with that session and the marker set, calls the unchanged
+`require_fleet_read`, and returns the credential verdict together with the visible set or the gate
+failure. The scope restores the outer one on exit.
+
+## Why the gate is not edited instead
+
+The alternative (option 2 in the ruling) splits `require_fleet_read` into a decision part and a render
+part. That rewrites about 370 lines of the authorization chokepoint, roughly fourteen audit-and-render
+branches, to avoid one controlled seam. Leaving the gate untouched means:
+
+- the topology-floor site and every branch order inside it are inherited, not copied (a copy is how a
+  second chokepoint drifts);
+- `tests/test_execution_owner_key_tripwire.py` CHECK 8 and the route-block checks in
+  `test_response_execution_scope_authz.cpp` stay green by construction, because the file they read is not
+  in the diff;
+- a future change to what the gate admits changes what keeps a stream open, with no second edit.
+
+The cost is ambient thread-local state read by `require_auth`. That is the risk the controls below exist
+for.
+
+## Suppressed denial rows, and who compensates
+
+Today `audit_log` withholds a probe's denial row only for an interactive cookie sign-in, because a token
+caller's denial row must never be withheld (the rule in the comment on `AuditProbeScope`). A recheck
+withholds it for **every** caller class. The reasons: after a revoke the gate's `make_audit_event` has no
+principal to name, and with a degraded store it would write one row per stream per tick.
+
+The compensating evidence is the close row. A server-initiated close for `credential_revoked`,
+`authority_changed` or `auth_unavailable` writes exactly one row (`api.v1.events.close`,
+`execution.live_close` or `events.stream.close`) under the principal, role and class the stream attached
+with, because that identity is the only one that is still known. The comment on `AuditProbeScope` is
+amended in the same change so the rule it states and the rule the code follows agree. The rule for every
+**other** probe is unchanged.
+
+A `lifetime_expired` close and a client disconnect write no row; they are counted. A stream that stays
+open writes no row: nothing was denied.
+
+## Who may set the marker
+
+The marker and the injected session are set in exactly one function, `stream_authority`, and the scope
+type stays file-local to `auth_routes.cpp`, so no request handler, route file or test seam can construct
+it. A request never reaches the mechanism: the session it carries is built by the function from a
+credential it has just validated, never read from the request, a header or a cookie value. The marker is
+required for `require_auth` to return an injected session at all; a scope with a session and no marker is
+ignored. The scope is RAII and restores the previous scope on every exit including an exception.
+
+## What pins it
+
+| Control | What it catches |
+|---|---|
+| Unit test: after `stream_authority` returns, `require_auth` on the same thread resolves its request again; a nested probe restores the outer scope | the scope leaking into the next request on a reused worker thread |
+| Lexical tripwire: `require_auth` reads the injected session only under the marker, and the marker is set in exactly one function | a second setter, or an injected session read without the marker |
+| Unit tests per surface and per trigger (revoked token, ended session, grant removed, retag, RBAC toggled, elevation lapsed, scope grown) | a gate branch that stops closing the stream |
+| Unit test: N rechecks of a cookie stream do not move `last_activity_at` or call `touch_activity`; control: a normal request does | a regression that makes a recheck count as activity |
+| Unit test: the close row names the attach-time principal after the credential is gone, and a failing audit sink still closes and counts | the compensating evidence being lost |
+| Unit test: an unwired recheck seam answers `503` at attach on all three routes | a stream with no recheck |
+| The existing route-block tripwires and CHECK 8, unedited | the gate or the per-event classifier being bypassed |
+
+The lexical tripwires match source text, so a call kept in a block but made unreachable passes them. The
+behavioural tests above are the real control; the lexical ones only catch deletion. This is stated in
+their headers.
+
+## Residual risks
+
+- Thread-local ambient state is a weaker shape than an explicit parameter. It is acceptable only while the
+  scope stays file-local and single-setter; a second setter is a security decision.
+- A recheck re-runs the gate's reads on every tick. The 10 s interval is chosen for the revocation
+  bound; a measurement on a proxy route put 128 streams at about 1 % of one core. The real recheck path
+  and cookie and service-scoped credentials were not measured when this was written.
+- MFA proof age is not an input to `require_fleet_read`, so a stream does not close when a proof ages out.
+  This is the same answer a fresh request gets.
+- Role changes reach a stream today only where they change the gate's answer; a change to the role the
+  session derives from the account is picked up when the session lifecycle fixes (#7879) land, through the
+  same session read.

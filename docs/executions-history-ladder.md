@@ -818,6 +818,120 @@ than letting them go silent.
   (see the ID-ordering contract below). Until it ships, cross-replica failover
   reconnect is not covered.
 
+### SSE stream revalidation and lifetime (#7815, #3788)
+
+**This section is the one place the bound is stated.** Every other document cites it and does not
+restate the numbers.
+
+It covers the three held-open execution streams: `GET /api/v1/events`, the dashboard's
+`GET /sse/executions/{id}` and the legacy `GET /events`. The MCP streams revalidate on their own pump
+(see `docs/mcp-server.md`) and are not changed by it.
+
+**The rule.** A stream lives only while a fresh request carrying the same credential would be admitted
+as the same principal with the same fleet-read scope. Any difference closes it. The check is the
+existing `require_fleet_read` gate run unchanged, so a future change to what that gate admits changes
+what keeps a stream open; nothing here copies its logic. The owning account of a human API token is
+not checked, because a fresh request with that token is not checked against it either.
+
+**Fixed constants, no server flag.**
+
+| Constant | Value | Meaning |
+|---|---|---|
+| Recheck tick | 10 s, jittered per stream | How often an open stream re-asks the question above. The first check is jittered too. |
+| Outage grace | 30 s | How long a stream survives when the auth, RBAC, management-group or tag store cannot answer, measured from the last authoritative confirmation. |
+| Maximum lifetime | 30 min | Every stream ends at this age, whether or not anything changed. |
+
+**What closes a stream, and the reason it reports.** The reason is a closed set and is the same on the
+wire, in the audit row and on the counter.
+
+| Reason | Cause |
+|---|---|
+| `credential_revoked` | The token is revoked, expired or rebound; the cookie session is signed out, wiped, past its absolute expiry or past its idle window; the account was deactivated or deleted; an engine principal was disabled or deleted. |
+| `authority_changed` | The gate's answer or its scope differs from the one the stream attached with: a grant removed, a group membership change, an agent retagged out of a service scope, JIT elevation lapsed or revoked, RBAC enforcement toggled, or the scope **grew**. Growth closes too, so the reconnect replays under the new scope rather than a stream mixing two. |
+| `auth_unavailable` | A store could not answer for longer than the outage grace. During the grace the stream keeps its attach-time scope and never widens. |
+| `lifetime_expired` | The stream reached the maximum lifetime. |
+
+A definitive refusal closes on that tick. An invariant violation or an unknown verdict from the gate
+closes at once. `GET /events` stays open only if the credential is valid, the session is not
+service-scoped and the gate admits with no scope for both `Response:Read` and `Execution:Read`.
+Multi-factor proof age is not an input to `require_fleet_read`, so a stream does not close when a
+proof ages out.
+
+**The bound, per credential type.** A close happens within the recheck tick, plus the provider's
+wake (at most 3 s), plus the staleness of the credential read itself:
+
+| Credential | Staleness of the read | Typical total |
+|---|---|---|
+| API token or engine token | none: one authoritative read, which sees a revoke committed on any replica | about 10 to 15 s |
+| Cookie session | the durable session generation is polled at most once per second, and is trusted for up to 30 s more while that poll is failing | about 10 to 15 s, up to about 30 s longer while the poll fails |
+| A change to a grant, group or tag | the RBAC and management-group stores' own generation refresh, on top of the tick | about 10 to 15 s plus that refresh |
+
+A stream lives on the replica that accepted it and rechecks against the shared store, so a change
+committed on another replica is seen by the same bound. The bound is for a reachable store; an
+unreadable one is covered by the 30 s outage grace above, then the close.
+
+A recheck of a cookie session does **not** slide its idle window: the session read used for rechecks
+adjudicates expiry exactly as a request does and skips only the activity update. An open drawer
+therefore no longer keeps an idle session alive. The reconnect after a close is a real request and does
+slide it, as any polling page does.
+
+**Why a lifetime at all.** The server does not end these streams when the execution completes: the
+provider returns only when the subscription is closed, the server is shutting down or a write fails.
+A client that stays connected after `execution-completed` would otherwise hold an HTTP worker and a
+stream lease indefinitely. The cap bounds that. Ending a stream shortly after `execution-completed`
+is not part of this change.
+
+**The close protocol.** On a close decision the provider drops the frames it had queued, writes one
+final frame, ends the body and lets the existing releaser return the lease and the bus subscription.
+Frames discarded at the close are still in the ring for a reconnect that is authorised; an
+unauthorised caller never receives them.
+
+- The final frame is `event: stream-closed` with **no `id:` line**, so the client's `Last-Event-ID`
+  does not advance, and an SSE `retry:` line. It is built by the route, never published on the bus and
+  never passed through `classify_execution_event_for_scope`. Its data is
+  `{"type":"stream-closed","reason":"<closed set>","retry_after_ms":<n>,"correlation_id":"<id>"}`,
+  plus `execution_id` on `GET /api/v1/events`. `retry_after_ms` is jittered per stream (default range
+  1000 to 5000 ms) and is the delay the server wants before a reconnect. It is one event name on
+  all three surfaces, so there is still one taxonomy.
+- The body ends with a clean chunked terminator and the response carries `Connection: close`, so the
+  socket closes at once and a client can tell a deliberate close from a network drop. Measured on
+  cpp-httplib 0.59.0: without `Connection: close` the terminator is sent but the socket stays in
+  keep-alive, which holds a worker that no lease counts; returning without the terminator is a
+  truncated body.
+- Reconnect: `EventSource` reconnects by itself after about 3 s (measured with a spec implementation,
+  not a browser) and sends `Last-Event-ID`. The reconnect is a fresh request through the full attach
+  path: `401` after a revoke, `403` or `404` after an authority loss, `410` if the execution is
+  terminal, otherwise a replay from the in-memory ring projected under the **new** scope, with
+  `replay-gap` if the ring has moved on. The durable `event_outbox` is not read by these handlers. The
+  dashboard drawer needs no handler for the frame; the legacy `/events` markup carries
+  `sse-close="stream-closed"` so the htmx extension stops at the frame instead of retrying with its
+  own backoff.
+
+**Evidence.** Only a server-initiated close for `credential_revoked`, `authority_changed` or
+`auth_unavailable` writes an audit row, one verb per surface (`api.v1.events.close`,
+`execution.live_close`, `events.stream.close`), under the principal, role and class the stream
+attached with, because the credential may no longer resolve. `lifetime_expired` and a client
+disconnect are counted and not audited, to keep the volume down; `execution.live_subscribe` and
+`api.v1.events.subscribe` already write a row per reconnect (#9086, #700). A failed audit write
+does not hold the stream open: it closes and is counted. The gate's own denial rows are suppressed
+during a recheck so a degraded store writes one close row, not one per stream per tick; the close
+row compensates. The counter is `yuzu_server_sse_stream_closes_total{surface,reason}`. The design
+of that suppression and of the session injection behind it is recorded in
+`docs/security-reviews/sse-stream-revalidation-injection-2026-12.md`.
+
+**Standing invariants.**
+
+- Every delivered frame still passes `classify_execution_event_for_scope` in the route block; the
+  listener's scope is captured by value and never mutated. A change of scope closes the stream, it does
+  not swap the scope.
+- The recheck runs on the stream's own worker with no sink mutex held, after the queue has been
+  swapped out; nothing in it may throw out of the provider (an exception is an indeterminate answer).
+  Publishers on the same execution are not blocked while a recheck is parked.
+- A stream leases from the one `StreamBudget`; no parallel counter. No new thread is created.
+- An unwired recheck seam answers `503` at attach on all three routes, never a stream with no recheck.
+- A new execution stream surface uses the same watch and the same close frame, and needs its own
+  tripwire like any new bus consumer.
+
 ## Catastrophic invariants (routed-concern detail)
 
 These are the clauses `.claude/routed-concerns.md` routes here (#1634, PR #3793 review).
