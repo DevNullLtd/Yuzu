@@ -533,9 +533,7 @@ VERBS = ("Get", "Post", "Put", "Delete", "Patch", "Options")
 # `exception:#5955` to `composed-of:`, which is still untwinned, so only the two twinned rows move the count.
 # 194 -> 197 (file search job routes, ADR-1005 2026-12-08 entry): POST /api/v1/file-search/jobs,
 # GET /api/v1/file-search/jobs/{param} and POST /api/v1/file-search/jobs/{param}/cancel are three v1-keyed
-# `exception:#8532 revisit:2027-01-31` rows; the MCP tools are owed and retire the rows when they land.
-# #8532 satisfies the strict row shape and does not track the tools: no issue tracks them yet, and the rows,
-# the pins below and this comment take the tracker's number once it is filed (ADR-1005 2026-12-08 entry).
+# `exception:` rows; #10065 tracks their MCP tools (the 196 -> 192 line below retires the rows).
 # 197 -> 195 (Guardian baseline list and detail reads, ADR-1005 2026-12-09 entry): get.fragments-guardian-baselines
 # and get.fragments-guardian-baseline-param-page are twinned (GET /api/v1/guaranteed-state/baselines and
 # /baselines/{baseline_id}, list_guardian_baselines and get_guardian_baseline). They were planned:#3266, not the
@@ -543,7 +541,10 @@ VERBS = ("Get", "Post", "Put", "Delete", "Patch", "Options")
 # 195 -> 196 (file search job results route, ADR-1005 2026-12-10 entry): GET
 # /api/v1/file-search/jobs/{param}/results is one more v1-keyed `exception:#10065 revisit:2027-01-31` row;
 # #10065 tracks its MCP tool, which retires the row when it lands.
-BASELINE_UNTWINNED = 196
+# 196 -> 192 (file search job tools, ADR-1005 2026-12-11 entry): create_file_search_job, get_file_search_job,
+# cancel_file_search_job and get_file_search_job_results twin the four /api/v1/file-search/jobs routes, and
+# the four v1-keyed exception rows and their pins are removed (#10065).
+BASELINE_UNTWINNED = 192
 
 # The generic "planned:#2146" placeholder means "tracked by nobody in particular". It may only
 # SHRINK (a row flipped to a specific issue, a twin, or an exception); a new row names a specific
@@ -662,12 +663,6 @@ STRICT_EXCEPTION_PINS = {
     "get.api-v1-inventory-software-export": (7955, "2027-05-31"),
     # #4334: policy fragment re-approve is a legacy route only; its twins follow the policy-family twin work (ADR-1005 2026-12-02 entry).
     "post.api-policy-fragments-param-reapprove": (4334, "2027-03-31"),
-    # #8532 (shape only, not the tracker): the file search job routes have no MCP twin yet; ADR-1005 2026-12-08 entry.
-    "post.api-v1-file-search-jobs": (8532, "2027-01-31"),
-    "get.api-v1-file-search-jobs-param": (8532, "2027-01-31"),
-    "post.api-v1-file-search-jobs-param-cancel": (8532, "2027-01-31"),
-    # #10065: the job results route has no MCP twin yet; ADR-1005 2026-12-10 entry.
-    "get.api-v1-file-search-jobs-param-results": (10065, "2027-01-31"),
 }
 
 # `exception:` rows must read `exception:#<issue> revisit:<YYYY-MM-DD> <reason>`. The rows named

@@ -413,10 +413,12 @@ TEST_CASE("mcp instruction authoring: every write tool declares approval_id; the
     CHECK_FALSE(mcp::requires_approval("supervised", "InstructionSet", "Write"));
     CHECK_FALSE(mcp::requires_approval("supervised", "InstructionDefinition", "Read"));
     CHECK_FALSE(mcp::requires_approval("supervised", "InstructionSet", "Read"));
-    // The closed lists are untouched: kApprovalExemptTools is still exactly {cancel_execution} and
-    // none of the nine tools is on it; kServiceScopeGlobalSafe is still seeded empty.
-    CHECK(mcp::kApprovalExemptTools.size() == 1);
+    // The closed exempt list is exactly the cancel_execution and file search job names and none of
+    // the nine tools is on it; kServiceScopeGlobalSafe is still seeded empty.
+    CHECK(mcp::kApprovalExemptTools.size() == 3);
     CHECK(mcp::kApprovalExemptTools[0] == "cancel_execution");
+    CHECK(mcp::kApprovalExemptTools[1] == "create_file_search_job");
+    CHECK(mcp::kApprovalExemptTools[2] == "cancel_file_search_job");
     for (const char* name : kAllTools)
         CHECK_FALSE(mcp::tool_exempt_from_approval(name));
     CHECK(authz::kServiceScopeGlobalSafe.size() == 0);

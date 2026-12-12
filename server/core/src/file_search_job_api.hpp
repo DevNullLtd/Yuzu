@@ -285,6 +285,26 @@ results_json(std::string_view job_id, std::span<const FileSearchJobStore::Result
     return {{"job_id", std::string(job_id)}, {"devices", std::move(devices)}, {"next_cursor", std::move(next)}};
 }
 
+/// What a create call did. `refused` has no `data` object; the other three do (`start_json`).
+enum class StartKind { started, joined, pending_approval, refused };
+
+/// The `data` object of an accepted create: `id` is the job id, or the approval id when the answer
+/// is `pending_approval`. Both surfaces serve it.
+[[nodiscard]] inline nlohmann::json start_json(StartKind kind, std::string_view id) {
+    if (kind == StartKind::pending_approval)
+        return {{"status", "pending_approval"}, {"approval_id", std::string(id)}};
+    return {{"status", kind == StartKind::joined ? "joined" : "started"}, {"job_id", std::string(id)}};
+}
+
+/// The `data` object of a cancel: the job as the cancel left it. Both surfaces serve it.
+[[nodiscard]] inline nlohmann::json
+cancel_json(std::string_view job_id, const FileSearchJobRunner::CancelResult& result) {
+    return {{"job_id", std::string(job_id)},
+            {"status", result.status},
+            {"reason", result.reason},
+            {"changed", result.changed}};
+}
+
 /// A job's status body (the `data` object): its own request, its state and its device counts by
 /// state. `completed_at_ms` is null while the job is active. It holds no match row and no match
 /// count.
