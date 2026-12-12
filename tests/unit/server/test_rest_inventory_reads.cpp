@@ -437,8 +437,8 @@ TEST_CASE("REST inventory query: next_cursor pages through the records, includin
     }
 }
 
-TEST_CASE("REST inventory query: a walk is whole despite a row deleted and a row re-reported "
-          "mid-walk",
+TEST_CASE("REST inventory query: a walk repeats nothing and meets every untouched row, but not a "
+          "row re-reported to the head mid-walk",
           "[rest][inventory_reads][pg]") {
     REQUIRE_PG_RIG(rig);
     for (int i = 1; i <= 6; ++i)

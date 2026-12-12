@@ -1694,6 +1694,84 @@ TEST_CASE("InventoryStore quota: data already over a limit is kept; only a write
     CHECK(stored_of(pool, "a") == after);
 }
 
+// The check must see rows committed while it waited for the lock. Under a database default of
+// REPEATABLE READ the lock SELECT would take the snapshot before the lock is granted.
+TEST_CASE("InventoryStore quota: the check reads rows committed while it waited for the lock, even "
+          "when the database defaults to REPEATABLE READ",
+          "[pg][inventory][inventory_quota]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, inventory_tpl);
+    {
+        // Set before the pool connects: the default applies to new sessions of this clone only.
+        pg::PgConn admin{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(admin.get()) == CONNECTION_OK);
+        pg::PgResult alter{PQexec(admin.get(),
+                                  "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET "
+                                  "default_transaction_isolation = ''repeatable read''', "
+                                  "current_database()); END $$")};
+        REQUIRE(alter.status() == PGRES_COMMAND_OK);
+    }
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    InventoryStore store{pool};
+    REQUIRE(store.is_open());
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+
+    auto holder = pool.acquire();
+    REQUIRE(holder);
+    auto run = [&holder](const char* sql, const std::vector<std::string>& params) {
+        return pg::exec_params(holder.get(), sql, params);
+    };
+    {
+        auto level = run("SHOW default_transaction_isolation", {});
+        REQUIRE(level.status() == PGRES_TUPLES_OK);
+        REQUIRE(std::string_view(PQgetvalue(level.get(), 0, 0)) == "repeatable read");
+    }
+
+    // The writer gives up after its bounded lock wait, so an attempt where this thread was too slow
+    // to commit inside it (counted query_error) proves nothing and is run again with a new agent.
+    bool conclusive = false;
+    for (int attempt = 0; attempt < 20 && !conclusive; ++attempt) {
+        const std::string agent = "a" + std::to_string(attempt);
+        for (std::int64_t i = 0; i < kRowLimit - 1; ++i)
+            seed_blob(pool, agent, "seed-" + std::to_string(100 + i), 2, 1000);
+        const auto errors_before = dropped(metrics, "query_error");
+        const auto quota_before = dropped(metrics, "quota");
+
+        REQUIRE(run("BEGIN ISOLATION LEVEL READ COMMITTED", {}).status() == PGRES_COMMAND_OK);
+        REQUIRE(run("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                    {std::string(yuzu::server::kQuotaLockPrefix) + agent})
+                    .status() == PGRES_TUPLES_OK);
+        std::thread writer{[&store, &agent] { store.upsert(agent, "new", "{}", 2000); }};
+
+        // Proceed only once the writer is seen waiting on the lock.
+        bool waiting = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!waiting && std::chrono::steady_clock::now() < deadline) {
+            auto res = run("SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid = l.database "
+                           "WHERE d.datname = current_database() AND l.locktype = 'advisory' "
+                           "AND NOT l.granted",
+                           {});
+            waiting = res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) > 0;
+        }
+        // Fill the last slot, then commit: the row is visible before the lock is released.
+        auto insert = run("INSERT INTO inventory_store.inventory_data "
+                          "(agent_id, plugin, data_json, collected_at) "
+                          "VALUES ($1, 'last', '{}', 1000)",
+                          {agent});
+        auto commit = run("COMMIT", {});
+        writer.join();
+        REQUIRE(insert.status() == PGRES_COMMAND_OK);
+        REQUIRE(commit.status() == PGRES_COMMAND_OK);
+
+        if (!waiting || dropped(metrics, "query_error") != errors_before)
+            continue;
+        conclusive = true;
+        CHECK(stored_of(pool, agent).size() == static_cast<std::size_t>(kRowLimit));
+        CHECK(dropped(metrics, "quota") == quota_before + 1.0);
+    }
+    CHECK(conclusive);
+}
+
 TEST_CASE("InventoryStore quota: concurrent writers for one agent cannot both pass the check",
           "[pg][inventory][inventory_quota]") {
     YUZU_REQUIRE_PG_DB_TPL(db, inventory_tpl);
