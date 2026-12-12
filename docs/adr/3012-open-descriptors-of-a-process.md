@@ -155,7 +155,8 @@ nothing else cut it. A cut is never reported as `complete`.
 
 The list has its own outcome: `listed`; `cut_process_cap` (more than 16,384 processes, the rest not
 listed); `cut_list_cap` and `cut_time_budget` (the list stopped, `not_read` counts the processes not
-reached and the entries read are kept); `failed` (the process enumeration did not finish or held no
+reached and the entries read are kept; a limit of the whole list ends the list at the process that
+reached it, whichever cut that process reports for itself); `failed` (the process enumeration did not finish or held no
 process, `list_error` set, no entries); `unsupported`. A listing that is not `listed` is never
 reported as one, and a call that did not complete (`TimedOut`, `Busy`, `Abandoned`, `Rejected`)
 returns an empty list with outcome `failed` and `list_error` 0.
