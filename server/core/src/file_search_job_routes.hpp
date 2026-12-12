@@ -8,6 +8,8 @@
 ///                                               an administrator
 ///   GET  /api/v1/file-search/jobs/{id}          status: the job's state and its device counts
 ///   POST /api/v1/file-search/jobs/{id}/cancel   cancel: stop new claims
+///   GET  /api/v1/file-search/jobs/{id}/results  results: one page of the job's stored match rows,
+///                                               the ONE route that returns them
 ///
 /// WHERE THE AUTHORITY IS. The routes decide none of it. `FileSearchJobRunner` owns the
 /// administrator-or-ticket rule, the Forensics:Read entitlement, the confirmation rule, the audit
@@ -16,9 +18,11 @@
 /// never builds a `DispatchCaller` and never intersects visibility: WHO IS REACHED is decided at
 /// dispatch (`dispatch_confined_arms.hpp`), on the creator's stored identity, by the tick.
 ///
-/// THE GATE, on all three routes, in this order: authenticate; a service-scoped token is refused;
+/// THE GATE, on all four routes, in this order: authenticate; a service-scoped token is refused;
 /// an engine principal is refused; `Execution:Execute` (a GLOBAL grant); the same principal on a
-/// second resolution; and, on a POST, the same-site write gate.
+/// second resolution; and, on a POST, the same-site write gate. The results route then asks the
+/// server's one Forensics resolver (`Deps::forensics_visibility_fn`) once and hands its three-state
+/// answer to the runner, which decides: a route never reads a stored row itself.
 ///
 /// SEAMS. Every call the handlers make that reaches a store goes through `Ports`, a set of
 /// `std::function`s, so a unit test drives the whole sequence over fakes. `make_ports` is the ONE
@@ -39,8 +43,10 @@
 #include "approval_manager.hpp"
 #include "audit_store.hpp"
 #include "audited_write.hpp"
+#include "file_search_job_api.hpp"
 #include "file_search_job_runner.hpp"
 #include "file_search_job_store.hpp"
+#include "forensics_visibility.hpp"
 
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
@@ -51,6 +57,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace yuzu::server {
@@ -82,6 +89,12 @@ struct Ports {
     std::function<std::expected<FileSearchJobStore::JobView, std::string>(const std::string& job_id,
                                                                         const std::string& actor)>
         view;
+    /// `FileSearchJobRunner::results`: one page of the job's stored match rows, or a refusal token.
+    std::function<std::expected<FileSearchJobStore::ResultsPage, std::string>(
+        const std::string& job_id, const std::string& actor, const ForensicsVisibility& reader,
+        const ResultsRequest& request, ForensicsSurface surface,
+        const FileSearchJobRunner::Origin& origin)>
+        results;
     /// `FileSearchJobStore::get_job_by_approval`: the job `creator` already made from the ticket.
     std::function<std::expected<std::optional<FileSearchJobStore::JobRow>, std::string>(
         const std::string& approval_id, const std::string& creator)>
@@ -136,10 +149,60 @@ struct Deps {
     /// Told the securable a service-scoped refusal is counted under (path_class `rest`).
     std::function<void(const std::string&)> service_scope_denied_fn;
     yuzu::MetricsRegistry* metrics = nullptr;
+    /// The server's one Forensics resolver (`ForensicsVisibilityFn`), asked once per results
+    /// request; unset = unwired, the results route answers 503.
+    ForensicsVisibilityFn forensics_visibility_fn;
     Ports ports;
 };
 
-/// Registers the three routes.
+// ---- what the REST routes and the MCP tools share ----
+
+/// The audit verbs and target type of the rows both surfaces write.
+inline constexpr const char* kCreateVerb = "file_search_job.create";
+inline constexpr const char* kCancelVerb = "file_search_job.cancel";
+inline constexpr const char* kViewVerb = "file_search_job.view";
+inline constexpr const char* kResultsVerb = "file_search_job.results";
+inline constexpr const char* kTargetType = "FileSearchJob";
+
+/// What `start` answered.
+struct StartOutcome {
+    using Kind = file_search_job_api::StartKind;
+    Kind kind;
+    std::string id;    ///< the job id (started, joined) or the approval id (pending_approval)
+    std::string token; ///< the refusal token (refused)
+};
+
+/// Writes one `file_search_job.create` row of the approval mint or spend: `result`, then its
+/// detail. Answers whether the row persisted.
+using CreateAudit = std::function<bool(std::string_view result, const std::string& detail)>;
+
+/// Who needs an approval for a create that names none. Both rules treat a create that names one the
+/// same way.
+enum class ApprovalRule {
+    /// `create` decides: only a creator it answers `creator_not_administrator` is asked for one.
+    role_or_approval,
+    /// Every creator is asked for one, and `create` is never called without an id. The one approval
+    /// is this job's own.
+    approval_always,
+};
+
+/// The ONE create sequence: a job, or the approval mint and spend of a creator who needs one (THE
+/// APPROVAL FLOW above, and `ApprovalRule`). A null `metrics` counts nothing.
+[[nodiscard]] StartOutcome start(const Ports& ports, yuzu::MetricsRegistry* metrics,
+                                 ApprovalRule rule, const file_search_job_api::CreateRequest& rq,
+                                 const std::string& username,
+                                 const FileSearchJobRunner::Origin& origin, const CreateAudit& audit);
+
+/// Who asked and from where, copied from the one audit-event builder a session-bound row uses.
+[[nodiscard]] FileSearchJobRunner::Origin
+make_origin(const Deps::EventForSessionFn& event_for_session, const httplib::Request& req,
+            const auth::Session& session);
+
+/// Counts one answer of the results read, whichever surface served it. A null registry counts
+/// nothing.
+void count_results(yuzu::MetricsRegistry* metrics, std::string_view result);
+
+/// Registers the four routes.
 void register_file_search_job_routes(HttpRouteSink& sink, Deps deps);
 
 } // namespace yuzu::server::file_search_job_routes

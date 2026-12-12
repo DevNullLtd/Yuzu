@@ -12,7 +12,13 @@
 #include "sync_scheduler.hpp"
 #include "sync_source_device_ci.hpp"
 #include "sync_source_installed_software.hpp" // installed_software_actions
+#include "test_bounded_return.hpp"                 // must_return_within
+#include "test_helpers.hpp"                        // spin_until, ScopeExit
 
+#include "disk_actions_volumes_win.hpp" // the portable volumes emitter the composed case runs
+#include "planned_leg.hpp"              // the planned reply the san_inventory legs write
+
+#include <yuzu/agent/win_volumes.hpp>
 #include <yuzu/plugin.h>
 
 #include <algorithm>
@@ -114,7 +120,7 @@ CiRecord dirty() {
 // Placeholder serials only; the DIMM serial is '-'. The literals here MUST be
 // byte-identical to the server twin; this is the layout the agent-side
 // device_ci_canonical_blob_v2 must reproduce.
-constexpr const char* kCrossPinHashV2 = "e810ec4a9b2db6286a30f7eddc72beb9090ad52f59d5529be769cec2a3acb36d";
+constexpr const char* kCrossPinHashV2 = "603edbf62e2da09e5c5fa15a00a869a39e3e779dcaed3059ddfd3e6639e0f3ee";
 
 std::string rec_bytes(const std::vector<std::string>& f) {
     std::string b;
@@ -157,6 +163,12 @@ std::string v2_blob_by_hand() {
         {"partition", "0", "1", "536870912", "EFI", "-", "-"},
         {"status", "topology", "ok", ""},
         {"topology", "lvm", "vg0", "uuid-0001", "sda2", "-"},
+        {"status", "fc_hba", "ok", ""},
+        {"fc_hba", "0123456789abcdef", "fedcba9876543210", "Example FC adapter", "example_fc",
+         "sysfs"},
+        {"status", "iscsi", "ok", ""},
+        {"iscsi", "iqn.2001-04.com.example:host1", "iqn.2001-04.com.example:storage.disk1",
+         "192.0.2.10:3260", "sysfs"},
     };
     std::string b(1, '\x02');
     b += rec_bytes(scalars);
@@ -199,7 +211,13 @@ CiSectionInputs all_ok_inputs() {
     in.volumes = cap("volume|C:|C:/|\\\\?\\Volume{1}|NTFS|511705088|-");
     in.partitions = cap("partition|0|1|536870912|EFI|-|-");
     in.topology = cap("topology|lvm|vg0|uuid-0001|sda2|-");
+    // The action rows end in volatile columns (speed, state) that are not stored.
+    in.fc_hba = cap("fc_hba|0123456789abcdef|fedcba9876543210|Example FC adapter|example_fc|sysfs|"
+                    "16000|online");
+    in.iscsi = cap("iscsi|iqn.2001-04.com.example:host1|iqn.2001-04.com.example:storage.disk1|"
+                   "192.0.2.10:3260|sysfs|logged_in");
     in.disk_actions_loaded = true;
+    in.san_inventory_loaded = true;
     return in;
 }
 
@@ -313,14 +331,15 @@ TEST_CASE("device_ci v2 section registry equals the independent literal table",
     constexpr Lit lit[] = {{"chassis", 0, 0},  {"baseboard", 0, 0},   {"machine_id", 0, 0},
                            {"cpu", 7, 32},     {"dimm", 7, 64},        {"disk", 5, 128},
                            {"swap", 3, 16},    {"volume", 6, 128},     {"partition", 6, 192},
-                           {"topology", 5, 96}};
+                           {"topology", 5, 96}, {"fc_hba", 5, 8},      {"iscsi", 4, 6}};
     REQUIRE(std::size(kCiV2Sections) == std::size(lit));
     for (std::size_t i = 0; i < std::size(lit); ++i) {
         CHECK(std::string(kCiV2Sections[i].token) == lit[i].token);
         CHECK(kCiV2Sections[i].n_fields == lit[i].n_fields);
         CHECK(kCiV2Sections[i].row_cap == lit[i].row_cap);
     }
-    const std::vector<std::string> trim = {"topology", "partition", "volume", "dimm",
+    const std::vector<std::string> trim = {"topology", "partition", "volume",
+                                           "iscsi",    "fc_hba",    "dimm",
                                            "disk",     "cpu",       "swap"};
     REQUIRE(std::size(kCiV2TrimOrder) == trim.size());
     for (std::size_t i = 0; i < trim.size(); ++i)
@@ -414,6 +433,40 @@ TEST_CASE("device_ci v2: an absent disk_actions plugin degrades only its three s
     CHECK(p.scalar == base.scalar);
 }
 
+TEST_CASE("device_ci v2: the san_inventory sections report an absent plugin and a planned reply "
+          "and an absent action",
+          "[sync][device_ci][v2]") {
+    auto in = all_ok_inputs();
+    Rec want;
+
+    SECTION("the plugin is not loaded: the captures are ignored") {
+        in.san_inventory_loaded = false;
+        want = {"unavailable", "agent:plugin_not_loaded"};
+    }
+    SECTION("a planned reply") {
+        const std::string token{yuzu::shared::kPlannedToken};
+        in.fc_hba = cap(yuzu::shared::format_planned_status_row("fc_hba"),
+                        YUZU_RESULT_STATUS_UNAVAILABLE, token);
+        in.iscsi = cap(yuzu::shared::format_planned_status_row("iscsi"),
+                       YUZU_RESULT_STATUS_UNAVAILABLE, token);
+        want = {"unavailable", token};
+    }
+    SECTION("the plugin does not have the action") {
+        for (auto* r : {&in.fc_hba, &in.iscsi}) {
+            r->rc = 1;
+            r->captured = "unknown action: x";
+        }
+        want = {"unavailable", "agent:action_absent"};
+    }
+    const auto p = parse_blob(device_ci_canonical_blob_v2(sample(), in));
+    for (const char* k : {"fc_hba", "iscsi"}) {
+        CAPTURE(k);
+        CHECK(p.status.at(k) == want);
+        CHECK(p.rows.count(k) == 0);
+    }
+    CHECK(p.rows.at("topology").size() == 1); // the other sections are unaffected
+}
+
 TEST_CASE("device_ci v2 status mapping: level table and reason precedence",
           "[sync][device_ci][v2]") {
     const std::vector<std::pair<YuzuResultStatus, std::string>> levels = {
@@ -462,6 +515,16 @@ TEST_CASE("device_ci v2 row projection", "[sync][device_ci][v2]") {
         CHECK(p.rows.count("volumes") == 0);
         CHECK(p.rows.at("volume").size() == 1);
         CHECK(p.rows.at("partition").size() == 1);
+    }
+    SECTION("fc_hba and iscsi keep the stored columns and drop the volatile ones") {
+        const auto p = parse_blob(device_ci_canonical_blob_v2(sample(), in));
+        REQUIRE(p.rows.at("fc_hba").size() == 1);
+        CHECK(p.rows.at("fc_hba")[0] == Rec{"0123456789abcdef", "fedcba9876543210",
+                                            "Example FC adapter", "example_fc", "sysfs"});
+        REQUIRE(p.rows.at("iscsi").size() == 1);
+        CHECK(p.rows.at("iscsi")[0] == Rec{"iqn.2001-04.com.example:host1",
+                                           "iqn.2001-04.com.example:storage.disk1",
+                                           "192.0.2.10:3260", "sysfs"});
     }
     SECTION("a 5-column cpu row from an older plugin pads socket/stepping blank") {
         in.processors = cap("cpu|0|Intel i7|4|8|2800");
@@ -544,6 +607,17 @@ TEST_CASE("device_ci v2: an escaped pipe stays inside its field and shifts no co
         REQUIRE(p.rows.at("volume").size() == 1);
         CHECK(p.rows.at("volume")[0][1] == "[redacted]");
         CHECK(level_of(p, "volume") == "constrained");
+    }
+    SECTION("list rows: a pipe in the fc_hba model and in the iscsi target") {
+        in.fc_hba = cap("fc_hba|0123456789abcdef|fedcba9876543210|Model\\|X|drv|sysfs|1|online");
+        in.iscsi = cap("iscsi|iqn.2001-04.com.example:host1|tgt\\|a|192.0.2.10:3260|sysfs|x");
+        const auto p = parse_blob(device_ci_canonical_blob_v2(sample(), in));
+        REQUIRE(p.rows.at("fc_hba").size() == 1);
+        CHECK(p.rows.at("fc_hba")[0] ==
+              Rec{"0123456789abcdef", "fedcba9876543210", "Model|X", "drv", "sysfs"});
+        REQUIRE(p.rows.at("iscsi").size() == 1);
+        CHECK(p.rows.at("iscsi")[0] ==
+              Rec{"iqn.2001-04.com.example:host1", "tgt|a", "192.0.2.10:3260", "sysfs"});
     }
     SECTION("an unescaped pipe still separates columns") {
         in.disks = cap("disk|0|Model|512|SSD|NVMe");
@@ -646,26 +720,6 @@ TEST_CASE("device_ci v2: a redacted mount point marks the section constrained an
     }
 }
 
-TEST_CASE("device_ci v2: the Windows volumes probe is reported unavailable and not run",
-          "[sync][device_ci][v2][windows]") {
-    const auto deferred = yuzu::agent::windows_volumes_deferred_result();
-    CHECK(deferred.rc == 0);
-    CHECK_FALSE(deferred.truncated);
-    CHECK(deferred.captured.empty());
-    CHECK(deferred.status == YUZU_RESULT_STATUS_UNAVAILABLE);
-    CHECK(deferred.provenance == "agent:windows_volumes_unbounded");
-
-    auto in = all_ok_inputs();
-    in.volumes = deferred;
-    const auto p = parse_blob(device_ci_canonical_blob_v2(sample(), in));
-    CHECK(p.status.at("volume") == Rec{"unavailable", "agent:windows_volumes_unbounded"});
-    CHECK(p.rows.count("volume") == 0);
-    // Only the volume section is affected.
-    CHECK(level_of(p, "partition") == "ok");
-    CHECK(level_of(p, "topology") == "ok");
-    CHECK(level_of(p, "disk") == "ok");
-}
-
 TEST_CASE("device_ci v2: rows are sorted and capped first-N with the cap disclosed",
           "[sync][device_ci][v2]") {
     auto in = all_ok_inputs();
@@ -679,6 +733,15 @@ TEST_CASE("device_ci v2: rows are sorted and capped first-N with the cap disclos
     CHECK(p.rows.at("topology").front()[0] == "0000");
     CHECK(p.rows.at("topology").back()[0] == "0095");
     CHECK(p.status.at("topology") == Rec{"constrained", "agent_cap:96/140"});
+
+    // The two smallest caps: 8 fc_hba rows and 6 iscsi rows.
+    in.fc_hba = cap(wide_rows("fc_hba", 5, 9, 3));
+    in.iscsi = cap(wide_rows("iscsi", 4, 7, 3));
+    p = parse_blob(device_ci_canonical_blob_v2(sample(), in));
+    CHECK(p.rows.at("fc_hba").size() == 8);
+    CHECK(p.status.at("fc_hba") == Rec{"constrained", "agent_cap:8/9"});
+    CHECK(p.rows.at("iscsi").size() == 6);
+    CHECK(p.status.at("iscsi") == Rec{"constrained", "agent_cap:6/7"});
 
     // A non-empty base reason gets the token appended after ';'.
     in.topology = cap(rows, YUZU_RESULT_STATUS_CONSTRAINED, "linux:partial");
@@ -724,12 +787,15 @@ TEST_CASE("device_ci v2: the ceiling trim removes whole kinds in order and discl
         in.volumes = cap(wide_rows("volume", 6, 128, width));
         in.partitions = cap(wide_rows("partition", 6, 192, width));
         in.topology = cap(wide_rows("topology", 5, 106, width));
+        in.fc_hba = cap(wide_rows("fc_hba", 5, 8, width));
+        in.iscsi = cap(wide_rows("iscsi", 4, 6, width));
         return in;
     };
     const std::map<std::string, std::size_t> caps = {{"topology", 96}, {"partition", 192},
                                                      {"volume", 128},   {"dimm", 64},
                                                      {"disk", 128},     {"cpu", 32},
-                                                     {"swap", 16}};
+                                                     {"swap", 16},      {"fc_hba", 8},
+                                                     {"iscsi", 6}};
     const auto small = parse_blob(device_ci_canonical_blob_v2(sample(), all_ok_inputs()));
     // The survivors of any trim are the FIRST N rows in wire order (a tail pop, never a head
     // erase): wide_rows() numbers its rows from 0000, so N survivors are 0000..N-1.
@@ -775,14 +841,14 @@ TEST_CASE("device_ci v2: the ceiling trim removes whole kinds in order and discl
         // Swap is last in the order and these inputs never need it.
         CHECK(p.rows.at("swap").size() == 16);
         CHECK(p.status.at("swap") == Rec{"ok", ""});
-        // Scalar record and all ten status records survive unchanged.
+        // Scalar record and every status record survive unchanged.
         CHECK(p.scalar == small.scalar);
         CHECK(p.status.size() == std::size(kCiV2Sections));
     }
 
-    // Width 400: topology, partition, volume and dimm are exhausted, disk is the boundary.
+    // Width 400: every kind ahead of disk in the order is exhausted, disk is the boundary.
     const auto wide = parse_blob(device_ci_canonical_blob_v2(sample(), fill(400)));
-    for (const char* kind : {"topology", "partition", "volume", "dimm"})
+    for (const char* kind : {"topology", "partition", "volume", "iscsi", "fc_hba", "dimm"})
         CHECK(wide.rows.count(kind) == 0);
     CHECK(wide.status.at("topology") == Rec{"constrained", "agent_cap:0/106"});
     REQUIRE(wide.rows.count("disk") == 1);
@@ -829,13 +895,13 @@ TEST_CASE("device_ci v2 is deterministic in the plugin's row order", "[sync][dev
 
 namespace {
 // Scripted output / rc / typed result per action, one slot per plugin:
-// 0 hardware, 1 device_identity, 2 os_info, 3 network_config, 4 disk_actions.
+// 0 hardware, 1 device_identity, 2 os_info, 3 network_config, 4 disk_actions, 5 san_inventory.
 struct CiFake {
     std::map<std::string, std::string> out;
     std::map<std::string, int> rc;
     std::map<std::string, std::pair<YuzuResultStatus, std::string>> typed;
 };
-CiFake g_ci[5];
+CiFake g_ci[6];
 std::vector<std::string> g_dispatched;
 
 template <int I>
@@ -858,6 +924,7 @@ const char* const kCiIdActions[] = {"device_name", "domain", "ou", nullptr};
 const char* const kCiOsActions[] = {"os_name", "os_version", "os_build", "os_arch", nullptr};
 const char* const kCiNetActions[] = {"adapters", nullptr};
 const char* const kCiDiskActions[] = {"volumes", "partitions", "topology", nullptr};
+const char* const kCiSanActions[] = {"fc_hba", "iscsi", nullptr};
 
 #define YUZU_CI_FAKE_DESC(var, plugin_name, actions, idx)                                      \
     const YuzuPluginDescriptor var = {YUZU_PLUGIN_ABI_VERSION, plugin_name, "1.0.0",          \
@@ -868,6 +935,7 @@ YUZU_CI_FAKE_DESC(kCiId, "device_identity", kCiIdActions, 1);
 YUZU_CI_FAKE_DESC(kCiOs, "os_info", kCiOsActions, 2);
 YUZU_CI_FAKE_DESC(kCiNet, "network_config", kCiNetActions, 3);
 YUZU_CI_FAKE_DESC(kCiDisk, "disk_actions", kCiDiskActions, 4);
+YUZU_CI_FAKE_DESC(kCiSan, "san_inventory", kCiSanActions, 5);
 #undef YUZU_CI_FAKE_DESC
 
 void reset_ci_fakes() {
@@ -900,13 +968,15 @@ void reset_ci_fakes() {
     g_ci[4].out = {{"volumes", in.volumes.captured},
                    {"partitions", in.partitions.captured},
                    {"topology", in.topology.captured}};
+    g_ci[5].out = {{"fc_hba", in.fc_hba.captured}, {"iscsi", in.iscsi.captured}};
 }
 
 SyncSource make_ci(const YuzuPluginDescriptor* hw, bool with_disk_actions,
-                   std::shared_ptr<CollectorWorkers> workers, CollectorRunner runner = {}) {
-    return make_device_ci_source(hw, &kCiId, &kCiOs, &kCiNet,
-                                 with_disk_actions ? &kCiDisk : nullptr, std::move(workers),
-                                 std::move(runner));
+                   std::shared_ptr<CollectorWorkers> workers, CollectorRunner runner = {},
+                   const YuzuPluginDescriptor* disk = &kCiDisk,
+                   const YuzuPluginDescriptor* san = &kCiSan) {
+    return make_device_ci_source(hw, &kCiId, &kCiOs, &kCiNet, with_disk_actions ? disk : nullptr,
+                                 san, std::move(workers), std::move(runner));
 }
 
 std::optional<std::pair<std::string, std::string>>
@@ -932,10 +1002,6 @@ TEST_CASE("device_ci collect(): all actions ok yields a v2 blob and its hash",
     REQUIRE(p.status.size() == std::size(kCiV2Sections));
     for (const auto& [sec, st] : p.status) {
         CAPTURE(sec);
-#ifdef _WIN32
-        if (sec == "volume") // the Windows volumes probe is not run on the sync thread
-            continue;
-#endif
         CHECK(st == Rec{"ok", ""});
     }
     CHECK(p.scalar[0] == "Dell Inc.");
@@ -944,24 +1010,22 @@ TEST_CASE("device_ci collect(): all actions ok yields a v2 blob and its hash",
     CHECK(p.rows.at("topology").size() == 1);
 }
 
-TEST_CASE("device_ci collect(): the volumes action is dispatched off Windows and never on it",
-          "[sync][device_ci][v2][collect][windows]") {
+TEST_CASE("device_ci collect(): the disk_actions sections are dispatched on every OS, in order",
+          "[sync][device_ci][v2][collect]") {
     reset_ci_fakes();
-    const auto r = collect_ci();
+    auto workers = std::make_shared<CollectorWorkers>();
+    const auto r = collect_ci(true, workers);
     REQUIRE(r.has_value());
     const auto p = parse_blob(r->first);
-#ifdef _WIN32
-    CHECK_FALSE(dispatched("volumes"));
-    CHECK(p.status.at("volume") == Rec{"unavailable", "agent:windows_volumes_unbounded"});
-    CHECK(p.rows.count("volume") == 0);
-#else
-    CHECK(dispatched("volumes"));
     CHECK(p.status.at("volume") == Rec{"ok", ""});
     CHECK(p.rows.at("volume").size() == 1);
-#endif
-    // partitions (bounded WMI on Windows) and topology (status-only on Windows) always run.
-    CHECK(dispatched("partitions"));
-    CHECK(dispatched("topology"));
+    const auto at = [](const char* action) {
+        return std::find(g_dispatched.begin(), g_dispatched.end(), action) - g_dispatched.begin();
+    };
+    CHECK(dispatched("volumes"));
+    CHECK(at("volumes") < at("partitions")); // the shared single-flight chain runs in this order
+    CHECK(at("partitions") < at("topology"));
+    CHECK(workers->outstanding() == 0); // every section worker has returned
 }
 
 TEST_CASE("device_ci collect(): a failing section action never aborts the cycle",
@@ -983,7 +1047,7 @@ TEST_CASE("device_ci collect(): a failing section action never aborts the cycle"
     for (int i = 22; i <= 25; ++i)
         CHECK(p.scalar[static_cast<std::size_t>(i)].empty());
     for (const char* k : {"baseboard", "machine_id", "cpu", "dimm", "disk", "swap", "volume",
-                          "partition"}) {
+                          "partition", "fc_hba", "iscsi"}) {
         CAPTURE(k);
         CHECK(p.status.at(k) == base.status.at(k));
         if (base.rows.count(k))
@@ -997,7 +1061,7 @@ TEST_CASE("device_ci collect(): a required action failing still aborts before an
     g_ci[0].rc["model"] = 1;
     CHECK(!collect_ci().has_value());
     for (const char* a : {"chassis", "baseboard", "swap", "machine_id", "volumes", "partitions",
-                          "topology"})
+                          "topology", "fc_hba", "iscsi"})
         CHECK(!dispatched(a));
 }
 
@@ -1052,6 +1116,66 @@ TEST_CASE("device_ci collect(): a null disk_actions descriptor reports plugin_no
     CHECK(p.status.at("cpu") == Rec{"ok", ""});
     for (const char* a : {"volumes", "partitions", "topology"})
         CHECK(!dispatched(a));
+}
+
+TEST_CASE("device_ci collect(): the san_inventory sections run after disk_actions and neither a "
+          "planned answer nor a null descriptor skips the cycle",
+          "[sync][device_ci][v2][collect]") {
+    reset_ci_fakes();
+    const auto base = collect_ci();
+    REQUIRE(base.has_value());
+    const auto at = [](const char* action) {
+        return std::find(g_dispatched.begin(), g_dispatched.end(), action) - g_dispatched.begin();
+    };
+    CHECK(dispatched("iscsi"));
+    CHECK(at("topology") < at("fc_hba"));
+    CHECK(at("fc_hba") < at("iscsi"));
+    CHECK(parse_blob(base->first).rows.at("fc_hba").size() == 1);
+
+    reset_ci_fakes();
+    const std::string token{yuzu::shared::kPlannedToken};
+    for (const char* a : {"fc_hba", "iscsi"}) {
+        g_ci[5].out[a] = yuzu::shared::format_planned_status_row(a);
+        g_ci[5].typed[a] = {YUZU_RESULT_STATUS_UNAVAILABLE, token};
+    }
+    const auto planned = collect_ci();
+    REQUIRE(planned.has_value());
+    auto p = parse_blob(planned->first);
+    CHECK(p.status.at("fc_hba") == Rec{"unavailable", token});
+    CHECK(p.status.at("iscsi") == Rec{"unavailable", token});
+
+    reset_ci_fakes();
+    const auto none = make_ci(&kCiHw, true, std::make_shared<CollectorWorkers>(), {}, &kCiDisk,
+                              nullptr)
+                          .collect();
+    REQUIRE(none.has_value());
+    p = parse_blob(none->first);
+    CHECK(p.status.at("fc_hba") == Rec{"unavailable", "agent:plugin_not_loaded"});
+    CHECK(p.status.at("iscsi") == Rec{"unavailable", "agent:plugin_not_loaded"});
+    CHECK_FALSE(dispatched("fc_hba"));
+    CHECK_FALSE(dispatched("iscsi"));
+}
+
+TEST_CASE("device_ci collect(): an unanswered san_inventory section skips the cycle",
+          "[sync][device_ci][v2][collect][workers]") {
+    // Calls 1 to 7 are chassis .. topology; 8 is fc_hba and 9 is iscsi.
+    for (const int unanswered : {8, 9}) {
+        CAPTURE(unanswered);
+        reset_ci_fakes();
+        int calls = 0;
+        const CollectorRunner runner =
+            [&](std::chrono::milliseconds,
+                std::function<yuzu::agent::LocalDispatcher::Result()> fn) -> CollectorCallResult {
+            if (++calls == unanswered)
+                return {std::nullopt, yuzu::shared::BoundedCallStatus::TimedOut};
+            return {fn(), yuzu::shared::BoundedCallStatus::Completed};
+        };
+        CHECK_FALSE(collect_ci(true, std::make_shared<CollectorWorkers>(), runner).has_value());
+        CHECK(calls == unanswered);
+        CHECK(dispatched("topology"));
+        CHECK(dispatched("fc_hba") == (unanswered == 9));
+        CHECK_FALSE(dispatched("iscsi"));
+    }
 }
 
 TEST_CASE("device_ci blob ceiling is the literal 96 KiB, equal to the server's",
@@ -1239,7 +1363,7 @@ TEST_CASE("build_device_ci_record parses + aggregates plugin outputs", "[sync][d
 
 TEST_CASE("device_ci source idles when a required plugin is missing", "[sync][device_ci]") {
     SECTION("all descriptors null → collect returns nullopt (no partial CI record)") {
-        auto src = make_device_ci_source(nullptr, nullptr, nullptr, nullptr, nullptr,
+        auto src = make_device_ci_source(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                                          std::make_shared<CollectorWorkers>());
         CHECK(src.name == "device_ci");
         CHECK(src.interval == std::chrono::hours{24});
@@ -1305,6 +1429,21 @@ const YuzuPluginDescriptor kCiHungHw = {YUZU_PLUGIN_ABI_VERSION, "hardware", "1.
                                         kCiHwActions,            nullptr,    nullptr,
                                         ci_hung_hw_execute,      nullptr};
 
+// The hung disk_actions fake: the same hang, at `volumes`.
+int ci_hung_disk_execute(YuzuCommandContext* ctx, const char* action, const YuzuParam* params,
+                         std::size_t param_count) {
+    if (g_ci_hang.load() && std::string_view(action) == "volumes") {
+        ++g_ci_hang_entries;
+        g_ci_hang_fixture->entered_p.set_value();
+        g_ci_hang_fixture->release.wait();
+        return 0;
+    }
+    return ci_fake_execute<4>(ctx, action, params, param_count);
+}
+const YuzuPluginDescriptor kCiHungDisk = {YUZU_PLUGIN_ABI_VERSION, "disk_actions", "1.0.0",
+                                          "test fake",             kCiDiskActions, nullptr,
+                                          nullptr,                 ci_hung_disk_execute, nullptr};
+
 // The injected runner (called only on the test thread). It records every limit. A call the test
 // marks (the next one) moves the work onto the fixture's thread and reports TimedOut only after the
 // worker is inside the action, so the hang counter and every later busy result are deterministic.
@@ -1312,6 +1451,7 @@ const YuzuPluginDescriptor kCiHungHw = {YUZU_PLUGIN_ABI_VERSION, "hardware", "1.
 struct CiRunner {
     CiHang* hang = nullptr;
     bool hang_next = false;
+    int hang_after = 0; ///< calls that complete inline before the armed one hangs
     bool reject = false;
     std::vector<std::chrono::milliseconds> limits;
 
@@ -1325,7 +1465,9 @@ struct CiRunner {
             limits.push_back(limit);
             if (reject)
                 return {std::nullopt, BoundedCallStatus::Rejected};
-            if (hang_next) {
+            if (hang_next && hang_after > 0)
+                --hang_after;
+            else if (hang_next) {
                 hang_next = false;
                 hang->worker = std::thread([f = std::move(fn)]() mutable { (void)f(); });
                 // A failure bound, not a timing assumption.
@@ -1338,9 +1480,10 @@ struct CiRunner {
     }
 };
 
-// The section actions in dispatch order (volumes is not run on Windows).
-constexpr const char* kSectionActions[] = {"chassis",    "baseboard", "swap",    "machine_id",
-                                           "volumes",    "partitions", "topology"};
+// The section actions in dispatch order.
+constexpr const char* kSectionActions[] = {"chassis", "baseboard",  "swap",
+                                           "machine_id", "volumes", "partitions",
+                                           "topology",   "fc_hba",  "iscsi"};
 } // namespace
 
 TEST_CASE("device_ci collect(): the section actions go through the shared bounded call at 60 s",
@@ -1353,11 +1496,7 @@ TEST_CASE("device_ci collect(): the section actions go through the shared bounde
     CiRunner run;
     const auto r = collect_ci(true, std::make_shared<CollectorWorkers>(), run.runner());
     REQUIRE(r.has_value());
-#ifdef _WIN32
-    CHECK(run.limits.size() == 6); // volumes is not run on Windows
-#else
-    CHECK(run.limits.size() == 7); // the 15 required actions never reach the runner
-#endif
+    CHECK(run.limits.size() == 9); // the 15 required actions never reach the runner
     for (const auto& l : run.limits)
         CHECK(l == std::chrono::milliseconds{60000});
     CHECK(*r == *base);
@@ -1428,6 +1567,215 @@ TEST_CASE("device_ci collect(): the teardown barrier waits for a parked section 
     const auto after = make_ci(&kCiHungHw, true, workers).collect();
     REQUIRE(after.has_value());
     CHECK(*after == *base); // byte-identical to the healthy cycle
+}
+
+TEST_CASE("device_ci collect(): a collector timeout at volumes skips the cycle",
+          "[sync][device_ci][v2][collect][workers]") {
+    reset_ci_fakes();
+    CiHang hang;
+    CiRunner run;
+    run.hang = &hang;
+    run.hang_after = 4; // chassis, baseboard, swap and machine_id complete first
+    run.arm_hang_next();
+    auto workers = std::make_shared<CollectorWorkers>();
+    const auto r = make_ci(&kCiHw, true, workers, run.runner(), &kCiHungDisk).collect();
+    CHECK_FALSE(r.has_value());
+    CHECK(run.limits.size() == 5); // volumes is the fifth section call and ended the cycle
+    CHECK(g_ci_hang_entries.load() == 1);
+    CHECK(dispatched("machine_id"));
+    CHECK_FALSE(dispatched("partitions"));
+    CHECK_FALSE(dispatched("topology"));
+    CHECK(workers->outstanding() == 1);
+}
+
+TEST_CASE("device_ci collect(): a volumes answer carrying a bounded cause skips the cycle",
+          "[sync][device_ci][v2][collect]") {
+    reset_ci_fakes();
+    const auto base = collect_ci();
+    REQUIRE(base.has_value());
+    for (const char* cause : {"deadline_exceeded", "call_in_progress", "abandoned_call_pending"}) {
+        CAPTURE(cause);
+        reset_ci_fakes();
+        g_ci[4].typed["volumes"] = {YUZU_RESULT_STATUS_CONSTRAINED,
+                                    std::string{"windows:volumes:"} + cause};
+        auto source = make_ci(&kCiHw, true, std::make_shared<CollectorWorkers>());
+        CHECK_FALSE(source.collect().has_value());
+        CHECK(dispatched("volumes"));
+        CHECK_FALSE(dispatched("partitions")); // the cycle ended at volumes
+        CHECK_FALSE(dispatched("topology"));
+
+        reset_ci_fakes(); // the cause cleared: the SAME source collects the healthy value
+        const auto again = source.collect();
+        REQUIRE(again.has_value());
+        CHECK(*again == *base);
+    }
+}
+
+TEST_CASE("device_ci collect(): a diskutil deadline skips the cycle, another failure does not",
+          "[sync][device_ci][v2][collect]") {
+    reset_ci_fakes();
+    const auto base = collect_ci();
+    REQUIRE(base.has_value());
+    for (const auto& [action, token] :
+         {std::pair{"partitions", "macos:diskutil_list:deadline_exceeded"},
+          std::pair{"topology", "macos:diskutil_apfs_list:deadline_exceeded"}}) {
+        CAPTURE(action);
+        reset_ci_fakes();
+        g_ci[4].typed[action] = {YUZU_RESULT_STATUS_CONSTRAINED, token};
+        auto source = make_ci(&kCiHw, true, std::make_shared<CollectorWorkers>());
+        CHECK_FALSE(source.collect().has_value());
+        CHECK(dispatched(action));
+        if (std::string_view{action} == "partitions")
+            CHECK_FALSE(dispatched("topology")); // the cycle ended at partitions
+
+        reset_ci_fakes(); // the cause cleared: the SAME source collects the healthy value
+        const auto again = source.collect();
+        REQUIRE(again.has_value());
+        CHECK(*again == *base);
+    }
+
+    reset_ci_fakes();
+    g_ci[4].typed["partitions"] = {YUZU_RESULT_STATUS_CONSTRAINED,
+                                   "macos:diskutil_list:spawn_error"};
+    const auto r = collect_ci();
+    REQUIRE(r.has_value());
+    CHECK(parse_blob(r->first).status.at("partition") ==
+          Rec{"constrained", "macos:diskutil_list:spawn_error"});
+    CHECK(dispatched("topology")); // the cycle went on
+}
+
+TEST_CASE("device_ci collect(): a hardware answer carrying wmi_deadline_exceeded keeps its status",
+          "[sync][device_ci][v2][collect]") {
+    // The rule reads a ':' before the cause: a typed WMI token that merely ends in one is data.
+    reset_ci_fakes();
+    g_ci[0].typed["chassis"] = {YUZU_RESULT_STATUS_CONSTRAINED, "wmi_deadline_exceeded"};
+    const auto r = collect_ci();
+    REQUIRE(r.has_value());
+    CHECK(parse_blob(r->first).status.at("chassis") == Rec{"constrained", "wmi_deadline_exceeded"});
+    CHECK(dispatched("topology")); // the cycle went on to the last section
+}
+
+namespace {
+// The composed fake: a disk_actions whose `volumes` action runs the real portable emitter over
+// agent-core's read_volumes_for_test with a reader parked on a gate. Every other action delegates
+// to ci_fake_execute<4>. A descriptor's execute hook takes no capture, hence the globals.
+struct StalledVolumes {
+    std::promise<void> gate;
+    std::shared_future<void> opened = gate.get_future().share();
+    std::promise<void> entered_p;
+    std::future<void> entered = entered_p.get_future();
+    std::atomic<int> entries{0};
+    bool open = false;
+};
+StalledVolumes* g_stalled = nullptr;
+
+yuzu::agent::win::VolumeFacts stalled_volume_read(const std::string& name) {
+    if (g_stalled->entries.fetch_add(1) == 0)
+        g_stalled->entered_p.set_value();
+    g_stalled->opened.wait();
+    yuzu::agent::win::VolumeFacts f;
+    f.mount_points = {"C:\\"};
+    f.fstype = "NTFS";
+    f.extents = {{0, 1000}};
+    f.extents_reported = 1;
+    (void)name;
+    return f;
+}
+
+yuzu::agent::win::Volumes one_volume_listing() {
+    yuzu::agent::win::Volumes v;
+    v.volumes.emplace_back().name = "\\\\?\\Volume{1}\\";
+    return v;
+}
+
+int ci_stalled_disk_execute(YuzuCommandContext* raw, const char* action, const YuzuParam* params,
+                            std::size_t param_count) {
+    if (std::string_view(action) != "volumes")
+        return ci_fake_execute<4>(raw, action, params, param_count);
+    yuzu::CommandContext ctx{raw};
+    try {
+        yuzu::disk_actions::report_volumes(
+            ctx, yuzu::agent::win::read_volumes_for_test(std::chrono::milliseconds{200},
+                                                         one_volume_listing, stalled_volume_read));
+    } catch (...) {
+        yuzu::disk_actions::report_volumes_internal_error(ctx);
+    }
+    return 0;
+}
+const YuzuPluginDescriptor kCiStalledDisk = {YUZU_PLUGIN_ABI_VERSION, "disk_actions", "1.0.0",
+                                             "test fake", kCiDiskActions, nullptr, nullptr,
+                                             ci_stalled_disk_execute, nullptr};
+} // namespace
+
+TEST_CASE("device_ci collect(): a stalled volume read skips the cycle, drains, skips again and "
+          "collects once released",
+          "[sync][device_ci][v2][collect][workers]") {
+    static_assert(yuzu::agent::win::kVolumesDeadline < yuzu::agent::kDeviceCiSectionLimit);
+    reset_ci_fakes();
+    const auto base = collect_ci();
+    REQUIRE(base.has_value());
+    reset_ci_fakes();
+
+    StalledVolumes stalled;
+    g_stalled = &stalled;
+    const auto release = [&] {
+        if (!stalled.open) {
+            stalled.open = true;
+            stalled.gate.set_value();
+        }
+    };
+    // Every exit opens the gate and waits for the process-wide volumes slot to answer again, so a
+    // failing REQUIRE leaves no parked worker behind for a later case.
+    yuzu::test::ScopeExit opener{[&] {
+        release();
+        (void)yuzu::test::spin_until([] {
+            return yuzu::agent::win::read_volumes_for_test(
+                       std::chrono::seconds{60}, one_volume_listing,
+                       [](const std::string&) { return yuzu::agent::win::VolumeFacts{}; })
+                       .status == yuzu::agent::BoundedStatus::Completed;
+        });
+        g_stalled = nullptr;
+    }};
+
+    // The real bounded collector dispatches the section: no injected runner.
+    auto workers = std::make_shared<CollectorWorkers>();
+    auto src = make_ci(&kCiHw, true, workers, {}, &kCiStalledDisk);
+
+    std::optional<std::pair<std::string, std::string>> first;
+    yuzu::test::must_return_within(std::chrono::seconds{10}, "device_ci collect, stalled volume read",
+                                   [&] { first = src.collect(); });
+    CHECK_FALSE(first.has_value());
+    REQUIRE(stalled.entered.wait_for(std::chrono::seconds{5}) == std::future_status::ready);
+    CHECK_FALSE(dispatched("partitions"));
+    CHECK_FALSE(dispatched("topology"));
+    // The collector worker answered with the bounded cause; the core worker is still parked.
+    CHECK(drain_collector_workers(*workers, std::chrono::milliseconds{5000}, {}));
+    CHECK(workers->outstanding() == 0);
+
+    // A second cycle finds the slot abandoned and skips at once; the reader is not entered again.
+    std::optional<std::pair<std::string, std::string>> second;
+    yuzu::test::must_return_within(std::chrono::seconds{10}, "device_ci collect, abandoned volume slot",
+                                   [&] { second = src.collect(); });
+    CHECK_FALSE(second.has_value());
+    CHECK(stalled.entries.load() == 1);
+    CHECK_FALSE(dispatched("partitions"));
+    CHECK(drain_collector_workers(*workers, std::chrono::milliseconds{5000}, {}));
+
+    // Released and recovered, the same source collects one volume row and goes on to the rest.
+    release();
+    REQUIRE(yuzu::test::spin_until([] {
+        return yuzu::agent::win::read_volumes_for_test(
+                   std::chrono::seconds{60}, one_volume_listing,
+                   [](const std::string&) { return yuzu::agent::win::VolumeFacts{}; })
+                   .status == yuzu::agent::BoundedStatus::Completed;
+    }));
+    const auto third = src.collect();
+    REQUIRE(third.has_value());
+    const auto p = parse_blob(third->first);
+    CHECK(p.status.at("volume") == Rec{"ok", ""});
+    CHECK(p.rows.at("volume").size() == 1);
+    CHECK(dispatched("partitions"));
+    CHECK(dispatched("topology"));
 }
 
 TEST_CASE("device_ci sync: a hung section sends nothing and leaves the last report untouched",
@@ -1566,6 +1914,17 @@ TEST_CASE("device_ci collect(): the section flags are shared with installed soft
             CHECK(dispatched(k));
         }
         for (const char* k : {"volumes", "partitions", "topology"}) {
+            CAPTURE(k);
+            CHECK_FALSE(dispatched(k));
+        }
+    }
+
+    SECTION("a held san_inventory flag skips the cycle after the disk_actions sections") {
+        auto held = CollectorWorkers::admit(workers, kCiSan.name);
+        REQUIRE(static_cast<bool>(held));
+        CHECK_FALSE(collect_ci(true, workers).has_value());
+        CHECK(dispatched("topology"));
+        for (const char* k : {"fc_hba", "iscsi"}) {
             CAPTURE(k);
             CHECK_FALSE(dispatched(k));
         }

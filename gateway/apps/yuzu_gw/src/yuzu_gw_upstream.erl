@@ -284,6 +284,49 @@
 %%%   half_open — one probe RPC allowed; success closes, failure reopens
 %%%               (a call path RPC, or one held notification as the probe)
 %%%
+%%% One breaker per endpoint (#5648):
+%%%   The channel to the server (`default_channel') can have several endpoints (the
+%%%   "pair" shape: this gateway dials both server replicas). Each endpoint has
+%%%   its OWN breaker (#ep{}: state, consecutive failures, generation, backoff,
+%%%   timer), so one hung replica opens its own breaker and the healthy one keeps
+%%%   serving. cb_state / cb_failures / cb_gen / cb_cur_timeout / cb_timer on the
+%%%   state record are the AGGREGATE the rest of this module reads (the proxy gate,
+%%%   drain/1, the replay pump): closed while any endpoint is closed, else
+%%%   half_open while any is half_open, else open; the aggregate generation moves
+%%%   whenever the aggregate ENTERS half_open (from any state, closed -> half_open
+%%%   included), the only moment a stale result could otherwise be taken for a
+%%%   fresh one. With one endpoint the aggregate is that endpoint's breaker
+%%%   field for field, which is the breaker this module always had.
+%%%   - A call reports which endpoint answered (yuzu_grpc_client option
+%%%     report_endpoint; a result with no endpoint, such as an old-shape mock,
+%%%     is endpoint 1) and is charged to THAT endpoint only. A call that never
+%%%     reached a connection (no endpoint to blame: every endpoint it may use is
+%%%     down) is charged to the endpoints it was allowed to use, so a dead
+%%%     endpoint beside a hung one still trips.
+%%%   - FENCES. The generation of every endpoint is snapshotted before a call
+%%%     (the lock-free endpoint cell, or the record for a worker this process
+%%%     starts); the result counts against endpoint E only if E is not open and
+%%%     E's generation still equals its snapshot, so a late timeout of a call
+%%%     made before E last moved cannot reopen it, and a flood of timeouts after
+%%%     E opened is ignored (never a crash of this process).
+%%%   - AVOIDANCE. A call asks the client to avoid every endpoint whose breaker is
+%%%     not closed (option avoid). There is no fallback to an avoided endpoint.
+%%%   - PROBES. A half_open endpoint is probed by ONE call at a time: a token per
+%%%     endpoint in the endpoint cell, taken by compare-and-swap only by callers
+%%%     that report results and released when the probe is decided or after its
+%%%     deadline. With one endpoint there is no token (as ever, every call passes
+%%%     while half_open and the first result decides).
+%%%   - FAILOVER. A re-presented ProxyRegister (reregister_session/3), a replayed
+%%%     ProxyRegister and ProxyInventory are idempotent: when such a call fails in
+%%%     a way that counts against the breaker, it is tried ONCE more on another
+%%%     endpoint whose breaker is closed, inside the caller's deadline. A live
+%%%     ProxyRegister (it mints a session and can spend an enrollment token),
+%%%     NotifyStreamStatus (ordered pairs) and ForwardGuardianMessage (best
+%%%     effort) are never retried; they still avoid endpoints that are not closed.
+%%%   - /readyz and the metrics read the endpoint cell (endpoint_states/0), never
+%%%     this process: ready while at least one endpoint is usable (its breaker not
+%%%     open and, with several endpoints, a connection up).
+%%%
 %%% A lost connection is one failure (#5695):
 %%%   The proxied calls, notification sends and replays run with the client's
 %%%   `report_conn' option, so a call that ended because its CONNECTION closed or
@@ -377,6 +420,9 @@
 %%%   upstream_rpc_timeout_ms             - longest one proxied call or replay
 %%%                                          may take (default 5000, valid
 %%%                                          100..60000)
+%%%   upstream_idle_probe                 - with several endpoints, probe a half_open
+%%%                                          endpoint with an empty BatchHeartbeat
+%%%                                          whenever none is out (default true)
 %%%   upstream_{register,replay,inventory}_concurrency,
 %%%   upstream_{register,inventory}_queue_max - permits and wait queues, see
 %%%                                          yuzu_gw_upstream_regulator
@@ -435,6 +481,11 @@
 %% slow RPC: the breaker state for /readyz (yuzu_gw_health), the lane counts for
 %% the pressure sampler (yuzu_gw_upstream_pressure).
 -export([circuit_state_now/0, lane_snapshot/0]).
+%% The per-endpoint breakers (#5648), read without a call into this process too:
+%% their states for /readyz and the gauges, the endpoints a caller that sends no
+%% breaker result (the heartbeat flush) should avoid, and the endpoint labels.
+-export([endpoint_states/0, avoid_set/0, endpoint_labels/0]).
+-export([do_rpc/6, take_probe_token/2, last_gasp_plan/1, notify_call_mode/2]).  %% for testing (the failover and avoid rules of one call; the probe token)
 -export([classify_tls_error/1]).  %% for testing (R-3 TLS-error classifier)
 -export([call_timeout/0]).        %% for testing (upstream_call_timeout_ms validation)
 %% The streams the lanes other than the permit pools can hold open on the
@@ -469,6 +520,8 @@
 -define(MIN_CALL_TIMEOUT_MS, 100).
 -define(MAX_CALL_TIMEOUT_MS, 300000).
 -define(DEFAULT_RPC_TIMEOUT_MS, 5000).
+%% The margin after a probe token's hold before the idle-probe tick looks again.
+-define(IDLE_PROBE_PAUSE_MS, 1000).
 -define(MAX_RPC_TIMEOUT_MS, 60000).
 %% Kept back from a caller's deadline for its answer to travel back to the agent,
 %% so the upstream RPC always ends before the agent stops waiting.
@@ -632,6 +685,27 @@
 -define(CB_OPEN, 1).
 -define(CB_HALF_OPEN, 2).
 
+%% The per-endpoint cell (#5648): a separate `atomics' array behind its own
+%% persistent_term, of a FIXED size so it is never replaced. The 7-slot cell above
+%% is left alone (init_cell/0 and grow_cell/0 test its size against ?CELL_SLOTS).
+%% Slot 1 is the endpoint count; endpoint E (1..?MAX_ENDPOINTS) has three slots
+%% from 1 + (E - 1) * 3: its breaker state (?CB_*), its generation (bumped on every
+%% entry into half_open, like cb_gen) and its probe token (the monotonic ms until
+%% which a probe call holds it; 0 or a time in the past is free). Written by this
+%% process, except the token, which callers take by compare_exchange. Signed, as
+%% monotonic time can be negative.
+-define(EP_CELL, {?MODULE, ep_cell}).
+-define(EP_LABELS, {?MODULE, ep_labels}).
+-define(MAX_ENDPOINTS, 16).
+-define(EP_CELL_SLOTS, (1 + ?MAX_ENDPOINTS * 3)).
+-define(EP_STATE(E), (2 + (E - 1) * 3)).
+-define(EP_GEN(E), (3 + (E - 1) * 3)).
+-define(EP_TOKEN(E), (4 + (E - 1) * 3)).
+%% Time added to an RPC's timeout for the probe token's hold.
+-define(PROBE_TOKEN_SLACK_MS, 1000).
+%% The channel every upstream call is made on.
+-define(UPSTREAM_CHANNEL, default_channel).
+
 %% CC-03 wire-capability handshake (proto/yuzu/gateway/v1/gateway.proto,
 %% StreamStatusNotification.wire_capabilities): the literal this gateway
 %% build advertises to prove its vendored agent.proto carries
@@ -673,6 +747,24 @@
 %% What do_rpc returns. A local_error is an exception raised by the request
 %% encoder in this process: the request never left the gateway.
 -type rpc_result() :: {ok, term()} | {error, term()} | {local_error, {atom(), term()}}.
+%% What a call knows about the endpoints it was made against (#5648), sent with
+%% its result so the right breakers are charged:
+%%   ep       the endpoint whose connection answered; `none' when the call never
+%%            reached a connection (charged to `targets'); `skip' when it was not
+%%            made at all (nothing to charge)
+%%   targets  the endpoints the call was allowed to use
+%%   snap     each endpoint's generation before the call (the fence)
+%%   probe    the endpoint whose probe token the call holds, or `undefined'
+%%   token    the value the call stored in that token (release is a compare-and-swap
+%%            on it, so a call never frees a newer holder's token)
+%% (A failed first attempt of a failover is charged at once, before the retry is
+%% made: failover/7.)
+-type rpc_info() :: #{ep := none | skip | pos_integer(),
+                      targets := [pos_integer()],
+                      snap := #{pos_integer() => integer()},
+                      probe := undefined | pos_integer(),
+                      avoid => [pos_integer()],
+                      token => integer()}.
 %% What a notification worker reports: an rpc_result, with an OK answer of
 %% acknowledged=false told apart as `unacknowledged' (ack_result/1): the
 %% server answered but did not record the notice.
@@ -714,7 +806,24 @@
                           timer := reference(),
                           gen   := non_neg_integer(),
                           key   := yuzu_gw_notify_queue:key(),
-                          event := yuzu_gw_notify_queue:event()}.
+                          event := yuzu_gw_notify_queue:event(),
+                          %% The endpoint probed and the generations it was fenced with
+                          %% (#5648), so a probe that ends with no result is still charged
+                          %% to the right breaker.
+                          ep    => pos_integer(),
+                          snap  => #{pos_integer() => integer()},
+                          token => integer()}.
+
+%% One endpoint's breaker (#5648). The generation is bumped on every entry into
+%% half_open, like the aggregate's.
+-record(ep, {
+    label           :: binary(),
+    cb_state = closed :: closed | open | half_open,
+    cb_failures = 0 :: non_neg_integer(),
+    cb_gen = 0      :: non_neg_integer(),
+    cb_cur_timeout  :: non_neg_integer(),
+    cb_timer        :: reference() | undefined
+}).
 
 -record(state, {
     %% Notify workers in flight: pid => the key, class and event it is sending
@@ -837,7 +946,12 @@
     unacked_slow_after_ms = ?DEFAULT_UNACKED_SLOW_AFTER_MS :: non_neg_integer(),
     unacked_slow_max_ms = ?DEFAULT_UNACKED_SLOW_MAX_MS :: pos_integer(),
     notify_unacked_slow = 0 :: non_neg_integer(),
-    notify_unacked_slow_reported = 0 :: non_neg_integer()
+    notify_unacked_slow_reported = 0 :: non_neg_integer(),
+    %% One breaker per endpoint of the upstream channel (#5648), by index. The
+    %% LAST field of the record: fields are only ever appended (several tests read
+    %% the record by position, and code_change/3 appends it). The cb_* fields
+    %% above are the aggregate over these.
+    eps = #{} :: #{pos_integer() => #ep{}}
 }).
 
 %%%===================================================================
@@ -872,7 +986,9 @@ proxy_register(RegisterReq) ->
 %% Never exits the caller and never puts the request in an exit reason.
 -spec proxy_register(map(), map()) -> {ok, term()} | {error, term()}.
 proxy_register(RegisterReq, Opts) ->
-    proxied_call('ProxyRegister', register, RegisterReq, Opts).
+    %% A live registration is never retried on another endpoint (it mints a
+    %% session and can spend a single-use enrollment token): no failover.
+    proxied_call('ProxyRegister', register, RegisterReq, maps:remove(failover, Opts)).
 
 %% @doc Forward an InventoryReport to the C++ server; see proxy_inventory/2.
 -spec proxy_inventory(map()) -> {ok, map()} | {error, term()}.
@@ -883,7 +999,9 @@ proxy_inventory(InventoryReport) ->
 %% permit, like proxy_register/2 (same options, same errors).
 -spec proxy_inventory(map(), map()) -> {ok, map()} | {error, term()}.
 proxy_inventory(InventoryReport, Opts) ->
-    proxied_call('ProxyInventory', inventory, InventoryReport, Opts).
+    %% Idempotent: the server resolves the session from its directory, so any
+    %% replica answers it. Retried once on another closed endpoint.
+    proxied_call('ProxyInventory', inventory, InventoryReport, Opts#{failover => true}).
 
 %% @doc Notify C++ server about agent stream connect/disconnect.
 -spec notify_stream_status(binary(), binary() | undefined, connected | disconnected, binary(),
@@ -918,8 +1036,12 @@ notify_settled(AgentId, SessionId, StreamHomeId, Ack) ->
 %% permit, with the options and errors of proxy_register/2.
 -spec reregister_session(map(), binary(), map()) -> {ok, term()} | {error, term()}.
 reregister_session(RegisterReq, SessionId, Opts) when is_binary(SessionId), SessionId =/= <<>> ->
+    %% A re-presentation of a session the server holds is a no-op there: safe to
+    %% retry once on another endpoint when the first attempt fails in a way that counts
+    %% against a breaker. A stale session is answered FAILED_PRECONDITION, a request
+    %% fault: not charged to any breaker and never retried.
     proxied_call('ProxyRegister', register, RegisterReq,
-                 Opts#{metadata => #{<<"x-yuzu-session-id">> => SessionId}}).
+                 Opts#{metadata => #{<<"x-yuzu-session-id">> => SessionId}, failover => true}).
 
 %% @doc Forward an unsolicited Guardian side-channel CommandResponse
 %% (plugin="__guard__") upstream to the C++ control plane via the
@@ -1002,6 +1124,87 @@ circuit_state_now() ->
         _ ->
             exit({noproc, {?MODULE, circuit_state_now, []}})
     end.
+
+%% @doc Each endpoint's breaker as last published, with its label, whether one of
+%% its connections is up (`unknown' when the channel is not running) and whether
+%% it is usable: its breaker is not open and, with several endpoints, a
+%% connection is not known to be down. Read without a call into this process
+%% (/readyz and the gauges). Exits with `noproc' when it is not running, as a
+%% call would.
+-spec endpoint_states() -> [#{index := pos_integer(), endpoint := binary(),
+                              state := closed | open | half_open,
+                              connected := boolean() | unknown, usable := boolean()}].
+endpoint_states() ->
+    case ep_view() of
+        {N, Eps} ->
+            Labels = persistent_term:get(?EP_LABELS, []),
+            Conn = try yuzu_grpc_client_channel:endpoint_connected(?UPSTREAM_CHANNEL)
+                   catch _:_ -> unknown
+                   end,
+            [begin
+                 Connected = case Conn of
+                                 L when is_list(L), length(L) =:= N -> lists:nth(E, L);
+                                 _ -> unknown
+                             end,
+                 #{index => E,
+                   endpoint => ep_label(E, Labels),
+                   state => State,
+                   connected => Connected,
+                   usable => State =/= open andalso (N =:= 1 orelse Connected =/= false)}
+             end || {E, State, _Gen} <- Eps];
+        undefined ->
+            exit({noproc, {?MODULE, endpoint_states, []}})
+    end.
+
+%% @doc The endpoints a caller that sends no breaker result (the heartbeat
+%% flush) should avoid: every endpoint whose breaker is not closed, as long as
+%% one is closed AND has a connection (with no such endpoint it avoids nothing,
+%% as it never did while the breaker was open). Always empty with one endpoint. Never takes a probe.
+-spec avoid_set() -> [pos_integer()].
+avoid_set() ->
+    case ep_view() of
+        {N, Eps} when N > 1 ->
+            %% Only a closed endpoint with a connection is somewhere to send to: avoiding
+            %% every other endpoint when the closed one is down would leave the flush
+            %% with nowhere to go while a half_open endpoint could still answer.
+            Conn = try yuzu_grpc_client_channel:endpoint_connected(?UPSTREAM_CHANNEL)
+                   catch _:_ -> unknown
+                   end,
+            Up = fun(E) -> case Conn of
+                               L when is_list(L), length(L) =:= N -> lists:nth(E, L) =/= false;
+                               _ -> true
+                           end
+                 end,
+            case [E || {E, closed, _} <- Eps, Up(E)] of
+                []     -> [];
+                Closed -> [E || {E, _, _} <- Eps, not lists:member(E, Closed)]
+            end;
+        _ ->
+            []
+    end.
+
+%% @doc The label (`host:port') of each endpoint of the upstream channel, in
+%% order; one `default' when no channel is configured.
+-spec endpoint_labels() -> [binary(), ...].
+endpoint_labels() ->
+    case yuzu_grpc_client_config:from_env() of
+        {ok, Channels} ->
+            case [Eps || #{name := ?UPSTREAM_CHANNEL, endpoints := Eps} <- Channels] of
+                [[_ | _] = Endpoints | _] ->
+                    [ep_endpoint_label(Ep)
+                     || Ep <- lists:sublist(Endpoints, ?MAX_ENDPOINTS)];
+                _ ->
+                    [<<"default">>]
+            end;
+        {error, _} ->
+            [<<"default">>]
+    end.
+
+ep_endpoint_label(#{host := Host, port := Port}) ->
+    unicode:characters_to_binary(io_lib:format("~s:~b", [Host, Port])).
+
+ep_label(E, Labels) when E >= 1, E =< length(Labels) -> lists:nth(E, Labels);
+ep_label(E, _Labels) -> integer_to_binary(E).
 
 %% @doc What the pressure sampler needs, read without a call into this process:
 %% how many live Register and inventory callers wait for a permit (the
@@ -1105,6 +1308,103 @@ notify_limit(Cell) ->
 set_replay_queue(State, Queue, Len) ->
     State#state{replay_queue = Queue, replay_len = Len}.
 
+%% The per-endpoint cell (#5648). init_ep_cell/1 creates it once (a fixed size,
+%% never replaced) and zeroes it for this instance, then records how many
+%% endpoints there are.
+init_ep_cell(Labels) ->
+    Cell = case persistent_term:get(?EP_CELL, undefined) of
+               undefined ->
+                   new_ep_cell();
+               Existing ->
+                   case atomics:info(Existing) of
+                       #{size := ?EP_CELL_SLOTS} -> Existing;
+                       _                         -> new_ep_cell()
+                   end
+           end,
+    [atomics:put(Cell, Slot, 0) || Slot <- lists:seq(1, ?EP_CELL_SLOTS)],
+    atomics:put(Cell, 1, length(Labels)),
+    case persistent_term:get(?EP_LABELS, undefined) of
+        Labels -> ok;
+        _      -> persistent_term:put(?EP_LABELS, Labels)
+    end,
+    ok.
+
+new_ep_cell() ->
+    Cell = atomics:new(?EP_CELL_SLOTS, [{signed, true}]),
+    persistent_term:put(?EP_CELL, Cell),
+    Cell.
+
+ep_cell_put(Slot, Value) ->
+    case persistent_term:get(?EP_CELL, undefined) of
+        undefined -> ok;
+        Cell      -> atomics:put(Cell, Slot, Value)
+    end.
+
+%% The generation goes out first: a caller that reads half_open must not then read
+%% the generation of the previous half_open.
+publish_ep(E, #ep{cb_state = St, cb_gen = Gen}) ->
+    ep_cell_put(?EP_GEN(E), Gen),
+    ep_cell_put(?EP_STATE(E), case St of
+                                  closed    -> ?CB_CLOSED;
+                                  open      -> ?CB_OPEN;
+                                  half_open -> ?CB_HALF_OPEN
+                              end).
+
+%% The endpoints as published: {Count, [{E, State, Gen}]}, or `undefined' when
+%% this process is not running.
+ep_view() ->
+    case {whereis(?SERVER), persistent_term:get(?EP_CELL, undefined)} of
+        {Pid, Cell} when is_pid(Pid), Cell =/= undefined ->
+            case atomics:get(Cell, 1) of
+                N when N >= 1, N =< ?MAX_ENDPOINTS ->
+                    {N, [{E, ep_state_atom(atomics:get(Cell, ?EP_STATE(E))),
+                          atomics:get(Cell, ?EP_GEN(E))} || E <- lists:seq(1, N)]};
+                _ ->
+                    undefined
+            end;
+        _ ->
+            undefined
+    end.
+
+ep_state_atom(?CB_OPEN)      -> open;
+ep_state_atom(?CB_HALF_OPEN) -> half_open;
+ep_state_atom(_)             -> closed.
+
+%% The probe token of endpoint E, taken by compare-and-swap: free when 0 or when
+%% its holder's time has passed. `{true, Value}' for the one caller that took it,
+%% Value being what it stored (its own expiry), which only it may release.
+take_probe_token(E, HoldMs) ->
+    case persistent_term:get(?EP_CELL, undefined) of
+        undefined ->
+            false;
+        Cell ->
+            Now = erlang:monotonic_time(millisecond),
+            Cur = atomics:get(Cell, ?EP_TOKEN(E)),
+            Value = Now + HoldMs,
+            case (Cur =:= 0 orelse Cur =< Now)
+                     andalso atomics:compare_exchange(Cell, ?EP_TOKEN(E), Cur, Value) =:= ok of
+                true  -> {true, Value};
+                false -> false
+            end
+    end.
+
+%% Give a token back, but only if it still holds the value this caller stored: a
+%% token that expired and was taken again by a newer probe is not freed by the
+%% late result of the older one.
+release_probe(undefined, _Value) -> ok;
+release_probe(E, Value) ->
+    case persistent_term:get(?EP_CELL, undefined) of
+        undefined -> ok;
+        Cell      -> _ = atomics:compare_exchange(Cell, ?EP_TOKEN(E), Value, 0), ok
+    end.
+
+%% The token a call's info says it holds.
+release_info(#{probe := Probe} = Info) -> release_probe(Probe, maps:get(token, Info, 0));
+release_info(_) -> ok.
+
+%% The endpoint left half_open: whatever token there was means nothing now.
+clear_probe(E) -> ep_cell_put(?EP_TOKEN(E), 0).
+
 publish_breaker(closed)    -> cell_put(?CELL_CB, ?CB_CLOSED);
 publish_breaker(open)      -> cell_put(?CELL_CB, ?CB_OPEN);
 publish_breaker(half_open) -> cell_put(?CELL_CB, ?CB_HALF_OPEN).
@@ -1162,9 +1462,9 @@ proxy_gate() ->
 
 proxied_call(Method, Class, Request, Opts) ->
     proxied_attempt(Method, Class, Request, caller_deadline(Opts), ?STREAM_LIMIT_PAUSE_MS,
-                    maps:get(metadata, Opts, #{})).
+                    maps:get(metadata, Opts, #{}), maps:get(failover, Opts, false) =:= true).
 
-proxied_attempt(Method, Class, Request, Deadline, Pause, Metadata) ->
+proxied_attempt(Method, Class, Request, Deadline, Pause, Metadata, Failover) ->
     case proxy_gate() of
         undefined -> {error, upstream_unavailable};
         stopping  -> {error, stopping};
@@ -1174,7 +1474,8 @@ proxied_attempt(Method, Class, Request, Deadline, Pause, Metadata) ->
             %% call; a caller with less than that left is not worth a permit.
             case yuzu_gw_upstream_regulator:ask(Class, Deadline - ?MIN_USEFUL_MS) of
                 {ok, Permit} ->
-                    Result = try permitted_call(Method, Class, Request, Deadline, Metadata)
+                    Result = try permitted_call(Method, Class, Request, Deadline, Metadata,
+                                                Failover)
                              after yuzu_gw_upstream_regulator:done(Permit)
                              end,
                     case Result of
@@ -1182,7 +1483,8 @@ proxied_attempt(Method, Class, Request, Deadline, Pause, Metadata) ->
                             stream_limit_pause(Class, Deadline, Pause,
                                                fun(Next) ->
                                                        proxied_attempt(Method, Class, Request,
-                                                                       Deadline, Next, Metadata)
+                                                                       Deadline, Next, Metadata,
+                                                                       Failover)
                                                end);
                         _ ->
                             Result
@@ -1215,11 +1517,13 @@ stream_limit_pause(Class, Deadline, Pause, Retry) ->
 
 %% Holding a permit. The breaker is read again (it may have opened while the
 %% caller waited), and so is the clock: a caller that has run out of time makes
-%% no RPC. The result goes to this process by cast, with the breaker generation
-%% read before the call, and is returned to the caller without waiting for it.
-%% A call gun refused locally for the server's stream limit is `stream_limit':
-%% it is not cast (the breaker does not see it) and proxied_attempt/5 retries it.
-permitted_call(Method, Class, Request, Deadline, Metadata) ->
+%% no RPC. The result goes to this process by cast, with the endpoint it was
+%% charged to and every endpoint's generation read before the call (do_rpc/6),
+%% and is returned to the caller without waiting for it. A call gun refused
+%% locally for the server's stream limit is `stream_limit': it is not cast (the
+%% breaker does not see it) and proxied_attempt/7 retries it. A failover (see
+%% do_rpc/6) casts its failed first attempt too.
+permitted_call(Method, Class, Request, Deadline, Metadata, Failover) ->
     case proxy_gate() of
         undefined -> {error, upstream_unavailable};
         stopping  -> {error, stopping};
@@ -1231,14 +1535,32 @@ permitted_call(Method, Class, Request, Deadline, Metadata) ->
                     drop_call(Class),
                     {error, deadline};
                 true ->
-                    case do_rpc(Method, Request, Class, Metadata, min(rpc_timeout(), Left)) of
-                        {error, too_many_streams} ->
+                    Mode = #{probe => true,
+                             failover => case Failover of
+                                             true  -> {until, Deadline};
+                                             false -> none
+                                         end},
+                    case do_rpc(Method, Request, Class, Metadata, min(rpc_timeout(), Left),
+                                Mode) of
+                        {{error, too_many_streams}, Info} ->
+                            %% Not charged (nothing was sent); a failed first attempt of a
+                            %% failover was charged when it failed (failover/7).
+                            release_info(Info),
                             stream_limit;
-                        Result ->
-                            gen_server:cast(?SERVER, {rpc_result, Gen, Result}),
+                        {Result, Info} ->
+                            report_attempts(Gen, Result, Info),
                             public_result(Result)
                     end
             end
+    end.
+
+%% Hand the call's last attempt to this process with its endpoint and fence (a
+%% failed first attempt of a failover was handed over before the retry). A call that
+%% was not made (`skip') has nothing to charge.
+report_attempts(Gen, Result, Info) ->
+    case maps:get(ep, Info) of
+        skip -> ok;
+        _    -> gen_server:cast(?SERVER, {rpc_result, Gen, Result, Info})
     end.
 
 %%%===================================================================
@@ -1311,6 +1633,9 @@ init_state(ClusterId) ->
     emit_notify_queue(0, 0),
 
     ok = init_cell(),
+    %% One breaker per endpoint of the upstream channel (#5648).
+    Labels = endpoint_labels(),
+    ok = init_ep_cell(Labels),
     %% Trap exits: terminate/2 then runs on a supervisor shutdown, and counts
     %% the notifications this process still holds (a planned stop has flushed
     %% them already; anything else loses them). The permit regulator is linked:
@@ -1330,6 +1655,7 @@ init_state(ClusterId) ->
         cb_max_timeout  = MaxTimeout,
         cb_cur_timeout  = BaseTimeout,
         cb_timer        = undefined,
+        eps             = initial_eps(Labels, BaseTimeout),
         replay_queue    = [],
         replay_limit    = maps:get(replay, yuzu_gw_upstream_regulator:limits()),
         replay_jitter_ms = ReplayJitter,
@@ -1345,6 +1671,7 @@ init_state(ClusterId) ->
         unacked_slow_max_ms = SlowMax
     },
     publish_breaker(State#state.cb_state, State#state.cb_gen),
+    ok = publish_all_endpoints(State),
     emit_notify_held(State),
     emit_unacked_keys(0, 0),
     erlang:send_after(?NOTIFY_HWM_TICK_MS, self(), notify_hwm_tick),
@@ -1547,8 +1874,18 @@ handle_cast({notify_stream_status, AgentId, SessionId, Event, PeerAddr0, StreamH
 %% read before its RPC and never while the breaker is open: a result from before
 %% the breaker last moved says nothing about the upstream now (and on_success/
 %% on_failure have no clause for an open breaker).
+handle_cast({rpc_result, _Gen, Result, Info}, State) when is_map(Info) ->
+    %% The result of a call that knows its endpoint (#5648): charged to that
+    %% endpoint's breaker (or to the endpoints it was allowed to use, when it never
+    %% reached a connection), and only while the endpoint is not open and its
+    %% generation is the one read before the call (charge_info/4). A late timeout
+    %% from before the endpoint opened, or one of a flood after it opened, is dropped.
+    Before = notify_counts(State),
+    {noreply, report_notify_counts(Before, settle(charge_info(Result, Info, any, State)))};
 handle_cast({rpc_result, Gen, Result}, #state{cb_state = CbState, cb_gen = CbGen} = State)
   when CbState =/= open, Gen =:= CbGen ->
+    %% The result of a call that does not know its endpoint (the endpoint-less
+    %% message of a caller built before #5648): endpoint 1, under the aggregate fence.
     Before = notify_counts(State),
     {noreply, report_notify_counts(Before, settle(record_result(Result, State)))};
 handle_cast({rpc_result, _Gen, _Result}, State) ->
@@ -1560,7 +1897,14 @@ handle_cast({forward_guardian_message, AgentId, ResponseFrame},
     %% (upstream known-down) or the dedicated in-flight budget is full. Each
     %% accepted message is sent on its own monitored process so a slow upstream
     %% can't block the gen_server, and the count is bounded.
-    case CbState of
+    %% With several endpoints an aggregate half_open means no endpoint is closed, and a
+    %% forward never takes a probe, so it would be counted accepted and then refused: drop
+    %% it here, counted, as for open. With one endpoint every call passes while half_open.
+    GateState = case CbState of
+                    half_open when map_size(State#state.eps) > 1 -> open;
+                    _                                            -> CbState
+                end,
+    case GateState of
         open ->
             logger:debug("Dropping guardian message for ~s (circuit open)",
                          [yuzu_gw_env:log_text(AgentId)]),
@@ -1582,8 +1926,12 @@ handle_cast({forward_guardian_message, AgentId, ResponseFrame},
                                       #{count => 1}, #{}),
                     Request = #{agent_id => AgentId, response => ResponseFrame},
                     {Pid, _MonRef} = spawn_monitor(fun() ->
-                        case public_result(do_rpc('ForwardGuardianMessage', Request,
-                                                  guardian)) of
+                        %% Best effort, never retried, and it feeds no breaker; it
+                        %% still avoids the endpoints that are not closed (#5648).
+                        {GResult, _GInfo} = do_rpc('ForwardGuardianMessage', Request, guardian,
+                                                   #{}, ?DEFAULT_RPC_TIMEOUT_MS,
+                                                   #{probe => false, failover => none}),
+                        case public_result(GResult) of
                             {ok, _} -> ok;
                             {error, Reason} ->
                                 logger:warning("Failed to forward guardian message for ~s: ~p",
@@ -1711,38 +2059,53 @@ handle_info(notify_hwm_tick, #state{notify_pending = Pending, notify_hwm_cur = C
     emit_notify_held(State1),
     {noreply, State1};
 
-handle_info(circuit_half_open, #state{cb_gen = Gen} = State) ->
-    logger:info("Circuit breaker: open -> half_open (allowing probe RPC)"),
-    telemetry:execute([yuzu, gw, upstream, circuit_state],
-                      #{count => 1},
-                      #{state => <<"half_open">>}),
-    %% The only entry into half_open, so the only place the generation moves. A
-    %% held notification is sent as the probe (drain/1).
+handle_info(idle_probe_tick, State) ->
     Before = notify_counts(State),
-    publish_breaker(half_open, Gen + 1),
-    State1 = State#state{cb_state = half_open, cb_timer = undefined, cb_gen = Gen + 1},
+    {noreply, report_notify_counts(Before, settle(State))};
+handle_info(circuit_half_open, State) ->
+    %% A timer message that names no endpoint: endpoint 1.
+    handle_info({circuit_half_open, 1}, State);
+handle_info({circuit_half_open, E}, #state{eps = Eps} = State) when is_map_key(E, Eps) ->
+    logger:info("Circuit breaker: open -> half_open (allowing probe RPC)~s", [ep_tag(E, State)]),
+    emit_circuit_state(E, <<"half_open">>, State),
+    %% The only entry into half_open, so the only place a generation moves: the
+    %% endpoint's, and (update_ep/3) the aggregate's when the aggregate enters
+    %% half_open too. A held notification is sent as the probe (drain/1).
+    Before = notify_counts(State),
+    State1 = update_ep(E, fun(Ep) ->
+                                  Ep#ep{cb_state = half_open, cb_timer = undefined,
+                                        cb_gen = Ep#ep.cb_gen + 1}
+                          end, State),
     {noreply, report_notify_counts(Before, settle(State1))};
+handle_info({circuit_half_open, _E}, State) ->
+    {noreply, State};
 
 %% The result of the half_open probe worker. A result from any pid but the
 %% recorded probe (a duplicate, or one that was already resolved) is ignored.
 handle_info({notify_probe_result, Pid, Gen, Result},
             #state{notify_probe = #{pid := Pid}} = State) ->
+    %% A result that names no endpoint: endpoint 1.
+    handle_info({notify_probe_result, Pid, Gen, Result, undefined}, State);
+handle_info({notify_probe_result, Pid, Gen, Result, Info},
+            #state{notify_probe = #{pid := Pid}} = State) ->
     Before = notify_counts(State),
-    State1 = resolve_probe(Gen, Result, State),
+    State1 = resolve_probe(Gen, Result, Info, State),
     {noreply, report_notify_counts(Before, settle(State1))};
 handle_info({notify_probe_result, _Pid, _Gen, _Result}, State) ->
+    {noreply, State};
+handle_info({notify_probe_result, _Pid, _Gen, _Result, _Info}, State) ->
     {noreply, State};
 
 %% The probe worker ended with no result (killed): the same as an error, once.
 handle_info({'DOWN', MonRef, process, Pid, Reason},
             #state{notify_probe = #{pid := Pid, mref := MonRef, gen := Gen,
-                                    event := {AgentId, _Notification}}} = State) ->
+                                    event := {AgentId, _Notification}} = Probe} = State) ->
     %% Without this line the only trace of a killed probe is the half_open -> open
     %% warning. The reason is redacted (a crash reason can carry the payload).
     logger:warning("Notify probe worker for ~s exited without a result: ~p",
                    [yuzu_gw_env:log_text(AgentId), redact_reason(Reason)]),
     Before = notify_counts(State),
-    State1 = resolve_probe(Gen, {error, worker_down}, State),
+    State1 = resolve_probe(Gen, {error, worker_down}, probe_info(Probe), State),
     {noreply, report_notify_counts(Before, settle(State1))};
 
 %% The probe's deadline (notify_probe_timeout_ms), the gateway's own bound on how
@@ -1756,18 +2119,20 @@ handle_info({'DOWN', MonRef, process, Pid, Reason},
 %% requeued; a result sent after this check is ignored like any result of a
 %% probe that is no longer recorded (the event is then sent a second time).
 handle_info({notify_probe_timeout, Pid, Gen},
-            #state{notify_probe = #{pid := Pid, gen := Gen, event := {AgentId, _}},
+            #state{notify_probe = #{pid := Pid, gen := Gen, event := {AgentId, _}} = Probe,
                    notify_probe_timeout_ms = Timeout} = State) ->
     receive
         {notify_probe_result, Pid, _ResultGen, _Result} = Reported ->
-            handle_info(Reported, State)
+            handle_info(Reported, State);
+        {notify_probe_result, Pid, _ResultGen2, _Result2, _Info} = Reported2 ->
+            handle_info(Reported2, State)
     after 0 ->
         exit(Pid, kill),
         logger:warning("Notify probe worker for ~s did not answer within ~bms and was "
                        "killed; the notification is held again",
                        [yuzu_gw_env:log_text(AgentId), Timeout]),
         Before = notify_counts(State),
-        State1 = resolve_probe(Gen, {error, probe_timeout}, State),
+        State1 = resolve_probe(Gen, {error, probe_timeout}, probe_info(Probe), State),
         {noreply, report_notify_counts(Before, settle(State1))}
     end;
 handle_info({notify_probe_timeout, _Pid, _Gen}, State) ->
@@ -1796,16 +2161,27 @@ handle_info({notify_probe_timeout, _Pid, _Gen}, State) ->
 %% no clause for an open breaker, and leaves the breaker as it is for an
 %% `unacknowledged' answer. The notice itself is settled the same way whatever
 %% its generation.
-handle_info({notify_result, Pid, Result}, #state{notify_pids = Pids} = State) ->
+handle_info({notify_result, Pid, Result}, State) ->
+    %% A result that names no endpoint: endpoint 1.
+    handle_info({notify_result, Pid, Result, undefined}, State);
+handle_info({notify_result, Pid, Result, Info}, #state{notify_pids = Pids} = State) ->
     Before = notify_counts(State),
     case maps:find(Pid, Pids) of
         {ok, {Key, Class, Event, Gen}} ->
             State1 = settle_notify(Key, Class, Event, Result,
                                    State#state{notify_pids = Pids#{Pid := resolved}}),
-            State2 = case {State1#state.mode, State1#state.cb_state, State1#state.cb_gen} of
-                         {flushing, _, _}   -> count_flushed(Result, State1);
-                         {_, closed, Gen}   -> record_result(Result, State1);
-                         _                  -> State1
+            State2 = case {State1#state.mode, Info} of
+                         {flushing, _} ->
+                             count_flushed(Result, State1);
+                         {_, undefined} ->
+                             case {State1#state.cb_state, State1#state.cb_gen} of
+                                 {closed, Gen} -> record_result(Result, State1);
+                                 _             -> State1
+                             end;
+                         {_, _} ->
+                             %% Only an endpoint that is closed and has not moved since the
+                             %% worker was started (its generation is the snapshot).
+                             charge_info(Result, Info, closed, State1)
                      end,
             {noreply, report_notify_counts(Before, settle(State2))};
         _ ->
@@ -1876,23 +2252,24 @@ handle_info(_Info, State) ->
 %%            registry_unavailable, or {sent, Kind, BreakerResult}.
 spawn_replay({AgentId, SessionId, Req0}, #state{cb_gen = Gen, replay_pids = RPids} = State) ->
     Server = self(),
+    Snap = snap_of(State),
     {Pid, _Mon} = spawn_monitor(fun() ->
-        Outcome = replay_one(AgentId, SessionId, Req0),
+        Outcome = replay_one(AgentId, SessionId, Req0, Snap),
         Server ! {replay_done, self(), Gen, Outcome}
     end),
     State#state{replay_pids = RPids#{Pid => {AgentId, SessionId}}}.
 
-replay_one(AgentId, SessionId, Req0) ->
+replay_one(AgentId, SessionId, Req0, Snap) ->
     Deadline = erlang:monotonic_time(millisecond) + ?REPLAY_PERMIT_WAIT_MS,
-    replay_attempt(AgentId, SessionId, Req0, Deadline, ?STREAM_LIMIT_PAUSE_MS).
+    replay_attempt(AgentId, SessionId, Req0, Snap, Deadline, ?STREAM_LIMIT_PAUSE_MS).
 
 %% A replay gun refused locally for the server's stream limit (too_many_streams)
 %% asks for a permit again after a pause, as a proxied call does
 %% (stream_limit_pause/4); the breaker does not see it.
-replay_attempt(AgentId, SessionId, Req0, Deadline, Pause) ->
+replay_attempt(AgentId, SessionId, Req0, Snap, Deadline, Pause) ->
     case yuzu_gw_upstream_regulator:ask(replay, Deadline) of
         {ok, Permit} ->
-            Outcome = try replay_permitted(AgentId, SessionId, Req0)
+            Outcome = try replay_permitted(AgentId, SessionId, Req0, Snap)
                       after yuzu_gw_upstream_regulator:done(Permit)
                       end,
             case Outcome of
@@ -1900,7 +2277,7 @@ replay_attempt(AgentId, SessionId, Req0, Deadline, Pause) ->
                     case Deadline - erlang:monotonic_time(millisecond) > Pause of
                         true ->
                             timer:sleep(Pause),
-                            replay_attempt(AgentId, SessionId, Req0, Deadline,
+                            replay_attempt(AgentId, SessionId, Req0, Snap, Deadline,
                                            min(?STREAM_LIMIT_PAUSE_MAX_MS, 2 * Pause));
                         false ->
                             skipped
@@ -1918,12 +2295,12 @@ replay_attempt(AgentId, SessionId, Req0, Deadline, Pause) ->
 %% the queued session in either case would present an orphaned session the
 %% server must not adopt. The `{ok, {Pid, SessionId}}' clause matches only when
 %% the CURRENT local session still equals the queued one.
-replay_permitted(AgentId, SessionId, Req0) ->
+replay_permitted(AgentId, SessionId, Req0, Snap) ->
     case yuzu_gw_registry:lookup_local_session(AgentId) of
         {ok, {Pid, SessionId}} ->
             case stored_request(SessionId, Req0) of
                 {ok, Req} ->
-                    replay_send(AgentId, Pid, SessionId, Req);
+                    replay_send(AgentId, Pid, SessionId, Req, Snap);
                 none ->
                     logger:debug("Registration replay: skipping ~s (no stored request)",
                                  [yuzu_gw_env:log_text(AgentId)]),
@@ -1958,9 +2335,39 @@ stored_request(_SessionId, _Req) ->
 %% Carries the agent's EXISTING session id as `x-yuzu-session-id' (HA WS-4
 %% 4.1), so the server treats it as a re-announce of that session instead of
 %% minting a new one on every upstream reconnect.
-replay_send(AgentId, Pid, SessionId, RegisterReq) ->
-    Result = do_rpc_replay('ProxyRegister', RegisterReq, register, SessionId),
+replay_send(AgentId, Pid, SessionId, RegisterReq, Snap) ->
+    {Result, Info} = do_rpc_replay('ProxyRegister', RegisterReq, register, SessionId, Snap),
+    %% A replay is idempotent, so a failed attempt was retried once on another
+    %% closed endpoint (do_rpc/6), which charged the failed one before the retry; the
+    %% outcome carries the last.
+    with_info(replay_sent(AgentId, Pid, SessionId, Result), Info).
+
+%% The outcome of a replay with the call's endpoint info appended (a result that
+%% is not `{sent, ...}' has no breaker verdict to carry).
+with_info({sent, Kind, BreakerResult}, Info) -> {sent, Kind, BreakerResult, Info};
+with_info(Other, Info) ->
+    release_info(Info),
+    Other.
+
+replay_sent(AgentId, Pid, SessionId, Result) ->
     case Result of
+        {error, circuit_open} ->
+            %% Not sent. With several endpoints the call is refused while no endpoint is
+            %% closed and a half_open one's probe is out (or all are open): wait and ask
+            %% again like a stream limit, bounded by the replay deadline, instead of
+            %% consuming the entry as failed. With one endpoint it is a failure, as ever.
+            case ep_view() of
+                {N, Eps} when N > 1 ->
+                    %% Wait only while an endpoint is not open (closed, or half_open with its
+                    %% probe out): with every endpoint open nothing will decide soon, and a
+                    %% replay that slept to its deadline would hold a slot for nothing.
+                    case lists:any(fun({_, St, _}) -> St =/= open end, Eps) of
+                        true  -> stream_limit;
+                        false -> {sent, failed, Result}
+                    end;
+                _ ->
+                    {sent, failed, Result}
+            end;
         {error, too_many_streams} ->
             %% Not sent: the connection is at the server's stream limit
             %% (replay_attempt/5 waits and asks again).
@@ -2023,6 +2430,14 @@ replay_send(AgentId, Pid, SessionId, RegisterReq) ->
     end.
 
 %% Account for one finished replay worker.
+replay_outcome({sent, Kind, BreakerResult, Info}, SessionId, _Gen, State) when is_map(Info) ->
+    emit_replay_outcome(Kind, 1),
+    telemetry:execute([yuzu, gw, upstream, registration_replay],
+                      #{replayed => 1, queue_depth => replay_depth(State)}, #{}),
+    _ = SessionId,
+    %% Charged to the endpoint that answered, under the generations the worker was
+    %% started with (charge_info/4): never against an endpoint that is open.
+    charge_info(BreakerResult, Info, any, State);
 replay_outcome({sent, Kind, BreakerResult}, SessionId, Gen,
                #state{cb_state = CbState, cb_gen = CbGen} = State) ->
     emit_replay_outcome(Kind, 1),
@@ -2125,7 +2540,8 @@ add_trailing_fields(State) when is_tuple(State), element(1, State) =:= state ->
     Defaults = [#{},                                %% settle_waiters
                 #{}, queue:new(), #{}, #{}, 0,      %% notify_unacked .. _reported
                 Base, Max, Window,
-                SlowAfter, SlowMax, 0, 0],
+                SlowAfter, SlowMax, 0, 0,
+                #{}],                               %% eps (#5648), filled by settle_upgraded/1
     Missing = record_info(size, state) - tuple_size(State),
     case Missing > 0 andalso Missing =< length(Defaults) of
         true  -> settle_upgraded(list_to_tuple(tuple_to_list(State) ++
@@ -2136,6 +2552,22 @@ add_trailing_fields(State) when is_tuple(State), element(1, State) =:= state ->
 add_trailing_fields(State) ->
     State.
 
+settle_upgraded(#state{eps = Eps} = State) when map_size(Eps) =:= 0 ->
+    %% A state from before the per-endpoint breakers (#5648): one endpoint, the
+    %% breaker it already had (the aggregate fields are its state), and the
+    %% endpoint cells this version reads.
+    %% Endpoint 1 carries the breaker the process already had; every other endpoint
+    %% of the channel starts closed, so the endpoint cell and the channel agree on
+    %% the count and no result names an endpoint this state lacks.
+    Labels = endpoint_labels(),
+    Ep1 = #ep{label = hd(Labels), cb_state = State#state.cb_state,
+              cb_failures = State#state.cb_failures, cb_gen = State#state.cb_gen,
+              cb_cur_timeout = State#state.cb_cur_timeout, cb_timer = State#state.cb_timer},
+    NewEps = (initial_eps(Labels, State#state.cb_base_timeout))#{1 => Ep1},
+    ok = init_ep_cell(Labels),
+    Upgraded = State#state{eps = NewEps},
+    ok = publish_all_endpoints(Upgraded),
+    settle_upgraded(Upgraded);
 settle_upgraded(#state{unacked_max_ms = Max, unacked_slow_max_ms = SlowMax,
                        unacked_slow_after_ms = SlowAfter, notify_unacked = Unacked} = State) ->
     Now = erlang:monotonic_time(millisecond),
@@ -2323,7 +2755,12 @@ drop_call(Rpc) ->
 %%% Circuit breaker logic
 %%%===================================================================
 
-%% @doc Record the result of an RPC and update circuit breaker state.
+%% @doc Record the result of an RPC against endpoint 1 and update its breaker:
+%% what a result that names no endpoint (an old-shape result) is charged to.
+record_result(Result, State) ->
+    record_result(Result, 1, State).
+
+%% @doc Record the result of an RPC against the breaker of endpoint E.
 %%
 %% A success never starts a registration replay (#5695): a recovery says the
 %% upstream answers again, not that it lost what it knew. The server's heartbeat
@@ -2332,23 +2769,24 @@ drop_call(Rpc) ->
 %% A call that ended because its connection was lost counts once per connection
 %% (see the module doc): the first result naming a connection is a failure, any
 %% later one naming the same connection is ignored.
-record_result({ok, _}, State) ->
-    on_success(State);
-record_result({error, {connection_lost, Conn}}, #state{cb_lost_conns = Lost} = State)
+record_result({ok, _}, E, State) ->
+    ep_success(E, State);
+record_result({error, {connection_lost, Conn}}, E, #state{cb_lost_conns = Lost} = State)
   when is_pid(Conn) ->
     case lists:member(Conn, Lost) of
         true  -> State;
-        false -> on_failure(State#state{cb_lost_conns =
-                                            lists:sublist([Conn | Lost], ?MAX_LOST_CONNS)})
+        false -> ep_failure(E, State#state{cb_lost_conns =
+                                               lists:sublist([Conn | Lost], ?MAX_LOST_CONNS)})
     end;
-record_result({error, {Status, _Message}}, State) when ?IS_REQUEST_FAULT(Status) ->
+record_result({error, {Status, _Message}}, _E, State) when ?IS_REQUEST_FAULT(Status) ->
     %% The server answered that the request itself was wrong: a fact about the
     %% request, not about the upstream. Neither a failure (it would open the
     %% breaker on a request that says nothing about the upstream) nor a success (it would
     %% reset real failures, and a closed breaker's success after failures
     %% triggers a replay): the state is untouched.
     State;
-record_result({error, {?GRPC_STATUS_BIN_UNAUTHENTICATED, ?REREGISTRATION_REFUSAL_MESSAGE}}, State) ->
+record_result({error, {?GRPC_STATUS_BIN_UNAUTHENTICATED, ?REREGISTRATION_REFUSAL_MESSAGE}},
+              _E, State) ->
     %% WP01: the server's uniform refusal of a re-registration that shows no proof of the agent's
     %% identity (--agent-reregistration-proof=enforce). The server answered and is healthy: this is
     %% a fact about ONE caller, so it neither fails the breaker (five refusals in a row, or a
@@ -2356,74 +2794,224 @@ record_result({error, {?GRPC_STATUS_BIN_UNAUTHENTICATED, ?REREGISTRATION_REFUSAL
     %% the exact message only: any other UNAUTHENTICATED (the gateway-peer guard refusing THIS
     %% gateway) is a real upstream fault and still counts below.
     State;
-record_result({error, _}, State) ->
-    on_failure(State);
-record_result({local_error, _}, State) ->
+record_result({error, _}, E, State) ->
+    ep_failure(E, State);
+record_result({local_error, _}, _E, State) ->
     %% The request could not be encoded here and never left the gateway: not a
     %% fact about the upstream, so neither a success nor a failure.
     State;
-record_result(unacknowledged, State) ->
+record_result(unacknowledged, _E, State) ->
     %% NOTIFY-ACK: the server answered a notification acknowledged=false. It
     %% answered, so it is not failing; it did not record the notice, so this is
     %% no proof of recovery either (it must not wipe out real failures, nor
     %% close a half_open breaker): the state is untouched.
     State.
 
-%% @doc A success: the consecutive failures are over. Nothing is replayed (see
-%% record_result/2): if the server came back without its state, its heartbeat
-%% verdicts list the sessions it does not know.
-on_success(#state{cb_state = closed, cb_failures = 0} = State) ->
-    %% Steady state — nothing recovered.
-    State;
-on_success(#state{cb_state = closed} = State) ->
-    %% Closed but cb_failures > 0: the upstream had failing RPCs and answers
-    %% again, without enough consecutive failures to trip the breaker.
-    logger:info("Upstream recovered (closed, ~b prior failures)",
-                [State#state.cb_failures]),
-    State#state{cb_failures = 0};
-on_success(#state{cb_state = half_open, cb_base_timeout = BaseTimeout} = State) ->
-    %% Probe succeeded — close the circuit, reset backoff.
-    logger:info("Circuit breaker: half_open -> closed (probe succeeded)"),
-    telemetry:execute([yuzu, gw, upstream, circuit_state],
-                      #{count => 1},
-                      #{state => <<"closed">>}),
-    publish_breaker(closed),
-    State#state{
-        cb_state      = closed,
-        cb_failures   = 0,
-        cb_cur_timeout = BaseTimeout
-    }.
+%% @doc Whether a result counts against the breaker as a failure (the clauses of
+%% record_result/3 that call ep_failure/2). A connection lost counts, whether or
+%% not the connection was already counted: it is a failure of the call.
+-spec is_breaker_failure(term()) -> boolean().
+is_breaker_failure({error, too_many_streams}) -> false;
+is_breaker_failure({error, {connection_lost, Conn}}) when is_pid(Conn) -> true;
+is_breaker_failure({error, {Status, _Message}}) when ?IS_REQUEST_FAULT(Status) -> false;
+is_breaker_failure({error, {?GRPC_STATUS_BIN_UNAUTHENTICATED, ?REREGISTRATION_REFUSAL_MESSAGE}}) ->
+    false;
+is_breaker_failure({error, _}) -> true;
+is_breaker_failure(_) -> false.
 
-on_failure(#state{cb_state = closed, cb_failures = F, cb_threshold = T} = State) ->
-    NewF = F + 1,
-    case NewF >= T of
-        true  -> trip_circuit(State#state{cb_failures = NewF});
-        false -> State#state{cb_failures = NewF}
-    end;
-on_failure(#state{cb_state = half_open} = State) ->
-    %% Probe failed — reopen with doubled timeout
-    logger:warning("Circuit breaker: half_open -> open (probe failed, increasing backoff)"),
-    trip_circuit(State).
+%% @doc Charge a call's result to the breakers it belongs to (#5648): the endpoint
+%% that answered, or every endpoint the call was allowed to use when it never
+%% reached a connection (`none'; otherwise "dead + hung" never trips: the dead
+%% endpoint drops out of the pick, the hung one is open and ignored, and the
+%% gateway reads ready for ever). An endpoint counts the result only when it
+%% passes its fence (ep_counts/4); a result that does not is dropped. The probe
+%% token the call held is released whatever happens.
+-spec charge_info(term(), rpc_info(), any | closed | half_open, #state{}) -> #state{}.
+charge_info(Result, #{ep := Ep, targets := Targets, snap := Snap, probe := Probe} = Info, Require,
+            State0) ->
+    Charged = case Ep of
+                  skip -> [];
+                  none -> Targets;
+                  E    -> [E]
+              end,
+    State = lists:foldl(fun(E, S) ->
+                                case ep_counts(E, Snap, Require, S) of
+                                    true  -> record_result(Result, E, S);
+                                    false -> S
+                                end
+                        end, State0, Charged),
+    release_probe(Probe, maps:get(token, Info, 0)),
+    State.
 
-trip_circuit(#state{cb_cur_timeout = CurTimeout, cb_max_timeout = MaxTimeout} = State) ->
+%% The fence of one endpoint: it exists, it is in the state the caller needs (any
+%% but open; closed for a notification worker; half_open for the probe), and its
+%% generation is the one read before the call. record_result/3 has no business
+%% with an open breaker, and a result from before the endpoint last moved says
+%% nothing about it now.
+ep_counts(E, Snap, Require, #state{eps = Eps}) ->
+    case Eps of
+        #{E := #ep{cb_state = St, cb_gen = Gen}} ->
+            ep_state_ok(St, Require) andalso maps:get(E, Snap, undefined) =:= Gen;
+        _ ->
+            false
+    end.
+
+ep_state_ok(open, _)           -> false;
+ep_state_ok(_, any)            -> true;
+ep_state_ok(St, Required)      -> St =:= Required.
+
+%% @doc A success: the consecutive failures of the endpoint are over. Nothing is
+%% replayed (see record_result/3): if the server came back without its state, its
+%% heartbeat verdicts list the sessions it does not know.
+ep_success(E, #state{eps = Eps} = State) ->
+    case Eps of
+        #{E := #ep{cb_state = closed, cb_failures = 0}} ->
+            %% Steady state - nothing recovered.
+            State;
+        #{E := #ep{cb_state = closed, cb_failures = F}} ->
+            %% Closed but failures > 0: the upstream had failing RPCs and answers
+            %% again, without enough consecutive failures to trip the breaker.
+            logger:info("Upstream recovered (closed, ~b prior failures)~s", [F, ep_tag(E, State)]),
+            update_ep(E, fun(Ep) -> Ep#ep{cb_failures = 0} end, State);
+        #{E := #ep{cb_state = half_open}} ->
+            %% Probe succeeded - close the circuit, reset backoff.
+            logger:info("Circuit breaker: half_open -> closed (probe succeeded)~s",
+                        [ep_tag(E, State)]),
+            emit_circuit_state(E, <<"closed">>, State),
+            Base = State#state.cb_base_timeout,
+            update_ep(E, fun(Ep) -> Ep#ep{cb_state = closed, cb_failures = 0,
+                                          cb_cur_timeout = Base}
+                         end, State);
+        _ ->
+            %% Open (a result recorded after the endpoint opened has no say) or
+            %% not an endpoint of this channel.
+            State
+    end.
+
+ep_failure(E, #state{eps = Eps, cb_threshold = Threshold} = State) ->
+    case Eps of
+        #{E := #ep{cb_state = closed, cb_failures = F}} ->
+            NewF = F + 1,
+            emit_endpoint_failure(E, State),
+            case NewF >= Threshold of
+                true  -> ep_trip(E, NewF, State);
+                false -> update_ep(E, fun(Ep) -> Ep#ep{cb_failures = NewF} end, State)
+            end;
+        #{E := #ep{cb_state = half_open}} ->
+            %% Probe failed - reopen with doubled timeout
+            logger:warning("Circuit breaker: half_open -> open (probe failed, increasing "
+                           "backoff)~s", [ep_tag(E, State)]),
+            emit_endpoint_failure(E, State),
+            ep_trip(E, keep, State);
+        _ ->
+            State
+    end.
+
+ep_trip(E, Failures, #state{eps = Eps, cb_max_timeout = MaxTimeout} = State) ->
+    #{E := #ep{cb_cur_timeout = CurTimeout, cb_timer = Timer}} = Eps,
     %% Cancel any existing timer
-    cancel_timer(State#state.cb_timer),
+    cancel_timer(Timer),
 
     %% Exponential backoff: double the timeout, capped at max
     NewTimeout = min(CurTimeout * 2, MaxTimeout),
-    TRef = erlang:send_after(CurTimeout, self(), circuit_half_open),
+    TRef = erlang:send_after(CurTimeout, self(), {circuit_half_open, E}),
 
-    logger:warning("Circuit breaker: OPEN (will probe in ~bms)", [CurTimeout]),
+    logger:warning("Circuit breaker: OPEN (will probe in ~bms)~s", [CurTimeout, ep_tag(E, State)]),
+    emit_circuit_state(E, <<"open">>, State),
+
+    update_ep(E, fun(Ep) ->
+                         Ep#ep{cb_state = open,
+                               cb_failures = case Failures of
+                                                 keep -> Ep#ep.cb_failures;
+                                                 N    -> N
+                                             end,
+                               cb_cur_timeout = NewTimeout,
+                               cb_timer = TRef}
+                 end, State).
+
+%% Change endpoint E's breaker, publish it, and fold the endpoints into the
+%% aggregate (sync_aggregate/2). Every assignment of an endpoint's state goes
+%% through here, so the endpoint cell and the aggregate cell never lag the record.
+update_ep(E, Fun, #state{eps = Eps, cb_state = OldAgg} = State) ->
+    Old = maps:get(E, Eps),
+    New = Fun(Old),
+    publish_ep(E, New),
+    %% A probe token only means something while the endpoint is half_open.
+    _ = New#ep.cb_state =/= half_open andalso clear_probe(E),
+    _ = New#ep.cb_state =/= Old#ep.cb_state andalso emit_endpoint_state(New),
+    sync_aggregate(OldAgg, State#state{eps = Eps#{E := New}}).
+
+%% The aggregate of the endpoint breakers: closed while any endpoint is closed,
+%% else half_open while any is half_open, else open. It reads the breakers only
+%% (a connection the channel has lost is not an event this process sees), so with
+%% one endpoint it is exactly that endpoint's state. The aggregate generation
+%% moves whenever the aggregate ENTERS half_open, from any state: a result read in
+%% the state before cannot then be taken for one of the new half_open. The other
+%% aggregate fields mirror endpoint 1 (they are the breaker itself with one
+%% endpoint, and diagnostics beyond that).
+sync_aggregate(OldAgg, #state{eps = Eps, cb_gen = Gen} = State) ->
+    NewAgg = aggregate_state(Eps),
+    NewGen = case NewAgg =/= OldAgg andalso NewAgg =:= half_open of
+                 true  -> Gen + 1;
+                 false -> Gen
+             end,
+    _ = NewAgg =/= OldAgg andalso publish_breaker(NewAgg, NewGen),
+    #ep{cb_failures = Failures, cb_cur_timeout = CurTimeout, cb_timer = Timer} = maps:get(1, Eps),
+    State#state{cb_state = NewAgg, cb_gen = NewGen, cb_failures = Failures,
+                cb_cur_timeout = CurTimeout, cb_timer = Timer}.
+
+aggregate_state(Eps) ->
+    States = [St || #ep{cb_state = St} <- maps:values(Eps)],
+    case {lists:member(closed, States), lists:member(half_open, States)} of
+        {true, _}      -> closed;
+        {false, true}  -> half_open;
+        {false, false} -> open
+    end.
+
+initial_eps(Labels, BaseTimeout) ->
+    maps:from_list([{I, #ep{label = L, cb_cur_timeout = BaseTimeout}}
+                    || {I, L} <- lists:zip(lists:seq(1, length(Labels)), Labels)]).
+
+publish_all_endpoints(#state{eps = Eps}) ->
+    maps:foreach(fun(E, Ep) -> publish_ep(E, Ep), emit_endpoint_state(Ep) end, Eps),
+    ok.
+
+%% The generations of every endpoint, as they are now: the fence of a worker this
+%% process starts.
+snap_of(#state{eps = Eps}) ->
+    maps:map(fun(_E, #ep{cb_gen = Gen}) -> Gen end, Eps).
+
+%% " [endpoint host:port]" when there is more than one endpoint, so a log line
+%% says which breaker moved; nothing with one (the lines are then as ever).
+ep_tag(E, #state{eps = Eps}) when map_size(Eps) > 1 ->
+    #{E := #ep{label = Label}} = Eps,
+    unicode:characters_to_binary(io_lib:format(" [endpoint ~ts]", [Label]));
+ep_tag(_E, _State) ->
+    "".
+
+%% The transition counter, labelled by endpoint.
+emit_circuit_state(E, StateBin, #state{eps = Eps}) ->
+    #{E := #ep{label = Label}} = Eps,
     telemetry:execute([yuzu, gw, upstream, circuit_state],
                       #{count => 1},
-                      #{state => <<"open">>}),
+                      #{state => StateBin, endpoint => Label}).
 
-    publish_breaker(open),
-    State#state{
-        cb_state      = open,
-        cb_cur_timeout = NewTimeout,
-        cb_timer      = TRef
-    }.
+%% A failure charged to an endpoint's breaker.
+emit_endpoint_failure(E, #state{eps = Eps}) ->
+    #{E := #ep{label = Label}} = Eps,
+    telemetry:execute([yuzu, gw, upstream, endpoint_failure],
+                      #{count => 1}, #{endpoint => Label}).
+
+%% The state gauge of one endpoint (0 closed, 1 open, 2 half_open).
+emit_endpoint_state(#ep{label = Label, cb_state = St}) ->
+    telemetry:execute([yuzu, gw, upstream, endpoint_state],
+                      #{state => case St of
+                                     closed    -> ?CB_CLOSED;
+                                     open      -> ?CB_OPEN;
+                                     half_open -> ?CB_HALF_OPEN
+                                 end},
+                      #{endpoint => Label}),
+    true.
 
 cancel_timer(undefined) -> ok;
 cancel_timer(TRef) -> erlang:cancel_timer(TRef).
@@ -2466,29 +3054,127 @@ peer_addr_size(_Addr) -> 0.
 drain(#state{mode = flushed} = State) ->
     State;
 drain(#state{mode = flushing, cb_state = CbState} = State) when CbState =/= closed ->
-    %% The last gasp sends whatever the breaker says: it is the only chance.
+    %% The last gasp sends whatever the AGGREGATE breaker says: it is the only chance (which
+    %% endpoints a notice may use is last_gasp_plan/1's decision).
     %% The breaker is not consulted or moved (count_flushed/2).
     Drained = drain(State#state{cb_state = closed}),
     Drained#state{cb_state = CbState};
 drain(#state{cb_state = closed} = State) ->
-    drain_unacked(drain_fresh(State));
-drain(#state{cb_state = half_open, notify_probe = undefined, notify_pids = Pids,
-             notify_pending = Pending} = State)
+    probe_idle_half_open(drain_unacked(drain_fresh(State)));
+drain(#state{cb_state = half_open, notify_probe = undefined, notify_pids = Pids} = State)
         when map_size(Pids) < ?MAX_NOTIFY_INFLIGHT ->
+    %% The probe goes to ONE half_open endpoint whose probe token is free (with one
+    %% endpoint, that endpoint: no token, as ever). None free: the probe is out
+    %% already, and nothing is sent until it is decided.
+    case probe_ticket(State) of
+        none     -> State;
+        {ok, PE, Token} -> drain_probe(PE, Token, State)
+    end;
+drain(State) ->
+    State.
+
+drain_probe(PE, Token, #state{notify_pending = Pending} = State) ->
     case yuzu_gw_notify_queue:take(Pending) of
         empty ->
             %% Nothing held: a due resend is the probe, so a breaker that
             %% half-opened with only refused notices waiting is still decided.
             case take_ready_unacked(State) of
-                {none, State1}            -> State1;
-                {Key, Event, State1} -> start_probe(Key, Event, true, State1)
+                {none, State1}        -> idle_probe(PE, Token, State1);
+                {Key, Event, State1} -> start_probe(Key, Event, true, PE, Token, State1)
             end;
         {Key, Event, Pending1} ->
-            start_probe(Key, Event, false,
+            start_probe(Key, Event, false, PE, Token,
                         mark_unacked_taken(Key, State#state{notify_pending = Pending1}))
+    end.
+
+%% The aggregate breaker is closed while any endpoint is, so the half_open clause of
+%% drain/1 never runs for a half_open endpoint beside a closed one, and every other caller
+%% avoids it: with several endpoints, give that endpoint its idle probe here (one at a
+%% time, by its token). Never during a planned stop.
+probe_idle_half_open(#state{mode = running, eps = Eps} = State) when map_size(Eps) > 1 ->
+    Candidates = [E || {E, #ep{cb_state = half_open}} <- lists:sort(maps:to_list(Eps))],
+    case Candidates =/= [] andalso first_token(Candidates, rpc_timeout() + ?PROBE_TOKEN_SLACK_MS) of
+        {ok, PE, Token} -> idle_probe(PE, Token, State);
+        _               -> State
     end;
-drain(State) ->
+probe_idle_half_open(State) ->
     State.
+
+%% Nothing is held to probe with. With several endpoints a half_open endpoint is avoided by
+%% every other caller, so on a quiet fleet nothing would ever decide it and a recovered
+%% replica would stay unused: the probe is an empty BatchHeartbeat (the server answers it and
+%% changes nothing), sent to that endpoint alone on its own worker, which reports its result
+%% to the breaker like any call. One probe at a time (it holds the endpoint's token until it
+%% answers or the token's hold passes); a failed probe reopens the endpoint, and its next
+%% half_open cycle sends another. With one endpoint there is no token and every call passes
+%% while half_open, so nothing is sent.
+idle_probe(PE, Token, #state{eps = Eps, mode = running} = State) when map_size(Eps) > 1 ->
+    case application:get_env(yuzu_gw, upstream_idle_probe, true) of
+        false -> release_probe(token_of(PE, State), Token), State;
+        _     -> start_idle_probe(PE, Token, State)
+    end;
+idle_probe(PE, Token, State) ->
+    release_probe(token_of(PE, State), Token),
+    State.
+
+start_idle_probe(PE, Token, #state{eps = Eps} = State) ->
+    Snap = snap_of(State),
+    Plan = #{avoid => [E || E <- maps:keys(Eps), E =/= PE], targets => [PE], snap => Snap,
+             probe => PE, token => Token},
+    Gen = State#state.cb_gen,
+    Timeout = rpc_timeout(),
+    spawn(fun() ->
+        {R0, Info} = do_rpc('BatchHeartbeat', #{heartbeats => [], gateway_node => <<>>},
+                            batch_heartbeat, #{}, Timeout,
+                            #{plan => Plan, failover => none}),
+        %% Whatever the server answered, it ANSWERED: a status that blames the request (the
+        %% breaker neither counts it a failure nor a success) is read as a success here, or a
+        %% half_open endpoint that answers every probe that way would be probed again at once,
+        %% for ever. A call that never reached a server (a local refusal, an encode fault) is
+        %% no answer and is not reported at all: the token expires and the tick probes again.
+        case R0 of
+            {ok, _} ->
+                gen_server:cast(?SERVER, {rpc_result, Gen, R0, Info});
+            {local_error, _} ->
+                ok;   %% no answer and no verdict: the token expires and the tick re-probes
+            {error, too_many_streams} ->
+                ok;   %% a local refusal is no verdict on the server either
+            _ ->
+                R = case is_breaker_failure(R0) of
+                        true  -> R0;
+                        false -> {ok, #{}}
+                    end,
+                gen_server:cast(?SERVER, {rpc_result, Gen, R, Info})
+        end
+    end),
+    %% Nothing else runs drain on a quiet fleet: if the worker never reports (it was killed),
+    %% this wakes the process once the probe's token has expired, and the endpoint is probed again.
+    %% The token is held for the longer of the two probe deadlines (the notification probe's
+    %% when it was taken in drain/1's half_open clause), so the tick waits for that.
+    Hold = max(Timeout, State#state.notify_probe_timeout_ms),
+    _ = erlang:send_after(Hold + ?PROBE_TOKEN_SLACK_MS + ?IDLE_PROBE_PAUSE_MS, self(), idle_probe_tick),
+    State.
+
+%% The endpoint a half_open probe is sent to, with its probe token taken: the
+%% first half_open endpoint whose token is free. With one endpoint there is no
+%% token (every call passes while half_open, as ever).
+probe_ticket(#state{eps = Eps, notify_probe_timeout_ms = Timeout}) when map_size(Eps) =:= 1 ->
+    _ = Timeout,
+    {ok, 1, 0};
+probe_ticket(#state{eps = Eps, notify_probe_timeout_ms = Timeout}) ->
+    Candidates = [E || {E, #ep{cb_state = half_open}} <- lists:sort(maps:to_list(Eps))],
+    first_token(Candidates, Timeout + ?PROBE_TOKEN_SLACK_MS).
+
+first_token([], _Hold) -> none;
+first_token([E | Rest], Hold) ->
+    case take_probe_token(E, Hold) of
+        {true, Value} -> {ok, E, Value};
+        false         -> first_token(Rest, Hold)
+    end.
+
+%% The token to give back for a probe endpoint that took none (one endpoint).
+token_of(PE, #state{eps = Eps}) when map_size(Eps) > 1 -> PE;
+token_of(_PE, _State) -> undefined.
 
 %% The closed drain of the pending store, up to the notify budget.
 drain_fresh(#state{notify_pids = Pids, notify_pending = Pending} = State) ->
@@ -2535,38 +3221,76 @@ drain_unacked(#state{notify_pids = Pids, notify_unacked_pids = UPids} = State) -
             end
     end.
 
+%% How a stream-status notice is sent: during the last gasp (Flushing) by the last-gasp plan, any
+%% other time by the usual call plan, which never probes and avoids endpoints that are not closed.
+%% A function of its own so a test can pin the call site, not only the plan it uses.
+-spec notify_call_mode(boolean(), #{pos_integer() => non_neg_integer()}) -> map().
+notify_call_mode(true, Snap) ->
+    #{plan => last_gasp_plan(Snap), failover => none};
+notify_call_mode(false, Snap) ->
+    #{probe => false, failover => none, snap => Snap}.
+
+%% The plan of a notice sent during the last gasp: avoid what avoid_set/0 avoids, so a notice
+%% is not sent to a hung server while a healthy one can carry it, and nothing when no closed
+%% endpoint has a connection (a call planned the usual way would answer circuit_open and the
+%% notice would be counted lost unsent).
+-spec last_gasp_plan(#{pos_integer() => non_neg_integer()}) -> map().
+last_gasp_plan(Snap) ->
+    Avoid = avoid_set(),
+    All = lists:sort(maps:keys(Snap)),
+    #{avoid => Avoid, targets => All -- Avoid, snap => Snap, probe => undefined}.
+
 %% One notification send on its own monitored worker. The result goes to this
 %% process before the worker exits, so it is in the mailbox ahead of the 'DOWN'
 %% that frees the slot.
-spawn_notify(Key, {AgentId, Notification} = Ev, #state{notify_pids = Pids, cb_gen = Gen} = State) ->
+spawn_notify(Key, {AgentId, Notification} = Ev, #state{notify_pids = Pids, cb_gen = Gen,
+                                                        mode = SendMode} = State) ->
+    Flushing = SendMode =:= flushing,
     Server = self(),
     Timeout = notify_rpc_timeout(State),
+    Snap = snap_of(State),
     {Pid, _MonRef} = spawn_monitor(fun() ->
-        Result = ack_result(do_rpc('NotifyStreamStatus', Notification, notify_stream, #{},
-                                   Timeout)),
+        %% Never retried (ordered pairs, fenced by stream_home_id; the gateway holds,
+        %% acknowledges and resends its own), never a probe; it avoids endpoints that
+        %% are not closed.
+        %% The last gasp (mode `flushing') is the only chance to send what is held, and a
+        %% planned call with no endpoint closed would answer circuit_open and count the notice
+        %% lost without sending it. So it avoids exactly what avoid_set/0 does: the endpoints
+        %% that are not closed while a closed endpoint with a connection exists (a notice
+        %% is not sent to a hung server while a healthy one can carry it), and NOTHING when
+        %% there is none.
+        Mode = notify_call_mode(Flushing, Snap),
+        {R, Info} = do_rpc('NotifyStreamStatus', Notification, notify_stream, #{}, Timeout, Mode),
+        Result = ack_result(R),
         log_notify_result(AgentId, Result),
-        Server ! {notify_result, self(), Result}
+        Server ! {notify_result, self(), Result, Info}
     end),
     {Pid, State#state{notify_pids = Pids#{Pid => {Key, class_of(Notification), Ev, Gen}}}}.
 
 %% The half_open probe: the head held entry (or a due resend), sent on a
 %% monitored worker like any other, but it reports its result to this process
 %% (send before exit, so the result reaches the mailbox before the 'DOWN'). The
-%% message carries the result only, never the event.
-start_probe(Key, {AgentId, Notification} = Event, IsResend,
+%% message carries the result only, never the event. It goes to endpoint PE, the
+%% one whose probe token the caller took.
+start_probe(Key, {AgentId, Notification} = Event, IsResend, PE, Token,
             #state{notify_pids = Pids, notify_unacked_pids = UPids, cb_gen = Gen,
-                   notify_probe_timeout_ms = ProbeTimeout} = State) ->
+                   notify_probe_timeout_ms = ProbeTimeout, eps = Eps} = State) ->
     Server = self(),
+    Snap = snap_of(State),
+    Plan = #{avoid => [E || E <- maps:keys(Eps), E =/= PE], targets => [PE], snap => Snap,
+             probe => case map_size(Eps) of 1 -> undefined; _ -> PE end, token => Token},
     {Pid, MonRef} = spawn_monitor(fun() ->
-        Result = ack_result(do_rpc('NotifyStreamStatus', Notification, notify_stream)),
+        {R, Info} = do_rpc('NotifyStreamStatus', Notification, notify_stream, #{},
+                           ?DEFAULT_RPC_TIMEOUT_MS, #{plan => Plan, failover => none}),
+        Result = ack_result(R),
         case Result of
             {local_error, _} ->
-                %% Logged once, by resolve_probe/3, when it evicts the event.
+                %% Logged once, by resolve_probe/4, when it evicts the event.
                 ok;
             _ ->
                 log_notify_result(AgentId, Result)
         end,
-        Server ! {notify_probe_result, self(), Gen, Result}
+        Server ! {notify_probe_result, self(), Gen, Result, Info}
     end),
     %% The gateway's own deadline for the probe (the client's bounds are
     %% library defaults an endpoint setting can remove): resolved or
@@ -2579,7 +3303,16 @@ start_probe(Key, {AgentId, Notification} = Event, IsResend,
     State#state{notify_pids = Pids#{Pid => {Key, class_of(Notification), Event, Gen}},
                 notify_unacked_pids = UPids1,
                 notify_probe = #{pid => Pid, mref => MonRef, timer => Timer,
-                                 gen => Gen, key => Key, event => Event}}.
+                                 gen => Gen, key => Key, event => Event,
+                                 ep => PE, snap => Snap, token => Token}}.
+
+%% What a probe that ended without a result is charged with: the endpoint it was
+%% sent to, under the generations it was fenced with.
+probe_info(#{ep := E, snap := Snap} = Probe) ->
+    #{ep => E, targets => [E], snap => Snap, probe => E, avoid => [],
+      token => maps:get(token, Probe, 0)};
+probe_info(_Probe) ->
+    undefined.
 
 %% The warning a failed notification worker logs (a refusal is logged by this
 %% process, rate limited, see settle_unacked/5).
@@ -2611,8 +3344,9 @@ log_notify_result(AgentId, Result) ->
 %% not touched, and on_success/on_failure have no clause for an open breaker. A
 %% refusal does not move it either (record_result/2): the breaker stays
 %% half_open, and the next held entry (or due resend) is probed at once.
--spec resolve_probe(non_neg_integer(), notify_result(), #state{}) -> #state{}.
-resolve_probe(_Gen, {local_error, {Class, Why}},
+-spec resolve_probe(non_neg_integer(), notify_result(), rpc_info() | undefined, #state{}) ->
+          #state{}.
+resolve_probe(_Gen, {local_error, {Class, Why}}, Info,
               #state{notify_probe = #{pid := Pid, mref := MonRef, timer := Timer,
                                       key := Key, event := {AgentId, Notification}},
                      notify_pids = Pids} = State) ->
@@ -2626,9 +3360,10 @@ resolve_probe(_Gen, {local_error, {Class, Why}},
     logger:warning("Evicted held stream status notification for ~s: it cannot be "
                    "encoded (~p:~p); the circuit breaker is not affected",
                    [yuzu_gw_env:log_text(AgentId), Class, Why]),
+    release_probe_of(Info),
     retire_probe_event(Pid, Key, lost, State#state{notify_probe = undefined,
                                                     notify_pids = maps:remove(Pid, Pids)});
-resolve_probe(_Gen, {error, {Status, _Message}},
+resolve_probe(_Gen, {error, {Status, _Message}}, Info,
               #state{notify_probe = #{pid := Pid, mref := MonRef, timer := Timer,
                                       key := Key, event := {_AgentId, Notification}},
                      notify_pids = Pids} = State) when ?IS_REQUEST_FAULT(Status) ->
@@ -2639,9 +3374,10 @@ resolve_probe(_Gen, {error, {Status, _Message}},
     %% breaker is left as it is, as for a local encode exception.
     retire_probe(MonRef, Timer),
     emit_notify_lost(class_of(Notification), rejected, 1),
+    release_probe_of(Info),
     retire_probe_event(Pid, Key, lost, State#state{notify_probe = undefined,
                                                     notify_pids = maps:remove(Pid, Pids)});
-resolve_probe(Gen, Result,
+resolve_probe(Gen, Result, Info,
               #state{notify_probe = #{pid := Pid, mref := MonRef, timer := Timer,
                                       key := Key, event := Event},
                      notify_pids = Pids} = State) ->
@@ -2668,11 +3404,21 @@ resolve_probe(Gen, Result,
                         State1#state{notify_pending = Q}
                 end
         end,
-    #state{cb_state = CbState, cb_gen = CbGen} = State2,
-    case CbState =:= half_open andalso Gen =:= CbGen of
-        true  -> record_result(Result, State2);
-        false -> State2
+    case Info of
+        undefined ->
+            #state{cb_state = CbState, cb_gen = CbGen} = State2,
+            case CbState =:= half_open andalso Gen =:= CbGen of
+                true  -> record_result(Result, State2);
+                false -> State2
+            end;
+        _ ->
+            %% Only an endpoint that is still half_open under the generation the
+            %% probe was fenced with: a result after a call-path RPC closed or
+            %% reopened it, or after it went half_open again, is stale.
+            charge_info(Result, Info, half_open, State2)
     end.
+
+release_probe_of(Info) -> release_info(Info).
 
 %% A retired probe's event: its resend slot and retry-set entry go too.
 retire_probe_event(Pid, Key, Outcome, State) ->
@@ -3658,51 +4404,185 @@ rpc_types('ProxyInventory')     -> {'yuzu.agent.v1.InventoryReport',
                                     'yuzu.agent.v1.InventoryAck'};
 rpc_types('NotifyStreamStatus') -> {'yuzu.gateway.v1.StreamStatusNotification',
                                     'yuzu.gateway.v1.StreamStatusAck'};
+rpc_types('BatchHeartbeat')     -> {'yuzu.gateway.v1.BatchHeartbeatRequest',
+                                    'yuzu.gateway.v1.BatchHeartbeatResponse'};
 rpc_types('ForwardGuardianMessage') -> {'yuzu.gateway.v1.ForwardGuardianRequest',
                                         'yuzu.gateway.v1.ForwardGuardianAck'}.
 
--spec do_rpc(atom(), map(), atom()) -> rpc_result().
-do_rpc(Method, Request, Tag) ->
-    do_rpc(Method, Request, Tag, #{}).
+%% @doc Like do_rpc/6 for the registration-replay path (HA WS-4 4.1): attaches the
+%% agent's EXISTING session id as the `x-yuzu-session-id' request header, through
+%% the client's metadata argument (yuzu_grpc_client:unary/5). Undefined/empty
+%% SessionId (the register_agent/5 back-compat path) sends the request with no
+%% such header, same as before this change. A replay is idempotent, so it fails
+%% over once to another closed endpoint (#5648).
+do_rpc_replay(Method, Request, Tag, SessionId, Snap) ->
+    Metadata = case SessionId of
+                   Id when is_binary(Id), Id =/= <<>> -> #{<<"x-yuzu-session-id">> => Id};
+                   _                                  -> #{}
+               end,
+    Until = erlang:monotonic_time(millisecond) + 2 * ?DEFAULT_RPC_TIMEOUT_MS,
+    do_rpc(Method, Request, Tag, Metadata, ?DEFAULT_RPC_TIMEOUT_MS,
+           #{probe => true, failover => {until, Until}, snap => Snap}).
 
--spec do_rpc(atom(), map(), atom(), map()) -> rpc_result().
-do_rpc(Method, Request, Tag, Metadata) ->
-    do_rpc(Method, Request, Tag, Metadata, ?DEFAULT_RPC_TIMEOUT_MS).
+%% @doc One upstream call, planned against the endpoint breakers (#5648). Mode:
+%%   probe     true: the call may take a half_open endpoint's probe token (a caller
+%%             that reports its result to the breaker); false: it never does
+%%   failover  `{until, Deadline}': a failure that counts against the breaker is
+%%             tried once more on another endpoint whose breaker is closed, if
+%%             that leaves MIN_USEFUL_MS before Deadline (monotonic ms); `none'
+%%   snap      the endpoint generations to fence with (a worker this process
+%%             started passes the ones it read from its own record); default: read
+%%             now from the endpoint cell
+%%   plan      a plan made by the caller (the half_open notification probe)
+%% Answers {Result, Info}: the result as rpc_result(), and what the call knows of
+%% its endpoints (rpc_info()). `{error, circuit_open}' with ep `skip' means no call
+%% was made (no endpoint may be used).
+-spec do_rpc(atom(), map(), atom(), map(), pos_integer(), map()) -> {rpc_result(), rpc_info()}.
+do_rpc(Method, Request, Tag, Metadata, Timeout, Mode) ->
+    case plan_for(Mode, Timeout) of
+        circuit_open ->
+            {{error, circuit_open}, #{ep => skip, targets => [], snap => #{}, probe => undefined,
+                                      token => 0}};
+        Plan ->
+            Out = do_rpc_planned(Method, Request, Tag, Metadata, Timeout, Plan),
+            failover(Method, Request, Tag, Metadata, Timeout, Mode, Out)
+    end.
 
-%% @doc Like do_rpc/3 but for the registration-replay path (HA WS-4 4.1):
-%% attaches the agent's EXISTING session id as the `x-yuzu-session-id' request
-%% header, through the client's metadata argument (yuzu_grpc_client:unary/5).
-%% Undefined/empty SessionId (the register_agent/5 back-compat path) sends the
-%% request with no such header, same as before this change.
-do_rpc_replay(Method, Request, Tag, SessionId) when is_binary(SessionId), SessionId =/= <<>> ->
-    do_rpc(Method, Request, Tag, #{<<"x-yuzu-session-id">> => SessionId});
-do_rpc_replay(Method, Request, Tag, _SessionId) ->
-    do_rpc(Method, Request, Tag, #{}).
+plan_for(#{plan := Plan}, _Timeout) ->
+    Plan;
+plan_for(Mode, Timeout) ->
+    %% A live call (no failover) may take a half_open endpoint's probe only when no
+    %% endpoint is closed: while one is, only an idempotent call, which fails over
+    %% when the probe fails, spends its attempt on a possibly hung endpoint.
+    Probe = case {maps:get(probe, Mode, false), maps:get(failover, Mode, none)} of
+                {true, none} -> any_if_none_closed;
+                {true, _}    -> true;
+                {false, _}   -> false
+            end,
+    case call_plan(Probe, Timeout) of
+        circuit_open -> circuit_open;
+        Plan         -> case Mode of
+                            #{snap := Snap} -> Plan#{snap := Snap};
+                            _               -> Plan
+                        end
+    end.
+
+%% Which endpoints a call may use, from the published endpoint breakers. With one
+%% endpoint (or none published) it is always that endpoint: the proxy gate has
+%% decided already, and every call passes while half_open, as ever. With several: the
+%% endpoints whose breaker is closed are the targets and the others are avoided,
+%% except that a caller allowed to probe takes the probe token of one half_open
+%% endpoint and is sent to that endpoint alone. No endpoint may be used:
+%% `circuit_open'.
+call_plan(Probe, Timeout) ->
+    case ep_view() of
+        {N, Eps} when N > 1 ->
+            Snap = maps:from_list([{E, Gen} || {E, _, Gen} <- Eps]),
+            All = [E || {E, _, _} <- Eps],
+            Closed = [E || {E, closed, _} <- Eps],
+            Half = [E || {E, half_open, _} <- Eps],
+            MayProbe = Probe =:= true orelse (Probe =:= any_if_none_closed andalso Closed =:= []),
+            case MayProbe andalso first_token(Half, Timeout + ?PROBE_TOKEN_SLACK_MS) of
+                {ok, PE, Token} ->
+                    #{avoid => All -- [PE], targets => [PE], snap => Snap, probe => PE,
+                      token => Token};
+                _ when Closed =:= [] ->
+                    circuit_open;
+                _ ->
+                    #{avoid => All -- Closed, targets => Closed, snap => Snap, probe => undefined}
+            end;
+        {_, Eps} ->
+            #{avoid => [], targets => [1],
+              snap => maps:from_list([{E, Gen} || {E, _, Gen} <- Eps]), probe => undefined};
+        undefined ->
+            #{avoid => [], targets => [1], snap => #{}, probe => undefined}
+    end.
+
+%% One failover (see do_rpc/6): after a failure that counts against the breaker,
+%% the call is made once more on another closed endpoint, if time is left. The
+%% failed attempt is handed to the breaker before the retry is made.
+failover(Method, Request, Tag, Metadata, Timeout, #{failover := {until, Deadline}} = Mode,
+         {Result, Info} = Out) ->
+    case is_breaker_failure(Result) andalso failover_endpoint(Info) of
+        {ok, Target, All, Snap} ->
+            Left = Deadline - erlang:monotonic_time(millisecond),
+            case Left >= ?MIN_USEFUL_MS of
+                true ->
+                    %% The failed attempt is charged NOW, not with the retry's result:
+                    %% a probe token it holds is released at once, and the endpoint's
+                    %% breaker does not wait a whole retry to hear of it.
+                    gen_server:cast(?SERVER, {rpc_result, 0, Result, Info}),
+                    Plan = #{avoid => All -- [Target], targets => [Target],
+                             snap => maps:get(snap, Mode, Snap), probe => undefined},
+                    do_rpc_planned(Method, Request, Tag, Metadata, min(Timeout, Left), Plan);
+                false ->
+                    Out
+            end;
+        _ ->
+            Out
+    end;
+failover(_Method, _Request, _Tag, _Metadata, _Timeout, _Mode, Out) ->
+    Out.
+
+%% Another endpoint whose breaker is closed (never half_open), other than the ones
+%% the failed attempt was charged to.
+failover_endpoint(Info) ->
+    case ep_view() of
+        {N, Eps} when N > 1 ->
+            Charged = case maps:get(ep, Info) of
+                          none -> maps:get(targets, Info);
+                          E    -> [E]
+                      end,
+            case [E || {E, closed, _} <- Eps, not lists:member(E, Charged)] of
+                [Target | _] ->
+                    {ok, Target, [E || {E, _, _} <- Eps],
+                     maps:from_list([{E, Gen} || {E, _, Gen} <- Eps])};
+                [] ->
+                    false
+            end;
+        _ ->
+            false
+    end.
 
 %% Timeout is the whole call in ms (the client also sends it upstream as
 %% grpc-timeout, so the server can stop working on a call nobody waits for).
--spec do_rpc(atom(), map(), atom(), map(), pos_integer()) -> rpc_result().
-do_rpc(Method, Request, Tag, Metadata, Timeout) ->
+do_rpc_planned(Method, Request, Tag, Metadata, Timeout, Plan) ->
     {InputType, OutputType} = rpc_types(Method),
     Def = #{marshal   => fun(Msg) -> encode_request(Msg, InputType) end,
             unmarshal => fun(Bin) -> gateway_pb:decode_msg(Bin, OutputType) end},
     Path = <<"/yuzu.gateway.v1.GatewayUpstream/", (atom_to_binary(Method, utf8))/binary>>,
     StartTime = erlang:monotonic_time(millisecond),
-    Result = try yuzu_grpc_client:unary(Metadata, Path, Request, Def,
-                                        #{channel => default_channel, timeout => Timeout,
-                                          report_conn => true})
-             catch
-                 %% The stacktrace is dropped on purpose: a frame prints its
-                 %% argument list (the request, with its credentials) in the
-                 %% crash report if this exception reaches the gen_server.
-                 %% Only the class and the redacted reason are kept.
-                 error:{?LOCAL_ENCODE_FAILED, Class, Why} ->
-                     %% Raised by encode_request/2 below, with the reason already
-                     %% redacted: the request never left this process.
-                     {rpc_exception, local, Class, Why};
-                 Class:Why ->
-                     {rpc_exception, remote, Class, redact_why(Why)}
-             end,
+    Raw = try yuzu_grpc_client:unary(Metadata, Path, Request, Def,
+                                     #{channel => ?UPSTREAM_CHANNEL, timeout => Timeout,
+                                       report_conn => true, report_endpoint => true,
+                                       avoid => maps:get(avoid, Plan, [])})
+          catch
+              %% The stacktrace is dropped on purpose: a frame prints its
+              %% argument list (the request, with its credentials) in the
+              %% crash report if this exception reaches the gen_server.
+              %% Only the class and the redacted reason are kept.
+              error:{?LOCAL_ENCODE_FAILED, Class, Why} ->
+                  %% Raised by encode_request/2 below, with the reason already
+                  %% redacted: the request never left this process.
+                  {rpc_exception, local, Class, Why};
+              Class:Why ->
+                  {rpc_exception, remote, Class, redact_why(Why)}
+          end,
+    %% The endpoint the client answers with on every result shape; a result
+    %% without one (an old-shape mock) is endpoint 1. An exception out of the client
+    %% names none, so it is charged to every endpoint the call was allowed to use (the
+    %% attempted endpoint is not known to this process once the client has raised).
+    {Ep, Result} = case Raw of
+                       {endpoint, E, R}       -> {E, R};
+                       {rpc_exception, _, _, _} -> {none, Raw};
+                       Other                  -> {1, Other}
+                   end,
+    Info = #{ep => Ep, targets => maps:get(targets, Plan), snap => maps:get(snap, Plan),
+             probe => maps:get(probe, Plan), avoid => maps:get(avoid, Plan, []),
+             token => maps:get(token, Plan, 0)},
+    {classify_rpc(Method, Tag, Result, StartTime), Info}.
+
+classify_rpc(Method, Tag, Result, StartTime) ->
     Duration = erlang:monotonic_time(millisecond) - StartTime,
     case Result of
         {rpc_exception, Origin, Class1, Why1} ->

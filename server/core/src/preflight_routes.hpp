@@ -61,8 +61,10 @@ namespace yuzu::server {
 /// PURE: the config section (scope + per-check params/thresholds + Run) and an
 /// empty results container. `groups` = (id, name) for the scope dropdown.
 /// `recent` = (run_id, label) of the viewer's recent runs for the saved-runs rail.
+/// `groups_unreadable` = the group list could not be read: the dropdown says so.
 std::string render_auto_config(const std::vector<std::pair<std::string, std::string>>& groups,
-                               const std::vector<std::pair<std::string, std::string>>& recent);
+                               const std::vector<std::pair<std::string, std::string>>& recent,
+                               bool groups_unreadable = false);
 
 /// PURE: the saved-runs rail as its own swap target (#auto-rail) — a clickable
 /// button per run + a confirm-guarded delete (hx-confirm, CSP-safe). The delete
@@ -110,8 +112,12 @@ public:
     using PermFn = std::function<bool(const httplib::Request&, httplib::Response&,
                                       const std::string& securable_type, const std::string& operation)>;
     using DevicesFn = std::function<std::vector<DeviceRow>(const std::string& username)>;
-    using GroupsFn = std::function<std::vector<std::pair<std::string, std::string>>()>;
-    using GroupMembersFn = std::function<std::vector<std::string>(const std::string& group_id)>;
+    /// `nullopt` = the read failed (a degraded store), never "no groups".
+    using GroupsFn =
+        std::function<std::optional<std::vector<std::pair<std::string, std::string>>>()>;
+    /// `nullopt` = the read failed: the run is refused, never resolved to an empty cohort.
+    using GroupMembersFn =
+        std::function<std::optional<std::vector<std::string>>(const std::string& group_id)>;
     /// 6-param shared command_dispatch_fn — execution_id carried so responses
     /// correlate via query_by_execution (the runner reuses the SAME ids).
     using DispatchFn = std::function<yuzu::server::ConfinedDispatchOutcome(

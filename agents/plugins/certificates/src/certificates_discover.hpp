@@ -45,6 +45,8 @@
 // reported a gap never ends `complete`.
 #pragma once
 
+#include <binary_header_macho.hpp>
+#include <binary_header_pe.hpp>
 #include <cert_filter.hpp>
 #include <cert_object.hpp>
 #include <cert_rows.hpp>
@@ -69,6 +71,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <expected>
 #include <functional>
 #include <optional>
 #include <set>
@@ -86,12 +89,12 @@ namespace st = ::yuzu::shared::sealed_token;
 
 // ---- vocabulary ----
 
-inline constexpr std::array<std::string_view, 6> kSourceKinds = {"machine", "user",       "service",
-                                                                 "policy",  "enterprise", "trust"};
+inline constexpr std::array<std::string_view, 7> kSourceKinds = {"machine", "user",  "service", "policy",
+                                                                 "enterprise", "trust", "firmware"};
 
 /// The one source kind of `scan` (certificates_scan.hpp): a root holds files of mixed formats, the format is the
 /// property `container.format`. `source_kinds` is a closed vocabulary per action: `discover` refuses `file` and
-/// `scan` refuses the six above (both answer `bad_source_kinds`), so neither silently reads nothing.
+/// `scan` refuses the seven above (both answer `bad_source_kinds`), so neither silently reads nothing.
 inline constexpr std::array<std::string_view, 1> kScanSourceKinds = {"file"};
 
 /// The states of a coverage row, and every reason a shell may give one. Closed: a token not in these tables
@@ -247,7 +250,7 @@ namespace detail {
 } // namespace detail
 
 /// Reads and validates the parameters. `get(name)` returns the parameter's text, empty when it is absent.
-/// `vocabulary` is the action's `source_kinds` vocabulary (discover's six by default, `kScanSourceKinds` for scan).
+/// `vocabulary` is the action's `source_kinds` vocabulary (discover's seven by default, `kScanSourceKinds` for scan).
 [[nodiscard]] inline Request parse_request(const ParamFn& get, std::span<const std::string_view> vocabulary = kSourceKinds) {
     Request r;
     r.cursor = get("cursor");
@@ -551,6 +554,7 @@ inline void add_time_prop(sc::Occurrence& occ, const char* key, const std::optio
 namespace fsw = ::yuzu::shared::fs_walk;
 namespace fsr = ::yuzu::shared::file_search;
 namespace rd = ::yuzu::shared::fs_read;
+namespace bh = ::yuzu::shared::binary_header;
 
 inline constexpr std::uint64_t kFileWindowBytes = 16u * 1024 * 1024;
 inline constexpr std::size_t kFileChunkBytes = 1024 * 1024;
@@ -620,6 +624,17 @@ struct WipeBytesOnExit {
     ~WipeBytesOnExit() { OPENSSL_cleanse(buffer.data(), buffer.size()); }
 };
 
+/// The same for the decoded body of every block of a PEM scan (a certification request's body can hold a challenge
+/// password): wiped when the scan is done with, whichever way the loop over its blocks leaves it.
+struct WipePemBodiesOnExit {
+    sc::PemScan& scan;
+    ~WipePemBodiesOnExit() {
+        for (sc::PemBlock& block : scan.blocks)
+            if (block.der)
+                OPENSSL_cleanse(block.der->data(), block.der->size());
+    }
+};
+
 /// Parses `bytes` and wipes them, whatever the file held and however the parser ends (a throw included): the buffer a
 /// read returned does not outlive the parse, whether it held a key file, a key block among certificates or only
 /// certificates. Freed and not wiped: the chunk copies the reader makes while it reads, and what it had assembled when
@@ -669,6 +684,58 @@ enum class Admit {
     unsupported, ///< a format recognised by name and never read: one `unsupported|format_unsupported` gap
 };
 
+/// An executable image that carries a code signature: the files whose signature is read by range (FileRoot::parse_signature).
+enum class BinaryFormat : std::uint8_t {
+    none,  ///< neither
+    pe,    ///< a Windows image: `MZ`, e_lfanew, `PE\0\0`
+    macho, ///< a thin or universal Mach-O image
+};
+
+/// Which image the first bytes of a file are, by magic alone; nothing is parsed. THE one classification: the reader
+/// (file_reader) and the scan's sniff (certificates_scan.hpp sniff_magic) both ask it, so they cannot disagree. A PE
+/// needs its `PE\0\0` signature inside `head` (kSniffBytes), so a stub that names no PE header is not one. A universal
+/// Mach-O shares its four magic bytes with a Java class file, which the next word tells apart: a count of 1 to 44
+/// architectures (binary_header_macho.hpp refuses the same range).
+[[nodiscard]] inline BinaryFormat binary_format_of(std::string_view head) noexcept {
+    const auto u32_at = [&](std::size_t off, bool big) -> std::optional<std::uint32_t> {
+        if (off > head.size() || head.size() - off < 4)
+            return std::nullopt;
+        std::uint32_t v = 0;
+        for (std::size_t i = 0; i < 4; ++i) {
+            const auto b = static_cast<std::uint32_t>(static_cast<unsigned char>(head[off + i]));
+            v |= b << (8 * (big ? 3 - i : i));
+        }
+        return v;
+    };
+    if (head.size() >= 2 && head[0] == 'M' && head[1] == 'Z') {
+        const auto lfanew = u32_at(0x3C, false);
+        if (lfanew && *lfanew <= head.size() && head.size() - *lfanew >= 4 &&
+            head.substr(*lfanew, 4) == std::string_view("PE\0\0", 4))
+            return BinaryFormat::pe;
+        return BinaryFormat::none;
+    }
+    const auto magic = u32_at(0, true);
+    if (!magic)
+        return BinaryFormat::none;
+    switch (*magic) {
+    case 0xFEEDFACEu: // MH_MAGIC
+    case 0xFEEDFACFu: // MH_MAGIC_64
+    case 0xCEFAEDFEu: // MH_CIGAM
+    case 0xCFFAEDFEu: return BinaryFormat::macho; // MH_CIGAM_64
+    case 0xCAFEBABEu: // FAT_MAGIC
+    case 0xCAFEBABFu: { // FAT_MAGIC_64
+        const auto archs = u32_at(4, true);
+        return archs && *archs >= 1 && *archs < 45 ? BinaryFormat::macho : BinaryFormat::none;
+    }
+    default: return BinaryFormat::none;
+    }
+}
+
+/// The certificates one signature blob of an image carries, in the form of a file parse. `blob` is the bytes of ONE range;
+/// the reader wipes them (a guard declared with the buffer), so the parser keeps nothing. Offsets of the objects it
+/// returns are relative to the blob: the reader adds the blob's place in the file.
+using SignatureParser = std::function<ParsedFile(const std::string& name, BinaryFormat format, std::string& blob)>;
+
 /// What a root reads in a per-user key directory (`.ssh`, `.gnupg`) that it meets below itself: the file names it opens, how
 /// it parses them, and which file's presence says a key is associated with an object. Such a file is opened by NAME only
 /// (never by the root's own candidate rule and never sniffed) and is parsed only when the stamp of the read that delivered
@@ -691,6 +758,12 @@ struct FileRoot {
     /// Decides an Admit::sniff file from its first bytes. The sniff bytes are wiped and never reach the parser: a
     /// hit is read again from offset 0 through the same path as Admit::read, so every parse rests on one read.
     std::function<bool(std::string_view)> sniff_hit{};
+    /// Reads the code signature of a PE or Mach-O image. Set: an Admit::sniff file whose first kSniffBytes
+    /// binary_format_of classifies as an image is never read whole and never reaches `sniff_hit`; its headers and each
+    /// signature region the locators name are read by range (RangeReader), each region twice and compared, and every
+    /// region's bytes go to this parser. An image with no signature, or an ad hoc one, yields nothing and no gap. Empty:
+    /// such a file is not read at all.
+    SignatureParser parse_signature{};
     /// Bytes assembled from more than one chunk call are read a second time and their digests compared (#9364):
     /// every chunk call opens the file again by path, so only the bytes of one call rest on a single handle.
     /// Keyed on how the bytes were assembled, never on size. Off for discover, whose behaviour is unchanged.
@@ -845,6 +918,134 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
         v.push_back(std::move(s));
 }
 
+/// Why a ranged read of an image ended before it was whole; `none`: every read answered.
+enum class RangeStop : std::uint8_t { none, stopped, deadline, budget, changed, failed };
+
+/// The reads of ONE image: its headers (through the locators) and each signature region, all through ONE running budget.
+/// The locators take their binary_header::ReadBudget by value and spend a copy each, so a budget handed to each would be
+/// spent again by the next; this reader counts every byte and every call of the locate and of both reads of every region
+/// against kFileWindowBytes and one call count, and answers nothing once any read ended short (the first end is kept). Every
+/// chunk must carry `stamp`, the stamp the sniff read: a file that moved is `changed`, never torn bytes. Per read it asks the
+/// stop hook, then the clock, then the budget, as read_bounded does.
+class RangeReader {
+public:
+    RangeReader(const FileLeg& leg, const std::string& path, const rd::FileStamp& stamp,
+                std::chrono::steady_clock::time_point deadline)
+        : leg_(leg), path_(path), stamp_(stamp), deadline_(deadline) {}
+    RangeReader(const RangeReader&) = delete; // a copy would carry its own counters and fork the budget
+    RangeReader& operator=(const RangeReader&) = delete;
+
+    /// Reads `len` bytes at `offset` into `out` (declared by the caller with its wipe guard): fewer only at the end of the
+    /// file (the contract of binary_header::ReadAt). False: the read ended short, `out` is empty and stop() says how.
+    [[nodiscard]] bool read_into(std::uint64_t offset, std::size_t len, std::string& out) {
+        if (stop_ != RangeStop::none)
+            return false;
+        if (len > left_ || calls_ >= kMaxCalls) {
+            stop_ = RangeStop::budget;
+            return false;
+        }
+        ++calls_;
+        left_ -= len;
+        rd::ReadBudget b;
+        b.max_bytes = len;
+        b.chunk_bytes = kFileChunkBytes;
+        b.deadline = deadline_;
+        rd::ReadResult r = rd::read_bounded(
+            [&](std::uint64_t off, std::size_t n) { return leg_.read_chunk(path_, off, n); }, offset, b, leg_.now, leg_.stop,
+            stamp_);
+        const WipeOnExit wipe{r.bytes}; // what is not handed on is wiped here
+        switch (r.stop) {
+        case rd::ReadStop::complete: // the file ended inside the range: the locator reads a short answer as truncated
+        case rd::ReadStop::budget_bytes: out = std::move(r.bytes); return true; // exactly `len` bytes
+        case rd::ReadStop::stopped: stop_ = RangeStop::stopped; break;
+        case rd::ReadStop::budget_time: stop_ = RangeStop::deadline; break;
+        case rd::ReadStop::failed:
+            stop_ = r.status == rd::ReadStatus::changed ? RangeStop::changed : RangeStop::failed;
+            status_ = r.status;
+            break;
+        }
+        return false;
+    }
+
+    /// The same as binary_header::ReadAt wants it: the bytes, or nullopt when the read ended short. The headers the locators
+    /// read are public file structure, so these bytes are not wiped; a signature region is read with read_into.
+    [[nodiscard]] std::optional<std::string> read(std::uint64_t offset, std::size_t len) {
+        std::string bytes;
+        if (!read_into(offset, len, bytes))
+            return std::nullopt;
+        return bytes;
+    }
+
+    [[nodiscard]] RangeStop stop() const noexcept { return stop_; }
+    [[nodiscard]] rd::ReadStatus status() const noexcept { return status_; }
+
+private:
+    /// The most calls one image's reads make, the default of binary_header::ReadBudget::max_reads.
+    static constexpr std::size_t kMaxCalls = 4096;
+    const FileLeg& leg_;
+    const std::string& path_;
+    rd::FileStamp stamp_;
+    std::chrono::steady_clock::time_point deadline_;
+    std::uint64_t left_ = kFileWindowBytes;
+    std::size_t calls_ = 0;
+    RangeStop stop_ = RangeStop::none;
+    rd::ReadStatus status_ = rd::ReadStatus::ok;
+};
+
+/// What a ranged read that the action's stop did not cut and that ended short is, as a coverage status: the file's own
+/// clock (`deadline_exceeded`), the running budget (`walk_budget`), a read that failed (its read gap), and a file that
+/// vanished or moved after the sniff (`store_changed_during_read`). A stop request is no gap: the reader retries the file
+/// (file_reader, `cut`), so a caller asks `r.stop() == RangeStop::stopped` before this.
+[[nodiscard]] inline SourceStatus range_gap(const RangeReader& r) {
+    switch (r.stop()) {
+    case RangeStop::budget: return {"partial", "walk_budget"};
+    case RangeStop::deadline: return {"partial", "deadline_exceeded"};
+    case RangeStop::failed:
+        if (const auto gap = read_gap(r.status()))
+            return *gap;
+        break;
+    case RangeStop::stopped:
+    case RangeStop::changed:
+    case RangeStop::none: break;
+    }
+    return {"partial", "store_changed_during_read"};
+}
+
+/// One signature region of an image, as a file range.
+struct SignatureRange {
+    std::uint64_t offset = 0;
+    std::uint64_t size = 0;
+};
+
+/// The signature regions of an image and what its locator did not give: a PE certificate-table entry of another type
+/// (stepped over, not read) and PKCS#7 entries past the locator's bound (not listed). Both make the file partial.
+struct Located {
+    std::vector<SignatureRange> ranges;
+    bool other_type = false;
+    bool more = false;
+};
+
+/// The signature regions of an image, read through `src` by the locator of its format.
+[[nodiscard]] inline std::expected<Located, bh::ParseError> locate_signatures(BinaryFormat format, const bh::Source& src) {
+    Located out;
+    if (format == BinaryFormat::pe) {
+        const auto found = bh::locate_pe_signatures(src);
+        if (!found)
+            return std::unexpected(found.error());
+        for (const bh::PeSignature& sig : found->entries)
+            out.ranges.push_back({sig.offset, sig.size});
+        out.other_type = found->other_type;
+        out.more = found->more;
+    } else {
+        const auto found = bh::locate_macho_signatures(src);
+        if (!found)
+            return std::unexpected(found.error());
+        for (const bh::MachoSignature& sig : *found)
+            out.ranges.push_back({sig.offset, sig.size});
+    }
+    return out;
+}
+
 } // namespace detail
 
 /// The reader of a walk source over `root`.
@@ -938,6 +1139,85 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             }
             return emit_gap(path, {"partial", "deadline_exceeded"});
         };
+        // The signature of ONE image the sniff classified as PE or Mach-O (ADR-3010 D10f): its headers and each signature
+        // region are read by range, never the whole file, all through one running budget (detail::RangeReader). Each
+        // region is read twice and compared before anything is parsed; every chunk carries the sniff's stamp. A read that
+        // ended short (a header read made through the locator's Source, the first or the second read of a region) is
+        // classified by ended_short BEFORE the locator's own error or any compare is looked at, and the file ends with
+        // that alone: nothing read so far is parsed or reported. The action's stop is the existing `cut(path)` and
+        // nowhere else: no gap, the cursor does not pass the file, the next slice reads it again from the same position.
+        // An image with no signature or an ad hoc one has no region, so it yields nothing and no gap. A certificate table
+        // with an entry of another type than PKCS#7 is partial|format_unsupported, and one with more PKCS#7 entries than the
+        // locator lists is partial|walk_budget with the listed ones read. The objects of every region together are at most
+        // kMaxCertsPerContainer: the one that would pass it ends the file's read as partial|walk_budget. True: the walk
+        // stops at this file.
+        const auto read_signatures = [&](const std::string& name, const std::string& path, BinaryFormat format,
+                                         const rd::FileStamp& stamp) -> bool {
+            detail::RangeReader ranges(leg, path, stamp, leg.now() + kFileReadDeadline);
+            const auto ended_short = [&]() -> bool {
+                if (ranges.stop() == detail::RangeStop::stopped)
+                    return cut(path);
+                return emit_gap(path, detail::range_gap(ranges));
+            };
+            const bh::Source src{[&](std::uint64_t off, std::size_t n) { return ranges.read(off, n); }, stamp.size};
+            const auto located = detail::locate_signatures(format, src);
+            if (ranges.stop() != detail::RangeStop::none) // a read that ended short is that, whatever the locator made of it
+                return ended_short();
+            if (!located) {
+                switch (located.error()) {
+                case bh::ParseError::not_this_format: return false; // a magic that is no image: not a signed file
+                case bh::ParseError::limit_exceeded: return emit_gap(path, {"partial", "walk_budget"});
+                default: return emit_gap(path, {"partial", "unreadable_file"});
+                }
+            }
+            Found f;
+            f.path = path;
+            f.stamp = stamp;
+            // what the locator left out is a gap before any blob is read: the file is partial whatever the blobs hold
+            if (located->other_type) // a certificate-table entry that is no PKCS#7 SignedData is not read
+                detail::push_unique(f.parsed.gaps, {"partial", "format_unsupported"});
+            if (located->more) // PKCS#7 entries past the locator's bound are not listed
+                detail::push_unique(f.parsed.gaps, {"partial", "walk_budget"});
+            for (const detail::SignatureRange& range : located->ranges) {
+                if (range.size == 0)
+                    continue;
+                if (range.size > sc::kMaxObjectBytes) { // never read: the blob is over what one object may be
+                    detail::push_unique(f.parsed.gaps, {"partial", "over_object_bound"});
+                    continue;
+                }
+                if (f.parsed.objects.size() >= kMaxCertsPerContainer) { // the bound is the file's, not each blob's
+                    detail::push_unique(f.parsed.gaps, {"partial", "walk_budget"});
+                    break; // no further region is read
+                }
+                const auto len = static_cast<std::size_t>(range.size);
+                // the first read is classified before the second, the second before any compare
+                std::string first;
+                const WipeOnExit wipe_first{first};
+                if (!ranges.read_into(range.offset, len, first))
+                    return ended_short();
+                std::string second;
+                const WipeOnExit wipe_second{second};
+                if (!ranges.read_into(range.offset, len, second))
+                    return ended_short();
+                if (first != second) // both buffers are in memory: compared as they are
+                    return emit_gap(path, {"partial", "store_changed_during_read"});
+                ParsedFile parsed = root.parse_signature(name, format, first);
+                for (FileObject& o : parsed.objects) {
+                    if (f.parsed.objects.size() >= kMaxCertsPerContainer) {
+                        detail::push_unique(f.parsed.gaps, {"partial", "walk_budget"});
+                        break;
+                    }
+                    o.offset = range.offset + o.offset.value_or(0); // the blob's place in the file, so two blobs never share one
+                    f.parsed.objects.push_back(std::move(o));
+                }
+                for (SourceStatus& g : parsed.gaps)
+                    detail::push_unique(f.parsed.gaps, std::move(g));
+            }
+            if (f.parsed.objects.empty() && f.parsed.gaps.empty())
+                return false; // unsigned, or signed ad hoc: nothing to report
+            found = std::move(f);
+            return true;
+        };
         // The sniff and the read of ONE file. Every buffer a read returns is wiped by a guard declared with it, so no
         // exit after the read returned (a return, a refusal, a throw from the parser) skips the wipe; what the reader
         // held when a read failed or threw is not wiped (fs_read.hpp). True: the walk stops at this file (it yields
@@ -970,6 +1250,8 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
                                        (*stamp->owner == 0 || *stamp->owner == *expected_owner) && stamp->links &&
                                        *stamp->links == 1);
             };
+            BinaryFormat image = BinaryFormat::none; // what the sniff made of the file's magic
+            std::optional<rd::FileStamp> image_stamp;
             if (admit == Admit::sniff) {
                 rd::ReadResult sniff = rd::read_bounded(
                     [&](std::uint64_t off, std::size_t n) { return leg.read_chunk(path, off, n); }, 0,
@@ -988,8 +1270,18 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
                     return emit_gap(path, {"partial", "deadline_exceeded"});
                 if (stamp_refused(sniff.stamp))
                     return emit_gap(path, {"partial", "owner_or_link_refused"});
-                if (!(root.sniff_hit && root.sniff_hit(sniff.bytes)))
+                image = binary_format_of(sniff.bytes);
+                if (image != BinaryFormat::none)
+                    image_stamp = sniff.stamp;
+                else if (!(root.sniff_hit && root.sniff_hit(sniff.bytes)))
                     return false;
+            }
+            if (image != BinaryFormat::none) { // an image is read by range or not at all, never whole
+                if (!root.parse_signature)
+                    return false;
+                if (!image_stamp) // a sniff that saw no file has no size to read ranges against
+                    return emit_gap(path, {"partial", "unreadable_file"});
+                return read_signatures(name, path, image, *image_stamp);
             }
             std::size_t chunk_calls = 0; // chunk calls that delivered bytes: the bytes of one call rest on one handle
             const auto read_whole = [&] {

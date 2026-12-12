@@ -31,6 +31,7 @@
 #include "capability_decls/plugin_action_catalogue_execution_artifacts.hpp"
 #include "capability_decls/plugin_action_catalogue_windows_optional_features.hpp"
 #include "capability_decls/plugin_action_catalogue_peripherals.hpp"
+#include "capability_decls/plugin_action_catalogue_san_inventory.hpp"
 #include "capability_decls/plugin_action_catalogue_printing.hpp"
 #include "capability_decls/plugin_action_catalogue_browser_policy.hpp"
 #include "capability_decls/plugin_action_catalogue_update_source_trust.hpp"
@@ -166,6 +167,7 @@ struct LabeledSpan {
         {"execution_artifacts", capdecls::plugin_action_catalogue_execution_artifacts(), false},
         {"windows_optional_features", capdecls::plugin_action_catalogue_windows_optional_features(), false},
         {"peripherals", capdecls::plugin_action_catalogue_peripherals(), false},
+        {"san_inventory", capdecls::plugin_action_catalogue_san_inventory(), false},
         {"printing", capdecls::plugin_action_catalogue_printing(), false},
         {"browser_policy", capdecls::plugin_action_catalogue_browser_policy(), false},
         {"update_source_trust", capdecls::plugin_action_catalogue_update_source_trust(), false},
@@ -211,6 +213,7 @@ struct LabeledSpan {
         capdecls::plugin_action_catalogue_execution_artifacts(),
         capdecls::plugin_action_catalogue_windows_optional_features(),
         capdecls::plugin_action_catalogue_peripherals(),
+        capdecls::plugin_action_catalogue_san_inventory(),
         capdecls::plugin_action_catalogue_printing(),
         capdecls::plugin_action_catalogue_browser_policy(),
         capdecls::plugin_action_catalogue_update_source_trust(),
@@ -1479,4 +1482,28 @@ TEST_CASE("capability catalogue: msi_packages.installer_records pins its exact c
     REQUIRE(classified.has_value());
     CHECK(classified->securable == "Inventory");
     CHECK(classified->execute_gate == ExecuteGate::None);
+}
+
+/// Exact-row pin for `san_inventory`: both actions are ReadOnly/None on the `Inventory` securable
+/// with no execute gate. The generic invariants above accept any seeded securable and any dispatch
+/// class, so only this pin catches a silent re-typing.
+TEST_CASE("capability catalogue: san_inventory.fc_hba and san_inventory.iscsi pin their exact "
+          "classification",
+          "[server][dispatch][capability]") {
+    const auto rows = capdecls::plugin_action_catalogue_san_inventory();
+    REQUIRE(rows.size() == 2);
+    for (const auto action : {"fc_hba", "iscsi"}) {
+        INFO("action " << action);
+        const auto it =
+            std::find_if(rows.begin(), rows.end(), [&](const auto& r) { return r.action == action; });
+        REQUIRE(it != rows.end());
+        CHECK(it->plugin == "san_inventory");
+        CHECK(it->dispatch_class == DispatchClass::ReadOnly);
+        CHECK(it->mutability == Mutability::None);
+        CHECK(it->securable == "Inventory");
+        CHECK(it->operation == authz::Operation::Read);
+        CHECK(it->risk_tier == authz::RiskTier::Low);
+        CHECK_FALSE(it->system_reserved);
+        CHECK(it->execute_gate == ExecuteGate::None);
+    }
 }

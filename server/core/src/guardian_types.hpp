@@ -25,6 +25,7 @@
 /// transitive closure for a bare `*Store` token; a forward declaration would
 /// still match).
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -62,6 +63,12 @@ struct GuaranteedStateRuleRow {
     // principal; the store is a plain passthrough.
     std::string created_by;
     std::string updated_by;
+    // The row's Postgres `xmin` as read (text), set by the store's readers and never by a caller.
+    // It names the row version a caller read: an UPDATE or a delete-and-recreate gives the row a
+    // new one, whatever the wall clock says, so `GuaranteedStateStore::update_rule`'s `expected`
+    // comparison uses it as the incarnation token (a `created_at` second can repeat). Not
+    // persisted from this field and never serialized; empty on a row nobody read from the store.
+    std::string row_token;
 };
 
 /// Largest accepted Guard rule `version`. An update bumps the stored version by one and
@@ -79,6 +86,41 @@ inline constexpr bool rule_version_in_range(int64_t v) noexcept {
 /// update instead of overflowing.
 inline constexpr bool rule_version_exhausted(int64_t v) noexcept {
     return v >= kMaxRuleVersion;
+}
+
+/// Largest serialized `__guard__.push_rules` message the server will send to one agent. The agent
+/// receives under gRPC's 4 MiB default (no max-receive channel argument is set) and the gateway's
+/// default limit is 4194304 too (a gateway configured with a lower limit is not covered), so a
+/// larger message is refused by the transport and drops the agent's
+/// command stream, protective commands included. 3.5 MiB leaves room for the command envelope.
+/// A push over it is NEVER truncated: a `full_sync` push means "any rule not listed is removed",
+/// so a narrowed one would disarm the rules it left out. It is withheld whole instead (see
+/// `guardian::serialize_push_bounded`) and the agent keeps the rules it already has.
+inline constexpr std::size_t kGuardianPushMaxBytes = 3 * 1024 * 1024 + 512 * 1024;
+static_assert(kGuardianPushMaxBytes + 512 * 1024 <= 4194304,
+              "the push bound must leave at least 512 KiB under the 4 MiB transport limit for the "
+              "command envelope");
+/// Per-rule allowance for the push framing around a rule's text fields (field tags, lengths,
+/// the scope and the fixed members) in `rule_push_cost_bytes`.
+inline constexpr std::size_t kGuardianPushRuleOverheadBytes = 1024;
+/// A rule's `spec_json` is re-encoded into the push's typed message (a map of parameters, nested
+/// blocks), which is larger than the stored JSON. The estimate charges 3/2 of it; that factor is
+/// not pinned by a test against the real serialized size. It is an estimate: the send-time check
+/// on the real size is the guarantee.
+inline constexpr std::size_t kGuardianPushSpecFactorNum = 3;
+inline constexpr std::size_t kGuardianPushSpecFactorDen = 2;
+/// The create-time estimate of how many bytes one ENABLED rule adds to a push (a disabled rule is
+/// not in a push and costs nothing): the stored text a push carries, `spec_json` at
+/// `kGuardianPushSpecFactorNum/Den`, plus `kGuardianPushRuleOverheadBytes`. The sum over every
+/// enabled rule bounds the largest push any one agent can be sent (a push is a subset of the
+/// rules, so a rule for another OS or scope is counted too: the estimate errs high). `yaml_source`
+/// is not in a push and is not counted. The same formula is evaluated in SQL by
+/// `GuaranteedStateStore` (`kRulePushCostSql`); keep the two equal.
+inline std::size_t rule_push_cost_bytes(const GuaranteedStateRuleRow& r) noexcept {
+    return (r.spec_json.size() * kGuardianPushSpecFactorNum + kGuardianPushSpecFactorDen - 1) /
+               kGuardianPushSpecFactorDen +
+           r.name.size() + r.rule_id.size() + r.scope_expr.size() + r.prerequisites.size() +
+           kGuardianPushRuleOverheadBytes;
 }
 
 struct GuaranteedStateEventRow {

@@ -320,9 +320,10 @@ public:
     using DexPerfApiPtr = std::shared_ptr<const DexPerfApi>;
 
     /// F2b: the management groups offered in the app-perf scope selector (id +
-    /// name + member count), sourced from ManagementGroupStore::list_groups. May
-    /// be empty → the scope selector is omitted (whole-fleet only).
-    using GroupListFn = std::function<std::vector<DexGroupOption>()>;
+    /// name + member count), sourced from ManagementGroupStore::list_groups_checked.
+    /// An empty list → the scope selector is omitted (whole-fleet only); `nullopt` = the read
+    /// failed, and the page says the groups could not be read (never "none defined").
+    using GroupListFn = std::function<std::optional<std::vector<DexGroupOption>>()>;
 
     /// The version-drill "which devices" fragment's SOLE authorization gate —
     /// the injected-callback twin of `AuthRoutes::require_fleet_read`

@@ -843,9 +843,11 @@ yuzu_server_core_lib = static_library(
     'src/guardian_ingest.cpp',
     'src/guardian_resilience_schema.cpp',
     'src/guardian_rule_spec.cpp',
+    'src/guardian_rule_scope.cpp',
     'src/guardian_schema_registry.cpp',
     'src/guardian_form_render.cpp',
     'src/guardian_model.cpp',
+    'src/guardian_baseline_model.cpp', # pure shared Baseline read model (GuardianApi baseline reads)
     'src/guardian_api.cpp', # ADR-0031 WS-A4: the ninth per-family in-process API seam
     'src/dex_alert_router.cpp',
     'src/dex_blast_radius.cpp',
@@ -1150,6 +1152,7 @@ yuzu_server_routes_lib = static_library(
     'src/settings_pki_ui.cpp',
     'src/execution_mutation.cpp', # cancel/rerun REST v1 + MCP twins: one admit-audit-effect sequence
     'src/mcp_instruction_execute.cpp', # MCP twin of POST /api/instructions/{id}/execute: bounds + JSON-RPC rendering over instruction_execute
+    'src/mcp_file_search_job.cpp', # MCP twins of the four file search job routes: gate order + audit rows over the routes' ports
     'src/mcp_instruction_authoring.cpp', # MCP twins of the instruction-definition / instruction-set authoring routes (#2146 batch C): store sequences + JSON-RPC rendering
     'src/command_v1_routes.cpp', # POST /api/v1/commands: the REST v1 twin of /api/command + MCP execute_instruction (#2146)
     'src/instruction_execute_routes.cpp', # POST /api/v1/instructions/{id}/execute

@@ -304,7 +304,7 @@
 #include "clock_drift_monitor.hpp" // HA WS-1/1a — backward wall-clock drift detector (ADR-2002 §4)
 #include "session_store.hpp"       // HA WS-1/1a — durable operator sessions (ADR-2002 §4)
 #include "preflight_runner.hpp"
-#include "file_search_job_routes.hpp" // POST/GET /api/v1/file-search/jobs: create (approval mint and spend), status, cancel
+#include "file_search_job_routes.hpp" // /api/v1/file-search/jobs: create (approval mint and spend), status, cancel, results
 #include "file_search_job_runner.hpp"
 #include "file_search_job_store.hpp"
 #include "forensics_visibility_stored.hpp" // the file search job tick's creator check
@@ -1321,8 +1321,9 @@ public:
                           "audit row. TODAY origin=mcp and origin=file_search_job can move (every "
                           "MCP approval-gated recall supplies a precondition: the request match, "
                           "plus the rotation state check for confirm_engine_rotation; so does the "
-                          "spend of a file search job ticket by POST /api/v1/file-search/jobs, "
-                          "for the request match); the instruction, schedule and "
+                          "spend of a file search job ticket by POST /api/v1/file-search/jobs or "
+                          "the MCP create_file_search_job, for the request match); the "
+                          "instruction, schedule and "
                           "guardian_deploy series are pre-seeded at zero and stay there until a "
                           "redeemer for that surface exists",
                           "counter");
@@ -1822,7 +1823,8 @@ public:
         metrics_.describe(yuzu::server::instruction_execute::kApprovalRefusedMetric,
                           "Approval-gated execute calls, and file search job approval mints "
                           "(POST /api/v1/file-search/jobs by an account that is not an "
-                          "administrator), refused at the approval-submit step, by "
+                          "administrator, and the MCP create_file_search_job by any account at "
+                          "the supervised tier), refused at the approval-submit step, by "
                           "reason: approval_cap_reached (this principal already holds about 25 pending "
                           "approvals, a per-principal soft bound; HTTP 429 on REST, JSON-RPC -32004 "
                           "with error.data.reason approval_cap_reached on MCP), approval_unavailable (no "
@@ -2812,7 +2814,7 @@ public:
                           "get_job_checked, get_job_by_approval, get_job_view, get_job, "
                           "list_devices, list_ready, "
                           "list_trial_devices, all_devices_terminal, count_in_flight, "
-                          "count_active), by reason "
+                          "count_active, read_results_page), by reason "
                           "(store_not_open/pool_acquire_timeout/query_error)",
                           "counter");
         metrics_.describe("yuzu_server_file_search_job_store_write_degrade_total",
@@ -5278,6 +5280,31 @@ public:
                          {{"reason", "depth_exceeded"}});
         metrics_.counter("yuzu_guardian_push_rule_excluded_total",
                          {{"reason", "invalid_rule_id"}});
+        // A push the server withheld because its serialized size is over the limit the agent can
+        // receive (kGuardianPushMaxBytes). The push is never truncated: the agent keeps the rules
+        // it has. The size of every push built is observed in yuzu_guardian_push_bytes.
+        metrics_.describe("yuzu_guardian_push_refused_total",
+                          "Guardian pushes withheld by the server, by reason (too_large: the "
+                          "serialized push is over the size limit; nothing was sent and the "
+                          "agent keeps its current rules)",
+                          "counter");
+        metrics_.counter("yuzu_guardian_push_refused_total", {{"reason", "too_large"}});
+        metrics_.describe("yuzu_guardian_push_bytes",
+                          "Serialized size in bytes of every Guardian push built, sent or "
+                          "withheld",
+                          "histogram");
+        (void)metrics_.histogram("yuzu_guardian_push_bytes", guardian::push_bytes_buckets());
+        // An enabled rule delivered in a push that no agent can arm (no structured spec, or an
+        // unknown type or mismatched pair stored before authoring refused them). Delivery is
+        // unchanged; the series says how many such rows each push carried.
+        metrics_.describe("yuzu_guardian_push_rule_unarmable_total",
+                          "Enabled Guardian rules delivered in a push that no agent can arm, by "
+                          "reason (no_structured_spec, unarmable_spec)",
+                          "counter");
+        metrics_.counter("yuzu_guardian_push_rule_unarmable_total",
+                         {{"reason", "no_structured_spec"}});
+        metrics_.counter("yuzu_guardian_push_rule_unarmable_total",
+                         {{"reason", "unarmable_spec"}});
         // T12 (design doc §7): engine-credential overlap-pair rotation sweep.
         // Deliberately a bounded `reason` label set (currently one value,
         // "successor_unused") and NOT `event="security"` — this is an
@@ -7602,10 +7629,12 @@ public:
                               "(a store read failed, re-push aborted, incl. the route directory), "
                               "no_session, sent_remote (queued through the route directory "
                               "for the cluster owning the agent's session), undelivered "
-                              "(no delivery path, nothing queued)",
+                              "(no delivery path, nothing queued), push_too_large (the rule set "
+                              "in scope for the agent serializes to more than the push size "
+                              "limit; nothing sent, the agent keeps its rules)",
                               "counter");
             for (auto result : {"sent", "rate_limited", "shed", "degraded", "no_session",
-                                "sent_remote", "undelivered"})
+                                "sent_remote", "undelivered", "push_too_large"})
                 metrics_.counter("yuzu_server_guardian_reconciles_total", {{"result", result}});
             metrics_.describe("yuzu_server_guardian_reconcile_invalidated_total",
                               "Guardian heartbeat reconciles withheld because a rule or policy "
@@ -8558,8 +8587,15 @@ public:
             mgmt_group_store_->set_rbac_enabled_probe(
                 [this]() { return rbac_enforcement_in_effect(rbac_store_.get()); });
             // Ensure root "All Devices" group exists
-            auto root = mgmt_group_store_->get_group(ManagementGroupStore::kRootGroupId);
-            if (!root) {
+            // get_group_checked: a degraded read must not be taken for an absent root and
+            // answered with a create attempt (which cannot succeed on the same degraded pool).
+            const auto root_read =
+                mgmt_group_store_->get_group_checked(ManagementGroupStore::kRootGroupId);
+            if (!root_read) {
+                spdlog::warn("Root management group 'All Devices' could not be read; not "
+                             "creating it: {}",
+                             ::yuzu::log_key_token(root_read.error()));
+            } else if (!*root_read) {
                 ManagementGroup g;
                 g.id = ManagementGroupStore::kRootGroupId;
                 g.name = "All Devices";
@@ -8571,8 +8607,8 @@ public:
                 if (r)
                     spdlog::info("Auto-created root management group 'All Devices'");
                 else
-                    // A degraded read looks like an absent root: warn, so the boot collection
-                    // settings sweep's later guard decline is explained (#7274).
+                    // Warn, so the boot collection settings sweep's later guard decline is
+                    // explained (#7274).
                     spdlog::warn("Root management group 'All Devices' is absent and could not be "
                                  "created: {}",
                                  ::yuzu::log_key_token(r.error()));
@@ -9751,11 +9787,17 @@ public:
             mgmt_group_store_->is_open() && !startup_failed_) {
             collection_settings_orphan_owner_ =
                 std::make_unique<CollectionSettingsOrphanOwner>(*pg_pool_, &metrics_);
-            if (!mgmt_group_store_->get_group(ManagementGroupStore::kRootGroupId))
+            const auto sweep_root_read =
+                mgmt_group_store_->get_group_checked(ManagementGroupStore::kRootGroupId);
+            if (!sweep_root_read)
+                // A root that cannot be read makes the boot sweep's guard decline too.
+                spdlog::warn("Root management group 'All Devices' could not be read at the "
+                             "collection settings boot sweep; the sweep will decline: {}",
+                             ::yuzu::log_key_token(sweep_root_read.error()));
+            else if (!*sweep_root_read)
                 // An absent root here means the boot sweep's guard declines (guard_declined).
                 spdlog::warn("Root management group 'All Devices' is absent at the collection "
-                             "settings boot sweep; the sweep will decline (a degraded read looks "
-                             "the same as an absent root)");
+                             "settings boot sweep; the sweep will decline");
             (void)collection_settings_orphan_owner_->sweep_at_boot();
         }
 
@@ -13028,10 +13070,11 @@ public:
         }
 
         // The file search job runner ticks on the schedule thread joined above and is called by the
-        // web handlers of the file search job routes through their ports, which hold it by raw
-        // pointer: `web_server_->stop()` only stops accepting, so an admitted handler may still be
-        // running until the listener join just done. It borrows file_search_job_store_,
-        // response_store_, rbac_store_ and auth_db_, all torn down later.
+        // web handlers of the file search job routes and their MCP tools through their ports, which
+        // hold it by raw pointer: `web_server_->stop()` only stops accepting, so an admitted
+        // handler may still be running until the listener join just done. It borrows
+        // file_search_job_store_, response_store_, rbac_store_, auth_db_ and plugin_config_store_,
+        // all torn down later.
         file_search_job_runner_.reset();
 
         // The web listener is joined (or was never started), so nothing registers on or reads
@@ -15311,9 +15354,11 @@ private:
     /// deny-all caller, which `build_classified_command` refuses as
     /// `AnonymousOperator` before any permission check runs.
     /// The ONE arming check, used by the schedule runner, the outbox delivery loop and the file
-    /// search job runner's create (a hand-copied lambda is how they would drift). Tri-state: permitted / denied /
-    /// UNAVAILABLE (a transient auth-store fault while resolving the creator's role): the caller
-    /// holds, it never records "authority denied" for an infrastructure fault. The creator's
+    /// search job runner (its create, and its tick's ruling on a slice refused for permission; a
+    /// hand-copied lambda is how they would drift). Tri-state: permitted / denied /
+    /// UNAVAILABLE (a transient auth-store or RBAC-store fault, or no grant held while the RBAC
+    /// enforcement state is unconfirmed): the caller holds, it never records "authority denied"
+    /// for an infrastructure fault. The creator's
     /// legacy admin role is read LAZILY and fresh (never cached); JIT elevation does not count (a
     /// background fire has no session). No auth store wired, or no creator = denied (fail closed).
     [[nodiscard]] yuzu::server::ArmingResult schedule_arming(const std::string& principal,
@@ -21291,6 +21336,12 @@ private:
                           "job, a create is refused as unavailable",
                           "counter");
         metrics_.counter("yuzu_file_search_job_creator_unavailable_total");
+        metrics_.describe("yuzu_file_search_job_refusal_unconfirmed_total",
+                          "File search job slices the dispatch refused whose refusal a follow-up "
+                          "read did not confirm (it could not be read, is not wired, or answered "
+                          "permitted); the job is held",
+                          "counter");
+        metrics_.counter("yuzu_file_search_job_refusal_unconfirmed_total");
         // Active jobs as the last working tick counted them, and how long working ticks take.
         // Pre-seeded so the series exist before the first job.
         metrics_.describe("yuzu_file_search_job_active",
@@ -21317,6 +21368,18 @@ private:
                           "refused as unavailable",
                           "counter");
         metrics_.counter("yuzu_file_search_job_approval_unavailable_total");
+        metrics_.describe("yuzu_file_search_job_results_total",
+                          "Answers of GET /api/v1/file-search/jobs/{id}/results and the MCP tool "
+                          "get_file_search_job_results by result: served, "
+                          "or the refusal token (forensics_read_required, not_found, unavailable, "
+                          "audit_unavailable), or invalid_request for a refused query; an "
+                          "unwired route counts as unavailable. A refusal by the shared gate "
+                          "(authentication, a service-scoped token, an engine principal, "
+                          "Execution:Execute, a changed principal) is not counted here",
+                          "counter");
+        for (const auto result : {"served", "forensics_read_required", "not_found", "unavailable",
+                                  "audit_unavailable", "invalid_request"})
+            metrics_.counter("yuzu_file_search_job_results_total", {{"result", result}});
         // The creator's CURRENT legacy admin role, read fresh and never cached (the read
         // schedule_arming makes). One copy for the two bindings below.
         const auto creator_is_admin =
@@ -21463,6 +21526,30 @@ private:
                 const std::unordered_map<std::string, std::string>& parameters) -> yuzu::server::ArmingResult {
                 return schedule_arming(principal, plugin, action, parameters);
             },
+                // The other two reads that confirm a refused slice (the arming check above is the
+                // third). Neither can send: a definite no only ends the job.
+                .creator_exists =
+                    [this](const std::string& username) {
+                        return yuzu::server::stored_creator_exists(
+                            username, stored_user_read(),
+                            std::unexpected(std::string("auth store not wired")));
+                    },
+                .kill_switch_allows =
+                    [this](std::string_view plugin, std::string_view action) {
+                        return yuzu::server::file_search_job_kill_switch_allows(
+                            plugin_config_store_.get(), plugin, action);
+                    },
+                .on_refusal_unconfirmed =
+                    [this](const std::string& job_id, std::string_view denial_token,
+                           const std::string& what) {
+                        metrics_.counter("yuzu_file_search_job_refusal_unconfirmed_total")
+                            .increment();
+                        spdlog::warn("file_search_job_runner: a slice of job {} was refused ({}) "
+                                     "and the follow-up read did not confirm it ({}); the job is "
+                                     "held",
+                                     ::yuzu::log_token(job_id), ::yuzu::log_token(denial_token),
+                                     ::yuzu::log_token(what));
+                    },
             });
         schedule_tick_thread_ = std::thread([this]() {
             spdlog::info("Schedule runner thread started (schedule eval 30s, outbox delivery 5s)");
@@ -22581,11 +22668,17 @@ private:
         // The dashboard scope-selector's group list (id + name only). NO per-group
         // member count: that would be an N+1 get_members() over the store on every
         // render (UP-7); the selector needs names, not counts.
-        DexRoutes::GroupListFn dex_group_list_fn = [this]() -> std::vector<DexGroupOption> {
+        // list_groups_checked: nullopt on a degraded read, so the page says the groups could
+        // not be read instead of omitting the selector as if none were defined.
+        DexRoutes::GroupListFn dex_group_list_fn =
+            [this]() -> std::optional<std::vector<DexGroupOption>> {
             std::vector<DexGroupOption> out;
             if (!mgmt_group_store_)
                 return out;
-            for (const auto& g : mgmt_group_store_->list_groups())
+            const auto groups = mgmt_group_store_->list_groups_checked();
+            if (!groups)
+                return std::nullopt;
+            for (const auto& g : *groups)
                 out.push_back({g.id, g.name});
             return out;
         };
@@ -22930,20 +23023,22 @@ private:
                 return engine->find_execution_by_key(caller.principal, idempotency_key);
             };
         // ADR-0031 WS-A4 (ninth family): the Guardian-read API seam — ONE
-        // instance backing 8 of the 9 GET /api/v1/guaranteed-state/* resources
+        // instance backing 10 of the 11 GET /api/v1/guaranteed-state/* resources
         // (all but the store-free `schemas`) and their MCP twins, so the two
         // can never disagree.
         // Constructed UNCONDITIONALLY (never null) — mirrors dex_perf_api's
         // own multi-dependency posture, NOT dex_api's/workflow_api's
-        // store-gated one: seven of the eight methods need ONLY
-        // guaranteed_state_store_, and only device_compliance needs both, so
+        // store-gated one: seven of the ten methods need ONLY
+        // guaranteed_state_store_, `list_baselines` needs ONLY baseline_store_,
+        // and `device_compliance` and `get_baseline_detail` need both, so
         // each backing store pointer is checked INDIVIDUALLY inside the impl
         // (guardian_api.cpp) — a null `guaranteed_state_store_` degrades
-        // every method, a null `baseline_store_` degrades ONLY
-        // device_compliance, exactly matching the pre-seam per-route
-        // `if (!guaranteed_state_store)` guards (never a combined
-        // both-required gate, which would make baseline_store_'s mere
-        // absence 503 the other seven routes too).
+        // every method but `list_baselines`, a null `baseline_store_` degrades
+        // ONLY the three baseline-backed methods (`device_compliance`,
+        // `list_baselines`, `get_baseline_detail`), exactly matching the
+        // pre-seam per-route `if (!guaranteed_state_store)` guards (never a
+        // combined both-required gate, which would make baseline_store_'s
+        // mere absence 503 the other seven routes too).
         // `guaranteed_state_store_`/`baseline_store_` stay wired below too,
         // for the rule/baseline MUTATORS this seam does not cover.
         auto guardian_api = make_local_guardian_api(guaranteed_state_store_.get(),
@@ -24279,18 +24374,26 @@ private:
         preflight_routes_ = std::make_unique<PreflightRoutes>();
         preflight_routes_->register_routes(
             *web_server_, auth_fn, perm_fn, devices_fn,
-            [this]() -> std::vector<std::pair<std::string, std::string>> {
+            [this]() -> std::optional<std::vector<std::pair<std::string, std::string>>> {
                 std::vector<std::pair<std::string, std::string>> out;
-                if (mgmt_group_store_)
-                    for (const auto& g : mgmt_group_store_->list_groups())
-                        out.emplace_back(g.id, g.name);
+                if (!mgmt_group_store_)
+                    return out;
+                const auto groups = mgmt_group_store_->list_groups_checked();
+                if (!groups)
+                    return std::nullopt;
+                for (const auto& g : *groups)
+                    out.emplace_back(g.id, g.name);
                 return out;
             },
-            [this](const std::string& group_id) -> std::vector<std::string> {
+            [this](const std::string& group_id) -> std::optional<std::vector<std::string>> {
                 std::vector<std::string> out;
-                if (mgmt_group_store_)
-                    for (const auto& m : mgmt_group_store_->get_members(group_id))
-                        out.push_back(m.agent_id);
+                if (!mgmt_group_store_)
+                    return out;
+                const auto members = mgmt_group_store_->get_members_checked(group_id);
+                if (!members)
+                    return std::nullopt; // a degraded read is not an empty cohort
+                for (const auto& m : *members)
+                    out.push_back(m.agent_id);
                 return out;
             },
             // 6-param dispatch: execution_id carried so re-dispatched checks union
@@ -24320,11 +24423,15 @@ private:
         verify_routes_ = std::make_unique<VerifyRoutes>();
         verify_routes_->register_routes(
             *web_server_, auth_fn, perm_fn,
-            [this]() -> std::vector<std::pair<std::string, std::string>> {
+            [this]() -> std::optional<std::vector<std::pair<std::string, std::string>>> {
                 std::vector<std::pair<std::string, std::string>> out;
-                if (mgmt_group_store_)
-                    for (const auto& g : mgmt_group_store_->list_groups())
-                        out.emplace_back(g.id, g.name);
+                if (!mgmt_group_store_)
+                    return out;
+                const auto groups = mgmt_group_store_->list_groups_checked();
+                if (!groups)
+                    return std::nullopt;
+                for (const auto& g : *groups)
+                    out.emplace_back(g.id, g.name);
                 return out;
             },
             audit_fn, verify_api);
@@ -26300,6 +26407,7 @@ private:
                 // Build and send a per-agent FILTERED push (M4 / #1209): each agent
                 // receives only the enabled rules that target its OS and name it in
                 // scope, so a Linux box is no longer handed Windows registry guards.
+                std::size_t oversize_skipped = 0; // agents withheld for the push size limit
                 int sent = 0;
                 // #4990: one dispatch record is written per target below. A degraded record store
                 // costs this loop ONE short wait (the first failed write trips the latch and the
@@ -26314,6 +26422,15 @@ private:
                         [&](const std::string& expr) { return agent_in_scope(aid, expr); },
                         full_sync, generation, emit_verdicts, &metrics_);
 
+                    // A push over the size limit is withheld whole for this agent (never a
+                    // narrowed full_sync, which would disarm the rules it dropped); the agent
+                    // keeps the rules it has. Counted in yuzu_guardian_push_refused_total.
+                    const auto push_payload = guardian::serialize_push_bounded(
+                        push, kGuardianPushMaxBytes, &metrics_);
+                    if (!push_payload) {
+                        ++oversize_skipped;
+                        continue;
+                    }
                     // Unique per push (random suffix) so two pushes in the same second
                     // can't collide on the agent's replay-dedup set (hp-F2/cons-S1).
                     const auto push_command_id =
@@ -26326,7 +26443,7 @@ private:
                     // `system_reserved` (capdecls::core_dispatch_capabilities.hpp).
                     auto classified = build_classified_command(
                         yuzu::server::DispatchCaller{.system = true}, "__guard__", "push_rules",
-                        push_command_id, /*parameters=*/{}, push.SerializeAsString(),
+                        push_command_id, /*parameters=*/{}, *push_payload,
                         /*stagger_seconds=*/0, /*delay_seconds=*/0, /*target_arm=*/{},
                         /*execution_id=*/{}, &record_latch);
                     // #881: system_reserved internal push (__guard__.push_rules),
@@ -26343,6 +26460,11 @@ private:
                             .increment();
                     }
                 }
+                if (oversize_skipped > 0)
+                    spdlog::warn("Guardian push: {} agent(s) skipped because their rule set is "
+                                 "over the push size limit ({} bytes); they keep the rules they "
+                                 "have (see yuzu_guardian_push_refused_total)",
+                                 oversize_skipped, kGuardianPushMaxBytes);
                 metrics_.gauge("yuzu_server_guardian_policy_generation")
                     .set(static_cast<double>(generation));
                 // Drain gw_pending_ so the push reaches gateway-connected agents.
@@ -26557,11 +26679,15 @@ private:
         }
 
         // The file search job routes (POST /api/v1/file-search/jobs, GET .../jobs/{id}, POST
-        // .../jobs/{id}/cancel). The runner owns every authority; the routes ask it through the
+        // .../jobs/{id}/cancel, GET .../jobs/{id}/results). The runner owns every authority; the routes ask it through the
         // ports `make_ports` binds, the one place that mints and spends an approval. The runner is
         // built above, before this registration. The listener JOIN in the stop sequence, not
         // `web_server_->stop()` (which only stops accepting), keeps a handler from outliving the
         // runner and the approval manager: both are reset after it.
+        // Shared with the MCP twins (set_file_search_job_deps below): one binding, so there is
+        // one place that mints and spends.
+        const auto file_search_job_ports = yuzu::server::file_search_job_routes::make_ports(
+            file_search_job_runner_.get(), file_search_job_store_.get(), approval_manager_.get());
         {
             HttplibRouteSink file_search_job_sink{*web_server_};
             yuzu::server::file_search_job_routes::register_file_search_job_routes(
@@ -26584,9 +26710,8 @@ private:
                                 .increment();
                         },
                     .metrics = &metrics_,
-                    .ports = yuzu::server::file_search_job_routes::make_ports(
-                        file_search_job_runner_.get(), file_search_job_store_.get(),
-                        approval_manager_.get()),
+                    .forensics_visibility_fn = forensics_visibility_fn,
+                    .ports = file_search_job_ports,
                 });
         }
 
@@ -26769,6 +26894,12 @@ private:
             // #2146: execute_instruction_definition runs the SAME pipeline, over the SAME
             // bindings, as POST /api/v1/instructions/{id}/execute (instr_exec_ports above).
             mcp_server_->set_instruction_execute_ports(instr_exec_ports);
+            // The file search job twins: the routes' ports, audit-as-session and event seams.
+            mcp_server_->set_file_search_job_deps(
+                {.ports = file_search_job_ports,
+                 .audit_as_session = auth_routes_->audit_as_session_fn(),
+                 .event_for_session = auth_routes_->audit_event_for_session_fn(),
+                 .metrics = &metrics_});
             // Legacy-equivalent events for cancel_execution, record_execution_rerun and
             // execute_instruction_definition (event_emit.hpp).
             mcp_server_->set_emit_event_fn(emit_event_fn);

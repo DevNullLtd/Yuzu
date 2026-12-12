@@ -707,13 +707,15 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // cap on this route while the twin refuses it. ANY method: the segment-boundary match keeps a
     // future sibling under this prefix capped too (rule 4 in the routed-concern row).
     {kBodyCapAnyMethod, "/api/v1/commands", 4u * 1024 * 1024, true, "commands", 30'000},
-    // /api/v1/file-search/jobs -- POST create, GET status and POST cancel (file_search_job_routes.cpp).
+    // /api/v1/file-search/jobs -- POST create, GET status, POST cancel and GET results
+    // (file_search_job_routes.cpp).
     // The create body names up to 10000 device ids (file_search_job_api.hpp pins the worst case under
     // this 4 MiB with a static_assert) and an approval id. The value budget is the ids plus the other
     // keys, with room. requires_measurable = true: a chunked or length-less POST is refused at this
     // pre-routing cap rather than buffered ahead of the handler's own gates, as on the `commands`
     // row; the cancel POST carries no body but must still say so with Content-Length. ANY method:
-    // matching is on the path, and the segment-boundary match covers `/jobs/{id}` and `/jobs/{id}/cancel`.
+    // matching is on the path, and the segment-boundary match covers `/jobs/{id}`, `/jobs/{id}/cancel`
+    // and `/jobs/{id}/results`.
     {kBodyCapAnyMethod, "/api/v1/file-search/jobs", 4u * 1024 * 1024, true, "file_search_jobs",
      12'000},
     // /api/v1/result-sets -- POST create (and its sub-routes): `device_ids` admits up to 100000

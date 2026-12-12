@@ -13,6 +13,7 @@
 
 #include "guardian_push_builder.hpp" // guardian::kKnownGuardSparkTypes (cross-check)
 #include "guardian_resilience_schema.hpp"
+#include "guardian_rule_body_shape.hpp"
 #include "guardian_rule_spec.hpp" // derive_rule_spec + dangerous-key denylist (H1)
 #include "guardian_schema_registry.hpp"
 
@@ -336,8 +337,8 @@ TEST_CASE("CROSS-CHECK: assertion-kind schema catalog == guardian::kKnownGuardAs
           "(#5718 empty-rule-set guard drift guard)",
           "[guardian][assertion][crosscheck]") {
     // The empty-rule-set guard (guardian_push_builder.cpp push_row_has_armable_spec) counts a row
-    // only when its assertion type is in kKnownGuardAssertionTypes. Authoring rejects an unknown
-    // assertion type only in the `service-` family, so that array is the guard's whole notion of "published": it must be
+    // only when its assertion type is in kKnownGuardAssertionTypes. Authoring (derive_rule_spec) now
+    // refuses a type outside this array, so the array is the authoring gate too: it must be
     // exactly the catalog's "assertion"-kind entries, or a published type would be refused as a
     // typo (a false refusal) or a retired one counted as armable.
     auto j = json::parse(guardian_schema_catalog().json);
@@ -727,5 +728,273 @@ TEST_CASE("PR5: enforce service-stopped on a security service is denied at every
             "audit");
         REQUIRE(stored.structured);
         CHECK_FALSE(dangerous_enforce_in_spec(stored.spec_json).empty());
+    }
+}
+
+// ── SG-5 commit 12: the nested typed fields of a structured rule ─────────────────────────────────
+//
+// The twenty-row inventory of docs: each row is a wrong JSON type that was thrown out of the handler,
+// read as "", replaced by `{}`, or stored as sent. All four rule writers (REST create and update, MCP
+// create and update) call derive_rule_spec, so one pure test covers them. Rows 14 and 19 were already
+// strict and must stay so in their string and integer forms.
+
+namespace {
+
+using nlohmann::json;
+using yuzu::server::guardian::derive_rule_spec;
+
+// A structured body that derive_rule_spec accepts, one assertion type at a time.
+json good_body(const std::string& assertion_type) {
+    json a;
+    a["type"] = assertion_type;
+    if (assertion_type == "registry-value-equals")
+        a["params"] = {{"hive", "HKLM"}, {"key", "SOFTWARE\\Acme"}, {"value_type", "REG_DWORD"},
+                       {"value_name", "v"}, {"expected", "1"}};
+    else if (assertion_type == "file-exists")
+        a["params"] = {{"path", "/etc/x"}, {"expected", "present"}};
+    else if (assertion_type == "file-hash-equals")
+        a["params"] = {{"path", "/etc/x"}, {"expected_hash", std::string(64, 'a')},
+                       {"max_bytes", 1024u}, {"settle_ms", 5}};
+    else
+        a["params"] = {{"service_name", "Spooler"}};
+    const char* spark = assertion_type == "registry-value-equals" ? "registry-change"
+                        : assertion_type.rfind("service-", 0) == 0 ? "service-status-change"
+                                                                    : "file-change";
+    return {{"spark", {{"type", spark}, {"params", json::object()}}},
+            {"assertion", a},
+            {"remediation", {{"type", "alert-only"}, {"params", json::object()}}}};
+}
+
+std::string derive_error(const json& body, const std::string& mode = "audit") {
+    auto spec = derive_rule_spec(body, "n", 1, true, mode);
+    return spec.error ? spec.error->message : std::string{};
+}
+
+const json kWrongForString[] = {json(5), json(nullptr), json(true), json::array({"x"}),
+                                json::object({{"a", 1}})};
+
+} // namespace
+
+TEST_CASE("derive_rule_spec: the good bodies this suite mutates are accepted",
+          "[guardian][sg5][nested]") {
+    for (const char* t : {"registry-value-equals", "file-exists", "file-hash-equals",
+                          "service-running", "service-stopped"}) {
+        INFO(t);
+        CHECK(derive_error(good_body(t)) == "");
+    }
+}
+
+TEST_CASE("derive_rule_spec: a non-string spark/assertion/remediation type is refused, never thrown",
+          "[guardian][sg5][nested]") {
+    for (const char* block : {"spark", "assertion", "remediation"}) {
+        for (const auto& bad : kWrongForString) {
+            INFO(block << "=" << bad.dump());
+            auto body = good_body("file-exists");
+            body[block]["type"] = bad;
+            CHECK(derive_error(body) == std::string(block) + ".type must be a JSON string");
+        }
+    }
+}
+
+TEST_CASE("derive_rule_spec: a non-object spark/assertion/remediation params is refused",
+          "[guardian][sg5][nested]") {
+    for (const char* block : {"spark", "assertion", "remediation"}) {
+        for (const json& bad : {json(5), json(nullptr), json(true), json::array({"x"}), json("s")}) {
+            INFO(block << ".params=" << bad.dump());
+            auto body = good_body("file-exists");
+            body[block]["params"] = bad;
+            CHECK(derive_error(body) == std::string(block) + ".params must be a JSON object");
+        }
+    }
+}
+
+TEST_CASE("derive_rule_spec: a non-string assertion param is refused under the type that declares it",
+          "[guardian][sg5][nested]") {
+    const std::vector<std::pair<const char*, const char*>> rows = {
+        {"registry-value-equals", "hive"},      {"registry-value-equals", "key"},
+        {"registry-value-equals", "value_name"}, {"registry-value-equals", "value_type"},
+        {"registry-value-equals", "expected"},  {"file-exists", "path"},
+        {"file-exists", "expected"},            {"file-hash-equals", "path"},
+        {"file-hash-equals", "expected_hash"},  {"service-running", "service_name"},
+        {"service-stopped", "service_name"},
+    };
+    for (const auto& [type, key] : rows) {
+        for (const auto& bad : kWrongForString) {
+            INFO(type << " " << key << "=" << bad.dump());
+            auto body = good_body(type);
+            body["assertion"]["params"][key] = bad;
+            CHECK(derive_error(body) ==
+                  std::string("assertion.params.") + key + " must be a JSON string");
+        }
+    }
+    // An UNKNOWN assertion type is refused before its params are looked at (SG-5).
+    auto unknown = good_body("file-exists");
+    unknown["assertion"]["type"] = "some-future-assertion";
+    unknown["assertion"]["params"]["path"] = 5;
+    CHECK(derive_error(unknown) == "unsupported assertion type");
+}
+
+TEST_CASE("derive_rule_spec: file-hash-equals settle_ms is a non-negative integer or a numeric "
+          "string; max_bytes keeps its existing rules",
+          "[guardian][sg5][nested]") {
+    for (const json& bad : {json(true), json(nullptr), json::object(), json::array({1}), json(-1),
+                            json(1.5)}) {
+        INFO("settle_ms=" << bad.dump());
+        auto body = good_body("file-hash-equals");
+        body["assertion"]["params"]["settle_ms"] = bad;
+        CHECK(derive_error(body) == "settle_ms must be a non-negative integer");
+    }
+    for (const json& ok : {json(0), json(250), json("250"), json("0")}) {
+        INFO("settle_ms=" << ok.dump());
+        auto body = good_body("file-hash-equals");
+        body["assertion"]["params"]["settle_ms"] = ok;
+        CHECK(derive_error(body) == "");
+    }
+    {
+        auto body = good_body("file-hash-equals");
+        body["assertion"]["params"]["settle_ms"] = "abc"; // the string form keeps its check
+        CHECK(derive_error(body) == "settle_ms must be a non-negative integer");
+    }
+    // max_bytes: UNCHANGED (strict already).
+    for (const json& bad : {json(-1), json(1.5), json("0"), json("abc"), json(true)}) {
+        auto body = good_body("file-hash-equals");
+        body["assertion"]["params"]["max_bytes"] = bad;
+        CHECK(derive_error(body) == "max_bytes must be a positive integer");
+    }
+    for (const json& ok : {json(1u), json(1024u), json("1024")}) {
+        auto body = good_body("file-hash-equals");
+        body["assertion"]["params"]["max_bytes"] = ok;
+        CHECK(derive_error(body) == "");
+    }
+}
+
+TEST_CASE("derive_rule_spec: a resilience numeric key that is neither a number nor a string is "
+          "refused in EVERY mode; mode keeps refusing a non-string",
+          "[guardian][sg5][nested]") {
+    for (const char* key : {"max_attempts", "quiet_reset_s", "resume_after_s", "backoff_initial_ms",
+                            "backoff_max_ms", "event_debounce_ms"}) {
+        for (const char* mode : {"persist", "backoff", "bounded"}) {
+            for (const json& bad : {json(true), json::array({1}), json::object({{"a", 1}}),
+                                    json(nullptr)}) {
+                INFO(key << " in " << mode << " = " << bad.dump());
+                auto body = good_body("file-exists");
+                body["remediation"]["params"] = {{"mode", mode}, {key, bad}};
+                const auto err = derive_error(body);
+                CHECK_FALSE(err.empty());
+                CHECK(err.find(key) != std::string::npos);
+            }
+        }
+    }
+    // A number or a numeric string in a mode that does not use the key still passes through.
+    auto body = good_body("file-exists");
+    body["remediation"]["params"] = {{"mode", "persist"}, {"max_attempts", 3}, {"backoff_max_ms", "5000"}};
+    CHECK(derive_error(body) == "");
+    // mode: already strict.
+    auto bad_mode = good_body("file-exists");
+    bad_mode["remediation"]["params"] = {{"mode", 5}};
+    CHECK(derive_error(bad_mode).find("'mode' must be a string") != std::string::npos);
+}
+
+TEST_CASE("derive_rule_spec: a metadata-only body (no structured block) is untouched",
+          "[guardian][sg5][nested]") {
+    auto spec = derive_rule_spec(json{{"name", "x"}, {"severity", "low"}}, "x", 1, true, "enforce");
+    CHECK_FALSE(spec.error.has_value());
+    CHECK_FALSE(spec.structured);
+}
+
+TEST_CASE("derive_rule_spec: an assertion type the server does not publish is refused",
+          "[guardian][sg5][nested]") {
+    auto body = good_body("file-exists");
+    body["assertion"]["type"] = "file-existz";
+    CHECK(derive_error(body) == "unsupported assertion type");
+    body["assertion"]["type"] = "FILE-EXISTS";
+    CHECK(derive_error(body) == "unsupported assertion type");
+    // The spark type is held to its published set the same way.
+    auto spark = good_body("file-exists");
+    spark["spark"]["type"] = "registry-changed";
+    CHECK(derive_error(spark) == "unsupported spark type");
+    // Every published assertion type still derives (good_body pairs each with the spark the agent
+    // arms it with, so this covers the pairing too).
+    for (const auto t : kKnownGuardAssertionTypes)
+        CHECK(derive_error(good_body(std::string(t))) == "");
+}
+
+TEST_CASE("derive_rule_spec: the generated yaml_source is bounded too",
+          "[guardian][sg5][nested]") {
+    // Deeply nested params: the compact spec_json is smaller than the two-space indented
+    // rendering, so a spec can sit under kRuleSpecMaxBytes and render over
+    // kRuleYamlSourceMaxBytes. Grow a flat pad until the first refusal: every accepted result
+    // must carry a yaml_source within its bound, and the refusal must come BEFORE the compact
+    // spec reaches its own bound (so the rendering check, not the spec check, refused it).
+    nlohmann::json nest = "leaf";
+    for (int i = 0; i < 30; ++i)
+        nest = nlohmann::json::array({std::move(nest)});
+    constexpr std::size_t kStep = 100;
+    std::size_t last_accepted_spec = 0;
+    bool refused = false;
+    for (std::size_t pad = kRuleSpecMaxBytes - 6000; pad < kRuleSpecMaxBytes + kStep; pad += kStep) {
+        auto body = good_body("file-exists");
+        body["spark"]["params"] = {{"note", nest}, {"pad", std::string(pad, 'a')}};
+        auto spec = derive_rule_spec(body, "n", 1, true, "audit");
+        if (spec.error) {
+            CHECK(spec.error->message.find("may each be at most 65536 bytes") != std::string::npos);
+            refused = true;
+            break;
+        }
+        CHECK(spec.yaml_source.size() <= kRuleYamlSourceMaxBytes);
+        last_accepted_spec = spec.spec_json.size();
+    }
+    REQUIRE(refused);
+    REQUIRE(last_accepted_spec > 0);
+    // The next step's compact spec was still within its own bound: the rendering refused it.
+    CHECK(last_accepted_spec + kStep < kRuleSpecMaxBytes);
+}
+
+TEST_CASE("derive_rule_spec: a generated yaml_source of exactly the bound is accepted, one byte "
+          "over is refused",
+          "[guardian][sg5][nested]") {
+    const auto derive_with_pad = [](std::size_t pad) {
+        auto body = good_body("file-exists");
+        body["spark"]["params"] = {{"pad", std::string(pad, 'a')}};
+        return derive_rule_spec(body, "n", 1, true, "audit");
+    };
+    // The rendering grows by one byte per pad byte, so one probe gives the pad that lands exactly
+    // on the bound.
+    const auto probe = derive_with_pad(1000);
+    REQUIRE_FALSE(probe.error);
+    REQUIRE(probe.yaml_source.size() < kRuleYamlSourceMaxBytes);
+    const std::size_t exact_pad = 1000 + (kRuleYamlSourceMaxBytes - probe.yaml_source.size());
+    const auto at_bound = derive_with_pad(exact_pad);
+    REQUIRE_FALSE(at_bound.error);
+    CHECK(at_bound.yaml_source.size() == kRuleYamlSourceMaxBytes);
+    const auto over = derive_with_pad(exact_pad + 1);
+    REQUIRE(over.error);
+    CHECK(over.error->message.find("may each be at most 65536 bytes") != std::string::npos);
+}
+
+TEST_CASE("derive_rule_spec: the derived structured spec is bounded",
+          "[guardian][sg5][nested]") {
+    auto body = good_body("file-exists");
+    // One long-but-individually-legal string param pushes the whole spec over the bound.
+    body["spark"]["params"] = {{"note", std::string(kRuleSpecMaxBytes, 'a')}};
+    const auto msg = derive_error(body);
+    CHECK(msg.find("may each be at most 65536 bytes") != std::string::npos);
+    // The good body is nowhere near it.
+    CHECK(derive_error(good_body("file-exists")) == "");
+}
+
+TEST_CASE("derive_rule_spec: a published spark with an assertion it does not arm with is refused",
+          "[guardian][sg5][nested]") {
+    auto body = good_body("file-exists");
+    body["spark"]["type"] = "registry-change";
+    CHECK(derive_error(body) == "this spark type and assertion type cannot be armed together");
+    body["spark"]["type"] = "service-status-change";
+    CHECK(derive_error(body) == "this spark type and assertion type cannot be armed together");
+    // Every published pair is accepted.
+    for (const auto& pair : kKnownGuardPairs) {
+        auto ok = good_body(std::string(pair.assertion_type));
+        ok["spark"]["type"] = std::string(pair.spark_type);
+        INFO(pair.spark_type << " + " << pair.assertion_type);
+        CHECK(derive_error(ok) == "");
     }
 }

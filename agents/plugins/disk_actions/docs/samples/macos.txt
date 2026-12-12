@@ -1,38 +1,44 @@
-captured: macos macOS 27.0.1 arm64 · bare-metal · 2026-11-04 · euid 501 · leg-hash a036c570424f
+captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-10 · euid 501; volume labels and container UUIDs replaced with synthetic values · leg-hash 03bebc1cb945
 == action=smart
-smart|disk0|APPLE SSD AP1024Z|nvme|ssd|unknown|-|-|device advertises SMART; health attributes are not read on macOS (they require Apple's private IONVMeSMARTUserClient interface)
-smart|-|Built In SDXC Reader|unknown|unknown|unknown|-|-|device does not advertise SMART capability
+smart|disk0|APPLE SSD AP0512Z|nvme|ssd|unknown|-|-|device advertises SMART; health attributes are not read on macOS (they require Apple's private IONVMeSMARTUserClient interface)
 smart|disk4|Disk Image|virtual|unknown|unknown|-|-|device does not advertise SMART capability
-[result_status] CONSTRAINED / PARTIAL / macos:iokit:no_bsd_name
+[result_status] CONSTRAINED / PARTIAL / macos:iokit:health_unread
 
 == action=volumes
-volume|disk0s1|-|disk0|-|576716800|-
-volume|disk0s2|-|disk0|-|994610155520|-
+volume|disk0s1|-|disk0|-|524288000|-
+volume|disk0s2|-|disk0|-|494384795648|-
 volume|disk0s3|-|disk0|-|5368664064|-
-volume|disk1|-|disk0|-|576716800|-
-volume|disk3|-|disk0|-|994610155520|-
+volume|disk1|-|disk0|-|524288000|-
+volume|disk3|-|disk0|-|494384795648|-
 volume|disk2|-|disk0|-|5368664064|-
-volume|disk5|-|disk4|-|16000000000000|-
-volume|disk1s1|/System/Volumes/iSCPreboot|disk0|apfs|576716800|-
-volume|disk1s2|/System/Volumes/xarts|disk0|apfs|576716800|-
-volume|disk1s3|/System/Volumes/Hardware|disk0|apfs|576716800|-
-volume|disk1s4|-|disk0|-|576716800|-
+volume|disk1s1|/System/Volumes/iSCPreboot|disk0|apfs|524288000|-
+volume|disk1s2|/System/Volumes/xarts|disk0|apfs|524288000|-
+volume|disk1s3|/System/Volumes/Hardware|disk0|apfs|524288000|-
+volume|disk1s4|-|disk0|-|524288000|-
 volume|disk2s1|-|disk0|-|5368664064|-
 volume|disk2s2|-|disk0|-|5368664064|-
-volume|disk3s1|-|disk0|-|994610155520|-
-volume|disk3s2|/System/Volumes/Preboot|disk0|apfs|994610155520|-
-volume|disk3s3|-|disk0|-|994610155520|-
-volume|disk3s4|/System/Volumes/Update|disk0|apfs|994610155520|-
-volume|disk3s6|/System/Volumes/VM|disk0|apfs|994610155520|-
-volume|disk3s5|/System/Volumes/Data|disk0|apfs|994610155520|-
-volume|disk5s1|/Volumes/Backups|disk4|apfs|16000000000000|-
-volume|disk3s1s1|/|disk0|apfs|994610155520|-
-[result_status] UNDECLARED / UNKNOWN /
+volume|disk3s1|-|disk0|-|494384795648|-
+volume|disk3s2|/System/Volumes/Preboot|disk0|apfs|494384795648|-
+volume|disk3s3|/Volumes/Example1|disk0|apfs|494384795648|-
+volume|disk3s4|/System/Volumes/Update|disk0|apfs|494384795648|-
+volume|disk3s5|/System/Volumes/Data|disk0|apfs|494384795648|-
+volume|disk3s6|/System/Volumes/VM|disk0|apfs|494384795648|-
+volume|disk3s1s1|/|disk0|apfs|494384795648|-
+volume|disk4s1|-|disk4|-|209715200|-
+volume|disk4s2|/private/var/folders/example|disk4|hfs|2441043968|-
+[result_status] UNDECLARED / UNKNOWN / 
 
 == action=partitions
-status|partitions|unsupported|macos:planned
-[result_status] UNAVAILABLE / UNKNOWN / macos:planned
+status|partitions|supported|-
+partition|disk0|disk0s1|524288000|Apple_APFS_ISC|-|diskutil
+partition|disk0|disk0s2|494384795648|Apple_APFS|-|diskutil
+partition|disk0|disk0s3|5368664064|Apple_APFS_Recovery|-|diskutil
+[result_status] UNDECLARED / UNKNOWN / 
 
 == action=topology
-status|topology|unsupported|macos:planned
-[result_status] UNAVAILABLE / UNKNOWN / macos:planned
+status|topology|supported|-
+topology|apfs_container|disk1|00000000-0000-4000-8000-000000000001|disk0s1|diskutil
+topology|apfs_container|disk2|00000000-0000-4000-8000-000000000002|disk0s3|diskutil
+topology|apfs_container|disk3|00000000-0000-4000-8000-000000000003|disk0s2|diskutil
+[result_status] UNDECLARED / UNKNOWN / 
+

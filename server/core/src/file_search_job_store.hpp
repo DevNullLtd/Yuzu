@@ -20,9 +20,10 @@
 /// terminal job holds no admission capacity. Job status changes only in
 /// `advance_job` and `finish_job`.
 ///
-/// `job_match` holds Forensics-tier rows and has NO reader here: a read needs its
-/// own Forensics:Read gate. Failures are logged as SQLSTATE only, because a
-/// Postgres message can quote a row.
+/// `job_match` holds Forensics-tier rows. Its ONE reader is `read_results_page`, whose one caller
+/// is `FileSearchJobRunner::results` behind the read-time Forensics:Read gate; the store itself
+/// decides no authority. Failures are logged as SQLSTATE only, because a Postgres message can
+/// quote a row.
 ///
 /// Substrate contract (ADR-0008/0012): holds a `PgPool&`, runs its migration at
 /// construction on a pinned lease, schema-qualifies every runtime statement (the
@@ -164,6 +165,35 @@ public:
         bool failed{false};
     };
 
+    /// Where a page of `read_results_page` resumes: strictly after the match row `after_seq` of the
+    /// device `agent_id`, and after the device's own entry when `after_seq` is -1 (a device that
+    /// has no match row has one entry, and rows it gains later come after it).
+    struct ResultsCursor {
+        std::string agent_id;
+        int after_seq{-1};
+    };
+
+    /// One entry of a results page: a match row with its device's verdict, or a device that holds
+    /// no match row (`seq` -1, `row` empty). `reason` is cut to
+    /// `file_search_job::kResultsReasonChars` characters in SQL.
+    struct ResultsEntry {
+        std::string agent_id;
+        std::string state;
+        std::string reason;
+        std::string coverage;
+        int matches{0};
+        bool row_capped{false};
+        int seq{-1};
+        std::string row;
+    };
+
+    /// `entries` are in (agent_id, seq) order, at most the requested limit. `more` is true when an
+    /// entry after the last one exists, or the byte cap cut the page short.
+    struct ResultsPage {
+        std::vector<ResultsEntry> entries;
+        bool more{false};
+    };
+
     /// The leader epoch a claim is fenced on (`LeaderElector::epoch_fence_sql`).
     /// The default fences everything out. Tick-only: do not claim on an
     /// operator-synchronous path.
@@ -229,6 +259,19 @@ public:
     // ponytail: the count is O(devices of the job) per read; counters on the job row are the upgrade.
     [[nodiscard]] std::expected<std::optional<JobView>, std::string>
     get_job_view(const std::string& job_id);
+
+    /// The ONE reader of `job_match`: a keyset page of the job's devices joined to their match
+    /// rows, in (agent_id, seq) order, after `after` when it is set, at most `limit` entries
+    /// (clamped to 1..`file_search_job::kResultsMaxRows`), one statement so the page is one
+    /// snapshot. The stored row bytes of a page stop at `max_row_bytes`, so the server never loads
+    /// more than that; a cap below `file_search_job::kMaxMatchRowBytes` is raised to it, which the
+    /// row CHECK makes enough to keep the first entry. A cursor is a plain comparison: one naming a
+    /// device or row retention deleted still resumes. Not scoped to an owner and not gated: the
+    /// caller (`FileSearchJobRunner::results`) has decided who may read. `std::unexpected` is a
+    /// store failure counted on the read degrade metric, never an empty page.
+    [[nodiscard]] std::expected<ResultsPage, StoreReadError>
+    read_results_page(const std::string& job_id, const std::optional<ResultsCursor>& after,
+                      int limit, std::size_t max_row_bytes);
 
     /// Where a walk of the active jobs resumes: the last job it finished.
     struct ActiveCursor {

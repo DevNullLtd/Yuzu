@@ -169,19 +169,25 @@ std::string config_summary(const preflight::PreflightConfig& cfg) {
 // Operator-visible devices in `group_id` (empty → all visible), narrowed by OS
 // family (empty/"any" → no OS narrowing). IDOR-safe: always devices_fn(user) ∩
 // group, never a raw fleet read.
-std::vector<DeviceRow> resolve_targets(const PreflightRoutes::DevicesFn& devices_fn,
-                                       const PreflightRoutes::GroupMembersFn& members_fn,
-                                       const std::string& username, const std::string& group_id,
-                                       const std::string& os_filter) {
+// `nullopt` = the group's members could not be read (a degraded store): the caller refuses the
+// run rather than treating the cohort as empty.
+std::optional<std::vector<DeviceRow>>
+resolve_targets(const PreflightRoutes::DevicesFn& devices_fn,
+                const PreflightRoutes::GroupMembersFn& members_fn, const std::string& username,
+                const std::string& group_id, const std::string& os_filter) {
     auto visible = devices_fn ? devices_fn(username) : std::vector<DeviceRow>{};
     std::vector<DeviceRow> scoped;
     if (group_id.empty()) {
         scoped = std::move(visible);
     } else {
         std::unordered_set<std::string> members;
-        if (members_fn)
-            for (const auto& m : members_fn(group_id))
+        if (members_fn) {
+            const auto read = members_fn(group_id);
+            if (!read)
+                return std::nullopt;
+            for (const auto& m : *read)
                 members.insert(m);
+        }
         for (const auto& d : visible)
             if (members.count(d.agent_id))
                 scoped.push_back(d);
@@ -203,9 +209,10 @@ std::string scope_label(const PreflightRoutes::GroupsFn& groups_fn, const std::s
     } else {
         base = group_id;
         if (groups_fn)
-            for (const auto& [id, name] : groups_fn())
-                if (id == group_id)
-                    base = name;
+            if (const auto listed = groups_fn())
+                for (const auto& [id, name] : *listed)
+                    if (id == group_id)
+                        base = name;
     }
     if (!os_filter.empty() && os_filter != "any")
         base += " \xC2\xB7 " + os_filter;
@@ -339,9 +346,15 @@ void PreflightRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermF
         if (!perm_fn_ || !perm_fn_(req, res, "Infrastructure", "Read"))
             return;
         std::vector<std::pair<std::string, std::string>> groups;
-        if (groups_fn_)
-            groups = groups_fn_();
-        res.set_content(render_auto_config(groups, recent_runs(run_store_, session->username)),
+        bool groups_unreadable = false;
+        if (groups_fn_) {
+            if (auto listed = groups_fn_())
+                groups = std::move(*listed);
+            else
+                groups_unreadable = true;
+        }
+        res.set_content(render_auto_config(groups, recent_runs(run_store_, session->username),
+                                           groups_unreadable),
                         "text/html; charset=utf-8");
     });
 
@@ -458,8 +471,20 @@ void PreflightRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermF
                              : static_cast<int>(std::clamp<std::int64_t>(
                                    *parsed_window, kMinWindowMin, kMaxWindowMin));
 
-        auto targets =
+        auto resolved =
             resolve_targets(devices_fn_, group_members_fn_, session->username, group_id, os_filter);
+        if (!resolved) {
+            // The group's members could not be read: refuse, never run against an empty cohort
+            // (a go/no-go over "no devices" would read as nothing to check). 200 with words, as
+            // the dashboard's htmx config drops a 4xx body.
+            if (audit_fn_)
+                audit_fn_(req, "preflight.run", "members_unreadable", "Scope", group_id, "");
+            res.set_content(render_auto_note("That group's members could not be read just now. "
+                                             "Nothing was run. Try again."),
+                            "text/html; charset=utf-8");
+            return;
+        }
+        auto targets = std::move(*resolved);
         if (targets.empty()) {
             // Audit the no-op attempt too (matches the dex no_agents pattern), so
             // an empty-scope run isn't an unrecorded gap (#governance consistency).
@@ -567,7 +592,7 @@ void PreflightRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermF
     // /fragments/auto's saved-runs-rail HALF only. The config-options half
     // (`groups_fn_`, the management-group catalogue for the scope dropdown)
     // is DELIBERATELY NOT duplicated here: `groups_fn_` is wired from
-    // server.cpp to `mgmt_group_store_->list_groups()` — byte-identical to
+    // server.cpp to `mgmt_group_store_->list_groups_checked()` — the same list as
     // what `GET /api/v1/management-groups` (ManagementGroup:Read) and the
     // `list_management_groups` MCP tool already serve. Folding it into this
     // response would (a) violate the shared-builder Rule 1 by giving the same

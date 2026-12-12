@@ -6,10 +6,10 @@
 /// today those are the MCP recall (every approval-gated tool supplies the request match;
 /// `confirm_engine_rotation` adds its rotation-state check), which ALSO writes its
 /// own `mcp.*` audit row (an MCP denial therefore leaves two rows), and the spend of
-/// `POST /api/v1/file-search/jobs` (its request match), whose own row is the job
-/// runner's `denied` row. `ApprovalManager` counts the denial itself and calls the observer built
-/// here; this header owns what the audit row says, so server.cpp wires one line and a
-/// unit test can drive the real row against a real `AuditStore`.
+/// `POST /api/v1/file-search/jobs` or of the MCP `create_file_search_job` (its request match),
+/// whose own row is the job runner's `denied` row. `ApprovalManager` counts the denial itself and
+/// calls the observer built here; this header owns what the audit row says, so server.cpp wires
+/// one line and a unit test can drive the real row against a real `AuditStore`.
 ///
 /// Action `approval.precondition_denied`, `result=denied`, `principal` = who tried to
 /// redeem, `target_id` = the approval id, `detail` = origin + the precondition's own

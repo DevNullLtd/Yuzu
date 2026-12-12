@@ -22,7 +22,7 @@ carries. `--inventory-disable` on the agent stops the whole daily-sync thread, e
 | Source | What it carries | Where it runs | Caps (agent side) | Server store |
 |---|---|---|---|---|
 | `installed_software` | The machine's installed software: eleven software facets and the component facet, reported as one section each (below) | Linux, macOS, Windows; each facet's OS coverage is in the next table | 20,000 rows per facet, 20,000 components, 3 MiB and 32 sections per report; 24 hours, in a 01:00 to 05:00 local window | `software_inventory_store` (rows, facet state, change history, components) |
-| `device_ci` | The device's stable hardware and OS identity as one record (serial, system UUID, BIOS, CPU, memory, disks, primary MAC, OS) with typed sections for CPUs, DIMMs, disks, volumes and more; no volatile figures | Linux, macOS, Windows; the four identity plugins must be loaded (`disk_actions` is optional) | 96 KiB per report; 24 hours, at the agent's stable moment of the day | `device_inventory_store` (table `device_ci`, plus one table of sections) |
+| `device_ci` | The device's stable hardware and OS identity as one record (serial, system UUID, BIOS, CPU, memory, disks, primary MAC, OS) with typed sections for CPUs, DIMMs, disks, volumes and more; no volatile figures | Linux, macOS, Windows; the four identity plugins must be loaded (`disk_actions` and `san_inventory` are optional) | 96 KiB per report; 24 hours, at the agent's stable moment of the day | `device_inventory_store` (table `device_ci`, plus one table of sections) |
 | `app_usage` | Per-executable run counts, total seconds, first and last seen and a distinct-user count over a 30-day window, read from Echo's usage fold | Where the `app_usage` plugin and Echo's usage source run | 5,000 executables, 512 KiB per report; 24 hours | `app_usage_store` |
 | `app_perf` | Per-application, per-version, per-day CPU and working-set summaries of the last 2 completed UTC days, rolled up from Echo's performance warehouse | Windows (the warehouse is Windows-only; other OSs send nothing) | 1 MiB per report; 24 hours | The app-performance daily store |
 | `software_licensing` | Detected software licences: type, channel, status, expiry; the per-user reference is hashed by default | Where the `license_scan` plugin runs | 10,000 licence records and 1 MiB per report; 24 hours | The software-licensing store (`/api/v1/sle`) |
@@ -147,19 +147,30 @@ status or token changes and again after Sync now, a server request, or a restart
 the agent, not on every quiet day. The component walk has its own 45-second budget inside the
 60-second stop of the sync thread (see "Bounds, per collection cycle").
 
-**`device_ci` sections.** The seven optional section actions of `device_ci` each run on a detached
+**`device_ci` sections.** The nine optional section actions of `device_ci` each run on a detached
 worker under 60 seconds, one at a time, through the same call and the same agent-lifetime set of
 single-flight flags as the installed-software actions:
 
 | Section action | Plugin | Where it runs | Limit |
 |---|---|---|---|
 | `chassis`, `baseboard`, `swap`, `machine_id` | `hardware` | Worker | 60 seconds |
-| `partitions`, `topology` | `disk_actions` | Worker | 60 seconds |
-| `volumes` | `disk_actions` | Worker (Linux and macOS); not run on Windows | 60 seconds |
+| `volumes`, `partitions`, `topology` | `disk_actions` | Worker | 60 seconds |
+| `fc_hba` (every OS answers `planned`) | `san_inventory` | Worker | 60 seconds |
+| `iscsi` (every OS answers `planned`) | `san_inventory` | Worker | 60 seconds |
+
+On Windows the `volumes` action makes its OS calls on a separate bounded worker in the agent core,
+under a 15-second deadline for the whole walk of the host's volumes.
 
 A section that does not answer ends the `device_ci` collection for that day: its action did not
 return within 60 seconds (`timeout`), an earlier worker of any action of that plugin is still inside
-it (`busy`), or no worker could be started (`rejected`). The agent sends no device inventory report
+it (`busy`), no worker could be started (`rejected`), or, on Windows, the volume read did not
+complete (its answer ends `windows:volumes:deadline_exceeded`, `windows:volumes:call_in_progress` or
+`windows:volumes:abandoned_call_pending`), or, on a Mac, a `diskutil` call for `partitions` or
+`topology` passed its deadline or was cancelled (its answer ends
+`macos:diskutil_list:deadline_exceeded` or `macos:diskutil_apfs_list:deadline_exceeded`). The agent
+logs a warning that names the action and the
+cause (`sync: device_ci section action '<action>' did not complete (<cause>) — skipping this cycle`),
+sends no device inventory report
 and runs no later section, so the record the server holds is kept: the server replaces a device's
 stored values with whatever a report says. The scheduler leaves the last acknowledged report hash as
 it was, so the first collection after the worker returns is an ordinary one, and it sends the hash
@@ -182,8 +193,8 @@ interval later.
 
 **Reconnect wait.** The sync thread is joined when the agent reconnects, so a reconnect waits for a
 `device_ci` collection in progress. A section that does not answer ends the collection after its own
-60-second limit; when every section answers just inside its limit the wait is at most 420 seconds,
-360 seconds on Windows. These figures come on top of the installed-software collection: the
+60-second limit; when every section answers just inside its limit the wait is at most 540 seconds.
+These figures come on top of the installed-software collection: the
 `hardware` flag is shared by both sources, so one stalled `hardware` worker is waited out once per
 pass, by whichever source reaches it first. The fifteen required actions have no limit of their own.
 
@@ -632,7 +643,7 @@ The `device_ci` source collects the machine's stable hardware and OS identity as
 
 It is collected via the existing `hardware` (incl. a new `system` action for
 serial + UUID), `device_identity`, `os_info`, and `network_config` plugins. It
-**excludes volatile telemetry** — free disk space, uptime, IP addresses —
+**excludes volatile telemetry** — free disk space, uptime, the device's own IP addresses —
 deliberately: those change between cycles and would flip the content hash every
 sync, defeating the hash-skip protocol.
 
@@ -642,7 +653,9 @@ sync, defeating the hash-skip protocol.
   read that stays hung or keeps failing keeps it from updating.
 - **Scope / privacy.** Machine-scope only (no per-user data), but serial/UUID/MAC
   are device-persistent identifiers — treat as potentially personal data where a
-  device is person-assigned. The same **`--inventory-disable`** flag suppresses
+  device is person-assigned. The `fc_hba` and `iscsi` sections declare Fibre Channel port and
+  node WWNs and iSCSI initiator, target and portal values, identifiers of the same kind; no OS is
+  read for them in this build. The same **`--inventory-disable`** flag suppresses
   `device_ci` along with the other sources (it gates the whole daily-sync thread). A volume
   or partition mount point under a user profile or under `/Volumes` is replaced with
   `[redacted]` before it is sent. That removes one route to a personal name and is not a
@@ -662,14 +675,12 @@ sync, defeating the hash-skip protocol.
   `unavailable` or `permission_denied` carries **no rows**, so an empty list under those
   levels means "not collected", not "the device has none". A reason of the form
   `<os>:planned` means the collector for that OS is not shipped yet; `agent:action_absent`
-  means the installed plugin predates the section; `agent:plugin_not_loaded` means the
-  disk plugin is not loaded on that host; `agent:windows_volumes_unbounded` means the
-  Windows volume probe was not run, because it has no deadline and the daily sync must not
-  block on a wedged drive, so the Windows `volume` section is `unavailable` with no rows;
+  means the loaded plugin does not have the action; `agent:plugin_not_loaded` means the plugin
+  that serves the section (`disk_actions` or `san_inventory`) is not loaded on that host;
   `agent:mount_points_redacted` means at least one mount point under a user profile or under
-  `/Volumes` was replaced with `[redacted]` and the rest of the row is unchanged. The Windows reason
-  is expected on every Windows host and needs no action; the operator-triggered `volumes` action
-  still works there. To see how many devices report each state, query
+  `/Volumes` was replaced with `[redacted]` and the rest of the row is unchanged. A Windows volume
+  read that does not complete is not a section state: the agent skips that day's collection and the
+  stored record stands. To see how many devices report each state, query
   `SELECT kind, level, reason, count(*) FROM device_inventory_store.device_ci_section GROUP BY kind, level, reason ORDER BY kind, count(*) DESC;`.
   A reason ending `agent_cap:<kept>/<total>`
   means the agent kept only the first `kept` of `total` rows (it caps each list to
@@ -678,7 +689,7 @@ sync, defeating the hash-skip protocol.
   independently: one section being unavailable never stops the others, or the base device
   fields, from being reported.
 
-On Windows the `chassis`, `baseboard`, `swap` and `machine_id` sections now report data (and the `cpu` and `dimm` rows carry the socket, stepping and DIMM identity columns); Linux and macOS still report `<os>:planned` for the four. A Windows section that could not be read reports `constrained`, `permission_denied` or `unavailable` with a reason token such as `smbios:win32_5`, `windows:machine_guid:absent` or `wmi:<class>:<cause>` (where `<class>` is `processors`, `memory`, `disks`, `pagefile_usage` or `pagefile_setting`); the full token list is in the Result status table of the hardware plugin README (`agents/plugins/hardware/README.md`). On Windows the `cpu`, `dimm` and `disk` sections also carry a non-`ok` status (with the reason token) when their WMI query fails, instead of reading as an empty `ok` section. The Windows `disk` section reads `constrained` (reason `windows:disks:call_in_progress`, `windows:disks:abandoned_call_pending`, `windows:disks:deadline_exceeded` or `windows:disks:probe_unverified`) when the read of the drives' bus and media does not complete or cannot be re-checked: its rows keep index, model and size, the interface reads `unknown`, the media type reads `unknown` or `Removable`, and the disk summary shows that until a later read completes (a drive that answers late keeps this until its call returns, and one that never answers keeps it until the agent restarts). All section values are stored in the device record and returned by `GET /api/v1/hardware/{id}` (the chassis, baseboard and machine-id values in `ci`, and every section's status, reason, source and rows in `ci.sections`; a `constrained` section reads as incomplete, and an `unavailable` or `permission_denied` one shows its reason and no rows). The MCP `get_hardware_ci` tool returns the same body and its output schema declares the new keys. They are not yet shown on the Hardware pages. The Hardware list search (`q`) also matches the chassis asset tag, chassis serial and board serial.
+On Windows the `chassis`, `baseboard`, `swap` and `machine_id` sections report data (and the `cpu` and `dimm` rows carry the socket, stepping and DIMM identity columns); Linux reports `linux:planned` for the four. A Mac reports `swap`, and reads `unavailable` for `chassis` and `baseboard` (`macos:public_smbios_api:absent`) and `machine_id` (`macos:os_machine_id:absent`). A Mac's `dimm` section is always `constrained` with `macos:per_dimm_api:absent` (macOS has no per-DIMM source; the one row is the memory total), which is the expected answer; any other reason token means the total, type or manufacturer could not be read. A Windows section that could not be read reports `constrained`, `permission_denied` or `unavailable` with a reason token such as `smbios:win32_5`, `windows:machine_guid:absent` or `wmi:<class>:<cause>` (where `<class>` is `processors`, `memory`, `disks`, `pagefile_usage` or `pagefile_setting`); the full token list is in the Result status table of the hardware plugin README (`agents/plugins/hardware/README.md`). On Windows the `cpu`, `dimm` and `disk` sections also carry a non-`ok` status (with the reason token) when their WMI query fails, instead of reading as an empty `ok` section. The Windows `disk` section reads `constrained` (reason `windows:disks:call_in_progress`, `windows:disks:abandoned_call_pending`, `windows:disks:deadline_exceeded` or `windows:disks:probe_unverified`) when the read of the drives' bus and media does not complete or cannot be re-checked: its rows keep index, model and size, the interface reads `unknown`, the media type reads `unknown` or `Removable`, and the disk summary shows that until a later read completes (a drive that answers late keeps this until its call returns, and one that never answers keeps it until the agent restarts). All section values are stored in the device record and returned by `GET /api/v1/hardware/{id}` (the chassis, baseboard and machine-id values in `ci`, and every section's status, reason, source and rows in `ci.sections`; a `constrained` section reads as incomplete, and an `unavailable` or `permission_denied` one shows its reason and no rows). The MCP `get_hardware_ci` tool returns the same body and its output schema declares these keys. They are not yet shown on the Hardware pages. The Hardware list search (`q`) also matches the chassis asset tag, chassis serial and board serial.
 
 
 ## App usage inventory (`app_usage`)

@@ -108,6 +108,16 @@ fuzz_targets = {
     'sources': files('fuzz_cert_der.cpp'),
     'deps': [],
   },
+  # The pure decoders of the certificate relatives and firmware certificates (revocation list, OCSP response,
+  # request, attribute certificate, card verifiable certificate, trust list, timestamp token, the SignedData
+  # content walk, EFI signature lists): agents/shared only, no libcrypto. They take their value bounds from
+  # cert_rows.hpp, which reaches yuzu/string_utils.hpp (sdk/include) through row_field.hpp. Mirror this -I path
+  # in .clusterfuzzlite/build.sh.
+  'fuzz_cert_relatives': {
+    'sources': files('fuzz_cert_relatives.cpp'),
+    'deps': [],
+    'inc': [include_directories('../../sdk/include')],
+  },
   # The pure layout readers of the keystore scan (JKS, JCEKS, BKS): certificates_keystore_{java,bks}.hpp include
   # cert_der.hpp by bare name and no OpenSSL or SQLite. Only agents/shared is needed for that (the harness includes
   # the two readers by relative path, and bks.hpp finds java.hpp beside itself); the certificates/src path is
@@ -119,6 +129,15 @@ fuzz_targets = {
       '../../agents/shared',
       '../../agents/plugins/certificates/src',
     )],
+  },
+  # The carried-certificate readers: cert_cms.hpp (on cert_der.hpp only) and cert_jwk.hpp, both agents/shared and
+  # found through server_src_inc. cert_jwk.hpp needs nlohmann json and, through cert_rows.hpp and row_field.hpp,
+  # <yuzu/string_utils.hpp> from the SDK include directory. It uses no libcrypto and no libxml2.
+  # Mirror this -I path in .clusterfuzzlite/build.sh.
+  'fuzz_cert_carried': {
+    'sources': files('fuzz_cert_carried.cpp'),
+    'deps': [nlohmann_dep],
+    'inc': [include_directories('../../sdk/include')],
   },
 }
 
