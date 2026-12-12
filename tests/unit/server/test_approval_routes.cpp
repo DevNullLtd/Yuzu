@@ -303,6 +303,27 @@ TEST_CASE("approval_routes: a perm_fn denial 403s before the store is touched, o
 
 // ── Store-unavailable degrade (#4654: all 4 routes 503, never an empty read) ──
 
+namespace {
+/// The legacy read routes' answer to an unwired approval manager (#4654 C4): the standard A4
+/// envelope, with a correlation id, a null retry hint (a configuration fault does not clear on
+/// retry) and a remediation line.
+void check_unwired_manager_envelope(const std::string& raw) {
+    const auto j = body(raw);
+    REQUIRE(j.contains("error"));
+    const auto& e = j["error"];
+    CHECK(e["code"] == 503);
+    CHECK(e["message"] == "approval service unavailable");
+    REQUIRE(e.contains("correlation_id"));
+    CHECK_FALSE(e["correlation_id"].get<std::string>().empty());
+    REQUIRE(e.contains("retry_after_ms"));
+    CHECK(e["retry_after_ms"].is_null());
+    REQUIRE(e.contains("remediation"));
+    CHECK(e["remediation"].get<std::string>().find("will NOT clear on retry") !=
+          std::string::npos);
+    CHECK(j["meta"]["api_version"] == "v1");
+}
+} // namespace
+
 TEST_CASE("approval_routes: a null approval_manager 503s both GET routes and both POST "
           "routes",
           "[server][routes][approval_routes]") {
@@ -313,7 +334,7 @@ TEST_CASE("approval_routes: a null approval_manager 503s both GET routes and bot
     auto r1 = h.sink.Get("/api/approvals");
     REQUIRE(r1);
     CHECK(r1->status == 503);
-    CHECK(body(r1->body)["error"]["code"] == 503);
+    check_unwired_manager_envelope(r1->body);
 
     auto r2 = h.sink.Post("/api/approvals/abc123/approve", "{}");
     REQUIRE(r2);
@@ -336,7 +357,7 @@ TEST_CASE("approval_routes: a null approval_manager 503s GET pending/count (#465
     auto r = h.sink.Get("/api/approvals/pending/count");
     REQUIRE(r);
     CHECK(r->status == 503);
-    CHECK(body(r->body)["error"]["code"] == 503);
+    check_unwired_manager_envelope(r->body);
     CHECK(r->body.find("\"count\"") == std::string::npos);
     CHECK(h.audits.empty());
 }

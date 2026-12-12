@@ -53,6 +53,15 @@ void write_store_read_503(httplib::Response& res, const ApprovalManager& mgr,
                  "retry shortly; if this persists, escalate to an operator", 5000);
 }
 
+/// The 503 for a legacy approval READ route registered with no approval manager (a wiring or
+/// configuration fault, not a transient one): the standard A4 envelope, `retry_after_ms` null
+/// because retrying will not clear it, never an empty list or a zero count.
+void write_manager_unwired_503(httplib::Response& res) {
+    write_a4(res, 503, "approval service unavailable",
+             "the approval service is not configured on this server; this will NOT clear on "
+             "retry, escalate to an operator");
+}
+
 /// The 503 for a read-tier or owner-admission probe that could not be decided (an unwired tier
 /// probe, an RBAC read that failed, an unresolvable session): no rows, never a silent answer.
 void write_read_tier_503(httplib::Response& res) {
@@ -399,10 +408,7 @@ void register_approval_routes(HttpRouteSink& sink, Deps deps) {
             return;
         const bool owner_mode = admission == ApprovalReadAdmission::kOwner;
         if (!deps.approval_manager) {
-            res.status = 503;
-            res.set_content(
-                R"({"error":{"code":503,"message":"service unavailable"},"meta":{"api_version":"v1"}})",
-                "application/json");
+            write_manager_unwired_503(res);
             return;
         }
 
@@ -485,10 +491,7 @@ void register_approval_routes(HttpRouteSink& sink, Deps deps) {
                  if (admission == ApprovalReadAdmission::kRefused)
                      return;
                  if (!deps.approval_manager) {
-                     res.status = 503;
-                     res.set_content(
-                         R"({"error":{"code":503,"message":"service unavailable"},"meta":{"api_version":"v1"}})",
-                         "application/json");
+                     write_manager_unwired_503(res);
                      return;
                  }
                  // Checked count (#4654): a store failure is a 503, never a false zero. No audit
