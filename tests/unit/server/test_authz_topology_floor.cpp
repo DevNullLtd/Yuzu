@@ -2265,3 +2265,120 @@ TEST_CASE("forensics visibility: an engine principal cannot be granted a Forensi
     auto req = rig.bearer_request(*raw);
     CHECK(is_present_empty(resolve_forensics_visible(rig.deps(), req)));
 }
+
+// ── The approval read-tier probe (#4654, owner ruling R6, 2026-12-12) ─────────────────────
+//
+// `probe_permission_for_read_tier` is `probe_permission_unavailable_aware`'s decision path with the
+// response discarded and EVERY audit row withheld, for every credential class. Existing probes
+// keep their rows for token callers: the contrast assertions below pin that `probe_permission`
+// still does.
+TEST_CASE("AuthRoutes: probe_permission_for_read_tier answers allowed, denied or unavailable and "
+          "writes no audit row for any credential class",
+          "[pg][auth_routes][authz_topology_floor][approval][read_tier]") {
+    ForensicsVisRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    REQUIRE(rig.rbac.assign_role({"user", "opr", "Operator"}).has_value()); // holds Approval:Approve
+    REQUIRE(rig.rbac.assign_role({"user", "vic", "Viewer"}).has_value());   // does not
+    auto opr = rig.cookie_request("opr", auth::Role::user);
+    auto vic = rig.cookie_request("vic", auth::Role::user);
+
+    yuzu::test::PostgresTestDb audit_db{authz_floor_audit_tpl};
+    INFO("[read_tier] audit db status (blank == ok): " << audit_db.error());
+    REQUIRE(audit_db.available());
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore audit(audit_pool);
+    REQUIRE(audit.is_open());
+    const AuditQuery denial_rows{.action = "auth.permission_required", .limit = 50};
+    auto rows = [&]() {
+        auto r = audit.query(denial_rows);
+        REQUIRE(r.has_value());
+        return r->size();
+    };
+    const auto now = forensics_vis_now() + 3600;
+
+    SECTION("a cookie session: allowed, and a denial leaves no row") {
+        DegradedReplica d(rig, &audit);
+        CHECK(d.ar.probe_permission_for_read_tier(opr, "Approval", "Approve") ==
+              AuthRoutes::TierProbe::kAllowed);
+        CHECK(d.ar.probe_permission_for_read_tier(vic, "Approval", "Approve") ==
+              AuthRoutes::TierProbe::kDenied);
+        CHECK(rows() == 0);
+        // The suppression does not outlive the call: the loud gate still records its denial.
+        httplib::Response res;
+        CHECK_FALSE(d.ar.require_permission(vic, res, "Approval", "Approve"));
+        CHECK(rows() == 1);
+    }
+
+    SECTION("an ordinary API token: a denial leaves no row, while probe_permission still does") {
+        DegradedReplica d(rig, &audit);
+        auto raw = rig.api_tokens->create_token("t-vic", "vic", now);
+        REQUIRE(raw.has_value());
+        auto bearer = rig.bearer_request(*raw);
+        CHECK(d.ar.probe_permission_for_read_tier(bearer, "Approval", "Approve") ==
+              AuthRoutes::TierProbe::kDenied);
+        CHECK(rows() == 0);
+        // Unchanged behaviour of the existing probe: a token caller keeps its denial row.
+        httplib::Response res;
+        CHECK_FALSE(d.ar.probe_permission(bearer, res, "Approval", "Approve"));
+        CHECK(rows() == 1);
+        // And an allowed token caller is allowed.
+        auto raw_ok = rig.api_tokens->create_token("t-opr", "opr", now);
+        REQUIRE(raw_ok.has_value());
+        CHECK(d.ar.probe_permission_for_read_tier(rig.bearer_request(*raw_ok), "Approval",
+                                                  "Approve") == AuthRoutes::TierProbe::kAllowed);
+        CHECK(rows() == 1);
+    }
+
+    SECTION("a readonly MCP token whose owner holds Approval:Approve is denied, with no row") {
+        DegradedReplica d(rig, &audit);
+        auto raw = rig.api_tokens->create_token("mcp-ro", "opr", now, "", "readonly");
+        REQUIRE(raw.has_value());
+        auto bearer = rig.bearer_request(*raw);
+        // The owner's own cookie session is allowed: the answer follows the credential.
+        REQUIRE(d.ar.probe_permission_for_read_tier(opr, "Approval", "Approve") ==
+                AuthRoutes::TierProbe::kAllowed);
+        CHECK(d.ar.probe_permission_for_read_tier(bearer, "Approval", "Approve") ==
+              AuthRoutes::TierProbe::kDenied);
+        CHECK(rows() == 0);
+        httplib::Response res;
+        CHECK_FALSE(d.ar.probe_permission(bearer, res, "Approval", "Approve"));
+        CHECK(rows() == 1); // the existing probe keeps the MCP token's row
+    }
+
+    SECTION("an engine principal: denied, with no row") {
+        DegradedReplica d(rig, &audit);
+        REQUIRE(rig.auth_mgr.upsert_user("owner-rt", "password1234", auth::Role::admin));
+        REQUIRE(rig.engines->create("Read Tier Engine", "owner-rt", "read tier test", "internal",
+                                    "admin", "engine:rt")
+                    .has_value());
+        auto raw = rig.api_tokens->create_token("engine-rt", "engine:rt", now, "", "readonly",
+                                                "engine");
+        REQUIRE(raw.has_value());
+        CHECK(d.ar.probe_permission_for_read_tier(rig.bearer_request(*raw), "Approval", "Approve") ==
+              AuthRoutes::TierProbe::kDenied);
+        CHECK(rows() == 0);
+    }
+
+    SECTION("an RBAC store that cannot be read is unavailable, not denied, and writes no row") {
+        DegradedReplica d(rig, &audit);
+        RoleReadFault fault(rig.rbac_bundle.dsn());
+        fault.arm();
+        CHECK(d.ar.probe_permission_for_read_tier(opr, "Approval", "Approve") ==
+              AuthRoutes::TierProbe::kUnavailable);
+        CHECK(rows() == 0);
+        // A token session takes the same path.
+        auto raw = rig.api_tokens->create_token("t-unavail", "opr", now);
+        REQUIRE(raw.has_value());
+        CHECK(d.ar.probe_permission_for_read_tier(rig.bearer_request(*raw), "Approval",
+                                                  "Approve") == AuthRoutes::TierProbe::kUnavailable);
+        CHECK(rows() == 0);
+    }
+
+    SECTION("no credential at all is denied, with no row") {
+        DegradedReplica d(rig, &audit);
+        httplib::Request anonymous;
+        CHECK(d.ar.probe_permission_for_read_tier(anonymous, "Approval", "Approve") ==
+              AuthRoutes::TierProbe::kDenied);
+        CHECK(rows() == 0);
+    }
+}

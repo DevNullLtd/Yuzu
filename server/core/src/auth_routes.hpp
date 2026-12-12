@@ -482,6 +482,32 @@ public:
                                                           const std::string& securable_type,
                                                           const std::string& operation);
 
+    /// The answer of `probe_permission_for_read_tier`: the credential holds the pair, is refused
+    /// it, or the decision could not be made (an RBAC read that failed; the caller answers 503).
+    enum class TierProbe : std::uint8_t { kAllowed, kDenied, kUnavailable };
+
+    /// Whether the CALLER'S CURRENT CREDENTIAL passes `securable_type:operation`, for choosing the
+    /// approval read tier (`approval_read_tier.hpp`, #4654) and for nothing else. It is
+    /// `probe_permission_unavailable_aware`'s decision path (`require_permission_impl` with
+    /// `RbacDegradeMapping::UnavailableAs503`) with the response discarded: a 503 is `kUnavailable`,
+    /// any other refusal (401, 403, the MCP tier belt, service-scope default-deny) is `kDenied`.
+    /// Because it runs the evaluator, a readonly or operator MCP token is `kDenied` for
+    /// `Approval:Approve` even when its owner holds the grant.
+    ///
+    /// NOT a gate: never use it to admit a request or an action. The route must still pass its own
+    /// gate; this only decides how much of a row a permitted reader sees.
+    ///
+    /// It writes NO audit row of any kind, for EVERY credential class (cookie, API token, MCP
+    /// token, engine). This is a deliberate exception to the PR #5859 stance that a token or engine
+    /// caller keeps its probe denial row (`denial_row_may_be_withheld`, and `probe_permission`
+    /// above, which still keeps it): #4654 owner ruling R6, 2026-12-12. A tier answer is a
+    /// projection choice, not an access attempt, so a refusal here is not a refused attempt and a
+    /// row per list view would bury the real denials. The read itself is audited by the route, with
+    /// the tier recorded.
+    [[nodiscard]] TierProbe probe_permission_for_read_tier(const httplib::Request& req,
+                                                           const std::string& securable_type,
+                                                           const std::string& operation);
+
     /// `require_list_read` for a resource that is NOT agent-scoped (plugin configuration): the same
     /// decision (ADR-0017 admit-then-filter, elevation, engine principals, MCP tier, service
     /// scope, RBAC, legacy), except that a management-group-CONFINED admission is refused here as
