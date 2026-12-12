@@ -293,11 +293,11 @@ inline constexpr std::string_view kSectionContentDigestUnverifiableReason =
     return false;
 }
 
-/// THE row-serving decision `ci_sections_json` makes for one section, as a pure function so every
-/// input is testable without a digest provider: rows are served only for a table-backed kind whose
-/// STORED level is `ok` or `constrained` and whose fault is not a withholding one. A section at any
-/// other level (`unavailable`, `permission_denied`, an unknown or blank level) serves no rows even
-/// if some were stored; `Unverifiable` and `None` serve them.
+/// THE row-serving decision `hardware_ci_sections_json` makes for one section, as a pure function
+/// so every input is testable without a digest provider: rows are served only for a table-backed
+/// kind whose STORED level is `ok` or `constrained` and whose fault is not a withholding one. A
+/// section at any other level (`unavailable`, `permission_denied`, an unknown or blank level) serves
+/// no rows even if some were stored; `Unverifiable` and `None` serve them.
 [[nodiscard]] constexpr bool section_serves_rows(bool table_backed, std::string_view stored_level,
                                                  SectionFault fault) noexcept {
     return table_backed && (stored_level == "ok" || stored_level == "constrained") &&
@@ -351,7 +351,7 @@ inline constexpr std::string_view kSectionContentDigestUnverifiableReason =
                                                     DigestFn digest);
 
 /// THE serving predicate: the level and reason `section` is served with, as one function both
-/// the response body (`ci_sections_json`) and the integrity counter
+/// the response body (`hardware_ci_sections_json`) and the integrity counter
 /// (`record_section_integrity`, hardware_section_integrity.hpp) call. A kind that is not in the
 /// section registry, or is registered but not table-backed (status-only), is served exactly as
 /// stored with `fault == None` - even if it carries a stored `row_count` or digest, which are
@@ -474,6 +474,14 @@ enum class HardwareCiRead {
 /// `sections`. `hardware_ci_json` builds `ci` from this plus `sections`, and the bulk CI page
 /// (`hardware_ci_page_model.hpp`) uses it alone, so the two cannot disagree on a field.
 [[nodiscard]] nlohmann::json hardware_ci_scalars_json(const DeviceCiRecord& ci);
+
+/// `ci.sections` of `hardware_ci_json`: one `{kind, status, reason, source, complete, rows}` entry
+/// per section the device reported, in registry order. `status`/`reason` are the served verdict
+/// (`served_section_verdict`) and `rows` is empty unless `section_serves_rows`. The REST record,
+/// the MCP tool and the hardware record page all render exactly this, so they cannot disagree on
+/// a section's status, reason, source or rows.
+[[nodiscard]] nlohmann::json hardware_ci_sections_json(const DeviceCiRecord& ci,
+                                                       const std::vector<DeviceCiSection>& sections);
 
 /// `ci_state`, `sections_state` and `identity_state` in the output are each one of "found" |
 /// "absent" | "degraded" — never inferred by the reader from a blank field. `sections_state` is
