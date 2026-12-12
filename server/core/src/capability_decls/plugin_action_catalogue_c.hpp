@@ -42,7 +42,7 @@ namespace yuzu::server::capdecls {
 
 namespace detail {
 
-inline constexpr std::array<CommandCapability, 32> kPluginActionCatalogueC{{
+inline constexpr std::array<CommandCapability, 33> kPluginActionCatalogueC{{
     // ── network_config (agents/plugins/network_config/src/network_config_plugin.cpp) ──
     // All seven actions only report existing adapter/DNS/proxy/route configuration —
     // no local or remote state is ever changed.
