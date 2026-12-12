@@ -1227,27 +1227,25 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{"added":{"type":"boolean"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the closing success row could not be stored; the member was added. A closing failure row that could not be stored is not reported here (nothing was added then)"}},"required":["added"]})j"},
 
     {"list_management_group_roles",
-     "List a management group's role-assignment grants (who holds ITServiceOwner/Operator/Viewer "
-     "on this group) — authorization TOPOLOGY, not group metadata. Mirrors GET "
+     "List a management group's role-assignment grants (who holds Operator/Viewer on this "
+     "group): authorization TOPOLOGY, not group metadata. Mirrors GET "
      "/api/v1/management-groups/{id}/roles exactly: requires ManagementGroup:Read as a LEADING "
-     "gate (the caller must be allowed to see the group at all), then EITHER the fleet-wide "
-     "UserManagement:Read permission OR the caller holding ITServiceOwner on THIS group (a "
-     "group-scoped admin can read the role grants of a group it administers even without the "
-     "fleet-wide permission) - the ITServiceOwner fallback is skipped for a service-scoped MCP "
-     "token, matching REST.",
+     "gate (the caller must be allowed to see the group at all), AND the fleet-wide "
+     "UserManagement:Read permission. A role held on this group does not admit the caller. "
+     "Every stored row is listed, including a leftover group-scoped ITServiceOwner row from an "
+     "earlier build, which confers no authority.",
      R"j({"type":"object","properties":{)j"
      R"j("group_id":{"type":"string","minLength":1,"maxLength":256,"description":"Management group id"})j"
      R"j(},"required":["group_id"]})j",
      R"j({"type":"object","properties":{"roles":{"type":"array","items":{"type":"object","properties":{"group_id":{"type":"string"},"principal_type":{"type":"string"},"principal_id":{"type":"string"},"role_name":{"type":"string"}},"required":["group_id","principal_type","principal_id","role_name"]}}},"required":["roles"]})j"},
 
     {"assign_management_group_role",
-     "Delegate a group-scoped role (ITServiceOwner-of-this-group can only delegate Operator or "
-     "Viewer, never ITServiceOwner itself or any fleet-wide/admin role) to a user/group/engine "
+     "Assign a group-scoped role to a user/group/engine "
      "principal on this management group. Mirrors POST /api/v1/management-groups/{id}/roles. "
-     "Gate is compound, mirrored exactly: authorized by the fleet-wide ManagementGroup:Write "
-     "permission OR by the caller already holding ITServiceOwner on THIS group (skipped for a "
-     "service-scoped MCP token). role_name is restricted to \"Operator\" or \"Viewer\" only — no "
-     "other role, including ITServiceOwner itself, can be delegated via this route. The "
+     "Gate, mirrored exactly: the fleet-wide ManagementGroup:Write permission "
+     "alone (a role held on this group does not admit the caller). role_name is restricted to "
+     "\"Operator\" or \"Viewer\" only: no other role, including ITServiceOwner, can be "
+     "assigned via this route. The "
      "underlying store ALSO runs RbacStore::validate_assignment (Gate 4 happy-path fix: the "
      "protection that actually fires here is its F2 shadow-row guard against a user/group "
      "principal_id spoofed with an \"engine:\" prefix - assign_role already rejects "
@@ -3913,9 +3911,9 @@ static const ToolDef kTools[] = {
      "Mint a new API token for the CALLING PRINCIPAL — always self-issued, like create_token's "
      "REST twin (there is no operator-mints-for-another-user path on this route). An mcp_tier or "
      "scope_service token MUST carry an expires_at (90-day cap for an mcp_tier token). A "
-     "scope_service token additionally requires the caller to hold ITServiceOwner on the "
-     "'Service: <scope_service>' management group (or the fleet-wide ManagementGroup:Write "
-     "permission) — the SAME multi-store check (rbac_store + mgmt_store) the REST route runs; "
+     "scope_service token additionally requires the fleet-wide ManagementGroup:Write "
+     "permission (a role held on a management group does not admit the caller), the SAME "
+     "check the REST route runs; "
      "RBAC must be enabled for a scope_service token at all. The raw token is returned exactly "
      "once - store it now. Mirrors POST /api/v1/tokens. Requires ApiToken:Write (approval-gated "
      "at the supervised MCP tier - maker-checker for self-service credential minting). Requires "
@@ -3930,7 +3928,7 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{)j"
      R"j("name":{"type":"string","maxLength":256,"description":"Human-readable label"},)j"
      R"j("expires_at":{"type":"integer","description":"Unix seconds; required if mcp_tier or scope_service is set (90-day cap for mcp_tier); 0/omitted = never expires"},)j"
-     R"j("scope_service":{"type":"string","maxLength":256,"description":"Scope this token to one IT service (change-window token); requires RBAC on and ITServiceOwner authority for that service"},)j"
+     R"j("scope_service":{"type":"string","maxLength":256,"description":"Scope this token to one IT service (change-window token); requires RBAC on and the fleet-wide ManagementGroup:Write permission"},)j"
      R"j("mcp_tier":{"type":"string","enum":["readonly","operator","supervised"],"description":"Mint this as an MCP token at the given tier; omit for an ordinary REST-only token"})j"
      R"j(},"required":["name"]})j",
      R"j({"type":"object","properties":{"token":{"type":"string","description":"The raw token secret — shown once, never retrievable again"},"name":{"type":"string"},"scope_service":{"type":"string"}},"required":["token","name"]})j"},
@@ -4196,9 +4194,9 @@ static const ToolDef kTools[] = {
      "is a stronger gate than an ordinary Security:Write permission check, since it mints "
      "standing authority (including, potentially, Administrator itself). principal_type "
      "must be \"user\" (group-scoped assignment is not supported yet). 'ITServiceOwner' is "
-     "REJECTED for this fleet-wide surface — its confinement model requires a "
-     "management-group scope this tool does not carry; use the management-group role route "
-     "instead. A role that is not a built-in role but holds a built-in role's name is "
+     "REJECTED for this fleet-wide surface: it is the ceiling of a service-scoped token and "
+     "is not assignable to a person anywhere (the group role routes accept only "
+     "Operator and Viewer). A role that is not a built-in role but holds a built-in role's name is "
      "refused with invalid params and nothing is assigned. principal_id is a local username "
      "or the exact lower-case oidc: or saml: id of a single sign-on user (engine:, ad: and "
      "upper-case prefixes are refused). Assigning to a principal with "

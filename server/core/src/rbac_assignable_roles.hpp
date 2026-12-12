@@ -13,8 +13,8 @@
 /// WHY THIS EXISTS (adversarial-review finding, PR1/A2 "Should fix" #1): of
 /// the seeded roles, `ITServiceOwner` is excluded from this fleet-wide
 /// surface — see `rbac_admin_predicate.hpp` / the A2 route's own doc comment
-/// for the full reasoning (its 92-permission grant is designed around
-/// group-scoped confinement this surface does not carry). Before this file
+/// for the full reasoning (its 93-permission grant is the ceiling of a
+/// service-scoped token, and no route assigns it to a person). Before this file
 /// existed, the route/tool handlers rejected ONLY `ITServiceOwner` and a
 /// genuinely-unknown role name — any OTHER existing role, including an
 /// `is_system=false` CUSTOM role, was silently accepted, contradicting the
