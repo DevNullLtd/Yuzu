@@ -32,6 +32,7 @@
 
 #include "device_ci_kinds.hpp"
 #include "device_estate_render.hpp"
+#include "device_routes.hpp" // device_column_label
 #include "hardware_routes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -942,6 +943,23 @@ DeviceCiSection capped_swap(std::string reason, std::string level = "constrained
     for (int i = 0; i < cap; ++i)
         rows.push_back({"swap" + std::to_string(i), "1024", "registry"});
     return ci_sec("swap", std::move(level), std::move(reason), std::move(rows));
+}
+
+// One column, one header: the section tables take their headers from the map the Device page's
+// generic tables use. Kills: a second label map that words a column differently, and a registry
+// column no label names (it would print its raw name).
+TEST_CASE("hardware overview: section table headers are the shared column labels", "[hardware][ui]") {
+    for (const auto& def : kDeviceCiSections)
+        for (const auto col : ci_columns(def)) {
+            INFO(def.section << "." << col);
+            CHECK(device_column_label(std::string(col)) != col);
+        }
+    const auto html = overview_of(sections_detail(
+        {ci_sec("volume", "ok", {}, {{"C:", "C:\\", "disk0", "ntfs", "549755813888", "-"}})}));
+    const auto volume = section_slice(html, "volume");
+    CHECK(has(volume, "<th>FS type</th>"));
+    CHECK(has(volume, "<th>Size</th>"));
+    CHECK(has(volume, "<th>Mount points</th>"));
 }
 
 TEST_CASE("hardware overview: constrained section shows the word, the reason in words and its rows",

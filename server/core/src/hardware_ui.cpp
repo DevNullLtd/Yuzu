@@ -8,6 +8,7 @@
 
 #include "device_ci_kinds.hpp" // kDeviceCiSections (the section tables' column order)
 #include "device_data_render.hpp"
+#include "device_routes.hpp" // device_column_label (one header per column across the dashboard tables)
 #include "hardware_routes.hpp"
 #include "offline_endpoint_types.hpp" // kOfflineRosterRowCap (the partial-list notice)
 
@@ -772,26 +773,6 @@ std::optional<std::size_t> find_section(const ServedCiSections& served, std::str
     return std::nullopt;
 }
 
-std::string column_label(std::string_view col) {
-    static constexpr std::pair<std::string_view, std::string_view> kLabels[] = {
-        {"idx", "#"},          {"model", "Model"},        {"cores", "Cores"},
-        {"threads", "Threads"}, {"clock_mhz", "Clock (MHz)"}, {"socket_designation", "Socket"},
-        {"stepping", "Stepping"}, {"slot", "Slot"},        {"size_mb", "Size (MB)"},
-        {"type", "Type"},       {"speed_mhz", "Speed (MHz)"}, {"manufacturer", "Manufacturer"},
-        {"part_number", "Part number"}, {"serial", "Serial"}, {"size_gb", "Size (GB)"},
-        {"media_type", "Media"}, {"interface", "Interface"}, {"device", "Device"},
-        {"total_mb", "Total (MB)"}, {"source", "Source"},   {"volume", "Volume"},
-        {"mount_points", "Mount points"}, {"fstype", "Filesystem"}, {"total_bytes", "Total (bytes)"},
-        {"detail", "Detail"},   {"disk", "Disk"},          {"partition", "Partition"},
-        {"size_bytes", "Size (bytes)"}, {"topo_kind", "Kind"}, {"name", "Name"},
-        {"uuid", "UUID"},       {"members", "Members"},
-    };
-    for (const auto& [name, label] : kLabels)
-        if (name == col)
-            return std::string(label);
-    return esc(std::string(col));
-}
-
 std::string_view section_heading(std::string_view kind) {
     if (kind == "cpu") return "Processors";
     if (kind == "dimm") return "Memory";
@@ -864,7 +845,7 @@ std::string render_sections_block(const std::optional<std::expected<std::vector<
             const auto cols = ci_columns(def);
             h += "<div class=\"hw-scroll\"><table class=\"hw-tbl\"><thead><tr>";
             for (const auto col : cols)
-                h += "<th>" + column_label(col) + "</th>";
+                h += "<th>" + esc(device_column_label(std::string(col))) + "</th>";
             h += "</tr></thead><tbody>";
             for (const auto& row : e.at("rows")) {
                 h += "<tr>";
