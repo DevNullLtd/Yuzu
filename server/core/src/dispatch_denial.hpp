@@ -66,9 +66,10 @@ enum class DispatchDenialReason : uint8_t {
                          ///< row, or the evidence row could not be stored). A
                          ///< failed read is never reported as "not configured".
     SecretNotUtf8,       ///< ADR-3011: the stored secret was read but is not valid
-                         ///< UTF-8, so it cannot travel in the command's string
-                         ///< field. Its own reason, so an operator is told to set
-                         ///< the secret again as text rather than to retry.
+                         ///< UTF-8, so it cannot be delivered as text: the keystore
+                         ///< code would try it as a different password. Its own
+                         ///< reason, so an operator is told to set the secret
+                         ///< again as text rather than to retry.
 };
 
 /// A refused dispatch. `securable`/`operation` are populated only once

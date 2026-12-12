@@ -119,8 +119,8 @@ describe_dispatch_denial(yuzu::server::detail::DispatchDenialReason reason,
                 "secret whose value holds a NUL byte cannot be delivered as a string and must be "
                 "set again as text"};
     case Reason::SecretNotUtf8:
-        // ADR-3011: the secret was read but is not text (its bytes are not valid UTF-8), so it
-        // cannot ride the command's string field. The invalid-parameters class, like a value
+        // ADR-3011: the secret was read but is not text (its bytes are not valid UTF-8), so the
+        // plugin would try it as a different password. The invalid-parameters class, like a value
         // holding NUL: retrying cannot help, and the reference is not echoed.
         return {cls,
                 "dispatch refused: the secret for " + plugin + "." + action +

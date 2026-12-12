@@ -63,8 +63,10 @@ namespace dispatch_secrets_detail {
 /// The ONE rule that decides whether the value typed into a row's secret-reference field is a
 /// well-formed reference. A surface calls it BEFORE its first write that can carry the parameter
 /// (an execution row, an approval ticket, an outbox occurrence, an audit detail, a stored
-/// schedule), so a literal typed into the field is refused and never stored. `attach_dispatch_secrets`
-/// calls the same function, so the pre-record check and the dispatch cannot drift.
+/// schedule), so a value that is not a well-formed key is refused and never stored. A well-formed
+/// key is recorded as a reference, and the dispatch refuses it when no secret is stored under it.
+/// `attach_dispatch_secrets` calls the same function, so the pre-record check and the dispatch
+/// cannot drift.
 ///
 ///   * no `secret_param` on the row            -> no refusal; the parameter is never read;
 ///   * parameter absent or empty                -> no refusal;
@@ -125,8 +127,9 @@ attach_dispatch_secrets(const CommandCapability& cap,
     const auto bytes = opened->span();
     if (bytes.empty())
         return std::unexpected(denial(DispatchDenialReason::SecretUnavailable));
-    // One pass; the first offending byte decides. The value goes into a protobuf `string` field,
-    // which must be UTF-8: a value that is not would fail at serialization, long after this point.
+    // One pass; the first offending byte decides. A secret is text (ADR-3011 D6): the plugin
+    // receives it as text and the keystore code converts the password from UTF-8, so a value that is
+    // not valid UTF-8 would be tried as a different password and read as a wrong one.
     const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     for (std::size_t i = 0; i < text.size();) {
         const auto b = static_cast<unsigned char>(text[i]);
