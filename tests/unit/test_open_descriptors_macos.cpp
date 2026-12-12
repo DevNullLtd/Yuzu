@@ -439,3 +439,45 @@ TEST_CASE("MAC-12 the list row and name-byte caps are partial_list_cap; budget i
     CHECK(kept.rows_left == 10);
     CHECK(kept.name_bytes_left == 100);
 }
+
+TEST_CASE("MAC-12b a process already cut by the per-process cap still ends the list at the list's cap or time",
+          "[open_descriptors][agent]") {
+    PidEnumeration pids;
+    pids.pids = {1, 2, 3};
+    std::vector<FakeMac> procs(3);
+    for (auto& proc : procs)
+        for (std::uint32_t fd = 3; fd < 9; ++fd)
+            proc.vnode(fd, "/f");
+    const auto walk = [&](DescriptorBudget budget) {
+        return assemble_descriptor_list(
+            pids, {}, std::move(budget),
+            [&](std::uint32_t pid, DescriptorBudget& left, EndpointJoin& join) {
+                auto source = procs[pid - 1].source();
+                source.rusage = [](std::uint32_t) { return alive(); };
+                return assemble_macos_descriptors(pid, source, left, join);
+            });
+    };
+    DescriptorBudget budget;
+    budget.per_process = 4; // four of the six are read: the descriptor cap
+
+    SECTION("the list's row cap") {
+        budget.rows_left = 3; // the fourth finds the list full
+        const auto list = walk(budget);
+        CHECK(list.outcome == ListOutcome::cut_list_cap);
+        REQUIRE(list.processes.size() == 1);
+        CHECK(list.processes[0].outcome == ProcessOutcome::partial_descriptor_cap);
+        CHECK(list.not_read == 2);
+    }
+    SECTION("the time budget") {
+        for (std::uint32_t fd = 9; fd < 130; ++fd)
+            procs[0].vnode(fd, "/f");
+        budget.per_process = 100;
+        std::size_t checks = 0;
+        budget.out_of_time = [&] { return ++checks >= 2; }; // before process 1, then at descriptor 64
+        const auto list = walk(budget);
+        CHECK(list.outcome == ListOutcome::cut_time_budget);
+        REQUIRE(list.processes.size() == 1);
+        CHECK(list.processes[0].outcome == ProcessOutcome::partial_descriptor_cap);
+        CHECK(list.not_read == 2);
+    }
+}

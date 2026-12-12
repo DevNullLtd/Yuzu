@@ -160,6 +160,10 @@ struct DescriptorBudget {
     std::size_t rows_left{kMaxDescriptorRows};
     std::size_t name_bytes_left{kMaxDescriptorNameBytes};
     std::function<bool()> out_of_time; ///< checked before each process and every 64 descriptors
+    /// The limit of the whole list that stopped a process, whatever else cut that process first:
+    /// `cut_list_cap` or `cut_time_budget`. `listed` while none has. The list reads it, so a process
+    /// cut by its own cap or an error still ends the list when the list's cap or time is spent.
+    ListOutcome stopped{ListOutcome::listed};
 };
 
 inline bool time_spent(const DescriptorBudget& budget) {
@@ -219,6 +223,15 @@ constexpr ProcessOutcome outcome_after_open(FieldCause cause) {
                                                     : ProcessOutcome::unreadable;
 }
 
+/// A process that reaches a limit of the whole list (its row or name-byte cap, the time budget)
+/// records it on the budget, even when an earlier cut of its own is the outcome it reports.
+inline void note_list_stop(DescriptorBudget& budget, ProcessOutcome cut) {
+    if (cut == ProcessOutcome::partial_list_cap)
+        budget.stopped = ListOutcome::cut_list_cap;
+    else if (cut == ProcessOutcome::partial_time_budget)
+        budget.stopped = ListOutcome::cut_time_budget;
+}
+
 /// The one place a row's budget is taken, and given back when its process returns no rows.
 struct RowAccount {
     DescriptorBudget& budget;
@@ -237,11 +250,13 @@ struct RowAccount {
         name_bytes += bytes;
         return true;
     }
+    /// A process that returns no rows leaves the budget as it found it, a stop included.
     void give_back() {
         budget.rows_left += rows;
         budget.name_bytes_left += name_bytes;
         rows = 0;
         name_bytes = 0;
+        budget.stopped = ListOutcome::listed;
     }
 };
 
@@ -406,9 +421,10 @@ inline ProcessDescriptors assemble_linux_descriptors(std::uint32_t pid, const Li
         return finish(detail::outcome_after_open(linux_errno_cause(list.err)));
     }
     ProcessOutcome cut = complete; // the first of a cap, the budget or an error
-    const auto note_cut = [&cut](ProcessOutcome outcome) {
+    const auto note_cut = [&cut, &budget](ProcessOutcome outcome) {
         if (cut == complete)
             cut = outcome;
+        detail::note_list_stop(budget, outcome);
     };
     if (list.enumeration_error) {
         errors.note(list.err);
@@ -624,9 +640,10 @@ inline ProcessDescriptors assemble_macos_descriptors(std::uint32_t pid, const Ma
     if (list.err != 0)
         return after_failure(list.err, changed_during_read);
     ProcessOutcome cut = complete;
-    const auto note_cut = [&cut](ProcessOutcome outcome) {
+    const auto note_cut = [&cut, &budget](ProcessOutcome outcome) {
         if (cut == complete)
             cut = outcome;
+        detail::note_list_stop(budget, outcome);
     };
     // A full buffer is the cap: the entry past it is the proof that more exist.
     const std::size_t count = std::min(list.entries.size(), budget.per_process);
@@ -732,8 +749,9 @@ inline ProcessDescriptors assemble_macos_descriptors(std::uint32_t pid, const Ma
 
 /// The list over an enumeration: `describe` builds one process. A failed enumeration, or one that
 /// holds no pid, answers `failed` with no processes. The list stops early, keeping what it has, when
-/// the time budget is spent or the list's row or name-byte cap is full; the processes not reached
-/// are counted in `not_read`.
+/// a process that keeps its rows reports on the budget that the time budget is spent or the list's
+/// row or name-byte cap is full (`DescriptorBudget::stopped`), whatever outcome that process
+/// reports; the processes not reached are counted in `not_read`.
 inline OpenDescriptorList assemble_descriptor_list(
     const PidEnumeration& pids, EndpointJoin join, DescriptorBudget budget,
     const std::function<ProcessDescriptors(std::uint32_t pid, DescriptorBudget&, EndpointJoin&)>&
@@ -754,12 +772,9 @@ inline OpenDescriptorList assemble_descriptor_list(
         }
         ProcessDescriptors process = describe(pids.pids[i], budget, join);
         out.refused += process.refused;
-        const ProcessOutcome outcome = process.outcome;
         out.processes.push_back(std::move(process));
-        if (outcome == ProcessOutcome::partial_list_cap ||
-            outcome == ProcessOutcome::partial_time_budget) {
-            out.outcome = outcome == ProcessOutcome::partial_list_cap ? ListOutcome::cut_list_cap
-                                                                      : ListOutcome::cut_time_budget;
+        if (budget.stopped != ListOutcome::listed) {
+            out.outcome = budget.stopped;
             out.not_read = pids.pids.size() - i - 1;
             break;
         }

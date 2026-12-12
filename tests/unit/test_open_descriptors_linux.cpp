@@ -686,6 +686,16 @@ TEST_CASE("a process that returns no rows gives its share of the list budget bac
     CHECK(run(fake, budget).outcome == ProcessOutcome::changed_during_read);
     CHECK(budget.rows_left == 10);
     CHECK(budget.name_bytes_left == 100);
+
+    // A stop the process reached with those rows is given back with them.
+    FakeProc full;
+    full.file(3, "/a").file(4, "/b");
+    full.stats = {ok(stat_line('S', 1, 111)), ok(stat_line('S', 1, 222))};
+    DescriptorBudget small;
+    small.rows_left = 1;
+    CHECK(run(full, small).outcome == ProcessOutcome::changed_during_read);
+    CHECK(small.rows_left == 1);
+    CHECK(small.stopped == ListOutcome::listed);
 }
 
 TEST_CASE("LX-13 the time budget is partial_time_budget, checked every 64 descriptors", "[open_descriptors][agent]") {
@@ -762,11 +772,12 @@ TEST_CASE("the list stops at a list cap or the time budget and counts the proces
     PidEnumeration pids;
     pids.pids = {1, 2, 3, 4};
     const auto stopping = [&](ProcessOutcome outcome) {
-        return assemble_descriptor_list(pids, {}, {}, [&](std::uint32_t pid, DescriptorBudget&, EndpointJoin&) {
+        return assemble_descriptor_list(pids, {}, {}, [&](std::uint32_t pid, DescriptorBudget& budget, EndpointJoin&) {
             ProcessDescriptors p;
             p.pid = pid;
             p.outcome = pid == 2 ? outcome : ProcessOutcome::complete;
             p.refused = 1;
+            detail::note_list_stop(budget, p.outcome); // what a process reports of the list's limits
             return p;
         });
     };
@@ -791,6 +802,83 @@ TEST_CASE("the list stops at a list cap or the time budget and counts the proces
     CHECK(none.outcome == ListOutcome::cut_time_budget);
     CHECK(none.processes.empty());
     CHECK(none.not_read == 4);
+}
+
+TEST_CASE("a process already cut by its own cap or an error still ends the list at the list's cap or time",
+          "[open_descriptors][agent]") {
+    PidEnumeration pids;
+    pids.pids = {1, 2, 3};
+    const auto walk = [&](std::vector<FakeProc>& procs, DescriptorBudget budget) {
+        return assemble_descriptor_list(
+            pids, {}, std::move(budget),
+            [&](std::uint32_t pid, DescriptorBudget& left, EndpointJoin& join) {
+                return assemble_linux_descriptors(pid, procs[pid - 1].source(), left, join);
+            });
+    };
+    std::vector<FakeProc> procs(3);
+    for (auto& proc : procs)
+        for (std::uint32_t fd = 3; fd < 7; ++fd)
+            proc.file(fd, "/f" + std::to_string(fd));
+    const auto stopped_at_first = [](const OpenDescriptorList& list, ListOutcome outcome,
+                                     ProcessOutcome first) {
+        CHECK(list.outcome == outcome);
+        REQUIRE(list.processes.size() == 1);
+        CHECK(list.processes[0].outcome == first); // the process names its own first cut
+        CHECK(list.not_read == 2);
+    };
+
+    SECTION("the per-process cap, then the list's row cap") {
+        DescriptorBudget budget;
+        budget.per_process = 4; // four of the six are listed: the descriptor cap
+        budget.rows_left = 3;   // the fourth finds the list full
+        for (std::uint32_t fd = 7; fd < 9; ++fd)
+            procs[0].file(fd, "/f" + std::to_string(fd));
+        stopped_at_first(walk(procs, budget), ListOutcome::cut_list_cap,
+                         ProcessOutcome::partial_descriptor_cap);
+    }
+    SECTION("a readdir error, then the list's row cap") {
+        LinuxFdList listing;
+        listing.fds = {3, 4, 5, 6};
+        listing.err = EIO;
+        listing.enumeration_error = true;
+        procs[0].list_override = listing;
+        DescriptorBudget budget;
+        budget.rows_left = 3;
+        stopped_at_first(walk(procs, budget), ListOutcome::cut_list_cap,
+                         ProcessOutcome::partial_enumeration_error);
+    }
+    SECTION("the list's name-byte cap after the per-process cap") {
+        DescriptorBudget budget;
+        budget.per_process = 4;
+        budget.name_bytes_left = 9; // "/f3" "/f4" "/f5" fit; "/f6" does not
+        for (std::uint32_t fd = 7; fd < 9; ++fd)
+            procs[0].file(fd, "/f" + std::to_string(fd));
+        stopped_at_first(walk(procs, budget), ListOutcome::cut_list_cap,
+                         ProcessOutcome::partial_descriptor_cap);
+    }
+    SECTION("the per-process cap, then the time budget") {
+        for (std::uint32_t fd = 7; fd < 130; ++fd)
+            procs[0].file(fd, "/f");
+        DescriptorBudget budget;
+        budget.per_process = 100;
+        std::size_t checks = 0;
+        budget.out_of_time = [&] { return ++checks >= 2; }; // before process 1, then at descriptor 64
+        stopped_at_first(walk(procs, budget), ListOutcome::cut_time_budget,
+                         ProcessOutcome::partial_descriptor_cap);
+    }
+    SECTION("the time budget spent in the last process still ends the list as cut") {
+        pids.pids = {1};
+        for (std::uint32_t fd = 7; fd < 130; ++fd)
+            procs[0].file(fd, "/f");
+        DescriptorBudget budget;
+        budget.per_process = 100;
+        std::size_t checks = 0;
+        budget.out_of_time = [&] { return ++checks >= 2; };
+        const auto list = walk(procs, budget);
+        CHECK(list.outcome == ListOutcome::cut_time_budget);
+        CHECK(list.not_read == 0);
+        CHECK(list.processes.at(0).outcome == ProcessOutcome::partial_descriptor_cap);
+    }
 }
 
 TEST_CASE("the list: a failed or empty enumeration is failed, more pids than the cap is cut_process_cap",
