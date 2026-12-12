@@ -9,7 +9,9 @@
  * set, private bytes (PrivatePageCount), thread and handle counts and all-transfer I/O bytes. Only
  * integrity, elevation and architecture need a handle, and they are attached only when that handle's
  * creation time equals the entry's. Process state, controlling terminal and uids are `unsupported`.
- * The offsets are the x64 layout.
+ * The offsets are the x64 layout. The snapshot is bounded at 64 MiB (`kMaxSystemProcessSnapshotBytes`,
+ * less 64 KiB of headroom for processes that start meanwhile): a table the system reports as larger
+ * is refused, never read in part.
  */
 
 #include <binary_header_pe.hpp> // utf16_to_utf8
@@ -19,25 +21,51 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
 #if defined(_WIN32)
+// The two macros are defined only for these includes, and only when the includer has not: a header
+// must not leave a macro of its own defined (a later `#define NOMINMAX` in the includer would
+// redefine it).
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#define YUZU_PROCESS_DETAIL_WIN_LEAN
 #endif
 #ifndef NOMINMAX
 #define NOMINMAX
+#define YUZU_PROCESS_DETAIL_WIN_NOMINMAX
 #endif
 #include <windows.h>
 #include <winternl.h> // SYSTEM_PROCESS_INFORMATION (public/partial), NTSTATUS
+#ifdef YUZU_PROCESS_DETAIL_WIN_LEAN
+#undef WIN32_LEAN_AND_MEAN
+#undef YUZU_PROCESS_DETAIL_WIN_LEAN
+#endif
+#ifdef YUZU_PROCESS_DETAIL_WIN_NOMINMAX
+#undef NOMINMAX
+#undef YUZU_PROCESS_DETAIL_WIN_NOMINMAX
+#endif
 #endif
 
 namespace yuzu::shared {
 
 // ── the snapshot walk ───────────────────────────────────────────────────────
+
+/// The most memory the process snapshot may take, in total.
+inline constexpr std::size_t kMaxSystemProcessSnapshotBytes = std::size_t{64} << 20;
+
+/// The buffer to ask for when the kernel says it needs `needed` bytes: that, plus headroom for the
+/// processes that start before the next call. Nothing when that is past the ceiling.
+inline std::optional<std::size_t> snapshot_capacity_for(std::uint64_t needed) {
+    constexpr std::size_t kHeadroom = std::size_t{1} << 16;
+    if (needed > kMaxSystemProcessSnapshotBytes - kHeadroom)
+        return std::nullopt;
+    return static_cast<std::size_t>(needed) + kHeadroom;
+}
 
 /// x64 SYSTEM_PROCESS_INFORMATION offsets.
 namespace sysproc {
@@ -143,7 +171,18 @@ struct WinHandleFacts {
     std::uint32_t wow64_err{0};
     std::uint16_t process_machine{0};
     std::uint16_t native_machine{0};
+    std::uint16_t machine_info{0}; ///< named by GetProcessInformation; 0 = not asked or no answer
 };
+
+/// What GetProcessInformation(ProcessMachineTypeInfo) writes: the documented 8-byte layout.
+struct WinProcessMachineInfo {
+    std::uint16_t process_machine{0};
+    std::uint16_t res0{0};
+    std::uint32_t attributes{0};
+};
+static_assert(sizeof(WinProcessMachineInfo) == 8);
+/// The SDK's ProcessMachineTypeInfo (the enumerator's position in PROCESS_INFORMATION_CLASS).
+inline constexpr int kProcessMachineTypeInfo = 9;
 
 inline constexpr std::uint16_t kMachineUnknown = 0, kMachineI386 = 0x014c, kMachineArmNt = 0x01c4,
                                kMachineAmd64 = 0x8664, kMachineArm64 = 0xAA64;
@@ -155,12 +194,17 @@ constexpr FieldCause win_cause(std::uint32_t err) {
 }
 
 /// IsWow64Process2 answers the process machine only for a WoW64 process. An x64 or x86 host runs
-/// every other process natively; an ARM64 host also runs x64 under emulation, so it is unknown.
-inline ProcArch windows_arch(std::uint16_t process_machine, std::uint16_t native_machine) {
+/// every other process natively, so the host's machine is the process's. On any other host (ARM64)
+/// a process that is not WoW64 is native or an emulated x64 one, and only `machine_info`, what
+/// GetProcessInformation(ProcessMachineTypeInfo) named, tells which; with no answer it is unknown.
+inline ProcArch windows_arch(std::uint16_t process_machine, std::uint16_t native_machine,
+                             std::uint16_t machine_info) {
     std::uint16_t machine = process_machine;
     if (machine == kMachineUnknown &&
         (native_machine == kMachineAmd64 || native_machine == kMachineI386))
         machine = native_machine;
+    else if (machine == kMachineUnknown)
+        machine = machine_info;
     switch (machine) {
     case kMachineI386:
         return ProcArch::x86;
@@ -253,7 +297,7 @@ inline void settle_windows_row(const SysProcRow& entry, const WinHandleFacts* fa
     if (facts->wow64_err != 0)
         row.arch = std::unexpected(failed(facts->wow64_err));
     else
-        row.arch = windows_arch(facts->process_machine, facts->native_machine);
+        row.arch = windows_arch(facts->process_machine, facts->native_machine, facts->machine_info);
 }
 
 /// The list over a walk: `facts` is called once for each row that has a create time. A malformed
@@ -311,7 +355,8 @@ static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, Reserved7) == 208); // the I/
 #endif
 
 /// NtQuerySystemInformation(SystemProcessInformation) in a buffer of its own; empty on any
-/// failure. The name pointers inside are absolute pointers into the returned buffer.
+/// failure, and when the table needs more than `kMaxSystemProcessSnapshotBytes`. The name pointers
+/// inside are absolute pointers into the returned buffer.
 inline std::vector<unsigned char> fetch_system_process_snapshot() {
     using NtQsiFn = NTSTATUS(WINAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
     constexpr NTSTATUS kStatusInfoLengthMismatch = static_cast<NTSTATUS>(0xC0000004L);
@@ -334,7 +379,10 @@ inline std::vector<unsigned char> fetch_system_process_snapshot() {
         const NTSTATUS st =
             nt_qsi(SystemProcessInformation, buf.data(), static_cast<ULONG>(buf.size()), &needed);
         if (st == kStatusInfoLengthMismatch) {
-            buf.resize(static_cast<std::size_t>(needed) + (1 << 16));
+            const auto capacity = snapshot_capacity_for(needed);
+            if (!capacity)
+                return {};
+            buf.resize(*capacity);
             continue;
         }
         if (st != 0)
