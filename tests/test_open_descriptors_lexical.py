@@ -10,6 +10,8 @@ source text:
     asking only for the fields the assembly uses; nothing opens, reads, receives, maps or controls a
     descriptor's target, and no /proc entry that holds contents is named;
   * Windows: the TU answers `unsupported`: it names no process, handle or file call;
+  * the one other /proc file the TU names is this process's `mountinfo`, read once for the hidepid
+    judge (agents/shared/proc_visibility.hpp);
   * one bounded read, on the TU's own slot, with the caller's deadline;
   * the public header includes exactly the six headers named here and keeps std::function, default
     arguments and the test seam out;
@@ -28,7 +30,8 @@ import cpp_lex_helper as lexh  # noqa: E402
 
 TU = "agents/core/src/open_descriptor_read.cpp"
 PUBLIC = "agents/core/include/yuzu/agent/open_descriptor_read.hpp"
-SHARED = ("agents/shared/open_descriptors.hpp", "agents/shared/proc_net_sockets.hpp")
+SHARED = ("agents/shared/open_descriptors.hpp", "agents/shared/proc_net_sockets.hpp",
+          "agents/shared/proc_visibility.hpp")
 PLUGINS = "agents/plugins"
 PLUGIN_SUFFIXES = {".cpp", ".hpp", ".h", ".mm", ".m"}
 
@@ -73,9 +76,12 @@ STATX_ALLOWED = {"STATX_TYPE", "STATX_INO", "STATX_NLINK", "AT_STATX_DONT_SYNC"}
 INCLUDE = re.compile(r"#\s*(?:include|import)\s*[<\"]([^>\"\n]+)[>\"]")
 HEADER_BANS = re.compile(r"\b(std\s*::\s*function|\w+_for_test)\b")
 DEFAULT_ARGUMENT = re.compile(r"\bread_open_descriptors\s*\([^;{]*=")
+# The one /proc file the TU names outside a pid directory's stat: this process's own mount table,
+# the input of the hidepid judge (proc_visibility).
+MOUNTINFO_NAME = re.compile(r'"mountinfo"')
 NEEDED = ("proc_pidinfo", "proc_pidfdinfo", "proc_pid_rusage", "proc_listallpids",
           "bind_proc_dir", "open_dir_no_follow_at", "walk_dir_capped", "readlinkat", "statx",
-          "stx_mask", "run_bounded_read")
+          "stx_mask", "run_bounded_read", "proc_visibility")
 PUBLIC_INCLUDES = {"chrono", "cstdint", "optional", "open_descriptors.hpp",
                    "yuzu/agent/bounded_status.hpp", "yuzu/plugin.h"}
 BOUNDED_READ = re.compile(r"\brun_bounded_read\s*<")
@@ -138,6 +144,8 @@ def findings(tu: str, public: str, shared: dict[str, str], plugins: dict[str, st
         out.append(f"{TU}: not exactly one bounded read on its slot with the caller's deadline")
     if len(SLOT_DEFINITION.findall(ident)) != 1:
         out.append(f"{TU}: g_open_descriptor_slot is not defined exactly once")
+    if len(MOUNTINFO_NAME.findall(lexh.lex(tu))) != 1:
+        out.append(f'{TU}: "mountinfo" must be named exactly once, as the input of the hidepid judge')
     for needed in NEEDED:
         if not re.search(rf"\b{needed}\b", ident):
             out.append(f"{TU}: does not contain {needed}: the gate would pass vacuously")
@@ -161,6 +169,7 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
     """Every planted mutant must be flagged by the check it is planted for."""
     opened = SHARED[0]
     net = SHARED[1]
+    judge = SHARED[2]
 
     def add(text: str):
         return lambda src: src + "\n" + text + "\n"
@@ -220,6 +229,9 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
          "asks statx for AT_STATX_FORCE_SYNC"),
         ("no mask use", swap("stx_mask", "stx_unused"), "stx_mask"),
         ("no no-follow route", swap("bind_proc_dir", "bind_path"), "no-follow"),
+        ("a second mountinfo", add('x = "mountinfo";'), "exactly once"),
+        ("no mountinfo", swap('"mountinfo"', '"mounts"'), "exactly once"),
+        ("no hidepid judge", swap("sh::proc_visibility(", "sh::visible_of("), "vacuously"),
         ("no libproc listing", swap("proc_listallpids", "list_all"), "vacuously"),
         ("no fd walk", swap("walk_dir_capped", "walk_all"), "vacuously"),
         ("an open process", add("OpenProcess(0, FALSE, pid);"), "names OpenProcess"),
@@ -277,7 +289,10 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
             ("the seam in the net parser", net, add("read_open_descriptors_for_test();"),
              "names the test seam"),
             ("an open process in the net parser", net, add("OpenProcess(0, FALSE, 1);"),
-             "names OpenProcess")):
+             "names OpenProcess"),
+            ("a read in the visibility judge", judge, add("::read(fd, b, n);"), "calls ::read"),
+            ("a task port in the visibility judge", judge, add("task_for_pid(a, b, &t);"),
+             "names task_for_pid")):
         mutated = dict(shared, **{path: mutate(shared[path])})
         if not any(expected in f for f in findings(tu, public, mutated, plugin)):
             errs.append(f"self-check: did not flag the shared mutant: {name}")

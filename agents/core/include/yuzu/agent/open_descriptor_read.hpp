@@ -19,6 +19,10 @@
  * `pid` names one process; without it every process is read, up to kMaxProcessDetailRows. The
  * deadline covers the wait for the one slot and the read: the worker takes no new process or
  * descriptor after three quarters of it and answers what it has.
+ *
+ * A named pid that /proc (Linux) answers "no such file" for is `exited` only when the agent's own
+ * mount table shows /proc without hidepid=2 or above; where /proc hides other accounts' processes,
+ * or the mount table cannot be read, the pid is `unreadable` with its errno.
  */
 
 #include <chrono>

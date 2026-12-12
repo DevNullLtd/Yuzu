@@ -200,7 +200,7 @@ TEST_CASE("LX-01 exit before the open: no row and the process is exited", "[open
         CHECK(p.rows.empty());
         CHECK(p.error == err);
     }
-    const auto gone = settle_unopened_pid(kPid, ENOENT);
+    const auto gone = settle_unopened_pid(kPid, ENOENT, ProcVisibility::visible);
     CHECK(gone.outcome == ProcessOutcome::exited);
     CHECK(gone.error == ENOENT);
     // A zombie and a dead process hold nothing: they are exited, not an empty listing.
@@ -213,17 +213,49 @@ TEST_CASE("LX-01 exit before the open: no row and the process is exited", "[open
     }
 }
 
+TEST_CASE("LX-01b a named pid that /proc answers no-such-file for is exited only where /proc shows every process",
+          "[open_descriptors][agent]") {
+    // The verdict is the judge's answer over this process's mount table.
+    const std::string visible_mounts = "26 25 0:23 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n";
+    const std::string hidden_mounts =
+        "26 25 0:23 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw,hidepid=2\n";
+    CHECK(proc_visibility(visible_mounts) == ProcVisibility::visible);
+    CHECK(proc_visibility(hidden_mounts) == ProcVisibility::hidden);
+    const std::string no_mounts; // the mount table could not be read, or lists no /proc
+    CHECK(proc_visibility(no_mounts) == ProcVisibility::unknown);
+
+    for (const int err : {ENOENT, ESRCH}) {
+        const auto gone = settle_unopened_pid(kPid, err, proc_visibility(visible_mounts));
+        CHECK(gone.outcome == ProcessOutcome::exited);
+        CHECK(gone.error == err);
+        for (const auto* mounts : {&hidden_mounts, &no_mounts}) {
+            const auto p = settle_unopened_pid(kPid, err, proc_visibility(*mounts));
+            CHECK(p.outcome == ProcessOutcome::unreadable);
+            CHECK(p.error == err); // the errno stays
+            CHECK(p.refused == 0);
+            CHECK(p.rows.empty());
+        }
+    }
+    // A refusal and any other failure do not depend on what /proc shows.
+    for (const auto verdict : {ProcVisibility::visible, ProcVisibility::hidden, ProcVisibility::unknown}) {
+        const auto refused = settle_unopened_pid(kPid, EACCES, verdict);
+        CHECK(refused.outcome == ProcessOutcome::refused);
+        CHECK(refused.refused == 1);
+        CHECK(settle_unopened_pid(kPid, EMFILE, verdict).outcome == ProcessOutcome::unreadable);
+    }
+}
+
 TEST_CASE("an open that the kernel refuses is refused with a counted refusal; other causes are unreadable",
           "[open_descriptors][agent]") {
-    const auto refused = settle_unopened_pid(kPid, EACCES);
+    const auto refused = settle_unopened_pid(kPid, EACCES, ProcVisibility::visible);
     CHECK(refused.outcome == ProcessOutcome::refused);
     CHECK(refused.refused == 1);
     CHECK(refused.error == EACCES);
-    CHECK(settle_unopened_pid(kPid, EPERM).refused == 1);
-    const auto other = settle_unopened_pid(kPid, EMFILE);
+    CHECK(settle_unopened_pid(kPid, EPERM, ProcVisibility::visible).refused == 1);
+    const auto other = settle_unopened_pid(kPid, EMFILE, ProcVisibility::visible);
     CHECK(other.outcome == ProcessOutcome::unreadable);
     CHECK(other.refused == 0);
-    CHECK(settle_unopened_pid(kPid, 0).error == EIO);
+    CHECK(settle_unopened_pid(kPid, 0, ProcVisibility::visible).error == EIO);
 
     // The first stat, then the fd directory.
     FakeProc fake;

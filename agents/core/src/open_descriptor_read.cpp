@@ -288,6 +288,17 @@ sh::EndpointJoin read_own_endpoints(int proc_fd) {
     });
 }
 
+/// What /proc's own mount options say about other accounts' processes: this process's mount table,
+/// read once through held descriptors. `unknown` when it cannot be read.
+sh::ProcVisibility own_proc_visibility(int proc_fd) {
+    const sh::DirOpen self = sh::open_dir_no_follow_at(proc_fd, std::to_string(::getpid()).c_str());
+    if (!self.opened())
+        return sh::ProcVisibility::unknown;
+    const sh::RawRead mounts = sh::bind_proc_dir(self.dir.fd()).read("mountinfo", sh::kMountInfoCap);
+    return mounts.error == sh::RawRead::Err::none ? sh::proc_visibility(mounts.data)
+                                                  : sh::ProcVisibility::unknown;
+}
+
 sh::OpenDescriptorList read_all(std::optional<std::uint32_t> only,
                                 std::chrono::steady_clock::time_point started,
                                 std::chrono::milliseconds deadline) {
@@ -313,8 +324,14 @@ sh::OpenDescriptorList read_all(std::optional<std::uint32_t> only,
             // Everything below is read through this one descriptor, so a recycled pid cannot mix in.
             const sh::DirOpen dir =
                 sh::open_dir_no_follow_at(proc.dir.fd(), std::to_string(pid).c_str());
-            if (!dir.opened())
-                return sh::settle_unopened_pid(pid, dir.err);
+            if (!dir.opened()) {
+                // A listed pid was shown to the agent. A named pid that /proc answers "no such file"
+                // for may be hidden: the mount options say.
+                const bool absent = sh::linux_errno_cause(dir.err) == sh::FieldCause::exited;
+                return sh::settle_unopened_pid(pid, dir.err,
+                                               only && absent ? own_proc_visibility(proc.dir.fd())
+                                                              : sh::ProcVisibility::visible);
+            }
             PidBinding binding(dir.dir.fd());
             return sh::assemble_linux_descriptors(pid, binding.source(), left, join);
         });

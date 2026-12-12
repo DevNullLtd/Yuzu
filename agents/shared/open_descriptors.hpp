@@ -32,13 +32,16 @@
  * Linux names a socket's endpoints from the agent's own /proc/<pid>/net tables, so a socket of
  * another network namespace has none (`not_ip`), and a table that is unreadable or past its cap
  * makes the sockets it would have named `unavailable`. A /proc mounted with hidepid=2 or above, read
- * without CAP_SYS_PTRACE, gives a shorter list with nothing refused: that cannot be flagged.
+ * without CAP_SYS_PTRACE, gives a shorter list of every process with nothing refused: that cannot
+ * be flagged. A named pid that /proc answers "no such file" for is `exited` only where its mount
+ * options show every process (proc_visibility.hpp), else `unreadable`.
  */
 
 #include <process_detail.hpp>
 #include <proc_access.hpp>
 #include <proc_perf.hpp>
 #include <proc_stat.hpp>
+#include <proc_visibility.hpp>
 
 #if !defined(_WIN32)
 #include <proc_net_sockets.hpp>
@@ -67,6 +70,7 @@ inline constexpr std::size_t kMaxDescriptorRows = 262144;                  ///< 
 inline constexpr std::size_t kMaxDescriptorNameBytes = std::size_t{32} << 20; ///< over the whole list
 inline constexpr std::size_t kDescriptorNameCap = 4096;                    ///< one name
 inline constexpr std::size_t kProcNetTableCap = std::size_t{8} << 20;      ///< one /proc/net table
+inline constexpr std::size_t kMountInfoCap = std::size_t{1} << 20;         ///< this process's mount table
 
 enum class DescriptorKind : std::uint8_t { file, directory, pipe, socket, device, other };
 
@@ -324,14 +328,20 @@ inline int errno_of(const RawRead& read) {
 
 } // namespace detail
 
-/// A pid whose /proc/<pid> directory could not be opened.
-inline ProcessDescriptors settle_unopened_pid(std::uint32_t pid, int err) {
+/// A pid whose /proc/<pid> directory could not be opened. "No such file" is the answer for a pid
+/// that does not exist and for one that /proc hides from this account (hidepid=2 or above), so the
+/// pid is `exited` only where /proc is known to show every process; where it hides them, or its
+/// mount options could not be read, the pid is `unreadable` and the errno stays. A pid the full
+/// enumeration listed was shown to the agent: that path passes `visible`.
+inline ProcessDescriptors settle_unopened_pid(std::uint32_t pid, int err,
+                                              ProcVisibility visibility) {
     ProcessDescriptors out;
     out.pid = pid;
     out.error = err != 0 ? err : EIO;
     switch (linux_errno_cause(out.error)) {
     case FieldCause::exited:
-        out.outcome = ProcessOutcome::exited;
+        out.outcome = visibility == ProcVisibility::visible ? ProcessOutcome::exited
+                                                            : ProcessOutcome::unreadable;
         break;
     case FieldCause::permission_denied:
         out.outcome = ProcessOutcome::refused;
