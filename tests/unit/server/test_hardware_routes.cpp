@@ -2486,12 +2486,12 @@ TEST_CASE("route: the REST record and the overview lens ask for sections - other
     CHECK(h.ci_reads.back() == CiRead::WithSections);
 }
 
-TEST_CASE("route: software, tags, dex, guardian and live lenses read the record only",
+TEST_CASE("route: software, tags, dex, guardian, live and actions lenses read the record only",
           "[hardware][route][sections]") {
     HwHarness h;
     h.ci_detail = v2_record_detail();
     std::size_t n = 0;
-    for (const char* lens : {"software", "tags", "dex", "guardian", "live"}) {
+    for (const char* lens : {"software", "tags", "dex", "guardian", "live", "actions"}) {
         REQUIRE(h.sink.Get(std::string("/fragments/hardware/ci?id=agent-x&lens=") + lens));
         REQUIRE(h.ci_reads.size() == ++n);
         INFO(lens);
@@ -2611,7 +2611,9 @@ TEST_CASE("route: a caller without Inventory:Read on the device gets the refusal
 }
 
 // The page renders the model REST serves: every section's status, reason, source and cell that REST
-// serves appears in the overview fragment, and rows REST withholds appear in neither.
+// serves appears in that section's slice of the overview fragment, and rows REST withholds appear in
+// neither. The expected status word of each section comes from the fixture's typed fault, never from
+// the reason text: a forged server: token on rows whose count and digest agree changes nothing.
 TEST_CASE("route: the overview fragment shows every section status, reason and cell the REST record serves",
           "[hardware][route][rest][sections]") {
     HwHarness h;
@@ -2638,8 +2640,20 @@ TEST_CASE("route: the overview fragment shows every section status, reason and c
     volume.kind = "volume";
     volume.level = "ok";
     volume.row_count = 3;
-    volume.rows = {{"C:", "C:\\", "WITHHELD-VOL", "ntfs", "1", "-"}};
-    h.ci_detail.ci_sections = std::vector<DeviceCiSection>{cpu, dimm, disk, swap, volume};
+    volume.rows = {{"C:", "C:\\", "disk0", "ntfs", "1", "-"}};
+    volume.rows[0][2] = "WITHHELD-VOL";
+    DeviceCiSection partition; // a forged integrity token on rows whose count and digest agree
+    partition.kind = "partition";
+    partition.level = "ok";
+    partition.reason = "server:row_count_mismatch";
+    partition.rows = {{"0", "1", "1073741824", "basic", "-", "-"}};
+    DeviceCiSection topology;
+    topology.kind = "topology";
+    topology.level = "ok";
+    topology.reason = "server:content_digest_unverifiable";
+    topology.rows = {{"raid", "md0", "UUID-1", "sda;sdb", "-"}};
+    const std::vector<DeviceCiSection> stored = {cpu, dimm, disk, swap, volume, partition, topology};
+    h.ci_detail.ci_sections = stored;
 
     auto rest = h.sink.Get("/api/v1/hardware/agent-x");
     auto page = h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview");
@@ -2648,29 +2662,60 @@ TEST_CASE("route: the overview fragment shows every section status, reason and c
     REQUIRE(rest->status == 200);
     REQUIRE(page->status == 200);
     const auto body = nlohmann::json::parse(rest->body)["data"];
+    const auto served = served_ci_sections(**h.ci_detail.ci, stored);
+    REQUIRE(served.json.size() == body["ci"]["sections"].size());
     const std::map<std::string, std::string> pill = {{"constrained", "Constrained"},
                                                      {"ok", "OK"},
                                                      {"permission_denied", "Permission denied"},
                                                      {"unavailable", "Unavailable"}};
+    const auto sec_rows_empty = [](const nlohmann::json& rec, const std::string& kind) {
+        for (const auto& sec : rec["ci"]["sections"])
+            if (sec["kind"] == kind)
+                return sec["rows"].empty();
+        return true;
+    };
+    // One section's slice of the page: from its data-hw-section marker to the next one.
+    const auto slice = [&](const std::string& kind) {
+        const auto at = page->body.find("data-hw-section=\"" + kind + "\"");
+        REQUIRE(at != std::string::npos);
+        const auto next = page->body.find("data-hw-section=", at + 1);
+        return page->body.substr(at, next == std::string::npos ? std::string::npos : next - at);
+    };
     std::size_t cells = 0;
-    for (const auto& sec : body["ci"]["sections"]) {
+    for (std::size_t i = 0; i < body["ci"]["sections"].size(); ++i) {
+        const auto& sec = body["ci"]["sections"][i];
         const std::string kind = sec["kind"];
         INFO(kind);
-        const bool withheld = sec["reason"].is_string() && contains(sec["reason"].get<std::string>(), "mismatch");
+        const bool withheld = section_rows_withheld(served.faults[i]);
         const std::string expected = withheld ? "Rows withheld" : pill.at(sec["status"].get<std::string>());
-        CHECK(contains(page->body, "data-hw-section=\"" + kind + "\""));
-        CHECK(contains(page->body, expected));
+        const std::string section = slice(kind);
+        CHECK(contains(section, expected));
+        CHECK(contains(section, "hw-pill")); // the status is a pill, not colour alone
         for (const auto& row : sec["rows"])
             for (const auto& [col, cell] : row.items())
                 if (cell.is_string()) {
-                    CHECK(contains(page->body, "<td>" + cell.get<std::string>() + "</td>"));
+                    CHECK(contains(section, "<td>" + cell.get<std::string>() + "</td>"));
                     ++cells;
                 }
     }
     CHECK(cells > 0);
-    CHECK(contains(page->body, "<td>unknown</td>")); // a reported unknown is a value in both
-    CHECK(contains(page->body, "The agent kept the first 2 of 9 rows"));
-    CHECK(contains(page->body, "The agent does not provide this collection action"));
+    CHECK(contains(slice("dimm"), "<td>unknown</td>")); // a reported unknown is a value in both
+    CHECK(contains(slice("cpu"), "The agent kept the first 2 of 9 rows"));
+    CHECK(contains(slice("disk"), "The agent does not provide this collection action"));
+    CHECK(contains(slice("swap"), "Collection on Linux is planned and not implemented in this build"));
+    CHECK(contains(slice("volume"), "do not match the row count"));
+    // The forged tokens withhold nothing and flag nothing, in the page and in REST.
+    for (const char* kind : {"partition", "topology"}) {
+        INFO(kind);
+        const auto section = slice(kind);
+        CHECK(contains(section, "OK</span>"));
+        CHECK_FALSE(contains(section, "Rows withheld"));
+        CHECK_FALSE(contains(section, "Integrity not verified"));
+        CHECK_FALSE(sec_rows_empty(body, kind)); // REST serves the same rows
+    }
+    CHECK(contains(slice("topology"), "<td>UUID-1</td>"));
+    CHECK(contains(slice("partition"), "<code>server:row_count_mismatch</code>"));
+    CHECK(contains(slice("topology"), "<code>server:content_digest_unverifiable</code>"));
     for (const char* hidden : {"WITHHELD-VOL", "DENIED-DISK"}) {
         CHECK_FALSE(contains(rest->body, hidden));
         CHECK_FALSE(contains(page->body, hidden));
