@@ -607,26 +607,30 @@ own password is never read.** *Amendment (2026-12-12).* ONE classifier, `classif
 root reads whether it is a **user**, **key** or **machine** directory, and its verdict is the only input of the
 candidate rule, the parser, whether the delivered secret is tried, the owner and one-link rule of the read, and the
 walk's user-directory test: a directory is classified by who can write it, never by which table or root reached it.
-A directory is a **key directory** when it is, or lies below, a directory named `.ssh` or `.gnupg` (the outermost
-such component decides, in ASCII lower case): it is read by file name only, under the owner and one-link rule (D4),
-and never with the delivered secret. Otherwise it is a **user directory** when it is, or lies below, a home:
+A directory is a **user directory** when it is, or lies below, a home:
 on Linux the home of any account `/etc/passwd` names (a service account's too, whatever its uid; an account whose home is
 `/`, `/nonexistent` or empty has no home), on macOS a path under `/Users/<name>` or `/private/var/root` (the same
 below a `/Volumes/<name>` volume), on Windows a path under `<volume>:\Users\<name>` or a profile directory the
-ProfileList names, wherever it is kept. Every other directory is a **machine directory**, and only a machine
-directory is tried with the delivered secret. A user directory is read on Linux (D10a) with the candidates a scan that
+ProfileList names, wherever it is kept and whether or not it exists when the list is read. A directory is a **key
+directory** when it is, or lies below, a directory named `.ssh` or `.gnupg` (the outermost such component decides, in
+ASCII lower case): it is read by file name only, under the owner and one-link rule (D4), and never with the delivered
+secret. The two tests run in an order that depends on the OS. On Windows and macOS the user test comes first: a user
+directory there is never entered, so nothing below one is a key directory. On Linux the key test comes first: a home is
+read, and a key directory in it is read by file name under its owner rule. Every directory that is neither is a
+**machine directory**, and only a machine directory is tried with the delivered secret. A user directory is read on Linux (D10a) with the candidates a scan that
 names no reference tries and never with the delivered secret: a PKCS#12 there is tried with none, the empty password
 and Java's default, a JKS, JCEKS or BKS with the empty password and Java's default, and no row from it says
 `operator_password`; so a home below `/srv`, `/opt` or `/usr/local/etc` is read by the root above it with no secret,
 while a directory of that root that is nobody's home is read with it. On Windows and macOS a user directory is not
-entered, from any root. A dedicated `.ssh` or `.gnupg` root of an account reads its own directory and nothing else, and
+entered, from any root: a scan root that is, or lies below, one answers `not_attempted` with `user_dir_unmeasured` and is
+not opened. A dedicated `.ssh` or `.gnupg` root of an account reads its own directory and nothing else, and
 every other root leaves that directory to it, in both nestings (a key directory below a root, and a root that starts at
 or below a key directory), so each file is read by one source. **The accounts input is read once per slice and
 is part of no cursor.** Linux: `/etc/passwd`, every account in it, not only the at most 64 whose homes a scan reads
 (uid 0 and from 1000); a passwd that could not be read (one over the read bound included) or that has a line the plan
 cannot read (fewer than seven fields, a uid that is no number, a home that is not a usable path) is not a whole list: no
 directory is then a machine directory, the delivered secret reaches none, and the directories are read as user directories
-(a key directory is still read by file name). Windows: the ProfileList, read through the one shell function the walk
+(a key directory is still read by file name); the `scan:users` row reports it as `partial` with `walk_budget`. Windows: the ProfileList, read through the one shell function the walk
 uses and judged whole by the one function the walk uses (`judge_profile_list`) before any root is walked: a list that
 could not be read in full, a path with no drive-absolute label, a profile directory whose state is unknown, a truncated
 or capped list, or a profile directory that is, or is reached through, a link or a mount point, walks no root, and each
@@ -863,7 +867,7 @@ directory, where it opens only the names D4 admits there, by file name and never
 or the sniff, and parses a file only when the stamp of the read that delivered its bytes says root or the owner of the file's
 own directory and one hard link; a directory whose owner is not known refuses its files before any read, and a refused file is
 `partial` with `owner_or_link_refused`. This is the rule a `scan` root applies (D4), through the one helper both actions use
-(`general_key_dir`) (owner amendment, 2026-12-08). Outside those directories a
+(`scan_dir_rule`) (owner amendment, 2026-12-08). Outside those directories a
 name the rule skips (`.key` among them) is never opened, and a name it recognises without a reader (`cert8.db`) is
 `unsupported` with `format_unsupported` and is not read.
 
