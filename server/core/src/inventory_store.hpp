@@ -54,6 +54,7 @@
 /// store — see `docs/user-manual/upgrading.md`'s InventoryStore section for the operator note.
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -73,6 +74,12 @@ class PgPool;
 namespace yuzu::server {
 
 // ── Data types ───────────────────────────────────────────────────────────────
+
+/// The longest `plugin` (source) name `upsert` stores, in bytes: the bound the MCP schemas already
+/// advertise (`maxLength` 128). With the `agent_id` bound (`auth::kMaxAgentIdLength`, 256) it is
+/// what guarantees every NEWLY stored key fits a page cursor token (`inventory_model.hpp`,
+/// `kMaxCursorChars`); a longer name is refused at ingest.
+inline constexpr std::size_t kMaxPluginBytes = 128;
 
 struct InventoryRecord {
     std::string agent_id;
@@ -186,11 +193,19 @@ public:
     /// `yuzu_inventory_ingest_dropped_total`). A blank (empty/whitespace-only)
     /// `agent_id` or `plugin` is REJECTED (logged, no write) — never persisted
     /// as an un-erasable orphan the decommission cascade's empty-id guard
-    /// could never reach (GDPR). If data already exists for (agent_id,
+    /// could never reach (GDPR). An `agent_id` over `auth::kMaxAgentIdLength` or a `plugin` over
+    /// `kMaxPluginBytes` is likewise rejected (logged sampled, counted `invalid_key`, no write): the
+    /// key must fit a page cursor token. A `collected_at` of zero or below (not supplied, or
+    /// nonsense) is replaced by the server receipt time, and a future one is clamped to it. If data
+    /// already exists for (agent_id,
     /// plugin), it is replaced ONLY when `collected_at` is not older than the
     /// stored row's — a reordered/duplicate older report can never clobber
     /// newer data (a same-instant re-report, `collected_at` equal, still
-    /// updates).
+    /// updates). That monotone guard (`EXCLUDED.collected_at >= stored`) is what lets the keyset
+    /// reads promise a row is never returned twice in one walk: a row's `collected_at` never
+    /// decreases while it exists, so a re-report can only move it AHEAD of a cursor. A future
+    /// writer of this table must keep that property (a delete followed by a re-create with an
+    /// older `collected_at` can still repeat a row).
     void upsert(const std::string& agent_id, const std::string& plugin,
                 const std::string& data_json, int64_t collected_at = 0);
 
@@ -234,8 +249,10 @@ public:
     /// so a closed or saturated store is still a degrade. Ordering is the total order
     /// `collected_at DESC, agent_id, plugin`, and `q.after` is a keyset position in that order, so
     /// successive pages are deterministic and a row removed between two page reads does not shift
-    /// a boundary. There is NO snapshot: a row updated between two reads moves to the head of the
-    /// order and is not revisited, and a row written ahead of the position is not seen.
+    /// a boundary. There is NO snapshot: a row re-reported between two reads moves to the head of
+    /// the order, so one not yet reached is never seen by that walk (one already returned is not
+    /// returned again while its `collected_at` never decreases, see `upsert`), and a row written
+    /// ahead of the position is not seen.
     /// `page` (optional) receives the page facts a caller needs to name the next page's start.
     [[nodiscard]] std::optional<std::vector<InventoryRecord>>
     query(const InventoryQuery& q, const InventoryAgentScope& scope, bool* truncated = nullptr,

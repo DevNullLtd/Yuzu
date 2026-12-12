@@ -7,7 +7,9 @@
 #include "pg/pg_raii.hpp"
 #include "typed_inventory_sources.hpp"
 
+#include <yuzu/log_token.hpp>
 #include <yuzu/metrics.hpp>
+#include <yuzu/server/auth.hpp> // auth::kMaxAgentIdLength (the ingest key bound)
 
 #include <libpq-fe.h>
 #include <spdlog/spdlog.h>
@@ -165,6 +167,15 @@ struct DegradeLog {
     std::uint64_t occurrence;
 };
 
+// Leading edge of an episode, then every kReadDegradeLogSample-th event: the shared WARN sampler.
+DegradeLog sample_log(DegradeSampler& s) {
+    const std::int64_t now = now_secs();
+    const std::int64_t prev = s.last_ts.exchange(now, std::memory_order_relaxed);
+    const std::uint64_t n = s.count.fetch_add(1, std::memory_order_relaxed) + 1;
+    const bool new_episode = prev == 0 || (now - prev) > kDegradeEpisodeGapSecs;
+    return {new_episode || (n % kReadDegradeLogSample) == 0, n};
+}
+
 DegradeLog note_read_degrade(yuzu::MetricsRegistry* metrics, const char* reason,
                              DegradeSampler& s) {
     if (metrics)
@@ -172,11 +183,7 @@ DegradeLog note_read_degrade(yuzu::MetricsRegistry* metrics, const char* reason,
             ->counter("yuzu_inventory_read_degrade_total",
                       {{"reason", reason}, {"source", kDegradeSource}})
             .increment();
-    const std::int64_t now = now_secs();
-    const std::int64_t prev = s.last_ts.exchange(now, std::memory_order_relaxed);
-    const std::uint64_t n = s.count.fetch_add(1, std::memory_order_relaxed) + 1;
-    const bool new_episode = prev == 0 || (now - prev) > kDegradeEpisodeGapSecs;
-    return {new_episode || (n % kReadDegradeLogSample) == 0, n};
+    return sample_log(s);
 }
 
 // Ingest (upsert) drop counter — a dropped write previously had no metric
@@ -223,7 +230,26 @@ void InventoryStore::upsert(const std::string& agent_id, const std::string& plug
         note_ingest_dropped(metrics_, kReasonInvalidKey);
         return;
     }
-    if (collected_at == 0)
+    // Key bound (the cursor contract, `inventory_model.hpp`): a stored key must fit a page cursor
+    // token, so an `agent_id` over the registry bound or a `plugin` over `kMaxPluginBytes` is
+    // refused here, the ONE write path of this store (ProxyInventory is its only caller). Only
+    // this entry is dropped: the caller's loop goes on with the report's other sources. The WARN is
+    // sampled (an agent can repeat it on every report) and carries neither id unescaped
+    // (`log_token`) nor more than a bounded prefix of either.
+    if (agent_id.size() > auth::kMaxAgentIdLength || plugin.size() > kMaxPluginBytes) {
+        static DegradeSampler sampler;
+        if (const auto d = sample_log(sampler); d.should_log)
+            spdlog::warn("InventoryStore: upsert rejected: key over the bound (agent_id {} bytes, "
+                         "plugin {} bytes, max {} and {}) agent={} plugin={} (occurrence {})",
+                         agent_id.size(), plugin.size(), auth::kMaxAgentIdLength, kMaxPluginBytes,
+                         ::yuzu::log_token(std::string_view(agent_id).substr(0, 64)),
+                         ::yuzu::log_token(std::string_view(plugin).substr(0, 64)), d.occurrence);
+        note_ingest_dropped(metrics_, kReasonInvalidKey);
+        return;
+    }
+    // Zero means "not supplied"; a negative value is a nonsense epoch no honest agent sends and
+    // would otherwise be stored and sorted last. Both take the server receipt time.
+    if (collected_at <= 0)
         collected_at = now_secs();
     // Governance H2 (2026-07-29): CLAMP the agent-supplied clock to server
     // receipt time — the stale-overwrite guard below compares collected_at,
@@ -454,9 +480,13 @@ InventoryStore::query(const InventoryQuery& q, const InventoryAgentScope& scope,
         const int c = ++p;
         const int a = ++p;
         const int pl = ++p;
-        where += " AND (collected_at < $" + std::to_string(c) + "::bigint OR (collected_at = $" +
-                 std::to_string(c) + "::bigint AND (agent_id, plugin) > ($" + std::to_string(a) +
-                 "::text, $" + std::to_string(pl) + "::text)))";
+        // The leading `collected_at <= $c` is redundant with the OR below (which stays the exact
+        // predicate) and exists so the planner can use a range scan on a `collected_at` index:
+        // it cannot derive a sargable bound from the OR alone. It reuses the same bind parameter.
+        where += " AND collected_at <= $" + std::to_string(c) + "::bigint AND (collected_at < $" +
+                 std::to_string(c) + "::bigint OR (collected_at = $" + std::to_string(c) +
+                 "::bigint AND (agent_id, plugin) > ($" + std::to_string(a) + "::text, $" +
+                 std::to_string(pl) + "::text)))";
         params.push_back(std::to_string(q.after->collected_at));
         params.push_back(q.after->agent_id);
         params.push_back(q.after->plugin);

@@ -2518,6 +2518,43 @@ TEST_CASE("ProxyInventory: app_usage is NOT double-stored into the generic Inven
     CHECK(custom_row->has_value()); // generic source still works
 }
 
+TEST_CASE("ProxyInventory: a generic entry whose plugin name is over the cursor bound is dropped, "
+          "the report's other entries are stored",
+          "[pg][agent_service][gateway][inventory]") {
+    using yuzu::server::detail::GatewayUpstreamServiceImpl;
+    using yuzu::server::InventoryStore;
+    YUZU_REQUIRE_PG_DB_TPL(db, app_usage_composition_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    GatewayResponseHarness h(pool);
+    GatewayUpstreamServiceImpl gateway_svc{h.registry, h.bus, h.auth_mgr, h.auto_approve,
+                                           &h.metrics};
+    InventoryStore inv{pool};
+    REQUIRE(inv.is_open());
+    gateway_svc.set_inventory_store(&inv);
+
+    auto reg = make_gw_register(h.auth_mgr, "agent-gw-longkey", /*csr_pem=*/"");
+    apb::RegisterResponse rresp;
+    REQUIRE(gateway_svc.ProxyRegister(/*context=*/nullptr, &reg, &rresp).ok());
+    REQUIRE(rresp.accepted());
+
+    const std::string long_plugin(yuzu::server::kMaxPluginBytes + 1, 'z');
+    apb::InventoryReport rpt;
+    rpt.set_session_id(rresp.session_id());
+    rpt.mutable_collected_at()->set_millis_epoch(-5'000'000); // nonsense clock
+    (*rpt.mutable_plugin_data())[long_plugin] = "{\"k\":1}";
+    (*rpt.mutable_plugin_data())["custom_source"] = "{\"k\":2}";
+    apb::InventoryAck ack;
+    REQUIRE(gateway_svc.ProxyInventory(/*context=*/nullptr, &rpt, &ack).ok());
+    CHECK(ack.received());
+
+    CHECK_FALSE(generic_row_exists(pool, "agent-gw-longkey", long_plugin));
+    auto row = inv.get("agent-gw-longkey", "custom_source", std::nullopt);
+    REQUIRE(row.has_value());
+    REQUIRE(row->has_value());
+    CHECK((*row)->collected_at > 0); // the receipt time, not the negative value on the wire
+}
+
 namespace {
 // Pre-migrated template for the certificate_inventory composition tests (slice-2 PR 2a-2a): the
 // generic InventoryStore (the gateway must NOT double-store into it) and the typed store.

@@ -54201,7 +54201,8 @@ TEST_CASE("MCP inventory tools: get_agent_inventory defaults to a page of 1000, 
 // UP-9 on the MCP twin of from-inventory-query: the tool materialises a TARGETING set, so a read cut
 // by a cap is refused and the refusal names which cap; a read of exactly the 5000-row cap is whole
 // (the read asks for one row more than the cap) and is materialised.
-// Kills: the +1 probe being dropped (exactly 5000 refused) and the refusal losing its cause.
+// Kills: the +1 probe being dropped (the 5001-row read is then materialised as if whole) and the
+// refusal losing its token or cause.
 TEST_CASE("MCP create_result_set_from_inventory_query: a read cut at the row or byte cap is "
           "refused naming the cap, a read of exactly the cap is materialised",
           "[pg][mcp][integration][inventory][result-sets]") {
@@ -54241,10 +54242,12 @@ TEST_CASE("MCP create_result_set_from_inventory_query: a read cut at the row or 
     auto refused = mcp_inventory_call(ts, "create_result_set_from_inventory_query", args);
     REQUIRE(refused.contains("error"));
     const auto row_msg = refused["error"]["message"].get<std::string>();
-    CHECK(row_msg.find("row cap") != std::string::npos);
+    CHECK(row_msg.starts_with("INVENTORY_QUERY_TRUNCATED: row_cap."));
     CHECK(row_msg.find("byte cap") == std::string::npos);
     CHECK(refused["error"]["data"]["remediation"] ==
           "narrow the query; a retry will not change this");
+    REQUIRE(refused["error"]["data"].contains("retry_after_ms"));
+    CHECK(refused["error"]["data"]["retry_after_ms"].is_null());
 
     // A byte cut: one row alone over the 8 MiB budget, newest of all, hides every other row.
     exec("TRUNCATE inventory_store.inventory_data", {});
@@ -54254,8 +54257,61 @@ TEST_CASE("MCP create_result_set_from_inventory_query: a read cut at the row or 
     auto bytes = mcp_inventory_call(ts, "create_result_set_from_inventory_query", args);
     REQUIRE(bytes.contains("error"));
     const auto byte_msg = bytes["error"]["message"].get<std::string>();
-    CHECK(byte_msg.find("byte cap") != std::string::npos);
+    CHECK(byte_msg.starts_with("INVENTORY_QUERY_TRUNCATED: byte_cap."));
     CHECK(byte_msg.find("row cap") == std::string::npos);
+    REQUIRE(bytes["error"]["data"].contains("retry_after_ms"));
+    CHECK(bytes["error"]["data"]["retry_after_ms"].is_null());
+}
+
+// Kills: the empty page over a first row larger than the byte budget losing its cursor (the walk
+// would stop before the older rows), and a truncated page whose last row no cursor can name being
+// served as complete or with a made-up cursor.
+TEST_CASE("MCP inventory tools: a row over the byte budget is stepped past, and a row stored before "
+          "the ingest bound that no cursor can name ends the walk as truncated",
+          "[pg][mcp][integration][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_rbac_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    // Direct inserts: both shapes are rows upsert() does not write.
+    const auto insert = [&](const std::string& agent, const std::string& plugin, int bytes,
+                            int at) {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto r = yuzu::server::pg::exec_params(
+            lease.get(),
+            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, collected_at) "
+            "VALUES ($1, $2, repeat('x', $3::int), $4::bigint)",
+            std::vector<std::string>{agent, plugin, std::to_string(bytes), std::to_string(at)});
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    };
+    insert("agent-big", "huge", 8'388'609, 300);
+    insert("agent-big", "small", 4, 200);
+    insert("agent-old", std::string(1600, 'p'), 4, 500);
+    McpTestServer ts;
+    ts.inventory_store_for_test = &inventory;
+    ts.start();
+
+    for (const char* tool : {"query_inventory", "get_agent_inventory"}) {
+        INFO(tool);
+        nlohmann::json args{{"agent_id", "agent-big"}, {"limit", 10}};
+        const auto first = mcp_inventory_text(mcp_inventory_call(ts, tool, args));
+        CHECK(first.at("results").empty());
+        CHECK(first.at("result_truncated_by_cap") == true);
+        CHECK(first.at("results_excluded_by_size") == 1);
+        REQUIRE(first.at("next_cursor").is_string());
+        args["cursor"] = first.at("next_cursor");
+        const auto second = mcp_inventory_text(mcp_inventory_call(ts, tool, args));
+        CHECK(mcp_inventory_keys(second) == std::vector<std::string>{"agent-big/small"});
+        CHECK(second.at("next_cursor").is_null());
+
+        const auto legacy = mcp_inventory_text(
+            mcp_inventory_call(ts, tool, {{"agent_id", "agent-old"}, {"limit", 1}}));
+        CHECK(legacy.at("results").size() == 1);
+        CHECK(legacy.at("result_truncated_by_cap") == true);
+        CHECK(legacy.at("next_cursor").is_null());
+    }
 }
 
 TEST_CASE("MCP inventory tools: an unwired store is -32603 and a degraded one is a retryable "
@@ -71590,6 +71646,58 @@ TEST_CASE("MCP inventory tools (real gate): a global grant reads every device, u
     CHECK_FALSE(qp.contains("scope_basis"));
 }
 
+// Kills: the store read on a cursor page taking no scope (effective_agent_set replaced by nullopt
+// when `after` is set), on either paging tool; an empty scope treated as unrestricted.
+TEST_CASE("MCP inventory tools (real gate): a cursor issued under a global grant never widens a "
+          "later, narrower caller's page",
+          "[pg][mcp][integration][security][confinement][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    InventoryMcpRealGate rig{db.dsn()};
+    rig.grant_globally();
+    const auto payload = [&](const std::string& tool, const nlohmann::json& args) {
+        auto res = rig.call(tool, args);
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        return mcp_inventory_text(nlohmann::json::parse(res->body));
+    };
+    // Page 1 of each, at the head of the order: the positions name rows bob's group does not hold.
+    const auto q1 = payload("query_inventory", {{"limit", 1}});
+    CHECK(inv_keys(q1) == std::vector<std::string>{"carl-agent/hw"});
+    REQUIRE(q1.at("next_cursor").is_string());
+    const auto g1 = payload("get_agent_inventory", {{"agent_id", "alice-agent"}, {"limit", 1}});
+    CHECK(inv_keys(g1) == std::vector<std::string>{"alice-agent/net"});
+    REQUIRE(g1.at("next_cursor").is_string());
+    const nlohmann::json q_args{{"limit", 10}, {"cursor", q1.at("next_cursor")}};
+    const nlohmann::json g_args{
+        {"agent_id", "alice-agent"}, {"limit", 10}, {"cursor", g1.at("next_cursor")}};
+    CHECK(inv_keys(payload("get_agent_inventory", g_args)) ==
+          std::vector<std::string>{"alice-agent/hw"}); // the cursor is good while the grant stands
+
+    // The same principal with the global grant removed and the group grant only.
+    REQUIRE(rig.authz.rbac.unassign_role("user", "bob", "InventoryReaderMcp").has_value());
+    rig.grant_through_group();
+    CHECK(inv_keys(payload("query_inventory", q_args)) ==
+          std::vector<std::string>{"bob-agent/net", "bob-agent/hw"});
+    const auto g2 = payload("get_agent_inventory", g_args);
+    CHECK(g2.at("results").empty());
+    CHECK(g2.at("next_cursor").is_null());
+    // His own device pages with a cursor.
+    const auto own1 = payload("get_agent_inventory", {{"agent_id", "bob-agent"}, {"limit", 1}});
+    CHECK(inv_keys(own1) == std::vector<std::string>{"bob-agent/net"});
+    REQUIRE(own1.at("next_cursor").is_string());
+    CHECK(inv_keys(payload("get_agent_inventory", {{"agent_id", "bob-agent"},
+                                                   {"limit", 1},
+                                                   {"cursor", own1.at("next_cursor")}})) ==
+          std::vector<std::string>{"bob-agent/hw"});
+
+    // An engaged, empty scope (the group has no members): deny-all stays deny-all.
+    REQUIRE(rig.authz.mgmt.remove_member(rig.authz.bob_group, "bob-agent").has_value());
+    const auto e = payload("query_inventory", q_args);
+    CHECK(e.at("results").empty());
+    CHECK(e.at("next_cursor").is_null());
+    CHECK(payload("get_agent_inventory", g_args).at("results").empty());
+}
+
 TEST_CASE("MCP inventory tools (real gate): RBAC off leaves every device visible, unscoped",
           "[pg][mcp][integration][security][confinement][inventory]") {
     YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
@@ -71610,10 +71718,11 @@ TEST_CASE("MCP inventory tools (real gate): no grant at all is refused by the ga
     YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
     InventoryMcpRealGate rig{db.dsn()}; // bob holds no Inventory:Read at all
 
+    // The paging tools carry a cursor no server minted: the refusal still wins over its -32602.
     for (const auto& [tool, args] : std::vector<std::pair<std::string, nlohmann::json>>{
-             {"query_inventory", nlohmann::json::object()},
+             {"query_inventory", {{"cursor", "not-a-cursor"}}},
              {"list_inventory_tables", nlohmann::json::object()},
-             {"get_agent_inventory", {{"agent_id", "bob-agent"}}}}) {
+             {"get_agent_inventory", {{"agent_id", "bob-agent"}, {"cursor", "not-a-cursor"}}}}) {
         INFO(tool);
         auto res = rig.call(tool, args);
         REQUIRE(res);
@@ -71660,9 +71769,9 @@ TEST_CASE("MCP inventory tools (real gate): a service-scoped token is refused be
     rig.ts.mock_token_scope_service = "printers";
 
     for (const auto& [tool, args] : std::vector<std::pair<std::string, nlohmann::json>>{
-             {"query_inventory", nlohmann::json::object()},
+             {"query_inventory", {{"cursor", "not-a-cursor"}}},
              {"list_inventory_tables", nlohmann::json::object()},
-             {"get_agent_inventory", {{"agent_id", "bob-agent"}}}}) {
+             {"get_agent_inventory", {{"agent_id", "bob-agent"}, {"cursor", "not-a-cursor"}}}}) {
         INFO(tool);
         auto res = rig.call(tool, args);
         REQUIRE(res);

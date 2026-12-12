@@ -759,7 +759,7 @@ TEST_CASE("#2500 — a supplied parent_id that names no parent is refused, not w
         REQUIRE(status == 503);
         // UP-9: the refusal names WHICH cap cut the read, and a retry will not change it.
         const auto message = refused["error"]["message"].get<std::string>();
-        CHECK(message.find("byte cap") != std::string::npos);
+        CHECK(message.starts_with("INVENTORY_QUERY_TRUNCATED: byte_cap."));
         CHECK(message.find("row cap") == std::string::npos);
         CHECK(refused["error"]["retry_after_ms"].is_null());
         std::string next;
@@ -3158,9 +3158,9 @@ TEST_CASE("POST /api/v1/inventory/evaluate: a poisoned record is flagged via "
 // beyond them were not read, so a caller must never see a cap-limited answer without it. Every
 // response carries `truncated` and `truncated_reason`, EXACT: a read of exactly 5000 rows is
 // complete (the read asks for one row more than the cap to tell the two apart).
-// Kills: the evaluate route dropping the verdict (or the page info it passes to the store): the
-// 5001-row case goes red; raising it on a read that was not cut: the 4999 and the exactly-5000
-// cases go red; and the read dropping its +1 probe (limit 5000): the exactly-5000 case reads cut.
+// Kills: the evaluate route dropping the verdict (or the page info it passes to the store), and the
+// read dropping its +1 probe (limit 5000, so a cut read looks whole): the 5001-row case goes red;
+// raising the flag on a read that was not cut: the 4999 and the exactly-5000 cases go red.
 TEST_CASE("POST /api/v1/inventory/evaluate: truncated and truncated_reason are exact at the "
           "5000-row cap",
           "[pg][result_set][inventory][inventory_eval]") {
@@ -3219,8 +3219,8 @@ TEST_CASE("POST /api/v1/inventory/evaluate: truncated and truncated_reason are e
 
 // UP-9: from-inventory-query materialises a TARGETING set, so a read cut by either cap is refused
 // (never a partial set), and the refusal names which cap. A read of exactly 5000 rows is whole and
-// is materialised. Kills: the +1 probe being dropped (exactly 5000 refused as a cut) and the
-// refusal text losing the cause.
+// is materialised. Kills: the +1 probe being dropped (the 5001-row read is then materialised as if
+// whole) and the refusal text losing its token or cause.
 TEST_CASE("POST /api/v1/result-sets/from-inventory-query: refuses a read cut at the row cap and "
           "names it, materialises a read of exactly the cap",
           "[pg][result_set][inventory]") {
@@ -3256,11 +3256,48 @@ TEST_CASE("POST /api/v1/result-sets/from-inventory-query: refuses a read cut at 
     auto refused = h.post("/api/v1/result-sets/from-inventory-query", body, status);
     REQUIRE(status == 503);
     const auto message = refused["error"]["message"].get<std::string>();
-    CHECK(message.find("row cap") != std::string::npos);
+    CHECK(message.starts_with("INVENTORY_QUERY_TRUNCATED: row_cap."));
     CHECK(message.find("byte cap") == std::string::npos);
     CHECK(refused["error"]["retry_after_ms"].is_null()); // narrowing helps, retrying does not
     std::string next;
     CHECK(h.store->list_by_owner("operator-1", "", 50, next).size() == 1); // only the first set
+}
+
+// Kills: the cap verdict preferring row_cap when the read was cut by both caps (the evaluate
+// route and the refusal token would then name the lesser cut: the byte budget returned fewer rows
+// than the row cap alone would have).
+TEST_CASE("POST /api/v1/inventory/evaluate and from-inventory-query: a read cut by both caps says "
+          "byte_cap",
+          "[pg][result_set][inventory][inventory_eval]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        // 5001 rows of 2000 bytes: over the 5000-row cap and over the 8 MiB budget.
+        auto r = yuzu::server::pg::exec_params(
+            lease.get(),
+            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, collected_at) "
+            "SELECT 'agent-' || g, 'custom', '{\"field1\":\"' || repeat('x', 2000) || '\"}', g "
+            "FROM generate_series(1, 5001) AS g",
+            std::vector<std::string>{});
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    }
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+    int status = 0;
+    auto evaluated = h.post(
+        "/api/v1/inventory/evaluate",
+        R"({"conditions":[{"plugin":"custom","field":"field1","op":"exists","value":""}]})", status);
+    REQUIRE(status == 200);
+    CHECK(evaluated["truncated"] == true);
+    CHECK(evaluated["truncated_reason"] == "byte_cap");
+    auto refused = h.post("/api/v1/result-sets/from-inventory-query", R"({"name":"both"})", status);
+    REQUIRE(status == 503);
+    CHECK(refused["error"]["message"].get<std::string>().starts_with(
+        "INVENTORY_QUERY_TRUNCATED: byte_cap."));
 }
 
 // #4496: the healthy-only sibling of the test above - proves the field is

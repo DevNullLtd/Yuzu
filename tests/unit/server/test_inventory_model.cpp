@@ -6,6 +6,9 @@
  */
 
 #include "inventory_model.hpp"
+#include "list_keyset.hpp" // keyset::b64url_decode (the slack-bit alternates)
+
+#include <yuzu/server/auth.hpp> // auth::kMaxAgentIdLength
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -13,6 +16,7 @@
 
 #include <cctype>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <unordered_set>
@@ -532,6 +536,100 @@ TEST_CASE("cursor: collected_at 0 and the largest value round-trip", "[inventory
     }
 }
 
+TEST_CASE("cursor: every key the store can hold round-trips: control bytes, negative and extreme "
+          "collected_at",
+          "[inventory_model][cursor]") {
+    // A stored id may carry a control byte (the request filters refuse it, the cursor does not) and a
+    // stored collected_at may be negative (rows that predate the ingest clamp).
+    const std::vector<InventoryRowKey> keys{
+        {5, "a", "p\x01q"},
+        {5, "a\nb", "p"},
+        {5, "a\x1f", "p\x7f"},
+        {-1, "a", "p"},
+        {-1735689600, "a", "p"},
+        {std::numeric_limits<std::int64_t>::max(), "a", "p"},
+        {std::numeric_limits<std::int64_t>::min(), "a", "p"},
+    };
+    for (const auto& key : keys) {
+        INFO(key.collected_at);
+        const auto token = encode_cursor(key, kFp);
+        REQUIRE(token.has_value());
+        const auto back = decode_cursor(*token, kFp);
+        REQUIRE(back.has_value());
+        CHECK(*back == key);
+    }
+}
+
+TEST_CASE("cursor: every key within the ingest bounds fits a token", "[inventory_model][cursor]") {
+    // Sweep the maximum sizes: agent_id at the registry bound, plugin at the ingest bound and the
+    // longest collected_at text. Every one must mint a token that decodes.
+    for (const std::size_t agent_len : {std::size_t{1}, auth::kMaxAgentIdLength - 1,
+                                        auth::kMaxAgentIdLength}) {
+        for (const std::size_t plugin_len :
+             {std::size_t{1}, kMaxPluginBytes - 1, kMaxPluginBytes}) {
+            for (const std::int64_t at : {std::int64_t{0}, std::numeric_limits<std::int64_t>::min(),
+                                          std::numeric_limits<std::int64_t>::max()}) {
+                const InventoryRowKey key{at, std::string(agent_len, 'a'),
+                                          std::string(plugin_len, 'p')};
+                INFO(agent_len << " " << plugin_len << " " << at);
+                const auto token = encode_cursor(key, kFp);
+                REQUIRE(token.has_value());
+                CHECK(token->size() <= kMaxCursorChars);
+                const auto back = decode_cursor(*token, kFp);
+                REQUIRE(back.has_value());
+                CHECK(*back == key);
+            }
+        }
+    }
+}
+
+TEST_CASE("cursor: the 2048 character boundary: a token is minted up to it, never past it",
+          "[inventory_model][cursor]") {
+    // Plugin names longer than the ingest bound can exist in rows an earlier build stored.
+    bool refused = false;
+    std::size_t largest_token = 0;
+    for (std::size_t len = 1; len <= 1700; ++len) {
+        const InventoryRowKey key{1735689600, "agent", std::string(len, 'p')};
+        const auto token = encode_cursor(key, kFp);
+        if (!token) {
+            refused = true;
+            continue;
+        }
+        REQUIRE_FALSE(refused); // monotone: once too long, every longer name is too long
+        REQUIRE(token->size() <= kMaxCursorChars);
+        largest_token = token->size();
+        const auto back = decode_cursor(*token, kFp);
+        REQUIRE(back.has_value());
+        REQUIRE(*back == key);
+    }
+    CHECK(refused);
+    CHECK(largest_token > kMaxCursorChars - 4); // the sweep reached the boundary
+}
+
+TEST_CASE("cursor: no prefix or single-byte edit of a token is accepted under another spelling",
+          "[inventory_model][cursor]") {
+    const auto good = encode_cursor({1735689600, "agent-1", "hw"}, kFp);
+    REQUIRE(good.has_value());
+    const auto canonical_if_accepted = [&](const std::string& t) {
+        const auto r = decode_cursor(t, kFp);
+        if (r.has_value())
+            CHECK(encode_cursor(*r, kFp) == std::optional<std::string>(t));
+    };
+    for (std::size_t n = 0; n < good->size(); ++n)
+        canonical_if_accepted(good->substr(0, n));
+    std::string edits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_:=+/ %";
+    edits += '\0';
+    edits += '\x1f';
+    edits += '\xff';
+    for (std::size_t i = 0; i < good->size(); ++i) {
+        for (const char c : edits) {
+            std::string t = *good;
+            t[i] = c;
+            canonical_if_accepted(t);
+        }
+    }
+}
+
 TEST_CASE("cursor: a token minted for other filters is refused as a mismatch",
           "[inventory_model][cursor]") {
     const auto token = encode_cursor({5, "a", "p"}, kFp);
@@ -607,12 +705,20 @@ TEST_CASE("cursor: malformed tokens are refused, never decoded", "[inventory_mod
     const char sep = '\x1f';
     const auto field = [&](const std::string& f) { return std::to_string(f.size()) + ":" + f + sep; };
     bad.push_back(with_payload(*good, spell(field("5") + field("a"))));                    // two fields
-    bad.push_back(with_payload(*good, spell(field("-5") + field("a") + field("p"))));      // negative
     bad.push_back(with_payload(*good, spell(field("05") + field("a") + field("p"))));      // non-canonical
+    bad.push_back(with_payload(*good, spell(field("-05") + field("a") + field("p"))));     // non-canonical
+    bad.push_back(with_payload(*good, spell(field("-0") + field("a") + field("p"))));      // non-canonical
+    bad.push_back(with_payload(*good, spell(field("+5") + field("a") + field("p"))));      // sign
+    bad.push_back(with_payload(*good, spell(field("-") + field("a") + field("p"))));       // sign only
+    bad.push_back(with_payload(*good, spell(field("9223372036854775808") + field("a") + field("p"))));
+    bad.push_back(with_payload(*good, spell(field("-9223372036854775809") + field("a") + field("p"))));
+    // A length prefix beyond int64 (from_chars answers out_of_range).
+    bad.push_back(with_payload(*good, spell("99999999999999999999:5" + std::string(1, sep) +
+                                            field("a") + field("p"))));
     bad.push_back(with_payload(*good, spell(field("5") + field("") + field("p"))));        // empty agent
     bad.push_back(with_payload(*good, spell(field("5") + field("a") + field(""))));        // empty plugin
-    bad.push_back(with_payload(*good, spell(field("5") + field("a\nb") + field("p"))));    // control byte
-    bad.push_back(with_payload(*good, spell(field("5") + field("a") + field("p\x01")))); // control byte
+    bad.push_back(with_payload(*good, spell(field("5") + field(std::string("a\0b", 3)) + field("p")))); // NUL
+    bad.push_back(with_payload(*good, spell(field("5") + field("a") + field(std::string("p\0", 2))))); // NUL
     bad.push_back(with_payload(*good, spell(field("5") + field(std::string(257, 'x')) + field("p"))));
     bad.push_back(with_payload(*good, spell(field("5") + field("\xff\xfe") + field("p"))));  // bad UTF-8
     bad.push_back(with_payload(*good, spell(field("5") + field("a") + field("p") + field("x"))));
@@ -630,29 +736,40 @@ TEST_CASE("cursor: malformed tokens are refused, never decoded", "[inventory_mod
 
 TEST_CASE("cursor: a non-canonical base64url tail is refused (one spelling per position)",
           "[inventory_model][cursor]") {
-    const auto good = encode_cursor({5, "a", "p"}, kFp);
-    REQUIRE(good.has_value());
-    // Flip the unused trailing bits of the last character when the payload length leaves any.
-    std::string t = *good;
-    const char last = t.back();
-    for (const char alt : std::string("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")) {
-        if (alt == last)
-            continue;
-        std::string u = t;
-        u.back() = alt;
-        const auto r = decode_cursor(u, kFp);
-        // Whatever the flip does, a token that is not exactly what encode_cursor emits for the key
-        // it decodes to is never accepted: the accepted key (if any) must re-encode to `u`.
-        if (r.has_value())
-            CHECK(encode_cursor(*r, kFp) == std::optional<std::string>(u));
-    }
+    // Slack bits exist only when the payload length is not a multiple of 3: four of them when it
+    // is 1 mod 3, two when it is 2 mod 3. The agent_id length picks the case.
+    static const std::string alphabet =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const auto check = [&](const std::string& agent, std::size_t chars_mod4, unsigned slack_mask) {
+        INFO(agent);
+        const auto good = encode_cursor({5, agent, "p"}, kFp);
+        REQUIRE(good.has_value());
+        const auto payload = good->substr(good->rfind(':') + 1);
+        REQUIRE(payload.size() % 4 == chars_mod4);
+        const auto last = static_cast<unsigned>(alphabet.find(payload.back()));
+        REQUIRE((last & slack_mask) == 0); // the canonical spelling has zero slack bits
+        for (unsigned bits = 1; bits <= slack_mask; ++bits) {
+            std::string alt = *good;
+            alt.back() = alphabet[last | bits];
+            const auto alt_payload = alt.substr(alt.rfind(':') + 1);
+            // It is the same bytes under another spelling ...
+            REQUIRE(yuzu::server::keyset::b64url_decode(alt_payload) ==
+                    yuzu::server::keyset::b64url_decode(payload));
+            // ... and is refused.
+            const auto r = decode_cursor(alt, kFp);
+            REQUIRE_FALSE(r.has_value());
+            CHECK(r.error() == CursorError::kMalformed);
+        }
+    };
+    check("ab", 2, 15); // 13 payload bytes
+    check("abc", 3, 3); // 14 payload bytes
 }
 
 TEST_CASE("cursor: encode refuses a key decode would refuse", "[inventory_model][cursor]") {
-    CHECK_FALSE(encode_cursor({-1, "a", "p"}, kFp).has_value());
     CHECK_FALSE(encode_cursor({1, "", "p"}, kFp).has_value());
     CHECK_FALSE(encode_cursor({1, "a", ""}, kFp).has_value());
-    CHECK_FALSE(encode_cursor({1, "a\nb", "p"}, kFp).has_value());
+    CHECK_FALSE(encode_cursor({1, std::string("a\0b", 3), "p"}, kFp).has_value());
+    CHECK_FALSE(encode_cursor({1, "a", "\xff\xfe"}, kFp).has_value());
     CHECK_FALSE(encode_cursor({1, std::string(257, 'x'), "p"}, kFp).has_value());
     CHECK_FALSE(encode_cursor({1, "a", std::string(3000, 'p')}, kFp).has_value()); // over the cap
 }
@@ -825,9 +942,21 @@ TEST_CASE("project_page: a page whose every row is poisoned is empty yet carries
     CHECK(*key == InventoryRowKey{3, "c", "p"});
 }
 
-TEST_CASE("project_page: a row whose key no cursor can name ends the walk loudly",
+TEST_CASE("project_page: a last row with a control byte or a negative time is still named",
           "[inventory_model]") {
-    const std::vector<InventoryRecord> rows{rec("a", "p", "{}", 3), rec("bad\nid", "p", "{}", 2)};
+    const std::vector<InventoryRecord> rows{rec("a", "p", "{}", 3), rec("bad\nid", "p", "{}", -2)};
+    const auto page = project_page(rows, info(true, false, 2, 2), kFp);
+    CHECK(page.truncated);
+    const auto key = cursor_key(page);
+    REQUIRE(key.has_value());
+    CHECK(*key == InventoryRowKey{-2, "bad\nid", "p"});
+}
+
+TEST_CASE("project_page: a row stored before the ingest bound that no cursor can name ends the walk "
+          "loudly",
+          "[inventory_model]") {
+    const std::vector<InventoryRecord> rows{rec("a", "p", "{}", 3),
+                                            rec("b", std::string(1600, 'p'), "{}", 2)};
     const auto page = project_page(rows, info(true, false, 2, 2), kFp);
     CHECK(page.truncated);                      // the client is told more may exist ...
     CHECK_FALSE(page.next_cursor.has_value()); // ... and that no cursor can name where
@@ -842,6 +971,18 @@ TEST_CASE("project_page: an empty permitted set is an empty, complete page", "[i
 }
 
 // ── classify_cap: exact row / byte cap verdicts ──────────────────────────────
+
+TEST_CASE("cap_refusal_message: the stable token, the reason word and the cap in words",
+          "[inventory_model][cap]") {
+    const auto row = cap_refusal_message(CapReason::kRowCap);
+    CHECK(row.starts_with("INVENTORY_QUERY_TRUNCATED: row_cap. "));
+    CHECK(row.find("row cap (more than 5000 rows)") != std::string::npos);
+    CHECK(row.find("byte") == std::string::npos);
+    const auto byte = cap_refusal_message(CapReason::kByteCap);
+    CHECK(byte.starts_with("INVENTORY_QUERY_TRUNCATED: byte_cap. "));
+    CHECK(byte.find("byte cap") != std::string::npos);
+    CHECK(byte.find("row cap") == std::string::npos);
+}
 
 TEST_CASE("classify_cap: a read of exactly the cap is not cut, one more row is",
           "[inventory_model][cap]") {

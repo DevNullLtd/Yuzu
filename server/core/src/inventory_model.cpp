@@ -166,6 +166,9 @@ void append_record(std::string& out, const InventoryRecord& r, const DataPlan& p
 
 namespace {
 constexpr std::string_view kCursorPrefix = "i1";
+// One shared bound: the request-side cap and the decode-side cap are the same number, so a token
+// this server mints is never longer than a cursor a request parser would admit.
+static_assert(kMaxCursorChars == keyset::kCursorMaxBytes);
 } // namespace
 
 std::string cursor_fingerprint(const std::string& agent_id, const std::string& plugin,
@@ -179,12 +182,28 @@ std::string cursor_fingerprint(const std::string& agent_id, const std::string& p
     return model_detail::fnv1a_hex16(bound);
 }
 
+namespace {
+
+// What a cursor may name: any key the store can hold. Ids are bind parameters only (never SQL
+// text, never logged), so a control byte is safe in them; they need only what a bound text
+// parameter needs (strict UTF-8, no NUL), non-empty ids, and an `agent_id` within the registry
+// bound. This is deliberately LOOSER than the request filters (`validate_request_ids`: no byte
+// below 0x20): a stored row whose key carries a control byte must still be nameable at a page
+// boundary, or the walk would end on it with no cursor. The sibling `h1` hardware cursor decodes
+// control-byte ids for the same reason.
+[[nodiscard]] bool cursor_key_nameable(const InventoryRowKey& key) {
+    return !key.agent_id.empty() && !key.plugin.empty() &&
+           key.agent_id.size() <= auth::kMaxAgentIdLength && model_detail::valid_text(key.agent_id) &&
+           model_detail::valid_text(key.plugin);
+}
+
+} // namespace
+
 std::optional<std::string> encode_cursor(const InventoryRowKey& key, std::string_view fp) {
     // Refuse to mint a token `decode_cursor` would refuse: a walk must never end on a 400 for a
-    // cursor this server issued itself.
-    if (key.collected_at < 0 || key.agent_id.empty() || key.plugin.empty() ||
-        validate_request_ids(key.agent_id, key.plugin) || !model_detail::valid_text(key.agent_id) ||
-        !model_detail::valid_text(key.plugin))
+    // cursor this server issued itself. `collected_at` is signed: a stored row can hold a negative
+    // or extreme value (legacy rows predate the ingest clamp), and its decimal text round-trips.
+    if (!cursor_key_nameable(key))
         return std::nullopt;
     const std::string at = std::to_string(key.collected_at);
     std::string out(kCursorPrefix);
@@ -192,6 +211,8 @@ std::optional<std::string> encode_cursor(const InventoryRowKey& key, std::string
     out += fp;
     out += ':';
     out += keyset::b64url_encode(model_detail::length_prefixed({&at, &key.agent_id, &key.plugin}));
+    // Reachable only for a stored plugin name longer than the ingest bound (`kMaxPluginBytes`,
+    // inventory_store.hpp), which an earlier build could store: a row no token can name.
     if (out.size() > kMaxCursorChars)
         return std::nullopt;
     return out;
@@ -211,15 +232,13 @@ std::expected<InventoryRowKey, CursorError> decode_cursor(std::string_view token
     const auto fields = model_detail::read_length_prefixed(*payload, 3);
     if (!fields)
         return std::unexpected(CursorError::kMalformed);
-    const auto at = model_detail::parse_nonneg((*fields)[0]);
+    // Signed: full-consume decimal within int64 (`parse_i64`); a `+`, a leading zero or `-0` is not
+    // the canonical spelling and fails the re-encode compare below.
+    const auto at = model_detail::parse_i64((*fields)[0]);
     if (!at)
         return std::unexpected(CursorError::kMalformed);
     InventoryRowKey key{*at, std::string((*fields)[1]), std::string((*fields)[2])};
-    // The ids meet the same floor as request inputs, and are bindable text (strict UTF-8, no NUL):
-    // an unbindable value would otherwise surface as a store error and a retryable 503.
-    if (key.agent_id.empty() || key.plugin.empty() ||
-        validate_request_ids(key.agent_id, key.plugin) || !model_detail::valid_text(key.agent_id) ||
-        !model_detail::valid_text(key.plugin))
+    if (!cursor_key_nameable(key))
         return std::unexpected(CursorError::kMalformed);
     // One spelling per position: a token that does not re-encode to itself (non-canonical
     // base64url tail bits, a leading-zero number) is malformed.
@@ -236,8 +255,9 @@ std::string_view cursor_error_message(CursorError e) noexcept {
     case CursorError::kMalformed:
         return "cursor is not valid; restart from the first page";
     case CursorError::kFilterMismatch:
-        return "cursor does not match this query: agent_id, plugin, since and until must be the "
-               "same as on the request that issued it";
+        return "cursor does not match this query: the filters (agent_id, plugin and, where the "
+               "request has them, since and until) must be the same as on the request that issued "
+               "it";
     }
     return "cursor is not valid; restart from the first page";
 }
@@ -365,6 +385,17 @@ std::string_view cap_reason_text(CapReason r) noexcept {
         break;
     }
     return {};
+}
+
+std::string cap_refusal_message(CapReason r) {
+    std::string msg = std::string(kQueryTruncatedToken) + ": " + std::string(cap_reason_text(r)) +
+                      ". inventory query truncated at the ";
+    if (r == CapReason::kRowCap)
+        msg += "row cap (more than " + std::to_string(kEvalRowCap) + " rows)";
+    else
+        msg += "byte cap";
+    msg += " - refusing to materialise a partial result set";
+    return msg;
 }
 
 std::optional<std::string> project_record(const InventoryRecord& row) {

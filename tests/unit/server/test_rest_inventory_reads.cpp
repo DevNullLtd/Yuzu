@@ -405,6 +405,29 @@ TEST_CASE("REST inventory query: next_cursor pages through the records, includin
             CHECK_FALSE(j.contains("data"));
         }
     }
+    SECTION("a second spelling of the same position is a 400") {
+        auto p1 = page(2);
+        REQUIRE(status == 200);
+        const auto cursor = p1.at("next_cursor").get<std::string>();
+        // The last character of an unpadded base64url payload whose length is not a multiple of
+        // four carries unused bits: every setting of them decodes to the same bytes.
+        const auto payload_chars = cursor.size() - cursor.rfind(':') - 1;
+        REQUIRE((payload_chars % 4 == 2 || payload_chars % 4 == 3));
+        const unsigned slack = payload_chars % 4 == 2 ? 15u : 3u;
+        const std::string alphabet =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        const auto last = alphabet.find(cursor.back());
+        REQUIRE(last != std::string::npos);
+        REQUIRE((last & slack) == 0);
+        for (unsigned bits = 1; bits <= slack; ++bits) {
+            std::string other = cursor;
+            other.back() = alphabet[last | bits];
+            INFO(other);
+            auto j = h.query(json{{"plugin", "src_p"}, {"cursor", other}}.dump(), status);
+            CHECK(status == 400);
+            CHECK_FALSE(j.contains("data"));
+        }
+    }
     SECTION("limit may change between pages, the filters may not") {
         auto p1 = page(2);
         REQUIRE(status == 200);
@@ -470,6 +493,64 @@ TEST_CASE("REST inventory query: a byte-capped page reports the cursor it actual
     REQUIRE(status == 200);
     CHECK(keys(p2) == Keys{"agent-3/big_src"});
     CHECK(p2.at("next_cursor").is_null());
+}
+
+// Kills: a truncated page whose last row no cursor can name being served as complete (the flag
+// dropped), or with `next_cursor` absent or invented.
+TEST_CASE("REST inventory query: a row stored before the ingest bound that no cursor can name is "
+          "served as truncated with a null next_cursor",
+          "[rest][inventory_reads][pg]") {
+    REQUIRE_PG_RIG(rig);
+    // Direct insert: upsert() refuses a plugin name this long.
+    insert_big(*rig.pool, "agent-old", std::string(1600, 'p'), 4, 200);
+    rig.store->upsert("agent-a", "src_a", R"({"n":1})", 100);
+    ReadsHarness h{&*rig.store};
+    int status = 0;
+
+    auto j = h.query(R"({"limit":1})", status);
+    REQUIRE(status == 200);
+    CHECK(j.at("data").size() == 1);
+    CHECK(j.at("result_truncated_by_cap") == true);
+    REQUIRE(j.contains("next_cursor"));
+    CHECK(j.at("next_cursor").is_null());
+}
+
+// Kills: the cursor page dropping `since` (rows older than the window appear; `until` cannot be
+// seen to drop there, the cursor already sits below it), or the clamped limit not applying to a
+// page that carries a cursor.
+TEST_CASE("REST inventory query: a walk keeps since, until and the clamped limit on the cursor page",
+          "[rest][inventory_reads][pg]") {
+    REQUIRE_PG_RIG(rig);
+    {
+        auto lease = rig.pool->acquire();
+        REQUIRE(lease);
+        auto r = yuzu::server::pg::exec_params(
+            lease.get(),
+            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, collected_at) "
+            "SELECT 'agent-' || g, 'src_w', '{}', g FROM generate_series(1, 2010) AS g",
+            std::vector<std::string>{});
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    }
+    ReadsHarness h{&*rig.store};
+    int status = 0;
+    json body{{"since", 3}, {"until", 2005}, {"limit", 5000}};
+
+    auto p1 = h.query(body.dump(), status);
+    REQUIRE(status == 200);
+    CHECK(p1.at("data").size() == 1000); // clamped from 5000
+    CHECK(p1.at("data").at(0).at("collected_at") == 2005);
+    REQUIRE(p1.at("next_cursor").is_string());
+    body["cursor"] = p1.at("next_cursor");
+    auto p2 = h.query(body.dump(), status);
+    REQUIRE(status == 200);
+    CHECK(p2.at("data").size() == 1000); // still clamped
+    CHECK(p2.at("data").at(0).at("collected_at") == 1005);
+    REQUIRE(p2.at("next_cursor").is_string());
+    body["cursor"] = p2.at("next_cursor");
+    auto p3 = h.query(body.dump(), status);
+    REQUIRE(status == 200);
+    CHECK(keys(p3) == Keys{"agent-5/src_w", "agent-4/src_w", "agent-3/src_w"});
+    CHECK(p3.at("next_cursor").is_null());
 }
 
 TEST_CASE("REST inventory query: a single record over the size cap is counted and stepped past",

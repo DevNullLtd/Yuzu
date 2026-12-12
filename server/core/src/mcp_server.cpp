@@ -696,8 +696,9 @@ std::string tool_result_split(std::string_view content_text, std::string_view st
 // The result of the two paged generic inventory tools (query_inventory, get_agent_inventory):
 // ONE object, identical in content[0].text and structuredContent, built from the shared model's
 // page (inventory_model.hpp) so every surface reports the same facts. `next_cursor` is the opaque
-// cursor of the next page, server-computed, or null when the page ended the permitted rows (or
-// the one row whose key no cursor can name was reached). `confined` marks a read narrowed to the caller's authority: a status, never
+// cursor of the next page, server-computed, or null when the page ended the permitted rows (or,
+// with `result_truncated_by_cap` true, the page ended on a row stored before the ingest bound whose
+// plugin name is too long for a cursor token). `confined` marks a read narrowed to the caller's authority: a status, never
 // a count of hidden rows.
 std::string inventory_page_result(const inventory_read::Page& page, bool store_truncated,
                                   bool confined) {
@@ -1013,23 +1014,28 @@ static const ToolDef kTools[] = {
      "JSON), `next_cursor` (null means this page ended the permitted rows; otherwise call again "
      "with it, and do not stop on an empty page, which can still carry one; a page of exactly "
      "`limit` rows can be followed by an empty last page; null while `result_truncated_by_cap` is "
-     "true means no cursor can name the next position, so narrow the query with `since`/`until`, "
+     "true means the page ended on a row, stored by an earlier build, whose plugin name is too "
+     "long for a cursor, so narrow the query with `since`/`until`, "
      "`plugin` or `agent_id`), `result_truncated_by_cap` (this page reached the row limit or the "
      "8 MiB response budget: more rows may exist), `results_excluded_by_poison` (rows left out "
      "because the stored blob nests too deeply) and, when one row alone exceeds the response "
      "budget, `results_excluded_by_size`. A walk is not a snapshot: a row removed mid-walk does "
-     "not shift later pages, but a row re-reported mid-walk moves to the front of the order and "
-     "is not visited again in that walk, and a row written ahead of the cursor is not seen. A "
-     "wrong-typed argument is an error, never ignored. Requires Inventory:Read; a "
+     "not shift later pages, but a row re-reported mid-walk moves to the front of the order, so "
+     "one the walk had not yet reached is never seen by it, and a row written ahead of the cursor "
+     "is not seen either; run a second pass with `since` set to the time the walk started (less "
+     "clock skew and delivery delay: `collected_at` is the agent's collection time). A "
+     "wrong-typed argument is an error, never ignored; an unknown argument such as `offset` is "
+     "ignored. Requires Inventory:Read; a "
      "management-group-confined caller reads only its own devices' rows (the scope is applied "
      "before the cursor position and `limit` on every page, so a page is full of them and "
      "`scope_basis` is `authority_scoped`; a change in the caller's groups mid-walk applies to "
-     "the remaining pages and never widens them). A service-scoped token is "
+     "the remaining pages, and the cursor itself never widens a page beyond that scope). A "
+     "service-scoped token is "
      "refused. A degraded read is a retryable error (`retry_after_ms`); a store that is not "
      "available answers a plain internal error; neither is ever an empty result, while an empty "
      "result from a healthy store is normal (the generic store is empty on a stock deployment).",
      R"({"type":"object","properties":{"agent_id":{"type":"string","maxLength":256,"description":"Only this agent's rows"},"plugin":{"type":"string","maxLength":128,"description":"Only this plugin's rows"},"since":{"type":"integer","minimum":0,"description":"Inclusive lower bound on the collection time, epoch seconds"},"until":{"type":"integer","minimum":1,"description":"Inclusive upper bound on the collection time, epoch seconds"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":100,"description":"Page size, 1..1000. Above 1000 is clamped to 1000; below 1 or not an integer is an error"},"cursor":{"type":"string","minLength":1,"maxLength":2048,"description":"The previous page's next_cursor, unchanged. Valid only with the same agent_id, plugin, since and until; omit for the first page"}}})",
-     R"j({"type":"object","properties":{"results":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"plugin":{"type":"string"},"data":{"description":"The stored JSON value, or the stored text as a string when it is not valid JSON"},"collected_at":{"type":"integer"}},"required":["agent_id","plugin","data","collected_at"]}},"scope_basis":{"type":"string","description":"authority_scoped when the read was narrowed to the caller's authority; a status, never a count of hidden rows"},"result_truncated_by_cap":{"type":"boolean"},"next_cursor":{"type":["string","null"],"description":"Pass back as cursor for the next page, or null when this page ended the permitted rows. An empty page can still carry one"},"results_excluded_by_poison":{"type":"integer"},"results_excluded_by_size":{"type":"integer","description":"Present only when one row alone exceeds the response budget"}},"required":["results","result_truncated_by_cap","next_cursor","results_excluded_by_poison"]})j"},
+     R"j({"type":"object","properties":{"results":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"plugin":{"type":"string"},"data":{"description":"The stored JSON value, or the stored text as a string when it is not valid JSON"},"collected_at":{"type":"integer"}},"required":["agent_id","plugin","data","collected_at"]}},"scope_basis":{"type":"string","description":"authority_scoped when the read was narrowed to the caller's authority; a status, never a count of hidden rows"},"result_truncated_by_cap":{"type":"boolean"},"next_cursor":{"type":["string","null"],"description":"Pass back as cursor for the next page, or null when this page ended the permitted rows. An empty page can still carry one. With result_truncated_by_cap true, null means the last row cannot be named by a cursor: narrow the query"},"results_excluded_by_poison":{"type":"integer"},"results_excluded_by_size":{"type":"integer","description":"Present only when one row alone exceeds the response budget"}},"required":["results","result_truncated_by_cap","next_cursor","results_excluded_by_poison"]})j"},
 
     {"list_inventory_tables",
      "List the available generic inventory data types (one per reporting plugin) with the number of "
@@ -1051,14 +1057,19 @@ static const ToolDef kTools[] = {
      "same shape as query_inventory: `results` (each row's `data` is the stored JSON value, or "
      "the stored text as a string when it is not JSON), `next_cursor`, `result_truncated_by_cap`, "
      "`results_excluded_by_poison` and, when set, `results_excluded_by_size`; an empty page can "
-     "still carry a `next_cursor`, so do not stop on one. A wrong-typed argument is an error, "
-     "never ignored. Requires Inventory:Read; an agent outside a "
+     "still carry a `next_cursor`, so do not stop on one. A null `next_cursor` with "
+     "`result_truncated_by_cap` true means the page ended on a row, stored by an earlier build, "
+     "whose plugin name is too long for a cursor (narrow the read with `plugin`). A walk is not "
+     "a snapshot: a row re-reported mid-walk moves to the front of the order, so one the walk had "
+     "not yet reached is never seen by it; call again from the first page to pick it up. A "
+     "wrong-typed argument is an error, never ignored; an unknown argument such as `offset` is "
+     "ignored. Requires Inventory:Read; an agent outside a "
      "management-group-confined caller's scope reads as one with no data (an empty `results`). A "
      "service-scoped token is refused. A degraded read is a retryable error (`retry_after_ms`); a "
      "store that is not available answers a plain internal error; neither is ever an empty result, while an empty result from a "
      "healthy store is normal (the generic store is empty on a stock deployment).",
      R"({"type":"object","properties":{"agent_id":{"type":"string","minLength":1,"maxLength":256,"description":"Agent ID"},"plugin":{"type":"string","maxLength":128,"description":"Only this plugin's row"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":1000,"description":"Page size, 1..1000. Above 1000 is clamped to 1000; below 1 or not an integer is an error"},"cursor":{"type":"string","minLength":1,"maxLength":2048,"description":"The previous page's next_cursor, unchanged. Valid only with the same agent_id and plugin; omit for the first page"}},"required":["agent_id"]})",
-     R"j({"type":"object","properties":{"results":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"plugin":{"type":"string"},"data":{"description":"The stored JSON value, or the stored text as a string when it is not valid JSON"},"collected_at":{"type":"integer"}},"required":["agent_id","plugin","data","collected_at"]}},"scope_basis":{"type":"string","description":"authority_scoped when the read was narrowed to the caller's authority; a status, never a count of hidden rows"},"result_truncated_by_cap":{"type":"boolean"},"next_cursor":{"type":["string","null"],"description":"Pass back as cursor for the next page, or null when this page ended the permitted rows. An empty page can still carry one"},"results_excluded_by_poison":{"type":"integer"},"results_excluded_by_size":{"type":"integer","description":"Present only when one row alone exceeds the response budget"}},"required":["results","result_truncated_by_cap","next_cursor","results_excluded_by_poison"]})j"},
+     R"j({"type":"object","properties":{"results":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"plugin":{"type":"string"},"data":{"description":"The stored JSON value, or the stored text as a string when it is not valid JSON"},"collected_at":{"type":"integer"}},"required":["agent_id","plugin","data","collected_at"]}},"scope_basis":{"type":"string","description":"authority_scoped when the read was narrowed to the caller's authority; a status, never a count of hidden rows"},"result_truncated_by_cap":{"type":"boolean"},"next_cursor":{"type":["string","null"],"description":"Pass back as cursor for the next page, or null when this page ended the permitted rows. An empty page can still carry one. With result_truncated_by_cap true, null means the last row cannot be named by a cursor: narrow the query"},"results_excluded_by_poison":{"type":"integer"},"results_excluded_by_size":{"type":"integer","description":"Present only when one row alone exceeds the response budget"}},"required":["results","result_truncated_by_cap","next_cursor","results_excluded_by_poison"]})j"},
 
     {"query_installed_software",
      "Query the typed installed-software inventory collected by the agent daily-sync framework "
@@ -1768,7 +1779,12 @@ static const ToolDef kTools[] = {
      "or for failing to parse as JSON at all, this call refuses (kInternalError) rather than "
      "materialise a result set narrower than the true match set (#4496, extended by the #4496 "
      "follow-up for the parse-error cause; each cause is its own distinctly-named refusal "
-     "reason - query_truncated/poison_excluded/parse_error_excluded). A parent_id that is "
+     "reason - query_truncated/poison_excluded/parse_error_excluded). The read covers every "
+     "generic inventory record the caller may see, before `conditions` and `parent_id` apply, so "
+     "changing them does not shorten it: past 5000 records or the 8 MiB payload cap the call is "
+     "refused with a message starting `INVENTORY_QUERY_TRUNCATED: row_cap` or "
+     "`INVENTORY_QUERY_TRUNCATED: byte_cap`, with no `retry_after_ms` (a retry will not change "
+     "it); exactly 5000 records is whole. A parent_id that is "
      "pending or failed is refused -32602 RESULT_SET_NOT_READY; the new set inherits the "
      "parent's agents_failed and agents_unanswered. REST v1 twin: "
      "POST /api/v1/result-sets/from-inventory-query.",
@@ -19762,13 +19778,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     (void)audit_fn(req, "result_set.create", "failure", "ResultSet", "",
                                    "reason=query_truncated source_kind=inventory_query");
                     res.set_content(
-                        a4_error(kInternalError,
-                                 cap_reason == inventory_read::CapReason::kRowCap
-                                     ? "inventory query truncated at the row cap (more than " +
-                                           std::to_string(inventory_read::kEvalRowCap) +
-                                           " rows) - refusing to materialise a partial result set"
-                                     : "inventory query truncated at the byte cap - refusing to "
-                                       "materialise a partial result set",
+                        a4_error(kInternalError, inventory_read::cap_refusal_message(cap_reason),
                                  "narrow the query; a retry will not change this"),
                         "application/json");
                     return;

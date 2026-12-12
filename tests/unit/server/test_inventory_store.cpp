@@ -15,6 +15,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "inventory_model.hpp" // project_page / decode_cursor (the cursor walk)
 #include "inventory_store.hpp"
 #include "pg/pg_exec.hpp"
 #include "pg/pg_pool.hpp"
@@ -31,6 +32,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -1407,4 +1409,91 @@ TEST_CASE("InventoryStore keyset: a limit of cap+1 tells a read of exactly the c
     REQUIRE(rows.has_value());
     CHECK(info.candidate_rows == 6);
     CHECK(info.row_limit_reached); // a sixth row exists: the cap cut the result
+}
+
+namespace {
+// Walk as a client does: the cursor each page mints is decoded and handed back, so a row whose key
+// no cursor can name ends the walk early (and the reached set is short).
+std::vector<std::string> cursor_walk(const InventoryStore& store, int limit) {
+    namespace ir = yuzu::server::inventory_read;
+    const std::string fp = ir::cursor_fingerprint("", "", std::nullopt, std::nullopt);
+    std::vector<std::string> seen;
+    std::optional<InventoryRowKey> after;
+    for (int page_no = 0; page_no < 50; ++page_no) {
+        InventoryQuery q;
+        q.limit = limit;
+        q.after = after;
+        InventoryPageInfo info;
+        auto rows = store.query(q, std::nullopt, nullptr, &info);
+        REQUIRE(rows.has_value());
+        for (const auto& k : keys_of(*rows))
+            seen.push_back(k);
+        const auto page = ir::project_page(*rows, info, fp);
+        if (!page.next_cursor)
+            break;
+        const auto next = ir::decode_cursor(*page.next_cursor, fp);
+        REQUIRE(next.has_value());
+        after = *next;
+    }
+    return seen;
+}
+} // namespace
+
+TEST_CASE("InventoryStore keyset: a cursor walk reaches every stored row once, control-byte keys and "
+          "negative times included",
+          "[pg][inventory][inventory_keyset]") {
+    INVENTORY_SHARED(store, pool);
+    store.upsert("a", "p", "{}", 500);
+    store.upsert("b", "ctl\x01plugin", "{}", 400); // a control byte: a filter refuses it, a cursor not
+    store.upsert("c\nnewline", "p", "{}", 400);
+    store.upsert("d", "p", "{}", 300);
+    // Negative times cannot be written through upsert (clamped); rows from before the clamp can
+    // hold them.
+    seed_blob(pool, "e", "p", 4, -10);
+    seed_blob(pool, "f\x02", "q", 4, -20);
+    const std::vector<std::string> expected{"a/p", "b/ctl\x01plugin", "c\nnewline/p",
+                                            "d/p", "e/p",          "f\x02/q"};
+    CHECK(cursor_walk(store, 1) == expected);
+    CHECK(cursor_walk(store, 2) == expected);
+}
+
+TEST_CASE("InventoryStore upsert: a key over the cursor bound is refused and counted, at the bound "
+          "it is stored",
+          "[pg][inventory]") {
+    INVENTORY_SHARED(store, pool);
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+    const auto dropped = [&] {
+        return metrics.counter("yuzu_inventory_ingest_dropped_total", {{"reason", "invalid_key"}})
+            .value();
+    };
+    const std::string agent_max(256, 'a');
+    const std::string plugin_max(yuzu::server::kMaxPluginBytes, 'p');
+    store.upsert(agent_max, plugin_max, "{}", 100);
+    CHECK(dropped() == 0.0);
+    store.upsert("agent", std::string(yuzu::server::kMaxPluginBytes + 1, 'p'), "{}", 100);
+    CHECK(dropped() == 1.0);
+    store.upsert(std::string(257, 'a'), "p", "{}", 100);
+    CHECK(dropped() == 2.0);
+    // Only the refused entries are missing: the store still takes the next one.
+    store.upsert("agent", "ok", "{}", 100);
+    auto rows = store.query({}, std::nullopt);
+    REQUIRE(rows.has_value());
+    CHECK(keys_of(*rows) == std::vector<std::string>{agent_max + "/" + plugin_max, "agent/ok"});
+}
+
+TEST_CASE("InventoryStore upsert: a negative collected_at takes the server receipt time",
+          "[pg][inventory]") {
+    INVENTORY_SHARED(store, pool);
+    const std::int64_t before = test_now_secs();
+    store.upsert("agent-neg", "p", "{}", -5000);
+    store.upsert("agent-min", "p", "{}", std::numeric_limits<std::int64_t>::min());
+    const std::int64_t after = test_now_secs();
+    for (const char* agent : {"agent-neg", "agent-min"}) {
+        auto row = store.get(agent, "p", std::nullopt);
+        REQUIRE(row.has_value());
+        REQUIRE(row->has_value());
+        CHECK((*row)->collected_at >= before);
+        CHECK((*row)->collected_at <= after);
+    }
 }

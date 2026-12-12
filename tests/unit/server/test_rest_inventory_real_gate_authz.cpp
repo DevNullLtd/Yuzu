@@ -653,9 +653,12 @@ TEST_CASE("inventory REST (real gate): no grant at all is a 403 on all four rout
     YUZU_REQUIRE_PG_DB_TPL(db, inv_rest_tpl);
     Rig r{db.dsn()};
     const auto dave = r.mint("dave");
+    // A cursor no server minted: a 400 for an admitted caller, and the refusal wins for dave.
+    const std::string bad_cursor = R"({"cursor":"not-a-cursor"})";
+    CHECK(r.query(r.mint("gary"), bad_cursor).status == 400);
 
-    for (const auto& res : {r.query(dave), r.tables(dave), r.single(dave, "bob-agent", "hw"),
-                            r.evaluate(dave)}) {
+    for (const auto& res : {r.query(dave, bad_cursor), r.tables(dave),
+                            r.single(dave, "bob-agent", "hw"), r.evaluate(dave)}) {
         CHECK(res.status == 403);
         CHECK(has_none_of(res.body, {"MARK-", "bob-agent"}));
     }
@@ -674,8 +677,9 @@ TEST_CASE("inventory REST (real gate): a service-scoped token is refused deny-fi
     // gary holds a global Inventory:Read grant: the token is refused anyway, because it is scoped.
     const auto scoped = r.mint("gary", "printers");
 
-    const auto results = {r.query(scoped), r.tables(scoped), r.single(scoped, "bob-agent", "hw"),
-                          r.evaluate(scoped)};
+    // The query carries a cursor no server minted: the refusal wins over its 400.
+    const auto results = {r.query(scoped, R"({"cursor":"not-a-cursor"})"), r.tables(scoped),
+                          r.single(scoped, "bob-agent", "hw"), r.evaluate(scoped)};
     for (const auto& res : results) {
         CHECK(res.status == 403);
         REQUIRE(res.j.is_object());

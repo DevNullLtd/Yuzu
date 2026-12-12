@@ -22,21 +22,32 @@
 /// and applies the agent restriction in SQL, so a page is as full as the permitted rows allow. A
 /// page carries `next_cursor`, an opaque token naming the last row the store PASSED (the last row
 /// returned, or, when the page's first row alone exceeds the byte budget and nothing was returned,
-/// that row), or null when the page ended the permitted rows. A client passes it back unchanged
-/// until it is null; an empty page can still carry a next cursor, so a client must not stop on an
-/// empty page. The next page is the rows strictly after that key, so a row deleted between two
-/// page reads does not shift a boundary. There is NO snapshot: a row re-reported mid-walk gets a
-/// newer `collected_at`, moves to the head of the order and is not revisited in that walk, and a
-/// row written ahead of the position is not seen.
+/// that row), or null when the page ended the permitted rows (the one exception is on
+/// `Page::next_cursor`). A client passes it back unchanged until it is null; an empty page can
+/// still carry a next cursor, so a client must not stop on an empty page. The next page is the rows strictly after that key, so a row deleted between two
+/// page reads does not shift a boundary. There is NO snapshot. A row re-reported mid-walk gets a
+/// newer `collected_at` and moves to the head of the order: if the walk had not yet reached it,
+/// the walk never sees it (the recovery is a second pass with `since` set to the walk's start
+/// time); if it had, it is not returned again. A row written ahead of the position is not seen.
+/// A row is never returned twice in one walk only while a key's `collected_at` never decreases
+/// (the store's upsert guard keeps that true); a row deleted and re-created mid-walk with an older
+/// `collected_at` can be returned again.
 ///
 /// The cursor is `i1:<fingerprint>:<base64url payload>`. The payload is the last row's
 /// `(collected_at, agent_id, plugin)`; the fingerprint binds it to the request's
 /// `agent_id`/`plugin`/`since`/`until`, and a cursor presented with different filters is refused.
 /// It is NOT signed and needs no MAC: it only chooses a start position inside the set the caller
 /// is already permitted to read (the caller's scope is re-applied in SQL on every page and is not
-/// part of the token), so a forged or edited cursor can at worst skip or repeat rows the caller
-/// may read anyway. Its ids pass the same validation as request inputs and reach the store only
-/// as bind parameters; the cursor text is never logged.
+/// part of the token). A forged or edited cursor can name ANY key, but it only chooses where in
+/// the caller's own ordered, scoped rows reading resumes, so at worst it skips or repeats rows the
+/// caller may read anyway. The cursor itself never widens a page beyond the scope in effect when
+/// that page is requested (a grant added mid-walk widens the next page because the scope is
+/// re-derived, not because of the cursor). It may name ANY key the store can hold: ids need only be
+/// non-empty, valid UTF-8 without a NUL (a control byte is allowed, the request filters are
+/// stricter), `agent_id` at most `auth::kMaxAgentIdLength` bytes and `collected_at` any int64;
+/// the ids reach the store only as bind parameters and the cursor text is never logged. The
+/// token is bounded by `kMaxCursorChars`: a key written since the ingest bound (`kMaxPluginBytes`)
+/// always fits it; a plugin name stored by an earlier build and longer than that bound may not.
 ///
 /// The stored blob. `data` is the STORED TEXT, spliced into the record untouched: no tree is built
 /// from it, so a big integer, an exponent spelling or a repeated key reaches the client exactly as
@@ -69,8 +80,10 @@ inline constexpr int kMaxQueryLimit = 1000;
 /// Largest page the single-device read serves (a device has few plugins; kept at the 1000 the
 /// store's `get_agent_inventory` has always used). A larger request is clamped.
 inline constexpr int kMaxGetAgentLimit = 1000;
-/// The longest cursor accepted, in characters (the shared cursor bound, `keyset::kCursorMaxBytes`).
-/// A token this server issues is far shorter: an `agent_id` is at most 256 bytes.
+/// The longest cursor accepted, in characters (the shared cursor bound, `keyset::kCursorMaxBytes`,
+/// asserted equal in inventory_model.cpp). A token for a key within the ingest bounds
+/// (`agent_id` at most 256 bytes, `plugin` at most `kMaxPluginBytes`) is under 600 characters; only
+/// a plugin name stored before that bound existed can need more.
 inline constexpr std::size_t kMaxCursorChars = 2048;
 /// Rows an evaluation (`POST /api/v1/inventory/evaluate`) or a materialisation
 /// (`from-inventory-query`, REST and MCP) reads from the generic store. The read asks for one row
@@ -121,8 +134,10 @@ enum class CursorError {
                                              const std::optional<std::int64_t>& until);
 
 /// Mint the cursor naming `key` for a request whose filters fingerprint to `fp`. `std::nullopt`
-/// when the key could not be read back by `decode_cursor` (an id over the request bounds or with a
-/// byte below 0x20): the caller then has no resume position to name.
+/// when the key could not be read back by `decode_cursor`: an empty id, an `agent_id` over
+/// `auth::kMaxAgentIdLength`, an id that is not valid UTF-8 or holds a NUL, or a token over
+/// `kMaxCursorChars` (a plugin name stored before the ingest bound). A control byte in an id and a
+/// negative `collected_at` ARE named. The caller then has no resume position to name.
 [[nodiscard]] std::optional<std::string> encode_cursor(const InventoryRowKey& key,
                                                        std::string_view fp);
 
@@ -178,9 +193,10 @@ struct Page {
     bool truncated{false};
     /// The cursor of the next page: set when `truncated` and a resume position can be named.
     /// Absent with `truncated` false means this page ended the permitted rows. Absent with
-    /// `truncated` true is only the case of a row whose key `encode_cursor` cannot name (an id
-    /// with a byte below 0x20 or over the request bounds): the walk cannot continue past it and a
-    /// client must narrow the query (a `since`/`until` window, a plugin or an agent).
+    /// `truncated` true is only the case of a row whose key `encode_cursor` cannot name: a plugin
+    /// name stored before the ingest bound (`kMaxPluginBytes`) that is too long for a token (or an
+    /// empty or non-UTF-8 id, which the store cannot hold). The walk cannot continue past it and
+    /// a client must narrow the query (a `since`/`until` window, a plugin or an agent).
     std::optional<std::string> next_cursor;
 };
 
@@ -197,6 +213,15 @@ enum class CapReason { kNone, kRowCap, kByteCap };
 
 /// The wire word for a reason: "row_cap", "byte_cap", or empty for `kNone`.
 [[nodiscard]] std::string_view cap_reason_text(CapReason r) noexcept;
+
+/// The stable token that starts the refusal of a materialisation over a cut read
+/// (`from-inventory-query` on REST, `create_result_set_from_inventory_query` on MCP), followed by
+/// `cap_reason_text`: `INVENTORY_QUERY_TRUNCATED: row_cap` or `... byte_cap`.
+inline constexpr std::string_view kQueryTruncatedToken = "INVENTORY_QUERY_TRUNCATED";
+
+/// The message of that refusal for a cut read (`r` is not `kNone`): the token, the reason word and
+/// the human text naming the cap. One text for both surfaces.
+[[nodiscard]] std::string cap_refusal_message(CapReason r);
 
 /// Classify a read made with `limit = row_cap + 1` (see `kEvalRowCap`). EXACT, not a "may exist":
 /// `kByteCap` when the aggregate byte budget dropped a row from among the first `row_cap`;
