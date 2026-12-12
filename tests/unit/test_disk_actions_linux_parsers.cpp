@@ -280,8 +280,18 @@ TEST_CASE("linux partial read: enumeration_incomplete keeps rows and constrains 
     CHECK(v.data_rows.size() == 2);
     CHECK(v.level == dp::Level::Constrained);
     CHECK(has_token(v, "linux:volumes:enumeration_incomplete"));
-    CHECK(has_token(ll::build_partitions(s), "linux:partitions:enumeration_incomplete"));
-    CHECK(has_token(ll::build_topology(s), "linux:topology:enumeration_incomplete"));
+    const auto p = ll::build_partitions(s);
+    CHECK(p.data_rows.size() == 2);
+    CHECK(p.level == dp::Level::Constrained);
+    CHECK(has_token(p, "linux:partitions:enumeration_incomplete"));
+    auto md = disk("md0", "9:0", "4096");
+    md.md_level = ok("raid0");
+    s.devs.push_back(md);
+    const auto t = ll::build_topology(s);
+    CHECK(t.data_rows.size() == 1);
+    CHECK(t.level == dp::Level::Constrained);
+    CHECK(has_token(t, "linux:topology:enumeration_incomplete"));
+    s.devs.pop_back();
     ll::Snapshot empty;
     empty.enumeration_incomplete = true;
     CHECK(ll::build_volumes(empty).level == dp::Level::Constrained);
@@ -364,6 +374,26 @@ TEST_CASE("linux volumes: a FUSE mount with the /dev/fuse source is a pseudo fil
     const auto parts = ll::build_partitions(s);
     CHECK(parts.level == dp::Level::Ok);
     CHECK(parts.reason.empty());
+}
+
+TEST_CASE("linux rows: a pipe or newline in a partition or topology field is escaped",
+          "[disk_actions_linux]") {
+    auto s = plain();
+    s.mounts = yuzu::shared::mount_entries("22 1 8:1 / /a\\174b\\012c rw - ext4 /dev/sda1 rw\n");
+    const auto p = ll::build_partitions(s);
+    REQUIRE(p.data_rows.size() == 2);
+    CHECK(p.data_rows[0].find("/a\\|b c") != std::string::npos);
+    for (const std::string& row : p.data_rows) {
+        CHECK(row.find('\n') == std::string::npos);
+        CHECK(cols(row).size() == 7);
+    }
+    ll::Snapshot t;
+    t.devs.push_back(dm("dm-0", "253:0", "10", "mpa|th\na", "mpath-w", {}));
+    const auto topo = ll::build_topology(t);
+    REQUIRE(topo.data_rows.size() == 1);
+    CHECK(topo.data_rows[0].find("mpa\\|th a") != std::string::npos);
+    CHECK(topo.data_rows[0].find('\n') == std::string::npos);
+    CHECK(cols(topo.data_rows[0]).size() == 6);
 }
 
 TEST_CASE("linux rows: a pipe or newline in a mount point is escaped", "[disk_actions_linux]") {
