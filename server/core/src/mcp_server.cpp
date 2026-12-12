@@ -8751,6 +8751,18 @@ void write_service_scoped_denial(const AuditFn& audit_fn, const httplib::Request
     res.set_content(body, "application/json");
 }
 
+// The `params` object of a tool call as the string map every dispatch path reads: a string value
+// as is, any other value in its JSON text. The ONE spelling of that conversion for
+// execute_instruction, so the pre-ticket reference check and the dispatch judge the same map.
+std::unordered_map<std::string, std::string> string_params_of(const nlohmann::json& args) {
+    std::unordered_map<std::string, std::string> params;
+    if (args.contains("params") && args["params"].is_object()) {
+        for (auto& [k, v] : args["params"].items())
+            params[k] = v.is_string() ? v.get<std::string>() : v.dump();
+    }
+    return params;
+}
+
 // #3893 fix round (Doomgoose review, blocking findings 1+2): the ONE place
 // that names which MCP tools are dispatch-capable, for the C8 pre-mint dry
 // run and the per-tool main-handler pre-checks alike — issue #3687's own
@@ -11600,6 +11612,19 @@ McpServer::HandlerFn McpServer::build_handler(
                                     "application/json");
                                 return;
                             }
+                            }
+                        }
+                        // A value typed into the row's secret-reference field is stored
+                        // nowhere unless it is a well-formed reference (ADR-3011): refused BEFORE a
+                        // ticket is minted or consumed, because the ticket's subject carries the
+                        // call's arguments and a card shows the reference to the approver.
+                        if (const auto cap = classify_fn_(param_str(args, "plugin"),
+                                                          param_str(args, "action"))) {
+                            if (const auto refused = yuzu::server::detail::secret_reference_refusal(
+                                    *cap, string_params_of(args))) {
+                                deny_dispatch_authorization(param_str(args, "plugin"),
+                                                            param_str(args, "action"), *refused);
+                                return;
                             }
                         }
                         // One approval for a whole multi-slice read (approval_continuation.hpp).
@@ -27056,12 +27081,7 @@ McpServer::HandlerFn McpServer::build_handler(
 
 
                 // Extract params as string map
-                std::unordered_map<std::string, std::string> params;
-                if (args.contains("params") && args["params"].is_object()) {
-                    for (auto& [k, v] : args["params"].items()) {
-                        params[k] = v.is_string() ? v.get<std::string>() : v.dump();
-                    }
-                }
+                auto params = string_params_of(args);
 
                 auto scope = param_str(args, "scope");
                 std::vector<std::string> agent_ids;
@@ -27275,9 +27295,17 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
 
-                if (auto authz_decision = authorize_dispatch_fn_(caller, plugin, action);
-                    !authz_decision) {
+                const auto authz_decision = authorize_dispatch_fn_(caller, plugin, action);
+                if (!authz_decision) {
                     deny_dispatch_authorization(plugin, action, authz_decision.error());
+                    return;
+                }
+                // A value typed into the row's secret-reference field is stored nowhere unless it
+                // is a well-formed reference (ADR-3011): judged here, before the progress bridge
+                // and the execution row below, which carry the parameters.
+                if (const auto refused =
+                        yuzu::server::detail::secret_reference_refusal(*authz_decision, params)) {
+                    deny_dispatch_authorization(plugin, action, *refused);
                     return;
                 }
 

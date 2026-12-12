@@ -70817,6 +70817,57 @@ bool mcp_audit_holds_literal(const McpTestServer& ts) {
 }
 } // namespace
 
+TEST_CASE("MCP execute_instruction: a malformed secret reference is refused before the approval "
+          "ticket, the execution row and the dispatch, and the literal is stored nowhere",
+          "[mcp][pg][integration][execute][security][dispatch_secrets]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    int dispatched = 0;
+    McpTestServer ts;
+    ts.execution_tracker_for_test = tracker_bundle.get();
+    ts.approval_manager_for_test = &appr;
+    wire_secret_ref_row(ts);
+    const auto dispatch = [&](const std::string&, const std::string&,
+                              const std::vector<std::string>&, const std::string&,
+                              const std::unordered_map<std::string, std::string>&,
+                              const std::string&, const yuzu::server::DispatchCaller&)
+        -> yuzu::server::ConfinedDispatchOutcome {
+        ++dispatched;
+        return {.sent = 1, .command_id = "cmd-1"};
+    };
+    const nlohmann::json call = {
+        {"jsonrpc", "2.0"},
+        {"method", "tools/call"},
+        {"id", 1},
+        {"params",
+         {{"name", "execute_instruction"},
+          {"arguments",
+           {{"plugin", "filehash"},
+            {"action", "check"},
+            {"agent_ids", nlohmann::json::array({"dev-1"})},
+            {"params", {{"secret_ref", kMcpSecretLiteral}}}}}}}};
+
+    SECTION("operator tier: the check at the handler, before the execution row") {
+        ts.start_with_dispatch(dispatch, "operator");
+    }
+    SECTION("supervised tier: the check before the ticket is minted") {
+        ts.start_with_dispatch(dispatch, "supervised");
+    }
+    auto res = ts.call(call.dump());
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInvalidParams);
+    CHECK(body["error"]["data"]["reason"] == "secret_not_configured");
+    CHECK(res->body.find("Hunter2") == std::string::npos);
+    CHECK(res->body.find("Sentinel-LITERAL") == std::string::npos);
+    CHECK(dispatched == 0);
+    CHECK(tracker_bundle.get()->query_executions({}).empty()); // the execution port was never written
+    CHECK(appr.pending_count() == 0); // no approval subject or arguments were stored
+    CHECK_FALSE(mcp_audit_holds_literal(ts));
+}
+
 TEST_CASE("MCP result-set producer: a malformed secret reference is refused before the execution "
           "row, the result-set row and the dispatch, and the literal is stored nowhere",
           "[mcp][pg][integration][result-sets][security][dispatch_secrets]") {
