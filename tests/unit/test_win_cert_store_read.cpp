@@ -22,9 +22,11 @@
  *    for the byte cap fails the large-item case.
  *  - driver: the deadline, the Abandoned answer that starts no worker and the recovery are the ADR-3008
  *    properties of the single-flight slot.
- *  - store name: a name with a backslash, slash, colon, control byte or NUL, or one over 64 bytes, accepted by
- *    valid_cert_store_name, or a shipped find that opens before it checks, fails the two store-name cases (the
- *    second shows it off Windows: a refused name answers 123, a worker that ran answers 120).
+ *  - store name: a name with a backslash, control byte, DEL, NUL, a byte sequence that is not UTF-8, only dots, or
+ *    one over 255 UTF-16 code units, accepted by valid_cert_store_name; a legal spelling (parentheses, an
+ *    ampersand, a plus, a slash, a colon, letters of any script, 255 units) refused; or a shipped find that opens
+ *    before it checks, fails the store-name cases (the shipped one shows it off Windows: a refused name answers 123,
+ *    a worker that ran answers 120).
  *  - find body (Windows only, the last case): CERT_FIND_SHA1_HASH, the open flags, the open and the find
  *    errors kept apart, or the id taken from other bytes, fails the last case's find checks on that OS.
  *
@@ -550,16 +552,25 @@ TEST_CASE("the find driver returns its worker's answer unchanged: found, not in 
     CHECK(absent.open_error == win::kStoreAbsentError);
 }
 
-TEST_CASE("a store name is accepted only as a plain local name", "[bounded_os_call][agent][cert_store]") {
+TEST_CASE("a store name is any legal local name and nothing that names a computer, a path or a control byte",
+          "[bounded_os_call][agent][cert_store]") {
     using std::string_literals::operator""s;
-    // refused: a computer prefix, a path, a drive or stream colon, a NUL, a control byte, nothing, too long
-    for (const std::string& name : {"\\\\host\\My"s, "My\\.."s, "a/b"s, "a\\b"s, "a:b"s, "My\0x"s, "My\n"s, ""s,
-                                    std::string(65, 'a'), "caf\xC3\xA9"s}) {
+    // refused: a computer prefix, a path (the backslash), a NUL, a control byte, DEL, nothing, only dots, 256 units,
+    // a byte sequence that is not UTF-8 (a lone continuation, an overlong form, a surrogate, a value past U+10FFFF, a
+    // cut sequence)
+    for (const std::string& name :
+         {"\\\\host\\My"s, "My\\.."s, "a\\b"s, "My\0x"s, "My\n"s, "My\x7F"s, ""s, "."s, ".."s, "..."s,
+          std::string(256, 'a'), "caf\xC3"s, "\x80x"s, "\xC0\x80"s, "\xE0\x80\x80"s, "\xED\xA0\x80"s, "\xF4\x90\x80\x80"s,
+          "\xF8\x88\x80\x80\x80"s, std::string(128, 'a') + "\xF0\x9F\x98\x80" + std::string(126, 'a')}) {
         INFO("name of " << name.size() << " bytes");
         CHECK_FALSE(win::valid_cert_store_name(name));
     }
-    // accepted: the stores a configuration names, and the 64-byte edge
-    for (const std::string& name : {"My"s, "Root"s, "Remote Desktop"s, "WebHosting"s, "a-b_c.d"s, std::string(64, 'a')}) {
+    // accepted: the stores a configuration names, the legal spellings the old allow-list refused, and the 255-unit edge
+    // (a supplementary character is two units)
+    for (const std::string& name :
+         {"My"s, "Root"s, "Remote Desktop"s, "WebHosting"s, "a-b_c.d"s, "Intranet (Prod)"s, "R&D"s, "Web+Mail"s, "Team #1"s,
+          "a/b"s, "a:b"s, "caf\xC3\xA9"s, "\xE5\x95\x86\xE5\xBA\x97"s, std::string(255, 'a'),
+          std::string(253, 'a') + "\xF0\x9F\x98\x80", "..a"s, "a.."s, ".a"s}) {
         INFO(name);
         CHECK(win::valid_cert_store_name(name));
     }
@@ -570,7 +581,8 @@ TEST_CASE("the shipped find refuses a store name before any worker starts, on ev
     // Off Windows a worker that ran would answer open_error 120 (no certificate stores here); a refused name
     // answers 123 instead, so 123 shows the check came first. A valid name is the control: it reaches the worker.
     const std::array<std::uint8_t, 20> thumb{1};
-    for (const std::string& name : {std::string("\\\\host\\My"), std::string("My\\.."), std::string("a:b"), std::string()}) {
+    for (const std::string& name : {std::string("\\\\host\\My"), std::string("My\\.."), std::string("a\nb"), std::string(),
+                                    std::string(".."), std::string(256, 'a'), std::string("My\xC0\x80")}) {
         const auto r = win::read_cert_store_item_by_sha1(win::CertStoreLocation::LocalMachine, name, thumb,
                                                          win::kCertStoreFindDeadline);
         INFO("name of " << name.size() << " bytes");
@@ -579,10 +591,15 @@ TEST_CASE("the shipped find refuses a store name before any worker starts, on ev
         CHECK_FALSE(r.found);
     }
 #ifndef _WIN32
-    const auto reached = win::read_cert_store_item_by_sha1(win::CertStoreLocation::LocalMachine, "My", thumb,
-                                                           win::kCertStoreFindDeadline);
-    REQUIRE(reached.status == BoundedStatus::Completed);
-    CHECK(reached.open_error == 120);
+    // the control: a legal name reaches the worker, the ASCII ones and the ones the allow-list refused
+    for (const std::string& name : {std::string("My"), std::string("Intranet (Prod)"), std::string("R&D"), std::string("a/b"),
+                                    std::string("a:b"), std::string("caf\xC3\xA9"), std::string(255, 'a')}) {
+        const auto reached = win::read_cert_store_item_by_sha1(win::CertStoreLocation::LocalMachine, name, thumb,
+                                                               win::kCertStoreFindDeadline);
+        INFO("name of " << name.size() << " bytes");
+        REQUIRE(reached.status == BoundedStatus::Completed);
+        CHECK(reached.open_error == 120);
+    }
 #endif
 }
 
