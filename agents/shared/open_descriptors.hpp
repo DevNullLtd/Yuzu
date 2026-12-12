@@ -29,9 +29,12 @@
  * keyed on a 32-bit inode and a false join needs that counter to wrap inside one call; on a network
  * filesystem the link count is a cached value, so `link_state` can be stale or `unknown`.
  *
- * Linux names a socket's endpoints from the agent's own /proc/<pid>/net tables, so a socket of
- * another network namespace has none (`not_ip`), and a table that is unreadable or past its cap
- * makes the sockets it would have named `unavailable`. A /proc mounted with hidepid=2 or above, read
+ * Linux names a socket's endpoints from the agent's own /proc/<pid>/net tables, read once before
+ * any process is walked. A socket those four tables do not hold is `not_in_tables`: a UNIX-domain,
+ * netlink or other non-IP socket, a socket of another network namespace, a socket opened after the
+ * tables were read, or one a concurrent change hid from that read. It is not proof that the socket
+ * is not an IP socket. A table that is unreadable or past its cap makes the sockets it would have
+ * named `unavailable`. A /proc mounted with hidepid=2 or above, read
  * without CAP_SYS_PTRACE, gives a shorter list of every process with nothing refused: that cannot
  * be flagged. A named pid that /proc answers "no such file" for is `exited` only where its mount
  * options show every process (proc_visibility.hpp), else `unreadable`.
@@ -77,8 +80,13 @@ enum class DescriptorKind : std::uint8_t { file, directory, pipe, socket, device
 /// Whether the object still has a name in the filesystem.
 enum class LinkState : std::uint8_t { linked, unlinked, unknown };
 
-/// What a socket's endpoint answer is: `none` for a descriptor that is not a socket.
-enum class EndpointState : std::uint8_t { none, joined, not_ip, unavailable };
+/// What a socket's endpoint answer is: `none` for a descriptor that is not a socket. `not_ip` is
+/// the OS's own word that the socket is not an IPv4 or IPv6 TCP or UDP one (macOS). `not_in_tables`
+/// is Linux's answer for a socket in none of the four tables read once at the start of the call: a
+/// UNIX-domain, netlink or other non-IP socket, a socket in another network namespace, a socket
+/// opened after the tables were read, or one a concurrent table change hid from that read; not
+/// proof that it is not an IP socket. `unavailable`: the answer could not be read.
+enum class EndpointState : std::uint8_t { none, joined, not_ip, not_in_tables, unavailable };
 
 struct SocketEndpoint {
     std::string proto; ///< "tcp" | "tcp6" | "udp" | "udp6"
@@ -174,7 +182,7 @@ inline bool time_spent(const DescriptorBudget& budget) {
 struct EndpointJoin {
     std::vector<SocketEndpoint> endpoints;
     std::unordered_map<std::uint64_t, std::uint32_t> index_of; ///< socket identity -> endpoint
-    bool tables_complete{true}; ///< false: a socket missing from `index_of` is unknown, not not-IP
+    bool tables_complete{true}; ///< false: a socket missing from `index_of` is unavailable
 
     std::uint32_t intern(std::uint64_t id, SocketEndpoint endpoint) {
         const auto [it, added] =
@@ -464,8 +472,8 @@ inline ProcessDescriptors assemble_linux_descriptors(std::uint32_t pid, const Li
                 row.endpoint_state = EndpointState::joined;
                 row.endpoint_index = joined->second;
             } else {
-                row.endpoint_state =
-                    join.tables_complete ? EndpointState::not_ip : EndpointState::unavailable;
+                row.endpoint_state = join.tables_complete ? EndpointState::not_in_tables
+                                                          : EndpointState::unavailable;
             }
         }
         if (!account.take(row)) {
@@ -766,8 +774,9 @@ inline OpenDescriptorList assemble_descriptor_list(
 /// The agent's own /proc/<pid>/net tables as one join, by socket inode. `read` returns one table
 /// read, bounded by the cap given. A table that is unreadable or past its cap, or that holds a line
 /// that is not a line of the table, makes the join incomplete: the sockets it holds are then
-/// `unavailable` rather than not IP. An IPv6 table that does not exist is an IPv6-less host, not a
-/// failed read. A line with inode 0 (a TIME_WAIT or SYN_RECV entry) belongs to no descriptor.
+/// `unavailable` rather than `not_in_tables`. An IPv6 table that does not exist is an IPv6-less
+/// host, not a failed read. A line with inode 0 (a TIME_WAIT or SYN_RECV entry) belongs to no
+/// descriptor.
 inline EndpointJoin read_endpoint_join(
     const std::function<RawRead(const char* table, std::size_t cap)>& read) {
     struct Table {

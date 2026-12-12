@@ -284,11 +284,18 @@ TEST_CASE("a real listing of this process names each kind of descriptor it holds
     CHECK(datagram.remote_port == peer.port);
     CHECK(datagram.state.empty()); // UDP has no state name
 
+    // A UNIX-domain socket is in none of the four tables Linux reads (`not_in_tables`: not proof of
+    // not-IP); libproc names its family on macOS (`not_ip`).
+#if defined(__APPLE__)
+    constexpr auto kUnixState = sh::EndpointState::not_ip;
+#else
+    constexpr auto kUnixState = sh::EndpointState::not_in_tables;
+#endif
     for (const int unix_fd : {unix_a.get(), unix_b.get()}) {
         const auto* x = row_numbered(self, unix_fd);
         REQUIRE(x != nullptr);
         CHECK(x->kind == sh::DescriptorKind::socket);
-        CHECK(x->endpoint_state == sh::EndpointState::not_ip);
+        CHECK(x->endpoint_state == kUnixState);
     }
 
     const auto* n = row_numbered(self, null_device.get());

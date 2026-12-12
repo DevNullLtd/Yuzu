@@ -460,13 +460,15 @@ TEST_CASE("LX-09a two pids holding one socket point at one endpoint", "[open_des
     CHECK(list.endpoint_tables_complete);
 }
 
-TEST_CASE("LX-09b a socket in no table is not an IP socket; LX-09c an incomplete table makes it unavailable",
+TEST_CASE("LX-09b a socket in no table is not_in_tables; LX-09c an incomplete table makes it unavailable",
           "[open_descriptors][agent]") {
     FakeProc fake;
     fake.socket(3, 999);
     EndpointJoin complete;
     complete.intern(12345, listener(8080));
-    CHECK(row_of(run(fake, complete), 3).endpoint_state == EndpointState::not_ip);
+    // The tables hold inode 12345 only: a UNIX-domain socket, another namespace's socket and one
+    // opened after the tables were read all read the same, and none of them is proof of not-IP.
+    CHECK(row_of(run(fake, complete), 3).endpoint_state == EndpointState::not_in_tables);
 
     EndpointJoin unread = complete;
     unread.tables_complete = false;
