@@ -56,7 +56,58 @@ constexpr int kMaxHierarchyDepth = 10;
 // role name matches it exactly, and `sanitize_pg_text` only SUBSTITUTES bad bytes (it never
 // deletes one), so a stored value equals the name only if the input did; a variant
 // ("itserviceowner", a trailing space, an embedded NUL) is an ordinary custom role, not this one.
+// This is also the set the two AUTHORITY reads skip (authority_role_filter_sql below): a row of a
+// listed role that is already stored confers no authority, and stays listed and removable.
 constexpr std::array<std::string_view, 1> kRefusedGroupScopedRoles = {"ITServiceOwner"};
+
+// A refused role's name is embedded in SQL as a literal by authority_role_filter_sql below, so every
+// entry must be a bare identifier ([A-Za-z0-9_]): no quote, no backslash, nothing to escape. Adding
+// a name outside that alphabet to the list is a BUILD error, not a quoting bug.
+constexpr bool all_sql_safe_role_names(const auto& names) {
+    for (const std::string_view name : names) {
+        if (name.empty())
+            return false;
+        for (const char c : name) {
+            const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                            (c >= '0' && c <= '9') || c == '_';
+            if (!ok)
+                return false;
+        }
+    }
+    return true;
+}
+static_assert(all_sql_safe_role_names(kRefusedGroupScopedRoles),
+              "every kRefusedGroupScopedRoles entry must match [A-Za-z0-9_]: it is embedded in SQL "
+              "as a literal");
+
+// Group role rows that confer NO authority: a row whose role `assign_role` refuses (#7858). The two
+// AUTHORITY reads of management_group_roles (get_assignments_for_principal, which feeds the scoped
+// resolver, and get_visible_agents, the visibility join) append this to their WHERE; the LISTING
+// reads (get_group_roles, the group delete's grant read, the access review export) and the
+// writes never do, so a leftover row stays visible and removable. Built from
+// kRefusedGroupScopedRoles: there is no second list, and a role added to it is refused and inert in
+// the same change. `column` is a fixed column name from this file (never caller data). COLLATE "C"
+// makes the comparison byte for byte whatever the database collation is, matching assign_role's
+// exact `==`: a variant ("itserviceowner", a trailing space) is an ordinary custom role in both.
+// role_name is part of the primary key and never NULL; were it NULL, `<> ALL` is unknown and the
+// row is dropped, the closed direction. tests/test_group_role_authority_filter_lexical.py pins the
+// two call sites and the absence of a third.
+std::string authority_role_filter_sql(std::string_view column) {
+    std::string sql = " AND ";
+    sql += column;
+    sql += " COLLATE \"C\" <> ALL (ARRAY[";
+    bool first = true;
+    for (const std::string_view role : kRefusedGroupScopedRoles) {
+        if (!first)
+            sql += ',';
+        first = false;
+        sql += '\'';
+        sql += role;
+        sql += '\'';
+    }
+    sql += "]::text[])";
+    return sql;
+}
 
 // Read-degrade reason labels (ADR-0037 convention).
 constexpr const char* kReasonStoreClosed = "store_not_open";
@@ -1657,11 +1708,14 @@ ManagementGroupStore::get_assignments_for_principal(
         return std::unexpected("management group store: pool acquire timed out");
     }
 
-    // (principal_type='user' AND principal_id=$1) OR
-    // (principal_type='group' AND principal_id IN ($2,$3,...))
+    // ((principal_type='user' AND principal_id=$1) OR
+    //  (principal_type='group' AND principal_id IN ($2,$3,...)))
+    // AND role_name is not a refused role (#7858).
+    // The OUTER parentheses are load-bearing: the filter is an AND, and without them it would bind
+    // to the group arm only, leaving the user arm unfiltered.
     std::string sql = "SELECT group_id, principal_type, principal_id, role_name "
                       "FROM management_group_store.management_group_roles "
-                      "WHERE (principal_type='user' AND principal_id=$1)";
+                      "WHERE ((principal_type='user' AND principal_id=$1)";
     std::vector<std::string> params{user};
     if (!rbac_groups.empty()) {
         sql += " OR (principal_type='group' AND principal_id IN (";
@@ -1671,6 +1725,8 @@ ManagementGroupStore::get_assignments_for_principal(
         }
         sql += "))";
     }
+    sql += ")";
+    sql += authority_role_filter_sql("role_name");
 
     pg::PgResult r = pg::exec_params(lease.get(), sql.c_str(), params);
     if (r.status() != PGRES_TUPLES_OK) {
@@ -1778,12 +1834,14 @@ ManagementGroupStore::get_visible_agents(const std::string& username) const {
             spdlog::warn("ManagementGroupStore::get_visible_agents: pool acquire timed out — DENY");
         return std::nullopt;
     }
-    pg::PgResult r = pg::exec_params(
-        lease.get(),
+    // A row of a refused role (#7858) confers no visibility: the filter drops it from the join.
+    const std::string sql =
         "SELECT DISTINCT m.agent_id FROM management_group_store.management_group_members m "
         "JOIN management_group_store.management_group_roles r ON m.group_id = r.group_id "
-        "WHERE r.principal_type = 'user' AND r.principal_id = $1",
-        std::vector<std::string>{username});
+        "WHERE r.principal_type = 'user' AND r.principal_id = $1" +
+        authority_role_filter_sql("r.role_name");
+    pg::PgResult r =
+        pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{username});
     if (r.status() != PGRES_TUPLES_OK) {
         static DegradeSampler sampler;
         if (note_read_degrade(metrics_, kReasonQueryError, sampler))

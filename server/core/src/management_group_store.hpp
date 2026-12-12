@@ -510,7 +510,8 @@ public:
     /// role name is stored: this is not the delegation allowlist, so a caller
     /// that restricts which roles it hands out applies its own check first. Rows
     /// already stored are untouched by the refusal and stay removable through
-    /// `unassign_role`, which is deliberately unrestricted.
+    /// `unassign_role`, which is deliberately unrestricted. They also confer no authority
+    /// (#7858): see `get_assignments_for_principal` and `get_visible_agents`.
     std::expected<void, std::string> assign_role(const GroupRoleAssignment& assignment);
     /// Idempotent: a grant that is not held is a success. The value is true when a row was
     /// removed and false when none matched, so a caller can tell a removal from a no-op.
@@ -518,12 +519,21 @@ public:
                                                    const std::string& principal_type,
                                                    const std::string& principal_id,
                                                    const std::string& role_name);
+    /// LISTING read: every row of the group, INCLUDING a row of a role `assign_role` refuses (one an
+    /// earlier build or a direct write left behind). It is never filtered, so such a row stays
+    /// visible to the role routes, the access review export and the group delete's audit rows, and
+    /// stays removable. A row listed here is not therefore a live grant: the two authority reads
+    /// below skip it. Do NOT add the authority filter to this read.
     std::vector<GroupRoleAssignment> get_group_roles(const std::string& group_id) const;
 
     /// Batched (ADR-0017 INV-10) role assignments applicable to a principal:
     /// every `GroupRoleAssignment` whose principal is the user directly
     /// (`principal_type='user' AND principal_id=user`) OR one of the user's
     /// RBAC groups (`principal_type='group' AND principal_id IN rbac_groups`).
+    /// AUTHORITY read (#7858): a row whose role `assign_role` refuses at group scope (today
+    /// `ITServiceOwner`, matched byte for byte) is NOT returned: it confers no authority, on the
+    /// user arm and on the group arm alike. It is the one input of the scoped resolver, so such a
+    /// row grants no permission and carries no deny; it is still returned by `get_group_roles`.
     /// Fail-closed (ADR-0017 INV-1/INV-5): `unexpected(msg)` on a closed store,
     /// pool-acquire timeout, or a query error, so a read failure denies rather
     /// than silently narrowing to nothing — which, for a principal carrying a
@@ -547,6 +557,10 @@ public:
     /// Which agents can a user see based on group-scoped role assignments?
     /// CONFINEMENT read (ADR-0042): `nullopt` on degrade → the caller shows no
     /// agents (fail-closed).
+    ///
+    /// AUTHORITY read (#7858): a row whose role `assign_role` refuses at group scope (today
+    /// `ITServiceOwner`) gives its holder NO visibility here; only rows of other roles count. An
+    /// engaged-and-empty answer is a genuine "sees nothing", distinct from `nullopt`.
     ///
     /// PRECONDITION: the caller must have already authenticated the session.
     /// When RBAC enforcement is globally DISABLED (probe reports off), returns
