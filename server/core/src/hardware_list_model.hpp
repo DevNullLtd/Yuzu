@@ -19,6 +19,7 @@
 /// orders, filters, and paginates that roster — it never fetches it.
 
 #include "authz_model.hpp"                // authz::VisibleSet
+#include "device_ci_kinds.hpp"           // DeviceCiSectionDef (the constexpr section registry only)
 #include "device_containment_render.hpp" // kContainmentUi
 #include "device_inventory_types.hpp"    // DeviceCiRecord, CiReadError
 #include "digest_fn.hpp"                 // DigestFn (the verify seam; no OpenSSL here)
@@ -482,6 +483,24 @@ enum class HardwareCiRead {
 /// a section's status, reason, source or rows.
 [[nodiscard]] nlohmann::json hardware_ci_sections_json(const DeviceCiRecord& ci,
                                                        const std::vector<DeviceCiSection>& sections);
+
+/// `hardware_ci_sections_json` with the typed `SectionFault` of every entry's served verdict:
+/// `faults[i]` belongs to `json[i]` (one `served_section_verdict` call per section). A reader that
+/// must tell WHY a section's rows are withheld, or that its digest could not be checked, reads the
+/// fault: the `reason` text is whatever the agent stored plus the server's own tokens, and an
+/// agent can write any of those words. `digest` is the `served_section_verdict` seam (nullptr =
+/// `sha256_hex`).
+struct ServedCiSections {
+    nlohmann::json json = nlohmann::json::array();
+    std::vector<SectionFault> faults;
+};
+[[nodiscard]] ServedCiSections served_ci_sections(const DeviceCiRecord& ci,
+                                                  const std::vector<DeviceCiSection>& sections,
+                                                  DigestFn digest = nullptr);
+
+/// The declared columns of a list kind (`kDeviceCiSections[i].columns`), split on `,`: the order
+/// of the keys of a row object in `ci.sections[].rows[]` and of the cells of a stored row.
+[[nodiscard]] std::vector<std::string_view> ci_columns(const DeviceCiSectionDef& def);
 
 /// `ci_state`, `sections_state` and `identity_state` in the output are each one of "found" |
 /// "absent" | "degraded" — never inferred by the reader from a blank field. `sections_state` is
