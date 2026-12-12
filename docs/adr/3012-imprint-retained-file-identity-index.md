@@ -6,8 +6,9 @@ deciders: >-
   @Doomgoose (author and product owner for this decision). Ratified by PR approval from the engineering
   colleagues under the dev-branch protection rule (at least one non-author approval).
 effective: >-
-  Binding on merge for the Imprint capability: a new agent plugin, its local index, the identity tag it
-  writes to files, and the server search that queries it.
+  Binding on merge for the Imprint capability (a new agent plugin, its local index, the identity tag it
+  writes to files, and the server search that queries it) and for the digest-matching walk action it
+  relies on (D13).
 scope: >-
   agent, server: why each device keeps a retained index of the identity of every file it holds, what that
   index and the tag on each file carry, how the index is kept current and bounded, how it is queried
@@ -52,10 +53,16 @@ journal. Both cache identity on the file and trust it only while the file is pro
 
 ## Decision
 
+**Goal.** Yuzu must always be able to find every copy of a known file on the estate. Imprint and the disk
+walk do that together: Imprint answers most of the question from its index at once, and names exactly
+what it did not cover; a targeted walk covers that remainder. Neither alone is the answer. Together they
+leave nothing unaccounted for: every scope on every device in the search is either covered or reported as
+unresolved with its reason, and is never silently assumed empty (D13).
+
 ### D1. Imprint is a retained index of file identity, kept on each device
 
 Each device keeps a local index of the files on its local volumes: where each file is, its basic metadata,
-and the digest of its content. The index is built once, kept current from the operating system's own
+and the SHA-256 of its content. The index is built once, kept current from the operating system's own
 change notifications and from reconciliation, and queried in place. A question is answered by index
 lookup, with an explicit statement of how fresh and how complete the answer is (D7); it does not walk the
 disk.
@@ -92,18 +99,15 @@ A removable volume is indexed while attached. While detached it reports `detache
 entries are labelled historical; it is never reported as "not present", and Imprint never spins up media
 to read it.
 
-### D4. Identity is a content digest; SHA-256 is canonical; meaning lives centrally
+### D4. Identity is the SHA-256 of a file's content; meaning lives centrally
 
 - **Identity.** A file's identity is the digest of its content, keyed by file, not by path: one identity
   per file on a volume (including its incarnation, so a reused file id is not mistaken for the old file),
   with every path that names it. Where a filesystem keeps more than one content stream, each is its own
   identity. Imprint's own tag is never part of content identity.
-- **Digests.** SHA-256 is canonical. MD5 and SHA-1 are computed in the same read where platform policy
-  permits, because many threat feeds still publish only those; they are on by default, an operator can
-  switch them off, and they are never computed on a host held to a strict FIPS policy. They are labelled
-  weak, select candidates only, and never authenticate anything. A lookup is by algorithm-qualified
-  digest equality, and an answer states which algorithms its coverage includes.
-- **The contract** is digest equality. Imprint does not infer product, version, vulnerability or
+- **Digest.** SHA-256 is the only digest Imprint computes, stores, tags or accepts in a query. No weaker
+  digest is computed alongside it.
+- **The contract** is SHA-256 equality. Imprint does not infer product, version, vulnerability or
   similarity. Which product, SBOM or advisory a digest belongs to is held centrally; a device holds only
   the identity of its own files.
 
@@ -112,7 +116,7 @@ to read it.
 | Layer | Holds | Role |
 |---|---|---|
 | Tag on the file | The file's SHA-256, authenticated and bound to that file | Provenance: a digest this agent computed for this file |
-| Device index | Every indexed file's location, metadata, digests, continuity record and state | Discoverability and freshness: the authority on the device |
+| Device index | Every indexed file's location, metadata, SHA-256, continuity record and state | Discoverability and freshness: the authority on the device |
 | Server | What digests mean; which devices to ask | Meaning, and the estate-wide search |
 
 ### D6. The index is kept current by notification and established by reconciliation
@@ -135,7 +139,7 @@ to read it.
 - **Bound everything.** Every blocking call (enumeration, opens, reads, metadata writes, notification
   reads, store waits) is bounded under ADR-3008, queues are bounded, and hashing runs at low priority
   within a budget that yields to the device's load and power state. A crash resumes from the last
-  committed position. A policy change (exclusions, algorithms, the cap) takes effect by invalidating what
+  committed position. A policy change (exclusions, the cap) takes effect by invalidating what
   it affects.
 - **State.** Each volume reports one of `building`, `current`, `reconciling`, `capped`, `unsupported` or
   `detached` to the server.
@@ -143,10 +147,11 @@ to read it.
 ### D7. Every answer states its coverage
 
 An Imprint answer is matches **plus** an explicit verdict: `complete` or `partial`, relative to the
-observation times, coverage generation and digest algorithms it states, never to the instantaneous state
+observation times and coverage generation it states, never to the instantaneous state
 of the disk. A partial answer gives its reasons, with counts where known: hashes pending, files
 unreadable or unstable, directories excluded, volumes unsupported, reconciling, capped or detached, work
-timed out or failed. "Not present" is only ever said within stated complete coverage.
+timed out or failed. "Not present" is only ever said within stated complete coverage. A partial answer
+also states its **remainder** as walkable scopes (D13).
 
 Size, where the requester supplies it, is untrusted narrowing information, never a prerequisite: files of
 that size not yet hashed are hashed within a budget, and an answer that has not finished them is partial.
@@ -197,7 +202,7 @@ only when a second consumer needs the same reader.
   support one (an ordinary extended attribute on NTFS, not an alternate data stream, so the change journal
   records an attribute change rather than a data change). It is on by default; an operator can switch it
   off, and Imprint then works from the device index alone.
-- The tag changes a file's metadata, never its content or its digests. File-integrity monitoring will see
+- The tag changes a file's metadata, never its content or its SHA-256. File-integrity monitoring will see
   that metadata change; that is an accepted consequence.
 - The tag is authenticated with a key held only by the agent on that device, in the agent's protected
   secret store, and bound to the file it was written for (its volume, file id and incarnation), so it
@@ -227,6 +232,37 @@ is trustworthy in that case and Imprint does not claim otherwise. A search can a
 rehashed before they are reported, which defends against a stale or tampered entry below that bar, not
 against an administrator.
 
+### D13. Imprint and the walk work as one search
+
+- **The remainder is everything without verified coverage**, stated as concrete roots a walk can take:
+  excluded directories; evicted or unadmitted subtrees; unsupported volumes; volumes or subtrees being
+  reconciled, or whose records reconciliation invalidated; scopes whose work timed out or failed; and the
+  files Imprint knew but had not finished hashing when its query budget ran out. Imprint first hashes the
+  pending files it can within its budget (D7), so the walk covers only what is left, which keeps it
+  targeted. Where a precise gap cannot be represented, the remainder names the enclosing subtree or volume
+  instead, erring wide, never narrow.
+- **Not everything partial is walkable.** A detached volume stays `detached` and unknown until it is
+  attached; a walk never completes it. A file that could not be read or would not stay stable stays
+  partial with its reason; a walk does not pretend to resolve it. A truncated result is resolved by
+  continuing the result, not by walking again.
+- **The walk matches the digest.** The disk-walk family gains one action that walks the given scopes on
+  the `file_search` engine (the one walker, its budgets, its resumable cursor, its NTFS source and its
+  coverage rows) and matches files by SHA-256. It takes several roots in one request, the SHA-256, and an
+  optional exact size, so only files of that size are ever read. It covers every content stream and every
+  path that D4 counts. It runs only when the request asked for it, under one walk approval, with bounded
+  concurrency, and its deferred work expires (D2). It is a new action with its own catalogue
+  row and approval gate, under the disk-walk banner; `file_search.search` keeps its rule of never hashing.
+- **Size makes it cheap, but is never required.** Where the requester does not supply the size, the
+  server takes it from the first match confirmed by rehashing (never from an unconfirmed tag lead or an
+  unverified entry) and narrows later walks with it. With no size, the walk reads every file in its
+  scopes.
+- **One verdict.** The server merges Imprint answers and walk answers per device into one result. A device
+  is `complete` only when Imprint's coverage and the walk's coverage, at compatible observation times,
+  together leave nothing out and every result was delivered; anything
+  else is `partial` with the reasons of whichever side left it, and offline devices are unknown.
+- **The walk stays read-only.** A walk never writes to Imprint's index or tags. Imprint indexes those
+  files itself in due course, so the two never contend for one store or one authority.
+
 ## Open questions
 
 - **Q1. Default budget.** Recommended: 1 GiB, provisional until measured on representative devices,
@@ -242,6 +278,9 @@ against an administrator.
 - **An index without tags.** Workable, and what Imprint does when tags are switched off.
 - **Upload every digest to the server.** Rows grow as devices times files, and the server would hold a
   path list of every device. Questions are asked in place instead.
+- **Extending `filesystem.find_by_hash` as the remainder walk.** It walks one directory to a fixed depth
+  in one bounded slice with no cursor, so it cannot cover a remainder; the `file_search` engine already
+  can.
 - **A compact per-device summary on the server** (a probabilistic filter) to route searches and answer
   for offline devices. It needs every insert and delete streamed centrally, cannot prove presence, and
   risks stale negatives; revisit only with measured fan-out pressure.
@@ -265,14 +304,17 @@ against an administrator.
 - Linux keeps no persistent change journal, so a restart is followed by a reconcile; the best macOS route
   needs an entitlement the operating system restricts, with a fallback.
 - The walk keeps every search Imprint cannot answer, and covers what Imprint reports as uncovered when a
-  request asks it to.
+  request asks it to, through one new digest-matching action on the `file_search` engine.
 
 ## Review record
 
 Two independent architecture reviews, in three rounds, each reviewing alone, then cross-examining the
 other, then confirming a synthesis. Adopted from that review: explicit freshness and coverage verdicts
 (D7); provenance-not-freshness for tags and rehash-backed rebuilds (D10); the NTFS extended attribute as
-the tag carrier; a byte budget with reserved headroom (D8); MD5 and SHA-1 as policy-permitted candidate
-digests (D4); gap-free baseline with transactional notification positions (D6); handle-based hashing and
+the tag carrier; a byte budget with reserved headroom (D8); gap-free baseline with transactional notification positions (D6); handle-based hashing and
 tagging; per-volume state; frozen search membership with per-device terminal outcomes (D11); no
-server-side summary; change-notification readers kept inside Imprint until a second consumer exists.
+server-side summary; change-notification readers kept inside Imprint until a second consumer exists. The owner then removed
+every digest but SHA-256 and made the combined search an explicit decision (D13); both reviewers
+reviewed it in a fourth round: both accepted the combined search and supplied the remainder rules adopted
+in D13 (verified coverage, not index records, defines the remainder; detached, unreadable and truncated
+scopes are not walk work; size narrows only from a confirmed match).
