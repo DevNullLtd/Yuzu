@@ -1982,9 +1982,10 @@ ingest is failing. Four further series sharpen the picture:
   `reason="stale"` in particular spikes benignly for the duration of a server clock
   step-back and self-heals (the stale-overwrite guard compares receipt-clamped
   timestamps).
-  `YuzuGenericInventoryPersistenceDropped` warns only after a non-`stale` reason's rate
-  remains non-zero for 15 minutes, avoiding alerts for a single self-healing report or
-  expected clock-step stale suppression.
+  `YuzuGenericInventoryPersistenceDropped` warns only after the rate of a reason other
+  than `stale`, `quota` or `invalid_key` remains non-zero for 15 minutes, avoiding alerts
+  for a single self-healing report or expected clock-step stale suppression; `quota` and
+  `invalid_key` refusals are left to `YuzuInventoryReportEntriesRefused`.
 - `yuzu_inventory_typed_purge_rows_total` (counter) — stray typed-source rows removed from the
   generic store by the background boot purge. Present at 0 on every boot; it rises only after
   an upgrade or rollback that left such rows. The pass runs once per boot and then stops, so a

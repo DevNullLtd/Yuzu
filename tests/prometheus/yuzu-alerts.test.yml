@@ -3586,17 +3586,25 @@ tests:
 
   # ── YuzuInventoryReportEntriesRefused ────────────────────────────────────
   # CASE - ONE quota refusal and ONE invalid_key refusal each fire (increase over a day, no
-  # hold). RED if a `for:` is added past the eval times or either reason drops from the matcher.
+  # hold), and still fire 23 hours later. RED if a `for:` is added past the first eval time, either
+  # reason drops from the matcher, or the window shrinks well below [1d].
   - interval: 1m
     name: generic inventory refusal - a single refused entry fires, per reason
     input_series:
       - series: 'yuzu_inventory_ingest_dropped_total{job="yuzu",instance="s1",reason="quota"}'
-        values: "0x10 1x60"
+        values: "0x10 1x1440"
       - series: 'yuzu_inventory_ingest_dropped_total{job="yuzu",instance="s1",reason="invalid_key"}'
-        values: "0x10 1x60"
+        values: "0x10 1x1440"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuInventoryReportEntriesRefused", alertstate="firing"}'
         eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuInventoryReportEntriesRefused", alertstate="firing", severity="warning", reason="invalid_key"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuInventoryReportEntriesRefused", alertstate="firing", severity="warning", reason="quota"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuInventoryReportEntriesRefused", alertstate="firing"}'
+        eval_time: 23h
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuInventoryReportEntriesRefused", alertstate="firing", severity="warning", reason="invalid_key"}'
             value: 1
@@ -3617,6 +3625,27 @@ tests:
       - expr: 'ALERTS{alertname="YuzuInventoryReportEntriesRefused", alertstate="firing"}'
         eval_time: 45m
         exp_samples: []
+
+  # ── YuzuGenericInventoryPersistenceDropped ───────────────────────────────
+  # CASE - sustained quota, invalid_key and stale increments leave it quiet; sustained
+  # query_error fires it. RED if a refusal reason drops back into the rate matcher.
+  - interval: 1m
+    name: generic inventory persistence - refusals and stale stay quiet, query_error fires
+    input_series:
+      - series: 'yuzu_inventory_ingest_dropped_total{job="yuzu",instance="s1",reason="quota"}'
+        values: "0+1x60"
+      - series: 'yuzu_inventory_ingest_dropped_total{job="yuzu",instance="s1",reason="invalid_key"}'
+        values: "0+1x60"
+      - series: 'yuzu_inventory_ingest_dropped_total{job="yuzu",instance="s1",reason="stale"}'
+        values: "0+1x60"
+      - series: 'yuzu_inventory_ingest_dropped_total{job="yuzu",instance="s1",reason="query_error"}'
+        values: "0+1x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGenericInventoryPersistenceDropped", alertstate="firing"}'
+        eval_time: 45m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGenericInventoryPersistenceDropped", alertstate="firing", severity="warning", reason="query_error"}'
+            value: 1
 
   # ── YuzuCertInventoryReportsRejected ─────────────────────────────────────
   # CASE - ONE device refused ONCE fires (increase over a day, no hold), carrying its reason.
