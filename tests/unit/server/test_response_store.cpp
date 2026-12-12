@@ -41,6 +41,7 @@
 
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -4240,4 +4241,75 @@ TEST_CASE("ResponseStore: migration v4 creates the per-pair index", "[pg][respon
                        "AND i.indrelid = 'response_store.responses'::regclass "
                        "AND i.indisvalid AND i.indpred IS NULL") ==
           "instruction_id,agent_id,status");
+}
+
+// Response ingest under pool contention (2026-12-12 load test: 641 of 1,000 answers stored at
+// --postgres-pool-size=16, the rest lost to `acquire timed out`). store() and
+// finalize_terminal_status() now try again for a connection, up to three acquires, when the
+// transaction never began: here the only connection is held for longer than one acquire bound
+// (500 ms) but shorter than three, and both writes must land, with the retry counted and no drop.
+TEST_CASE("ResponseStore: an ingest write that times out acquiring retries and lands",
+          "[pg][response_store][ingest_retry]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    yuzu::MetricsRegistry metrics;
+    ResponseStore store(pool, /*retention_days=*/0);
+    REQUIRE(store.is_open());
+    store.set_metrics(&metrics);
+
+    const auto hold_then_release = [&pool](std::chrono::milliseconds hold) {
+        auto lease = pool.try_acquire_for(std::chrono::milliseconds{2000});
+        REQUIRE(lease);
+        return std::thread([l = std::move(lease), hold]() mutable {
+            std::this_thread::sleep_for(hold);
+            l = {};
+        });
+    };
+
+    StoredResponse running;
+    running.instruction_id = "cmd-retry";
+    running.agent_id = "agent-r";
+    running.status = 0; // RUNNING
+    running.output = "row|1";
+    {
+        auto holder = hold_then_release(std::chrono::milliseconds{800});
+        CHECK(store.store(running) == StoreOutcome::Stored);
+        holder.join();
+    }
+    {
+        auto holder = hold_then_release(std::chrono::milliseconds{800});
+        CHECK(store.finalize_terminal_status("cmd-retry", "agent-r", /*terminal_status=*/1, "", "",
+                                             0) == ResponseStore::FinalizeResult::Updated);
+        holder.join();
+    }
+    CHECK(metrics.counter("yuzu_server_response_ingest_acquire_retry_total").value() >= 2);
+    CHECK(metrics.counter("yuzu_server_response_ingest_dropped_total",
+                          {{"reason", "pool_acquire_timeout"}})
+              .value() == 0);
+    auto rows = store.get_by_instruction("cmd-retry", kAllRows);
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 1);
+    CHECK((*rows)[0].status == 1);
+}
+
+// The retry is bounded: a connection held past every attempt drops the frame, counted.
+TEST_CASE("ResponseStore: an ingest write whose every acquire times out is counted dropped",
+          "[pg][response_store][ingest_retry]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    yuzu::MetricsRegistry metrics;
+    ResponseStore store(pool, /*retention_days=*/0);
+    REQUIRE(store.is_open());
+    store.set_metrics(&metrics);
+    auto lease = pool.try_acquire_for(std::chrono::milliseconds{2000});
+    REQUIRE(lease);
+    StoredResponse resp;
+    resp.instruction_id = "cmd-starved";
+    resp.agent_id = "agent-s";
+    resp.status = 1;
+    CHECK(store.store(resp) == StoreOutcome::Failed);
+    CHECK(metrics.counter("yuzu_server_response_ingest_acquire_retry_total").value() == 2);
+    CHECK(metrics.counter("yuzu_server_response_ingest_dropped_total",
+                          {{"reason", "pool_acquire_timeout"}})
+              .value() == 1);
 }

@@ -36,6 +36,7 @@
 #include "ota_total_admission.hpp"
 #include "principal_quota.hpp"
 #include "rate_limiter.hpp"
+#include "response_ingest_gate.hpp"
 #include "response_provenance.hpp"
 #include "rundown_gate.hpp"
 #include "unverified_frame_registry.hpp"
@@ -201,6 +202,14 @@ public:
     /// false; only safe with per-agent client certs (see Config doc).
     void set_nat_trust_mtls_identity(bool enabled) { nat_trust_mtls_identity_ = enabled; }
     void set_response_store(ResponseStore* store) { response_store_ = store; }
+    /// Admission bound on response-frame ingest (response_ingest_gate.hpp): at most this many
+    /// frames, direct and gateway, run their store/tracker writes at once; the others wait on
+    /// their reading thread (backpressure), never dropped. 0 = unbounded. Set at boot.
+    void set_response_ingest_capacity(std::size_t capacity) { ingest_gate_.set_capacity(capacity); }
+    void set_response_ingest_wait_observer(ResponseIngestGate::WaitObserver obs) {
+        ingest_gate_.set_wait_observer(std::move(obs));
+    }
+    [[nodiscard]] ResponseIngestGate& response_ingest_gate() noexcept { return ingest_gate_; }
     /// #4990: the Forensics plugin set. The live `/events` `output` stream is shared by every
     /// dashboard session, so rows of a Forensics-tier plugin are never published to it. Borrowed;
     /// set before the listener starts. Unset (nullptr) FAILS CLOSED: no output row is published,
@@ -697,6 +706,7 @@ private:
     grpc::Status require_positive_ota_identity(grpc::ServerContext* context, std::string_view rpc,
                                                const std::string& claimed_agent_id);
     ResponseStore* response_store_{nullptr};
+    ResponseIngestGate ingest_gate_; // see set_response_ingest_capacity
     const ForensicsPluginSet* forensics_plugins_{nullptr}; // #4990, borrowed
     TagStore* tag_store_{nullptr};
     std::weak_ptr<AnalyticsEventStore> analytics_store_;

@@ -182,6 +182,19 @@ To check that delivery works end to end: (1) set a secret for the example plugin
 A refusal at send time (a gateway-routed or unbound target) reads as the generic "no agents reached" answer on the surfaces that classify zero reach; the counter, the audit row and the server's warning, which names the agent and command id only, are the signal.
 
 
+## Behaviour change: command answers wait for the database instead of being lost when its pool is busy
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+When thousands of agents answered one command at once, each answer frame ran its database writes on the thread that read it, and most gave up waiting for one of the pool's connections: in a load test at the default `--postgres-pool-size=16`, 641 of 1,000 and 642 of 5,000 answers were stored (`ResponseStore: store failed ... acquire timed out`). Two changes:
+
+- **At most half the pool is used by answers at once** (8 at the default 16; `yuzu_server_response_ingest_capacity`). A frame past that waits for a free place on the thread that read it, and that agent's stream (or the gateway forwarding stream) is not read further meanwhile, so the sender is slowed, not refused. Order within a stream is unchanged. Waits are counted (`yuzu_server_response_ingest_waited_total`, `yuzu_server_response_ingest_wait_seconds_total`; `yuzu_server_response_ingest_waiting` after each admission).
+- **A write that could not get a connection tries again**, up to three tries of 500 ms, only when nothing had been written (`yuzu_server_response_ingest_acquire_retry_total`). A frame whose tries all fail is still counted on `yuzu_server_response_ingest_dropped_total{reason="pool_acquire_timeout"}`, and its execution is marked as having lost a response, as before.
+
+**In short.** Affected: every deployment. To do: nothing. If `yuzu_server_response_ingest_wait_seconds_total` rises steadily during large commands, the pool is the limit: raise `--postgres-pool-size` (the 20,000-agent test stored every answer at 96) and the database's `max_connections` with it.
+
+Not measured: this build has not been re-run against the 1,000/5,000/20,000-agent test, so whether every answer is now stored at the default pool size is expected from the design, not shown. A gateway closes a forwarding stream that the server has not read for 30 s (`send stalled`); a wait that long at the gate would end that stream and its unanswered agents would read `[gateway_unavailable]`.
+
 ## Behaviour change: commands to gateway-connected agents are forwarded in batches, and a forward is never re-sent
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.

@@ -2299,6 +2299,7 @@ if build_server
       'unit/server/test_device_removals_feed_pg.cpp', # [pg] the removals feed over a real store: decommission, then read it back
       'unit/server/test_removals_epoch_bump.cpp', # [pg] the removals feed's operator epoch bump: store method, REST route, MCP twin
       'unit/server/test_hardware_ci_read_cap_pg.cpp', # #7949: [pg] the cap keeps pool connections free for authz + audit
+      'unit/server/test_response_ingest_gate.cpp', # response ingest admission bound (no drop, re-entrant, half the pool)
       'unit/server/test_bulk_read_slots.cpp', # #7949/#7951: bulk device-CI read concurrency cap (slots, boot arithmetic, read_page)
       'unit/server/test_quarantine_read_model.cpp', # Seam PR2: shared quarantine list JSON builder (key order, escaping)
       'unit/server/test_hardware_ui.cpp',         # round-3: Hardware CI list/record HTML fragment
@@ -6110,6 +6111,16 @@ test('access reviews production wiring lexical gate',
 test('presence departure wiring lexical gate (#5678)',
   _python3_test,
   args: [files('test_presence_departure_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# Response ingest admission (response_ingest_gate.hpp): both ingest paths in agent_service_impl.cpp
+# take a permit before their store/tracker writes; the direct Subscribe loop has no unit harness, so
+# this pin is its coverage. Self-testing, no build required. Suite 'docs' for the reason above.
+test('response ingest gate wiring lexical gate',
+  _python3_test,
+  args: [files('test_response_ingest_gate_wiring_lexical.py')],
   suite: 'docs',
   timeout: 30,
 )

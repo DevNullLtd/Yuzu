@@ -81,6 +81,7 @@
 #include <regex>
 #include <stdexcept>
 #include <string>
+#include <atomic>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -384,6 +385,47 @@ TEST_CASE("process_gateway_response: FAILURE preserves error_detail and executio
     CHECK(rows[0].error_detail == "plugin returned non-zero");
     CHECK(rows[0].execution_id == "exec-fail");
     CHECK(rows[0].status == static_cast<int>(apb::CommandResponse::FAILURE));
+}
+
+// ── Response ingest admission (response_ingest_gate.hpp) ───────────────────
+//
+// A gateway frame's store and tracker writes run only once an ingest permit is free: with the
+// one permit held elsewhere, process_gateway_response WAITS (nothing stored, one waiter) and
+// stores the frame once the permit is released, never drops it. The direct Subscribe twin has no
+// unit harness; tests/test_response_ingest_gate_wiring_lexical.py pins it.
+TEST_CASE("process_gateway_response: waits for an ingest permit and then stores the frame",
+          "[pg][agent_service][ingest_gate]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    TrackerScope ts{h.svc, pool};
+    h.svc.record_command_dispatch("cmd-gate", "echo", "", "exec-gate");
+    h.svc.set_response_ingest_capacity(1);
+
+    auto held = h.svc.response_ingest_gate().enter();
+    std::atomic<bool> returned{false};
+    std::thread frame_thread([&] {
+        auto resp = GatewayResponseHarness::make_response("cmd-gate", apb::CommandResponse::SUCCESS);
+        h.svc.process_gateway_response("agent-1", resp);
+        returned = true;
+    });
+    for (int i = 0; i < 200 && h.svc.response_ingest_gate().waiting() == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    CHECK(h.svc.response_ingest_gate().waiting() == 1);
+    CHECK_FALSE(returned.load());
+    {
+        auto rows = h.responses.query_by_execution("exec-gate", kAllRows);
+        REQUIRE(rows.has_value());
+        CHECK(rows->empty()); // not stored while waiting
+    }
+    { auto release = std::move(held); }
+    frame_thread.join();
+    CHECK(returned.load());
+    auto rows = h.responses.query_by_execution("exec-gate", kAllRows);
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 1);
+    CHECK((*rows)[0].status == static_cast<int>(apb::CommandResponse::SUCCESS));
+    CHECK(h.svc.response_ingest_gate().in_use() == 0);
 }
 
 // ── #4672 — gateway-forward terminal-failure synthesis resolves the

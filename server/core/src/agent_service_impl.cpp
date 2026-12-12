@@ -1732,6 +1732,11 @@ grpc::Status AgentServiceImpl::Subscribe(
         if (resp.plugin() == "__guard__")
             continue;
 
+        // Response ingest admission (response_ingest_gate.hpp): this frame's store and tracker
+        // writes run only once a permit is free; until then this stream is read no further
+        // (backpressure to the agent). Held to the end of this iteration; never drops.
+        const auto ingest_permit = ingest_gate_.enter();
+
         if (resp.status() == pb::CommandResponse::RUNNING) {
             // Intercept __timing__ metadata
             if (resp.output().starts_with("__timing__|")) {
@@ -2214,6 +2219,9 @@ void AgentServiceImpl::record_command_dispatch(const std::string& command_id,
 void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
                                                 const pb::CommandResponse& resp) {
     const GatewayFrameScope from_gateway; // #2673: read by notify_exec_tracker
+    // Response ingest admission (response_ingest_gate.hpp), shared with the direct Subscribe
+    // loop: the calling forwarder stops reading its gateway stream until a permit is free.
+    const auto ingest_permit = ingest_gate_.enter();
     if (resp.status() == pb::CommandResponse::RUNNING) {
         // Intercept __timing__ metadata
         if (resp.output().starts_with("__timing__|")) {

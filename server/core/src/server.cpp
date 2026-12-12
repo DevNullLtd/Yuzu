@@ -7966,6 +7966,45 @@ public:
         // Wire up store pointers for AgentServiceImpl
         if (response_store_)
             agent_service_.set_response_store(response_store_.get());
+        // Response ingest admission (response_ingest_gate.hpp): half the effective pool, so a
+        // fleet-wide answer waits on its reading threads instead of losing frames to pool
+        // acquire timeouts, and never takes the whole pool from auth, audit and the dashboard.
+        {
+            const int effective_pool =
+                cfg_.postgres_pool_size > 0 ? cfg_.postgres_pool_size : 16;
+            const auto ingest_cap = yuzu::server::resolve_response_ingest_capacity(effective_pool);
+            agent_service_.set_response_ingest_capacity(ingest_cap);
+            metrics_.describe("yuzu_server_response_ingest_capacity",
+                              "Response frames that may run their database writes at once "
+                              "(half the PostgreSQL pool); the rest wait on their stream",
+                              "gauge");
+            metrics_.gauge("yuzu_server_response_ingest_capacity")
+                .set(static_cast<double>(ingest_cap));
+            metrics_.describe("yuzu_server_response_ingest_waited_total",
+                              "Response frames that waited for an ingest permit (the gate was "
+                              "full); none is dropped by the wait",
+                              "counter");
+            metrics_.describe("yuzu_server_response_ingest_wait_seconds_total",
+                              "Total time response frames spent waiting for an ingest permit",
+                              "counter");
+            metrics_.describe("yuzu_server_response_ingest_waiting",
+                              "Response frames waiting for an ingest permit after the last "
+                              "admission",
+                              "gauge");
+            metrics_.counter("yuzu_server_response_ingest_waited_total");
+            metrics_.counter("yuzu_server_response_ingest_wait_seconds_total");
+            metrics_.gauge("yuzu_server_response_ingest_waiting").set(0);
+            agent_service_.set_response_ingest_wait_observer(
+                [this](std::chrono::steady_clock::duration waited, std::size_t waiting_after) {
+                    metrics_.counter("yuzu_server_response_ingest_waited_total").increment();
+                    metrics_.counter("yuzu_server_response_ingest_wait_seconds_total")
+                        .increment(std::chrono::duration<double>(waited).count());
+                    metrics_.gauge("yuzu_server_response_ingest_waiting")
+                        .set(static_cast<double>(waiting_after));
+                });
+            spdlog::info("[Ingest] response ingest concurrency {} (postgres pool size {})",
+                         ingest_cap, effective_pool);
+        }
         // #4990: the live "output" bus publishes no Forensics-tier row (unset fails closed).
         agent_service_.set_forensics_plugin_set(forensics_plugins());
         if (tag_store_)
