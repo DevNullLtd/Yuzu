@@ -1,4 +1,4 @@
-captured: linux Ubuntu 26.04.1 LTS x86_64 · bare-metal · 2026-11-03 · euid 1000; the drivers_inventory block was captured 2026-11-04 on a vm as euid 0 · leg-hash fb22eb119f13
+captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-12 · euid 65534 with CAP_DAC_READ_SEARCH (ambient); the system, chassis, baseboard, swap, machine_id, processors and memory blocks were captured on this VM, which exposes no DMI (so chassis and baseboard read linux:dmi:absent and the serial and table paths were not exercised); the manufacturer, model, bios, disks and drivers blocks were captured 2026-11-03 on bare metal as euid 1000; the drivers_inventory block was captured 2026-11-04 on a vm as euid 0; the machine-id hash and the swap device name are synthetic values · leg-hash a314312f6a56
 == action=manufacturer
 manufacturer|CORSAIR
 [result_status] UNDECLARED / UNKNOWN / 
@@ -14,11 +14,11 @@ bios_date|10/16/2025
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=processors
-cpu|0|AMD RYZEN AI MAX+ 395 w/ Radeon 8060S|16|32|2000|-|-
+cpu|0|AMD Ryzen 9 PRO 8945HS w/ Radeon 780M Graphics|8|16|0|-|2
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=memory
-dimm|total|125125|unknown|0|-|-|-
+dimm|total|15993|unknown|0|-|-|-
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=disks
@@ -176,20 +176,22 @@ system_uuid|unknown
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=chassis
-status|chassis|unsupported|linux:planned
-[result_status] UNAVAILABLE / UNKNOWN / linux:planned
+status|chassis|unsupported|linux:dmi:absent
+[result_status] UNAVAILABLE / UNKNOWN / linux:dmi:absent
 
 == action=baseboard
-status|baseboard|unsupported|linux:planned
-[result_status] UNAVAILABLE / UNKNOWN / linux:planned
+status|baseboard|unsupported|linux:dmi:absent
+[result_status] UNAVAILABLE / UNKNOWN / linux:dmi:absent
 
 == action=swap
-status|swap|unsupported|linux:planned
-[result_status] UNAVAILABLE / UNKNOWN / linux:planned
+status|swap|supported|-
+swap|/dev/sda2|8192|145|/proc/swaps
+[result_status] OK / FULL / 
 
 == action=machine_id
-status|machine_id|unsupported|linux:planned
-[result_status] UNAVAILABLE / UNKNOWN / linux:planned
+status|machine_id|supported|-
+machine_id|3f8a1c5e9b2d47706ae1d4c0b8e5f2a97c3d6b1e4a8f09d25c7b3e6a1d9f4c82|hmac-sha256-app-v1|/etc/machine-id
+[result_status] OK / FULL / 
 
 == action=drivers_inventory
 status|drivers_inventory|supported|-
