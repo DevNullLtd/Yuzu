@@ -14693,8 +14693,14 @@ holds a NUL byte, which cannot be delivered as a string) is a caller error, not 
 denial: `400` with `error.reason` `secret_not_configured`; a stored secret that is not valid UTF-8 text is
 `400` with `error.reason` `secret_not_utf8`; a secret that could not be read, or whose
 delivery evidence row could not be stored, is `500` with `error.reason` `secret_unavailable`. All
-carry `error.message` and `error.remediation` from the shared wording, and neither echoes the
-reference. A dispatch that names a secret is otherwise judged under `PluginSecret:Read` instead of
+carry `error.message` and `error.remediation` from the shared wording, and none echoes the
+reference. The reference is checked as a key (dot-separated parts that each start with a lower-case
+letter and hold lower-case letters, digits and underscores, at most 128 bytes in all) BEFORE any
+record of the call is written, on every route that stores the call's parameters: `POST /api/v1/commands`,
+the instruction execute twins (`POST /api/instructions/{id}/execute` and `POST /api/v1/instructions/{id}/execute`),
+the workflow execute routes, the result-set producers and `POST /api/schedules`. A value that is not a key,
+a password typed into the field for example, is therefore refused `400` `secret_not_configured` with no
+execution row, approval ticket, audit detail or stored parameter carrying it. A dispatch that names a secret is otherwise judged under `PluginSecret:Read` instead of
 the action's own permission, and a target the server refuses to send a secret to (a gateway-routed
 agent, a certificate-less session) is counted, audited as one `command.dispatch_withheld` row and
 reads as the generic no-agents answer.
@@ -15274,6 +15280,14 @@ exist, so list schedules before creating it again.
 A `parameters` object that carries a resume token (`cursor`) or a classified secret key (a grant
 secret or id, or a client secret) is `400` with the refusal text in `error`, and nothing is created;
 no audit row is written for this refusal.
+
+A `parameters` value in the secret-reference field of the definition's action is checked as a key
+before the schedule is stored (ADR-3011). A value that is not a key is `400` with `reason`
+`secret_not_configured` and the shared message; non-empty `parameters` for a definition that
+does not exist is `400` with `reason` `definition_unknown`; a definition lookup that fails, or a
+stored parameter blob that cannot be decoded, answers `503` (`retry_after_ms`) and nothing is stored.
+Each refusal is audited as `schedule.create` with the reason token only, never the value. Empty
+`parameters` are accepted whatever the lookup says.
 
 #### `DELETE /api/schedules/{id}`
 

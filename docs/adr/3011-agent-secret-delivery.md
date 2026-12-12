@@ -275,6 +275,35 @@ Filed issues: see "Deferred issues" below.
 The reference consumer is `example.secret_check`, which reports only `present|<length>` and
 whose secrets are scoped to the `example` plugin, so no real secret is reachable through it.
 
+## Update (2026-12-12) -- the reference is validated before any record, and a non-UTF-8 value has its own reason
+
+Two clauses of D6 are made exact. Both are owner-visible wording of this ADR and are listed at the hand-off.
+
+- **The reference is judged before anything stores the call.** The parameter a row declares as its
+  secret parameter holds a KEY (D6.1). A value that is not a well-formed key (`parse_plugin_key`) is
+  refused `secret_not_configured` BEFORE any record that can carry the call's parameters is written:
+  the execution row, the approval subject or ticket, the result-set row, the audit detail and, for a
+  schedule, the stored parameters. The one check is `secret_reference_refusal` in
+  `dispatch_secrets.hpp`; `attach_dispatch_secrets` calls the same function, so the two cannot
+  disagree. It runs on every surface that shares the parameter redactor: `POST /api/v1/commands`, the
+  instruction execute path shared by the REST and MCP definition twins, the legacy workflow execute,
+  the REST and MCP result-set producers, MCP `execute_instruction` and `execute_bundle` (before the
+  approval ticket is minted, because the ticket's subject carries the arguments) and schedule create.
+  The refusal names the reason, never the value. A password typed into the field is therefore refused,
+  never stored and never masked.
+- **A stored secret that is not valid UTF-8 is `secret_not_utf8`.** D6.3 names a NUL byte as a value
+  that exists but cannot be delivered. A value that is not valid UTF-8 cannot be delivered either: it
+  travels in a protobuf `string` field and in a C string on the agent. Such a value is refused
+  `secret_not_utf8`, in the invalid-parameters class (REST 400, permanent): the operator sets the
+  secret again as text. It is a reason of its own so that it is never read as "not configured" or as a
+  failed read.
+
+Schedules (D5, "Schedules and the outbox"): the sentence that the stored parameters hold only the
+reference is enforced where the schedule is created. A schedule whose definition names a secret
+parameter is stored only when that parameter is a well-formed key; non-empty parameters for a
+definition that does not exist are refused (the parameters cannot be checked), and a definition
+lookup that fails or a stored blob that cannot be decoded is a retryable 503.
+
 ## Deferred issues
 
 Filed when this ADR was written; each is the home of one extension point above or of a gap this work
