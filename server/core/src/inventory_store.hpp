@@ -33,7 +33,7 @@
 ///    ingest thread. The next changed/full report re-sends the same blob
 ///    (bounded by the weekly full floor), so a write dropped by such a failure
 ///    self-heals (mirrors `SoftwareInventoryStore`'s ingest posture). A REFUSED
-///    write (an over-bound or blank key, or the per-agent quota; see `upsert`)
+///    write (an over-bound or blank key; see `upsert`)
 ///    is not of that kind: it is refused again while the entry is unchanged.
 ///  - **Reads (`list_tables`, `get`, `query`, `get_agent_inventory`,
 ///    `count`)**: AUTHORITATIVE. A store/pool/query failure is reported as a
@@ -83,18 +83,17 @@ namespace yuzu::server {
 /// `kMaxCursorChars`); a longer name is refused at ingest.
 inline constexpr std::size_t kMaxPluginBytes = 128;
 
-/// Per-agent quota on the generic store, enforced by `upsert`. One agent may hold at most
-/// `kMaxRowsPerAgent` rows (one per source) and `kMaxBytesPerAgent` bytes, a row counting as the
-/// read byte budget counts it: the data, both ids and 8. Typed-source rows are not counted. Data
-/// already over a limit is kept. A write is refused when it would add a row beyond the row limit,
-/// or would leave the agent over the byte limit while being larger than the row it replaces. It
-/// bounds ONE agent: several agents together can still exceed the fleet read budget, and it
-/// bounds newly accepted data only (rows stored before it are kept).
-inline constexpr std::int64_t kMaxBytesPerAgent = 1024 * 1024;
-inline constexpr std::int64_t kMaxRowsPerAgent = 32;
-/// Prefix of the per-agent advisory lock key that serialises the quota check with the write
-/// (`hashtextextended(prefix || agent_id, 0)`).
-inline constexpr std::string_view kQuotaLockPrefix = "yuzu.inventory.quota:";
+/// Per-agent bounds of the two fleet-wide bulk reads (inventory evaluate and
+/// from-inventory-query), set by `InventoryQuery::exclude_oversize_agents`: a device whose generic
+/// rows matched by that read are more than `kBulkReadMaxRowsPerAgent`, or more than
+/// `kBulkReadMaxBytesPerAgent` bytes (a row counting as the read byte budget counts it: the data,
+/// both ids and 8), is left out of the read WHOLE and named in `InventoryPageInfo`. They limit the
+/// READ only: ingest stores any number of sources and bytes per agent, and several devices each
+/// under a bound can together still reach the row or byte cap of one read.
+inline constexpr std::int64_t kBulkReadMaxBytesPerAgent = 1024 * 1024;
+inline constexpr std::int64_t kBulkReadMaxRowsPerAgent = 32;
+/// The most excluded ids one read names; `InventoryPageInfo::excluded_agent_count` is exact.
+inline constexpr std::int64_t kMaxExcludedAgentsListed = 100;
 
 /// Hard ceiling on the rows one `query` materialises, whatever `limit` the caller names, so the
 /// store can never allocate an unbounded result set.
@@ -160,6 +159,10 @@ struct InventoryPageInfo {
     /// (the first row alone is over the byte budget). It is the position a paging client must step
     /// past, or it would never advance.
     std::optional<InventoryRowKey> first_candidate;
+    /// Set only by a read with `exclude_oversize_agents`: the devices it left out whole, at most
+    /// `kMaxExcludedAgentsListed` in byte order of the id, all of them inside the read's scope.
+    std::vector<std::string> excluded_agents;
+    std::int64_t excluded_agent_count{0};
 };
 
 struct InventoryQuery {
@@ -171,6 +174,10 @@ struct InventoryQuery {
     std::optional<int64_t> since;
     std::optional<int64_t> until;
     int limit{100};
+    /// Leave out, whole, every device over `kBulkReadMaxRowsPerAgent` or
+    /// `kBulkReadMaxBytesPerAgent`, decided over the rows the other filters and the scope match and
+    /// BEFORE `limit` and the byte cap. For the fleet-wide bulk reads only, not for paged reads.
+    bool exclude_oversize_agents{false};
     /// Engaged: the paged order (see `InventoryKeyWalk`). Unset: newest collection first
     /// (`collected_at DESC, agent_id, plugin`), which has no position to resume from.
     std::optional<InventoryKeyWalk> walk;
@@ -214,7 +221,7 @@ public:
     /// Upsert inventory data for an agent+plugin pair. FAIL-SOFT ingest: a
     /// lease/query failure is logged and this returns without throwing — the
     /// agent's next changed/full report re-sends the same blob (a drop bumps
-    /// `yuzu_inventory_ingest_dropped_total`). A refused key or a quota refusal, below, does not
+    /// `yuzu_inventory_ingest_dropped_total`). A refused key, below, does not
     /// recover that way. A
     /// blank (empty/whitespace-only) `agent_id` or `plugin` is REJECTED (logged, no write) — never
     /// persisted as an un-erasable orphan the decommission cascade's empty-id guard could never
@@ -227,12 +234,6 @@ public:
     /// stored row's — a reordered/duplicate older report can never clobber
     /// newer data (a same-instant re-report, `collected_at` equal, still
     /// updates).
-    ///
-    /// The per-agent quota (`kMaxRowsPerAgent`, `kMaxBytesPerAgent` above) is checked and the row
-    /// written in one transaction under an advisory lock on the agent. A refused write changes
-    /// nothing, is counted `quota` and logged sampled; a stale report is counted `stale` as
-    /// before, not `quota`. Waiting for the lock is bounded (250 ms), after which the write is
-    /// dropped and counted `query_error`.
     void upsert(const std::string& agent_id, const std::string& plugin,
                 const std::string& data_json, int64_t collected_at = 0);
 

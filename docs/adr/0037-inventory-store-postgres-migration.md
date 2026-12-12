@@ -263,17 +263,16 @@ data, not lost security state — an operator who needs it gone must delete the 
 other store in this retirement batch. No dedicated backfill metric or alert existed for this
 store, so none is removed.
 
-## Update (2026-12-12): per-agent quota
+## Update (2026-12-12): per-device limit on the fleet-wide bulk reads
 
-`upsert` enforces 32 rows and 1 MiB per agent (owner ruling; fixed constants, no flag). A row
-counts as the read byte budget counts it: the data, both ids and 8. Typed-source rows are not
-counted. Existing data over a limit is kept; only a write that adds a row beyond the limit, or
-leaves the agent over the byte limit while growing a row, is refused (`reason="quota"`).
+In the evaluate and from-inventory-query reads (REST and MCP), a device whose generic records visible to that read are more than 32, or more than 1 MiB (each record counting its data, both ids and 8 bytes, the same measure the 8 MiB read budget uses), is left out of the read whole (owner ruling; fixed
+constants, no flag). The decision is made in the read's own statement, over the rows its filters
+and the caller's scope match, before the row and byte limits, and the response names the devices
+(`excluded_agents`, at most 100, and `excluded_agent_count`, exact). Ingest is not limited and
+nothing is deleted; the paged reads are unaffected.
 
-The check and the write are one transaction under
-`pg_advisory_xact_lock(hashtextextended('yuzu.inventory.quota:' || agent_id, 0))`, with a
-250 ms `lock_timeout`: a writer that cannot get the lock in that time is dropped and counted
-`query_error`. `delete_agent` and the typed drain do not take the lock.
+An earlier ruling of the same day limited ingest instead; it was replaced before release.
 
-The limit bounds one agent. It does not bound the fleet: eight agents at the limit reach the
-8 MiB read budget, so a fleet-wide read can still be cut.
+Consequences: stored size per device is unlimited, and several devices each under the limit can
+still cut a fleet-wide read. The per-device sums are computed over every record the read matches,
+so a fleet-wide read costs one extra scan.

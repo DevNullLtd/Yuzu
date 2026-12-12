@@ -653,6 +653,36 @@ TEST_CASE("inventory REST (real gate): a caller whose group has no members reads
     CHECK(e.j.at("data").empty());
 }
 
+// Kills: the excluded list computed without the scope predicate (bob reads alice's id and the
+// count includes it), or an empty scope treated as unrestricted.
+TEST_CASE("inventory REST (real gate): evaluate names only the caller's own devices as over the "
+          "per-device limit",
+          "[inventory_reads][inventory_bulk_limit][authz][pg][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, inv_rest_tpl);
+    Rig r{db.dsn()};
+    for (int i = 0; i < 31; ++i) {
+        r.inventory.upsert("bob-agent", "extra_" + std::to_string(i), "{}", 100);
+        r.inventory.upsert("alice-agent", "extra_" + std::to_string(i), "{}", 100);
+    }
+    auto g = r.evaluate(r.mint("gary"));
+    REQUIRE(g.status == 200);
+    CHECK(g.j.at("excluded_agents") == json::array({"alice-agent", "bob-agent"}));
+    CHECK(g.j.at("excluded_agent_count") == 2);
+    CHECK(matched_agents(g.j) == Keys{"bob-agent-2", "carl-agent"});
+
+    auto b = r.evaluate(r.mint("bob"));
+    REQUIRE(b.status == 200);
+    CHECK(b.j.at("excluded_agents") == json::array({"bob-agent"}));
+    CHECK(b.j.at("excluded_agent_count") == 1);
+    CHECK(matched_agents(b.j) == Keys{"bob-agent-2"});
+    CHECK(has_none_of(b.body, kForeign));
+
+    auto e = r.evaluate(r.mint("erin"));
+    REQUIRE(e.status == 200);
+    CHECK(e.j.at("excluded_agents") == json::array());
+    CHECK(e.j.at("excluded_agent_count") == 0);
+}
+
 TEST_CASE("inventory REST (real gate): no grant at all is a 403 on all four routes and reads "
           "nothing",
           "[inventory_reads][authz][pg][security]") {

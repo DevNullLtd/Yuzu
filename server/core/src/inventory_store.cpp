@@ -12,6 +12,7 @@
 #include <yuzu/server/auth.hpp> // auth::kMaxAgentIdLength (the ingest key bound)
 
 #include <libpq-fe.h>
+#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -36,9 +37,6 @@ constexpr const char* kStoreName = "inventory_store";
 // since they back interactive REST/MCP/dashboard callers.
 constexpr std::chrono::milliseconds kIngestAcquireTimeout{500};
 constexpr std::chrono::milliseconds kQueryAcquireTimeout{3000};
-// Bounds the wait for the per-agent quota lock (and for a row lock the insert meets), so writers
-// contending for one agent give their pooled connections back quickly.
-constexpr const char* kIngestLockTimeout = "SET LOCAL lock_timeout = '250ms'";
 // Bound bytes returned by libpq as well as row count. Generic plugin blobs can
 // be multi-MiB; a row-only cap still permits a single query to OOM the server.
 constexpr std::int64_t kQueryByteCap = 8 * 1024 * 1024;
@@ -49,7 +47,6 @@ constexpr const char* kReasonStoreNotOpen = "store_not_open";
 constexpr const char* kReasonPoolTimeout = "pool_acquire_timeout";
 constexpr const char* kReasonQueryError = "query_error";
 constexpr const char* kReasonInvalidKey = "invalid_key";
-constexpr const char* kReasonQuota = "quota"; // the per-agent limit, see the header
 constexpr const char* kReasonStale = "stale"; // conflict-predicate suppression (H2)
 constexpr const char* kDegradeSource = "generic";
 // Sample the per-site degrade WARN (leading edge of an episode, then every Nth)
@@ -277,71 +274,6 @@ void InventoryStore::upsert(const std::string& agent_id, const std::string& plug
         note_ingest_dropped(metrics_, kReasonPoolTimeout);
         return;
     }
-    const auto failed = [&] {
-        spdlog::warn("InventoryStore: upsert failed for agent={} plugin={}: {}", token(agent_id),
-                     token(plugin), PQerrorMessage(lease.get()));
-        note_ingest_dropped(metrics_, kReasonQueryError);
-    };
-    // The quota check and the write are one transaction under a per-agent advisory lock, so two
-    // writers for one agent cannot both pass the check. The check is a SEPARATE statement after
-    // the lock: under READ COMMITTED it then sees what the previous holder committed.
-    // `delete_agent` and the typed drain never take this lock, so no cycle can form with them.
-    // The level is spelled: a database or role default of REPEATABLE READ would hand the check the
-    // snapshot taken before the lock was granted.
-    pg::PgResult begin{PQexec(lease.get(), "BEGIN ISOLATION LEVEL READ COMMITTED")};
-    if (begin.status() != PGRES_COMMAND_OK)
-        return failed();
-    pg::PgTxn txn{lease.get()};
-    pg::PgResult timeout{PQexec(lease.get(), kIngestLockTimeout)};
-    if (timeout.status() != PGRES_COMMAND_OK)
-        return failed();
-    pg::PgResult lock =
-        pg::exec_params(lease.get(), "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-                        std::vector<std::string>{std::string(kQuotaLockPrefix) + agent_id});
-    if (lock.status() != PGRES_TUPLES_OK)
-        return failed();
-    // A typed source's row is invisible to the generic reads, so it neither counts nor is limited.
-    if (!is_typed_inventory_source(plugin)) {
-        pg::PgResult use = pg::exec_params(
-            lease.get(),
-            "SELECT COUNT(*) FILTER (WHERE plugin <> $2),"
-            " COALESCE(SUM(octet_length(data_json)::bigint + octet_length(agent_id) +"
-            " octet_length(plugin) + 8) FILTER (WHERE plugin <> $2), 0),"
-            " MAX(octet_length(data_json)::bigint + octet_length(agent_id) +"
-            " octet_length(plugin) + 8) FILTER (WHERE plugin = $2),"
-            " MAX(collected_at) FILTER (WHERE plugin = $2)"
-            " FROM inventory_store.inventory_data"
-            " WHERE agent_id = $1 AND plugin <> ALL($3::text[])",
-            std::vector<std::string>{agent_id, plugin, typed_sources_param()});
-        if (use.status() != PGRES_TUPLES_OK || PQntuples(use.get()) != 1)
-            return failed();
-        const bool replaces = !PQgetisnull(use.get(), 0, 2);
-        // A stale report is left to the conflict predicate below, which counts it as `stale`.
-        if (!replaces || collected_at >= result_i64(use, 0, 3)) {
-            const auto other_rows = result_i64(use, 0, 0);
-            const auto other_bytes = result_i64(use, 0, 1);
-            const auto old_bytes = replaces ? result_i64(use, 0, 2) : std::int64_t{0};
-            // What `octet_length` would report; a value holding a NUL is refused by the bind.
-            const auto new_bytes =
-                static_cast<std::int64_t>(data_json.size() + agent_id.size() + plugin.size() + 8);
-            const bool over_rows = !replaces && other_rows >= kMaxRowsPerAgent;
-            const bool over_bytes =
-                other_bytes + new_bytes > kMaxBytesPerAgent && new_bytes > old_bytes;
-            if (over_rows || over_bytes) {
-                spdlog::debug("InventoryStore: upsert refused (quota) agent={} plugin={}",
-                              token(agent_id), token(plugin));
-                static DegradeSampler sampler;
-                if (const auto d = sample_log(sampler); d.should_log)
-                    spdlog::warn("InventoryStore: upsert refused by the per-agent quota: agent={} "
-                                 "plugin={} holds {} other rows and {} bytes, this entry is {} "
-                                 "bytes (limits {} rows, {} bytes) (occurrence {})",
-                                 token(agent_id), token(plugin), other_rows, other_bytes, new_bytes,
-                                 kMaxRowsPerAgent, kMaxBytesPerAgent, d.occurrence);
-                note_ingest_dropped(metrics_, kReasonQuota);
-                return;
-            }
-        }
-    }
     // Stale-overwrite guard (IS6/UP-8): a reordered/duplicate OLDER report
     // must never clobber a newer row — the WHERE clause on the conflict
     // action only fires the UPDATE when the incoming row is at least as
@@ -355,11 +287,12 @@ void InventoryStore::upsert(const std::string& agent_id, const std::string& plug
         "data_json = EXCLUDED.data_json, collected_at = EXCLUDED.collected_at "
         "WHERE EXCLUDED.collected_at >= inventory_store.inventory_data.collected_at",
         std::vector<std::string>{agent_id, plugin, data_json, std::to_string(collected_at)});
-    if (res.status() != PGRES_COMMAND_OK)
-        return failed();
-    const auto written = affected_rows(res);
-    if (!txn.commit())
-        return failed();
+    if (res.status() != PGRES_COMMAND_OK) {
+        spdlog::warn("InventoryStore: upsert failed for agent={} plugin={}: {}", token(agent_id),
+                     token(plugin), PQerrorMessage(lease.get()));
+        note_ingest_dropped(metrics_, kReasonQueryError);
+        return;
+    }
     // Governance H2, observability half: a conflict-predicate suppression
     // (stored row is newer) updates ZERO rows but still returns
     // PGRES_COMMAND_OK — without this check a suppressed write is invisible
@@ -367,7 +300,7 @@ void InventoryStore::upsert(const std::string& agent_id, const std::string& plug
     // With the clamp above this now only fires for genuinely-reordered older
     // reports (and any row pinned ahead by a PRE-clamp deployment — those
     // drain as their stored collected_at ages past now).
-    if (written == 0) {
+    if (affected_rows(res) == 0) {
         note_ingest_dropped(metrics_, kReasonStale);
         spdlog::debug("InventoryStore: upsert suppressed stale report for agent={} plugin={} "
                       "(incoming collected_at={} older than stored)",
@@ -557,6 +490,36 @@ InventoryStore::query(const InventoryQuery& q, const InventoryAgentScope& scope,
         params.push_back(q.walk->after->agent_id);
         params.push_back(q.walk->after->plugin);
     }
+    // Devices over a per-agent bound are decided over the same rows the read matches (`where`,
+    // before the walk position) and removed BEFORE the order, the limit and the byte cap, in the
+    // same statement, so the list and the rows come from one snapshot.
+    std::string oversize_ctes;
+    std::string oversize_filter;
+    std::string oversize_meta;
+    std::string oversize_columns;
+    if (q.exclude_oversize_agents) {
+        const int rows_param = ++p;
+        const int bytes_param = ++p;
+        const int listed_param = ++p;
+        params.push_back(std::to_string(kBulkReadMaxRowsPerAgent));
+        params.push_back(std::to_string(kBulkReadMaxBytesPerAgent));
+        params.push_back(std::to_string(kMaxExcludedAgentsListed));
+        oversize_ctes = "oversize AS (SELECT agent_id FROM inventory_store.inventory_data" + where +
+                        " GROUP BY agent_id HAVING COUNT(*) > $" + std::to_string(rows_param) +
+                        "::bigint OR SUM(octet_length(data_json)::bigint + octet_length(agent_id)"
+                        " + octet_length(plugin) + 8) > $" +
+                        std::to_string(bytes_param) + "::bigint), ";
+        oversize_filter = " AND NOT EXISTS (SELECT 1 FROM oversize o"
+                          " WHERE o.agent_id = inventory_data.agent_id)";
+        oversize_meta = ", (SELECT COUNT(*)::bigint FROM oversize) AS excluded_count,"
+                        " (SELECT json_agg(f.agent_id ORDER BY f.agent_id COLLATE \"C\") FROM"
+                        " (SELECT agent_id FROM oversize ORDER BY agent_id COLLATE \"C\" LIMIT $" +
+                        std::to_string(listed_param) + "::bigint) f) AS excluded_ids";
+        // The list is copied onto ONE result row (the first of the page, or the lone row of an
+        // empty one), not onto every row.
+        oversize_columns = ", meta.excluded_count,"
+                           " CASE WHEN k.rn IS NULL OR k.rn = 1 THEN meta.excluded_ids END";
+    }
     // Two separate statements (not one chained `++p` expression): the
     // relative evaluation order of multiple `++p` calls combined via
     // `operator+` on the same line is unspecified/unsequenced between
@@ -570,16 +533,17 @@ InventoryStore::query(const InventoryQuery& q, const InventoryAgentScope& scope,
     const std::string order =
         " ORDER BY " + (q.walk ? by_key : "collected_at DESC, " + by_key);
     std::string sql =
-        "WITH raw_keys AS ("
+        "WITH " + oversize_ctes +
+        "raw_keys AS ("
         " SELECT agent_id, plugin, collected_at, octet_length(data_json)::bigint AS data_bytes"
         " FROM inventory_store.inventory_data" +
-        where + order + " LIMIT $" + std::to_string(limit_param) +
+        where + oversize_filter + order + " LIMIT $" + std::to_string(limit_param) +
         "::bigint), candidate_keys AS ("
         " SELECT agent_id, plugin, collected_at,"
         " SUM(data_bytes + octet_length(agent_id) + octet_length(plugin) + 8)"
         " OVER (" +
-        order +
-        ") AS cumulative_bytes"
+        order + ") AS cumulative_bytes, ROW_NUMBER() OVER (" + order +
+        ") AS rn"
         " FROM raw_keys), bounded_keys AS ("
         " SELECT * FROM candidate_keys WHERE cumulative_bytes <= $" +
         std::to_string(byte_cap_param) +
@@ -590,19 +554,21 @@ InventoryStore::query(const InventoryQuery& q, const InventoryAgentScope& scope,
         order +
         " LIMIT 1) AS first_agent,"
         " (SELECT plugin FROM candidate_keys" +
-        order +
-        " LIMIT 1) AS first_plugin FROM candidate_keys)"
+        order + " LIMIT 1) AS first_plugin" + oversize_meta +
+        " FROM candidate_keys)"
         " SELECT d.agent_id, d.plugin, d.data_json, d.collected_at,"
         " meta.candidate_count, meta.bounded_count,"
         // Only the empty page over an oversized first row reads these; a key is not copied
         // onto every row otherwise.
         " CASE WHEN meta.bounded_count = 0 THEN meta.first_agent END,"
-        " CASE WHEN meta.bounded_count = 0 THEN meta.first_plugin END"
+        " CASE WHEN meta.bounded_count = 0 THEN meta.first_plugin END" +
+        oversize_columns +
         " FROM meta LEFT JOIN bounded_keys k ON TRUE"
         " LEFT JOIN inventory_store.inventory_data d"
         " ON d.agent_id = k.agent_id AND d.plugin = k.plugin" +
-        (q.walk ? " ORDER BY d.agent_id COLLATE \"C\", d.plugin COLLATE \"C\""
-                : " ORDER BY d.collected_at DESC, d.agent_id COLLATE \"C\", d.plugin COLLATE \"C\"");
+        (q.walk
+             ? " ORDER BY d.agent_id COLLATE \"C\", d.plugin COLLATE \"C\""
+             : " ORDER BY d.collected_at DESC, d.agent_id COLLATE \"C\", d.plugin COLLATE \"C\"");
     params.push_back(std::to_string(limit));
     params.push_back(std::to_string(kQueryByteCap));
 
@@ -644,6 +610,16 @@ InventoryStore::query(const InventoryQuery& q, const InventoryAgentScope& scope,
         page->byte_capped = byte_truncated;
         page->candidate_rows = candidate_count;
         page->returned_rows = static_cast<std::int64_t>(out.size());
+        if (q.exclude_oversize_agents && n > 0) {
+            page->excluded_agent_count = result_i64(res, 0, 8);
+            if (!PQgetisnull(res.get(), 0, 9)) {
+                auto ids = nlohmann::json::parse(PQgetvalue(res.get(), 0, 9), nullptr, false);
+                if (ids.is_array())
+                    for (auto& id : ids)
+                        if (id.is_string())
+                            page->excluded_agents.push_back(id.get<std::string>());
+            }
+        }
         // Rows were selected but the first alone is over the byte budget: name it, so the caller
         // can step past it (the empty page still advances).
         if (out.empty() && byte_truncated && candidate_count > 0 && n > 0 &&

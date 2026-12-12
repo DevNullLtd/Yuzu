@@ -35,8 +35,8 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <set>
 #include <string>
-#include <thread>
 #include <string_view>
 #include <vector>
 
@@ -1574,252 +1574,216 @@ TEST_CASE("InventoryStore upsert: a negative collected_at takes the server recei
     }
 }
 
-// ── Per-agent quota ──────────────────────────────────────────────────────────
+// ── Per-device limit of the fleet-wide bulk reads ────────────────────────────
 
 namespace {
-constexpr std::int64_t kRowLimit = yuzu::server::kMaxRowsPerAgent;
-constexpr std::int64_t kByteLimit = yuzu::server::kMaxBytesPerAgent;
+constexpr std::int64_t kBulkRows = yuzu::server::kBulkReadMaxRowsPerAgent;
+constexpr std::int64_t kBulkBytes = yuzu::server::kBulkReadMaxBytesPerAgent;
 
-// The stored rows of one agent as "plugin=datalength", in plugin byte order.
-std::vector<std::string> stored_of(PgPool& pool, const std::string& agent) {
-    auto lease = pool.acquire();
-    REQUIRE(lease);
-    auto res = pg::exec_params(lease.get(),
-                               "SELECT plugin, octet_length(data_json) "
-                               "FROM inventory_store.inventory_data WHERE agent_id = $1 "
-                               "ORDER BY plugin COLLATE \"C\"",
-                               std::vector<std::string>{agent});
-    REQUIRE(res.status() == PGRES_TUPLES_OK);
-    std::vector<std::string> out;
-    for (int i = 0; i < PQntuples(res.get()); ++i)
-        out.push_back(std::string(PQgetvalue(res.get(), i, 0)) + "=" + PQgetvalue(res.get(), i, 1));
+// The data length that makes one row count exactly `total` bytes (data, both ids and 8).
+int data_len_for(std::int64_t total, const std::string& agent, const std::string& plugin) {
+    return static_cast<int>(total - static_cast<std::int64_t>(agent.size() + plugin.size()) - 8);
+}
+
+void seed_rows(PgPool& pool, const std::string& agent, std::int64_t rows, std::int64_t at) {
+    for (std::int64_t i = 0; i < rows; ++i)
+        seed_blob(pool, agent, "p-" + std::to_string(100 + i), 2, at);
+}
+
+struct BulkRead {
+    std::vector<std::string> keys;
+    InventoryPageInfo info;
+    bool truncated{false};
+};
+
+BulkRead bulk_read(const InventoryStore& store, InventoryQuery q = {},
+                   const InventoryAgentScope& scope = std::nullopt) {
+    q.exclude_oversize_agents = true;
+    BulkRead out;
+    auto rows = store.query(q, scope, &out.truncated, &out.info);
+    REQUIRE(rows.has_value());
+    out.keys = keys_of(*rows);
     return out;
 }
 
-std::string blob(std::int64_t bytes) {
-    return std::string(static_cast<std::size_t>(bytes), 'x');
-}
-
-double dropped(yuzu::MetricsRegistry& metrics, const char* reason) {
-    return metrics.counter("yuzu_inventory_ingest_dropped_total", {{"reason", reason}}).value();
-}
-
-// The bytes a row counts against the quota: the data, both ids and 8.
-std::int64_t counted(const std::string& agent, const std::string& plugin, std::int64_t data) {
-    return data + static_cast<std::int64_t>(agent.size() + plugin.size()) + 8;
+std::set<std::string> agents_in(const std::vector<std::string>& keys) {
+    std::set<std::string> out;
+    for (const auto& k : keys)
+        out.insert(k.substr(0, k.find('/')));
+    return out;
 }
 } // namespace
 
 TEST_CASE(
-    "InventoryStore quota: an agent holds at most 32 sources, a replacement is not a new one, "
-    "typed rows and other agents do not count",
-    "[pg][inventory][inventory_quota]") {
+    "InventoryStore bulk limit: a device at each limit is read, one past it is left out whole",
+    "[pg][inventory][inventory_bulk_limit]") {
     INVENTORY_SHARED(store, pool);
-    yuzu::MetricsRegistry metrics;
-    store.set_metrics(&metrics);
-    seed_blob(pool, "a", "app_usage", 10, 100); // a stray typed row: invisible, not counted
-    for (std::int64_t i = 0; i < kRowLimit; ++i)
-        store.upsert("a", "src-" + std::to_string(100 + i), "{}", 1000);
-    CHECK(stored_of(pool, "a").size() == static_cast<std::size_t>(kRowLimit) + 1);
-    CHECK(dropped(metrics, "quota") == 0.0);
+    static_assert(kBulkRows == 32 && kBulkBytes == 1024 * 1024);
+    seed_rows(pool, "rows-at", kBulkRows, 100);
+    seed_rows(pool, "rows-up", kBulkRows + 1, 100);
+    seed_blob(pool, "byte-at", "p", data_len_for(kBulkBytes, "byte-at", "p"), 100);
+    seed_blob(pool, "byte-up", "p", data_len_for(kBulkBytes + 1, "byte-up", "p"), 100);
+    // Two rows summing to the limit, and to one byte past it.
+    seed_blob(pool, "sum-at", "p", data_len_for(kBulkBytes / 2, "sum-at", "p"), 100);
+    seed_blob(pool, "sum-at", "q", data_len_for(kBulkBytes / 2, "sum-at", "q"), 100);
+    seed_blob(pool, "sum-up", "p", data_len_for(kBulkBytes / 2, "sum-up", "p"), 100);
+    seed_blob(pool, "sum-up", "q", data_len_for(kBulkBytes / 2 + 1, "sum-up", "q"), 100);
 
-    store.upsert("a", "one-too-many", "{}", 1000);
-    CHECK(stored_of(pool, "a").size() == static_cast<std::size_t>(kRowLimit) + 1);
-    CHECK(dropped(metrics, "quota") == 1.0);
+    InventoryQuery q;
+    q.limit = 1000;
+    const auto read = bulk_read(store, q);
+    CHECK(agents_in(read.keys) == std::set<std::string>{"byte-at", "rows-at", "sum-at"});
+    CHECK(read.keys.size() == static_cast<std::size_t>(kBulkRows) + 3); // whole, never part
+    CHECK(read.info.excluded_agents == std::vector<std::string>{"byte-up", "rows-up", "sum-up"});
+    CHECK(read.info.excluded_agent_count == 3);
+    CHECK_FALSE(read.truncated);
 
-    store.upsert("a", "src-100", R"({"v":2})", 2000); // at the row limit, a replacement
-    store.upsert("b", "one-too-many", "{}", 1000);    // another agent is unaffected
-    CHECK(stored_of(pool, "a")[1] == "src-100=7");
-    CHECK(stored_of(pool, "b") == std::vector<std::string>{"one-too-many=2"});
-    CHECK(dropped(metrics, "quota") == 1.0);
+    // A read that does not ask for the limit returns every device and names none.
+    InventoryPageInfo info;
+    auto all = store.query(q, std::nullopt, nullptr, &info);
+    REQUIRE(all.has_value());
+    CHECK(agents_in(keys_of(*all)).size() == 6);
+    CHECK(info.excluded_agents.empty());
+    CHECK(info.excluded_agent_count == 0);
 }
 
-TEST_CASE("InventoryStore quota: the byte limit is exact and counts data, both ids and 8",
-          "[pg][inventory][inventory_quota]") {
+TEST_CASE("InventoryStore bulk limit: a device over it is left out before the row limit and the "
+          "byte cap",
+          "[pg][inventory][inventory_bulk_limit]") {
     INVENTORY_SHARED(store, pool);
-    yuzu::MetricsRegistry metrics;
-    store.set_metrics(&metrics);
-    const auto fits = kByteLimit - counted("a", "p", 0);
-
-    store.upsert("a", "p", blob(fits + 1), 1000); // one byte past: refused
-    CHECK(stored_of(pool, "a").empty());
-    CHECK(dropped(metrics, "quota") == 1.0);
-    store.upsert("a", "p", blob(fits), 1000); // exactly the limit
-    CHECK(stored_of(pool, "a") == std::vector<std::string>{"p=" + std::to_string(fits)});
-
-    // Across two rows: the second fills the agent to the byte.
-    store.upsert("c", "p", blob(1000000), 1000);
-    const auto rest = kByteLimit - counted("c", "p", 1000000) - counted("c", "q", 0);
-    store.upsert("c", "q", blob(rest + 1), 1000);
-    CHECK(stored_of(pool, "c").size() == 1);
-    store.upsert("c", "q", blob(rest), 1000);
-    CHECK(stored_of(pool, "c") ==
-          std::vector<std::string>{"p=1000000", "q=" + std::to_string(rest)});
-    // Growing a row past the limit is refused at the stored row's own time too (that report would
-    // replace it), and at a later one.
-    store.upsert("c", "q", blob(rest + 1), 1000);
-    CHECK(stored_of(pool, "c")[1] == "q=" + std::to_string(rest));
-    CHECK(dropped(metrics, "quota") == 3.0);
-    store.upsert("c", "q", blob(rest + 1), 2000);
-    CHECK(stored_of(pool, "c")[1] == "q=" + std::to_string(rest));
-    CHECK(dropped(metrics, "quota") == 4.0);
+    for (int i = 0; i < 4; ++i)
+        seed_blob(pool, "small-" + std::to_string(i), "p", 2, 100 + i);
+    const std::vector<std::string> smalls{"small-3/p", "small-2/p", "small-1/p", "small-0/p"};
+    SECTION("rows: the newest 33 rows are one device's, the limit is 5") {
+        seed_rows(pool, "heavy", kBulkRows + 1, 9000);
+        InventoryQuery q;
+        q.limit = 5;
+        bool truncated = false;
+        auto plain = store.query(q, std::nullopt, &truncated);
+        REQUIRE(plain.has_value());
+        CHECK(agents_in(keys_of(*plain)) == std::set<std::string>{"heavy"});
+        CHECK(truncated);
+        const auto read = bulk_read(store, q);
+        CHECK(read.keys == smalls);
+        CHECK_FALSE(read.truncated);
+        CHECK_FALSE(read.info.row_limit_reached);
+        CHECK(read.info.candidate_rows == 4);
+        CHECK(read.info.excluded_agents == std::vector<std::string>{"heavy"});
+    }
+    SECTION("bytes: one device alone holds more than the 8 MiB budget, newest") {
+        for (int i = 0; i < 9; ++i)
+            seed_blob(pool, "heavy", "p-" + std::to_string(i), 1024 * 1024, 9000);
+        InventoryPageInfo info;
+        auto plain = store.query({}, std::nullopt, nullptr, &info);
+        REQUIRE(plain.has_value());
+        CHECK(info.byte_capped);
+        const auto read = bulk_read(store);
+        CHECK(read.keys == smalls);
+        CHECK_FALSE(read.truncated);
+        CHECK_FALSE(read.info.byte_capped);
+        CHECK(read.info.excluded_agent_count == 1);
+    }
+    SECTION("every device over it: an empty, complete read that still names them") {
+        inventory_reset(); // drop the four small devices
+        seed_rows(pool, "heavy", kBulkRows + 1, 9000);
+        const auto read = bulk_read(store);
+        CHECK(read.keys.empty());
+        CHECK_FALSE(read.truncated);
+        CHECK_FALSE(read.info.first_candidate.has_value());
+        CHECK(read.info.excluded_agents == std::vector<std::string>{"heavy"});
+        CHECK(read.info.excluded_agent_count == 1);
+    }
+    SECTION("several devices under it can still reach the byte cap") {
+        for (int i = 0; i < 9; ++i)
+            seed_blob(pool, "big-" + std::to_string(i), "p", 1000 * 1000, 9000);
+        const auto read = bulk_read(store);
+        CHECK(read.truncated);
+        CHECK(read.info.byte_capped);
+        CHECK(read.info.excluded_agent_count == 0);
+    }
 }
 
-TEST_CASE("InventoryStore quota: data already over a limit is kept; only a write that adds or "
-          "grows is refused",
-          "[pg][inventory][inventory_quota]") {
+TEST_CASE("InventoryStore bulk limit: it is measured over the rows the read matches",
+          "[pg][inventory][inventory_bulk_limit]") {
     INVENTORY_SHARED(store, pool);
-    yuzu::MetricsRegistry metrics;
-    store.set_metrics(&metrics);
-    seed_blob(pool, "a", "big-1", 800000, 1000);
-    seed_blob(pool, "a", "big-2", 800000, 1000);
-    for (int i = 0; i < 40; ++i)
-        seed_blob(pool, "a", "s-" + std::to_string(100 + i), 10, 1000);
-    const auto before = stored_of(pool, "a");
-    REQUIRE(before.size() == 42);
+    seed_rows(pool, "typed", kBulkRows, 100);
+    seed_blob(pool, "typed", "app_usage", 2 * 1024 * 1024, 100); // a typed row is never matched
+    seed_rows(pool, "heavy", kBulkRows + 1, 100);
 
-    store.upsert("a", "new-row", "{}", 2000);       // a new row: refused
-    store.upsert("a", "big-1", blob(800001), 2000); // growth: refused
-    CHECK(stored_of(pool, "a") == before);
-    CHECK(dropped(metrics, "quota") == 2.0);
+    auto read = bulk_read(store);
+    CHECK(agents_in(read.keys) == std::set<std::string>{"typed"});
+    CHECK(read.info.excluded_agents == std::vector<std::string>{"heavy"});
 
-    // A stale report stays `stale`, whatever its size.
-    store.upsert("a", "big-1", blob(900000), 500);
-    CHECK(stored_of(pool, "a") == before);
-    CHECK(dropped(metrics, "stale") == 1.0);
-    CHECK(dropped(metrics, "quota") == 2.0);
+    InventoryQuery named;
+    named.agent_id = "heavy";
+    read = bulk_read(store, named);
+    CHECK(read.keys.empty());
+    CHECK(read.info.excluded_agents == std::vector<std::string>{"heavy"});
 
-    store.upsert("a", "big-1", blob(800000), 2000); // same size: accepted
-    store.upsert("a", "big-2", blob(5), 2000);      // smaller: accepted
-    CHECK(dropped(metrics, "quota") == 2.0);
-    auto after = before;
-    after[1] = "big-2=5";
-    CHECK(stored_of(pool, "a") == after);
+    named.agent_id = "typed"; // another device's excess is not reported on a named read
+    read = bulk_read(store, named);
+    CHECK(read.keys.size() == static_cast<std::size_t>(kBulkRows));
+    CHECK(read.info.excluded_agents.empty());
+    CHECK(read.info.excluded_agent_count == 0);
+
+    InventoryQuery one_source;
+    one_source.plugin = "p-100";
+    read = bulk_read(store, one_source);
+    CHECK(agents_in(read.keys) == std::set<std::string>{"heavy", "typed"});
+    CHECK(read.info.excluded_agent_count == 0);
 }
 
-// The check must see rows committed while it waited for the lock. Under a database default of
-// REPEATABLE READ the lock SELECT would take the snapshot before the lock is granted.
-TEST_CASE("InventoryStore quota: the check reads rows committed while it waited for the lock, even "
-          "when the database defaults to REPEATABLE READ",
-          "[pg][inventory][inventory_quota]") {
-    YUZU_REQUIRE_PG_DB_TPL(db, inventory_tpl);
+TEST_CASE("InventoryStore bulk limit: the excluded list names only devices inside the scope",
+          "[pg][inventory][inventory_bulk_limit]") {
+    INVENTORY_SHARED(store, pool);
+    seed_rows(pool, "heavy-mine", kBulkRows + 1, 100);
+    seed_rows(pool, "heavy-other", kBulkRows + 1, 100);
+    seed_rows(pool, "small-mine", 1, 100);
+
+    auto read = bulk_read(store, {}, scope_of({"heavy-mine", "small-mine"}));
+    CHECK(agents_in(read.keys) == std::set<std::string>{"small-mine"});
+    CHECK(read.info.excluded_agents == std::vector<std::string>{"heavy-mine"});
+    CHECK(read.info.excluded_agent_count == 1);
+
+    read = bulk_read(store, {}, scope_of({"small-mine"}));
+    CHECK(read.info.excluded_agents.empty());
+    CHECK(read.info.excluded_agent_count == 0);
+
+    read = bulk_read(store, {}, InventoryAgentScope{std::vector<std::string>{}});
+    CHECK(read.keys.empty());
+    CHECK(read.info.excluded_agents.empty());
+    CHECK(read.info.excluded_agent_count == 0);
+
+    read = bulk_read(store);
+    CHECK(read.info.excluded_agents == std::vector<std::string>{"heavy-mine", "heavy-other"});
+}
+
+TEST_CASE("InventoryStore bulk limit: at most 100 devices are named, in byte order, with an exact "
+          "count",
+          "[pg][inventory][inventory_bulk_limit]") {
+    INVENTORY_SHARED(store, pool);
+    static_assert(yuzu::server::kMaxExcludedAgentsListed == 100);
     {
-        // Set before the pool connects: the default applies to new sessions of this clone only.
-        pg::PgConn admin{PQconnectdb(db.dsn().c_str())};
-        REQUIRE(PQstatus(admin.get()) == CONNECTION_OK);
-        pg::PgResult alter{PQexec(admin.get(),
-                                  "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET "
-                                  "default_transaction_isolation = ''repeatable read''', "
-                                  "current_database()); END $$")};
-        REQUIRE(alter.status() == PGRES_COMMAND_OK);
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto res = pg::exec_params(
+            lease.get(),
+            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, "
+            "collected_at) "
+            "SELECT a, 'p-' || g, '{}', 100 FROM generate_series(1, 33) AS g, "
+            "(SELECT 'm-' || lpad(n::text, 3, '0') AS a FROM generate_series(1, 101) AS n "
+            "UNION ALL SELECT 'B\"q' UNION ALL SELECT '_u') AS agents",
+            std::vector<std::string>{});
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
     }
-    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
-    InventoryStore store{pool};
-    REQUIRE(store.is_open());
-    yuzu::MetricsRegistry metrics;
-    store.set_metrics(&metrics);
-
-    auto holder = pool.acquire();
-    REQUIRE(holder);
-    auto run = [&holder](const char* sql, const std::vector<std::string>& params) {
-        return pg::exec_params(holder.get(), sql, params);
-    };
-    {
-        auto level = run("SHOW default_transaction_isolation", {});
-        REQUIRE(level.status() == PGRES_TUPLES_OK);
-        REQUIRE(std::string_view(PQgetvalue(level.get(), 0, 0)) == "repeatable read");
-    }
-
-    // The writer gives up after its bounded lock wait, so an attempt where this thread was too slow
-    // to commit inside it (counted query_error) proves nothing and is run again with a new agent.
-    bool conclusive = false;
-    for (int attempt = 0; attempt < 20 && !conclusive; ++attempt) {
-        const std::string agent = "a" + std::to_string(attempt);
-        for (std::int64_t i = 0; i < kRowLimit - 1; ++i)
-            seed_blob(pool, agent, "seed-" + std::to_string(100 + i), 2, 1000);
-        const auto errors_before = dropped(metrics, "query_error");
-        const auto quota_before = dropped(metrics, "quota");
-
-        REQUIRE(run("BEGIN ISOLATION LEVEL READ COMMITTED", {}).status() == PGRES_COMMAND_OK);
-        REQUIRE(run("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-                    {std::string(yuzu::server::kQuotaLockPrefix) + agent})
-                    .status() == PGRES_TUPLES_OK);
-        std::thread writer{[&store, &agent] { store.upsert(agent, "new", "{}", 2000); }};
-
-        // Proceed only once the writer is seen waiting on the lock.
-        bool waiting = false;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (!waiting && std::chrono::steady_clock::now() < deadline) {
-            auto res = run("SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid = l.database "
-                           "WHERE d.datname = current_database() AND l.locktype = 'advisory' "
-                           "AND NOT l.granted",
-                           {});
-            waiting = res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) > 0;
-        }
-        // Fill the last slot, then commit: the row is visible before the lock is released.
-        auto insert = run("INSERT INTO inventory_store.inventory_data "
-                          "(agent_id, plugin, data_json, collected_at) "
-                          "VALUES ($1, 'last', '{}', 1000)",
-                          {agent});
-        auto commit = run("COMMIT", {});
-        writer.join();
-        REQUIRE(insert.status() == PGRES_COMMAND_OK);
-        REQUIRE(commit.status() == PGRES_COMMAND_OK);
-
-        if (!waiting || dropped(metrics, "query_error") != errors_before)
-            continue;
-        conclusive = true;
-        CHECK(stored_of(pool, agent).size() == static_cast<std::size_t>(kRowLimit));
-        CHECK(dropped(metrics, "quota") == quota_before + 1.0);
-    }
-    CHECK(conclusive);
-}
-
-TEST_CASE("InventoryStore quota: concurrent writers for one agent cannot both pass the check",
-          "[pg][inventory][inventory_quota]") {
-    YUZU_REQUIRE_PG_DB_TPL(db, inventory_tpl);
-    PgPool pool{{.conninfo = db.dsn(), .size = 12}};
-    InventoryStore store{pool};
-    REQUIRE(store.is_open());
-    yuzu::MetricsRegistry metrics;
-    store.set_metrics(&metrics);
-
-    SECTION("a writer waits for the agent's lock and gives up after the bounded wait") {
-        auto holder = pool.acquire();
-        REQUIRE(holder);
-        auto begin = pg::exec_params(holder.get(), "BEGIN", std::vector<std::string>{});
-        REQUIRE(begin.status() == PGRES_COMMAND_OK);
-        auto lock = pg::exec_params(
-            holder.get(), "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-            std::vector<std::string>{std::string(yuzu::server::kQuotaLockPrefix) + "a"});
-        REQUIRE(lock.status() == PGRES_TUPLES_OK);
-
-        store.upsert("a", "p", "{}", 1000);
-        CHECK(stored_of(pool, "a").empty());
-        CHECK(dropped(metrics, "query_error") == 1.0);
-        store.upsert("b", "p", "{}", 1000); // another agent does not wait on it
-        CHECK(stored_of(pool, "b").size() == 1);
-
-        auto commit = pg::exec_params(holder.get(), "COMMIT", std::vector<std::string>{});
-        REQUIRE(commit.status() == PGRES_COMMAND_OK);
-        store.upsert("a", "p", "{}", 1000);
-        CHECK(stored_of(pool, "a").size() == 1);
-    }
-    SECTION("eight writers race for the last two sources") {
-        for (std::int64_t i = 0; i < kRowLimit - 2; ++i)
-            seed_blob(pool, "a", "seed-" + std::to_string(100 + i), 2, 1000);
-        std::vector<std::thread> writers;
-        for (int i = 0; i < 8; ++i)
-            writers.emplace_back(
-                [&store, i] { store.upsert("a", "new-" + std::to_string(i), "{}", 2000); });
-        for (auto& w : writers)
-            w.join();
-        const auto rows = static_cast<std::int64_t>(stored_of(pool, "a").size());
-        const auto contended =
-            dropped(metrics, "query_error") + dropped(metrics, "pool_acquire_timeout");
-        CHECK(rows <= kRowLimit);
-        CHECK(static_cast<double>(rows - (kRowLimit - 2)) + dropped(metrics, "quota") + contended ==
-              8.0);
-        CHECK((rows == kRowLimit || contended > 0.0));
-    }
+    const auto read = bulk_read(store);
+    CHECK(read.keys.empty());
+    CHECK(read.info.excluded_agent_count == 103);
+    const auto& ids = read.info.excluded_agents;
+    REQUIRE(ids.size() == 100);
+    CHECK(ids.front() == "B\"q");
+    CHECK(ids[1] == "_u");
+    CHECK(ids[2] == "m-001");
+    CHECK(ids.back() == "m-098");
+    CHECK(std::is_sorted(ids.begin(), ids.end()));
 }

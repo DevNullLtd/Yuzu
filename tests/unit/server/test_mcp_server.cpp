@@ -54178,20 +54178,8 @@ TEST_CASE("MCP inventory tools: get_agent_inventory defaults to a page of 1000, 
     REQUIRE(pool.valid());
     yuzu::server::InventoryStore inventory{pool};
     REQUIRE(inventory.is_open());
-    {
-        // 150 sources for one agent is over the ingest quota, as data stored before it can be, so
-        // the rows are written directly.
-        auto lease = pool.acquire();
-        REQUIRE(lease);
-        auto seeded = yuzu::server::pg::exec_params(
-            lease.get(),
-            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, "
-            "collected_at) "
-            "SELECT 'agent-many', 'src_' || (1000 + g), '{\"n\":1}', 1000 + g "
-            "FROM generate_series(0, 149) AS g",
-            std::vector<std::string>{});
-        REQUIRE(seeded.status() == PGRES_COMMAND_OK);
-    }
+    for (int i = 0; i < 150; ++i)
+        inventory.upsert("agent-many", "src_" + std::to_string(1000 + i), R"({"n":1})", 1000 + i);
     McpTestServer ts;
     ts.inventory_store_for_test = &inventory;
     ts.start();
@@ -54208,6 +54196,60 @@ TEST_CASE("MCP inventory tools: get_agent_inventory defaults to a page of 1000, 
     CHECK(mcp_inventory_text(mcp_inventory_call(
                               ts, "get_agent_inventory", {{"agent_id", "agent-many"}, {"limit", 7}}))["results"]
               .size() == 7);
+}
+
+// Kills: the MCP twin not asking the store for the per-device limit, not naming the left-out
+// devices, or not recording their number on the audit row.
+TEST_CASE("MCP create_result_set_from_inventory_query: a device over the per-device limit is left "
+          "out of the set and named",
+          "[pg][mcp][integration][inventory][result-sets][inventory_bulk_limit]") {
+    yuzu::test::ResultSetStorePg rs_bundle;
+    yuzu::server::InventoryStore inventory{rs_bundle.pool()};
+    REQUIRE(inventory.is_open());
+    McpTestServer ts;
+    ts.inventory_store_for_test = &inventory;
+    ts.result_set_store_for_test = rs_bundle.get();
+    ts.start();
+    const nlohmann::json args{
+        {"name", "limit-probe"},
+        {"conditions", nlohmann::json::array({{{"plugin", "custom"},
+                                               {"field", "field1"},
+                                               {"op", "=="},
+                                               {"value", "hit"}}})}};
+    inventory.upsert("agent-ok", "custom", R"({"field1":"hit"})", 100);
+    inventory.upsert("agent-heavy", "custom", R"({"field1":"hit"})", 100);
+
+    auto whole = mcp_inventory_call(ts, "create_result_set_from_inventory_query", args);
+    REQUIRE(whole.contains("result"));
+    auto payload = mcp_inventory_text(whole);
+    CHECK(payload["device_count"] == 2);
+    CHECK(payload["excluded_agents"] == nlohmann::json::array());
+    CHECK(payload["excluded_agent_count"] == 0);
+    // The result_set.create row; the mcp.<tool> row with the set id follows it.
+    CHECK(std::count(ts.audit_details.begin(), ts.audit_details.end(),
+                     "inventory_query excluded_agent_count=0") == 1);
+
+    for (int i = 0; i < 32; ++i)
+        inventory.upsert("agent-heavy", "extra_" + std::to_string(i), "{}", 100);
+    auto limited = mcp_inventory_call(ts, "create_result_set_from_inventory_query", args);
+    REQUIRE(limited.contains("result"));
+    payload = mcp_inventory_text(limited);
+    CHECK(payload["device_count"] == 1);
+    CHECK(payload["excluded_agents"] == nlohmann::json::array({"agent-heavy"}));
+    CHECK(payload["excluded_agent_count"] == 1);
+    CHECK(limited["result"]["structuredContent"] == payload);
+    // The result_set.create row; the mcp.<tool> row with the set id follows it.
+    CHECK(std::count(ts.audit_details.begin(), ts.audit_details.end(),
+                     "inventory_query excluded_agent_count=1") == 1);
+    std::string next_member;
+    const auto members =
+        rs_bundle.get()->members(payload["id"].get<std::string>(), "", 100, next_member);
+    CHECK(members == std::vector<std::string>{"agent-ok"});
+
+    // The paged tool still reads the device.
+    const auto page = mcp_inventory_text(mcp_inventory_call(
+        ts, "get_agent_inventory", {{"agent_id", "agent-heavy"}}));
+    CHECK(page["results"].size() == 33);
 }
 
 // UP-9 on the MCP twin of from-inventory-query: the tool materialises a TARGETING set, so a read cut
@@ -54265,10 +54307,11 @@ TEST_CASE("MCP create_result_set_from_inventory_query: a read cut at the row or 
     REQUIRE(refused["error"]["data"].contains("retry_after_ms"));
     CHECK(refused["error"]["data"]["retry_after_ms"].is_null());
 
-    // A byte cut: one row alone over the 8 MiB budget, newest of all, hides every other row.
+    // A byte cut: nine devices, each under the per-device limit, together over the 8 MiB budget.
     exec("TRUNCATE inventory_store.inventory_data", {});
     exec("INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, collected_at) "
-         "VALUES ('byte-agent', 'custom_large', repeat('x', 8388609), 9000000000)",
+         "SELECT 'byte-' || g, 'custom_large', repeat('x', 1000000), 9000000000 "
+         "FROM generate_series(1, 9) AS g",
          {});
     auto bytes = mcp_inventory_call(ts, "create_result_set_from_inventory_query", args);
     REQUIRE(bytes.contains("error"));

@@ -3585,14 +3585,12 @@ tests:
         exp_samples: []
 
   # ── YuzuInventoryReportEntriesRefused ────────────────────────────────────
-  # CASE - ONE quota refusal and ONE invalid_key refusal each fire (increase over a day, no
-  # hold), and still fire 23 hours later. RED if a `for:` is added past the first eval time, either
-  # reason drops from the matcher, or the window shrinks well below [1d].
+  # CASE - ONE invalid_key refusal fires (increase over a day, no hold), and still fires 23 hours
+  # later. RED if a `for:` is added past the first eval time, the reason drops from the matcher,
+  # or the window shrinks well below [1d].
   - interval: 1m
-    name: generic inventory refusal - a single refused entry fires, per reason
+    name: generic inventory refusal - a single refused entry fires
     input_series:
-      - series: 'yuzu_inventory_ingest_dropped_total{job="yuzu",instance="s1",reason="quota"}'
-        values: "0x10 1x1440"
       - series: 'yuzu_inventory_ingest_dropped_total{job="yuzu",instance="s1",reason="invalid_key"}'
         values: "0x10 1x1440"
     promql_expr_test:
@@ -3601,21 +3599,18 @@ tests:
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuInventoryReportEntriesRefused", alertstate="firing", severity="warning", reason="invalid_key"}'
             value: 1
-          - labels: 'ALERTS{alertname="YuzuInventoryReportEntriesRefused", alertstate="firing", severity="warning", reason="quota"}'
-            value: 1
       - expr: 'ALERTS{alertname="YuzuInventoryReportEntriesRefused", alertstate="firing"}'
         eval_time: 23h
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuInventoryReportEntriesRefused", alertstate="firing", severity="warning", reason="invalid_key"}'
             value: 1
-          - labels: 'ALERTS{alertname="YuzuInventoryReportEntriesRefused", alertstate="firing", severity="warning", reason="quota"}'
-            value: 1
 
-  # CASE - flat refusal series, and other reasons that do move, stay quiet.
+  # CASE - a flat refusal series, and other reasons that do move, stay quiet. RED if the matcher
+  # widens to every reason.
   - interval: 1m
-    name: generic inventory refusal - other drop reasons and flat series stay quiet
+    name: generic inventory refusal - other drop reasons and a flat series stay quiet
     input_series:
-      - series: 'yuzu_inventory_ingest_dropped_total{job="yuzu",instance="s1",reason="quota"}'
+      - series: 'yuzu_inventory_ingest_dropped_total{job="yuzu",instance="s1",reason="invalid_key"}'
         values: "0x70"
       - series: 'yuzu_inventory_ingest_dropped_total{job="yuzu",instance="s1",reason="query_error"}'
         values: "0+1x70"
@@ -3627,13 +3622,11 @@ tests:
         exp_samples: []
 
   # ── YuzuGenericInventoryPersistenceDropped ───────────────────────────────
-  # CASE - sustained quota, invalid_key and stale increments leave it quiet; sustained
-  # query_error fires it. RED if a refusal reason drops back into the rate matcher.
+  # CASE - sustained invalid_key and stale increments leave it quiet; sustained query_error fires
+  # it. RED if either excluded reason drops out of the rate matcher.
   - interval: 1m
     name: generic inventory persistence - refusals and stale stay quiet, query_error fires
     input_series:
-      - series: 'yuzu_inventory_ingest_dropped_total{job="yuzu",instance="s1",reason="quota"}'
-        values: "0+1x60"
       - series: 'yuzu_inventory_ingest_dropped_total{job="yuzu",instance="s1",reason="invalid_key"}'
         values: "0+1x60"
       - series: 'yuzu_inventory_ingest_dropped_total{job="yuzu",instance="s1",reason="stale"}'

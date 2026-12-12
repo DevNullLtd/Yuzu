@@ -7221,13 +7221,13 @@ groups:
         # Generic InventoryStore ingest is intentionally fail-soft. Alert on a
         # sustained rate, not a single event: transient pool pressure can
         # self-heal on a later changed/full report. reason="stale" is excluded
-        # because clock-step suppression is expected to self-clear; reason="quota"
-        # and reason="invalid_key" because they are refusals of an entry, not a
-        # persistence fault, and YuzuInventoryReportEntriesRefused covers them.
+        # because clock-step suppression is expected to self-clear; reason="invalid_key"
+        # because it is a refusal of an entry, not a persistence fault, and
+        # YuzuInventoryReportEntriesRefused covers it.
         # The reason dimension is pre-seeded, so absent() remains a scrape/config
         # signal.
         expr: |
-          sum(rate(yuzu_inventory_ingest_dropped_total{reason!~"stale|quota|invalid_key"}[15m])) by (reason) > 0
+          sum(rate(yuzu_inventory_ingest_dropped_total{reason!~"stale|invalid_key"}[15m])) by (reason) > 0
         for: 15m
         labels:
           severity: warning
@@ -7238,31 +7238,28 @@ groups:
             yuzu_pg_pool_* for saturation or connection failures and the server
             InventoryStore warnings. Firing reasons indicate unavailable storage,
             query failures or pool exhaustion. reason="stale" is excluded, and so
-            are reason="quota" and reason="invalid_key", which
-            YuzuInventoryReportEntriesRefused reports.
+            is reason="invalid_key", which YuzuInventoryReportEntriesRefused
+            reports.
           runbook_url: "https://docs.yuzu.io/runbooks/inventory-ingest"
       - alert: YuzuInventoryReportEntriesRefused
-        # A generic report entry the store REFUSES (per-agent quota, or a blank or over-bound
-        # key) is acknowledged, not stored and not retried until the entry changes or the weekly
-        # full report, so it is too sparse for the sustained rate above ever to see.
-        # increase over a day with NO hold (the YuzuCertInventoryReportsRejected shape): one
-        # refusal a day is enough. Both reason series are pre-seeded at 0.
+        # A generic report entry the store REFUSES (a blank or over-bound key) is acknowledged,
+        # not stored and not retried until the entry changes or the weekly full report, so it
+        # is too sparse for the sustained rate above ever to see. increase over a day with NO
+        # hold (the YuzuCertInventoryReportsRejected shape): one refusal a day is enough. The
+        # reason series is pre-seeded at 0.
         expr: |
-          sum by (reason) (increase(yuzu_inventory_ingest_dropped_total{reason=~"quota|invalid_key"}[1d])) > 0
+          sum by (reason) (increase(yuzu_inventory_ingest_dropped_total{reason="invalid_key"}[1d])) > 0
         labels:
           severity: warning
         annotations:
           summary: "Generic inventory report entries refused ({{ $labels.reason }})"
           description: >-
             The generic inventory store refused at least one report entry in the last
-            day; the row it would have replaced stays as it was. Find the agent from
-            the server log (InventoryStore: upsert refused / rejected) and the stored
-            totals in "Generic inventory quota" in the server administration guide.
-            reason="quota": have the agent report less, or remove sources it no longer
-            reports. reason="invalid_key": a blank source name or agent id, or a
-            source name over 128 bytes or an agent id over 256 bytes. The alert
-            clearing does not mean the cause is fixed: an entry re-sent only with the
-            weekly full report is still refused.
+            day; a row stored under that key by an earlier build stays as it was. The
+            key is a blank source name or agent id, a source name over 128 bytes or an
+            agent id over 256 bytes; find the agent in the server log (InventoryStore:
+            upsert rejected). The alert clearing does not mean the cause is fixed: an
+            entry re-sent only with the weekly full report is still refused.
           runbook_url: "https://docs.yuzu.io/runbooks/inventory-ingest"
       - alert: YuzuInventoryReadDegraded
         # An AUTHORITATIVE inventory read (query_software / get_agent_software)

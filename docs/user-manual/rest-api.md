@@ -9594,6 +9594,13 @@ parent set's members is a **503** `RESULT_SET_STORE_UNAVAILABLE` with `retry_aft
 `5000` too; a failed read of the parent set's ownership is a **503** without a hint. The
 refusals for a store that is not open, a truncated read, a depth-excluded record and an
 unparseable record are deterministic and carry no retry hint.
+A device whose generic records visible to this read are more than 32, or more than 1 MiB, is
+left out whole and is not judged (see "Generic inventory per-device read limit" in the server
+administration guide). The `201` body's `data` always carries `excluded_agents` (agent ids in
+byte order, at most 100, only devices the caller may read) and `excluded_agent_count` (exact),
+and the audit detail of the success row is `inventory_query excluded_agent_count=N`. The stored
+set does not record the exclusion.
+
 One behavior worth calling out here: when the underlying inventory read hits
 the server row cap or 8 MiB aggregate payload cap, the route returns **503**
 (the message starts with the stable token `INVENTORY_QUERY_TRUNCATED: row_cap` or
@@ -9846,9 +9853,18 @@ Each condition object:
   ],
   "truncated": false,
   "truncated_reason": null,
+  "excluded_agents": [],
+  "excluded_agent_count": 0,
   "meta": { "api_version": "v1" }
 }
 ```
+
+`excluded_agents` and `excluded_agent_count` are on every response. A device whose generic
+records visible to this read are more than 32, or more than 1 MiB (data, both ids and 8 bytes
+per record), is left out whole, before the read's own limits: it has no verdict in `data`, and
+its absence there is not "no match". `excluded_agents` holds at most 100 ids in byte order, only
+devices the caller may read; `excluded_agent_count` is exact. See "Generic inventory per-device
+read limit" in the server administration guide.
 
 `truncated` (bool) and `truncated_reason` (`"row_cap"`, `"byte_cap"` or `null`) are
 emitted at the **top level of the envelope** (alongside `data`) on every response.

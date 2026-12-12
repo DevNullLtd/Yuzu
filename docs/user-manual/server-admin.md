@@ -6380,89 +6380,47 @@ Every figure is a typed read of an existing source and keeps its own gate. A fig
 
 ---
 
-## Generic inventory quota
+## Generic inventory per-device read limit
 
-The generic inventory store (not the typed software, device, performance, usage, licence or
-certificate stores) holds at most 32 sources and 1 MiB per agent. A row counts its stored data,
-the agent id, the source name and 8 bytes. There is no flag to change the limits. A write that
-would add a 33rd source, or would leave the agent over 1 MiB while growing a row, is refused;
-nothing already stored is deleted, and the row a refused write would have replaced stays stored
-and served. A replacement of the same size or smaller is accepted. The limit bounds newly
-accepted data only (rows stored before it are kept), and one agent only: eight agents at the
-limit reach the 8 MiB read budget.
+Two reads cover the whole fleet in one pass: `POST /api/v1/inventory/evaluate` and
+`POST /api/v1/result-sets/from-inventory-query` (MCP
+`create_result_set_from_inventory_query`). In them, a device whose generic records visible to that read are more than 32, or more than 1 MiB (each record counting its data, both ids and 8 bytes, the same measure the 8 MiB read budget uses), is left out of the read whole, before the 5000-record and
+8 MiB limits of the read are applied. The limits are fixed; there is no server flag. They limit
+these reads only: the server stores any number of sources and bytes per device, nothing is
+refused or deleted, and the paged reads (`/api/v1/inventory/query`, `query_inventory`,
+`get_agent_inventory`) still return the device's rows. Several devices that are each under the
+limit can together still reach the 5000-record or 8 MiB limit of a read.
 
-A refused entry also changes what inventory queries see: `evaluate` and a result set created from an inventory query judge that device on the previously stored row, or as having no data from that source, and nothing in the answer says so.
+**Which device is left out.** Both answers carry `excluded_agents` (agent ids in byte order, at
+most 100) and `excluded_agent_count` (exact). The list holds only devices the caller may read.
+The successful `result_set.create` audit row carries `excluded_agent_count=N` in its detail, not
+the ids. A result set does not record the exclusion after it is created, so keep the create
+response if you need it later. An excluded device is not judged: it is absent from `evaluate`
+results and from the new set whether or not it would have matched.
 
-**Find the agent.** `yuzu_inventory_ingest_dropped_total{reason="quota"}` counts refusals, and
-the `YuzuInventoryReportEntriesRefused` alert fires on one. A write that waited more than 250 ms
-for the agent's quota lock is counted `query_error` instead. The server log carries
-`InventoryStore: upsert refused by the per-agent quota: agent=... plugin=...` at `WARN`, sampled
-across all agents, so one line does not mean one agent; every refusal is logged at `DEBUG`.
-
-Agent ids and source names come from agents and can hold quotes and semicolons. **Never paste one
-into SQL.** The queries below print each as hex, and the next step takes only the hex. The
-`_name` columns are for reading, with unprintable characters shown as `?`.
-
-The agents using the most bytes:
+**Why.** Page the device's records with `POST /api/v1/inventory/query` and
+`{"agent_id": "<id>"}`, following `next_cursor`: the number of records and their sizes show which
+limit it is over. Over the whole database, read-only:
 
 ```sql
-SELECT encode(convert_to(agent_id, 'UTF8'), 'hex') AS agent_hex,
-       left(regexp_replace(agent_id, '[^ -~]', '?', 'g'), 60) AS agent_name,
+SELECT left(regexp_replace(agent_id, '[^ -~]', '?', 'g'), 60) AS agent_name,
        COUNT(*) AS sources,
        SUM(octet_length(data_json) + octet_length(agent_id) + octet_length(plugin) + 8) AS bytes
 FROM inventory_store.inventory_data
 WHERE plugin NOT IN ('installed_software', 'app_perf', 'device_ci', 'software_licensing',
                      'app_usage', 'certificate_inventory')
 GROUP BY agent_id
+HAVING COUNT(*) > 32
+    OR SUM(octet_length(data_json) + octet_length(agent_id) + octet_length(plugin) + 8) > 1048576
 ORDER BY bytes DESC
-LIMIT 20;
+LIMIT 100;
 ```
 
-The agents with the most sources (an agent at 32 can hold very few bytes):
-
-```sql
-SELECT encode(convert_to(agent_id, 'UTF8'), 'hex') AS agent_hex,
-       left(regexp_replace(agent_id, '[^ -~]', '?', 'g'), 60) AS agent_name,
-       COUNT(*) AS sources,
-       SUM(octet_length(data_json) + octet_length(agent_id) + octet_length(plugin) + 8) AS bytes
-FROM inventory_store.inventory_data
-WHERE plugin NOT IN ('installed_software', 'app_perf', 'device_ci', 'software_licensing',
-                     'app_usage', 'certificate_inventory')
-GROUP BY agent_id
-ORDER BY sources DESC
-LIMIT 20;
-```
-
-A refused entry is not stored, so an agent can be refused while its stored totals are below the
-limits.
-
-**Clear by hand.** A source an agent no longer reports still counts against it, and deleting
-rows is how to free that room. Deleting does not stop the refusals if the agent still reports
-more than the limits allow. Stop the agent first, so it does not write the rows back while you
-work. List its rows, putting the `agent_hex` value between the quotes:
-
-```sql
-SELECT encode(convert_to(plugin, 'UTF8'), 'hex') AS source_hex,
-       left(regexp_replace(plugin, '[^ -~]', '?', 'g'), 60) AS source_name,
-       octet_length(data_json) AS bytes, to_timestamp(collected_at) AS collected
-FROM inventory_store.inventory_data
-WHERE agent_id = convert_from(decode('<agent_hex>', 'hex'), 'UTF8')
-ORDER BY bytes DESC;
-```
-
-Then delete one source at a time, with its `source_hex` value:
-
-```sql
-DELETE FROM inventory_store.inventory_data
-WHERE agent_id = convert_from(decode('<agent_hex>', 'hex'), 'UTF8')
-  AND plugin = convert_from(decode('<source_hex>', 'hex'), 'UTF8');
-```
-
-This SQL is unsupported and not audited, so record it in the change ticket.
-
-The server acknowledges a report whose entry it refused or whose row you later delete, so an
-agent using the built-in sync scheduler sends that source in full again only when its content
-changes, on a forced sync, or at its weekly full report.
+**Bringing a device back.** It is read again as soon as its stored records are within both
+limits. A source that reports less replaces its row, which can bring a device under 1 MiB. The
+server does not delete the row of a source a device stops reporting, so a device over 32 records
+stays excluded: only a device decommission (`DELETE /api/v1/sle/agents/{agent_id}`, which erases
+the device's rows in the other per-device stores too) removes them.
 
 ## Agent OTA pull bounds
 

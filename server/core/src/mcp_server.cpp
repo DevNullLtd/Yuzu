@@ -1787,14 +1787,19 @@ static const ToolDef kTools[] = {
      "changing them does not shorten it: past 5000 records or the 8 MiB payload cap the call is "
      "refused with a message starting `INVENTORY_QUERY_TRUNCATED: row_cap` or "
      "`INVENTORY_QUERY_TRUNCATED: byte_cap`, with no `retry_after_ms` (a retry will not change "
-     "it; create_result_set takes explicit device ids instead); exactly 5000 records is whole. "
+     "it; create_result_set takes explicit device ids instead); exactly 5000 records is whole. A "
+     "device whose generic records visible to the read are more than 32, or more than 1 MiB "
+     "(data, both ids and 8 bytes per record), is left out whole, before those caps, and is not "
+     "judged: the result always carries `excluded_agents` (at most 100, only devices the caller "
+     "may read) and `excluded_agent_count` (exact). "
      "A parent_id that is "
      "pending or failed is refused -32602 RESULT_SET_NOT_READY; the new set inherits the "
      "parent's agents_failed and agents_unanswered. REST v1 twin: "
      "POST /api/v1/result-sets/from-inventory-query.",
      R"j({"type":"object","properties":{"name":{"type":"string","maxLength":256},"combine":{"type":"string","enum":["all","any"],"default":"all"},"conditions":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string","maxLength":64},"field":{"type":"string","maxLength":128},"op":{"type":"string","maxLength":32},"value":{"type":"string","maxLength":512,"description":"Declared as a string because the in-house schema compiler (mcp_input_schema.cpp) supports a single type per node. The handler also accepts a JSON number for ==, !=, >, >=, <, <= (== and != then compare numerically) and a boolean for == and != only. Under > >= < <= a string that is a plain decimal number (e.g. \"4\", \"2e-7\") is compared exactly against a stored number or fully numeric string; a stored string that merely starts with a number (a dotted version, \"5 GB\") keeps the legacy leading-number read (use version_gte or version_lte for dotted versions) and any other stored value never matches, whereas a JSON number operand never matches a non-numeric stored string; == and != with a string stay an exact text compare. JSON integers are exact; every JSON float (a decimal point or exponent: 5.0, 1e3, 5.5) is -32602: send an integer, or send the decimal as a string under > >= < <= (at most 15 significant digits, a magnitude below 2^53, not subnormal, within the range of a double), where == and != stay a text compare; write a whole number as an integer up to 18446744073709551615, or as digits or an exponent form such as 1e16 (read exactly). Null, an array, an object, or a number/boolean under another op is -32602. maxLength bounds the string form."}}}},"parent_id":{"type":"string","maxLength":64,"description":"An owned result set whose CURRENT members narrow the candidate set"}},"required":["conditions"]})j",
      R"j({"type":"object","properties":{)j" YUZU_MCP_RESULT_SET_ROW_PROPS
-     R"j(},"required":[)j" YUZU_MCP_RESULT_SET_ROW_REQUIRED R"j(]})j"},
+     R"j(,"excluded_agents":{"type":"array","maxItems":100,"items":{"type":"string"},"description":"Devices left out of the inventory read for being over the per-device record or byte limit, in byte order, only devices the caller may read"},"excluded_agent_count":{"type":"integer","minimum":0,"description":"Exact number of devices left out for that reason"}},"required":[)j" YUZU_MCP_RESULT_SET_ROW_REQUIRED
+     R"j(,"excluded_agents","excluded_agent_count"]})j"},
 
     {"create_result_set_from_echo_query",
      "Create a result set by DISPATCHING a read-only Echo SQL query to the fleet. ASYNC: "
@@ -19749,6 +19754,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // One row MORE than the cap, so a read of exactly kEvalRowCap rows is
                 // materialised and only a read that really lost a row is refused.
                 iq.limit = inventory_read::kEvalRowCap + 1;
+                iq.exclude_oversize_agents = true;
                 InventoryPageInfo read_info;
                 // The gate's scope is pushed into the store: the cap applies after confinement.
                 auto records_raw = inventory_store->query(
@@ -19887,9 +19893,13 @@ McpServer::HandlerFn McpServer::build_handler(
                         ->counter("yuzu_result_sets_total",
                                   {{"source_kind", cr.source_kind}, {"result", "created"}})
                         .increment();
-                const bool audit_ok =
-                    audit_fn(req, "result_set.create", "success", "ResultSet", created->id, cr.source_kind);
+                const bool audit_ok = audit_fn(
+                    req, "result_set.create", "success", "ResultSet", created->id,
+                    cr.source_kind + " excluded_agent_count=" +
+                        std::to_string(read_info.excluded_agent_count));
                 nlohmann::json payload = result_set_json(*created);
+                payload["excluded_agents"] = read_info.excluded_agents;
+                payload["excluded_agent_count"] = read_info.excluded_agent_count;
                 if (!audit_ok)
                     payload["audit_persisted"] = false;
                 mcp_audit("success", created->id);
