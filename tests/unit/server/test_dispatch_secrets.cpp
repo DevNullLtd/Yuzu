@@ -20,6 +20,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "agent.pb.h"
 
@@ -238,6 +239,46 @@ TEST_CASE("[dispatch_secrets] a bad reference or a value holding NUL is not conf
     auto nul = finalize(kSecretRow, {{"secret_ref", "it_a"}}, op.fn());
     REQUIRE_FALSE(nul.has_value());
     CHECK(nul.error().reason == DispatchDenialReason::SecretNotConfigured);
+}
+
+TEST_CASE("[dispatch_secrets] secret_reference_refusal accepts and rejects exactly what "
+          "parse_plugin_key does",
+          "[server][dispatch_secrets]") {
+    const std::string too_long(129, 'a');
+    for (const std::string& value : std::vector<std::string>{
+             "it_a", "keystore.prod_1", "a-b", too_long, "Upper", "has space", "1lead", "../x",
+             "a..b", ".a", "a.", "Bad Key!"}) {
+        INFO(value);
+        const bool grammar_ok = plugin_config::parse_plugin_key("example", value).has_value();
+        const auto refusal = secret_reference_refusal(kSecretRow, {{"secret_ref", value}});
+        CHECK(refusal.has_value() == !grammar_ok);
+        if (refusal)
+            CHECK(refusal->reason == DispatchDenialReason::SecretNotConfigured);
+    }
+    // The pinned verdicts, so a grammar change that moves both sides together still shows here.
+    CHECK_FALSE(secret_reference_refusal(kSecretRow, {{"secret_ref", "it_a"}}).has_value());
+    CHECK(secret_reference_refusal(kSecretRow, {{"secret_ref", "Has Space"}}).has_value());
+    CHECK(secret_reference_refusal(kSecretRow, {{"secret_ref", too_long}}).has_value());
+    CHECK(secret_reference_refusal(kSecretRow, {{"secret_ref", "1lead"}}).has_value());
+}
+
+TEST_CASE("[dispatch_secrets] an absent or empty reference, or a row without secret_param, is no "
+          "refusal",
+          "[server][dispatch_secrets]") {
+    CHECK_FALSE(secret_reference_refusal(kSecretRow, {}).has_value());
+    CHECK_FALSE(secret_reference_refusal(kSecretRow, {{"secret_ref", ""}}).has_value());
+    // A row that declares no secret_param never reads the parameter, whatever it holds.
+    CHECK_FALSE(secret_reference_refusal(kPlainRow, {{"secret_ref", "Has Space!"}}).has_value());
+}
+
+TEST_CASE("[dispatch_secrets] attach_dispatch_secrets refuses through the same function and never "
+          "opens",
+          "[server][dispatch_secrets]") {
+    Opener op;
+    auto r = finalize(kSecretRow, {{"secret_ref", "Not A Key"}}, op.fn());
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().reason == DispatchDenialReason::SecretNotConfigured);
+    CHECK(op.calls == 0);
 }
 
 TEST_CASE("[dispatch_secrets] the value is nowhere but the secrets field", "[server][dispatch_secrets]") {

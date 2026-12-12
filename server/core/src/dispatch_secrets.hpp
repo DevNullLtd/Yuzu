@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -58,12 +59,37 @@ namespace dispatch_secrets_detail {
 }
 } // namespace dispatch_secrets_detail
 
+/// The ONE rule that decides whether the value typed into a row's secret-reference field is a
+/// well-formed reference. A surface calls it BEFORE its first write that can carry the parameter
+/// (an execution row, an approval ticket, an outbox occurrence, an audit detail, a stored
+/// schedule), so a literal typed into the field is refused and never stored. `attach_dispatch_secrets`
+/// calls the same function, so the pre-record check and the dispatch cannot drift.
+///
+///   * no `secret_param` on the row            -> no refusal; the parameter is never read;
+///   * parameter absent or empty                -> no refusal;
+///   * value not a valid key in `cap.plugin`    -> SecretNotConfigured.
+///
+/// The denial names the parameter's class only; no caller echoes the value.
+[[nodiscard]] inline std::optional<DispatchDenial>
+secret_reference_refusal(const CommandCapability& cap,
+                         const std::unordered_map<std::string, std::string>& parameters) {
+    if (cap.secret_param.empty())
+        return std::nullopt;
+    const auto ref = parameters.find(std::string(cap.secret_param));
+    if (ref == parameters.end() || ref->second.empty())
+        return std::nullopt;
+    if (!plugin_config::parse_plugin_key(cap.plugin, ref->second))
+        return dispatch_secrets_detail::denial(DispatchDenialReason::SecretNotConfigured);
+    return std::nullopt;
+}
+
 /// Attaches the secret `cap` and `parameters` name to `cmd`, or refuses.
 ///
 ///   * no `secret_param` on the row            -> nothing attached; the parameter is never read;
 ///   * parameter absent or empty                -> nothing attached, the action runs without one;
 ///   * row malformed, or no opener              -> SecretUnavailable (fail closed, never open);
-///   * reference not a valid key, not configured, or a value holding NUL -> SecretNotConfigured;
+///   * reference not a valid key (`secret_reference_refusal`), not configured, or a value holding
+///     NUL                                      -> SecretNotConfigured;
 ///   * opener failed or returned an empty value -> SecretUnavailable.
 ///
 /// The opener is called with `cap.plugin` (the catalogue spelling), never the caller's raw
@@ -84,9 +110,9 @@ attach_dispatch_secrets(const CommandCapability& cap,
     if (!secret_cap_well_formed(cap) || !open_secret)
         return std::unexpected(denial(DispatchDenialReason::SecretUnavailable));
 
+    if (const auto refused = secret_reference_refusal(cap, parameters))
+        return std::unexpected(*refused);
     const auto pk = plugin_config::parse_plugin_key(cap.plugin, ref->second);
-    if (!pk)
-        return std::unexpected(denial(DispatchDenialReason::SecretNotConfigured));
 
     auto opened = open_secret(pk->plugin, pk->key);
     if (!opened) {
