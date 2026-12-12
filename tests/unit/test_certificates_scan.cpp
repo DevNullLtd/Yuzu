@@ -3254,6 +3254,30 @@ TEST_CASE("scan passwords: a home below a machine root is read without the deliv
     CHECK_FALSE(any_row_has(scan_srv("/srv/app/k.p12", unread), "operator_password"));
 }
 
+TEST_CASE("scan classifier: the home of an account past the scanned limit is still a user directory with no password (#9756)",
+          "[certificates_scan][classifier][passwords]") {
+    // kMaxScanUsers + 2 accounts, each with its own home below /srv: the plan scans the first kMaxScanUsers homes, and the
+    // classifier knows every one
+    std::string passwd;
+    for (std::size_t i = 0; i < scan::kMaxScanUsers + 2; ++i)
+        passwd += "svc" + std::to_string(i) + ":x:" + std::to_string(2000 + i) + ":1::/srv/svc" + std::to_string(i) + ":/bin/sh\n";
+    const auto users = scan::local_user_homes(passwd);
+    REQUIRE(users.truncated);
+    REQUIRE(users.users.size() == scan::kMaxScanUsers);
+    const auto accounts = std::make_shared<const scan::Accounts>(scan::linux_accounts(passwd, users.users));
+    REQUIRE(accounts->complete);
+    const std::string past = "/srv/svc" + std::to_string(scan::kMaxScanUsers + 1); // not scanned, still an account's home
+    CHECK(scan::classify_dir(past, *accounts).cls == scan::DirClass::user);
+    CHECK_FALSE(scan::classify_dir(past, *accounts).password());
+    CHECK(scan::classify_dir("/srv/app", *accounts).password()); // the control: a directory that is nobody's home
+    // through a source: a sealed keystore in that home stays locked, and the sibling directory opens
+    const std::string sealed = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    const Slice home = scan_one_file({"/srv", 4}, "svc" + std::to_string(scan::kMaxScanUsers + 1) + "/k.p12", sealed, op::kPassword, accounts);
+    CHECK_FALSE(any_row_has(home, "operator_password"));
+    CHECK(has_coverage(coverage_of(home), "partial", "keystore_locked"));
+    CHECK(any_row_has(scan_one_file({"/srv", 4}, "app/k.p12", sealed, op::kPassword, accounts), "operator_password"));
+}
+
 TEST_CASE("scan passwords: a source built with no account list holds no password for any directory",
           "[certificates_scan][passwords][classifier]") {
     // the default of the secret seam is closed: with no accounts the delivered password reaches no directory, whatever it is
@@ -3289,6 +3313,7 @@ TEST_CASE("scan passwords: the password reaches a parser only for a directory th
         const cd::DirRule* rule = rule_of(dir);
         REQUIRE(rule != nullptr);
         CHECK_FALSE(rule->skip);
+        CHECK_FALSE(rule->admit); // the candidate set is the root's own
         CHECK(password_opens(rule));
     }
     for (const std::string_view dir : {"/srv/svc", "/srv/svc/deep", "/home/alice", "/home/alice/.mozilla/firefox", "/root", "/root/x"}) {
@@ -3296,6 +3321,7 @@ TEST_CASE("scan passwords: the password reaches a parser only for a directory th
         CHECK(scan::classify_dir(dir, *accounts).cls == scan::DirClass::user);
         const cd::DirRule* rule = rule_of(dir);
         CHECK((rule == nullptr || !rule->parse));       // the root's own parser: no password
+        CHECK((rule == nullptr || !rule->admit));       // and the root's own candidate set
         CHECK_FALSE(password_opens(rule));
     }
     for (const std::string_view dir : {"/home/alice/.ssh", "/home/alice/.gnupg/private-keys-v1.d", "/opt/app/.ssh", "/srv/svc/.ssh"}) {
@@ -3306,6 +3332,19 @@ TEST_CASE("scan passwords: the password reaches a parser only for a directory th
         // a dedicated key directory is the account's own root's; any other is read by file name, never with a password
         CHECK((rule->skip || rule->dir_owner));
         CHECK_FALSE(password_opens(rule));
+        if (rule->skip)
+            continue;
+        // the candidate set is the one the verdict's key directory names: the files of a .ssh or a .gnupg and no others
+        const auto key_rule = scan::classify_dir(dir, *accounts).key_rule;
+        REQUIRE(key_rule.has_value());
+        REQUIRE(rule->admit);
+        for (const char* name : {"known_hosts", "authorized_keys", "id_ed25519", "id_ed25519.pub", "pubring.kbx", "trustdb.gpg", "k.p12",
+                                 "k.pem", "config"}) {
+            INFO(name);
+            const cd::Admit expected = *key_rule == 0 ? yuzu::certificates_ssh_openpgp::ssh_user_dir_admit(name)
+                                                      : yuzu::certificates_ssh_openpgp::gnupg_dir_admit(name);
+            CHECK(rule->admit(name) == expected);
+        }
     }
 }
 

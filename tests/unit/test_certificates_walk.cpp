@@ -2448,15 +2448,39 @@ TEST_CASE("walk profile list: the drive plan and the scan plan judge every Profi
         in.program_files_x86 = "C:/Program Files (x86)";
         in.system_drive = "C:";
         in.windows = scan::WindowsFacts{drives, facts};
-        in.make_leg = [](std::vector<std::string>) { return cd::FileLeg{}; };
+        // a ProgramData holding a Profiles directory that holds `alice`: where a scan of the whole list goes and does not go
+        std::vector<std::string> listed;
+        in.make_leg = [&listed](std::vector<std::string>) {
+            cd::FileLeg leg;
+            leg.fs.list = [&listed](const std::string& dir, std::size_t) {
+                listed.push_back(dir);
+                cd::fsw::ListResult r;
+                cd::fsw::DirEntry e;
+                e.type = cd::fsw::DirEntry::Type::dir;
+                if (dir == "C:/ProgramData")
+                    e.name = "Profiles";
+                else if (dir == "C:/ProgramData/Profiles")
+                    e.name = "alice";
+                if (!e.name.empty())
+                    r.entries.push_back(std::move(e));
+                return r;
+            };
+            leg.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
+            leg.now = [] { return std::chrono::steady_clock::now(); };
+            leg.fs.now = leg.now;
+            return leg;
+        };
         std::optional<cd::SourceStatus> scanned;
         std::size_t roots = 0;
         for (const cd::Source& source : scan::scan_plan(in, nullptr)) {
             if (!source.id.starts_with("scan:C:"))
                 continue;
             ++roots;
-            if (!row.expect)
-                continue; // a whole list builds the real root sources: nothing is read here
+            if (!row.expect) { // a whole list builds the real root sources: the ProgramData one is read through the listing above
+                if (source.id == "scan:C:/ProgramData")
+                    (void)source.read("", 256, 1u << 20);
+                continue;
+            }
             const cd::Chunk chunk = source.read("", 256, 1u << 20);
             REQUIRE_FALSE(chunk.ok);
             const cd::SourceStatus got{chunk.failure.state, chunk.failure.reason};
@@ -2465,6 +2489,13 @@ TEST_CASE("walk profile list: the drive plan and the scan plan judge every Profi
             scanned = got;
         }
         CHECK(roots > 0);
+        // the profile directories the list names: the walk's user roots and the scan's walk of ProgramData agree
+        const bool whole = !row.expect.has_value();
+        CHECK(volumes.user_roots ==
+              (whole ? std::vector<std::string>{"/C:/ProgramData/Profiles/alice"} : std::vector<std::string>{}));
+        CHECK(cw::user_dir_pruned("C:/ProgramData/Profiles", "alice", volumes) == whole);
+        CHECK((std::ranges::find(listed, "C:/ProgramData/Profiles") != listed.end()) == whole);        // the scan reads the root
+        CHECK(std::ranges::find(listed, "C:/ProgramData/Profiles/alice") == listed.end());              // and never the profile
         CHECK(walked.has_value() == row.expect.has_value());
         CHECK(scanned.has_value() == row.expect.has_value());
         if (row.expect) {
