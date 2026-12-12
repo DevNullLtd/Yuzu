@@ -1116,24 +1116,33 @@ struct DirVerdict {
     [[nodiscard]] bool password() const noexcept { return cls == DirClass::machine; }
 };
 
-/// Whether `dir` is, or lies below, a user's home under the rule of `accounts.os`. Linux: below the home of any account the
-/// list names. macOS: the path rule (`/Users/<name>`, `/private/var/root`, the same below a volume). Windows: the
-/// `/<volume>/Users/<name>` label rule, or a profile directory the ProfileList names, wherever it is kept.
-[[nodiscard]] inline bool in_home(std::string_view dir, const Accounts& accounts) {
-    switch (accounts.os) {
-    case fsr::Os::linux_os:
-        for (std::size_t at = dir.find('/', 1); at != std::string_view::npos; at = dir.find('/', at + 1))
-            if (accounts.homes.contains(dir.substr(0, at)))
-                return true;
-        return accounts.homes.contains(dir);
-    case fsr::Os::macos:
-        return fsr::is_user_profile_path(dir, fsr::Os::macos) || fsr::is_user_profile_path(without_volume(dir), fsr::Os::macos);
+/// A path in a user profile directory of Windows or macOS (never Linux: a Linux home is read, so it is the accounts list that
+/// names one). macOS: the path rule (`/Users/<name>`, `/private/var/root`), applied to the path and to the path below its
+/// `/Volumes/<name>` volume, so a home on a mounted volume counts (`/Volumes/X/Users/alice`; the volume itself and
+/// `/Volumes/X/Users/Shared` do not). Windows: the walker's path `D:/Profiles/alice` is the label `/D:/Profiles/alice`, compared
+/// with the `/<volume>/Users/<name>` rule and with the profile directories the ProfileList named (`profile_roots`, as labels).
+/// The ONE rule behind the classifier's user class and the walk's user-directory prune.
+[[nodiscard]] inline bool in_user_profile(std::string_view dir, fsr::Os os, std::span<const std::string> profile_roots) {
+    switch (os) {
+    case fsr::Os::linux_os: return false;
+    case fsr::Os::macos: return fsr::is_user_profile_path(dir, os) || fsr::is_user_profile_path(without_volume(dir), os);
     case fsr::Os::windows: {
         const std::string label = "/" + std::string(dir);
-        return fsr::is_user_profile_path(label, fsr::Os::windows) || fsr::under_user_root(label, accounts.profile_roots);
+        return fsr::is_user_profile_path(label, os) || fsr::under_user_root(label, profile_roots);
     }
     }
     return false;
+}
+
+/// Whether `dir` is, or lies below, a user's home under the rule of `accounts.os`. Linux: below the home of any account the
+/// list names. macOS and Windows: in_user_profile.
+[[nodiscard]] inline bool in_home(std::string_view dir, const Accounts& accounts) {
+    if (accounts.os != fsr::Os::linux_os)
+        return in_user_profile(dir, accounts.os, accounts.profile_roots);
+    for (std::size_t at = dir.find('/', 1); at != std::string_view::npos; at = dir.find('/', at + 1))
+        if (accounts.homes.contains(dir.substr(0, at)))
+            return true;
+    return accounts.homes.contains(dir);
 }
 
 /// The one classifier. `dir` is absolute, in the walker's form. A user directory of Windows or macOS is never entered, so

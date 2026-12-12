@@ -138,16 +138,7 @@ struct WalkVolumes {
     std::optional<scan::WindowsFacts> windows;
 };
 
-/// A macOS path below a volume mounted at `/Volumes/<name>`, spelled as that volume spells it (its own root is `/`):
-/// `/Volumes/X/Users/jsmith` is `/Users/jsmith`. The path itself when it is not below such a volume, or is the volume's
-/// own root.
-[[nodiscard]] constexpr std::string_view without_volume(std::string_view path) noexcept {
-    constexpr std::string_view kVolumes = "/Volumes/";
-    if (!path.starts_with(kVolumes))
-        return path;
-    const std::size_t slash = path.find('/', kVolumes.size());
-    return slash == std::string_view::npos || slash == kVolumes.size() ? path : path.substr(slash);
-}
+using scan::without_volume;
 
 /// ADR-3010 D10a: a path in a user profile directory of Windows or macOS. Linux homes are read, so false there. On
 /// macOS the shared rule (`/Users/<name>`, `/private/var/root`) is applied to the path and to the path below its
@@ -156,15 +147,7 @@ struct WalkVolumes {
 /// walker's path `D:/Profiles/alice` is the label `/D:/Profiles/alice` (one helper builds it), compared with the
 /// `/<volume>/Users/<name>` rule and with the profile directories the profile list named (`user_roots`).
 [[nodiscard]] inline bool in_user_dir(std::string_view path, fsr::Os os, std::span<const std::string> user_roots) {
-    switch (os) {
-    case fsr::Os::linux_os: return false;
-    case fsr::Os::macos: return fsr::is_user_profile_path(path, os) || fsr::is_user_profile_path(without_volume(path), os);
-    case fsr::Os::windows: {
-        const std::string label = "/" + std::string(path);
-        return fsr::is_user_profile_path(label, os) || fsr::under_user_root(label, user_roots);
-    }
-    }
-    return false;
+    return scan::in_user_profile(path, os, user_roots); // the classifier's user rule: one rule for the scan and the walk
 }
 
 [[nodiscard]] inline bool in_user_dir(std::string_view path, const WalkVolumes& v) {
