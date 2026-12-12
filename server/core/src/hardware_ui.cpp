@@ -629,17 +629,16 @@ const std::string* json_str(const nlohmann::json& j, const char* key) {
 
 bool is_blank(std::string_view s) { return s.find_first_not_of(" \t\r\n") == std::string_view::npos; }
 
-// A `;` or `,` joined reason, one token per element.
+// A `;` joined reason, one token per element (the agent, the ingest path and the model all join
+// with `;`).
 std::vector<std::string> reason_tokens(const std::string& reason) {
     std::vector<std::string> out;
-    for (const auto part : std::views::split(std::string_view(reason), std::string_view(";"))) {
-        for (const auto tok : std::views::split(std::string_view(part), std::string_view(","))) {
-            std::string_view t(tok);
-            while (!t.empty() && std::isspace(static_cast<unsigned char>(t.front()))) t.remove_prefix(1);
-            while (!t.empty() && std::isspace(static_cast<unsigned char>(t.back()))) t.remove_suffix(1);
-            if (!t.empty())
-                out.emplace_back(t);
-        }
+    for (const auto part : std::views::split(std::string_view(reason), ';')) {
+        std::string_view t(part.begin(), part.end());
+        while (!t.empty() && std::isspace(static_cast<unsigned char>(t.front()))) t.remove_prefix(1);
+        while (!t.empty() && std::isspace(static_cast<unsigned char>(t.back()))) t.remove_suffix(1);
+        if (!t.empty())
+            out.emplace_back(t);
     }
     return out;
 }

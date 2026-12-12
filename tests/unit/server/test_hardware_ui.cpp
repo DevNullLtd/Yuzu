@@ -1145,16 +1145,18 @@ TEST_CASE("hardware overview: a record with no stored section says so", "[hardwa
     CHECK_FALSE(has(html, "data-hw-section"));
 }
 
-TEST_CASE("hardware overview: reason tokens are worded, split on ; and , and unknown ones kept verbatim",
+TEST_CASE("hardware overview: reason tokens are worded, split on ; and unknown ones kept verbatim",
           "[hardware][ui]") {
     const auto html = overview_of(sections_detail(
-        {ci_sec("cpu", "unavailable", "agent:rc=3;agent:truncated,odd:<x>"),
+        {ci_sec("cpu", "unavailable", "agent:rc=3;agent:truncated; odd:<x> "),
          ci_sec("dimm", "unavailable", "agent:plugin_not_loaded"),
          ci_sec("disk", "unavailable", "agent:rc=abc;agent:mount_points_redacted")}));
     const auto cpu = section_slice(html, "cpu");
     CHECK(has(cpu, "The agent's collector exited with code 3"));
     CHECK(has(cpu, "The collector's output exceeded the agent's capture limit"));
-    CHECK(has(cpu, "<code>odd:&lt;x&gt;</code>"));
+    CHECK(has(cpu, "<code>odd:&lt;x&gt;</code>")); // surrounding spaces are trimmed
+    CHECK(has(section_slice(overview_of(sections_detail({ci_sec("swap", "unavailable", "odd:a,b")})), "swap"),
+              "<code>odd:a,b</code>")); // a comma is part of a token
     CHECK(has(section_slice(html, "dimm"), "The hardware plugin is not loaded on the agent"));
     const auto disk = section_slice(html, "disk");
     CHECK(has(disk, "<code>agent:rc=abc</code>"));
