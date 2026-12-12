@@ -99,10 +99,12 @@ struct DeviceCiSectionDef {
 // test_device_inventory_store.cpp fails if a kind persists no digest.
 //
 // The last column is row_floor: the width measured from a captured sample for cpu, dimm (once
-// manufacturer, part and serial are filled), disk and volume. partition is measured on Windows
-// only (76 to 85 wire bytes, 2026-11-04) and ASSUMED for Linux and macOS; topology is ASSUMED
-// (no captures yet); swap has no capture either (its legs are planned only), so its floor is its
-// shortest possible row. Re-measure those three as their legs land.
+// manufacturer, part and serial are filled), disk and volume. The partition and topology floors
+// (95 and 110) are set above every width measured (partition: 76 to 85 wire bytes on Windows,
+// 2026-11-04, and about 59 on one macOS host; topology: about 84 on that host), so each floor is
+// the bound and not a macOS measurement; Linux partition rows are ASSUMED. The swap floor is its
+// shortest possible row (about 45 measured on that host). Re-measure these three as the other legs
+// land.
 inline constexpr DeviceCiSectionDef kDeviceCiSections[] = {
     {"chassis", nullptr, "", 0, 0, 0, 0},
     {"baseboard", nullptr, "", 0, 0, 0, 0},

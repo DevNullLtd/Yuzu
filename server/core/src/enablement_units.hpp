@@ -194,7 +194,8 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"discovery", "scan_subnet", kWin | kLin | kMac},
     {"disk_actions", "smart", kWin | kMac},
     {"disk_actions", "volumes", kWin | kMac},
-    // partitions/topology: planned on every leg (applicable); the leg PRs may move some to unsupported.
+    // partitions: Windows and macOS read it, Linux is planned. topology: macOS reads it, Linux and
+    // Windows are planned. Both are applicable on every OS.
     {"disk_actions", "partitions", kWin | kLin | kMac},
     {"disk_actions", "topology", kWin | kLin | kMac},
     {"disk_space", "free", kWin | kLin | kMac},
@@ -241,11 +242,11 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"hardware", "drivers", kWin | kLin},
     {"hardware", "drivers_inventory", kWin | kLin},
     {"hardware", "system", kWin | kLin | kMac},
-    // chassis/baseboard/swap/machine_id: applicable on every leg (read on Windows, planned on Linux/macOS).
-    {"hardware", "chassis", kWin | kLin | kMac},
-    {"hardware", "baseboard", kWin | kLin | kMac},
+    // swap: applicable on every leg. chassis/baseboard/machine_id: unsupported on macOS.
+    {"hardware", "chassis", kWin | kLin},
+    {"hardware", "baseboard", kWin | kLin},
     {"hardware", "swap", kWin | kLin | kMac},
-    {"hardware", "machine_id", kWin | kLin | kMac},
+    {"hardware", "machine_id", kWin | kLin},
     {"http_client", "download", kWin | kLin | kMac},
     {"http_client", "get", kWin | kLin | kMac},
     {"http_client", "head", kWin | kLin | kMac},
