@@ -2339,6 +2339,36 @@ TEST_CASE("MCP 2g: orientation says approvals are decided in the dashboard/REST,
     CHECK(blob.find("reject_request") != std::string::npos);
 }
 
+// #4654 C3: the read tools' descriptions state the read tier and owner admission; the old text
+// said the gate and the rows were the same for every Approval:Read holder.
+TEST_CASE("MCP 2g: list_pending_approvals and get_pending_approval_count descriptions state the "
+          "read tier and owner admission (#4654 C3)",
+          "[mcp][2g][approval]") {
+    McpTestServer ts;
+    ts.start();
+
+    auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
+    const auto tools = nlohmann::json::parse(res->body)["result"]["tools"];
+    int seen = 0;
+    for (const auto& t : tools) {
+        const auto name = t["name"].get<std::string>();
+        if (name != "list_pending_approvals" && name != "get_pending_approval_count")
+            continue;
+        ++seen;
+        const auto desc = t["description"].get<std::string>();
+        INFO(name);
+        CHECK(desc.find("Approval:Read admits") != std::string::npos);
+        CHECK(desc.find("owner admission") != std::string::npos);
+        CHECK(desc.find("service-scoped or engine credential") != std::string::npos);
+        CHECK(desc.find("Same gate (Approval:Read)") == std::string::npos);
+        if (name == "list_pending_approvals") {
+            CHECK(desc.find("target_count") != std::string::npos);
+            CHECK(desc.find("retry_after_ms 5000") != std::string::npos);
+        }
+    }
+    CHECK(seen == 2);
+}
+
 // R3-CA-2 / #6079: the approve_request/reject_request descriptions state that the REST route
 // (not the tool) requires an enrolled factor with a proof <= 300 s, and that the MFA reasons
 // belong to the REST route only. The machine-readable refusal token stays exact.

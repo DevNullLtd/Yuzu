@@ -1897,10 +1897,12 @@ static const ToolDef kTools[] = {
      "frozen request as a JSON object, null when there is no readable one), request_digest (SHA-256 of the "
      "exact stored bytes) and excluded_roots (principals barred from approving it); an unbound "
      "ticket carries none of the three, so on a full row their ABSENCE means 'binds no request', never "
-     "'an empty request was reviewed'. Same gate (Approval:Read) and the same rows at either tier; "
-     "the tier changes what a row shows, never which rows are listed. If the tier cannot be "
-     "decided (the permission store cannot be read) the call fails with a retryable internal "
-     "error and lists no rows. "
+     "'an empty request was reviewed'. Approval:Read admits the list, and the tier changes what a "
+     "row shows, never which rows are listed. A caller without Approval:Read is listed only the "
+     "tickets they submitted, in full (owner admission: an ordinary signed-in session, never a "
+     "service-scoped or engine credential; a submitted_by naming anyone else is refused). If the "
+     "tier or the owner admission cannot be decided (the permission store cannot be read) the "
+     "call fails with a retryable internal error (retry_after_ms 5000) and lists no rows. "
      "Gated on query_checked: a store/pool failure never "
      "presents as a false empty list -- retry_after_ms is a concrete hint on a transient "
      "failure, null on a permanent one that will NOT clear on retry. The underlying query is hard-capped at "
@@ -1912,10 +1914,13 @@ static const ToolDef kTools[] = {
 
     {"get_pending_approval_count", "Count pending approval requests (REST v1 twin: GET "
      "/api/v1/approvals/pending/count; also matches the legacy GET "
-     "/api/approvals/pending/count — #2146 A2-R4). Gated on pending_count_checked: a "
-     "store/pool failure never presents as a false zero count -- retry_after_ms is a "
-     "concrete hint on a transient failure, null on a permanent one that will NOT clear "
-     "on retry.",
+     "/api/approvals/pending/count — #2146 A2-R4). Approval:Read admits the fleet count "
+     "(pending_count_checked); a caller without it who has submitted tickets is answered their "
+     "own pending count, counted the same way (owner admission: an ordinary signed-in session, "
+     "never a service-scoped or engine credential). A store/pool failure, or a tier or "
+     "owner-admission check that cannot be decided, never presents as a false zero count -- "
+     "retry_after_ms is a concrete hint on a transient failure, null on a permanent one that "
+     "will NOT clear on retry.",
      R"({"type":"object","properties":{}})",
      R"j({"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]})j"},
 

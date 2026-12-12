@@ -49,9 +49,10 @@ struct ReducedBoundFacts {
 /// target_action - none of the callers have ever seen those.
 ///
 /// A BOUND ticket (#6062, ADR-1005: the dashboard's frozen-request display needs an
-/// API twin) additionally carries, under the SAME gate as the row itself (a bare
-/// Approval:Read on every surface; this builder widens WHAT a reader sees of a row, never
-/// WHO may read it):
+/// API twin) additionally carries, at the FULL read tier only (see READ TIER below; a
+/// reduced row keeps just the digest and the target count). WHO may read a row is decided
+/// by the callers, not by this builder: Approval:Read admits the list, and a caller without
+/// it reads only the tickets they submitted (owner admission, `approval_read_admission.hpp`):
 ///   request                    the frozen request as a JSON object; null when there is no
 ///                              readable one (see request_unreadable); the stored document
 ///                              parsed, not the stored bytes
