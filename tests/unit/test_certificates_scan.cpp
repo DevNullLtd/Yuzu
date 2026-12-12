@@ -1579,7 +1579,7 @@ TEST_CASE("scan classifier: a directory is machine, user or key by who can write
     CHECK(cls("/") == scan::DirClass::machine);                // an account whose home is `/` does not make the machine a home
     CHECK(cls("/home/alice") == scan::DirClass::user);
     CHECK(cls("/home/alice/.mozilla/firefox") == scan::DirClass::user);
-    CHECK(cls("/home/alicia") == scan::DirClass::machine);     // a component boundary, not a prefix
+    CHECK(cls("/home/alicia") == scan::DirClass::machine);     // a component boundary, not a prefix; personal-data-ok: synthetic test path
     CHECK(cls("/srv/svc") == scan::DirClass::user);            // a home below a machine root (#9756)
     CHECK(cls("/srv/svc/deep/nested") == scan::DirClass::user);
     CHECK(cls("/root") == scan::DirClass::user);
@@ -1615,7 +1615,7 @@ TEST_CASE("scan classifier: a directory is machine, user or key by who can write
 
 TEST_CASE("scan classifier: an account table that is not whole makes no directory machine",
           "[certificates_scan][classifier]") {
-    for (const std::string& bad : {std::string("short:x:1004\n"), std::string("nouid:x:abc:1000::/home/n:/bin/sh\n"),
+    for (const std::string& bad : {std::string("short:x:1004\n"), std::string("nouid:x:abc:1000::/home/n:/bin/sh\n"), // personal-data-ok: synthetic test path
                                    std::string("rel:x:1003:1003::home/rel:/bin/sh\n"),
                                    std::string("dbl:x:1007:1007::/home//dbl:/bin/sh\n")}) {
         INFO(bad);
@@ -3272,7 +3272,7 @@ TEST_CASE("scan passwords: the password reaches a parser only for a directory th
             return std::ranges::any_of(o.props, [](const auto& p) { return p.key == "ks.opened_with" && p.value == "operator_password"; });
         });
     };
-    for (const std::string_view dir : {"/opt/app", "/opt", "/srv/app", "/", "/etc/ssl/certs", "/home/alicia"}) {
+    for (const std::string_view dir : {"/opt/app", "/opt", "/srv/app", "/", "/etc/ssl/certs", "/home/alicia"}) { // personal-data-ok: synthetic test path
         INFO(dir);
         CHECK(scan::classify_dir(dir, *accounts).cls == scan::DirClass::machine);
         const cd::DirRule* rule = rule_of(dir);
