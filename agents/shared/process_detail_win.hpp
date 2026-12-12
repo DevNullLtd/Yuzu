@@ -156,7 +156,18 @@ struct WinHandleFacts {
     std::uint32_t wow64_err{0};
     std::uint16_t process_machine{0};
     std::uint16_t native_machine{0};
+    std::uint16_t machine_info{0}; ///< named by GetProcessInformation; 0 = not asked or no answer
 };
+
+/// What GetProcessInformation(ProcessMachineTypeInfo) writes: the documented 8-byte layout.
+struct WinProcessMachineInfo {
+    std::uint16_t process_machine{0};
+    std::uint16_t res0{0};
+    std::uint32_t attributes{0};
+};
+static_assert(sizeof(WinProcessMachineInfo) == 8);
+/// The SDK's ProcessMachineTypeInfo (the enumerator's position in PROCESS_INFORMATION_CLASS).
+inline constexpr int kProcessMachineTypeInfo = 9;
 
 inline constexpr std::uint16_t kMachineUnknown = 0, kMachineI386 = 0x014c, kMachineArmNt = 0x01c4,
                                kMachineAmd64 = 0x8664, kMachineArm64 = 0xAA64;
@@ -168,12 +179,17 @@ constexpr FieldCause win_cause(std::uint32_t err) {
 }
 
 /// IsWow64Process2 answers the process machine only for a WoW64 process. An x64 or x86 host runs
-/// every other process natively; an ARM64 host also runs x64 under emulation, so it is unknown.
-inline ProcArch windows_arch(std::uint16_t process_machine, std::uint16_t native_machine) {
+/// every other process natively, so the host's machine is the process's. On any other host (ARM64)
+/// a process that is not WoW64 is native or an emulated x64 one, and only `machine_info`, what
+/// GetProcessInformation(ProcessMachineTypeInfo) named, tells which; with no answer it is unknown.
+inline ProcArch windows_arch(std::uint16_t process_machine, std::uint16_t native_machine,
+                             std::uint16_t machine_info) {
     std::uint16_t machine = process_machine;
     if (machine == kMachineUnknown &&
         (native_machine == kMachineAmd64 || native_machine == kMachineI386))
         machine = native_machine;
+    else if (machine == kMachineUnknown)
+        machine = machine_info;
     switch (machine) {
     case kMachineI386:
         return ProcArch::x86;
@@ -266,7 +282,7 @@ inline void settle_windows_row(const SysProcRow& entry, const WinHandleFacts* fa
     if (facts->wow64_err != 0)
         row.arch = std::unexpected(failed(facts->wow64_err));
     else
-        row.arch = windows_arch(facts->process_machine, facts->native_machine);
+        row.arch = windows_arch(facts->process_machine, facts->native_machine, facts->machine_info);
 }
 
 /// The list over a walk: `facts` is called once for each row that has a create time. A malformed
