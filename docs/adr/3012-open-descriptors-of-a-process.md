@@ -85,7 +85,7 @@ link cannot redirect a read.
 | Gone before the read | `exited` (the pid directory is absent; for a named pid, where `/proc` shows every process, D4) | `exited` (rusage answers `ESRCH`) |
 | Zombie or exiting at the open | `exited`; `leader_exited` when other threads still run | `exited` (exit stamp set) |
 | Gone during the read | `changed_during_read`; `leader_exited` when other threads still run | `changed_during_read` |
-| Pid reused during the read | `changed_during_read` (start ticks differ) | `changed_during_read` (start stamps differ) |
+| Pid reused during the read | `changed_during_read` (the held pid directory never resolves to a recycled number: the closing read answers gone, or the start ticks differ) | `changed_during_read` (start stamps differ) |
 | One descriptor closed between the list and its describe | no row, counted in `vanished` | no row, counted in `vanished` |
 | No descriptor at all while the process holds memory | `changed_during_read` (the read of an exec by another thread) | not applicable |
 | The OS refused | `refused` | `refused` |
@@ -205,4 +205,5 @@ No grant is added on any OS.
 - A consumer treats a row set as meaningful only for the outcomes that keep rows, and reads
   `not_read`, `refused` and `endpoint_tables_complete` before it says anything about what is absent
   from a listing.
-- The Windows handle leg, its snapshot ceiling and its privilege-model row are a separate change.
+- The Windows handle leg, the ceiling on its handle snapshot and its privilege-model row are a
+  separate change.
