@@ -2203,7 +2203,7 @@ and levels the agent sends.
   swap, volumes, partitions and storage topology, each section with its own status.
   Volumes and partitions are read on Linux from the mount table and sysfs (partitions also on
   Windows), and storage topology on Linux from sysfs, where it reads `constrained` whenever it lists
-  a layer (macOS partitions and macOS and Windows topology report `<os>:planned`, meaning not read). The stored sections are served by
+  a layer or meets an LVM layer it cannot list (macOS partitions and macOS and Windows topology report `<os>:planned`, meaning not read). The stored sections are served by
   `GET /api/v1/hardware/{id}` and the MCP `get_hardware_ci` tool (they are not rendered in the
   dashboard Hardware pages yet).
   `blob_version` says which format an agent last sent. A device whose agent is still on

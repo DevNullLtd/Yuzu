@@ -24,14 +24,18 @@
  *   unresolved_device (volumes,       a mounted /dev source matches no block device: no row, and a
  *     partitions)                     partition's mount join is incomplete; CONSTRAINED.
  *   zfs_unlisted (volumes)            a zfs mount is present and is not listed; CONSTRAINED.
- *   uncaptured_layout (topology)      at least one row: no LVM, md or multipath layout has been
- *                                     captured on real hardware, so the leg is CONSTRAINED.
+ *   uncaptured_layout (topology)      at least one row, or an LVM layer that is not listed (a
+ *                                     device-mapper uuid `LVM-` that is not the plain two-uuid
+ *                                     form): no LVM, md or multipath layout has been captured on
+ *                                     real hardware, so the leg is CONSTRAINED, with no row too.
  * Each level also applies with zero rows: an action answers ok only when the snapshot carries no
  * read fault.
  *
  * NOT LISTED, by design: network mounts, pseudo filesystems (no block device), loop-backed image
- * mounts (name loop*), device-mapper targets other than LVM and multipath, zfs datasets, and a
- * physical volume with no active logical volume (sysfs has no volume-group object).
+ * mounts (name loop*) and the partitions of a loop device, device-mapper targets other than LVM and
+ * multipath, the internal layers of an LVM thin pool, snapshot or cache (their uuid carries a layer
+ * suffix; they constrain topology instead), zfs datasets, and a physical volume with no active
+ * logical volume (sysfs has no volume-group object).
  *
  *   volume|<volume>|<mount_points>|<device>|<fstype>|<total_bytes>|<detail>
  *   partition|<disk>|<partition>|<size_bytes>|<type>|<mount_points>|<detail>
@@ -429,11 +433,14 @@ split_lvm_name(std::string_view dm_name) {
         };
         std::map<std::string, Group> groups; // vg name -> group
         bool unresolved = false;
+        bool unlisted_layer = false;
         for (const BlockDev& d : s.devs) {
             const std::string_view uuid = impl::trim(d.dm_uuid.text);
             const std::string_view name = impl::trim(d.dm_name.text);
-            if (d.dm_uuid.read == Read::ok && uuid.substr(0, kLvm.size()) == kLvm &&
-                uuid.size() == kLvm.size() + 2 * kLvmUuid) {
+            const bool lvm = d.dm_uuid.read == Read::ok && uuid.substr(0, kLvm.size()) == kLvm;
+            if (lvm && uuid.size() != kLvm.size() + 2 * kLvmUuid) {
+                unlisted_layer = true; // an internal layer (thin pool, snapshot, cache): not listed
+            } else if (lvm) {
                 const std::string_view vg_uuid = uuid.substr(kLvm.size(), kLvmUuid);
                 const std::string_view lv_uuid = uuid.substr(kLvm.size() + kLvmUuid);
                 const auto names = d.dm_name.read == Read::ok ? impl::split_lvm_name(name)
@@ -464,7 +471,7 @@ split_lvm_name(std::string_view dm_name) {
         std::sort(rep.data_rows.begin(), rep.data_rows.end());
         if (unresolved)
             acc.add_failure(impl::token("topology", "unresolved_member"));
-        if (!rep.data_rows.empty())
+        if (!rep.data_rows.empty() || unlisted_layer)
             acc.add_failure(impl::token("topology", "uncaptured_layout"));
     }
     impl::conclude(rep, acc, "topology", unavailable);

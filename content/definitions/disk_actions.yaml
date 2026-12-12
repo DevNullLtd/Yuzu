@@ -358,10 +358,11 @@ metadata:
     Read on Linux from /sys/class/block (device-mapper uuid and name, md level and
     uuid, slaves) with no privilege: an LVM- uuid gives logical volume and volume
     group rows, an mpath- uuid a multipath row, an md device an md row. The leg is
-    constrained (linux:topology:uncaptured_layout) whenever it lists a layer,
-    because no LVM, md or multipath layout has been captured on real hardware;
-    other device-mapper targets, and a physical volume with no active logical
-    volume, are not listed. Not read yet on macOS or Windows: a dispatch there
+    constrained (linux:topology:uncaptured_layout) whenever it lists a layer or meets
+    an LVM layer it cannot list (the internal layers of a thin pool, snapshot or
+    cache), because no LVM, md or multipath layout has been captured on real
+    hardware; those layers, other device-mapper targets, and a physical volume
+    with no active logical volume, are not listed. Not read yet on macOS or Windows: a dispatch there
     answers one unsupported status row (macos:planned or windows:planned) until
     its leg lands; Windows has no source ruled yet and stays planned. It is
     dispatched by the daily device-record sync, so its status (including the

@@ -202,6 +202,35 @@ TEST_CASE("linux topology: LVM uuids give lvm_lv rows and one lvm_vg per group",
     CHECK(rep.data_rows[2] == "topology|lvm_vg|my-vg|" + vg + "|sda1,sda2|-");
 }
 
+TEST_CASE("linux topology: a thin pool lists the thin volume and not the pool layers",
+          "[disk_actions_linux]") {
+    ll::Snapshot s = plain();
+    const std::string vg = "VGVGVGVGVGVGVGVGVGVGVGVGVGVGVGVG";
+    const std::string pool = "POOLPOOLPOOLPOOLPOOLPOOLPOOLPOOL";
+    s.devs.push_back(dm("dm-0", "253:0", "4096", "vg-pool_tmeta", "LVM-" + vg + pool + "-tmeta", {"sda1"}));
+    s.devs.push_back(dm("dm-1", "253:1", "4096", "vg-pool_tdata", "LVM-" + vg + pool + "-tdata", {"sda2"}));
+    s.devs.push_back(dm("dm-2", "253:2", "4096", "vg-pool-tpool", "LVM-" + vg + pool + "-tpool", {"dm-0", "dm-1"}));
+    s.devs.push_back(dm("dm-3", "253:3", "4096", "vg-thin1", "LVM-" + vg + "THINTHINTHINTHINTHINTHINTHINTHIN", {"dm-2"}));
+    const auto rep = ll::build_topology(s);
+    REQUIRE(rep.data_rows.size() == 2);
+    CHECK(cols(rep.data_rows[0])[1] == "lvm_lv");
+    CHECK(cols(rep.data_rows[0])[2] == "thin1");
+    CHECK(cols(rep.data_rows[1])[1] == "lvm_vg");
+    CHECK(rep.level == dp::Level::Constrained);
+}
+
+TEST_CASE("linux topology: only suffixed LVM layers answer constrained with no row",
+          "[disk_actions_linux]") {
+    ll::Snapshot s = plain();
+    const std::string uuid = "LVM-VGVGVGVGVGVGVGVGVGVGVGVGVGVGVGVGLVLVLVLVLVLVLVLVLVLVLVLVLVLVLVL";
+    s.devs.push_back(dm("dm-0", "253:0", "4096", "vg-lv-real", uuid + "-real", {"sda1"}));
+    s.devs.push_back(dm("dm-1", "253:1", "4096", "vg-snap-cow", uuid + "-cow", {"sda2"}));
+    const auto rep = ll::build_topology(s);
+    CHECK(rep.data_rows.empty());
+    CHECK(rep.level == dp::Level::Constrained);
+    CHECK(rep.reason == "linux:topology:uncaptured_layout");
+}
+
 TEST_CASE("linux topology: an mpath uuid gives multipath with the WWID and path members",
           "[disk_actions_linux]") {
     ll::Snapshot s = plain();
