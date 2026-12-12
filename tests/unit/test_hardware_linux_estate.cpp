@@ -296,12 +296,17 @@ TEST_CASE("linux estate: type 17 rows skip unpopulated slots and clean the ident
     filler.data.serial = std::nullopt;
     filler.data.memory_type = 99;
     filler.data.speed_mts = std::nullopt;
-    t.memory_devices = {a, empty, filler};
+    auto blank = dimm(true, 4096, "DIMM_C1"); // firmware filler in all three identity columns
+    blank.data.manufacturer = "To Be Filled By O.E.M.";
+    blank.data.part_number = "Not Specified";
+    blank.data.serial = "N/A";
+    t.memory_devices = {a, empty, filler, blank};
     const auto rows = lx::dimm_rows_from_table(t);
     REQUIRE(rows);
-    REQUIRE(rows->size() == 2);
+    REQUIRE(rows->size() == 3);
     CHECK((*rows)[0] == "dimm|DIMM_A1|16384|DDR4|3200|Micron|MTA18ASF2G72PZ|0A1B2C3D");
     CHECK((*rows)[1] == "dimm|BANK\\|2|8192|unknown|0|-|Part\\|No|-"); // locator absent: bank locator
+    CHECK((*rows)[2] == "dimm|DIMM_C1|4096|DDR4|3200|-|-|-");
 }
 
 TEST_CASE("linux estate: dimm_rows_from_table refuses every incomplete table", "[hardware_linux_estate]") {
