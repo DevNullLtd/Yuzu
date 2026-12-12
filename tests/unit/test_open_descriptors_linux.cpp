@@ -179,7 +179,7 @@ TEST_CASE("linux descriptors: a name is kept byte for byte and never decides the
     CHECK(row_of(p, 4).kind == DescriptorKind::file);
     CHECK(row_of(p, 4).endpoint_state == EndpointState::none);
     CHECK(row_of(p, 5).link_state == LinkState::linked);
-    // A memfd is a file the filesystem no longer names; type bits no kind owns read as other.
+    // A memfd is a file with no name in any filesystem; type bits no kind owns read as other.
     FakeProc more;
     more.file(3, "/memfd:work (deleted)", 31, 0);
     more.object(4, "anon_inode:[eventpoll]", 0, 32);
