@@ -105,6 +105,13 @@
 /// resolved once per request through `deps.tier_fn` (a 503 when it is unwired or the RBAC read
 /// failed, and when the session cannot be resolved), and per row from the submitter match.
 ///
+/// OWNER ADMISSION (#4654 R8/R8a): a submitter without `Approval:Read` may read their own tickets.
+/// Both GET routes call `admit_approval_read` (approval_read_admission.hpp) instead of a bare
+/// `perm_fn(Approval, Read)`; in owner mode the list is filtered to the caller's own tickets in
+/// the query (a `submitted_by` naming anyone else is the standard 403), the count is the caller's
+/// own pending count, and the list's `approval.read` detail ends ` admission=owner`. Service-scoped
+/// and engine sessions never reach owner mode. The Approvals page fragments are not covered.
+///
 /// AUDIT: GET /api/approvals writes one `approval.read` row on success (detail
 /// `surface=legacy_list count=N full=F reduced=R`, matching GET /api/v1/approvals); GET .../pending/count
 /// writes none (the nav badge polls it every 30 s per open tab). No 400 or 503 on either GET
@@ -138,6 +145,7 @@
 
 #include "mfa_factor_state.hpp" // ApproverMfaOutcome
 #include "mfa_step_up.hpp"      // StepUpFn
+#include "approval_read_admission.hpp" // ApprovalReadProbeFn (#4654 R8)
 #include "approval_read_tier.hpp" // ApprovalTierFn (#4654)
 
 #include <yuzu/server/auth.hpp>
@@ -237,6 +245,11 @@ struct Deps {
     /// is NOT permissive and NOT restrictive: the list answers 503 (an unwired tier is an
     /// outage, never a silent full or reduced answer).
     ApprovalTierFn tier_fn;
+    /// The non-auditing `Approval:Read` answer for OWNER ADMISSION on both GET routes (#4654
+    /// R8/R8a, `approval_read_admission.hpp`). Wired in server.cpp next to `tier_fn`. An EMPTY
+    /// closure turns owner admission OFF (the routes behave as before it existed): it never
+    /// admits anyone.
+    ApprovalReadProbeFn read_probe_fn;
     /// `ServerImpl::approval_manager_`. Null -> every route degrades per the
     /// STORE-UNAVAILABLE behaviour documented above (this file's header).
     ApprovalManager* approval_manager{nullptr};

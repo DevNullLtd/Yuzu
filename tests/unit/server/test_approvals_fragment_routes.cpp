@@ -945,7 +945,9 @@ TEST_CASE("approvals_fragment_routes: wiring -- server.cpp still calls "
     CHECK(src.find(".probe_perm_fn =") != std::string::npos);
     CHECK(src.find("wf_deps.probe_perm_fn = ") != std::string::npos);
     // The read tier (#4654) is the ONE shared closure, never a second probe lambda: the fragment's
-    // Deps names `approval_tier_fn`, and the probe is called from one place in server.cpp.
+    // Deps names `approval_tier_fn`, and the tier probe (Approval:Approve) is called from one place
+    // in server.cpp. The only other caller is the owner-admission closure (Approval:Read, R8),
+    // which the fragments do not use (they stay on their own gate).
     const auto reg = src.find("register_approvals_fragment_routes(");
     REQUIRE(reg != std::string::npos);
     const auto block_end = src.find("instruction_store = instruction_store_.get()", reg);
@@ -956,7 +958,14 @@ TEST_CASE("approvals_fragment_routes: wiring -- server.cpp still calls "
     for (auto at = src.find("probe_permission_for_read_tier("); at != std::string::npos;
          at = src.find("probe_permission_for_read_tier(", at + 1))
         ++probes;
-    CHECK(probes == 1);
+    CHECK(probes == 2); // the tier closure and the owner-admission closure, nothing else
+    std::size_t approve_probes = 0;
+    for (auto at = src.find("probe_permission_for_read_tier(req, \"Approval\", \"Approve\")");
+         at != std::string::npos;
+         at = src.find("probe_permission_for_read_tier(req, \"Approval\", \"Approve\")", at + 1))
+        ++approve_probes;
+    CHECK(approve_probes == 1);
+    CHECK(src.substr(reg, block_end - reg).find("approval_read_probe_fn") == std::string::npos);
 }
 
 // ── Bound tickets (#6062) ────────────────────────────────────────────────

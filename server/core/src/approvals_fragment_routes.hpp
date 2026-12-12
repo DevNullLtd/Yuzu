@@ -49,7 +49,7 @@
 /// controls (the reader cannot see what would be decided). The tier is NOT `can_decide`: that
 /// stays the render hint for the buttons.
 ///
-/// AUDIT: preserved verbatim — this route is a pure read, never audited. The tier probe writes
+/// AUDIT: preserved verbatim: this route is a pure read, never audited. The tier probe writes
 /// no row either (owner ruling R7: the fragments write no read row).
 ///
 /// STORE-UNAVAILABLE (preserved verbatim): a null `deps.approval_manager`

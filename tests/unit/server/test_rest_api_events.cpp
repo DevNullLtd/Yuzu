@@ -1387,6 +1387,14 @@ struct RestApprovalsHarness {
     std::optional<TierAuthority> tier_answer{TierAuthority::kApproveAllowed};
     std::string session_username{"tester"};
     int tier_calls{0};
+    // Owner admission (#4654 R8): the non-auditing Approval:Read answer (nullopt is never
+    // returned: leave the closure unwired with wire_probe=false), the session's token scope and
+    // principal kind, and every pair the route's own gate was asked about.
+    ApprovalReadProbe probe_answer{ApprovalReadProbe::kAllowed};
+    std::string session_scope_service;
+    std::string session_principal_kind;
+    int probe_calls{0};
+    int gate_read_calls{0};
     yuzu::MetricsRegistry metrics;
     RestApiV1 api;
     // compliance-officer governance finding (#2146 A2-R4): captures each
@@ -1396,7 +1404,8 @@ struct RestApprovalsHarness {
     // test silently.
     std::vector<std::tuple<std::string, std::string, std::string>> audit_calls;
 
-    explicit RestApprovalsHarness(bool with_manager = true, bool wire_tier = true) {
+    explicit RestApprovalsHarness(bool with_manager = true, bool wire_tier = true,
+                                  bool wire_probe = true) {
         if (with_manager)
             approvals_bundle.emplace();
         ApprovalManager* approvals = with_manager ? approvals_bundle->get() : nullptr;
@@ -1410,10 +1419,14 @@ struct RestApprovalsHarness {
             auth::Session s;
             s.username = session_username;
             s.role = auth::Role::admin;
+            s.token_scope_service = session_scope_service;
+            s.principal_kind = session_principal_kind;
             return s;
         };
-        auto perm_fn = [this](const httplib::Request&, httplib::Response& res, const std::string&,
-                              const std::string&) -> bool {
+        auto perm_fn = [this](const httplib::Request&, httplib::Response& res,
+                              const std::string& type, const std::string& op) -> bool {
+            if (type == "Approval" && op == "Read")
+                ++gate_read_calls;
             if (!perm_grant) {
                 res.status = 403;
                 res.set_content(R"({"error":"forbidden"})", "application/json");
@@ -1431,6 +1444,12 @@ struct RestApprovalsHarness {
             api.set_approval_tier_fn([this](const httplib::Request&) {
                 ++tier_calls;
                 return tier_answer;
+            });
+        }
+        if (wire_probe) {
+            api.set_approval_read_probe_fn([this](const httplib::Request&) {
+                ++probe_calls;
+                return probe_answer;
             });
         }
         api.register_routes(sink, auth_fn, perm_fn, audit_fn,
@@ -2254,4 +2273,241 @@ TEST_CASE("read tier: GET /api/v1/approvals reduces an unbound file-search job s
         CHECK(res->body.find(secret) == std::string::npos);
     REQUIRE(h.audit_calls.size() == 1);
     CHECK(std::get<2>(h.audit_calls[0]) == "surface=list count=2 full=0 reduced=2");
+}
+
+// ── Owner admission on the v1 approval reads (#4654 R8/R8a) ─────────────────────────────────
+//
+// A caller the Approval:Read probe definitively refused (a submitter whose grant is gone, or who
+// never had one) reads only their OWN tickets. The harness's gate (`perm_grant = false`) models the
+// route's own refusal; `probe_answer` models the non-auditing probe.
+
+namespace {
+
+/// A caller with no Approval:Read: the probe says denied and the route's own gate refuses.
+void as_owner_mode_caller(RestApprovalsHarness& h, const std::string& username) {
+    h.session_username = username;
+    h.perm_grant = false;
+    h.probe_answer = ApprovalReadProbe::kDenied;
+    h.tier_answer = TierAuthority::kApproveDenied;
+}
+
+std::string submit_plain(RestApprovalsHarness& h, const std::string& submitter) {
+    auto id = h->submit("def-owner", submitter, "tag:prod", "", ApprovalOrigin::kInstruction);
+    REQUIRE(id.has_value());
+    return *id;
+}
+
+bool wrote_read_row(const RestApprovalsHarness& h) {
+    return std::any_of(h.audit_calls.begin(), h.audit_calls.end(),
+                       [](const auto& c) { return std::get<0>(c) == "approval.read"; });
+}
+
+} // namespace
+
+TEST_CASE("owner admission: GET /api/v1/approvals/{id} serves a submitter their own ticket in full "
+          "and audits admission=owner",
+          "[pg][events][approvals][owner_admission]") {
+    RestApprovalsHarness h;
+    as_owner_mode_caller(h, "carol");
+    const auto id = mint_populated_bound_ticket(*h.approvals_bundle->get(), "carol");
+
+    auto res = h.sink.Get("/api/v1/approvals/" + id);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto row = nlohmann::json::parse(res->body)["data"];
+    CHECK(row["id"] == id);
+    CHECK(row.contains("request"));
+    CHECK(row.contains("scope_expression"));
+    CHECK_FALSE(row.contains("redacted"));
+    REQUIRE(h.audit_calls.size() == 1);
+    CHECK(std::get<0>(h.audit_calls[0]) == "approval.read");
+    CHECK(std::get<2>(h.audit_calls[0]) == "status=rejected tier=full admission=owner");
+    CHECK(h.probe_calls == 1);
+    CHECK(h.tier_calls == 0); // the tier probe is not consulted in owner mode
+    CHECK(h.gate_read_calls == 0); // an owner-admitted read never runs the refusing gate
+}
+
+TEST_CASE("owner admission: another caller's ticket and a nonexistent id both answer the gate's 403",
+          "[pg][events][approvals][owner_admission]") {
+    RestApprovalsHarness h;
+    as_owner_mode_caller(h, "carol");
+    const auto theirs = submit_plain(h, "dave");
+
+    for (const std::string id : {theirs, std::string("0123456789abcdef0123456789abcdef")}) {
+        h.gate_read_calls = 0;
+        auto res = h.sink.Get("/api/v1/approvals/" + id);
+        REQUIRE(res);
+        INFO("id " << id);
+        CHECK(res->status == 403); // never 404, never 200
+        CHECK(h.gate_read_calls == 1); // the standard refusal ran, so the standard denial row is written
+        CHECK(res->body.find("dave") == std::string::npos);
+        CHECK(res->body.find("tag:prod") == std::string::npos);
+    }
+    CHECK_FALSE(wrote_read_row(h));
+}
+
+TEST_CASE("owner admission: GET /api/v1/approvals answers exactly the caller's own tickets, "
+          "filtered in the query, never another's",
+          "[pg][events][approvals][owner_admission]") {
+    RestApprovalsHarness h;
+    as_owner_mode_caller(h, "carol");
+    // carol's tickets are the OLDEST: a post-filter over the newest 100 rows would lose them.
+    const auto mine1 = submit_plain(h, "carol");
+    const auto mine2 = submit_plain(h, "carol");
+    for (int i = 0; i < 101; ++i)
+        submit_plain(h, "dave");
+
+    auto res = h.sink.Get("/api/v1/approvals?status=pending");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto j = nlohmann::json::parse(res->body);
+    REQUIRE(j["data"].size() == 2);
+    for (const auto& row : j["data"]) {
+        CHECK(row["submitted_by"] == "carol");
+        CHECK(row.contains("scope_expression")); // full: all of them are the caller's own
+        CHECK_FALSE(row.contains("redacted"));
+    }
+    CHECK(j["pagination"]["total"] == 2);
+    CHECK_FALSE(j["pagination"].contains("result_truncated_by_cap"));
+    CHECK(res->body.find(mine1) != std::string::npos);
+    CHECK(res->body.find(mine2) != std::string::npos);
+    CHECK(res->body.find("dave") == std::string::npos);
+    REQUIRE(h.audit_calls.size() == 1);
+    CHECK(std::get<2>(h.audit_calls[0]) == "surface=list count=2 full=2 reduced=0 admission=owner");
+    CHECK(h.tier_calls == 0);
+}
+
+TEST_CASE("owner admission: a submitted_by filter naming anyone else is the gate's 403; naming "
+          "oneself is served",
+          "[pg][events][approvals][owner_admission]") {
+    RestApprovalsHarness h;
+    as_owner_mode_caller(h, "carol");
+    submit_plain(h, "carol");
+    submit_plain(h, "dave");
+
+    h.gate_read_calls = 0;
+    auto other = h.sink.Get("/api/v1/approvals?submitted_by=dave");
+    REQUIRE(other);
+    CHECK(other->status == 403);
+    CHECK(h.gate_read_calls == 1);
+    CHECK(other->body.find("dave") == std::string::npos);
+    CHECK_FALSE(wrote_read_row(h));
+
+    auto self = h.sink.Get("/api/v1/approvals?submitted_by=carol");
+    REQUIRE(self);
+    REQUIRE(self->status == 200);
+    CHECK(nlohmann::json::parse(self->body)["data"].size() == 1);
+}
+
+TEST_CASE("owner admission: GET /api/v1/approvals/pending/count is the caller's OWN pending count",
+          "[pg][events][approvals][owner_admission]") {
+    RestApprovalsHarness h;
+    as_owner_mode_caller(h, "carol");
+    submit_plain(h, "carol");
+    submit_plain(h, "carol");
+    const auto decided = submit_plain(h, "carol");
+    REQUIRE(h->approve(decided, "reviewer9", "ok").has_value());
+    for (int i = 0; i < 3; ++i)
+        submit_plain(h, "dave");
+
+    auto res = h.sink.Get("/api/v1/approvals/pending/count");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    CHECK(nlohmann::json::parse(res->body)["data"]["count"] == 2);
+    REQUIRE(h.audit_calls.size() == 1);
+    CHECK(std::get<2>(h.audit_calls[0]) == "surface=count count=2 admission=owner");
+}
+
+TEST_CASE("owner admission: a service-scoped or engine session is refused on every v1 approval "
+          "read, and the probe is never asked",
+          "[pg][events][approvals][owner_admission]") {
+    for (const bool engine : {false, true}) {
+        RestApprovalsHarness h;
+        as_owner_mode_caller(h, "carol"); // the minting account owns this ticket
+        if (engine)
+            h.session_principal_kind = "engine";
+        else
+            h.session_scope_service = "billing";
+        const auto mine = submit_plain(h, "carol");
+        INFO((engine ? "engine session" : "service-scoped session"));
+        for (const std::string path :
+             {"/api/v1/approvals/" + mine, std::string("/api/v1/approvals"),
+              std::string("/api/v1/approvals/pending/count")}) {
+            INFO(path);
+            h.gate_read_calls = 0;
+            auto res = h.sink.Get(path);
+            REQUIRE(res);
+            CHECK(res->status == 403);
+            CHECK(h.gate_read_calls == 1);
+            CHECK(res->body.find(mine) == std::string::npos);
+        }
+        CHECK(h.probe_calls == 0);
+        CHECK(h.audit_calls.empty());
+    }
+}
+
+TEST_CASE("owner admission: an unreadable RBAC store is a 503 with no rows and no owner admission",
+          "[pg][events][approvals][owner_admission]") {
+    RestApprovalsHarness h;
+    as_owner_mode_caller(h, "carol");
+    h.probe_answer = ApprovalReadProbe::kUnavailable;
+    const auto mine = submit_plain(h, "carol");
+    for (const std::string path : {"/api/v1/approvals/" + mine, std::string("/api/v1/approvals"),
+                                   std::string("/api/v1/approvals/pending/count")}) {
+        INFO(path);
+        auto res = h.sink.Get(path);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(res->body.find(mine) == std::string::npos);
+    }
+    CHECK(h.audit_calls.empty());
+    CHECK(h.gate_read_calls == 0);
+}
+
+TEST_CASE("owner admission: an empty username is never an owner, and an unwired probe leaves the "
+          "routes as they were",
+          "[pg][events][approvals][owner_admission]") {
+    SECTION("empty username") {
+        RestApprovalsHarness h;
+        as_owner_mode_caller(h, "");
+        const auto id = submit_plain(h, "someone");
+        for (const std::string path : {"/api/v1/approvals/" + id, std::string("/api/v1/approvals")}) {
+            auto res = h.sink.Get(path);
+            REQUIRE(res);
+            CHECK(res->status == 403);
+        }
+        CHECK(h.audit_calls.empty());
+    }
+    SECTION("unwired probe") {
+        RestApprovalsHarness h(/*with_manager=*/true, /*wire_tier=*/true, /*wire_probe=*/false);
+        as_owner_mode_caller(h, "carol");
+        const auto mine = submit_plain(h, "carol");
+        for (const std::string path : {"/api/v1/approvals/" + mine, std::string("/api/v1/approvals"),
+                                       std::string("/api/v1/approvals/pending/count")}) {
+            auto res = h.sink.Get(path);
+            REQUIRE(res);
+            CHECK(res->status == 403);
+        }
+        CHECK(h.audit_calls.empty());
+    }
+}
+
+TEST_CASE("owner admission: a caller WITH Approval:Read is served exactly as before, through the "
+          "gate, with no owner marker",
+          "[pg][events][approvals][owner_admission]") {
+    RestApprovalsHarness h; // gate grants; probe says allowed
+    h.session_username = "carol";
+    submit_plain(h, "carol");
+    submit_plain(h, "dave");
+
+    auto list = h.sink.Get("/api/v1/approvals");
+    REQUIRE(list);
+    REQUIRE(list->status == 200);
+    CHECK(nlohmann::json::parse(list->body)["data"].size() == 2); // the whole queue, not just hers
+    auto count = h.sink.Get("/api/v1/approvals/pending/count");
+    REQUIRE(count);
+    CHECK(nlohmann::json::parse(count->body)["data"]["count"] == 2);
+    CHECK(h.gate_read_calls == 2); // the route's own gate decided both
+    for (const auto& c : h.audit_calls)
+        CHECK(std::get<2>(c).find("admission=owner") == std::string::npos);
 }

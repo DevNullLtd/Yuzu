@@ -20764,8 +20764,21 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                if (!perm_fn(req, res, "Approval", "Read"))
+                // Admission (#4654 R8): the caller holds Approval:Read, or reads only their OWN
+                // tickets (approval_read_admission.hpp).
+                const auto admission = admit_approval_read(
+                    req, res, &*session, perm_fn, approval_read_probe_fn_,
+                    [&](httplib::Response& r) {
+                        mcp_audit("failure", "read tier unavailable; list_pending_approvals");
+                        r.set_content(
+                            a4_error(kInternalError, "approval read tier unavailable",
+                                     "retry shortly; if this persists, escalate to an operator",
+                                     5000),
+                            "application/json");
+                    });
+                if (admission == ApprovalReadAdmission::kRefused)
                     return;
+                const bool owner_mode = admission == ApprovalReadAdmission::kOwner;
                 if (!approval_manager) {
                     res.set_content(
                         error_response(id, kInternalError, "Approval manager unavailable"),
@@ -20806,7 +20819,22 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 aq.status = *status_opt;
-                aq.submitted_by = *submitted_by_opt;
+                if (owner_mode) {
+                    // Owner mode (R8a): the caller's own tickets only, forced in the QUERY. An
+                    // argument naming anyone else is the gate's standard refusal.
+                    if (!submitted_by_opt->empty() && *submitted_by_opt != session->username) {
+                        refuse_owner_request(req, res, perm_fn, [&](httplib::Response& r) {
+                            r.set_content(
+                                a4_error(kPermissionDenied, "permission denied: Approval:Read",
+                                         "you may read only tickets you submitted"),
+                                "application/json");
+                        });
+                        return;
+                    }
+                    aq.submitted_by = session->username;
+                } else {
+                    aq.submitted_by = *submitted_by_opt;
+                }
                 // #2146 A2-R4 review finding: was the unchecked query(), which
                 // silently returned an empty list on pool exhaustion / a
                 // failed query, indistinguishable from a genuinely empty
@@ -20838,7 +20866,11 @@ McpServer::HandlerFn McpServer::build_handler(
                 // credential's own Approval:Approve answer (a readonly or operator token is
                 // denied the pair even when its owner holds it) plus the submitter match. An
                 // outage or an unwired probe is an error with no rows, never a silent tier.
-                const auto authority = resolve_tier_authority(approval_tier_fn_, req);
+                // An owner-mode caller reads only their own tickets, full by the submitter rule
+                // whatever the Approve answer is, so the tier probe is not consulted for them.
+                const auto authority =
+                    owner_mode ? std::optional<TierAuthority>{TierAuthority::kApproveDenied}
+                               : resolve_tier_authority(approval_tier_fn_, req);
                 if (!authority) {
                     mcp_audit("failure", "read tier unavailable; list_pending_approvals");
                     res.set_content(
@@ -20858,8 +20890,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 // compliance-officer governance finding (#2146 A2-R4):
                 // detail content, matching the REST twin's audit posture
                 // (surface=list count=N full=F reduced=R) rather than an empty detail string.
-                mcp_audit("success",
-                          "surface=list count=" + std::to_string(arr.size()) + tally.detail());
+                mcp_audit("success", "surface=list count=" + std::to_string(arr.size()) +
+                                         tally.detail() +
+                                         (owner_mode ? std::string(kOwnerAdmissionDetail)
+                                                     : std::string{}));
                 // result_truncated_by_cap (declared in the output schema
                 // above, precedent: list_schedules): the underlying query is
                 // hard-capped at 100 rows with no limit/cursor parameter on
@@ -20887,8 +20921,20 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                if (!perm_fn(req, res, "Approval", "Read"))
+                // Admission (#4654 R8): see list_pending_approvals above.
+                const auto admission = admit_approval_read(
+                    req, res, &*session, perm_fn, approval_read_probe_fn_,
+                    [&](httplib::Response& r) {
+                        mcp_audit("failure", "read tier unavailable; get_pending_approval_count");
+                        r.set_content(
+                            a4_error(kInternalError, "approval read tier unavailable",
+                                     "retry shortly; if this persists, escalate to an operator",
+                                     5000),
+                            "application/json");
+                    });
+                if (admission == ApprovalReadAdmission::kRefused)
                     return;
+                const bool owner_mode = admission == ApprovalReadAdmission::kOwner;
                 if (!approval_manager) {
                     res.set_content(
                         error_response(id, kInternalError, "Approval manager unavailable"),
@@ -20901,7 +20947,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 // false-negative a maker-checker backlog monitor cannot
                 // tolerate. Same checked/a4_error shape as list_pending_approvals
                 // above.
-                auto count_result = approval_manager->pending_count_checked();
+                // Owner mode (R8a): the caller's OWN pending count, never the fleet's.
+                auto count_result = owner_mode
+                                        ? own_pending_count(*approval_manager, session->username)
+                                        : approval_manager->pending_count_checked();
                 if (!count_result) {
                     mcp_audit("failure", "store degraded; get_pending_approval_count");
                     // review finding (PR #4656): same permanent-vs-transient
@@ -20914,7 +20963,9 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 // compliance-officer governance finding (#2146 A2-R4): detail
                 // content, matching the REST twin's audit posture.
-                mcp_audit("success", "surface=count count=" + std::to_string(*count_result));
+                mcp_audit("success", "surface=count count=" + std::to_string(*count_result) +
+                                         (owner_mode ? std::string(kOwnerAdmissionDetail)
+                                                     : std::string{}));
                 res.set_content(
                     success_response(
                         id, tool_result(JObj().add("count", *count_result).str(),

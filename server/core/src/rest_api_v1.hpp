@@ -10,6 +10,7 @@
 #include "api_token_store.hpp"
 #include "agent_registry.hpp" // #6065 PR-Q: DispatchDenial -- AuthorizeDispatchFn's error type (as mcp_server.hpp)
 #include "approval_manager.hpp"
+#include "approval_read_admission.hpp" // ApprovalReadProbeFn (#4654 R8)
 #include "approval_read_tier.hpp" // ApprovalTierFn (#4654)
 #include "audit_store.hpp"
 #include "auth_routes.hpp" // ListReadGate — ADR-0017 list-read gate result type
@@ -799,6 +800,15 @@ public:
     /// restrictive: both routes answer 503, never a silently full or reduced row.
     void set_approval_tier_fn(ApprovalTierFn fn) { approval_tier_fn_ = std::move(fn); }
 
+    /// #4654 R8/R8a - the non-auditing `Approval:Read` answer behind OWNER ADMISSION on the two
+    /// approval reads, the pending count and the single-ticket route
+    /// (`approval_read_admission.hpp`). MUST be called BEFORE `register_routes()` (captured by
+    /// value). Unset turns owner admission OFF for these routes: they behave as they did before it
+    /// existed, and it never admits anyone.
+    void set_approval_read_probe_fn(ApprovalReadProbeFn fn) {
+        approval_read_probe_fn_ = std::move(fn);
+    }
+
     /// #4981 PR-2 — see `ScopeEvaluateFn`'s doc comment above. MUST be called
     /// BEFORE `register_routes()`, same timing contract as
     /// `set_engine_principal_store`. Unset (`{}`, the default) makes
@@ -970,6 +980,7 @@ private:
     const ForensicsPluginSet* forensics_plugins_{nullptr}; // #4990 - see set_forensics_plugin_set
     ForensicsVisibilityFn forensics_visibility_fn_;         // #4990 - see set_forensics_visibility_fn
     ApprovalTierFn approval_tier_fn_;                       // #4654 - see set_approval_tier_fn
+    ApprovalReadProbeFn approval_read_probe_fn_;            // #4654 R8 - see set_approval_read_probe_fn
     PasswordChangeDeps password_deps_;
     std::vector<std::string> csrf_trusted_origins_;
     ScopeEvaluateFn scope_evaluate_fn_;

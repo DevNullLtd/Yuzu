@@ -132,6 +132,13 @@ struct Harness {
     bool wire_tier{true};
     int tier_calls{0};
 
+    /// Owner admission (#4654 R8): the non-auditing Approval:Read answer, re-read per call. UNWIRED
+    /// by default (every pre-R8 case keeps the bare gate); a test opts in with `wire_probe`.
+    bool wire_probe{false};
+    ApprovalReadProbe probe_answer{ApprovalReadProbe::kAllowed};
+    int probe_calls{0};
+    int gate_read_calls{0};
+
     bool audit_succeeds{true};
     bool audit_throws{false};
     std::vector<AuditRow> audits;
@@ -147,6 +154,8 @@ struct Harness {
                               const std::string& type, const std::string& op) {
             last_perm_type = type;
             last_perm_op = op;
+            if (type == "Approval" && op == "Read")
+                ++gate_read_calls;
             if (!perm_allow) {
                 res.status = 403;
                 res.set_content(R"({"error":{"code":403,"message":"denied"}})",
@@ -160,6 +169,12 @@ struct Harness {
             deps.tier_fn = [this](const httplib::Request&) {
                 ++tier_calls;
                 return tier_answer;
+            };
+        }
+        if (wire_probe) {
+            deps.read_probe_fn = [this](const httplib::Request&) {
+                ++probe_calls;
+                return probe_answer;
             };
         }
         deps.audit_fn = [this](const httplib::Request&, const std::string& a, const std::string& r,
@@ -2623,4 +2638,237 @@ TEST_CASE("approval_routes: wiring -- server.cpp builds the read-tier closure fr
     CHECK(rest_set > def);
     CHECK(rest_set < first_register); // BEFORE the first registration, which captures it by value
     CHECK(src.find("mcp_server_->set_approval_tier_fn(approval_tier_fn)") != std::string::npos);
+}
+
+// ── Owner admission on the legacy approval reads (#4654 R8/R8a) ─────────────────────────────
+
+namespace {
+
+/// A caller with no Approval:Read: the probe says denied and the route's own gate refuses.
+void as_legacy_owner_mode_caller(Harness& h, const std::string& username) {
+    h.session = [&] {
+        auth::Session s;
+        s.username = username;
+        s.role = auth::Role::user;
+        return s;
+    }();
+    h.perm_allow = false;
+    h.wire_probe = true;
+    h.probe_answer = ApprovalReadProbe::kDenied;
+    h.tier_answer = TierAuthority::kApproveDenied;
+}
+
+std::string submit_for(ApprovalManager& mgr, const std::string& submitter) {
+    auto id = mgr.submit("def-owner", submitter, "tag:prod", "", ApprovalOrigin::kInstruction);
+    REQUIRE(id.has_value());
+    return *id;
+}
+
+} // namespace
+
+TEST_CASE("owner admission: GET /api/approvals answers exactly the caller's own tickets, filtered "
+          "in the query, and audits admission=owner",
+          "[server][routes][approval_routes][pg][owner_admission]") {
+    yuzu::test::ApprovalManagerPg mgr;
+    // carol's tickets are the OLDEST: a post-filter over the newest 100 rows would lose them.
+    const auto mine1 = submit_for(*mgr, "carol");
+    const auto mine2 = submit_for(*mgr, "carol");
+    for (int i = 0; i < 101; ++i)
+        submit_for(*mgr, "dave");
+
+    Harness h;
+    h.approval_manager = mgr.get();
+    as_legacy_owner_mode_caller(h, "carol");
+    h.wire();
+
+    auto list = h.sink.Get("/api/approvals?status=pending");
+    REQUIRE(list);
+    REQUIRE(list->status == 200);
+    const auto arr = body(list->body)["approvals"];
+    REQUIRE(arr.size() == 2);
+    for (const auto& row : arr) {
+        CHECK(row["submitted_by"] == "carol");
+        CHECK(row.contains("scope_expression"));
+        CHECK_FALSE(row.contains("redacted"));
+    }
+    CHECK(list->body.find(mine1) != std::string::npos);
+    CHECK(list->body.find(mine2) != std::string::npos);
+    CHECK(list->body.find("dave") == std::string::npos);
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].action == "approval.read");
+    CHECK(h.audits[0].detail == "surface=legacy_list count=2 full=2 reduced=0 admission=owner");
+    CHECK(h.tier_calls == 0);       // the tier probe is not consulted in owner mode
+    CHECK(h.gate_read_calls == 0);  // an owner-admitted read never runs the refusing gate
+}
+
+TEST_CASE("owner admission: GET /api/approvals with a submitted_by naming anyone else is the gate's "
+          "403 and writes no approval.read row; naming oneself is served",
+          "[server][routes][approval_routes][pg][owner_admission]") {
+    yuzu::test::ApprovalManagerPg mgr;
+    submit_for(*mgr, "carol");
+    submit_for(*mgr, "dave");
+    Harness h;
+    h.approval_manager = mgr.get();
+    as_legacy_owner_mode_caller(h, "carol");
+    h.wire();
+
+    auto other = h.sink.Get("/api/approvals?submitted_by=dave");
+    REQUIRE(other);
+    CHECK(other->status == 403);
+    CHECK(h.gate_read_calls == 1); // the standard refusal ran (so the standard denial row is written)
+    CHECK(other->body.find("dave") == std::string::npos);
+    CHECK(h.audits.empty());
+
+    auto self = h.sink.Get("/api/approvals?submitted_by=carol");
+    REQUIRE(self);
+    REQUIRE(self->status == 200);
+    CHECK(body(self->body)["approvals"].size() == 1);
+}
+
+TEST_CASE("owner admission: GET /api/approvals/pending/count is the caller's OWN pending count",
+          "[server][routes][approval_routes][pg][owner_admission]") {
+    yuzu::test::ApprovalManagerPg mgr;
+    submit_for(*mgr, "carol");
+    submit_for(*mgr, "carol");
+    const auto decided = submit_for(*mgr, "carol");
+    REQUIRE(mgr->approve(decided, "reviewer9", "ok").has_value());
+    for (int i = 0; i < 3; ++i)
+        submit_for(*mgr, "dave");
+    Harness h;
+    h.approval_manager = mgr.get();
+    as_legacy_owner_mode_caller(h, "carol");
+    h.wire();
+
+    auto count = h.sink.Get("/api/approvals/pending/count");
+    REQUIRE(count);
+    REQUIRE(count->status == 200);
+    CHECK(body(count->body)["count"] == 2);
+    CHECK(h.audits.empty()); // the legacy count route writes no row
+}
+
+TEST_CASE("owner admission: a service-scoped or engine session is refused on both legacy reads and "
+          "the probe is never asked",
+          "[server][routes][approval_routes][pg][owner_admission]") {
+    for (const bool engine : {false, true}) {
+        yuzu::test::ApprovalManagerPg mgr;
+        submit_for(*mgr, "carol");
+        Harness h;
+        h.approval_manager = mgr.get();
+        as_legacy_owner_mode_caller(h, "carol"); // the minting account owns the ticket
+        if (engine)
+            h.session->principal_kind = "engine";
+        else
+            h.session->token_scope_service = "billing";
+        h.wire();
+        INFO((engine ? "engine session" : "service-scoped session"));
+        for (const std::string path : {"/api/approvals", "/api/approvals/pending/count"}) {
+            INFO(path);
+            h.gate_read_calls = 0;
+            auto res = h.sink.Get(path);
+            REQUIRE(res);
+            CHECK(res->status == 403);
+            CHECK(h.gate_read_calls == 1);
+            CHECK(res->body.find("tag:prod") == std::string::npos);
+        }
+        CHECK(h.probe_calls == 0);
+        CHECK(h.audits.empty());
+    }
+}
+
+TEST_CASE("owner admission: an unreadable RBAC store is a 503 with no rows and no owner admission",
+          "[server][routes][approval_routes][pg][owner_admission]") {
+    yuzu::test::ApprovalManagerPg mgr;
+    const auto mine = submit_for(*mgr, "carol");
+    Harness h;
+    h.approval_manager = mgr.get();
+    as_legacy_owner_mode_caller(h, "carol");
+    h.probe_answer = ApprovalReadProbe::kUnavailable;
+    h.wire();
+    for (const std::string path : {"/api/approvals", "/api/approvals/pending/count"}) {
+        INFO(path);
+        auto res = h.sink.Get(path);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(res->body.find(mine) == std::string::npos);
+    }
+    CHECK(h.audits.empty());
+    CHECK(h.gate_read_calls == 0);
+}
+
+TEST_CASE("owner admission: an empty username or an unwired probe is never an owner; a caller with "
+          "Approval:Read is served through the gate exactly as before",
+          "[server][routes][approval_routes][pg][owner_admission]") {
+    yuzu::test::ApprovalManagerPg mgr;
+    submit_for(*mgr, "carol");
+    submit_for(*mgr, "dave");
+
+    SECTION("empty username") {
+        Harness h;
+        h.approval_manager = mgr.get();
+        as_legacy_owner_mode_caller(h, "");
+        h.wire();
+        for (const std::string path : {"/api/approvals", "/api/approvals/pending/count"}) {
+            auto res = h.sink.Get(path);
+            REQUIRE(res);
+            CHECK(res->status == 403);
+        }
+        CHECK(h.audits.empty());
+    }
+    SECTION("unwired probe") {
+        Harness h;
+        h.approval_manager = mgr.get();
+        as_legacy_owner_mode_caller(h, "carol");
+        h.wire_probe = false;
+        h.wire();
+        for (const std::string path : {"/api/approvals", "/api/approvals/pending/count"}) {
+            auto res = h.sink.Get(path);
+            REQUIRE(res);
+            CHECK(res->status == 403);
+        }
+        CHECK(h.probe_calls == 0);
+    }
+    SECTION("a caller with Approval:Read") {
+        Harness h;
+        h.approval_manager = mgr.get();
+        h.wire_probe = true; // probe says allowed; the gate grants
+        h.wire();
+        auto list = h.sink.Get("/api/approvals");
+        REQUIRE(list);
+        REQUIRE(list->status == 200);
+        CHECK(body(list->body)["approvals"].size() == 2); // the whole queue
+        auto count = h.sink.Get("/api/approvals/pending/count");
+        REQUIRE(count);
+        CHECK(body(count->body)["count"] == 2);
+        CHECK(h.gate_read_calls == 2);
+        REQUIRE(h.audits.size() == 1);
+        CHECK(h.audits[0].detail == "surface=legacy_list count=2 full=2 reduced=0");
+    }
+}
+
+// LEXICAL pin (the lambda needs a whole ServerImpl, which no unit test builds): server.cpp builds
+// ONE owner-admission closure from the credential probe asked for Approval:Read (never the gate-
+// shaped or auditing probes), and hands it to the legacy routes, the REST v1 API (BEFORE its routes
+// register: the setter's value is captured by value) and MCP, so no surface silently loses owner
+// admission (#4654 R8).
+TEST_CASE("approval_routes: wiring -- server.cpp builds the owner-admission closure from the "
+          "credential probe and hands it to the legacy routes, REST v1 and MCP",
+          "[server][routes][approval_routes][owner_admission]") {
+    const std::string& src = yuzu::test::source_scan::comment_free_source("server.cpp");
+    const auto def = src.find("ApprovalReadProbeFn approval_read_probe_fn");
+    REQUIRE(def != std::string::npos);
+    const auto probe = src.find("probe_permission_for_read_tier(req, \"Approval\", \"Read\")", def);
+    REQUIRE(probe != std::string::npos);
+    CHECK(probe - def < 600); // inside the closure body, not some later unrelated call
+    const std::string closure = src.substr(def, probe - def);
+    CHECK(closure.find("require_permission") == std::string::npos);
+
+    CHECK(src.find(".read_probe_fn = approval_read_probe_fn") != std::string::npos);
+    const auto rest_set = src.find("rest_api_v1_->set_approval_read_probe_fn(approval_read_probe_fn)");
+    REQUIRE(rest_set != std::string::npos);
+    const auto first_register = src.find("rest_api_v1_->register_routes(");
+    REQUIRE(first_register != std::string::npos);
+    CHECK(rest_set > def);
+    CHECK(rest_set < first_register);
+    CHECK(src.find("mcp_server_->set_approval_read_probe_fn(approval_read_probe_fn)") !=
+          std::string::npos);
 }

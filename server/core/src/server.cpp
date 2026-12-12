@@ -20002,6 +20002,25 @@ private:
             return std::nullopt;
         };
 
+        // #4654 R8/R8a: the non-auditing Approval:Read answer behind OWNER ADMISSION (a submitter
+        // without the permission reads only their own tickets), shared by the legacy list and
+        // count, the v1 list, count and detail, and the two MCP tools. The SAME probe as
+        // approval_tier_fn (probe_permission_for_read_tier), asked for a different pair; the
+        // decision lives in approval_read_admission.hpp, not here. An RBAC read that failed is
+        // kUnavailable (each surface answers 503), never collapsed into "denied".
+        yuzu::server::ApprovalReadProbeFn approval_read_probe_fn =
+            [this](const httplib::Request& req) -> yuzu::server::ApprovalReadProbe {
+            switch (auth_routes_->probe_permission_for_read_tier(req, "Approval", "Read")) {
+            case AuthRoutes::TierProbe::kAllowed:
+                return yuzu::server::ApprovalReadProbe::kAllowed;
+            case AuthRoutes::TierProbe::kDenied:
+                return yuzu::server::ApprovalReadProbe::kDenied;
+            case AuthRoutes::TierProbe::kUnavailable:
+                break;
+            }
+            return yuzu::server::ApprovalReadProbe::kUnavailable;
+        };
+
         // #2542 PR-9: the 4-route Approval API (/api/approvals,
         // /api/approvals/pending/count, /api/approvals/:id/{approve,reject}),
         // extracted onto the same inline_sink seam. Placed here rather than
@@ -20020,6 +20039,7 @@ private:
                              .approver_mfa_fn = approver_mfa_fn,
                              .csrf_trusted_origins = cfg_.csrf_trusted_origins,
                              .tier_fn = approval_tier_fn,
+                             .read_probe_fn = approval_read_probe_fn,
                              .approval_manager = approval_manager_.get(),
                          });
 
@@ -25999,6 +26019,7 @@ private:
         // #4654 - the approval read tier's Approval:Approve answer; BEFORE register_routes()
         // (captured by value), same timing as the setters above.
         rest_api_v1_->set_approval_tier_fn(approval_tier_fn);
+        rest_api_v1_->set_approval_read_probe_fn(approval_read_probe_fn); // #4654 R8
         // The Echo retention-paused purge route's typed scoped gate. The route copies the function
         // by value when routes register, so this MUST stay above register_routes() (a call after
         // it leaves the purge on its fail-closed 500 for good); tests/test_echo_security_wiring_lexical.py
@@ -26928,6 +26949,7 @@ private:
             mcp_server_->set_forensics_plugin_set(forensics_plugins()); // #4990
             mcp_server_->set_forensics_visibility_fn(forensics_visibility_fn);
             mcp_server_->set_approval_tier_fn(approval_tier_fn); // #4654
+            mcp_server_->set_approval_read_probe_fn(approval_read_probe_fn); // #4654 R8
             // Registry tools reach the REST provider closures through ToolDeps: the SAME
             // closure instances HardwareRoutes::Deps received above (roster, CI detail,
             // DEX score, quarantine list, fleet_read_fn gate, audit_fn), never a store

@@ -3348,6 +3348,27 @@ std::string approval_store_error_json(const ApprovalManager& mgr, std::string_vi
                          "retry shortly; if this persists, escalate to an operator");
 }
 
+/// The 503 for an approval read whose read-tier or owner-admission probe could not be decided
+/// (#4654): no rows, never a silent full, reduced or owner answer.
+void write_approval_read_unavailable(httplib::Response& res) {
+    const auto cid = ensure_correlation_id(res);
+    res.status = 503;
+    res.set_content(error_json_a4(503, "approval read tier unavailable", cid, /*retry_after_ms=*/5000,
+                                  "retry shortly; if this persists, escalate to an operator"),
+                    "application/json");
+}
+
+/// The 403 an owner-mode caller gets if the route's own gate admits them to a request the owner
+/// rule refuses (`refuse_owner_request`, approval_read_admission.hpp). Never reached while the gate
+/// and the probe agree: the gate's own denial is the normal answer.
+void write_approval_owner_forbidden(httplib::Response& res) {
+    const auto cid = ensure_correlation_id(res);
+    res.status = 403;
+    res.set_content(error_json_a4(403, "permission denied: Approval:Read", cid,
+                                  "you may read only tickets you submitted"),
+                    "application/json");
+}
+
 /// Payload size cap on `ev.data` before raw-embed into the envelope.
 /// Agent-sourced fields (`AgentExecStatus::error_detail` populated
 /// from agent reports) currently have no upstream cap, and every event
@@ -4261,6 +4282,8 @@ void RestApiV1::register_routes(
     ForensicsVisibilityFn forensics_visibility_fn = forensics_visibility_fn_;
     // #4654 - the approval read tier's Approval:Approve answer (empty = unwired: 503).
     ApprovalTierFn approval_tier_fn = approval_tier_fn_;
+    // #4654 R8 - the owner-admission Approval:Read probe (empty = owner admission OFF).
+    ApprovalReadProbeFn approval_read_probe_fn = approval_read_probe_fn_;
     // #4981 PR-2 — see set_scope_evaluate_fn's doc comment in the .hpp.
     ScopeEvaluateFn scope_evaluate_fn = scope_evaluate_fn_;
     // #4983 — see set_all_agent_ids_fn's doc comment in the .hpp.
@@ -15650,13 +15673,18 @@ void RestApiV1::register_routes(
     // an aged id).
     sink.Get(
         R"(/api/v1/approvals/([A-Za-z0-9_-]{1,128}))",
-        [auth_fn, perm_fn, audit_fn, approval_manager, approval_tier_fn](const httplib::Request& req,
-                                                       httplib::Response& res) {
+        [auth_fn, perm_fn, audit_fn, approval_manager, approval_tier_fn,
+         approval_read_probe_fn](const httplib::Request& req, httplib::Response& res) {
             auto session = auth_fn(req, res);
             if (!session)
                 return;
-            if (!perm_fn(req, res, "Approval", "Read"))
+            // Admission (#4654 R8): the caller holds Approval:Read, or reads only their OWN ticket.
+            const auto admission = admit_approval_read(req, res, &*session, perm_fn,
+                                                       approval_read_probe_fn,
+                                                       detail::write_approval_read_unavailable);
+            if (admission == ApprovalReadAdmission::kRefused)
                 return;
+            const bool owner_mode = admission == ApprovalReadAdmission::kOwner;
             const auto cid = detail::make_correlation_id();
             res.set_header("X-Correlation-Id", cid);
             if (!approval_manager) {
@@ -15682,15 +15710,32 @@ void RestApiV1::register_routes(
             }
             auto& approval = *fetched;
             if (!approval) {
+                // Owner mode (R8a): a missing id answers exactly what another caller's ticket
+                // answers (the gate's 403), so the caller cannot learn whether an id exists.
+                if (owner_mode) {
+                    refuse_owner_request(req, res, perm_fn, detail::write_approval_owner_forbidden);
+                    return;
+                }
                 res.status = 404;
                 res.set_content(detail::error_json_a4(404, "approval not found", cid),
                                 "application/json");
                 return;
             }
             const auto& a = *approval;
+            // Owner mode (R8a): only the caller's own ticket is served. A ticket that is not theirs
+            // answers exactly what the gate answers (403 and its standard denial row), the same as
+            // a missing id above.
+            if (owner_mode && (a.submitted_by.empty() || a.submitted_by != session->username)) {
+                refuse_owner_request(req, res, perm_fn, detail::write_approval_owner_forbidden);
+                return;
+            }
             // Read tier (#4654): resolved once, before the row is built. An RBAC outage or an
-            // unwired probe is a 503, never a silently full or reduced row.
-            const auto authority = resolve_tier_authority(approval_tier_fn, req);
+            // unwired probe is a 503, never a silently full or reduced row. An owner-mode caller
+            // reads their own ticket, which is full by the submitter rule whatever the Approve
+            // answer is, so the tier probe is not consulted for them.
+            const auto authority = owner_mode
+                                       ? std::optional<TierAuthority>{TierAuthority::kApproveDenied}
+                                       : resolve_tier_authority(approval_tier_fn, req);
             if (!authority) {
                 res.status = 503;
                 res.set_content(detail::error_json_a4(503, "approval read tier unavailable", cid,
@@ -15708,7 +15753,8 @@ void RestApiV1::register_routes(
             // path only; not fail-closed — no new PII beyond the legacy route).
             (void)audit_fn(req, "approval.read", "success", "Approval", id,
                            "status=" + a.status +
-                               (tier == ApprovalReadTier::kFull ? " tier=full" : " tier=reduced"));
+                               (tier == ApprovalReadTier::kFull ? " tier=full" : " tier=reduced") +
+                               (owner_mode ? std::string(kOwnerAdmissionDetail) : std::string{}));
             // Shared builder (approval_model.hpp, #2146 A2-R4 Rule 1) — same
             // JSON shape as GET /api/v1/approvals and MCP list_pending_approvals,
             // so the three cannot drift from each other.
@@ -15736,10 +15782,21 @@ void RestApiV1::register_routes(
     // /api/v1/schedules).
     sink.Get(
         "/api/v1/approvals",
-        [auth_fn, perm_fn, audit_fn, approval_manager,
-         approval_tier_fn](const httplib::Request& req, httplib::Response& res) {
-            if (!perm_fn(req, res, "Approval", "Read"))
+        [auth_fn, perm_fn, audit_fn, approval_manager, approval_tier_fn,
+         approval_read_probe_fn](const httplib::Request& req, httplib::Response& res) {
+            // Admission (#4654 R8): the caller holds Approval:Read, or reads only their OWN
+            // tickets. The session is resolved first because the owner rule needs it; both
+            // `auth_fn` and the gate resolve through require_auth, so an unauthenticated caller
+            // gets the same 401 as before.
+            auto session = auth_fn(req, res);
+            if (!session)
                 return;
+            const auto admission = admit_approval_read(req, res, &*session, perm_fn,
+                                                       approval_read_probe_fn,
+                                                       detail::write_approval_read_unavailable);
+            if (admission == ApprovalReadAdmission::kRefused)
+                return;
+            const bool owner_mode = admission == ApprovalReadAdmission::kOwner;
             const auto cid = detail::ensure_correlation_id(res);
             if (!approval_manager) {
                 res.status = 503;
@@ -15767,8 +15824,20 @@ void RestApiV1::register_routes(
                     return;
                 }
             }
-            if (req.has_param("submitted_by"))
+            if (owner_mode) {
+                // Owner mode (R8a): the caller's own tickets only, forced in the QUERY so the cap,
+                // the truncation flag and the paging stay honest. A filter naming anyone else is
+                // the gate's standard refusal.
+                if (!req.get_param_value("submitted_by").empty() &&
+                    req.get_param_value("submitted_by") != session->username) {
+                    refuse_owner_request(req, res, perm_fn,
+                                         detail::write_approval_owner_forbidden);
+                    return;
+                }
+                q.submitted_by = session->username;
+            } else if (req.has_param("submitted_by")) {
                 q.submitted_by = req.get_param_value("submitted_by");
+            }
 
             auto list_result = approval_manager->query_checked(q);
             if (!list_result) {
@@ -15783,7 +15852,11 @@ void RestApiV1::register_routes(
             // Read tier (#4654): resolved ONCE per request, before any row is built. An RBAC
             // outage or an unwired probe is a 503 with no rows, never a silent full or reduced
             // list. The viewer is the authenticated session's username.
-            const auto authority = resolve_tier_authority(approval_tier_fn, req);
+            // An owner-mode caller reads only their own tickets, full by the submitter rule
+            // whatever the Approve answer is, so the tier probe is not consulted for them.
+            const auto authority = owner_mode
+                                       ? std::optional<TierAuthority>{TierAuthority::kApproveDenied}
+                                       : resolve_tier_authority(approval_tier_fn, req);
             if (!authority) {
                 res.status = 503;
                 res.set_content(detail::error_json_a4(503, "approval read tier unavailable", cid,
@@ -15793,9 +15866,6 @@ void RestApiV1::register_routes(
                                 "application/json");
                 return;
             }
-            auto session = auth_fn(req, res);
-            if (!session)
-                return;
             JArr arr;
             TierTally tally;
             for (const auto& a : list_result->approvals) {
@@ -15809,7 +15879,8 @@ void RestApiV1::register_routes(
             // audits. Best-effort (success path only), matching that route's
             // posture.
             (void)audit_fn(req, "approval.read", "success", "Approval", "",
-                           "surface=list count=" + std::to_string(arr.size()) + tally.detail());
+                           "surface=list count=" + std::to_string(arr.size()) + tally.detail() +
+                               (owner_mode ? std::string(kOwnerAdmissionDetail) : std::string{}));
             JObj pagination;
             pagination.add("total", arr.size()).add("start", int64_t{0}).add("page_size", int64_t{50});
             if (list_result->truncated)
@@ -15835,9 +15906,18 @@ void RestApiV1::register_routes(
     // finding, PR #4656; see approval_store_error_json below).
     sink.Get(
         "/api/v1/approvals/pending/count",
-        [perm_fn, audit_fn, approval_manager](const httplib::Request& req, httplib::Response& res) {
-            if (!perm_fn(req, res, "Approval", "Read"))
+        [auth_fn, perm_fn, audit_fn, approval_manager,
+         approval_read_probe_fn](const httplib::Request& req, httplib::Response& res) {
+            // Admission (#4654 R8): see the list route above.
+            auto session = auth_fn(req, res);
+            if (!session)
                 return;
+            const auto admission = admit_approval_read(req, res, &*session, perm_fn,
+                                                       approval_read_probe_fn,
+                                                       detail::write_approval_read_unavailable);
+            if (admission == ApprovalReadAdmission::kRefused)
+                return;
+            const bool owner_mode = admission == ApprovalReadAdmission::kOwner;
             const auto cid = detail::ensure_correlation_id(res);
             if (!approval_manager) {
                 res.status = 503;
@@ -15850,7 +15930,10 @@ void RestApiV1::register_routes(
                 return;
             }
 
-            auto count_result = approval_manager->pending_count_checked();
+            // Owner mode (R8a): the caller's OWN pending count, never the fleet's.
+            auto count_result = owner_mode
+                                    ? own_pending_count(*approval_manager, session->username)
+                                    : approval_manager->pending_count_checked();
             if (!count_result) {
                 res.status = 503;
                 res.set_content(
@@ -15863,7 +15946,8 @@ void RestApiV1::register_routes(
             // Audit the read (gov security-guardian, #2146 A2-R4 fix round) --
             // same posture as the list route above.
             (void)audit_fn(req, "approval.read", "success", "Approval", "",
-                           "surface=count count=" + std::to_string(*count_result));
+                           "surface=count count=" + std::to_string(*count_result) +
+                               (owner_mode ? std::string(kOwnerAdmissionDetail) : std::string{}));
             res.set_content(
                 ok_json(JObj().add("count", *count_result).str()),
                 "application/json");

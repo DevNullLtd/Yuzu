@@ -2,6 +2,7 @@
 
 #include "approval_manager.hpp"
 #include "approval_model.hpp" // approval_row_json (the shared read-row builder)
+#include "approval_read_admission.hpp" // admit_approval_read (#4654 R8)
 #include "approval_read_tier.hpp" // approval_read_tier, TierTally (#4654)
 #include "approver_assurance.hpp"
 #include "audited_write.hpp" // WriteGate (same-site gate for the cookie-authorised write)
@@ -50,6 +51,20 @@ void write_store_read_503(httplib::Response& res, const ApprovalManager& mgr,
     else
         write_a4(res, 503, "approval store degraded",
                  "retry shortly; if this persists, escalate to an operator", 5000);
+}
+
+/// The 503 for a read-tier or owner-admission probe that could not be decided (an unwired tier
+/// probe, an RBAC read that failed, an unresolvable session): no rows, never a silent answer.
+void write_read_tier_503(httplib::Response& res) {
+    write_a4(res, 503, "approval read tier unavailable",
+             "retry shortly; if this persists, escalate to an operator", 5000);
+}
+
+/// The 403 written only if the route's own gate admits an owner-mode caller to a request the
+/// owner rule refuses (see `refuse_owner_request`).
+void write_forbidden(httplib::Response& res) {
+    write_a4(res, 403, "permission denied: Approval:Read",
+             "you may read only tickets you submitted");
 }
 
 /// Remediation text for a refusal (class check or MFA gate, #6079). The un-enrolled case is
@@ -372,8 +387,15 @@ void register_approval_routes(HttpRouteSink& sink, Deps deps) {
     // -- Approval API -----------------------------------------------------
 
     sink.Get("/api/approvals", [deps](const httplib::Request& req, httplib::Response& res) {
-        if (!deps.perm_fn(req, res, "Approval", "Read"))
+        // Admission (#4654 R8): the caller holds Approval:Read, or reads only their OWN tickets.
+        const auto session = deps.resolve_session_fn ? deps.resolve_session_fn(req)
+                                                     : std::optional<auth::Session>{};
+        const auto admission = admit_approval_read(req, res, session ? &*session : nullptr,
+                                                   deps.perm_fn, deps.read_probe_fn,
+                                                   write_read_tier_503);
+        if (admission == ApprovalReadAdmission::kRefused)
             return;
+        const bool owner_mode = admission == ApprovalReadAdmission::kOwner;
         if (!deps.approval_manager) {
             res.status = 503;
             res.set_content(
@@ -399,8 +421,18 @@ void register_approval_routes(HttpRouteSink& sink, Deps deps) {
                 return;
             }
         }
-        if (req.has_param("submitted_by"))
+        if (owner_mode) {
+            // Owner mode (R8a): the caller's own tickets only, forced in the QUERY so the cap and
+            // the truncation flag stay honest. A filter naming anyone else is the standard refusal.
+            if (!req.get_param_value("submitted_by").empty() &&
+                req.get_param_value("submitted_by") != session->username) {
+                refuse_owner_request(req, res, deps.perm_fn, write_forbidden);
+                return;
+            }
+            q.submitted_by = session->username;
+        } else if (req.has_param("submitted_by")) {
             q.submitted_by = req.get_param_value("submitted_by");
+        }
 
         // Checked read (#4654): a store failure is a 503, never a 200 with an empty list.
         auto list_result = deps.approval_manager->query_checked(q);
@@ -410,17 +442,17 @@ void register_approval_routes(HttpRouteSink& sink, Deps deps) {
         }
         // Read tier (#4654), resolved ONCE per request before any row is built. Neither an
         // unwired probe, an RBAC outage nor an unresolvable session is allowed to pick a tier.
-        const auto authority = resolve_tier_authority(deps.tier_fn, req);
+        // An owner-mode caller reads only their own tickets, which are full by the submitter
+        // rule whatever the Approve answer is, so the tier probe is not consulted for them.
+        const auto authority = owner_mode
+                                   ? std::optional<TierAuthority>{TierAuthority::kApproveDenied}
+                                   : resolve_tier_authority(deps.tier_fn, req);
         if (!authority) {
-            write_a4(res, 503, "approval read tier unavailable",
-                     "retry shortly; if this persists, escalate to an operator", 5000);
+            write_read_tier_503(res);
             return;
         }
-        const auto session = deps.resolve_session_fn ? deps.resolve_session_fn(req)
-                                                     : std::optional<auth::Session>{};
         if (!session) {
-            write_a4(res, 503, "approval read tier unavailable",
-                     "retry shortly; if this persists, escalate to an operator", 5000);
+            write_read_tier_503(res);
             return;
         }
         nlohmann::json arr = nlohmann::json::array();
@@ -436,13 +468,19 @@ void register_approval_routes(HttpRouteSink& sink, Deps deps) {
         // Audit the read, matching GET /api/v1/approvals (success path only, best effort).
         (void)deps.audit_fn(req, "approval.read", "success", "Approval", "",
                             "surface=legacy_list count=" + std::to_string(arr.size()) +
-                                tally.detail());
+                                tally.detail() +
+                                (owner_mode ? std::string(kOwnerAdmissionDetail) : std::string{}));
         res.set_content(nlohmann::json({{"approvals", arr}}).dump(), "application/json");
     });
 
     sink.Get("/api/approvals/pending/count",
              [deps](const httplib::Request& req, httplib::Response& res) {
-                 if (!deps.perm_fn(req, res, "Approval", "Read"))
+                 const auto session = deps.resolve_session_fn ? deps.resolve_session_fn(req)
+                                                              : std::optional<auth::Session>{};
+                 const auto admission = admit_approval_read(
+                     req, res, session ? &*session : nullptr, deps.perm_fn, deps.read_probe_fn,
+                     write_read_tier_503);
+                 if (admission == ApprovalReadAdmission::kRefused)
                      return;
                  if (!deps.approval_manager) {
                      res.status = 503;
@@ -452,8 +490,11 @@ void register_approval_routes(HttpRouteSink& sink, Deps deps) {
                      return;
                  }
                  // Checked count (#4654): a store failure is a 503, never a false zero. No audit
-                 // row: the nav badge polls this every 30 s per open tab.
-                 auto count = deps.approval_manager->pending_count_checked();
+                 // row: the nav badge polls this every 30 s per open tab. An owner-mode caller
+                 // (R8a) is answered their OWN pending count, never the fleet's.
+                 auto count = admission == ApprovalReadAdmission::kOwner
+                                  ? own_pending_count(*deps.approval_manager, session->username)
+                                  : deps.approval_manager->pending_count_checked();
                  if (!count) {
                      write_store_read_503(res, *deps.approval_manager, count.error().sqlstate);
                      return;

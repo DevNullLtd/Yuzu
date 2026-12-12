@@ -487,7 +487,8 @@ public:
     enum class TierProbe : std::uint8_t { kAllowed, kDenied, kUnavailable };
 
     /// Whether the CALLER'S CURRENT CREDENTIAL passes `securable_type:operation`, for choosing the
-    /// approval read tier (`approval_read_tier.hpp`, #4654) and for nothing else. It is
+    /// approval read tier (`approval_read_tier.hpp`, #4654) and for deciding whether the approval
+    /// reads fall to OWNER ADMISSION (`approval_read_admission.hpp`, R8) and for nothing else. It is
     /// `probe_permission_unavailable_aware`'s decision path (`require_permission_impl` with
     /// `RbacDegradeMapping::UnavailableAs503`) with the response discarded: a 503 is `kUnavailable`,
     /// any other refusal (401, 403, the MCP tier belt, service-scope default-deny) is `kDenied`.
@@ -495,7 +496,10 @@ public:
     /// `Approval:Approve` even when its owner holds the grant.
     ///
     /// NOT a gate: never use it to admit a request or an action. The route must still pass its own
-    /// gate; this only decides how much of a row a permitted reader sees.
+    /// gate; this only decides how much of a row a permitted reader sees. The one place it leads to
+    /// an admission is `admit_approval_read`, where a definitive `kDenied` for `Approval:Read` lets
+    /// a non-empty-username, non-service-scoped, non-engine session read only its OWN tickets;
+    /// `kUnavailable` never admits anyone.
     ///
     /// It writes NO audit row of any kind, for EVERY credential class (cookie, API token, MCP
     /// token, engine). This is a deliberate exception to the PR #5859 stance that a token or engine
