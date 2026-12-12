@@ -30,7 +30,7 @@ The `echo` plugin was named `tar` before 2026-10 (`tar.dll`, `tar.so`, `tar.dyli
 | `device_identity` | ✅ ✅ ✅ | Reports device hostname, domain membership, and AD organizational unit | [README](../../agents/plugins/device_identity/README.md) |
 | `diagnostics` | ✅ ✅ ✅ | Agent diagnostics — log level, certificates, connection info | [README](../../agents/plugins/diagnostics/README.md) |
 | `discovery` | ✅ ✅ 🟡 | Network device discovery — ARP scan and ping sweep | [README](../../agents/plugins/discovery/README.md) |
-| `disk_actions` | ✅ 🟡 🟡 | Reports physical drive health and the mapping between drives and the logical volumes they back | [README](../../agents/plugins/disk_actions/README.md) |
+| `disk_actions` | ✅ ✅ 🟡 | Reports physical drive health and the mapping between drives and the logical volumes they back | [README](../../agents/plugins/disk_actions/README.md) |
 | `disk_space` | ✅ ✅ ✅ | Reports free / total disk space for a single volume | [README](../../agents/plugins/disk_space/README.md) |
 | `echo` | ✅ ✅ ✅ | Echo activity record -- continuous system state change tracking | [README](../../agents/plugins/echo/README.md) |
 | `event_logs` | ✅ ✅ ✅ | Queries system event logs for errors and filtered events | [README](../../agents/plugins/event_logs/README.md) |

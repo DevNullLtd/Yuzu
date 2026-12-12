@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """test_disk_actions_definition.py -- pins the definition YAML contract of the two on-demand
-disk_actions actions that are not read on every OS (partitions: read on Windows only, topology:
-planned everywhere) against the literals below, so a gather block added to an on-demand definition, a renamed or reordered result column, or a changed platform set
+disk_actions actions that are not read on every OS (partitions: read on Windows and macOS,
+topology: read on macOS only) against the literals below, so a gather block added to an on-demand definition, a renamed or reordered result column, or a changed platform set
 fails here rather than only in a dashboard or in the regenerate-to-pass plugin_doc_gen gate. It
 compares the YAML with the literals below; it does not read the C++.
 

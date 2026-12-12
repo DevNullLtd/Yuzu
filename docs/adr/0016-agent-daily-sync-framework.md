@@ -687,10 +687,11 @@ and the agent. A second `static_assert` keeps every row budget between the short
 and the clamp-bound row, and at or above the measured width recorded beside it (`row_floor`), so
 a budget cannot be cut below a width actually observed to dodge the 80% line.
 
-The `partition` and `topology` budgets are assumed widths: no Linux or macOS captures exist yet
-(a Windows `partition` capture does: 76 to 85 wire bytes against the 95 floor, 2026-11-04), so they
-are re-measured when the storage legs land (`swap` has no capture either, its legs being planned, and
-its floor is its shortest possible row). `topology`'s cap is 96, not the 192 starting target,
+The `partition` and `topology` budgets are set against few captures: `partition` measured 76 to 85
+wire bytes on Windows (2026-11-04) and about 59 on one macOS host, against the 95 floor; `topology`
+(about 84) and `swap` (about 45) are measured on that one macOS host only, and no Linux captures
+exist, so they are re-measured as the other legs land. The `swap` floor is its shortest possible
+row. `topology`'s cap is 96, not the 192 starting target,
 because 192 x 144 B would put the registry-derived total past the 80% line. The `fc_hba` and `iscsi`
 caps, budgets and floors are assumed, with no capture on any OS.
 
