@@ -1,5 +1,5 @@
 /**
- * echo_netqual_boot.cpp — since-boot network-quality baseline (ADR-0020).
+ * echo_netqual_boot.cpp — since-boot network-quality baseline (ADR-3016).
  *
  * See echo_netqual_boot.hpp. Counter-read shapes mirror
  * agents/core/src/net_quality_sampler.cpp (the device heartbeat sampler):

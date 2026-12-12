@@ -533,7 +533,7 @@ spec:
           $NetQual_Boot). **On by default**; only a coarse destination class
           (loopback/private/public) is stored, raw remote addresses are
           dropped at the edge. Linux (netlink INET_DIAG) and
-          Windows (TCP ESTATS — ADR-0020); **Windows requires an elevated
+          Windows (TCP ESTATS — ADR-3016); **Windows requires an elevated
           agent** (non-elevated records nothing and echo.status reports
           netqual_capture_method=none). macOS is planned. Independent of
           tcp_enabled. Queried via echo.sql only ($NetQual_Hourly / $NetQual_Boot);
@@ -547,7 +547,7 @@ spec:
         displayName: Connectivity-Transition Collector Enabled
         description: >
           Enable or disable the connectivity-transition source (netconn →
-          $NetConn_Hourly, ADR-0020). **On by default**. Windows reads the OS-retained NetworkProfile / NCSI /
+          $NetConn_Hourly, ADR-3016). **On by default**. Windows reads the OS-retained NetworkProfile / NCSI /
           WLAN-AutoConfig event logs, so the FIRST read backfills connectivity
           history from BEFORE the source was enabled (bounded by
           netconn_lookback_seconds; set that to 0 for forward-only). Only closed
@@ -564,7 +564,7 @@ spec:
         displayName: Connectivity History Lookback (seconds)
         description: >
           How far BEFORE enablement the netconn backfill reads OS-retained
-          connectivity history (ADR-0020 privacy note). Because the timing of
+          connectivity history (ADR-3016 privacy note). Because the timing of
           network / Wi-Fi connect/disconnect events is a presence / working-hours
           proxy — behavioral data even with SSIDs stripped — enabling netconn
           retroactively ingests a window that predates any monitoring
@@ -688,7 +688,7 @@ spec:
         description: >
           How far BEFORE enablement the power source's first read may reach
           into OS-retained sleep/wake/AC-power history (same shape as
-          netconn_lookback_seconds, ADR-0020). Set to "0" to disable the
+          netconn_lookback_seconds, ADR-3016). Set to "0" to disable the
           pre-enablement read entirely (forward-only from the moment it is
           enabled). Clamped to 0-7776000 (0 - 90 days); default 604800 (7
           days). Applies to the first read after enablement (and after a late

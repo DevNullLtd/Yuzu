@@ -124,7 +124,7 @@ ESTATS — see its row.
 | Platform | RTT (heartbeat) | Retransmit | Throughput |
 |---|---|---|---|
 | Linux | Full — netlink `INET_DIAG` per-connection `TCP_INFO` | Yes — per-connection sum | Yes (`/proc/net/dev`) |
-| Windows | Heartbeat: not yet · **per-connection: yes via the `netqual` tier (ESTATS, elevated — ADR-0020)** | Yes — `GetTcpStatisticsEx` (system-wide; see caveat) | Yes (`GetIfTable2`) |
+| Windows | Heartbeat: not yet · **per-connection: yes via the `netqual` tier (ESTATS, elevated — ADR-3016)** | Yes — `GetTcpStatisticsEx` (system-wide; see caveat) | Yes (`GetIfTable2`) |
 | macOS | Not yet (deferred) | Not yet (deferred) | Yes (`NET_RT_IFLIST2`) |
 
 **Linux, Windows, and macOS agents all emit heartbeat network facts.** At the
@@ -133,7 +133,7 @@ interval retransmit rate (`GetTcpStatisticsEx`) but **not RTT** — the fleet
 gauge has no per-connection ESTATS sweep. **Per-connection smoothed RTT IS
 available on Windows** in the `netqual` Echo tier (below) via ESTATS
 (`GetPerTcpConnectionEStats`: per-connection enable, **admin/elevated only**,
-ms-resolution — ADR-0020); it is a distinct, on-device warehouse tier, not a
+ms-resolution — ADR-3016); it is a distinct, on-device warehouse tier, not a
 heartbeat gauge. **Two caveats on the Windows heartbeat retransmit rate:**
 (1) the counter is **system-wide** — Windows exposes no per-interface TCP
 retransmit MIB, so it
@@ -177,7 +177,7 @@ warehouse** as `$NetQual_Hourly`. It is governed independently of the heartbeat:
   Execute-gated Echo SQL surface as `$NetQual_Hourly`); they are not shipped to the
   server. A per-tick top-N cap and a per-tier age limit bound storage.
 - **Linux, Windows, and macOS.** Linux reads netlink INET_DIAG; Windows reads
-  TCP ESTATS (ADR-0020) and **requires an elevated agent** — non-elevated it
+  TCP ESTATS (ADR-3016) and **requires an elevated agent** — non-elevated it
   records nothing and `echo.status` reports `netqual_capture_method|none`.
   Windows RTT is ms-resolution and `retrans`/`segs_out` count from first
   observation of the connection, not connection start (constraints listed in
@@ -196,7 +196,7 @@ warehouse** as `$NetQual_Hourly`. It is governed independently of the heartbeat:
   and the mechanism is pending validation on real hardware (see
   `docs/darwin-compat.md` and the compatibility matrix in
   [the Echo dashboard doc](echo.md)).
-- **Retrospective companions (ADR-0020).** `$NetQual_Boot` records one row per
+- **Retrospective companions (ADR-3016).** `$NetQual_Boot` records one row per
   boot from since-boot OS counters — a coarse "network quality before Echo was
   running this boot" baseline — and the separate **`netconn`** source
   (`$NetConn_Hourly`, `netconn_enabled`) backfills OS-retained connectivity

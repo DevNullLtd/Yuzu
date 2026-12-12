@@ -246,7 +246,7 @@ std::vector<NetConnection> enumerate_connections();
  * Linux: netlink SOCK_DIAG / INET_DIAG TCP_INFO over ESTABLISHED connections,
  * owning process resolved via the socket inode.
  *
- * Windows (ADR-0020): TCP ESTATS (Get/SetPerTcp[6]ConnectionEStats) over the
+ * Windows (ADR-3016): TCP ESTATS (Get/SetPerTcp[6]ConnectionEStats) over the
  * ESTABLISHED table. Enabling stats is admin-only, so a NON-ELEVATED agent
  * latches to "records nothing" for the session (status reports
  * netqual_capture_method=none). Counters accrue from stats-enable — first

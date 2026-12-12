@@ -236,7 +236,7 @@ const std::vector<CaptureSourceDef>& build_sources() {
                  "connection's owning process by 4-tuple."},
                 {"windows", OsSupportStatus::kSupportedConstrained, "estats",
                  "TCP ESTATS (Get/SetPerTcpConnectionEStats) over the "
-                 "ESTABLISHED table (ADR-0020). Constraints: enabling stats is "
+                 "ESTABLISHED table (ADR-3016). Constraints: enabling stats is "
                  "admin-only, so a non-elevated agent records NOTHING (status "
                  "reports netqual_capture_method=none); RTT is ms-resolution "
                  "(sub-ms LAN RTTs read 0); retrans/segs_out count since "
@@ -258,7 +258,7 @@ const std::vector<CaptureSourceDef>& build_sources() {
                  "risk — see the roadmap 2.1 spike memo)."},
             },
             .granularities = {
-                // Boot baseline (ADR-0020): ONE row per boot, written at plugin
+                // Boot baseline (ADR-3016): ONE row per boot, written at plugin
                 // init from cumulative-since-boot OS counters (Windows:
                 // GetTcpStatisticsEx2 v4+v6 + GetIfTable2 non-loopback totals).
                 // It summarizes network quality over the window BEFORE Echo was
@@ -429,7 +429,7 @@ const std::vector<CaptureSourceDef>& build_sources() {
             .granularities = {},
         },
 
-        // ── netconn (ADR-0020 — connectivity-transition timeline) ─────────
+        // ── netconn (ADR-3016 — connectivity-transition timeline) ─────────
         // One row per OS-logged network transition: network connect/disconnect
         // (NetworkProfile 10000/10001), NCSI internet-capability changes
         // (4042), Wi-Fi connect/fail/disconnect + reason (WLAN-AutoConfig
@@ -522,7 +522,7 @@ const std::vector<CaptureSourceDef>& build_sources() {
         // control is power_lookback_seconds (default 604800s / 7 days,
         // 0 = forward-only): it lets an operator suppress historical backfill
         // without disabling the source outright — same shape as
-        // netconn_lookback_seconds (ADR-0020).
+        // netconn_lookback_seconds (ADR-3016).
         //
         // os_support: mechanisms are the 2026-09-04 measured bindings
         // (hardware-probe measurement, Wave 6); the collector ships in this

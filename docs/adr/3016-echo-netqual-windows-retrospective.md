@@ -1,4 +1,4 @@
-# ADR-0020: Windows netqual via TCP ESTATS + retrospective network-quality layers
+# ADR-3016: Windows netqual via TCP ESTATS + retrospective network-quality layers
 
 **Status:** Accepted
 **Date:** 2026-07-03

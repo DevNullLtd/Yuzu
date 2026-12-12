@@ -705,7 +705,7 @@ TEST_CASE("Echo #538: every registered capture source is classified by diff_stat
     // module is a stream-drained source (EventRing, like the process ETW/ES
     // stream) with no snapshot-diff baseline, so diff_state_key("module") is
     // empty and disabling it is a state no-op — non-diff, same as perf/netqual.
-    // netconn (ADR-0020) is high-water-mark based: its only state is the
+    // netconn (ADR-3016) is high-water-mark based: its only state is the
     // netconn_backfill_hwm config key, and keeping it across a disable is the
     // FEATURE (the OS event log retains the paused window, so a re-enable
     // recovers it losslessly — no ghost events possible, nothing to clear).

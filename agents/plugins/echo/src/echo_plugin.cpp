@@ -92,7 +92,7 @@ int64_t next_snapshot_id() {
 }
 
 // Operator-configurable retroactive reach for the netconn backfill, in seconds
-// (ADR-0020 privacy note). Defaults to kNetConnLookbackS (7 days); 0 means "no
+// (ADR-3016 privacy note). Defaults to kNetConnLookbackS (7 days); 0 means "no
 // retrospective read" — the backfill window collapses to empty and the source
 // records only forward connectivity from enablement, for jurisdictions where
 // pre-notice collection is not permitted. Clamped to [0, 90 days] so a bad
@@ -849,7 +849,7 @@ public:
         module_stream_ = std::make_unique<yuzu::echo::ModuleEtwCollector>();
 #endif
 
-        // ── netqual boot baseline + netconn history backfill (ADR-0020) ──────
+        // ── netqual boot baseline + netconn history backfill (ADR-3016) ──────
         // Both are RETROSPECTIVE one-shot reads of state the OS accumulated
         // BEFORE Echo ran this boot, taken at init with t_live as the boundary.
         // Cross-platform no-ops where unimplemented (the collectors return
@@ -884,7 +884,7 @@ public:
             // slow tick (which sees the still-empty hwm and re-runs the deep
             // read — same window, EvtQuery is cheap at this event rate).
             //
-            // The retroactive REACH is operator-configurable (ADR-0020 privacy
+            // The retroactive REACH is operator-configurable (ADR-3016 privacy
             // note): netconn_lookback_seconds bounds how far before enablement
             // the backfill reads. nq_netconn_plan turns lookback==0 into a
             // FORWARD-ONLY plan (read nothing, seed the hwm to t_live) so no
@@ -2797,7 +2797,7 @@ private:
             note_health("user", skip_token(user_state));
         }
 
-        // netconn: OS-logged connectivity transitions (ADR-0020). Incremental read
+        // netconn: OS-logged connectivity transitions (ADR-3016). Incremental read
         // from the high-water mark; an EMPTY hwm means "never read" (fresh enable,
         // or the init backfill failed) and triggers the deep lookback — so an
         // operator who enables the source LATER still recovers the OS-retained
@@ -3668,7 +3668,7 @@ private:
                                              db_->get_config(std::string(key), std::string(def))));
         }
 
-        // netqual capture method (ADR-0020) — the method actually in effect:
+        // netqual capture method (ADR-3016) — the method actually in effect:
         // "inetdiag" (Linux), "estats" (Windows once the elevation gate latches
         // active), "estats_pending" (Windows, gate not yet tested — or netqual
         // off), "nstat" (macOS when the kctl client is live and system-wide),
@@ -4271,7 +4271,7 @@ private:
         int software_secs = 0;
         bool software_provided = false;
         // netconn_lookback_seconds: the documented forward-only privacy control
-        // (ADR-0020). A numeric value is CLAMPED to [0, 90 days] (0 = no
+        // (ADR-3016). A numeric value is CLAMPED to [0, 90 days] (0 = no
         // pre-enablement read) so a privacy-tightening request never fails on a
         // fat-fingered bound; a non-numeric value is rejected.
         int64_t netconn_lookback_secs = 0;

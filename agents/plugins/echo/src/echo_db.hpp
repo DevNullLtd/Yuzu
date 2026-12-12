@@ -341,7 +341,7 @@ struct NetQualRow {
                                // degraded-signal candidates before committing 4b.3's query.
 };
 
-/// One netqual_boot row (ADR-0020) — the per-boot RETROSPECTIVE baseline,
+/// One netqual_boot row (ADR-3016) — the per-boot RETROSPECTIVE baseline,
 /// written once per boot at plugin init from cumulative-since-boot OS counters
 /// (Windows: GetTcpStatisticsEx2 IPv4+IPv6 + GetIfTable2 non-loopback totals).
 /// `window_s = ts - boot_ts` is the pre-Echo window the counters summarize:
@@ -369,7 +369,7 @@ struct NetQualBootRow {
     int64_t if_out_octets{0};
 };
 
-/// One netconn_live row (ADR-0020) — a single OS-logged connectivity
+/// One netconn_live row (ADR-3016) — a single OS-logged connectivity
 /// transition (network connect/disconnect, NCSI capability change, Wi-Fi
 /// connect/fail/disconnect). `ts` is the EVENT's timestamp, not the read
 /// time: backfilled rows carry timestamps from before Echo existed on the box.

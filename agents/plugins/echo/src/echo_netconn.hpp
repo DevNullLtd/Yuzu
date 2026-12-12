@@ -2,7 +2,7 @@
 
 /**
  * echo_netconn.hpp — pure helpers for the `netconn` connectivity-transition
- * source (ADR-0020).
+ * source (ADR-3016).
  *
  * The Windows reader (echo_netconn_win.cpp) renders OS-retained event-log
  * records to XML and hands each one to parse_netconn_event_xml(), which maps
@@ -38,7 +38,7 @@ inline constexpr std::size_t kNetConnPerChannelCap = 5000;
 /// channels are ~1MB circular, so this is an upper bound on intent, not a
 /// promise of depth. Operator-configurable; 0 = forward-only (no pre-enablement
 /// read) for jurisdictions/works-councils where retrospective collection is not
-/// permitted (ADR-0020 privacy note).
+/// permitted (ADR-3016 privacy note).
 inline constexpr std::int64_t kNetConnLookbackS = 7 * 24 * 3600;
 /// Ceiling for netconn_lookback_seconds (90 days). A configured value is clamped
 /// to [0, this] so a fat-fingered bound can neither request an unbounded window
