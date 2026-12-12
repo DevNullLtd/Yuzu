@@ -33,6 +33,8 @@ gateway/.deps_cache/
 gateway/ebin/
 erl_crash.dump
 *.beam
+# Erlang `cover` export files (`cover:export/1`, `<module>.<pid>.coverdata`) — two were once committed by mistake.
+*.coverdata
 
 # Meson
 .mesonpy/
