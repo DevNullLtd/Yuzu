@@ -4658,9 +4658,18 @@ void RestApiV1::register_routes(
                       for (const auto& step : *specs) {
                           const auto decision =
                               authorize_dispatch_fn(pre_caller, step.plugin, step.action);
+                          // A value typed into a step's secret-reference field is stored nowhere
+                          // unless it is a well-formed reference (ADR-3011): a refused reference
+                          // answers the whole bundle, as the MCP twin does, and goes down the
+                          // denial path below like a refused step.
+                          std::optional<yuzu::server::detail::DispatchDenial> refusal;
                           if (decision)
+                              refusal = yuzu::server::detail::secret_reference_refusal(
+                                  *decision, std::unordered_map<std::string, std::string>(
+                                                 step.params.begin(), step.params.end()));
+                          if (decision && !refusal)
                               continue;
-                          const auto& denial = decision.error();
+                          const auto& denial = refusal ? *refusal : decision.error();
                           auto text = describe_dispatch_denial(denial.reason, step.plugin,
                                                                step.action, denial,
                                                                DenialSurface::kRest);
