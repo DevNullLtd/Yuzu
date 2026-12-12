@@ -94,7 +94,7 @@ namespace {
 // "test"/"list" pair used by every other test in this file deliberately stays
 // OUT of this fixture so it keeps classifying as Unclassified (ClassifyMiss),
 // pinning that an unclassified instruction's dispatch is untouched by this fix.
-inline constexpr std::array<CommandCapability, 2> kBr001Fixture{{
+inline constexpr std::array<CommandCapability, 3> kBr001Fixture{{
     {
         .plugin = "app_usage",
         .action = "summary",
@@ -116,6 +116,22 @@ inline constexpr std::array<CommandCapability, 2> kBr001Fixture{{
         .risk_tier = yuzu::server::authz::RiskTier::High,
         .system_reserved = false,
         .execute_gate = ExecuteGate::None,
+    },
+    // A row that takes a delivered secret by reference (ADR-3011): the legacy execute judges the
+    // reference before any record is written.
+    {
+        .plugin = "test",
+        .action = "secret_scan",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Security",
+        .operation = yuzu::server::authz::Operation::Read,
+        .risk_tier = yuzu::server::authz::RiskTier::Medium,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::AdminOrApproval,
+        .param_escalation_key = "secret_ref",
+        .param_escalation_securable = "PluginSecret",
+        .secret_param = "secret_ref",
     },
 }};
 
@@ -4451,6 +4467,50 @@ TEST_CASE("instruction execute: invalid params 400 BEFORE the approval gate, wit
     CHECK(ok->status == 503);
     CHECK(h.dispatch_calls == 0);
     CHECK(rejected(h, "violation") == 1.0);
+}
+
+TEST_CASE("legacy instruction execute: a malformed secret reference is refused before the "
+          "approval gate and the execution row, and the literal is stored nowhere",
+          "[pg][workflow][executions][execute][dispatch_secrets][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ExecHarness h(pool);
+    // approval_mode "always" with no ApprovalManager in the harness: a call that reaches the
+    // approval gate answers 503, so a 400 proves the reference was judged first.
+    {
+        InstructionDefinition d;
+        d.id = "def-SR1";
+        d.name = "def-SR1";
+        d.type = "question";
+        d.plugin = "test";
+        d.action = "secret_scan";
+        d.approval_mode = "always";
+        REQUIRE(h.instructions->create_definition(d).has_value());
+    }
+
+    auto res = h.sink.Post("/api/instructions/def-SR1/execute",
+                           R"({"agent_ids":["agent-1"],"params":{"secret_ref":"Hunter2 Sentinel-LITERAL"}})");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    CHECK(nlohmann::json::parse(res->body)["error"]["reason"] == "secret_not_configured");
+    CHECK(res->body.find("Hunter2") == std::string::npos);
+    CHECK(res->body.find("Sentinel-LITERAL") == std::string::npos);
+    CHECK(h.dispatch_calls == 0);
+    CHECK(h.tracker->query_executions(ExecutionQuery{}).empty()); // no Execution was created
+    REQUIRE_FALSE(h.audit_calls.empty());
+    for (const auto& a : h.audit_calls) {
+        CHECK(a.detail.find("Hunter2") == std::string::npos);
+        CHECK(a.detail.find("Sentinel-LITERAL") == std::string::npos);
+    }
+    CHECK(h.audit_calls.back().result == "denied");
+    CHECK(h.audit_calls.back().detail == "reason=secret_not_configured");
+
+    // A well-formed reference passes the check and reaches the approval gate (503 here).
+    auto ok = h.sink.Post("/api/instructions/def-SR1/execute",
+                          R"({"agent_ids":["agent-1"],"params":{"secret_ref":"it_ks"}})");
+    REQUIRE(ok);
+    CHECK(ok->status == 503);
+    CHECK(h.dispatch_calls == 0);
 }
 
 TEST_CASE("instruction execute: undeclared names, a missing required param and a non-object "
