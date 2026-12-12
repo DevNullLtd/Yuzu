@@ -14689,7 +14689,7 @@ with a redeemed approval ticket via the governed path, is not subject to this de
 
 **Response (400 / 500): a secret refusal (ADR-3011).** An action that takes a stored secret names its
 KEY in a request parameter. A reference that is not a configured secret (or names one whose value
-holds a NUL byte, which cannot be delivered as a string) is a caller error, not an authorization
+holds a NUL byte, which cannot be delivered as text) is a caller error, not an authorization
 denial: `400` with `error.reason` `secret_not_configured`; a stored secret that is not valid UTF-8 text is
 `400` with `error.reason` `secret_not_utf8`; a secret that could not be read, or whose
 delivery evidence row could not be stored, is `500` with `error.reason` `secret_unavailable`. All
@@ -14697,10 +14697,14 @@ carry `error.message` and `error.remediation` from the shared wording, and none 
 reference. The reference is checked as a key (dot-separated parts that each start with a lower-case
 letter and hold lower-case letters, digits and underscores, at most 128 bytes in all) BEFORE any
 record of the call is written, on every route that stores the call's parameters: `POST /api/v1/commands`,
-the instruction execute twins (`POST /api/instructions/{id}/execute` and `POST /api/v1/instructions/{id}/execute`),
-the workflow execute routes, the result-set producers and `POST /api/schedules`. A value that is not a key,
-a password typed into the field for example, is therefore refused `400` `secret_not_configured` with no
-execution row, approval ticket, audit detail or stored parameter carrying it. A dispatch that names a secret is otherwise judged under `PluginSecret:Read` instead of
+`POST /api/v1/instructions/{id}/execute`, the legacy `POST /api/instructions/{id}/execute`,
+`POST /api/v1/bundles` (every step is checked before any step is sent), the result-set producers and
+`POST /api/schedules`. A value that is not a key is therefore refused `400` `secret_not_configured`
+with no execution row, approval ticket, audit detail or stored parameter carrying it. The check
+judges the grammar of the name and not whether a secret is stored under it: a value that is a
+well-formed key is recorded as a reference, and the dispatch refuses it `secret_not_configured` when
+no secret is stored under it. A password is never to be typed into the field. A dispatch that names
+a secret is otherwise judged under `PluginSecret:Read` instead of
 the action's own permission, and a target the server refuses to send a secret to (a gateway-routed
 agent, a certificate-less session) is counted, audited as one `command.dispatch_withheld` row and
 reads as the generic no-agents answer.
@@ -15284,10 +15288,13 @@ no audit row is written for this refusal.
 A `parameters` value in the secret-reference field of the definition's action is checked as a key
 before the schedule is stored (ADR-3011). A value that is not a key is `400` with `reason`
 `secret_not_configured` and the shared message; non-empty `parameters` for a definition that
-does not exist is `400` with `reason` `definition_unknown`; a definition lookup that fails, or a
-stored parameter blob that cannot be decoded, answers `503` (`retry_after_ms`) and nothing is stored.
-Each refusal is audited as `schedule.create` with the reason token only, never the value. Empty
-`parameters` are accepted whatever the lookup says.
+does not exist is `400` with `reason` `definition_unknown`; parameters that cannot be checked (the
+definition lookup fails or is not wired, or the parameters do not decode) answer `503`
+(`retry_after_ms`) and nothing is stored. Each refusal is audited as `schedule.create` with the
+reason token only, never the value (see [audit-log.md](audit-log.md)). Empty `parameters` are
+accepted whatever the lookup says. The check judges the grammar of the key, so a value that is a
+well-formed key is stored as the reference and each fire is refused `secret_not_configured` when no
+secret is stored under it.
 
 #### `DELETE /api/schedules/{id}`
 
