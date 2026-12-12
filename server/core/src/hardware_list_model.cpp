@@ -798,7 +798,7 @@ nlohmann::json hardware_ci_sections_json(const DeviceCiRecord& ci,
         else if (std::string_view(def.section) == "machine_id")
             source = ci_json_ph(ci.machine_id_source);
         // The served level/reason: the stored status reconciled with the rows actually read
-        // (count, then content digest). A downgrade only ever moves ok -> constrained; the rows of
+        // (count, then content digest). The verdict only ever lowers ok to constrained; the rows of
         // a section whose count or digest failed are then withheld below (#7165), decided from the
         // verdict's fault, never from the token text.
         const SectionVerdict verdict = served_section_verdict(*it);
