@@ -430,8 +430,11 @@ namespace detail {
     for (std::size_t i = 0; i < packages.size(); ++i) {
         const auto& p = packages[i];
         const std::string dir = "/sys/devices/system/cpu/cpu" + std::to_string(p.first_cpu) + "/cpufreq/";
-        const auto clock = nominal_clock_mhz(p.model, read_file(dir + "base_frequency"),
-                                             read_file(dir + "cpuinfo_max_freq"));
+        // Two statements, not two arguments of one call: argument evaluation order is unspecified, and the
+        // reads must happen base_frequency first on every compiler.
+        const std::string base_khz = read_file(dir + "base_frequency");
+        const std::string max_khz = read_file(dir + "cpuinfo_max_freq");
+        const auto clock = nominal_clock_mhz(p.model, base_khz, max_khz);
         const std::string socket = i < sockets.size() && sockets.size() == packages.size()
                                        ? est::socket_designation_field(sockets[i])
                                        : std::string{"-"};
