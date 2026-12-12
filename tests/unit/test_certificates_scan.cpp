@@ -4961,6 +4961,52 @@ TEST_CASE("scan plan: a profile directory the list names is a user directory whe
     }
 }
 
+TEST_CASE("scan source: a root that is, or lies below, a user directory is not opened on Windows or macOS",
+          "[certificates_scan][roots][windows][macos]") {
+    struct Case {
+        const char* what;
+        scan::fsr::Os os;
+        const char* root;
+        bool user;
+    };
+    const Case cases[] = {
+        {"a registered profile directory is the root", scan::fsr::Os::windows, "C:/nginx", true},
+        {"the root lies below a registered profile directory", scan::fsr::Os::windows, "C:/nginx/conf", true},
+        {"the root is below Users", scan::fsr::Os::windows, "C:/Users/bob/AppData", true},
+        {"a sibling that only starts with the profile's name", scan::fsr::Os::windows, "C:/nginx2/conf", false},
+        {"the root is below a macOS home", scan::fsr::Os::macos, "/Users/alice/Documents", true},
+        {"the root is below a macOS home on another volume", scan::fsr::Os::macos, "/Volumes/X/Users/alice", true},
+        {"the root is the macOS Users directory", scan::fsr::Os::macos, "/Users", false},
+    };
+    for (const Case& c : cases) {
+        INFO(c.what);
+        auto accounts = std::make_shared<scan::Accounts>();
+        accounts->os = c.os;
+        accounts->profile_roots = {"/C:/nginx"};
+        FakeTree tree;
+        tree.files[std::string(c.root) + "/k.pem"] = pem_of(kOpLeaf);
+        std::size_t root_states = 0;
+        cd::FileLeg leg = tree.leg();
+        leg.root_state = [&root_states](const std::string&) {
+            ++root_states;
+            return cd::fsw::RootState::ok;
+        };
+        const cd::Source source = scan::scan_source({c.root, 3}, leg, nullptr, accounts);
+        const cd::Chunk chunk = source.read("", 256, 1u << 20);
+        if (c.user) {
+            CHECK_FALSE(chunk.ok);
+            CHECK(chunk.failure.state == "not_attempted");
+            CHECK(chunk.failure.reason == "user_dir_unmeasured");
+            CHECK(root_states == 0);
+            CHECK(tree.listed.empty());
+            CHECK(tree.reads.empty());
+        } else {
+            CHECK(root_states > 0); // the control: any other root is opened, listed and read
+            CHECK(tree.reads.contains(std::string(c.root) + "/k.pem"));
+        }
+    }
+}
+
 TEST_CASE("scan plan: a ProfileList that is not whole walks no root, and each root says why",
           "[certificates_scan][passwords][plan][windows]") {
     const std::string sealed = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});

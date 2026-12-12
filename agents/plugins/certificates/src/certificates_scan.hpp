@@ -1332,15 +1332,19 @@ scan_dir_rule(const ScanRoot& root, const std::function<bool()>& stop, const cha
     const std::string id = "scan:" + root.path;
     if (!valid_root(root.path))
         return status_source(id, {"inaccessible", "read_failed"});
-    // a user directory of Windows or macOS is never entered, whatever root reaches it (ADR-3010 D10a)
+    // a user directory of Windows or macOS is never entered, whatever root reaches it (ADR-3010 D10a): not as a child of a
+    // root, and not as the root itself
     cd::FileLeg walked = leg;
-    if (accounts && accounts->os != fsr::Os::linux_os)
+    if (accounts && accounts->os != fsr::Os::linux_os) {
+        if (classify_dir(root.path, *accounts).cls == DirClass::user)
+            return status_source(id, {"not_attempted", "user_dir_unmeasured"});
         walked = retyped_listings(std::move(walked), [accounts](const std::string& dir, std::vector<cd::fsw::DirEntry>& entries) {
             for (cd::fsw::DirEntry& e : entries)
                 if (e.type == cd::fsw::DirEntry::Type::dir && !e.gap &&
                     classify_dir(cd::fsw::walk_detail::join(dir, e.name), *accounts).cls == DirClass::user)
                     e.type = cd::fsw::DirEntry::Type::other;
         });
+    }
     cd::FileRoot fr = scan_file_root(root, walked, operator_password, std::move(accounts));
     cd::Source s;
     s.id = id;
