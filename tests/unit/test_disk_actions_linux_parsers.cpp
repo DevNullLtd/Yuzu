@@ -251,9 +251,10 @@ TEST_CASE("linux topology: an md device gives md with its level, uuid dashed whe
     auto rep = ll::build_topology(s);
     REQUIRE(rep.data_rows.size() == 1);
     CHECK(rep.data_rows[0] == "topology|md|md0|-|sda1,sda2|level=raid1");
-    s.devs.back().md_uuid = ok("1234:5678\n");
+    s.devs.back().md_uuid = ok("6b2c1e0a-9d4f-4e1b-8a3c-0f5d2e7b9c41\n");
     rep = ll::build_topology(s);
-    CHECK(rep.data_rows[0] == "topology|md|md0|1234:5678|sda1,sda2|level=raid1");
+    CHECK(rep.data_rows[0] ==
+          "topology|md|md0|6b2c1e0a-9d4f-4e1b-8a3c-0f5d2e7b9c41|sda1,sda2|level=raid1");
 }
 
 TEST_CASE("linux topology: any row is constrained, none is supported", "[disk_actions_linux]") {
