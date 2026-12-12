@@ -1,7 +1,7 @@
 #pragma once
 
 /// @file software_licensing_ingestion.hpp
-/// Shared software_licensing ingest seam (ADR-0024 Decisions 3/5, ADR-0016 §5).
+/// Shared software_licensing ingest seam (ADR-3017 Decisions 3/5, ADR-0016 §5).
 /// BOTH server entry points — the direct `AgentServiceImpl::ReportInventory` and
 /// the gateway `GatewayUpstreamServiceImpl::ProxyInventory` — call this one
 /// function so the two paths persist identically (mirrors
@@ -13,7 +13,7 @@
 /// store, whitelists the closed §3.2 vocabularies at projection (C-7), and
 /// plausibility-clamps `expires_at`.
 ///
-/// RAW-BYTE HASH (ADR-0024 Decision 3 / roadmap D-2): unlike the three legacy
+/// RAW-BYTE HASH (ADR-3017 Decision 3 / roadmap D-2): unlike the three legacy
 /// sources, this source's content hash is the SHA-256 of the RAW received blob
 /// bytes, recomputed HERE — the agent's claimed hash is never stored (it is only
 /// compared on the hash-only leg, like every sibling seam). Because the hash is
@@ -62,7 +62,7 @@ struct SoftwareLicensingParse {
 /// exe_hints, user_scope, user_ref); missing trailing fields stay empty, extra
 /// fields are dropped, empty-product rows are dropped. Unknown record kinds
 /// (`ent|` until PR2, the live-only `probe_status|`, anything newer) are
-/// SKIPPED without error — forward-compat both directions (ADR-0024
+/// SKIPPED without error — forward-compat both directions (ADR-3017
 /// Decision 3). Every field is UTF-8-scrubbed, §3.3-stripped and clamped;
 /// enums are whitelisted to the closed §3.2 vocabularies (C-7 — at projection,
 /// after the raw-byte hash by construction); `expires_at` is
@@ -72,7 +72,7 @@ struct SoftwareLicensingParse {
 SoftwareLicensingParse parse_software_licensing_blob(const std::string& blob);
 
 /// SHA-256 hex over the raw received blob bytes — THE content hash this source
-/// stores (ADR-0024 Decision 3 / roadmap D-2). Exposed so tests can pin
+/// stores (ADR-3017 Decision 3 / roadmap D-2). Exposed so tests can pin
 /// "stored hash == sha256(raw bytes), never the claim". Empty string only on
 /// digest failure (treated as a transient error by the ingest entry point).
 std::string software_licensing_raw_hash(const std::string& blob);

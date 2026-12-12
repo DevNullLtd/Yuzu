@@ -551,7 +551,7 @@ unreported locations therefore still age, and the location-grain prune can fire.
 ### Per-user scope
 
 **Decided (ADR-0070 §D12 "Identity"):** per-user rows have their own replace scope,
-keyed by device and a per-agent keyed pseudonym (`user_ref`, ADR-0024 D11,
+keyed by device and a per-agent keyed pseudonym (`user_ref`, ADR-3017 D11,
 `HMAC-SHA256(k_agent, profile)`), never a raw SID, uid or username. A per-user location is relative
 to the profile. A user not read this run is `not_observed`, never an empty store.
 
@@ -754,7 +754,7 @@ mixed-version window becomes closed), and ships a changelog fragment and the `up
   (`agent_decommission.hpp:117-125`), following that header's standing rule (`:17-26`): register
   it in `agent_decommission.cpp`, bump `kCascadeStoreCount` in `test_agent_decommission.cpp`, and
   add it to the blast-radius lists in `sle_routes.hpp`/`.cpp`, the `rest_api_v1.cpp` delete block,
-  ADR-0024 Decisions 9/11 and `rest-api.md`. `delete_agent` removes every table's rows for the
+  ADR-3017 Decisions 9/11 and `rest-api.md`. `delete_agent` removes every table's rows for the
   agent in one transaction.
 - Add `{"certificate_inventory_store", ...is_open()}` to the readiness list in `health_routes.cpp`
   (the `app_usage_store` row at `:729` is the template). In 2b-1, add `revocation_source_store`.
@@ -1858,7 +1858,7 @@ posture, and the data-processor obligations an engine takes on.
   retention; the remedy is to re-issue the DELETE. The DPIA screening records this, and whether a per-subject purge is needed.
 - **Engines.** An engine that consumes subjects and SANs becomes a data processor with its own
   retention and deletion duties. ADR-1005 Decision 5's review applies to any bulk transfer of them
-  (the ADR-0024 re-home note is the precedent). The engine-grain read carries `last_seen` and
+  (the ADR-3017 re-home note is the precedent). The engine-grain read carries `last_seen` and
   `observed_at`, so an engine can honour deletion by absence.
 
 ## Dashboard widgets: the data they read

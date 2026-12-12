@@ -5,7 +5,7 @@
 // free of branching logic so it stays thin.
 //
 // Ported from (not re-derived from) license_scan's licensing_win.cpp -- the
-// governance-hardened reference for this exact ladder (ADR-0024, roadmap
+// governance-hardened reference for this exact ladder (ADR-3017, roadmap
 // C-1/R15/R17) -- and specifically NOT from registry_plugin.cpp's
 // do_get_user_value, which licensing_win.cpp's own header comment names as a
 // known-broken precedent (issue I-5): it hard-codes

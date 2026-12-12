@@ -37,11 +37,11 @@ effective: >-
   exists in-tree and which is out of scope here; (d) Tier A's run-as-user grant and its
   sunset onto the helper channel — an interim mechanism this ADR records and scopes but
   does not ratify, and which each consuming plugin's own change must justify; (e) whether
-  per-user session usage is attributed per-user or per-device, which ADR-0024 Decision 15
+  per-user session usage is attributed per-user or per-device, which ADR-3017 Decision 15
   pre-commits to machine scope and which belongs to the measurand's own ADR, not this one.
 scope: agent runtime, per-user session capabilities, agent packaging
 depends-on: ["3002-acquisition-ladder", "0028-agent-component-inventory-collection", "0033-access-control-spine", "0017-management-group-confinement-list-reads", "0032-use-case-admission-protocol"]
-related: ["0021-spark-reflex-architecture", "0031-engine-principal-store", "0024-software-licensing-entitlements"]
+related: ["0021-spark-reflex-architecture", "0031-engine-principal-store", "3017-software-licensing-entitlements"]
 context-refs: ["#1442", "#1455", "docs/spark-rebuild-baselines/stage0-windows-spikes.md"]
 ---
 
@@ -188,7 +188,7 @@ Two plugins are affected on **macOS only** — `wifi` and `geo_presence` — but
 `app_usage` is a special case of a different kind — not a platform gap but a definitional one — and the ADR should not be read as specifying it. The row above is an illustrative Tier B consumer: this ADR establishes that a session-resident process is *available* and how it is reached, not what it measures. Two things need settling before it can be built, and neither belongs here:
 
 - **The measurand, per-OS mechanism, and platform scope.** Foreground time, launch counts, resource consumption, and seat utilisation are different capabilities. Nothing in-tree measures foreground today on any platform. Scope is also a real decision rather than a formality — Linux endpoints in this space are predominantly headless servers where foreground time is meaningless, so a degraded or absent Linux leg may well be the right answer, but it should be a stated scope decision rather than a silent gap.
-- **Per-user versus per-device attribution — the decision that gates everything downstream.** ADR-0024 Decision 15 pre-commits the (unbuilt) usage collector as an opt-in, default-off, **machine-scope** daily-sync source reading the agent's Echo warehouse locally, with the "user dimension dropped on-device". A session-resident sampler is per-user by construction, so the two are in tension. They are reconcilable — the helper can aggregate to device inside the agent before anything leaves the endpoint — but this ADR does not resolve it and does not bind either way (`effective:` item (e)). Useful context for whoever does: the shipped Echo process sources already carry a user dimension — `process_live` is `ts/action/pid/ppid/name/user` (`agents/plugins/echo/src/echo_proc_stream.hpp`) — so per-user attribution would not be new ground, which arguably makes ADR-0024's strict machine-scope rule the side that needs revisiting.
+- **Per-user versus per-device attribution — the decision that gates everything downstream.** ADR-3017 Decision 15 pre-commits the (unbuilt) usage collector as an opt-in, default-off, **machine-scope** daily-sync source reading the agent's Echo warehouse locally, with the "user dimension dropped on-device". A session-resident sampler is per-user by construction, so the two are in tension. They are reconcilable — the helper can aggregate to device inside the agent before anything leaves the endpoint — but this ADR does not resolve it and does not bind either way (`effective:` item (e)). Useful context for whoever does: the shipped Echo process sources already carry a user dimension — `process_live` is `ts/action/pid/ppid/name/user` (`agents/plugins/echo/src/echo_proc_stream.hpp`) — so per-user attribution would not be new ground, which arguably makes ADR-3017's strict machine-scope rule the side that needs revisiting.
 
 One macOS constraint *is* settled here, because it follows from the boundary rather than the measurand: on macOS, **bundle-identifier grain needs no TCC grant, whereas window titles require Screen Recording** — a per-user prompt and an ongoing support burden. This ADR commits the helper to never reading window titles, which keeps the macOS leg TCC-free. Any measurand that needs titles is a different decision with a materially worse deployment story, and must be argued as such.
 

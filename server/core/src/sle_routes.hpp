@@ -1,8 +1,8 @@
 #pragma once
 
 /// @file sle_routes.hpp
-/// SLE (Software Licensing & Entitlements, ADR-0024) in-server REST surface —
-/// `/api/v1/sle/*`. Per ADR-0024 "Placement under ADR-1005", the server owns the
+/// SLE (Software Licensing & Entitlements, ADR-3017) in-server REST surface —
+/// `/api/v1/sle/*`. Per ADR-3017 "Placement under ADR-1005", the server owns the
 /// **discovery mechanism** only: the raw per-agent detected-licence drill and the
 /// agent-decommission erasure trigger. The **compliance/posture** surfaces
 /// (`/sle/summary`, `/sle/licenses`, the fan-out list, and the compliance MCP
@@ -15,17 +15,17 @@
 /// InventoryRoutes / DexRoutes precedent (the #438 TSan trap). server.cpp binds
 /// the closures to `SoftwareLicensingStore` and the agent-decommission cascade.
 ///
-/// AUTH (ADR-0024 Decision 9/10/11):
+/// AUTH (ADR-3017 Decision 9/10/11):
 ///   * `/sle/agents/{agent_id}` (GET) — the single-agent DRILL: the working
 ///     ancestor-aware per-device scoped gate (`scoped_perm_fn`, the `device_routes`
 ///     precedent — tier + management group, 403 outside scope), because it is also
 ///     Decision 11's privacy-verification surface. It renders `user_scope`/
-///     `user_ref` (personal data, ADR-0024 Decision 11), so it joins the per-open
+///     `user_ref` (personal data, ADR-3017 Decision 11), so it joins the per-open
 ///     behavioural-audit tier (`emit_behavioral_audit`, the `dex.device.view`
 ///     convention) and FAILS CLOSED (503 + `Sec-Audit-Failed`) when the access-audit
 ///     row cannot persist.
 ///   * `/sle/agents/{agent_id}` (DELETE) — the audited durable-erasure trigger
-///     (ADR-0024 Decision 9, amended Wave 7 PR7.2; Decision 11): ONE SCOPED
+///     (ADR-3017 Decision 9, amended Wave 7 PR7.2; Decision 11): ONE SCOPED
 ///     securable, `Decommission:Delete` — a device-level erasure grant that
 ///     authorizes for the cascade's WHOLE blast radius, not the individual
 ///     securables that govern each store's READ. It erases TEN per-agent stores:
@@ -74,13 +74,13 @@
 ///     store's DELETE committed, a `Failed` store yields 500 (the cascade is
 ///     idempotent; re-issue the DELETE).
 ///
-/// FAIL-CLOSED GATE (ADR-0024 Decision 10): server.cpp builds `scoped_perm_fn` on
+/// FAIL-CLOSED GATE (ADR-3017 Decision 10): server.cpp builds `scoped_perm_fn` on
 /// the `rbac_enforcement_in_effect()` primitive, NOT the raw `is_rbac_enabled()`
 /// shape whose corrupt-rbac.db fall-through to a legacy-open Read is the #1717
 /// fail-open. This class only calls the injected closures; the fail-closed wiring
 /// lives at the server.cpp call site.
 ///
-/// DEGRADE ≠ EMPTY (ADR-0024 Decision 4): the drill provider returns `std::nullopt`
+/// DEGRADE ≠ EMPTY (ADR-3017 Decision 4): the drill provider returns `std::nullopt`
 /// on a store/pool/query degrade → the route answers 503 (A4 envelope, retryable),
 /// NEVER a silent empty 200.
 

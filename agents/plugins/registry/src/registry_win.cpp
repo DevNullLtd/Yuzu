@@ -652,7 +652,7 @@ int do_get_user_value(yuzu::CommandContext& ctx, yuzu::Params params) {
 }
 
 /// PR1.7: enumerates local user profiles (SID, resolved name, profile path, live hive state).
-/// Zero matching profiles is a structural success (ADR-0024 D3), not an error.
+/// Zero matching profiles is a structural success (ADR-3017 D3), not an error.
 int do_list_profiles(yuzu::CommandContext& ctx, yuzu::Params) {
     bool profiles_ok = false;
     bool truncated = false;

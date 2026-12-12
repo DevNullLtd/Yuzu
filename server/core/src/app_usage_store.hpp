@@ -21,7 +21,7 @@
 /// serves. A durable, retention-independent full-history aggregate is out of
 /// scope for this store (deferred, def-4).
 ///
-/// HASH-SKIP OVER RAW BYTES (mirrors `SoftwareLicensingStore`, ADR-0024
+/// HASH-SKIP OVER RAW BYTES (mirrors `SoftwareLicensingStore`, ADR-3017
 /// Decision 3 / roadmap D-2): `content_hash` is the SHA-256 of the RAW
 /// received blob bytes, recomputed by the ingest seam
 /// (`app_usage_ingestion.cpp`) — never re-derived from parsed rows and never
@@ -60,7 +60,7 @@
 /// Registered in the agent-decommission cascade (agent_decommission.hpp,
 /// AgentDecommissionStores::app_usage, the sixth store) — the
 /// DELETE /api/v1/sle/agents/{id} route erases this store under the scoped
-/// `Decommission:Delete` securable (ADR-0024 Decision 9 as amended). This
+/// `Decommission:Delete` securable (ADR-3017 Decision 9 as amended). This
 /// header provides the honest two-table `delete_agent` the cascade calls;
 /// see agent_decommission.cpp's registration list for the wiring.
 

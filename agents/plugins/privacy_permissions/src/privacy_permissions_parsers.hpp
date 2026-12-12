@@ -91,7 +91,7 @@ inline constexpr std::array<std::string_view, 4> kCategories{"camera", "micropho
 /// (distinct from PermissionState::denied alone, which on a decoded row means "this app's grant
 /// for this category is denied" -- a normal, non-failure result). A row read from a PER-USER
 /// source (a Windows profile hive, a macOS per-user TCC.db) has its app_id qualified with that
-/// user's name via qualify_app_id (never a SID -- ADR-0024 D11), so the same app across two
+/// user's name via qualify_app_id (never a SID -- ADR-3017 D11), so the same app across two
 /// users never collides.
 struct PermissionRow {
     std::string_view os;

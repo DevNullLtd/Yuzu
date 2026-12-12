@@ -3,7 +3,7 @@
 Yuzu detects each endpoint's **installed software licences** — what is licensed, of
 what type and channel, and what has lapsed or expires soon — and syncs the result to
 the central server's PostgreSQL database on a **daily** cadence. This is a source of
-the agent **daily-sync framework** (ADR-0016), governed by **ADR-0024 (Software
+the agent **daily-sync framework** (ADR-0016), governed by **ADR-3017 (Software
 Licensing & Entitlements, "SLE")**, and it powers the `/api/v1/sle/*` REST surface and
 its MCP twin. **There is no SLE dashboard page in this release** — this release ships the
 read/erase API only; see
@@ -56,7 +56,7 @@ Most surfaces are **machine scope**. The per-user surfaces (loaded `HKU\<SID>` h
 and per-profile licence files) are the deliberate exception: they attribute a licence
 to a **local profile** and therefore emit two extra fields — `user_scope=user` and
 `user_ref`. This is a **contained, maintainer-signed-off deviation** from ADR-0016's
-machine-scope / no-PII posture (ADR-0024 Decision 11), confined to these two fields on
+machine-scope / no-PII posture (ADR-3017 Decision 11), confined to these two fields on
 this one source.
 
 `user_ref` is a **local profile name only** — never a SID, email, or directory
@@ -112,7 +112,7 @@ co-determination question; set the mode per that agreement.
 
 ## Reading detected licences
 
-Per **ADR-0024's "Placement under ADR-1005"**, the server hosts the **discovery
+Per **ADR-3017's "Placement under ADR-1005"**, the server hosts the **discovery
 mechanism** only. The in-server read/erase surface (gated on the `SoftwareLicensing`
 securable — see [Access control](#access-control)):
 
@@ -198,7 +198,7 @@ enabling the SLE sources — deny-override wins).
   For the Guardian store, `deleted` means the device's census rows and its per-agent emit-order
   row were erased and its pending census evidence retired; the Guardian event log and DEX observations are not erased by the
   decommission. They are kept until retention expires (30 days by default; rows stamped while `guardian_event_retention_days` is 0 or below never expire). Because it erases well beyond licences, it is gated on a
-  single dedicated securable, **`Decommission:Delete`**, scoped to the device (ADR-0024 Decision 9,
+  single dedicated securable, **`Decommission:Delete`**, scoped to the device (ADR-3017 Decision 9,
   amended Wave 7 PR7.2; see [RBAC](rbac.md)). Administrator and ITServiceOwner hold it by default; a custom
   role that only holds the old per-store `Delete` grants is refused. It is
   **audit-before-erase, fail-closed**: it records a durable
@@ -272,7 +272,7 @@ next cycle then syncs normally.
 
 ## See also
 
-- `docs/adr/0024-software-licensing-entitlements.md` — the design of record.
+- `docs/adr/3017-software-licensing-entitlements.md` — the design of record.
 - [Installed-Software Inventory](inventory.md) — the machine-scope software asset inventory (sibling daily-sync source).
 - `docs/agent-privilege-model.md` — the `license_scan` privilege row and degraded-mode behaviour.
 - `docs/enterprise-readiness-soc2-first-customer.md` — the Workstream-E data-inventory rows and read-inventory channel for this source.

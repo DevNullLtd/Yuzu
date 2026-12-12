@@ -470,7 +470,7 @@ public:
     std::expected<void, std::string> update_rule(const GuaranteedStateRuleRow& row,
                                                  const GuaranteedStateRuleRow* expected = nullptr);
     std::expected<void, std::string> delete_rule(const std::string& rule_id);
-    /// Decommission erasure (ADR-0024 Decision 11 cascade member, #5675). One transaction in the
+    /// Decommission erasure (ADR-3017 Decision 11 cascade member, #5675). One transaction in the
     /// census writers' lock order: the agent's `guardian_agent_order` row is deleted first, then
     /// the agent's pending events are locked in `ingest_seq` order and retired
     /// (`projection_pending = false`), then the agent's census rows are deleted. No rule row is

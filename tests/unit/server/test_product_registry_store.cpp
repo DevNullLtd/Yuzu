@@ -1,4 +1,4 @@
-// ProductRegistryStore tests (ADR-0024 Decision 4/6): the born-on-Postgres
+// ProductRegistryStore tests (ADR-3017 Decision 4/6): the born-on-Postgres
 // canonical product registry — migration-at-construction, norm_key-keyed
 // product upserts, alias links (upsert/resolve, first_matched_at semantics,
 // FK cascade), and the authoritative-read posture (nullopt/kDegraded on a

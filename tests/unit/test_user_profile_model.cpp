@@ -206,7 +206,7 @@ TEST_CASE("build_profile_list: unreadable ProfileImagePath yields an empty name,
     auto profiles = build_profile_list(records, hku);
     REQUIRE(profiles.size() == 1);
     CHECK(profiles[0].profile_name.empty());
-    CHECK(profiles[0].sid == kAliceSid); // never falls back to the sid (ADR-0024 D11)
+    CHECK(profiles[0].sid == kAliceSid); // never falls back to the sid (ADR-3017 D11)
 }
 
 TEST_CASE("build_profile_list: hive state carries through from the HKU snapshot", "[profiles]") {
@@ -724,7 +724,7 @@ TEST_CASE("build_profile_list: carries profile_path_unreadable through", "[profi
     REQUIRE(list.size() == 2);
     CHECK_FALSE(list[0].profile_path_unreadable);
     CHECK(list[1].profile_path_unreadable);
-    // Neither may invent a name from the SID (ADR-0024 D11).
+    // Neither may invent a name from the SID (ADR-3017 D11).
     CHECK(list[0].profile_name.empty());
     CHECK(list[1].profile_name.empty());
 }
@@ -783,7 +783,7 @@ TEST_CASE("installed_apps user_app row: the kKeyValuePlugins contract", "[profil
     REQUIRE(fields.size() == 6);
     CHECK(fields[0] == "user_app");
     CHECK(fields[1] == "alice");
-    // An unresolvable profile name renders "-", never the SID (ADR-0024 D11)
+    // An unresolvable profile name renders "-", never the SID (ADR-3017 D11)
     // and never "" (indistinguishable from a rendering fault).
     const auto anon = split_all_pipes("user_app|-|Widget|1.0|Acme|20240101");
     REQUIRE(anon.size() == 6);

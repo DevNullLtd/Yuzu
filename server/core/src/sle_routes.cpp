@@ -1,5 +1,5 @@
 /// @file sle_routes.cpp
-/// `/api/v1/sle/*` in-server discovery route registration (ADR-0024; the
+/// `/api/v1/sle/*` in-server discovery route registration (ADR-3017; the
 /// discovery half kept in-server per "Placement under ADR-1005"). Two routes:
 /// the raw per-agent detected-licence drill (GET) and the audited durable-erasure
 /// trigger (DELETE). The posture/compliance reads and the fan-out list are the
@@ -103,7 +103,7 @@ json agent_license_to_json(const AgentLicenseRow& r) {
     j["detector"] = r.detector;
     j["confidence"] = r.confidence;
     j["exe_hints"] = r.exe_hints;
-    // Personal data (ADR-0024 Decision 11): user_scope distinguishes per-user
+    // Personal data (ADR-3017 Decision 11): user_scope distinguishes per-user
     // detections; user_ref is the pseudonym (hash mode), raw name (collect), or
     // empty (omit) as minimised on-device. Rendering these is exactly why this
     // route is on the per-open behavioural-audit tier (G-2).
@@ -208,7 +208,7 @@ void SleRoutes::register_routes(HttpRouteSink& sink, ScopedPermFn scoped_perm_fn
     // every registered per-agent store, durably erasing the rows each store deletes for the machine
     // (the Guardian store keeps its event log and DEX observations until retention expiry)
     // (including the Decision-11 user_ref personal data — the reason this route
-    // exists). Gate: ONE SCOPED securable, `Decommission:Delete` (ADR-0024 Decision
+    // exists). Gate: ONE SCOPED securable, `Decommission:Delete` (ADR-3017 Decision
     // 9, amended Wave 7 PR7.2) — a device-level erasure grant that authorizes for
     // the cascade's WHOLE blast radius, not the individual securables that govern
     // each store's READ. The radius is TEN stores: InventoryStore,
@@ -272,7 +272,7 @@ void SleRoutes::register_routes(HttpRouteSink& sink, ScopedPermFn scoped_perm_fn
                 send_json(res, 503, a4_error(503, "scope gate not configured", cid));
                 return;
             }
-            // ONE scoped gate for the cascade's whole blast radius (ADR-0024
+            // ONE scoped gate for the cascade's whole blast radius (ADR-3017
             // Decision 9, amended Wave 7 PR7.2). Keep this in lockstep with
             // AgentDecommissionStores (the drift guard in test_agent_decommission.cpp
             // pins the COUNT of registered targets via kCascadeStoreCount;

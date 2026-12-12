@@ -5,7 +5,7 @@
 /// history of a management group that no longer exists (#7274). It READS
 /// `management_group_store.management_groups` and DELETES from
 /// `software_collection_settings_store.settings` and `.settings_history`; neither per-store class
-/// may name the other's schema, and a cross-schema foreign key is banned (ADR-0024 D4), so a
+/// may name the other's schema, and a cross-schema foreign key is banned (ADR-3017 D4), so a
 /// deleted group leaves its settings row and up to `SoftwareCollectionSettingsStore::kHistoryKeep`
 /// history rows (which carry the writing user's name) until this owner removes them. It reads no
 /// `auth` or `rbac_store` table. Valid only while both stores share ONE database (production: the

@@ -54,7 +54,7 @@ const std::vector<pg::PgMigration>& migrations() {
         {1,
          // Per-agent sync parent (roadmap §7.2). content_hash is the RAW
          // received blob bytes' SHA-256, recomputed by the ingest seam and
-         // persisted VERBATIM (ADR-0024 Decision 3 / roadmap D-2 — never
+         // persisted VERBATIM (ADR-3017 Decision 3 / roadmap D-2 — never
          // re-derived from parsed rows). effective_user_ref_mode is the
          // blob's config-stable `cfg|user_ref` record (roadmap D-10).
          // first_seen/last_seen are the SERVER receipt time (#1685 /
@@ -69,11 +69,11 @@ const std::vector<pg::PgMigration>& migrations() {
          "CREATE INDEX agent_license_state_lastseen_idx ON agent_license_state (last_seen);"
          // Detected licence rows, replaced wholesale per agent on each stored
          // sync. Same-schema FK ON DELETE CASCADE onto the parent (cross-
-         // schema FKs are banned — ADR-0024 Decision 4; within one store they
+         // schema FKs are banned — ADR-3017 Decision 4; within one store they
          // are the normal tool). confidence and exe_hints ship in migration
          // v1: hash-skip means a column added later would stay empty forever
          // on stable estates — confidence is how operators weight heuristic
-         // rows (ADR-0024 Decisions 1/2/7); exe_hints is the R6 product↔exe
+         // rows (ADR-3017 Decisions 1/2/7); exe_hints is the R6 product↔exe
          // bridge. expiry_at is the agent-observed epoch (0 =
          // none); the partial index serves the evaluator's expiry sweep
          // without indexing the expiry-less majority.
@@ -102,7 +102,7 @@ const std::vector<pg::PgMigration>& migrations() {
          "WHERE expiry_at > 0;"
          // NB: the evaluator's posture-rollup (license_posture_rollup) and
          // alert-dedup (license_alert_state) tables are NOT created here — per
-         // ADR-0024 "Placement under ADR-1005" the compliance evaluator and its
+         // ADR-3017 "Placement under ADR-1005" the compliance evaluator and its
          // posture/alert state are the SAM use-case-engine module's, in the
          // module's own database, not in-server (store ownership follows the
          // layer, ADR-1005). The in-server store is raw discovery only.
@@ -376,7 +376,7 @@ bool SoftwareLicensingStore::replace_agent_licenses(std::string_view agent_id,
 
 std::optional<std::vector<AgentLicenseRow>>
 SoftwareLicensingStore::agent_licenses(std::string_view agent_id) {
-    // AUTHORITATIVE read (ADR-0024 Decision 4): a degrade returns nullopt,
+    // AUTHORITATIVE read (ADR-3017 Decision 4): a degrade returns nullopt,
     // never a silent empty — an empty licence drill on a degrade would read as
     // "nothing detected". An empty agent_id is a precondition miss → empty
     // value.
@@ -485,7 +485,7 @@ bool SoftwareLicensingStore::delete_agent(std::string_view agent_id) {
         // Without it a decommission and an in-flight full-replace ingest for THIS
         // agent interleave under READ COMMITTED: the ingest's INSERT can land
         // AFTER the delete's DELETE, resurrecting the just-erased user_ref PII and
-        // breaking the ADR-0024 Decision-11 erasure guarantee. Serialising the two
+        // breaking the ADR-3017 Decision-11 erasure guarantee. Serialising the two
         // on this lock closes that race — the loser waits, then runs cleanly.
         // Blocking (not try_) on purpose, bounded by the pool's lock_timeout.
         pg::PgResult lk = pg::exec_params(

@@ -113,7 +113,7 @@ class HttpRouteSink; // #2542 PR-6: register_routes(HttpRouteSink&, ...) overloa
 class SoftwareInventoryStore; // typed daily-sync software store (ADR-0016)
 class SoftwareLifecycleStore; // SAM-29: lifecycle-rule twins (list/import/delete_software_lifecycle_rules)
 class ProductRegistryStore;  // SAM-29: normalisation curation twins
-class SoftwareLicensingStore; // ADR-0024 discovery store (query_software_licenses)
+class SoftwareLicensingStore; // ADR-3017 discovery store (query_software_licenses)
 class AppUsageStore; // wave 7 PR7.2 app-usage projection (get_agent_app_usage)
 // EnginePrincipalStore backs BOTH the PR 4.2 role-assignment MCP twins
 // (assign_engine_role/unassign_engine_role/list_engine_roles) AND the PR 4.3
@@ -1148,7 +1148,7 @@ public:
                             // caller has not wired the flag in, not the production posture.
                             const bool* mcp_streamed_post_enabled = nullptr,
                             std::vector<std::string> allowed_origins = {},
-                            // ADR-0024: backs the query_software_licenses discovery read
+                            // ADR-3017: backs the query_software_licenses discovery read
                             // (the MCP twin of GET /api/v1/sle/agents/{id}).
                             SoftwareLicensingStore* software_licensing_store = nullptr,
                             // PR 4.2 (design §4.1): backs assign_engine_role /
