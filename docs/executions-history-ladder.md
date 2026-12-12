@@ -837,8 +837,8 @@ not checked, because a fresh request with that token is not checked against it e
 
 | Constant | Value | Meaning |
 |---|---|---|
-| Recheck tick | 10 s, jittered per stream | How often an open stream re-asks the question above. The first check is jittered too. |
-| Outage grace | 30 s | How long a stream survives when the auth, RBAC, management-group or tag store cannot answer, measured from the last authoritative confirmation. |
+| Recheck tick | 10 s, plus a per-tick jitter of up to 2 s | How often an open stream re-asks the question above. The first check is jittered too. |
+| Outage grace | 30 s, plus a per-stream jitter of up to 5 s | How long a stream survives when the auth, RBAC, management-group or tag store cannot answer, measured from the last authoritative confirmation. |
 | Maximum lifetime | 30 min | Every stream ends at this age, whether or not anything changed. |
 
 **What closes a stream, and the reason it reports.** The reason is a closed set and is the same on the
@@ -847,7 +847,7 @@ wire, in the audit row and on the counter.
 | Reason | Cause |
 |---|---|
 | `credential_revoked` | The token is revoked, expired or rebound; the cookie session is signed out, wiped, past its absolute expiry or past its idle window; the account was deactivated or deleted; an engine principal was disabled or deleted. |
-| `authority_changed` | The gate's answer or its scope differs from the one the stream attached with: a grant removed, a group membership change, an agent retagged out of a service scope, JIT elevation lapsed or revoked, RBAC enforcement toggled, or the scope **grew**. Growth closes too, so the reconnect replays under the new scope rather than a stream mixing two. |
+| `authority_changed` | The gate's answer or its scope differs from the one the stream attached with: a grant removed, a group membership change, an agent retagged out of a service scope, JIT elevation lapsed or revoked, RBAC enforcement toggled, or the scope **grew**. Growth closes too, so the reconnect replays under the new scope rather than a stream mixing two. An invariant violation, or a gate answer the watch cannot interpret, also closes as `authority_changed` (`cause=invariant`). |
 | `auth_unavailable` | A store could not answer for longer than the outage grace. During the grace the stream keeps its attach-time scope and never widens. |
 | `lifetime_expired` | The stream reached the maximum lifetime. |
 
@@ -904,18 +904,31 @@ unauthorised caller never receives them.
   terminal, otherwise a replay from the in-memory ring projected under the **new** scope, with
   `replay-gap` if the ring has moved on. The durable `event_outbox` is not read by these handlers. The
   dashboard drawer needs no handler for the frame; the legacy `/events` markup carries
-  `sse-close="stream-closed"` so the htmx extension stops at the frame instead of retrying with its
-  own backoff.
+  `sse-close="stream-closed"` (the dashboard console, the groups page and the Settings pending-agents
+  section) so the htmx extension stops at the frame instead of retrying with its own backoff. The
+  extension stops at ANY `stream-closed`, including the 30 minute `lifetime_expired` close, so the groups
+  and Settings panels stop refreshing live until the page is reloaded; the dashboard console re-attaches
+  through its own 10 s heartbeat watchdog (so it also keeps a slow retry when the session was revoked).
+  Source read, not run in a browser.
 
 **Evidence.** Only a server-initiated close for `credential_revoked`, `authority_changed` or
 `auth_unavailable` writes an audit row, one verb per surface (`api.v1.events.close`,
 `execution.live_close`, `events.stream.close`), under the principal, role and class the stream
-attached with, because the credential may no longer resolve. `lifetime_expired` and a client
+attached with, because the credential may no longer resolve. The row's `result` is `success`;
+`target_type` is `Execution` and `target_id` the raw execution id on the two execution routes, and both
+are empty on the legacy `/events` (it is fleet-wide); `detail` is
+`reason=<reason> cause=<cause> cid=<correlation id> role_as_of=attach`, where `cause` is one of
+`credential_revoked`, `scope_shrunk`, `scope_grew`, `forbidden`, `degraded_grace_expired`,
+`invariant`. `lifetime_expired` and a client
 disconnect are counted and not audited, to keep the volume down; `execution.live_subscribe` and
 `api.v1.events.subscribe` already write a row per reconnect (#9086, #700). A failed audit write
 does not hold the stream open: it closes and is counted. The gate's own denial rows are suppressed
 during a recheck so a degraded store writes one close row, not one per stream per tick; the close
-row compensates. The counter is `yuzu_server_sse_stream_closes_total{surface,reason}`. The design
+row compensates. The counter is `yuzu_server_sse_stream_closes_total{surface,reason}`: `surface` is
+`api_events`, `dashboard_exec` or `legacy_events`, and `reason` is the four wire reasons plus
+`client_disconnect`, which exists on the counter only (never on the wire, never audited). A close
+whose audit row could not be saved is counted on
+`yuzu_server_sse_stream_close_audit_failed_total{surface}`; the stream closes anyway. The design
 of that suppression and of the session injection behind it is recorded in
 `docs/security-reviews/sse-stream-revalidation-injection-2026-12.md`.
 

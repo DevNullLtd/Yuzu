@@ -11,9 +11,10 @@ design decision inside it and the controls that pin it.
 - Written from the delivery plan and the rulings recorded against it (decision "Q9: option 1"), before
   the governance run on the change. It is an author record, not an independent review. The
   `security-guardian` sign-off the ruling requires is a governance deliverable, not a fact stated here.
-- The function and type names below (`stream_authority`, the stream-recheck marker, the injected session)
-  are the names the plan uses. Check them against the code at governance time; a rename changes the names
-  and not the argument.
+- The function and type names below were checked against the code on the branch (`AuthRoutes::stream_authority`,
+  `AuthRoutes::fleet_read_for_stream_recheck`, `AuditProbeScope::stream_recheck` and `injected_session`,
+  `AuthRoutes::audit_log`); recheck them at governance time, because a rename changes the names and not
+  the argument.
 
 ## The problem
 
@@ -37,9 +38,10 @@ to `auth_routes.cpp`:
 
 A new entry point, `AuthRoutes::stream_authority`, validates the credential first (always through the
 authoritative read; a cookie session through the non-touching session mode), builds the session it
-resolved, opens the scope with that session and the marker set, calls the unchanged
-`require_fleet_read`, and returns the credential verdict together with the visible set or the gate
-failure. The scope restores the outer one on exit.
+resolved, hands it to a private helper, `AuthRoutes::fleet_read_for_stream_recheck`, which opens the
+scope with that session and the marker set and calls the unchanged `require_fleet_read`, and returns
+the credential verdict together with the visible set or the gate failure. The scope restores the outer
+one on exit.
 
 ## Why the gate is not edited instead
 
@@ -76,7 +78,8 @@ open writes no row: nothing was denied.
 
 ## Who may set the marker
 
-The marker and the injected session are set in exactly one function, `stream_authority`, and the scope
+The marker and the injected session are set in exactly one function, `fleet_read_for_stream_recheck`
+(whose only caller is `stream_authority`), and the scope
 type stays file-local to `auth_routes.cpp`, so no request handler, route file or test seam can construct
 it. A request never reaches the mechanism: the session it carries is built by the function from a
 credential it has just validated, never read from the request, a header or a cookie value. The marker is
