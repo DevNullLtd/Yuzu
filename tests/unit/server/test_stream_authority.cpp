@@ -46,15 +46,6 @@ StreamAuthority recheck(ExecutionOwnerRig& r, const ExecutionOwnerRig::Headers& 
     return r.auth->stream_authority(req, principal, "Execution", "Read");
 }
 
-// Revoke the API token a bearer header carries (the production revoke path).
-void revoke_bearer(ExecutionOwnerRig& r, const std::string& raw_token) {
-    auto row = r.api_tokens->validate_token(raw_token);
-    REQUIRE(row.has_value());
-    auto revoked = r.api_tokens->revoke_token(row->token_id);
-    REQUIRE(revoked.has_value());
-    REQUIRE(*revoked);
-}
-
 } // namespace
 
 TEST_CASE("stream_authority: the scope is exactly what a fresh request is admitted with",
@@ -136,7 +127,7 @@ TEST_CASE("stream_authority: a revoked, rebound or unknown credential is kRevoke
     REQUIRE_FALSE(rebound.scope.has_value());
     CHECK(rebound.scope.error() == authz::GateFailure::Unauthenticated);
 
-    revoke_bearer(r, token);
+    r.revoke_token(token);
     const auto gone = recheck(r, headers, "mina");
     CHECK(gone.credential == auth::CredentialCheck::kRevoked);
     REQUIRE_FALSE(gone.scope.has_value());
@@ -146,7 +137,7 @@ TEST_CASE("stream_authority: a revoked, rebound or unknown credential is kRevoke
     const auto cookie_token = r.cookie_session("mina");
     const auto cookie = ExecutionOwnerRig::cookie(cookie_token);
     REQUIRE(recheck(r, cookie, "mina").credential == auth::CredentialCheck::kValid);
-    REQUIRE(r.auth_mgr.invalidate_session(cookie_token));
+    r.sign_out(cookie_token);
     CHECK(recheck(r, cookie, "mina").credential == auth::CredentialCheck::kRevoked);
 }
 
@@ -252,7 +243,7 @@ TEST_CASE("stream_authority: the injected session cannot outlive the call or rea
     // And a recheck that is refused (a revoked credential, which injects nothing) leaves no scope
     // behind either.
     const auto token = r.mint("mina");
-    revoke_bearer(r, token);
+    r.revoke_token(token);
     REQUIRE(recheck(r, ExecutionOwnerRig::bearer(token), "mina").credential ==
             auth::CredentialCheck::kRevoked);
     CHECK_FALSE(r.session_of({}).has_value());

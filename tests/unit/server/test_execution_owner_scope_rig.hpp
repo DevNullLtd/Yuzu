@@ -230,6 +230,22 @@ struct ExecutionOwnerRig {
         return {{"Cookie", "yuzu_session=" + session_token}};
     }
 
+    /// Revoke an API token the way production does (`ApiTokenStore::revoke_token`, the call the
+    /// REST and dashboard revoke routes make). `raw_token` is the bearer value `mint` returned.
+    void revoke_token(const std::string& raw_token) {
+        auto row = api_tokens->validate_token(raw_token);
+        REQUIRE(row.has_value());
+        auto revoked = api_tokens->revoke_token(row->token_id);
+        REQUIRE(revoked.has_value());
+        REQUIRE(*revoked);
+    }
+
+    /// End a cookie session the way a sign-out does (`AuthManager::invalidate_session`).
+    /// `session_token` is the value `cookie_session` returned.
+    void sign_out(const std::string& session_token) {
+        REQUIRE(auth_mgr.invalidate_session(session_token));
+    }
+
     // ── the single real session source ─────────────────────────────────────────
 
     AuthFn auth_fn() {

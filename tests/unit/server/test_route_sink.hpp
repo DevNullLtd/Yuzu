@@ -276,4 +276,33 @@ inline std::string drain_chunked_provider_once(httplib::Response& res) {
     return out;
 }
 
+/// What one invocation of a chunked content provider did: the bytes it wrote, the bool it
+/// returned, and whether it called `sink.done()`. `drain_chunked_provider_once` discards the last
+/// two, which are exactly how a provider ends a body: `done()` then `true` is a clean chunked
+/// terminator, `false` without `done()` is a truncated body (`Error::Canceled`), and `true`
+/// without `done()` keeps the body open for another call.
+struct ChunkedProviderRun {
+    std::string body;
+    bool returned{false};   ///< the provider's return value
+    bool done_called{false}; ///< whether it called `sink.done()`
+};
+
+/// As `drain_chunked_provider_once`, but also reports the provider's return value and whether it
+/// called `done()`. Same preconditions and the same unmodelled behaviour (transfer-encoding
+/// framing, a second invocation, a slow reader). A response with no chunked provider reports
+/// `returned == false` and an empty body.
+inline ChunkedProviderRun drive_chunked_provider_once(httplib::Response& res) {
+    ChunkedProviderRun run;
+    httplib::DataSink sink;
+    sink.write = [&run](const char* d, size_t n) {
+        run.body.append(d, n);
+        return true;
+    };
+    sink.is_writable = [] { return true; };
+    sink.done = [&run] { run.done_called = true; };
+    if (res.content_provider_)
+        run.returned = res.content_provider_(0, 0, sink);
+    return run;
+}
+
 } // namespace yuzu::server::test
