@@ -8,9 +8,10 @@
  *   "volumes" — The mapping between physical drives and the logical volumes
  *               they back.
  *   "partitions" — read on Windows (Win32_DiskPartition + Win32_LogicalDiskToPartition,
- *               cross-checked against Win32_LogicalDisk, through bounded WMI); PLANNED on
- *               Linux and macOS.
- *   "topology"   — PLANNED on every OS.
+ *               cross-checked against Win32_LogicalDisk, through bounded WMI) and on macOS
+ *               (`diskutil list`, internal physical disks); PLANNED on Linux.
+ *   "topology"   — read on macOS (`diskutil apfs list`: APFS containers on internal physical
+ *               disks); PLANNED on Windows and Linux.
  *               A planned action answers one `status|<action>|unsupported|<os>:planned` row
  *               until its leg lands.
  *
@@ -115,8 +116,12 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_PLANNED, 1, "/proc/self/mountinfo + /sys/block/*/<part>",
          "not read yet: one unsupported status row, linux:planned"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_PLANNED, 1, "diskutil list + getmntinfo",
-         "not read yet: one unsupported status row, macos:planned"},
+        {YUZU_SUPPORT_SUPPORTED, 2,
+         "run_bounded_subprocess(diskutil list -plist internal physical)",
+         "one row per partition of an internal physical disk; external disks and disk images are "
+         "not listed, and a partition that backs an APFS container shows no mount point (the "
+         "volumes inside it are mounted from the synthesized disk, which `volumes` reports). "
+         "Measured on one Apple Silicon host; Intel and Fusion Drive layouts are unmeasured"},
         /* .windows_leg = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
          "WMI Win32_DiskPartition + Win32_LogicalDiskToPartition + Win32_LogicalDisk (bounded)",
@@ -130,8 +135,15 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_PLANNED, 1, "/sys/block/dm-*/dm/{name,uuid}, md*/md, slaves",
          "not read yet: one unsupported status row, linux:planned"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_PLANNED, 1, "diskutil apfs list",
-         "not read yet: one unsupported status row, macos:planned"},
+        {YUZU_SUPPORT_SUPPORTED, 2,
+         "run_bounded_subprocess(diskutil apfs list -plist; diskutil list -plist internal "
+         "physical)",
+         "one row per APFS container on internal physical disks; containers on external disks or "
+         "disk images are omitted. An APFS partition with no listed container, or a container on a "
+         "whole disk, makes the answer constrained (macos:topology:apfs_store_uncovered), as "
+         "does an AppleRAID or CoreStorage partition (macos:topology:non_apfs_set_unread), whose "
+         "set is not read. Measured on one Apple Silicon host; Intel and Fusion Drive layouts are "
+         "unmeasured"},
         /* .windows_leg = */
         {YUZU_SUPPORT_PLANNED, 1, "no source ruled; stays planned",
          "not read yet: one unsupported status row, windows:planned"},

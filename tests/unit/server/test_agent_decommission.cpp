@@ -421,7 +421,7 @@ void seed_agent(const std::string& agent_id, yuzu::server::InventoryStore& inv,
     REQUIRE(perf.apply_daily(agent_id, pr));
 
     // Device-CI (1:1 per agent) — a v2 record carrying one row of EVERY list kind plus the
-    // three status-only sections, so the cascade is proven to reach all eight child tables
+    // three status-only sections, so the cascade is proven to reach every child table
     // through the device_ci FK (ON DELETE CASCADE), not just the parent row.
     DeviceCiRecord ci;
     ci.hostname = "host-" + agent_id;
@@ -745,7 +745,7 @@ TEST_CASE("AgentDecommission erases an agent from every real store; a bystander 
     CHECK(ci_by->has_value());
     auto ci_secs_by = device_inventory.get_device_ci_sections("agent-bystander");
     REQUIRE(ci_secs_by.has_value());
-    CHECK(ci_secs_by->size() == yuzu::server::kDeviceCiSectionCount); // all 10 sections survive
+    CHECK(ci_secs_by->size() == yuzu::server::kDeviceCiSectionCount); // every section survives
     for (const auto& d : yuzu::server::kDeviceCiSections)
         if (d.table != nullptr)
             CHECK(child_rows(pool, d.table, "agent-bystander") == 1);

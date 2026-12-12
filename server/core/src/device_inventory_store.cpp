@@ -486,6 +486,20 @@ constexpr const char* kMigrationV7Sql =
     "VALUES ('removals_complete_since', (EXTRACT(EPOCH FROM clock_timestamp())::bigint - 300)::text) "
     "ON CONFLICT (key) DO NOTHING;";
 
+// v8: the child tables of the fc_hba and iscsi section kinds, in the v2 child-table shape.
+// Idempotent (IF NOT EXISTS), so a re-run over a database that has them is harmless.
+// FROZEN once written: its SHA-256 is pinned in test_device_inventory_store.cpp.
+constexpr const char* kMigrationV8Sql =
+    "CREATE TABLE IF NOT EXISTS device_ci_fc_hba (agent_id TEXT NOT NULL REFERENCES device_ci (agent_id) ON DELETE CASCADE,"
+    " ord INTEGER NOT NULL, port_wwn TEXT NOT NULL DEFAULT '',"
+    " node_wwn TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',"
+    " driver TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '',"
+    " PRIMARY KEY (agent_id, ord));"
+    "CREATE TABLE IF NOT EXISTS device_ci_iscsi (agent_id TEXT NOT NULL REFERENCES device_ci (agent_id) ON DELETE CASCADE,"
+    " ord INTEGER NOT NULL, initiator_name TEXT NOT NULL DEFAULT '',"
+    " target TEXT NOT NULL DEFAULT '', portal TEXT NOT NULL DEFAULT '',"
+    " source TEXT NOT NULL DEFAULT '', PRIMARY KEY (agent_id, ord));";
+
 const std::vector<pg::PgMigration>& migrations() {
     // Unqualified DDL: the runner sets `search_path` to the store schema for the
     // migration transaction, so `device_ci` lands in `device_inventory_store`.
@@ -532,6 +546,7 @@ const std::vector<pg::PgMigration>& migrations() {
         {5, kMigrationV5Sql},
         {6, kMigrationV6Sql},
         {7, kMigrationV7Sql},
+        {8, kMigrationV8Sql},
     };
     return kMigrations;
 }
