@@ -60,10 +60,13 @@
 #include <file_search_volume_plan.hpp>
 #include <network_fstype.hpp>
 
+#include <user_profile_model.hpp>
+
 #include <openssl/crypto.h>
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -1611,6 +1614,119 @@ inline void add_layer_props(cd::Item& item, const layers::LayerRoot& layer) {
         return detail::read_layer_store(*run, store, leg, position, max_items, max_bytes);
     };
     return s;
+}
+
+// ---- Windows: the drives and the profile list, judged whole ----
+
+/// Win32 codes of the profile list walk (the shell static_asserts them against the SDK values).
+inline constexpr long kErrorSuccess = 0;
+inline constexpr long kErrorNoMoreItems = 259;
+
+enum class DriveClass { fixed, not_fixed, unknown };
+struct WinDrive {
+    char letter = 'C'; ///< upper case, 'A' to 'Z': judge_profile_list compares it with the upper-cased letter of a profile path
+    DriveClass cls = DriveClass::unknown;
+};
+
+/// What the shell found when it opened one profile's directory without following a reparse point and listed nothing.
+enum class ProfileRoot { ok, absent, link, unknown };
+
+struct ProfileFact {
+    std::string sid;
+    std::string path;      ///< ProfileImagePath, expanded; empty when the value is absent
+    bool unreadable = false;
+    ProfileRoot root = ProfileRoot::unknown;
+};
+
+/// The ProfileList read as the shell made it, copied whole with no filter: the registry codes (win_profiles.hpp,
+/// ProfileListEnumeration), the cap and truncated flags, the count of failed SID-key or ProfileImagePath reads, and
+/// every record.
+struct ProfileListFacts {
+    long root_rc = kErrorSuccess;
+    long last_rc = kErrorNoMoreItems;
+    long probe_rc = kErrorNoMoreItems;
+    bool at_cap = false;
+    bool truncated = false;
+    std::size_t record_failures = 0;
+    std::vector<ProfileFact> records;
+};
+
+/// `C:\Users\jsmith` as the label `/C:/Users/jsmith`, the spelling the walker gives the same directory. nullopt for a path
+/// with no drive letter or no component, and for one with an empty, `.` or `..` component (`C:\Users\\jsmith`,
+/// `C:\Users\.\jsmith`): such a label is not the walker's, so the profile it names would be walked while a note says it is
+/// not. A trailing separator is trimmed.
+[[nodiscard]] inline std::optional<std::string> profile_label(std::string_view path) {
+    std::string label = "/";
+    for (const char c : path)
+        label += c == '\\' ? '/' : c;
+    while (label.size() > 1 && label.back() == '/')
+        label.pop_back();
+    const bool drive = label.size() >= 5 && ((label[1] >= 'A' && label[1] <= 'Z') || (label[1] >= 'a' && label[1] <= 'z')) &&
+                       label[2] == ':' && label[3] == '/';
+    if (!drive)
+        return std::nullopt;
+    for (std::size_t at = 4; at <= label.size();) { // the components below the drive: each one a name
+        const std::size_t end = (std::min)(label.find('/', at), label.size());
+        const std::string_view part = std::string_view(label).substr(at, end - at);
+        if (part.empty() || part == "." || part == "..")
+            return std::nullopt;
+        at = end + 1;
+    }
+    return label;
+}
+
+/// One ProfileList judged whole, as the walk's drive plan (windows_volumes) and the scan plan both judge it: the ONE
+/// function that decides whether the profile directories are known. The list is judged BEFORE any record is dropped: a list
+/// that could not be read in full, or one whose profile directory is, or is reached through, a link or a mount point (its
+/// label does not name where it is, so another root would walk it), is not whole. The records on a drive that is not a fixed
+/// drive of `drives` are not part of the judgement (no root of the plan reaches them).
+enum class ProfileListState { whole, failed, linked, cut };
+
+struct ProfileJudgement {
+    ProfileListState state = ProfileListState::whole;
+    std::vector<std::string> roots; ///< whole: the labels of the profile directories on a fixed drive (`/D:/Profiles/alice`)
+    /// The coverage of a list that is not whole (the same wording on every use), nothing for a whole one.
+    [[nodiscard]] std::optional<cd::SourceStatus> status() const {
+        switch (state) {
+        case ProfileListState::whole: return std::nullopt;
+        case ProfileListState::failed: return cd::SourceStatus{"inaccessible", "read_failed"};
+        case ProfileListState::linked: return cd::SourceStatus{"not_attempted", "root_is_link"};
+        case ProfileListState::cut: return cd::SourceStatus{"partial", "walk_budget"};
+        }
+        return cd::SourceStatus{"inaccessible", "read_failed"};
+    }
+};
+
+[[nodiscard]] inline ProfileJudgement judge_profile_list(std::span<const WinDrive> drives, const ProfileListFacts& facts) {
+    bool failed = facts.root_rc != kErrorSuccess || facts.record_failures != 0 ||
+                  (!facts.at_cap && facts.last_rc != kErrorNoMoreItems) ||
+                  (facts.at_cap && facts.probe_rc != kErrorNoMoreItems && facts.probe_rc != kErrorSuccess) ||
+                  std::ranges::any_of(facts.records, [](const ProfileFact& r) { return r.unreadable; });
+    const bool cut = facts.truncated || (facts.at_cap && facts.probe_rc == kErrorSuccess);
+    bool linked = false;
+    ProfileJudgement out;
+    for (const ProfileFact& rec : facts.records) {
+        if (yuzu::profiles::is_system_sid(rec.sid) || rec.path.empty())
+            continue; // a `.bak` entry is not dropped: its folder can hold a user's data
+        const auto label = profile_label(rec.path);
+        if (!label) {
+            failed = true;
+            continue;
+        }
+        const char letter = static_cast<char>(std::toupper(static_cast<unsigned char>((*label)[1])));
+        if (!std::ranges::any_of(drives, [&](const WinDrive& d) { return d.cls == DriveClass::fixed && d.letter == letter; }))
+            continue; // no root of this plan reaches it
+        switch (rec.root) {
+        case ProfileRoot::ok: out.roots.push_back(*label); break;
+        case ProfileRoot::absent: break;
+        case ProfileRoot::link: linked = true; break;
+        case ProfileRoot::unknown: failed = true; break;
+        }
+    }
+    out.state = failed ? ProfileListState::failed : linked ? ProfileListState::linked : cut ? ProfileListState::cut : ProfileListState::whole;
+    if (out.state != ProfileListState::whole)
+        out.roots.clear();
+    return out;
 }
 
 /// What the shell of an OS read for a scan plan, and nothing it decided: every decision (which roots, which are refused,

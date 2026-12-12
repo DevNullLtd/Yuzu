@@ -213,62 +213,14 @@ struct WalkVolumes {
 
 // ---- Windows: the drives and the profile list, judged whole ----
 
-/// Win32 codes of the profile list walk (the shell static_asserts them against the SDK values).
-inline constexpr long kErrorSuccess = 0;
-inline constexpr long kErrorNoMoreItems = 259;
-
-enum class DriveClass { fixed, not_fixed, unknown };
-struct WinDrive {
-    char letter = 'C'; ///< upper case, 'A' to 'Z': windows_volumes compares it with the upper-cased letter of a profile path
-    DriveClass cls = DriveClass::unknown;
-};
-
-/// What the shell found when it opened one profile's directory without following a reparse point and listed nothing.
-enum class ProfileRoot { ok, absent, link, unknown };
-
-struct ProfileFact {
-    std::string sid;
-    std::string path;      ///< ProfileImagePath, expanded; empty when the value is absent
-    bool unreadable = false;
-    ProfileRoot root = ProfileRoot::unknown;
-};
-
-/// The ProfileList read as the shell made it, copied whole with no filter: the registry codes (win_profiles.hpp,
-/// ProfileListEnumeration), the cap and truncated flags, the count of failed SID-key or ProfileImagePath reads, and
-/// every record.
-struct ProfileListFacts {
-    long root_rc = kErrorSuccess;
-    long last_rc = kErrorNoMoreItems;
-    long probe_rc = kErrorNoMoreItems;
-    bool at_cap = false;
-    bool truncated = false;
-    std::size_t record_failures = 0;
-    std::vector<ProfileFact> records;
-};
-
-/// `C:\Users\jsmith` as the label `/C:/Users/jsmith`, the spelling the walker gives the same directory. nullopt for a path
-/// with no drive letter or no component, and for one with an empty, `.` or `..` component (`C:\Users\\jsmith`,
-/// `C:\Users\.\jsmith`): such a label is not the walker's, so the profile it names would be walked while a note says it is
-/// not. A trailing separator is trimmed.
-[[nodiscard]] inline std::optional<std::string> profile_label(std::string_view path) {
-    std::string label = "/";
-    for (const char c : path)
-        label += c == '\\' ? '/' : c;
-    while (label.size() > 1 && label.back() == '/')
-        label.pop_back();
-    const bool drive = label.size() >= 5 && ((label[1] >= 'A' && label[1] <= 'Z') || (label[1] >= 'a' && label[1] <= 'z')) &&
-                       label[2] == ':' && label[3] == '/';
-    if (!drive)
-        return std::nullopt;
-    for (std::size_t at = 4; at <= label.size();) { // the components below the drive: each one a name
-        const std::size_t end = (std::min)(label.find('/', at), label.size());
-        const std::string_view part = std::string_view(label).substr(at, end - at);
-        if (part.empty() || part == "." || part == "..")
-            return std::nullopt;
-        at = end + 1;
-    }
-    return label;
-}
+using scan::DriveClass;
+using scan::kErrorNoMoreItems;
+using scan::kErrorSuccess;
+using scan::ProfileFact;
+using scan::ProfileListFacts;
+using scan::ProfileRoot;
+using scan::profile_label;
+using scan::WinDrive;
 
 /// The units and notes of a Windows device. The profile list is judged WHOLE, before any record is dropped: a list that
 /// could not be read in full, or one whose profile directory is, or is reached through, a link or a mount point (its
@@ -277,41 +229,13 @@ struct ProfileListFacts {
 [[nodiscard]] inline WalkVolumes windows_volumes(std::span<const WinDrive> drives, const ProfileListFacts& facts) {
     WalkVolumes v;
     v.os = fsr::Os::windows;
-    bool failed = facts.root_rc != kErrorSuccess || facts.record_failures != 0 ||
-                  (!facts.at_cap && facts.last_rc != kErrorNoMoreItems) ||
-                  (facts.at_cap && facts.probe_rc != kErrorNoMoreItems && facts.probe_rc != kErrorSuccess) ||
-                  std::ranges::any_of(facts.records, [](const ProfileFact& r) { return r.unreadable; });
-    const bool cut = facts.truncated || (facts.at_cap && facts.probe_rc == kErrorSuccess);
-    bool linked = false;
-    std::vector<std::string> roots;
-    for (const ProfileFact& rec : facts.records) {
-        if (yuzu::profiles::is_system_sid(rec.sid) || rec.path.empty())
-            continue; // a `.bak` entry is not dropped: its folder can hold a user's data
-        const auto label = profile_label(rec.path);
-        if (!label) {
-            failed = true;
-            continue;
-        }
-        const char letter = static_cast<char>(std::toupper(static_cast<unsigned char>((*label)[1])));
-        if (!std::ranges::any_of(drives, [&](const WinDrive& d) { return d.cls == DriveClass::fixed && d.letter == letter; }))
-            continue; // no unit of this plan reaches it
-        switch (rec.root) {
-        case ProfileRoot::ok: roots.push_back(*label); break;
-        case ProfileRoot::absent: break;
-        case ProfileRoot::link: linked = true; break;
-        case ProfileRoot::unknown: failed = true; break;
-        }
-    }
+    scan::ProfileJudgement judged = scan::judge_profile_list(drives, facts);
     if (drives.empty()) // a running Windows device has a system drive: no letter is a drive list that could not be read
         v.notes.push_back({"walk:disks", {"inaccessible", "read_failed"}});
-    if (failed) {
-        v.notes.push_back({"walk:profiles", {"inaccessible", "read_failed"}});
-    } else if (linked) {
-        v.notes.push_back({"walk:profiles", {"not_attempted", "root_is_link"}});
-    } else if (cut) {
-        v.notes.push_back({"walk:profiles", {"partial", "walk_budget"}});
+    if (const auto status = judged.status()) {
+        v.notes.push_back({"walk:profiles", *status});
     } else {
-        v.user_roots = std::move(roots);
+        v.user_roots = std::move(judged.roots);
         for (const WinDrive& d : drives) {
             const std::string root = std::string(1, d.letter) + ":/";
             switch (d.cls) {
