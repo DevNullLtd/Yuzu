@@ -1,12 +1,14 @@
-captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-14 · euid 501 · leg-hash a6ac30dd4945
+captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-12 · euid 501 · leg-hash eedc02ab41c8
 == action=printers
 printer|none
 [result_status] OK / FULL / 
 
 == action=jobs
 job|none
-[result_status] OK / FULL /
+[result_status] OK / FULL / 
 
 == action=clear_queue
-[not captured] Destructive/Irreversible: mutating action, not executed in a docs capture
+clear_queue|-|0|error|missing_printer
+[result_status] UNAVAILABLE / PARTIAL / missing required param 'printer'
+[rc] 1
 
