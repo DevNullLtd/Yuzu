@@ -44,6 +44,7 @@ using yuzu::server::InventoryAgentScope;
 using yuzu::server::InventoryPageInfo;
 using yuzu::server::InventoryQuery;
 using yuzu::server::InventoryRecord;
+using yuzu::server::InventoryKeyWalk;
 using yuzu::server::InventoryRowKey;
 using yuzu::server::InventoryStore;
 using yuzu::server::pg::PgPool;
@@ -133,7 +134,7 @@ std::vector<std::string> keys_of(const std::vector<InventoryRecord>& rows) {
 
 // The keyset position that names `r`.
 yuzu::server::InventoryRowKey key_of(const InventoryRecord& r) {
-    return yuzu::server::InventoryRowKey{r.collected_at, r.agent_id, r.plugin};
+    return yuzu::server::InventoryRowKey{r.agent_id, r.plugin};
 }
 
 InventoryAgentScope scope_of(std::initializer_list<const char*> ids) {
@@ -1023,8 +1024,8 @@ TEST_CASE("InventoryStore scope: keyset paging applies after confinement and is 
           "[pg][inventory][inventory_scope]") {
     INVENTORY_SHARED(store, pool);
 
-    // 5 visible agents x 2 plugins, with two equal collected_at values to exercise the
-    // agent/plugin tie-break; 20 NEWER foreign rows that a post-filter would spend page slots on.
+    // 5 visible agents x 2 plugins; 20 foreign rows that sort FIRST in the paged order, which a
+    // post-filter would spend page slots on.
     struct Seed {
         std::string agent, plugin;
         std::int64_t at;
@@ -1035,7 +1036,6 @@ TEST_CASE("InventoryStore scope: keyset paging applies after confinement and is 
         visible.push_back({a, "hardware_info", 1000 + 2 * i});
         visible.push_back({a, "network_config", 1001 + 2 * i});
     }
-    visible[2].at = visible[0].at; // vis-2/hardware_info ties vis-1/hardware_info
     for (const auto& v : visible)
         store.upsert(v.agent, v.plugin, R"({"v":1})", v.at);
     for (int i = 1; i <= 10; ++i) {
@@ -1045,8 +1045,6 @@ TEST_CASE("InventoryStore scope: keyset paging applies after confinement and is 
 
     auto expected = visible;
     std::sort(expected.begin(), expected.end(), [](const Seed& x, const Seed& y) {
-        if (x.at != y.at)
-            return x.at > y.at;
         if (x.agent != y.agent)
             return x.agent < y.agent;
         return x.plugin < y.plugin;
@@ -1063,7 +1061,7 @@ TEST_CASE("InventoryStore scope: keyset paging applies after confinement and is 
     for (int guard = 0; guard < 5; ++guard) {
         InventoryQuery q;
         q.limit = 4;
-        q.after = after;
+        q.walk = InventoryKeyWalk{after};
         bool truncated = false;
         InventoryPageInfo page;
         auto rows = store.query(q, scope, &truncated, &page);
@@ -1078,12 +1076,10 @@ TEST_CASE("InventoryStore scope: keyset paging applies after confinement and is 
             concatenated.push_back(k);
         if (rows->empty())
             break;
-        after = InventoryRowKey{rows->back().collected_at, rows->back().agent_id,
-                                rows->back().plugin};
+        after = key_of(rows->back());
     }
     // Pages of 4, 4, 2 (then an empty one): confinement happens before the keyset position and
-    // LIMIT, so no page is short because foreign rows consumed its slots. Two rows tie on
-    // collected_at (vis-1 and vis-2 hardware_info) and the walk still meets each exactly once.
+    // LIMIT, so no page is short because foreign rows consumed its slots.
     CHECK(page_sizes == std::vector<std::size_t>{4, 4, 2, 0});
     CHECK(row_limit_flags == std::vector<bool>{true, true, false, false});
     CHECK(concatenated == expected_keys);
@@ -1092,7 +1088,7 @@ TEST_CASE("InventoryStore scope: keyset paging applies after confinement and is 
     // fourth row's key (page 2 starts after it).
     InventoryQuery again;
     again.limit = 4;
-    again.after = InventoryRowKey{expected[3].at, expected[3].agent, expected[3].plugin};
+    again.walk = InventoryKeyWalk{InventoryRowKey{expected[3].agent, expected[3].plugin}};
     auto first = store.query(again, scope);
     auto second = store.query(again, scope);
     REQUIRE(first.has_value());
@@ -1143,6 +1139,7 @@ TEST_CASE("InventoryStore scope: the byte cap is computed over permitted rows an
         InventoryPageInfo page;
         InventoryQuery q;
         q.limit = 10;
+        q.walk.emplace();
         auto first = store.query(q, scope, &truncated, &page);
         REQUIRE(first.has_value());
         CHECK(truncated);
@@ -1154,7 +1151,7 @@ TEST_CASE("InventoryStore scope: the byte cap is computed over permitted rows an
               std::vector<std::string>{"vis-1/custom_large", "vis-2/custom_large"});
 
         // The next page starts after the last row RETURNED (vis-2), not after the last row selected.
-        q.after = key_of(first->back());
+        q.walk->after = key_of(first->back());
         InventoryPageInfo next;
         auto second = store.query(q, scope, &truncated, &next);
         REQUIRE(second.has_value());
@@ -1172,11 +1169,11 @@ std::vector<std::string> walk_all(const InventoryStore& store, const InventoryQu
                                   const InventoryAgentScope& scope, int limit,
                                   const std::function<void(int)>& between_pages = {}) {
     std::vector<std::string> seen;
-    std::optional<InventoryRowKey> after = base.after;
+    std::optional<InventoryRowKey> after;
     for (int page_no = 0; page_no < 200; ++page_no) {
         InventoryQuery q = base;
         q.limit = limit;
-        q.after = after;
+        q.walk = InventoryKeyWalk{after};
         InventoryPageInfo info;
         auto rows = store.query(q, scope, nullptr, &info);
         REQUIRE(rows.has_value());
@@ -1190,21 +1187,29 @@ std::vector<std::string> walk_all(const InventoryStore& store, const InventoryQu
     }
     return seen;
 }
+
+InventoryQuery after_key(const char* agent, const char* plugin) {
+    InventoryQuery q;
+    q.walk = InventoryKeyWalk{InventoryRowKey{agent, plugin}};
+    return q;
+}
 } // namespace
 
-TEST_CASE("InventoryStore keyset: rows tied on collected_at are met once each across pages of one",
+TEST_CASE("InventoryStore keyset: the paged order is (agent_id, plugin), whatever collected_at is",
           "[pg][inventory][inventory_keyset]") {
     INVENTORY_SHARED(store, pool);
-    // Five rows, three at the same instant: the (agent_id, plugin) tie-break is the only order.
     store.upsert("b", "p", "{}", 100);
     store.upsert("a", "q", "{}", 100);
-    store.upsert("a", "p", "{}", 100);
-    store.upsert("z", "p", "{}", 200);
-    store.upsert("y", "p", "{}", 50);
-    const std::vector<std::string> expected{"z/p", "a/p", "a/q", "b/p", "y/p"};
+    store.upsert("a", "p", "{}", 300);
+    store.upsert("z", "p", "{}", 50);
+    store.upsert("y", "p", "{}", 200);
+    const std::vector<std::string> expected{"a/p", "a/q", "b/p", "y/p", "z/p"};
     CHECK(walk_all(store, {}, std::nullopt, 1) == expected);
     CHECK(walk_all(store, {}, std::nullopt, 2) == expected);
     CHECK(walk_all(store, {}, std::nullopt, 5) == expected);
+    // A read that asks for no walk keeps the newest-first order.
+    CHECK(keys_of(*store.query({}, std::nullopt)) ==
+          std::vector<std::string>{"a/p", "y/p", "a/q", "b/p", "z/p"});
 }
 
 TEST_CASE("InventoryStore keyset: the position is exclusive and combines with every filter",
@@ -1215,8 +1220,7 @@ TEST_CASE("InventoryStore keyset: the position is exclusive and combines with ev
     store.upsert("b", "q", "{}", 200);
     store.upsert("c", "p", "{}", 100);
 
-    InventoryQuery q;
-    q.after = InventoryRowKey{200, "b", "p"};
+    InventoryQuery q = after_key("b", "p");
     auto rows = store.query(q, std::nullopt);
     REQUIRE(rows.has_value());
     CHECK(keys_of(*rows) == std::vector<std::string>{"b/q", "c/p"}); // strictly after b/p
@@ -1239,18 +1243,14 @@ TEST_CASE("InventoryStore keyset: the position is exclusive and combines with ev
     CHECK(keys_of(*rows) == std::vector<std::string>{"b/q"});
 
     // A position past the last row is an empty, complete page.
-    InventoryQuery end;
-    end.after = InventoryRowKey{100, "c", "p"};
     InventoryPageInfo info;
     bool truncated = true;
-    rows = store.query(end, std::nullopt, &truncated, &info);
+    rows = store.query(after_key("c", "p"), std::nullopt, &truncated, &info);
     REQUIRE(rows.has_value());
     CHECK(rows->empty());
     CHECK_FALSE(truncated);
     // A position naming no stored row still orders correctly (it is a bound, not a lookup).
-    InventoryQuery ghost;
-    ghost.after = InventoryRowKey{250, "nobody", "nothing"};
-    rows = store.query(ghost, std::nullopt);
+    rows = store.query(after_key("az", "nothing"), std::nullopt);
     REQUIRE(rows.has_value());
     CHECK(keys_of(*rows) == std::vector<std::string>{"b/p", "b/q", "c/p"});
 }
@@ -1260,9 +1260,8 @@ TEST_CASE("InventoryStore keyset: hostile ids in the position are data, never SQ
     INVENTORY_SHARED(store, pool);
     store.upsert("a", "p", "{}", 100);
     store.upsert("b", "p", "{}", 100);
-    InventoryQuery q;
-    q.after = InventoryRowKey{100, "a'; DROP TABLE inventory_store.inventory_data; --", R"(p"\)"};
-    auto rows = store.query(q, std::nullopt);
+    auto rows = store.query(
+        after_key("a'; DROP TABLE inventory_store.inventory_data; --", R"(p"\)"), std::nullopt);
     REQUIRE(rows.has_value()); // not a degrade
     // "a'..." sorts after "a" and before "b": only b/p follows it.
     CHECK(keys_of(*rows) == std::vector<std::string>{"b/p"});
@@ -1275,7 +1274,7 @@ TEST_CASE("InventoryStore keyset: a row deleted mid-walk shifts no boundary; non
     for (int i = 0; i < 8; ++i)
         store.upsert("agent-" + std::to_string(i), "p", "{}", 1000 - i);
     // Pages of 2. After page 0 (agent-0, agent-1) delete agent-1 (the position row itself) and
-    // agent-3 (a row ahead): an OFFSET walk would skip agent-4's neighbour; keyset does not.
+    // agent-3 (a row ahead): an OFFSET walk would skip a neighbour; keyset does not.
     const auto seen = walk_all(store, {}, std::nullopt, 2, [&](int page_no) {
         if (page_no == 0) {
             REQUIRE(store.delete_agent("agent-1"));
@@ -1286,58 +1285,58 @@ TEST_CASE("InventoryStore keyset: a row deleted mid-walk shifts no boundary; non
                                            "agent-5/p", "agent-6/p", "agent-7/p"});
 }
 
-TEST_CASE("InventoryStore keyset: a row updated mid-walk moves to the head and is not revisited",
+TEST_CASE("InventoryStore keyset: rows re-reported, or deleted and re-created, mid-walk are met "
+          "exactly once",
           "[pg][inventory][inventory_keyset]") {
     INVENTORY_SHARED(store, pool);
     for (int i = 0; i < 6; ++i)
         store.upsert("agent-" + std::to_string(i), "p", "{}", 1000 - i);
-    // After page 0 (agent-0, agent-1), re-report agent-4 (ahead of the position) and agent-0
-    // (behind it) with newer times. They jump to the head of the order, ahead of the position, so
-    // this walk does not see them again; every OTHER row is met exactly once, none repeated.
+    // After page 0 (agent-0, agent-1): re-report agent-0 (behind the position) and agent-4 (ahead
+    // of it) with newer times, and delete and re-create agent-3 (ahead) with an older one.
     const std::int64_t now = test_now_secs();
     const auto seen = walk_all(store, {}, std::nullopt, 2, [&](int page_no) {
         if (page_no == 0) {
-            store.upsert("agent-4", "p", R"({"v":2})", now);
             store.upsert("agent-0", "p", R"({"v":2})", now);
+            store.upsert("agent-4", "p", R"({"v":2})", now);
+            REQUIRE(store.delete_agent("agent-3"));
+            store.upsert("agent-3", "p", R"({"v":2})", 5);
         }
     });
     CHECK(seen == std::vector<std::string>{"agent-0/p", "agent-1/p", "agent-2/p", "agent-3/p",
-                                           "agent-5/p"});
-    // A fresh walk sees the new order.
-    CHECK(walk_all(store, {}, std::nullopt, 10) ==
-          std::vector<std::string>{"agent-0/p", "agent-4/p", "agent-1/p", "agent-2/p", "agent-3/p",
-                                   "agent-5/p"});
+                                           "agent-4/p", "agent-5/p"});
 }
 
-TEST_CASE("InventoryStore keyset: a row inserted ahead of the position is not seen this walk",
+TEST_CASE("InventoryStore keyset: a row added behind the position is not seen, one added ahead of "
+          "it is",
           "[pg][inventory][inventory_keyset]") {
     INVENTORY_SHARED(store, pool);
     for (int i = 0; i < 4; ++i)
         store.upsert("agent-" + std::to_string(i), "p", "{}", 1000 - i);
     const auto seen = walk_all(store, {}, std::nullopt, 2, [&](int page_no) {
-        if (page_no == 0)
-            store.upsert("newcomer", "p", "{}", test_now_secs()); // sorts to the very head
+        if (page_no == 0) {
+            store.upsert("agent-00", "p", "{}", 500); // between agent-0 and agent-1: behind
+            store.upsert("agent-25", "p", "{}", 500); // between agent-2 and agent-3: ahead
+        }
     });
-    CHECK(seen == std::vector<std::string>{"agent-0/p", "agent-1/p", "agent-2/p", "agent-3/p"});
+    CHECK(seen == std::vector<std::string>{"agent-0/p", "agent-1/p", "agent-2/p", "agent-25/p",
+                                           "agent-3/p"});
 }
 
 TEST_CASE("InventoryStore keyset: the scope is applied on every page, a cursor never widens it",
           "[pg][inventory][inventory_keyset]") {
     INVENTORY_SHARED(store, pool);
+    // The foreign rows sort first and between nothing of the caller's.
     for (int i = 0; i < 5; ++i) {
         store.upsert("mine-" + std::to_string(i), "p", "{}", 1000 - 2 * i);
-        store.upsert("theirs-" + std::to_string(i), "p", "{}", 999 - 2 * i);
+        store.upsert("alien-" + std::to_string(i), "p", "{}", 999 - 2 * i);
     }
     const auto scope = scope_of({"mine-0", "mine-1", "mine-2", "mine-3", "mine-4"});
-    const auto seen = walk_all(store, {}, scope, 2);
-    CHECK(seen == std::vector<std::string>{"mine-0/p", "mine-1/p", "mine-2/p", "mine-3/p",
-                                           "mine-4/p"});
+    const std::vector<std::string> mine{"mine-0/p", "mine-1/p", "mine-2/p", "mine-3/p", "mine-4/p"};
+    CHECK(walk_all(store, {}, scope, 2) == mine);
     // A position that names a row OUTSIDE the scope is only a bound: no foreign row comes back.
-    InventoryQuery q;
-    q.after = InventoryRowKey{999, "theirs-0", "p"};
-    auto rows = store.query(q, scope);
+    auto rows = store.query(after_key("alien-0", "p"), scope);
     REQUIRE(rows.has_value());
-    CHECK(keys_of(*rows) == std::vector<std::string>{"mine-1/p", "mine-2/p", "mine-3/p", "mine-4/p"});
+    CHECK(keys_of(*rows) == mine);
     // The caller's authority shrinking mid-walk applies to the remaining pages.
     std::vector<std::string> shrinking;
     std::optional<InventoryRowKey> after;
@@ -1345,7 +1344,7 @@ TEST_CASE("InventoryStore keyset: the scope is applied on every page, a cursor n
     for (int page_no = 0; page_no < 10; ++page_no) {
         InventoryQuery pq;
         pq.limit = 2;
-        pq.after = after;
+        pq.walk = InventoryKeyWalk{after};
         auto page = store.query(pq, current);
         REQUIRE(page.has_value());
         for (const auto& k : keys_of(*page))
@@ -1358,9 +1357,7 @@ TEST_CASE("InventoryStore keyset: the scope is applied on every page, a cursor n
     }
     CHECK(shrinking == std::vector<std::string>{"mine-0/p", "mine-1/p", "mine-3/p", "mine-4/p"});
     // Deny-all stays deny-all with a position.
-    InventoryQuery deny;
-    deny.after = InventoryRowKey{0, "a", "b"};
-    auto none = store.query(deny, InventoryAgentScope{std::vector<std::string>{}});
+    auto none = store.query(after_key("a", "b"), InventoryAgentScope{std::vector<std::string>{}});
     REQUIRE(none.has_value());
     CHECK(none->empty());
 }
@@ -1369,23 +1366,25 @@ TEST_CASE("InventoryStore keyset: a first row over the byte budget is named so a
           "[pg][inventory][inventory_keyset]") {
     INVENTORY_SHARED(store, pool);
     constexpr int kMiB = 1024 * 1024;
-    seed_blob(pool, "big", "p", 9 * kMiB, 9000); // newest, alone over the 8 MiB budget
+    seed_blob(pool, "big", "p", 9 * kMiB, 100); // first in the paged order, alone over 8 MiB
     store.upsert("small-1", "p", R"({"n":1})", 500);
     store.upsert("small-2", "p", R"({"n":2})", 400);
 
+    InventoryQuery first_page;
+    first_page.walk.emplace();
     bool truncated = false;
     InventoryPageInfo info;
-    auto first = store.query({}, std::nullopt, &truncated, &info);
+    auto first = store.query(first_page, std::nullopt, &truncated, &info);
     REQUIRE(first.has_value());
     CHECK(first->empty());
     CHECK(truncated);
     CHECK(info.byte_capped);
     REQUIRE(info.first_candidate.has_value());
-    CHECK(*info.first_candidate == InventoryRowKey{9000, "big", "p"});
+    CHECK(*info.first_candidate == InventoryRowKey{"big", "p"});
 
     // Stepping past it reaches the rest; and the walk helper terminates over the same data.
     InventoryQuery next;
-    next.after = info.first_candidate;
+    next.walk = InventoryKeyWalk{info.first_candidate};
     auto rest = store.query(next, std::nullopt);
     REQUIRE(rest.has_value());
     CHECK(keys_of(*rest) == std::vector<std::string>{"small-1/p", "small-2/p"});
@@ -1423,7 +1422,7 @@ std::vector<std::string> cursor_walk(const InventoryStore& store, int limit) {
     for (int page_no = 0; page_no < 50; ++page_no) {
         InventoryQuery q;
         q.limit = limit;
-        q.after = after;
+        q.walk = InventoryKeyWalk{after};
         InventoryPageInfo info;
         auto rows = store.query(q, std::nullopt, nullptr, &info);
         REQUIRE(rows.has_value());
@@ -1509,8 +1508,10 @@ TEST_CASE("InventoryStore keyset: the order and the cursor position are byte ord
     SECTION("cut by the byte budget") {
         for (const char* agent : {"a", "_", "B"})
             seed_blob(pool, agent, "p", 3 * 1024 * 1024, 1000);
+        InventoryQuery q;
+        q.walk.emplace();
         InventoryPageInfo info;
-        auto first = store.query({}, std::nullopt, nullptr, &info);
+        auto first = store.query(q, std::nullopt, nullptr, &info);
         REQUIRE(first.has_value());
         CHECK(info.byte_capped);
         CHECK(keys_of(*first) == std::vector<std::string>{"B/p", "_/p"});
@@ -1520,12 +1521,14 @@ TEST_CASE("InventoryStore keyset: the order and the cursor position are byte ord
         seed_blob(pool, "B", "p", 9 * 1024 * 1024, 1000);
         seed_blob(pool, "a", "p", 2, 1000);
         seed_blob(pool, "_", "p", 2, 1000);
+        InventoryQuery q;
+        q.walk.emplace();
         InventoryPageInfo info;
-        auto first = store.query({}, std::nullopt, nullptr, &info);
+        auto first = store.query(q, std::nullopt, nullptr, &info);
         REQUIRE(first.has_value());
         CHECK(first->empty());
         REQUIRE(info.first_candidate.has_value());
-        CHECK(*info.first_candidate == InventoryRowKey{1000, "B", "p"});
+        CHECK(*info.first_candidate == InventoryRowKey{"B", "p"});
         CHECK(cursor_walk(store, 10) == std::vector<std::string>{"_/p", "a/p"});
     }
 }

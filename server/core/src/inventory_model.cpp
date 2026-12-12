@@ -204,16 +204,14 @@ namespace {
 
 std::optional<std::string> encode_cursor(const InventoryRowKey& key, std::string_view fp) {
     // Refuse to mint a token `decode_cursor` would refuse: a walk must never end on a 400 for a
-    // cursor this server issued itself. `collected_at` is signed: a stored row can hold a negative
-    // or extreme value (legacy rows predate the ingest clamp), and its decimal text round-trips.
+    // cursor this server issued itself.
     if (!cursor_key_nameable(key))
         return std::nullopt;
-    const std::string at = std::to_string(key.collected_at);
     std::string out(kCursorPrefix);
     out += ':';
     out += fp;
     out += ':';
-    out += keyset::b64url_encode(model_detail::length_prefixed({&at, &key.agent_id, &key.plugin}));
+    out += keyset::b64url_encode(model_detail::length_prefixed({&key.agent_id, &key.plugin}));
     // Reachable only for a stored plugin name longer than the ingest bound (`kMaxPluginBytes`,
     // inventory_store.hpp), which an earlier build could store: a row no token can name.
     if (out.size() > kMaxCursorChars)
@@ -232,19 +230,14 @@ std::expected<InventoryRowKey, CursorError> decode_cursor(std::string_view token
     const auto payload = keyset::b64url_decode(parts[2]);
     if (!payload)
         return std::unexpected(CursorError::kMalformed);
-    const auto fields = model_detail::read_length_prefixed(*payload, 3);
+    const auto fields = model_detail::read_length_prefixed(*payload, 2);
     if (!fields)
         return std::unexpected(CursorError::kMalformed);
-    // Signed: full-consume decimal within int64 (`parse_i64`); a `+`, a leading zero or `-0` is not
-    // the canonical spelling and fails the re-encode compare below.
-    const auto at = model_detail::parse_i64((*fields)[0]);
-    if (!at)
-        return std::unexpected(CursorError::kMalformed);
-    InventoryRowKey key{*at, std::string((*fields)[1]), std::string((*fields)[2])};
+    InventoryRowKey key{std::string((*fields)[0]), std::string((*fields)[1])};
     if (!cursor_key_nameable(key))
         return std::unexpected(CursorError::kMalformed);
     // One spelling per position: a token that does not re-encode to itself (non-canonical
-    // base64url tail bits, a leading-zero number) is malformed.
+    // base64url tail bits, a length with a leading zero) is malformed.
     const auto again = encode_cursor(key, parts[1]);
     if (!again || *again != token)
         return std::unexpected(CursorError::kMalformed);
@@ -355,7 +348,7 @@ Page project_page(const std::vector<InventoryRecord>& rows, const InventoryPageI
     std::optional<InventoryRowKey> resume;
     if (!rows.empty()) {
         const auto& last = rows.back();
-        resume = InventoryRowKey{last.collected_at, last.agent_id, last.plugin};
+        resume = InventoryRowKey{last.agent_id, last.plugin};
     } else if (info.byte_capped && info.candidate_rows > 0 && info.first_candidate) {
         // The page's first row alone is over the byte budget: it can never be returned, so step
         // past it rather than hand the client a cursor that makes no progress.

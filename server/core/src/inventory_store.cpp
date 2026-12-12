@@ -543,28 +543,19 @@ InventoryStore::query(const InventoryQuery& q, const InventoryAgentScope& scope,
         where += " AND collected_at <= $" + std::to_string(++p) + "::bigint";
         params.push_back(std::to_string(*q.until));
     }
-    if (q.after) {
-        // Keyset position over the total order `collected_at DESC, agent_id, plugin`: a row is
-        // strictly after the key when it is older, or the same instant and a greater (agent_id,
-        // plugin). The row comparison and every ORDER BY below spell the two ids `COLLATE "C"`
-        // (byte order), so they agree and neither follows the database collation: a key held by a
-        // client between two page reads means the same position after a locale-library upgrade or
-        // on a replica whose library differs (the device-CI keyset does the same, see
-        // `device_inventory_store.cpp`). collected_at/agent_id/plugin are NOT NULL, so no NULL ever
-        // reaches either. Every value is a bind parameter, never spliced into the statement text.
-        const int c = ++p;
+    if (q.walk && q.walk->after) {
+        // Keyset position over the paged order `(agent_id, plugin)`. The row comparison and every
+        // ORDER BY below spell the two ids `COLLATE "C"` (byte order), so they agree and neither
+        // follows the database collation: a key held by a client between two page reads means the
+        // same position after a locale-library upgrade or on a replica whose library differs (the
+        // device-CI keyset does the same, see `device_inventory_store.cpp`). Both ids are NOT
+        // NULL. Every value is a bind parameter, never spliced into the statement text.
         const int a = ++p;
         const int pl = ++p;
-        // The leading `collected_at <= $c` is redundant with the OR below (which stays the exact
-        // predicate) and exists so the planner can use a range scan on a `collected_at` index:
-        // it cannot derive a sargable bound from the OR alone. It reuses the same bind parameter.
-        where += " AND collected_at <= $" + std::to_string(c) + "::bigint AND (collected_at < $" +
-                 std::to_string(c) + "::bigint OR (collected_at = $" + std::to_string(c) +
-                 "::bigint AND (agent_id COLLATE \"C\", plugin COLLATE \"C\") > ($" +
-                 std::to_string(a) + "::text, $" + std::to_string(pl) + "::text)))";
-        params.push_back(std::to_string(q.after->collected_at));
-        params.push_back(q.after->agent_id);
-        params.push_back(q.after->plugin);
+        where += " AND (agent_id COLLATE \"C\", plugin COLLATE \"C\") > ($" + std::to_string(a) +
+                 "::text, $" + std::to_string(pl) + "::text)";
+        params.push_back(q.walk->after->agent_id);
+        params.push_back(q.walk->after->plugin);
     }
     // Two separate statements (not one chained `++p` expression): the
     // relative evaluation order of multiple `++p` calls combined via
@@ -573,9 +564,11 @@ InventoryStore::query(const InventoryQuery& q, const InventoryAgentScope& scope,
     // flags (-Wunsequenced), fixed while touching this code.
     const int limit_param = ++p;
     const int byte_cap_param = ++p;
-    // The one total order of this read (see the keyset note above).
+    // The one total order of this read: the paged order when a walk is asked for (see the keyset
+    // note above), else newest first.
+    const std::string by_key = "agent_id COLLATE \"C\", plugin COLLATE \"C\"";
     const std::string order =
-        " ORDER BY collected_at DESC, agent_id COLLATE \"C\", plugin COLLATE \"C\"";
+        " ORDER BY " + (q.walk ? by_key : "collected_at DESC, " + by_key);
     std::string sql =
         "WITH raw_keys AS ("
         " SELECT agent_id, plugin, collected_at, octet_length(data_json)::bigint AS data_bytes"
@@ -598,21 +591,18 @@ InventoryStore::query(const InventoryQuery& q, const InventoryAgentScope& scope,
         " LIMIT 1) AS first_agent,"
         " (SELECT plugin FROM candidate_keys" +
         order +
-        " LIMIT 1) AS first_plugin,"
-        " (SELECT collected_at FROM candidate_keys" +
-        order +
-        " LIMIT 1) AS first_collected FROM candidate_keys)"
+        " LIMIT 1) AS first_plugin FROM candidate_keys)"
         " SELECT d.agent_id, d.plugin, d.data_json, d.collected_at,"
         " meta.candidate_count, meta.bounded_count,"
         // Only the empty page over an oversized first row reads these; a key is not copied
         // onto every row otherwise.
         " CASE WHEN meta.bounded_count = 0 THEN meta.first_agent END,"
-        " CASE WHEN meta.bounded_count = 0 THEN meta.first_plugin END,"
-        " CASE WHEN meta.bounded_count = 0 THEN meta.first_collected END"
+        " CASE WHEN meta.bounded_count = 0 THEN meta.first_plugin END"
         " FROM meta LEFT JOIN bounded_keys k ON TRUE"
         " LEFT JOIN inventory_store.inventory_data d"
-        " ON d.agent_id = k.agent_id AND d.plugin = k.plugin"
-        " ORDER BY d.collected_at DESC, d.agent_id COLLATE \"C\", d.plugin COLLATE \"C\"";
+        " ON d.agent_id = k.agent_id AND d.plugin = k.plugin" +
+        (q.walk ? " ORDER BY d.agent_id COLLATE \"C\", d.plugin COLLATE \"C\""
+                : " ORDER BY d.collected_at DESC, d.agent_id COLLATE \"C\", d.plugin COLLATE \"C\"");
     params.push_back(std::to_string(limit));
     params.push_back(std::to_string(kQueryByteCap));
 
@@ -657,11 +647,9 @@ InventoryStore::query(const InventoryQuery& q, const InventoryAgentScope& scope,
         // Rows were selected but the first alone is over the byte budget: name it, so the caller
         // can step past it (the empty page still advances).
         if (out.empty() && byte_truncated && candidate_count > 0 && n > 0 &&
-            !PQgetisnull(res.get(), 0, 6) && !PQgetisnull(res.get(), 0, 7) &&
-            !PQgetisnull(res.get(), 0, 8)) {
-            page->first_candidate = InventoryRowKey{result_i64(res, 0, 8),
-                                                    PQgetvalue(res.get(), 0, 6),
-                                                    PQgetvalue(res.get(), 0, 7)};
+            !PQgetisnull(res.get(), 0, 6) && !PQgetisnull(res.get(), 0, 7)) {
+            page->first_candidate =
+                InventoryRowKey{PQgetvalue(res.get(), 0, 6), PQgetvalue(res.get(), 0, 7)};
         }
     }
     if (row_truncated || byte_truncated) {

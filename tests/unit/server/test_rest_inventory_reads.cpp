@@ -269,13 +269,13 @@ TEST_CASE("REST inventory query: limit clamps above 1000, and there is no offset
     auto j = h.query(R"({"limit":5000})", status);
     REQUIRE(status == 200);
     CHECK(j.at("pagination").at("page_size") == 1000); // clamped, not refused
-    CHECK(keys(j) == Keys{"agent-b/src_a", "agent-a/src_a"});
+    CHECK(keys(j) == Keys{"agent-a/src_a", "agent-b/src_a"});
 
     // The integer offset is gone: it reads as an unknown key, the response has no offset field
     // and no `next_offset`, and the first page is served.
     j = h.query(R"({"offset":1})", status);
     REQUIRE(status == 200);
-    CHECK(keys(j) == Keys{"agent-b/src_a", "agent-a/src_a"});
+    CHECK(keys(j) == Keys{"agent-a/src_a", "agent-b/src_a"});
     CHECK_FALSE(j.contains("offset"));
     CHECK_FALSE(j.contains("next_offset"));
     CHECK(j.at("next_cursor").is_null());
@@ -312,7 +312,7 @@ TEST_CASE("REST inventory query: next_cursor pages through the records, includin
           "is exactly full",
           "[rest][inventory_reads][pg]") {
     REQUIRE_PG_RIG(rig);
-    // Newest first: a5 (500) ... a1 (100).
+    // Key order a1 ... a5 is the reverse of newest first (a5 was collected last).
     for (int i = 1; i <= 5; ++i)
         rig.store->upsert("agent-a" + std::to_string(i), "src_p", R"({"n":)" + std::to_string(i) + "}",
                           i * 100);
@@ -329,30 +329,30 @@ TEST_CASE("REST inventory query: next_cursor pages through the records, includin
     SECTION("five records at limit two: pages of 2, 2, 1") {
         auto p1 = page(2);
         REQUIRE(status == 200);
-        CHECK(keys(p1) == Keys{"agent-a5/src_p", "agent-a4/src_p"});
+        CHECK(keys(p1) == Keys{"agent-a1/src_p", "agent-a2/src_p"});
         CHECK(p1.at("pagination") == json::parse(R"({"total":2,"page_size":2})"));
         REQUIRE(p1.at("next_cursor").is_string());
 
         auto p2 = page(2, p1.at("next_cursor"));
         REQUIRE(status == 200);
-        CHECK(keys(p2) == Keys{"agent-a3/src_p", "agent-a2/src_p"});
+        CHECK(keys(p2) == Keys{"agent-a3/src_p", "agent-a4/src_p"});
         CHECK(p2.at("pagination") == json::parse(R"({"total":2,"page_size":2})"));
         REQUIRE(p2.at("next_cursor").is_string());
         CHECK(p2.at("next_cursor") != p1.at("next_cursor"));
 
         auto p3 = page(2, p2.at("next_cursor"));
         REQUIRE(status == 200);
-        CHECK(keys(p3) == Keys{"agent-a1/src_p"});
+        CHECK(keys(p3) == Keys{"agent-a5/src_p"});
         CHECK(p3.at("pagination") == json::parse(R"({"total":1,"page_size":2})"));
         CHECK(p3.at("next_cursor").is_null()); // short page: the end
     }
     SECTION("page N is exactly full: the cursor still leads on, the following page is empty") {
         auto p1 = page(4);
         REQUIRE(status == 200);
-        CHECK(keys(p1) == Keys{"agent-a5/src_p", "agent-a4/src_p", "agent-a3/src_p", "agent-a2/src_p"});
+        CHECK(keys(p1) == Keys{"agent-a1/src_p", "agent-a2/src_p", "agent-a3/src_p", "agent-a4/src_p"});
         auto p2 = page(1, p1.at("next_cursor"));
         REQUIRE(status == 200);
-        CHECK(keys(p2) == Keys{"agent-a1/src_p"});
+        CHECK(keys(p2) == Keys{"agent-a5/src_p"});
         // Exactly full (limit 1, one row left): a cursor is issued, and it ends in an empty page.
         REQUIRE(p2.at("next_cursor").is_string());
         auto past = page(1, p2.at("next_cursor"));
@@ -437,8 +437,8 @@ TEST_CASE("REST inventory query: next_cursor pages through the records, includin
     }
 }
 
-TEST_CASE("REST inventory query: a walk repeats nothing and meets every untouched row, but not a "
-          "row re-reported to the head mid-walk",
+TEST_CASE("REST inventory query: a walk meets every row that stays once, however it is "
+          "re-reported or re-created",
           "[rest][inventory_reads][pg]") {
     REQUIRE_PG_RIG(rig);
     for (int i = 1; i <= 6; ++i)
@@ -456,18 +456,21 @@ TEST_CASE("REST inventory query: a walk repeats nothing and meets every untouche
         for (auto& k : keys(pg))
             walked.push_back(k);
         if (guard == 0) {
-            // After page 1 (a6, a5): delete a4 (just ahead), re-report a2 (it jumps to the head).
-            REQUIRE(rig.store->delete_agent("agent-a4"));
-            rig.store->upsert("agent-a2", "src_w", R"({"v":2})", 10'000);
+            // After page 1 (a1, a2): delete a3 (just ahead), re-report a5 (ahead) and a1 (behind),
+            // delete and re-create a6 with an older time, and add a0 behind the position.
+            REQUIRE(rig.store->delete_agent("agent-a3"));
+            rig.store->upsert("agent-a5", "src_w", R"({"v":2})", 10'000);
+            rig.store->upsert("agent-a1", "src_w", R"({"v":2})", 10'000);
+            REQUIRE(rig.store->delete_agent("agent-a6"));
+            rig.store->upsert("agent-a6", "src_w", R"({"v":2})", 1);
+            rig.store->upsert("agent-a0", "src_w", "{}", 10'000);
         }
         if (pg.at("next_cursor").is_null())
             break;
         cursor = pg.at("next_cursor");
     }
-    // a4 is gone, a2 moved ahead of the position and is not revisited: nothing repeats, and every
-    // untouched row (a3, a1) is met.
-    CHECK(walked == std::vector<std::string>{"agent-a6/src_w", "agent-a5/src_w", "agent-a3/src_w",
-                                             "agent-a1/src_w"});
+    CHECK(walked == std::vector<std::string>{"agent-a1/src_w", "agent-a2/src_w", "agent-a4/src_w",
+                                             "agent-a5/src_w", "agent-a6/src_w"});
 }
 
 TEST_CASE("REST inventory query: a byte-capped page reports the cursor it actually reached",
@@ -502,7 +505,7 @@ TEST_CASE("REST inventory query: a row stored before the ingest bound that no cu
           "[rest][inventory_reads][pg]") {
     REQUIRE_PG_RIG(rig);
     // Direct insert: upsert() refuses a plugin name this long.
-    insert_big(*rig.pool, "agent-old", std::string(1600, 'p'), 4, 200);
+    insert_big(*rig.pool, "agent-0ld", std::string(1600, 'p'), 4, 200); // first in key order
     rig.store->upsert("agent-a", "src_a", R"({"n":1})", 100);
     ReadsHarness h{&*rig.store};
     int status = 0;
@@ -515,9 +518,9 @@ TEST_CASE("REST inventory query: a row stored before the ingest bound that no cu
     CHECK(j.at("next_cursor").is_null());
 }
 
-// Kills: the cursor page dropping `since` (rows older than the window appear; `until` cannot be
-// seen to drop there, the cursor already sits below it), or the clamped limit not applying to a
-// page that carries a cursor.
+// Kills: the cursor page dropping `until` (rows later than the window appear; `since` cannot be
+// seen to drop there, ids and times rise together so the cursor already sits above it), or the
+// clamped limit not applying to a page that carries a cursor.
 TEST_CASE("REST inventory query: a walk keeps since, until and the clamped limit on the cursor page",
           "[rest][inventory_reads][pg]") {
     REQUIRE_PG_RIG(rig);
@@ -527,7 +530,7 @@ TEST_CASE("REST inventory query: a walk keeps since, until and the clamped limit
         auto r = yuzu::server::pg::exec_params(
             lease.get(),
             "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, collected_at) "
-            "SELECT 'agent-' || g, 'src_w', '{}', g FROM generate_series(1, 2010) AS g",
+            "SELECT 'agent-' || lpad(g::text, 4, '0'), 'src_w', '{}', g FROM generate_series(1, 2010) AS g",
             std::vector<std::string>{});
         REQUIRE(r.status() == PGRES_COMMAND_OK);
     }
@@ -538,18 +541,18 @@ TEST_CASE("REST inventory query: a walk keeps since, until and the clamped limit
     auto p1 = h.query(body.dump(), status);
     REQUIRE(status == 200);
     CHECK(p1.at("data").size() == 1000); // clamped from 5000
-    CHECK(p1.at("data").at(0).at("collected_at") == 2005);
+    CHECK(p1.at("data").at(0).at("collected_at") == 3);
     REQUIRE(p1.at("next_cursor").is_string());
     body["cursor"] = p1.at("next_cursor");
     auto p2 = h.query(body.dump(), status);
     REQUIRE(status == 200);
     CHECK(p2.at("data").size() == 1000); // still clamped
-    CHECK(p2.at("data").at(0).at("collected_at") == 1005);
+    CHECK(p2.at("data").at(0).at("collected_at") == 1003);
     REQUIRE(p2.at("next_cursor").is_string());
     body["cursor"] = p2.at("next_cursor");
     auto p3 = h.query(body.dump(), status);
     REQUIRE(status == 200);
-    CHECK(keys(p3) == Keys{"agent-5/src_w", "agent-4/src_w", "agent-3/src_w"});
+    CHECK(keys(p3) == Keys{"agent-2003/src_w", "agent-2004/src_w", "agent-2005/src_w"});
     CHECK(p3.at("next_cursor").is_null());
 }
 
@@ -582,7 +585,7 @@ TEST_CASE("REST inventory query: poisoned records are excluded and counted, and 
           "shorten still pages correctly",
           "[rest][inventory_reads][pg][security]") {
     REQUIRE_PG_RIG(rig);
-    rig.store->upsert("agent-p", "src_x", kPoisoned, 400); // newest: leads every page
+    rig.store->upsert("agent-0", "src_x", kPoisoned, 400); // first in key order: leads every page
     rig.store->upsert("agent-a", "src_x", R"({"n":1})", 300);
     rig.store->upsert("agent-b", "src_x", R"({"n":2})", 200);
     ReadsHarness h{&*rig.store};
@@ -591,14 +594,14 @@ TEST_CASE("REST inventory query: poisoned records are excluded and counted, and 
     SECTION("everything fits one page") {
         auto j = h.query(R"({"plugin":"src_x"})", status);
         REQUIRE(status == 200);
-        CHECK(keys(j) == Keys{"agent-a/src_x", "agent-b/src_x"}); // agent-p never served
+        CHECK(keys(j) == Keys{"agent-a/src_x", "agent-b/src_x"}); // agent-0 never served
         CHECK(j.at("results_excluded_by_poison") == 1);
         CHECK(j.at("pagination").at("total") == 2);
         CHECK(j.dump().find("[[[[") == std::string::npos);
         CHECK(j.at("next_cursor").is_null());
     }
     SECTION("a full page shortened by a poisoned row continues past it") {
-        // limit 2 selects agent-p and agent-a; agent-p is excluded, so the page holds one record
+        // limit 2 selects agent-0 and agent-a; agent-0 is excluded, so the page holds one record
         // but the store consumed two positions: the cursor names agent-a, so the next page starts
         // at agent-b.
         auto p1 = h.query(R"({"plugin":"src_x","limit":2})", status);
@@ -616,7 +619,7 @@ TEST_CASE("REST inventory query: poisoned records are excluded and counted, and 
         CHECK(p2.at("next_cursor").is_null());
     }
     SECTION("a page of ONLY poisoned rows is empty yet carries a cursor, and the walk ends") {
-        // limit 1 selects agent-p alone: the page is empty, the cursor names agent-p, and the
+        // limit 1 selects agent-0 alone: the page is empty, the cursor names agent-0, and the
         // client must keep going rather than stop on an empty page.
         auto p1 = h.query(R"({"plugin":"src_x","limit":1})", status);
         REQUIRE(status == 200);

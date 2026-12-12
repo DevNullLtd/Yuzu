@@ -53851,7 +53851,7 @@ TEST_CASE("MCP inventory tools: query_inventory on the shared model",
     }
 
     SECTION("an empty page can carry a cursor, so a walk must go on until it is null") {
-        // The newest row is too deep to serve: with limit 1 the first page is empty, yet the
+        // The first row in key order is too deep to serve: with limit 1 the first page is empty, yet the
         // cursor names the row the store passed, and the walk reaches every servable row.
         std::string deep;
         for (int i = 0; i < 33; ++i)
@@ -53859,7 +53859,7 @@ TEST_CASE("MCP inventory tools: query_inventory on the shared model",
         deep += "1";
         for (int i = 0; i < 33; ++i)
             deep += "}";
-        inventory.upsert("agent-p", "deep", deep, 300);
+        inventory.upsert("agent-0p", "deep", deep, 300);
         nlohmann::json cursor;
         std::vector<std::string> walked;
         bool saw_empty_with_cursor = false;
@@ -53945,24 +53945,24 @@ TEST_CASE("MCP inventory tools: query_inventory on the shared model",
     SECTION("a too-deep row is excluded and counted, a many-key row is served, and next_cursor "
             "advances past the excluded one") {
         // 33 levels of nesting is over the shared depth bound. A 5,000-key object has no bound
-        // of its own: it is validated and spliced like any other blob. Both rows are newer than
-        // the seeded ones, so they sort first.
+        // of its own: it is validated and spliced like any other blob. Both ids sort before the
+        // seeded ones, so these two rows come first.
         std::string deep;
         for (int i = 0; i < 33; ++i)
             deep += R"({"a":)";
         deep += "1";
         for (int i = 0; i < 33; ++i)
             deep += "}";
-        inventory.upsert("agent-p", "deep", deep, 300);
+        inventory.upsert("agent-0p", "deep", deep, 300);
         std::string wide = "{";
         for (int i = 0; i < 5000; ++i)
             wide += (i ? ",\"k" : "\"k") + std::to_string(i) + "\":1";
         wide += "}";
-        inventory.upsert("agent-w", "wide", wide, 200);
+        inventory.upsert("agent-0w", "wide", wide, 200);
 
         const auto payload = mcp_inventory_text(
             mcp_inventory_call(ts, "query_inventory", {{"limit", 3}}));
-        CHECK(mcp_inventory_keys(payload) == std::vector<std::string>{"agent-w/wide", all[0]});
+        CHECK(mcp_inventory_keys(payload) == std::vector<std::string>{"agent-0w/wide", all[0]});
         CHECK(payload["results_excluded_by_poison"] == 1);
         CHECK(payload["result_truncated_by_cap"] == true);
         // The store consumed three rows, one of them excluded: the cursor names the third.
@@ -71576,7 +71576,7 @@ TEST_CASE("MCP inventory tools (real gate): a group-only caller reads exactly it
     REQUIRE(q->status == 200);
     const auto qb = nlohmann::json::parse(q->body);
     const auto qp = mcp_inventory_text(qb);
-    CHECK(inv_keys(qp) == Keys{"bob-agent/net", "bob-agent/hw"});
+    CHECK(inv_keys(qp) == Keys{"bob-agent/hw", "bob-agent/net"});
     CHECK(qp.value("scope_basis", "") == "authority_scoped");
     CHECK(qb["result"]["structuredContent"] == qp);
     CHECK_FALSE(inv_body_has_foreign(q->body));
@@ -71596,7 +71596,7 @@ TEST_CASE("MCP inventory tools (real gate): a group-only caller reads exactly it
     auto own = rig.call("get_agent_inventory", {{"agent_id", "bob-agent"}});
     REQUIRE(own);
     CHECK(inv_keys(mcp_inventory_text(nlohmann::json::parse(own->body))) ==
-          Keys{"bob-agent/net", "bob-agent/hw"});
+          Keys{"bob-agent/hw", "bob-agent/net"});
 
     // A device outside the scope reads exactly like one that does not exist: an empty page.
     auto foreign = rig.call("get_agent_inventory", {{"agent_id", "alice-agent"}});
@@ -71615,7 +71615,7 @@ TEST_CASE("MCP inventory tools (real gate): a group-only caller reads exactly it
 }
 
 // Kills: moving the confinement from the store query to a post-filter (the page would be short:
-// the three foreign rows sort ahead of bob's), and query_inventory with the scope replaced by
+// two foreign rows sort ahead of bob's), and query_inventory with the scope replaced by
 // nullopt.
 TEST_CASE("MCP inventory tools (real gate): a confined page is FULL and the pages concatenate to "
           "exactly the caller's rows",
@@ -71639,7 +71639,7 @@ TEST_CASE("MCP inventory tools (real gate): a confined page is FULL and the page
         REQUIRE(p.at("next_cursor").is_string());
         cursor = p.at("next_cursor");
     }
-    CHECK(all == std::vector<std::string>{"bob-agent/net", "bob-agent/hw"});
+    CHECK(all == std::vector<std::string>{"bob-agent/hw", "bob-agent/net"});
     // The cursor from bob's last page names his last row: nothing of his lies past it, and no
     // foreign row is read in its place.
     auto replay = rig.call("query_inventory", {{"limit", 5}, {"cursor", cursor}});
@@ -71658,9 +71658,9 @@ TEST_CASE("MCP inventory tools (real gate): a global grant reads every device, u
     auto q = rig.call("query_inventory", nlohmann::json::object());
     REQUIRE(q);
     const auto qp = mcp_inventory_text(nlohmann::json::parse(q->body));
-    CHECK(inv_keys(qp) == std::vector<std::string>{"carl-agent/hw", "alice-agent/net",
-                                                   "alice-agent/hw", "bob-agent/net",
-                                                   "bob-agent/hw"});
+    CHECK(inv_keys(qp) == std::vector<std::string>{"alice-agent/hw", "alice-agent/net",
+                                                   "bob-agent/hw", "bob-agent/net",
+                                                   "carl-agent/hw"});
     CHECK_FALSE(qp.contains("scope_basis"));
 }
 
@@ -71680,33 +71680,33 @@ TEST_CASE("MCP inventory tools (real gate): a cursor issued under a global grant
     };
     // Page 1 of each, at the head of the order: the positions name rows bob's group does not hold.
     const auto q1 = payload("query_inventory", {{"limit", 1}});
-    CHECK(inv_keys(q1) == std::vector<std::string>{"carl-agent/hw"});
+    CHECK(inv_keys(q1) == std::vector<std::string>{"alice-agent/hw"});
     REQUIRE(q1.at("next_cursor").is_string());
     const auto g1 = payload("get_agent_inventory", {{"agent_id", "alice-agent"}, {"limit", 1}});
-    CHECK(inv_keys(g1) == std::vector<std::string>{"alice-agent/net"});
+    CHECK(inv_keys(g1) == std::vector<std::string>{"alice-agent/hw"});
     REQUIRE(g1.at("next_cursor").is_string());
     const nlohmann::json q_args{{"limit", 10}, {"cursor", q1.at("next_cursor")}};
     const nlohmann::json g_args{
         {"agent_id", "alice-agent"}, {"limit", 10}, {"cursor", g1.at("next_cursor")}};
     CHECK(inv_keys(payload("get_agent_inventory", g_args)) ==
-          std::vector<std::string>{"alice-agent/hw"}); // the cursor is good while the grant stands
+          std::vector<std::string>{"alice-agent/net"}); // the cursor is good while the grant stands
 
     // The same principal with the global grant removed and the group grant only.
     REQUIRE(rig.authz.rbac.unassign_role("user", "bob", "InventoryReaderMcp").has_value());
     rig.grant_through_group();
     CHECK(inv_keys(payload("query_inventory", q_args)) ==
-          std::vector<std::string>{"bob-agent/net", "bob-agent/hw"});
+          std::vector<std::string>{"bob-agent/hw", "bob-agent/net"});
     const auto g2 = payload("get_agent_inventory", g_args);
     CHECK(g2.at("results").empty());
     CHECK(g2.at("next_cursor").is_null());
     // His own device pages with a cursor.
     const auto own1 = payload("get_agent_inventory", {{"agent_id", "bob-agent"}, {"limit", 1}});
-    CHECK(inv_keys(own1) == std::vector<std::string>{"bob-agent/net"});
+    CHECK(inv_keys(own1) == std::vector<std::string>{"bob-agent/hw"});
     REQUIRE(own1.at("next_cursor").is_string());
     CHECK(inv_keys(payload("get_agent_inventory", {{"agent_id", "bob-agent"},
                                                    {"limit", 1},
                                                    {"cursor", own1.at("next_cursor")}})) ==
-          std::vector<std::string>{"bob-agent/hw"});
+          std::vector<std::string>{"bob-agent/net"});
 
     // An engaged, empty scope (the group has no members): deny-all stays deny-all.
     REQUIRE(rig.authz.mgmt.remove_member(rig.authz.bob_group, "bob-agent").has_value());
@@ -71725,9 +71725,9 @@ TEST_CASE("MCP inventory tools (real gate): RBAC off leaves every device visible
     auto q = rig.call("query_inventory", nlohmann::json::object());
     REQUIRE(q);
     const auto qp = mcp_inventory_text(nlohmann::json::parse(q->body));
-    CHECK(inv_keys(qp) == std::vector<std::string>{"carl-agent/hw", "alice-agent/net",
-                                                   "alice-agent/hw", "bob-agent/net",
-                                                   "bob-agent/hw"});
+    CHECK(inv_keys(qp) == std::vector<std::string>{"alice-agent/hw", "alice-agent/net",
+                                                   "bob-agent/hw", "bob-agent/net",
+                                                   "carl-agent/hw"});
     CHECK_FALSE(qp.contains("scope_basis"));
 }
 

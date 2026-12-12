@@ -126,13 +126,20 @@ struct InventoryTable {
 /// `InventoryQuery::agent_id` filter and never widens it.
 using InventoryAgentScope = std::optional<std::vector<std::string>>;
 
-/// The sort key of one row: the store's total order is `collected_at DESC, agent_id, plugin`, and
-/// `(agent_id, plugin)` is the primary key, so a key names exactly one position.
+/// The position of one row in the PAGED order: `(agent_id, plugin)`, the primary key, compared as
+/// bytes. A key names exactly one position and never changes while the row exists.
 struct InventoryRowKey {
-    int64_t collected_at{0};
     std::string agent_id;
     std::string plugin;
     bool operator==(const InventoryRowKey&) const = default;
+};
+
+/// Ask `query` for the paged order, `(agent_id, plugin)` in byte order, instead of newest first.
+struct InventoryKeyWalk {
+    /// When set, only rows strictly AFTER this key are read. Pushed into the SQL `WHERE` as bind
+    /// parameters together with the caller's `InventoryAgentScope`, so the scope is re-applied on
+    /// every page and a position can only ever narrow what the caller may already see.
+    std::optional<InventoryRowKey> after;
 };
 
 /// Facts about the page a `query` returned, so a caller can name the next page's start itself. A
@@ -164,11 +171,9 @@ struct InventoryQuery {
     std::optional<int64_t> since;
     std::optional<int64_t> until;
     int limit{100};
-    /// Keyset position: when set, only rows strictly AFTER this key in the store's order
-    /// (`collected_at DESC, agent_id, plugin`) are read. Pushed into the SQL `WHERE` as bind
-    /// parameters together with the caller's `InventoryAgentScope`, so the scope is re-applied on
-    /// every page and a position can only ever narrow what the caller may already see.
-    std::optional<InventoryRowKey> after;
+    /// Engaged: the paged order (see `InventoryKeyWalk`). Unset: newest collection first
+    /// (`collected_at DESC, agent_id, plugin`), which has no position to resume from.
+    std::optional<InventoryKeyWalk> walk;
 };
 
 /// Error type for the authoritative single-record read. The success type is
@@ -221,11 +226,7 @@ public:
     /// plugin), it is replaced ONLY when `collected_at` is not older than the
     /// stored row's — a reordered/duplicate older report can never clobber
     /// newer data (a same-instant re-report, `collected_at` equal, still
-    /// updates). That monotone guard (`EXCLUDED.collected_at >= stored`) is what lets the keyset
-    /// reads promise a row is never returned twice in one walk: a row's `collected_at` never
-    /// decreases while it exists, so a re-report can only move it AHEAD of a cursor. A future
-    /// writer of this table must keep that property (a delete followed by a re-create with an
-    /// older `collected_at` can still repeat a row).
+    /// updates).
     ///
     /// The per-agent quota (`kMaxRowsPerAgent`, `kMaxBytesPerAgent` above) is checked and the row
     /// written in one transaction under an advisory lock on the agent. A refused write changes
@@ -261,7 +262,7 @@ public:
     /// effective row limit or the aggregate 8 MiB payload budget, more rows
     /// may exist past what is returned — this is logged and bumps
     /// `yuzu_inventory_query_truncated_total`. The `limit` caps ONE read; a caller that needs more
-    /// pages by keyset (`q.after`). An exact "cut vs complete" answer for a capped read comes from
+    /// pages with `q.walk`. An exact "cut vs complete" answer for a capped read comes from
     /// asking for one row more than the cap (`inventory_read::kEvalRowCap`) and reading `page`.
     /// Governance M1 (2026-07-29): pass `truncated` to receive that signal in
     /// process — a caller that PERSISTS the result as a targeting set (the
@@ -272,13 +273,12 @@ public:
     /// the verdict exact (#2633).
     /// `scope` restricts which agents' rows are visible (see `InventoryAgentScope`); an engaged,
     /// empty set returns an empty vector and runs no SQL, but only after the open and lease checks,
-    /// so a closed or saturated store is still a degrade. Ordering is the total order
-    /// `collected_at DESC, agent_id, plugin`, and `q.after` is a keyset position in that order, so
-    /// successive pages are deterministic and a row removed between two page reads does not shift
-    /// a boundary. There is NO snapshot: a row re-reported between two reads moves to the head of
-    /// the order, so one not yet reached is never seen by that walk (one already returned is not
-    /// returned again while its `collected_at` never decreases, see `upsert`), and a row written
-    /// ahead of the position is not seen.
+    /// so a closed or saturated store is still a degrade. The order is `collected_at DESC,
+    /// agent_id, plugin` (newest first) unless `q.walk` asks for the paged order, `(agent_id,
+    /// plugin)` in byte order, in which successive pages resume after `walk->after`. A row's key
+    /// never changes, so a walk returns no key twice and meets every row that matches for the whole
+    /// walk, whatever is re-reported, deleted or re-created meanwhile. There is NO snapshot: a row
+    /// added behind the position is not seen by that walk.
     /// `page` (optional) receives the page facts a caller needs to name the next page's start.
     [[nodiscard]] std::optional<std::vector<InventoryRecord>>
     query(const InventoryQuery& q, const InventoryAgentScope& scope, bool* truncated = nullptr,

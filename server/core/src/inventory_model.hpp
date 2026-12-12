@@ -18,24 +18,22 @@
 /// carrying a NUL or another byte below 0x20 (and an `agent_id` over `auth::kMaxAgentIdLength`
 /// bytes) is refused here, before any store call, with the same message on every surface.
 ///
-/// Paging is KEYSET. The store orders by the total order `collected_at DESC, agent_id, plugin`
-/// and applies the agent restriction in SQL, so a page is as full as the permitted rows allow. A
-/// page carries `next_cursor`, an opaque token naming the last row the store PASSED (the last row
-/// returned, or, when the page's first row alone exceeds the byte budget and nothing was returned,
-/// that row), or null when the page ended the permitted rows (the one exception is on
-/// `Page::next_cursor`). A client passes it back unchanged until it is null; an empty page can
-/// still carry a next cursor, so a client must not stop on an empty page. The next page is the rows
-/// strictly after that key, so a row deleted between two page reads does not shift a boundary.
-/// There is NO snapshot. A row re-reported mid-walk gets a newer `collected_at` and moves to the
-/// head of the order: if the walk had not yet reached it, the walk never sees it (the recovery is a
-/// second pass with `since` set to the walk's start time, or a full second walk where agent clock
-/// skew is unknown; `get_agent_inventory` takes no `since`); if it had, it is not returned again. A
-/// row written ahead of the position is not seen. A row is never returned twice in one walk only
-/// while a key's `collected_at` never decreases (the store's upsert guard keeps that true); a row
-/// deleted and re-created mid-walk with an older `collected_at` can be returned again.
+/// Paging is KEYSET over the store's key, `(agent_id, plugin)` in byte order, with the agent
+/// restriction applied in SQL, so a page is as full as the permitted rows allow. A page carries
+/// `next_cursor`, an opaque token naming the last row the store PASSED (the last row returned, or,
+/// when the page's first row alone exceeds the byte budget and nothing was returned, that row), or
+/// null when the page ended the permitted rows (the one exception is on `Page::next_cursor`). A
+/// client passes it back unchanged until it is null; an empty page can still carry a next cursor,
+/// so a client must not stop on an empty page. The next page is the rows strictly after that key.
+/// A row's key never changes, so no key is returned twice in one walk, and a row that matches the
+/// filters for the whole walk is met: re-reports, a newer `collected_at`, deletes of other rows and
+/// a delete and re-create of the row ahead of the position do not move it. There is NO snapshot: a
+/// row is read as it is when its page is served, a row added behind the position is not seen by
+/// that walk, and a row that stops matching before its page is read (deleted, out of the caller's
+/// scope, or re-reported past an `until` bound) is not seen.
 ///
 /// The cursor is `i1:<fingerprint>:<base64url payload>`. The payload is the last row's
-/// `(collected_at, agent_id, plugin)`; the fingerprint binds it to the request's
+/// `(agent_id, plugin)`; the fingerprint binds it to the request's
 /// `agent_id`/`plugin`/`since`/`until`, and a cursor presented with different filters is refused.
 /// It is NOT signed and needs no MAC: it only chooses a start position inside the set the caller
 /// is already permitted to read (the caller's scope is re-applied in SQL on every page and is not
@@ -45,11 +43,11 @@
 /// that page is requested (a grant added mid-walk widens the next page because the scope is
 /// re-derived, not because of the cursor). It may name ANY key the store can hold: ids need only be
 /// non-empty, valid UTF-8 without a NUL (a control byte is allowed, the request filters are
-/// stricter), `agent_id` at most `auth::kMaxAgentIdLength` bytes and `collected_at` any int64;
-/// the ids reach the store only as bind parameters and the cursor text is never logged. The
-/// token is bounded by `kMaxCursorChars`: a key written since the ingest bound (`kMaxPluginBytes`)
-/// always fits it; a row stored by an earlier build with a longer plugin name may not, and one
-/// with an `agent_id` over `auth::kMaxAgentIdLength` is never named.
+/// stricter) and `agent_id` at most `auth::kMaxAgentIdLength` bytes; the ids reach the store only
+/// as bind parameters and the cursor text is never logged. The token is bounded by
+/// `kMaxCursorChars`: a key written since the ingest bound (`kMaxPluginBytes`) always fits it; a
+/// row stored by an earlier build with a longer plugin name may not, and one with an `agent_id`
+/// over `auth::kMaxAgentIdLength` is never named.
 ///
 /// The stored blob. `data` is the STORED TEXT, spliced into the record untouched: no tree is built
 /// from it, so a big integer, an exponent spelling or a repeated key reaches the client exactly as

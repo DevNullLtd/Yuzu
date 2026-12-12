@@ -1001,7 +1001,8 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{"results":{"type":"array","items":{"type":"object","properties":{"group_value":{"type":"string"},"count":{"type":"integer"},"aggregate_value":{"type":"number"}},"required":["group_value","count","aggregate_value"]}},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"}},"required":["results"]})j"},
 
     {"query_inventory",
-     "Query GENERIC per-source inventory blobs across agents, newest first (filter by `agent_id`, "
+     "Query GENERIC per-source inventory blobs across agents, ordered by `agent_id` then `plugin` "
+     "in byte order, not newest first (filter by `agent_id`, "
      "`plugin` and an inclusive `since`/`until` window of epoch seconds on the collection time). "
      "For the typed installed-software inventory (name/version/publisher per device, "
      "fleet-queryable), use query_installed_software instead. The typed daily-sync sources "
@@ -1021,12 +1022,10 @@ static const ToolDef kTools[] = {
      "`plugin` or `agent_id`), `result_truncated_by_cap` (this page reached the row limit or the "
      "8 MiB response budget: more rows may exist), `results_excluded_by_poison` (rows left out "
      "because the stored blob nests too deeply) and, when one row alone exceeds the response "
-     "budget, `results_excluded_by_size`. A walk is not a snapshot: a row removed mid-walk does "
-     "not shift later pages, but a row re-reported mid-walk moves to the front of the order, so "
-     "one the walk had not yet reached is never seen by it, and a row written ahead of the cursor "
-     "is not seen either; run a second pass with `since` set to the time the walk started (less "
-     "clock skew and delivery delay: `collected_at` is the agent's collection time), or a full "
-     "second walk without `since` where the skew is not known. A "
+     "budget, `results_excluded_by_size`. A walk is not a snapshot: no key is returned twice, a row "
+     "that exists and matches the filters for the whole walk is met once however it is "
+     "re-reported, a row added behind the cursor is not seen (one added ahead is), and with "
+     "`until` a row re-reported past it mid-walk may not be seen; walk again to pick up changes. A "
      "wrong-typed argument is an error, never ignored; an unknown argument such as `offset` is "
      "ignored. Requires Inventory:Read; a "
      "management-group-confined caller reads only its own devices' rows (the scope is applied "
@@ -1052,8 +1051,8 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{"tables":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string"},"agent_count":{"type":"integer"},"last_collected":{"type":"integer"}},"required":["plugin","agent_count","last_collected"]}},"scope_basis":{"type":"string","description":"authority_scoped when the list was narrowed to the caller's authority"}},"required":["tables"]})j"},
 
     {"get_agent_inventory",
-     "Get the generic inventory data of one agent, newest first (all its plugins, or one with "
-     "`plugin`). The typed daily-sync sources are not returned; use their typed tools. `limit` is "
+     "Get the generic inventory data of one agent, ordered by plugin name in byte order (all its "
+     "plugins, or one with `plugin`). The typed daily-sync sources are not returned; use their typed tools. `limit` is "
      "1..1000 (default 1000: a device holds few plugins), above 1000 is clamped, below 1 or not "
      "an integer is an error; pass the previous page's `next_cursor` back unchanged as `cursor` "
      "until it is null (valid only with the same `agent_id` and `plugin`). The result has the "
@@ -1063,9 +1062,9 @@ static const ToolDef kTools[] = {
      "still carry a `next_cursor`, so do not stop on one. A null `next_cursor` with "
      "`result_truncated_by_cap` true means the page ended on a row, stored by an earlier build, "
      "whose plugin name is too long for a cursor (narrow the read with `plugin`). A walk is not "
-     "a snapshot: a row re-reported mid-walk moves to the front of the order, so one the walk had "
-     "not yet reached is never seen by it; this tool takes no `since`, so call again from the "
-     "first page to pick it up. A "
+     "a snapshot: no key is returned twice, a row that stays for the whole walk is met once however "
+     "it is re-reported, and a row added behind the cursor is not seen; call again from the first "
+     "page to pick up changes. A "
      "wrong-typed argument is an error, never ignored; an unknown argument such as `offset` is "
      "ignored. Requires Inventory:Read; an agent outside a "
      "management-group-confined caller's scope reads as one with no data (an empty `results`). A "
@@ -15493,7 +15492,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 iq.since = parsed->since;
                 iq.until = parsed->until;
                 iq.limit = parsed->limit;
-                iq.after = parsed->after;
+                iq.walk = InventoryKeyWalk{parsed->after};
                 bool inventory_truncated = false;
                 InventoryPageInfo page_info;
                 auto records = inventory_store->query(
@@ -15600,7 +15599,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 iq.agent_id = agent_id;
                 iq.plugin = parsed->plugin;
                 iq.limit = parsed->limit;
-                iq.after = parsed->after;
+                iq.walk = InventoryKeyWalk{parsed->after};
                 bool inventory_truncated = false;
                 InventoryPageInfo page_info;
                 auto records = inventory_store->query(

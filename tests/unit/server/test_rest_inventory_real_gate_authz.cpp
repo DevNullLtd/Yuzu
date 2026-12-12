@@ -73,8 +73,10 @@ yuzu::test::PgTestTemplate inv_rest_tpl{"s3_inventory_rest_authz", [](const std:
 
 using Keys = std::vector<std::string>;
 
-// Foreign rows are NEWER than bob's, so a post-filter over a capped or paged read would hand bob a
-// short (or empty) page. The newest-first order is collected_at DESC, agent_id, plugin.
+// Foreign rows are NEWER than bob's, and alice's also sort before them in the paged order, so a
+// post-filter over a capped or paged read would hand bob a short (or empty) page. The legacy routes
+// read newest first (collected_at DESC, agent_id, plugin); `POST /api/v1/inventory/query` pages in
+// (agent_id, plugin) order.
 //   carl-agent  net 503, hw 502      (not in any of bob's groups)
 //   alice-agent net 501, hw 500      (alice's group; not bob's)
 //   bob-agent-2 hw 102               (bob's group)
@@ -82,6 +84,9 @@ using Keys = std::vector<std::string>;
 const Keys kFleetOrder{"carl-agent/net",  "carl-agent/hw", "alice-agent/net", "alice-agent/hw",
                        "bob-agent-2/hw", "bob-agent/net", "bob-agent/hw"};
 const Keys kBobOrder{"bob-agent-2/hw", "bob-agent/net", "bob-agent/hw"};
+const Keys kFleetPaged{"alice-agent/hw", "alice-agent/net", "bob-agent/hw",  "bob-agent/net",
+                       "bob-agent-2/hw", "carl-agent/hw",   "carl-agent/net"};
+const Keys kBobPaged{"bob-agent/hw", "bob-agent/net", "bob-agent-2/hw"};
 
 enum class Wire {
     Real,         // production wiring: perm_fn = require_permission, fleet_read_fn = require_fleet_read
@@ -352,7 +357,7 @@ TEST_CASE("inventory REST (real gate): a global Inventory:Read caller reads the 
 
     auto q = r.query(gary);
     REQUIRE(q.status == 200);
-    CHECK(keys_of(q.j) == kFleetOrder);
+    CHECK(keys_of(q.j) == kFleetPaged);
 
     auto t = r.tables(gary);
     REQUIRE(t.status == 200);
@@ -391,7 +396,7 @@ TEST_CASE("inventory REST (real gate): a group-only caller reads exactly its own
 
     auto q = r.query(bob);
     REQUIRE(q.status == 200);
-    CHECK(keys_of(q.j) == kBobOrder);
+    CHECK(keys_of(q.j) == kBobPaged);
     CHECK(has_none_of(q.body, kForeign));
 
     auto t = r.tables(bob);
@@ -441,11 +446,11 @@ TEST_CASE("inventory REST (real gate): an unrestricted caller's named agent_id a
 
     auto by_agent = r.query(gary, R"({"agent_id":"alice-agent"})");
     REQUIRE(by_agent.status == 200);
-    CHECK(keys_of(by_agent.j) == Keys{"alice-agent/net", "alice-agent/hw"});
+    CHECK(keys_of(by_agent.j) == Keys{"alice-agent/hw", "alice-agent/net"});
 
     auto by_plugin = r.query(gary, R"({"plugin":"net"})");
     REQUIRE(by_plugin.status == 200);
-    CHECK(keys_of(by_plugin.j) == Keys{"carl-agent/net", "alice-agent/net", "bob-agent/net"});
+    CHECK(keys_of(by_plugin.j) == Keys{"alice-agent/net", "bob-agent/net", "carl-agent/net"});
 
     auto both = r.query(gary, R"({"agent_id":"carl-agent","plugin":"hw"})");
     REQUIRE(both.status == 200);
@@ -549,7 +554,7 @@ TEST_CASE("inventory REST (real gate): an engine principal is refused without a 
         REQUIRE(r.rig.rbac.assign_role({"engine", "engine:inv", "InventoryReaderRest"}).has_value());
         auto q = r.query(engine);
         REQUIRE(q.status == 200);
-        CHECK(keys_of(q.j) == kFleetOrder);
+        CHECK(keys_of(q.j) == kFleetPaged);
         CHECK(r.ltables(engine).status == 200);
     }
 }
@@ -578,14 +583,14 @@ TEST_CASE("inventory REST (real gate): a confined page is FULL after confinement
         cursor = page.j.at("next_cursor").get<std::string>();
         CHECK(has_none_of(page.body, kForeign));
     }
-    CHECK(all == kBobOrder);
+    CHECK(all == kBobPaged);
 
     // A limit of 2 reads page 1 full (2 rows) and page 2 with the remainder (1 row).
     auto p1 = r.query(bob, R"({"limit":2})");
     REQUIRE(p1.j.at("next_cursor").is_string());
     auto p2 = r.query(bob, json{{"limit", 2}, {"cursor", p1.j.at("next_cursor")}}.dump());
-    CHECK(keys_of(p1.j) == Keys{"bob-agent-2/hw", "bob-agent/net"});
-    CHECK(keys_of(p2.j) == Keys{"bob-agent/hw"});
+    CHECK(keys_of(p1.j) == Keys{"bob-agent/hw", "bob-agent/net"});
+    CHECK(keys_of(p2.j) == Keys{"bob-agent-2/hw"});
     CHECK(p2.j.at("next_cursor").is_null());
 }
 
@@ -601,21 +606,22 @@ TEST_CASE("inventory REST (real gate): a cursor never widens the caller's scope 
     const auto erin = r.mint("erin");
 
     // A cursor issued to gary (global read) at the head of the fleet order.
-    auto g1 = r.query(gary, R"({"limit":3})");
+    auto g1 = r.query(gary, R"({"limit":2})");
     REQUIRE(g1.status == 200);
-    CHECK(keys_of(g1.j) == Keys{"carl-agent/net", "carl-agent/hw", "alice-agent/net"});
+    CHECK(keys_of(g1.j) == Keys{"alice-agent/hw", "alice-agent/net"});
     REQUIRE(g1.j.at("next_cursor").is_string());
     const auto gary_cursor = g1.j.at("next_cursor").get<std::string>();
 
     // Replayed by gary: the rest of the fleet, in order.
     auto g2 = r.query(gary, json{{"limit", 10}, {"cursor", gary_cursor}}.dump());
-    CHECK(keys_of(g2.j) == Keys{"alice-agent/hw", "bob-agent-2/hw", "bob-agent/net", "bob-agent/hw"});
+    CHECK(keys_of(g2.j) == Keys{"bob-agent/hw", "bob-agent/net", "bob-agent-2/hw", "carl-agent/hw",
+                               "carl-agent/net"});
 
     // Replayed by bob: the position names alice's row, outside his scope, yet he gets only his own
     // rows past that position and never alice's.
     auto b = r.query(bob, json{{"limit", 10}, {"cursor", gary_cursor}}.dump());
     REQUIRE(b.status == 200);
-    CHECK(keys_of(b.j) == kBobOrder);
+    CHECK(keys_of(b.j) == kBobPaged);
     CHECK(has_none_of(b.body, kForeign));
 
     // Replayed by erin (an engaged, empty scope): deny-all stays deny-all, not a 403, not the fleet.
@@ -729,7 +735,7 @@ TEST_CASE("inventory REST (real gate): with RBAC enforcement off an authenticate
 
     auto q = r.query(dave);
     REQUIRE(q.status == 200);
-    CHECK(keys_of(q.j) == kFleetOrder);
+    CHECK(keys_of(q.j) == kFleetPaged);
     // A service-scoped token is STILL refused deny-first with RBAC off.
     CHECK(r.query(r.mint("dave", "printers")).status == 403);
 }
