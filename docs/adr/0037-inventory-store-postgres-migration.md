@@ -263,7 +263,7 @@ data, not lost security state — an operator who needs it gone must delete the 
 other store in this retirement batch. No dedicated backfill metric or alert existed for this
 store, so none is removed.
 
-## Update (2026-12-12) — per-agent quota
+## Update (2026-12-12): per-agent quota
 
 `upsert` enforces 32 rows and 1 MiB per agent (owner ruling; fixed constants, no flag). A row
 counts as the read byte budget counts it: the data, both ids and 8. Typed-source rows are not
