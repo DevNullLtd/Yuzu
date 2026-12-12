@@ -18,9 +18,12 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <expected>
+#include <optional>
 #include <ranges>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace yuzu::server {
@@ -611,8 +614,8 @@ std::string render_hardware_roster_unreadable(const std::string& agent_id) {
 }
 
 // ── Record page: Identity group rows and one table per stored section ──────────────────────────
-// Everything below renders `hardware_ci_scalars_json` / `hardware_ci_sections_json`, the same
-// model REST serves, so the page and the API agree on every status, reason, source and cell. A
+// Everything below renders `hardware_ci_scalars_json` / `served_ci_sections`, the same model
+// REST serves, so the page and the API agree on every status, reason, source and cell. A
 // JSON null is the grey dash; any string is escaped verbatim (a reported `unknown` is a value).
 namespace {
 
@@ -858,14 +861,15 @@ std::string render_sections_block(const std::optional<std::expected<std::vector<
         if (v.rows && e.at("rows").empty()) {
             h += "<div class=\"ci-note\">No rows reported</div>";
         } else if (v.rows) {
+            const auto cols = ci_columns(def);
             h += "<div class=\"hw-scroll\"><table class=\"hw-tbl\"><thead><tr>";
-            for (const auto col : std::views::split(std::string_view(def.columns), std::string_view(",")))
-                h += "<th>" + column_label(std::string_view(col)) + "</th>";
+            for (const auto col : cols)
+                h += "<th>" + column_label(col) + "</th>";
             h += "</tr></thead><tbody>";
             for (const auto& row : e.at("rows")) {
                 h += "<tr>";
-                for (const auto col : std::views::split(std::string_view(def.columns), std::string_view(","))) {
-                    const auto cell = row.find(std::string(std::string_view(col)));
+                for (const auto col : cols) {
+                    const auto cell = row.find(std::string(col));
                     h += "<td>" + (cell == row.end() ? json_cell(nullptr) : json_cell(*cell)) + "</td>";
                 }
                 h += "</tr>";
