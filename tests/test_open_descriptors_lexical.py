@@ -21,7 +21,9 @@ source text:
     time_budget_spent(started, deadline, ...) with the caller's deadline unscaled;
   * the public header includes exactly the six headers named here and keeps std::function, default
     arguments and the test seam out;
-  * no plugin is spelled in the files, and no plugin spells the test seam.
+  * no plugin is spelled in the files, and no plugin names the reader, its public header or its test
+    seam: READER_ALLOWED, the plugin files that may, is empty and a plugin that needs the reader
+    adds its file there in the change that adds the action (ADR-3008).
 
 Best-effort: a name built by a macro or through a function pointer is not seen. Every check has a
 planted mutant in self_check(), so a check that stops matching fails the gate.
@@ -108,6 +110,10 @@ BUDGET_STARTED_AT_CALL = re.compile(
     r"\{\s*return\s+read_all\s*\(\s*pid\s*,\s*started\s*,\s*deadline\s*\)\s*;\s*\}\s*\)\s*;")
 SLOT_DEFINITION = re.compile(r"\bSingleFlightSlot\s*&\s*g_open_descriptor_slot\s*=")
 SEAM = re.compile(r"\b(?:read_open_descriptors_for_test|open_descriptor_read_seam)\b")
+# The reader and its public header are agent-core's: a plugin that names either is a plugin that
+# reads another process's descriptors, which is a new action with its own review (ADR-3012 D8).
+READER = re.compile(r"\bread_open_descriptors\b|\bopen_descriptor_read\.hpp\b")
+READER_ALLOWED: set[str] = set()
 
 
 def findings(tu: str, public: str, shared: dict[str, str], plugins: dict[str, str]) -> list[str]:
@@ -192,8 +198,13 @@ def findings(tu: str, public: str, shared: dict[str, str], plugins: dict[str, st
         out.append(f"{PUBLIC}: read_open_descriptors has a default argument")
 
     for name, src in plugins.items():
-        for m in SEAM.finditer(lexh.lex(src)):
+        code = lexh.lex(src)
+        for m in SEAM.finditer(code):
             out.append(f"{name}: a plugin names the test seam ({m.group(0)})")
+        if name not in READER_ALLOWED:
+            for m in READER.finditer(code):
+                out.append(f"{name}: a plugin names the descriptor reader ({m.group(0)}): only a file "
+                           "in READER_ALLOWED may, added on purpose in the change that adds its action")
     return out
 
 
@@ -362,13 +373,24 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         mutated = dict(shared, **{path: mutate(shared[path])})
         if not any(expected in f for f in findings(tu, public, mutated, plugin)):
             errs.append(f"self-check: did not flag the shared mutant: {name}")
-    for name, text in (
-            ("a plugin spelling the seam", "auto r = read_open_descriptors_for_test(d, f);"),
-            ("a plugin including the seam", '#include "open_descriptor_read_seam.hpp"')):
+    for name, text, expected in (
+            ("a plugin spelling the seam", "auto r = read_open_descriptors_for_test(d, f);",
+             "a plugin names the test seam"),
+            ("a plugin including the seam", '#include "open_descriptor_read_seam.hpp"',
+             "a plugin names the test seam"),
+            ("a plugin calling the reader", "auto r = yuzu::agent::read_open_descriptors(p, d);",
+             "a plugin names the descriptor reader"),
+            ("a plugin including the public header",
+             "#include <yuzu/agent/open_descriptor_read.hpp>", "a plugin names the descriptor reader"),
+            ("a plugin quoting the public header",
+             '#include "yuzu/agent/open_descriptor_read.hpp"', "a plugin names the descriptor reader")):
         mutated = {"agents/plugins/x/src/x.cpp": text}
-        if not any("a plugin names the test seam" in f
-                   for f in findings(tu, public, shared, mutated)):
+        if not any(expected in f for f in findings(tu, public, shared, mutated)):
             errs.append(f"self-check: did not flag the plugin mutant: {name}")
+    quiet = {"agents/plugins/x/src/x.cpp":
+             "// read_open_descriptors is agent-core's, in open_descriptor_read.hpp\nint f() { return 0; }\n"}
+    if findings(tu, public, shared, quiet):
+        errs.append("self-check: flagged a comment that names the reader")
     return errs
 
 
