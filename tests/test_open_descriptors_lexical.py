@@ -13,6 +13,9 @@ source text:
   * the one other /proc file the TU names is this process's `mountinfo`, read once for the hidepid
     judge (agents/shared/proc_visibility.hpp);
   * one bounded read, on the TU's own slot, with the caller's deadline;
+  * a name that fills its buffer is a cut name (ADR-3012 D5): the Linux link text and the macOS
+    vnode path are each compared with `>=` against the buffer, written once, so a name of exactly
+    the buffer's size is never read as whole;
   * the time budget is counted from the call: the start is taken from the steady clock in
     read_open_descriptors, before the driver and its slot wait, and both OS legs ask
     time_budget_spent(started, deadline, ...) with the caller's deadline unscaled;
@@ -90,6 +93,12 @@ PUBLIC_INCLUDES = {"chrono", "cstdint", "optional", "open_descriptors.hpp",
 BOUNDED_READ = re.compile(r"\brun_bounded_read\s*<")
 BOUNDED_READ_CALL = re.compile(r"\brun_bounded_read\s*<\s*OpenDescriptorRead\s*>\s*\(\s*"
                                r"g_open_descriptor_slot\s*,\s*deadline\s*,")
+# A name that fills its buffer was cut: readlinkat gives no other sign, and the path buffer must
+# leave room for its terminator. Each comparison is `>=`, written once.
+LINK_NAME_FULL = re.compile(
+    r"\bout\.full\s*=\s*static_cast\s*<\s*std::size_t\s*>\s*\(\s*n\s*\)\s*>=\s*out\.target\.size\s*\(\s*\)\s*;")
+PATH_NAME_FULL = re.compile(
+    r"\bout\.path_full\s*=\s*length\s*\+\s*1\s*>=\s*sizeof\s+info\.pvip\.vip_path\s*;")
 # The start of the time budget: read in read_open_descriptors straight before the one call that
 # hands the reader to the driver, and carried into read_all by value with the unscaled deadline.
 TIME_BUDGET_CALL = re.compile(r"\btime_budget_spent\s*\(\s*started\s*,\s*deadline\s*,")
@@ -152,6 +161,12 @@ def findings(tu: str, public: str, shared: dict[str, str], plugins: dict[str, st
         out.append(f"{TU}: statx must be called exactly once")
     if len(BOUNDED_READ.findall(ident)) != 1 or not BOUNDED_READ_CALL.search(ident):
         out.append(f"{TU}: not exactly one bounded read on its slot with the caller's deadline")
+    if len(LINK_NAME_FULL.findall(ident)) != 1:
+        out.append(f"{TU}: the Linux link text must be marked cut by "
+                   "`out.full = static_cast<std::size_t>(n) >= out.target.size()`, written once")
+    if len(PATH_NAME_FULL.findall(ident)) != 1:
+        out.append(f"{TU}: the macOS vnode path must be marked cut by "
+                   "`out.path_full = length + 1 >= sizeof info.pvip.vip_path`, written once")
     if len(TIME_BUDGET_CALL.findall(ident)) != 2:
         out.append(f"{TU}: time_budget_spent(started, deadline, ...) must be asked exactly twice, "
                    "once per OS leg, with the caller's deadline")
@@ -271,6 +286,21 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         ("a second bounded read",
          add("run_bounded_read<OpenDescriptorRead>(g_open_descriptor_slot, deadline, \"x\", f);"),
          "one bounded read"),
+        ("a link name cut only past the buffer",
+         swap("static_cast<std::size_t>(n) >= out.target.size()",
+              "static_cast<std::size_t>(n) > out.target.size()"), "link text must be marked cut"),
+        ("a link name cut test removed",
+         swap("static_cast<std::size_t>(n) >= out.target.size()", "false"),
+         "link text must be marked cut"),
+        ("a vnode path cut only past the buffer",
+         swap("length + 1 >= sizeof info.pvip.vip_path", "length + 1 > sizeof info.pvip.vip_path"),
+         "vnode path must be marked cut"),
+        ("a vnode path with no room for its terminator",
+         swap("length + 1 >= sizeof info.pvip.vip_path", "length >= sizeof info.pvip.vip_path"),
+         "vnode path must be marked cut"),
+        ("a second link name test",
+         add("out.full = static_cast<std::size_t>(n) >= out.target.size();"),
+         "link text must be marked cut"),
         ("the budget started inside the worker",
          swap("const auto started = std::chrono::steady_clock::now();\n    return run(deadline, "
               "[pid, started, deadline] { return read_all(pid, started, deadline); });",
