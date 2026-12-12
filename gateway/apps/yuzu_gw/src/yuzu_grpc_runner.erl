@@ -15,6 +15,14 @@
 %%% throw({grpc_error, {Status, Msg}}) (yuzu_grpc_stream:error/2 does). Any other
 %%% result, throw, error or exit ends the call with INTERNAL.
 %%%
+%%% Wherever `{grpc_error, {Status, Msg}}' is accepted (returned or thrown), so
+%%% is `{grpc_error, {Status, Msg}, Trailers}': Trailers is a map of extra
+%%% trailer fields (binary name to binary value) sent with that error status,
+%%% for example a retry delay on a load-shedding refusal. The fields are
+%%% checked by yuzu_grpc_frame:normalize_extra_trailers/1 (one that is not
+%%% safe to send is left out; the status is sent regardless), and they go out
+%%% the one way a status does, a trailers-only response included.
+%%%
 %%% The process is not trapping exits and is stopped from outside when its
 %%% stream ends (a reset, a deadline, a closed connection): `exit(Pid, shutdown)'
 %%% takes effect at once, wherever the handler is blocked, and a `try ... after'
@@ -68,8 +76,13 @@
 %% the call finished; the process then exits normally.
 -spec run(args()) -> ok.
 run(#{stream := #yuzu_grpc_stream{conn = Conn, stream_id = StreamId}} = Args) ->
-    {Status, Message} = execute(Args),
-    Conn ! {{Conn, StreamId}, {grpc_end, self(), Status, Message}},
+    End = case execute(Args) of
+        {Status, Message} ->
+            {grpc_end, self(), Status, Message};
+        {Status, Message, Extra} ->
+            {grpc_end, self(), Status, Message, Extra}
+    end,
+    Conn ! {{Conn, StreamId}, End},
     ok.
 
 %% @doc "Module:Function/Arity" of the top frame of a stacktrace, from which
@@ -88,13 +101,18 @@ top_frame(_) ->
 
 %%--------------------------------------------------------------------
 
--spec execute(args()) -> {yuzu_grpc_frame:status(), binary()}.
+%% The status of the call, and the extra trailer fields of an error status
+%% when the handler attached any that may be sent.
+-spec execute(args()) -> {yuzu_grpc_frame:status(), binary()}
+                       | {yuzu_grpc_frame:status(), binary(), #{binary() => binary()}}.
 execute(#{stream := Stream} = Args) ->
     try
         call(Args)
     catch
         throw:{grpc_error, {Status, Message}} ->
             error_status(Status, Message);
+        throw:{grpc_error, {Status, Message}, Extra} ->
+            error_status(Status, Message, Extra);
         exit:normal ->
             {?GRPC_STATUS_OK, <<>>};
         Class:_:Stack ->
@@ -108,6 +126,7 @@ call(#{kind := unary, module := Module, function := Function, stream := Stream,
         {ok, Response} -> reply(Stream, Response);
         {ok, Response, _Ctx} -> reply(Stream, Response);
         {grpc_error, {Status, Message}} -> error_status(Status, Message);
+        {grpc_error, {Status, Message}, Extra} -> error_status(Status, Message, Extra);
         _ -> bad_return(Stream)
     end;
 call(#{kind := server_stream, module := Module, function := Function, stream := Stream,
@@ -125,6 +144,8 @@ result(_Stream, ok) ->
     {?GRPC_STATUS_OK, <<>>};
 result(_Stream, {grpc_error, {Status, Message}}) ->
     error_status(Status, Message);
+result(_Stream, {grpc_error, {Status, Message}, Extra}) ->
+    error_status(Status, Message, Extra);
 result(Stream, _) ->
     bad_return(Stream).
 
@@ -134,6 +155,19 @@ bad_return(Stream) ->
 
 error_status(Status, Message) ->
     {yuzu_grpc_frame:normalize_status(Status), yuzu_grpc_frame:normalize_message(Message)}.
+
+%% With extra trailer fields: only for a status that is an error and only when
+%% a field is left after the check, so the common ending keeps its shape.
+error_status(Status, Message, Extra) ->
+    case {yuzu_grpc_frame:normalize_status(Status),
+          yuzu_grpc_frame:normalize_extra_trailers(Extra)} of
+        {?GRPC_STATUS_OK, _} ->
+            error_status(Status, Message);
+        {_, Checked} when map_size(Checked) =:= 0 ->
+            error_status(Status, Message);
+        {Normal, Checked} ->
+            {Normal, yuzu_grpc_frame:normalize_message(Message), Checked}
+    end.
 
 internal() ->
     {?GRPC_STATUS_INTERNAL, <<"internal error">>}.

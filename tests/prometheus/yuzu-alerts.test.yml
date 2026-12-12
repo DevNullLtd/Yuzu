@@ -6546,9 +6546,11 @@ tests:
             value: 1
 
   # YuzuGatewayProcessBacklogged. CASE A -- the registry holds 20,000 messages
-  # from minute 0: firing at 11m with its process label; the router at 50 stays
-  # quiet. CASE B (g2) -- a reconnect herd: 50,000 for 5 minutes, then drained:
-  # never fires. RED if `for:` were under 5m or the threshold dropped.
+  # from minute 0: nothing firing at 2m, firing at 3m with its process label; the
+  # router at 50 stays quiet. CASE B (g2) -- a reconnect herd: 50,000 at minutes
+  # 0 to 2, drained from minute 3: never fires. RED if `for:` were 2m or less
+  # (both instances would be firing at 2m), if it were 4m or more (nothing would
+  # be firing at 3m), or if the threshold dropped below 50.
   - interval: 1m
     name: gateway process backlogged - sustained fires for that process, a drained burst does not
     input_series:
@@ -6557,18 +6559,122 @@ tests:
       - series: 'yuzu_gw_process_mailbox_len{job="yuzu-gateway",instance="g1",process="router"}'
         values: "50x20"
       - series: 'yuzu_gw_process_mailbox_len{job="yuzu-gateway",instance="g2",process="registry"}'
-        values: "50000x4 0x16"
+        values: "50000x2 0x17"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuGatewayProcessBacklogged", alertstate="firing"}'
-        eval_time: 9m
+        eval_time: 2m
         exp_samples: []
       - expr: 'ALERTS{alertname="YuzuGatewayProcessBacklogged", alertstate="firing"}'
-        eval_time: 11m
+        eval_time: 3m
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuGatewayProcessBacklogged", alertstate="firing", instance="g1", job="yuzu-gateway", process="registry", severity="warning"}'
             value: 1
       - expr: 'ALERTS{alertname="YuzuGatewayProcessBacklogged", instance="g2"}'
+        eval_time: 3m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGatewayProcessBacklogged", instance="g2"}'
         eval_time: 15m
+        exp_samples: []
+
+  # YuzuGatewayOwnerStartBacklogShedding. Each instance's series is pre-seeded
+  # at 0, as the gateway exports it. g1 -- refusals for owner_start_backlog at
+  # every sample from minute 1: the first increase is seen at 1m, so nothing is
+  # firing at 3m and it fires at 4m, and still at 5m and 15m. g2 -- a burst
+  # over two samples (minutes 2 and 3) that then stops: never fires. g3 -- the
+  # counter stands at 500 and the gateway restarts at minute 4 (back to 0):
+  # never fires. g4 -- another reason rises, owner_start_backlog stays 0: never
+  # fires. g5 -- flat at 0: never fires. g6 -- the same series as g1 under
+  # another scrape job name (`edge-gateway`): fires like g1, because the rule
+  # selects the series by its name and has no job matcher. RED if `for:` were
+  # 2m or less (g1 would be firing at 3m), if it were 4m or more (nothing at
+  # 4m), if the reason filter went (g4 would fire), if the window grew to 4m
+  # or more (g2 would fire), or if a job="yuzu-gateway" matcher came back (g6
+  # would not fire).
+  - interval: 1m
+    name: gateway owner start backlog shedding - sustained refusals fire, a burst, a restart and another reason do not
+    input_series:
+      - series: 'yuzu_gw_register_refused_total{job="yuzu-gateway",instance="g1",reason="owner_start_backlog"}'
+        values: "0 40+40x19"
+      - series: 'yuzu_gw_register_refused_total{job="yuzu-gateway",instance="g2",reason="owner_start_backlog"}'
+        values: "0 0 300 600 600x16"
+      - series: 'yuzu_gw_register_refused_total{job="yuzu-gateway",instance="g3",reason="owner_start_backlog"}'
+        values: "500x3 0x16"
+      - series: 'yuzu_gw_register_refused_total{job="yuzu-gateway",instance="g4",reason="owner_start_backlog"}'
+        values: "0x20"
+      - series: 'yuzu_gw_register_refused_total{job="yuzu-gateway",instance="g4",reason="agent_id_length"}'
+        values: "0 7+7x19"
+      - series: 'yuzu_gw_register_refused_total{job="yuzu-gateway",instance="g5",reason="owner_start_backlog"}'
+        values: "0x20"
+      - series: 'yuzu_gw_register_refused_total{job="edge-gateway",instance="g6",reason="owner_start_backlog"}'
+        values: "0 40+40x19"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing"}'
+        eval_time: 3m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing", instance="g1", job="yuzu-gateway", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing", instance="g6", job="edge-gateway", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing", instance="g1", job="yuzu-gateway", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing", instance="g6", job="edge-gateway", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing", instance="g1", job="yuzu-gateway", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing", instance="g6", job="edge-gateway", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing", instance="g1", job="yuzu-gateway", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing", instance="g6", job="edge-gateway", severity="warning"}'
+            value: 1
+
+  # YuzuGatewayOwnerStartBacklogShedding at a 15 s scrape: how long refusals
+  # must go on. A rise between two samples is inside a 2-minute window at the
+  # sample that shows it and for 90 s after, so the expression is true from the
+  # first counted refusal until 90 s after the last. h6 -- refusals at 6
+  # samples in a row (1m00s to 2m15s): true from 1m00s to 3m45s, short of the
+  # 3-minute hold, never fires. h7 -- refusals at 7 samples in a row (1m00s to
+  # 2m30s, 90 s from first to last): true from 1m00s to 4m00s, fires at 4m00s,
+  # 3 minutes after the first counted refusal and 90 s after the last, and is
+  # gone at 5m. This file evaluates rules once a minute, so both runs start on
+  # a minute; a rule evaluated every 15 s, as the shipped Prometheus
+  # configuration does, gives the same two answers wherever the run starts.
+  # RED if `for:` were 2m or less (h6 would fire at 3m), if it were 4m or more
+  # (h7 would not fire at 4m), or if the window grew to 3m (h6 would fire at
+  # 4m): this is the case that pins the 2-minute window.
+  - interval: 15s
+    name: gateway owner start backlog shedding - at a 15s scrape six samples of refusals stay silent and seven fire
+    input_series:
+      - series: 'yuzu_gw_register_refused_total{job="yuzu-gateway",instance="h6",reason="owner_start_backlog"}'
+        values: "0x3 1+1x5 6x30"
+      - series: 'yuzu_gw_register_refused_total{job="yuzu-gateway",instance="h7",reason="owner_start_backlog"}'
+        values: "0x3 1+1x6 7x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing"}'
+        eval_time: 3m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing", instance="h7", job="yuzu-gateway", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding"}'
+        eval_time: 8m
         exp_samples: []
 
   # YuzuGatewayAgentOwnerCrashLoop (OWNER-RESTART, #5695). CASE A (g1) -- one

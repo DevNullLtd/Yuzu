@@ -856,6 +856,60 @@ register_refused_families_test_() ->
        end}
      ]}.
 
+%% The bound on owner starts in flight (yuzu_gw_owner_admission): the shedding
+%% reason of the Register refusal counter and the stale-start counter exist at
+%% 0 after setup and move one series each.
+owner_start_bound_families_test_() ->
+    {setup,
+     fun() ->
+        {ok, S1} = application:ensure_all_started(prometheus),
+        {ok, S2} = application:ensure_all_started(telemetry),
+        catch telemetry:detach(yuzu_gw_prometheus),
+        ok = yuzu_gw_telemetry:setup(),
+        S1 ++ S2
+     end,
+     fun(_) -> catch telemetry:detach(yuzu_gw_prometheus) end,
+     [
+      {"the shedding series exist after setup",
+       fun() ->
+           ?assert(is_integer(prometheus_counter:value(yuzu_gw_register_refused_total,
+                                                       [<<"owner_start_backlog">>]))),
+           ?assert(is_integer(prometheus_counter:value(yuzu_gw_agent_stale_starts_total, []))),
+           ?assertEqual(0, prometheus_gauge:value(yuzu_gw_owner_starts_inflight, []))
+       end},
+      {"the starts in flight are a gauge that follows its event",
+       fun() ->
+           telemetry:execute([yuzu, gw, owner_starts, in_flight], #{count => 7}, #{}),
+           ?assertEqual(7, prometheus_gauge:value(yuzu_gw_owner_starts_inflight, [])),
+           telemetry:execute([yuzu, gw, owner_starts, in_flight], #{count => 0}, #{}),
+           ?assertEqual(0, prometheus_gauge:value(yuzu_gw_owner_starts_inflight, []))
+       end},
+      {"the shedding reason moves its own Register series",
+       fun() ->
+           Read = fun() -> [counter_val(yuzu_gw_register_refused_total, [R])
+                            || R <- [<<"owner_start_backlog">>, <<"agent_id_length">>,
+                                     <<"unknown">>]]
+                  end,
+           [B0, L0, U0] = Read(),
+           telemetry:execute([yuzu, gw, register, refused], #{count => 1},
+                             #{reason => owner_start_backlog}),
+           ?assertEqual([B0 + 1, L0, U0], Read())
+       end},
+      {"a stale start is counted",
+       fun() ->
+           S0 = counter_val(yuzu_gw_agent_stale_starts_total, []),
+           telemetry:execute([yuzu, gw, agent, stale_start], #{count => 1}, #{}),
+           ?assertEqual(S0 + 1, counter_val(yuzu_gw_agent_stale_starts_total, []))
+       end},
+      {"the scrape renders the new families (ASCII help text)",
+       fun() ->
+           assert_scrape_has([<<"yuzu_gw_register_refused_total{reason=\"owner_start_backlog\"} ">>,
+                              <<"# HELP yuzu_gw_agent_stale_starts_total ">>,
+                              <<"yuzu_gw_owner_starts_inflight ">>,
+                              <<"owner starts in flight are at or above">>])
+       end}
+     ]}.
+
 %% S3: the breaker transition counter is pre-seeded for its three states, for
 %% every upstream endpoint (#5648: the counter is labelled by endpoint; with no
 %% upstream_client configured there is the one endpoint `default'). A series born

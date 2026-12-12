@@ -13,6 +13,15 @@
 %%%     both registry lookups miss: the registry drops a dead owner's row at
 %%%     once, and a refused heartbeat makes the agent drop the stream the
 %%%     restarted owner is about to re-attach.
+%%%   - a session whose owner is still being STARTED, and whose Subscribe
+%%%     handler is alive, is bound to the connection
+%%%     of its Subscribe stream, from the same call: Subscribe has taken the
+%%%     pending row and the registry indexes the session only when it handles
+%%%     the owner's registration, which takes as long as the agent supervisor
+%%%     and the registry are behind. (A heartbeat refused NOT_FOUND in that
+%%%     gap makes the agent register again, which adds to the backlog.) What is
+%%%     left of the gap is the Subscribe handler's own steps between taking
+%%%     the pending row and writing the owner row: table writes, no call.
 %%% Anything else is rejected. The decision reads node-local state only
 %%% (`yuzu_gw_registry:lookup_session/1' and `lookup_pending_session/1',
 %%% the owner table, never `pg'); it does not depend on the upstream server's
@@ -106,9 +115,9 @@ check(Ctx, SessionId) ->
                 {error, unavailable} ->
                     {reject, registry_unavailable};
                 error ->
-                    %% Its owner died and is being restarted to recover it
-                    %% (OWNER-RESTART): the registry has no row for the session
-                    %% until the restarted owner registers it again.
+                    %% Its owner is being started, or died and is being
+                    %% restarted to recover it (OWNER-RESTART): the registry
+                    %% has no row for the session until the owner registers it.
                     case yuzu_gw_agent_sup:held_session(SessionId) of
                         {ok, Bound} -> compare(Key, Bound);
                         error       -> {reject, unknown_session}

@@ -160,7 +160,7 @@ set, and every series of a closed label set exists at 0 from start.
 
 | Metric | Type | Meaning | When it is high |
 |---|---|---|---|
-| `yuzu_gw_process_mailbox_len{process}` | gauge | Messages waiting in the mailbox of a named process. `process` is one of `upstream` (stream-status notifications, Guardian forwards, replays), `upstream_regulator` (the upstream call permits), `registry` (every registration and disconnect), `router` (command fan-outs), `heartbeat_buffer`, `agent_sup` (starts every agent process), `pg` (the process-group scope each registration joins), `upstream_channel` (the connection pool to the server) and `logger` (OTP's log handler). 0 while a process is not running | A burst that drains within a few samples is normal (a fleet reconnecting fills `registry` and `agent_sup`). Held high: see the per-process actions below. `YuzuGatewayProcessBacklogged` fires above 10,000 for 10 minutes |
+| `yuzu_gw_process_mailbox_len{process}` | gauge | Messages waiting in the mailbox of a named process. `process` is one of `upstream` (stream-status notifications, Guardian forwards, replays), `upstream_regulator` (the upstream call permits), `registry` (every registration and disconnect), `router` (command fan-outs), `heartbeat_buffer`, `agent_sup` (starts every agent process), `pg` (the process-group scope each registration joins), `upstream_channel` (the connection pool to the server) and `logger` (OTP's log handler). 0 while a process is not running | A burst that drains within a few samples is normal (a fleet reconnecting fills `registry` and `agent_sup`). Held high: see the per-process actions below. `YuzuGatewayProcessBacklogged` fires above 10,000 for 3 minutes |
 | `yuzu_gw_process_queue_wait_seconds{process}` | gauge | How long a message sent to that process waited before it was handled: each sample sends a probe (a standard OTP system message, answered in mailbox order) and this is how long it took to come back. While a probe is unanswered the gauge reports the time since it was sent, so a process that is stuck reads a number that grows by the sample interval each time | Read it together with the mailbox: a long wait with a short mailbox is a process busy inside one long operation (for `upstream`, a slow server call); a long wait with a long mailbox is a process that cannot keep up. Every agent request that goes through that process waits this long |
 | `yuzu_gw_listener_connections{listener}` | gauge | Connections a gRPC listener holds (Ranch's active connections), by listener role: `agent`, `management`, `other` (a listener that serves neither service). Listeners of the same role are added together | On the agent listener, compare with `yuzu_gw_agents_current`: many more connections than agents means clients holding connections open without registering. On the management listener, the server normally holds one or a few |
 | `yuzu_gw_listener_max_connections{listener}` | gauge | The role's `limits.max_connections`. No series when the listener has no ceiling, which is the default | `YuzuGatewayListenerNearConnectionCeiling` fires above 90% for 10 minutes. At the ceiling new connections wait in the kernel backlog and then fail. Raise `limits.max_connections` and the open-files limit together, or add a gateway |
@@ -186,7 +186,11 @@ whose normal schedulers were all busy read about 0.3; it now reads about 1.
 - `registry`, `agent_sup`, `pg`: registrations and disconnects are arriving
   faster than they are handled. Look for agents reconnecting in a loop
   (`rate(yuzu_gw_agents_connected_total[5m])` far above the fleet's normal
-  churn) and for what makes them reconnect.
+  churn) and for what makes them reconnect. If
+  `yuzu_gw_register_refused_total{reason="owner_start_backlog"}` is rising as
+  well, or `yuzu_gw_owner_starts_inflight` stays at `owner_start_backlog_max`,
+  session starts are not finishing: follow
+  [YuzuGatewayOwnerStartBacklogShedding](#yuzugatewayownerstartbacklogshedding).
 - `router`: commands are fanned out faster than they complete. Slow the
   dispatching side (scheduled instructions firing together).
 - `upstream_regulator`: callers waiting for upstream call permits; read
@@ -194,6 +198,43 @@ whose normal schedulers were all busy read about 0.3; it now reads about 1.
 - `logger`: the gateway is writing too many log lines. Raise its log level;
   OTP's handler drops lines rather than grow without bound, so this alone does
   not stop the gateway.
+
+### YuzuGatewayOwnerStartBacklogShedding
+
+Warning. Fires when
+`sum by (job, instance) (increase(yuzu_gw_register_refused_total{reason="owner_start_backlog"}[2m])) > 0`
+has held for 3 minutes, that is, once refusals for the bound have been counted
+in every 2-minute window for 3 minutes: the gateway has been refusing `Register`
+(`UNAVAILABLE`) because as many agent sessions are being started as
+`owner_start_backlog_max` allows, and those session starts are not finishing.
+At a 15 s scrape that can be after about 90 s of refusals, and the alert can
+stay firing for up to about 2 minutes after the last refusal. Refused agents
+retry by themselves, and a run of refusals that ends sooner does not fire it;
+such a run is typically the gateway catching up with a fleet reconnect. The
+alert stays silent when refusals are counted less often than about once per
+2-minute window: then `yuzu_gw_owner_starts_inflight` staying up and the
+`agent_sup` mailbox or queue wait (`yuzu_gw_process_mailbox_len`,
+`yuzu_gw_process_queue_wait_seconds`) are the signals to look at.
+`YuzuGatewayProcessBacklogged` may not fire in this state, and `/readyz` does
+not report it.
+
+1. Read `yuzu_gw_owner_starts_inflight`: it is the number the gateway compares
+   with `owner_start_backlog_max` (default 4000) before it accepts a
+   `Register`.
+2. Read `yuzu_gw_process_mailbox_len` and `yuzu_gw_process_queue_wait_seconds`
+   for `process="agent_sup"` and `process="registry"` (every session start
+   goes through these two), and the gateway's CPU
+   (`yuzu_gw_beam_scheduler_util`, `yuzu_gw_beam_run_queue`).
+3. Leave the bound on.
+4. While the agent supervisor is held up, agents whose session starts are
+   waiting keep their connections and their heartbeats are accepted; they are
+   served when it resumes. Restart the gateway only if the agent supervisor or
+   the registry does not resume: a restart releases those agents and
+   disconnects every agent the gateway holds, and agents without the #5183 fix
+   stay wedged after it.
+5. If the refusals stop while `yuzu_gw_process_mailbox_len{process="registry"}`
+   stays high, the registry is the cause: follow the `registry` line of the
+   per-process actions above.
 
 ## Gateway agent owner restarts (#5695)
 
@@ -249,7 +290,9 @@ peer node) or because it is a histogram; every other family exists from start.
 | `yuzu_gw_upstream_notify_inflight` | gauge | `node` | Stream-status notification sends in flight (at most 10) |
 | `yuzu_gw_upstream_notify_coalesced_total` | counter | | Held notifications replaced by a newer one for the same session |
 | `yuzu_gw_upstream_notify_dropped_total` | counter | `reason` | Notifications refused at a full store |
-| `yuzu_gw_register_refused_total` | counter | `reason` | Registers the edge refused before any upstream call |
+| `yuzu_gw_register_refused_total` | counter | `reason` | Registers the edge refused before any upstream call: `agent_id_length` (answered `INVALID_ARGUMENT`), and, while the gateway is shedding load, `owner_start_backlog` (as many agent sessions are being started as `owner_start_backlog_max` allows, or more), answered `UNAVAILABLE`. Alert: `YuzuGatewayOwnerStartBacklogShedding` |
+| `yuzu_gw_owner_starts_inflight` | gauge | (none) | Agent sessions being started (asked for by a Subscribe, registration not yet decided): the number compared with `owner_start_backlog_max` before a Register is accepted. It can also include starts whose `Subscribe` stream has ended and that have not been removed yet (they are removed when the gateway reaches them, or, once more than two minutes old, when a later `Register` is checked against the bound). Sampled every `telemetry_gauge_interval_ms` |
+| `yuzu_gw_agent_stale_starts_total` | counter | (none) | Session starts abandoned before registering: the Subscribe stream that asked for the session had already gone (the request waited longer than the agent did), or the gateway had stopped waiting for the session to register. A start whose record the gateway removes because it is old and its stream has ended is logged as a warning and counted only if the session's process is started after that |
 | `yuzu_gw_registration_replay_total` | counter | | Registration replay attempts |
 | `yuzu_gw_registration_replay_queue_depth` | gauge | `node` | Agents queued for registration replay |
 | `yuzu_gw_registration_replay_triggered_total` | counter | `trigger` | Registration replays started: `heartbeat` (a heartbeat verdict listed sessions for replay: sessions the server does not know, and sessions it knows but this replica cannot deliver to; only those are replayed), `server_lost_state` (the verdict's `directory_unknown_session_count` was at least half of its batch, and at least one session per 64 agents held, or the verdict was truncated with at least one such session: every agent is replayed, at most once a minute), `notify_loss` (a held `CONNECTED` was lost: every agent is replayed), `manual` (a full replay asked for by hand). `breaker` is kept at 0: since #5695 a breaker recovery replays nothing |

@@ -50,6 +50,7 @@ sampler_test_() ->
                      fun mgmt_streams/0}},
       {timeout, 30, {"ports, the port and file descriptor limits, the run queue",
                      fun ports_and_run_queue/0}},
+      {timeout, 30, {"the agent session starts in flight", fun owner_starts_in_flight/0}},
       {"the production process list is fixed and its labels are the closed set",
        fun production_process_list/0}]}.
 
@@ -64,7 +65,8 @@ sampler_cleanup(_) ->
     stop_box(),
     ok.
 
--define(SAMPLER_EVENTS, [[yuzu, gw, process, mailbox],
+-define(SAMPLER_EVENTS, [[yuzu, gw, owner_starts, in_flight],
+                         [yuzu, gw, process, mailbox],
                          [yuzu, gw, process, queue_wait],
                          [yuzu, gw, listener, connections],
                          [yuzu, gw, mgmt, streams],
@@ -127,6 +129,28 @@ mgmt_streams() ->
         detach(H),
         gun:close(C),
         yuzu_gw_test_listener:stop(L)
+    end.
+
+%% The sampler reports the number the Register bound compares with its
+%% setting: the size of the table of starts in flight.
+owner_starts_in_flight() ->
+    ok = yuzu_gw_owner_admission:ensure_tables(),
+    Size = fun() -> ets:info(yuzu_gw_owner_starts, size) end,
+    Key = make_ref(),
+    H = attach(?SAMPLER_EVENTS),
+    G = sampler(#{}),
+    try
+        N0 = Size(),
+        ok = yuzu_gw_owner_admission:start_begin(Key, <<"s">>, undefined, <<"a">>),
+        ?assertMatch(#{count := _},
+                     await(starts_in_flight, undefined, fun(#{count := C}) -> C =:= N0 + 1 end)),
+        ok = yuzu_gw_owner_admission:start_done(Key),
+        ?assertMatch(#{count := _},
+                     await(starts_in_flight, undefined, fun(#{count := C}) -> C =:= N0 end))
+    after
+        yuzu_gw_owner_admission:start_done(Key),
+        stop_sampler(G),
+        detach(H)
     end.
 
 ports_and_run_queue() ->
@@ -402,6 +426,7 @@ matches(connections, L, [yuzu, gw, listener, connections], #{listener := L}) -> 
 matches(streams, _, [yuzu, gw, mgmt, streams], _) -> true;
 matches(ports, _, [yuzu, gw, vm, ports], _) -> true;
 matches(run_queue, _, [yuzu, gw, vm, run_queue], _) -> true;
+matches(starts_in_flight, _, [yuzu, gw, owner_starts, in_flight], _) -> true;
 matches(_, _, _, _) -> false.
 
 agent_entry(Extra) ->

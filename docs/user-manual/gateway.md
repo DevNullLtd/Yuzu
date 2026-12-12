@@ -301,7 +301,10 @@ dropped or repaired.
 Before a heartbeat is buffered, the gateway checks that it belongs to a session
 this gateway node holds **and** that it arrived on the HTTP/2 connection that opened
 that session's `Subscribe` stream. A session that has registered but not yet
-subscribed is held to the connection that sent its `Register`. The check reads
+subscribed is held to the connection that sent its `Register`. A session that
+is still being started (its `Subscribe` has asked for it and its registration
+is not decided yet) is held to the connection of that `Subscribe` stream, for
+as long as the stream is open. The check reads
 node-local state only: a session held by another gateway node is not admitted here,
 and the decision does not depend on what the server currently knows about the
 session. A session whose agent process died and is being restarted to recover it
@@ -1917,13 +1920,104 @@ snapshots at once (arithmetic on the default and the observed 200 to 800 KB rang
 not measured). See
 [Heartbeat Batching](#heartbeat-batching).
 
+**Bound on agent sessions being started** (application env keys; set them in the
+`yuzu_gw` section of `sys.config`). Both are read when they are used, so a change
+with `application:set_env/3` on a running gateway takes effect at once. That
+change alone leaves no record: it is not logged, and it is lost when the gateway
+next starts and reads `sys.config`. The change that leaves a record is the one
+in `sys.config`; it takes effect when the gateway starts, so restart the gateway
+for it, which disconnects every agent it holds, only if its agents can take
+that: agents without the #5183 fix stay wedged after it. A value outside the valid range is logged when the gateway
+starts; one set on a running gateway is not logged, and reads as the default.
+
+| Key | Default | Valid range | Meaning |
+|---|---|---|---|
+| `owner_start_backlog_max` | 4000 | 0 to 1000000 | Most agent sessions that may be in the course of being started (a `Subscribe` has asked for the session's process and its registration is not yet decided) before the gateway refuses new `Register` calls. While the number is at or above this, a `Register` is answered `UNAVAILABLE` before anything is reserved or sent to the server, and counted in `yuzu_gw_register_refused_total{reason="owner_start_backlog"}`; the agent retries with its own growing delay. 0 switches the bound off. A value outside the range, or not an integer, reads as the default and is logged once when the gateway starts |
+| `register_retry_hint_ms` | 5000 | 0 to 300000 | The retry delay the gateway puts on a `Register` it refuses for the bound above, in milliseconds, when the number of sessions being started is at the bound. The refusal carries it in the trailer field `x-yuzu-retry-after-ms` (decimal milliseconds; a field of the gateway's own, not gRPC's retry pushback field). When more sessions are being started than the bound, the delay is longer in the same proportion (twice the bound, twice the delay), and never above 300000 (the agent's longest reconnect delay). 0 sends no field. A value outside the range, or not an integer, reads as the default and is logged once when the gateway starts |
+
+Every agent session is started through one supervisor process and then one
+registry process. When either is behind (a fleet reconnecting faster than the
+gateway can start sessions, or one of the two held up), sessions wait longer to
+start; an agent whose connection ends while its session waits registers again,
+and the start it left is dropped when the gateway reaches it. With the bound the
+gateway stops taking new registrations until it has caught up, so the
+registrations it does take are finished while their agent still waits. A
+`Subscribe` is never refused for this bound (its `Register` was already accepted
+by the server), so the number can pass the bound by the registrations admitted
+just below it.
+
+What is counted, and for how long. A session being started is counted from the
+moment its `Subscribe` asks for it until its registration is decided, and it
+stays counted for as long as that `Subscribe` is still waiting. While the agent
+supervisor is held up, that is for as long as the hold-up lasts: if the bound is
+met, the sessions waiting for the supervisor keep it met and new `Register`
+calls stay refused. While the registry is held up, a start stays counted for at
+most the registration wait (35 s, a fixed value in the code) and then leaves the
+count whether or not the registry has handled it; if refusals stop while
+`yuzu_gw_process_mailbox_len{process="registry"}` stays high, the registry is
+the cause. A session whose `Subscribe` stream has ended (its agent gave up) is
+no longer waited for: it leaves the count when the gateway reaches it and finds
+the stream gone (`yuzu_gw_agent_stale_starts_total`), or, once it is more than
+two minutes old, at a later `Register` (the gateway looks for such sessions when
+it checks a `Register` against the bound, not on a timer). The gateway does not
+reopen for sessions that are still waited for. While the agent supervisor is
+held up, agents whose session starts are waiting keep their connections and
+their heartbeats are accepted (see [Heartbeat admission](#heartbeat-admission)):
+they are served when the supervisor resumes and do not register elsewhere in the
+meantime, and, while the bound is met, new `Register` calls are refused. If the
+supervisor does not resume, restarting the gateway releases them and disconnects
+every agent the gateway holds, so restart it only if its agents can take the
+disconnect: agents without the #5183 fix stay wedged after it. The number itself
+is exported as `yuzu_gw_owner_starts_inflight`, and the alert
+`YuzuGatewayOwnerStartBacklogShedding` fires once refusals have been counted in
+every 2-minute window for 3 minutes (see [its
+runbook](metrics.md#yuzugatewayownerstartbacklogshedding) for what that is at a
+15 s scrape).
+
+What the bound does not do. It does not promise that a registration it let
+through is served: an agent that gives up before its turn has its session
+dropped, as above. It is one number for the whole gateway, not a limit per
+agent or per connection (the per-connection session cap below is separate, and
+a session being started holds one of its connection's slots). It limits the
+sessions that wait to be registered in this gateway and announced to the
+server, not the `Register` calls the server is asked to serve: the upstream
+call permits limit those. And it is not what refuses a fleet that only
+reconnects fast, as the next paragraph says.
+
+The bound is a guard for the case where one of those two processes stops or
+stalls; it is not a throttle. A fleet that only reconnects fast, with both
+processes running, keeps a few hundred sessions being started, more when TLS
+handshakes take all of the gateway's CPUs, and stayed below the default in
+fleet tests; what refuses it first, if anything does, is the register queue to
+the server
+(`upstream_register_queue_max`, under "Upstream call permits"), which this
+setting does not change. The value mostly sets how much is waiting for the
+registry when a held supervisor resumes, not how long the fleet takes to return: lower it only if
+the registry falls behind at that moment
+(`yuzu_gw_process_mailbox_len{process="registry"}`). With the bound off (0),
+nothing limits the starts that queue while the supervisor is held, and the
+registry is far further behind when it resumes. Leave the bound on.
+
+A refused `Register` tells the agent how long to stay away
+(`register_retry_hint_ms`). An agent that reads the field waits at least that
+long before it registers again, and adds its own random spread; an agent that
+does not know the field ignores it and retries with its own growing delay, as
+before. The default gives the gateway 5 seconds for one bound's worth of
+starts, which it meets when it starts 800 sessions a second or more. The field
+is sent on this refusal only: a `Register` refused for any other reason (an
+invalid agent id, a full connection, a failed upstream call) carries none.
+The gateway adds no random part of its own. A
+session whose `Subscribe` stream is already gone when its start is reached is
+dropped before it registers anything, and counted in
+`yuzu_gw_agent_stale_starts_total`.
+
 **Per-connection session cap** (application env keys; set them in the `yuzu_gw`
 section of `sys.config`; both are read once, when the registry process starts, so
 a change needs a gateway restart):
 
 | Key | Default | Valid range | Meaning |
 |---|---|---|---|
-| `max_sessions_per_connection` | 8 | 1 to 1000 | Most session slots one gRPC connection may hold. Each unexpired reservation row (a `Register` that was admitted and is not yet answered by the server, see below) is one slot, including the registering agent's own in-flight reservations. Another agent's live row counts one; another agent's committed pending row (registered and not yet subscribed) counts one only if that agent has no reservation in flight. The registering agent's own live row and committed pending row never count, because a commit supersedes them, and the `Subscribe` path leaves out all of that agent's own rows. A `Register` is admitted while fewer than the cap of those slots are held, so a connection holds at most the cap of counted slots plus the registering agent's own live row and committed pending row; the stored rows can briefly exceed that by the committed pending row of an agent that has a retry in flight, which its commit removes. A slot is reserved inside the registry process, which handles one call at a time, when a `Register` is admitted and before it is proxied to the server, so N concurrent `Register` calls on one connection, whether they carry one agent id or several, admit at most the cap and nothing beyond it is proxied (a retry made while an earlier `Register` of the same id is in flight uses one more slot until that one is released or committed). The reservation row is turned into the pending row by a commit step once the server accepted the registration; it is released if the proxied `Register` fails or is not accepted, and a handler that is killed while its `Register` is proxied (the client reset the stream, the call's deadline passed, the connection closed) has its reservation released promptly by a guard process that watches the handler. The pending time to live (120 s, swept every 60 s) is the backstop for a kill in the short windows before the guard exists and between the release and the commit. Over the cap, a `Register` is answered `UNAVAILABLE` (14) and a `Subscribe` is refused with `UNAVAILABLE` (14); both are counted in `yuzu_gw_session_limit_rejected_total` and logged as a warning at most once per second that names only the cap. A value outside the range falls back to the default and logs one warning that names the key. |
+| `max_sessions_per_connection` | 8 | 1 to 1000 | Most session slots one gRPC connection may hold. Each unexpired reservation row (a `Register` that was admitted and is not yet answered by the server, see below) is one slot, including the registering agent's own in-flight reservations. Another agent's live row counts one, and so does another agent's session that is being started (its `Subscribe` has taken the pending row and is still waiting for the session's process to register; a session whose `Subscribe` stream has ended does not count); another agent's committed pending row (registered and not yet subscribed) counts one only if that agent has no reservation in flight. The registering agent's own live row and committed pending row never count, because a commit supersedes them, and the `Subscribe` path leaves out all of that agent's own rows. A `Register` is admitted while fewer than the cap of those slots are held, so a connection holds at most the cap of counted slots plus the registering agent's own live row and committed pending row; the stored rows can briefly exceed that by the committed pending row of an agent that has a retry in flight, which its commit removes. A slot is reserved inside the registry process, which handles one call at a time, when a `Register` is admitted and before it is proxied to the server, so N concurrent `Register` calls on one connection, whether they carry one agent id or several, admit at most the cap and nothing beyond it is proxied (a retry made while an earlier `Register` of the same id is in flight uses one more slot until that one is released or committed). The reservation row is turned into the pending row by a commit step once the server accepted the registration; it is released if the proxied `Register` fails or is not accepted, and a handler that is killed while its `Register` is proxied (the client reset the stream, the call's deadline passed, the connection closed) has its reservation released promptly by a guard process that watches the handler. The pending time to live (120 s, swept every 60 s) is the backstop for a kill in the short windows before the guard exists and between the release and the commit. Over the cap, a `Register` is answered `UNAVAILABLE` (14) and a `Subscribe` is refused with `UNAVAILABLE` (14); both are counted in `yuzu_gw_session_limit_rejected_total` and logged as a warning at most once per second that names only the cap. A value outside the range falls back to the default and logs one warning that names the key. |
 | `dead_connection_grace_ms` | 15000 | 0 to 120000 | How long the reserved and pending rows of a connection that went down stay takeable. The registry monitors each connection once; when it goes down its rows are not dropped at once, so that a `Subscribe` on a reconnected channel can still take a pending session after the connection was closed with a GOAWAY. Without the grace, a released agent v0.13.0 or v0.14.0-rc6 would be answered `NOT_FOUND` and wedge (INFERRED from bug #2182, see "Agent dependency"; not run for this key). When the grace has passed, the reserved and committed pending rows that the connection's index names are deleted, each by its key (the cost is that connection's rows, never a scan of the pending table), so a client that reconnects over and over neither starts again below the cap nor leaves its stored registration requests to wait for the time to live. A row that a handler stored and has not committed yet is in no index and survives the removal: it is removed when its own commit finds the connection down and monitors it again, or by the pending time to live sweep (120 s time to live, swept every 60 s) if its handler died (read from the code and its eunit tests, not rig-run). `0` drops them at once. A value outside the range falls back to the default and logs one warning that names the key. |
 
 The cap exists so that one connection cannot hold many pending sessions with large
@@ -1942,11 +2036,17 @@ Putting several agents on one backend connection is not a supported topology (se
 listener's 32 concurrent streams per connection also apply, and heartbeat admission can
 no longer tell the agents apart.
 
-Both counts come from per-connection indexes that only the registry process writes,
-so a count costs the rows of that connection, never a scan of the pending table.
+The live and the pending counts come from per-connection indexes that only the
+registry process writes. The sessions being started are read from a third
+per-connection table, which the `Subscribe` handlers write: each writes its entry
+as soon as it has taken its pending session, and the session holds that slot
+until its live row is written. Between the take and the entry the session is in
+neither table (residual (3) below). A count costs the rows of that connection,
+never a scan of the pending table.
 The count is released on every path that ends a session: deregister, supersede, a
-session process that died, a pending session taken by `Subscribe`, the pending time
-to live (120 s), and a connection that went down (after the grace above).
+session process that died, a session being started that was refused or whose
+`Subscribe` stream ended, the pending time to live (120 s), and a connection that
+went down (after the grace above).
 
 A repeated `Register` of the same agent id on the same connection leaves exactly
 one committed pending row: the one with the newest stamp (of equal stamps, the last
@@ -2005,10 +2105,14 @@ counted by itself (its reservation is), and the pending time to live sweep remov
 it. The same holds for a row of a connection that went down before that row was
 committed: the removal after the grace follows the connection's index, so that
 row stays until its own commit finds the connection down or the sweep removes it. (2) A reserve call that times out at 5 s can leave a reservation until the time
-to live. (3) The live insert can be refused in the brief gap between `Subscribe`
-taking the pending row and the live insert, because a slot is free for a moment and
+to live. (3) A `Subscribe` can be refused (at its quota check or at the live insert)
+because of the brief gap between its taking the pending row and its entry among the
+sessions being started: a slot is free for that moment and
 another `Register` can take it; the agent retries (INFERRED: about 2 s later) and no
-proxied `Register` is left without a pending row. (4) Behaviour with real agents
+proxied `Register` is left without a pending row. (4) The count for a connection
+can be one too high for a moment while one of its sessions is being started, so a
+`Register` or `Subscribe` on that connection can be refused one slot early; the
+agent retries. (5) Behaviour with real agents
 near the cap and with an L4 forwarder multiplexing agents was not run, and the
 default of 8 is a chosen value, not one derived from fleet data.
 
@@ -4036,7 +4140,8 @@ do not.
 | gateway | metric | `yuzu_gw_upstream_notify_dropped_total{reason="at_capacity"}` rising | The pending store was at its cap and a notification for a new key was lost at admission (#4632): a new key is admitted only while the held keys plus the key of a half open probe in flight stay below `notify_pending_max`. Each lost notification can leave one agent acknowledged by the server but not dispatchable until it registers again. Find out why so many distinct keys are held (a connect storm with the breaker open, or a server that answers too slowly for the 10 workers), or raise `notify_pending_max` in the `yuzu_gw` section of `sys.config` (read at start; a gateway restart disconnects every agent it holds, see "Upgrade day" above). The series has no agent label, so the affected agents cannot be listed from the metric. The counter does not include a notification lost after admission (a failed or killed worker, or a gateway stop with entries held). A lost `DISCONNECTED` has a different effect from a lost `CONNECTED`: the agent is not undispatchable, it looks online. When the server was only paused, its registry kept listing the stopped agent as online (OBSERVED on the previous build: all 10 stopped agents were still online 20 minutes after the server resumed; a server restart rebuilds the registry and does not list them). Its route row stays routable until the 90 s lease expires (OBSERVED after a server kill and restart with the `DISCONNECTED` requests lost: 30 routable rows for 20 live agents 51 s after the restart, 20 routable and 10 without a lease at 141 s), and the server's route reaper tombstones it at about 5 minutes and deletes it at about 10 minutes (OBSERVED at 282 s and 582 s after the server resumed, on the previous build). A command sent to such an agent in the meantime goes to a stream that no longer exists (INFERRED). |
 | server | metric | An agent is acknowledged by the server (heartbeats accepted, `agents.online`) but commands to it fail with `503 no agent connected` | The second branch of #4632: the server knows the session but its dispatch placement was not published, because the `CONNECTED` notification was lost or refused. Read the server counters `yuzu_server_gateway_route_desync_total{op="notify_stream_status",outcome="unknown_session"}` (the notification named a session the answering replica does not hold), `{op="notify_stream_status",outcome="stale_connected_session"}` (a `CONNECTED` for a session that was no longer the current one) and `{op="deregister",outcome="session_mismatch"}` (a `DISCONNECTED` for a session that was already superseded; expected to rise a little when held `DISCONNECTED` notifications flush after an outage). After a server restart, `{op="notify_stream_status",outcome="unknown_session"}` also rises by about the number of notifications that were held: the held entries flush when the breaker closes, before the registration replay has re-registered the sessions on the new server, so the server answers each with `unknown_session` (OBSERVED on a rig: +10 for 10 held, with and without TLS). That rise is expected, not a fault; agents with a live stream converge through the replay's re-announce (INFERRED from the code). Restarting the agent service recovers an agent (OBSERVED earlier for any agent). The 90 s route lease is how long the durable row stays valid after the last renewing heartbeat; it is not an expiry guarantee for the server's in-memory belief about a session, which can last until that agent registers again on that replica (INFERRED from the code, not run). Limit, stated plainly: with several core replicas, if replica A still holds an old session of an agent while replica B registered a newer one, A can accept a late `CONNECTED` for the old session into its own in-memory registry; the durable route update refuses it, but the in-memory publication is not undone. No gateway-side change closes that case (INFERRED from the code, not run). |
 | gateway | metric | `yuzu_gw_heartbeat_buffer_dropped_total{reason}` rising | The buffer is under pressure, typically after a long server outage. `snapshot_evicted`: older snapshots were dropped to stay under `max_heartbeat_buffer_bytes`, oldest first. `buffer_full`: the buffer held `max_heartbeat_buffer` sessions and a heartbeat of a new session was dropped, or it was still over `max_heartbeat_buffer_bytes` with no snapshot left and its oldest whole session was dropped. `snapshot_oversize`: one heartbeat larger than about 3 MiB was sent without its snapshot (see "Known limits" below for the agent side). `heartbeat_oversize`: a heartbeat still larger than about 3 MiB after its snapshot was removed, or with more than 512 status tags, or with a status tag key or value over about 64 KiB or more than about 256 KiB of tag bytes in total (checked before the UTF-8 repair, so such a heartbeat costs no repair work), lost all of its status tags and was forwarded without them. `heartbeat_invalid`: a heartbeat with a status tag that was not valid UTF-8 was forwarded with the invalid bytes replaced by replacement characters. The reason also counts tags removed because a tag was not a binary and a heartbeat dropped for a bad or empty session id (see "Heartbeat Batching"). `chunk_rejected`: one heartbeat that the server rejected with a non-transient status (for example `RESOURCE_EXHAUSTED`) was dropped so that it does not block newer heartbeats. `heartbeat_oversize` and `heartbeat_invalid` mean an agent, or a plugin on it, sent oversized or invalid status tags: only the tags of those heartbeats are lost or repaired, and liveness is unaffected because the heartbeat itself is forwarded and the session keeps renewing its lease. `chunk_rejected` means the server refused one heartbeat, which is lost; the agent sends the next on its own interval. The metric has no agent label, so identify the agent from the gateway log or debug log if one names it, and upgrade or fix that agent or the plugin that produces the tags; no other action is needed. Transient server trouble (server unreachable, timeouts) does not lose heartbeats: they stay buffered. The data lost for the first three reasons is only older heartbeat state, which the agents refresh on their own interval. No action unless `buffer_full`, `snapshot_oversize` or `snapshot_evicted` keeps rising after the server is back; if it does, check that the server is reachable and answering `BatchHeartbeat` (`yuzu_gw_upstream_rpc_errors_total{rpc_name}`), and consider raising `max_heartbeat_buffer_bytes` or `max_heartbeat_buffer` if your fleet is larger than the defaults assume. Do not restart the gateway for this: a restart disconnects every agent the node holds. |
-| gateway | metric | `yuzu_gw_session_limit_rejected_total` rising | A `Register` or `Subscribe` was refused because one gRPC connection already holds `max_sessions_per_connection` agent sessions (default 8; see "Per-connection session cap" for what counts). A stock agent holds one session per connection (INFERRED), so a rise means an L4 balancer, forwarder or client is carrying several agents on one connection (see "Per-connection session cap" under Configuration). A refused `Register` is answered `UNAVAILABLE` (14); a refused `Subscribe` is also answered `UNAVAILABLE` (14) and is counted the same. The agent retries either way. If the topology is legitimate, raise the key in `sys.config`; the key is read once when the registry starts, so the change needs a gateway restart, which disconnects every agent the node holds, so plan it. The metric has no agent label. A refused `Register` leaves nothing on the server and no row on the gateway. Rows of a connection that closed stay counted for the dead connection key only, which no new connection uses, until `dead_connection_grace_ms` (default 15 s) has passed, so a reconnecting client is not refused because of them. |
+| gateway | metric | `yuzu_gw_register_refused_total{reason="owner_start_backlog"}` rising | The gateway is refusing new `Register` calls (`UNAVAILABLE`, 14) because as many agent sessions are being started as `owner_start_backlog_max` allows (default 4000; see "Bound on agent sessions being started" under Configuration): it is starting sessions more slowly than agents ask for them, and takes no new registration until it has caught up. Refused agents retry with their own growing delay, and no sooner than the refusal's `x-yuzu-retry-after-ms` field says if they read it (`register_retry_hint_ms`), so a burst during a fleet reconnect clears by itself. If it keeps rising (the alert `YuzuGatewayOwnerStartBacklogShedding` fires once refusals have been counted in every 2-minute window for 3 minutes; its runbook is in the [metrics reference](metrics.md#yuzugatewayownerstartbacklogshedding)), look at `yuzu_gw_process_mailbox_len{process="agent_sup"}` and `{process="registry"}` (the two processes every session start goes through) and at the gateway's CPU. `yuzu_gw_owner_starts_inflight` is the number the bound compares with its setting. `yuzu_gw_agent_stale_starts_total` rising at the same time counts the starts that were abandoned before they registered. The metric has no agent label |
+| gateway | metric | `yuzu_gw_session_limit_rejected_total` rising | A `Register` or `Subscribe` was refused because one gRPC connection already holds `max_sessions_per_connection` agent sessions (default 8; see "Per-connection session cap" for what counts). A stock agent holds one session per connection (INFERRED), so a rise means an L4 balancer, forwarder or client is carrying several agents on one connection (see "Per-connection session cap" under Configuration). A refused `Register` is answered `UNAVAILABLE` (14); a refused `Subscribe` is also answered `UNAVAILABLE` (14) and is counted the same. The agent retries either way. A count can be one too high for a moment, so on a connection near the cap a refusal can come one slot early (residual (4) there). If the topology is legitimate, raise the key in `sys.config`; the key is read once when the registry starts, so the change needs a gateway restart, which disconnects every agent the node holds (agents without the #5183 fix stay wedged after it), so plan it. The metric has no agent label. A refused `Register` leaves nothing on the server and no row on the gateway. Rows of a connection that closed stay counted for the dead connection key only, which no new connection uses, until `dead_connection_grace_ms` (default 15 s) has passed, so a reconnecting client is not refused because of them. |
 | gateway | WARN | `Register failed: registry_unavailable` | The agent was answered `INTERNAL` (13) "Registration failed: registry unavailable". The gateway's registry process could not be reached for this `Register`: its table is missing, a call timed out, or the registry restarted and lost the row (see the `Registration replay aborted: registry unavailable` row). This line no longer covers a superseded `Register` (see the next row). The agent registers again with its reconnect backoff (read from the agent code). A sustained run of lines is not expected: check `/readyz` and the registry process. |
 | gateway | INFO | `Register superseded by a newer registration` | Two `Register` calls of one agent id overlapped on one connection and the newer one committed first. The older one was answered `UNAVAILABLE` (14) and left no row; the registry is healthy. No action: the agent retries a non-OK `Register` with its reconnect backoff (read from the agent code). An occasional line is expected; a sustained run would mean an agent or forwarder keeps repeating `Register` for one agent id on one connection (INFERRED from the code, not observed). |
 | gateway | WARN | `mgmt-plane peer rejected: <reason> (CA-issued cert is not authorization to command the fleet — see mgmt_peer_auth_mode, mgmt_peer_pins, mgmt_crl_source)` | A management-listener (`:50063`) stream was refused `UNAUTHENTICATED` by the peer authorization: the SPKI pin (#1422) and/or the server identity (#6016). `<reason>` is one of the closed set counted on `yuzu_gw_mgmt_auth_rejected_total{reason}` (`pin_mismatch`, `missing_server_auth_eku`, `no_pins_resolved`, `no_pins_configured`, `bad_peer_cert`, `bad_pin_config`, `no_uri_san`, `identity_mismatch`, `identity_unresolved`, `revoked`, `revocation_unknown`, `revocation_stale`, `crl_revoked`, `internal_error`); no certificate contents are logged. At most one line per reason per second (any holder of an install-CA certificate that reaches the port can provoke one per stream, N4); a line that follows suppressed ones ends `(N similar line(s) suppressed since the last)`. The counter counts every rejection; read it, not the log, for how many there were. A `pin_mismatch` burst right after the server rotated its leaf that stops within `mgmt_pin_refresh_ms` is the rotation window, not an attack; the server does not retry those streams, so the commands it forwarded in that window failed as `gateway_unauthenticated` (see [Certificate rotation and expiry](#certificate-rotation-and-expiry)). |
@@ -5430,10 +5535,11 @@ env keys with defaults, which a reverted build ignores.
   pending time to live sweep removes (a row stored and not yet committed when its
   connection went down is likewise outside the removal after the grace, which
   follows the connection's index: its own commit or the sweep removes it); a reserve call that times out at 5 s can
-  leave a reservation until the time to live; and the live insert can be refused in
-  the brief gap between `Subscribe` taking the pending row and the live insert
-  (the agent retries, INFERRED about 2 s later). Details under "Per-connection
-  session cap" in Configuration.
+  leave a reservation until the time to live; a `Subscribe` can be refused because
+  of the brief gap between its taking the pending row and its entry among the
+  sessions being started (the agent retries, INFERRED about 2 s later); and a count
+  can be one too high for a moment, so a refusal can come one slot early. Details
+  under "Per-connection session cap" in Configuration.
 - **Cold-start notifications were shed at the in-flight limit, so most route rows
   had a session but no placement (never announced) until the replay ran. Fixed by
   #4632 (hold instead of drop).** Before the fix, OBSERVED in rig pass 6 (runs K1 and K6 of that pass)
@@ -6054,7 +6160,9 @@ that are actually emitted are listed.
 | `yuzu_gw_upstream_rpc_errors_total` | counter | Upstream RPC errors (labels `rpc_name`, `code`). `code` is the gRPC status number the server answered (`"16"` and so on) or, for a failure before any status, one of these words: `closed`, `econnrefused`, `timeout`, `connection_lost` (the call's connection closed or went away, since #5695), `stream_error` (the server reset that one call), `too_many_streams` (the gateway's own HTTP/2 client did not open the stream, because the connection was at the server's concurrent-stream limit; nothing was sent. Counted as `stream_error` before this was told apart), `protocol`, `response_too_large`, `invalid_metadata`, `no_channel`, `exception`, `encode`, `other`, or `{tls_alert,<Alert>}` for a TLS alert (for example `{tls_alert,certificate_required}`). Alerts keyed on `code="16"` or on `yuzu_gw_upstream_tls_handshake_failures_total` are unchanged |
 | `yuzu_gw_upstream_rpc_errors_total{code="exception"}` | counter series | An exception out of the client or transport. It counts against the circuit breaker on the `Register` and `ProxyInventory` call paths, a stream-status notification worker (while the breaker is closed), the half-open notification probe and a registration replay; a guardian forward and the heartbeat buffer's own flush do not feed the breaker. Pre-seeded to 0 for `register`, `inventory`, `notify_stream`, `guardian` and `batch_heartbeat`. |
 | `yuzu_gw_upstream_rpc_errors_total{code="encode"}` | counter series | A request that failed in the gateway's own encoder, including one over 4194304 bytes: local, never sent, no breaker effect. Pre-seeded to 0 for `register`, `inventory`, `notify_stream` and `guardian`; `batch_heartbeat` has no `encode` series, because a marshal failure on the heartbeat buffer's flush is counted as `code="exception"` and is not covered by the `YuzuGatewayUpstreamEncodeErrors` alert. That alert fires at about ten increases in 10 minutes (`increase()` is extrapolated). Other `code` values appear at their first occurrence. A `circuit_open` rejection never reaches the call and is not counted here. |
-| `yuzu_gw_register_refused_total` | counter | `Register` calls the gateway edge refused before any upstream call because the agent id was empty or longer than 256 bytes (label `reason`, closed set `agent_id_length` and `unknown`; both created at 0 at start). No label is derived from agent data. |
+| `yuzu_gw_register_refused_total` | counter | `Register` calls the gateway edge refused before any upstream call (label `reason`, closed set, every value created at 0 at start): `agent_id_length`, the agent id was empty or longer than 256 bytes (`INVALID_ARGUMENT`); `owner_start_backlog`, as many agent sessions were being started as `owner_start_backlog_max` allows (`UNAVAILABLE`; the agent retries); `unknown`, not emitted today. No label is derived from agent data. Alert: `YuzuGatewayOwnerStartBacklogShedding` (refusals for `owner_start_backlog` in every 2-minute window for 3 minutes) |
+| `yuzu_gw_owner_starts_inflight` | gauge | Agent sessions being started: a `Subscribe` has asked for the session and its registration is not yet decided. This is the number compared with `owner_start_backlog_max` before a `Register` is accepted; a session stays in it for as long as its `Subscribe` is still waiting. It can also include starts whose `Subscribe` stream has ended and that have not been removed yet (they are removed when the gateway reaches them, or, once more than two minutes old, when a later `Register` is checked against the bound). No labels. Sampled every `telemetry_gauge_interval_ms`. Well below the setting on a gateway that keeps up; a value that stays near the setting means the agent supervisor or the registry is behind (see `yuzu_gw_process_mailbox_len`) |
+| `yuzu_gw_agent_stale_starts_total` | counter | Agent session starts abandoned before they registered: the `Subscribe` stream that asked for the session had already gone (the start waited longer than the agent did), or the gateway had stopped waiting for the session to register. Nothing was registered or announced to the server for them. A start whose record the gateway removes because it is old and its stream has ended is logged as a warning (`Removed N owner start record(s) ...`), and is counted here only if the session's process is started after that. A few during a fleet reconnect are normal; a steady rate means sessions are being started later than agents wait (see `yuzu_gw_process_mailbox_len{process="agent_sup"}` and `{process="registry"}`) |
 | `yuzu_gw_registration_replay_total` | counter | Total registration replay attempts by the drip, any outcome. The drip runs after the upstream circuit breaker recovers, and when a heartbeat verdict lists sessions the gateway still holds |
 | `yuzu_gw_registration_replay_queue_depth` | gauge | Agents still queued for registration replay, whether queued by a full replay or by a heartbeat verdict (0 = idle, label `node`). A non-zero value is normal while a replay runs: up to `upstream_replay_concurrency` (24) entries are replayed at once, each taking the `ProxyRegister` RPC time, so 5,000 agents at 50 ms per call take about 10 s, and a full replay counts every agent the node holds. A value that does not fall over longer than that points to a replay that is not draining (INFERRED). No alert rule ships for it. |
 | `yuzu_gw_registration_replay_triggered_total` | counter | Registration replays started, by `trigger` (`breaker` = the upstream recovered and every agent this node holds is queued for replay, unless a verdict-seeded drip is already queued, in which case the trigger is dropped, `heartbeat` = a heartbeat verdict listed sessions to replay (ones the server does not know, or knows but this replica cannot deliver to) and only those are replayed). Both series are created at 0 at start. |
@@ -6106,7 +6214,7 @@ that are actually emitted are listed.
 | `yuzu_gw_mgmt_pin_rotated_timestamp_seconds` | gauge | Unix time at which the pin watcher last published a different key for a `{cert_file, Path}` pin; 0 until the first such change in the process (created at 0 at start). Used by `YuzuGatewayMgmtPinMismatch` to stay quiet through a rotation |
 | `yuzu_gw_cert_expiry_timestamp_seconds` | gauge | `notAfter` in Unix seconds of each configured certificate file, the earliest for a file with several certificates (labels `role` = `listener`, `listener_ca`, `upstream_client`, `upstream_ca`, `mgmt_peer_pin`; `name` = listener or channel name, or the pin file's name). Keeps the last value read if the file becomes unreadable; absent for a file never read, and while the file holds a certificate whose `notAfter` cannot be parsed. Alerts: the `YuzuGatewayCertificateExpir*` ladder |
 | `yuzu_gw_cert_file_readable` | gauge | 1 when the latest read of every certificate file under that `role` and `name` parsed, 0 when a stat, read or parse failed. Alerts: `YuzuGatewayMgmtPinUnresolved` (`mgmt_peer_pin`), `YuzuGatewayCertificateFileUnreadable` (the other roles) |
-| `yuzu_gw_process_mailbox_len` | gauge | Messages waiting in the mailbox of a named gateway process, labeled by `process` (closed set: `upstream`, `upstream_regulator`, `registry`, `router`, `heartbeat_buffer`, `agent_sup`, `pg`, `upstream_channel`, `logger`; all created at 0). Sampled every `telemetry_gauge_interval_ms`. Alert: `YuzuGatewayProcessBacklogged` (over 10,000 for 10 minutes) |
+| `yuzu_gw_process_mailbox_len` | gauge | Messages waiting in the mailbox of a named gateway process, labeled by `process` (closed set: `upstream`, `upstream_regulator`, `registry`, `router`, `heartbeat_buffer`, `agent_sup`, `pg`, `upstream_channel`, `logger`; all created at 0). Sampled every `telemetry_gauge_interval_ms`. Alert: `YuzuGatewayProcessBacklogged` (over 10,000 for 3 minutes) |
 | `yuzu_gw_process_queue_wait_seconds` | gauge | How long a message sent to that process waited before it was handled (a probe's round trip each sample; while a probe is unanswered, the time since it was sent), labeled by `process` |
 | `yuzu_gw_listener_connections` | gauge | Connections a gRPC listener holds (Ranch active connections), labeled by `listener` role (`agent`, `management`, `other`; all created at 0) |
 | `yuzu_gw_listener_max_connections` | gauge | That role's `limits.max_connections`; no series without a ceiling (the default). Alert: `YuzuGatewayListenerNearConnectionCeiling` (over 90% for 10 minutes) |

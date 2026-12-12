@@ -808,15 +808,30 @@ max_sessions_per_connection() ->
 
 %% The slots held on ConnKey other than AgentId's own live row and committed
 %% pending row (its live insert replaces the first and its commit supersedes the
-%% second): one per live session of another agent, one per reservation (each is a
+%% second): one per other agent with a live session or with a session whose owner
+%% is being started (Subscribe took its pending row and its live row is not
+%% written yet: yuzu_gw_owner_admission:starts_on_connection/2; without them a
+%% connection could hold, and send heartbeats for, more sessions than the cap for
+%% as long as the starts wait), one per reservation (each is a
 %% Register in flight, whatever agent holds it), and one per other agent whose
 %% committed pending row is not past its TTL and who has no reservation in flight
 %% (a commit of that reservation supersedes the committed row). In mode `live'
 %% AgentId's reservations are left out too. A table that does not exist counts as
 %% empty: its absence is reported by the calls that need it, not here.
+%%
+%% The three are read in the order a session moves through them: the pending
+%% rows, then the starts, then the live rows. Subscribe takes the pending row
+%% and then writes the start, and the owner removes the start after its live
+%% row is written (all outside this process). A session that moves on after the
+%% table it was in has been read is therefore counted, and one that is read in
+%% the pending rows and again in the starts is counted twice when its agent is
+%% not AgentId (the error is on the side of refusing). The one session these
+%% reads do not find is the one that has left the pending table and has not
+%% written its start yet.
 others_on_connection(ConnKey, AgentId, Mode) ->
-    Live = [A || A <- live_agents(ConnKey), A =/= AgentId],
     {Reserved, Committed} = pending_slots(ConnKey),
+    Starts = yuzu_gw_owner_admission:starts_on_connection(ConnKey, AgentId),
+    Live = lists:usort([A || A <- live_agents(ConnKey), A =/= AgentId] ++ Starts),
     Reservations = case Mode of
         live    -> [A || A <- Reserved, A =/= AgentId];
         reserve -> Reserved
@@ -1245,6 +1260,14 @@ drop_connection_rows(ConnKey) ->
 %% must not hold one for as long. Run by the sweep; a connection that stores a
 %% row later is monitored again by that call. The same for the grace timer of a
 %% dead connection whose rows are all gone.
+%%
+%% Without `flush', as in drop_agent_monitor/2 and for the same reason: that
+%% option reads past every message queued here, once for each connection
+%% released. A 'DOWN' already queued for a released monitor is harmless:
+%% handle_info/2 acts on a connection's 'DOWN' only when its reference is the
+%% one conn_monitors holds for that connection, so it ignores one for a
+%% connection that is no longer monitored, and one that arrives after the
+%% connection was monitored again under a new reference.
 release_idle_monitors(#state{conn_monitors = ConnMons, dead_conns = Dead} = State) ->
     case persistent_term:get(?PENDING_INDEX_KEY, undefined) of
         undefined ->
@@ -1254,7 +1277,7 @@ release_idle_monitors(#state{conn_monitors = ConnMons, dead_conns = Dead} = Stat
             Kept = maps:filter(fun(Conn, MonRef) ->
                                    case ets:member(Index, Conn) of
                                        true  -> true;
-                                       false -> demonitor(MonRef, [flush]), false
+                                       false -> demonitor(MonRef), false
                                    end
                                end, ConnMons),
             DeadKept = maps:filter(fun(Conn, TRef) ->
@@ -1335,8 +1358,9 @@ add_agent_monitor(AgentId, MonRef, #state{monitor_refs = Mons, agent_mons = ByAg
                 agent_mons = ByAgent#{AgentId => MonRef}}.
 
 %% A DOWN for MonRef: the monitor is spent. The by-agent entry goes only if it
-%% is this monitor (it always is: a replaced monitor is demonitored with its
-%% DOWN flushed).
+%% is this monitor (it always is: a replaced monitor is demonitored and leaves
+%% both maps, so a DOWN it had already queued is ignored by handle_info/2,
+%% which looks the reference up).
 remove_agent_monitor(AgentId, MonRef, #state{monitor_refs = Mons, agent_mons = ByAgent} = State) ->
     ByAgent2 = case ByAgent of
         #{AgentId := MonRef} -> maps:remove(AgentId, ByAgent);
@@ -1344,11 +1368,18 @@ remove_agent_monitor(AgentId, MonRef, #state{monitor_refs = Mons, agent_mons = B
     end,
     State#state{monitor_refs = maps:remove(MonRef, Mons), agent_mons = ByAgent2}.
 
-%% Drop the monitor of AgentId, if any, and any DOWN it already queued.
+%% Drop the monitor of AgentId, if any; a DOWN it already queued is ignored by
+%% handle_info/2.
 drop_agent_monitor(AgentId, #state{monitor_refs = Mons, agent_mons = ByAgent} = State) ->
     case maps:take(AgentId, ByAgent) of
         {MonRef, ByAgent2} ->
-            demonitor(MonRef, [flush]),
+            %% Without `flush': that option reads past every message queued
+            %% here to find a 'DOWN' that is almost never there, which costs
+            %% this process a reduction per queued message, for every agent
+            %% that disconnects. A 'DOWN' already queued for the dropped
+            %% monitor is harmless: its reference is in neither monitor map
+            %% any more, so handle_info/2 ignores it.
+            demonitor(MonRef),
             State#state{monitor_refs = maps:remove(MonRef, Mons), agent_mons = ByAgent2};
         error ->
             State
