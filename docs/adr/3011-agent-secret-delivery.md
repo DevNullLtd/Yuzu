@@ -286,23 +286,31 @@ Two clauses of D6 are made exact. Both are owner-visible wording of this ADR and
   schedule, the stored parameters. The one check is `secret_reference_refusal` in
   `dispatch_secrets.hpp`; `attach_dispatch_secrets` calls the same function, so the two cannot
   disagree. It runs on every surface that shares the parameter redactor: `POST /api/v1/commands`, the
-  instruction execute path shared by the REST and MCP definition twins, the legacy workflow execute,
-  the REST and MCP result-set producers, MCP `execute_instruction` and `execute_bundle` (before the
-  approval ticket is minted, because the ticket's subject carries the arguments) and schedule create.
-  The refusal names the reason, never the value. A password typed into the field is therefore refused,
-  never stored and never masked.
+  instruction execute path shared by the REST and MCP definition twins, the legacy instruction
+  execute (`POST /api/instructions/{id}/execute`), the REST and MCP result-set producers, MCP
+  `execute_instruction` and `execute_bundle` (before the approval ticket is minted, because the
+  ticket's subject carries the arguments), the REST bundle create and schedule create. The refusal
+  names the reason, never the value. The check judges the grammar of the name and not whether a secret
+  is stored under it: a value that is a well-formed name is recorded as a reference, and the dispatch
+  is refused `secret_not_configured` when no secret is stored under it. A password is never to be
+  typed into the field: one that is not a well-formed name is refused and never masked, and one that
+  is a well-formed name is recorded as a reference.
 - **A stored secret that is not valid UTF-8 is `secret_not_utf8`.** D6.3 names a NUL byte as a value
-  that exists but cannot be delivered. A value that is not valid UTF-8 cannot be delivered either: it
-  travels in a protobuf `string` field and in a C string on the agent. Such a value is refused
-  `secret_not_utf8`, in the invalid-parameters class (REST 400, permanent): the operator sets the
-  secret again as text. It is a reason of its own so that it is never read as "not configured" or as a
-  failed read.
+  that exists but cannot be delivered. A value that is not valid UTF-8 cannot be delivered either: a
+  secret is text (D6), the plugin receives it as text and the keystore code converts the password
+  from UTF-8, so such a value would be tried as a different password and read as a wrong one. It is
+  refused `secret_not_utf8`, in the invalid-parameters class (REST 400, permanent): the operator sets
+  the secret again as text. It is a reason of its own so that it is never read as "not configured" or
+  as a failed read.
 
-Schedules (D5, "Schedules and the outbox"): the sentence that the stored parameters hold only the
-reference is enforced where the schedule is created. A schedule whose definition names a secret
-parameter is stored only when that parameter is a well-formed key; non-empty parameters for a
-definition that does not exist are refused (the parameters cannot be checked), and a definition
-lookup that fails or a stored blob that cannot be decoded is a retryable 503.
+Schedules (D5, "Schedules and the outbox"): the parameters are judged once, at create. A schedule
+whose definition names a secret parameter is stored only when that parameter is a well-formed key;
+non-empty parameters for a definition that does not exist are refused (the parameters cannot be
+checked), and a definition lookup that fails is a retryable 503. The D5 sentence that the stored
+parameters hold only the reference therefore holds at create and not afterwards: when a definition
+is pointed at another plugin action after create, or when the stored value is itself a well-formed
+key with no secret stored under it, each fire copies the stored parameters into the execution row
+and the outbox occurrence, and the dispatch is refused.
 
 ## Deferred issues
 
