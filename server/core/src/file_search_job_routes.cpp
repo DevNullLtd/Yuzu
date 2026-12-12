@@ -29,13 +29,8 @@ namespace api = file_search_job_api;
 namespace fsj = file_search_job;
 namespace ie = instruction_execute;
 
-constexpr const char* kCreateVerb = "file_search_job.create";
-constexpr const char* kCancelVerb = "file_search_job.cancel";
-constexpr const char* kViewVerb = "file_search_job.view";
-constexpr const char* kResultsVerb = "file_search_job.results";
-/// One increment per answer of the results route, at its three exits (see `handle_results`).
+/// One increment per answer of the results read, at its three exits (see `handle_results`).
 constexpr const char* kResultsMetric = "yuzu_file_search_job_results_total";
-constexpr const char* kTargetType = "FileSearchJob";
 /// The most bytes of a request's User-Agent a job's rows carry.
 constexpr std::size_t kMaxUserAgentBytes = 256;
 
@@ -158,32 +153,7 @@ void send_unconfigured(httplib::Response& res) {
     return *second;
 }
 
-/// Who asked and from where, copied from the one audit-event builder a session-bound row uses.
-[[nodiscard]] FileSearchJobRunner::Origin make_origin(const Deps& d, const httplib::Request& req,
-                                                      const auth::Session& session) {
-    const std::string role = auth::role_to_string(auth::effective_role(session));
-    AuditEvent ev = d.event_for_session(req, session, role, "", "", "", "");
-    if (ev.user_agent.size() > kMaxUserAgentBytes)
-        ev.user_agent.resize(kMaxUserAgentBytes);
-    return {.principal_role = role,
-            .source_ip = std::move(ev.source_ip),
-            .user_agent = std::move(ev.user_agent),
-            .session_id = std::move(ev.session_id),
-            .principal_class = std::move(ev.principal_class)};
-}
-
 // ---- the create sequence ----
-
-struct StartOutcome {
-    enum class Kind { started, joined, pending_approval, refused };
-    Kind kind;
-    std::string id;    ///< the job id (started, joined) or the approval id (pending_approval)
-    std::string token; ///< the refusal token (refused)
-};
-
-/// Writes one `file_search_job.create` row of the approval mint or spend: `result`, then its
-/// detail. Answers whether the row persisted.
-using CreateAudit = std::function<bool(std::string_view result, const std::string& detail)>;
 
 [[nodiscard]] StartOutcome refused(std::string_view token) {
     return {StartOutcome::Kind::refused, {}, std::string(token)};
@@ -217,24 +187,31 @@ using CreateAudit = std::function<bool(std::string_view result, const std::strin
     return ::yuzu::log_token(approval_id.substr(0, 8));
 }
 
-/// The creator is not an administrator and named no approval: ask for one. The per-account bound
+/// The creator needs an approval and named none: ask for one. The per-account bound
 /// is the same SOFT bound the other approval surfaces keep: the count is read, then the approval is
 /// minted, and this adds no lock and no reservation between the two.
-[[nodiscard]] StartOutcome mint_approval(const Deps& d, const api::CreateRequest& rq,
+[[nodiscard]] StartOutcome mint_approval(const Ports& p, yuzu::MetricsRegistry* metrics,
+                                         ApprovalRule rule, const api::CreateRequest& rq,
                                          const std::string& username, const CreateAudit& audit) {
-    const Ports& p = d.ports;
     // A refusal of the mint: counted by its reason, and one row (`denied` for a bound, `failure`
     // for a fault).
     const auto refuse_mint = [&](const char* reason, std::string_view result,
                                  std::string_view cause = {}) {
-        if (d.metrics != nullptr)
-            d.metrics->counter(ie::kApprovalRefusedMetric, {{"reason", reason}}).increment();
+        if (metrics != nullptr)
+            metrics->counter(ie::kApprovalRefusedMetric, {{"reason", reason}}).increment();
         (void)audit(result, std::string("reason=") + reason + std::string(cause));
         return refused(reason);
     };
     const auto subject = p.precheck(rq.spec, rq.agent_ids, rq.confirm, username);
-    if (!subject)
-        return refused(subject.error()); // judged moments ago and passed: a fault that moved since
+    if (!subject) {
+        // Under `approval_always` this is the first judgment of the request, so a refusal for a
+        // reason of the caller's own is evidenced here as `create` evidences it, by one `denied`
+        // row. Under `role_or_approval`, `create` judged it moments ago and passed: a fault since.
+        if (rule == ApprovalRule::approval_always && subject.error() != "unavailable")
+            (void)audit("denied", "reason=" + subject.error() +
+                                      " targets=" + std::to_string(rq.agent_ids.size()));
+        return refused(subject.error());
+    }
     const auto pending = p.pending_count_for(username);
     if (!pending)
         return refuse_mint(ie::kReasonApprovalUnavailable, "failure", " cause=pending_count_unreadable");
@@ -262,11 +239,10 @@ using CreateAudit = std::function<bool(std::string_view result, const std::strin
 /// spend and the job insert are two stores and not one transaction: a request that spent the ticket
 /// and then did not store a job is retried with the same ticket, which `create` proves from the
 /// approval store's own cover and which one unique index keeps to one job.
-[[nodiscard]] StartOutcome ticket_arm(const Deps& d, const api::CreateRequest& rq,
+[[nodiscard]] StartOutcome ticket_arm(const Ports& p, const api::CreateRequest& rq,
                                       const std::string& username,
                                       const FileSearchJobRunner::Origin& origin,
                                       const CreateAudit& audit) {
-    const Ports& p = d.ports;
     const auto subject = p.precheck(rq.spec, rq.agent_ids, rq.confirm, username);
     if (subject) {
         const auto started = p.find_started(rq.approval_id, username);
@@ -293,18 +269,42 @@ using CreateAudit = std::function<bool(std::string_view result, const std::strin
         p.create(rq.spec, rq.agent_ids, rq.confirm, username, rq.approval_id, origin));
 }
 
-[[nodiscard]] StartOutcome start(const Deps& d, const api::CreateRequest& rq,
-                                 const std::string& username,
-                                 const FileSearchJobRunner::Origin& origin, const CreateAudit& audit) {
+} // namespace
+
+StartOutcome start(const Ports& ports, yuzu::MetricsRegistry* metrics, ApprovalRule rule,
+                   const api::CreateRequest& rq, const std::string& username,
+                   const FileSearchJobRunner::Origin& origin, const CreateAudit& audit) {
     if (!rq.approval_id.empty())
-        return ticket_arm(d, rq, username, origin, audit);
-    auto made = d.ports.create(rq.spec, rq.agent_ids, rq.confirm, username, "", origin);
-    if (made || made.error() != "creator_not_administrator")
-        return from_create(std::move(made));
-    return mint_approval(d, rq, username, audit);
+        return ticket_arm(ports, rq, username, origin, audit);
+    if (rule == ApprovalRule::role_or_approval) {
+        auto made = ports.create(rq.spec, rq.agent_ids, rq.confirm, username, "", origin);
+        if (made || made.error() != "creator_not_administrator")
+            return from_create(std::move(made));
+    }
+    return mint_approval(ports, metrics, rule, rq, username, audit);
+}
+
+FileSearchJobRunner::Origin make_origin(const Deps::EventForSessionFn& event_for_session,
+                                        const httplib::Request& req, const auth::Session& session) {
+    const std::string role = auth::role_to_string(auth::effective_role(session));
+    AuditEvent ev = event_for_session(req, session, role, "", "", "", "");
+    if (ev.user_agent.size() > kMaxUserAgentBytes)
+        ev.user_agent.resize(kMaxUserAgentBytes);
+    return {.principal_role = role,
+            .source_ip = std::move(ev.source_ip),
+            .user_agent = std::move(ev.user_agent),
+            .session_id = std::move(ev.session_id),
+            .principal_class = std::move(ev.principal_class)};
+}
+
+void count_results(yuzu::MetricsRegistry* metrics, std::string_view result) {
+    if (metrics != nullptr)
+        metrics->counter(kResultsMetric, {{"result", std::string(result)}}).increment();
 }
 
 // ---- the handlers ----
+
+namespace {
 
 void handle_create(const Deps& d, const httplib::Request& req, httplib::Response& res) {
     detail::ensure_correlation_id(res);
@@ -325,23 +325,17 @@ void handle_create(const Deps& d, const httplib::Request& req, httplib::Response
                         "application/json");
         return;
     }
-    const FileSearchJobRunner::Origin origin = make_origin(d, req, *session);
+    const FileSearchJobRunner::Origin origin = make_origin(d.event_for_session, req, *session);
     const Deps::AuditFn row_writer = bind_audit(d, *session);
     const CreateAudit audit = [&](std::string_view result, const std::string& detail_text) {
         return detail::emit_behavioral_audit(row_writer, req, res, kCreateVerb, std::string(result),
                                              kTargetType, "", detail_text);
     };
-    const StartOutcome out = start(d, *parsed, session->username, origin, audit);
-    switch (out.kind) {
-    case StartOutcome::Kind::started:
-        return send_data(res, 202, {{"status", "started"}, {"job_id", out.id}});
-    case StartOutcome::Kind::joined:
-        return send_data(res, 202, {{"status", "joined"}, {"job_id", out.id}});
-    case StartOutcome::Kind::pending_approval:
-        return send_data(res, 202, {{"status", "pending_approval"}, {"approval_id", out.id}});
-    case StartOutcome::Kind::refused:
+    const StartOutcome out = start(d.ports, d.metrics, ApprovalRule::role_or_approval, *parsed,
+                                   session->username, origin, audit);
+    if (out.kind == StartOutcome::Kind::refused)
         return send_token(res, out.token);
-    }
+    send_data(res, 202, api::start_json(out.kind, out.id));
 }
 
 void handle_status(const Deps& d, const httplib::Request& req, httplib::Response& res) {
@@ -359,16 +353,10 @@ void handle_status(const Deps& d, const httplib::Request& req, httplib::Response
     send_data(res, 200, api::status_json(*view));
 }
 
-/// Counts one answer of the results route. A null registry (a harness) counts nothing.
-void count_results(const Deps& d, std::string_view result) {
-    if (d.metrics != nullptr)
-        d.metrics->counter(kResultsMetric, {{"result", std::string(result)}}).increment();
-}
-
 void handle_results(const Deps& d, const httplib::Request& req, httplib::Response& res) {
     detail::ensure_correlation_id(res);
     if (!wired(d) || !d.forensics_visibility_fn || !d.ports.results) {
-        count_results(d, "unavailable");
+        count_results(d.metrics, "unavailable");
         return send_unconfigured(res);
     }
     const std::string id = req.matches[1].str();
@@ -379,7 +367,7 @@ void handle_results(const Deps& d, const httplib::Request& req, httplib::Respons
         return;
     const auto query = api::parse_results_query(model_detail::to_params(req.params));
     if (!query) {
-        count_results(d, "invalid_request");
+        count_results(d.metrics, "invalid_request");
         res.status = 400;
         res.set_content(detail::a4_denial(res, 400, query.error(), {.reason = "invalid_request"}),
                         "application/json");
@@ -389,12 +377,12 @@ void handle_results(const Deps& d, const httplib::Request& req, httplib::Respons
     // runner, which reads no row without a grant.
     const ForensicsVisibility visible = d.forensics_visibility_fn(req);
     const auto page = d.ports.results(id, session->username, visible, *query, ForensicsSurface::kRest,
-                                      make_origin(d, req, *session));
+                                      make_origin(d.event_for_session, req, *session));
     if (!page) {
-        count_results(d, page.error());
+        count_results(d.metrics, page.error());
         return send_token(res, page.error());
     }
-    count_results(d, "served");
+    count_results(d.metrics, "served");
     // The same dump the size measure (`results_fit`) makes: stored text is data, and text that is
     // not valid UTF-8 is served with the replacement character, not as a 500.
     res.status = 200;
@@ -412,14 +400,11 @@ void handle_cancel(const Deps& d, const httplib::Request& req, httplib::Response
     const auto session = admit(d, req, res, kCancelVerb, true, id);
     if (!session)
         return;
-    const auto cancelled = d.ports.cancel(id, session->username, make_origin(d, req, *session));
+    const auto cancelled =
+        d.ports.cancel(id, session->username, make_origin(d.event_for_session, req, *session));
     if (!cancelled)
         return send_token(res, cancelled.error());
-    send_data(res, 200,
-              {{"job_id", id},
-               {"status", cancelled->status},
-               {"reason", cancelled->reason},
-               {"changed", cancelled->changed}});
+    send_data(res, 200, api::cancel_json(id, *cancelled));
 }
 
 } // namespace

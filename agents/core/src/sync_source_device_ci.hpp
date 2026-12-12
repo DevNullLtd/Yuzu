@@ -10,8 +10,8 @@
 /// reconstructs byte-for-byte.
 ///
 /// **Machine scope only** — no per-user data (ADR-0016 §8). **Deliberately excludes
-/// volatile telemetry** (disk free space, uptime, IP addresses): those flap between
-/// cycles, which would flip the content hash every sync and defeat the hash-skip
+/// volatile telemetry** (disk free space, uptime, the device's own IP addresses): those flap
+/// between cycles, which would flip the content hash every sync and defeat the hash-skip
 /// protocol (the network-kindness the framework exists for). Only stable identity /
 /// firmware / fixed-hardware / OS-version facts are in the CI record.
 
@@ -166,8 +166,8 @@ struct CiActionResult {
 /// mount), drive roots, `/` and `/System/Volumes/*` itself pass through. Never clears `redacted`.
 YUZU_EXPORT std::string redact_mount_points(std::string_view csv, bool& redacted);
 
-/// The ten section-bearing actions' outcomes (the three pre-existing actions carry their typed
-/// metadata too -- it is retained, never discarded).
+/// The twelve section-bearing actions' outcomes (`processors`, `memory` and `disks` carry their
+/// typed metadata too -- it is retained, never discarded).
 struct CiSectionInputs {
     CiActionResult processors; ///< -> cpu
     CiActionResult memory;     ///< -> dimm
@@ -179,7 +179,10 @@ struct CiSectionInputs {
     CiActionResult volumes;    ///< disk_actions -> volume
     CiActionResult partitions; ///< disk_actions -> partition
     CiActionResult topology;   ///< disk_actions -> topology
+    CiActionResult fc_hba;     ///< san_inventory -> fc_hba
+    CiActionResult iscsi;      ///< san_inventory -> iscsi
     bool disk_actions_loaded{false};
+    bool san_inventory_loaded{false};
 };
 
 /// One registered section: row-kind token, wire columns per row, row cap. MUST mirror the server's
@@ -194,14 +197,15 @@ struct CiV2Section {
 inline constexpr CiV2Section kCiV2Sections[] = {
     {"chassis", 0, 0}, {"baseboard", 0, 0}, {"machine_id", 0, 0}, {"cpu", 7, 32},
     {"dimm", 7, 64},   {"disk", 5, 128},    {"swap", 3, 16},      {"volume", 6, 128},
-    {"partition", 6, 192}, {"topology", 5, 96},
+    {"partition", 6, 192}, {"topology", 5, 96}, {"fc_hba", 5, 8},       {"iscsi", 4, 6},
 };
 inline constexpr std::size_t kCiV2SectionCount = std::size(kCiV2Sections);
 
 /// Ceiling-trim order, least valuable first. The server's recorded order omits swap; swap is
 /// appended LAST here so the sender can prove termination at the clamp bound (16 swap rows at the
 /// clamp are ~49 KB, which would not fit alongside the untrimmed records if swap were exempt).
-inline constexpr const char* kCiV2TrimOrder[] = {"topology", "partition", "volume", "dimm",
+inline constexpr const char* kCiV2TrimOrder[] = {"topology", "partition", "volume",
+                                                 "iscsi",    "fc_hba",    "dimm",
                                                  "disk",     "cpu",       "swap"};
 
 namespace detail {
@@ -269,19 +273,20 @@ YUZU_EXPORT std::string device_ci_canonical_blob_v2(const CiRecord& rec,
 YUZU_EXPORT bool core_identity_unavailable(const CiRecord& rec);
 
 /// The limit of one device_ci section action (chassis, baseboard, swap, machine_id, volumes,
-/// partitions, topology). The 15 required actions have none.
+/// partitions, topology, fc_hba, iscsi). The 15 required actions have none.
 inline constexpr std::chrono::seconds kDeviceCiSectionLimit{60};
 
 /// Build the `device_ci` SyncSource. The first four arguments are loaded plugin descriptors; if
 /// ANY is null (not built/loaded — e.g. `build_agent=false`) the source's collect returns
 /// `std::nullopt` and the scheduler no-ops it (a partial CI record is never synced). The fifth,
 /// `disk_actions`, is optional: null reports the volume / partition / topology sections as
-/// `unavailable|agent:plugin_not_loaded` and the rest of the record is unaffected.
+/// `unavailable|agent:plugin_not_loaded` and the rest of the record is unaffected. The sixth,
+/// `san_inventory`, is optional in the same way for the fc_hba and iscsi sections.
 ///
 /// The agent always emits the v2 record: there is no capability negotiation or fallback flag. A
 /// host that cannot produce a section reports a typed section status instead, so the 22 base
 /// fields land whenever every action answers. The 15 original actions keep abort-on-failure and run on the sync thread;
-/// the seven section actions added with v2 each run on a detached worker under
+/// the nine section actions each run on a detached worker under
 /// kDeviceCiSectionLimit through `workers`, the agent-lifetime CollectorWorkers the
 /// installed_software source shares (one single-flight flag per plugin). A section whose action
 /// answers with a failure keeps its typed status; a section whose worker timed out, found its
@@ -289,7 +294,7 @@ inline constexpr std::chrono::seconds kDeviceCiSectionLimit{60};
 /// server replaces a device's stored values with what a report says. So does a section whose
 /// answer's provenance ends in a bounded cause (`<source>:deadline_exceeded`, `:call_in_progress`
 /// or `:abandoned_call_pending`, as forward_bounded_failure writes it): the plugin's own bounded
-/// read did not complete, and the stored record stands (ADR-3008 D4). All seven section actions
+/// read did not complete, and the stored record stands (ADR-3008 D4). All nine section actions
 /// are dispatched on every OS. `runner`, when set, replaces the real bounded call (a test seam;
 /// production passes none).
 YUZU_EXPORT SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
@@ -297,6 +302,7 @@ YUZU_EXPORT SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardwar
                                              const YuzuPluginDescriptor* os_info,
                                              const YuzuPluginDescriptor* network_config,
                                              const YuzuPluginDescriptor* disk_actions,
+                                             const YuzuPluginDescriptor* san_inventory,
                                              std::shared_ptr<CollectorWorkers> workers,
                                              CollectorRunner runner = {});
 

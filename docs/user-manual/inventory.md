@@ -2200,9 +2200,15 @@ and levels the agent sends.
 - **Versioned record (v2).** The server also stores a versioned record that adds
   chassis (type, serial, asset tag), baseboard (vendor, product, serial) and a hashed
   machine-id, each with its source, plus typed per-device rows for CPUs, DIMMs, disks,
-  swap, volumes, partitions and storage topology, each section with its own status.
-  Partitions are read on Windows only so far (Linux and macOS report `<os>:planned`, meaning
-  not read; storage topology is planned everywhere). The stored sections are served by
+  swap, volumes, partitions, storage topology, Fibre Channel adapters and iSCSI sessions, each section with its own
+  status.
+  Partitions are read on Windows and macOS, storage topology on macOS (APFS containers on
+  internal physical disks); Linux reports `linux:planned` for both, and Windows
+  `windows:planned` for topology, meaning not read; Fibre Channel adapters and iSCSI sessions are
+  planned everywhere. A Mac reports chassis, baseboard and
+  machine-id as unsupported (`macos:public_smbios_api:absent`, `macos:os_machine_id:absent`),
+  and its one DIMM row is the memory total, constrained `macos:per_dimm_api:absent`; its swap
+  row is what macOS has allocated at collection time, so the total moves. The stored sections are served by
   `GET /api/v1/hardware/{id}` and the MCP `get_hardware_ci` tool (they are not rendered in the
   dashboard Hardware pages yet).
   `blob_version` says which format an agent last sent. A device whose agent is still on
@@ -2259,7 +2265,7 @@ and levels the agent sends.
   token). A section
   whose row count already disagrees reports the count token alone, and an `unavailable` or
   `permission_denied` section is never compared.
-  Chassis, board and DIMM serial numbers are personal data on the same footing as the
+  Chassis, board and DIMM serial numbers, the Fibre Channel port and node WWNs and the iSCSI initiator, target and portal values (declared, and read on no OS in this build) are personal data on the same footing as the
   device serial and system UUID. Agents keep working unchanged; upgrade the server
   before the agents.
 - **Bulk pull.** To read every stored record without one call per device, page through

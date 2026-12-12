@@ -118,7 +118,7 @@ struct Authority {
 } // namespace
 
 std::size_t results_fit(std::span<const FileSearchJobStore::ResultsEntry> entries,
-                        std::string_view job_id) {
+                        std::string_view job_id, std::size_t page_bytes) {
     // The same dump the route makes of the body (compact, invalid UTF-8 replaced), so the measure
     // cannot drift from what is served.
     const auto wire = [](std::string_view text) {
@@ -127,8 +127,7 @@ std::size_t results_fit(std::span<const FileSearchJobStore::ResultsEntry> entrie
             .size();
     };
     const std::size_t overhead = fsj::kResultsEnvelopeBytes + wire(job_id);
-    const std::size_t budget =
-        overhead < fsj::kResultsPageBytes ? fsj::kResultsPageBytes - overhead : 0;
+    const std::size_t budget = overhead < page_bytes ? page_bytes - overhead : 0;
     std::size_t used = 0;
     std::size_t kept = 0;
     for (const auto& e : entries) {
@@ -545,13 +544,14 @@ FileSearchJobRunner::results(const std::string& job_id, const std::string& actor
         break;
     }
     auto read = d_.store->read_results_page(job_id, request.after, request.limit,
-                                            fsj::kResultsPageBytes);
+                                            request.page_bytes);
     if (!read) {
         static_cast<void>(d_.audit(refusal_row("failure", "store_unavailable")));
         return refuse("unavailable");
     }
     FileSearchJobStore::ResultsPage page = std::move(*read);
-    if (const std::size_t kept = results_fit(page.entries, job_id); kept < page.entries.size()) {
+    if (const std::size_t kept = results_fit(page.entries, job_id, request.page_bytes);
+        kept < page.entries.size()) {
         page.entries.resize(kept);
         page.more = true;
     }
