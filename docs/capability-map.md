@@ -605,7 +605,7 @@ product-name based, not vendor/CPE-precise (false positives from name
 collisions possible; vendor precision pending ADR-0018). See
 `docs/vuln-scan-roadmap.md`.
 
-On Windows, per-user installs are read by the agent service from each profile's registry hive (not through the user-session helper); a profile that is signed out and whose hive cannot be read makes the answer CONSTRAINED, not a clean result.
+On Windows, per-user installs are read by the agent service from each profile's registry hive (not through the user-session helper). A signed-out profile is counted and not read; a loaded hive or Uninstall key that cannot be read completely is reported `UNREADABLE` and the run prints no clean-result row. The answer is CONSTRAINED / PARTIAL in both cases.
 
 > **ADR-1005 grandfathered surface #2.** The server-side NVD sync + CVE
 > matching is in-server *interpretation* under ADR-1005's boundary test and is

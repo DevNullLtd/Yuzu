@@ -139,9 +139,9 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - **They ship on.** The server seeds no kill switch. To turn one off, `PUT /api/v1/plugin-config/<plugin>/kill-switch?action=<action> {"enabled":false}` (`PluginConfig:Write`), or add `&os=windows`.
 - **Rows name the user.** Each signed-in user's rows start with an agent-written `user|<account>` row and a `session|<id>` row, so the rows of one device can belong to several people. A `session_user` parameter selects one account.
 - **An unattended device.** With nobody signed in, or the helper absent, the answer is `status|not_reachable`: nothing was read, which is not the same as "no printers", "no drives" or "no proxy". A policy or bundle step that reads one of these actions sees that status, so a compliance check built on it should treat `not_reachable` as unknown, never as a pass or an empty list.
-- **`vuln_scan` on Windows.** Per-user installs stay a read of each profile's registry hive by the agent service, not a helper call. When a profile is signed out and its hive cannot be read, `vuln_scan` answers CONSTRAINED, not a clean result; treat a constrained scan as incomplete.
+- **`vuln_scan` on Windows.** Per-user installs are a read of each profile's registry hive by the agent service, not a helper call. A signed-out profile is counted and not read. A loaded hive or Uninstall key that cannot be read completely is reported `UNREADABLE`, and the run prints no clean-result row. The answer is CONSTRAINED / PARTIAL in both cases; treat a constrained scan as incomplete.
 - **What you need to do:** nothing; read `status|not_reachable` as "nobody was reached".
-- **Not breaking:** nothing is removed or renamed.
+- **What the existing actions answer.** On Windows `printing.printers` and `printing.jobs` list the device's local printers only; the network printers a user has connected are answered by `printing.printer_connections`. `network_config.proxy` answers each signed-in user's setting, and `status|not_reachable` with nobody signed in. No action is removed or renamed.
 
 ## Behaviour change: the gateway's memory reclaim waits for a reconnect storm to settle
 
