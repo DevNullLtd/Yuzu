@@ -41,16 +41,13 @@ namespace {
 
 namespace est = yuzu::hardware::estate;
 using yuzu::hardware::drivers_inventory::SysRead;
+using yuzu::hardware::drivers_inventory::detail::sys_read;
 using yuzu::shared::thread_caps::ScopedCapRaise;
 
 constexpr std::size_t kAttrCap = 256;           // one DMI attribute or the machine id (32 hex + newline)
 constexpr std::size_t kSwapsCap = 64 * 1024;    // /proc/swaps: a header and one short line per device
 constexpr const char* kDmiIdDir = "/sys/class/dmi/id";
 constexpr const char* kLiveTable = "/sys/firmware/dmi/tables/DMI";
-
-SysRead sys_read(const yuzu::shared::FileRead& fr) {
-    return yuzu::hardware::drivers_inventory::detail::sys_read(fr);
-}
 
 /// One attribute under the opened dmi directory. `privileged` reads (the serials) run with the
 /// capability raised for the one read.
