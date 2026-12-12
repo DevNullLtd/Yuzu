@@ -42,10 +42,15 @@ the properties the threat model depends on:
     each `redact_sensitive_instruction_params(` call (the redactor is what each write path applies to
     the parameters it stores) has `secret_reference_refusal(` between the handler's dispatch decision
     and the call, in the six known places (REST commands, the shared instruction execute, the legacy
-    workflow execute, the REST result-set producer, and the two MCP sites each on their own); an
-    unlisted call is a new write path that must be reviewed here. Schedule create has exactly one
-    `create_schedule` call outside the engine, in schedule_routes.cpp, preceded by the route's refuse
-    and unavailable arms of `decide_schedule_reference`, which itself calls the one check.
+    workflow execute, the REST result-set producer, and the two MCP handler sites each on their
+    own); an unlisted call is a new write path that must be reviewed here. Schedule create has exactly
+    one `create_schedule` call outside the engine, in schedule_routes.cpp, preceded by the route's
+    refuse and unavailable arms of `decide_schedule_reference`, which itself calls the one check.
+    That is all this check pins: the six redactor anchors and the single `create_schedule` call. The
+    MCP checks that run before an approval ticket is minted (the result-set producer, execute_instruction
+    and execute_bundle), the execute_bundle handler and the REST bundle pre-check are not lexical sites;
+    each is proved by a behavioural section in tests/unit/server/test_mcp_server.cpp or
+    test_rest_bundle.cpp that fails when its check is removed.
 
 Robustness: `//` comments are stripped and whitespace collapsed before matching, so wrapping and
 comment text cannot satisfy or break a check. Patterns anchor on distinctive tokens, never line
@@ -287,10 +292,10 @@ def problems(files):
 
     # 12. the reference check precedes every site that persists caller parameters. Inventory:
     #     git grep -n "redact_sensitive_instruction_params(\|create_execution(\|create_schedule(" in
-    #     server/core/src. The other create_execution callers store parameters that already passed one
-    #     of these checks or none of the caller's own (the rerun copies a stored, redacted row; the
-    #     schedule runner reads a stored schedule; the ports adapter is the shared instruction
-    #     execute's own sink).
+    #     server/core/src. The other create_execution callers write a row that was judged when it was
+    #     first written; a replay does not judge it again: the rerun copies a stored, redacted row, the
+    #     schedule runner copies the stored parameters of a schedule at each fire, and the ports adapter
+    #     is the shared instruction execute's own sink.
     redactors = {}
     for name, text in files["server_sources"].items():
         if name == "sensitive_instruction_params.hpp":
