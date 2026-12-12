@@ -2904,7 +2904,8 @@ SECRETPY
     # written under the home. A home is a user directory wherever it sits (ADR-3010 D10c), so the file there stays
     # locked in every scan. A second PKCS#12 is seeded under /opt, a machine directory, where the delivered password
     # opens it, by root or through a passwordless sudo; a third sits in the home of a service account below /srv
-    # (a machine root), which is also a user directory, so it stays locked too. Three scans, each followed to its end
+    # (a machine root), which is also a user directory, so it stays locked too, and the throwaway certificate sits beside it
+    # as a PEM, whose occurrence shows the home was read. Three scans, each followed to its end
     # and judged per occurrence: A names it_ks, B names nothing, C names it_ks_other.
     KS_PW="$(openssl rand -hex 12)"
     KS_PW_OTHER="$(openssl rand -hex 12)"
@@ -2960,6 +2961,7 @@ SECRETPY
         KS_SRV_ACCOUNT="yuzu_test_${KS_SALT}"
         KS_SRV_HOME="/srv/yuzu_test_${KS_SALT}"
         KS_P12_SRV_NAME="yuzu_test_${KS_SALT}_srv.p12"
+        KS_PEM_SRV_NAME="yuzu_test_${KS_SALT}_srv.pem"
         if [[ "$KS_SEEDED" -eq 1 ]]; then
             # the certificate only, once, in the work directory: the privileged copies below are world readable
             KS_P12_SRC="$WORK_DIR/ks_machine_seed.p12"
@@ -2979,9 +2981,15 @@ SECRETPY
                     KS_PRIV_ACCOUNTS+=("$KS_SRV_ACCOUNT")
                     if ks_priv mkdir -p "$KS_SRV_HOME" 2> /dev/null; then
                         KS_PRIV_DIRS+=("$KS_SRV_HOME")
-                        if ks_priv install -m 0644 "$KS_P12_SRC" "$KS_SRV_HOME/$KS_P12_SRV_NAME" 2> /dev/null; then
-                            KS_PRIV_FILES+=("$KS_SRV_HOME/$KS_P12_SRV_NAME")
-                            KS_SRV_SEEDED=1
+                        # the throwaway certificate in the clear beside the sealed one (the certificate only, as in the
+                        # work directory): its occurrence shows the directory was read, so a missing PKCS#12 occurrence
+                        # means locked and not a directory that was never walked
+                        if ks_priv install -m 0644 "$KS_PEM" "$KS_SRV_HOME/$KS_PEM_SRV_NAME" 2> /dev/null; then
+                            KS_PRIV_FILES+=("$KS_SRV_HOME/$KS_PEM_SRV_NAME")
+                            if ks_priv install -m 0644 "$KS_P12_SRC" "$KS_SRV_HOME/$KS_P12_SRV_NAME" 2> /dev/null; then
+                                KS_PRIV_FILES+=("$KS_SRV_HOME/$KS_P12_SRV_NAME")
+                                KS_SRV_SEEDED=1
+                            fi
                         fi
                     fi
                 fi
@@ -3052,12 +3060,13 @@ SECRETPY
                 fi
                 if [[ "$KS_SRV_SEEDED" -eq 1 ]]; then
                     P12_S="$(ks_occ "$KS_P12_SRV_NAME" "${!scan_result}")"
+                    PEM_S="$(ks_occ "$KS_PEM_SRV_NAME" "${!scan_result}")"
                     TESTS=$((TESTS + 1))
-                    if [[ -z "$P12_S" ]]; then
-                        pass "scan $scan_label: the PKCS#12 in a home below /srv stays locked (a home is a user directory inside the machine root)"
+                    if [[ -n "$PEM_S" && -z "$P12_S" ]]; then
+                        pass "scan $scan_label: the home below /srv was read (its PEM is reported) and its PKCS#12 stays locked (a home is a user directory inside the machine root)"
                     else
                         eval "KS_$scan_label=fail"
-                        fail "scan $scan_label: the PKCS#12 in a home below /srv reads '$P12_S', not locked"
+                        fail "scan $scan_label: the home below /srv reads PEM '${PEM_S:-no occurrence}' and PKCS#12 '${P12_S:-no occurrence}', not 'PEM reported, PKCS#12 locked'"
                     fi
                 fi
                 if [[ "$KS_MACHINE_SEEDED" -eq 1 ]]; then
