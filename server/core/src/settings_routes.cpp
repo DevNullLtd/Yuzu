@@ -2155,7 +2155,25 @@ std::string SettingsRoutes::render_management_groups_fragment() {
     if (!mgmt_group_store_ || !mgmt_group_store_->is_open())
         return "<span class=\"muted\">Management group store not available</span>";
 
-    auto groups = mgmt_group_store_->list_groups();
+    // list_groups_checked (not the fail-soft list_groups()): a degraded read must not render as
+    // "Total groups: 0" and an empty table, which an operator reads as "no groups" (and, after a
+    // create or delete re-renders this fragment, as "the group I just made is gone").
+    auto groups_read = mgmt_group_store_->list_groups_checked();
+    if (!groups_read)
+        return "<span class=\"muted\">Management groups could not be read just now (the store "
+               "is degraded). Reload to try again.</span>";
+    auto groups = std::move(*groups_read);
+
+    // One GROUP BY read for every member count (and the total): the fail-soft count_members()
+    // and count_all_members() answer 0 on a degrade, which would read as "no members".
+    const auto counts_read = mgmt_group_store_->count_members_by_group_checked();
+    if (!counts_read)
+        return "<span class=\"muted\">Management groups could not be read just now (the store "
+               "is degraded). Reload to try again.</span>";
+    const auto& member_counts = *counts_read;
+    std::size_t total_memberships = 0;
+    for (const auto& [group_id, n] : member_counts)
+        total_memberships += n;
 
     std::unordered_map<std::string, std::vector<const ManagementGroup*>> children_map;
     std::vector<const ManagementGroup*> roots;
@@ -2178,8 +2196,8 @@ std::string SettingsRoutes::render_management_groups_fragment() {
 
     html += "<div class=\"hint\" style=\"margin-bottom:0.75rem\">"
             "Total groups: " +
-            std::to_string(groups.size()) + " &middot; Total memberships: " +
-            std::to_string(mgmt_group_store_->count_all_members()) + "</div>";
+            std::to_string(groups.size()) +
+            " &middot; Total memberships: " + std::to_string(total_memberships) + "</div>";
 
     html += "<table class=\"user-table\">"
             "<thead><tr>"
@@ -2191,7 +2209,8 @@ std::string SettingsRoutes::render_management_groups_fragment() {
 
     std::function<void(const ManagementGroup*, int)> render_node = [&](const ManagementGroup* g,
                                                                        int depth) {
-        auto member_count = mgmt_group_store_->count_members(g->id);
+        const auto count_it = member_counts.find(g->id);
+        const std::size_t member_count = count_it == member_counts.end() ? 0 : count_it->second;
         bool is_root = (g->id == ManagementGroupStore::kRootGroupId);
 
         std::string indent;
@@ -7221,6 +7240,15 @@ void SettingsRoutes::register_routes(
         }
         if (!mgmt_group_id_ok(parent_id)) { // an id like this names no group
             refuse_text("parent group not found");
+            return;
+        }
+        // The same membership set the REST and MCP twins hold (mgmt_group_limits.hpp): an empty
+        // form value still means `static`; any other value must be `static` or `dynamic`. Fixed
+        // text, no audit row, like the two refusals above. The one deliberate difference: REST and
+        // MCP refuse an explicit empty membership_type (400 / -32602), while this form keeps it as
+        // `static`, because a form posts the field even when it is left blank.
+        if (!mtype.empty() && !mgmt_group_membership_type_ok(mtype)) {
+            refuse_text(std::string(kMgmtGroupMembershipTypeText));
             return;
         }
         // A fault of the store itself: fixed text, never the store's own (libpq) message.

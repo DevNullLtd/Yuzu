@@ -423,15 +423,12 @@ std::string render_dex_app_perf_version_failures(const std::string& app_name, in
     return h;
 }
 
-std::string render_dex_app_perf_trend(const std::string& app_name,
-                                      const std::vector<AppPerfVersionSummary>& versions,
-                                      const std::string& scope_group_id,
-                                      const std::vector<DexGroupOption>& groups,
-                                      std::int64_t group_floor, int window_days,
-                                      const std::string& active_version,
-                                      const std::vector<std::string>& model_values,
-                                      const std::string& active_model,
-                                      const DexVersionFailureView& failures) {
+std::string render_dex_app_perf_trend(
+    const std::string& app_name, const std::vector<AppPerfVersionSummary>& versions,
+    const std::string& scope_group_id, const std::vector<DexGroupOption>& groups,
+    std::int64_t group_floor, int window_days, const std::string& active_version,
+    const std::vector<std::string>& model_values, const std::string& active_model,
+    const DexVersionFailureView& failures, bool groups_unreadable) {
     const std::string w = dex_window_token(window_days);
     const bool is_group = !scope_group_id.empty();
     const bool is_model = !is_group && !active_model.empty();
@@ -503,6 +500,11 @@ std::string render_dex_app_perf_trend(const std::string& app_name,
                  esc_text(g.name) + "</option>";
         }
         h += "</select></div>";
+    } else if (groups_unreadable) {
+        // A failed group read must not look like "no groups defined": say the selector is
+        // unavailable and why.
+        h += "<div class=\"gp-note\">Scope: the management groups could not be read just now, so "
+             "the group selector is unavailable. Reload to try again.</div>";
     }
 
     // Device-model cohort selector — independent of, and mutually exclusive

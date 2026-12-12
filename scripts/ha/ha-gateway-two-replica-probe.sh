@@ -23,7 +23,14 @@
 #   ha-gateway-two-replica-probe.sh converge [--runs N=5] [--settle SECS=1200] [--window SECS=600] [--sample K=20]
 #                                    (#5649; needs --upstream pair; --window at least 60)
 #   ha-gateway-two-replica-probe.sh settletime [--runs N=6] [--max SECS=1800] [--step SECS=10]   (needs --upstream pair)
+#   ha-gateway-two-replica-probe.sh breaker [--runs N=3] [--hang SECS=90] [--recovery SECS=180]
+#                                    (#5648; needs --upstream pair; pauses server-2 with `docker pause`)
 #   ha-gateway-two-replica-probe.sh scale N | status | holders | restore | down
+#
+# `breaker` measures a third thing: the per-endpoint upstream circuit breaker (#5648). One replica is HUNG,
+# not killed and not cut off: `docker pause` freezes its processes (cgroup freezer) while its sockets stay
+# established, so a gateway's calls to it connect and then never answer, which is what the breaker must tell
+# from a dead endpoint. (The iptables fault of F3-2r drops gateway->VIP traffic, a blackhole: a different thing.)
 #
 # F3-2r = the spike's F3 on two replicas: in the victim gateway's network namespace DROP tcp traffic
 # to the upstream VIP (HAProxy, :50055) ONLY. The agent edge (:50051) and the management plane (:50063)
@@ -716,6 +723,211 @@ cmd_settletime() {
     else echo "one or more runs were invalid; see the log" > "$out/INVALID"; fi
 }
 
+
+# ---- breaker: #5648, the per-endpoint upstream circuit breaker with one replica HUNG ----------------------
+# One run = settle the fleet; scrape every gateway; `docker pause` server-2; restart the agents so the fleet
+# registers and syncs through the two-endpoint channel while server-2 hangs (a heartbeat-only run proves
+# nothing: heartbeat flushes do not feed the breaker); hold the hang; require, on EVERY gateway:
+#   - the healthy endpoint's breaker stays closed: its yuzu_gw_upstream_endpoint_state is never 1 or 2 at a
+#     poll, and increase(yuzu_gw_upstream_circuit_transitions_total{endpoint="server:50055",state="open"}) is 0
+#     (read from ITS OWN series);
+#   - /readyz stays ready at every poll (the gateway has one usable endpoint throughout);
+# and over the whole hang, summed over the gateways:
+#   - yuzu_gw_upstream_rpc_errors_total rises for an rpc_name OTHER than batch_heartbeat with a transport,
+#     timeout or server-fault code (not an encode error, a stream-limit refusal or a request-fault status), so
+#     the hang really cost calls;
+#   - at least one gateway opened the HUNG endpoint's breaker (otherwise nothing was exercised);
+# then `docker unpause`, and within the recovery time every gateway's two endpoints read closed again, every
+# agent is registered again (no route loss). The two ADR-2002 §7g gate counters (unknown_session and
+# replay_no_delivery_path) are REPORTED per replica, not required flat: this scenario restarts the whole fleet
+# while a replica hangs, so they rise and drain over minutes, longer than the recovery window; their criterion
+# is `converge`, after its settle time.
+# It needs a rig made with `up --upstream pair`. The RUN COUNT is part of the result (runs=, passed=): one run is
+# an anecdote. A pass is evidence for this rig, this fleet size and this run count only; it advances #5648 and
+# lifts no gate. Run history: docs/ha-spikes/ws13-6-two-replica-probe.md (five attempts of three runs: 0, 0, 0, 3 and
+# 3 passed; the last two under changed pass conditions).
+HUNG_REPLICA=server-2
+HUNG_ENDPOINT="server-2:50055"
+HEALTHY_ENDPOINT="server:50055"
+breaker_unpause() { docker unpause "$(cname "$HUNG_REPLICA")" >/dev/null 2>&1; return 0; }
+gw_scrape() { # gw_scrape GATEWAY FILE : the gateway's own /metrics (empty file and non-zero if it cannot be read)
+    gw_http "$1" http://127.0.0.1:9568/metrics > "$2" && [ -s "$2" ]
+}
+prom_value() { # prom_value FILE NAME LABEL_FRAGMENT... : the summed value of a series, "absent" when none matches
+    local f="$1" name="$2"; shift 2
+    awk -v name="$name" -v frags="$*" '
+        BEGIN { n = split(frags, want, " ") }
+        index($0, name "{") == 1 || index($0, name " ") == 1 {
+            ok = 1
+            for (i = 1; i <= n; i++) if (index($0, want[i]) == 0) ok = 0
+            if (ok) { s += $NF; found = 1 }
+        }
+        END { if (found) print s + 0; else print "absent" }' "$f"
+}
+breaker_errors() { # breaker_errors FILE : failures that cost a call, any rpc_name but batch_heartbeat, by the codes that blame the server
+    awk '
+        index($0, "yuzu_gw_upstream_rpc_errors_total{") == 1 {
+            if (index($0, "rpc_name=\"batch_heartbeat\"")) next
+            if (match($0, /code="[^"]*"/)) {
+                code = substr($0, RSTART + 6, RLENGTH - 7)
+                if (code ~ /^(encode|too_many_streams|3|5|6|9|11)$/) next
+                s += $NF
+            }
+        }
+        END { print s + 0 }' "$1"
+}
+breaker_ready() { # breaker_ready GATEWAY : 0 when /readyz answers 200
+    local rc
+    rc="$(timeout 5 docker exec "$(cname "$1")" wget -qO- -T 3 -S http://127.0.0.1:8081/readyz 2>&1 | grep -oE 'HTTP/[0-9.]+ [0-9]{3}' | head -1 | cut -d' ' -f2)"
+    [ "$rc" = 200 ]
+}
+cmd_breaker() {
+    local runs=3 hang=90 recovery=180
+    while [ $# -gt 0 ]; do case "$1" in
+        --runs) runs="$2"; shift 2;; --hang) hang="$2"; shift 2;; --recovery) recovery="$2"; shift 2;;
+        *) die "breaker: unknown arg $1";; esac; done
+    for v in "$runs" "$hang" "$recovery"; do
+        case "$v" in ''|*[!0-9]*|0|0[0-9]*) die "breaker: --runs, --hang and --recovery must be positive integers without a leading zero (got '$v')";; esac
+    done
+    [ "$hang" -ge 30 ] || die "breaker: --hang must be at least 30 (the breaker needs the threshold of failed calls, each one an RPC timeout)"
+    trap 'breaker_unpause; scenario_cleanup' EXIT
+    trap 'breaker_unpause; scenario_cleanup; exit 130' INT TERM
+    load_state; need_rest
+    [ "${TWOREP_UPSTREAM:-vip}" = pair ] || die "breaker needs a rig made with 'up --upstream pair' (this one is '${TWOREP_UPSTREAM:-vip}': with one VIP endpoint there is no second endpoint for the breaker to keep closed)"
+    login "$URL1" "$STATE/cookies1" && login "$URL2" "$STATE/cookies2" || die "login failed"
+    local total; total="$(compose ps -q agent | wc -l)"
+    [ "$total" = "${SPIKE_AGENTS:-$total}" ] || die "breaker: $total agent container(s) are running but the rig was made with ${SPIKE_AGENTS} (an agent has died; refusing to measure a smaller fleet than stated)"
+    local out; out="$STATE/breaker-$(date +%H%M%S)"; mkdir -p "$out"
+    echo "interrupted or unfinished: no summary was written" > "$out/INVALID"
+    echo "runs=$runs hang=$hang recovery=$recovery agents=$total tag=$SPIKE_TAG hung=$HUNG_ENDPOINT healthy=$HEALTHY_ENDPOINT script_sha=$(git -C "$REPO_ROOT" hash-object "${BASH_SOURCE[0]}" 2>/dev/null | cut -c1-12) load=$(cut -d' ' -f1-3 /proc/loadavg)" > "$out/meta.txt"
+    echo "head=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null) dirty_paths=$(git -C "$REPO_ROOT" status --porcelain -- scripts/ha deploy/docker gateway 2>/dev/null | wc -l) image_ids=$(for i in server gateway agent; do docker image inspect --format '{{.Id}}' "yuzu-spike-$i:$SPIKE_TAG" 2>/dev/null | cut -c1-19; done | tr '\n' ',')" >> "$out/meta.txt"
+    say "breaker: $runs runs, hang ${hang}s, recovery ${recovery}s, $total agents -> $out"
+    local r passed=0
+    for r in $(seq 1 "$runs"); do
+        local run="$out/run-$r"; mkdir -p "$run"; RUN_ACTIVE="$run"
+        local before=$FAILS ok_run=1 g
+        say "run $r/$runs"
+        settle_fleet || ok_run=0
+        relogin || { fail "run $r: login failed after settling"; ok_run=0; }
+        if [ "$ok_run" = 1 ]; then
+            # the series must exist before the fault: an unseeded or missing one makes every later check vacuous
+            for g in "${GATEWAYS[@]}"; do
+                gw_scrape "$g" "$run/before-$g.prom" || { fail "run $r: cannot read $g's metrics"; ok_run=0; continue; }
+                local sv; sv="$(prom_value "$run/before-$g.prom" yuzu_gw_upstream_circuit_transitions_total "endpoint=\"$HEALTHY_ENDPOINT\"" 'state="open"')"
+                [ "$sv" != absent ] || { fail "run $r: $g has no yuzu_gw_upstream_circuit_transitions_total series for $HEALTHY_ENDPOINT (an image without #5648, or the rig is not a pair)"; ok_run=0; }
+            done
+            converge_scrape "$run/metrics-before.txt"
+        fi
+        if [ "$ok_run" = 1 ]; then
+            say "hanging $HUNG_REPLICA (docker pause) and restarting the agents so the fleet registers through the pair"
+            date +%s > "$run/hang_start"
+            docker pause "$(cname "$HUNG_REPLICA")" >/dev/null 2>&1 || { fail "run $r: could not pause $HUNG_REPLICA"; ok_run=0; }
+        fi
+        local opened_hung=0 t0 polls=0
+        if [ "$ok_run" = 1 ]; then
+            local ids i=0; mapfile -t ids < <(compose ps -q agent)
+            while [ "$i" -lt "${#ids[@]}" ]; do docker restart -t 5 "${ids[@]:$i:50}" >/dev/null 2>&1; i=$((i + 50)); sleep 3; done
+            t0=$(date +%s)
+            local waves=0
+            while [ $(( $(date +%s) - t0 )) -lt "$hang" ]; do
+                polls=$((polls + 1))
+                # More registration waves while the replica hangs (at +30 s and +60 s): a single restart at the
+                # start can register the whole fleet before a call reaches the hung endpoint, and then nothing
+                # is exercised. Each wave sends every agent's registration through the pair again.
+                if [ "$(( ($(date +%s) - t0) / 30 ))" -gt "$waves" ] && [ "$waves" -lt 2 ]; then
+                    waves=$((waves + 1)); i=0
+                    while [ "$i" -lt "${#ids[@]}" ]; do docker restart -t 5 "${ids[@]:$i:50}" >/dev/null 2>&1; i=$((i + 50)); sleep 3; done
+                fi
+                for g in "${GATEWAYS[@]}"; do
+                    breaker_ready "$g" || { fail "run $r: $g /readyz was not ready at +$(( $(date +%s) - t0 ))s with one usable endpoint"; ok_run=0; }
+                    gw_scrape "$g" "$run/poll.prom" || { fail "run $r: cannot read $g's metrics at +$(( $(date +%s) - t0 ))s"; ok_run=0; continue; }
+                    local hs es
+                    hs="$(prom_value "$run/poll.prom" yuzu_gw_upstream_endpoint_state "endpoint=\"$HEALTHY_ENDPOINT\"")"
+                    es="$(prom_value "$run/poll.prom" yuzu_gw_upstream_endpoint_state "endpoint=\"$HUNG_ENDPOINT\"")"
+                    [ "$hs" = 0 ] || { fail "run $r: $g's HEALTHY endpoint $HEALTHY_ENDPOINT breaker state was $hs (must stay 0 = closed) at +$(( $(date +%s) - t0 ))s"; ok_run=0; }
+                    [ "$es" = 1 ] && opened_hung=1
+                    echo "$(( $(date +%s) - t0 )) $g healthy=$hs hung=$es" >> "$run/polls.txt"
+                done
+                sleep 5
+            done
+            for g in "${GATEWAYS[@]}"; do gw_scrape "$g" "$run/during-$g.prom" || { fail "run $r: cannot read $g's metrics at the end of the hang"; ok_run=0; }; done
+            local errs=0 e0 e1
+            for g in "${GATEWAYS[@]}"; do
+                e0="$(breaker_errors "$run/before-$g.prom")"; e1="$(breaker_errors "$run/during-$g.prom")"
+                errs=$(( errs + e1 - e0 ))
+                local o0 o1
+                o0="$(prom_value "$run/before-$g.prom" yuzu_gw_upstream_circuit_transitions_total "endpoint=\"$HEALTHY_ENDPOINT\"" 'state="open"')"
+                o1="$(prom_value "$run/during-$g.prom" yuzu_gw_upstream_circuit_transitions_total "endpoint=\"$HEALTHY_ENDPOINT\"" 'state="open"')"
+                if [ "$o0" = absent ] || [ "$o1" = absent ] || [ "$(( o1 - o0 ))" -ne 0 ]; then
+                    fail "run $r: $g opened the HEALTHY endpoint's breaker ($HEALTHY_ENDPOINT open transitions $o0 -> $o1)"; ok_run=0
+                else note "$g: $HEALTHY_ENDPOINT open transitions +0 (its own series)"; fi
+                # The state gauge is sampled every telemetry_gauge_interval_ms (10 s) and an open window can fall between two
+                # samples, so the hung endpoint's own OPEN transitions counter is the deterministic evidence that it opened.
+                local h0 h1
+                h0="$(prom_value "$run/before-$g.prom" yuzu_gw_upstream_circuit_transitions_total "endpoint=\"$HUNG_ENDPOINT\"" 'state="open"')"
+                h1="$(prom_value "$run/during-$g.prom" yuzu_gw_upstream_circuit_transitions_total "endpoint=\"$HUNG_ENDPOINT\"" 'state="open"')"
+                if [ "$h0" != absent ] && [ "$h1" != absent ] && [ "$(( h1 - h0 ))" -gt 0 ]; then
+                    opened_hung=1; note "$g: $HUNG_ENDPOINT open transitions +$(( h1 - h0 ))"
+                fi
+            done
+            [ "$errs" -gt 0 ] || { fail "run $r: yuzu_gw_upstream_rpc_errors_total did not rise for any rpc_name but batch_heartbeat while $HUNG_REPLICA hung: the hang cost no registration, inventory or notification call, so nothing was exercised"; ok_run=0; }
+            note "non-heartbeat upstream RPC errors during the hang, summed over the gateways: +$errs"
+            [ "$opened_hung" = 1 ] || { fail "run $r: no gateway opened the hung endpoint's breaker ($HUNG_ENDPOINT: no open transition and its state was never seen as 1)"; ok_run=0; }
+        fi
+        # undo the hang whatever happened above, then check recovery
+        breaker_unpause
+        if [ "$ok_run" = 1 ]; then
+            say "unpaused $HUNG_REPLICA; waiting up to ${recovery}s for the pair to close and the fleet to be registered"
+            local s closed_all=0; s=$(date +%s)
+            while [ $(( $(date +%s) - s )) -lt "$recovery" ]; do
+                closed_all=1
+                for g in "${GATEWAYS[@]}"; do
+                    gw_scrape "$g" "$run/poll.prom" || { closed_all=0; continue; }
+                    [ "$(prom_value "$run/poll.prom" yuzu_gw_upstream_endpoint_state "endpoint=\"$HUNG_ENDPOINT\"")" = 0 ] || closed_all=0
+                    [ "$(prom_value "$run/poll.prom" yuzu_gw_upstream_endpoint_state "endpoint=\"$HEALTHY_ENDPOINT\"")" = 0 ] || closed_all=0
+                done
+                [ "$closed_all" = 1 ] && [ "$(connected_count)" = "$total" ] && break
+                closed_all=0; sleep 5
+            done
+            [ "$closed_all" = 1 ] || { fail "run $r: ${recovery}s after the unpause the pair was not closed on every gateway, or only $(connected_count)/$total agents were registered (route loss)"; ok_run=0; }
+            relogin || { fail "run $r: login failed after the recovery"; ok_run=0; }
+            converge_scrape "$run/metrics-after.txt"
+            local rep metric b a
+            while read -r rep metric b; do
+                a="$(awk -v r="$rep" -v m="$metric" '$1 == r && $2 == m {print $3}' "$run/metrics-after.txt")"
+                case "$metric" in
+                    started) if [ "$a" != "$b" ] || [ "$b" = unreadable ]; then fail "run $r: replica $rep restarted during the run (started $b, then $a): its counters reset"; ok_run=0; fi;;
+                    unknown_session|replay_no_delivery_path)
+                        if [ "$b" = absent ] || [ "$a" = absent ] || [ "$b" = unreadable ] || [ "$a" = unreadable ]; then
+                            fail "run $r: replica $rep $metric could not be read (before=$b after=$a)"; ok_run=0
+                        else
+                            # REPORTED, not gated: this scenario restarts the whole fleet while one replica hangs, so
+                            # sessions are re-registered against a replica that cannot answer, and these counters rise
+                            # and drain over minutes (the settle time `settletime` measures), far longer than this
+                            # scenario's recovery window. Their criterion is `converge` (#5649), after its settle time.
+                            note "replica $rep $metric: +$(( a - b )) (reported, not a pass condition here)"
+                        fi;;
+                esac
+            done < "$run/metrics-before.txt"
+        fi
+        [ "$FAILS" -eq "$before" ] || ok_run=0
+        if [ "$ok_run" = 1 ]; then
+            passed=$((passed + 1)); echo PASS > "$run/RESULT"; ok "run $r passed ($polls polls of every gateway during the hang)"
+        else
+            echo FAIL > "$run/RESULT"
+            local lc; for lc in server server-2 gateway-1 gateway-2 gateway-3; do docker logs --tail 3000 "$(cname "$lc")" > "$run/log-$lc.txt" 2>&1 || true; done
+        fi
+        RUN_ACTIVE=""
+    done
+    { cat "$out/meta.txt"; echo "runs=$runs passed=$passed"
+      echo "lab rig, $total agents, one host, runs=$runs: this advances #5648 and lifts no gate; the run count and hang length are this script's own defaults"; } | tee "$out/summary.txt"
+    rm -f "$out/INVALID"
+    if [ "$passed" -eq "$runs" ]; then
+        (cd "$out" && find . -type f ! -name COMPLETE ! -name INVALID ! -name manifest.sha256 ! -name 'log-*' | LC_ALL=C sort | xargs sha256sum) > "$out/manifest.sha256"
+        sha256sum "$out/manifest.sha256" | cut -d' ' -f1 > "$out/COMPLETE"; RUN_FINISHED=1
+    else echo "$((runs - passed)) of $runs runs failed" > "$out/INVALID"; fi
+}
+
 # One command at a time per rig: a second scenario, a `down` or a `scale` against a rig that is mid-run would
 # invalidate it without a trace. The lock is held on fd 9 for the life of the command; the sampler and the other
 # background children close it (`exec 9>&-`) so an orphan can never block the next command.
@@ -732,12 +944,13 @@ take_lock() {
 
 main() {
     local sub="${1:-}"; shift || true
-    case "$sub" in up|scenario|converge|settletime|scale|restore|down|holders) take_lock;; esac
+    case "$sub" in up|scenario|converge|settletime|breaker|scale|restore|down|holders) take_lock;; esac
     case "$sub" in
         up) cmd_up "$@";;
         scenario) cmd_scenario "$@";;
         converge) cmd_converge "$@";;
         settletime) cmd_settletime "$@";;
+        breaker) cmd_breaker "$@";;
         scale) load_state; ramp "${1:-}";;
         status) cmd_status;;
         holders) load_state; need_rest; login "$URL1" "$STATE/cookies1"; login "$URL2" "$STATE/cookies2"; mkdir -p "$STATE/holders-$$"; holders "$STATE/holders-$$"; cat "$STATE/holders-$$/holders.csv";;

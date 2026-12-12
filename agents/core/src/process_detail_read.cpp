@@ -1,0 +1,306 @@
+/**
+ * process_detail_read.cpp -- read_process_details() (process_detail_read.hpp): the bounded shell,
+ * with its own single-flight slot, that binds each OS's calls to the pure row and list assembly in
+ * process_detail.hpp and process_detail_win.hpp. The worker owns every descriptor and handle and
+ * the caller receives copied rows. Processes are read with limited rights only: no memory, no image
+ * path, no command line, and a descriptor is counted, never described.
+ */
+
+#include <yuzu/agent/process_detail_read.hpp>
+
+#include "win_bounded_run.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+#if defined(_WIN32)
+#include <process_detail_win.hpp> // <windows.h>, the snapshot fetch and walker
+
+#include "guard_win_handle.hpp"
+#elif defined(__APPLE__)
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <string>
+
+#include <libproc.h>
+#include <mach/machine.h>
+#include <mach/mach_time.h>
+#include <sys/proc_info.h>
+#include <sys/resource.h>
+#else
+#include <cerrno>
+#include <ctime>
+#include <string>
+
+#include <unistd.h>
+#endif
+
+namespace yuzu::agent {
+
+namespace {
+
+// Process-wide: one listing in flight.
+SingleFlightSlot& g_process_detail_slot = win::detail::new_slot();
+
+namespace sh = yuzu::shared;
+
+#if defined(_WIN32)
+
+static_assert(sh::kMachineUnknown == IMAGE_FILE_MACHINE_UNKNOWN);
+static_assert(sh::kMachineI386 == IMAGE_FILE_MACHINE_I386);
+static_assert(sh::kMachineArmNt == IMAGE_FILE_MACHINE_ARMNT);
+static_assert(sh::kMachineAmd64 == IMAGE_FILE_MACHINE_AMD64);
+static_assert(sh::kMachineArm64 == IMAGE_FILE_MACHINE_ARM64);
+static_assert(sh::kWinAccessDenied == ERROR_ACCESS_DENIED);
+static_assert(sh::kWinInvalidParameter == ERROR_INVALID_PARAMETER);
+static_assert(sh::kWinInvalidData == ERROR_INVALID_DATA);
+
+using KernelHandle = detail::ScopedWinHandle<&detail::close_handle_>;
+
+/// The three handle-only facts of one pid. Each failed call keeps its own error; deciding what a
+/// failure means, and whether the handle names the listed process, is settle_windows_row.
+sh::WinHandleFacts read_handle_facts(std::uint32_t pid) {
+    sh::WinHandleFacts facts;
+    const KernelHandle process{::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)};
+    if (!process) {
+        facts.open_err = ::GetLastError();
+        return facts;
+    }
+
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (!::GetProcessTimes(process.get(), &created, &exited, &kernel, &user)) {
+        facts.times_err = ::GetLastError();
+        return facts;
+    }
+    facts.creation_filetime =
+        (static_cast<std::uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+
+    HANDLE raw_token = nullptr;
+    const BOOL opened = ::OpenProcessToken(process.get(), TOKEN_QUERY, &raw_token);
+    const DWORD token_err = opened ? 0 : ::GetLastError();
+    const KernelHandle token{opened ? raw_token : nullptr};
+    if (!opened) {
+        facts.token_err = token_err;
+    } else {
+        alignas(TOKEN_MANDATORY_LABEL)
+            unsigned char label[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE]{};
+        DWORD size = 0;
+        if (!::GetTokenInformation(token.get(), TokenIntegrityLevel, label, sizeof label, &size)) {
+            facts.integrity_err = ::GetLastError();
+        } else {
+            const PSID sid = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(label)->Label.Sid;
+            const unsigned count = *::GetSidSubAuthorityCount(sid);
+            if (count == 0)
+                facts.integrity_err = ERROR_INVALID_DATA;
+            else
+                facts.integrity_rid = *::GetSidSubAuthority(sid, count - 1);
+        }
+        TOKEN_ELEVATION elevation{};
+        if (!::GetTokenInformation(token.get(), TokenElevation, &elevation, sizeof elevation,
+                                   &size))
+            facts.elevation_err = ::GetLastError();
+        else
+            facts.elevated = elevation.TokenIsElevated != 0;
+    }
+
+    // IsWow64Process2 is resolved at run time: a static import of an export that kernel32 does not
+    // hold stops yuzu_agent_core.dll loading. Without it arch is unreadable, while integrity and
+    // elevation keep their values. The cast gives GetProcAddress's FARPROC the documented signature.
+    using IsWow64Process2Fn = BOOL(WINAPI*)(HANDLE, USHORT*, USHORT*);
+    static const IsWow64Process2Fn is_wow64_process2 = []() -> IsWow64Process2Fn {
+        const HMODULE kernel32 = ::GetModuleHandleW(L"kernel32.dll");
+        return kernel32 ? reinterpret_cast<IsWow64Process2Fn>(
+                              ::GetProcAddress(kernel32, "IsWow64Process2"))
+                        : nullptr;
+    }();
+
+    USHORT process_machine = 0, native_machine = 0;
+    if (!is_wow64_process2) {
+        facts.wow64_err = ERROR_PROC_NOT_FOUND;
+    } else if (!is_wow64_process2(process.get(), &process_machine, &native_machine)) {
+        facts.wow64_err = ::GetLastError();
+    } else {
+        facts.process_machine = process_machine;
+        facts.native_machine = native_machine;
+    }
+    return facts;
+}
+
+sh::ProcessDetailList read_all() {
+    // A failed fetch is an empty buffer, which the walker calls malformed: not listed.
+    const std::vector<unsigned char> buf = sh::fetch_system_process_snapshot();
+    return sh::assemble_windows_list(
+        sh::parse_system_process_buffer(buf, reinterpret_cast<std::uintptr_t>(buf.data()),
+                                        sh::kMaxProcessDetailRows),
+        read_handle_facts);
+}
+
+#elif defined(__APPLE__)
+
+static_assert(sh::kMacCpuX86 == CPU_TYPE_X86);
+static_assert(sh::kMacCpuX86_64 == CPU_TYPE_X86_64);
+static_assert(sh::kMacCpuArm == CPU_TYPE_ARM);
+static_assert(sh::kMacCpuArm64 == CPU_TYPE_ARM64);
+
+/// errno of a libproc call that failed or answered short; EIO when it set none.
+int failed_errno() { return errno != 0 ? errno : EIO; }
+
+/// The libproc reads. `descriptors` is one buffer reused across pids; its entries are counted and
+/// never read. Every call clears errno first and takes it straight after.
+sh::MacProcSource bind_libproc(std::vector<proc_fdinfo>& descriptors) {
+    sh::MacProcSource source;
+    source.rusage = [](std::uint32_t pid) {
+        sh::MacRusage out;
+        rusage_info_v2 info{};
+        errno = 0;
+        if (::proc_pid_rusage(static_cast<int>(pid), RUSAGE_INFO_V2,
+                              reinterpret_cast<rusage_info_t*>(&info)) != 0) {
+            out.err = failed_errno();
+            return out;
+        }
+        out.start_abstime = info.ri_proc_start_abstime;
+        out.phys_footprint = info.ri_phys_footprint;
+        out.diskio_read = info.ri_diskio_bytesread;
+        out.diskio_written = info.ri_diskio_byteswritten;
+        return out;
+    };
+    source.taskall = [](std::uint32_t pid) {
+        sh::MacTaskAll out;
+        proc_taskallinfo info{};
+        errno = 0;
+        if (::proc_pidinfo(static_cast<int>(pid), PROC_PIDTASKALLINFO, 0, &info, sizeof info) <
+            static_cast<int>(sizeof info)) {
+            out.err = failed_errno();
+            return out;
+        }
+        out.ppid = info.pbsd.pbi_ppid;
+        out.uid = info.pbsd.pbi_uid;
+        out.ruid = info.pbsd.pbi_ruid;
+        out.status = info.pbsd.pbi_status;
+        out.tdev = info.pbsd.e_tdev;
+        out.start_sec = info.pbsd.pbi_start_tvsec;
+        out.start_usec = info.pbsd.pbi_start_tvusec;
+        out.resident = info.ptinfo.pti_resident_size;
+        out.total_user = info.ptinfo.pti_total_user;
+        out.total_system = info.ptinfo.pti_total_system;
+        out.threadnum = info.ptinfo.pti_threadnum;
+        // The registered name is longer than comm and empty when none is registered.
+        out.name.assign(info.pbsd.pbi_name,
+                        ::strnlen(info.pbsd.pbi_name, sizeof info.pbsd.pbi_name));
+        if (out.name.empty())
+            out.name.assign(info.pbsd.pbi_comm,
+                            ::strnlen(info.pbsd.pbi_comm, sizeof info.pbsd.pbi_comm));
+        return out;
+    };
+    source.fds = [&descriptors](std::uint32_t pid) {
+        sh::MacFdList out;
+        errno = 0;
+        const int size =
+            ::proc_pidinfo(static_cast<int>(pid), PROC_PIDLISTFDS, 0, nullptr, 0);
+        if (size <= 0) {
+            out.err = failed_errno();
+            return out;
+        }
+        const std::size_t capacity = std::min(
+            static_cast<std::size_t>(size) / PROC_PIDLISTFD_SIZE, sh::kFdCountCap);
+        descriptors.resize(capacity);
+        // libproc answers 0 both for an error and for an empty list: errno tells them apart.
+        errno = 0;
+        const int filled =
+            ::proc_pidinfo(static_cast<int>(pid), PROC_PIDLISTFDS, 0, descriptors.data(),
+                           static_cast<int>(capacity * PROC_PIDLISTFD_SIZE));
+        if (filled <= 0 && errno != 0) {
+            out.err = errno;
+            return out;
+        }
+        out.capacity = static_cast<std::uint32_t>(capacity);
+        out.count = static_cast<std::uint32_t>(
+            filled > 0 ? static_cast<std::size_t>(filled) / PROC_PIDLISTFD_SIZE : 0);
+        return out;
+    };
+    source.arch = [](std::uint32_t pid) {
+        sh::MacArch out;
+        proc_archinfo info{};
+        errno = 0;
+        if (::proc_pidinfo(static_cast<int>(pid), PROC_PIDARCHINFO, 0, &info, sizeof info) <
+            static_cast<int>(sizeof info)) {
+            out.err = failed_errno();
+            return out;
+        }
+        out.cputype = info.p_cputype;
+        return out;
+    };
+    return source;
+}
+
+sh::ProcessDetailList read_all() {
+    // One call, no size probe: a full buffer is then exactly the row cap.
+    std::vector<int> pids(sh::kMaxProcessDetailRows + 1);
+    errno = 0;
+    const int returned =
+        ::proc_listallpids(pids.data(), static_cast<int>(pids.size() * sizeof(int)));
+    const sh::PidEnumeration listed =
+        sh::settle_mac_pid_list(returned, errno, pids, sh::kMaxProcessDetailRows);
+
+    mach_timebase_info_data_t timebase{};
+    ::mach_timebase_info(&timebase);
+    const sh::MacHostFacts host{timebase.numer, timebase.denom};
+
+    std::vector<proc_fdinfo> descriptors;
+    const sh::MacProcSource source = bind_libproc(descriptors);
+    return sh::assemble_posix_list(
+        listed, [&](std::uint32_t pid, sh::ProcessDetail& row, sh::ProcAccessTally& tally) {
+            return sh::assemble_macos_row(pid, source, host, row, tally);
+        });
+}
+
+#else // Linux
+
+sh::ProcessDetailList read_all() {
+    const sh::DirOpen proc = sh::open_dir_no_follow("/proc");
+    if (!proc.opened()) {
+        sh::ProcessDetailList failed;
+        failed.list_error = proc.err;
+        return failed;
+    }
+    const sh::PidEnumeration listed =
+        sh::enumerate_proc_pids(proc.dir.get(), sh::kMaxProcessDetailRows);
+
+    sh::LinuxHostFacts host;
+    host.clk_tck = ::sysconf(_SC_CLK_TCK);
+    host.page_size = ::sysconf(_SC_PAGESIZE);
+    timespec real{}, boot{};
+    if (::clock_gettime(CLOCK_REALTIME, &real) == 0 && ::clock_gettime(CLOCK_BOOTTIME, &boot) == 0)
+        host.boot_unix_ms = (static_cast<std::int64_t>(real.tv_sec) - boot.tv_sec) * 1000 +
+                            (real.tv_nsec - boot.tv_nsec) / 1'000'000;
+
+    return sh::assemble_posix_list(
+        listed, [&](std::uint32_t pid, sh::ProcessDetail& row, sh::ProcAccessTally& tally) {
+            // Everything below is read through this one descriptor, so a recycled pid cannot mix in.
+            const sh::DirOpen dir =
+                sh::open_dir_no_follow_at(proc.dir.fd(), std::to_string(pid).c_str());
+            if (!dir.opened())
+                return sh::settle_unidentified(pid, sh::linux_errno_cause(dir.err), row, tally);
+            return sh::assemble_linux_row(pid, sh::bind_proc_dir(dir.dir.fd()), host, row, tally);
+        });
+}
+
+#endif
+
+} // namespace
+
+// The driver is instantiated here so every byte the detached thread runs is agent-core text. The
+// worker captures nothing, so nothing of the caller's frame is touched after it returns.
+ProcessDetailRead read_process_details(std::chrono::milliseconds deadline) {
+    return win::detail::run_bounded_read<ProcessDetailRead>(
+        g_process_detail_slot, deadline, "process_detail", [] {
+            ProcessDetailRead out;
+            out.list = read_all();
+            return out;
+        });
+}
+
+} // namespace yuzu::agent

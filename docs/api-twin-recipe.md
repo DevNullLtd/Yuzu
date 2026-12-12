@@ -656,7 +656,8 @@ comment at `:8965-8969`) show the resulting pattern: the store call runs first, 
 runs second, and a failure only sets `Sec-Audit-Failed: true` — the mutation's success response
 still ships. **Don't try to make a mutating twin "fail closed" on audit failure AFTER the side
 effect has run** the way a read can; set the header (REST), surface `audit_persisted:false` (MCP),
-and ship the result either way.
+and ship the result either way. A REST route may also add `data.audit_persisted:false` beside the
+header, as the Guardian rule create, update and delete do and as the MCP twin does.
 
 Some mutations deliberately audit **first** instead, where an owner or review decision chose it:
 they write an `attempted` row before the store call and refuse if it cannot be stored, then write

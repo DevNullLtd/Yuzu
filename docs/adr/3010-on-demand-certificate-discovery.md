@@ -18,7 +18,7 @@ scope: >-
 builds-on: >-
   ADR-3008 (bounded OS calls in agent core), ADR-0033 (restricted tier for stored rows)
 related: ["3008-bounded-os-calls-in-agent-core", "3011-agent-secret-delivery", "0070-cryptographic-asset-inventory-placement"]
-context-refs: ["agents/plugins/certificates/README.md", "agents/shared/cert_object.hpp", "agents/shared/cert_rows.hpp", "agents/core/include/yuzu/agent/win_cert_store_read.hpp", "agents/core/include/yuzu/agent/keychain_read.hpp", "agents/plugins/certificates/src/protocols_action.hpp", "agents/plugins/certificates/src/protocols_model.hpp", "agents/shared/cert_ssh_blob.hpp", "agents/shared/cert_ssh.hpp", "agents/shared/cert_openpgp.hpp", "agents/shared/cert_keybox.hpp", "agents/shared/cert_revocation.hpp", "agents/shared/cert_request.hpp", "agents/shared/cert_signed_relatives.hpp", "agents/shared/cert_cvc.hpp", "agents/shared/cert_cms.hpp", "agents/shared/cert_efi_siglist.hpp", "agents/core/include/yuzu/agent/efi_variable_read.hpp", "agents/plugins/certificates/src/certificates_firmware.hpp", "agents/plugins/certificates/src/certificates_ssh_openpgp.hpp", "server/core/src/capability_decls/plugin_action_catalogue_certificates.hpp", "docs/crypto-slice2-certificate-design.md"]
+context-refs: ["agents/plugins/certificates/README.md", "agents/shared/cert_object.hpp", "agents/shared/cert_rows.hpp", "agents/core/include/yuzu/agent/win_cert_store_read.hpp", "agents/core/include/yuzu/agent/keychain_read.hpp", "agents/plugins/certificates/src/protocols_action.hpp", "agents/plugins/certificates/src/protocols_model.hpp", "agents/shared/cert_ssh_blob.hpp", "agents/shared/cert_ssh.hpp", "agents/shared/cert_openpgp.hpp", "agents/shared/cert_keybox.hpp", "agents/shared/cert_revocation.hpp", "agents/shared/cert_request.hpp", "agents/shared/cert_signed_relatives.hpp", "agents/shared/cert_cvc.hpp", "agents/shared/cert_cms.hpp", "agents/shared/cert_efi_siglist.hpp", "agents/core/include/yuzu/agent/efi_variable_read.hpp", "agents/plugins/certificates/src/certificates_firmware.hpp", "agents/shared/cert_jwk.hpp", "agents/plugins/certificates/src/certificates_container_layers.hpp", "agents/plugins/certificates/src/certificates_profiles.hpp", "agents/plugins/certificates/src/certificates_ssh_openpgp.hpp", "server/core/src/capability_decls/plugin_action_catalogue_certificates.hpp", "docs/crypto-slice2-certificate-design.md"]
 ---
 
 # ADR-3010: On-demand certificate discovery
@@ -105,6 +105,22 @@ correspondents), not only the key owner's.
 **Owner ruling 2026-12-10, on the Secure Boot variables.** `discover` reads the certificates in the Secure Boot variables PK, KEK, db and dbx as source kind `firmware`. The subjects are platform, operating-system and firmware vendor names, plus any key the machine's owner enrolled. Join effect: joined to the device record, a row shows which keys a device trusts to boot and which it has revoked, and an owner-enrolled key's subject can name a person or a team. Rows are Forensics tier (D2); the signature owner GUID and the variable name are the only other values kept.
 
 **Owner ruling 2026-12-10, on the Machine Owner Key lists.** `discover` reads the certificates in the Machine Owner Key lists (MokListRT, MokListXRT). A key is enrolled by whoever administers the machine, so its subject is often a person, a team or an organisation. Join effect: joined to the device record, a row links that name to the device, and the same key on several devices links them to one enrolling party. Rows are Forensics tier; no other variable content is kept.
+
+**Owner ruling 2026-12-10, on JWK and JWKS files.** `scan` and `walk` read JWK and JWKS files that hold public keys only. A `kid` is free text chosen by the service's operator and can name a service, a tenant or a person. Join effect: joined to the device record and the file path, a row links that identifier to the device, and one thumbprint on several devices shows they publish or trust the same key. A file with any private member yields no row.
+
+**Owner ruling 2026-12-10, on configuration and provisioning profiles and MDM payloads.** `scan` and `walk` read profile files and emit only the certificates they carry. A profile also names an organisation, a team identifier, device identifiers and account settings; none of that is kept, and a payload password is never read. Join effect: the certificate subjects alone (a developer's name in a signing certificate, an organisation's root) are joined to the device record and the file path, which shows who provisioned or manages the device.
+
+**Owner ruling 2026-12-10, on container image layers and container roots.** `scan` and `walk` read image layers and container roots as files on disk, never through a runtime socket. Image names and tags, image, layer and container identifiers are kept as provenance. Join effect: joined to the device record, the rows show which software images and registries a host uses and which certificates each image trusts; an image name can carry a registry host, a project or a person's name. Files under a home directory in a layer follow the key-directory owner rule (D4, D12). The delivered keystore secret is never tried on a layer.
+
+**Owner ruling 2026-12-10, on signer certificates of binaries and catalogues.** `scan` and `walk` read the signing and timestamp-signing certificates carried by PE and Mach-O binaries and by catalogue files; a signature is read and never verified. Join effect: publisher names joined to the device record and the file path show which vendors' and which in-house signers' software is present; an in-house or individual developer certificate names a person or a team.
+
+**What the carried rows hold.** Like every certificates row they are visible at the Forensics read tier only. A `jwk.kid` is
+free text that the operator of a service chose and can name a service, a tenant or a person. An `image.name` can carry a
+registry host, a project or a person's name; `image.path` is a path below a layer's root and `image.container` is a
+container id. The subject of a signer certificate of a binary or a catalogue, of a profile certificate and of a developer
+certificate can name a person, a team or an organisation. Joined to the device record, these rows show which keys a device
+publishes or trusts, which images and containers it holds and which publishers and provisioners are present. A private JWK
+member, the other fields of a profile and a payload password reach no row (D9, D10a, D10b).
 
 **ADR-0070 D8, item by item.** The items that decision owes are each stated here as met, recorded or not collected, except the declared departures (fleet-wide versus single-target, the DPIA, and the owner rule below that also accepts a root-owned file), each with its ruling date.
 - *Key comments and option values* (per-user material is not machine-scope): never emitted, as above.
@@ -336,12 +352,14 @@ before the validity period) is not delivered: no row and no byte of it leaves th
 and its source is `partial` with reason `unreadable_file`. The test is one predicate
 (`CertWalk::certificate_shaped`) to reverse.
 
-**The SSH and OpenPGP kinds.** The `kind` column carries eleven values: `x509`, `ssh_cert`, `ssh_key` and `openpgp`,
-which this paragraph describes, and the seven relatives of the certificate described after it. Each of the four has one pure decoder in `agents/shared`, reached through the one decode seam of the slice driver (the decoder
+**The SSH, OpenPGP and JWK kinds.** The `kind` column carries twelve values: `x509`, `ssh_cert`, `ssh_key`, `openpgp` and
+`jwk`, which this paragraph and the JWK paragraph describe, and the seven relatives of the certificate described after it.
+Each of the five has one pure decoder in `agents/shared`, reached through the one decode seam of the slice driver (the decoder
 function takes the object's kind): `cert_ssh.hpp` over `cert_ssh_blob.hpp`, the SSH blob decoder that
 `remote_access_audit` reads through as well, so there is one SSH decoder; `cert_openpgp.hpp` for OpenPGP keyrings; and
 `cert_keybox.hpp` for the GnuPG keybox container, whose OpenPGP blobs go to the OpenPGP decoder and whose X.509 blobs are
-counted as `format_unsupported` and never decoded. None includes a library: the SHA-1 of a version 4 OpenPGP fingerprint
+counted as `format_unsupported` and never decoded; and `cert_jwk.hpp` for JSON Web Keys (below). None includes a
+cryptographic library (`cert_jwk.hpp` includes only the JSON parser): the SHA-1 of a version 4 OpenPGP fingerprint
 is injected, so `agents/shared` gains no second OpenSSL exception.
 
 An object's bytes are the base64-decoded SSH blob exactly as the line holds it (a certificate's blob whole), or one
@@ -380,7 +398,11 @@ exception. The signature lists of a firmware variable are framed by the pure `ce
 
 Acceptance is structural and total: the bytes are exactly one definite-length object with no byte after it, every TLV
 reads to the nesting cap of the DER reader, and each part a decoder names is present in its place with its tag; anything
-else is refused and is never an object; a file with a relatives extension, or a PEM block with a relatives label (D10b), that
+else is refused and is never an object. One exception to the definite length: the CMS framing of a trust list and of a
+timestamp token (`cms::read_signed_data`) takes either length form, definite or indefinite, on a constructed value. Such a
+token still has no byte after it, a certificate it carries is a definite-length SEQUENCE, its encapsulated content is
+definite-length throughout and structure-checked, and a segmented (constructed) `eContent` OCTET STRING is refused. A
+file with a relatives extension, or a PEM block with a relatives label (D10b), that
 is refused makes its source `partial` with `unreadable_file`. A revocation list or an OCSP response whose issuer, key
 identifier or responder is over the bound of one value (64 KiB; a key identifier or responder key of more than 32,768
 octets, which is 64 KiB as hex) is refused the same way, and no value is emitted cut. A trust list is accepted
@@ -390,8 +412,10 @@ response or a token is valid or authentic. **Entries are counted and never liste
 (`crl.entries`), the trusted subjects of a trust list (`ctl.entries`) and the single responses of an OCSP response
 (`ocsp.responses`, `ocsp.good`, `ocsp.revoked`, `ocsp.unknown`) are found by walking the TLVs, which cannot run past the
 object, and counted, so the size of a record does not depend on how many there are; the serial numbers of the revoked
-entries and the certificates a response or a trust list carries are not emitted. **No URL an object names is ever
-fetched** (a distribution point, an authority information access address, a responder, a time-stamp authority): the plugin
+entries are not emitted, and an object's record never lists the certificates it carries. The certificates an OCSP response
+carries are not emitted; those a trust list or a timestamp token carries are emitted as `x509` objects after it (D10b).
+**No URL an object names is ever fetched**
+(a distribution point, an authority information access address, a responder, a time-stamp authority): the plugin
 and the shared decoders name no network client, and `tests/test_certificates_no_key_material.py` fails on a spelling of one.
 
 **A certificate request.** Only the `extensionRequest` attribute of a request is entered (its subject alternative names
@@ -401,6 +425,40 @@ clear text and its signature covers the attributes, so no part of its bytes is w
 request over 4,096 bytes is `-` and the `cert` row carries the note `value_unlocated`. Every other row of a request is
 written as for any kind, and every other kind keeps its `bytes` rows. The `id` of a request is the SHA-256 of the whole
 request, attributes included.
+
+**JWK keys.** A JSON Web Key (RFC 7517) is an object of kind `jwk`, read by `cert_jwk.hpp` from a JWK or JWKS file (D10b).
+**Public keys only:** a member named `d`, `p`, `q`, `dp`, `dq`, `qi`, `oth` or `k` at any depth refuses the whole file. The
+refusal is decided on the member name by one scan that runs before any value is built, so the value of a private member is
+never lexed, copied or measured, and a file with one private key and two public ones yields none of the three; its source is
+`partial` with `format_unsupported`. A member name that one object repeats refuses the file as well (`unsupported` with
+`format_unsupported`, no object). An entry of kty `oct` that holds `k` refuses the file (the name is private, above); an `oct`
+entry without it and an entry of an unknown kty yield no key and leave the rest of the file read. An entry that is not an
+object or names no kty, an RSA, EC or OKP entry with a missing or malformed member, and an `x5c` that is not an array or
+holds an entry that is malformed or over its bound are left out, and the file is `partial` with `format_unsupported`: the keys
+and certificates that did read are still objects. The `id` of a key is the SHA-256 of its RFC 7638 thumbprint input (the required
+members in lexicographic order, no whitespace), so two entries with one thumbprint are two occurrences of one object. The
+`kid`, `use` and `alg` of an entry are properties of the occurrence, copied when printable ASCII text of at most 64 KiB
+(`kMaxPropBytes`); a value over that bound is a `-` property row with its real length, the note `prop_over_bound` and the
+source `partial`, with none of its bytes, and any other value is left out. `x5u` is never read and nothing is fetched; each `x5c` entry is an `x509` object of
+its own. A file is parsed only up to 8 MiB (`kMaxFileBytes`), 16 levels of nesting, 65,536 values (`kMaxValues`: every
+scalar, array and object) and 1,024 entries of a `keys` member; a file past a bound yields nothing (`unsupported` with
+`format_unsupported`). The scan that decides the bounds runs before any document is built, so the memory of a parse is
+bounded by the 8 MiB and the 65,536 values.
+
+**Signer certificates.** The signature of a PE image (the certificate table), of a Mach-O image (the code signature) and a
+`.cat` catalogue are each a CMS SignedData. The role of each certificate a SignedData carries is read by one pure walk
+(`cms::signer_roles`, `cert_cms.hpp`, no library) that reads both length forms of the framing, definite and indefinite:
+`signer` for a certificate that a SignerInfo names by issuer and serial or by subject key identifier, and `chain` for the
+rest. The same walk enters each SignedData that a signer carries in its unsigned attributes, an RFC 3161 timestamp token
+under either attribute and a nested signature, so the certificates of a nested timestamp token (`timestamp_signer`,
+`timestamp_chain`) and of a nested signature are objects as well. A certificate that earns two roles keeps the first of
+`signer`, `timestamp_signer`, `timestamp_chain` and `chain`. The signer of a countersignature is `timestamp_signer`; the rest
+of the certificates of the set that carries it stay `chain`, because roles come from the signer match and no chain is built.
+The walk descends at most 3 nested levels, reads at most 64 signer infos, countersignatures or nested values of one level
+and reports at most 4,096 certificates in all. A walk cut by depth or count is `partial` with `walk_budget`, a malformed part
+is `partial` with `format_unsupported`, and in both cases the certificates found are still objects. **A signature is read and
+never verified:** no row says that a binary or a catalogue is validly signed, that a signer is trusted or that a timestamp is
+genuine.
 
 ### D10. `scan` searches the places a certificate is likely to have been left
 
@@ -443,6 +501,34 @@ measured them under antivirus, cloud placeholders or consent prompts, so each is
 exists there, and a network or autofs home is refused by the mount check). The tables are a starting point: the
 file counts and times per root go in the pull request and any change is recorded in the pull request.
 
+**Container stores (D10a).** On Linux the plan ends with two sources of its own, `scan:container_layers:docker_overlay2`
+(the Docker overlay2 store under `/var/lib/docker`) and `scan:container_layers:containers_storage` (the containers/storage
+overlay store under `/var/lib/containers/storage`), source kind `file`. **Files on disk only:** a store is read from its own
+metadata files, no runtime socket is opened or named (`tests/test_certificates_no_key_material.py` fails on a spelling of
+one) and no layer is mounted. There is one source per store and its id never depends on what the store holds, because the
+cursor binds the plan: a container that starts or stops between two slices must not end a run with `bad_cursor`. A store is
+resolved once per slice, and the layers it names are read in key order, each as a walk of the layer's root to depth 6 under
+the rules of a machine root (the candidate rule, the sniff and the key-directory rule above) and never with the delivered
+secret (D10c). **Store metadata is used only when root owns every path it comes from:** the store root, each metadata
+directory the resolve lists, each metadata file it reads and the directory that holds the layer directories are owned by
+uid 0 (an unknown owner counts as a refusal), and a metadata file also has exactly one link; the owner and the link count
+are those of the read or listing that delivered the data, never of a separate lookup. A refusal is reported
+`owner_or_link_refused`: `inaccessible` for the store root or the directory that holds the layers, `partial` for metadata,
+and nothing refused is used. Files inside a layer are image content and keep whatever owner they have. The bounds are 1,024
+layers per store (the lowest keys are kept), 8,192 metadata calls and 64 MiB of metadata per store (each byte read is
+charged, a second read of a file included), 1,048,576 steps of the join of images to layers (each layer an image visits and
+each tag it inserts counts one), 10 seconds per resolve on one slice's clock and 6 directory levels below a layer's root; a
+bound reached is `partial` with `walk_budget`, the roots joined so far are kept, and a resolve that the time cuts in every
+slice ends `partial` with `no_progress`. The stop is asked before every call and once per image and per step of a parent
+chain in the join. A layer that appears below the position a run
+has reached is not read by that run, and a layer that is gone is skipped. **A link in a layer is not read:** it ends the
+store `partial` with `reparse_point_not_read`. Each object found in a layer carries `image.store`, `image.id`, `image.name`
+(the first tag that reaches the layer), `image.refs`, `image.layer`, `image.container` and `image.path`. An absent store is
+`complete` with `absent`; a store that the account may not read is `inaccessible` with `permission_denied`, which is what a
+packaged agent on its unprivileged account reports, since the store root belongs to root; a mount table that cannot be read
+gives each store `inaccessible` with `read_failed`. No other container store is read and no row names one. macOS and Windows
+give one row, `scan:container_layers`, `unsupported` with `not_supported_here`.
+
 **Candidates (D10b).** A name decides whether a file is opened (tier 1 read in full; tier 2, a file with no
 extension, a `.pub`, `.gpg`, `.pgp`, `.asc` or `.kbx` extension, or a configuration or text extension, read in full only
 when its first 64 KiB hold a certificate, PKCS#7 or OpenPGP public key PEM block at the start of a line, an SSH public key
@@ -459,13 +545,47 @@ public key block) and GnuPG keyboxes (`.kbx`, read by their magic); BKS has no m
 reported `unsupported` with `format_unsupported`, never parsed.** The Windows serialized store (`.sst`) is
 reported the same way until a Windows-written file exists to read against.
 
+**Carried certificates (D10b, D9).** The names `.cat` (a catalogue), `.jwk`, `.jwks`, `jwks.json` (JWK files),
+`.mobileconfig`, `.mobileprovision` and `.provisionprofile` (profiles) are tier 1: read in full and parsed by the reader of
+their kind, by name and whatever the first bytes are. The extensions `.exe`, `.dll`, `.sys`, `.ocx`, `.cpl`, `.efi`, `.mui`
+and `.dylib` are tier 2. **A binary is read by range, never whole.** A file the sniff admits whose first 64 KiB
+`binary_format_of` classifies as a PE image (`MZ`, and an `e_lfanew` that points at `PE\0\0` inside those bytes) or a Mach-O
+image (thin, or universal with 1 to 44 architectures, which tells it from a Java class file) is read through its headers and
+the signature regions the PE certificate table or the Mach-O code signature names, and no other byte of it is read. A region
+over 4 MiB is `partial` with `over_object_bound` and is not read; every other region is read twice and compared before it is
+parsed (D10f), and goes to the SignedData reader (D9). An unsigned image and an ad hoc signed one yield no object and no gap.
+**What a locator leaves out is reported.** A PE certificate-table entry of another type than PKCS#7 SignedData is stepped over
+and the file is `partial` with `format_unsupported`; the first 16 PKCS#7 entries are read and a table with more is `partial`
+with `walk_budget`; a universal Mach-O image with more than 16 architectures, or a code signature that indexes more than 64
+blobs, is `partial` with `walk_budget`. The certificates of one image over all its regions are bounded at 4,096: past that the
+file is `partial` with `walk_budget` and no further region is read. A PE entry holds 1 to 7 zero bytes after its ContentInfo
+when the table pads it to its alignment, and is read as the ContentInfo alone; any other trailing byte, and every trailing
+byte of a Mach-O blob, is `partial` with `format_unsupported`.
+A tier 1 certificate or keystore name whose bytes are an image is `unsupported` with `format_unsupported`. A JWK file is read whole and a profile is
+read whole; a profile yields **only the certificates its payloads carry**: from a configuration profile the data element of a
+payload of type `com.apple.security.root`, `.pkcs1`, `.pem` or `.pkcs12`, and from a provisioning profile each data element of
+`DeveloperCertificates`; every other key and value is skipped by element and never copied. A signed profile is unwrapped
+first as a SignedData; a SignedData that does not read (a segmented content included) is `partial` with `format_unsupported`,
+and a binary property list is `unsupported` with `format_unsupported`. A document that declares an entity is refused, and no
+external resource is requested. A payload that is no certificate is a gap, never a silent miss. **A profile reads complete
+only when everything it says was read:** a second top-level array of payloads, a payload dictionary that names its
+`PayloadType` or `PayloadContent` twice, a certificate payload whose `PayloadContent` is missing or is neither data nor an
+array, and a `DeveloperCertificates` entry that is not data each make the file `partial` with `format_unsupported`, and the
+certificates read before it are kept. A property list is read up to 1 MiB (after a signed profile is unwrapped), 4,096
+payloads and 8 levels of nested payload dictionaries, and a data element decodes to at most 4 MiB; a bound reached is
+`partial` with `format_unsupported`. The byte bound is what bounds the parse's memory, because the size of libxml2's tree
+follows the count of nodes, attributes and text runs and no count taken before the parse bounds it (the plugin's own parse of
+a 1 MiB document of five shapes peaked at 40 to 61 MB resident on a local Mac host, one run each). Each certificate of a
+profile carries `profile.kind` and `profile.payload`.
+
 **The relatives of the certificate (D10b, D9).** The ten extensions `.crl`, `.csr`, `.req`, `.p10`, `.stl`, `.tsr`,
 `.tst`, `.ocsp`, `.cvcert` and `.cvc` are tier 1 names, read in full by their decoders, so no tier 2 file is opened for
 one. A PEM file holds them in blocks labelled `X509 CRL`, `CERTIFICATE REQUEST`, `NEW CERTIFICATE REQUEST` or
 `ATTRIBUTE CERTIFICATE`, one object per block beside the certificate blocks; every other label is counted and never
 decoded. A DER file that is no certificate, PKCS#7 or PKCS#12 is the first of the decoders for `crl`, `csr`, `attr_cert`,
 `ocsp_response`, `ctl` and `timestamp_token`, in that order, that accepts its bytes; a SignedData that carries a trust list or a
-timestamp token is that object, with the certificates it carries after it. A tier 2 file that starts with the two bytes
+timestamp token is that object, with the certificates it carries after it. A `.cat` file is read as a signed catalogue,
+not as a trust list: it gives its signer certificates and no `ctl` object. A tier 2 file that starts with the two bytes
 `0x7F 0x21` of a card verifiable certificate is a hit and is read as a `cvc`. A file with a relatives extension that no
 decoder accepts is `partial` with `unreadable_file` (`over_object_bound` when it is over the object bound), never a clean
 answer. A directory named `.ssh` or `.gnupg` opens only the file names listed above, whatever extension a file has, so a file
@@ -482,11 +602,14 @@ JKS, JCEKS or BKS with the delivered secret, the empty password and Java's defau
 store's integrity check, so nothing is verified by it and the store reads `not_verified`), each against the integrity
 value or MAC only (a PKCS#12 with no MAC has none: its first encrypted safe is tried instead, the delivered secret
 first there too, and each such try is a decrypt the budget is asked for first). **The delivered secret is used on
-machine roots only.** A root that belongs to a local account (on Linux each per-user profile directory: a root with a
+machine roots only, never on a container layer or a profile payload, and a profile's own password is never read.** A root
+that belongs to a local account (on Linux each per-user profile directory: a root with a
 user; an account whose name field is empty is left out and counted) is scanned with the candidates a scan that names
 no reference tries and never with the delivered secret: a PKCS#12 there is tried with none, the empty password and
 Java's default, a JKS, JCEKS or BKS with the empty password and Java's default, and no row from such a root says
-`operator_password`. The row says which opened it (`ks.opened_with`: `operator_password`, `no_password`,
+`operator_password`. A container layer (D10a) is scanned the same way. A PKCS#12 payload of a profile is tried with none, the
+empty password and Java's default, and with neither the delivered secret nor the password the profile gives that payload,
+which is a sibling key the profile reader never looks at. The row says which opened it (`ks.opened_with`: `operator_password`, `no_password`,
 `empty_password`, `default_password` or `not_verified`) and never says the password. Because the delivered secret is
 tried first on a machine root, a keystore it opens there does not say whether another candidate would also have opened
 it. A password is tried on offline keystore files only, never on a keychain, token, smart card or HSM, and every key
@@ -524,7 +647,11 @@ returned:** key bags and key entries are skipped by their length without being p
 sniff, the read and the second read), each decrypted safe, each derived key, the decoded body of each PEM relative block
 and its stripped base64 text are wiped on every exit after the read returns, a throw included. **Freed and not wiped:** the chunk copies the shared file reader
 (`agents/shared/fs_read.hpp`) makes while it reads, whatever it had assembled when a read failed or a chunk call threw,
-OpenSSL's own copy of a decoded PKCS#12 (its structure does not expose it), the base64 decode temporary of one de-armored OpenPGP line and what the base64 decoder had produced when it refused the body of a PEM relative block. The shared reader has other callers, so
+OpenSSL's own copy of a decoded PKCS#12 (its structure does not expose it), the base64 decode temporary of one de-armored OpenPGP line,
+what the base64 decoder had produced when it refused the body of a PEM relative block,
+the document tree of each container-store metadata file read through `with_json` (`repositories.json`, `layers.json`,
+`images.json` and `containers.json`: tags, ids and container metadata) and the parsed tree of a profile (libxml2 holds every value of the document, a payload password included, and the base64 text of an
+accepted data element until the document guard frees them: **freed, not wiped**, and the profile reader has unit cases and no fuzz target). The shared reader has other callers, so
 wiping it is a change of its own and not part of this one. A tier 2 file is read whole only on a certificate or PKCS#7
 block at the start of a line, a DER sequence or a keystore magic. A tier 1 `.pem` or a PKCS#12 does put key-bearing
 bytes in memory: the claim is that none is parsed or returned, not that none is read and not that every copy is wiped.
@@ -579,9 +706,20 @@ exception outside a listing is counted the same way. A listing that ends with an
 `partial` with `unreadable_directory`, and the walk goes on. `paged_dirs` is off for
 `discover` and `scan`: a directory over the entry cap is `partial` with `walk_budget`.
 
+**A ranged read of a signature region (D10b) follows the same rule.** Each region is read twice and compared byte for byte
+before it is parsed, every chunk call of the file carries the stamp the sniff read (a file that moved is
+`store_changed_during_read`), and all the reads of one image, its headers included, share one running budget of 16 MiB and
+4,096 calls, past which the file is `partial` with `walk_budget`. The sentence above on a read that the action's stop cut
+applies to a ranged read, a second ranged read and a header read made to locate a region word for word: it is read again
+from the same position, and the third cut at one position is `deadline_exceeded`. **The metadata files of a container store
+follow the rule too:** a file the store boundary assembles from more than one chunk call is read a second time and compared
+byte for byte, the first read classified before the second and the second before the compare; a difference is `partial` with
+`store_changed_during_read` and nothing of the file is used.
+
 **What a reader may rely on.** Every refusal and reason is a closed token of the coverage table; a failed or cut
 read is a gap, never `absent` (a file that is gone, or has become a link or a non-regular file, between its listing and its
-first read is not reported, as a link at listing is not); a certificate that does not decode is a `cert` row with decode `failed`; a text that
+first read is not reported, as a link at listing is not, with one exception: a link in a layer of a container store is not
+read and ends its store `partial` with `reparse_point_not_read`, D10a); a certificate that does not decode is a `cert` row with decode `failed`; a text that
 names a keystore alias or friendly name is escaped by the row layer; the buffer a read returns and each decrypted
 safe are zero when the parse ends, a throw included (what the shared reader held before it returned is freed,
 not wiped: D10c). To reverse D10a, change the tables; D10e, widen the cipher set; D10c,
@@ -700,6 +838,15 @@ own directory and one hard link; a directory whose owner is not known refuses it
 (`general_key_dir`) (owner amendment, 2026-12-08). Outside those directories a
 name the rule skips (`.key` among them) is never opened, and a name it recognises without a reader (`cert8.db`) is
 `unsupported` with `format_unsupported` and is not read.
+
+**The certificates a file carries (D9, D10a, D10b, D10c).** `walk` inherits every rule of them through its scan stage, which
+is `scan`'s plan: the signer certificates of PE and Mach-O images and catalogues, JWK and JWKS files, profiles and the two
+container stores are read as `scan` reads them, and a disk unit's candidate rule admits the same names, so a signed image on a
+disk is read by range and a JWK or profile file is read whole there too. `walk` takes no `keystore_secret_ref`, so the
+delivered secret reaches no layer and no payload. A layer's files lie on the disks the last stage walks as well, so a disk
+unit that holds a store and can read it reaches them again as it reaches any file `scan` read (a file two stages reach is
+reported by each);
+only the store source's rows carry the `image.*` properties and only its read reports a link in a layer.
 
 **D10a holds for the walk, with one Windows exception: a profile on a volume that has two drive letters is read under the letter its path does not name (Residuals, #9681).** Windows and macOS user profile directories are not read and are named in one note, `not_attempted` with
 `user_dir_unmeasured` (#9317, #9311); Linux homes are read. On macOS the rule is a path rule: `/Users/<name>` (not

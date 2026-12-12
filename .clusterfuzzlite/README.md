@@ -43,6 +43,7 @@ download-miss warnings in the job logs.
 | `fuzz_file_search_volume_cursor` | the search's volume cursor (`fsv1` token, wrapping the `fs1:` cursor) | caller-supplied bytes choose which mount a search resumes on; a forged token must be refused before any filesystem call |
 | `fuzz_cert_der` | the DER reader, the certificate walk with its extension records, typed extension decoders and value spans, and certificate-only PEM framing | a planted file's bytes decide what the agent reads from a certificate; every offset, length and nesting depth is attacker-chosen, and a block with any other label must never be decoded |
 | `fuzz_cert_keystore` | the JKS, JCEKS and BKS layout readers of the certificate scan (entry walk, certificate views, the ranges an integrity value covers) | the bytes of a keystore found on disk decide every length, count and string length the reader follows; each must be judged against the bytes that remain, nothing may be allocated from a stated count, and no view may leave the input |
+| `fuzz_cert_carried` | the CMS SignedData reader with its signer roles, and the JWK and JWKS reader with the decoder of a key's canonical form | a signed binary's signature, a catalogue file or a key-set file found on disk decides every length, count and nesting depth these readers follow; each must be judged against the bytes that remain, no span may leave the input, and a file with a private key member must yield no key and no certificate |
 | `fuzz_cert_relatives` | the pure decoders of revocation lists, OCSP responses, certificate requests, attribute certificates, card verifiable certificates, trust lists and timestamp tokens (with the SignedData content walk under them) and EFI signature lists | a planted file or a firmware variable supplies every tag, length and count these decoders follow; each must be judged against the bytes that remain, nothing may be allocated from a stated count, and the content and certificate spans handed back must stay inside the input |
 | `fuzz_ntfs_usn` | the NTFS enumeration output (`FSCTL_ENUM_USN_DATA` records), the hard-link information buffer and the volume-name grammar | lengths, offsets and file names come from the volume and from whoever created a file; each decoder must be total, all-or-nothing and inside its limits |
 | `fuzz_deployment_parse` | deployment config fields + content_dist output | operator strings + agent bytes gate the mutating deploy step |
@@ -86,6 +87,7 @@ in `tests/fuzz/corpus/`.
   highest-value remaining parsers; both link RE2 (+abseil), which needs an
   instrumented from-source build in this container. Add via pinned clones in
   the Dockerfile once the harness set has soaked.
+- `certificates_profiles.hpp` (certificate payloads of configuration and provisioning profiles): it parses with libxml2, which is outside the closure above (in-tree sources, the STL, nlohmann). Its hostile-input cases run in the unit suite (`tests/unit/test_certificates_profiles.cpp`).
 - Dependabot watch on this Dockerfile's `base-builder` digest.
 
 (The batch-fuzzing + corpus-pruning leg shipped as `cflite-batch.yml` —

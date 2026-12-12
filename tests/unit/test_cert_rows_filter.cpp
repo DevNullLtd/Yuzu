@@ -24,6 +24,7 @@
 
 #include <cert_cvc.hpp>
 #include <cert_filter.hpp>
+#include <cert_jwk.hpp>
 #include <cert_openpgp.hpp>
 #include <cert_request.hpp>
 #include <cert_revocation.hpp>
@@ -540,6 +541,17 @@ TEST_CASE("cert_rows: the key table is the closed set of keys a decode emits", "
                                                       }).fields)
                 emitted.insert(f.key);
     }
+    // the JWK decoder's keys: an RSA key and an EC key, each in the canonical form the decoder accepts
+    const std::string jwk_rsa = "{\"e\":\"AQAB\",\"kty\":\"RSA\",\"n\":\"sA\"}";
+    const std::string jwk_ec = "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"RGkLLwf7kKtwcud5DZJ3wJfSEuLvWylwzZlq3AeLMaE\","
+                               "\"y\":\"uwo1voLbELil2TGxS9pLTTkVvnKPH36JYMP4RpA1-Sk\"}";
+    for (const std::string* jwk_text : {&jwk_rsa, &jwk_ec}) {
+        const cert::ObjectRecord rec = cert::jwk::decode_jwk(
+            {reinterpret_cast<const unsigned char*>(jwk_text->data()), jwk_text->size()});
+        REQUIRE(rec.decode == cert::DecodeStatus::ok);
+        for (const auto& f : rec.fields)
+            emitted.insert(f.key);
+    }
     // the decoders of the relatives: every record is an accepted object, and its keys are the table's
     for (const auto& rec : relative_records()) {
         INFO("relative " << rec.id);
@@ -967,11 +979,12 @@ TEST_CASE("cert_filter: a convenience filter and its predicate select the same o
 TEST_CASE("cert_object: the kind names round-trip and the kind convenience accepts exactly them", "[cert_rows][cert_filter]") {
     using Given = std::vector<std::pair<std::string, std::string>>;
     // the table is the enum's order and the spelling is the only form a kind travels in (a row, a predicate, a cursor)
-    constexpr std::array<std::string_view, 11> kExpected = {"x509", "ssh_cert", "ssh_key", "openpgp", "crl", "ctl",
-                                                            "csr",  "attr_cert", "ocsp_response", "timestamp_token", "cvc"};
+    constexpr std::array<std::string_view, 12> kExpected = {"x509", "ssh_cert", "ssh_key", "openpgp", "crl", "ctl",
+                                                            "csr",  "attr_cert", "ocsp_response", "timestamp_token", "cvc", "jwk"};
     CHECK(cert::kKindNames == kExpected);
     CHECK(cert::kind_from_name("cvc") == cert::Kind::cvc);
     CHECK(cert::kind_from_name("timestamp_token") == cert::Kind::timestamp_token);
+    CHECK(cert::kind_from_name("jwk") == cert::Kind::jwk);
     for (std::size_t i = 0; i < cert::kKindNames.size(); ++i) {
         const auto k = cert::kind_from_name(cert::kKindNames[i]);
         REQUIRE(k.has_value());

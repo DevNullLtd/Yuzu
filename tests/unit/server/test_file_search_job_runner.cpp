@@ -11,6 +11,7 @@
 #include "file_search_job_runner.hpp"
 
 #include "audit_store.hpp"
+#include "forensics_read_audit.hpp"
 #include "leader_elector.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
@@ -23,6 +24,7 @@
 #include <yuzu/server/auth.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <yuzu/metrics.hpp>
 
@@ -54,6 +56,7 @@ using yuzu::server::ConfinedDispatchOutcome;
 using yuzu::server::DispatchCaller;
 using yuzu::server::FileSearchJobRunner;
 using yuzu::server::FileSearchJobStore;
+using yuzu::server::ForensicsSurface;
 using yuzu::server::ForensicsUnknown;
 using yuzu::server::ForensicsVisibility;
 using yuzu::server::LeaderElector;
@@ -267,6 +270,14 @@ public:
     std::map<std::string, AdminAnswer> admin; // by creator; absent = an administrator
     std::vector<std::string> admin_asked;
     std::map<std::string, AdminAnswer> arming; // dispatch permission by creator; absent = permitted
+    std::vector<std::unordered_map<std::string, std::string>> arming_asked; ///< parameters, in order
+    std::function<void()> on_arming; ///< called by the fake arming check; may throw
+    std::map<std::string, AdminAnswer> exists; // account by creator; absent = it exists
+    std::vector<std::string> exists_asked;
+    AdminAnswer kill_allows{true}; ///< the fake kill switch read
+    int kill_asks{0};
+    bool wire_refusal_reads{true}; ///< false: a runner with no account or kill switch read
+    std::vector<std::pair<std::string, std::string>> unconfirmed; ///< job id, denial token
     std::vector<Sent> sent;
     std::function<ConfinedDispatchOutcome(const Sent&)> on_dispatch; // unset = delivered
     std::map<std::string, ChunkRead> answers; // by execution id; absent = no row stored
@@ -374,10 +385,35 @@ public:
                                                 const std::string&)>{},
             .arming_check =
                 [this](const std::string& principal, const std::string&, const std::string&,
-                       const std::unordered_map<std::string, std::string>&) -> AdminAnswer {
+                       const std::unordered_map<std::string, std::string>& parameters)
+                    -> AdminAnswer {
+                arming_asked.push_back(parameters);
+                if (on_arming)
+                    on_arming();
                 const auto it = arming.find(principal);
                 return it == arming.end() ? AdminAnswer{true} : it->second;
             },
+            .creator_exists =
+                wire_refusal_reads
+                    ? std::function<AdminAnswer(const std::string&)>(
+                          [this](const std::string& username) -> AdminAnswer {
+                              exists_asked.push_back(username);
+                              const auto it = exists.find(username);
+                              return it == exists.end() ? AdminAnswer{true} : it->second;
+                          })
+                    : std::function<AdminAnswer(const std::string&)>{},
+            .kill_switch_allows =
+                wire_refusal_reads
+                    ? std::function<AdminAnswer(std::string_view, std::string_view)>(
+                          [this](std::string_view, std::string_view) -> AdminAnswer {
+                              ++kill_asks;
+                              return kill_allows;
+                          })
+                    : std::function<AdminAnswer(std::string_view, std::string_view)>{},
+            .on_refusal_unconfirmed =
+                [this](const std::string& job_id, std::string_view token, const std::string&) {
+                    unconfirmed.emplace_back(job_id, std::string(token));
+                },
         }};
     }
 
@@ -1007,15 +1043,16 @@ TEST_CASE("FileSearchJobRunner: a 150-device job tries five, then at most the in
     }
 }
 
-TEST_CASE("FileSearchJobRunner: a dispatch refusal reverts the claim and ends nothing",
+TEST_CASE("FileSearchJobRunner: a refusal the follow-up read does not confirm reverts the claim "
+          "and ends nothing",
           "[pg][file_search_job]") {
     RunnerPg fx;
     auto runner = fx.make_runner();
     const auto first = fx.create(runner, agents(5, "a-"), "alice");
     fx.now += 1;
     const auto second = fx.create(runner, agents(3, "b-"), "bob");
-    // The chokepoint cannot tell a refusal from a store it could not read, and the runner does
-    // not branch on the reason, so one reason is enough.
+    // The fake arming check still answers permitted, so the refusal is not confirmed and the job
+    // is held.
     int first_sends = 0;
     fx.on_dispatch = [&](const Sent& slice) {
         if (slice.agent_ids.front().starts_with("a-") && ++first_sends == 3) {
@@ -1043,6 +1080,201 @@ TEST_CASE("FileSearchJobRunner: a dispatch refusal reverts the claim and ends no
     runner.tick();
     CHECK(fx.count_state(first, "in_flight") == 5);
     CHECK(fx.job(first).status == "running");
+}
+
+namespace {
+
+ConfinedDispatchOutcome refused(yuzu::server::detail::DispatchDenialReason reason) {
+    ConfinedDispatchOutcome outcome;
+    outcome.denied =
+        yuzu::server::detail::DispatchDenial{.reason = reason, .securable = "FileRetrieval"};
+    return outcome;
+}
+
+} // namespace
+
+TEST_CASE("FileSearchJobRunner: a permission refusal the arming check confirms ends the job",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto first = fx.create(runner, agents(8, "a-"), "alice");
+    fx.now += 1;
+    const auto second = fx.create(runner, agents(3, "b-"), "bob");
+    fx.arming.insert_or_assign("alice", AdminAnswer{false});
+    fx.on_dispatch = [](const Sent& slice) {
+        return slice.agent_ids.front().starts_with("a-")
+                   ? refused(yuzu::server::detail::DispatchDenialReason::Forbidden)
+                   : delivered();
+    };
+
+    runner.tick();
+    CHECK(fx.job(first).status == "failed");
+    CHECK(fx.job(first).reason == "file_retrieval_read_denied");
+    CHECK(fx.count_state(first, "unknown") == 8);
+    for (const auto& d : fx.devices(first))
+        CHECK(d.reason == "job_failed");
+    CHECK_FALSE(fx.job(first).canary_deadline_ms.has_value());
+    REQUIRE(fx.ends.size() == 1);
+    CHECK(fx.ends.front().applied);
+    CHECK(fx.audit_log.of("file_search_job.end").size() == 1);
+    CHECK(fx.unconfirmed.empty());
+    CHECK(fx.count_state(second, "in_flight") == 3); // the next job still gets its turn
+    // Asked with the very parameters that were refused.
+    REQUIRE_FALSE(fx.sent.empty());
+    REQUIRE_FALSE(fx.arming_asked.empty());
+    CHECK(fx.arming_asked.back() == fx.sent.front().parameters);
+}
+
+TEST_CASE("FileSearchJobRunner: a refused slice ends the job only on a definite no from the read "
+          "behind its reason",
+          "[pg][file_search_job]") {
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    const AdminAnswer unreadable{std::unexpected(std::string("not read"))};
+    RunnerPg fx;
+    Reason reason = Reason::AnonymousOperator;
+    std::string ends_as; // empty = held and reported unconfirmed
+    std::optional<AdminAnswer> arming_after_create; // `create` asks the arming check too
+
+    SECTION("anonymous operator, the account is gone") {
+        fx.exists.insert_or_assign("alice", AdminAnswer{false});
+        ends_as = "creator_account_not_found";
+    }
+    SECTION("anonymous operator, the account cannot be read") {
+        fx.exists.insert_or_assign("alice", unreadable);
+    }
+    SECTION("anonymous operator, no account read is wired") { fx.wire_refusal_reads = false; }
+    SECTION("anonymous operator, the account exists") {}
+    SECTION("kill switch, off for every OS") {
+        reason = Reason::KillSwitched;
+        fx.kill_allows = false;
+        ends_as = "kill_switched";
+    }
+    SECTION("kill switch, cannot be read") {
+        reason = Reason::KillSwitched;
+        fx.kill_allows = unreadable;
+    }
+    SECTION("kill switch, no read is wired") {
+        reason = Reason::KillSwitched;
+        fx.wire_refusal_reads = false;
+    }
+    SECTION("kill switch, reads on") { reason = Reason::KillSwitched; }
+    SECTION("permission, the arming check answers permitted") { reason = Reason::Forbidden; }
+    SECTION("permission, the arming check cannot answer") {
+        reason = Reason::Forbidden;
+        arming_after_create = unreadable;
+    }
+
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(3));
+    if (arming_after_create)
+        fx.arming.insert_or_assign("alice", *arming_after_create);
+    fx.on_dispatch = [reason](const Sent&) { return refused(reason); };
+
+    runner.tick();
+    CHECK(fx.sent.size() == 1);
+    CHECK(fx.job(job).reason == ends_as);
+    if (ends_as.empty()) {
+        CHECK(fx.job(job).status == "running");
+        CHECK(fx.count_state(job, "pending") == 3); // the claim was reverted
+        REQUIRE(fx.unconfirmed.size() == 1);
+        CHECK(fx.unconfirmed.front().first == job);
+        CHECK(fx.unconfirmed.front().second == yuzu::server::detail::to_string(reason));
+        CHECK(fx.ends.empty());
+    } else {
+        CHECK(fx.job(job).status == "failed");
+        CHECK(fx.unconfirmed.empty());
+    }
+}
+
+TEST_CASE("FileSearchJobRunner: a refusal reason with no question reads nothing and holds the job",
+          "[pg][file_search_job]") {
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    const Reason reason = GENERATE(Reason::ApprovalRequired, Reason::SecretUnavailable);
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(3));
+    const std::size_t asked_at_create = fx.arming_asked.size();
+    fx.on_dispatch = [reason](const Sent&) { return refused(reason); };
+
+    runner.tick();
+    CHECK(fx.arming_asked.size() == asked_at_create);
+    CHECK(fx.exists_asked.empty());
+    CHECK(fx.kill_asks == 0);
+    CHECK(fx.unconfirmed.empty());
+    CHECK(fx.job(job).status == "running");
+    CHECK(fx.count_state(job, "pending") == 3);
+}
+
+TEST_CASE("FileSearchJobRunner: a held refused job asks again and ends once the answer is definite",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(3));
+    fx.on_dispatch = [](const Sent&) {
+        return refused(yuzu::server::detail::DispatchDenialReason::Forbidden);
+    };
+    // The confirming read throws: the claim is already reverted, and the job stays active.
+    fx.on_arming = [] { throw std::runtime_error("arming boom"); };
+    runner.tick();
+    REQUIRE(fx.errors.size() == 1);
+    CHECK(fx.errors.front().first == job);
+    CHECK(fx.job(job).status == "running");
+    CHECK(fx.count_state(job, "pending") == 3);
+
+    fx.on_arming = nullptr;
+    fx.arming.insert_or_assign("alice", AdminAnswer{std::unexpected(std::string("not read"))});
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.job(job).status == "running");
+    CHECK(fx.unconfirmed.size() == 1);
+
+    fx.arming.insert_or_assign("alice", AdminAnswer{false});
+    fx.now += 1000;
+    runner.tick();
+    CHECK(fx.job(job).status == "failed");
+    CHECK(fx.job(job).reason == "file_retrieval_read_denied");
+}
+
+TEST_CASE("FileSearchJobRunner: a refused slice whose revert the store cannot apply",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(1));
+    // Fails only the write `revert_claim` makes.
+    fx.exec("CREATE FUNCTION file_search_job_store.fault() RETURNS trigger LANGUAGE plpgsql "
+            "AS $$ BEGIN RAISE EXCEPTION 'injected fault'; END $$");
+    fx.exec("CREATE TRIGGER fault BEFORE UPDATE ON file_search_job_store.job_device "
+            "FOR EACH ROW WHEN (OLD.state = 'in_flight' AND NEW.state = 'pending') "
+            "EXECUTE FUNCTION file_search_job_store.fault()");
+    fx.on_dispatch = [](const Sent&) {
+        return refused(yuzu::server::detail::DispatchDenialReason::Forbidden);
+    };
+
+    SECTION("a definite no ends the job, and the end settles the device") {
+        fx.arming.insert_or_assign("alice", AdminAnswer{false});
+        runner.tick();
+        CHECK(fx.job(job).status == "failed");
+        CHECK(fx.job(job).reason == "file_retrieval_read_denied");
+        CHECK(fx.count_state(job, "in_flight") == 0);
+        CHECK(fx.count_state(job, "unknown") == 1);
+    }
+    SECTION("an unanswerable read holds the job, and the answer timeout frees the device") {
+        fx.arming.insert_or_assign("alice", AdminAnswer{std::unexpected(std::string("not read"))});
+        runner.tick();
+        CHECK(fx.job(job).status == "running");
+        CHECK(fx.count_state(job, "in_flight") == 1);
+        CHECK(fx.unconfirmed.size() == 1);
+
+        fx.exec("DROP TRIGGER fault ON file_search_job_store.job_device");
+        fx.on_dispatch = nullptr;
+        fx.now += fsj::kSliceAnswerTimeoutMs + 1;
+        runner.tick();
+        const auto device = fx.device(job, agents(1).front());
+        CHECK(device.stalls == 1);
+        CHECK(device.reason == "answer_timeout");
+        CHECK(device.state == "in_flight"); // and it is tried again
+        CHECK(fx.sent.size() == 2);
+    }
 }
 
 TEST_CASE("FileSearchJobRunner: a budget that never covers the list still reaches every job",
@@ -2133,7 +2365,8 @@ TEST_CASE("FileSearchJobRunner: the trial window opens at the first dispatch, no
     SECTION("held by an authority that cannot answer") {
         fx.visibility.insert_or_assign("alice", unknown());
     }
-    SECTION("refused by the dispatch chokepoint") {
+    // The fake arming check answers permitted, so the refusal is not confirmed.
+    SECTION("refused by the dispatch chokepoint, unconfirmed by the arming check") {
         fx.on_dispatch = [](const Sent&) {
             ConfinedDispatchOutcome outcome;
             outcome.denied = yuzu::server::detail::DispatchDenial{
@@ -3384,4 +3617,364 @@ TEST_CASE("FileSearchJobRunner: a job under an approval with no cover dependency
     CHECK(fx.sent.empty());
     CHECK(fx.job(job, "carol").status == "running");
     CHECK(fx.count_state(job, "pending") == 2);
+}
+
+// ---- results: the one reader of job_match ----
+
+namespace {
+
+using ResultsEntry = FileSearchJobStore::ResultsEntry;
+
+/// `n` distinct rows of `size` bytes: an index and then 0x01 bytes, each six bytes on the wire.
+std::vector<std::string> control_rows(int n, std::size_t size) {
+    std::vector<std::string> out;
+    for (int i = 0; i < n; ++i) {
+        std::string row = "m" + std::to_string(i) + "|";
+        row.append(size - row.size(), '\x01');
+        out.push_back(std::move(row));
+    }
+    return out;
+}
+
+/// The device answered `done` with `rows` as its stored matches.
+void store_rows(RunnerPg& fx, const std::string& job, const std::string& agent,
+                const std::vector<std::string>& rows) {
+    const FileSearchJobStore::Fence fence{yuzu::server::kServerBackgroundLeaderLock, fx.epoch};
+    const auto claimed = fx.store->claim_for_dispatch(job, agent, 0, "x-" + agent, 1500, fence);
+    REQUIRE((claimed.has_value() && claimed->has_value()));
+    REQUIRE(fx.store
+                ->record_answer(job, agent, "x-" + agent, {"done", "", 0, 0, "complete", "", 0}, rows,
+                                1600)
+                .applied);
+}
+
+FileSearchJobRunner::Origin no_origin() { return {}; }
+
+std::expected<FileSearchJobStore::ResultsPage, std::string>
+read_results(FileSearchJobRunner& runner, const std::string& job, const std::string& actor,
+             const ForensicsVisibility& reader, int limit = 200,
+             std::optional<FileSearchJobStore::ResultsCursor> after = std::nullopt,
+             std::size_t page_bytes = fsj::kResultsPageBytes) {
+    return runner.results(job, actor, reader,
+                          {.after = std::move(after), .limit = limit, .page_bytes = page_bytes},
+                          ForensicsSurface::kRest, no_origin());
+}
+
+/// An entry of one device with one row, texts of the given kind.
+ResultsEntry entry_of(std::string agent, std::string row, std::string reason, int seq = 0) {
+    ResultsEntry e;
+    e.agent_id = std::move(agent);
+    e.state = "pending";
+    e.reason = std::move(reason);
+    e.seq = seq;
+    e.row = std::move(row);
+    return e;
+}
+
+} // namespace
+
+TEST_CASE("FileSearchJobRunner results: no audit sink answers unavailable before anything is asked",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(2));
+    fx.wire_audit = false;
+    auto unwired = fx.make_runner();
+    fx.admin_asked.clear();
+    const auto page = read_results(unwired, job, "alice", granted());
+    REQUIRE_FALSE(page.has_value());
+    CHECK(page.error() == "unavailable");
+    CHECK(fx.admin_asked.empty());
+}
+
+TEST_CASE("FileSearchJobRunner results: the Forensics answer is judged first, and asks nothing after a refusal",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(2));
+    fx.audit_log.rows.clear();
+    fx.admin_asked.clear();
+
+    SECTION("an unknown answer is unavailable, with one failure row") {
+        const auto page = read_results(runner, job, "alice", unknown());
+        REQUIRE_FALSE(page.has_value());
+        CHECK(page.error() == "unavailable");
+        const auto rows = fx.audit_log.of("file_search_job.results");
+        REQUIRE(fx.audit_log.rows.size() == 1);
+        REQUIRE(rows.size() == 1);
+        CHECK(rows.front().result == "failure");
+        CHECK(rows.front().principal == "alice");
+        CHECK(rows.front().target_type == "FileSearchJob");
+        CHECK(rows.front().target_id == job);
+    }
+    SECTION("a denied answer is forensics_read_required, with one denied row, for any job id") {
+        for (const std::string& id : {job, std::string("no-such-job")}) {
+            fx.audit_log.rows.clear();
+            const auto page = read_results(runner, id, "alice", denied());
+            REQUIRE_FALSE(page.has_value());
+            CHECK(page.error() == "forensics_read_required");
+            REQUIRE(fx.audit_log.rows.size() == 1);
+            CHECK(fx.audit_log.rows.front().action == "file_search_job.results");
+            CHECK(fx.audit_log.rows.front().result == "denied");
+            CHECK(fx.audit_log.rows.front().detail == "reason=forensics_read_required");
+        }
+    }
+    CHECK(fx.admin_asked.empty()); // no lookup was made
+}
+
+TEST_CASE("FileSearchJobRunner results: not yours and not found answer alike, and only a refusal is evidenced",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(2), "alice");
+    fx.admin.insert_or_assign("mallory", not_admin());
+    fx.audit_log.rows.clear();
+
+    SECTION("a job of another creator, asked by a caller who is not an administrator") {
+        const auto page = read_results(runner, job, "mallory", granted());
+        REQUIRE_FALSE(page.has_value());
+        CHECK(page.error() == "not_found");
+    }
+    SECTION("an unknown id, asked by a caller who is not an administrator") {
+        const auto page = read_results(runner, "no-such-job", "mallory", granted());
+        REQUIRE_FALSE(page.has_value());
+        CHECK(page.error() == "not_found");
+    }
+    const auto rows = fx.audit_log.of("file_search_job.results");
+    REQUIRE(fx.audit_log.rows.size() == 1);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows.front().result == "denied");
+    CHECK(rows.front().principal == "mallory");
+    CHECK(rows.front().detail == "reason=not_administrator");
+}
+
+TEST_CASE("FileSearchJobRunner results: an administrator's unknown id is not_found with no row; a lookup "
+          "that cannot answer is unavailable with a failure row",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(2), "alice");
+    fx.audit_log.rows.clear();
+
+    const auto absent = read_results(runner, "no-such-job", "bob", granted());
+    REQUIRE_FALSE(absent.has_value());
+    CHECK(absent.error() == "not_found");
+    CHECK(fx.audit_log.rows.empty());
+
+    fx.admin.insert_or_assign("mallory", admin_unavailable());
+    const auto unavailable = read_results(runner, job, "mallory", granted());
+    REQUIRE_FALSE(unavailable.has_value());
+    CHECK(unavailable.error() == "unavailable");
+    REQUIRE(fx.audit_log.rows.size() == 1);
+    CHECK(fx.audit_log.rows.front().result == "failure");
+}
+
+TEST_CASE("FileSearchJobRunner results: a store read that cannot answer is unavailable, never an empty page",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(2));
+    fx.exec("ALTER TABLE file_search_job_store.job_match RENAME TO job_match_moved");
+    fx.audit_log.rows.clear();
+    const auto page = read_results(runner, job, "alice", granted());
+    REQUIRE_FALSE(page.has_value());
+    CHECK(page.error() == "unavailable");
+    REQUIRE(fx.audit_log.rows.size() == 1);
+    CHECK(fx.audit_log.rows.front().action == "file_search_job.results");
+    CHECK(fx.audit_log.rows.front().result == "failure");
+    CHECK(fx.audit_log.of("response.forensics.read").empty());
+}
+
+TEST_CASE("FileSearchJobRunner results: a served page writes one read row, a page with no row included",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto ids = agents(3);
+    const auto job = fx.create(runner, ids, "alice");
+    store_rows(fx, job, ids[0], {"match|/srv/a.log|file", "match|/srv/b.log|file"});
+    fx.audit_log.rows.clear();
+
+    SECTION("a creator reads a page with rows") {
+        const auto page = read_results(runner, job, "alice", granted());
+        REQUIRE(page.has_value());
+        CHECK(page->entries.size() == 4); // two rows, two devices with none
+        CHECK_FALSE(page->more);
+        REQUIRE(fx.audit_log.rows.size() == 1);
+        const auto& row = fx.audit_log.rows.front();
+        CHECK(row.action == "response.forensics.read");
+        CHECK(row.result == "success");
+        CHECK(row.principal == "alice");
+        CHECK(row.target_type == "FileSearchJob");
+        CHECK(row.target_id == job);
+        CHECK(row.detail == "forensics_rows=2 plugins=file_search surface=rest devices=3");
+    }
+    SECTION("an administrator reads another creator's job") {
+        const auto page = read_results(runner, job, "bob", granted());
+        REQUIRE(page.has_value());
+        CHECK(page->entries.size() == 4);
+        CHECK(fx.audit_log.rows.front().principal == "bob");
+    }
+    SECTION("a page of devices with no row still writes its row") {
+        const auto none = fx.create(runner, agents(2, "b-"), "alice");
+        fx.audit_log.rows.clear();
+        const auto page = read_results(runner, none, "alice", granted());
+        REQUIRE(page.has_value());
+        CHECK(page->entries.size() == 2);
+        REQUIRE(fx.audit_log.rows.size() == 1);
+        CHECK(fx.audit_log.rows.front().detail ==
+              "forensics_rows=0 plugins=file_search surface=rest devices=2");
+    }
+}
+
+TEST_CASE("FileSearchJobRunner results: a row that does not persist drops the page",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto ids = agents(1);
+    const auto job = fx.create(runner, ids, "alice");
+    store_rows(fx, job, ids[0], {"match|/srv/a.log|file"});
+    fx.audit_log.ok = false;
+    const auto page = read_results(runner, job, "alice", granted());
+    REQUIRE_FALSE(page.has_value());
+    CHECK(page.error() == "audit_unavailable");
+}
+
+TEST_CASE("FileSearchJobRunner results: a page is cut so the whole body stays inside 4 MiB, and the next "
+          "request resumes after the last row served",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto ids = agents(2);
+    const auto job = fx.create(runner, ids, "alice");
+    const auto rows = control_rows(11, 190'000);
+    store_rows(fx, job, ids[0], rows);
+    store_rows(fx, job, ids[1], rows);
+    fx.audit_log.rows.clear();
+
+    const auto first = read_results(runner, job, "alice", granted(), 1000);
+    REQUIRE(first.has_value());
+    CHECK(first->entries.size() == 3); // the store's 22 rows are 1.1 MB each on the wire
+    CHECK(first->more);
+    REQUIRE(fx.audit_log.rows.size() == 1);
+    CHECK(fx.audit_log.rows.front().detail ==
+          "forensics_rows=3 plugins=file_search surface=rest devices=1");
+
+    const auto& last = first->entries.back();
+    const auto next =
+        read_results(runner, job, "alice", granted(), 1000,
+                     FileSearchJobStore::ResultsCursor{last.agent_id, last.seq});
+    REQUIRE(next.has_value());
+    REQUIRE_FALSE(next->entries.empty());
+    CHECK(next->entries.front().agent_id == ids[0]);
+    CHECK(next->entries.front().seq == 3);
+}
+
+TEST_CASE("FileSearchJobRunner results: the first entry is served whole, even at the largest row",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto ids = agents(1);
+    const auto job = fx.create(runner, ids, "alice");
+    store_rows(fx, job, ids[0], control_rows(1, fsj::kMaxMatchRowBytes));
+    const auto page = read_results(runner, job, "alice", granted());
+    REQUIRE(page.has_value());
+    CHECK(page->entries.size() == 1);
+    CHECK_FALSE(page->more);
+}
+
+TEST_CASE("FileSearchJobRunner results: a smaller page budget cuts the page and the default does not",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto ids = agents(1);
+    const auto job = fx.create(runner, ids, "alice");
+    store_rows(fx, job, ids[0], control_rows(6, 100'000)); // about 600,000 bytes each on the wire
+
+    const auto whole = read_results(runner, job, "alice", granted());
+    REQUIRE(whole.has_value());
+    CHECK(whole->entries.size() == 6);
+    CHECK_FALSE(whole->more);
+
+    const auto cut = read_results(runner, job, "alice", granted(), 1000, std::nullopt,
+                                  fsj::kMcpResultsPageBytes);
+    REQUIRE(cut.has_value());
+    CHECK(cut->entries.size() == 1);
+    CHECK(cut->more);
+}
+
+TEST_CASE("FileSearchJobRunner results: the largest row is served alone under the MCP budget and the "
+          "next read goes on",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto ids = agents(1);
+    const auto job = fx.create(runner, ids, "alice");
+    auto rows = control_rows(1, fsj::kMaxMatchRowBytes); // about 1.13 MiB on the wire: over budget
+    rows.push_back("second");
+    store_rows(fx, job, ids[0], rows);
+
+    const auto first = read_results(runner, job, "alice", granted(), 1000, std::nullopt,
+                                    fsj::kMcpResultsPageBytes);
+    REQUIRE(first.has_value());
+    REQUIRE(first->entries.size() == 1);
+    CHECK(first->entries.front().row == rows.front());
+    CHECK(first->more);
+
+    const auto next = read_results(
+        runner, job, "alice", granted(), 1000,
+        FileSearchJobStore::ResultsCursor{first->entries.front().agent_id, first->entries.front().seq},
+        fsj::kMcpResultsPageBytes);
+    REQUIRE(next.has_value());
+    REQUIRE(next->entries.size() == 1);
+    CHECK(next->entries.front().row == "second");
+    CHECK_FALSE(next->more);
+}
+
+TEST_CASE("FileSearchJobRunner results: a job id of 300 bytes is cut to 256 and neutralised in a refusal row",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    fx.admin.insert_or_assign("mallory", not_admin());
+    const std::string long_id(300, 'x');
+    const auto page = read_results(runner, long_id, "mallory", granted());
+    REQUIRE_FALSE(page.has_value());
+    const auto rows = fx.audit_log.of("file_search_job.results");
+    REQUIRE(rows.size() == 1);
+    CHECK(rows.front().target_id == std::string(256, 'x'));
+}
+
+TEST_CASE("results_fit keeps the first entry, counts a device's verdict once, and measures what the body holds",
+          "[file_search_job]") {
+    const std::string job_id = "j1";
+    CHECK(yuzu::server::results_fit({}, job_id) == 0);
+
+    SECTION("the first entry is kept whole, whatever it weighs") {
+        const std::vector<ResultsEntry> one{
+            entry_of("a", std::string(fsj::kMaxMatchRowBytes, '\x01'), "")};
+        CHECK(yuzu::server::results_fit(one, job_id) == 1);
+    }
+    SECTION("a smaller budget keeps fewer entries, and always the first") {
+        std::vector<ResultsEntry> many;
+        for (int i = 0; i < 4; ++i)
+            many.push_back(entry_of("a", std::string(190'000, '\x01'), "", i));
+        CHECK(yuzu::server::results_fit(many, job_id, fsj::kMcpResultsPageBytes) == 1);
+    }
+    SECTION("one device's rows share one verdict: 22 rows of 190,000 control bytes keep 3") {
+        std::vector<ResultsEntry> many;
+        for (int i = 0; i < 22; ++i)
+            many.push_back(entry_of("a", std::string(190'000, '\x01'), "", i));
+        CHECK(yuzu::server::results_fit(many, job_id) == 3);
+    }
+    SECTION("verdict text is counted: four rows that fit alone stop at three with long verdicts") {
+        const auto four = [&](const std::string& agent_pad, const std::string& reason) {
+            std::vector<ResultsEntry> out;
+            for (int i = 0; i < 4; ++i)
+                out.push_back(entry_of(agent_pad + std::to_string(i),
+                                       std::string(174'500, '\x01'), reason));
+            return out;
+        };
+        CHECK(yuzu::server::results_fit(four("a", ""), job_id) == 4);
+        CHECK(yuzu::server::results_fit(four(std::string(250, '\x01'), std::string(256, '\x01')),
+                                        job_id) == 3);
+    }
 }

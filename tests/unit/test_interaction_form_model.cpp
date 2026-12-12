@@ -436,6 +436,31 @@ TEST_CASE("call_outcome: an ending that is not an answer is a typed status", "[i
     }
 }
 
+TEST_CASE("call_outcome: an unavailable ending with a cause reports that cause as provenance",
+          "[interaction][form]") {
+    FormAnswers answers;
+    answers.end = FormEnd::unavailable;
+    answers.unavailable_cause = "interaction:zenity_not_installed";
+    for (const auto& spec : {survey_of(1), message_of(FormButtons::ok)}) {
+        const auto out = call_outcome(spec, answers);
+        CHECK(out.rows == std::vector<std::string>{"status|unavailable|dialog could not be shown"});
+        CHECK(out.rc == 1);
+        CHECK(out.status == YUZU_RESULT_STATUS_UNAVAILABLE);
+        CHECK(out.provenance == "interaction:zenity_not_installed");
+    }
+}
+
+TEST_CASE("call_outcome: an unavailable ending with no cause keeps interaction:window_create_failed",
+          "[interaction][form]") {
+    FormAnswers answers;
+    answers.end = FormEnd::unavailable;
+    CHECK(call_outcome(survey_of(1), answers).provenance == "interaction:window_create_failed");
+    // A cause on any other ending changes nothing.
+    answers.end = FormEnd::timed_out;
+    answers.unavailable_cause = "interaction:no_display";
+    CHECK(call_outcome(survey_of(1), answers).provenance == "interaction:dialog_deadline");
+}
+
 TEST_CASE("collect_code: only a decision is final", "[interaction][form]") {
     CHECK(collect_code(FormEnd::submitted) == YUZU_COLLECT_DONE);
     CHECK(collect_code(FormEnd::dismissed) == YUZU_COLLECT_DECLINED);

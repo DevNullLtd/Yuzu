@@ -204,6 +204,19 @@ TEST_CASE("cert_object: object_id is the SHA-256 of the exact bytes", "[cert_obj
     CHECK(cert::object_id(bytes_of(der)) == "e360f747b21dedac7edda67c66106dfd4d4a049a4e1bc2361f8ca32080ce3214");
 }
 
+TEST_CASE("cert_object: the JWK kind is named and read back by name", "[cert_object]") {
+    CHECK(cert::kKindNames.size() == 12);
+    CHECK(cert::kind_name(cert::Kind::x509) == "x509");
+    CHECK(cert::kind_name(cert::Kind::openpgp) == "openpgp");
+    CHECK(cert::kind_name(cert::Kind::jwk) == "jwk");
+    CHECK(static_cast<int>(cert::Kind::jwk) == 11); // the last kind: its name is the form it travels in
+    CHECK(cert::kind_from_name("jwk") == cert::Kind::jwk);
+    CHECK_FALSE(cert::kind_from_name("JWK").has_value());
+    // a JWK object is named like every other: the SHA-256 of its exact (canonical) bytes
+    const std::string canonical = "{\"e\":\"AQAB\",\"kty\":\"RSA\",\"n\":\"sA\"}";
+    CHECK(cert::object_id(bytes_of(canonical)) == "0a002b31593bbd826ef24dc610132427882c4a13bda46101ee00d7975f2d3842");
+}
+
 TEST_CASE("cert_object: der_object_length frames one definite-length SEQUENCE", "[cert_object]") {
     const std::string der = raw_of(corpus::kRsaCaHex);
     CHECK(cert::der_object_length(bytes_of(der)) == std::optional<std::size_t>{der.size()});
@@ -306,8 +319,8 @@ TEST_CASE("cert_object: occ_id length-prefixes every field, so a byte moved betw
     CHECK(cert::occ_id(id, pinned) == yuzu::shared::sha256_hex(expected_input).substr(0, 32));
 }
 
-TEST_CASE("cert_object: the eleven kinds are named in enum order and read back by name", "[cert_object]") {
-    constexpr std::array<std::pair<cert::Kind, std::string_view>, 11> kKinds = {{
+TEST_CASE("cert_object: the twelve kinds are named in enum order and read back by name", "[cert_object]") {
+    constexpr std::array<std::pair<cert::Kind, std::string_view>, 12> kKinds = {{
         {cert::Kind::x509, "x509"},
         {cert::Kind::ssh_cert, "ssh_cert"},
         {cert::Kind::ssh_key, "ssh_key"},
@@ -319,6 +332,7 @@ TEST_CASE("cert_object: the eleven kinds are named in enum order and read back b
         {cert::Kind::ocsp_response, "ocsp_response"},
         {cert::Kind::timestamp_token, "timestamp_token"},
         {cert::Kind::cvc, "cvc"},
+        {cert::Kind::jwk, "jwk"},
     }};
     REQUIRE(cert::kKindNames.size() == kKinds.size());
     for (std::size_t i = 0; i < kKinds.size(); ++i) {

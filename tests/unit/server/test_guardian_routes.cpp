@@ -447,6 +447,35 @@ TEST_CASE("deploy_baseline marks deployed, writes the snapshot, and pushes fleet
     CHECK(h.audit_count("guaranteed_state.baseline.deploy", "success") == 1);
 }
 
+TEST_CASE("baseline deploy and delete refusals mark a lost audit row with Sec-Audit-Failed",
+          "[pg][guardian_routes][baseline][deploy][delete][audit]") {
+    Harness h;
+    h.audit_ok = false;
+
+    // An absent baseline is refused (a `denied` row); a lost row sets the header and leaves the
+    // refusal body as it was.
+    auto d = h.sink.dispatch("POST", "/fragments/guardian/baseline/nope/deploy", "",
+                             "application/x-www-form-urlencoded");
+    REQUIRE(d != nullptr);
+    CHECK(d->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(d->body.find("Baseline not found") != std::string::npos);
+
+    auto x = h.sink.dispatch("POST", "/fragments/guardian/baseline/nope/delete", "",
+                             "application/x-www-form-urlencoded");
+    REQUIRE(x != nullptr);
+    CHECK(x->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(x->body.find("Baseline not found") != std::string::npos);
+    CHECK(h.audit_attempts == 2);
+
+    // Control: with the sink working, the same refusals carry no header.
+    h.audit_ok = true;
+    auto ok = h.sink.dispatch("POST", "/fragments/guardian/baseline/nope/deploy", "",
+                              "application/x-www-form-urlencoded");
+    REQUIRE(ok != nullptr);
+    CHECK(ok->get_header_value("Sec-Audit-Failed").empty());
+    CHECK(h.audit_count("guaranteed_state.baseline.deploy", "denied") == 1);
+}
+
 TEST_CASE("deploy_baseline is gated on GuaranteedState:Push (no push when denied)",
           "[pg][guardian_routes][baseline][deploy][rbac]") {
     Harness h;
@@ -2220,7 +2249,10 @@ TEST_CASE("guard page shell: dialog module loads first and the delete copy is th
     CHECK(dlg < ctl);
     CHECK(html.find("Deletes the Guard and its live compliance state; agents already enforcing it keep enforcing until the next push (#4304).") !=
           std::string::npos);
-    CHECK(html.find("Last write wins") != std::string::npos);
+    // The dialog carries no row token, so it must NOT claim a concurrent-edit check (#8952 D-up-1:
+    // only the REST and MCP twins compare against the row they read).
+    CHECK(html.find("does not check for a concurrent edit") != std::string::npos);
+    CHECK(html.find("Last write wins") == std::string::npos);
     CHECK(html.find("(read-only)") != std::string::npos);
 }
 
@@ -2593,6 +2625,81 @@ TEST_CASE("a decommissioned device leaves the Guardian overview, the guard views
         REQUIRE(left.has_value());
         CHECK(left->empty());
     }
+}
+
+TEST_CASE("dashboard guard create refuses a name over 256 bytes and stores nothing",
+          "[pg][guardian_routes][guard][create][sg5]") {
+    Harness h;
+    const std::string huge(257, 'n');
+    auto res = h.sink.dispatch("POST", "/fragments/guardian/guards?name=" + huge, /*body=*/"",
+                               "application/x-www-form-urlencoded");
+    REQUIRE(res != nullptr);
+    CHECK(res->body.find("name must be at most 256 bytes") != std::string::npos);
+    auto rules = h.store->list_rules();
+    REQUIRE(rules.has_value());
+    CHECK(rules->empty());
+}
+
+TEST_CASE("dashboard guard create and edit accept a name of exactly 256 bytes",
+          "[pg][guardian_routes][guard][create][update][sg5]") {
+    Harness h;
+    const std::string exact(256, 'n');
+    // A file-exists trigger needs only its two required params, so the create reaches the store.
+    auto created = h.sink.dispatch("POST",
+                                   "/fragments/guardian/guards?name=" + exact +
+                                       "&trigger_type=file-exists&file-exists__path=/etc/x"
+                                       "&file-exists__expected=present",
+                                   /*body=*/"", "application/x-www-form-urlencoded");
+    REQUIRE(created != nullptr);
+    CHECK(created->body.find("name must be at most 256 bytes") == std::string::npos);
+    auto rules = h.store->list_rules();
+    REQUIRE(rules.has_value());
+    REQUIRE(rules->size() == 1);
+    CHECK((*rules)[0].name == exact);
+
+    h.seed_guard("edit-me", "short");
+    const std::string exact_edit(256, 'e');
+    auto edited = h.sink.dispatch(
+        "POST", "/fragments/guardian/guard/edit-me/update?name=" + exact_edit + "&severity=low", "",
+        "application/x-www-form-urlencoded");
+    REQUIRE(edited != nullptr);
+    CHECK(edited->status == 200);
+    auto row = h.store->get_rule("edit-me");
+    REQUIRE(row.has_value());
+    REQUIRE(row->has_value());
+    CHECK((*row)->name == exact_edit);
+}
+
+TEST_CASE("dashboard guard edit: an over-long stored name stays editable, a new over-long name is refused",
+          "[pg][guardian_routes][guard][update][sg5]") {
+    Harness h;
+    const std::string stored_name(300, 's'); // stored before the 256-byte bound existed
+    h.seed_guard("long-name", stored_name);
+
+    // The edit dialog posts the unchanged name with every save.
+    auto keep = h.sink.dispatch(
+        "POST", "/fragments/guardian/guard/long-name/update?name=" + stored_name + "&severity=low", "",
+        "application/x-www-form-urlencoded");
+    REQUIRE(keep != nullptr);
+    CHECK(keep->status == 200);
+    auto row = h.store->get_rule("long-name");
+    REQUIRE(row.has_value());
+    REQUIRE(row->has_value());
+    CHECK((*row)->severity == "low");
+
+    // A different over-long name is refused and nothing changes.
+    auto bad = h.sink.dispatch("POST",
+                               "/fragments/guardian/guard/long-name/update?name=" + std::string(300, 'x') +
+                                   "&severity=high",
+                               "", "application/x-www-form-urlencoded");
+    REQUIRE(bad != nullptr);
+    CHECK(bad->status == 400);
+    CHECK(bad->body.find("name must be at most 256 bytes") != std::string::npos);
+    auto after = h.store->get_rule("long-name");
+    REQUIRE(after.has_value());
+    REQUIRE(after->has_value());
+    CHECK((*after)->severity == "low");
+    CHECK((*after)->name == stored_name);
 }
 
 // ── Baseline dashboard fragments: pins of the CURRENT rendering over the shared read model ─────

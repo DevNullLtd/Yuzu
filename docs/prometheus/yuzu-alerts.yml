@@ -710,10 +710,11 @@ groups:
             file again fails.
 
       # #4632: a request the gateway could not encode never leaves it, so the
-      # server never sees it and the circuit breaker is not touched (request
-      # faults do not count against the breaker). The consequence is that a
+      # server never sees it and no upstream endpoint's circuit breaker is
+      # touched (request faults do not count against a breaker). The
+      # consequence is that a
       # SYSTEMATIC local encode failure (every Register answered INTERNAL)
-      # leaves the breaker closed and /readyz ready, and this counter is the
+      # leaves every breaker closed and /readyz ready, and this counter is the
       # signal for it. The series is pre-seeded at 0 for the RPC names that can
       # fail to encode locally (register, inventory, notify_stream, guardian;
       # yuzu_gw_telemetry:declare_metrics/0), so the first increase is visible.
@@ -747,7 +748,7 @@ groups:
             The gateway refused to send about 10 or more requests in 10 minutes
             because it could not encode them here (a field that is not UTF-8,
             or a request over the 4 MiB server limit). Such a failure leaves
-            the circuit breaker closed and /readyz ready, so this alert is the
+            every endpoint's circuit breaker closed and /readyz ready, so this alert is the
             signal for a systematic local encode fault (every Register of one
             kind answered INTERNAL). A lone failure is most likely a single
             rejected request and does not reach this alert, which needs about
@@ -1210,7 +1211,8 @@ groups:
             restart); any op="announce_connected" refusal is NOT the
             artifact; and (b) they all occur within that start's window: one
             or two agent heartbeat cycles (30 s by default, --heartbeat
-            changes it), plus the breaker backoff if it opened (up to 30 s on
+            changes it), plus the breaker backoff if the server's endpoint
+            breaker opened (up to 30 s on
             a gateway that includes #5695, cap
             circuit_breaker_max_reset_timeout_ms; 300 s on an older gateway),
             plus the replay (up to 1 s start jitter, then up to 24 at once on
@@ -1554,7 +1556,7 @@ groups:
             observed fix), and restart the gateway node only if many agents behind
             one node are affected and the checks still fail. This alert stays
             active for about 11 minutes after the last refusal (a 10 minute
-            window, so the gateway's circuit breaker, which can leave up to 300
+            window, so an upstream endpoint's circuit breaker, which can leave up to 300
             seconds between two calls it makes, cannot blank it): check that the
             counter is flat rather than waiting for it to clear. See
             docs/user-manual/server-admin.md "Gateway upstream peer authorization".
@@ -1572,8 +1574,9 @@ groups:
         # warning although the same cause can be a total outage of that gateway
         # (no call to the server completes).
         #
-        # The window is [10m], not [5m]: once the gateway's upstream circuit
-        # breaker opens, calls stop reaching the client and the failure is
+        # The window is [10m], not [5m]: once the breaker of every upstream
+        # endpoint the TLS failure affects opens, calls stop reaching the client
+        # and the failure is
         # counted only at the half-open probe, whose spacing doubles up to the
         # cap circuit_breaker_max_reset_timeout_ms (30 s by default since #5695;
         # an operator can raise it to 300 s or more). A 5 m window can then hold no
@@ -1602,32 +1605,37 @@ groups:
             the gateway log line "TLS handshake failure" for the underlying
             term, and "Gateway Disconnections" in
             docs/operations/troubleshooting.md. This alert stays active for about
-            11 minutes after the last failure (a 10 minute window: the gateway's
-            circuit breaker can leave up to its maximum backoff, 30 seconds by
+            11 minutes after the last failure (a 10 minute window: an upstream
+            endpoint's circuit breaker can leave up to its maximum backoff, 30 seconds by
             default, between two failures it counts): check that the counter is
             flat rather than waiting for it to clear.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/server-admin.md#gateway-upstream-peer-authorization"
 
       - alert: YuzuGatewayUpstreamCircuitOpened
-        # yuzu_gw_upstream_circuit_transitions_total{state} counts the gateway's
-        # upstream circuit breaker transitions (yuzu_gw_upstream.erl: state is
-        # open, half_open or closed). `open` is the configured number (default
-        # 5) of consecutive failed upstream calls, or a failed half-open probe
-        # reopening it with a doubled timeout, up to
-        # circuit_breaker_max_reset_timeout_ms (30 s by default, #5695: it was
-        # 300 s, which left a recovered server unused for up to 5 minutes).
-        # While it is not closed /readyz answers 503 and upstream calls are
-        # refused, so this is the gateway-wide "cannot reach a working server"
-        # signal whatever the cause.
+        # yuzu_gw_upstream_circuit_transitions_total{endpoint,state} counts the
+        # transitions of ONE upstream endpoint's circuit breaker (#5648;
+        # yuzu_gw_upstream.erl: state is open, half_open or closed, endpoint is the
+        # host:port of the gateway's own upstream_client configuration). A gateway
+        # that dials two server replicas has two breakers, so a hung replica opens
+        # its own and the other keeps serving: this alert names the endpoint that
+        # cannot be reached and says nothing about the gateway as a whole (that is
+        # YuzuGatewayNoUsableUpstream, below, which pages). `open` is the
+        # configured number (default 5) of consecutive failed upstream calls
+        # charged to that endpoint, or a failed half-open probe reopening it with a
+        # doubled timeout, up to circuit_breaker_max_reset_timeout_ms (30 s by
+        # default, #5695: it was 300 s, which left a recovered server unused for up
+        # to 5 minutes). With ONE endpoint the endpoint is the whole upstream, the
+        # gateway answers /readyz 503 while it is open, and this rule fires on the
+        # same conditions it always did.
         #
         # It fires only when someone has to act (owner policy):
-        #   1. the breaker opened and has NOT closed since: an open in the last
-        #      5 minutes and no close in the last 5 minutes, held for 3 minutes.
-        #      A server that comes back within 3 minutes closes the breaker and
-        #      the alert never fires (a deploy, a restart, a blip). While the
-        #      server stays down the breaker reopens at least every 30 s plus
-        #      the probe's time (the default cap), so the 5-minute window keeps
-        #      seeing opens; an operator who raises the cap above about 4
+        #   1. the endpoint's breaker opened and has NOT closed since: an open in
+        #      the last 5 minutes and no close in the last 5 minutes, held for 3
+        #      minutes. A server that comes back within 3 minutes closes the
+        #      breaker and the alert never fires (a deploy, a restart, a blip).
+        #      While the server stays down the breaker reopens at least every 30 s
+        #      plus the probe's time (the default cap), so the 5-minute window
+        #      keeps seeing opens; an operator who raises the cap above about 4
         #      minutes must widen both windows with it.
         #   2. OR it is flapping: three or more closes in 15 minutes, i.e. the
         #      breaker opened and recovered again and again. Clause 1 alone would
@@ -1637,43 +1645,110 @@ groups:
         # clause 1 sees.
         #
         # Pre-seeded: yuzu_gw_telemetry.erl creates the closed, open and
-        # half_open series at 0 when the gateway starts, so the FIRST open of a
-        # gateway process is a 0 -> 1 step that increase() sees.
-        # Known gap: a half_open breaker that nothing probes (an idle gateway: no
-        # registration, no held notification) makes no transition, so clause 1
-        # clears 5 minutes after the last open while the breaker is still not
-        # closed; /readyz still answers 503 there.
+        # half_open series of EVERY configured endpoint at 0 when the gateway
+        # starts, so the FIRST open of an endpoint is a 0 -> 1 step that
+        # increase() sees (an unseeded first open is invisible to it).
+        # Known gap, only with upstream_idle_probe=false (otherwise the gateway probes a
+        # half_open endpoint with an empty BatchHeartbeat when no call does, and an
+        # unanswered probe reopens it): a half_open breaker that nothing decides makes no
+        # transition, so clause 1 clears 5 minutes after the last open while the
+        # breaker is still not closed; yuzu_gw_upstream_endpoint_state still reads 2.
         # INITIAL thresholds, to be tuned on a real deployment.
         expr: |
           (
-            sum by (instance) (increase(yuzu_gw_upstream_circuit_transitions_total{state="open"}[5m])) > 0
-            unless on (instance)
-            sum by (instance) (increase(yuzu_gw_upstream_circuit_transitions_total{state="closed"}[5m])) > 0
+            sum by (instance, endpoint) (increase(yuzu_gw_upstream_circuit_transitions_total{state="open"}[5m])) > 0
+            unless on (instance, endpoint)
+            sum by (instance, endpoint) (increase(yuzu_gw_upstream_circuit_transitions_total{state="closed"}[5m])) > 0
           )
-          or on (instance)
+          or on (instance, endpoint)
           (
-            sum by (instance) (increase(yuzu_gw_upstream_circuit_transitions_total{state="closed"}[15m])) >= 3
+            sum by (instance, endpoint) (increase(yuzu_gw_upstream_circuit_transitions_total{state="closed"}[15m])) >= 3
           )
         for: 3m
         labels:
           severity: warning
         annotations:
-          summary: "Gateway {{ $labels.instance }} cannot reach a working server"
+          summary: "Gateway {{ $labels.instance }} cannot reach upstream endpoint {{ $labels.endpoint }}"
           description: >-
-            The upstream circuit breaker on {{ $labels.instance }} opened and has
-            not closed for 3 minutes, or it has opened and closed again at least
-            three times in 15 minutes. While it is open the gateway reports not
-            ready, refuses registrations (agents retry on another gateway) and
-            holds stream-status notices. FIRST: is the server up? If it is down,
-            its own alerts cover it. If it is up, read
+            The circuit breaker of upstream endpoint {{ $labels.endpoint }} on
+            {{ $labels.instance }} opened and has not closed for 3 minutes, or it
+            has opened and closed again at least three times in 15 minutes. While
+            it is open the gateway sends nothing to that endpoint; with another
+            endpoint usable it keeps serving and stays ready, so this is a
+            degraded pair, not an outage (YuzuGatewayNoUsableUpstream is the
+            outage). With a single endpoint the gateway reports not ready,
+            refuses registrations (agents retry on another gateway) and holds
+            stream-status notices. FIRST: is that server up? If it is down, its
+            own alerts cover it. A server that is up but hung (a frozen process, a
+            stuck database) shows as yuzu_gw_upstream_rpc_errors_total rising with
+            code="timeout" while yuzu_gw_upstream_endpoint_connection_up for it
+            is 1. A half-open endpoint is probed by the gateway (an empty BatchHeartbeat whenever
+            no probe of that endpoint is out), so it closes within about one probe after the server
+            answers; one that stays at 2 with connection_up 1 is not being probed (upstream_idle_probe=false). A dead endpoint beside a healthy one is never
+            charged, so its breaker stays closed and only connection_up 0 shows it. For
+            a server that is reachable but failing, read
             yuzu_gw_upstream_rpc_errors_total by code (16 = the server refuses
-            this gateway's certificate, 14 = unavailable, 4 = deadline) and
+            this gateway's certificate, 14 = unavailable, 4 = the server answered
+            deadline exceeded; a client timeout is code="timeout" above) and
             yuzu_gw_upstream_tls_handshake_failures_total by kind, and on the
             server yuzu_server_gateway_peer_denied_total by reason, to tell a
             network or certificate problem from a server that is up but failing;
-            see "Gateway Disconnections" in docs/operations/troubleshooting.md.
+            see "Gateway Disconnections" in docs/operations/troubleshooting.md and
+            "Per-endpoint circuit breakers" in docs/user-manual/gateway.md.
             The alert clears as soon as the breaker closes and stays quiet for 5
             minutes (15 minutes for the flapping case).
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/gateway.md"
+
+      - alert: YuzuGatewayNoUsableUpstream
+        # No upstream endpoint of this gateway is BOTH closed AND connected: every
+        # endpoint's breaker is open or half_open, or the closed ones have no
+        # connection up (#5648). Built from yuzu_gw_upstream_endpoint_state (0 =
+        # closed, set on every transition) and yuzu_gw_upstream_endpoint_connection_up
+        # (sampled every telemetry_gauge_interval_ms, 10 s by default). It is NOT built
+        # from yuzu_gw_upstream_usable_endpoints, deliberately: that gauge is what
+        # /readyz calls usable, which counts a half_open endpoint (it is about to be
+        # probed), so a hung pair cycling open (10-30 s) and half_open (one RPC timeout)
+        # reads 1 for part of every cycle and would reset this rule's 3-minute hold
+        # for ever; and, with upstream_idle_probe=false, a half_open endpoint nothing probes
+        # stays half_open and reads usable for ever. Here a half_open endpoint is not
+        # closed, so those cases fire. The converse is accepted: /readyz can answer
+        # 200 (a half_open endpoint, about to be probed) while this fires, and a
+        # half_open endpoint beside a closed one never fires it.
+        #
+        # With ONE endpoint it fires on the same outage as YuzuGatewayUpstreamCircuitOpened;
+        # route it with an Alertmanager inhibit rule (source YuzuGatewayNoUsableUpstream,
+        # target YuzuGatewayUpstreamCircuitOpened, equal [instance]), see "Per-endpoint
+        # circuit breakers" in docs/user-manual/gateway.md. A gateway with no series
+        # (down) is YuzuGatewayDown's.
+        # INITIAL threshold, to be tuned on a real deployment.
+        expr: |
+          sum by (instance) (
+            (yuzu_gw_upstream_endpoint_state == bool 0)
+            * on (instance, endpoint) yuzu_gw_upstream_endpoint_connection_up
+          ) == 0
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Gateway {{ $labels.instance }} has no usable upstream server"
+          description: >-
+            For 3 minutes no upstream endpoint of {{ $labels.instance }} has been both
+            closed and connected: every endpoint's circuit breaker is open or half
+            open, or the closed ones have no connection up. With none usable the
+            gateway refuses registrations (agents retry on another gateway) and holds
+            stream-status notices; /readyz answers 503 unless an endpoint is half open
+            (it counts as usable there, about to be probed). Read
+            yuzu_gw_upstream_endpoint_state (1 open, 2 half open) and
+            yuzu_gw_upstream_endpoint_connection_up per endpoint, and the per-endpoint
+            detail in the /readyz body (upstream_endpoints), to see which servers are
+            open and which are simply not connected. If every gateway reports it, the
+            servers (or their database) are down or hung: their own alerts cover it. If
+            one gateway does, check its network path and certificates first. With a
+            single endpoint this fires together with YuzuGatewayUpstreamCircuitOpened
+            (inhibit the latter in Alertmanager, see the manual). A closed endpoint with
+            no connection and no failed calls (an endpoint nothing is sent to because it
+            is down while another is up) is visible only as connection_up 0 beside state
+            0. See "Per-endpoint circuit breakers" in docs/user-manual/gateway.md.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/gateway.md"
 
       # yuzu_gw_upstream_slow is 1 while the gateway's backpressure duty cycle over
@@ -1713,8 +1788,8 @@ groups:
             (yuzu_gw_upstream_permit_refused_total{class="register"}). A
             notification is held while its slots are full and lost only when
             the held store is full (yuzu_gw_upstream_notify_dropped_total); a
-            Guardian forward past its slots is dropped. The circuit breaker
-            stays closed, because the calls succeed. FIRST: is it
+            Guardian forward past its slots is dropped. The circuit breakers
+            stay closed, because the calls succeed. FIRST: is it
             every gateway? avg(yuzu_gw_upstream_slow) near 1 means the server or
             its database is slow (check PostgreSQL, including a failover that
             slowed both servers); one gateway among many at 0 means that gateway
@@ -6069,6 +6144,40 @@ groups:
             once the store recovers.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#4-push-to-agents"
 
+      # A Guardian push the server WITHHELD because the rule set in scope for an agent serializes
+      # to more than the push size limit (guardian::serialize_push_bounded). The push is never
+      # truncated, so the agent keeps the rules it has and nothing converges until the set is
+      # shrunk: it does not heal by itself, and YuzuGuardianReconcileDegraded cannot see it (it
+      # selects result="degraded", this refusal counts as result="push_too_large"). The counter
+      # moves once per withheld push, and an over-limit agent is looked at again on every
+      # heartbeat reconcile slot, so a standing condition rises continuously while a single
+      # operator push that skipped agents rises once: `for: 15m` over a [10m] window leaves that
+      # one-off pending and never firing. The counter is pre-seeded to 0 at boot, so the first
+      # refusal after boot is an increase. sum() makes a multi-replica fleet one signal.
+      - alert: YuzuGuardianPushWithheld
+        expr: sum(increase(yuzu_guardian_push_refused_total{reason="too_large"}[10m])) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Guardian rule pushes are being withheld: the rule set is over the push size limit"
+          description: >-
+            yuzu_guardian_push_refused_total{reason="too_large"} has risen for 15 minutes: the
+            rules in scope for at least one agent serialize to more than the push size limit,
+            so the server sends that agent nothing (it is never sent a truncated set) and the
+            agent keeps the rules it already has. A new or changed rule, and a disable or
+            delete of a rule, does not reach it until the set fits again. A freshly enrolled
+            agent in that scope receives no rules at all. Find the agents: the
+            guaranteed_state.reconcile audit rows with result=degraded and a detail beginning
+            "heartbeat reconcile ABORTED — push over the size limit" name them, one row per
+            agent per policy generation and replica (a replica records at most 10000 agents per
+            generation; beyond that use the counter). Withheld agents are looked at again every
+            reconcile slot and spend reconcile budget, so also watch
+            yuzu_server_guardian_reconciles_total{result="shed"}. Shrink the set by disabling or deleting rules (a
+            disabled rule is not in a push); a change takes effect at the next heartbeat
+            reconcile. yuzu_guardian_push_bytes shows how large the pushes being built are.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#push-size-limit"
+
       # Collection settings are delivered by the heartbeat reconcile: an agent that reports a
       # settings version other than the one that applies to it is sent the document once, and
       # not again inside the 300 s re-push gap. After a settings change each agent therefore
@@ -6185,6 +6294,11 @@ groups:
             inventory.devices.removals,
             fail closed instead: they withhold the data and answer a retryable -32603), and only the /crypto (crypto.libraries.*) pages
             also show an on-page "Audit not recorded" notice.
+            The REST Guardian rule writes (guaranteed_state.rule.create, .update and .delete)
+            keep their 2xx when their success row cannot be stored: they set Sec-Audit-Failed
+            and add audit_persisted:false to the response data, and the change was made (the
+            MCP twins add audit_persisted:false only). Their refusal rows, every row of the
+            dashboard Guard create and the dashboard baseline writes also set Sec-Audit-Failed.
             The Settings MFA disable (mfa.disabled) answers 503 with Sec-Audit-Failed
             when the "attempted" row or the in-transaction outcome row cannot be stored,
             and nothing is cleared; the CLI --mfa-reset exits 1 for the same condition.
@@ -7270,9 +7384,11 @@ groups:
         # The group LIST joins them: list_groups_checked and
         # count_members_by_group_checked (the /groups page, which shows a
         # "could not be read" box) count here, and the legacy list_groups() is
-        # now list_groups_checked().value_or({}), so its other callers
-        # (dashboard, Pre-flight, Settings, MCP, REST, server) count a failed
-        # group-list read here too and still render an empty list.
+        # list_groups_checked().value_or({}), so a caller still on it counts a
+        # failed group-list read here too and renders an empty list. The REST
+        # list, the MCP list and update, the Settings page, the dashboard scope
+        # picker and the DEX, Pre-flight and VERIFY pickers read through the
+        # checked twins and report the degrade instead.
         # reason = store_not_open | pool_acquire_timeout | query_error.
         expr: |
           sum(rate(yuzu_server_mgmt_group_read_degrade_total[5m])) by (reason) > 0

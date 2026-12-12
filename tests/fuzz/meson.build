@@ -130,6 +130,15 @@ fuzz_targets = {
       '../../agents/plugins/certificates/src',
     )],
   },
+  # The carried-certificate readers: cert_cms.hpp (on cert_der.hpp only) and cert_jwk.hpp, both agents/shared and
+  # found through server_src_inc. cert_jwk.hpp needs nlohmann json and, through cert_rows.hpp and row_field.hpp,
+  # <yuzu/string_utils.hpp> from the SDK include directory. It uses no libcrypto and no libxml2.
+  # Mirror this -I path in .clusterfuzzlite/build.sh.
+  'fuzz_cert_carried': {
+    'sources': files('fuzz_cert_carried.cpp'),
+    'deps': [nlohmann_dep],
+    'inc': [include_directories('../../sdk/include')],
+  },
 }
 
 foreach name, spec : fuzz_targets

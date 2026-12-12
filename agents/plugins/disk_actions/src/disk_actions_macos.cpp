@@ -21,6 +21,12 @@
  * Health therefore reports `unknown` -- which is a true statement about what
  * this leg read -- and never `ok`, which would be a guess.
  *
+ * PARTITIONS AND TOPOLOGY are rung 2: `/usr/sbin/diskutil ... -plist` through the bounded
+ * runner (ADR-3002), parsed by disk_actions_macos_plist.hpp and turned into rows by
+ * disk_actions_macos_parsers.hpp (internal physical disks and APFS containers only). A read that
+ * fails is `constrained` with a `macos:diskutil_list:<cause>` or
+ * `macos:diskutil_apfs_list:<cause>` token and no rows.
+ *
  * OWNERSHIP. Every CF and IOKit object goes through ScopedCFRef / ScopedIOObject.
  * Note the documented trap those wrappers carry: ScopedIOObject must NOT wrap an
  * io_connect_t from IOServiceOpen (that needs IOServiceClose, and
@@ -32,11 +38,12 @@
 #if defined(__APPLE__)
 
 #include "disk_actions_legs.hpp"
+#include "disk_actions_macos_plist.hpp"
 #include "disk_actions_parsers.hpp" // the shared degradation-precedence decision
-#include <planned_leg.hpp>
 
 #include <yuzu/agent/scoped_cfref.hpp>
 #include <yuzu/agent/scoped_ioobject.hpp>
+#include <yuzu/agent/subprocess_runner.hpp>
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOBSD.h>
@@ -47,10 +54,13 @@
 
 #include <sys/mount.h>
 
+#include <chrono>
 #include <cstdlib> // std::free — owns getmntinfo_r_np's caller-owned allocation
+#include <expected>
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace yuzu::disk_actions {
@@ -59,26 +69,11 @@ namespace {
 
 using yuzu::agent::ScopedCFRef;
 using yuzu::agent::ScopedIOObject;
+using macos::cf_string;
 
 /// Bounds the provider walk. The measured chain is 7 hops; this is generous
 /// headroom without trusting an unbounded registry to terminate.
 constexpr int kMaxProviderDepth = 16;
-
-/// CFString -> UTF-8. Returns empty on any non-string or conversion failure;
-/// the caller decides what an absent value means, since "" and "-" are
-/// different facts at the row layer.
-std::string cf_string(CFTypeRef v) {
-    if (!v || CFGetTypeID(v) != CFStringGetTypeID()) return {};
-    CFStringRef s = static_cast<CFStringRef>(v);
-    // CFStringGetLength is in UTF-16 units; ask for the real UTF-8 bound.
-    const CFIndex max =
-        CFStringGetMaximumSizeForEncoding(CFStringGetLength(s), kCFStringEncodingUTF8) + 1;
-    if (max <= 0) return {};
-    std::string out(static_cast<std::size_t>(max), '\0');
-    if (!CFStringGetCString(s, out.data(), max, kCFStringEncodingUTF8)) return {};
-    out.resize(std::char_traits<char>::length(out.c_str()));
-    return out;
-}
 
 bool cf_bool_true(CFTypeRef v) {
     return v && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue(static_cast<CFBooleanRef>(v));
@@ -210,6 +205,83 @@ std::string physical_whole_disk_of(io_registry_entry_t media) {
         node = parent;
     }
     return {};
+}
+
+/// `topology` runs two reads in one dispatch, and both must fit in the daily collector's section
+/// limit (kDeviceCiSectionLimit, 60 s).
+constexpr std::chrono::seconds kDiskutilDeadline{10};
+static_assert(2 * kDiskutilDeadline < std::chrono::seconds{60});
+
+/// The error is the full provenance token.
+std::expected<std::vector<macos::PhysicalDisk>, std::string> read_physical_disks() {
+    // disk_actions/read_physical_disks#1 -- read-only, no operator input
+    // (docs/agent-spawn-sink-manifest.md).
+    const auto res = yuzu::agent::run_bounded_subprocess(
+        {"/usr/sbin/diskutil", "list", "-plist", "internal", "physical"},
+        yuzu::agent::SubprocessOptions{.deadline = kDiskutilDeadline});
+    return macos::diskutil_run_result(res, "macos:diskutil_list:", macos::parse_physical_disks);
+}
+
+std::expected<std::vector<macos::ApfsContainer>, std::string> read_apfs_containers() {
+    // disk_actions/read_apfs_containers#1 -- read-only, no operator input
+    // (docs/agent-spawn-sink-manifest.md).
+    const auto res = yuzu::agent::run_bounded_subprocess(
+        {"/usr/sbin/diskutil", "apfs", "list", "-plist"},
+        yuzu::agent::SubprocessOptions{.deadline = kDiskutilDeadline});
+    return macos::diskutil_run_result(res, "macos:diskutil_apfs_list:",
+                                      macos::parse_apfs_containers);
+}
+
+partitions::Report partitions_report() {
+    const auto disks = read_physical_disks();
+    return disks ? macos::build_partitions_report(*disks, {})
+                 : macos::build_partitions_report({}, disks.error());
+}
+
+partitions::Report topology_report() {
+    const auto containers = read_apfs_containers();
+    if (!containers)
+        return macos::build_topology_report({}, {}, containers.error());
+    const auto disks = read_physical_disks();
+    if (!disks)
+        return macos::build_topology_report({}, {}, disks.error());
+    return macos::build_topology_report(*containers, *disks, {});
+}
+
+/// One `partitions` or `topology` answer. The typed status goes first, so a failure part way
+/// through the rows never leaves a partial answer that reads as clean; no exception leaves (the
+/// plugin trampoline does not catch). Non-zero only when an internal error left no status.
+int emit_disk_report(yuzu::CommandContext& ctx, partitions::Report (*build)(),
+                     const char* internal_token, const char* internal_row) noexcept {
+    bool declared = false;
+    bool wrote_status_row = false;
+    try {
+        const partitions::Report rep = build();
+        // This leg produces only Ok and Constrained.
+        if (partitions::typed_status(rep.level).declare) {
+            mark_result_partial(ctx, rep.reason);
+            declared = true;
+        }
+        ctx.write_output(rep.status_row);
+        wrote_status_row = true;
+        for (const std::string& row : rep.data_rows)
+            ctx.write_output(row);
+        return 0;
+    } catch (...) {
+        try {
+            ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                  internal_token);
+            declared = true;
+        } catch (...) {
+        }
+        try {
+            spdlog::warn("disk_actions: degraded read ({})", internal_token);
+            if (!wrote_status_row)
+                ctx.write_output(internal_row);
+        } catch (...) {
+        }
+        return declared ? 0 : 1;
+    }
 }
 
 } // namespace
@@ -471,15 +543,14 @@ int emit_volumes(yuzu::CommandContext& ctx) {
     return 0;
 }
 
-// PLANNED (partitions/topology): one `status|<action>|unsupported|macos:planned` row until
-// H.13 (partitions, APFS topology) lands. The shared reporter owns the grammar
-// (agents/shared/planned_leg.hpp).
 int emit_partitions(yuzu::CommandContext& ctx) {
-    return yuzu::shared::report_planned(ctx, "partitions");
+    return emit_disk_report(ctx, &partitions_report, "macos:partitions:internal_error",
+                            "status|partitions|constrained|macos:partitions:internal_error");
 }
 
 int emit_topology(yuzu::CommandContext& ctx) {
-    return yuzu::shared::report_planned(ctx, "topology");
+    return emit_disk_report(ctx, &topology_report, "macos:topology:internal_error",
+                            "status|topology|constrained|macos:topology:internal_error");
 }
 
 } // namespace yuzu::disk_actions

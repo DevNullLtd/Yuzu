@@ -39,6 +39,12 @@
     [yuzu, gw, upstream, rpc_error],
     [yuzu, gw, upstream, tls_handshake_failure],
     [yuzu, gw, upstream, circuit_state],
+    %% Per-endpoint breakers (#5648): a failure charged to one, its state, whether
+    %% a connection of it is up, and how many endpoints are usable.
+    [yuzu, gw, upstream, endpoint_failure],
+    [yuzu, gw, upstream, endpoint_state],
+    [yuzu, gw, upstream, endpoint_connection],
+    [yuzu, gw, upstream, usable_endpoints],
     [yuzu, gw, upstream, registration_replay],
     [yuzu, gw, upstream, notify_dropped],
     [yuzu, gw, upstream, notify_queue],
@@ -267,7 +273,20 @@ handle_event([yuzu, gw, upstream, tls_handshake_failure], #{count := N}, Meta, _
 
 handle_event([yuzu, gw, upstream, circuit_state], #{count := N}, Meta, _Config) ->
     State = maps:get(state, Meta, <<"unknown">>),
-    prometheus_counter:inc(yuzu_gw_upstream_circuit_transitions_total, [State], N);
+    prometheus_counter:inc(yuzu_gw_upstream_circuit_transitions_total,
+                           [endpoint_label(Meta), State], N);
+
+%% Per-endpoint breakers (#5648). The endpoint label is `host:port' of one endpoint
+%% of the gateway's own configuration (at most yuzu_grpc_client_config:max_endpoints/0
+%% of them), never a value from the wire.
+handle_event([yuzu, gw, upstream, endpoint_failure], #{count := N}, Meta, _Config) ->
+    prometheus_counter:inc(yuzu_gw_upstream_endpoint_failures_total, [endpoint_label(Meta)], N);
+handle_event([yuzu, gw, upstream, endpoint_state], #{state := S}, Meta, _Config) ->
+    prometheus_gauge:set(yuzu_gw_upstream_endpoint_state, [endpoint_label(Meta)], S);
+handle_event([yuzu, gw, upstream, endpoint_connection], #{up := Up}, Meta, _Config) ->
+    prometheus_gauge:set(yuzu_gw_upstream_endpoint_connection_up, [endpoint_label(Meta)], Up);
+handle_event([yuzu, gw, upstream, usable_endpoints], #{count := N}, _Meta, _Config) ->
+    prometheus_gauge:set(yuzu_gw_upstream_usable_endpoints, [], N);
 
 %% Gate 7 sre OBS-4 — registration-replay observability. `replayed` counts
 %% registration replay attempts by the drip, any outcome (success, failure,
@@ -870,8 +889,38 @@ metric_specs() ->
                    "so a broken gateway cert is not mistaken for 'server down'"}]},
         {counter, [
             {name, yuzu_gw_upstream_circuit_transitions_total},
-            {labels, [state]},
-            {help, "Circuit breaker state transitions (closed, open, half_open)"}]},
+            {labels, [endpoint, state]},
+            {help, "Circuit breaker state transitions (closed, open, half_open) of one "
+                   "upstream endpoint's breaker. endpoint is host:port as configured. With "
+                   "one endpoint the breaker is the gateway's only one"}]},
+        {counter, [
+            {name, yuzu_gw_upstream_endpoint_failures_total},
+            {labels, [endpoint]},
+            {help, "Failures charged to one upstream endpoint's circuit breaker (a call that "
+                   "counts against it: not an answer that blames the request, not a call "
+                   "refused for the stream limit)"}]},
+        {gauge, [
+            {name, yuzu_gw_upstream_endpoint_state},
+            {labels, [endpoint]},
+            {help, "One upstream endpoint's circuit breaker now: 0 closed, 1 open, 2 "
+                   "half_open. Says nothing of its connection: see "
+                   "yuzu_gw_upstream_endpoint_connection_up"}]},
+        {gauge, [
+            {name, yuzu_gw_upstream_endpoint_connection_up},
+            {labels, [endpoint]},
+            {help, "1 while one of this upstream endpoint's connections is up, else 0 "
+                   "(a dead endpoint reads closed on the breaker gauge until calls fail "
+                   "against it). Sampled every telemetry_gauge_interval_ms"}]},
+        {gauge, [
+            {name, yuzu_gw_upstream_usable_endpoints},
+            {labels, []},
+            {help, "Upstream endpoints /readyz counts as usable now: breaker not open (a "
+                   "half_open endpoint counts, it is about to be probed) and, with several "
+                   "endpoints, a connection up. Sampled every telemetry_gauge_interval_ms "
+                   "(10 s by default); 0 when the upstream process is not running. Not the "
+                   "alert signal: a half_open endpoint reads usable, see "
+                   "YuzuGatewayNoUsableUpstream, which reads the endpoint state and "
+                   "connection gauges"}]},
         {counter, [
             {name, yuzu_gw_cluster_events_total},
             {labels, [event, node]},
@@ -1594,8 +1643,16 @@ seed_metrics() ->
     %% its breaker once per life, so it never alerted at all. The states are
     %% the closed set yuzu_gw_upstream emits (trip_circuit/1, the
     %% circuit_half_open timer, on_success/1 from half_open).
-    [prometheus_counter:inc(yuzu_gw_upstream_circuit_transitions_total, [S], 0)
-     || S <- [<<"closed">>, <<"open">>, <<"half_open">>]],
+    %% Per endpoint (#5648): the first open of ANY endpoint must be visible too.
+    Endpoints = try yuzu_gw_upstream:endpoint_labels() catch _:_ -> [<<"default">>] end,
+    [begin
+         [prometheus_counter:inc(yuzu_gw_upstream_circuit_transitions_total, [Ep, S], 0)
+          || S <- [<<"closed">>, <<"open">>, <<"half_open">>]],
+         prometheus_counter:inc(yuzu_gw_upstream_endpoint_failures_total, [Ep], 0),
+         prometheus_gauge:set(yuzu_gw_upstream_endpoint_state, [Ep], 0),
+         prometheus_gauge:set(yuzu_gw_upstream_endpoint_connection_up, [Ep], 0)
+     end || Ep <- Endpoints],
+    prometheus_gauge:set(yuzu_gw_upstream_usable_endpoints, [], 0),
     %% A series that first appears already at 1 is invisible to increase().
     [prometheus_counter:inc(yuzu_gw_upstream_notify_dropped_total, [R], 0)
      || R <- [<<"at_capacity">>, <<"unknown">>]],
@@ -1768,6 +1825,13 @@ unseeded_metrics() ->
       "a series exists only for a listener role with a max_connections ceiling"},
      {yuzu_gw_beam_fd_limit,
       "set by the first sample, where the VM reports its file descriptor limit"}].
+
+%% The endpoint label of an event: a binary from the gateway's own configuration.
+endpoint_label(Meta) ->
+    case maps:get(endpoint, Meta, <<"default">>) of
+        L when is_binary(L) -> L;
+        _                   -> <<"unknown">>
+    end.
 
 node_labels(Meta) ->
     [maps:get(node, Meta, node())].

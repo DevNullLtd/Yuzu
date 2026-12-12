@@ -964,6 +964,37 @@ TEST_CASE("PluginLoader::load_listed loads the file whose hash was checked, not 
     CHECK(result.loaded.front().sha256() == sha);
 }
 
+#ifdef __linux__
+TEST_CASE("PluginLoader::load_listed on Linux fails closed when the held file is not loadable, "
+          "whatever the path names afterwards",
+          "[plugin_loader][load_listed]") {
+    yuzu::test::TempDir tmp{"yuzu_test_listed_held_plugin_"};
+    fs::create_directories(tmp.path);
+    const auto library = stage_fixture("session_fixture_plugin", tmp.path);
+    // The listed entry is a text file with its own real hash: the hash check passes, and the held
+    // descriptor is not a loadable image.
+    const auto listed = tmp.path / "held_text_plugin.so";
+    {
+        std::ofstream out{listed, std::ios::binary};
+        out << "this is not a shared object\n";
+    }
+    const auto sha = yuzu::agent::sha256_file(listed);
+    const std::vector<yuzu::agent::ListedPlugin> list{{listed, sha}};
+
+    // A loadable library is renamed over the listed path between the hash check and the load. The
+    // load goes through the held descriptor and nothing else: add a path fallback to the load in
+    // plugin_loader.cpp and the renamed library loads, so this case fails.
+    std::error_code swap_ec;
+    auto result = yuzu::agent::PluginLoader::load_listed_for_test(
+        list, [&] { fs::rename(library, listed, swap_ec); });
+
+    CHECK_FALSE(swap_ec); // the rename succeeded: the path names the loadable library
+    CHECK(result.loaded.empty());
+    REQUIRE(result.errors.size() == 1);
+    CHECK(result.errors.front().path == listed.string());
+}
+#endif
+
 #ifdef __APPLE__
 namespace {
 
