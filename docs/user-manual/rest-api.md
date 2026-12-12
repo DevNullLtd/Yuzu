@@ -1389,14 +1389,10 @@ List role assignments scoped to this management group.
 topology (who holds what role), so the fleet-wide arm actually authorizing
 it is the floored `UserManagement:Read` (#2376), not `ManagementGroup:Read`
 itself — see [the authorization topology floor](../security-reviews/authz-topology-floor-2026-08-05.md).
-A caller lacking that also succeeds if they are `ITServiceOwner` **of this
-specific group** (a scoped fallback, not the fleet-wide grant) — but a
-service-scoped API token cannot use that fallback (guardian-confinement-2298
-PR 3): the fallback checks group membership only, never the token's own
-service-tag scope, and a service-scoped token is denied outright rather
-than risk it reaching a group outside its own service.
-The same fallback is refused for any MCP-tier session and for an engine-classed
-session; those callers need the fleet-wide arm.
+A role held on this group does not admit the caller, and a service-scoped
+API token is denied outright (guardian-confinement-2298 PR 3). The list shows
+every stored row, a leftover `ITServiceOwner` row included (see
+[management-groups.md](management-groups.md#a-leftover-itserviceowner-row)).
 
 **Response:**
 
@@ -1424,9 +1420,9 @@ session; those callers need the fleet-wide arm.
 
 #### `POST /api/v1/management-groups/{id}/roles`
 
-Assign a role to a principal within this management group. Only the `Operator` and `Viewer` roles can be delegated. The caller must be a global Administrator or hold the `ITServiceOwner` role on this group.
+Assign a role to a principal within this management group. Only the `Operator` and `Viewer` roles can be delegated. The caller must hold the global `ManagementGroup:Write` permission.
 
-**Permission:** Global `ManagementGroup:Write` or `ITServiceOwner` on this group. A service-scoped API token is denied outright, even one whose minter holds `ITServiceOwner` on this exact group (guardian-confinement-2298 PR 3) — the group-scoped fallback checks membership only, never the token's own service-tag scope. The group-scoped fallback is also refused for any MCP-tier session and for an engine-classed session (one shared predicate with the GET and DELETE routes); those callers need the global permission.
+**Permission:** Global `ManagementGroup:Write`. A role held on this group does not admit the caller, and a service-scoped API token is denied outright (guardian-confinement-2298 PR 3).
 
 **Request body:**
 
@@ -1470,7 +1466,7 @@ Assign a role to a principal within this management group. Only the `Operator` a
 
 Remove a role assignment from this management group.
 
-**Permission:** Global `ManagementGroup:Write` or `ITServiceOwner` on this group. Same service-scoped-token, MCP-tier and engine-session denial as `POST` above. A caller admitted only as `ITServiceOwner` on this group can remove only `Operator` and `Viewer` rows (the roles `POST` can delegate), otherwise the response is `403` with `an ITServiceOwner of this group can remove only Operator and Viewer roles`; a caller holding the global permission can remove any role. An owner therefore cannot remove an `ITServiceOwner` row, their own included: to step an owner down, a holder of the global `ManagementGroup:Write` permission removes that row with this same `DELETE`. `POST` accepts only `Operator` and `Viewer` from every caller, so this API does not assign `ITServiceOwner` to a successor.
+**Permission:** Global `ManagementGroup:Write`. Same service-scoped-token denial as `POST` above; a role held on this group does not admit the caller. A holder can remove a row of any role name, a leftover `ITServiceOwner` row included (see [management-groups.md](management-groups.md#a-leftover-itserviceowner-row)); `POST` accepts only `Operator` and `Viewer`, so this API assigns no other role. There is no MCP tool for removing a role assignment.
 
 **Request body:**
 
@@ -1609,7 +1605,7 @@ The `expires_at` above is a placeholder epoch: with `mcp_tier` set it must be in
 | `expires_at` | integer | No | Unix epoch seconds, in the future. `0` or omitted = never expires. **Required** for MCP tokens (max 90 days). Must be one JSON integer: a string, float, boolean, `null`, a negative or past value, or one above 9223372036854775807 is `400` and mints nothing. |
 | `mcp_tier` | string | No | MCP authorization tier: `"readonly"`, `"operator"`, or `"supervised"`. Omit for standard API tokens. When set, `expires_at` is mandatory. |
 
-`mcp_tier` is honored at mint time (a value outside `readonly`/`operator`/`supervised` is rejected). A tiered (`mcp_tier` set) or service-scoped token also requires a valid `expires_at`; the 90-day cap applies to tiered (`mcp_tier` set) tokens only, so a service-scoped token without a tier may expire later than that. Setting `scope_service` requires RBAC to be enabled and either a global `ManagementGroup:Write` grant or `ITServiceOwner` on the `"Service: <scope_service>"` management group — see [Service-Scoped Tokens](authentication.md#service-scoped-tokens). The `ITServiceOwner` arm is refused for an engine-classed session and, on this REST route, for any MCP-tier session (the same shared predicate as the management-group role routes); those callers need the global grant. A service-scoped token cannot mint a token at all.
+`mcp_tier` is honored at mint time (a value outside `readonly`/`operator`/`supervised` is rejected). A tiered (`mcp_tier` set) or service-scoped token also requires a valid `expires_at`; the 90-day cap applies to tiered (`mcp_tier` set) tokens only, so a service-scoped token without a tier may expire later than that. Setting `scope_service` requires RBAC to be enabled (`400` otherwise) and a global `ManagementGroup:Write` grant (a role held on a management group, `Service:` groups included, does not admit the caller); without the grant the answer is `403` with `minting a service-scoped token requires the ManagementGroup:Write permission` — see [Service-Scoped Tokens](authentication.md#service-scoped-tokens). A service-scoped token cannot mint a token at all.
 
 **Validation errors (`400`):**
 
@@ -5409,7 +5405,7 @@ or `title` missing, empty, longer than 256 bytes or containing a NUL byte (neith
 NUL-bearing title writes an audit row), or a grant in the population that could never be attested (an
 empty, over-long or NUL-bearing `principal_type`, `principal_id` or `role_name`, with the message `bad_request: principal_type,
 principal_id and role_name must be 1-1024 bytes without NUL`; or an over-long `scope_group_id`, with `bad_request: scope_group_id must be at most 256 bytes without NUL`), each followed by the first such grant (its position among the frozen grants, one per principal, scope and role and not an export row, and its fields and scope, each cut to 64 bytes, with the lengths of the id and role) and, when there are several, how many in all. No campaign is created and a
-`failure` `access_review.campaign_opened` row is written. Find the grant in `GET /api/v1/access-reviews/export`; a group role is removed with `DELETE /api/v1/management-groups/{id}/roles` (`ManagementGroup:Write`, or ITServiceOwner of that group for an Operator or Viewer row), taking the group id from the export's `scope_group_id`; a fleet-wide grant to a user is removed with `DELETE /api/v1/rbac/roles/{name}/assignments/{principal_id}` (the path form, which accepts a stored plain id of any length that fits the request-target limit (8192 bytes for the whole request target, so the id itself is a little under 8 KB, and a longer request answers `414`, up to the HTTP library's 32768-byte request line, beyond which it is refused before it reaches routing)). `403` without `AccessReview:Attest` (or an
+`failure` `access_review.campaign_opened` row is written. Find the grant in `GET /api/v1/access-reviews/export`; a group role is removed with `DELETE /api/v1/management-groups/{id}/roles` (`ManagementGroup:Write`), taking the group id from the export's `scope_group_id`; a fleet-wide grant to a user is removed with `DELETE /api/v1/rbac/roles/{name}/assignments/{principal_id}` (the path form, which accepts a stored plain id of any length that fits the request-target limit (8192 bytes for the whole request target, so the id itself is a little under 8 KB, and a longer request answers `414`, up to the HTTP library's 32768-byte request line, beyond which it is refused before it reaches routing)). `403` without `AccessReview:Attest` (or an
 engine-classed caller), or for a browser (session-cookie) request that
 carries no `Origin`/`Referer` naming this site (audited as `csrf.denied`;
 API-token callers are exempt). `415` — `Content-Type` is not
@@ -5591,10 +5587,8 @@ The access review itself revokes nothing at either scope. A fleet-wide role is r
 `DELETE /api/v1/rbac/roles/{name}/assignments/{principal_id}`, or, for an `oidc:` or `saml:` principal id, with the query form `DELETE /api/v1/rbac/roles/{name}/assignments?principal_id=<percent-encoded id>`. A role granted on a
 management group is removed with `DELETE /api/v1/management-groups/{id}/roles` (body
 `principal_type`, `principal_id`, `role_name`), which needs the global
-`ManagementGroup:Write` permission or `ITServiceOwner` on that group (an `ITServiceOwner`
-of the group can remove only `Operator` and `Viewer` assignments; removing an
-`ITServiceOwner` assignment needs the global permission). The seeded `Reviewer` role holds
-neither.
+`ManagementGroup:Write` permission (a role held on the group does not admit the caller). The
+seeded `Reviewer` role does not hold it.
 
 **Responses:** `200` with `{recorded: true, decision_seq, previous_decision}`:
 `decision_seq` is this decision's position in the grant's history (`1` for the

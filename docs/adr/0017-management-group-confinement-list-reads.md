@@ -45,6 +45,14 @@ context-refs: #1634 (response-reader ruling), PR #1711 (per-row filter foundatio
 > enumeration below (which still tracks `responses`/device-list/inventory/audit-log/DEX/Echo) —
 > update that list's own status per-surface as each one actually switches, don't infer this
 > route's completion applies to any of them.
+>
+> **Update (2026-12, #7858): a group role row of a role the store refuses at group scope is not an
+> assignment.** The resolver's input is filtered at the store seam: `get_assignments_for_principal`
+> (the one input of the INV-7 resolver) and `get_visible_agents` skip a `management_group_roles` row
+> whose role is on the store's refused list (`kRefusedGroupScopedRoles`, today `ITServiceOwner`), so
+> such a row contributes neither an allow nor a deny. The listing reads (`get_group_roles`, the group
+> delete's grant read, the access review export) are unfiltered, so a leftover row stays visible and
+> removable. There is one list, the one `assign_role` refuses from; INV-7 stays one resolver.
 
 ## Context
 
