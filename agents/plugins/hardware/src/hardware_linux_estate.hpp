@@ -35,6 +35,7 @@
 #include "hardware_linux_parsers.hpp"     // detail::parse_uint
 
 #include <machine_id_hash.hpp>
+#include <network_fstype.hpp> // unescape_mountinfo: the kernel's octal path escapes
 #include <smbios_parsers.hpp>
 
 #include <algorithm>
@@ -271,32 +272,6 @@ struct SwapParse {
     bool header_ok = false;         ///< the first line is the kernel's "Filename ..." header
 };
 
-namespace detail {
-
-/// /proc/swaps writes the path with ' ', '\t', '\n' and '\\' as 3-digit octal escapes.
-[[nodiscard]] inline std::string unescape_swap_path(std::string_view in) {
-    std::string out;
-    for (std::size_t i = 0; i < in.size(); ++i) {
-        if (in[i] == '\\' && i + 3 < in.size()) {
-            const std::string_view esc = in.substr(i + 1, 3);
-            char decoded = 0;
-            if (esc == "040") decoded = ' ';
-            else if (esc == "011") decoded = '\t';
-            else if (esc == "012") decoded = '\n';
-            else if (esc == "134") decoded = '\\';
-            if (decoded != 0) {
-                out += decoded;
-                i += 3;
-                continue;
-            }
-        }
-        out += in[i];
-    }
-    return out;
-}
-
-} // namespace detail
-
 /// Parses /proc/swaps text. Never throws. Sizes are KiB in the file and megabytes in the row. A data
 /// line with fewer than five fields or a non-numeric Size or Used gives no row and is counted.
 [[nodiscard]] inline SwapParse parse_proc_swaps(std::string_view text) {
@@ -333,7 +308,7 @@ namespace detail {
             ++out.malformed_rows;
             continue;
         }
-        out.files.push_back({detail::unescape_swap_path(f[0]), *size / 1024, *used / 1024});
+        out.files.push_back({yuzu::shared::unescape_mountinfo(f[0]), *size / 1024, *used / 1024});
     }
     return out;
 }
