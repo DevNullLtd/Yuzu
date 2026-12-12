@@ -6,6 +6,7 @@
 #include "audited_write.hpp" // WriteGate (same-site gate for the cookie-authorised write)
 #include "http_route_sink.hpp"
 #include "json_extract.hpp" // extract_json_string
+#include "pg_error_class.hpp" // is_permanent_pg_error (store-failure classification)
 #include "rest_a4_envelope.hpp" // detail::error_json_a4, make_correlation_id
 #include "rest_audit.hpp" // detail::emit_behavioral_audit (audit-before-mutate)
 #include "web_utils.hpp" // log_safe (#2542 PR-7 promotion, reused not duplicated)
@@ -33,6 +34,20 @@ void write_a4(httplib::Response& res, int code, std::string_view message,
                         ? detail::error_json_a4(code, message, cid, retry_after_ms, remediation)
                         : detail::error_json_a4(code, message, cid, remediation),
                     "application/json");
+}
+
+/// 503 for a failed approval-store READ (#4654). Same classification and wording as the v1
+/// routes' `detail::approval_store_error_json` (rest_api_v1.cpp, file-local there, so this is
+/// the minimal equivalent): a store that is not open, or a permanent SQLSTATE, will not clear
+/// on retry (retry_after_ms null); anything else is transient (retry_after_ms 5000).
+void write_store_read_503(httplib::Response& res, const ApprovalManager& mgr,
+                          std::string_view sqlstate) {
+    if (!mgr.is_open() || is_permanent_pg_error(sqlstate))
+        write_a4(res, 503, "approval store unavailable",
+                 "this will NOT clear on retry; escalate to an operator");
+    else
+        write_a4(res, 503, "approval store degraded",
+                 "retry shortly; if this persists, escalate to an operator", 5000);
 }
 
 /// Remediation text for a refusal (class check or MFA gate, #6079). The un-enrolled case is
@@ -385,12 +400,20 @@ void register_approval_routes(HttpRouteSink& sink, Deps deps) {
         if (req.has_param("submitted_by"))
             q.submitted_by = req.get_param_value("submitted_by");
 
-        auto approvals = deps.approval_manager->query(q);
+        // Checked read (#4654): a store failure is a 503, never a 200 with an empty list.
+        auto list_result = deps.approval_manager->query_checked(q);
+        if (!list_result) {
+            write_store_read_503(res, *deps.approval_manager, list_result.error().sqlstate);
+            return;
+        }
         nlohmann::json arr = nlohmann::json::array();
         // Shared builder (approval_model.hpp): the SAME rows as GET /api/v1/approvals and
         // MCP list_pending_approvals, a bound ticket's frozen request included (#6062).
-        for (const auto& a : approvals)
+        for (const auto& a : list_result->approvals)
             arr.push_back(approval_row_json(a));
+        // Audit the read, matching GET /api/v1/approvals (success path only, best effort).
+        (void)deps.audit_fn(req, "approval.read", "success", "Approval", "",
+                            "surface=legacy_list count=" + std::to_string(arr.size()));
         res.set_content(nlohmann::json({{"approvals", arr}}).dump(), "application/json");
     });
 
@@ -399,11 +422,20 @@ void register_approval_routes(HttpRouteSink& sink, Deps deps) {
                  if (!deps.perm_fn(req, res, "Approval", "Read"))
                      return;
                  if (!deps.approval_manager) {
-                     res.set_content(R"({"count":0})", "application/json");
+                     res.status = 503;
+                     res.set_content(
+                         R"({"error":{"code":503,"message":"service unavailable"},"meta":{"api_version":"v1"}})",
+                         "application/json");
                      return;
                  }
-                 auto count = deps.approval_manager->pending_count();
-                 res.set_content(nlohmann::json({{"count", count}}).dump(), "application/json");
+                 // Checked count (#4654): a store failure is a 503, never a false zero. No audit
+                 // row: the nav badge polls this every 30 s per open tab.
+                 auto count = deps.approval_manager->pending_count_checked();
+                 if (!count) {
+                     write_store_read_503(res, *deps.approval_manager, count.error().sqlstate);
+                     return;
+                 }
+                 res.set_content(nlohmann::json({{"count", *count}}).dump(), "application/json");
              });
 
     sink.Post(R"(/api/approvals/([^/]+)/approve)",

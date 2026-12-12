@@ -15329,6 +15329,8 @@ Fetch a single approval by id. This is the **A4 `status_url` target**: when an o
 
 `status` is one of `pending` | `approved` | `rejected` | `expired`. The response always carries an `X-Correlation-Id` header.
 
+**Errors:** `404` `approval not found` when the store is healthy and the id does not exist; `503` when the store read fails (an A4 envelope, `retry_after_ms: 5000` on a transient failure, `null` on a permanent one), never a false `404`. A successful read writes an `approval.read` audit row.
+
 **Bound tickets (#6062).** A ticket minted with a frozen request (today only the reserved Guardian rule-deploy surface; nothing in this release mints one yet) additionally carries three fields, so an agentic worker sees exactly what the dashboard's Approvals page shows a reviewer. An ordinary ticket (every MCP, interactive-instruction and scheduled-fire ticket) carries none of them and its body is unchanged:
 
 | Field | Type | Meaning |
@@ -15394,10 +15396,11 @@ REST v1 twin of the legacy unversioned `GET /api/approvals/pending/count` below 
 
 List approvals. Accepts `status` and `submitted_by` as query parameters. Response shape:
 `{"approvals": [...]}` — a bare array under one key, not the v1 `{data, pagination, meta}`
-envelope above. **Not migrated onto the checked read path**: on a genuine Postgres failure this
-route silently returns `{"approvals": []}` — indistinguishable from a real empty queue — rather
-than a `503`; prefer `GET /api/v1/approvals` or MCP `list_pending_approvals` for failure-honest
-polling. `status` is validated against the same enum as the v1/MCP twins — an unrecognized value
+envelope above. A store failure answers `503` (an A4 envelope, `retry_after_ms: 5000` on a
+transient failure, `null` on a permanent one, the same as `GET /api/v1/approvals`), never `200`
+with an empty list; an unconfigured approval store also answers `503`. A successful read writes
+one `approval.read` audit row (`surface=legacy_list count=<n>`); a `400` or `503` writes none.
+`status` is validated against the same enum as the v1/MCP twins — an unrecognized value
 is rejected with `400` (#2146 A2-R4).
 
 **An aged `approved` ticket (#6098):** `status` is only rewritten to `expired` by the next accepted approval submission, so an approved ticket whose `reviewed_at` is more than 7 days old keeps showing `approved` until then, although consuming it and `ScheduleRunner` already refuse it. Read `reviewed_at` as well as `status` before treating an approved ticket as usable.
@@ -15405,10 +15408,10 @@ is rejected with `400` (#2146 A2-R4).
 #### `GET /api/approvals/pending/count`
 
 Return the count of instructions awaiting approval. Response shape: bare `{"count": N}`, not the
-v1 `{data, meta}` envelope above. **Not migrated onto the checked read path**: on a genuine
-Postgres failure this route silently returns `{"count": 0}` — indistinguishable from a genuinely
-empty queue — rather than a `503`; prefer `GET /api/v1/approvals/pending/count` or MCP
-`get_pending_approval_count` for failure-honest polling.
+v1 `{data, meta}` envelope above. A store failure, or an unconfigured approval store, answers
+`503` (an A4 envelope for a failed read, the same classification as
+`GET /api/v1/approvals/pending/count`), never `200` with `{"count": 0}`. This route writes no
+audit row, because the navigation badge polls it.
 
 #### `GET /fragments/approvals`
 

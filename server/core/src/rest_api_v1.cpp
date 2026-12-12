@@ -15642,7 +15642,7 @@ void RestApiV1::register_routes(
     // the approval lifecycle (submit/approve/reject live on the legacy
     // /api/approvals/* routes). Gated on Approval:Read (parity with the
     // legacy GET /api/approvals list). 404 is A4-shaped. Uses the store's
-    // single-fetch get() (NOT query()+filter, whose LIMIT 100 would false-404
+    // single-fetch get_checked() (NOT query()+filter, whose LIMIT 100 would false-404
     // an aged id).
     sink.Get(
         R"(/api/v1/approvals/([A-Za-z0-9_-]{1,128}))",
@@ -15666,7 +15666,17 @@ void RestApiV1::register_routes(
                 return;
             }
             const auto id = req.matches[1].str();
-            auto approval = approval_manager->get(id);
+            // Checked read (#4654): get() swallows a store failure into nullopt, which this
+            // route would then answer as a false 404.
+            auto fetched = approval_manager->get_checked(id);
+            if (!fetched) {
+                res.status = 503;
+                res.set_content(
+                    detail::approval_store_error_json(*approval_manager, cid, fetched.error().sqlstate),
+                    "application/json");
+                return;
+            }
+            auto& approval = *fetched;
             if (!approval) {
                 res.status = 404;
                 res.set_content(detail::error_json_a4(404, "approval not found", cid),

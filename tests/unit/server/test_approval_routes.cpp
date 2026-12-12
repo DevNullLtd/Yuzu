@@ -11,15 +11,14 @@
 /// `test_approval_manager_pg_helper.hpp` fixture):
 ///   - Every gate-denial pin (which securable/operation each route
 ///     passes), and the null-store degrade on all 4 routes (including the
-///     STORE-UNAVAILABLE ASYMMETRY this module preserves verbatim — see
-///     approval_routes.hpp's file header: 3 routes 503, pending/count
-///     answers 200 `{"count":0}`) all run WITHOUT Postgres — each returns
+///     STORE-UNAVAILABLE behaviour, see approval_routes.hpp's file header:
+///     all 4 routes 503, #4654) all run WITHOUT Postgres — each returns
 ///     before the handler would dereference `deps.approval_manager`.
 ///   - The list/pending-count/approve/reject round-trip, the real
 ///     self-approval segregation-of-duties denial (enforced inside
 ///     `ApprovalManager::set_review_status`, not this module), the
-///     audit-row shapes (including the AUDIT ASYMMETRY this module
-///     preserves verbatim — both GET routes unaudited, approve/reject
+///     audit-row shapes (GET /api/approvals writes one approval.read row
+///     and the count route none, #4654; approve/reject
 ///     audit both outcomes and emit an event ONLY on success), and the
 ///     query-parameter filters are `[pg]`, gated behind
 ///     YUZU_TEST_POSTGRES_DSN via `ApprovalManagerPg`.
@@ -38,6 +37,7 @@
 #include "approval_manager.hpp"
 #include "approver_assurance.hpp"
 #include "mfa_step_up.hpp"
+#include "pg/pg_exec.hpp" // DROP TABLE fault injection for the store-failure cases
 #include "session_store.hpp"
 #include "test_approval_manager_pg_helper.hpp"
 #include "test_auth_db_pg_helper.hpp"
@@ -272,10 +272,9 @@ TEST_CASE("approval_routes: a perm_fn denial 403s before the store is touched, o
     CHECK(h.audits.empty()); // denial never reaches an audit call
 }
 
-// ── Store-unavailable degrade (STORE-UNAVAILABLE ASYMMETRY, preserved
-//    verbatim from the pre-extraction inline code) ─────────────────────────
+// ── Store-unavailable degrade (#4654: all 4 routes 503, never an empty read) ──
 
-TEST_CASE("approval_routes: a null approval_manager 503s GET /api/approvals and both POST "
+TEST_CASE("approval_routes: a null approval_manager 503s both GET routes and both POST "
           "routes",
           "[server][routes][approval_routes]") {
     Harness h;
@@ -298,8 +297,8 @@ TEST_CASE("approval_routes: a null approval_manager 503s GET /api/approvals and 
     CHECK(h.audits.empty()); // the 503 degrade returns before deps.audit_fn
 }
 
-TEST_CASE("approval_routes: a null approval_manager degrades GET pending/count to 200 "
-          "{count:0} -- NOT a 503, unlike its 3 siblings",
+TEST_CASE("approval_routes: a null approval_manager 503s GET pending/count (#4654, was "
+          "200 {count:0})",
           "[server][routes][approval_routes]") {
     Harness h;
     h.approval_manager = nullptr;
@@ -307,8 +306,10 @@ TEST_CASE("approval_routes: a null approval_manager degrades GET pending/count t
 
     auto r = h.sink.Get("/api/approvals/pending/count");
     REQUIRE(r);
-    CHECK(r->status == 200);
-    CHECK(body(r->body)["count"] == 0);
+    CHECK(r->status == 503);
+    CHECK(body(r->body)["error"]["code"] == 503);
+    CHECK(r->body.find("\"count\"") == std::string::npos);
+    CHECK(h.audits.empty());
 }
 
 // ── Real store round-trip ([pg]) ────────────────────────────────────────────
@@ -343,6 +344,13 @@ TEST_CASE("approval_routes: list/pending-count/approve round-trip over HTTP, wit
     auto count = h.sink.Get("/api/approvals/pending/count");
     REQUIRE(count);
     CHECK(body(count->body)["count"] == 1);
+
+    // The list wrote its one approval.read row (#4654), the count route none. Clear it so
+    // the decision's own rows are counted below.
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].action == "approval.read");
+    CHECK(h.audits[0].detail == "surface=legacy_list count=1");
+    h.audits.clear();
 
     // Approve — h.session's reviewer ("reviewer1") differs from the
     // submitter ("submitter1"), so the store's segregation-of-duties check
@@ -1487,6 +1495,112 @@ TEST_CASE("approval_routes: an OIDC interactive session with a fresh step-up sti
     REQUIRE(row.has_value());
     CHECK(row->status == "approved");
     CHECK(row->reviewed_by == "oidc:https://idp.example#sub-1");
+}
+
+TEST_CASE("approval_routes: healthy empty store answers 200 {approvals:[]} and {count:0}, and "
+          "the list writes one approval.read row (#4654)",
+          "[server][routes][approval_routes][pg]") {
+    yuzu::test::ApprovalManagerPg mgr;
+    Harness h;
+    h.approval_manager = mgr.get();
+    h.wire();
+
+    auto list = h.sink.Get("/api/approvals");
+    REQUIRE(list);
+    CHECK(list->status == 200);
+    CHECK(list->body == R"({"approvals":[]})");
+    auto count = h.sink.Get("/api/approvals/pending/count");
+    REQUIRE(count);
+    CHECK(count->status == 200);
+    CHECK(count->body == R"({"count":0})");
+
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].detail == "surface=legacy_list count=0");
+}
+
+TEST_CASE("approval_routes: three pending rows give count 3 and three ids; the list writes "
+          "exactly one approval.read row and the count route none (#4654)",
+          "[server][routes][approval_routes][pg]") {
+    yuzu::test::ApprovalManagerPg mgr;
+    std::vector<std::string> ids;
+    for (const char* def : {"def-1", "def-2", "def-3"}) {
+        auto id = mgr->submit(def, "operator1", "scope", "", ApprovalOrigin::kInstruction);
+        REQUIRE(id.has_value());
+        ids.push_back(*id);
+    }
+    Harness h;
+    h.approval_manager = mgr.get();
+    h.wire();
+
+    auto count = h.sink.Get("/api/approvals/pending/count");
+    REQUIRE(count);
+    CHECK(count->status == 200);
+    CHECK(body(count->body)["count"] == 3);
+    CHECK(h.audits.empty()); // the count route writes no approval.read row
+
+    auto list = h.sink.Get("/api/approvals");
+    REQUIRE(list);
+    CHECK(list->status == 200);
+    auto arr = body(list->body)["approvals"];
+    REQUIRE(arr.size() == 3);
+    for (const auto& id : ids) {
+        bool found = false;
+        for (const auto& row : arr)
+            found = found || row["id"] == id;
+        CHECK(found);
+    }
+
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].action == "approval.read");
+    CHECK(h.audits[0].result == "success");
+    CHECK(h.audits[0].target_type == "Approval");
+    CHECK(h.audits[0].target_id.empty());
+    CHECK(h.audits[0].detail == "surface=legacy_list count=3");
+}
+
+TEST_CASE("approval_routes: a failing store answers 503 on GET list and GET pending/count, "
+          "never an empty 200, with no audit row (#4654)",
+          "[server][routes][approval_routes][pg]") {
+    yuzu::test::ApprovalManagerPg mgr;
+    REQUIRE(mgr->submit("def-x", "operator1", "scope", "", ApprovalOrigin::kInstruction)
+                .has_value());
+    {
+        auto lease = mgr.pool().acquire();
+        REQUIRE(lease);
+        yuzu::server::pg::PgResult res = yuzu::server::pg::exec_params(
+            lease.get(), "DROP TABLE approval_manager.approvals", std::vector<std::string>{});
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    }
+    Harness h;
+    h.approval_manager = mgr.get();
+    h.wire();
+
+    for (const char* path : {"/api/approvals", "/api/approvals/pending/count"}) {
+        INFO(path);
+        auto r = h.sink.Get(path);
+        REQUIRE(r);
+        CHECK(r->status == 503);
+        auto j = body(r->body);
+        // DROP TABLE is 42P01, a permanent class-42 error: not retryable.
+        CHECK(j["error"]["code"] == 503);
+        CHECK(j["error"]["message"] == "approval store unavailable");
+        CHECK(j["error"]["retry_after_ms"].is_null());
+        CHECK(r->body.find("\"approvals\"") == std::string::npos);
+        CHECK(r->body.find("\"count\"") == std::string::npos);
+    }
+    CHECK(h.audits.empty());
+}
+
+TEST_CASE("approval_routes: a 400 on GET /api/approvals writes no approval.read row (#4654)",
+          "[server][routes][approval_routes][pg]") {
+    yuzu::test::ApprovalManagerPg mgr;
+    Harness h;
+    h.approval_manager = mgr.get();
+    h.wire();
+    auto r = h.sink.Get("/api/approvals?status=aproved");
+    REQUIRE(r);
+    CHECK(r->status == 400);
+    CHECK(h.audits.empty());
 }
 
 TEST_CASE("approval_routes: GET /api/approvals filters by status and submitted_by",

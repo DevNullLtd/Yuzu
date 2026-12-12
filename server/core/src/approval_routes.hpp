@@ -94,17 +94,18 @@
 /// the store is not asked.
 /// The store's reviewer != submitted_by check is untouched and still runs last.
 ///
-/// STORE-UNAVAILABLE ASYMMETRY (preserved verbatim, not a defect introduced
-/// by this move): GET /api/approvals and both POST routes answer a 503
-/// envelope (`{"error":{"code":503,...}}`) when `approval_manager` is
-/// null; GET /api/approvals/pending/count instead answers 200 with
-/// `{"count":0}` — a degraded pending-count reads as "nothing pending"
-/// rather than an error, matching the original inline code exactly.
+/// STORE-UNAVAILABLE (#4654): all four routes answer 503 when `approval_manager` is null,
+/// and the two GET routes answer 503 (never an empty list or `{"count":0}`) when the store
+/// read FAILS, through the checked reads `query_checked` / `pending_count_checked`. The 503
+/// body is an A4 envelope with the same permanent-versus-transient classification as the v1
+/// twins (`retry_after_ms` null when the store is not open or the SQLSTATE is permanent, else
+/// 5000). The null-manager body is the older `{"error":{"code":503,"message":...}}` shape.
 ///
-/// AUDIT ASYMMETRY (also preserved verbatim): GET /api/approvals and GET
-/// .../pending/count are both pure reads and unaudited. The store-
-/// unavailable 503 on all three gated-past routes is unaudited (it returns
-/// before `deps.audit_fn` is ever reached), as is the unresolvable-session 503.
+/// AUDIT: GET /api/approvals writes one `approval.read` row on success (detail
+/// `surface=legacy_list count=N`, matching GET /api/v1/approvals); GET .../pending/count
+/// writes none (the nav badge polls it every 30 s per open tab). No 400 or 503 on either GET
+/// writes a row. The store-unavailable 503 on the POST routes is unaudited (it returns before
+/// `deps.audit_fn` is ever reached), as is the unresolvable-session 503.
 /// The same-site refusal writes its own `csrf.denied` row, a step-up refusal
 /// writes its own `mfa.step_up.required` row, and the class-check refusal writes a
 /// `denied` row through `emit_behavioral_audit`; the approver MFA-gate refusals
@@ -227,7 +228,7 @@ struct Deps {
     /// only the request's own Host is same-site.
     std::vector<std::string> csrf_trusted_origins;
     /// `ServerImpl::approval_manager_`. Null -> every route degrades per the
-    /// STORE-UNAVAILABLE ASYMMETRY documented above (this file's header).
+    /// STORE-UNAVAILABLE behaviour documented above (this file's header).
     ApprovalManager* approval_manager{nullptr};
 };
 

@@ -11,6 +11,11 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## Behaviour change: approval reads answer 503 when the approval store fails (#4654)
+
+- **What changed:** `GET /api/approvals` and `GET /api/approvals/pending/count` used to answer `200` with an empty list or `{"count":0}` when the approval store could not be read, and `GET /api/v1/approvals/{id}` answered `404 approval not found`. They now answer `503`, the same as `GET /api/v1/approvals` and its count. `GET /api/approvals` also writes an `approval.read` audit row (`surface=legacy_list`) on a successful read.
+- **Affected:** a monitor that reads `{"count":0}` or an empty list from the legacy routes during an approval store outage now receives `503` and must treat it as "unknown", not "nothing pending". A client that treats `404` from the v1 detail route as "the approval is gone" now sees `503` during an outage and should retry.
+
 ## ⚠️ Breaking: stricter inputs on management groups and Guardian rules (#8952)
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version deployment.

@@ -1476,6 +1476,39 @@ TEST_CASE("GET /api/v1/approvals/{id}: unknown id → 404 A4 envelope",
     REQUIRE(res->body.find("\"correlation_id\":\"" + hdr + "\"") != std::string::npos);
 }
 
+TEST_CASE("GET /api/v1/approvals/{id}: a store failure answers 503, not a false 404, while a "
+          "healthy missing id is still 404 (#4654)",
+          "[pg][events][approvals][a4]") {
+    RestApprovalsHarness h;
+    auto id = h->submit("def-x", "operator1", "scope", "", ApprovalOrigin::kInstruction);
+    REQUIRE(id.has_value());
+
+    // Healthy store, unknown id: 404.
+    auto missing = h.sink.Get("/api/v1/approvals/deadbeefdeadbeefdeadbeefdeadbeef");
+    REQUIRE(missing);
+    REQUIRE(missing->status == 404);
+
+    {
+        auto lease = h.approvals_bundle->pool().acquire();
+        REQUIRE(lease);
+        pg::PgResult res =
+            pg::exec_params(lease.get(), "DROP TABLE approval_manager.approvals",
+                            std::vector<std::string>{});
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    }
+    h.audit_calls.clear();
+
+    // The id EXISTED a moment ago: with the table gone the read fails, and the
+    // route must say so instead of answering 404.
+    auto res = h.sink.Get("/api/v1/approvals/" + *id);
+    REQUIRE(res);
+    REQUIRE(res->status == 503);
+    REQUIRE(res->body.find(R"("message":"approval store unavailable")") != std::string::npos);
+    REQUIRE(res->body.find(R"("retry_after_ms":null)") != std::string::npos);
+    REQUIRE_FALSE(res->get_header_value("X-Correlation-Id").empty());
+    CHECK(h.audit_calls.empty());
+}
+
 TEST_CASE("GET /api/v1/approvals/{id}: unwired store → 503 A4 envelope with retry",
           "[events][approvals][a4]") {
     RestApprovalsHarness h(/*with_manager=*/false);
