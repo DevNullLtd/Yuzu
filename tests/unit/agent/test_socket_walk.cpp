@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 using yuzu::shared::SocketInfo;
 using yuzu::shared::walk_sockets;
@@ -111,6 +112,45 @@ TEST_CASE("walk_sockets dedup collapses a duplicated fd", "[agent][socket_walk]"
 
     auto deduped = walk_sockets(/*dedup=*/true);
     CHECK(count_matching(deduped) == 1);
+}
+
+TEST_CASE("walk_sockets lists a connected UDP socket with remote * and port 0",
+          "[agent][socket_walk]") {
+    // Two loopback UDP sockets of this process, the first connected to the second. The row the
+    // plugins read for the connected one has no remote endpoint and no state.
+    const auto udp_socket = [](const sockaddr_in* connect_to) {
+        yuzu::agent::ScopedFd fd(::socket(AF_INET, SOCK_DGRAM, 0));
+        REQUIRE(fd.valid());
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        REQUIRE(::bind(fd.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        if (connect_to)
+            REQUIRE(::connect(fd.get(), reinterpret_cast<const sockaddr*>(connect_to),
+                              sizeof(*connect_to)) == 0);
+        return fd;
+    };
+    const auto port_of = [](int fd) {
+        sockaddr_in bound{};
+        socklen_t len = sizeof(bound);
+        REQUIRE(::getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &len) == 0);
+        return std::pair{bound, ntohs(bound.sin_port)};
+    };
+    const auto peer = udp_socket(nullptr);
+    const auto [peer_addr, peer_port] = port_of(peer.get());
+    const auto client = udp_socket(&peer_addr);
+    const uint16_t client_port = port_of(client.get()).second;
+    REQUIRE(client_port != peer_port);
+
+    const auto sockets = walk_sockets(/*dedup=*/true);
+    const auto row = std::find_if(sockets.begin(), sockets.end(), [&](const SocketInfo& s) {
+        return s.pid == getpid() && s.proto == "udp" && s.local_port == client_port;
+    });
+    REQUIRE(row != sockets.end());
+    CHECK(row->local_addr == "127.0.0.1");
+    CHECK(row->remote_addr == "*");
+    CHECK(row->remote_port == 0);
+    CHECK(row->state.empty());
 }
 
 #endif // __APPLE__

@@ -105,6 +105,60 @@ inline std::string socket_walk_addr6(const struct in6_addr& addr) {
 } // namespace detail
 
 /**
+ * Decode one socket descriptor answer (PROC_PIDFDSOCKETINFO) into its endpoints for `pid`. Nothing
+ * for a socket that is not an IPv4 or IPv6 TCP or UDP one.
+ */
+inline std::optional<SocketInfo> socket_info_of(pid_t pid, const struct socket_fdinfo& si) {
+    int family = si.psi.soi_family;
+    if (family != AF_INET && family != AF_INET6)
+        return std::nullopt;
+
+    int kind = si.psi.soi_kind;
+    bool is_tcp = (kind == SOCKINFO_TCP);
+    bool is_udp = (kind == SOCKINFO_IN);
+    if (!is_tcp && !is_udp)
+        return std::nullopt;
+
+    SocketInfo info;
+    info.pid = pid;
+
+    if (is_tcp) {
+        auto& tcp = si.psi.soi_proto.pri_tcp;
+        info.state = std::string(detail::socket_walk_tcp_state(tcp.tcpsi_state));
+
+        if (family == AF_INET) {
+            info.proto = "tcp";
+            info.local_addr =
+                detail::socket_walk_addr4(tcp.tcpsi_ini.insi_laddr.ina_46.i46a_addr4);
+            info.remote_addr =
+                detail::socket_walk_addr4(tcp.tcpsi_ini.insi_faddr.ina_46.i46a_addr4);
+        } else {
+            info.proto = "tcp6";
+            info.local_addr = detail::socket_walk_addr6(tcp.tcpsi_ini.insi_laddr.ina_6);
+            info.remote_addr = detail::socket_walk_addr6(tcp.tcpsi_ini.insi_faddr.ina_6);
+        }
+        info.local_port = ntohs(static_cast<uint16_t>(tcp.tcpsi_ini.insi_lport));
+        info.remote_port = ntohs(static_cast<uint16_t>(tcp.tcpsi_ini.insi_fport));
+    } else {
+        auto& inp = si.psi.soi_proto.pri_in;
+        // UDP is connectionless — info.state stays empty (default-constructed),
+        // never a fabricated "LISTEN".
+        if (family == AF_INET) {
+            info.proto = "udp";
+            info.local_addr = detail::socket_walk_addr4(inp.insi_laddr.ina_46.i46a_addr4);
+            info.remote_addr = "*";
+        } else {
+            info.proto = "udp6";
+            info.local_addr = detail::socket_walk_addr6(inp.insi_laddr.ina_6);
+            info.remote_addr = "*";
+        }
+        info.local_port = ntohs(static_cast<uint16_t>(inp.insi_lport));
+        info.remote_port = 0;
+    }
+    return info;
+}
+
+/**
  * Enumerate active TCP/UDP sockets on the host via libproc. When `dedup` is
  * true, a socket that appears under multiple PIDs (post-fork fd sharing)
  * collapses to one row, keyed on proto+local_addr+local_port+remote_addr+
@@ -150,52 +204,10 @@ inline std::vector<SocketInfo> walk_sockets(bool dedup) {
             if (si_size < static_cast<int>(sizeof(si)))
                 continue;
 
-            int family = si.psi.soi_family;
-            if (family != AF_INET && family != AF_INET6)
+            std::optional<SocketInfo> decoded = socket_info_of(pid, si);
+            if (!decoded)
                 continue;
-
-            int kind = si.psi.soi_kind;
-            bool is_tcp = (kind == SOCKINFO_TCP);
-            bool is_udp = (kind == SOCKINFO_IN);
-            if (!is_tcp && !is_udp)
-                continue;
-
-            SocketInfo info;
-            info.pid = pid;
-
-            if (is_tcp) {
-                auto& tcp = si.psi.soi_proto.pri_tcp;
-                info.state = std::string(detail::socket_walk_tcp_state(tcp.tcpsi_state));
-
-                if (family == AF_INET) {
-                    info.proto = "tcp";
-                    info.local_addr =
-                        detail::socket_walk_addr4(tcp.tcpsi_ini.insi_laddr.ina_46.i46a_addr4);
-                    info.remote_addr =
-                        detail::socket_walk_addr4(tcp.tcpsi_ini.insi_faddr.ina_46.i46a_addr4);
-                } else {
-                    info.proto = "tcp6";
-                    info.local_addr = detail::socket_walk_addr6(tcp.tcpsi_ini.insi_laddr.ina_6);
-                    info.remote_addr = detail::socket_walk_addr6(tcp.tcpsi_ini.insi_faddr.ina_6);
-                }
-                info.local_port = ntohs(static_cast<uint16_t>(tcp.tcpsi_ini.insi_lport));
-                info.remote_port = ntohs(static_cast<uint16_t>(tcp.tcpsi_ini.insi_fport));
-            } else {
-                auto& inp = si.psi.soi_proto.pri_in;
-                // UDP is connectionless — info.state stays empty (default-constructed),
-                // never a fabricated "LISTEN".
-                if (family == AF_INET) {
-                    info.proto = "udp";
-                    info.local_addr = detail::socket_walk_addr4(inp.insi_laddr.ina_46.i46a_addr4);
-                    info.remote_addr = "*";
-                } else {
-                    info.proto = "udp6";
-                    info.local_addr = detail::socket_walk_addr6(inp.insi_laddr.ina_6);
-                    info.remote_addr = "*";
-                }
-                info.local_port = ntohs(static_cast<uint16_t>(inp.insi_lport));
-                info.remote_port = 0;
-            }
+            SocketInfo info = std::move(*decoded);
 
             if (dedup) {
                 auto key = info.proto + ":" + info.local_addr + ":" +
