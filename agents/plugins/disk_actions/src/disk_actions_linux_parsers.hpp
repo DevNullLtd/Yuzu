@@ -21,7 +21,8 @@
  *   unresolved_member                 a parent or slave name names no device in the snapshot (the
  *                                     layout changed between the listing and the reads): the row
  *                                     keeps the members that resolved, '-' when none; CONSTRAINED.
- *   unresolved_device (volumes)       a mounted /dev source matches no block device: no row; CONSTRAINED.
+ *   unresolved_device (volumes,       a mounted /dev source matches no block device: no row, and a
+ *     partitions)                     partition's mount join is incomplete; CONSTRAINED.
  *   zfs_unlisted (volumes)            a zfs mount is present and is not listed; CONSTRAINED.
  *   uncaptured_layout (topology)      at least one row: no LVM, md or multipath layout has been
  *                                     captured on real hardware, so the leg is CONSTRAINED.
@@ -214,6 +215,8 @@ struct Mounted {
         if (const auto it = ix.by_devno.find({e.dev_major, e.dev_minor}); it != ix.by_devno.end())
             dev = it->second;
         if (dev == nullptr && e.source.compare(0, 5, "/dev/") == 0) {
+            if (e.source == "/dev/fuse")
+                continue; // a FUSE daemon that set no source name: a character device, never a disk
             // A filesystem that reports an anonymous device number (btrfs subvolumes, fuseblk):
             // resolve by the /dev source's basename, as a kernel block name or a dm name.
             const std::string_view base = std::string_view{e.source}.substr(e.source.rfind('/') + 1);
@@ -336,6 +339,8 @@ inline void conclude(partitions::Report& rep, const yuzu::shared::ConstraintAccu
     if (!unavailable) {
         const impl::Index ix{s.devs};
         const impl::Mounted mounted = impl::mounted_devices(s.mounts, ix);
+        if (mounted.unresolved_device)
+            acc.add_failure(impl::token("partitions", "unresolved_device"));
         bool unresolved = false;
         for (const BlockDev& d : s.devs) {
             const auto bytes = impl::size_bytes(d);

@@ -318,6 +318,21 @@ TEST_CASE("linux volumes: a /dev source matching no block device gives no row an
     const auto rep = ll::build_volumes(s);
     CHECK(rep.data_rows.empty());
     CHECK(rep.reason == "linux:volumes:unresolved_device");
+    const auto parts = ll::build_partitions(s);
+    CHECK(parts.level == dp::Level::Constrained);
+    CHECK(has_token(parts, "linux:partitions:unresolved_device"));
+}
+
+TEST_CASE("linux volumes: a FUSE mount with the /dev/fuse source is a pseudo filesystem",
+          "[disk_actions_linux]") {
+    auto s = plain();
+    s.mounts = yuzu::shared::mount_entries("30 1 0:61 / /mnt/fuse rw - fuse /dev/fuse rw\n");
+    const auto vol = ll::build_volumes(s);
+    CHECK(vol.data_rows.empty());
+    CHECK(vol.level == dp::Level::Ok);
+    const auto parts = ll::build_partitions(s);
+    CHECK(parts.level == dp::Level::Ok);
+    CHECK(parts.reason.empty());
 }
 
 TEST_CASE("linux rows: a pipe or newline in a mount point is escaped", "[disk_actions_linux]") {
