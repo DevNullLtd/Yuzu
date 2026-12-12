@@ -35,6 +35,7 @@
 #include "test_route_sink.hpp"
 
 #include "approval_manager.hpp"
+#include "approval_model.hpp" // approval_row_json, read-tier shape (#4654)
 #include "approver_assurance.hpp"
 #include "mfa_step_up.hpp"
 #include "pg/pg_exec.hpp" // DROP TABLE fault injection for the store-failure cases
@@ -124,6 +125,13 @@ struct Harness {
     /// `Config::csrf_trusted_origins` handed to the same-site gate.
     std::vector<std::string> csrf_trusted_origins;
 
+    /// The read tier's `Approval:Approve` answer (#4654), re-read per call. The default is a
+    /// caller who may approve, so every pre-tier case still sees full rows. nullopt models an
+    /// RBAC outage (the list answers 503); `wire_tier=false` leaves the closure unwired.
+    std::optional<TierAuthority> tier_answer{TierAuthority::kApproveAllowed};
+    bool wire_tier{true};
+    int tier_calls{0};
+
     bool audit_succeeds{true};
     bool audit_throws{false};
     std::vector<AuditRow> audits;
@@ -148,6 +156,12 @@ struct Harness {
             return true;
         };
         deps.resolve_session_fn = [this](const httplib::Request&) { return session; };
+        if (wire_tier) {
+            deps.tier_fn = [this](const httplib::Request&) {
+                ++tier_calls;
+                return tier_answer;
+            };
+        }
         deps.audit_fn = [this](const httplib::Request&, const std::string& a, const std::string& r,
                                const std::string& tt, const std::string& ti,
                                const std::string& d) -> bool {
@@ -349,7 +363,7 @@ TEST_CASE("approval_routes: list/pending-count/approve round-trip over HTTP, wit
     // the decision's own rows are counted below.
     REQUIRE(h.audits.size() == 1);
     CHECK(h.audits[0].action == "approval.read");
-    CHECK(h.audits[0].detail == "surface=legacy_list count=1");
+    CHECK(h.audits[0].detail == "surface=legacy_list count=1 full=1 reduced=0");
     h.audits.clear();
 
     // Approve — h.session's reviewer ("reviewer1") differs from the
@@ -1515,7 +1529,7 @@ TEST_CASE("approval_routes: healthy empty store answers 200 {approvals:[]} and {
     CHECK(count->body == R"({"count":0})");
 
     REQUIRE(h.audits.size() == 1);
-    CHECK(h.audits[0].detail == "surface=legacy_list count=0");
+    CHECK(h.audits[0].detail == "surface=legacy_list count=0 full=0 reduced=0");
 }
 
 TEST_CASE("approval_routes: three pending rows give count 3 and three ids; the list writes "
@@ -1555,7 +1569,7 @@ TEST_CASE("approval_routes: three pending rows give count 3 and three ids; the l
     CHECK(h.audits[0].result == "success");
     CHECK(h.audits[0].target_type == "Approval");
     CHECK(h.audits[0].target_id.empty());
-    CHECK(h.audits[0].detail == "surface=legacy_list count=3");
+    CHECK(h.audits[0].detail == "surface=legacy_list count=3 full=3 reduced=0");
 }
 
 TEST_CASE("approval_routes: a failing store answers 503 on GET list and GET pending/count, "
@@ -2266,6 +2280,9 @@ TEST_CASE("approval_routes: wiring -- server.cpp passes approver_mfa_fn and csrf
     CHECK(block.find(".perm_fn = perm_fn") != std::string::npos);
     CHECK(block.find(".resolve_session_fn = resolve_session_fn") != std::string::npos);
     CHECK(block.find(".audit_fn = audit_fn") != std::string::npos);
+    // The read tier's Approval:Approve answer (#4654): an unwired one is a 503 on the list, so a
+    // dropped line here would take GET /api/approvals down for every caller.
+    CHECK(block.find(".tier_fn = approval_tier_fn") != std::string::npos);
 
     // The closure itself: it calls the approver gate, and a missing AuthDB must never pass.
     const auto def = src.find("approval::Deps::ApproverMfaFn approver_mfa_fn");
@@ -2372,4 +2389,238 @@ TEST_CASE("approval_routes: GET /api/approvals shows a bound ticket's frozen req
             CHECK(row["excluded_roots"] == nlohmann::json::array({"designer1"}));
         }
     }
+}
+
+// ── The approval read tier on GET /api/approvals (#4654) ─────────────────────────────────
+
+namespace {
+
+/// The four fields a reduced row never carries.
+constexpr const char* kWithheldFields[] = {"request", "scope_expression", "excluded_roots",
+                                           "review_comment"};
+
+/// A bound ticket whose populated fields a reduced reader must not see: a scope expression, a
+/// frozen request with a three-entry `targets` array, excluded roots, and (after a rejection) a
+/// review comment.
+struct PopulatedBoundTicket {
+    std::string id;
+    static constexpr const char* kRequest =
+        R"({"definition":{"name":"Block RDP","hash":"abc"},"targets":["host-1","host-2","host-3"]})";
+};
+
+PopulatedBoundTicket mint_populated_bound(ApprovalManager& mgr, const std::string& submitter) {
+    auto bound = mgr.submit_bound("guardian.deploy.r1", submitter, "ostype = 'windows'",
+                                  ApprovalOrigin::kGuardianDeploy,
+                                  BoundRequest{PopulatedBoundTicket::kRequest, {"designer1"}});
+    REQUIRE(bound.has_value());
+    return {*bound};
+}
+
+} // namespace
+
+TEST_CASE("read tier: GET /api/approvals withholds a populated request from a principal outside "
+          "the tier",
+          "[server][routes][approval_routes][pg][read_tier]") {
+    yuzu::test::ApprovalManagerPg mgr;
+    const auto ticket = mint_populated_bound(*mgr, "submitter1");
+    REQUIRE(mgr->reject(ticket.id, "reviewer9", "not this one").has_value());
+
+    Harness h;
+    h.approval_manager = mgr.get();
+    h.session = [] {
+        auth::Session s;
+        s.username = "outsider1"; // neither the submitter nor an approver
+        s.role = auth::Role::user;
+        return s;
+    }();
+    h.tier_answer = TierAuthority::kApproveDenied;
+    h.wire();
+
+    auto list = h.sink.Get("/api/approvals");
+    REQUIRE(list);
+    REQUIRE(list->status == 200);
+    const auto arr = body(list->body)["approvals"];
+    REQUIRE(arr.size() == 1);
+    const auto& row = arr[0];
+    for (const char* field : kWithheldFields)
+        CHECK_FALSE(row.contains(field));
+    CHECK(row["redacted"] == true);
+    CHECK(row["id"] == ticket.id);
+    CHECK(row["status"] == "rejected");
+    CHECK(row["submitted_by"] == "submitter1");
+    CHECK(row["reviewed_by"] == "reviewer9");
+    CHECK(row["request_digest"].get<std::string>().size() == 64);
+    CHECK(row["target_count"] == 3);
+    // The body carries none of the withheld text anywhere, not only under its own key.
+    for (const char* secret : {"Block RDP", "host-1", "designer1", "not this one", "ostype"})
+        CHECK(list->body.find(secret) == std::string::npos);
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].detail == "surface=legacy_list count=1 full=0 reduced=1");
+    CHECK(h.tier_calls == 1); // resolved once per request, not per row
+}
+
+TEST_CASE("read tier: GET /api/approvals gives an approver the full rows, identical to the builder",
+          "[server][routes][approval_routes][pg][read_tier]") {
+    yuzu::test::ApprovalManagerPg mgr;
+    const auto ticket = mint_populated_bound(*mgr, "submitter1");
+
+    Harness h; // default tier answer: may approve; the default session is an admin
+    h.approval_manager = mgr.get();
+    h.wire();
+    auto list = h.sink.Get("/api/approvals");
+    REQUIRE(list);
+    REQUIRE(list->status == 200);
+    const auto arr = body(list->body)["approvals"];
+    REQUIRE(arr.size() == 1);
+    CHECK(arr[0] == approval_row_json(*mgr->get(ticket.id), ApprovalReadTier::kFull));
+    CHECK(arr[0]["request"]["definition"]["name"] == "Block RDP");
+    CHECK(arr[0]["scope_expression"] == "ostype = 'windows'");
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].detail == "surface=legacy_list count=1 full=1 reduced=0");
+}
+
+TEST_CASE("read tier: GET /api/approvals shows the submitter their own ticket in full and another "
+          "submitter's reduced",
+          "[server][routes][approval_routes][pg][read_tier]") {
+    yuzu::test::ApprovalManagerPg mgr;
+    const auto mine = mint_populated_bound(*mgr, "carol");
+    const auto theirs = mint_populated_bound(*mgr, "dave");
+
+    Harness h;
+    h.approval_manager = mgr.get();
+    h.session = [] {
+        auth::Session s;
+        s.username = "carol";
+        s.role = auth::Role::user;
+        return s;
+    }();
+    h.tier_answer = TierAuthority::kApproveDenied;
+    h.wire();
+    auto list = h.sink.Get("/api/approvals");
+    REQUIRE(list);
+    REQUIRE(list->status == 200);
+    const auto arr = body(list->body)["approvals"];
+    REQUIRE(arr.size() == 2);
+    for (const auto& row : arr) {
+        if (row["id"] == mine.id) {
+            CHECK(row.contains("request"));
+            CHECK(row.contains("scope_expression"));
+            CHECK_FALSE(row.contains("redacted"));
+        } else {
+            REQUIRE(row["id"] == theirs.id);
+            CHECK_FALSE(row.contains("request"));
+            CHECK(row["redacted"] == true);
+        }
+    }
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].detail == "surface=legacy_list count=2 full=1 reduced=1");
+}
+
+TEST_CASE("read tier: GET /api/approvals reduces an unbound file-search job subject and an MCP "
+          "canonical-arguments blob for an outside reader",
+          "[server][routes][approval_routes][pg][read_tier]") {
+    yuzu::test::ApprovalManagerPg mgr;
+    // Unbound tickets whose scope_expression carries the request content (how
+    // file_search_job_routes.cpp and the MCP execute_instruction mint spell it).
+    auto job = mgr->submit("file_search_job.create", "submitter1",
+                           "file_search_job window_s=3600\nroot=9:C:\\secrets\npattern=3:*.kdbx\n"
+                           "kinds=4:file\ndevices=2\ntargets_sha256=abc",
+                           "", ApprovalOrigin::kFileSearchJob);
+    REQUIRE(job.has_value());
+    auto blob = mgr->submit("mcp.execute_instruction", "submitter1",
+                            R"({"tool":"execute_instruction","args":{"definition_id":"x","agent_ids":["host-1"]}})",
+                            "", ApprovalOrigin::kMcp);
+    REQUIRE(blob.has_value());
+
+    Harness h;
+    h.approval_manager = mgr.get();
+    h.session = [] {
+        auth::Session s;
+        s.username = "outsider1";
+        s.role = auth::Role::user;
+        return s;
+    }();
+    h.tier_answer = TierAuthority::kApproveDenied;
+    h.wire();
+    auto list = h.sink.Get("/api/approvals");
+    REQUIRE(list);
+    REQUIRE(list->status == 200);
+    const auto arr = body(list->body)["approvals"];
+    REQUIRE(arr.size() == 2);
+    for (const auto& row : arr) {
+        CHECK_FALSE(row.contains("scope_expression"));
+        CHECK(row["redacted"] == true);
+        CHECK_FALSE(row.contains("target_count")); // an unbound ticket has no frozen request
+    }
+    for (const char* secret : {"kdbx", "secrets", "host-1", "agent_ids", "definition_id\":\"x"})
+        CHECK(list->body.find(secret) == std::string::npos);
+}
+
+TEST_CASE("read tier: GET /api/approvals answers 503 with no rows and no audit row when the tier "
+          "cannot be decided",
+          "[server][routes][approval_routes][pg][read_tier]") {
+    yuzu::test::ApprovalManagerPg mgr;
+    mint_populated_bound(*mgr, "submitter1");
+
+    SECTION("the RBAC read failed") {
+        Harness h;
+        h.approval_manager = mgr.get();
+        h.tier_answer = std::nullopt;
+        h.wire();
+        auto list = h.sink.Get("/api/approvals");
+        REQUIRE(list);
+        CHECK(list->status == 503);
+        CHECK(list->body.find("approvals") == std::string::npos);
+        CHECK(list->body.find("host-1") == std::string::npos);
+        CHECK(body(list->body)["error"]["retry_after_ms"] == 5000);
+        CHECK(h.audits.empty());
+    }
+    SECTION("the tier closure is unwired") {
+        Harness h;
+        h.approval_manager = mgr.get();
+        h.wire_tier = false;
+        h.wire();
+        auto list = h.sink.Get("/api/approvals");
+        REQUIRE(list);
+        CHECK(list->status == 503);
+        CHECK(list->body.find("host-1") == std::string::npos);
+        CHECK(h.audits.empty());
+    }
+    SECTION("the session cannot be resolved after the gate passed") {
+        Harness h;
+        h.approval_manager = mgr.get();
+        h.session = std::nullopt;
+        h.wire();
+        auto list = h.sink.Get("/api/approvals");
+        REQUIRE(list);
+        CHECK(list->status == 503);
+        CHECK(list->body.find("host-1") == std::string::npos);
+        CHECK(h.audits.empty());
+    }
+}
+
+// LEXICAL pin (the lambda needs a whole ServerImpl, which no unit test builds): the ONE tier closure
+// in server.cpp asks the credential-judging probe for Approval:Approve, is handed to the REST v1
+// API BEFORE its routes register (the setter's value is captured by value at registration) and to
+// MCP, so no surface is left on the 503 an unwired tier answers (#4654).
+TEST_CASE("approval_routes: wiring -- server.cpp builds the read-tier closure from the "
+          "credential probe and hands it to the REST v1 API and to MCP",
+          "[server][routes][approval_routes][read_tier]") {
+    const std::string& src = yuzu::test::source_scan::comment_free_source("server.cpp");
+    const auto def = src.find("ApprovalTierFn approval_tier_fn");
+    REQUIRE(def != std::string::npos);
+    const auto probe = src.find("probe_permission_for_read_tier(req, \"Approval\", \"Approve\")", def);
+    REQUIRE(probe != std::string::npos);
+    CHECK(probe - def < 600); // inside the closure body, not some later unrelated call
+    // Never the auditing or gate-shaped probes: they would write denial rows or admit.
+    const std::string closure = src.substr(def, probe - def);
+    CHECK(closure.find("require_permission") == std::string::npos);
+
+    const auto rest_set = src.find("rest_api_v1_->set_approval_tier_fn(approval_tier_fn)");
+    REQUIRE(rest_set != std::string::npos);
+    const auto first_register = src.find("rest_api_v1_->register_routes(");
+    REQUIRE(first_register != std::string::npos);
+    CHECK(rest_set > def);
+    CHECK(rest_set < first_register); // BEFORE the first registration, which captures it by value
+    CHECK(src.find("mcp_server_->set_approval_tier_fn(approval_tier_fn)") != std::string::npos);
 }

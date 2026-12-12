@@ -10,6 +10,7 @@
 #include "api_token_store.hpp"
 #include "agent_registry.hpp" // #6065 PR-Q: DispatchDenial -- AuthorizeDispatchFn's error type (as mcp_server.hpp)
 #include "approval_manager.hpp"
+#include "approval_read_tier.hpp" // ApprovalTierFn (#4654)
 #include "audit_store.hpp"
 #include "auth_routes.hpp" // ListReadGate — ADR-0017 list-read gate result type
 #include "authz_model.hpp"
@@ -792,6 +793,12 @@ public:
         forensics_visibility_fn_ = std::move(fn);
     }
 
+    /// #4654 - the request-level `Approval:Approve` answer behind the approval READ TIER of
+    /// GET /api/v1/approvals and GET /api/v1/approvals/{id} (`approval_read_tier.hpp`). MUST be
+    /// called BEFORE `register_routes()` (captured by value). Unset is NOT permissive and NOT
+    /// restrictive: both routes answer 503, never a silently full or reduced row.
+    void set_approval_tier_fn(ApprovalTierFn fn) { approval_tier_fn_ = std::move(fn); }
+
     /// #4981 PR-2 — see `ScopeEvaluateFn`'s doc comment above. MUST be called
     /// BEFORE `register_routes()`, same timing contract as
     /// `set_engine_principal_store`. Unset (`{}`, the default) makes
@@ -962,6 +969,7 @@ private:
     UserExistsFn user_exists_fn_;
     const ForensicsPluginSet* forensics_plugins_{nullptr}; // #4990 - see set_forensics_plugin_set
     ForensicsVisibilityFn forensics_visibility_fn_;         // #4990 - see set_forensics_visibility_fn
+    ApprovalTierFn approval_tier_fn_;                       // #4654 - see set_approval_tier_fn
     PasswordChangeDeps password_deps_;
     std::vector<std::string> csrf_trusted_origins_;
     ScopeEvaluateFn scope_evaluate_fn_;

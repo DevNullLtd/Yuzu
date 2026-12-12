@@ -1154,7 +1154,7 @@ const std::string& openapi_spec() {
       },
       "Approval": {
         "type": "object",
-        "description": "A queued instruction-approval request. Returned by GET /api/v1/approvals/{id} (the target of an error envelope's status_url) and as each item of GET /api/v1/approvals. A bound ticket additionally carries the request fields below.",
+        "description": "A queued instruction-approval request. Returned by GET /api/v1/approvals/{id} (the target of an error envelope's status_url) and as each item of GET /api/v1/approvals. A bound ticket additionally carries the request fields below. A caller who is neither the submitter nor able to approve (Approval:Approve) gets a REDUCED row: review_comment, scope_expression, request and excluded_roots are absent, redacted is true, and a bound ticket carries target_count instead.",
         "properties": {
           "id": {"type": "string"},
           "definition_id": {"type": "string"},
@@ -1163,13 +1163,15 @@ const std::string& openapi_spec() {
           "submitted_at": {"type": "integer", "format": "int64", "description": "Unix epoch seconds."},
           "reviewed_by": {"type": "string", "description": "Empty until reviewed."},
           "reviewed_at": {"type": "integer", "format": "int64", "description": "Unix epoch seconds; 0 until reviewed."},
-          "review_comment": {"type": "string"},
-          "scope_expression": {"type": "string"},
-          "request": {"type": "object", "nullable": true, "description": "Bound tickets only: the frozen request the reviewer approves, parsed. null when there is no readable request: request_unreadable is true when one is stored but cannot be read, and absent when none is stored at all (an inconsistent row holding only a digest). Absent on an unbound ticket."},
+          "review_comment": {"type": "string", "description": "Absent on a reduced row (redacted is true)."},
+          "scope_expression": {"type": "string", "description": "Absent on a reduced row (redacted is true)."},
+          "redacted": {"type": "boolean", "description": "Present (true) only on a reduced row: review_comment, scope_expression, request and excluded_roots are withheld from this caller."},
+          "target_count": {"type": "integer", "nullable": true, "description": "Reduced bound tickets only: the number of entries in the frozen request's targets array; null when the frozen request has no readable targets array. Never a live resolution."},
+          "request": {"type": "object", "nullable": true, "description": "Bound tickets only: the frozen request the reviewer approves, parsed. null when there is no readable request: request_unreadable is true when one is stored but cannot be read, and absent when none is stored at all (an inconsistent row holding only a digest). Absent on an unbound ticket and on a reduced row."},
           "request_digest": {"type": "string", "description": "Bound tickets only: lowercase hex SHA-256 of the exact stored request bytes."},
-          "excluded_roots": {"type": "array", "items": {"type": "string"}, "description": "Bound tickets only: principals barred from approving this request."},
-          "request_unreadable": {"type": "boolean", "description": "Present (true) only when request is null because the stored request could not be read."},
-          "excluded_roots_unreadable": {"type": "boolean", "description": "Present (true) only when the stored excluded roots could not be read; such a ticket cannot be approved."}
+          "excluded_roots": {"type": "array", "items": {"type": "string"}, "description": "Bound tickets only: principals barred from approving this request. Absent on a reduced row."},
+          "request_unreadable": {"type": "boolean", "description": "Present (true) only when the stored request could not be read: request is null, or absent on a reduced row, which keeps this flag because it names no content."},
+          "excluded_roots_unreadable": {"type": "boolean", "description": "Present (true) only when the stored excluded roots could not be read; such a ticket cannot be approved. Kept on a reduced row, which names no content."}
         }
       })json"
         // Split literal (#4033 follow-up): the new /devices, /devices/{id},
@@ -4257,6 +4259,8 @@ void RestApiV1::register_routes(
     // unwired, e.g. a test harness); snapshotted like the members above.
     const ForensicsPluginSet* forensics_plugins = forensics_plugins_;
     ForensicsVisibilityFn forensics_visibility_fn = forensics_visibility_fn_;
+    // #4654 - the approval read tier's Approval:Approve answer (empty = unwired: 503).
+    ApprovalTierFn approval_tier_fn = approval_tier_fn_;
     // #4981 PR-2 — see set_scope_evaluate_fn's doc comment in the .hpp.
     ScopeEvaluateFn scope_evaluate_fn = scope_evaluate_fn_;
     // #4983 — see set_all_agent_ids_fn's doc comment in the .hpp.
@@ -15646,7 +15650,7 @@ void RestApiV1::register_routes(
     // an aged id).
     sink.Get(
         R"(/api/v1/approvals/([A-Za-z0-9_-]{1,128}))",
-        [auth_fn, perm_fn, audit_fn, approval_manager](const httplib::Request& req,
+        [auth_fn, perm_fn, audit_fn, approval_manager, approval_tier_fn](const httplib::Request& req,
                                                        httplib::Response& res) {
             auto session = auth_fn(req, res);
             if (!session)
@@ -15684,16 +15688,31 @@ void RestApiV1::register_routes(
                 return;
             }
             const auto& a = *approval;
+            // Read tier (#4654): resolved once, before the row is built. An RBAC outage or an
+            // unwired probe is a 503, never a silently full or reduced row.
+            const auto authority = resolve_tier_authority(approval_tier_fn, req);
+            if (!authority) {
+                res.status = 503;
+                res.set_content(detail::error_json_a4(503, "approval read tier unavailable", cid,
+                                                      /*retry_after_ms=*/5000,
+                                                      "retry shortly; if this persists, escalate "
+                                                      "to an operator"),
+                                "application/json");
+                return;
+            }
+            const auto tier = approval_read_tier(a.submitted_by, session->username, *authority);
             // Audit the read (S2, adversarial review): this versioned endpoint is
             // the A4 status_url target and returns submitted_by / reviewed_by /
             // scope_expression. The legacy list route lacks an audit, but the
             // stable agentic surface should leave a trail. Best-effort (success
             // path only; not fail-closed — no new PII beyond the legacy route).
-            (void)audit_fn(req, "approval.read", "success", "Approval", id, "status=" + a.status);
+            (void)audit_fn(req, "approval.read", "success", "Approval", id,
+                           "status=" + a.status +
+                               (tier == ApprovalReadTier::kFull ? " tier=full" : " tier=reduced"));
             // Shared builder (approval_model.hpp, #2146 A2-R4 Rule 1) — same
             // JSON shape as GET /api/v1/approvals and MCP list_pending_approvals,
             // so the three cannot drift from each other.
-            res.set_content(ok_json(approval_row_json(a).dump()), "application/json");
+            res.set_content(ok_json(approval_row_json(a, tier).dump()), "application/json");
         });
 
     // ── GET /api/v1/approvals — approval list (v1 twin) ───────────────────
@@ -15717,7 +15736,8 @@ void RestApiV1::register_routes(
     // /api/v1/schedules).
     sink.Get(
         "/api/v1/approvals",
-        [perm_fn, audit_fn, approval_manager](const httplib::Request& req, httplib::Response& res) {
+        [auth_fn, perm_fn, audit_fn, approval_manager,
+         approval_tier_fn](const httplib::Request& req, httplib::Response& res) {
             if (!perm_fn(req, res, "Approval", "Read"))
                 return;
             const auto cid = detail::ensure_correlation_id(res);
@@ -15760,16 +15780,36 @@ void RestApiV1::register_routes(
                 return;
             }
 
+            // Read tier (#4654): resolved ONCE per request, before any row is built. An RBAC
+            // outage or an unwired probe is a 503 with no rows, never a silent full or reduced
+            // list. The viewer is the authenticated session's username.
+            const auto authority = resolve_tier_authority(approval_tier_fn, req);
+            if (!authority) {
+                res.status = 503;
+                res.set_content(detail::error_json_a4(503, "approval read tier unavailable", cid,
+                                                      /*retry_after_ms=*/5000,
+                                                      "retry shortly; if this persists, escalate "
+                                                      "to an operator"),
+                                "application/json");
+                return;
+            }
+            auto session = auth_fn(req, res);
+            if (!session)
+                return;
             JArr arr;
-            for (const auto& a : list_result->approvals)
-                arr.add_raw(approval_row_json(a).dump());
+            TierTally tally;
+            for (const auto& a : list_result->approvals) {
+                const auto tier = approval_read_tier(a.submitted_by, session->username, *authority);
+                tally.add(tier);
+                arr.add_raw(approval_row_json(a, tier).dump());
+            }
             // Audit the read (gov security-guardian, #2146 A2-R4 fix round):
             // this is the fleet-wide approval-review queue, a broader
             // disclosure than the single-fetch route above, which already
             // audits. Best-effort (success path only), matching that route's
             // posture.
             (void)audit_fn(req, "approval.read", "success", "Approval", "",
-                           "surface=list count=" + std::to_string(arr.size()));
+                           "surface=list count=" + std::to_string(arr.size()) + tally.detail());
             JObj pagination;
             pagination.add("total", arr.size()).add("start", int64_t{0}).add("page_size", int64_t{50});
             if (list_result->truncated)

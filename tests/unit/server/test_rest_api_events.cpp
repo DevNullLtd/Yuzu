@@ -28,11 +28,13 @@
 
 #include "api_token_store.hpp"
 #include "approval_manager.hpp"
+#include "approval_model.hpp" // approval_row_json, read-tier shape (#4654)
 #include "audit_store.hpp"
 #include "pg/pg_exec.hpp" // #2146 A2-R4: DROP TABLE fault injection for the store-degrade tests
 #include "pg/pg_raii.hpp"
 #include "device_token_store.hpp"
 #include "event_bus.hpp"
+#include "file_search_job_rules.hpp" // approval_subject, kApprovalDefinitionId (read-tier minting shape)
 #include "execution_event_bus.hpp"
 #include "query_int_parse.hpp"
 #include "stream_budget.hpp"
@@ -1379,6 +1381,12 @@ struct RestApprovalsHarness {
     std::optional<yuzu::test::ApprovalManagerPg> approvals_bundle;
     bool session_present{true};
     bool perm_grant{true};
+    // The approval read tier (#4654): the request-level Approval:Approve answer (nullopt = the
+    // RBAC read failed; the constructor can leave the closure unwired) and who the session is. The
+    // defaults are an admin who may approve, so every pre-tier case still sees full rows.
+    std::optional<TierAuthority> tier_answer{TierAuthority::kApproveAllowed};
+    std::string session_username{"tester"};
+    int tier_calls{0};
     yuzu::MetricsRegistry metrics;
     RestApiV1 api;
     // compliance-officer governance finding (#2146 A2-R4): captures each
@@ -1388,7 +1396,7 @@ struct RestApprovalsHarness {
     // test silently.
     std::vector<std::tuple<std::string, std::string, std::string>> audit_calls;
 
-    explicit RestApprovalsHarness(bool with_manager = true) {
+    explicit RestApprovalsHarness(bool with_manager = true, bool wire_tier = true) {
         if (with_manager)
             approvals_bundle.emplace();
         ApprovalManager* approvals = with_manager ? approvals_bundle->get() : nullptr;
@@ -1400,7 +1408,7 @@ struct RestApprovalsHarness {
                 return std::nullopt;
             }
             auth::Session s;
-            s.username = "tester";
+            s.username = session_username;
             s.role = auth::Role::admin;
             return s;
         };
@@ -1419,6 +1427,12 @@ struct RestApprovalsHarness {
             audit_calls.emplace_back(action, result, detail);
             return true;
         };
+        if (wire_tier) {
+            api.set_approval_tier_fn([this](const httplib::Request&) {
+                ++tier_calls;
+                return tier_answer;
+            });
+        }
         api.register_routes(sink, auth_fn, perm_fn, audit_fn,
                             /*rbac_store=*/nullptr,
                             /*mgmt_store=*/nullptr,
@@ -1638,8 +1652,7 @@ TEST_CASE("GET /api/v1/approvals: audits a success read with surface/count detai
     for (const auto& [action, result, detail] : h.audit_calls) {
         if (action == "approval.read" && result == "success") {
             found = true;
-            CHECK(detail.find("surface=list") != std::string::npos);
-            CHECK(detail.find("count=1") != std::string::npos);
+            CHECK(detail == "surface=list count=1 full=1 reduced=0");
         }
     }
     CHECK(found);
@@ -2043,4 +2056,202 @@ TEST_CASE("GET /api/v1/approvals/{id} and the list: a bound ticket carries reque
         CHECK(list->status == 403);
         CHECK(list->body.find("request_digest") == std::string::npos);
     }
+}
+
+// ── The approval read tier on the v1 surfaces (#4654) ────────────────────────────────────
+
+namespace {
+
+constexpr const char* kTierWithheld[] = {"request", "scope_expression", "excluded_roots",
+                                         "review_comment"};
+
+/// A bound ticket with every withheld field populated: a scope expression, a frozen request with a
+/// three-entry targets array, excluded roots, and a review comment (from a rejection).
+std::string mint_populated_bound_ticket(ApprovalManager& mgr, const std::string& submitter) {
+    auto id = mgr.submit_bound("guardian.deploy.r1", submitter, "ostype = 'windows'",
+                               ApprovalOrigin::kGuardianDeploy,
+                               BoundRequest{R"({"definition":{"name":"Block RDP"},)"
+                                            R"("targets":["host-1","host-2","host-3"]})",
+                                            {"designer1"}});
+    REQUIRE(id.has_value());
+    REQUIRE(mgr.reject(*id, "reviewer9", "private reviewer note").has_value());
+    return *id;
+}
+
+void check_reduced_row(const nlohmann::json& row, const std::string& id) {
+    for (const char* field : kTierWithheld)
+        CHECK_FALSE(row.contains(field));
+    CHECK(row["redacted"] == true);
+    CHECK(row["id"] == id);
+    CHECK(row["submitted_by"] == "submitter1");
+    CHECK(row["reviewed_by"] == "reviewer9");
+    CHECK(row["request_digest"].get<std::string>().size() == 64);
+    CHECK(row["target_count"] == 3);
+}
+
+void check_nothing_withheld_leaks(const std::string& body) {
+    for (const char* secret :
+         {"Block RDP", "host-1", "designer1", "private reviewer note", "ostype"})
+        CHECK(body.find(secret) == std::string::npos);
+}
+
+} // namespace
+
+TEST_CASE("read tier: GET /api/v1/approvals withholds a populated request from a principal "
+          "outside the tier",
+          "[pg][events][approvals][read_tier]") {
+    RestApprovalsHarness h;
+    h.session_username = "outsider1";
+    h.tier_answer = TierAuthority::kApproveDenied;
+    const auto id = mint_populated_bound_ticket(*h.approvals_bundle->get(), "submitter1");
+
+    auto res = h.sink.Get("/api/v1/approvals");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto j = nlohmann::json::parse(res->body);
+    REQUIRE(j["data"].size() == 1);
+    check_reduced_row(j["data"][0], id);
+    check_nothing_withheld_leaks(res->body);
+    // The list, its count and its paging are the same at both tiers.
+    CHECK(j["pagination"]["total"] == 1);
+    REQUIRE(h.audit_calls.size() == 1);
+    CHECK(std::get<2>(h.audit_calls[0]) == "surface=list count=1 full=0 reduced=1");
+    CHECK(h.tier_calls == 1); // once per request, not per row
+}
+
+TEST_CASE("read tier: GET /api/v1/approvals/{id} withholds a populated request from a principal "
+          "outside the tier",
+          "[pg][events][approvals][read_tier]") {
+    RestApprovalsHarness h;
+    h.session_username = "outsider1";
+    h.tier_answer = TierAuthority::kApproveDenied;
+    const auto id = mint_populated_bound_ticket(*h.approvals_bundle->get(), "submitter1");
+
+    auto res = h.sink.Get("/api/v1/approvals/" + id);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    check_reduced_row(nlohmann::json::parse(res->body)["data"], id);
+    check_nothing_withheld_leaks(res->body);
+    REQUIRE(h.audit_calls.size() == 1);
+    CHECK(std::get<2>(h.audit_calls[0]) == "status=rejected tier=reduced");
+}
+
+TEST_CASE("read tier: GET /api/v1/approvals and /{id} give a caller who may approve the full rows",
+          "[pg][events][approvals][read_tier]") {
+    RestApprovalsHarness h; // defaults: may approve
+    const auto id = mint_populated_bound_ticket(*h.approvals_bundle->get(), "submitter1");
+    const auto direct = approval_row_json(*h->get(id), ApprovalReadTier::kFull);
+
+    auto one = h.sink.Get("/api/v1/approvals/" + id);
+    REQUIRE(one);
+    REQUIRE(one->status == 200);
+    CHECK(nlohmann::json::parse(one->body)["data"] == direct);
+    auto list = h.sink.Get("/api/v1/approvals");
+    REQUIRE(list);
+    REQUIRE(list->status == 200);
+    CHECK(nlohmann::json::parse(list->body)["data"][0] == direct);
+    REQUIRE(h.audit_calls.size() == 2);
+    CHECK(std::get<2>(h.audit_calls[0]) == "status=rejected tier=full");
+    CHECK(std::get<2>(h.audit_calls[1]) == "surface=list count=1 full=1 reduced=0");
+}
+
+TEST_CASE("read tier: GET /api/v1/approvals shows a submitter without approve authority their own "
+          "ticket in full and another's reduced",
+          "[pg][events][approvals][read_tier]") {
+    RestApprovalsHarness h;
+    h.session_username = "carol";
+    h.tier_answer = TierAuthority::kApproveDenied;
+    const auto mine = mint_populated_bound_ticket(*h.approvals_bundle->get(), "carol");
+    const auto theirs = mint_populated_bound_ticket(*h.approvals_bundle->get(), "dave");
+
+    auto list = h.sink.Get("/api/v1/approvals");
+    REQUIRE(list);
+    REQUIRE(list->status == 200);
+    const auto data = nlohmann::json::parse(list->body)["data"];
+    REQUIRE(data.size() == 2);
+    for (const auto& row : data) {
+        if (row["id"] == mine) {
+            CHECK(row.contains("request"));
+            CHECK(row.contains("scope_expression"));
+            CHECK_FALSE(row.contains("redacted"));
+        } else {
+            REQUIRE(row["id"] == theirs);
+            CHECK_FALSE(row.contains("request"));
+            CHECK(row["redacted"] == true);
+        }
+    }
+    REQUIRE(h.audit_calls.size() == 1);
+    CHECK(std::get<2>(h.audit_calls[0]) == "surface=list count=2 full=1 reduced=1");
+
+    // The detail route applies the same submitter rule.
+    auto own = h.sink.Get("/api/v1/approvals/" + mine);
+    REQUIRE(own);
+    CHECK(nlohmann::json::parse(own->body)["data"].contains("request"));
+    auto other = h.sink.Get("/api/v1/approvals/" + theirs);
+    REQUIRE(other);
+    CHECK(nlohmann::json::parse(other->body)["data"]["redacted"] == true);
+}
+
+TEST_CASE("read tier: the v1 approval routes answer 503 with no rows when the tier cannot be "
+          "decided or is unwired",
+          "[pg][events][approvals][read_tier]") {
+    SECTION("the RBAC read failed") {
+        RestApprovalsHarness h;
+        h.tier_answer = std::nullopt;
+        const auto id = mint_populated_bound_ticket(*h.approvals_bundle->get(), "submitter1");
+        for (const std::string path : {std::string("/api/v1/approvals"), "/api/v1/approvals/" + id}) {
+            auto res = h.sink.Get(path);
+            REQUIRE(res);
+            CHECK(res->status == 503);
+            CHECK(res->body.find(R"("retry_after_ms":5000)") != std::string::npos);
+            check_nothing_withheld_leaks(res->body);
+            CHECK(res->body.find(id) == std::string::npos);
+        }
+        CHECK(h.audit_calls.empty());
+    }
+    SECTION("the tier closure is unwired") {
+        RestApprovalsHarness h(/*with_manager=*/true, /*wire_tier=*/false);
+        const auto id = mint_populated_bound_ticket(*h.approvals_bundle->get(), "submitter1");
+        for (const std::string path : {std::string("/api/v1/approvals"), "/api/v1/approvals/" + id}) {
+            auto res = h.sink.Get(path);
+            REQUIRE(res);
+            CHECK(res->status == 503);
+            check_nothing_withheld_leaks(res->body);
+        }
+        CHECK(h.audit_calls.empty());
+    }
+}
+
+TEST_CASE("read tier: GET /api/v1/approvals reduces an unbound file-search job subject and an MCP "
+          "canonical-arguments blob for an outside reader",
+          "[pg][events][approvals][read_tier]") {
+    namespace fsj = yuzu::server::file_search_job;
+    RestApprovalsHarness h;
+    h.session_username = "outsider1";
+    h.tier_answer = TierAuthority::kApproveDenied;
+    // Unbound tickets whose scope_expression carries the request content, minted the way
+    // file_search_job_routes.cpp (the subject function itself) and execute_instruction do.
+    auto job = h->submit(std::string(fsj::kApprovalDefinitionId), "submitter1",
+                         fsj::approval_subject("C:\\secrets", "*.kdbx", "file", 2, "abc123"), "",
+                         ApprovalOrigin::kFileSearchJob);
+    REQUIRE(job.has_value());
+    auto blob = h->submit("mcp.execute_instruction", "submitter1",
+                          R"({"agent_ids":["host-1"],"definition_id":"x"})", "", ApprovalOrigin::kMcp);
+    REQUIRE(blob.has_value());
+
+    auto res = h.sink.Get("/api/v1/approvals");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto data = nlohmann::json::parse(res->body)["data"];
+    REQUIRE(data.size() == 2);
+    for (const auto& row : data) {
+        CHECK_FALSE(row.contains("scope_expression"));
+        CHECK_FALSE(row.contains("review_comment"));
+        CHECK(row["redacted"] == true);
+        CHECK_FALSE(row.contains("target_count")); // unbound: no frozen request
+    }
+    for (const char* secret : {"kdbx", "secrets", "host-1", "agent_ids", "abc123"})
+        CHECK(res->body.find(secret) == std::string::npos);
+    REQUIRE(h.audit_calls.size() == 1);
+    CHECK(std::get<2>(h.audit_calls[0]) == "surface=list count=2 full=0 reduced=2");
 }

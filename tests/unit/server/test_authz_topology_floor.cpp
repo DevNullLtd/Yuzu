@@ -20,15 +20,19 @@
 #include "authz_topology_floor.hpp"
 
 #include "api_token_store.hpp"
+#include "approval_model.hpp"
+#include "approval_routes.hpp"
 #include "audit_store.hpp"
 #include "dashboard_api_routes.hpp"
 #include "engine_principal_store.hpp"
 #include "forensics_visibility.hpp"
 #include "management_group_store.hpp"
+#include "mcp_server.hpp"
 #include "oidc_provider.hpp"
 #include "rbac_store.hpp"
 #include "rest_api_v1.hpp"
 #include "test_api_token_pg_helper.hpp" // ApiTokenStorePg
+#include "test_approval_manager_pg_helper.hpp" // ApprovalManagerPg (read-tier surfaces, #4654)
 #include "test_mgmt_group_pg_helper.hpp" // ManagementGroupStorePg
 #include "test_rbac_store_pg_helper.hpp" // PG-backed RbacStore (ADR-0041)
 #include "test_route_sink.hpp"
@@ -2381,4 +2385,260 @@ TEST_CASE("AuthRoutes: probe_permission_for_read_tier answers allowed, denied or
               AuthRoutes::TierProbe::kDenied);
         CHECK(rows() == 0);
     }
+}
+
+// ── The approval read tier through the REAL probe, per credential class (#4654) ────────────
+//
+// The surfaces' own tests stub the Approval:Approve answer. These cases wire the production
+// shape instead (`probe_permission_for_read_tier` behind the legacy list and the MCP list) so
+// the credential, not the account behind it, picks the tier, and so a tier answer leaves no
+// `auth.permission_required` row for any credential class.
+namespace {
+
+struct ApprovalTierSurfaces {
+    ForensicsVisRig& rig;
+    DegradedReplica d;
+    yuzu::test::ApprovalManagerPg approvals;
+    std::string own_id;   // submitted by "opr"
+    std::string other_id; // submitted by "submitter1"
+    std::vector<std::string> audit_details; // approval.read rows from either surface
+    yuzu::server::test::TestRouteSink sink;
+    yuzu::server::test::TestRouteSink v1_sink;
+    RestApiV1 api;
+    // build_handler binds these by reference and reads them live: they must outlive the handler.
+    bool mcp_read_only{false};
+    bool mcp_disabled{false};
+    yuzu::server::mcp::McpServer mcp;
+    yuzu::server::mcp::McpServer::HandlerFn mcp_handler;
+
+    static std::string mint(ApprovalManager& mgr, const std::string& submitter) {
+        auto id = mgr.submit_bound("guardian.deploy.r1", submitter, "ostype = 'windows'",
+                                   ApprovalOrigin::kGuardianDeploy,
+                                   BoundRequest{R"({"definition":{"name":"Block RDP"},)"
+                                                R"("targets":["host-1","host-2"]})",
+                                                {"designer1"}});
+        REQUIRE(id.has_value());
+        return *id;
+    }
+
+    ApprovalTierSurfaces(ForensicsVisRig& r, AuditStore* audit) : rig(r), d(r, audit) {
+        own_id = mint(*approvals, "opr");
+        other_id = mint(*approvals, "submitter1");
+
+        approval::Deps deps;
+        deps.approval_manager = approvals.get();
+        deps.perm_fn = [](const httplib::Request&, httplib::Response&, const std::string&,
+                          const std::string&) { return true; };
+        deps.resolve_session_fn = [this](const httplib::Request& req) {
+            return d.ar.resolve_session(req);
+        };
+        deps.audit_fn = [this](const httplib::Request&, const std::string& action,
+                               const std::string&, const std::string&, const std::string&,
+                               const std::string& detail) {
+            if (action == "approval.read")
+                audit_details.push_back(detail);
+            return true;
+        };
+        deps.tier_fn = tier_fn();
+        approval::register_approval_routes(sink, deps);
+
+        auto auth_fn = [this](const httplib::Request& req,
+                              httplib::Response&) -> std::optional<auth::Session> {
+            return d.ar.resolve_session(req);
+        };
+        auto perm_fn = [](const httplib::Request&, httplib::Response&, const std::string&,
+                          const std::string&) { return true; };
+        auto audit_fn = [this](const httplib::Request&, const std::string&, const std::string& result,
+                               const std::string&, const std::string&, const std::string& detail) {
+            if (detail.rfind("surface=list", 0) == 0 && result == "success")
+                audit_details.push_back(detail);
+            return true;
+        };
+        auto agents_fn = []() -> nlohmann::json { return nlohmann::json::array(); };
+        api.set_approval_tier_fn(tier_fn());
+        api.register_routes(v1_sink, auth_fn, perm_fn, audit_fn,
+                            /*rbac_store=*/nullptr, /*mgmt_store=*/nullptr, /*token_store=*/nullptr,
+                            /*quarantine_store=*/nullptr, /*response_store=*/nullptr,
+                            /*instruction_store=*/nullptr, /*execution_tracker=*/nullptr,
+                            /*schedule_engine=*/nullptr, /*approval_manager=*/approvals.get(),
+                            /*tag_store=*/nullptr, /*audit_store=*/nullptr);
+        mcp.set_approval_tier_fn(tier_fn());
+        mcp_handler = mcp.build_handler(
+            std::move(auth_fn), std::move(perm_fn), std::move(audit_fn), std::move(agents_fn),
+            /*rbac_store=*/&rig.rbac,
+            /*instruction_store=*/nullptr, /*execution_tracker=*/nullptr,
+            /*response_store=*/nullptr, /*audit_store=*/nullptr, /*tag_store=*/nullptr,
+            /*inventory_store=*/nullptr, /*policy_store=*/nullptr, /*mgmt_store=*/nullptr,
+            /*approval_manager=*/approvals.get(), /*schedule_engine=*/nullptr,
+            mcp_read_only, mcp_disabled);
+    }
+
+    ApprovalTierFn tier_fn() {
+        return [this](const httplib::Request& req) -> std::optional<TierAuthority> {
+            switch (d.ar.probe_permission_for_read_tier(req, "Approval", "Approve")) {
+            case AuthRoutes::TierProbe::kAllowed:
+                return TierAuthority::kApproveAllowed;
+            case AuthRoutes::TierProbe::kDenied:
+                return TierAuthority::kApproveDenied;
+            case AuthRoutes::TierProbe::kUnavailable:
+                break;
+            }
+            return std::nullopt;
+        }; 
+    }
+
+    /// The set of ids shown IN FULL (a `request` member), per surface, for one credential.
+    std::set<std::string> full_ids(const nlohmann::json& rows) {
+        std::set<std::string> out;
+        REQUIRE(rows.is_array());
+        for (const auto& row : rows) {
+            REQUIRE(row.contains("id"));
+            if (row.contains("request"))
+                out.insert(row["id"].get<std::string>());
+            else
+                CHECK(row["redacted"] == true);
+        }
+        return out;
+    }
+
+    std::set<std::string> legacy_full(const httplib::Request& cred) {
+        std::unordered_map<std::string, std::string> headers;
+        for (const char* name : {"Cookie", "Authorization"})
+            if (cred.has_header(name))
+                headers[name] = cred.get_header_value(name);
+        auto res = sink.Get("/api/approvals", headers);
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        return full_ids(nlohmann::json::parse(res->body)["approvals"]);
+    }
+
+    std::set<std::string> v1_full(const httplib::Request& cred) {
+        std::unordered_map<std::string, std::string> headers;
+        for (const char* name : {"Cookie", "Authorization"})
+            if (cred.has_header(name))
+                headers[name] = cred.get_header_value(name);
+        auto res = v1_sink.Get("/api/v1/approvals", headers);
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        return full_ids(nlohmann::json::parse(res->body)["data"]);
+    }
+
+    std::set<std::string> mcp_full(const httplib::Request& cred) {
+        httplib::Request req;
+        req.method = "POST";
+        req.path = "/mcp/v1/";
+        req.body = R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"list_pending_approvals","arguments":{"status":"pending"}}})";
+        req.set_header("Content-Type", "application/json");
+        for (const char* name : {"Cookie", "Authorization"})
+            if (cred.has_header(name))
+                req.set_header(name, cred.get_header_value(name));
+        httplib::Response res;
+        res.status = 200;
+        mcp_handler(req, res);
+        auto body = nlohmann::json::parse(res.body);
+        INFO("MCP answer: " << res.body);
+        REQUIRE(body.contains("result"));
+        return full_ids(body["result"]["structuredContent"]["approvals"]);
+    }
+};
+
+} // namespace
+
+TEST_CASE("read tier: the tier follows the CREDENTIAL, on the legacy list, v1 list and MCP list, and a tier "
+          "answer writes no denial row",
+          "[pg][auth_routes][authz_topology_floor][approval][read_tier]") {
+    ForensicsVisRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    REQUIRE(rig.rbac.assign_role({"user", "opr", "Operator"}).has_value()); // holds Approval:Approve
+    REQUIRE(rig.rbac.assign_role({"user", "vic", "Viewer"}).has_value());   // does not
+    yuzu::test::PostgresTestDb audit_db{authz_floor_audit_tpl};
+    REQUIRE(audit_db.available());
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore audit(audit_pool);
+    REQUIRE(audit.is_open());
+    const AuditQuery denial_rows{.action = "auth.permission_required", .limit = 50};
+    auto denials = [&]() {
+        auto r = audit.query(denial_rows);
+        REQUIRE(r.has_value());
+        return r->size();
+    };
+    const auto now = forensics_vis_now() + 3600;
+    // The replica caches the RBAC enabled flag when it is built, so each section settles the flag
+    // BEFORE it builds the surfaces.
+    std::optional<ApprovalTierSurfaces> surfaces;
+    auto make = [&]() -> ApprovalTierSurfaces& {
+        surfaces.emplace(rig, &audit);
+        return *surfaces;
+    };
+    const std::set<std::string> none;
+
+    SECTION("a cookie session whose role holds Approval:Approve: everything in full") {
+        auto& s = make();
+        const std::set<std::string> both{s.own_id, s.other_id};
+        auto opr = rig.cookie_request("opr", auth::Role::user);
+        CHECK(s.legacy_full(opr) == both);
+        CHECK(s.v1_full(opr) == both);
+        CHECK(s.mcp_full(opr) == both);
+    }
+    SECTION("a cookie session without Approval:Approve: only the ticket it submitted in full") {
+        auto& s = make();
+        const auto vic_id = ApprovalTierSurfaces::mint(*s.approvals, "vic");
+        auto vic = rig.cookie_request("vic", auth::Role::user);
+        const std::set<std::string> mine{vic_id};
+        CHECK(s.legacy_full(vic) == mine);
+        CHECK(s.v1_full(vic) == mine);
+        CHECK(s.mcp_full(vic) == mine);
+    }
+    SECTION("a readonly MCP token of an Operator owner: another's ticket reduced, its own full") {
+        auto& s = make();
+        const std::set<std::string> own_only{s.own_id};
+        auto raw = rig.api_tokens->create_token("mcp-ro", "opr", now, "", "readonly");
+        REQUIRE(raw.has_value());
+        auto bearer = rig.bearer_request(*raw);
+        CHECK(s.mcp_full(bearer) == own_only);
+    }
+    SECTION("an operator-tier MCP token of an Operator owner: another's ticket reduced, own full") {
+        auto& s = make();
+        const std::set<std::string> own_only{s.own_id};
+        auto raw = rig.api_tokens->create_token("mcp-op", "opr", now, "", "operator");
+        REQUIRE(raw.has_value());
+        CHECK(s.mcp_full(rig.bearer_request(*raw)) == own_only);
+    }
+    SECTION("a supervised MCP token of an Operator owner: everything in full") {
+        auto& s = make();
+        const std::set<std::string> both{s.own_id, s.other_id};
+        auto raw = rig.api_tokens->create_token("mcp-sup", "opr", now, "", "supervised");
+        REQUIRE(raw.has_value());
+        CHECK(s.mcp_full(rig.bearer_request(*raw)) == both);
+    }
+    SECTION("an ordinary API token follows its owner's grant") {
+        auto& s = make();
+        const std::set<std::string> both{s.own_id, s.other_id};
+        auto raw = rig.api_tokens->create_token("t-opr", "opr", now);
+        REQUIRE(raw.has_value());
+        CHECK(s.legacy_full(rig.bearer_request(*raw)) == both);
+        CHECK(s.v1_full(rig.bearer_request(*raw)) == both);
+        auto raw_vic = rig.api_tokens->create_token("t-vic", "vic", now);
+        REQUIRE(raw_vic.has_value());
+        CHECK(s.legacy_full(rig.bearer_request(*raw_vic)) == none);
+        CHECK(s.v1_full(rig.bearer_request(*raw_vic)) == none);
+    }
+    SECTION("RBAC off: an admin sees full rows, a non-admin only the ticket it submitted") {
+        rig.rbac.set_rbac_enabled(false);
+        auto& s = make();
+        const std::set<std::string> both{s.own_id, s.other_id};
+        const std::set<std::string> own_only{s.own_id};
+        auto admin = rig.cookie_request("admin1", auth::Role::admin);
+        CHECK(s.legacy_full(admin) == both);
+        CHECK(s.v1_full(admin) == both);
+        CHECK(s.mcp_full(admin) == both);
+        // "opr" is a plain user with RBAC off: reduced except its own ticket.
+        auto opr = rig.cookie_request("opr", auth::Role::user);
+        CHECK(s.legacy_full(opr) == own_only);
+        CHECK(s.v1_full(opr) == own_only);
+        CHECK(s.mcp_full(opr) == own_only);
+    }
+
+    // No credential class, allowed or denied, left a denial row (owner ruling R6).
+    CHECK(denials() == 0);
 }

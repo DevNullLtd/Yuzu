@@ -1668,9 +1668,9 @@ TEST_CASE("approval_row_json: the list shape is unchanged by settling a schedule
                          "procs", "list");
     REQUIRE(id.has_value());
     REQUIRE(mgr.approve(*id, "boss", "ok").has_value());
-    const auto before = approval_row_json(*mgr.get(*id));
+    const auto before = approval_row_json(*mgr.get(*id), ApprovalReadTier::kFull);
     REQUIRE(mgr.retire_schedule_tickets("sched-a", "sched-a:1", {*id}).has_value());
-    const auto after = approval_row_json(*mgr.get(*id));
+    const auto after = approval_row_json(*mgr.get(*id), ApprovalReadTier::kFull);
     CHECK(before == after);
     CHECK(after.size() == 9);
     CHECK_FALSE(after.contains("consumed_at"));

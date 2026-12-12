@@ -101,8 +101,12 @@
 /// twins (`retry_after_ms` null when the store is not open or the SQLSTATE is permanent, else
 /// 5000). The null-manager body is the older `{"error":{"code":503,"message":...}}` shape.
 ///
+/// READ TIER (#4654): each row is FULL or REDUCED (`approval_read_tier.hpp`). The tier is
+/// resolved once per request through `deps.tier_fn` (a 503 when it is unwired or the RBAC read
+/// failed, and when the session cannot be resolved), and per row from the submitter match.
+///
 /// AUDIT: GET /api/approvals writes one `approval.read` row on success (detail
-/// `surface=legacy_list count=N`, matching GET /api/v1/approvals); GET .../pending/count
+/// `surface=legacy_list count=N full=F reduced=R`, matching GET /api/v1/approvals); GET .../pending/count
 /// writes none (the nav badge polls it every 30 s per open tab). No 400 or 503 on either GET
 /// writes a row. The store-unavailable 503 on the POST routes is unaudited (it returns before
 /// `deps.audit_fn` is ever reached), as is the unresolvable-session 503.
@@ -134,6 +138,7 @@
 
 #include "mfa_factor_state.hpp" // ApproverMfaOutcome
 #include "mfa_step_up.hpp"      // StepUpFn
+#include "approval_read_tier.hpp" // ApprovalTierFn (#4654)
 
 #include <yuzu/server/auth.hpp>
 
@@ -227,6 +232,11 @@ struct Deps {
     /// legitimately come from (a TLS-terminating reverse proxy). Empty means
     /// only the request's own Host is same-site.
     std::vector<std::string> csrf_trusted_origins;
+    /// The request-level `Approval:Approve` answer for the READ TIER of GET /api/approvals
+    /// (#4654, `approval_read_tier.hpp`). Wired in server.cpp next to `perm_fn`. An EMPTY closure
+    /// is NOT permissive and NOT restrictive: the list answers 503 (an unwired tier is an
+    /// outage, never a silent full or reduced answer).
+    ApprovalTierFn tier_fn;
     /// `ServerImpl::approval_manager_`. Null -> every route degrades per the
     /// STORE-UNAVAILABLE behaviour documented above (this file's header).
     ApprovalManager* approval_manager{nullptr};

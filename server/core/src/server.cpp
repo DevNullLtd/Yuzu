@@ -19984,6 +19984,24 @@ private:
                 action_label, durable, &metrics_);
         };
 
+        // #4654: the approval READ TIER's request-level `Approval:Approve` answer, shared by the
+        // legacy list, the v1 list and detail, and MCP list_pending_approvals. It judges the
+        // CALLER'S CURRENT CREDENTIAL (a readonly or operator MCP token is denied the pair even
+        // when its owner holds it) and writes no audit row. An RBAC read that failed is
+        // nullopt (each surface answers 503), never collapsed into "denied".
+        yuzu::server::ApprovalTierFn approval_tier_fn =
+            [this](const httplib::Request& req) -> std::optional<yuzu::server::TierAuthority> {
+            switch (auth_routes_->probe_permission_for_read_tier(req, "Approval", "Approve")) {
+            case AuthRoutes::TierProbe::kAllowed:
+                return yuzu::server::TierAuthority::kApproveAllowed;
+            case AuthRoutes::TierProbe::kDenied:
+                return yuzu::server::TierAuthority::kApproveDenied;
+            case AuthRoutes::TierProbe::kUnavailable:
+                break;
+            }
+            return std::nullopt;
+        };
+
         // #2542 PR-9: the 4-route Approval API (/api/approvals,
         // /api/approvals/pending/count, /api/approvals/:id/{approve,reject}),
         // extracted onto the same inline_sink seam. Placed here rather than
@@ -20001,6 +20019,7 @@ private:
                              .step_up_fn = step_up_fn,
                              .approver_mfa_fn = approver_mfa_fn,
                              .csrf_trusted_origins = cfg_.csrf_trusted_origins,
+                             .tier_fn = approval_tier_fn,
                              .approval_manager = approval_manager_.get(),
                          });
 
@@ -25974,6 +25993,9 @@ private:
         // register_routes() (captured by value at registration), same timing as the setters above.
         rest_api_v1_->set_forensics_plugin_set(forensics_plugins());
         rest_api_v1_->set_forensics_visibility_fn(forensics_visibility_fn);
+        // #4654 - the approval read tier's Approval:Approve answer; BEFORE register_routes()
+        // (captured by value), same timing as the setters above.
+        rest_api_v1_->set_approval_tier_fn(approval_tier_fn);
         // The Echo retention-paused purge route's typed scoped gate. The route copies the function
         // by value when routes register, so this MUST stay above register_routes() (a call after
         // it leaves the purge on its fail-closed 500 for good); tests/test_echo_security_wiring_lexical.py
@@ -26902,6 +26924,7 @@ private:
             mcp_server_->set_fleet_read_fn(fleet_read_fn);
             mcp_server_->set_forensics_plugin_set(forensics_plugins()); // #4990
             mcp_server_->set_forensics_visibility_fn(forensics_visibility_fn);
+            mcp_server_->set_approval_tier_fn(approval_tier_fn); // #4654
             // Registry tools reach the REST provider closures through ToolDeps: the SAME
             // closure instances HardwareRoutes::Deps received above (roster, CI detail,
             // DEX score, quarantine list, fleet_read_fn gate, audit_fn), never a store

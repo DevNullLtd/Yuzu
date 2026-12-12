@@ -2,7 +2,8 @@
 
 namespace yuzu::server {
 
-nlohmann::json approval_row_json(const Approval& a) {
+nlohmann::json approval_row_json(const Approval& a, ApprovalReadTier tier) {
+    const bool reduced = tier == ApprovalReadTier::kReduced;
     nlohmann::json row{
         {"id", a.id},
         {"definition_id", a.definition_id},
@@ -11,9 +12,13 @@ nlohmann::json approval_row_json(const Approval& a) {
         {"submitted_at", a.submitted_at},
         {"reviewed_by", a.reviewed_by},
         {"reviewed_at", a.reviewed_at},
-        {"review_comment", a.review_comment},
-        {"scope_expression", a.scope_expression},
     };
+    if (!reduced) {
+        row["review_comment"] = a.review_comment;
+        row["scope_expression"] = a.scope_expression;
+    } else {
+        row["redacted"] = true;
+    }
 
     // A BOUND ticket (#6062) adds three fields; an unbound row is byte-identical to the
     // shape every caller has always seen. "Bound" is read from the stored state, not from
@@ -24,6 +29,32 @@ nlohmann::json approval_row_json(const Approval& a) {
                        !a.excluded_roots.empty() || a.excluded_roots_unreadable;
     if (!bound)
         return row;
+
+    if (reduced) {
+        // Content withheld (#4654): no `request`, no `excluded_roots`. The digest identifies
+        // the request without disclosing it. `target_count` is read from the FROZEN request
+        // only, and is null (never 0) when that request is absent, unreadable or has no
+        // `targets` array.
+        row["request_digest"] = a.request_digest;
+        nlohmann::json count = nullptr;
+        const bool unreadable =
+            !a.request_json.empty() && !bound_request_is_readable(a.request_json);
+        if (!a.request_json.empty() && !unreadable) {
+            const auto doc =
+                nlohmann::json::parse(a.request_json, nullptr, /*allow_exceptions=*/false);
+            if (doc.is_object()) {
+                const auto it = doc.find("targets");
+                if (it != doc.end() && it->is_array())
+                    count = it->size();
+            }
+        }
+        row["target_count"] = std::move(count);
+        if (unreadable)
+            row["request_unreadable"] = true;
+        if (a.excluded_roots_unreadable)
+            row["excluded_roots_unreadable"] = true;
+        return row;
+    }
 
     // `request` is the stored document PARSED, not the stored string: the digest below is
     // of the exact stored bytes, which a re-serialisation (sorted keys, no whitespace) may

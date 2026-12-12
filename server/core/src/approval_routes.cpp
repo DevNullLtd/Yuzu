@@ -2,6 +2,7 @@
 
 #include "approval_manager.hpp"
 #include "approval_model.hpp" // approval_row_json (the shared read-row builder)
+#include "approval_read_tier.hpp" // approval_read_tier, TierTally (#4654)
 #include "approver_assurance.hpp"
 #include "audited_write.hpp" // WriteGate (same-site gate for the cookie-authorised write)
 #include "http_route_sink.hpp"
@@ -16,6 +17,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -406,14 +408,35 @@ void register_approval_routes(HttpRouteSink& sink, Deps deps) {
             write_store_read_503(res, *deps.approval_manager, list_result.error().sqlstate);
             return;
         }
+        // Read tier (#4654), resolved ONCE per request before any row is built. Neither an
+        // unwired probe, an RBAC outage nor an unresolvable session is allowed to pick a tier.
+        const auto authority = resolve_tier_authority(deps.tier_fn, req);
+        if (!authority) {
+            write_a4(res, 503, "approval read tier unavailable",
+                     "retry shortly; if this persists, escalate to an operator", 5000);
+            return;
+        }
+        const auto session = deps.resolve_session_fn ? deps.resolve_session_fn(req)
+                                                     : std::optional<auth::Session>{};
+        if (!session) {
+            write_a4(res, 503, "approval read tier unavailable",
+                     "retry shortly; if this persists, escalate to an operator", 5000);
+            return;
+        }
         nlohmann::json arr = nlohmann::json::array();
+        TierTally tally;
         // Shared builder (approval_model.hpp): the SAME rows as GET /api/v1/approvals and
-        // MCP list_pending_approvals, a bound ticket's frozen request included (#6062).
-        for (const auto& a : list_result->approvals)
-            arr.push_back(approval_row_json(a));
+        // MCP list_pending_approvals, a bound ticket's frozen request included (#6062) for a
+        // reader at the full tier.
+        for (const auto& a : list_result->approvals) {
+            const auto tier = approval_read_tier(a.submitted_by, session->username, *authority);
+            tally.add(tier);
+            arr.push_back(approval_row_json(a, tier));
+        }
         // Audit the read, matching GET /api/v1/approvals (success path only, best effort).
         (void)deps.audit_fn(req, "approval.read", "success", "Approval", "",
-                            "surface=legacy_list count=" + std::to_string(arr.size()));
+                            "surface=legacy_list count=" + std::to_string(arr.size()) +
+                                tally.detail());
         res.set_content(nlohmann::json({{"approvals", arr}}).dump(), "application/json");
     });
 

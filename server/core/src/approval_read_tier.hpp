@@ -21,7 +21,15 @@
 //
 // Pure decision code: no I/O and no store types, so it can be tested without a database.
 
+#include <cstddef>
+#include <functional>
+#include <optional>
+#include <string>
 #include <string_view>
+
+namespace httplib {
+struct Request;
+}
 
 namespace yuzu::server {
 
@@ -44,5 +52,37 @@ enum class TierAuthority { kApproveAllowed, kApproveDenied };
         return ApprovalReadTier::kFull;
     return ApprovalReadTier::kReduced;
 }
+
+/// How a surface learns the request-level answer of the `Approval:Approve` check. Each surface
+/// (legacy list, v1 list and detail, MCP list) holds one, wired in `server.cpp` as a call to
+/// `AuthRoutes::probe_permission_for_read_tier`. An answer of `std::nullopt` means the decision
+/// could not be made (an RBAC read failed); the surface answers 503 and builds no rows.
+using ApprovalTierFn = std::function<std::optional<TierAuthority>(const httplib::Request&)>;
+
+/// Resolves the request-level authority ONCE per request. An UNWIRED (empty) function is
+/// `std::nullopt`, never `kApproveAllowed` or `kApproveDenied`: a wiring regression must read as
+/// an outage (503), not as a silent full or silent reduced answer.
+[[nodiscard]] inline std::optional<TierAuthority>
+resolve_tier_authority(const ApprovalTierFn& fn, const httplib::Request& req) {
+    if (!fn)
+        return std::nullopt;
+    return fn(req);
+}
+
+/// Counts the tiers served by one list response, for the `approval.read` audit detail.
+struct TierTally {
+    std::size_t full{0};
+    std::size_t reduced{0};
+    void add(ApprovalReadTier t) noexcept {
+        if (t == ApprovalReadTier::kFull)
+            ++full;
+        else
+            ++reduced;
+    }
+    /// ` full=F reduced=R`, appended to a list row's `surface=... count=N`.
+    [[nodiscard]] std::string detail() const {
+        return " full=" + std::to_string(full) + " reduced=" + std::to_string(reduced);
+    }
+};
 
 } // namespace yuzu::server

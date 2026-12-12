@@ -1887,13 +1887,20 @@ static const ToolDef kTools[] = {
     {"list_pending_approvals", "List approval requests (REST v1 twin: GET /api/v1/approvals; "
      "also matches the legacy GET /api/approvals field set — #2146 A2-R4). Rows now also carry "
      "reviewed_by/reviewed_at/review_comment, reconciled onto the REST twins' fuller field set "
-     "(shared builder approval_row_json). A BOUND ticket (a request that freezes the exact "
+     "(shared builder approval_row_json). A row is REDUCED for a caller who is neither the "
+     "submitter nor able to approve (Approval:Approve for this credential: a readonly or operator "
+     "token is reduced even when its owner could approve): review_comment, scope_expression, "
+     "request and excluded_roots are absent, redacted is true, and a bound ticket carries "
+     "target_count (the size of the frozen request's targets array, null when it has none). "
+     "A BOUND ticket (a request that freezes the exact "
      "effect for a reviewer, e.g. a Guardian rule deploy) additionally carries request (the "
      "frozen request as a JSON object, null when there is no readable one), request_digest (SHA-256 of the "
      "exact stored bytes) and excluded_roots (principals barred from approving it); an unbound "
-     "ticket carries none of the three, so their ABSENCE means 'binds no request', never 'an empty "
-     "request was reviewed'. Same gate (Approval:Read) and same rows as before; this widens what "
-     "a reader sees of a bound row, not who may read it. "
+     "ticket carries none of the three, so on a full row their ABSENCE means 'binds no request', never "
+     "'an empty request was reviewed'. Same gate (Approval:Read) and the same rows at either tier; "
+     "the tier changes what a row shows, never which rows are listed. If the tier cannot be "
+     "decided (the permission store cannot be read) the call fails with a retryable internal "
+     "error and lists no rows. "
      "Gated on query_checked: a store/pool failure never "
      "presents as a false empty list -- retry_after_ms is a concrete hint on a transient "
      "failure, null on a permanent one that will NOT clear on retry. The underlying query is hard-capped at "
@@ -1901,7 +1908,7 @@ static const ToolDef kTools[] = {
      "sets result_truncated_by_cap:true rather than presenting a partial list as complete -- "
      "exactly 100 matching rows is a complete, non-truncated result.",
      R"({"type":"object","properties":{"status":{"type":"string","enum":["pending","approved","rejected","expired"],"default":"pending","description":"Omitting this defaults to \"pending\" here -- unlike the REST v1/legacy twins, which default to ALL statuses when omitted"},"submitted_by":{"type":"string","maxLength":256,"description":"Exact-match filter on the submitting principal"}}})",
-     R"j({"type":"object","properties":{"approvals":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"definition_id":{"type":"string"},"status":{"type":"string"},"submitted_by":{"type":"string"},"submitted_at":{"type":"integer"},"reviewed_by":{"type":"string"},"reviewed_at":{"type":"integer"},"review_comment":{"type":"string"},"scope_expression":{"type":"string"},"request":{"type":["object","null"],"description":"Bound tickets only: the frozen request the reviewer approves, parsed. null when there is no readable request (request_unreadable is true when one is stored but cannot be read; absent when none is stored at all)."},"request_digest":{"type":"string","description":"Bound tickets only: lowercase hex SHA-256 of the exact stored request bytes."},"excluded_roots":{"type":"array","items":{"type":"string"},"description":"Bound tickets only: principals barred from approving this request."},"request_unreadable":{"type":"boolean","description":"Present (true) only when request is null because the stored request could not be read."},"excluded_roots_unreadable":{"type":"boolean","description":"Present (true) only when the stored excluded roots could not be read; such a ticket cannot be approved."}},"required":["id","definition_id","status","submitted_by","submitted_at","reviewed_by","reviewed_at","review_comment","scope_expression"]}},"result_truncated_by_cap":{"type":"boolean","description":"Present (true) only when the 100-row cap dropped rows; absent otherwise."}},"required":["approvals"]})j"},
+     R"j({"type":"object","properties":{"approvals":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"definition_id":{"type":"string"},"status":{"type":"string"},"submitted_by":{"type":"string"},"submitted_at":{"type":"integer"},"reviewed_by":{"type":"string"},"reviewed_at":{"type":"integer"},"review_comment":{"type":"string","description":"Absent on a reduced row."},"scope_expression":{"type":"string","description":"Absent on a reduced row."},"redacted":{"type":"boolean","description":"Present (true) only on a reduced row."},"target_count":{"type":["integer","null"],"description":"Reduced bound tickets only: size of the frozen request's targets array, null when it has no readable one."},"request":{"type":["object","null"],"description":"Bound tickets only (absent on a reduced row): the frozen request the reviewer approves, parsed. null when there is no readable request (request_unreadable is true when one is stored but cannot be read; absent when none is stored at all)."},"request_digest":{"type":"string","description":"Bound tickets only: lowercase hex SHA-256 of the exact stored request bytes."},"excluded_roots":{"type":"array","items":{"type":"string"},"description":"Bound tickets only (absent on a reduced row): principals barred from approving this request."},"request_unreadable":{"type":"boolean","description":"Present (true) only when the stored request could not be read: request is null, or absent on a reduced row, which keeps this flag because it names no content."},"excluded_roots_unreadable":{"type":"boolean","description":"Present (true) only when the stored excluded roots could not be read; such a ticket cannot be approved. Kept on a reduced row, which names no content."}},"required":["id","definition_id","status","submitted_by","submitted_at","reviewed_by","reviewed_at"]}},"result_truncated_by_cap":{"type":"boolean","description":"Present (true) only when the 100-row cap dropped rows; absent otherwise."}},"required":["approvals"]})j"},
 
     {"get_pending_approval_count", "Count pending approval requests (REST v1 twin: GET "
      "/api/v1/approvals/pending/count; also matches the legacy GET "
@@ -20826,13 +20833,33 @@ McpServer::HandlerFn McpServer::build_handler(
                 // same JSON shape as GET /api/v1/approvals and the single-
                 // fetch GET /api/v1/approvals/{id}, so the three cannot
                 // drift from each other.
+                //
+                // Read tier (#4654), resolved ONCE per request before any row is built: the
+                // credential's own Approval:Approve answer (a readonly or operator token is
+                // denied the pair even when its owner holds it) plus the submitter match. An
+                // outage or an unwired probe is an error with no rows, never a silent tier.
+                const auto authority = resolve_tier_authority(approval_tier_fn_, req);
+                if (!authority) {
+                    mcp_audit("failure", "read tier unavailable; list_pending_approvals");
+                    res.set_content(
+                        a4_error(kInternalError, "approval read tier unavailable",
+                                 "retry shortly; if this persists, escalate to an operator", 5000),
+                        "application/json");
+                    return;
+                }
                 JArr arr;
-                for (const auto& a : list_result->approvals)
-                    arr.add_raw(approval_row_json(a).dump());
+                TierTally tally;
+                for (const auto& a : list_result->approvals) {
+                    const auto row_tier =
+                        approval_read_tier(a.submitted_by, session->username, *authority);
+                    tally.add(row_tier);
+                    arr.add_raw(approval_row_json(a, row_tier).dump());
+                }
                 // compliance-officer governance finding (#2146 A2-R4):
                 // detail content, matching the REST twin's audit posture
-                // (surface=list count=N) rather than an empty detail string.
-                mcp_audit("success", "surface=list count=" + std::to_string(arr.size()));
+                // (surface=list count=N full=F reduced=R) rather than an empty detail string.
+                mcp_audit("success",
+                          "surface=list count=" + std::to_string(arr.size()) + tally.detail());
                 // result_truncated_by_cap (declared in the output schema
                 // above, precedent: list_schedules): the underlying query is
                 // hard-capped at 100 rows with no limit/cursor parameter on

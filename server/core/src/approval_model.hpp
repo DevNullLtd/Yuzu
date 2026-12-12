@@ -13,6 +13,7 @@
 /// #2146 A2-R4: approval-review REST v1/MCP parity.
 
 #include "approval_manager.hpp"
+#include "approval_read_tier.hpp" // ApprovalReadTier (#4654)
 
 #include <nlohmann/json.hpp>
 
@@ -40,6 +41,16 @@ namespace yuzu::server {
 ///   excluded_roots_unreadable  true only when the stored roots list could not be read
 /// An UNBOUND row (all three columns empty - every MCP, interactive-instruction and
 /// scheduled-fire ticket) emits none of them and is byte-identical to the shape above.
-nlohmann::json approval_row_json(const Approval& a);
+///
+/// READ TIER (#4654, approval_read_tier.hpp). The tier is a REQUIRED argument with no default,
+/// so a caller that forgets to decide it fails to compile.
+///   kFull     the row exactly as described above.
+///   kReduced  the same row with its CONTENT withheld: `request`, `scope_expression`,
+///             `excluded_roots` and `review_comment` are absent, and `redacted: true` marks it.
+///             A BOUND ticket keeps `request_digest` and gains `target_count` (the size of the
+///             frozen request's `targets` array, or null when the request has no readable
+///             `targets` array: never live resolution, never a false 0). The two `*_unreadable`
+///             flags stay: they say a stored value could not be read, not what it holds.
+nlohmann::json approval_row_json(const Approval& a, ApprovalReadTier tier);
 
 } // namespace yuzu::server
