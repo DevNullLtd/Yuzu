@@ -16,7 +16,7 @@
  * tokens `linux:<action>:<token>`:
  *   mountinfo_unread / sysfs_unread   the source could not be read: UNAVAILABLE, no rows. A mount
  *                                     table with a line that does not parse is unread; topology
- *                                     reads no mount table and never emits mountinfo_unread.
+ *                                     does not use the mount table and never emits mountinfo_unread.
  *   enumeration_incomplete            the listing was cut short: rows read are kept, CONSTRAINED.
  *   attr_unread                       a device attribute is unread (or dev/size does not parse):
  *                                     CONSTRAINED; a device without a usable dev and size has no row.

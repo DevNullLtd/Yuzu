@@ -161,7 +161,7 @@ TEST_CASE("linux: an unreadable source gives unavailable for each action", "[dis
     auto s = plain();
     s.mountinfo_unread = true;
     CHECK(ll::build_partitions(s).level == dp::Level::Unavailable);
-    CHECK(ll::build_topology(s).level == dp::Level::Ok); // topology reads no mount table
+    CHECK(ll::build_topology(s).level == dp::Level::Ok); // topology does not use the mount table
     s.sysfs_unread = true;
     const auto rep = ll::build_topology(s);
     CHECK(rep.level == dp::Level::Unavailable);
