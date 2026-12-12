@@ -261,7 +261,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Enumerate certificates in system certificate stores. On Windows this queries the CryptoAPI stores (MY, ROOT, CA, Trust). On Linux it parses PEM files in /etc/ssl/certs/. On macOS it reads System.keychain and SystemRootCertificates.keychain, plus the current console user's login keychain when one is logged in. Results can be filtered by store name and by expiration window.",
+      "description": "Enumerate certificates in system certificate stores. On Windows this queries the CryptoAPI stores (MY, ROOT, CA, Trust). On Linux it parses PEM files in /etc/ssl/certs/. On macOS it reads System.keychain and SystemRootCertificates.keychain, plus the current console user's login keychain when one is logged in. Results can be filtered by store name and by expiration window. The certificates-by-issuer chart reads the stored certificates results, which are served only with a global Forensics:Read: a reader without it sees that chart empty.",
       "display_name": "List Certificates",
       "execute_roles": [
         "endpoint-admin",
