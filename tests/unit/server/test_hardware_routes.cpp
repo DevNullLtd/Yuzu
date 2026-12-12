@@ -107,6 +107,9 @@ struct HwHarness {
     bool ci_watermark_unwired = false;
 
     HardwareCiDetail ci_detail; // configurable per test; default = degraded (the struct's own default)
+    /// When set, a `CiRead::WithSections` call returns this instead of `ci_detail`: the two reads of
+    /// one request can then differ, as they can in production (the second read is a later snapshot).
+    std::optional<HardwareCiDetail> ci_detail_with_sections;
     std::vector<CiRead> ci_reads; // the `CiRead` argument of every ci_detail_fn call, in order
     yuzu::MetricsRegistry metrics; // the integrity counter the fake ci_detail_fn below feeds
 
@@ -270,7 +273,11 @@ struct HwHarness {
         };
         HardwareRoutes::CiDetailFn ci_fn = [this](const std::string& id, CiRead ci_read) {
             ci_reads.push_back(ci_read);
-            HardwareCiDetail detail = ci_detail;
+            HardwareCiDetail detail =
+                ci_read == CiRead::WithSections && ci_detail_with_sections ? *ci_detail_with_sections : ci_detail;
+            // Production leaves the sections NOT READ for a record-only call.
+            if (ci_read == CiRead::RecordOnly)
+                detail.ci_sections.reset();
             // Mirrors the hw_ci_detail_fn closure in server.cpp (the real one is pinned lexically
             // by test_hw_ci_detail_wiring_lexical.cpp): count after the sections read, for
             // WithSections only, and only for a READ list.
@@ -2511,6 +2518,84 @@ TEST_CASE("route: a sync-now poll tick reads the sections once, only when the re
     CHECK(h.ci_reads[1] == CiRead::RecordOnly);
     CHECK(h.ci_reads[2] == CiRead::WithSections);
     CHECK(contains(fresh->body, "data-hw-section=\"cpu\""));
+}
+
+using SectionsRead = std::expected<std::vector<DeviceCiSection>, CiReadError>;
+
+// A failed read of the stored sections is a failed audit row on every surface that reads them: REST
+// and MCP withhold the record, the overview lens renders it with the banner. The record read
+// itself succeeded, so the state still says found.
+TEST_CASE("route: a failed sections read on the overview lens audits failure and shows the banner",
+          "[hardware][route][sections][audit]") {
+    HwHarness h;
+    h.ci_detail = v2_record_detail();
+    h.ci_detail.ci_sections = SectionsRead(std::unexpected(CiReadError::kDegraded));
+    auto page = h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview");
+    REQUIRE(page);
+    CHECK(page->status == 200);
+    CHECK(contains(page->body, "Stored sections could not be read"));
+    CHECK_FALSE(contains(page->body, "data-hw-section"));
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0] == "inventory.device.ci|failure");
+    CHECK(h.audit_details[0] == "hardware CI lens=overview state=found sections=unreadable");
+    // The healthy read is a success row with no token.
+    HwHarness ok;
+    ok.ci_detail = v2_record_detail();
+    REQUIRE(ok.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview"));
+    REQUIRE(ok.audits.size() == 1);
+    CHECK(ok.audits[0] == "inventory.device.ci|success");
+    CHECK(ok.audit_details[0] == "hardware CI lens=overview state=found");
+}
+
+// A sync-now tick whose record proves newer renders the page, so its audit row and affordances are
+// taken from the read that carries the sections. Kills: the row written from the record-only read
+// before the sections read happens.
+TEST_CASE("route: a newer sync-now tick audits the read it renders, including a failed sections read",
+          "[hardware][route][sections][audit]") {
+    const std::string poll = "/fragments/hardware/ci?id=agent-x&lens=overview&lens_only=1&await_since=1000&n=3";
+    {
+        HwHarness h; // the record read succeeds, the sections read fails
+        h.ci_detail = v2_record_detail();
+        (**h.ci_detail.ci).last_seen = 2000;
+        h.ci_detail.ci_sections = SectionsRead(std::unexpected(CiReadError::kDegraded));
+        auto page = h.sink.Get(poll);
+        REQUIRE(page);
+        REQUIRE(h.ci_reads.size() == 2);
+        CHECK(h.ci_reads[0] == CiRead::RecordOnly);
+        CHECK(h.ci_reads[1] == CiRead::WithSections);
+        CHECK(contains(page->body, "Stored sections could not be read"));
+        CHECK_FALSE(contains(page->body, "await_since")); // the poll ends: this is the rendered page
+        REQUIRE(h.audits.size() == 1);
+        CHECK(h.audits[0] == "inventory.device.ci|failure");
+        CHECK(h.audit_details[0] == "hardware CI lens=overview state=found sections=unreadable await=3");
+    }
+    {
+        HwHarness h; // the record-only read is degraded, the sections read is healthy: the row follows it
+        h.ci_detail = v2_record_detail();
+        h.ci_detail.identity_degraded = true;
+        (**h.ci_detail.ci).last_seen = 2000;
+        h.ci_detail_with_sections = v2_record_detail();
+        (**h.ci_detail_with_sections->ci).last_seen = 2000;
+        auto page = h.sink.Get(poll);
+        REQUIRE(page);
+        REQUIRE(h.audits.size() == 1);
+        CHECK(h.audits[0] == "inventory.device.ci|success");
+        CHECK(h.audit_details[0] == "hardware CI lens=overview state=found await=3");
+        CHECK(contains(page->body, "data-hw-section=\"cpu\""));
+    }
+    {
+        HwHarness h; // a tick whose record is not newer reads the record only and writes its own row
+        h.ci_detail = v2_record_detail();
+        h.ci_detail.ci_sections = SectionsRead(std::unexpected(CiReadError::kDegraded));
+        auto page = h.sink.Get(poll);
+        REQUIRE(page);
+        REQUIRE(h.ci_reads.size() == 1);
+        CHECK(h.ci_reads[0] == CiRead::RecordOnly);
+        CHECK(contains(page->body, "await_since")); // still polling
+        REQUIRE(h.audits.size() == 1);
+        CHECK(h.audits[0] == "inventory.device.ci|success");
+        CHECK(h.audit_details[0] == "hardware CI lens=overview state=found await=3");
+    }
 }
 
 TEST_CASE("route: a caller without Inventory:Read on the device gets the refusal and no read happens",
