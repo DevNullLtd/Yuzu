@@ -38,7 +38,9 @@ metadata:
     PEM files in /etc/ssl/certs/. On macOS it reads System.keychain and
     SystemRootCertificates.keychain, plus the current console user's login
     keychain when one is logged in. Results can be filtered by store name
-    and by expiration window.
+    and by expiration window. The certificates-by-issuer chart reads the
+    stored certificates results, which are served only with a global
+    Forensics:Read: a reader without it sees that chart empty.
   tags: [security, certificates, compliance, inventory]
 
 spec:
@@ -1082,7 +1084,13 @@ spec:
           PluginSecret:Read, and the secret is delivered only to a directly connected agent whose
           stream presented its own certificate. Name it again on every resumed slice: a cursor issued
           under another reference, or under none, is refused with bad_cursor. A call that names a
-          reference and is given no secret answers invalid with secret_not_delivered and reads nothing.
+          reference and is given no secret answers invalid with secret_not_delivered and reads nothing; it has
+          three usual causes: the reference is mistyped, no secret is configured under it for the certificates
+          plugin, or the dispatch reached an agent that is not directly connected with its own certificate.
+          The server refuses a value that is not a well-formed key (dot-separated parts that each start with
+          a lower-case letter and hold lower-case letters, digits and underscores, at most 128 bytes in all)
+          before anything is stored. A value that is a well-formed key is recorded as the reference, and the
+          dispatch is refused when no secret is stored under it: never type a password here.
         validation:
           maxLength: 128
       issuer:
@@ -1265,7 +1273,7 @@ spec:
       operations:
         - count
 
-  readablePayload: "Scan for certificate files and keystores (sources=${source_kinds}, where=${where})"
+  readablePayload: "Scan the machine and per-user roots of the device for certificate files and keystores (sources=${source_kinds}, where=${where}), reading PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS, SSH and OpenPGP files; keystore passwords tried: the secret ${keystore_secret_ref} when named, then none, the empty password and the Java default"
 
   gather:
     # Stored and served with the definition. Nothing in dispatch reads it today, so it does not time a slice out; the plugin bounds each slice itself.
