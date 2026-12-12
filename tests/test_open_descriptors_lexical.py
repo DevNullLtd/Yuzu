@@ -13,6 +13,9 @@ source text:
   * the one other /proc file the TU names is this process's `mountinfo`, read once for the hidepid
     judge (agents/shared/proc_visibility.hpp);
   * one bounded read, on the TU's own slot, with the caller's deadline;
+  * the time budget is counted from the call: the start is taken from the steady clock in
+    read_open_descriptors, before the driver and its slot wait, and both OS legs ask
+    time_budget_spent(started, deadline, ...) with the caller's deadline unscaled;
   * the public header includes exactly the six headers named here and keeps std::function, default
     arguments and the test seam out;
   * no plugin is spelled in the files, and no plugin spells the test seam.
@@ -87,6 +90,13 @@ PUBLIC_INCLUDES = {"chrono", "cstdint", "optional", "open_descriptors.hpp",
 BOUNDED_READ = re.compile(r"\brun_bounded_read\s*<")
 BOUNDED_READ_CALL = re.compile(r"\brun_bounded_read\s*<\s*OpenDescriptorRead\s*>\s*\(\s*"
                                r"g_open_descriptor_slot\s*,\s*deadline\s*,")
+# The start of the time budget: read in read_open_descriptors straight before the one call that
+# hands the reader to the driver, and carried into read_all by value with the unscaled deadline.
+TIME_BUDGET_CALL = re.compile(r"\btime_budget_spent\s*\(\s*started\s*,\s*deadline\s*,")
+BUDGET_STARTED_AT_CALL = re.compile(
+    r"const\s+auto\s+started\s*=\s*std::chrono::steady_clock::now\s*\(\s*\)\s*;\s*"
+    r"return\s+run\s*\(\s*deadline\s*,\s*\[\s*pid\s*,\s*started\s*,\s*deadline\s*\]\s*"
+    r"\{\s*return\s+read_all\s*\(\s*pid\s*,\s*started\s*,\s*deadline\s*\)\s*;\s*\}\s*\)\s*;")
 SLOT_DEFINITION = re.compile(r"\bSingleFlightSlot\s*&\s*g_open_descriptor_slot\s*=")
 SEAM = re.compile(r"\b(?:read_open_descriptors_for_test|open_descriptor_read_seam)\b")
 
@@ -142,6 +152,13 @@ def findings(tu: str, public: str, shared: dict[str, str], plugins: dict[str, st
         out.append(f"{TU}: statx must be called exactly once")
     if len(BOUNDED_READ.findall(ident)) != 1 or not BOUNDED_READ_CALL.search(ident):
         out.append(f"{TU}: not exactly one bounded read on its slot with the caller's deadline")
+    if len(TIME_BUDGET_CALL.findall(ident)) != 2:
+        out.append(f"{TU}: time_budget_spent(started, deadline, ...) must be asked exactly twice, "
+                   "once per OS leg, with the caller's deadline")
+    if len(BUDGET_STARTED_AT_CALL.findall(ident)) != 1:
+        out.append(f"{TU}: the time budget is not counted from the call: `started` must be read from "
+                   "steady_clock::now() in read_open_descriptors straight before `return run(deadline, ...)`, "
+                   "outside the worker, and passed to read_all with the unscaled deadline")
     if len(SLOT_DEFINITION.findall(ident)) != 1:
         out.append(f"{TU}: g_open_descriptor_slot is not defined exactly once")
     if len(MOUNTINFO_NAME.findall(lexh.lex(tu))) != 1:
@@ -174,11 +191,11 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
     def add(text: str):
         return lambda src: src + "\n" + text + "\n"
 
-    def swap(old: str, new: str):
+    def swap(old: str, new: str, count: int = -1):
         def apply(src: str) -> str:
             if old not in src:
                 raise AssertionError(f"self-check anchor {old!r} not found")
-            return src.replace(old, new)
+            return src.replace(old, new, count)
         return apply
 
     plugin = {"agents/plugins/x/src/x.cpp": "int f() { return 0; }\n"}
@@ -254,6 +271,25 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         ("a second bounded read",
          add("run_bounded_read<OpenDescriptorRead>(g_open_descriptor_slot, deadline, \"x\", f);"),
          "one bounded read"),
+        ("the budget started inside the worker",
+         swap("const auto started = std::chrono::steady_clock::now();\n    return run(deadline, "
+              "[pid, started, deadline] { return read_all(pid, started, deadline); });",
+              "return run(deadline, [pid, deadline] {\n        const auto started = "
+              "std::chrono::steady_clock::now();\n        return read_all(pid, started, deadline); });"),
+         "not counted from the call"),
+        ("a halved deadline for the driver", swap("return run(deadline, [pid", "return run(deadline / 2, [pid"),
+         "not counted from the call"),
+        ("a constant deadline for the driver",
+         swap("return run(deadline, [pid", "return run(kOpenDescriptorsDeadline, [pid"),
+         "not counted from the call"),
+        ("a halved budget in one leg",
+         swap("time_budget_spent(started, deadline,", "time_budget_spent(started, deadline / 2,", 1),
+         "asked exactly twice"),
+        ("the budget arguments swapped in one leg",
+         swap("time_budget_spent(started, deadline,", "time_budget_spent(deadline, started,", 1),
+         "asked exactly twice"),
+        ("a third budget check", add("bool x = time_budget_spent(started, deadline, now);"),
+         "asked exactly twice"),
         ("a second slot definition",
          add("SingleFlightSlot& g_open_descriptor_slot = other;"), "defined exactly once"),
     ]
