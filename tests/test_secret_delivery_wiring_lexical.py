@@ -37,6 +37,15 @@ the properties the threat model depends on:
      `std::optional<ScopedCommandSecrets> secret_scope;` and before `route_execute(target,` (the one daemon call of a plugin's `execute`, which may hand a session action to the user-session bridge), the block it
      guards closes before `ctx_impl.flush_output();`, and no hand `secrets->wipe()` remains. No unit
      test reaches `execute_command_task`, so deleting the guard would leave every test green.
+12. A value typed into a secret-reference field is stored nowhere unless it is a well-formed reference
+    (ADR-3011). Every site that persists caller parameters is pinned to the check that precedes it:
+    each `redact_sensitive_instruction_params(` call (the redactor is what each write path applies to
+    the parameters it stores) has `secret_reference_refusal(` between the handler's dispatch decision
+    and the call, in the six known places (REST commands, the shared instruction execute, the legacy
+    workflow execute, the REST result-set producer, and the two MCP sites each on their own); an
+    unlisted call is a new write path that must be reviewed here. Schedule create has exactly one
+    `create_schedule` call outside the engine, in schedule_routes.cpp, preceded by the route's refuse
+    and unavailable arms of `decide_schedule_reference`, which itself calls the one check.
 
 Robustness: `//` comments are stripped and whitespace collapsed before matching, so wrapping and
 comment text cannot satisfy or break a check. Patterns anchor on distinctive tokens, never line
@@ -59,6 +68,18 @@ HINT = (
     " (this gate pins the ADR-3011 secret-delivery wiring; if the code was legitimately restructured,"
     " update tests/test_secret_delivery_wiring_lexical.py and re-read docs/adr/3011-agent-secret-delivery.md first)"
 )
+
+
+# Check 12's inventory: per file, in source order, (site, the token that opens the part of the handler
+# which decides the dispatch, after which secret_reference_refusal( must appear before the call).
+REFERENCE_SITES = {
+    "command_v1_routes.cpp": [("POST /api/v1/commands", "d.authorize_dispatch_fn(")],
+    "instruction_execute.cpp": [("shared instruction execute", "ports.authorize(")],
+    "mcp_server.cpp": [("MCP result-set producer", "authorize_dispatch_fn_("),
+                       ("MCP execute_instruction", "authorize_dispatch_fn_(")],
+    "rest_api_v1.cpp": [("REST result-set producer", "authorize_dispatch_fn(")],
+    "workflow_routes.cpp": [("legacy workflow execute", 'sink.Post(R"(/api/instructions/([^/]+)/execute)"')],
+}
 
 
 def read(path):
@@ -263,6 +284,55 @@ def problems(files):
         out.append("11: agent.cpp must open the plugin-call block with `{ const WipeCommandSecretsOnExit wipe_secrets{secrets};` "
                    "once, before `std::optional<ScopedCommandSecrets> secret_scope;` and route_execute(target,, close "
                    "its block before ctx_impl.flush_output(), and hold no hand `secrets->wipe()`")
+
+    # 12. the reference check precedes every site that persists caller parameters. Inventory:
+    #     git grep -n "redact_sensitive_instruction_params(\|create_execution(\|create_schedule(" in
+    #     server/core/src. The other create_execution callers store parameters that already passed one
+    #     of these checks or none of the caller's own (the rerun copies a stored, redacted row; the
+    #     schedule runner reads a stored schedule; the ports adapter is the shared instruction
+    #     execute's own sink).
+    redactors = {}
+    for name, text in files["server_sources"].items():
+        if name == "sensitive_instruction_params.hpp":
+            continue
+        n = len(re.findall(r"\bredact_sensitive_instruction_params\(", normalise(text)))
+        if n:
+            redactors[name] = n
+    if redactors != {name: len(starts) for name, starts in REFERENCE_SITES.items()}:
+        out.append("12: redact_sensitive_instruction_params( call sites changed (found "
+                   f"{redactors or 'none'}); a new write path of caller parameters needs its own "
+                   "secret_reference_refusal( before it and an entry in REFERENCE_SITES")
+    else:
+        for name, starts in REFERENCE_SITES.items():
+            code = normalise(files["server_sources"][name])
+            anchors = [m.start() for m in re.finditer(r"\bredact_sensitive_instruction_params\(", code)]
+            for at, (label, start) in zip(anchors, starts):
+                begin = code.rfind(start, 0, at)
+                if begin < 0 or "secret_reference_refusal(" not in code[begin:at]:
+                    out.append(f"12: {name} ({label}): secret_reference_refusal( must come after "
+                               f"`{start}` and before redact_sensitive_instruction_params(")
+    callers = {}
+    for name, text in files["server_sources"].items():
+        if name.startswith("schedule_engine") or name.startswith("schedule_store"):
+            continue
+        n = len(re.findall(r"(?:->|\.)create_schedule\(", normalise(text)))
+        if n:
+            callers[name] = n
+    if callers != {"schedule_routes.cpp": 1}:
+        out.append("12: create_schedule must have exactly one call site outside the engine, in "
+                   f"schedule_routes.cpp (found {callers or 'none'})")
+    else:
+        routes = normalise(files["server_sources"]["schedule_routes.cpp"])
+        call = routes.find("->create_schedule(")
+        begin = routes.rfind("decide_schedule_reference(", 0, call)
+        seg = routes[begin:call] if begin >= 0 else ""
+        if not ("Verdict::kRefused" in seg and "Verdict::kUnavailable" in seg and seg.count("return;") >= 2):
+            out.append("12: schedule_routes.cpp: the refuse and unavailable arms of "
+                       "decide_schedule_reference( must return before ->create_schedule(")
+        defined = routes.find("ScheduleReferenceDecision decide_schedule_reference(")
+        body = routes[defined:routes.find("handle_create_schedule(", defined)] if defined >= 0 else ""
+        if "secret_reference_refusal(" not in body:
+            out.append("12: decide_schedule_reference must call secret_reference_refusal(")
     return out
 
 
@@ -416,6 +486,70 @@ class SelfTest(unittest.TestCase):
         files = self.mutate("agent.cpp", "rc = 1;\n        }\n        }\n\n        // Flush any buffered output",
                             "rc = 1;\n        }\n        secrets->wipe();\n        }\n\n        // Flush any buffered output")
         self.assertTrue(any(p.startswith("11:") for p in problems(files)))
+
+    def _site_mutations(self):
+        """(file, nth redactor call, label) for every REFERENCE_SITES entry, in source order."""
+        for name, starts in REFERENCE_SITES.items():
+            for nth, (label, _start) in enumerate(starts):
+                yield name, nth, label
+
+    def _remove_check_at(self, name, nth, move_below):
+        """Rename the refusal call that serves the nth redactor call (or move it after the call)."""
+        files = load()
+        raw = files["server_sources"][name]
+        # blank `//` comments keeping offsets, so offsets found here are valid in the raw text
+        code = re.sub(r"//.*", lambda m: " " * len(m.group(0)), raw)
+        anchors = [m.start() for m in re.finditer(r"\bredact_sensitive_instruction_params\(", code)]
+        at = anchors[nth]
+        start = REFERENCE_SITES[name][nth][1]
+        begin = code.rfind(start, 0, at)
+        self.assertGreaterEqual(begin, 0, f"stale mutation: {start!r} not found before the anchor")
+        hit = code.find("secret_reference_refusal(", begin, at)
+        self.assertGreaterEqual(hit, 0, "stale mutation: no refusal between the decision and the anchor")
+        gone = "secret_reference_removed("
+        if move_below:
+            # the refusal call text is re-added after the anchor's statement, never before it
+            end = code.index(";", at) + 1
+            mutated = (raw[:hit] + gone + raw[hit + len("secret_reference_refusal("):end]
+                       + " (void)secret_reference_refusal(" + raw[end:])
+        else:
+            mutated = raw[:hit] + gone + raw[hit + len("secret_reference_refusal("):]
+        files["server_sources"][name] = mutated
+        return files
+
+    def test_deleting_the_check_at_each_persistence_anchor_is_caught(self):
+        for name, nth, label in self._site_mutations():
+            found = problems(self._remove_check_at(name, nth, move_below=False))
+            self.assertTrue(any(p.startswith("12:") and name in p and label in p for p in found),
+                            f"deleting the reference check at {name} ({label}) was not caught: {found}")
+
+    def test_moving_the_check_below_its_anchor_is_caught(self):
+        for name, nth, label in self._site_mutations():
+            found = problems(self._remove_check_at(name, nth, move_below=True))
+            self.assertTrue(any(p.startswith("12:") and name in p and label in p for p in found),
+                            f"moving the reference check below {name} ({label}) was not caught: {found}")
+
+    def test_a_new_write_path_of_parameters_is_caught(self):
+        files = load()
+        files["server_sources"]["rest_api_v1.cpp"] += "\nauto x = redact_sensitive_instruction_params(p);\n"
+        self.assertTrue(any(p.startswith("12: redact_sensitive_instruction_params(") for p in problems(files)))
+
+    def test_a_second_create_schedule_call_site_is_caught(self):
+        files = load()
+        files["server_sources"]["command_routes.cpp"] += "\nauto r = engine->create_schedule(s);\n"
+        self.assertTrue(any(p.startswith("12: create_schedule must have exactly one") for p in problems(files)))
+
+    def test_schedule_create_without_its_refusal_arms_is_caught(self):
+        for old, new, expected in (
+                ("case ScheduleReferenceDecision::Verdict::kUnavailable:",
+                 "case ScheduleReferenceDecision::Verdict::kAdmit:", "12: schedule_routes.cpp"),
+                ("if (auto refused = detail::secret_reference_refusal(",
+                 "if (auto refused = detail::secret_reference_removed(", "12: decide_schedule_reference")):
+            files = load()
+            text = files["server_sources"]["schedule_routes.cpp"]
+            self.assertIn(old, text, f"stale mutation: {old!r}")
+            files["server_sources"]["schedule_routes.cpp"] = text.replace(old, new, 1)
+            self.assertTrue(any(p.startswith(expected) for p in problems(files)))
 
     def test_gateway_proto_mirrors_the_field(self):
         files = load()
