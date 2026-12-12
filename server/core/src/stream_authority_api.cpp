@@ -141,7 +141,8 @@ void describe_and_seed_stream_close_metrics(yuzu::MetricsRegistry& metrics) {
                      "Held-open SSE execution streams ended, by surface (api_events, "
                      "dashboard_exec, legacy_events) and reason: credential_revoked, "
                      "authority_changed, auth_unavailable and lifetime_expired are server "
-                     "initiated closes that wrote a stream-closed frame; client_disconnect is a "
+                     "initiated closes that wrote a final frame (stream-closed, or stream-renew for "
+                     "lifetime_expired); client_disconnect is a "
                      "stream whose client left",
                      "counter");
     metrics.describe(kMetricStreamCloseAuditFailed,
@@ -175,6 +176,10 @@ StreamAuthorityWatch make_stream_watch(std::shared_ptr<const StreamAuthorityApi>
         });
 }
 
+const char* close_event_name(StreamCloseReason reason) noexcept {
+    return reason == StreamCloseReason::kLifetimeExpired ? kRenewEventName : kClosedEventName;
+}
+
 bool close_reason_is_audited(StreamCloseReason reason) noexcept {
     return reason != StreamCloseReason::kLifetimeExpired;
 }
@@ -194,14 +199,18 @@ const char* close_audit_action(detail::SseSurface surface) noexcept {
 
 std::string build_close_frame(const StreamCloseInfo& info, StreamCloseReason reason,
                               std::chrono::milliseconds retry_after) {
-    nlohmann::json body = {{"type", "stream-closed"},
+    // One place decides the event name: a lifetime close is a RENEWAL (the client should come
+    // straight back), every other reason ends the client's stream for good. The body's `type`
+    // always equals the event name.
+    const char* const event_name = close_event_name(reason);
+    nlohmann::json body = {{"type", event_name},
                            {"reason", close_reason_text(reason)},
                            {"retry_after_ms", retry_after.count()},
                            {"correlation_id", info.correlation_id}};
     if (!info.execution_id.empty())
         body["execution_id"] = info.execution_id;
-    std::string frame = "event: stream-closed\nretry: " + std::to_string(retry_after.count()) +
-                        "\ndata: " +
+    std::string frame = std::string("event: ") + event_name +
+                        "\nretry: " + std::to_string(retry_after.count()) + "\ndata: " +
                         body.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) +
                         "\n\n";
     return frame;

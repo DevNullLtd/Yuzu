@@ -169,8 +169,9 @@ struct StreamRecheck {
     std::vector<ScopeRead> scopes;
 };
 
-/// The closed set of reasons a server-initiated close names on the wire (`stream-closed`
-/// frame `reason`) and in the close counter's label.
+/// The closed set of reasons a server-initiated close names on the wire (the final frame's
+/// `reason`: a `stream-closed` frame, or a `stream-renew` frame for `kLifetimeExpired`) and in the
+/// close counter's label.
 enum class StreamCloseReason : std::uint8_t {
     kCredentialRevoked,
     kAuthorityChanged,

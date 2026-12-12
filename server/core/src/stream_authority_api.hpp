@@ -14,7 +14,8 @@
 /// Invariants this header owns (governance: security-guardian / cpp-safety):
 ///   * Fail CLOSED when unwired: a route whose seam is null answers 503 at attach, before it
 ///     takes a lease or a bus subscription. A null seam never means "no recheck".
-///   * `close_stream` is the only writer of the `stream-closed` frame. The frame is a
+///   * `close_stream` is the only writer of the final frame (`stream-closed`, or `stream-renew` for
+///     a lifetime close: see `close_event_name`). The frame is a
 ///     route-level synthetic: it is never published on a bus, never passed through
 ///     `classify_execution_event_for_scope`, and carries NO `id:` line, so a client's
 ///     `Last-Event-ID` is not advanced past a frame the bus never numbered.
@@ -172,15 +173,28 @@ struct StreamCloseInfo {
     std::string execution_id;
 };
 
+/// The two final-frame event names. `stream-closed` ends the client's stream for good: the htmx
+/// SSE extension's `sse-close="stream-closed"` stops its reconnect on it. `stream-renew` is the
+/// 30 minute lifetime close: nothing about the caller changed, so no markup names it and the
+/// client reconnects by itself (a fresh request is authenticated and authorised again).
+inline constexpr char kClosedEventName[] = "stream-closed";
+inline constexpr char kRenewEventName[] = "stream-renew";
+
+/// The final frame's event name (and its JSON `type`) for a reason: `stream-renew` for
+/// `lifetime_expired`, `stream-closed` for the other three. Total over the enum; an unknown value
+/// reads as `stream-closed` (fail toward stopping the client).
+[[nodiscard]] const char* close_event_name(StreamCloseReason reason) noexcept;
+
 /// Whether `reason` is a close that writes an audit row (all but `lifetime_expired`).
 [[nodiscard]] bool close_reason_is_audited(StreamCloseReason reason) noexcept;
 
 /// The audit verb for a surface; empty for a surface that has none.
 [[nodiscard]] const char* close_audit_action(detail::SseSurface surface) noexcept;
 
-/// The exact bytes of the final frame: `event: stream-closed`, a `retry:` line, then one `data:`
-/// line of JSON `{"type":"stream-closed","reason":...,"retry_after_ms":N,"correlation_id":...}`
-/// plus `"execution_id"` when `info.execution_id` is non-empty. No `id:` line. Pure.
+/// The exact bytes of the final frame: `event: <close_event_name(reason)>` (`stream-closed`, or
+/// `stream-renew` for `lifetime_expired`), a `retry:` line, then one `data:` line of JSON
+/// `{"type":<same name>,"reason":...,"retry_after_ms":N,"correlation_id":...}` plus
+/// `"execution_id"` when `info.execution_id` is non-empty. No `id:` line. Pure.
 [[nodiscard]] std::string build_close_frame(const StreamCloseInfo& info, StreamCloseReason reason,
                                             std::chrono::milliseconds retry_after);
 

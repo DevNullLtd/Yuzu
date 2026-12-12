@@ -135,6 +135,50 @@ TEST_CASE("close frame: exact bytes, a retry line, no id line", "[stream][close]
     CHECK(frame.find("\nid:") == std::string::npos);
 }
 
+TEST_CASE("close frame: a lifetime close is stream-renew, the other three reasons stream-closed",
+          "[stream][close][7815]") {
+    Rig r;
+    const auto info = r.info(det::SseSurface::kApiEvents);
+
+    // Exact bytes of the renewal: the event name and the body's `type` change, nothing else.
+    const auto renew = sr::build_close_frame(info, Reason::kLifetimeExpired, 2500ms);
+    CHECK(renew == "event: stream-renew\n"
+                   "retry: 2500\n"
+                   "data: {\"correlation_id\":\"cid-1\",\"execution_id\":\"exec-9\","
+                   "\"reason\":\"lifetime_expired\",\"retry_after_ms\":2500,"
+                   "\"type\":\"stream-renew\"}\n\n");
+    CHECK(renew.rfind("id:", 0) == std::string::npos);
+    CHECK(renew.find("\nid:") == std::string::npos);
+    CHECK(std::string{sr::close_event_name(Reason::kLifetimeExpired)} == "stream-renew");
+
+    // The other three keep the event name `sse-close="stream-closed"` listens for, in the event line
+    // and in the body, on every surface.
+    for (const auto reason :
+         {Reason::kCredentialRevoked, Reason::kAuthorityChanged, Reason::kAuthUnavailable}) {
+        INFO(sr::close_reason_text(reason));
+        CHECK(std::string{sr::close_event_name(reason)} == "stream-closed");
+        for (const auto surface : {det::SseSurface::kApiEvents, det::SseSurface::kDashboardExec,
+                                   det::SseSurface::kLegacyEvents}) {
+            const auto frame = sr::build_close_frame(r.info(surface), reason, 1000ms);
+            CHECK(frame.rfind("event: stream-closed\nretry: 1000\ndata: ", 0) == 0);
+            CHECK(frame.find("\"type\":\"stream-closed\"") != std::string::npos);
+            CHECK(frame.find("stream-renew") == std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("close_stream: a lifetime close writes the renew frame, counts, never audits",
+          "[stream][close][7815]") {
+    Rig r;
+    const auto info = r.info(det::SseSurface::kLegacyEvents);
+    CHECK(sr::close_stream(r.sink, r.api, info, closing(Reason::kLifetimeExpired, Cause::kLifetime)));
+    CHECK(r.body.rfind("event: stream-renew\n", 0) == 0);
+    CHECK(r.body.find("stream-closed") == std::string::npos);
+    CHECK(r.audit_rows.empty());
+    CHECK(r.closes("legacy_events", "lifetime_expired") == 1.0);
+    CHECK(r.done_calls == 1);
+}
+
 TEST_CASE("close frame: execution_id only where the surface names one, hostile text escaped",
           "[stream][close][7815]") {
     Rig r;

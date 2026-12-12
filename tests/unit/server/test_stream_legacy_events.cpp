@@ -217,9 +217,11 @@ auth::Session make_session(std::string name, auth::Role role, bool engine = fals
 /// sorted order nlohmann emits, no `id:` line. Written out here, not built through
 /// `build_close_frame`, so a change to the frame is a change to this test.
 std::string close_frame(const std::string& cid, const std::string& reason) {
-    return "event: stream-closed\nretry: 2500\ndata: {\"correlation_id\":\"" + cid +
+    // A lifetime close is a renewal; the other three reasons end the client's stream for good.
+    const std::string name = reason == "lifetime_expired" ? "stream-renew" : "stream-closed";
+    return "event: " + name + "\nretry: 2500\ndata: {\"correlation_id\":\"" + cid +
            "\",\"reason\":\"" + reason +
-           "\",\"retry_after_ms\":2500,\"type\":\"stream-closed\"}\n\n";
+           "\",\"retry_after_ms\":2500,\"type\":\"" + name + "\"}\n\n";
 }
 
 std::string cid_of(const httplib::Response& res) {

@@ -222,8 +222,11 @@ def check_frame(files):
         lit = m.group(1)
         if re.match(r"id\s*:", lit) or re.search(r"\\n\s*id\s*:", lit):
             fails.append("E: a string literal in stream_authority_api.cpp starts an `id:` line: %r" % lit[:40])
-    if "event: stream-closed" not in text:
-        fails.append("E: the close frame text `event: stream-closed` is missing")
+    # The frame's event line is built from the two event-name constants (one place decides).
+    if '"event: "' not in text:
+        fails.append("E: the close frame's `event: ` prefix is missing")
+    if "kLifetimeExpired ? kRenewEventName : kClosedEventName" not in text:
+        fails.append("E: the lifetime close is no longer the only reason that renews")
     return fails
 
 
@@ -302,8 +305,8 @@ def selftest():
            "if (g_probe_scope && g_probe_scope->injected_session) {")
     # frame
     mutate("frame gains an id line", SRC + "stream_authority_api.cpp",
-           'std::string frame = "event: stream-closed\\nretry: "',
-           'std::string frame = "id: 1\\nevent: stream-closed\\nretry: "')
+           'std::string frame = std::string("event: ") + event_name +',
+           'std::string frame = std::string("id: 1\\nevent: ") + event_name +')
     # check B is live: for every listed surface, a source whose block lost the watch call must fail
     for key in WATCH_CHECKED_SURFACES:
         rel = ROUTES[key][0]

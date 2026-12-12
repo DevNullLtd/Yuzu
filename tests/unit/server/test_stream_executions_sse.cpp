@@ -11,7 +11,7 @@
  * jitter, and the test moves the clock. A queued frame makes the provider's 3 s wait return at
  * once, so each `drive_chunked_provider_once` is one provider pass.
  *
- * Every close case asserts the exact bytes: one `stream-closed` frame and nothing else (the frames
+ * Every close case asserts the exact bytes: one final frame (`stream-closed`, `stream-renew` for a lifetime close) and nothing else (the frames
  * queued before the recheck are dropped unwritten), the provider's return value and `done()`, the
  * audit row naming the ATTACH-TIME principal, the close counter, and, after the response is
  * destroyed, the lease, the bus subscription and the listener back at baseline.
@@ -247,7 +247,8 @@ std::unique_ptr<httplib::Response> attach_and_deliver(Live& L, const std::string
 }
 
 /// What a close pass must look like: the clock moves past the tick, a frame is queued BEFORE the
-/// recheck, and the provider ends the body with exactly one `stream-closed` frame.
+/// recheck, and the provider ends the body with exactly one final frame (`stream-closed`, or
+/// `stream-renew` for a lifetime close).
 struct ClosePass {
     bool returned{false};
     bool done_called{false};
@@ -274,11 +275,13 @@ void expect_one_close_frame(const ClosePass& p, const httplib::Response& res, co
     // Exactly one frame: no queued agent frame, no heartbeat.
     REQUIRE(p.frames.size() == 1);
     const auto& f = p.frames[0];
-    CHECK(f.event == "stream-closed");
+    // A lifetime close is a renewal; the other three reasons end the client's stream for good.
+    const std::string name = std::string{reason} == "lifetime_expired" ? "stream-renew" : "stream-closed";
+    CHECK(f.event == name);
     CHECK(f.id.empty()); // the client's Last-Event-ID is not advanced
     CHECK(p.body.rfind("id:", 0) == std::string::npos);
     CHECK(has(p.body, "\nretry: "));
-    CHECK(f.data.value("type", std::string{}) == "stream-closed");
+    CHECK(f.data.value("type", std::string{}) == name);
     CHECK(f.data.value("reason", std::string{}) == reason);
     CHECK(f.data.value("correlation_id", std::string{}) == res.get_header_value("X-Correlation-Id"));
     CHECK_FALSE(f.data.value("correlation_id", std::string{}).empty());
