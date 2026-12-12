@@ -1398,7 +1398,10 @@ agent library's own wait driven by a small program in place of the daemon, and a
   themselves are exercised by the Windows build and the real-host run.
 - **Real-host case, not yet run:** a second standard user cannot read `kv_store.db` (section 9).
 - **Windows per-user reads: `network_config.proxy`, `network_config.mapped_drives` and
-  `printing.printer_connections`.** Their row parsers are unit-tested on every OS, and so is the daemon's
+  `printing.printer_connections`.** `printer_connections` uses the plugin's frozen 5 s bounded call inside
+  the helper, so an unreachable print server is answered with a typed `unavailable` row in 5 s; a spooler call
+  that outlives that bound is still blocked when the helper unloads the plugin at idle exit, and ends with the
+  helper process. Their row parsers are unit-tested on every OS, and so is the daemon's
   reduction of the `printing.printer_connections` rows to the bridge's row form; the
   `network_config` rows are covered at the parser level only. The WinHTTP, WNet and winspool calls are compiled and exercised only
   on Windows. The real-host results are in the real-host table of the pull request body, not in this
