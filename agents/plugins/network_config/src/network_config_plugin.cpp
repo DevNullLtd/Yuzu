@@ -28,7 +28,7 @@
 #include "network_config_parsers.hpp"
 #include "network_config_routes_legs.hpp" // `routes` per-OS legs (own TUs)
 
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
 #include <spdlog/spdlog.h>
 #endif
 
