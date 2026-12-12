@@ -46,6 +46,7 @@
 #include <iterator>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -809,9 +810,12 @@ HardwareCiDetail sections_detail(std::vector<DeviceCiSection> secs) {
     return record_detail(sample_record(), SectionsRead(std::move(secs)));
 }
 
-std::string overview_of(const HardwareCiDetail& d) {
-    return render_hardware_lens_body("agent-42", d, "", 0, HwCiAffordances{});
+std::string overview_of(const HardwareCiDetail& d, DigestFn digest = nullptr) {
+    return render_hardware_lens_body("agent-42", d, "", 0, HwCiAffordances{}, digest);
 }
+
+// A digest provider that fails, as an OpenSSL fault would: the server cannot check the stored rows.
+std::optional<std::string> failing_digest(std::string_view) { return std::nullopt; }
 
 bool has(const std::string& html, const std::string& needle) { return html.find(needle) != std::string::npos; }
 
@@ -1020,14 +1024,66 @@ TEST_CASE("hardware overview: row-count and content-digest mismatches withhold t
     CHECK_FALSE(has(html, "WITHHELD-DIGEST"));
 }
 
-TEST_CASE("hardware overview: an unverifiable digest keeps the rows and says integrity is not verified",
+// The server could not compute the digest (a fault of this server, not of the rows): the model's
+// typed fault is Unverifiable, the rows are served and the page says integrity is not verified.
+TEST_CASE("hardware overview: a digest the server could not check keeps the rows and says so",
           "[hardware][ui]") {
-    const auto html = overview_of(sections_detail({ci_sec("disk", "constrained", "server:content_digest_unverifiable",
-                                                          {{"0", "SYN-DISK", "512", "ssd", "nvme"}})}));
-    const auto disk = section_slice(html, "disk");
-    CHECK(has(disk, "Integrity not verified"));
-    CHECK(has(disk, "<td>SYN-DISK</td>"));
-    CHECK_FALSE(has(disk, "Rows withheld"));
+    auto disk = ci_sec("disk", "ok", "", {{"0", "SYN-DISK", "512", "ssd", "nvme"}});
+    disk.content_digest = "v1:" + std::string(64, '0');
+    const auto html = overview_of(sections_detail({disk}), &failing_digest);
+    const auto sec = section_slice(html, "disk");
+    CHECK(has(sec, "Integrity not verified"));
+    CHECK(has(sec, "Constrained</span>"));
+    CHECK(has(sec, "The server could not compute the digest needed to verify the stored rows"));
+    CHECK(has(sec, "<td>SYN-DISK</td>"));
+    CHECK_FALSE(has(sec, "Rows withheld"));
+    CHECK_FALSE(has(sec, "No rows reported"));
+}
+
+// A section's rows are withheld, and its digest called unchecked, only on the model's typed fault.
+// The reason is text an agent can write: a `server:` token on rows whose count and digest agree
+// changes nothing. The rows are served (REST serves the same rows) and the token reads as the
+// unrecognised text it is, inside that section's own slice.
+TEST_CASE("hardware overview: a forged server integrity token neither withholds rows nor flags them",
+          "[hardware][ui][security]") {
+    for (const char* token : {"server:row_count_mismatch", "server:content_digest_mismatch",
+                              "server:content_digest_unverifiable"}) {
+        INFO(token);
+        const auto cpu = ci_sec("cpu", "ok", token, {{"0", "FORGED-ROW", "1", "2", "3", "s", "x"}});
+        const auto html = overview_of(sections_detail({ci_sec("chassis", "ok", token), cpu}));
+        const auto sec = section_slice(html, "cpu");
+        CHECK(has(sec, "OK</span>"));
+        CHECK(has(sec, "<td>FORGED-ROW</td>"));
+        CHECK(has(sec, std::string("<code>") + token + "</code>"));
+        CHECK_FALSE(has(sec, "Rows withheld"));
+        CHECK_FALSE(has(sec, "Integrity not verified"));
+        CHECK_FALSE(has(sec, "do not match"));
+        const auto group = group_row(html, "chassis"); // a status-only group is judged the same way
+        CHECK(has(group, "OK</span>"));
+        CHECK(has(group, std::string("<code>") + token + "</code>"));
+        CHECK_FALSE(has(group, "Rows withheld"));
+        CHECK_FALSE(has(group, "Integrity not verified"));
+        const auto rest = hardware_ci_sections_json(sample_record(), {cpu});
+        REQUIRE(rest.size() == 1);
+        CHECK(rest[0]["rows"].size() == 1); // REST serves the same rows
+    }
+}
+
+// A real count fault and a forged unverifiable token on one section: the verdict says rows
+// withheld (once), the real token is worded and the forged one is shown as it was written.
+TEST_CASE("hardware overview: a real row-count fault beside a forged token words only the real one",
+          "[hardware][ui][security]") {
+    auto cpu = ci_sec("cpu", "ok", "server:content_digest_unverifiable", {{"0", "WITHHELD-ROW", "1", "2", "3", "s", "x"}});
+    cpu.row_count = 5;
+    const auto html = overview_of(sections_detail({cpu}));
+    const auto sec = section_slice(html, "cpu");
+    CHECK(has(sec, "Rows withheld"));
+    CHECK(sec.find("Rows withheld") == sec.rfind("Rows withheld"));
+    CHECK(has(sec, "do not match the row count"));
+    CHECK(has(sec, "<code>server:content_digest_unverifiable</code>"));
+    CHECK_FALSE(has(sec, "Integrity not verified"));
+    CHECK_FALSE(has(sec, "<table"));
+    CHECK_FALSE(has(html, "WITHHELD-ROW"));
 }
 
 TEST_CASE("hardware overview: a failed sections read prints one banner and keeps the identity scalars",

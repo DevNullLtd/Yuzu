@@ -114,9 +114,12 @@ std::string render_hardware_ci_fragment(const std::string& agent_id, const Hardw
 
 /// ONLY the active lens's body (what the lens tabs and the sync poll swap into
 /// `#hw-ci-lens`) — never the header, so a tab click can't nest a second one.
+///
+/// `digest` is the section-verdict seam (`served_section_verdict`): nullptr = `sha256_hex`; only a
+/// test passes anything else, to drive the "server could not check the digest" state.
 std::string render_hardware_lens_body(const std::string& agent_id, const HardwareCiDetail& detail,
                                       const std::string& lens, std::int64_t now_secs,
-                                      const HwCiAffordances& aff);
+                                      const HwCiAffordances& aff, DigestFn digest = nullptr);
 
 /// Sync-now poll: re-fetches the lens body every 2 s until the store's freshness
 /// stamp passes `await_since` (the server clock at request time) or `n` reaches 30.

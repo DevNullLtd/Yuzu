@@ -644,14 +644,23 @@ std::vector<std::string> reason_tokens(const std::string& reason) {
     return out;
 }
 
-// One reason token in words (HTML). A token this page does not know is shown verbatim.
-std::string reason_word(const std::string& t) {
-    if (t == kSectionRowCountMismatchReason)
-        return "The stored rows do not match the row count recorded when the section was written";
-    if (t == kSectionContentDigestMismatchReason)
-        return "The stored rows do not match the content digest recorded when the section was written";
-    if (t == kSectionContentDigestUnverifiableReason)
-        return "The server could not compute the digest needed to verify the stored rows";
+// One reason token in words (HTML). A token this page does not know is shown verbatim. The reason
+// is stored text an agent can write, so a server integrity token is worded only when it is the
+// token of the fault this section's own verdict carries (`fault`); on any other section it reads
+// as the unrecognised text it is.
+std::string reason_word(const std::string& t, SectionFault fault) {
+    if (t == section_fault_token(fault)) {
+        switch (fault) {
+        case SectionFault::RowCount:
+            return "The stored rows do not match the row count recorded when the section was written";
+        case SectionFault::Content:
+            return "The stored rows do not match the content digest recorded when the section was written";
+        case SectionFault::Unverifiable:
+            return "The server could not compute the digest needed to verify the stored rows";
+        case SectionFault::None:
+            break;
+        }
+    }
     if (t == "agent:plugin_not_loaded")
         return "The hardware plugin is not loaded on the agent";
     if (t == "agent:action_absent")
@@ -682,20 +691,17 @@ struct SectionView {
     bool rows{false}; // status ok or constrained and the model did not withhold the rows
 };
 
-SectionView section_view(const nlohmann::json& e) {
+// `e` is one served entry and `fault` its typed verdict (`served_ci_sections`): whether the rows are
+// withheld, and whether the digest could not be checked, is the fault, never the reason text.
+SectionView section_view(const nlohmann::json& e, SectionFault fault) {
     const std::string* status = json_str(e, "status");
     const std::string* reason = json_str(e, "reason");
-    bool withheld = false;
-    bool unverified = false;
+    const bool withheld = section_rows_withheld(fault);
+    const bool unverified = fault == SectionFault::Unverifiable;
     std::string words;
-    if (reason) {
-        for (const std::string& t : reason_tokens(*reason)) {
-            withheld = withheld || t == kSectionRowCountMismatchReason ||
-                       t == kSectionContentDigestMismatchReason;
-            unverified = unverified || t == kSectionContentDigestUnverifiableReason;
-            words += (words.empty() ? "" : "; ") + reason_word(t);
-        }
-    }
+    if (reason)
+        for (const std::string& t : reason_tokens(*reason))
+            words += (words.empty() ? "" : "; ") + reason_word(t, fault);
     const auto pill = [](const char* cls, const char* text) {
         return std::string("<span class=\"hw-pill ") + cls + "\">" + text + "</span>";
     };
@@ -726,15 +732,14 @@ SectionView section_view(const nlohmann::json& e) {
     return v;
 }
 
-const nlohmann::json* find_section(const nlohmann::json& sections, std::string_view kind) {
-    if (!sections.is_array())
-        return nullptr;
-    for (const auto& e : sections) {
-        const std::string* k = json_str(e, "kind");
+// The index of `kind` in the served sections (its entry and its fault share the index).
+std::optional<std::size_t> find_section(const ServedCiSections& served, std::string_view kind) {
+    for (std::size_t i = 0; i < served.json.size(); ++i) {
+        const std::string* k = json_str(served.json[i], "kind");
         if (k && *k == kind)
-            return &e;
+            return i;
     }
-    return nullptr;
+    return std::nullopt;
 }
 
 std::string column_label(std::string_view col) {
@@ -770,7 +775,7 @@ std::string_view section_heading(std::string_view kind) {
 
 // The Identity grid: the v2 identity scalars, then one row per status-only group (chassis,
 // baseboard, machine id) with its status, its source and its reason in words.
-std::string render_identity_grid(const nlohmann::json& scalars, const nlohmann::json& sections) {
+std::string render_identity_grid(const nlohmann::json& scalars, const ServedCiSections& served) {
     const auto field = [&](const char* label, const char* key) {
         return std::string("<div><span class=\"ci-lab\">") + label + "</span>" + json_cell(scalars.at(key)) +
                "</div>";
@@ -788,13 +793,14 @@ std::string render_identity_grid(const nlohmann::json& scalars, const nlohmann::
     static constexpr std::pair<std::string_view, const char*> kGroups[] = {
         {"chassis", "Chassis"}, {"baseboard", "Baseboard"}, {"machine_id", "Machine ID"}};
     for (const auto& [kind, label] : kGroups) {
-        const nlohmann::json* e = find_section(sections, kind);
-        if (!e)
+        const auto at = find_section(served, kind);
+        if (!at)
             continue;
-        const SectionView v = section_view(*e);
+        const nlohmann::json& e = served.json[*at];
+        const SectionView v = section_view(e, served.faults[*at]);
         h += std::string("<div class=\"ci-row\" data-hw-section=\"") + std::string(kind) +
              "\"><span class=\"ci-lab\">" + label + "</span><span>" + v.pill + " source " +
-             json_cell(e->at("source")) + (v.note.empty() ? "" : ". " + v.note) + "</span></div>";
+             json_cell(e.at("source")) + (v.note.empty() ? "" : ". " + v.note) + "</span></div>";
     }
     h += "</div>";
     return h;
@@ -803,32 +809,33 @@ std::string render_identity_grid(const nlohmann::json& scalars, const nlohmann::
 // One table per stored kind in registry order, then the SAN gap line. `ci_sections` is the
 // detail's three-state field: not read renders nothing, a failed read one banner.
 std::string render_sections_block(const std::optional<std::expected<std::vector<DeviceCiSection>, CiReadError>>& read,
-                                  const nlohmann::json& sections) {
+                                  const ServedCiSections& served) {
     if (!read)
         return "";
     if (!*read)
         return "<div class=\"gp-banner hw-degrade\"><b>Stored sections could not be read.</b> The section "
                "tables are not shown; this is not &quot;no rows&quot;. Retry shortly.</div>";
     std::string h;
-    if (sections.empty())
+    if (served.json.empty())
         h += "<div class=\"ci-note\">No stored sections for this device.</div>";
     for (const auto& def : kDeviceCiSections) {
-        const nlohmann::json* e = def.table ? find_section(sections, def.section) : nullptr;
-        if (!e)
+        const auto at = def.table ? find_section(served, def.section) : std::nullopt;
+        if (!at)
             continue;
-        const SectionView v = section_view(*e);
+        const nlohmann::json& e = served.json[*at];
+        const SectionView v = section_view(e, served.faults[*at]);
         h += std::string("<div class=\"ci-sec\" data-hw-section=\"") + def.section + "\"><h4>" +
              esc(std::string(section_heading(def.section))) + v.pill + "</h4>";
         if (!v.note.empty())
             h += "<div class=\"ci-note\">" + v.note + "</div>";
-        if (v.rows && e->at("rows").empty()) {
+        if (v.rows && e.at("rows").empty()) {
             h += "<div class=\"ci-note\">No rows reported</div>";
         } else if (v.rows) {
             h += "<div class=\"hw-scroll\"><table class=\"hw-tbl\"><thead><tr>";
             for (const auto col : std::views::split(std::string_view(def.columns), std::string_view(",")))
                 h += "<th>" + column_label(std::string_view(col)) + "</th>";
             h += "</tr></thead><tbody>";
-            for (const auto& row : e->at("rows")) {
+            for (const auto& row : e.at("rows")) {
                 h += "<tr>";
                 for (const auto col : std::views::split(std::string_view(def.columns), std::string_view(","))) {
                     const auto cell = row.find(std::string(std::string_view(col)));
@@ -848,7 +855,7 @@ std::string render_sections_block(const std::optional<std::expected<std::vector<
 
 std::string render_hardware_lens_body(const std::string& agent_id, const HardwareCiDetail& detail,
                                       const std::string& lens, std::int64_t now_secs,
-                                      const HwCiAffordances& aff) {
+                                      const HwCiAffordances& aff, DigestFn digest) {
     const bool online = detail.identity && detail.identity->online;
     std::string h;
     if (lens == "software") {
@@ -959,11 +966,11 @@ std::string render_hardware_lens_body(const std::string& agent_id, const Hardwar
             h += field("BIOS date", r.bios_date);
             h += "</div></div>";
 
-            const nlohmann::json sections =
-                detail.ci_sections && *detail.ci_sections ? hardware_ci_sections_json(r, **detail.ci_sections)
-                                                          : nlohmann::json::array();
-            h += render_identity_grid(hardware_ci_scalars_json(r), sections);
-            h += render_sections_block(detail.ci_sections, sections);
+            const ServedCiSections served = detail.ci_sections && *detail.ci_sections
+                                                ? served_ci_sections(r, **detail.ci_sections, digest)
+                                                : ServedCiSections{};
+            h += render_identity_grid(hardware_ci_scalars_json(r), served);
+            h += render_sections_block(detail.ci_sections, served);
 
             h += "<div class=\"ci-sec\"><h4>Network</h4><div class=\"ci-grid\">";
             h += field("Primary MAC", r.primary_mac);
