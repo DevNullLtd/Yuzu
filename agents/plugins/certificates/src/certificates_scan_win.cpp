@@ -1,10 +1,10 @@
-// certificates_scan_win.cpp -- the Windows shell of the certificates `scan` action (ADR-3010): the roots of
-// certificates_scan.hpp's tables, resolved through the known-folder API (never an environment variable), each a walk
-// source over the shared file source. The leg is the shared Windows walker (fs_walk_win.hpp: no reparse point is
-// followed at any component, fixed local volumes only, re-asked at every open) and the bounded one-call content
-// reader. The per-user profile directories are not read (ADR-3010 D10a: nothing measured them under antivirus and cloud
-// placeholders): one coverage row, `not_attempted` with `user_dir_unmeasured`. No path in this file is built under
-// the users directory.
+// certificates_scan_win.cpp -- the Windows shell of the certificates `scan` action (ADR-3010): it resolves the known
+// folders through the known-folder API (never an environment variable) and builds the leg, and returns them; the plan
+// (certificates_scan.hpp, scan_plan) decides the roots and applies the delivered password. The leg is the shared Windows
+// walker (fs_walk_win.hpp: no reparse point is followed at any component, fixed local volumes only, re-asked at every
+// open) and the bounded one-call content reader. The per-user profile directories are not read (ADR-3010 D10a: nothing
+// measured them under antivirus and cloud placeholders): one coverage row, `not_attempted` with `user_dir_unmeasured`.
+// No path in this file is built under the users directory.
 
 #include "certificates_scan.hpp"
 
@@ -98,25 +98,16 @@ FileLeg make_win_file_leg(std::function<bool()> stop) {
 
 namespace yuzu::certificates_scan {
 
-std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx, const char* operator_password) {
-    std::vector<cd::Source> plan;
-    const auto program_data = known_folder(FOLDERID_ProgramData);
-    const auto program_files = known_folder(FOLDERID_ProgramFilesX64);
-    const auto program_files_x86 = known_folder(FOLDERID_ProgramFilesX86);
-    std::optional<std::string> system_drive;
+ScanInputs read_scan_inputs(const cd::PlatformCtx& ctx) {
+    ScanInputs in;
+    in.os = fsr::Os::windows;
+    in.program_data = known_folder(FOLDERID_ProgramData);
+    in.program_files = known_folder(FOLDERID_ProgramFilesX64);
+    in.program_files_x86 = known_folder(FOLDERID_ProgramFilesX86);
     if (const auto windows = known_folder(FOLDERID_Windows); windows && windows->size() >= 2 && (*windows)[1] == ':')
-        system_drive = windows->substr(0, 2);
-    const cd::FileLeg leg = cd::paced(cd::make_win_file_leg(ctx.stop), ctx.pace);
-    const auto accounts = std::make_shared<Accounts>();
-    accounts->os = fsr::Os::windows;
-    for (const ScanRoot& root : windows_roots(program_data, program_files, program_files_x86, system_drive))
-        plan.push_back(scan_source(root, leg, operator_password, accounts));
-    // a lookup that failed walks nothing and says so, once, never as "no certificates there"
-    if (!program_data || !program_files || !program_files_x86 || !system_drive)
-        plan.push_back(status_source("scan:known_folders", {"inaccessible", "read_failed"}));
-    plan.push_back(container_layers_unsupported_source());
-    plan.push_back(user_profiles_source());
-    return plan;
+        in.system_drive = windows->substr(0, 2);
+    in.make_leg = [&ctx](std::vector<std::string>) { return cd::paced(cd::make_win_file_leg(ctx.stop), ctx.pace); };
+    return in;
 }
 
 } // namespace yuzu::certificates_scan

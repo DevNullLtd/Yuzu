@@ -1613,6 +1613,35 @@ inline void add_layer_props(cd::Item& item, const layers::LayerRoot& layer) {
     return s;
 }
 
+/// What the shell of an OS read for a scan plan, and nothing it decided: every decision (which roots, which are refused,
+/// which accounts, the delivered password) is `scan_plan`'s (ADR-3010 D10a). A field another OS reads stays empty.
+struct ScanInputs {
+    fsr::Os os = fsr::Os::linux_os;
+    /// Builds the plan's leg from the network mount points the plan found (a leg that reads no mount list ignores them). It
+    /// may name the shell's own context: `scan_plan` calls it while the shell's call is still running, and the leg it
+    /// returns is what the sources keep.
+    std::function<cd::FileLeg(std::vector<std::string>)> make_leg;
+    /// Linux: /proc/self/mountinfo and /etc/passwd as text, each `nullopt` for a read that failed.
+    std::optional<std::string> mountinfo;
+    std::optional<std::string> passwd;
+    /// macOS: the network mount points the OS reports, `nullopt` for a table that could not be read.
+    std::optional<std::vector<std::string>> network_mounts;
+    /// Windows: the known folders, each `nullopt` for a lookup that failed.
+    std::optional<std::string> program_data;
+    std::optional<std::string> program_files;
+    std::optional<std::string> program_files_x86;
+    std::optional<std::string> system_drive;
+};
+
+/// The sources of `roots` over `leg`, appended to `plan`: the ONE place the delivered password reaches a source. `table_ok`
+/// false (the mount table could not be had in full) refuses every root rather than read it as "no network mounts".
+inline void push_root_sources(std::vector<cd::Source>& plan, const std::vector<ScanRoot>& roots, bool table_ok, const cd::FileLeg& leg,
+                              const char* operator_password, const std::shared_ptr<const Accounts>& accounts) {
+    for (const ScanRoot& root : roots)
+        plan.push_back(table_ok ? scan_source(root, leg, operator_password, accounts)
+                                : status_source("scan:" + root.path, {"inaccessible", "read_failed"}));
+}
+
 /// The Linux plan over the two tables its shell read, each as text or `nullopt` for a read that failed (ADR-3010 D10a).
 /// Platform-neutral: the shell owns every OS read and `make_leg` builds the leg from the network mounts. A mount table
 /// that cannot be had in full refuses every root and both container stores (`inaccessible` / `read_failed`) rather than
@@ -1643,9 +1672,7 @@ linux_scan_plan(const std::optional<std::string>& mountinfo, const std::optional
     // the accounts every root is classified against: every passwd account, a service account's home included, and the
     // accounts the plan reads; a passwd that is not whole makes no directory machine
     const auto accounts = std::make_shared<const Accounts>(linux_accounts(passwd, users.users));
-    for (const ScanRoot& root : linux_roots(users.users))
-        plan.push_back(table_ok ? scan_source(root, leg, operator_password, accounts)
-                                : status_source("scan:" + root.path, {"inaccessible", "read_failed"}));
+    push_root_sources(plan, linux_roots(users.users), table_ok, leg, operator_password, accounts);
     // The two container stores, always: their ids do not depend on what a store holds (a cursor names the plan), and the
     // stores' own metadata is read under the leg's mount rule like every other root.
     for (const LayerStore& store : kLayerStores)
@@ -1656,9 +1683,61 @@ linux_scan_plan(const std::optional<std::string>& mountinfo, const std::optional
     return plan;
 }
 
-/// The sources of this OS, in plan order. Defined by the one shell compiled for it
-/// (certificates_scan_{linux,macos,win}.cpp). Reads no object: names and listings only, plus the size-capped
-/// /etc/passwd read on Linux and the known-folder lookups on Windows, neither with a deadline of its own (ADR-3008 D7).
-[[nodiscard]] std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx, const char* operator_password);
+/// The macOS plan over the network mount points its shell read (`nullopt`: the table could not be read, which refuses every
+/// root). The per-user profile directories are not read (ADR-3010 D10a): one coverage row, and so are the container stores.
+[[nodiscard]] inline std::vector<cd::Source>
+macos_scan_plan(const std::optional<std::vector<std::string>>& network_mounts,
+                const std::function<cd::FileLeg(std::vector<std::string>)>& make_leg, const char* operator_password) {
+    std::vector<cd::Source> plan;
+    const bool table_ok = network_mounts.has_value();
+    const cd::FileLeg leg = make_leg(table_ok ? *network_mounts : std::vector<std::string>{});
+    const auto accounts = std::make_shared<Accounts>(); // a macOS home is a path rule: no account list
+    accounts->os = fsr::Os::macos;
+    std::vector<ScanRoot> roots;
+    for (const RootSpec& spec : kMacosRoots)
+        roots.push_back({std::string(spec.path), spec.depth});
+    push_root_sources(plan, roots, table_ok, leg, operator_password, accounts);
+    plan.push_back(container_layers_unsupported_source());
+    plan.push_back(user_profiles_source());
+    return plan;
+}
+
+/// The Windows plan over the known folders its shell resolved. A lookup that failed walks nothing and says so, once, never
+/// as "no certificates there". The per-user profile directories are not read (ADR-3010 D10a).
+[[nodiscard]] inline std::vector<cd::Source>
+windows_scan_plan(const ScanInputs& in, const std::function<cd::FileLeg(std::vector<std::string>)>& make_leg, const char* operator_password) {
+    std::vector<cd::Source> plan;
+    const cd::FileLeg leg = make_leg({});
+    const auto accounts = std::make_shared<Accounts>();
+    accounts->os = fsr::Os::windows;
+    push_root_sources(plan, windows_roots(in.program_data, in.program_files, in.program_files_x86, in.system_drive), true, leg,
+                      operator_password, accounts);
+    if (!in.program_data || !in.program_files || !in.program_files_x86 || !in.system_drive)
+        plan.push_back(status_source("scan:known_folders", {"inaccessible", "read_failed"}));
+    plan.push_back(container_layers_unsupported_source());
+    plan.push_back(user_profiles_source());
+    return plan;
+}
+
+/// The sources of a scan, in plan order, from what the shell of this OS read. The ONE function that decides the plan, and
+/// the one that hands `operator_password` (the delivered keystore password, or null) on: a shell returns inputs only.
+[[nodiscard]] inline std::vector<cd::Source> scan_plan(const ScanInputs& in, const char* operator_password) {
+    switch (in.os) {
+    case fsr::Os::macos: return macos_scan_plan(in.network_mounts, in.make_leg, operator_password);
+    case fsr::Os::windows: return windows_scan_plan(in, in.make_leg, operator_password);
+    case fsr::Os::linux_os: break;
+    }
+    return linux_scan_plan(in.mountinfo, in.passwd, in.make_leg, operator_password);
+}
+
+/// What the shell compiled for this OS reads for a scan plan: names and listings only, plus the size-capped /etc/passwd
+/// read on Linux and the known-folder lookups on Windows, neither with a deadline of its own (ADR-3008 D7). Defined by
+/// certificates_scan_{linux,macos,win}.cpp. It decides nothing.
+[[nodiscard]] ScanInputs read_scan_inputs(const cd::PlatformCtx& ctx);
+
+/// The sources of this OS, in plan order.
+[[nodiscard]] inline std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx, const char* operator_password) {
+    return scan_plan(read_scan_inputs(ctx), operator_password);
+}
 
 } // namespace yuzu::certificates_scan

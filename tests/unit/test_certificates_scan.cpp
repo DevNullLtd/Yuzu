@@ -4298,6 +4298,41 @@ TEST_CASE("scan secret_ref: a cursor issued under one reference is refused under
     }
 }
 
+TEST_CASE("scan plan: the delivered password reaches a machine root of the plan of every OS",
+          "[certificates_scan][passwords][plan]") {
+    // the shells return inputs only and scan_plan hands the password on: a plan that dropped it reads the keystore locked
+    const std::string sealed = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    const auto run = [&](scan::ScanInputs in, const std::string& file, const char* password) {
+        FakeTree tree;
+        tree.files[file] = sealed;
+        in.make_leg = [&tree](std::vector<std::string>) { return tree.leg(); };
+        return run_slice_rows(scan::scan_plan(in, password), request_with({}, cd::kScanSourceKinds));
+    };
+    scan::ScanInputs linux_in;
+    linux_in.os = scan::fsr::Os::linux_os;
+    linux_in.mountinfo = "";
+    linux_in.passwd = "root:x:0:0:root:/root:/bin/sh\n";
+    scan::ScanInputs macos_in;
+    macos_in.os = scan::fsr::Os::macos;
+    macos_in.network_mounts = std::vector<std::string>{};
+    scan::ScanInputs windows_in;
+    windows_in.os = scan::fsr::Os::windows;
+    windows_in.program_data = "C:/ProgramData";
+    windows_in.program_files = "C:/Program Files";
+    windows_in.program_files_x86 = "C:/Program Files (x86)";
+    windows_in.system_drive = "C:";
+    for (const auto& [name, in, file] : {std::tuple<const char*, scan::ScanInputs, std::string>{"linux", linux_in, "/opt/app/k.p12"},
+                                         {"macos", macos_in, "/opt/app/k.p12"},
+                                         {"windows", windows_in, "C:/ProgramData/k.p12"}}) {
+        INFO(name);
+        const Slice with = run(in, file, op::kPassword);
+        CHECK(any_row_has(with, "operator_password"));
+        const Slice without = run(in, file, nullptr);
+        CHECK_FALSE(any_row_has(without, "operator_password"));
+        CHECK(has_coverage(coverage_of(without), "partial", "keystore_locked"));
+    }
+}
+
 TEST_CASE("scan plan: a mount table that cannot be read fails every root and both container stores",
           "[certificates_scan][roots][mount_table]") {
     // ADR-3010 D10a. The Linux plan is built from the two tables its shell read, so the rule runs here with no /proc.
