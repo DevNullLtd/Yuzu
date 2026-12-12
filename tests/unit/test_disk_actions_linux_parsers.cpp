@@ -17,6 +17,7 @@ namespace {
 
 ll::Attr ok(std::string text) { return {ll::Read::ok, std::move(text)}; }
 ll::Attr unread() { return {ll::Read::unread, {}}; }
+ll::Attr absent() { return {ll::Read::absent, {}}; }
 
 ll::BlockDev disk(const char* name, const char* devno, const char* sectors) {
     ll::BlockDev d;
@@ -373,4 +374,97 @@ TEST_CASE("linux rows: a pipe or newline in a mount point is escaped", "[disk_ac
     CHECK(rep.data_rows[0].find("/a\\|b c") != std::string::npos);
     CHECK(rep.data_rows[0].find('\n') == std::string::npos);
     CHECK(cols(rep.data_rows[0]).size() == 7);
+}
+
+TEST_CASE("linux partial read: an absent dev or size yields no row and constrains",
+          "[disk_actions_linux]") {
+    for (auto field : {&ll::BlockDev::dev, &ll::BlockDev::size}) {
+        auto s = plain();
+        s.devs[1].*field = absent();
+        const auto v = ll::build_volumes(s);
+        REQUIRE(v.data_rows.size() == 1);
+        CHECK(v.data_rows[0].rfind("volume|sda2|", 0) == 0);
+        CHECK(has_token(v, "linux:volumes:attr_unread"));
+        const auto p = ll::build_partitions(s);
+        REQUIRE(p.data_rows.size() == 1);
+        CHECK(p.data_rows[0].rfind("partition|sda|sda2|", 0) == 0);
+        CHECK(has_token(p, "linux:partitions:attr_unread"));
+        CHECK(has_token(ll::build_topology(s), "linux:topology:attr_unread"));
+    }
+}
+
+TEST_CASE("linux: an unlistable block directory is unavailable for volumes and partitions",
+          "[disk_actions_linux]") {
+    auto s = plain();
+    s.sysfs_unread = true;
+    for (const auto& rep : {ll::build_volumes(s), ll::build_partitions(s)}) {
+        CHECK(rep.level == dp::Level::Unavailable);
+        CHECK(rep.data_rows.empty());
+    }
+    CHECK(ll::build_volumes(s).reason == "linux:volumes:sysfs_unread");
+    CHECK(ll::build_partitions(s).reason == "linux:partitions:sysfs_unread");
+}
+
+TEST_CASE("linux partial read: a size whose bytes overflow gives no row", "[disk_actions_linux]") {
+    auto s = plain();
+    s.devs[1].size = ok("36028797018963968"); // 2^55 sectors of 512 bytes: 2^64 bytes
+    CHECK(ll::build_volumes(s).data_rows.size() == 1);
+    CHECK(ll::build_partitions(s).data_rows.size() == 1);
+    CHECK(has_token(ll::build_partitions(s), "linux:partitions:attr_unread"));
+    s.devs[1].size = ok("36028797018963967"); // the largest size that fits
+    CHECK(ll::build_partitions(s).data_rows.size() == 2);
+    CHECK(ll::build_partitions(s).level == dp::Level::Ok);
+}
+
+TEST_CASE("linux loop devices: a loop device and its partitions are never listed and never constrain",
+          "[disk_actions_linux]") {
+    auto s = plain();
+    s.devs.push_back(part("loop0p1", "259:1", "64", "1", "loop0"));
+    s.devs[3].size = unread();        // loop0
+    s.devs.back().slaves_read = ll::Read::unread;
+    const auto p = ll::build_partitions(s);
+    CHECK(p.data_rows.size() == 2); // sda1 and sda2 only
+    CHECK(p.level == dp::Level::Ok);
+    CHECK(ll::build_volumes(s).level == dp::Level::Ok);
+    CHECK(ll::build_topology(s).level == dp::Level::Ok);
+}
+
+TEST_CASE("linux volumes: a logical volume on an md array on partitions resolves to the whole disks",
+          "[disk_actions_linux]") {
+    auto s = plain();
+    s.devs.push_back(disk("sdb", "8:16", "2048"));
+    s.devs.push_back(disk("sdc", "8:32", "2048"));
+    s.devs.push_back(part("sdb1", "8:17", "1024", "1", "sdb"));
+    s.devs.push_back(part("sdc1", "8:33", "1024", "1", "sdc"));
+    auto md = disk("md0", "9:0", "1024");
+    md.slaves = {"sdb1", "sdc1"};
+    s.devs.push_back(md);
+    s.devs.push_back(dm("dm-0", "253:0", "512", "vg0-data", "x", {"md0"}));
+    s.mounts = yuzu::shared::mount_entries("30 1 253:0 / /lv rw - ext4 /dev/mapper/vg0-data rw\n");
+    const auto rep = ll::build_volumes(s);
+    REQUIRE(rep.data_rows.size() == 1);
+    CHECK(rep.data_rows[0] == "volume|dm-0|/lv|sdb,sdc|ext4|262144|sysfs");
+    CHECK(rep.level == dp::Level::Ok);
+}
+
+TEST_CASE("linux volumes: a slaves cycle ends the walk", "[disk_actions_linux]") {
+    auto s = plain();
+    s.devs.push_back(dm("dm-0", "253:0", "512", "a", "x", {"dm-1"}));
+    s.devs.push_back(dm("dm-1", "253:1", "512", "b", "x", {"dm-0"}));
+    s.mounts = yuzu::shared::mount_entries("30 1 253:0 / /lv rw - ext4 /dev/mapper/a rw\n");
+    const auto rep = ll::build_volumes(s);
+    CHECK(rep.data_rows.size() == 1);
+}
+
+TEST_CASE("linux topology: an md array with an unresolved member keeps the row and constrains",
+          "[disk_actions_linux]") {
+    auto s = plain();
+    auto md = disk("md0", "9:0", "4096");
+    md.md_level = ok("raid1\n");
+    md.slaves = {"sda1", "gone"};
+    s.devs.push_back(md);
+    const auto rep = ll::build_topology(s);
+    REQUIRE(rep.data_rows.size() == 1);
+    CHECK(rep.data_rows[0] == "topology|md|md0|-|sda1|level=raid1");
+    CHECK(has_token(rep, "linux:topology:unresolved_member"));
 }
