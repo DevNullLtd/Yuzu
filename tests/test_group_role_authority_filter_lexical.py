@@ -22,6 +22,12 @@ This gate, over comment-stripped source text:
      entry is [A-Za-z0-9_].
   3. `kRefusedGroupScopedRoles` is defined once, and the literal "ITServiceOwner" appears in
      management_group_store.cpp on that one line only (a second copy of the list would drift).
+  4. The public `ManagementGroupStore::get_group_roles()` returns EVERY row, a leftover one included
+     (it is the unfiltered listing). Its C++ callers are a CLOSED, named allow-list, each a LISTING
+     (display only: the rows are rendered, never turned into permissions or device visibility). A new
+     caller fails with "classify this caller": it must be added to LISTING_CALLERS as display only, or
+     it must decide authority through the filtered readers instead. The deleted `group_owner_admits`
+     was exactly such a caller (rows to authority).
 
 GREP LIMIT: best-effort source text. It cannot see a branch that never runs or a statement assembled from
 fragments held in another function. The behaviour tests (test_management_group_store.cpp,
@@ -65,6 +71,18 @@ OTHER_FILES = {
     SERVER_CPP: "table_name_argument",
 }
 
+# C++ callers of the unfiltered `get_group_roles()`, by file, with the exact number of call sites. Every
+# one is a LISTING: it renders the rows for an operator and decides nothing from them.
+GET_GROUP_ROLES = "get_group_roles"
+LISTING_CALLERS = {
+    # GET /api/v1/management-groups/{id}/roles
+    os.path.join(SRC, "rest_api_v1.cpp"): 1,
+    # MCP list_management_group_roles
+    os.path.join(SRC, "mcp_server.cpp"): 1,
+}
+# The store defines the method (and may name it in its own members); a caller there is not a surface.
+GET_GROUP_ROLES_HOME = (STORE_CPP, os.path.join(SRC, "management_group_store.hpp"))
+
 TABLE_RE = re.compile(r"\bmanagement_group_roles\b")
 DEF_RE = re.compile(r"^(?:[^\s#/][^\n]*?[\s>&*])?ManagementGroupStore::(\w+)\(", re.M)
 DDL_RE = re.compile(r"(?:CREATE\s+TABLE|\bON)\s+management_group_roles\b", re.I)
@@ -101,7 +119,7 @@ def problems(sources: dict[str, str]) -> list[str]:
     out: list[str] = []
     # Lex only the files that can matter (a raw-text prefilter: comment-only mentions are dropped by
     # the lexer afterwards). Lexing every file of the server tree would cost minutes of CPU.
-    needles = ("management_group_roles", HELPER, LIST_NAME)
+    needles = ("management_group_roles", HELPER, LIST_NAME, GET_GROUP_ROLES)
     lives = {rel: lexh.live_text(text) for rel, text in sources.items()
              if any(n in text for n in needles)}
 
@@ -180,6 +198,28 @@ def problems(sources: dict[str, str]) -> list[str]:
     if len(lines_with_name) != 1 or LIST_NAME not in lines_with_name[0]:
         out.append(f"{STORE_CPP}: the literal \"ITServiceOwner\" must appear on the {LIST_NAME} line only "
                    f"(found {len(lines_with_name)} lines)")
+
+    # 4. Closed allow-list of C++ callers of the unfiltered listing.
+    caller_re = re.compile(r"\b" + GET_GROUP_ROLES + r"\b")
+    for rel, live in sorted(lives.items()):
+        if rel in GET_GROUP_ROLES_HOME:
+            continue
+        n = len(caller_re.findall(live))
+        if not n:
+            continue
+        if rel not in LISTING_CALLERS:
+            out.append(f"{rel}: calls {GET_GROUP_ROLES}() (the UNFILTERED listing) and is not in the closed "
+                       "allow-list: classify this caller as LISTING (display only, add it to "
+                       "LISTING_CALLERS) or use the authority filter (get_assignments_for_principal / "
+                       "get_visible_agents) instead")
+        elif n != LISTING_CALLERS[rel]:
+            out.append(f"{rel}: {n} call(s) of {GET_GROUP_ROLES}(), the allow-list names "
+                       f"{LISTING_CALLERS[rel]}: classify the new caller as LISTING (display only) or "
+                       "use the authority filter")
+    for rel in LISTING_CALLERS:
+        if rel in lives and not caller_re.search(lives[rel]):
+            out.append(f"{rel}: listed in LISTING_CALLERS but no longer calls {GET_GROUP_ROLES}(): "
+                       "update the allow-list")
     return out
 
 
@@ -258,6 +298,22 @@ def selftest() -> int:
     other = dict(base)
     other[GRANT_OWNER_CPP] = base[GRANT_OWNER_CPP] + "\nstd::string x = " + HELPER + "(\"r.role_name\");\n"
     expect_caught("helper outside the store", other, "named outside")
+
+    # A new caller of the unfiltered listing in a file that is not on the allow-list.
+    other = dict(base)
+    other[os.path.join(SRC, "new_caller.cpp")] = "void f(Store& s) { auto r = s.get_group_roles(g); }\n"
+    expect_caught("unlisted get_group_roles caller", other, "new_caller.cpp: calls get_group_roles")
+
+    # A second call site in an allow-listed file.
+    other = dict(base)
+    rest = os.path.join(SRC, "rest_api_v1.cpp")
+    other[rest] = base[rest] + "\nvoid g(Store& s) { auto r = s.get_group_roles(g); }\n"
+    expect_caught("extra get_group_roles call", other, "call(s) of get_group_roles")
+
+    # An allow-listed caller stops calling it (the list went stale).
+    other = dict(base)
+    other[rest] = re.sub(r"\bget_group_roles\b", "get_group_roles_x", base[rest])
+    expect_caught("stale allow-list entry", other, "no longer calls get_group_roles")
 
     if failures:
         print("selftest FAILED:")

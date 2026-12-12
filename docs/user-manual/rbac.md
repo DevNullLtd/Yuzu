@@ -43,11 +43,13 @@ Recommended order for a fresh install:
    don't already hold it. `POST /api/v1/rbac/roles/Administrator/assignments` for yourself
    (`{"principal_type":"user","principal_id":"<your username>"}`) — see "Fleet-Wide Role
    Assignment" below.
-2. Grant management-group roles to every operator who needs device visibility (see the callout immediately below) — RBAC-on applies role-scoped visibility immediately, and a user with no management-group role sees no agents.
+2. Grant management-group roles to every operator who needs group-scoped access (see the callout immediately below) — RBAC-on applies role-scoped visibility immediately, and a user with no management-group role sees no agents. `Operator` and `Viewer` on a group do not give the device list: that needs the fleet-wide `Infrastructure:Read`, which of the assignable roles only `Administrator` holds.
 3. `PUT /api/v1/rbac/enforcement {"enabled": true}`.
 
-> **Before enabling RBAC in production:** ensure every operator who needs device
-> visibility has at least one management-group role assignment. With RBAC
+> **Before enabling RBAC in production:** ensure every operator who needs
+> group-scoped access has at least one management-group role assignment, and that
+> everyone who needs the device list or the device pages holds `Administrator`
+> (the only assignable role with the fleet-wide `Infrastructure:Read` those need). With RBAC
 > **disabled**, all authenticated users see the full enrolled fleet. Turning RBAC
 > **on** immediately applies role-scoped visibility — a user without a
 > management-group role assignment will see **no agents** (including on the Echo
@@ -56,7 +58,10 @@ Recommended order for a fresh install:
 > `Administrator` (on a fresh install the first administrator does from boot, via
 > `RbacStore::provision_first_admin`). After you enable it, that administrator
 > assigns `Operator` or `Viewer` on a group (the root group, "All Devices", holds
-> every device) to everyone who needs to see devices, and to themselves: the
+> every device) to everyone who needs group-scoped access, and to themselves. These
+> two roles carry group-scoped reach only, so a non-administrator who holds only one
+> of them gets `403` (`Infrastructure:Read`) on the device list and device pages. For
+> an administrator the group role matters because the
 > surfaces that read group roles directly (a named-device dispatch of a Destructive
 > action and the Echo fleet scan) count group roles only, so an administrator with
 > no group role of their own reaches no devices there. The management-group roles
