@@ -272,7 +272,7 @@ struct LinuxFdStat {
 struct LinuxFdLink {
     int err{0};
     bool full{false};
-    std::string target;
+    std::string target{};
 };
 
 /// The descriptor numbers under /proc/<pid>/fd, at most the cap asked for. `err` with no
@@ -281,7 +281,7 @@ struct LinuxFdList {
     int err{0};
     bool enumeration_error{false};
     bool capped{false};
-    std::vector<std::uint32_t> fds;
+    std::vector<std::uint32_t> fds{};
 };
 
 struct LinuxFdSource {
@@ -530,7 +530,7 @@ struct MacSocketFd {
     int err{0};
     std::uint64_t id{0};
     bool ip{false}; ///< an IPv4 or IPv6 TCP or UDP socket: `endpoint` is its endpoints
-    SocketEndpoint endpoint;
+    SocketEndpoint endpoint{};
 };
 
 struct MacFdSource {
