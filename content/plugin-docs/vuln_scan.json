@@ -532,7 +532,7 @@
       "if_refused": "not observed for the checks: a denied `RegOpenKeyExW` or `RegQueryValueExW` returns an empty string or the check's default, so a blocked configuration read shows up as that check's default result, not an error. A refused read of the software list is reported: see `windows:vuln_scan:user_hives_unreadable` in Result status",
       "measured": "2026-09-07, bare metal, as SYSTEM",
       "os": "Windows",
-      "runs_as": "agent daemon identity (captured as `SYSTEM`)"
+      "runs_as": "agent daemon identity (captured from an elevated administrator session)"
     },
     {
       "grant": "`systemsetup -getremotelogin` needs administrator rights (expected as root; unmeasured as the daemon). Whether any of the tools needs Full Disk Access or a PPPC grant as the daemon is not measured",
