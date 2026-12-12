@@ -4180,12 +4180,15 @@ test('agent-only release lint',
 # already requires PyYAML at configure (server/core/meson.build), so the SKIP is
 # reached only where the server is not built, or where PyYAML was removed after
 # configure. Docs Lint runs it with
-# YUZU_REQUIRE_PYYAML=1, so the gating copy cannot skip.
+# YUZU_REQUIRE_PYYAML=1, so the gating copy cannot skip. It takes about 9 s on
+# Linux and 17 s on Windows; the timeout leaves room for its overrun self-tests
+# to retry under load, and the file checks that
+# (test_overrun_budget_fits_meson_timeout).
 test('metadata-action latest flavor lint',
   _python3_test,
   args: [files('test_metadata_action_flavor.py')],
   suite: 'docs',
-  timeout: 30,
+  timeout: 60,
 )
 
 # Agent-bundle release verification (#7529): build-agent-bundle.sh must verify
