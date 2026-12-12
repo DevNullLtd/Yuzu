@@ -25,6 +25,7 @@
 #include <utility>
 
 using yuzu::shared::SocketInfo;
+using yuzu::shared::socket_info_of;
 using yuzu::shared::walk_sockets;
 
 namespace {
@@ -151,6 +152,104 @@ TEST_CASE("walk_sockets lists a connected UDP socket with remote * and port 0",
     CHECK(row->remote_addr == "*");
     CHECK(row->remote_port == 0);
     CHECK(row->state.empty());
+}
+
+namespace {
+
+// A socket_fdinfo built by hand: no process, no descriptor.
+socket_fdinfo hand_built(int family, int kind) {
+    socket_fdinfo si{};
+    si.psi.soi_family = family;
+    si.psi.soi_kind = kind;
+    return si;
+}
+
+void set_v4(in_sockinfo& in, const char* local, int lport, const char* remote, int fport) {
+    in.insi_lport = static_cast<int>(htons(static_cast<uint16_t>(lport)));
+    in.insi_fport = static_cast<int>(htons(static_cast<uint16_t>(fport)));
+    REQUIRE(::inet_pton(AF_INET, local, &in.insi_laddr.ina_46.i46a_addr4) == 1);
+    REQUIRE(::inet_pton(AF_INET, remote, &in.insi_faddr.ina_46.i46a_addr4) == 1);
+}
+
+void set_v6(in_sockinfo& in, const char* local, int lport, const char* remote, int fport) {
+    in.insi_lport = static_cast<int>(htons(static_cast<uint16_t>(lport)));
+    in.insi_fport = static_cast<int>(htons(static_cast<uint16_t>(fport)));
+    REQUIRE(::inet_pton(AF_INET6, local, &in.insi_laddr.ina_6) == 1);
+    REQUIRE(::inet_pton(AF_INET6, remote, &in.insi_faddr.ina_6) == 1);
+}
+
+} // namespace
+
+TEST_CASE("socket_info_of decodes both endpoints of a connected UDP socket over IPv4 and IPv6",
+          "[agent][socket_walk]") {
+    auto v4 = hand_built(AF_INET, SOCKINFO_IN);
+    set_v4(v4.psi.soi_proto.pri_in, "127.0.0.1", 5000, "10.1.2.3", 5001);
+    const auto a = socket_info_of(42, v4);
+    REQUIRE(a);
+    CHECK(a->pid == 42);
+    CHECK(a->proto == "udp");
+    CHECK(a->local_addr == "127.0.0.1");
+    CHECK(a->local_port == 5000);
+    CHECK(a->remote_addr == "10.1.2.3");
+    CHECK(a->remote_port == 5001);
+    CHECK(a->state.empty());
+
+    auto v6 = hand_built(AF_INET6, SOCKINFO_IN);
+    set_v6(v6.psi.soi_proto.pri_in, "::1", 6000, "2001:db8::7", 6001);
+    const auto b = socket_info_of(42, v6);
+    REQUIRE(b);
+    CHECK(b->proto == "udp6");
+    CHECK(b->local_addr == "::1");
+    CHECK(b->local_port == 6000);
+    CHECK(b->remote_addr == "2001:db8::7");
+    CHECK(b->remote_port == 6001);
+    CHECK(b->state.empty());
+}
+
+TEST_CASE("socket_info_of decodes an unconnected UDP socket as the zero address and port 0",
+          "[agent][socket_walk]") {
+    auto v4 = hand_built(AF_INET, SOCKINFO_IN);
+    set_v4(v4.psi.soi_proto.pri_in, "0.0.0.0", 5353, "0.0.0.0", 0);
+    const auto a = socket_info_of(1, v4);
+    REQUIRE(a);
+    CHECK(a->local_port == 5353);
+    CHECK(a->remote_addr == "0.0.0.0");
+    CHECK(a->remote_port == 0);
+    auto v6 = hand_built(AF_INET6, SOCKINFO_IN);
+    set_v6(v6.psi.soi_proto.pri_in, "::", 5353, "::", 0);
+    const auto b = socket_info_of(1, v6);
+    REQUIRE(b);
+    CHECK(b->remote_addr == "::");
+    CHECK(b->remote_port == 0);
+}
+
+TEST_CASE("socket_info_of decodes both endpoints and the state of a TCP socket", "[agent][socket_walk]") {
+    auto tcp = hand_built(AF_INET, SOCKINFO_TCP);
+    auto& ini = tcp.psi.soi_proto.pri_tcp.tcpsi_ini;
+    set_v4(ini, "192.0.2.1", 443, "192.0.2.9", 51000);
+    tcp.psi.soi_proto.pri_tcp.tcpsi_state = TSI_S_ESTABLISHED;
+    const auto a = socket_info_of(7, tcp);
+    REQUIRE(a);
+    CHECK(a->proto == "tcp");
+    CHECK(a->local_addr == "192.0.2.1");
+    CHECK(a->local_port == 443);
+    CHECK(a->remote_addr == "192.0.2.9");
+    CHECK(a->remote_port == 51000);
+    CHECK(a->state == "ESTABLISHED");
+
+    auto tcp6 = hand_built(AF_INET6, SOCKINFO_TCP);
+    set_v6(tcp6.psi.soi_proto.pri_tcp.tcpsi_ini, "::", 22, "::", 0);
+    tcp6.psi.soi_proto.pri_tcp.tcpsi_state = TSI_S_LISTEN;
+    const auto b = socket_info_of(7, tcp6);
+    REQUIRE(b);
+    CHECK(b->proto == "tcp6");
+    CHECK(b->state == "LISTEN");
+}
+
+TEST_CASE("socket_info_of answers nothing for a socket that is not IP TCP or UDP", "[agent][socket_walk]") {
+    CHECK_FALSE(socket_info_of(1, hand_built(AF_UNIX, SOCKINFO_UN)));
+    CHECK_FALSE(socket_info_of(1, hand_built(AF_INET, SOCKINFO_UN)));
+    CHECK_FALSE(socket_info_of(1, hand_built(AF_INET, SOCKINFO_GENERIC)));
 }
 
 #endif // __APPLE__

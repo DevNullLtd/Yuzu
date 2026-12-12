@@ -105,8 +105,8 @@ inline std::string socket_walk_addr6(const struct in6_addr& addr) {
 } // namespace detail
 
 /**
- * Decode one socket descriptor answer (PROC_PIDFDSOCKETINFO) into its endpoints for `pid`. Nothing
- * for a socket that is not an IPv4 or IPv6 TCP or UDP one.
+ * Decode one socket descriptor answer (PROC_PIDFDSOCKETINFO) into its endpoints for `pid`: local and
+ * remote for TCP and for UDP. Nothing for a socket that is not an IPv4 or IPv6 TCP or UDP one.
  */
 inline std::optional<SocketInfo> socket_info_of(pid_t pid, const struct socket_fdinfo& si) {
     int family = si.psi.soi_family;
@@ -142,18 +142,19 @@ inline std::optional<SocketInfo> socket_info_of(pid_t pid, const struct socket_f
     } else {
         auto& inp = si.psi.soi_proto.pri_in;
         // UDP is connectionless — info.state stays empty (default-constructed),
-        // never a fabricated "LISTEN".
+        // never a fabricated "LISTEN". The remote endpoint is the one the socket was connected
+        // to: the zero address and port 0 when it never was.
         if (family == AF_INET) {
             info.proto = "udp";
             info.local_addr = detail::socket_walk_addr4(inp.insi_laddr.ina_46.i46a_addr4);
-            info.remote_addr = "*";
+            info.remote_addr = detail::socket_walk_addr4(inp.insi_faddr.ina_46.i46a_addr4);
         } else {
             info.proto = "udp6";
             info.local_addr = detail::socket_walk_addr6(inp.insi_laddr.ina_6);
-            info.remote_addr = "*";
+            info.remote_addr = detail::socket_walk_addr6(inp.insi_faddr.ina_6);
         }
         info.local_port = ntohs(static_cast<uint16_t>(inp.insi_lport));
-        info.remote_port = 0;
+        info.remote_port = ntohs(static_cast<uint16_t>(inp.insi_fport));
     }
     return info;
 }
@@ -208,6 +209,12 @@ inline std::vector<SocketInfo> walk_sockets(bool dedup) {
             if (!decoded)
                 continue;
             SocketInfo info = std::move(*decoded);
+            // The rows of this walk give a UDP socket no remote endpoint: netstat, network_diag, ioc
+            // and Echo read `*` and port 0 there.
+            if (info.proto == "udp" || info.proto == "udp6") {
+                info.remote_addr = "*";
+                info.remote_port = 0;
+            }
 
             if (dedup) {
                 auto key = info.proto + ":" + info.local_addr + ":" +
