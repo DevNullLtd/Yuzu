@@ -35,6 +35,9 @@
 #ifndef _WIN32
 #include <yuzu/agent/scoped_fd.hpp>
 
+#include <posix_secure_read.hpp>
+#include <proc_visibility.hpp>
+
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -338,7 +341,17 @@ TEST_CASE("a pid that cannot exist is one exited entry with no rows",
     CHECK(read.list.outcome == sh::ListOutcome::listed);
     REQUIRE(read.list.processes.size() == 1);
     CHECK(read.list.processes[0].pid == 0x7fffffffu);
-    CHECK(read.list.processes[0].outcome == sh::ProcessOutcome::exited);
+    // ADR-3012 D4: "no such file" is `exited` only where /proc shows every account's processes. On a
+    // hidepid=2 mount, or one whose options cannot be read, the same answer is `unreadable`; those
+    // outcomes are pinned with controlled mount text in test_open_descriptors_linux.cpp. The host's
+    // own mount table is judged here with the judge the reader uses.
+    auto expected = sh::ProcessOutcome::exited;
+#if defined(__linux__)
+    const auto mounts = sh::read_file_no_follow("/proc/self/mountinfo", sh::kMountInfoCap);
+    if (!mounts.ok() || sh::proc_visibility(mounts.data) != sh::ProcVisibility::visible)
+        expected = sh::ProcessOutcome::unreadable;
+#endif
+    CHECK(read.list.processes[0].outcome == expected);
     CHECK(read.list.processes[0].rows.empty());
 }
 
