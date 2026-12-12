@@ -810,6 +810,7 @@ agent_test_exe = executable(
     'unit/test_shares_local_dispatcher.cpp',        # shares: real plugin via LocalDispatcher + execute seam, unguarded on every OS
     'unit/test_virtualization_parsers.cpp',         # virtualization: pure classifier/vendor tables/CPUID fact builder/row formatters over labelled fixtures; portable
     'unit/test_virtualization_local_dispatcher.cpp',  # virtualization: real plugin via LocalDispatcher + execute seam, unguarded on every OS
+    'unit/test_san_inventory_local_dispatcher.cpp',   # san_inventory: real plugin via LocalDispatcher + execute seam, unguarded on every OS
     'unit/test_virtualization_runtime_parsers.cpp',  # virtualization runtime_posture: pure verb table/endpoint decision/JSON readers/field allow-lists/row formatters over labelled fixtures; portable
     'unit/test_virtualization_runtime_legs.cpp',    # virtualization runtime_posture: OS-free runtime_posture_linux seam over injected fakes (recording transport, fake clock); portable
     'unit/test_virtualization_wsl_parsers.cpp',     # virtualization wsl: Ops-faked Lxss walk + fake hive-access seam (live and offline outcomes) + budget + decide_wsl + row formatters, portable
@@ -937,6 +938,7 @@ agent_test_exe = executable(
     include_directories('../agents/plugins/mgmt_posture/src'),  # mgmt_posture_parsers.hpp / _legs.hpp
     include_directories('../agents/plugins/shares/src'),  # shares_parsers.hpp / _legs.hpp / _posix_fs.hpp
     include_directories('../agents/plugins/virtualization/src'),  # virtualization_parsers.hpp / _legs.hpp
+    include_directories('../agents/plugins/san_inventory/src'),  # san_inventory_legs.hpp
     include_directories('../agents/plugins/registry/src'),  # registry_parsers.hpp / registry_core.hpp (pure layer)
     include_directories('../agents/plugins/remote_access_audit/src'),  # remote_access_audit_*_parsers.hpp / _legs.hpp / _posix_fs.hpp
     include_directories('../agents/plugins/process_introspect/src'),  # process_introspect_parsers.hpp / _legs.hpp
@@ -1152,6 +1154,7 @@ agent_test_exe = executable(
                 mgmt_posture_plugin_lib,  # management-plane posture
                 shares_plugin_lib,  # shares
                 virtualization_plugin_lib,  # virtualization
+                san_inventory_plugin_lib,  # san_inventory
                 registry_plugin_lib,  # test_registry_write_local_dispatcher.cpp loads the real plugin by path
                 remote_access_audit_plugin_lib,  # remote_access_audit
                 process_introspect_plugin_lib,  # process_introspect
@@ -1293,6 +1296,7 @@ if host_machine.system() != 'windows' and get_option('b_sanitize') == 'none'
                           include_directories('../agents/plugins/mgmt_posture/src'),
                           include_directories('../agents/plugins/shares/src'),
                           include_directories('../agents/plugins/virtualization/src'),
+                          include_directories('../agents/plugins/san_inventory/src'),
                           include_directories('../agents/plugins/remote_access_audit/src'),
                           include_directories('../agents/plugins/process_introspect/src'),
                           include_directories('../agents/plugins/file_search/src'),
@@ -4180,12 +4184,15 @@ test('agent-only release lint',
 # already requires PyYAML at configure (server/core/meson.build), so the SKIP is
 # reached only where the server is not built, or where PyYAML was removed after
 # configure. Docs Lint runs it with
-# YUZU_REQUIRE_PYYAML=1, so the gating copy cannot skip.
+# YUZU_REQUIRE_PYYAML=1, so the gating copy cannot skip. It takes about 9 s on
+# Linux and 17 s on Windows; the timeout leaves room for its overrun self-tests
+# to retry under load, and the file checks that
+# (test_overrun_budget_fits_meson_timeout).
 test('metadata-action latest flavor lint',
   _python3_test,
   args: [files('test_metadata_action_flavor.py')],
   suite: 'docs',
-  timeout: 30,
+  timeout: 60,
 )
 
 # Agent-bundle release verification (#7529): build-agent-bundle.sh must verify
@@ -4728,6 +4735,16 @@ test('hardware definition columns',
 test('disk_actions definition columns',
   _python3_test,
   args: [files('test_disk_actions_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# san_inventory's definition-column contract (content/definitions/san_inventory.yaml): the two
+# on-demand definitions (no gather block, row_kind first, the action row in wire order; the test
+# holds the expected literals; it does not read the C++).
+test('san_inventory definition columns',
+  _python3_test,
+  args: [files('test_san_inventory_definition.py')],
   suite: 'docs',
   timeout: 30,
 )
