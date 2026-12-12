@@ -26,14 +26,24 @@
 ///    honest permission note when false, the real bare=1 fragment hx-get
 ///    when true.
 ///  - the Overview "General" identity block's agent id/OS/version/arch.
+///  - the Overview record page: the Identity grid, one table per stored section, a status word
+///    for every served status, reason words, withheld rows, the sections-read-failed banner,
+///    and the stored-data entry point staying last (goldens under golden/hardware/).
 
+#include "device_ci_kinds.hpp"
+#include "device_estate_render.hpp"
 #include "hardware_routes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <expected>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <utility>
@@ -741,4 +751,431 @@ TEST_CASE("hardware action result: depth guard boundary at 31/32/33 (F7)", "[har
     CHECK(render(31).find(span) == std::string::npos);
     CHECK(render(32).find(span) == std::string::npos);
     CHECK(render(33).find(span) != std::string::npos);
+}
+
+// ── Overview record page: Identity and stored sections ────────────────────────────────────────
+// Synthetic values only. The page renders the same model REST serves (hardware_ci_sections_json).
+
+namespace {
+
+using SectionsRead = std::expected<std::vector<DeviceCiSection>, CiReadError>;
+
+DeviceCiSection ci_sec(std::string kind, std::string level, std::string reason = {},
+                       std::vector<std::vector<std::string>> rows = {}) {
+    DeviceCiSection s;
+    s.kind = std::move(kind);
+    s.level = std::move(level);
+    s.reason = std::move(reason);
+    s.rows = std::move(rows);
+    return s;
+}
+
+DeviceCiRecord sample_record() {
+    DeviceCiRecord r;
+    r.blob_version = 2;
+    r.manufacturer = "Synthetic Systems";
+    r.model = "SYN-MODEL-1";
+    r.chassis_type = "Laptop";
+    r.chassis_serial = "SYN-CH-001";
+    r.chassis_asset_tag = "TAG-77";
+    r.chassis_source = "smbios";
+    r.board_vendor = "Synthetic Boards";
+    r.board_product = "SB-9";
+    r.board_serial = "SYN-BD-002";
+    r.board_source = "smbios";
+    r.machine_id_hash = "0123456789abcdef";
+    r.machine_id_algorithm = "hmac-sha256";
+    r.machine_id_source = "registry";
+    r.first_seen = 1000;
+    r.last_seen = 2000;
+    return r;
+}
+
+HardwareCiDetail record_detail(DeviceCiRecord r, std::optional<SectionsRead> sections) {
+    HardwareCiDetail d;
+    InventoryDeviceRow id;
+    id.agent_id = "agent-42";
+    id.hostname = "SYN-HOST-01";
+    id.os = "windows";
+    id.online = true;
+    id.last_seen = "now";
+    d.identity = id;
+    d.ci = std::expected<std::optional<DeviceCiRecord>, CiReadError>(std::optional<DeviceCiRecord>(std::move(r)));
+    d.ci_sections = std::move(sections);
+    return d;
+}
+
+HardwareCiDetail sections_detail(std::vector<DeviceCiSection> secs) {
+    return record_detail(sample_record(), SectionsRead(std::move(secs)));
+}
+
+std::string overview_of(const HardwareCiDetail& d) {
+    return render_hardware_lens_body("agent-42", d, "", 0, HwCiAffordances{});
+}
+
+bool has(const std::string& html, const std::string& needle) { return html.find(needle) != std::string::npos; }
+
+/// The part of the overview that this renderer adds: from the Identity grid to the stored-data
+/// entry point (which carries its own inline style).
+std::string identity_to_stored(const std::string& html) {
+    const auto a = html.find("<h4>Identity</h4>");
+    const auto b = html.find("id=\"hw-stored-data\"");
+    REQUIRE(a != std::string::npos);
+    REQUIRE(b != std::string::npos);
+    return html.substr(a, b - a);
+}
+
+/// One section's `<div class="ci-sec" data-hw-section="kind">...</div>` slice, up to the next one.
+std::string section_slice(const std::string& html, const std::string& kind) {
+    const auto a = html.find("<div class=\"ci-sec\" data-hw-section=\"" + kind + "\">");
+    REQUIRE(a != std::string::npos);
+    const auto b = html.find("<div class=\"ci-sec\"", a + 1);
+    return html.substr(a, b == std::string::npos ? std::string::npos : b - a);
+}
+
+/// One Identity group row (`chassis`, `baseboard`, `machine_id`), through its closing `</div>`.
+std::string group_row(const std::string& html, const std::string& kind) {
+    const auto a = html.find("<div class=\"ci-row\" data-hw-section=\"" + kind + "\">");
+    REQUIRE(a != std::string::npos);
+    return html.substr(a, html.find("</div>", a) - a);
+}
+
+std::filesystem::path hardware_golden_dir() {
+    return std::filesystem::path(YUZU_TEST_GOLDEN_DIR) / "hardware";
+}
+
+void check_golden(const std::string& cell, const std::string& actual) {
+    const auto path = hardware_golden_dir() / (cell + ".html");
+    if (std::getenv("YUZU_UPDATE_GOLDEN") != nullptr) {
+        std::error_code ec;
+        std::filesystem::create_directories(hardware_golden_dir(), ec);
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        REQUIRE(out.good());
+        out << actual;
+        out.close();
+        REQUIRE(out.good());
+        FAIL_CHECK("YUZU_UPDATE_GOLDEN=1: (re)wrote " << path.string()
+                   << " -- re-run WITHOUT YUZU_UPDATE_GOLDEN to verify it matches.");
+        return;
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in.good()) {
+        FAIL_CHECK("golden file missing: " << path.string()
+                   << " -- run with YUZU_UPDATE_GOLDEN=1 to create it, then re-run to verify.");
+        return;
+    }
+    const std::string expected((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    INFO("golden mismatch for '" << cell << "' (" << path.string() << ")");
+    CHECK(expected == actual);
+}
+
+const char* kHeadings[][2] = {{"cpu", "Processors"},       {"dimm", "Memory"},       {"disk", "Disks"},
+                              {"swap", "Swap"},            {"volume", "Volumes"},    {"partition", "Partitions"},
+                              {"topology", "Storage topology"}};
+
+} // namespace
+
+TEST_CASE("hardware overview: Identity grid shows chassis, board and machine id with their source",
+          "[hardware][ui]") {
+    const auto html = overview_of(sections_detail({ci_sec("chassis", "ok"), ci_sec("baseboard", "ok"),
+                                                  ci_sec("machine_id", "ok")}));
+    CHECK(has(html, "<h4>Identity</h4>"));
+    CHECK(has(html, "Chassis type</span>Laptop"));
+    CHECK(has(html, "Chassis serial</span>SYN-CH-001"));
+    CHECK(has(html, "Asset tag</span>TAG-77"));
+    CHECK(has(html, "Board vendor</span>Synthetic Boards"));
+    CHECK(has(html, "Board product</span>SB-9"));
+    CHECK(has(html, "Board serial</span>SYN-BD-002"));
+    CHECK(has(html, "Machine ID hash</span>0123456789abcdef"));
+    CHECK(has(html, "Machine ID algorithm</span>hmac-sha256"));
+    CHECK(has(group_row(html, "chassis"), "OK</span> source smbios"));
+    CHECK(has(group_row(html, "baseboard"), "OK</span> source smbios"));
+    CHECK(has(group_row(html, "machine_id"), "OK</span> source registry"));
+}
+
+TEST_CASE("hardware overview: every registered table kind renders heading, status word and rows in "
+          "registry column order",
+          "[hardware][ui]") {
+    std::vector<DeviceCiSection> secs;
+    for (const auto& def : kDeviceCiSections) {
+        if (def.table == nullptr)
+            continue;
+        std::vector<std::string> row;
+        std::string cols = def.columns;
+        for (std::size_t pos = 0; pos <= cols.size();) {
+            const auto comma = std::min(cols.find(',', pos), cols.size());
+            row.push_back(std::string(def.section) + "." + cols.substr(pos, comma - pos));
+            pos = comma + 1;
+        }
+        secs.push_back(ci_sec(def.section, "ok", {}, {row}));
+    }
+    REQUIRE(secs.size() == std::size(kHeadings));
+    const auto html = overview_of(sections_detail(secs));
+
+    std::size_t last = 0;
+    for (const auto& [kind, heading] : kHeadings) {
+        const auto at = html.find(std::string("<h4>") + heading + "<span class=\"hw-pill ok\">OK</span></h4>");
+        INFO(kind);
+        REQUIRE(at != std::string::npos);
+        CHECK(at > last); // registry order
+        last = at;
+    }
+    // Cells follow the declared columns: first and last column of the cpu row, in order.
+    const auto cpu = section_slice(html, "cpu");
+    const auto first = cpu.find("<td>cpu.idx</td>");
+    const auto lastc = cpu.find("<td>cpu.stepping</td>");
+    CHECK(first != std::string::npos);
+    CHECK(lastc != std::string::npos);
+    CHECK(first < lastc);
+    CHECK(has(cpu, "<th>Socket</th>"));
+}
+
+TEST_CASE("hardware overview: constrained section shows the word, the reason in words and its rows",
+          "[hardware][ui]") {
+    const auto html = overview_of(sections_detail(
+        {ci_sec("disk", "constrained", "server_cap:128", {{"0", "SYN-DISK", "512", "ssd", "nvme"}})}));
+    const auto disk = section_slice(html, "disk");
+    CHECK(has(disk, "Constrained"));
+    CHECK(has(disk, "The server stored at most 128 rows"));
+    CHECK(has(disk, "<td>SYN-DISK</td>"));
+    CHECK_FALSE(has(disk, "No rows reported"));
+}
+
+TEST_CASE("hardware overview: unavailable sections name the OS in words and print no table",
+          "[hardware][ui]") {
+    const auto html = overview_of(sections_detail(
+        {ci_sec("chassis", "unavailable", "linux:planned"), ci_sec("swap", "unavailable", "linux:planned"),
+         ci_sec("volume", "unavailable", "macos:planned"), ci_sec("partition", "unavailable", "windows:planned")}));
+    const auto swap = section_slice(html, "swap");
+    CHECK(has(swap, "Unavailable"));
+    CHECK(has(swap, "Collection on Linux is planned and not implemented in this build"));
+    CHECK(has(section_slice(html, "volume"), "Collection on macOS is planned"));
+    CHECK(has(section_slice(html, "partition"), "Collection on Windows is planned"));
+    CHECK(has(group_row(html, "chassis"), "Unavailable"));
+    CHECK(has(group_row(html, "chassis"), "Collection on Linux is planned"));
+    for (const char* kind : {"swap", "volume", "partition"}) {
+        CHECK_FALSE(has(section_slice(html, kind), "<table"));
+        CHECK_FALSE(has(section_slice(html, kind), "No rows reported"));
+    }
+}
+
+TEST_CASE("hardware overview: permission_denied is worded and never reads as no rows", "[hardware][ui]") {
+    const auto html = overview_of(sections_detail({ci_sec("dimm", "permission_denied", "agent:action_absent",
+                                                          {{"1", "8192", "DDR4", "3200", "m", "p", "s"}})}));
+    const auto dimm = section_slice(html, "dimm");
+    CHECK(has(dimm, "Permission denied"));
+    CHECK(has(dimm, "The agent does not provide this collection action"));
+    CHECK_FALSE(has(dimm, "<table"));
+    CHECK_FALSE(has(dimm, "No rows reported"));
+    CHECK_FALSE(has(dimm, "<td>8192</td>")); // rows stored under a denied section are never shown
+}
+
+TEST_CASE("hardware overview: a blank or unrecognised status prints its own label and no table",
+          "[hardware][ui]") {
+    const auto html = overview_of(sections_detail({ci_sec("cpu", ""), ci_sec("dimm", "   "),
+                                                  ci_sec("disk", "<b>odd"), ci_sec("swap", "OK")}));
+    CHECK(has(section_slice(html, "cpu"), "Status not reported"));
+    CHECK(has(section_slice(html, "dimm"), "Status not reported"));
+    const auto disk = section_slice(html, "disk");
+    CHECK(has(disk, "Unrecognised status"));
+    CHECK(has(disk, "<code>&lt;b&gt;odd</code>"));
+    CHECK(has(section_slice(html, "swap"), "<code>OK</code>")); // the model compares the level exactly
+    for (const char* kind : {"cpu", "dimm", "disk", "swap"}) {
+        CHECK_FALSE(has(section_slice(html, kind), "<table"));
+        CHECK_FALSE(has(section_slice(html, kind), "No rows reported"));
+    }
+}
+
+TEST_CASE("hardware overview: 'No rows reported' only for ok or constrained with an empty rows array",
+          "[hardware][ui]") {
+    for (const char* level : {"ok", "constrained"}) {
+        const auto html = overview_of(sections_detail({ci_sec("cpu", level)}));
+        INFO(level);
+        CHECK(has(section_slice(html, "cpu"), "No rows reported"));
+    }
+    for (const char* level : {"unavailable", "permission_denied", "", "weird"}) {
+        const auto html = overview_of(sections_detail({ci_sec("cpu", level)}));
+        INFO(level);
+        CHECK_FALSE(has(html, "No rows reported"));
+    }
+    const auto with_rows = overview_of(sections_detail({ci_sec("cpu", "ok", {}, {{"0", "m", "1", "2", "3", "s", "x"}})}));
+    CHECK_FALSE(has(with_rows, "No rows reported"));
+}
+
+TEST_CASE("hardware overview: row-count and content-digest mismatches withhold the rows", "[hardware][ui]") {
+    auto count = ci_sec("cpu", "ok", {}, {{"0", "WITHHELD-COUNT", "1", "2", "3", "s", "x"}});
+    count.row_count = 5;
+    auto digest = ci_sec("disk", "ok", {}, {{"0", "WITHHELD-DIGEST", "512", "ssd", "nvme"}});
+    digest.content_digest = "v1:" + std::string(64, '0');
+    const auto html = overview_of(sections_detail({count, digest}));
+    for (const char* kind : {"cpu", "disk"}) {
+        const auto sec = section_slice(html, kind);
+        CHECK(has(sec, "Rows withheld"));
+        CHECK_FALSE(has(sec, "<table"));
+        CHECK_FALSE(has(sec, "No rows reported"));
+    }
+    CHECK(has(section_slice(html, "cpu"), "do not match the row count"));
+    CHECK(has(section_slice(html, "disk"), "do not match the content digest"));
+    CHECK_FALSE(has(html, "WITHHELD-COUNT"));
+    CHECK_FALSE(has(html, "WITHHELD-DIGEST"));
+}
+
+TEST_CASE("hardware overview: an unverifiable digest keeps the rows and says integrity is not verified",
+          "[hardware][ui]") {
+    const auto html = overview_of(sections_detail({ci_sec("disk", "constrained", "server:content_digest_unverifiable",
+                                                          {{"0", "SYN-DISK", "512", "ssd", "nvme"}})}));
+    const auto disk = section_slice(html, "disk");
+    CHECK(has(disk, "Integrity not verified"));
+    CHECK(has(disk, "<td>SYN-DISK</td>"));
+    CHECK_FALSE(has(disk, "Rows withheld"));
+}
+
+TEST_CASE("hardware overview: a failed sections read prints one banner and keeps the identity scalars",
+          "[hardware][ui]") {
+    const auto html = overview_of(record_detail(
+        sample_record(), SectionsRead(std::unexpected(CiReadError::kDegraded))));
+    CHECK(has(html, "Stored sections could not be read"));
+    CHECK(html.find("Stored sections could not be read") == html.rfind("Stored sections could not be read"));
+    CHECK(has(html, "Chassis serial</span>SYN-CH-001"));
+    CHECK_FALSE(has(html, "data-hw-section"));
+    CHECK_FALSE(has(html, "No rows reported"));
+}
+
+TEST_CASE("hardware overview: a record-only detail has no section block and no banner", "[hardware][ui]") {
+    const auto html = overview_of(record_detail(sample_record(), std::nullopt));
+    CHECK(has(html, "<h4>Identity</h4>"));
+    CHECK_FALSE(has(html, "Stored sections"));
+    CHECK_FALSE(has(html, "data-hw-section"));
+    CHECK_FALSE(has(html, "SAN:"));
+}
+
+TEST_CASE("hardware overview: a record with no stored section says so", "[hardware][ui]") {
+    const auto html = overview_of(sections_detail({}));
+    CHECK(has(html, "No stored sections for this device."));
+    CHECK_FALSE(has(html, "data-hw-section"));
+}
+
+TEST_CASE("hardware overview: reason tokens are worded, split on ; and , and unknown ones kept verbatim",
+          "[hardware][ui]") {
+    const auto html = overview_of(sections_detail(
+        {ci_sec("cpu", "unavailable", "agent:rc=3;agent:truncated,odd:<x>"),
+         ci_sec("dimm", "unavailable", "agent:plugin_not_loaded"),
+         ci_sec("disk", "unavailable", "agent:rc=abc;agent:mount_points_redacted")}));
+    const auto cpu = section_slice(html, "cpu");
+    CHECK(has(cpu, "The agent's collector exited with code 3"));
+    CHECK(has(cpu, "The agent cut the list at its own row limit"));
+    CHECK(has(cpu, "<code>odd:&lt;x&gt;</code>"));
+    CHECK(has(section_slice(html, "dimm"), "The hardware plugin is not loaded on the agent"));
+    const auto disk = section_slice(html, "disk");
+    CHECK(has(disk, "<code>agent:rc=abc</code>"));
+    CHECK(has(disk, "Mount points under protected locations are redacted by the agent"));
+}
+
+TEST_CASE("hardware overview: markup in a cell is escaped", "[hardware][ui]") {
+    auto rec = sample_record();
+    rec.chassis_type = "<img src=x>";
+    const auto html = overview_of(record_detail(
+        rec, SectionsRead(std::vector<DeviceCiSection>{
+                 ci_sec("cpu", "ok", {}, {{"0", "<script>alert(1)</script>", "1", "2", "3", "s", "x"}})})));
+    CHECK(has(html, "<td>&lt;script&gt;alert(1)&lt;/script&gt;</td>"));
+    CHECK_FALSE(has(html, "<script"));
+    CHECK(has(html, "Chassis type</span>&lt;img src=x&gt;"));
+    CHECK_FALSE(has(html, "<img"));
+}
+
+TEST_CASE("hardware overview: a reported unknown row cell is text, a null cell and a null scalar are the dash",
+          "[hardware][ui]") {
+    auto rec = sample_record();
+    rec.chassis_serial = "-";       // the agent's "no value": null in the model
+    rec.chassis_asset_tag = "unknown"; // the scalars treat unknown as not reported, as REST does
+    const auto html = overview_of(record_detail(
+        rec, SectionsRead(std::vector<DeviceCiSection>{
+                 ci_sec("dimm", "ok", {}, {{"0", "8192", "unknown", "3200", "m", "-", "s"}})})));
+    const auto dimm = section_slice(html, "dimm");
+    CHECK(has(dimm, "<td>unknown</td>"));
+    CHECK(has(dimm, "<td><span class=\"inv-grey\">&mdash;</span></td>"));
+    CHECK(has(html, "Chassis serial</span><span class=\"inv-grey\">&mdash;</span>"));
+    CHECK(has(html, "Asset tag</span><span class=\"inv-grey\">&mdash;</span>"));
+}
+
+TEST_CASE("hardware overview: the new markup carries no style attribute, script or event handler, "
+          "and the SAN gap line is present",
+          "[hardware][ui]") {
+    const auto html = overview_of(sections_detail(
+        {ci_sec("chassis", "ok"), ci_sec("cpu", "ok", {}, {{"0", "m", "1", "2", "3", "s", "x"}}),
+         ci_sec("disk", "unavailable", "linux:planned"), ci_sec("swap", "weird", "x")}));
+    const auto added = identity_to_stored(html);
+    CHECK_FALSE(has(added, "style="));
+    CHECK_FALSE(has(added, "<script"));
+    for (const char* attr : {" onclick=", " onload=", " onerror=", " onmouseover=", " onchange=", "hx-on"})
+        CHECK_FALSE(has(added, attr));
+    CHECK(has(html, "SAN: not part of the device record in this build"));
+}
+
+TEST_CASE("hardware overview: the stored-data entry point is last in every sections state and only on Overview",
+          "[hardware][ui][estate]") {
+    const std::string entry = stored_data_placeholder("agent-42");
+    const auto not_read = overview_of(record_detail(sample_record(), std::nullopt));
+    const auto read = overview_of(sections_detail({ci_sec("cpu", "ok")}));
+    const auto failed = overview_of(record_detail(sample_record(), SectionsRead(std::unexpected(CiReadError::kDegraded))));
+    for (const auto* html : {&not_read, &read, &failed}) {
+        CHECK(html->ends_with(entry));
+        CHECK(has(*html, "hx-get=\"/fragments/hardware/ci/stored-data?id=agent-42\""));
+        CHECK(has(*html, "hx-trigger=\"click\""));
+        CHECK(html->find("Operating system") < html->find("id=\"hw-stored-data\""));
+    }
+    CHECK(read.find("SAN:") < read.find("id=\"hw-stored-data\""));
+    const auto detail = sections_detail({ci_sec("cpu", "ok")});
+    HwCiAffordances aff;
+    aff.can_read_guaranteed_state = true;
+    for (const char* lens : {"software", "tags", "actions", "dex", "guardian", "live"})
+        CHECK_FALSE(has(render_hardware_lens_body("agent-42", detail, lens, 0, aff), "hw-stored-data"));
+}
+
+// Fixtures with obviously synthetic values; the whole CI fragment (shell, header, lens bar, body).
+TEST_CASE("hardware overview: goldens", "[hardware][ui][golden]") {
+    const auto render = [](const HardwareCiDetail& d) {
+        return render_hardware_ci_fragment("agent-42", d, "", 3000, HwCiAffordances{});
+    };
+    auto win = sample_record();
+    win.domain = "syn.example";
+    win.cpu_model = "Synthetic CPU";
+    win.cpu_cores = "8";
+    win.cpu_threads = "16";
+    win.ram_bytes = "17179869184";
+    win.primary_mac = "00:00:5e:00:53:01";
+    win.macs_summary = "00:00:5e:00:53:01, 00:00:5e:00:53:02";
+    win.nic_count = "2";
+    win.os_name = "Synthetic OS";
+    win.os_version = "1.0";
+    win.os_build = "100";
+    win.arch = "x86_64";
+    check_golden("record_overview__windows_full",
+                 render(record_detail(
+                     win, SectionsRead(std::vector<DeviceCiSection>{
+                              ci_sec("chassis", "ok"), ci_sec("baseboard", "ok"), ci_sec("machine_id", "ok"),
+                              ci_sec("cpu", "ok", {}, {{"0", "Synthetic CPU", "8", "16", "3000", "SOCKET 0", "1"}}),
+                              ci_sec("dimm", "constrained", "server_cap:1",
+                                     {{"DIMM 0", "8192", "DDR4", "3200", "Synthetic Memory", "PN-1", "SN-1"}}),
+                              ci_sec("disk", "ok", {}, {{"0", "Synthetic Disk", "512", "ssd", "nvme"}}),
+                              ci_sec("swap", "ok", {}, {{"pagefile", "4096", "registry"}}),
+                              ci_sec("volume", "ok", {}, {{"C:", "C:\\", "disk0", "ntfs", "549755813888", "-"}}),
+                              ci_sec("partition", "ok", {}, {{"0", "1", "549755813888", "basic", "C:\\", "-"}}),
+                              ci_sec("topology", "ok")}))));
+    auto lin = sample_record();
+    lin.os_name = "Synthetic Linux";
+    lin.chassis_type = "";
+    lin.chassis_source = "";
+    lin.board_vendor = "";
+    lin.board_source = "";
+    lin.machine_id_source = "";
+    auto lin_detail = record_detail(
+        lin, SectionsRead(std::vector<DeviceCiSection>{
+                 ci_sec("chassis", "unavailable", "linux:planned"), ci_sec("baseboard", "unavailable", "linux:planned"),
+                 ci_sec("machine_id", "unavailable", "linux:planned"),
+                 ci_sec("cpu", "ok", {}, {{"0", "Synthetic CPU", "4", "8", "2800", "-", "-"}}),
+                 ci_sec("swap", "unavailable", "linux:planned"), ci_sec("volume", "permission_denied", "agent:rc=13"),
+                 ci_sec("partition", "unavailable", "linux:planned"), ci_sec("topology", "unavailable", "linux:planned")}));
+    lin_detail.identity->os = "linux";
+    check_golden("record_overview__linux_unavailable", render(lin_detail));
 }

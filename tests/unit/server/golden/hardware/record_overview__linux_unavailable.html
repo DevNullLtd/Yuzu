@@ -1,0 +1,68 @@
+<style>
+  .hw-h1{font-size:24px;font-weight:600;letter-spacing:-.015em;line-height:1.2;color:var(--ink)}
+  .hw-sub{color:var(--mut);margin-top:4px;max-width:70ch}
+  .hw-panel{min-width:0;background:var(--surface);border:1px solid var(--line);border-radius:var(--rad-panel)}
+  .hw-hd{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding:12px 16px;border-bottom:1px solid var(--line)}
+  .hw-hd h2{font-size:14px;font-weight:600;color:var(--ink)}
+  .hw-hd .hw-end{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-left:auto}
+  .hw-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line)}
+  .hw-search{height:28px;min-width:220px;padding:0 10px;border:1px solid var(--line2);border-radius:var(--rad-ctl);background:var(--bg);color:var(--ink);font-size:13px;-webkit-appearance:none;appearance:none}
+  .hw-search::placeholder{color:var(--faint)}
+  .hw-hd .hw-search{min-width:300px}
+  .hw-wrap :focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+  .hw-wrap .gp-btn:disabled{opacity:.5;cursor:not-allowed}
+  .hw-breadcrumb{display:flex;flex-wrap:wrap;gap:6px;padding:10px 16px;border-bottom:1px solid var(--line)}
+  .hw-crumb{display:inline-flex;align-items:center;gap:6px;padding:1px 8px;border-radius:3px;background:var(--surface2);color:var(--ink2);font-size:12.5px;font-weight:500}
+  .hw-crumb a{color:var(--mut);cursor:pointer}
+  .hw-crumb a:hover{color:var(--ink)}
+  .hw-scroll{overflow-x:auto}
+  table.hw-tbl{width:100%;border-collapse:collapse}
+  table.hw-tbl th{padding:8px 12px;border-bottom:1px solid var(--line);background:var(--surface2);color:var(--mut);font-size:12.5px;font-weight:500;text-align:left;white-space:nowrap}
+  table.hw-tbl th.sortable{cursor:pointer;user-select:none}
+  table.hw-tbl th.sortable:hover{color:var(--ink)}
+  table.hw-tbl td{padding:var(--cell-y) 12px;border-bottom:1px solid var(--line);color:var(--ink2);white-space:nowrap;vertical-align:middle}
+  table.hw-tbl tbody tr:last-child td{border-bottom:0}
+  table.hw-tbl tr.click{cursor:pointer}
+  table.hw-tbl tbody tr:hover td{background:var(--surface2)}
+  table.hw-tbl tbody tr:has(.hw-sel:checked) td{background:color-mix(in srgb,var(--hl) 8%,transparent)}
+  table.hw-tbl tbody tr:has(.hw-sel:checked) td:first-child{box-shadow:inset 3px 0 0 var(--hl)}
+  table.hw-tbl input[type=checkbox]{width:16px;height:16px;accent-color:var(--primary);vertical-align:middle}
+  table.hw-tbl td.hw-mono{color:var(--ink2)}
+  .hw-name{color:var(--ink);font-weight:600;text-decoration:none}
+  .hw-mono{font-family:var(--mds-font-family-mono);font-size:12.5px;color:var(--mut)}
+  .hw-lab{color:var(--mut);font-size:13px}
+  .hw-grey,.inv-grey{color:var(--faint)}
+  .hw-pill{display:inline-flex;align-items:center;padding:1px 8px;border-radius:3px;background:var(--surface2);color:var(--mut);font-size:12.5px;font-weight:500;white-space:nowrap}
+  .hw-pill.ok{background:color-mix(in srgb,var(--ok) 14%,transparent);color:var(--ok)}
+  .hw-pill.warn{background:color-mix(in srgb,var(--warn) 15%,transparent);color:var(--warn)}
+  .hw-pill.bad{background:color-mix(in srgb,var(--bad) 14%,transparent);color:var(--bad)}
+  .hw-tag{display:inline-flex;align-items:center;margin-right:4px;padding:1px 8px;border-radius:3px;background:var(--surface2);color:var(--mut);font-size:12.5px;font-weight:500}
+  a.hw-tag.link{cursor:pointer}
+  a.hw-tag.link:hover{color:var(--ink)}
+  .hw-macs{display:flex;flex-wrap:wrap;gap:4px}
+  .hw-macs .hw-tag{margin:0}
+  .hw-page{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 16px;border-top:1px solid var(--line);color:var(--mut);font-size:13px}
+  .hw-page span:first-child{margin-right:auto}
+  .hw-toolbar .gp-filters{margin:0}
+  #hw-results>.gp-banner{margin:12px 16px 0}
+  #hw-results>.gp-banner:last-child{margin-bottom:12px}
+  .gp-tiles+.hw-panel{margin-top:22px}
+  .hw-empty{padding:16px;border:1px solid var(--line);border-radius:var(--rad-panel);background:var(--surface);color:var(--mut);font-size:13.5px}
+  .hw-panel .hw-empty{border:0;border-radius:0}
+  .hw-panel .gp-placeholder{border:0;border-radius:0;background:none}
+  .hw-hdr{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:0 0 12px}
+  .ci-sec{margin-top:22px;border:1px solid var(--line);border-radius:var(--rad-panel);background:var(--surface)}
+  .ci-sec:first-child{margin-top:0}
+  .ci-sec h4{padding:12px 16px;border-bottom:1px solid var(--line);color:var(--ink);font-size:14px;font-weight:600}
+  .ci-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(400px,100%),1fr));margin-bottom:-1px}
+  .ci-grid>div,.ci-row{display:flex;justify-content:space-between;gap:16px;padding:9px 16px;border-bottom:1px solid var(--line);color:var(--ink);font-size:13.5px;text-align:right}
+  .ci-sec>.ci-row{border-bottom:0}
+  .ci-lab{flex:none;color:var(--mut);text-align:left}
+  .ci-sec h4 .hw-pill{margin-left:8px;vertical-align:middle}
+  .ci-note{padding:9px 16px;color:var(--mut);font-size:13px}
+  .hw-tools{padding:10px 16px;border-bottom:1px solid var(--line)}
+  .hw-panel>form.hw-hdr{margin:0;padding:12px 16px;border-bottom:1px solid var(--line)}
+  .hw-selbar{display:none;position:sticky;top:0;z-index:2;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--line2);background:var(--raise)}
+  .hw-selbar.show{display:flex}
+  #hw-selcount{color:var(--ink);font-size:13px;font-weight:600}
+</style><div class="hw-wrap"><div class="hw-hdr"><a class="gp-btn" href="/hardware">&larr; Hardware</a></div><div class="hw-hdr"><span class="pill ok">online</span><h1 class="hw-h1" style="margin:0">SYN-HOST-01</h1><span class="os-tag">Linux</span><span class="hw-mono">agent-42</span><span class="hw-lab">last seen now</span><span style="flex:1"></span><button type="button" class="gp-btn" disabled>Sync now</button> <span class="hw-lab">sync needs a connected agent</span></div><div class="gp-subnav" id="hw-lens-bar"><a class=" on" hx-get="/fragments/hardware/ci?id=agent-42&lens=overview&lens_only=1" hx-target="#hw-ci-lens" hx-swap="innerHTML">Overview</a><a class="" hx-get="/fragments/hardware/ci?id=agent-42&lens=software&lens_only=1" hx-target="#hw-ci-lens" hx-swap="innerHTML">Installed software</a><a class="" hx-get="/fragments/hardware/ci?id=agent-42&lens=tags&lens_only=1" hx-target="#hw-ci-lens" hx-swap="innerHTML">Tags and properties</a><a class="" hx-get="/fragments/hardware/ci?id=agent-42&lens=dex&lens_only=1" hx-target="#hw-ci-lens" hx-swap="innerHTML">DEX</a><a class="" hx-get="/fragments/hardware/ci?id=agent-42&lens=guardian&lens_only=1" hx-target="#hw-ci-lens" hx-swap="innerHTML">Guardian</a><a class="" hx-get="/fragments/hardware/ci?id=agent-42&lens=live&lens_only=1" hx-target="#hw-ci-lens" hx-swap="innerHTML">Live</a><a class="" hx-get="/fragments/hardware/ci?id=agent-42&lens=actions&lens_only=1" hx-target="#hw-ci-lens" hx-swap="innerHTML">Actions</a></div><div id="hw-ci-lens"><div class="ci-sec"><h4>General</h4><div class="ci-grid"><div><span class="ci-lab">Agent id</span>agent-42</div><div><span class="ci-lab">OS</span>Linux</div><div><span class="ci-lab">Agent version</span><span class="inv-grey">&mdash;</span></div><div><span class="ci-lab">Architecture</span><span class="inv-grey">&mdash;</span></div></div></div><div class="ci-sec"><h4>Domain &amp; sync</h4><div class="ci-grid"><div><span class="ci-lab">Domain</span><span class="inv-grey">&mdash;</span></div><div><span class="ci-lab">OU</span><span class="inv-grey">&mdash;</span></div><div><span class="ci-lab">First synced</span>33m ago</div><div><span class="ci-lab">Last synced</span>16m ago</div></div></div><div class="ci-sec"><h4>Hardware</h4><div class="ci-grid"><div><span class="ci-lab">Manufacturer</span>Synthetic Systems</div><div><span class="ci-lab">Model</span>SYN-MODEL-1</div><div><span class="ci-lab">Serial</span><span class="inv-grey">&mdash;</span></div><div><span class="ci-lab">System UUID</span><span class="inv-grey">&mdash;</span></div><div><span class="ci-lab">CPU</span><span class="inv-grey">&mdash;</span></div><div><span class="ci-lab">Cores / threads</span><span class="inv-grey">&mdash;</span></div><div><span class="ci-lab">Memory</span><span class="inv-grey">&mdash;</span></div><div><span class="ci-lab">Disks</span><span class="inv-grey">&mdash;</span></div></div></div><div class="ci-sec"><h4>Firmware</h4><div class="ci-grid"><div><span class="ci-lab">BIOS vendor</span><span class="inv-grey">&mdash;</span></div><div><span class="ci-lab">BIOS version</span><span class="inv-grey">&mdash;</span></div><div><span class="ci-lab">BIOS date</span><span class="inv-grey">&mdash;</span></div></div></div><div class="ci-sec"><h4>Identity</h4><div class="ci-grid"><div><span class="ci-lab">Chassis type</span><span class="inv-grey">&mdash;</span></div><div><span class="ci-lab">Chassis serial</span>SYN-CH-001</div><div><span class="ci-lab">Asset tag</span>TAG-77</div><div><span class="ci-lab">Board vendor</span><span class="inv-grey">&mdash;</span></div><div><span class="ci-lab">Board product</span>SB-9</div><div><span class="ci-lab">Board serial</span>SYN-BD-002</div><div><span class="ci-lab">Machine ID hash</span>0123456789abcdef</div><div><span class="ci-lab">Machine ID algorithm</span>hmac-sha256</div></div><div class="ci-row" data-hw-section="chassis"><span class="ci-lab">Chassis</span><span><span class="hw-pill warn">Unavailable</span> source <span class="inv-grey">&mdash;</span>. Collection on Linux is planned and not implemented in this build</span></div><div class="ci-row" data-hw-section="baseboard"><span class="ci-lab">Baseboard</span><span><span class="hw-pill warn">Unavailable</span> source <span class="inv-grey">&mdash;</span>. Collection on Linux is planned and not implemented in this build</span></div><div class="ci-row" data-hw-section="machine_id"><span class="ci-lab">Machine ID</span><span><span class="hw-pill warn">Unavailable</span> source <span class="inv-grey">&mdash;</span>. Collection on Linux is planned and not implemented in this build</span></div></div><div class="ci-sec" data-hw-section="cpu"><h4>Processors<span class="hw-pill ok">OK</span></h4><div class="hw-scroll"><table class="hw-tbl"><thead><tr><th>#</th><th>Model</th><th>Cores</th><th>Threads</th><th>Clock (MHz)</th><th>Socket</th><th>Stepping</th></tr></thead><tbody><tr><td>0</td><td>Synthetic CPU</td><td>4</td><td>8</td><td>2800</td><td><span class="inv-grey">&mdash;</span></td><td><span class="inv-grey">&mdash;</span></td></tr></tbody></table></div></div><div class="ci-sec" data-hw-section="swap"><h4>Swap<span class="hw-pill warn">Unavailable</span></h4><div class="ci-note">Collection on Linux is planned and not implemented in this build</div></div><div class="ci-sec" data-hw-section="volume"><h4>Volumes<span class="hw-pill bad">Permission denied</span></h4><div class="ci-note">The agent's collector exited with code 13</div></div><div class="ci-sec" data-hw-section="partition"><h4>Partitions<span class="hw-pill warn">Unavailable</span></h4><div class="ci-note">Collection on Linux is planned and not implemented in this build</div></div><div class="ci-sec" data-hw-section="topology"><h4>Storage topology<span class="hw-pill warn">Unavailable</span></h4><div class="ci-note">Collection on Linux is planned and not implemented in this build</div></div><div class="ci-sec"><div class="ci-note">SAN: not part of the device record in this build</div></div><div class="ci-sec"><h4>Network</h4><div class="ci-grid"><div><span class="ci-lab">Primary MAC</span><span class="inv-grey">&mdash;</span></div><div><span class="ci-lab">NIC count</span><span class="inv-grey">&mdash;</span></div></div><div class="ci-row"><span class="ci-lab">All MACs</span><span class="inv-grey">&mdash;</span></div></div><div class="ci-sec"><h4>Operating system</h4><div class="ci-grid"><div><span class="ci-lab">OS</span>Synthetic Linux</div><div><span class="ci-lab">Version</span><span class="inv-grey">&mdash;</span></div><div><span class="ci-lab">Build</span><span class="inv-grey">&mdash;</span></div><div><span class="ci-lab">Architecture</span><span class="inv-grey">&mdash;</span></div></div></div><div id="hw-stored-data" hx-get="/fragments/hardware/ci/stored-data?id=agent-42" hx-trigger="click" hx-swap="outerHTML" style="margin-top:18px"><button type="button" class="gp-btn">Stored data&hellip;</button></div></div></div>
