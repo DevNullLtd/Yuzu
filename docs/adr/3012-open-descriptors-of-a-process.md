@@ -82,7 +82,7 @@ link cannot redirect a read.
 
 | Event | Linux | macOS |
 |---|---|---|
-| Gone before the read | `exited` (the pid directory is absent) | `exited` (rusage answers `ESRCH`) |
+| Gone before the read | `exited` (the pid directory is absent; for a named pid, where `/proc` shows every process, D4) | `exited` (rusage answers `ESRCH`) |
 | Zombie or exiting at the open | `exited`; `leader_exited` when other threads still run | `exited` (exit stamp set) |
 | Gone during the read | `changed_during_read`; `leader_exited` when other threads still run | `changed_during_read` |
 | Pid reused during the read | `changed_during_read` (start ticks differ) | `changed_during_read` (start stamps differ) |
@@ -105,10 +105,16 @@ between.
 - **Inode numbers wrap and are reused**, so `object_id` identifies an object only within one listing.
 - **`hidepid`.** On a Linux host whose `/proc` is mounted with `hidepid=2` or above, a process the
   kernel hides from the agent is absent from the enumeration, so a listing of every process is
-  shorter than the host's process table and no outcome says so; a named pid that is hidden answers
-  `exited`, the answer of a pid that does not exist. Under `hidepid=1` a process the kernel refuses
-  the agent answers `refused`. What the packaged unit's capability changes about what the agent is
-  shown is in ADR-3009; this decision claims nothing beyond what the kernel shows the agent.
+  shorter than the host's process table and no outcome says so. For a named pid whose directory is
+  absent, the reader reads this process's own mount table once (`/proc/self/mountinfo` through held
+  descriptors, 1 MiB at most) and answers `exited` only where the mount options of `/proc` show
+  every process; where they carry `hidepid=2` or above, where the table cannot be read and where it
+  names no `/proc`, the answer is `unreadable` with the open's errno kept, because an absent
+  directory is then the answer for a pid that does not exist and for one the kernel hides. A pid
+  the full enumeration listed was shown to the agent and still answers `exited`. Under `hidepid=1`
+  a process the kernel refuses the agent answers `refused`. What the packaged unit's capability
+  changes about what the agent is shown is in ADR-3009; this decision claims nothing beyond what
+  the kernel shows the agent.
 - **The four tables, read once.** The endpoints of a socket come from the agent's own network
   namespace on Linux, from `/proc/<pid>/net/{tcp,tcp6,udp,udp6}` read once before any process is
   walked. A socket that is in none of them reads `not_in_tables`: a UNIX-domain, netlink or other
