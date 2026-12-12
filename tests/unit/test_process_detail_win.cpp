@@ -210,6 +210,31 @@ TEST_CASE("windows list: row cap is truncated, end of list is not, malformed has
     CHECK(bad.rows.empty());
 }
 
+TEST_CASE("snapshot_capacity_for: needed plus headroom up to the ceiling, nothing one byte past it",
+          "[process_detail][agent]") {
+    using namespace yuzu::shared;
+    constexpr std::uint64_t kHeadroom = 64 * 1024;
+    constexpr std::uint64_t kLast = kMaxSystemProcessSnapshotBytes - kHeadroom;
+    REQUIRE(snapshot_capacity_for(0).has_value());
+    CHECK(*snapshot_capacity_for(0) == kHeadroom);
+    CHECK(*snapshot_capacity_for(1 << 20) == (1u << 20) + kHeadroom);
+    REQUIRE(snapshot_capacity_for(kLast).has_value());
+    CHECK(*snapshot_capacity_for(kLast) == kMaxSystemProcessSnapshotBytes);
+    CHECK_FALSE(snapshot_capacity_for(kLast + 1).has_value());
+    CHECK_FALSE(snapshot_capacity_for(UINT64_MAX).has_value());
+}
+
+TEST_CASE("windows list: the empty buffer a refused snapshot leaves is not listed and has no rows",
+          "[process_detail][agent]") {
+    const std::vector<unsigned char> none;
+    const auto list = yuzu::shared::assemble_windows_list(
+        yuzu::shared::parse_system_process_buffer(none, 0, 8),
+        [](std::uint32_t) { return good_facts(); });
+    CHECK_FALSE(list.listed);
+    CHECK(list.list_error == 13);
+    CHECK(list.rows.empty());
+}
+
 TEST_CASE("windows list: pid 0 is skipped and facts are read once per row with a create time",
           "[process_detail][agent]") {
     const auto buf = snapshot({{.pid = 0}, {.pid = 1, .created = 0}, {.pid = 2}});

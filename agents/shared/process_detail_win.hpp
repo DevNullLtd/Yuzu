@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -38,6 +39,18 @@
 namespace yuzu::shared {
 
 // ── the snapshot walk ───────────────────────────────────────────────────────
+
+/// The most memory the process snapshot may take, in total.
+inline constexpr std::size_t kMaxSystemProcessSnapshotBytes = std::size_t{64} << 20;
+
+/// The buffer to ask for when the kernel says it needs `needed` bytes: that, plus headroom for the
+/// processes that start before the next call. Nothing when that is past the ceiling.
+inline std::optional<std::size_t> snapshot_capacity_for(std::uint64_t needed) {
+    constexpr std::size_t kHeadroom = std::size_t{1} << 16;
+    if (needed > kMaxSystemProcessSnapshotBytes - kHeadroom)
+        return std::nullopt;
+    return static_cast<std::size_t>(needed) + kHeadroom;
+}
 
 /// x64 SYSTEM_PROCESS_INFORMATION offsets.
 namespace sysproc {
@@ -311,7 +324,8 @@ static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, Reserved7) == 208); // the I/
 #endif
 
 /// NtQuerySystemInformation(SystemProcessInformation) in a buffer of its own; empty on any
-/// failure. The name pointers inside are absolute pointers into the returned buffer.
+/// failure, and when the table needs more than `kMaxSystemProcessSnapshotBytes`. The name pointers
+/// inside are absolute pointers into the returned buffer.
 inline std::vector<unsigned char> fetch_system_process_snapshot() {
     using NtQsiFn = NTSTATUS(WINAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
     constexpr NTSTATUS kStatusInfoLengthMismatch = static_cast<NTSTATUS>(0xC0000004L);
@@ -334,7 +348,10 @@ inline std::vector<unsigned char> fetch_system_process_snapshot() {
         const NTSTATUS st =
             nt_qsi(SystemProcessInformation, buf.data(), static_cast<ULONG>(buf.size()), &needed);
         if (st == kStatusInfoLengthMismatch) {
-            buf.resize(static_cast<std::size_t>(needed) + (1 << 16));
+            const auto capacity = snapshot_capacity_for(needed);
+            if (!capacity)
+                return {};
+            buf.resize(*capacity);
             continue;
         }
         if (st != 0)
