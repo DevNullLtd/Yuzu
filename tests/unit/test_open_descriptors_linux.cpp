@@ -381,6 +381,9 @@ SocketEndpoint listener(std::uint16_t port) {
     return {"tcp", "127.0.0.1", port, "0.0.0.0", 0, "LISTEN"};
 }
 
+#if !defined(_WIN32)
+// read_endpoint_join (open_descriptors.hpp) reads the /proc/net tables and exists on POSIX only: the
+// cases that call it, and the fixture lines only they use, are not built on Windows.
 RawRead table_of(std::initializer_list<std::string> lines) {
     std::string text =
         "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
@@ -395,6 +398,7 @@ const std::string kUdpBound = "  12: 0100007F:0035 00000000:0000 07 00000000:000
                               "00000000   100        0 5551 2 0000000000000000 0";
 const std::string kTimeWait = "   5: 0100007F:1F90 0100007F:D431 06 00000000:00000000 03:000001A9 "
                               "00000000     0        0 0 3 0000000000000000";
+#endif // !defined(_WIN32)
 
 } // namespace
 
@@ -441,6 +445,8 @@ TEST_CASE("LX-09b a socket in no table is not an IP socket; LX-09c an incomplete
     CHECK(row_of(p, 4).endpoint_state == EndpointState::joined); // a socket the tables do hold still joins
 }
 
+#if !defined(_WIN32)
+
 TEST_CASE("LX-09c a table past its cap or unreadable clears endpoint_tables_complete on the list",
           "[open_descriptors][agent]") {
     const auto join = read_endpoint_join([&](const char* table, std::size_t cap) {
@@ -462,6 +468,8 @@ TEST_CASE("LX-09c a table past its cap or unreadable clears endpoint_tables_comp
     CHECK(row_of(list.processes.at(0), 3).endpoint_state == EndpointState::unavailable);
 }
 
+#endif // !defined(_WIN32)
+
 TEST_CASE("LX-09d the join reads the stat's inode, never the link text", "[open_descriptors][agent]") {
     EndpointJoin join;
     join.intern(100, listener(1));
@@ -472,6 +480,8 @@ TEST_CASE("LX-09d the join reads the stat's inode, never the link text", "[open_
     CHECK(row_of(p, 3).endpoint_state == EndpointState::none);
     CHECK(row_of(p, 4).endpoint_state == EndpointState::joined);
 }
+
+#if !defined(_WIN32)
 
 TEST_CASE("read_endpoint_join: four tables become one join keyed by inode", "[open_descriptors][agent]") {
     const std::string tcp6 =
@@ -557,6 +567,8 @@ TEST_CASE("read_endpoint_join: what makes a join incomplete", "[open_descriptors
         CHECK_FALSE(join.tables_complete);
     }
 }
+
+#endif // !defined(_WIN32)
 
 // ── LX-10 .. LX-15: caps, budget and errors ─────────────────────────────────
 
