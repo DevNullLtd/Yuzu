@@ -334,6 +334,9 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"runtimes", "dotnet", kWin | kLin | kMac},
     {"runtimes", "jvm", kWin | kLin | kMac},
     {"runtimes", "python", kWin | kLin | kMac},
+    // san_inventory: planned on every leg (applicable).
+    {"san_inventory", "fc_hba", kWin | kLin | kMac},
+    {"san_inventory", "iscsi", kWin | kLin | kMac},
     {"sccm", "client_version", kWin},
     {"sccm", "site", kWin},
     {"script_exec", "exec", kWin | kLin | kMac},
