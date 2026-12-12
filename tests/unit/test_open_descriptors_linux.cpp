@@ -519,6 +519,31 @@ TEST_CASE("read_endpoint_join: four tables become one join keyed by inode", "[op
     CHECK(join.index_of.count(0) == 0);
 }
 
+TEST_CASE("read_endpoint_join: a link-local and a global IPv6 socket join and the tables stay complete",
+          "[open_descriptors][agent]") {
+    // fe80::1 and 2001:db8::1 as the kernel prints them: the upper 64 bits are not zero.
+    const std::string tcp6 =
+        "   4: 000080FE000000000000000001000000:01BB B80D0120000000000000000001000000:C351 01 "
+        "00000000:00000000 02:000A7C2B 00000000     0        0 888 2 0000000000000000 20 4 30 10 -1";
+    const std::string udp6 =
+        "   2: B80D0120000000000000000001000000:0035 000080FE000000000000000001000000:9C40 01 "
+        "00000000:00000000 00:00000000 00000000     0        0 999 2 0000000000000000 0";
+    const auto join = read_endpoint_join([&](const char* table, std::size_t) {
+        const std::string name = table;
+        return name == "tcp6" ? table_of({tcp6}) : name == "udp6" ? table_of({udp6}) : table_of({});
+    });
+    CHECK(join.tables_complete);
+    REQUIRE(join.endpoints.size() == 2);
+    const auto& tcp = join.endpoints.at(join.index_of.at(888));
+    CHECK(tcp.proto == "tcp6");
+    CHECK(tcp.local_addr == "fe80::1");
+    CHECK(tcp.remote_addr == "2001:db8::1");
+    const auto& udp = join.endpoints.at(join.index_of.at(999));
+    CHECK(udp.proto == "udp6");
+    CHECK(udp.local_addr == "2001:db8::1");
+    CHECK(udp.remote_addr == "fe80::1");
+}
+
 TEST_CASE("read_endpoint_join: what makes a join incomplete", "[open_descriptors][agent]") {
     const auto join_with = [](auto answer_for) {
         return read_endpoint_join([&](const char* table, std::size_t) { return answer_for(std::string{table}); });

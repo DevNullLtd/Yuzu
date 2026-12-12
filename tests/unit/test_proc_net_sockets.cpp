@@ -26,6 +26,9 @@ const std::string kUdpLine = "  12: 0100007F:0035 0100007F:9C40 01 00000000:0000
                              "00000000   100        0 5551 2 0000000000000000 0";
 const std::string kUdp6Line = "   1: 00000000000000000000000001000000:0035 00000000000000000000000000000000:0000 "
                               "07 00000000:00000000 00:00000000 00000000     0        0 9 2 0000000000000000 0";
+// IPv6 addresses whose upper 64 bits are not zero, as the kernel prints them: fe80::1 and 2001:db8::1.
+const std::string kLinkLocal = "000080FE000000000000000001000000";
+const std::string kGlobal = "B80D0120000000000000000001000000";
 // A TIME_WAIT entry belongs to no socket: uid, timeout and inode are all 0.
 const std::string kTimeWaitLine = "   5: 0100007F:1F90 0100007F:D431 06 00000000:00000000 03:000001A9 "
                                   "00000000     0        0 0 3 0000000000000000";
@@ -87,6 +90,34 @@ TEST_CASE("proc_net strict line: a tcp, a tcp6, a udp and a udp6 line give inode
     REQUIRE(udp6);
     CHECK(udp6->inode == 9);
     CHECK(udp6->remote_addr == "::");
+}
+
+TEST_CASE("proc_net strict line: a link-local or global IPv6 address parses in either column",
+          "[open_descriptors][agent]") {
+    const auto line = [](const std::string& local, const std::string& remote, const char* state) {
+        return "   4: " + local + ":01BB " + remote + ":C351 " + state +
+               " 00000000:00000000 00:00000000 00000000     0        0 888 2 0000000000000000 20 4 30 10 -1";
+    };
+    const auto tcp6 = pn::parse_proc_net_line(line(kLinkLocal, kGlobal, "01"), true, true);
+    REQUIRE(tcp6);
+    CHECK(tcp6->local_addr == "fe80::1");
+    CHECK(tcp6->local_port == 0x01BB);
+    CHECK(tcp6->remote_addr == "2001:db8::1");
+    CHECK(tcp6->remote_port == 0xC351);
+    CHECK(tcp6->inode == 888);
+
+    const auto udp6 = pn::parse_proc_net_line(line(kGlobal, kLinkLocal, "07"), false, true);
+    REQUIRE(udp6);
+    CHECK(udp6->local_addr == "2001:db8::1");
+    CHECK(udp6->remote_addr == "fe80::1");
+    CHECK(udp6->state.empty());
+
+    // The width and the digits are still exact: a 31-digit address, a non-hex digit in the upper
+    // half, a sign and a 0x prefix are refused.
+    for (const std::string& bad : {kLinkLocal.substr(1), replaced(kGlobal, "B80D0120", "B80D012G"),
+                                  replaced(kGlobal, "B80D0120", "+80D0120"),
+                                  replaced(kGlobal, "B80D0120", "0x0D0120")})
+        CHECK_FALSE(pn::parse_proc_net_line(line(bad, kGlobal, "01"), true, true));
 }
 
 TEST_CASE("proc_net strict line: an off-shape line is refused", "[open_descriptors][agent]") {

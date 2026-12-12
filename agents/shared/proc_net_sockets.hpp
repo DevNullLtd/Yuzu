@@ -108,11 +108,22 @@ inline std::optional<std::uint64_t> whole_number(std::string_view text, int base
     return value;
 }
 
+/// `text` is exactly `width` hex digits. Checked by character: an IPv6 address is 32 digits, four
+/// words, and is not one number that fits a 64-bit integer.
+inline bool hex_digits(std::string_view text, std::size_t width) {
+    if (text.size() != width)
+        return false;
+    for (const char c : text)
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+            return false;
+    return true;
+}
+
 /// `HEX{addr_width}:HEX4`, the address and the port of a table column.
 inline bool split_endpoint(std::string_view column, std::size_t addr_width, std::string_view& addr,
                            std::uint16_t& port) {
     const auto colon = column.find(':');
-    if (colon == std::string_view::npos || !whole_number(column.substr(0, colon), 16, addr_width))
+    if (colon == std::string_view::npos || !hex_digits(column.substr(0, colon), addr_width))
         return false;
     const auto parsed = whole_number(column.substr(colon + 1), 16, 4);
     if (!parsed)
