@@ -7,10 +7,12 @@ The unit tests drive the pure formatters directly, so a plugin leg reverted to a
 
   * processes_plugin.cpp: exactly one call each of format_query_row (list + query = 2 sites),
     format_hashed_row and format_tree_row, and no raw `std::format("proc|`;
-  * network_config_plugin.cpp: three format_bypass_row sites and no raw `std::format("bypass|`;
+  * network_config_plugin.cpp: two format_bypass_row sites and no raw `std::format("bypass|`;
+    network_config_parsers.hpp's `ie_proxy_rows` (the Windows proxy rows) one format_bypass_row and
+    two format_proxy_address_row sites;
   * installed_apps_plugin.cpp: format_query_row once and format_user_app_row at the three
     list_per_user legs (Windows, Linux, macOS system; the macOS brew leg is removed, WP13/F19), no raw `"user_app|` format;
-  * network_config_plugin.cpp: FOUR format_proxy_address_row sites (the credential chokepoint:
+  * network_config_plugin.cpp: TWO format_proxy_address_row sites (the credential chokepoint:
     a raw `std::format("proxy_address|` would leak proxy credentials) and no raw proxy_address row;
   * procfetch_plugin.cpp: three yuzu::procfetch::format_row sites, no raw `"{}|{}|{}|{}"` row;
   * wmi_plugin.cpp: format_row_line once and format_property_line once, no raw row/property row;
@@ -47,8 +49,11 @@ def check(files: dict) -> list:
     if re.search(r'(?:std|fmt)::format\(\s*"proc\|', proc):
         errs.append('processes_plugin.cpp: raw std::format("proc|...") row')
     nc = files["network_config"]
-    if nc.count("format_bypass_row(") != 3:
-        errs.append(f"network_config_plugin.cpp: expected 3 x format_bypass_row, got {nc.count('format_bypass_row(')}")
+    if nc.count("format_bypass_row(") != 2:
+        errs.append(f"network_config_plugin.cpp: expected 2 x format_bypass_row, got {nc.count('format_bypass_row(')}")
+    ncp = files["network_config_parsers"]
+    if ncp.count("rows.push_back(format_bypass_row(") != 1:
+        errs.append("network_config_parsers.hpp: expected 1 x rows.push_back(format_bypass_row( in ie_proxy_rows")
     if re.search(r'(?:std|fmt)::format\(\s*"bypass\|', nc):
         errs.append('network_config_plugin.cpp: raw std::format("bypass|...") row')
     ia = files["installed_apps"]
@@ -59,9 +64,11 @@ def check(files: dict) -> list:
                     f"{ia.count('parsers::format_user_app_row(')}")
     if re.search(r'"user_app\|', ia):
         errs.append('installed_apps_plugin.cpp: raw "user_app|..." row format')
-    if nc.count("format_proxy_address_row(") != 4:
-        errs.append(f"network_config_plugin.cpp: expected 4 x format_proxy_address_row, got "
+    if nc.count("format_proxy_address_row(") != 2:
+        errs.append(f"network_config_plugin.cpp: expected 2 x format_proxy_address_row, got "
                     f"{nc.count('format_proxy_address_row(')}")
+    if ncp.count("rows.push_back(format_proxy_address_row(") != 2:
+        errs.append("network_config_parsers.hpp: expected 2 x rows.push_back(format_proxy_address_row( in ie_proxy_rows")
     if re.search(r'(?:std|fmt)::format\(\s*"proxy_address\|', nc):
         errs.append('network_config_plugin.cpp: raw std::format("proxy_address|...") row (credential leak)')
     pf = files["procfetch"]
@@ -94,6 +101,7 @@ def load() -> dict:
     return {
         "processes": strip_comments((p / "processes/src/processes_plugin.cpp").read_text(encoding="utf-8")),
         "network_config": strip_comments((p / "network_config/src/network_config_plugin.cpp").read_text(encoding="utf-8")),
+        "network_config_parsers": strip_comments((p / "network_config/src/network_config_parsers.hpp").read_text(encoding="utf-8")),
         "installed_apps": strip_comments((p / "installed_apps/src/installed_apps_plugin.cpp").read_text(encoding="utf-8")),
         "procfetch": strip_comments((p / "procfetch/src/procfetch_plugin.cpp").read_text(encoding="utf-8")),
         "wmi": strip_comments((p / "wmi/src/wmi_plugin.cpp").read_text(encoding="utf-8")),
@@ -112,6 +120,9 @@ def main() -> int:
     bad = dict(files)
     bad["network_config"] = files["network_config"].replace("yuzu::network_config::format_bypass_row(", "std::format(\"bypass|{}\", ", 1)
     assert check(bad), "self-check: reverted bypass site not caught"
+    bad = dict(files)
+    bad["network_config_parsers"] = files["network_config_parsers"].replace("rows.push_back(format_proxy_address_row(", "rows.push_back(std::format(", 1)
+    assert check(bad), "self-check: reverted ie_proxy_rows site not caught"
     bad = dict(files)
     bad["installed_apps"] = files["installed_apps"].replace("parsers::format_user_app_row(", "std::format(\"user_app|{}\", ", 1)
     assert check(bad), "self-check: reverted user_app leg not caught"
