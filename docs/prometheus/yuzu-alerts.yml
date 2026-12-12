@@ -7235,7 +7235,30 @@ groups:
             yuzu_pg_pool_* for saturation or connection failures and the server
             InventoryStore warnings. The alert excludes reason="stale"; firing
             reasons indicate unavailable storage, bad keys, query failures, or an
-            agent over its per-agent quota (reason="quota").
+            agent over its per-agent quota (reason="quota"). quota and invalid_key
+            are also covered by YuzuInventoryReportEntriesRefused, which does not
+            need a sustained rate.
+          runbook_url: "https://docs.yuzu.io/runbooks/inventory-ingest"
+      - alert: YuzuInventoryReportEntriesRefused
+        # A generic report entry the store REFUSES (per-agent quota, or a blank or over-bound
+        # key) is acknowledged, not stored and not retried until the entry changes or the weekly
+        # full report, so it is too sparse for the sustained rate above ever to see.
+        # increase over a day with NO hold (the YuzuCertInventoryReportsRejected shape): one
+        # refusal a day is enough. Both reason series are pre-seeded at 0.
+        expr: |
+          sum by (reason) (increase(yuzu_inventory_ingest_dropped_total{reason=~"quota|invalid_key"}[1d])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Generic inventory report entries refused ({{ $labels.reason }})"
+          description: >-
+            The generic inventory store refused at least one report entry in the last
+            day; the row it would have replaced stays as it was. Find the agent from
+            the server log (InventoryStore: upsert refused / rejected) and the stored
+            totals in "Generic inventory quota" in the server administration guide.
+            reason="quota": have the agent report less, or remove sources it no longer
+            reports. reason="invalid_key": shorten the source name (128 bytes) or the
+            agent id (256 bytes).
           runbook_url: "https://docs.yuzu.io/runbooks/inventory-ingest"
       - alert: YuzuInventoryReadDegraded
         # An AUTHORITATIVE inventory read (query_software / get_agent_software)

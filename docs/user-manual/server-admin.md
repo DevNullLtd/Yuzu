@@ -6386,15 +6386,27 @@ The generic inventory store (not the typed software, device, performance, usage,
 certificate stores) holds at most 32 sources and 1 MiB per agent. A row counts its stored data,
 the agent id, the source name and 8 bytes. There is no flag to change the limits. A write that
 would add a 33rd source, or would leave the agent over 1 MiB while growing a row, is refused;
-nothing already stored is deleted. A replacement of the same size or smaller is accepted. The
-limit bounds one agent only: eight agents at the limit reach the 8 MiB read budget.
+nothing already stored is deleted, and the row a refused write would have replaced stays stored
+and served. A replacement of the same size or smaller is accepted. The limit bounds newly
+accepted data only (rows stored before it are kept), and one agent only: eight agents at the
+limit reach the 8 MiB read budget.
 
-**Find the agent.** `yuzu_inventory_ingest_dropped_total{reason="quota"}` counts refusals. The
-server log carries `InventoryStore: upsert refused by the per-agent quota: agent=... plugin=...`,
-sampled across all agents, so one line does not mean one agent. The stored totals are:
+**Find the agent.** `yuzu_inventory_ingest_dropped_total{reason="quota"}` counts refusals, and
+the `YuzuInventoryReportEntriesRefused` alert fires on one. A write that waited more than 250 ms
+for the agent's quota lock is counted `query_error` instead. The server log carries
+`InventoryStore: upsert refused by the per-agent quota: agent=... plugin=...` at `WARN`, sampled
+across all agents, so one line does not mean one agent; every refusal is logged at `DEBUG`.
+
+Agent ids and source names come from agents and can hold quotes and semicolons. **Never paste one
+into SQL.** The queries below print each as hex, and the next step takes only the hex. The
+`_name` columns are for reading, with unprintable characters shown as `?`.
+
+The agents using the most bytes:
 
 ```sql
-SELECT agent_id, COUNT(*) AS sources,
+SELECT encode(convert_to(agent_id, 'UTF8'), 'hex') AS agent_hex,
+       left(regexp_replace(agent_id, '[^ -~]', '?', 'g'), 60) AS agent_name,
+       COUNT(*) AS sources,
        SUM(octet_length(data_json) + octet_length(agent_id) + octet_length(plugin) + 8) AS bytes
 FROM inventory_store.inventory_data
 WHERE plugin NOT IN ('installed_software', 'app_perf', 'device_ci', 'software_licensing',
@@ -6404,21 +6416,49 @@ ORDER BY bytes DESC
 LIMIT 20;
 ```
 
-A refused entry is not stored, so an agent can be refused while its stored total is below the
-limit.
-
-**Clear by hand.** Stop the agent first: a running agent can write the rows again with its next
-report. Then list its rows and delete the ones you do not want:
+The agents with the most sources (an agent at 32 can hold very few bytes):
 
 ```sql
-SELECT plugin, octet_length(data_json) AS bytes, to_timestamp(collected_at) AS collected
+SELECT encode(convert_to(agent_id, 'UTF8'), 'hex') AS agent_hex,
+       left(regexp_replace(agent_id, '[^ -~]', '?', 'g'), 60) AS agent_name,
+       COUNT(*) AS sources,
+       SUM(octet_length(data_json) + octet_length(agent_id) + octet_length(plugin) + 8) AS bytes
 FROM inventory_store.inventory_data
-WHERE agent_id = '<agent id>'
-ORDER BY bytes DESC;
-
-DELETE FROM inventory_store.inventory_data
-WHERE agent_id = '<agent id>' AND plugin = '<source name>';
+WHERE plugin NOT IN ('installed_software', 'app_perf', 'device_ci', 'software_licensing',
+                     'app_usage', 'certificate_inventory')
+GROUP BY agent_id
+ORDER BY sources DESC
+LIMIT 20;
 ```
+
+A refused entry is not stored, so an agent can be refused while its stored totals are below the
+limits.
+
+**Clear by hand.** A source an agent no longer reports still counts against it, and deleting
+rows is how to free that room. Deleting does not stop the refusals if the agent still reports
+more than the limits allow. Stop the agent first, so it does not write the rows back while you
+work. List its rows, putting the `agent_hex` value between the quotes:
+
+```sql
+SELECT encode(convert_to(plugin, 'UTF8'), 'hex') AS source_hex,
+       left(regexp_replace(plugin, '[^ -~]', '?', 'g'), 60) AS source_name,
+       octet_length(data_json) AS bytes, to_timestamp(collected_at) AS collected
+FROM inventory_store.inventory_data
+WHERE agent_id = convert_from(decode('<agent_hex>', 'hex'), 'UTF8')
+ORDER BY bytes DESC;
+```
+
+Then delete one source at a time, with its `source_hex` value:
+
+```sql
+DELETE FROM inventory_store.inventory_data
+WHERE agent_id = convert_from(decode('<agent_hex>', 'hex'), 'UTF8')
+  AND plugin = convert_from(decode('<source_hex>', 'hex'), 'UTF8');
+```
+
+The server acknowledges a report whose entry it refused or whose row you later delete, so an
+agent using the built-in sync scheduler sends that source in full again only when its content
+changes, on a forced sync, or at its weekly full report.
 
 ## Agent OTA pull bounds
 
