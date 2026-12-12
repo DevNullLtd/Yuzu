@@ -1465,6 +1465,39 @@ TEST_CASE("device_ci collect(): a volumes answer carrying a bounded cause skips 
     }
 }
 
+TEST_CASE("device_ci collect(): a diskutil deadline skips the cycle, another failure does not",
+          "[sync][device_ci][v2][collect]") {
+    reset_ci_fakes();
+    const auto base = collect_ci();
+    REQUIRE(base.has_value());
+    for (const auto& [action, token] :
+         {std::pair{"partitions", "macos:diskutil_list:deadline_exceeded"},
+          std::pair{"topology", "macos:diskutil_apfs_list:deadline_exceeded"}}) {
+        CAPTURE(action);
+        reset_ci_fakes();
+        g_ci[4].typed[action] = {YUZU_RESULT_STATUS_CONSTRAINED, token};
+        auto source = make_ci(&kCiHw, true, std::make_shared<CollectorWorkers>());
+        CHECK_FALSE(source.collect().has_value());
+        CHECK(dispatched(action));
+        if (std::string_view{action} == "partitions")
+            CHECK_FALSE(dispatched("topology")); // the cycle ended at partitions
+
+        reset_ci_fakes(); // the cause cleared: the SAME source collects the healthy value
+        const auto again = source.collect();
+        REQUIRE(again.has_value());
+        CHECK(*again == *base);
+    }
+
+    reset_ci_fakes();
+    g_ci[4].typed["partitions"] = {YUZU_RESULT_STATUS_CONSTRAINED,
+                                   "macos:diskutil_list:spawn_error"};
+    const auto r = collect_ci();
+    REQUIRE(r.has_value());
+    CHECK(parse_blob(r->first).status.at("partition") ==
+          Rec{"constrained", "macos:diskutil_list:spawn_error"});
+    CHECK(dispatched("topology")); // the cycle went on
+}
+
 TEST_CASE("device_ci collect(): a hardware answer carrying wmi_deadline_exceeded keeps its status",
           "[sync][device_ci][v2][collect]") {
     // The rule reads a ':' before the cause: a typed WMI token that merely ends in one is data.
