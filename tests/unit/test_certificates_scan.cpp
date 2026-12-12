@@ -4940,6 +4940,27 @@ TEST_CASE("scan plan: a profile directory outside Users is not entered, and a ke
     CHECK(control.reads.contains("C:/ProgramData/Profiles/alice/k.p12"));
 }
 
+TEST_CASE("scan plan: a profile directory the list names is a user directory whether the preflight found it or not",
+          "[certificates_scan][passwords][plan][windows]") {
+    // the directory is absent when the shell probes it and holds a sealed keystore when the walk reaches it
+    const std::string sealed = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    for (const scan::ProfileRoot probe : {scan::ProfileRoot::ok, scan::ProfileRoot::absent}) {
+        INFO(probe == scan::ProfileRoot::ok ? "found" : "absent at the preflight");
+        scan::ProfileListFacts facts = whole_profile_list();
+        facts.records[1].root = probe;
+        FakeTree tree;
+        tree.files["C:/ProgramData/Profiles/alice/k.p12"] = sealed;
+        tree.files["C:/ProgramData/App/k.p12"] = sealed;
+        scan::ScanInputs in = windows_inputs(facts);
+        in.make_leg = [&tree](std::vector<std::string>) { return tree.leg(); };
+        const Slice slice = run_slice_rows(scan::scan_plan(in, op::kPassword), request_with({}, cd::kScanSourceKinds));
+        CHECK(any_row_has(slice, "operator_password")); // the control: the sibling machine directory gets the password
+        CHECK(tree.reads.contains("C:/ProgramData/App/k.p12"));
+        CHECK_FALSE(tree.reads.contains("C:/ProgramData/Profiles/alice/k.p12"));
+        CHECK(std::ranges::none_of(tree.listed, [](const std::string& d) { return d.starts_with("C:/ProgramData/Profiles/alice"); }));
+    }
+}
+
 TEST_CASE("scan plan: a ProfileList that is not whole walks no root, and each root says why",
           "[certificates_scan][passwords][plan][windows]") {
     const std::string sealed = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});

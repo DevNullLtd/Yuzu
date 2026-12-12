@@ -666,7 +666,7 @@ TEST_CASE("walk windows: a truncated list walks no drive and exactly the cap wit
     CHECK_FALSE(walks_no_drive(cw::windows_volumes(drives(), whole)));
 }
 
-TEST_CASE("walk windows: a linked profile directory stops the disk stage, an absent one or one on another drive is dropped",
+TEST_CASE("walk windows: a linked profile directory stops the disk stage, an absent one stays a user directory, one on another drive is dropped",
           "[certificates_walk][profiles]") {
     auto linked = good_list();
     linked.records[1].root = cw::ProfileRoot::link;
@@ -681,7 +681,7 @@ TEST_CASE("walk windows: a linked profile directory stops the disk stage, an abs
     absent.records[1].root = cw::ProfileRoot::absent;
     const auto a = cw::windows_volumes(drives(), absent);
     CHECK_FALSE(walks_no_drive(a));
-    CHECK(a.user_roots == std::vector<std::string>{"/D:/Profiles/bob"});
+    CHECK(a.user_roots == std::vector<std::string>{"/C:/Users/alice", "/D:/Profiles/bob"}); // the list names it: a directory made there is the user's
 
     // a profile on a drive that is not fixed is dropped, whatever its root state; the control keeps the drive's units
     auto elsewhere = good_list();

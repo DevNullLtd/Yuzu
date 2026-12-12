@@ -1693,7 +1693,9 @@ enum class ProfileListState { whole, failed, linked, cut };
 
 struct ProfileJudgement {
     ProfileListState state = ProfileListState::whole;
-    std::vector<std::string> roots; ///< whole: the labels of the profile directories on a fixed drive (`/D:/Profiles/alice`)
+    /// whole: the labels of the profile directories on a fixed drive (`/D:/Profiles/alice`), one the shell found absent
+    /// included: the list names it, so a directory made there before a walk reaches it is a user directory
+    std::vector<std::string> roots;
     /// The coverage of a list that is not whole (the same wording on every use), nothing for a whole one.
     [[nodiscard]] std::optional<cd::SourceStatus> status() const {
         switch (state) {
@@ -1726,8 +1728,8 @@ struct ProfileJudgement {
         if (!std::ranges::any_of(drives, [&](const WinDrive& d) { return d.cls == DriveClass::fixed && d.letter == letter; }))
             continue; // no root of this plan reaches it
         switch (rec.root) {
-        case ProfileRoot::ok: out.roots.push_back(*label); break;
-        case ProfileRoot::absent: break;
+        case ProfileRoot::ok:
+        case ProfileRoot::absent: out.roots.push_back(*label); break; // an absent directory can appear before a walk reaches it
         case ProfileRoot::link: linked = true; break;
         case ProfileRoot::unknown: failed = true; break;
         }
