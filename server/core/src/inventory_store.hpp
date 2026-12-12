@@ -32,8 +32,9 @@
 ///    a warning and returns — never throws, never blocks the gRPC/gateway
 ///    ingest thread. The next changed/full report re-sends the same blob
 ///    (bounded by the weekly full floor), so a write dropped by such a failure
-///    self-heals (mirrors `SoftwareInventoryStore`'s ingest posture). A refused
-///    key (see `upsert`) is refused again on every report and does not.
+///    self-heals (mirrors `SoftwareInventoryStore`'s ingest posture). A REFUSED
+///    write (an over-bound or blank key, or the per-agent quota; see `upsert`)
+///    is not of that kind: it is refused again while the entry is unchanged.
 ///  - **Reads (`list_tables`, `get`, `query`, `get_agent_inventory`,
 ///    `count`)**: AUTHORITATIVE. A store/pool/query failure is reported as a
 ///    degrade — `std::nullopt` for the list/count reads, `std::unexpected(
@@ -87,7 +88,8 @@ inline constexpr std::size_t kMaxPluginBytes = 128;
 /// read byte budget counts it: the data, both ids and 8. Typed-source rows are not counted. Data
 /// already over a limit is kept. A write is refused when it would add a row beyond the row limit,
 /// or would leave the agent over the byte limit while being larger than the row it replaces. It
-/// bounds ONE agent: several agents together can still exceed the fleet read budget.
+/// bounds ONE agent: several agents together can still exceed the fleet read budget, and it
+/// bounds newly accepted data only (rows stored before it are kept).
 inline constexpr std::int64_t kMaxBytesPerAgent = 1024 * 1024;
 inline constexpr std::int64_t kMaxRowsPerAgent = 32;
 /// Prefix of the per-agent advisory lock key that serialises the quota check with the write
@@ -207,7 +209,8 @@ public:
     /// Upsert inventory data for an agent+plugin pair. FAIL-SOFT ingest: a
     /// lease/query failure is logged and this returns without throwing — the
     /// agent's next changed/full report re-sends the same blob (a drop bumps
-    /// `yuzu_inventory_ingest_dropped_total`). A refused key, below, does not recover that way. A
+    /// `yuzu_inventory_ingest_dropped_total`). A refused key or a quota refusal, below, does not
+    /// recover that way. A
     /// blank (empty/whitespace-only) `agent_id` or `plugin` is REJECTED (logged, no write) — never
     /// persisted as an un-erasable orphan the decommission cascade's empty-id guard could never
     /// reach (GDPR). An `agent_id` over `auth::kMaxAgentIdLength` or a `plugin` over

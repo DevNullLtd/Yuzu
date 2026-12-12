@@ -1652,9 +1652,14 @@ TEST_CASE("InventoryStore quota: the byte limit is exact and counts data, both i
     store.upsert("c", "q", blob(rest), 1000);
     CHECK(stored_of(pool, "c") ==
           std::vector<std::string>{"p=1000000", "q=" + std::to_string(rest)});
-    store.upsert("c", "q", blob(rest + 1), 2000); // growing a row past the limit: refused
+    // Growing a row past the limit is refused at the stored row's own time too (that report would
+    // replace it), and at a later one.
+    store.upsert("c", "q", blob(rest + 1), 1000);
     CHECK(stored_of(pool, "c")[1] == "q=" + std::to_string(rest));
     CHECK(dropped(metrics, "quota") == 3.0);
+    store.upsert("c", "q", blob(rest + 1), 2000);
+    CHECK(stored_of(pool, "c")[1] == "q=" + std::to_string(rest));
+    CHECK(dropped(metrics, "quota") == 4.0);
 }
 
 TEST_CASE("InventoryStore quota: data already over a limit is kept; only a write that adds or "

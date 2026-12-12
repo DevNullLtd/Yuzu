@@ -244,6 +244,8 @@ void InventoryStore::upsert(const std::string& agent_id, const std::string& plug
     // is permanent for that key (every report is refused, and a row stored under it by an earlier
     // build is never refreshed again). The WARN is sampled: an agent can repeat it on every report.
     if (agent_id.size() > auth::kMaxAgentIdLength || plugin.size() > kMaxPluginBytes) {
+        spdlog::debug("InventoryStore: upsert refused (key over the bound) agent={} plugin={}",
+                      token(agent_id), token(plugin));
         static DegradeSampler sampler;
         if (const auto d = sample_log(sampler); d.should_log)
             spdlog::warn("InventoryStore: upsert rejected: key over the bound (agent_id {} bytes, "
@@ -284,7 +286,9 @@ void InventoryStore::upsert(const std::string& agent_id, const std::string& plug
     // writers for one agent cannot both pass the check. The check is a SEPARATE statement after
     // the lock: under READ COMMITTED it then sees what the previous holder committed.
     // `delete_agent` and the typed drain never take this lock, so no cycle can form with them.
-    pg::PgResult begin{PQexec(lease.get(), "BEGIN")};
+    // The level is spelled: a database or role default of REPEATABLE READ would hand the check the
+    // snapshot taken before the lock was granted.
+    pg::PgResult begin{PQexec(lease.get(), "BEGIN ISOLATION LEVEL READ COMMITTED")};
     if (begin.status() != PGRES_COMMAND_OK)
         return failed();
     pg::PgTxn txn{lease.get()};
@@ -324,6 +328,8 @@ void InventoryStore::upsert(const std::string& agent_id, const std::string& plug
             const bool over_bytes =
                 other_bytes + new_bytes > kMaxBytesPerAgent && new_bytes > old_bytes;
             if (over_rows || over_bytes) {
+                spdlog::debug("InventoryStore: upsert refused (quota) agent={} plugin={}",
+                              token(agent_id), token(plugin));
                 static DegradeSampler sampler;
                 if (const auto d = sample_log(sampler); d.should_log)
                     spdlog::warn("InventoryStore: upsert refused by the per-agent quota: agent={} "
