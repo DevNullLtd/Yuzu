@@ -7,7 +7,7 @@
  *
  * Why a separate file and not ReadsHarness in test_rest_inventory_reads.cpp: that harness stands
  * a fake gate that admits every caller unrestricted, so it cannot show that a management-group
- * caller is confined, that the scope is applied BEFORE limit and offset (a page is full of the
+ * caller is confined, that the scope is applied BEFORE the keyset position and limit (a page is full of the
  * caller's own rows), or which denial row a service-scoped token leaves. Pattern:
  * test_rest_guardian_baselines_real_gate_authz.cpp.
  *
@@ -564,23 +564,65 @@ TEST_CASE("inventory REST (real gate): a confined page is FULL after confinement
     const auto bob = r.mint("bob");
 
     Keys all;
-    for (int offset = 0; offset < 3; ++offset) {
-        auto page = r.query(bob, R"({"limit":1,"offset":)" + std::to_string(offset) + "}");
+    std::string cursor;
+    for (int page_no = 0; page_no < 3; ++page_no) {
+        json body{{"limit", 1}};
+        if (!cursor.empty())
+            body["cursor"] = cursor;
+        auto page = r.query(bob, body.dump());
         REQUIRE(page.status == 200);
         const auto got = keys_of(page.j);
         REQUIRE(got.size() == 1); // never an empty page while bob still has rows
         all.push_back(got.front());
-        CHECK(page.j.at("offset") == offset);
-        CHECK(page.j.at("next_offset") == offset + 1);
+        REQUIRE(page.j.at("next_cursor").is_string());
+        cursor = page.j.at("next_cursor").get<std::string>();
         CHECK(has_none_of(page.body, kForeign));
     }
     CHECK(all == kBobOrder);
 
     // A limit of 2 reads page 1 full (2 rows) and page 2 with the remainder (1 row).
-    auto p1 = r.query(bob, R"({"limit":2,"offset":0})");
-    auto p2 = r.query(bob, R"({"limit":2,"offset":2})");
+    auto p1 = r.query(bob, R"({"limit":2})");
+    REQUIRE(p1.j.at("next_cursor").is_string());
+    auto p2 = r.query(bob, json{{"limit", 2}, {"cursor", p1.j.at("next_cursor")}}.dump());
     CHECK(keys_of(p1.j) == Keys{"bob-agent-2/hw", "bob-agent/net"});
     CHECK(keys_of(p2.j) == Keys{"bob-agent/hw"});
+    CHECK(p2.j.at("next_cursor").is_null());
+}
+
+// Kills: the scope being bound into (or dropped from) a cursor-carrying read. A cursor is only a
+// position: replayed by a caller with a different authority it never reaches a row outside THAT
+// caller's scope, and a position that names a row the caller cannot see is a harmless bound.
+TEST_CASE("inventory REST (real gate): a cursor never widens the caller's scope on any page",
+          "[inventory_reads][authz][pg][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, inv_rest_tpl);
+    Rig r{db.dsn()};
+    const auto bob = r.mint("bob");
+    const auto gary = r.mint("gary");
+    const auto erin = r.mint("erin");
+
+    // A cursor issued to gary (global read) at the head of the fleet order.
+    auto g1 = r.query(gary, R"({"limit":3})");
+    REQUIRE(g1.status == 200);
+    CHECK(keys_of(g1.j) == Keys{"carl-agent/net", "carl-agent/hw", "alice-agent/net"});
+    REQUIRE(g1.j.at("next_cursor").is_string());
+    const auto gary_cursor = g1.j.at("next_cursor").get<std::string>();
+
+    // Replayed by gary: the rest of the fleet, in order.
+    auto g2 = r.query(gary, json{{"limit", 10}, {"cursor", gary_cursor}}.dump());
+    CHECK(keys_of(g2.j) == Keys{"alice-agent/hw", "bob-agent-2/hw", "bob-agent/net", "bob-agent/hw"});
+
+    // Replayed by bob: the position names alice's row, outside his scope, yet he gets only his own
+    // rows past that position and never alice's.
+    auto b = r.query(bob, json{{"limit", 10}, {"cursor", gary_cursor}}.dump());
+    REQUIRE(b.status == 200);
+    CHECK(keys_of(b.j) == kBobOrder);
+    CHECK(has_none_of(b.body, kForeign));
+
+    // Replayed by erin (an engaged, empty scope): deny-all stays deny-all, not a 403, not the fleet.
+    auto e = r.query(erin, json{{"limit", 10}, {"cursor", gary_cursor}}.dump());
+    REQUIRE(e.status == 200);
+    CHECK(e.j.at("data").empty());
+    CHECK(e.j.at("next_cursor").is_null());
 }
 
 // Kills: the empty-set short circuit flipped to nullopt, and the scope replaced by nullopt on

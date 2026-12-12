@@ -420,7 +420,6 @@ InventoryStore::query(const InventoryQuery& q, const InventoryAgentScope& scope,
     int limit = q.limit > 0 ? q.limit : 100;
     if (limit > kQueryRowCap)
         limit = kQueryRowCap;
-    const int offset = q.offset > 0 ? q.offset : 0;
 
     std::vector<std::string> params;
     int p = 0;
@@ -446,21 +445,35 @@ InventoryStore::query(const InventoryQuery& q, const InventoryAgentScope& scope,
         where += " AND collected_at <= $" + std::to_string(++p) + "::bigint";
         params.push_back(std::to_string(*q.until));
     }
+    if (q.after) {
+        // Keyset position over the total order `collected_at DESC, agent_id, plugin`: a row is
+        // strictly after the key when it is older, or the same instant and a greater (agent_id,
+        // plugin). The row comparison and the ORDER BY both use the columns' own collation, so
+        // they agree; collected_at/agent_id/plugin are NOT NULL, so no NULL ever reaches either.
+        // Every value is a bind parameter, never spliced into the statement text.
+        const int c = ++p;
+        const int a = ++p;
+        const int pl = ++p;
+        where += " AND (collected_at < $" + std::to_string(c) + "::bigint OR (collected_at = $" +
+                 std::to_string(c) + "::bigint AND (agent_id, plugin) > ($" + std::to_string(a) +
+                 "::text, $" + std::to_string(pl) + "::text)))";
+        params.push_back(std::to_string(q.after->collected_at));
+        params.push_back(q.after->agent_id);
+        params.push_back(q.after->plugin);
+    }
     // Two separate statements (not one chained `++p` expression): the
     // relative evaluation order of multiple `++p` calls combined via
     // `operator+` on the same line is unspecified/unsequenced between
     // sibling subexpressions — a latent correctness bug the compiler now
     // flags (-Wunsequenced), fixed while touching this code.
     const int limit_param = ++p;
-    const int offset_param = ++p;
     const int byte_cap_param = ++p;
     std::string sql =
         "WITH raw_keys AS ("
         " SELECT agent_id, plugin, collected_at, octet_length(data_json)::bigint AS data_bytes"
         " FROM inventory_store.inventory_data" +
         where + " ORDER BY collected_at DESC, agent_id, plugin LIMIT $" +
-        std::to_string(limit_param) + "::bigint OFFSET $" + std::to_string(offset_param) +
-        "::bigint), candidate_keys AS ("
+        std::to_string(limit_param) + "::bigint), candidate_keys AS ("
         " SELECT agent_id, plugin, collected_at,"
         " SUM(data_bytes + octet_length(agent_id) + octet_length(plugin) + 8)"
         " OVER (ORDER BY collected_at DESC, agent_id, plugin) AS cumulative_bytes"
@@ -469,15 +482,21 @@ InventoryStore::query(const InventoryQuery& q, const InventoryAgentScope& scope,
         std::to_string(byte_cap_param) +
         "::bigint), meta AS ("
         " SELECT COUNT(*)::bigint AS candidate_count,"
-        " (SELECT COUNT(*)::bigint FROM bounded_keys) AS bounded_count FROM candidate_keys)"
+        " (SELECT COUNT(*)::bigint FROM bounded_keys) AS bounded_count,"
+        " (SELECT agent_id FROM candidate_keys ORDER BY collected_at DESC, agent_id, plugin"
+        " LIMIT 1) AS first_agent,"
+        " (SELECT plugin FROM candidate_keys ORDER BY collected_at DESC, agent_id, plugin"
+        " LIMIT 1) AS first_plugin,"
+        " (SELECT collected_at FROM candidate_keys ORDER BY collected_at DESC, agent_id, plugin"
+        " LIMIT 1) AS first_collected FROM candidate_keys)"
         " SELECT d.agent_id, d.plugin, d.data_json, d.collected_at,"
-        " meta.candidate_count, meta.bounded_count"
+        " meta.candidate_count, meta.bounded_count,"
+        " meta.first_agent, meta.first_plugin, meta.first_collected"
         " FROM meta LEFT JOIN bounded_keys k ON TRUE"
         " LEFT JOIN inventory_store.inventory_data d"
         " ON d.agent_id = k.agent_id AND d.plugin = k.plugin"
         " ORDER BY d.collected_at DESC, d.agent_id, d.plugin";
     params.push_back(std::to_string(limit));
-    params.push_back(std::to_string(offset));
     params.push_back(std::to_string(kQueryByteCap));
 
     pg::PgResult res = pg::exec_params(lease.get(), sql.c_str(), params);
@@ -518,6 +537,15 @@ InventoryStore::query(const InventoryQuery& q, const InventoryAgentScope& scope,
         page->byte_capped = byte_truncated;
         page->candidate_rows = candidate_count;
         page->returned_rows = static_cast<std::int64_t>(out.size());
+        // Rows were selected but the first alone is over the byte budget: name it, so the caller
+        // can step past it (the empty page still advances).
+        if (out.empty() && byte_truncated && candidate_count > 0 && n > 0 &&
+            !PQgetisnull(res.get(), 0, 6) && !PQgetisnull(res.get(), 0, 7) &&
+            !PQgetisnull(res.get(), 0, 8)) {
+            page->first_candidate = InventoryRowKey{result_i64(res, 0, 8),
+                                                    PQgetvalue(res.get(), 0, 6),
+                                                    PQgetvalue(res.get(), 0, 7)};
+        }
     }
     if (row_truncated || byte_truncated) {
         if (truncated)

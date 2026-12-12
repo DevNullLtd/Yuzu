@@ -5,7 +5,7 @@
 // The routes read through the shared model (`inventory_model.hpp`) behind the fleet-read gate; the
 // harness gate here admits unrestricted. The real gate and the real scope are exercised in
 // test_rest_inventory_real_gate_authz.cpp; this file proves request parsing, the
-// response projection (`offset`, `next_offset`, truthful `pagination`, poison exclusion) and the
+// response projection (keyset `cursor` / `next_cursor`, truthful `pagination`, poison exclusion) and the
 // store-degrade mapping, driven in-process through TestRouteSink (no socket).
 
 #include "rest_api_v1.hpp"
@@ -236,11 +236,11 @@ TEST_CASE("REST inventory query: a wrong-typed or out-of-range argument is a 400
              Bad{R"({"limit":"5"})", "limit must be a JSON integer"},
              Bad{R"({"limit":5.5})", "limit must be a JSON integer"},
              Bad{R"({"limit":null})", "limit must be a JSON integer"},
-             Bad{R"({"offset":-1})", "offset must be between 0 and 100000"},
-             Bad{R"({"offset":100001})", "offset must be between 0 and 100000"},
-             Bad{R"({"offset":"1"})", "offset must be a JSON integer"},
-             Bad{R"({"offset":1.5})", "offset must be a JSON integer"},
-             Bad{R"({"offset":null})", "offset must be a JSON integer"},
+             Bad{R"({"cursor":5})", "cursor must be a string"},
+             Bad{R"({"cursor":null})", "cursor must be a string"},
+             Bad{R"({"cursor":["i1"]})", "cursor must be a string"},
+             Bad{R"({"cursor":""})", "cursor is not valid; restart from the first page"},
+             Bad{R"({"cursor":"not-a-cursor"})", "cursor is not valid; restart from the first page"},
          }) {
         INFO(bad.body);
         auto j = h.query(bad.body, status);
@@ -258,7 +258,7 @@ TEST_CASE("REST inventory query: a wrong-typed or out-of-range argument is a 400
     }
 }
 
-TEST_CASE("REST inventory query: limit clamps above 1000 and offset accepts its bounds",
+TEST_CASE("REST inventory query: limit clamps above 1000, and there is no offset",
           "[rest][inventory_reads][pg]") {
     REQUIRE_PG_RIG(rig);
     rig.store->upsert("agent-a", "src_a", R"({"n":1})", 100);
@@ -271,21 +271,20 @@ TEST_CASE("REST inventory query: limit clamps above 1000 and offset accepts its 
     CHECK(j.at("pagination").at("page_size") == 1000); // clamped, not refused
     CHECK(keys(j) == Keys{"agent-b/src_a", "agent-a/src_a"});
 
-    j = h.query(R"({"offset":0})", status);
+    // The integer offset is gone: it reads as an unknown key, the response has no offset field
+    // and no `next_offset`, and the first page is served.
+    j = h.query(R"({"offset":1})", status);
     REQUIRE(status == 200);
-    CHECK(j.at("offset") == 0);
-
-    j = h.query(R"({"offset":100000})", status);
-    REQUIRE(status == 200);
-    CHECK(j.at("offset") == 100000);
-    CHECK(keys(j).empty());
-    CHECK(j.at("next_offset").is_null());
+    CHECK(keys(j) == Keys{"agent-b/src_a", "agent-a/src_a"});
+    CHECK_FALSE(j.contains("offset"));
+    CHECK_FALSE(j.contains("next_offset"));
+    CHECK(j.at("next_cursor").is_null());
 }
 
 // -- POST /api/v1/inventory/query: response shape and paging --------------------------------------
 
-TEST_CASE("REST inventory query: the default response reports offset, limit, next_offset and "
-          "the exclusion counters",
+TEST_CASE("REST inventory query: the default response reports limit, next_cursor and the "
+          "exclusion counters",
           "[rest][inventory_reads][pg]") {
     REQUIRE_PG_RIG(rig);
     rig.store->upsert("agent-a", "src_a", R"({"n":1})", 300);
@@ -299,18 +298,18 @@ TEST_CASE("REST inventory query: the default response reports offset, limit, nex
     CHECK(keys(j) == Keys{"agent-a/src_a", "agent-b/src_a", "agent-c/src_a"});
     // Exact record shape, `data` a JSON value (not a string).
     CHECK(j.at("data").at(0) == json::parse(R"({"agent_id":"agent-a","plugin":"src_a","data":{"n":1},"collected_at":300})"));
-    // `pagination` describes THIS page: it was hard-coded to start 0 / page_size 50 before.
-    CHECK(j.at("pagination") == json::parse(R"({"total":3,"start":0,"page_size":100})"));
-    CHECK(j.at("offset") == 0);
-    CHECK(j.at("next_offset").is_null()); // 3 of a possible 100: nothing follows
+    // `pagination` describes THIS page; a keyset page has no row index, so there is no `start`.
+    CHECK(j.at("pagination") == json::parse(R"({"total":3,"page_size":100})"));
+    CHECK_FALSE(j.contains("offset"));
+    CHECK(j.at("next_cursor").is_null()); // 3 of a possible 100: nothing follows
     CHECK(j.at("results_excluded_by_poison") == 0);
     CHECK_FALSE(j.contains("results_excluded_by_size")); // present only when nonzero
     CHECK(j.at("result_truncated_by_cap") == false);
     CHECK(j.at("meta") == json::parse(R"({"api_version":"v1"})"));
 }
 
-TEST_CASE("REST inventory query: offset pages through the records and next_offset leads the "
-          "client, including a page that is exactly full",
+TEST_CASE("REST inventory query: next_cursor pages through the records, including a page that "
+          "is exactly full",
           "[rest][inventory_reads][pg]") {
     REQUIRE_PG_RIG(rig);
     // Newest first: a5 (500) ... a1 (100).
@@ -319,61 +318,136 @@ TEST_CASE("REST inventory query: offset pages through the records and next_offse
                           i * 100);
     ReadsHarness h{&*rig.store};
     int status = 0;
+    // The request body for a page: the same filters on every page, plus the previous cursor.
+    const auto page = [&](int limit, const json& cursor = nullptr) {
+        json body{{"plugin", "src_p"}, {"limit", limit}};
+        if (!cursor.is_null())
+            body["cursor"] = cursor;
+        return h.query(body.dump(), status);
+    };
 
     SECTION("five records at limit two: pages of 2, 2, 1") {
-        auto p1 = h.query(R"({"plugin":"src_p","limit":2})", status);
+        auto p1 = page(2);
         REQUIRE(status == 200);
         CHECK(keys(p1) == Keys{"agent-a5/src_p", "agent-a4/src_p"});
-        CHECK(p1.at("pagination") == json::parse(R"({"total":2,"start":0,"page_size":2})"));
-        CHECK(p1.at("offset") == 0);
-        CHECK(p1.at("next_offset") == 2);
+        CHECK(p1.at("pagination") == json::parse(R"({"total":2,"page_size":2})"));
+        REQUIRE(p1.at("next_cursor").is_string());
 
-        auto p2 = h.query(R"({"plugin":"src_p","limit":2,"offset":2})", status);
+        auto p2 = page(2, p1.at("next_cursor"));
         REQUIRE(status == 200);
         CHECK(keys(p2) == Keys{"agent-a3/src_p", "agent-a2/src_p"});
-        CHECK(p2.at("pagination") == json::parse(R"({"total":2,"start":2,"page_size":2})"));
-        CHECK(p2.at("offset") == 2);
-        CHECK(p2.at("next_offset") == 4);
+        CHECK(p2.at("pagination") == json::parse(R"({"total":2,"page_size":2})"));
+        REQUIRE(p2.at("next_cursor").is_string());
+        CHECK(p2.at("next_cursor") != p1.at("next_cursor"));
 
-        auto p3 = h.query(R"({"plugin":"src_p","limit":2,"offset":4})", status);
+        auto p3 = page(2, p2.at("next_cursor"));
         REQUIRE(status == 200);
         CHECK(keys(p3) == Keys{"agent-a1/src_p"});
-        CHECK(p3.at("pagination") == json::parse(R"({"total":1,"start":4,"page_size":2})"));
-        CHECK(p3.at("next_offset").is_null()); // short page: the end
+        CHECK(p3.at("pagination") == json::parse(R"({"total":1,"page_size":2})"));
+        CHECK(p3.at("next_cursor").is_null()); // short page: the end
     }
-    SECTION("page N is exactly full: next_offset still advances, the following page is empty") {
-        // Four of the five: limit 2 over offset 3 ends exactly at the data's end.
-        auto full = h.query(R"({"plugin":"src_p","limit":2,"offset":3})", status);
+    SECTION("page N is exactly full: the cursor still leads on, the following page is empty") {
+        auto p1 = page(4);
         REQUIRE(status == 200);
-        CHECK(keys(full) == Keys{"agent-a2/src_p", "agent-a1/src_p"});
-        CHECK(full.at("next_offset") == 5);
-        auto past = h.query(R"({"plugin":"src_p","limit":2,"offset":5})", status);
+        CHECK(keys(p1) == Keys{"agent-a5/src_p", "agent-a4/src_p", "agent-a3/src_p", "agent-a2/src_p"});
+        auto p2 = page(1, p1.at("next_cursor"));
+        REQUIRE(status == 200);
+        CHECK(keys(p2) == Keys{"agent-a1/src_p"});
+        // Exactly full (limit 1, one row left): a cursor is issued, and it ends in an empty page.
+        REQUIRE(p2.at("next_cursor").is_string());
+        auto past = page(1, p2.at("next_cursor"));
         REQUIRE(status == 200);
         CHECK(keys(past).empty());
-        CHECK(past.at("pagination") == json::parse(R"({"total":0,"start":5,"page_size":2})"));
-        CHECK(past.at("next_offset").is_null());
+        CHECK(past.at("pagination") == json::parse(R"({"total":0,"page_size":1})"));
+        CHECK(past.at("next_cursor").is_null());
     }
     SECTION("concatenated pages equal the one-shot read") {
         std::vector<std::string> paged;
-        int offset = 0;
+        json cursor = nullptr;
         for (int guard = 0; guard < 10; ++guard) {
-            auto pg = h.query(R"({"plugin":"src_p","limit":2,"offset":)" + std::to_string(offset) + "}",
-                              status);
+            auto pg = page(2, cursor);
             REQUIRE(status == 200);
             for (auto& k : keys(pg))
                 paged.push_back(k);
-            if (pg.at("next_offset").is_null())
+            if (pg.at("next_cursor").is_null())
                 break;
-            offset = pg.at("next_offset").get<int>();
+            cursor = pg.at("next_cursor");
         }
         auto all = h.query(R"({"plugin":"src_p"})", status);
         REQUIRE(status == 200);
         CHECK(paged == keys(all));
         CHECK(paged.size() == 5);
     }
+    SECTION("a cursor presented with different filters, and a tampered one, are a 400") {
+        auto p1 = page(2);
+        REQUIRE(status == 200);
+        const auto cursor = p1.at("next_cursor").get<std::string>();
+        for (const json& body : {json{{"plugin", "other"}, {"cursor", cursor}},
+                                 json{{"plugin", "src_p"}, {"agent_id", "agent-a1"}, {"cursor", cursor}},
+                                 json{{"plugin", "src_p"}, {"since", 1}, {"cursor", cursor}},
+                                 json{{"cursor", cursor}}}) {
+            INFO(body.dump());
+            auto j = h.query(body.dump(), status);
+            CHECK(status == 400);
+            CHECK(j.at("error").at("message").get<std::string>().find("does not match this query") !=
+                  std::string::npos);
+            CHECK_FALSE(j.contains("data"));
+        }
+        // A cursor with its last character changed, one cut short and one grown past the bound.
+        std::string flipped = cursor;
+        flipped.back() = flipped.back() == 'A' ? 'B' : 'A';
+        for (const std::string& bad :
+             {flipped, cursor.substr(0, cursor.size() - 3), cursor + "AAAA", std::string("i1:x:y"),
+              std::string(3000, 'A')}) {
+            INFO(bad.substr(0, 40));
+            auto j = h.query(json{{"plugin", "src_p"}, {"cursor", bad}}.dump(), status);
+            CHECK(status == 400);
+            CHECK_FALSE(j.contains("data"));
+        }
+    }
+    SECTION("limit may change between pages, the filters may not") {
+        auto p1 = page(2);
+        REQUIRE(status == 200);
+        auto p2 = page(1, p1.at("next_cursor"));
+        REQUIRE(status == 200);
+        CHECK(keys(p2) == Keys{"agent-a3/src_p"});
+    }
 }
 
-TEST_CASE("REST inventory query: a byte-capped page reports the next_offset it actually reached",
+TEST_CASE("REST inventory query: a walk is whole despite a row deleted and a row re-reported "
+          "mid-walk",
+          "[rest][inventory_reads][pg]") {
+    REQUIRE_PG_RIG(rig);
+    for (int i = 1; i <= 6; ++i)
+        rig.store->upsert("agent-a" + std::to_string(i), "src_w", "{}", i * 100);
+    ReadsHarness h{&*rig.store};
+    int status = 0;
+    std::vector<std::string> walked;
+    json cursor = nullptr;
+    for (int guard = 0; guard < 10; ++guard) {
+        json body{{"plugin", "src_w"}, {"limit", 2}};
+        if (!cursor.is_null())
+            body["cursor"] = cursor;
+        auto pg = h.query(body.dump(), status);
+        REQUIRE(status == 200);
+        for (auto& k : keys(pg))
+            walked.push_back(k);
+        if (guard == 0) {
+            // After page 1 (a6, a5): delete a4 (just ahead), re-report a2 (it jumps to the head).
+            REQUIRE(rig.store->delete_agent("agent-a4"));
+            rig.store->upsert("agent-a2", "src_w", R"({"v":2})", 10'000);
+        }
+        if (pg.at("next_cursor").is_null())
+            break;
+        cursor = pg.at("next_cursor");
+    }
+    // a4 is gone, a2 moved ahead of the position and is not revisited: nothing repeats, and every
+    // untouched row (a3, a1) is met.
+    CHECK(walked == std::vector<std::string>{"agent-a6/src_w", "agent-a5/src_w", "agent-a3/src_w",
+                                             "agent-a1/src_w"});
+}
+
+TEST_CASE("REST inventory query: a byte-capped page reports the cursor it actually reached",
           "[rest][inventory_reads][pg]") {
     REQUIRE_PG_RIG(rig);
     // Three 3.5 MB rows: two fit the 8 MiB response budget, the third does not.
@@ -387,14 +461,15 @@ TEST_CASE("REST inventory query: a byte-capped page reports the next_offset it a
     REQUIRE(status == 200);
     CHECK(keys(p1) == Keys{"agent-1/big_src", "agent-2/big_src"});
     CHECK(p1.at("result_truncated_by_cap") == true);
-    // limit + offset would say 10: the page stopped at 2, so the client continues at 2.
-    CHECK(p1.at("next_offset") == 2);
-    CHECK(p1.at("pagination") == json::parse(R"({"total":2,"start":0,"page_size":10})"));
+    // The page stopped at 2 of the 3 selected: the cursor names the second row, not the third.
+    REQUIRE(p1.at("next_cursor").is_string());
+    CHECK(p1.at("pagination") == json::parse(R"({"total":2,"page_size":10})"));
 
-    auto p2 = h.query(R"({"plugin":"big_src","limit":10,"offset":2})", status);
+    auto p2 = h.query(json{{"plugin", "big_src"}, {"limit", 10}, {"cursor", p1.at("next_cursor")}}.dump(),
+                      status);
     REQUIRE(status == 200);
     CHECK(keys(p2) == Keys{"agent-3/big_src"});
-    CHECK(p2.at("next_offset").is_null());
+    CHECK(p2.at("next_cursor").is_null());
 }
 
 TEST_CASE("REST inventory query: a single record over the size cap is counted and stepped past",
@@ -410,13 +485,16 @@ TEST_CASE("REST inventory query: a single record over the size cap is counted an
     CHECK(keys(p1).empty());
     CHECK(p1.at("result_truncated_by_cap") == true);
     CHECK(p1.at("results_excluded_by_size") == 1);
-    CHECK(p1.at("next_offset") == 1); // progress, not the same offset again
+    // An EMPTY page still carries a cursor, naming the row it stepped past: progress, never a
+    // cursor that returns the same empty page again.
+    REQUIRE(p1.at("next_cursor").is_string());
 
-    auto p2 = h.query(R"({"plugin":"big_src","limit":10,"offset":1})", status);
+    auto p2 = h.query(json{{"plugin", "big_src"}, {"limit", 10}, {"cursor", p1.at("next_cursor")}}.dump(),
+                      status);
     REQUIRE(status == 200);
     CHECK(keys(p2) == Keys{"agent-small/big_src"});
     CHECK_FALSE(p2.contains("results_excluded_by_size"));
-    CHECK(p2.at("next_offset").is_null());
+    CHECK(p2.at("next_cursor").is_null());
 }
 
 TEST_CASE("REST inventory query: poisoned records are excluded and counted, and the page they "
@@ -436,23 +514,45 @@ TEST_CASE("REST inventory query: poisoned records are excluded and counted, and 
         CHECK(j.at("results_excluded_by_poison") == 1);
         CHECK(j.at("pagination").at("total") == 2);
         CHECK(j.dump().find("[[[[") == std::string::npos);
-        CHECK(j.at("next_offset").is_null());
+        CHECK(j.at("next_cursor").is_null());
     }
     SECTION("a full page shortened by a poisoned row continues past it") {
         // limit 2 selects agent-p and agent-a; agent-p is excluded, so the page holds one record
-        // but the store consumed two positions: the next page starts at 2, not 1.
+        // but the store consumed two positions: the cursor names agent-a, so the next page starts
+        // at agent-b.
         auto p1 = h.query(R"({"plugin":"src_x","limit":2})", status);
         REQUIRE(status == 200);
         CHECK(keys(p1) == Keys{"agent-a/src_x"});
         CHECK(p1.at("results_excluded_by_poison") == 1);
-        CHECK(p1.at("pagination") == json::parse(R"({"total":1,"start":0,"page_size":2})"));
-        CHECK(p1.at("next_offset") == 2);
+        CHECK(p1.at("pagination") == json::parse(R"({"total":1,"page_size":2})"));
+        REQUIRE(p1.at("next_cursor").is_string());
 
-        auto p2 = h.query(R"({"plugin":"src_x","limit":2,"offset":2})", status);
+        auto p2 = h.query(json{{"plugin", "src_x"}, {"limit", 2}, {"cursor", p1.at("next_cursor")}}.dump(),
+                          status);
         REQUIRE(status == 200);
         CHECK(keys(p2) == Keys{"agent-b/src_x"});
         CHECK(p2.at("results_excluded_by_poison") == 0);
-        CHECK(p2.at("next_offset").is_null());
+        CHECK(p2.at("next_cursor").is_null());
+    }
+    SECTION("a page of ONLY poisoned rows is empty yet carries a cursor, and the walk ends") {
+        // limit 1 selects agent-p alone: the page is empty, the cursor names agent-p, and the
+        // client must keep going rather than stop on an empty page.
+        auto p1 = h.query(R"({"plugin":"src_x","limit":1})", status);
+        REQUIRE(status == 200);
+        CHECK(keys(p1).empty());
+        CHECK(p1.at("results_excluded_by_poison") == 1);
+        REQUIRE(p1.at("next_cursor").is_string());
+        std::vector<std::string> walked;
+        json cursor = p1.at("next_cursor");
+        for (int guard = 0; guard < 10 && !cursor.is_null(); ++guard) {
+            auto pg = h.query(json{{"plugin", "src_x"}, {"limit", 1}, {"cursor", cursor}}.dump(), status);
+            REQUIRE(status == 200);
+            for (auto& k : keys(pg))
+                walked.push_back(k);
+            cursor = pg.at("next_cursor");
+        }
+        CHECK(walked == Keys{"agent-a/src_x", "agent-b/src_x"});
+        CHECK(cursor.is_null());
     }
 }
 

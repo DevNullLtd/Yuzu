@@ -1,6 +1,8 @@
 #include "inventory_model.hpp"
 
-#include "mcp_jsonrpc.hpp" // mcp::json_exceeds_depth / kMcpMaxJsonDepth: the shared depth guard
+#include "list_keyset.hpp"       // keyset::b64url_encode / b64url_decode / kCursorMaxBytes
+#include "mcp_jsonrpc.hpp"      // mcp::json_exceeds_depth / kMcpMaxJsonDepth: the shared depth guard
+#include "model_param_helpers.hpp" // length_prefixed / fnv1a_hex16 / valid_text (cursor codec)
 #include "query_int_parse.hpp"
 
 #include <yuzu/server/auth.hpp> // auth::agent_id_is_audit_safe / is_audit_safe_bytes
@@ -9,6 +11,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <format>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -31,16 +34,26 @@ using ordered_json = nlohmann::ordered_json;
     return std::nullopt;
 }
 
-[[nodiscard]] std::optional<ParseError> read_page_window(const nlohmann::json& obj, int max_limit,
-                                                         int& limit, int& offset) {
+[[nodiscard]] std::optional<ParseError> read_page_limit(const nlohmann::json& obj, int max_limit,
+                                                        int& limit) {
     if (const auto err = read_json_page_limit(obj, "limit", kDefaultLimit, max_limit, limit))
         return ParseError{"limit", *err};
-    const auto wide = read_json_int_strict(obj, "offset", 0);
-    if (!wide)
-        return ParseError{"offset", "offset must be a JSON integer"};
-    if (*wide < 0 || *wide > kMaxOffset)
-        return ParseError{"offset", "offset must be between 0 and " + std::to_string(kMaxOffset)};
-    offset = static_cast<int>(*wide);
+    return std::nullopt;
+}
+
+// The optional `cursor`: absent is the first page, present must be a string this server issued for
+// the SAME filters (`fp`). The ids inside it were validated by `decode_cursor`.
+[[nodiscard]] std::optional<ParseError> read_cursor(const nlohmann::json& obj, std::string_view fp,
+                                                    std::optional<InventoryRowKey>& after) {
+    if (!obj.contains("cursor"))
+        return std::nullopt;
+    const auto& v = obj["cursor"];
+    if (!v.is_string())
+        return ParseError{"cursor", "cursor must be a string"};
+    const auto key = decode_cursor(v.get_ref<const std::string&>(), fp);
+    if (!key)
+        return ParseError{"cursor", std::string(cursor_error_message(key.error()))};
+    after = *key;
     return std::nullopt;
 }
 
@@ -149,6 +162,86 @@ void append_record(std::string& out, const InventoryRecord& r, const DataPlan& p
 
 } // namespace
 
+// ── Cursor ───────────────────────────────────────────────────────────────────
+
+namespace {
+constexpr std::string_view kCursorPrefix = "i1";
+} // namespace
+
+std::string cursor_fingerprint(const std::string& agent_id, const std::string& plugin,
+                               const std::optional<std::int64_t>& since,
+                               const std::optional<std::int64_t>& until) {
+    // `since`/`until` are presence-tracked (0 is a value, not "unset"), and joined behind a
+    // separator byte no id can carry (ids below 0x20 are refused), so no filter can spell another.
+    std::string bound = model_detail::length_prefixed({&agent_id, &plugin});
+    bound += since ? std::format("\x1es={}", *since) : std::string("\x1es-");
+    bound += until ? std::format("\x1eu={}", *until) : std::string("\x1eu-");
+    return model_detail::fnv1a_hex16(bound);
+}
+
+std::optional<std::string> encode_cursor(const InventoryRowKey& key, std::string_view fp) {
+    // Refuse to mint a token `decode_cursor` would refuse: a walk must never end on a 400 for a
+    // cursor this server issued itself.
+    if (key.collected_at < 0 || key.agent_id.empty() || key.plugin.empty() ||
+        validate_request_ids(key.agent_id, key.plugin) || !model_detail::valid_text(key.agent_id) ||
+        !model_detail::valid_text(key.plugin))
+        return std::nullopt;
+    const std::string at = std::to_string(key.collected_at);
+    std::string out(kCursorPrefix);
+    out += ':';
+    out += fp;
+    out += ':';
+    out += keyset::b64url_encode(model_detail::length_prefixed({&at, &key.agent_id, &key.plugin}));
+    if (out.size() > kMaxCursorChars)
+        return std::nullopt;
+    return out;
+}
+
+std::expected<InventoryRowKey, CursorError> decode_cursor(std::string_view token,
+                                                          std::string_view fp) {
+    // Bound the work on hostile input before looking at it.
+    if (token.empty() || token.size() > kMaxCursorChars)
+        return std::unexpected(CursorError::kMalformed);
+    const auto parts = model_detail::split(token, ':');
+    if (parts.size() != 3 || parts[0] != kCursorPrefix || !model_detail::is_lower_hex16(parts[1]))
+        return std::unexpected(CursorError::kMalformed);
+    const auto payload = keyset::b64url_decode(parts[2]);
+    if (!payload)
+        return std::unexpected(CursorError::kMalformed);
+    const auto fields = model_detail::read_length_prefixed(*payload, 3);
+    if (!fields)
+        return std::unexpected(CursorError::kMalformed);
+    const auto at = model_detail::parse_nonneg((*fields)[0]);
+    if (!at)
+        return std::unexpected(CursorError::kMalformed);
+    InventoryRowKey key{*at, std::string((*fields)[1]), std::string((*fields)[2])};
+    // The ids meet the same floor as request inputs, and are bindable text (strict UTF-8, no NUL):
+    // an unbindable value would otherwise surface as a store error and a retryable 503.
+    if (key.agent_id.empty() || key.plugin.empty() ||
+        validate_request_ids(key.agent_id, key.plugin) || !model_detail::valid_text(key.agent_id) ||
+        !model_detail::valid_text(key.plugin))
+        return std::unexpected(CursorError::kMalformed);
+    // One spelling per position: a token that does not re-encode to itself (non-canonical
+    // base64url tail bits, a leading-zero number) is malformed.
+    const auto again = encode_cursor(key, parts[1]);
+    if (!again || *again != token)
+        return std::unexpected(CursorError::kMalformed);
+    if (parts[1] != fp)
+        return std::unexpected(CursorError::kFilterMismatch);
+    return key;
+}
+
+std::string_view cursor_error_message(CursorError e) noexcept {
+    switch (e) {
+    case CursorError::kMalformed:
+        return "cursor is not valid; restart from the first page";
+    case CursorError::kFilterMismatch:
+        return "cursor does not match this query: agent_id, plugin, since and until must be the "
+               "same as on the request that issued it";
+    }
+    return "cursor is not valid; restart from the first page";
+}
+
 std::optional<ParseError> validate_request_ids(const std::string& agent_id,
                                                const std::string& plugin) {
     if (!auth::agent_id_is_audit_safe(agent_id))
@@ -173,7 +266,10 @@ std::expected<QueryArgs, ParseError> parse_query_args(const nlohmann::json& obj)
     }
     if (auto e = validate_request_ids(a.agent_id, a.plugin))
         return std::unexpected(std::move(*e));
-    if (auto e = read_page_window(obj, kMaxQueryLimit, a.limit, a.offset))
+    if (auto e = read_page_limit(obj, kMaxQueryLimit, a.limit))
+        return std::unexpected(std::move(*e));
+    a.cursor_fp = cursor_fingerprint(a.agent_id, a.plugin, a.since, a.until);
+    if (auto e = read_cursor(obj, a.cursor_fp, a.after))
         return std::unexpected(std::move(*e));
     return a;
 }
@@ -190,7 +286,10 @@ std::expected<GetArgs, ParseError> parse_get_args(const nlohmann::json& obj) {
         return std::unexpected(std::move(*e));
     if (auto e = validate_request_ids(a.agent_id, a.plugin))
         return std::unexpected(std::move(*e));
-    if (auto e = read_page_window(obj, kMaxGetAgentLimit, a.limit, a.offset))
+    if (auto e = read_page_limit(obj, kMaxGetAgentLimit, a.limit))
+        return std::unexpected(std::move(*e));
+    a.cursor_fp = cursor_fingerprint(a.agent_id, a.plugin, std::nullopt, std::nullopt);
+    if (auto e = read_cursor(obj, a.cursor_fp, a.after))
         return std::unexpected(std::move(*e));
     return a;
 }
@@ -210,7 +309,7 @@ InventoryAgentScope effective_agent_set(const authz::VisibleSet& visible,
 }
 
 Page project_page(const std::vector<InventoryRecord>& rows, const InventoryPageInfo& info,
-                  int offset) {
+                  std::string_view fp) {
     Page page;
     page.records_json = "[";
     for (const auto& r : rows) {
@@ -229,18 +328,43 @@ Page project_page(const std::vector<InventoryRecord>& rows, const InventoryPageI
     if (!page.truncated)
         return page;
 
-    // The store consumed `returned_rows` positions of the ordered permitted rows, poisoned or not.
-    std::int64_t advance = info.returned_rows;
-    if (advance == 0 && info.byte_capped && info.candidate_rows > 0) {
+    // The store passed every row it returned, poisoned or not: resume after the last of them.
+    std::optional<InventoryRowKey> resume;
+    if (!rows.empty()) {
+        const auto& last = rows.back();
+        resume = InventoryRowKey{last.collected_at, last.agent_id, last.plugin};
+    } else if (info.byte_capped && info.candidate_rows > 0 && info.first_candidate) {
         // The page's first row alone is over the byte budget: it can never be returned, so step
-        // past it rather than hand the client an offset that makes no progress.
-        advance = 1;
+        // past it rather than hand the client a cursor that makes no progress.
+        resume = info.first_candidate;
         page.excluded_by_size = 1;
     }
-    const std::int64_t next = static_cast<std::int64_t>(offset) + advance;
-    if (advance > 0 && next <= kMaxOffset)
-        page.next_offset = next;
+    if (resume)
+        page.next_cursor = encode_cursor(*resume, fp);
     return page;
+}
+
+CapReason classify_cap(const InventoryPageInfo& info, int row_cap) noexcept {
+    // The byte budget cut a row from among the first `row_cap`: fewer rows came back than the
+    // read would otherwise have served.
+    const std::int64_t wanted = std::min<std::int64_t>(info.candidate_rows, row_cap);
+    if (info.byte_capped && info.returned_rows < wanted)
+        return CapReason::kByteCap;
+    if (info.candidate_rows > row_cap)
+        return CapReason::kRowCap;
+    return CapReason::kNone;
+}
+
+std::string_view cap_reason_text(CapReason r) noexcept {
+    switch (r) {
+    case CapReason::kRowCap:
+        return "row_cap";
+    case CapReason::kByteCap:
+        return "byte_cap";
+    case CapReason::kNone:
+        break;
+    }
+    return {};
 }
 
 std::optional<std::string> project_record(const InventoryRecord& row) {

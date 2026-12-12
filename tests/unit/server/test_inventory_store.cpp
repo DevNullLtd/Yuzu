@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -40,6 +41,7 @@ using yuzu::server::InventoryAgentScope;
 using yuzu::server::InventoryPageInfo;
 using yuzu::server::InventoryQuery;
 using yuzu::server::InventoryRecord;
+using yuzu::server::InventoryRowKey;
 using yuzu::server::InventoryStore;
 using yuzu::server::pg::PgPool;
 namespace pg = yuzu::server::pg;
@@ -124,6 +126,11 @@ std::vector<std::string> keys_of(const std::vector<InventoryRecord>& rows) {
     for (const auto& r : rows)
         out.push_back(r.agent_id + "/" + r.plugin);
     return out;
+}
+
+// The keyset position that names `r`.
+yuzu::server::InventoryRowKey key_of(const InventoryRecord& r) {
+    return yuzu::server::InventoryRowKey{r.collected_at, r.agent_id, r.plugin};
 }
 
 InventoryAgentScope scope_of(std::initializer_list<const char*> ids) {
@@ -1009,7 +1016,7 @@ TEST_CASE("InventoryStore scope: hostile ids round-trip as data and a very large
     }
 }
 
-TEST_CASE("InventoryStore scope: OFFSET paging applies after confinement and is deterministic",
+TEST_CASE("InventoryStore scope: keyset paging applies after confinement and is deterministic",
           "[pg][inventory][inventory_scope]") {
     INVENTORY_SHARED(store, pool);
 
@@ -1049,11 +1056,11 @@ TEST_CASE("InventoryStore scope: OFFSET paging applies after confinement and is 
     std::vector<std::string> concatenated;
     std::vector<std::size_t> page_sizes;
     std::vector<bool> row_limit_flags;
-    int offset = 0;
+    std::optional<InventoryRowKey> after;
     for (int guard = 0; guard < 5; ++guard) {
         InventoryQuery q;
         q.limit = 4;
-        q.offset = offset;
+        q.after = after;
         bool truncated = false;
         InventoryPageInfo page;
         auto rows = store.query(q, scope, &truncated, &page);
@@ -1063,22 +1070,26 @@ TEST_CASE("InventoryStore scope: OFFSET paging applies after confinement and is 
         CHECK(page.returned_rows == static_cast<std::int64_t>(rows->size()));
         CHECK(page.row_limit_reached == truncated);
         CHECK_FALSE(page.byte_capped);
+        CHECK_FALSE(page.first_candidate.has_value()); // set only for an all-dropped page
         for (const auto& k : keys_of(*rows))
             concatenated.push_back(k);
         if (rows->empty())
             break;
-        offset += static_cast<int>(page.returned_rows);
+        after = InventoryRowKey{rows->back().collected_at, rows->back().agent_id,
+                                rows->back().plugin};
     }
-    // Pages of 4, 4, 2 (then an empty one): confinement happens before LIMIT/OFFSET, so no page is
-    // short because foreign rows consumed its slots.
+    // Pages of 4, 4, 2 (then an empty one): confinement happens before the keyset position and
+    // LIMIT, so no page is short because foreign rows consumed its slots. Two rows tie on
+    // collected_at (vis-1 and vis-2 hardware_info) and the walk still meets each exactly once.
     CHECK(page_sizes == std::vector<std::size_t>{4, 4, 2, 0});
     CHECK(row_limit_flags == std::vector<bool>{true, true, false, false});
     CHECK(concatenated == expected_keys);
 
-    // The same query repeated returns the same page: the order is total.
+    // The same query repeated returns the same page: the order is total. The position is the
+    // fourth row's key (page 2 starts after it).
     InventoryQuery again;
     again.limit = 4;
-    again.offset = 4;
+    again.after = InventoryRowKey{expected[3].at, expected[3].agent, expected[3].plugin};
     auto first = store.query(again, scope);
     auto second = store.query(again, scope);
     REQUIRE(first.has_value());
@@ -1123,7 +1134,7 @@ TEST_CASE("InventoryStore scope: the byte cap is computed over permitted rows an
         CHECK(page.candidate_rows > 0);
         CHECK(page.returned_rows == 0);
     }
-    SECTION("a byte-capped page reports it, and OFFSET + returned_rows resumes after its last row") {
+    SECTION("a byte-capped page reports it, and the keyset position after its last row resumes") {
         const auto scope = scope_of({"vis-1", "vis-2", "vis-3", "vis-small"});
         bool truncated = false;
         InventoryPageInfo page;
@@ -1139,8 +1150,8 @@ TEST_CASE("InventoryStore scope: the byte cap is computed over permitted rows an
         CHECK(keys_of(*first) ==
               std::vector<std::string>{"vis-1/custom_large", "vis-2/custom_large"});
 
-        // The next page starts at offset + returned_rows (2), not at offset + limit.
-        q.offset = static_cast<int>(page.returned_rows);
+        // The next page starts after the last row RETURNED (vis-2), not after the last row selected.
+        q.after = key_of(first->back());
         InventoryPageInfo next;
         auto second = store.query(q, scope, &truncated, &next);
         REQUIRE(second.has_value());
@@ -1149,4 +1160,251 @@ TEST_CASE("InventoryStore scope: the byte cap is computed over permitted rows an
         CHECK_FALSE(next.byte_capped);
         CHECK_FALSE(truncated);
     }
+}
+
+namespace {
+// Walk the whole permitted set by keyset, `limit` rows at a time. `between_pages` runs after each
+// page, with the 0-based page number, so a test can change the data mid-walk.
+std::vector<std::string> walk_all(const InventoryStore& store, const InventoryQuery& base,
+                                  const InventoryAgentScope& scope, int limit,
+                                  const std::function<void(int)>& between_pages = {}) {
+    std::vector<std::string> seen;
+    std::optional<InventoryRowKey> after = base.after;
+    for (int page_no = 0; page_no < 200; ++page_no) {
+        InventoryQuery q = base;
+        q.limit = limit;
+        q.after = after;
+        InventoryPageInfo info;
+        auto rows = store.query(q, scope, nullptr, &info);
+        REQUIRE(rows.has_value());
+        for (const auto& k : keys_of(*rows))
+            seen.push_back(k);
+        if (rows->empty() && !info.first_candidate)
+            break;
+        after = rows->empty() ? info.first_candidate : std::optional(key_of(rows->back()));
+        if (between_pages)
+            between_pages(page_no);
+    }
+    return seen;
+}
+} // namespace
+
+TEST_CASE("InventoryStore keyset: rows tied on collected_at are met once each across pages of one",
+          "[pg][inventory][inventory_keyset]") {
+    INVENTORY_SHARED(store, pool);
+    // Five rows, three at the same instant: the (agent_id, plugin) tie-break is the only order.
+    store.upsert("b", "p", "{}", 100);
+    store.upsert("a", "q", "{}", 100);
+    store.upsert("a", "p", "{}", 100);
+    store.upsert("z", "p", "{}", 200);
+    store.upsert("y", "p", "{}", 50);
+    const std::vector<std::string> expected{"z/p", "a/p", "a/q", "b/p", "y/p"};
+    CHECK(walk_all(store, {}, std::nullopt, 1) == expected);
+    CHECK(walk_all(store, {}, std::nullopt, 2) == expected);
+    CHECK(walk_all(store, {}, std::nullopt, 5) == expected);
+}
+
+TEST_CASE("InventoryStore keyset: the position is exclusive and combines with every filter",
+          "[pg][inventory][inventory_keyset]") {
+    INVENTORY_SHARED(store, pool);
+    store.upsert("a", "p", "{}", 300);
+    store.upsert("b", "p", "{}", 200);
+    store.upsert("b", "q", "{}", 200);
+    store.upsert("c", "p", "{}", 100);
+
+    InventoryQuery q;
+    q.after = InventoryRowKey{200, "b", "p"};
+    auto rows = store.query(q, std::nullopt);
+    REQUIRE(rows.has_value());
+    CHECK(keys_of(*rows) == std::vector<std::string>{"b/q", "c/p"}); // strictly after b/p
+
+    q.plugin = "p";
+    rows = store.query(q, std::nullopt);
+    REQUIRE(rows.has_value());
+    CHECK(keys_of(*rows) == std::vector<std::string>{"c/p"});
+
+    q.plugin.clear();
+    q.until = 100;
+    rows = store.query(q, std::nullopt);
+    REQUIRE(rows.has_value());
+    CHECK(keys_of(*rows) == std::vector<std::string>{"c/p"});
+
+    q.until.reset();
+    q.since = 150;
+    rows = store.query(q, std::nullopt);
+    REQUIRE(rows.has_value());
+    CHECK(keys_of(*rows) == std::vector<std::string>{"b/q"});
+
+    // A position past the last row is an empty, complete page.
+    InventoryQuery end;
+    end.after = InventoryRowKey{100, "c", "p"};
+    InventoryPageInfo info;
+    bool truncated = true;
+    rows = store.query(end, std::nullopt, &truncated, &info);
+    REQUIRE(rows.has_value());
+    CHECK(rows->empty());
+    CHECK_FALSE(truncated);
+    // A position naming no stored row still orders correctly (it is a bound, not a lookup).
+    InventoryQuery ghost;
+    ghost.after = InventoryRowKey{250, "nobody", "nothing"};
+    rows = store.query(ghost, std::nullopt);
+    REQUIRE(rows.has_value());
+    CHECK(keys_of(*rows) == std::vector<std::string>{"b/p", "b/q", "c/p"});
+}
+
+TEST_CASE("InventoryStore keyset: hostile ids in the position are data, never SQL",
+          "[pg][inventory][inventory_keyset]") {
+    INVENTORY_SHARED(store, pool);
+    store.upsert("a", "p", "{}", 100);
+    store.upsert("b", "p", "{}", 100);
+    InventoryQuery q;
+    q.after = InventoryRowKey{100, "a'; DROP TABLE inventory_store.inventory_data; --", R"(p"\)"};
+    auto rows = store.query(q, std::nullopt);
+    REQUIRE(rows.has_value()); // not a degrade
+    // "a'..." sorts after "a" and before "b": only b/p follows it.
+    CHECK(keys_of(*rows) == std::vector<std::string>{"b/p"});
+    CHECK(store.query({}, std::nullopt)->size() == 2); // the table is intact
+}
+
+TEST_CASE("InventoryStore keyset: a row deleted mid-walk shifts no boundary; none is repeated",
+          "[pg][inventory][inventory_keyset]") {
+    INVENTORY_SHARED(store, pool);
+    for (int i = 0; i < 8; ++i)
+        store.upsert("agent-" + std::to_string(i), "p", "{}", 1000 - i);
+    // Pages of 2. After page 0 (agent-0, agent-1) delete agent-1 (the position row itself) and
+    // agent-3 (a row ahead): an OFFSET walk would skip agent-4's neighbour; keyset does not.
+    const auto seen = walk_all(store, {}, std::nullopt, 2, [&](int page_no) {
+        if (page_no == 0) {
+            REQUIRE(store.delete_agent("agent-1"));
+            REQUIRE(store.delete_agent("agent-3"));
+        }
+    });
+    CHECK(seen == std::vector<std::string>{"agent-0/p", "agent-1/p", "agent-2/p", "agent-4/p",
+                                           "agent-5/p", "agent-6/p", "agent-7/p"});
+}
+
+TEST_CASE("InventoryStore keyset: a row updated mid-walk moves to the head and is not revisited",
+          "[pg][inventory][inventory_keyset]") {
+    INVENTORY_SHARED(store, pool);
+    for (int i = 0; i < 6; ++i)
+        store.upsert("agent-" + std::to_string(i), "p", "{}", 1000 - i);
+    // After page 0 (agent-0, agent-1), re-report agent-4 (ahead of the position) and agent-0
+    // (behind it) with newer times. They jump to the head of the order, ahead of the position, so
+    // this walk does not see them again; every OTHER row is met exactly once, none repeated.
+    const std::int64_t now = test_now_secs();
+    const auto seen = walk_all(store, {}, std::nullopt, 2, [&](int page_no) {
+        if (page_no == 0) {
+            store.upsert("agent-4", "p", R"({"v":2})", now);
+            store.upsert("agent-0", "p", R"({"v":2})", now);
+        }
+    });
+    CHECK(seen == std::vector<std::string>{"agent-0/p", "agent-1/p", "agent-2/p", "agent-3/p",
+                                           "agent-5/p"});
+    // A fresh walk sees the new order.
+    CHECK(walk_all(store, {}, std::nullopt, 10) ==
+          std::vector<std::string>{"agent-0/p", "agent-4/p", "agent-1/p", "agent-2/p", "agent-3/p",
+                                   "agent-5/p"});
+}
+
+TEST_CASE("InventoryStore keyset: a row inserted ahead of the position is not seen this walk",
+          "[pg][inventory][inventory_keyset]") {
+    INVENTORY_SHARED(store, pool);
+    for (int i = 0; i < 4; ++i)
+        store.upsert("agent-" + std::to_string(i), "p", "{}", 1000 - i);
+    const auto seen = walk_all(store, {}, std::nullopt, 2, [&](int page_no) {
+        if (page_no == 0)
+            store.upsert("newcomer", "p", "{}", test_now_secs()); // sorts to the very head
+    });
+    CHECK(seen == std::vector<std::string>{"agent-0/p", "agent-1/p", "agent-2/p", "agent-3/p"});
+}
+
+TEST_CASE("InventoryStore keyset: the scope is applied on every page, a cursor never widens it",
+          "[pg][inventory][inventory_keyset]") {
+    INVENTORY_SHARED(store, pool);
+    for (int i = 0; i < 5; ++i) {
+        store.upsert("mine-" + std::to_string(i), "p", "{}", 1000 - 2 * i);
+        store.upsert("theirs-" + std::to_string(i), "p", "{}", 999 - 2 * i);
+    }
+    const auto scope = scope_of({"mine-0", "mine-1", "mine-2", "mine-3", "mine-4"});
+    const auto seen = walk_all(store, {}, scope, 2);
+    CHECK(seen == std::vector<std::string>{"mine-0/p", "mine-1/p", "mine-2/p", "mine-3/p",
+                                           "mine-4/p"});
+    // A position that names a row OUTSIDE the scope is only a bound: no foreign row comes back.
+    InventoryQuery q;
+    q.after = InventoryRowKey{999, "theirs-0", "p"};
+    auto rows = store.query(q, scope);
+    REQUIRE(rows.has_value());
+    CHECK(keys_of(*rows) == std::vector<std::string>{"mine-1/p", "mine-2/p", "mine-3/p", "mine-4/p"});
+    // The caller's authority shrinking mid-walk applies to the remaining pages.
+    std::vector<std::string> shrinking;
+    std::optional<InventoryRowKey> after;
+    InventoryAgentScope current = scope;
+    for (int page_no = 0; page_no < 10; ++page_no) {
+        InventoryQuery pq;
+        pq.limit = 2;
+        pq.after = after;
+        auto page = store.query(pq, current);
+        REQUIRE(page.has_value());
+        for (const auto& k : keys_of(*page))
+            shrinking.push_back(k);
+        if (page->empty())
+            break;
+        after = key_of(page->back());
+        if (page_no == 0)
+            current = scope_of({"mine-3", "mine-4"}); // groups changed mid-walk
+    }
+    CHECK(shrinking == std::vector<std::string>{"mine-0/p", "mine-1/p", "mine-3/p", "mine-4/p"});
+    // Deny-all stays deny-all with a position.
+    InventoryQuery deny;
+    deny.after = InventoryRowKey{0, "a", "b"};
+    auto none = store.query(deny, InventoryAgentScope{std::vector<std::string>{}});
+    REQUIRE(none.has_value());
+    CHECK(none->empty());
+}
+
+TEST_CASE("InventoryStore keyset: a first row over the byte budget is named so a walk advances",
+          "[pg][inventory][inventory_keyset]") {
+    INVENTORY_SHARED(store, pool);
+    constexpr int kMiB = 1024 * 1024;
+    seed_blob(pool, "big", "p", 9 * kMiB, 9000); // newest, alone over the 8 MiB budget
+    store.upsert("small-1", "p", R"({"n":1})", 500);
+    store.upsert("small-2", "p", R"({"n":2})", 400);
+
+    bool truncated = false;
+    InventoryPageInfo info;
+    auto first = store.query({}, std::nullopt, &truncated, &info);
+    REQUIRE(first.has_value());
+    CHECK(first->empty());
+    CHECK(truncated);
+    CHECK(info.byte_capped);
+    REQUIRE(info.first_candidate.has_value());
+    CHECK(*info.first_candidate == InventoryRowKey{9000, "big", "p"});
+
+    // Stepping past it reaches the rest; and the walk helper terminates over the same data.
+    InventoryQuery next;
+    next.after = info.first_candidate;
+    auto rest = store.query(next, std::nullopt);
+    REQUIRE(rest.has_value());
+    CHECK(keys_of(*rest) == std::vector<std::string>{"small-1/p", "small-2/p"});
+    CHECK(walk_all(store, {}, std::nullopt, 10) ==
+          std::vector<std::string>{"small-1/p", "small-2/p"});
+}
+
+TEST_CASE("InventoryStore keyset: a limit of cap+1 tells a read of exactly the cap from a cut one",
+          "[pg][inventory][inventory_keyset]") {
+    INVENTORY_SHARED(store, pool);
+    for (int i = 0; i < 5; ++i)
+        store.upsert("agent-" + std::to_string(i), "p", "{}", 100 + i);
+    InventoryQuery q;
+    q.limit = 6; // cap 5 + 1
+    InventoryPageInfo info;
+    auto rows = store.query(q, std::nullopt, nullptr, &info);
+    REQUIRE(rows.has_value());
+    CHECK(info.candidate_rows == 5);
+    CHECK_FALSE(info.row_limit_reached); // exactly the cap: nothing was cut
+    store.upsert("agent-5", "p", "{}", 105);
+    rows = store.query(q, std::nullopt, nullptr, &info);
+    REQUIRE(rows.has_value());
+    CHECK(info.candidate_rows == 6);
+    CHECK(info.row_limit_reached); // a sixth row exists: the cap cut the result
 }

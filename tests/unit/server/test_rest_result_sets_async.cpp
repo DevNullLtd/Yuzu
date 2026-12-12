@@ -754,11 +754,26 @@ TEST_CASE("#2500 — a supplied parent_id that names no parent is refused, not w
         REQUIRE(query["data"].is_array());
         CHECK(query["data"].empty());
 
-        h.post("/api/v1/result-sets/from-inventory-query", R"({"name":"must-not-exist"})",
-               status);
+        auto refused = h.post("/api/v1/result-sets/from-inventory-query",
+                              R"({"name":"must-not-exist"})", status);
         REQUIRE(status == 503);
+        // UP-9: the refusal names WHICH cap cut the read, and a retry will not change it.
+        const auto message = refused["error"]["message"].get<std::string>();
+        CHECK(message.find("byte cap") != std::string::npos);
+        CHECK(message.find("row cap") == std::string::npos);
+        CHECK(refused["error"]["retry_after_ms"].is_null());
         std::string next;
         CHECK(h.store->list_by_owner("operator-1", "", 50, next).empty());
+
+        // evaluate over the same read says byte_cap, not row_cap, and is not an empty "all clear".
+        auto evaluated = h.post(
+            "/api/v1/inventory/evaluate",
+            R"({"conditions":[{"plugin":"custom_large","field":"f","op":"exists","value":""}]})",
+            status);
+        REQUIRE(status == 200);
+        CHECK(evaluated["truncated"] == true);
+        CHECK(evaluated["truncated_reason"] == "byte_cap");
+        CHECK(evaluated["result_truncated_by_cap"] == true);
     }
     SECTION("from-inventory-query rejects an oversized conditions[] array before "
             "evaluating it, never creates a set") {
@@ -3140,12 +3155,14 @@ TEST_CASE("POST /api/v1/inventory/evaluate: a poisoned record is flagged via "
 
 // UP-9 / CH-9: an evaluation over a read that hit its 5000-row cap says so. The matches it returns
 // are then those of the newest 5000 records only, and the flag is the only signal that devices
-// beyond them were not read, so a caller must never see a cap-limited answer without it.
-// Kills: the evaluate route dropping `result_truncated_by_cap` (or the `&inv_truncated` it passes
-// to the store): the 5001-row case goes red; and raising the flag on a read that was not cut: the
-// 4999-row case goes red.
-TEST_CASE("POST /api/v1/inventory/evaluate: a read cut at the 5000-row cap is flagged "
-          "result_truncated_by_cap, a read under it is not",
+// beyond them were not read, so a caller must never see a cap-limited answer without it. Every
+// response carries `truncated` and `truncated_reason`, EXACT: a read of exactly 5000 rows is
+// complete (the read asks for one row more than the cap to tell the two apart).
+// Kills: the evaluate route dropping the verdict (or the page info it passes to the store): the
+// 5001-row case goes red; raising it on a read that was not cut: the 4999 and the exactly-5000
+// cases go red; and the read dropping its +1 probe (limit 5000): the exactly-5000 case reads cut.
+TEST_CASE("POST /api/v1/inventory/evaluate: truncated and truncated_reason are exact at the "
+          "5000-row cap",
           "[pg][result_set][inventory][inventory_eval]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -3172,14 +3189,78 @@ TEST_CASE("POST /api/v1/inventory/evaluate: a read cut at the 5000-row cap is fl
     auto under = h.post("/api/v1/inventory/evaluate", body, status);
     REQUIRE(status == 200);
     CHECK(under["data"].size() == 4999);
+    CHECK(under["truncated"] == false);
+    REQUIRE(under.contains("truncated_reason"));
+    CHECK(under["truncated_reason"].is_null());
     CHECK_FALSE(under.contains("result_truncated_by_cap"));
 
-    seed(5000, 5001); // 5001 rows now: one more than the read's cap
+    seed(5000, 5000); // exactly 5000 rows: the cap itself, nothing lost
+    auto exact = h.post("/api/v1/inventory/evaluate", body, status);
+    REQUIRE(status == 200);
+    CHECK(exact["data"].size() == 5000);
+    CHECK(exact["truncated"] == false);
+    CHECK(exact["truncated_reason"].is_null());
+    CHECK_FALSE(exact.contains("result_truncated_by_cap"));
+
+    seed(5001, 5001); // 5001 rows now: one more than the cap
     auto over = h.post("/api/v1/inventory/evaluate", body, status);
     REQUIRE(status == 200);
-    CHECK(over["data"].size() == 5000); // the newest 5000 only
+    CHECK(over["data"].size() == 5000); // the newest 5000 only, the probe row is not evaluated
+    CHECK(over["truncated"] == true);
+    CHECK(over["truncated_reason"] == "row_cap");
     REQUIRE(over.contains("result_truncated_by_cap"));
     CHECK(over["result_truncated_by_cap"] == true);
+    // The newest 5000 are 2..5001: the oldest row (agent-1) is the one not read.
+    bool saw_oldest = false;
+    for (const auto& r : over["data"])
+        saw_oldest = saw_oldest || r["agent_id"] == "agent-1";
+    CHECK_FALSE(saw_oldest);
+}
+
+// UP-9: from-inventory-query materialises a TARGETING set, so a read cut by either cap is refused
+// (never a partial set), and the refusal names which cap. A read of exactly 5000 rows is whole and
+// is materialised. Kills: the +1 probe being dropped (exactly 5000 refused as a cut) and the
+// refusal text losing the cause.
+TEST_CASE("POST /api/v1/result-sets/from-inventory-query: refuses a read cut at the row cap and "
+          "names it, materialises a read of exactly the cap",
+          "[pg][result_set][inventory]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    const auto seed = [&](int first, int last, const char* value) {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto r = yuzu::server::pg::exec_params(
+            lease.get(),
+            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, collected_at) "
+            "SELECT 'agent-' || g, 'custom', '{\"field1\":\"' || $3 || '\"}', g "
+            "FROM generate_series($1::int, $2::int) AS g",
+            std::vector<std::string>{std::to_string(first), std::to_string(last), value});
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    };
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+    // Only the newest rows carry the value the condition selects: the set stays small.
+    const std::string body =
+        R"({"name":"cap-probe","conditions":[{"plugin":"custom","field":"field1","op":"==","value":"hit"}]})";
+
+    seed(1, 4990, "miss");
+    seed(4991, 5000, "hit"); // exactly 5000 rows
+    int status = 0;
+    auto ok = h.post("/api/v1/result-sets/from-inventory-query", body, status);
+    REQUIRE(status == 201);
+    CHECK(ok["data"]["device_count"] == 10);
+
+    seed(5001, 5001, "hit"); // 5001 rows: the cap cut the read
+    auto refused = h.post("/api/v1/result-sets/from-inventory-query", body, status);
+    REQUIRE(status == 503);
+    const auto message = refused["error"]["message"].get<std::string>();
+    CHECK(message.find("row cap") != std::string::npos);
+    CHECK(message.find("byte cap") == std::string::npos);
+    CHECK(refused["error"]["retry_after_ms"].is_null()); // narrowing helps, retrying does not
+    std::string next;
+    CHECK(h.store->list_by_owner("operator-1", "", 50, next).size() == 1); // only the first set
 }
 
 // #4496: the healthy-only sibling of the test above - proves the field is

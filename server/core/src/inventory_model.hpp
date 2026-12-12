@@ -13,20 +13,30 @@
 ///
 /// Request parsing is STRICT. A present argument of the wrong type is a `ParseError`, never
 /// silently dropped (a dropped `agent_id` would widen the read to every device). `limit` below 1
-/// or not an integer is an error; above the per-surface maximum it is clamped. `offset` must be
-/// an integer in [0, kMaxOffset] and is never clamped, because a silently shortened offset would
-/// re-serve rows. An `agent_id` or `plugin` carrying a NUL or another byte below 0x20 (and an
-/// `agent_id` over `auth::kMaxAgentIdLength` bytes) is refused here, before any store call, with
-/// the same message on every surface.
+/// or not an integer is an error; above the per-surface maximum it is clamped. `cursor` must be a
+/// string issued by an earlier page of the SAME query (see below). An `agent_id` or `plugin`
+/// carrying a NUL or another byte below 0x20 (and an `agent_id` over `auth::kMaxAgentIdLength`
+/// bytes) is refused here, before any store call, with the same message on every surface.
 ///
-/// Paging. The store orders by the total order `collected_at DESC, agent_id, plugin` and applies
-/// the agent restriction in SQL before LIMIT/OFFSET, so a page is as full as the permitted rows
-/// allow. A page can still hold fewer rows than were selected (the store's aggregate byte cap),
-/// and some returned rows can be excluded from the projection (a poisoned row). The next page
-/// therefore starts at `offset + rows the store returned`, which is what `next_offset` carries,
-/// computed here once so no client or surface computes it. Best effort under concurrent change:
-/// a row written or removed between two page reads moves the boundary, so a client that must be
-/// exhaustive re-reads from its last good offset, there is no snapshot.
+/// Paging is KEYSET. The store orders by the total order `collected_at DESC, agent_id, plugin`
+/// and applies the agent restriction in SQL, so a page is as full as the permitted rows allow. A
+/// page carries `next_cursor`, an opaque token naming the last row the store PASSED (the last row
+/// returned, or, when the page's first row alone exceeds the byte budget and nothing was returned,
+/// that row), or null when the page ended the permitted rows. A client passes it back unchanged
+/// until it is null; an empty page can still carry a next cursor, so a client must not stop on an
+/// empty page. The next page is the rows strictly after that key, so a row deleted between two
+/// page reads does not shift a boundary. There is NO snapshot: a row re-reported mid-walk gets a
+/// newer `collected_at`, moves to the head of the order and is not revisited in that walk, and a
+/// row written ahead of the position is not seen.
+///
+/// The cursor is `i1:<fingerprint>:<base64url payload>`. The payload is the last row's
+/// `(collected_at, agent_id, plugin)`; the fingerprint binds it to the request's
+/// `agent_id`/`plugin`/`since`/`until`, and a cursor presented with different filters is refused.
+/// It is NOT signed and needs no MAC: it only chooses a start position inside the set the caller
+/// is already permitted to read (the caller's scope is re-applied in SQL on every page and is not
+/// part of the token), so a forged or edited cursor can at worst skip or repeat rows the caller
+/// may read anyway. Its ids pass the same validation as request inputs and reach the store only
+/// as bind parameters; the cursor text is never logged.
 ///
 /// The stored blob. `data` is the STORED TEXT, spliced into the record untouched: no tree is built
 /// from it, so a big integer, an exponent spelling or a repeated key reaches the client exactly as
@@ -47,6 +57,7 @@
 #include <expected>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace yuzu::server::inventory_read {
@@ -58,9 +69,13 @@ inline constexpr int kMaxQueryLimit = 1000;
 /// Largest page the single-device read serves (a device has few plugins; kept at the 1000 the
 /// store's `get_agent_inventory` has always used). A larger request is clamped.
 inline constexpr int kMaxGetAgentLimit = 1000;
-/// Largest accepted `offset`; above it is an error, never a clamp. It equals the store's own row
-/// ceiling, so no offset names a position past the most rows a read can address.
-inline constexpr int kMaxOffset = 100000;
+/// The longest cursor accepted, in characters (the shared cursor bound, `keyset::kCursorMaxBytes`).
+/// A token this server issues is far shorter: an `agent_id` is at most 256 bytes.
+inline constexpr std::size_t kMaxCursorChars = 2048;
+/// Rows an evaluation (`POST /api/v1/inventory/evaluate`) or a materialisation
+/// (`from-inventory-query`, REST and MCP) reads from the generic store. The read asks for one row
+/// MORE than this (`kEvalRowCap + 1`) so a result of exactly this size is not reported as cut.
+inline constexpr int kEvalRowCap = 5000;
 
 /// A request argument that was refused. `field` names the argument ("agent_id", "limit", ...),
 /// or is "body" when the request itself is not a JSON object; `message` is the text a surface
@@ -77,7 +92,10 @@ struct QueryArgs {
     std::optional<std::int64_t> since; ///< inclusive lower bound on `collected_at`, epoch seconds
     std::optional<std::int64_t> until; ///< inclusive upper bound on `collected_at`, epoch seconds
     int limit{kDefaultLimit};
-    int offset{0};
+    /// The keyset position decoded from `cursor`: the read starts strictly after this row.
+    std::optional<InventoryRowKey> after;
+    /// The fingerprint of this request's filters, bound into every cursor a page issues.
+    std::string cursor_fp;
 };
 
 /// The parsed single-device read request (`get_agent_inventory`).
@@ -85,8 +103,36 @@ struct GetArgs {
     std::string agent_id; ///< required, non-empty
     std::string plugin;   ///< empty = every plugin the device reported
     int limit{kDefaultLimit};
-    int offset{0};
+    std::optional<InventoryRowKey> after; ///< see `QueryArgs::after`
+    std::string cursor_fp;                ///< see `QueryArgs::cursor_fp`
 };
+
+/// Why a cursor was refused.
+enum class CursorError {
+    kMalformed,      ///< not a token this server issues (shape, length, encoding, ids)
+    kFilterMismatch, ///< a well-formed token issued for a different set of filters
+};
+
+/// The fingerprint of the filters a cursor is bound to: 16 lowercase hex digits (FNV-1a over the
+/// length-prefixed `agent_id` and `plugin` and the presence-tracked `since`/`until`). A binding,
+/// not an authenticator.
+[[nodiscard]] std::string cursor_fingerprint(const std::string& agent_id, const std::string& plugin,
+                                             const std::optional<std::int64_t>& since,
+                                             const std::optional<std::int64_t>& until);
+
+/// Mint the cursor naming `key` for a request whose filters fingerprint to `fp`. `std::nullopt`
+/// when the key could not be read back by `decode_cursor` (an id over the request bounds or with a
+/// byte below 0x20): the caller then has no resume position to name.
+[[nodiscard]] std::optional<std::string> encode_cursor(const InventoryRowKey& key,
+                                                       std::string_view fp);
+
+/// Decode and verify a cursor against the request's filter fingerprint. Strict and canonical: it
+/// accepts exactly what `encode_cursor` produces and refuses everything else.
+[[nodiscard]] std::expected<InventoryRowKey, CursorError> decode_cursor(std::string_view token,
+                                                                        std::string_view fp);
+
+/// The message a surface puts in its 400 / -32602 envelope for a refused cursor.
+[[nodiscard]] std::string_view cursor_error_message(CursorError e) noexcept;
 
 /// Refuse an `agent_id` or `plugin` that carries a NUL or another byte below 0x20, or an
 /// `agent_id` over `auth::kMaxAgentIdLength` bytes (the shared `auth::agent_id_is_audit_safe`
@@ -130,21 +176,33 @@ struct Page {
     /// More rows MAY exist past this page: the page hit its row limit, or the byte cap dropped
     /// rows from its tail. True is not a promise (a page of exactly `limit` rows reports it).
     bool truncated{false};
-    /// The OFFSET of the next page: set when `truncated` and that offset is addressable (at most
-    /// `kMaxOffset`). Absent with `truncated` false means this page ended the permitted rows;
-    /// absent with `truncated` true means the paging ceiling was reached, and a client must
-    /// narrow the query (a `since`/`until` window, a plugin or an agent) to see the rest.
-    std::optional<std::int64_t> next_offset;
+    /// The cursor of the next page: set when `truncated` and a resume position can be named.
+    /// Absent with `truncated` false means this page ended the permitted rows. Absent with
+    /// `truncated` true is only the case of a row whose key `encode_cursor` cannot name (an id
+    /// with a byte below 0x20 or over the request bounds): the walk cannot continue past it and a
+    /// client must narrow the query (a `since`/`until` window, a plugin or an agent).
+    std::optional<std::string> next_cursor;
 };
 
-/// Project a store page. `offset` is the OFFSET the read used; `info` is the store's page facts.
-/// `next_offset` = `offset + info.returned_rows`, when addressable (the rows the store returned,
-/// INCLUDING any the projection then excludes as poisoned, because the store consumed them), and
-/// always advances:
-/// when the byte cap leaves a page with no returnable row, the unreturnable first row is skipped
-/// (`excluded_by_size` 1, `next_offset` = `offset + 1`) so a paging client cannot loop.
+/// Project a store page. `fp` is the request's filter fingerprint (`QueryArgs::cursor_fp`).
+/// `next_cursor` names the last row the store PASSED: the last of `rows` (INCLUDING any the
+/// projection then excludes as poisoned, because the store consumed them) or, when `rows` is empty
+/// because the page's first row alone is over the byte budget, `info.first_candidate`
+/// (`excluded_by_size` 1). So the cursor always advances and a paging client cannot loop.
 [[nodiscard]] Page project_page(const std::vector<InventoryRecord>& rows,
-                                const InventoryPageInfo& info, int offset);
+                                const InventoryPageInfo& info, std::string_view fp);
+
+/// Why an evaluation or materialisation read did not cover every permitted row.
+enum class CapReason { kNone, kRowCap, kByteCap };
+
+/// The wire word for a reason: "row_cap", "byte_cap", or empty for `kNone`.
+[[nodiscard]] std::string_view cap_reason_text(CapReason r) noexcept;
+
+/// Classify a read made with `limit = row_cap + 1` (see `kEvalRowCap`). EXACT, not a "may exist":
+/// `kByteCap` when the aggregate byte budget dropped a row from among the first `row_cap`;
+/// otherwise `kRowCap` when more than `row_cap` rows were selected; otherwise `kNone`. A read of
+/// exactly `row_cap` rows is `kNone`. When both limits bind, the byte cap is the one named.
+[[nodiscard]] CapReason classify_cap(const InventoryPageInfo& info, int row_cap) noexcept;
 
 /// Project one record to its JSON object text (the same bytes a page holds for the row), or
 /// `std::nullopt` when its blob nests deeper than the shared bound (it reads as absent).

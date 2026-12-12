@@ -1,8 +1,8 @@
 /**
  * test_inventory_model.cpp - the pure shared generic-inventory read model
  * (inventory_model.{hpp,cpp}): request parsing, the agent-scope derivation, the record and table
- * projections (the stored text is spliced verbatim), the depth guard and the next-offset
- * arithmetic. No Postgres: every input is a plain value.
+ * projections (the stored text is spliced verbatim), the depth guard, the keyset cursor codec
+ * and the next-cursor arithmetic, and the exact row/byte cap classification. No Postgres: every input is a plain value.
  */
 
 #include "inventory_model.hpp"
@@ -11,6 +11,7 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <nlohmann/json.hpp>
 
+#include <cctype>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -83,6 +84,9 @@ InventoryPageInfo info(bool row_limit, bool byte_capped, std::int64_t candidates
     return i;
 }
 
+// The fingerprint of a request with no filters.
+const std::string kFp = cursor_fingerprint("", "", std::nullopt, std::nullopt);
+
 } // namespace
 
 // ── parse_query_args ─────────────────────────────────────────────────────────
@@ -95,7 +99,8 @@ TEST_CASE("parse_query_args: an empty object takes every default", "[inventory_m
     CHECK_FALSE(a->since.has_value());
     CHECK_FALSE(a->until.has_value());
     CHECK(a->limit == 100);
-    CHECK(a->offset == 0);
+    CHECK_FALSE(a->after.has_value());
+    CHECK(a->cursor_fp.size() == 16);
 }
 
 TEST_CASE("parse_query_args: a full request parses to its exact values", "[inventory_model]") {
@@ -104,7 +109,6 @@ TEST_CASE("parse_query_args: a full request parses to its exact values", "[inven
                                          {"since", 100},
                                          {"until", 200},
                                          {"limit", 25},
-                                         {"offset", 50},
                                          {"unknown_key", true}});
     REQUIRE(a.has_value());
     CHECK(a->agent_id == "agent-1");
@@ -112,7 +116,6 @@ TEST_CASE("parse_query_args: a full request parses to its exact values", "[inven
     CHECK(a->since == 100);
     CHECK(a->until == 200);
     CHECK(a->limit == 25);
-    CHECK(a->offset == 50);
 }
 
 TEST_CASE("parse_query_args: a body that is not an object is refused", "[inventory_model]") {
@@ -201,27 +204,12 @@ TEST_CASE("parse_query_args: limit", "[inventory_model]") {
     }
 }
 
-TEST_CASE("parse_query_args: offset is bounded and never clamped", "[inventory_model]") {
-    auto zero = parse_query_args(json{{"offset", 0}});
-    REQUIRE(zero.has_value());
-    CHECK(zero->offset == 0);
-    auto top = parse_query_args(json{{"offset", 100000}});
-    REQUIRE(top.has_value());
-    CHECK(top->offset == 100000);
-
-    for (const json& bad : {json(-1), json(100001), json(std::int64_t{4294967297LL})}) {
-        const auto a = parse_query_args(json{{"offset", bad}});
-        REQUIRE_FALSE(a.has_value());
-        CHECK(a.error().field == "offset");
-        CHECK(a.error().message == "offset must be between 0 and 100000");
-    }
-    for (const json& bad : {json("5"), json(1.5), json(true), json(nullptr),
-                            json(std::uint64_t{18446744073709551615ULL})}) {
-        const auto a = parse_query_args(json{{"offset", bad}});
-        REQUIRE_FALSE(a.has_value());
-        CHECK(a.error().field == "offset");
-        CHECK(a.error().message == "offset must be a JSON integer");
-    }
+TEST_CASE("parse_query_args: there is no offset, an `offset` key is ignored like any unknown key",
+          "[inventory_model]") {
+    // The integer offset is gone: paging is by cursor only, so the key reads as unknown.
+    const auto a = parse_query_args(json{{"offset", 50}});
+    REQUIRE(a.has_value());
+    CHECK_FALSE(a->after.has_value());
 }
 
 // ── parse_get_args ───────────────────────────────────────────────────────────
@@ -232,7 +220,7 @@ TEST_CASE("parse_get_args: agent_id is required, plugin optional", "[inventory_m
     CHECK(ok->agent_id == "agent-1");
     CHECK(ok->plugin.empty());
     CHECK(ok->limit == 100);
-    CHECK(ok->offset == 0);
+    CHECK_FALSE(ok->after.has_value());
 
     auto with_plugin = parse_get_args(json{{"agent_id", "agent-1"}, {"plugin", "p"}});
     REQUIRE(with_plugin.has_value());
@@ -258,18 +246,13 @@ TEST_CASE("parse_get_args: agent_id is required, plugin optional", "[inventory_m
     CHECK(not_object.error().field == "body");
 }
 
-TEST_CASE("parse_get_args: limit and offset follow the same rules, maximum 1000",
-          "[inventory_model]") {
-    auto clamped = parse_get_args(json{{"agent_id", "a"}, {"limit", 5000}, {"offset", 7}});
+TEST_CASE("parse_get_args: limit follows the same rules, maximum 1000", "[inventory_model]") {
+    auto clamped = parse_get_args(json{{"agent_id", "a"}, {"limit", 5000}});
     REQUIRE(clamped.has_value());
     CHECK(clamped->limit == 1000);
-    CHECK(clamped->offset == 7);
     auto zero = parse_get_args(json{{"agent_id", "a"}, {"limit", 0}});
     REQUIRE_FALSE(zero.has_value());
     CHECK(zero.error().message == "limit must be at least 1");
-    auto off = parse_get_args(json{{"agent_id", "a"}, {"offset", 100001}});
-    REQUIRE_FALSE(off.has_value());
-    CHECK(off.error().message == "offset must be between 0 and 100000");
 }
 
 // ── request ids: control bytes are refused before any store call ─────────────
@@ -384,7 +367,7 @@ TEST_CASE("project_record: the stored text reaches the client byte for byte",
     CHECK(data_bytes(stored) == stored);
 
     // The same blob inside a page.
-    const auto page = project_page({rec("a", "p", stored, 7)}, InventoryPageInfo{}, 0);
+    const auto page = project_page({rec("a", "p", stored, 7)}, InventoryPageInfo{}, kFp);
     CHECK(page.records_json == R"([{"agent_id":"a","plugin":"p","data":)" + stored +
                                    R"(,"collected_at":7}])");
 }
@@ -492,7 +475,7 @@ TEST_CASE("a blob with many keys is served, never excluded", "[inventory_model]"
     const std::vector<InventoryRecord> rows{rec("a", "p", "{}", 5),
                                             rec("wide", "p", wide_object(5000), 4),
                                             rec("c", "p", "{}", 3)};
-    const auto page = project_page(rows, info(true, false, 3, 3), 10);
+    const auto page = project_page(rows, info(true, false, 3, 3), kFp);
     CHECK(page.count == 3);
     CHECK(page.excluded_by_poison == 0);
     CHECK(page_records(page).size() == 3);
@@ -514,56 +497,298 @@ TEST_CASE("project_tables: plugin, agent_count, last_collected in order", "[inve
     CHECK(json_text(project_tables({})) == "[]");
 }
 
-// ── project_page: counts and next_offset ─────────────────────────────────────
+// ── cursor codec ─────────────────────────────────────────────────────────────
 
-TEST_CASE("project_page: a complete page has no next_offset and no truncation",
+namespace {
+// Re-spell a token with a different payload (keeps the `i1:<fp>:` head).
+std::string with_payload(const std::string& token, const std::string& payload) {
+    const auto head = token.substr(0, token.rfind(':') + 1);
+    return head + payload;
+}
+} // namespace
+
+TEST_CASE("cursor: encode then decode round-trips the key exactly", "[inventory_model][cursor]") {
+    const InventoryRowKey key{1735689600, "agent-0001", "hardware_info"};
+    const auto token = encode_cursor(key, kFp);
+    REQUIRE(token.has_value());
+    CHECK(token->starts_with("i1:"));
+    CHECK(token->size() <= kMaxCursorChars);
+    // URL-safe: nothing outside the base64url alphabet, the colons and the fingerprint's hex.
+    for (const char c : *token)
+        CHECK((std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == ':'));
+    const auto back = decode_cursor(*token, kFp);
+    REQUIRE(back.has_value());
+    CHECK(*back == key);
+}
+
+TEST_CASE("cursor: collected_at 0 and the largest value round-trip", "[inventory_model][cursor]") {
+    for (const std::int64_t at : {std::int64_t{0}, std::int64_t{9223372036854775807LL}}) {
+        const InventoryRowKey key{at, "a", "p"};
+        const auto token = encode_cursor(key, kFp);
+        REQUIRE(token.has_value());
+        const auto back = decode_cursor(*token, kFp);
+        REQUIRE(back.has_value());
+        CHECK(back->collected_at == at);
+    }
+}
+
+TEST_CASE("cursor: a token minted for other filters is refused as a mismatch",
+          "[inventory_model][cursor]") {
+    const auto token = encode_cursor({5, "a", "p"}, kFp);
+    REQUIRE(token.has_value());
+    const auto other = cursor_fingerprint("agent-x", "", std::nullopt, std::nullopt);
+    REQUIRE(other != kFp);
+    const auto r = decode_cursor(*token, other);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error() == CursorError::kFilterMismatch);
+    CHECK(std::string(cursor_error_message(r.error())).find("does not match this query") !=
+          std::string::npos);
+}
+
+TEST_CASE("cursor: every filter is part of the fingerprint, presence-tracked",
+          "[inventory_model][cursor]") {
+    const auto base = cursor_fingerprint("a", "p", std::nullopt, std::nullopt);
+    CHECK(base.size() == 16);
+    CHECK(base == cursor_fingerprint("a", "p", std::nullopt, std::nullopt)); // deterministic
+    CHECK(base != cursor_fingerprint("b", "p", std::nullopt, std::nullopt));
+    CHECK(base != cursor_fingerprint("a", "q", std::nullopt, std::nullopt));
+    CHECK(base != cursor_fingerprint("a", "p", 0, std::nullopt)); // since=0 is a value, not unset
+    CHECK(base != cursor_fingerprint("a", "p", std::nullopt, 1));
+    CHECK(cursor_fingerprint("a", "p", 1, 2) != cursor_fingerprint("a", "p", 2, 1));
+    // Length-prefixed: moving a byte between the two ids changes it.
+    CHECK(cursor_fingerprint("ab", "c", std::nullopt, std::nullopt) !=
+          cursor_fingerprint("a", "bc", std::nullopt, std::nullopt));
+}
+
+TEST_CASE("cursor: malformed tokens are refused, never decoded", "[inventory_model][cursor]") {
+    const auto good = encode_cursor({5, "a", "p"}, kFp);
+    REQUIRE(good.has_value());
+    const auto payload = good->substr(good->rfind(':') + 1);
+    const std::string head = good->substr(0, good->rfind(':') + 1);
+    std::vector<std::string> bad{
+        "",
+        "garbage",
+        "i1",
+        "i1:",
+        "i1::",
+        "i2:" + kFp + ":" + payload,                       // wrong version
+        "i1:" + kFp,                                       // no payload
+        head + payload + ":extra",                         // a fourth part
+        head + payload + "=",                              // padding
+        head + payload + "!",                              // outside the alphabet
+        head + "%%%%",
+        "i1:ABCDEF0123456789:" + payload,                  // upper-case fingerprint
+        "i1:" + kFp.substr(0, 15) + ":" + payload,         // short fingerprint
+        std::string(kMaxCursorChars + 1, 'A'),             // oversized
+        head + std::string(kMaxCursorChars, 'A'),          // oversized payload
+    };
+    // A payload that decodes but is not three well-formed fields, and one with a bad id.
+    const auto spell = [&](const std::string& raw) {
+        // base64url without padding of `raw`.
+        static const char* a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        std::string out;
+        std::size_t i = 0;
+        for (; i + 2 < raw.size(); i += 3) {
+            const unsigned v = (static_cast<unsigned char>(raw[i]) << 16) |
+                               (static_cast<unsigned char>(raw[i + 1]) << 8) |
+                               static_cast<unsigned char>(raw[i + 2]);
+            out += a[(v >> 18) & 63]; out += a[(v >> 12) & 63]; out += a[(v >> 6) & 63]; out += a[v & 63];
+        }
+        if (raw.size() - i == 1) {
+            const unsigned v = static_cast<unsigned char>(raw[i]) << 16;
+            out += a[(v >> 18) & 63]; out += a[(v >> 12) & 63];
+        } else if (raw.size() - i == 2) {
+            const unsigned v = (static_cast<unsigned char>(raw[i]) << 16) |
+                               (static_cast<unsigned char>(raw[i + 1]) << 8);
+            out += a[(v >> 18) & 63]; out += a[(v >> 12) & 63]; out += a[(v >> 6) & 63];
+        }
+        return out;
+    };
+    const char sep = '\x1f';
+    const auto field = [&](const std::string& f) { return std::to_string(f.size()) + ":" + f + sep; };
+    bad.push_back(with_payload(*good, spell(field("5") + field("a"))));                    // two fields
+    bad.push_back(with_payload(*good, spell(field("-5") + field("a") + field("p"))));      // negative
+    bad.push_back(with_payload(*good, spell(field("05") + field("a") + field("p"))));      // non-canonical
+    bad.push_back(with_payload(*good, spell(field("5") + field("") + field("p"))));        // empty agent
+    bad.push_back(with_payload(*good, spell(field("5") + field("a") + field(""))));        // empty plugin
+    bad.push_back(with_payload(*good, spell(field("5") + field("a\nb") + field("p"))));    // control byte
+    bad.push_back(with_payload(*good, spell(field("5") + field("a") + field("p\x01")))); // control byte
+    bad.push_back(with_payload(*good, spell(field("5") + field(std::string(257, 'x')) + field("p"))));
+    bad.push_back(with_payload(*good, spell(field("5") + field("\xff\xfe") + field("p"))));  // bad UTF-8
+    bad.push_back(with_payload(*good, spell(field("5") + field("a") + field("p") + field("x"))));
+    bad.push_back(with_payload(*good, spell("5:a" + std::string(1, sep) + "1:p")));       // short length
+    for (const auto& t : bad) {
+        INFO(t.substr(0, 80));
+        const auto r = decode_cursor(t, kFp);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == CursorError::kMalformed);
+    }
+    // The spelling helper itself is sound: the well-formed field layout decodes.
+    const auto ok = with_payload(*good, spell(field("5") + field("a") + field("p")));
+    CHECK(decode_cursor(ok, kFp).has_value());
+}
+
+TEST_CASE("cursor: a non-canonical base64url tail is refused (one spelling per position)",
+          "[inventory_model][cursor]") {
+    const auto good = encode_cursor({5, "a", "p"}, kFp);
+    REQUIRE(good.has_value());
+    // Flip the unused trailing bits of the last character when the payload length leaves any.
+    std::string t = *good;
+    const char last = t.back();
+    for (const char alt : std::string("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")) {
+        if (alt == last)
+            continue;
+        std::string u = t;
+        u.back() = alt;
+        const auto r = decode_cursor(u, kFp);
+        // Whatever the flip does, a token that is not exactly what encode_cursor emits for the key
+        // it decodes to is never accepted: the accepted key (if any) must re-encode to `u`.
+        if (r.has_value())
+            CHECK(encode_cursor(*r, kFp) == std::optional<std::string>(u));
+    }
+}
+
+TEST_CASE("cursor: encode refuses a key decode would refuse", "[inventory_model][cursor]") {
+    CHECK_FALSE(encode_cursor({-1, "a", "p"}, kFp).has_value());
+    CHECK_FALSE(encode_cursor({1, "", "p"}, kFp).has_value());
+    CHECK_FALSE(encode_cursor({1, "a", ""}, kFp).has_value());
+    CHECK_FALSE(encode_cursor({1, "a\nb", "p"}, kFp).has_value());
+    CHECK_FALSE(encode_cursor({1, std::string(257, 'x'), "p"}, kFp).has_value());
+    CHECK_FALSE(encode_cursor({1, "a", std::string(3000, 'p')}, kFp).has_value()); // over the cap
+}
+
+TEST_CASE("parse_query_args: a cursor is decoded against this request's own filters",
+          "[inventory_model][cursor]") {
+    const auto fp = cursor_fingerprint("agent-1", "hw", 10, 20);
+    const auto token = encode_cursor({15, "agent-1", "hw"}, fp);
+    REQUIRE(token.has_value());
+    const json same{{"agent_id", "agent-1"}, {"plugin", "hw"}, {"since", 10}, {"until", 20},
+                    {"cursor", *token}};
+    const auto ok = parse_query_args(same);
+    REQUIRE(ok.has_value());
+    REQUIRE(ok->after.has_value());
+    CHECK(ok->after->collected_at == 15);
+    CHECK(ok->after->agent_id == "agent-1");
+    CHECK(ok->after->plugin == "hw");
+    CHECK(ok->cursor_fp == fp);
+
+    for (const json& changed : {json{{"agent_id", "agent-2"}, {"plugin", "hw"}, {"since", 10}, {"until", 20}},
+                                json{{"agent_id", "agent-1"}, {"plugin", "x"}, {"since", 10}, {"until", 20}},
+                                json{{"agent_id", "agent-1"}, {"plugin", "hw"}, {"since", 11}, {"until", 20}},
+                                json{{"agent_id", "agent-1"}, {"plugin", "hw"}, {"since", 10}},
+                                json{{"plugin", "hw"}, {"since", 10}, {"until", 20}}}) {
+        json body = changed;
+        body["cursor"] = *token;
+        const auto r = parse_query_args(body);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().field == "cursor");
+        CHECK(r.error().message.find("does not match this query") != std::string::npos);
+    }
+    // limit is NOT part of the binding: a client may change its page size mid-walk.
+    json resized = same;
+    resized["limit"] = 7;
+    CHECK(parse_query_args(resized).has_value());
+}
+
+TEST_CASE("parse_query_args: a cursor must be a string, empty and oversized are refused",
+          "[inventory_model][cursor]") {
+    for (const json& bad : {json(5), json(1.5), json(true), json(nullptr), json::array(),
+                            json::object()}) {
+        const auto r = parse_query_args(json{{"cursor", bad}});
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().field == "cursor");
+        CHECK(r.error().message == "cursor must be a string");
+    }
+    for (const std::string& bad : {std::string(), std::string("not-a-cursor"),
+                                   std::string(kMaxCursorChars + 1, 'A')}) {
+        const auto r = parse_query_args(json{{"cursor", bad}});
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().field == "cursor");
+        CHECK(r.error().message == "cursor is not valid; restart from the first page");
+    }
+}
+
+TEST_CASE("parse_get_args: a cursor is bound to agent_id and plugin", "[inventory_model][cursor]") {
+    const auto fp = cursor_fingerprint("agent-1", "", std::nullopt, std::nullopt);
+    const auto token = encode_cursor({15, "agent-1", "zz"}, fp);
+    REQUIRE(token.has_value());
+    const auto ok = parse_get_args(json{{"agent_id", "agent-1"}, {"cursor", *token}});
+    REQUIRE(ok.has_value());
+    REQUIRE(ok->after.has_value());
+    CHECK(ok->after->plugin == "zz");
+    const auto other = parse_get_args(json{{"agent_id", "agent-2"}, {"cursor", *token}});
+    REQUIRE_FALSE(other.has_value());
+    CHECK(other.error().field == "cursor");
+    const auto plug = parse_get_args(json{{"agent_id", "agent-1"}, {"plugin", "zz"}, {"cursor", *token}});
+    REQUIRE_FALSE(plug.has_value());
+    // A cursor minted on a query_inventory request (with since/until) does not fit a get.
+    const auto q_fp = cursor_fingerprint("agent-1", "", 1, std::nullopt);
+    const auto q_token = encode_cursor({15, "agent-1", "zz"}, q_fp);
+    REQUIRE(q_token.has_value());
+    CHECK_FALSE(parse_get_args(json{{"agent_id", "agent-1"}, {"cursor", *q_token}}).has_value());
+}
+
+// ── project_page: counts and next_cursor ─────────────────────────────────────
+
+namespace {
+// The key `project_page` is expected to name, as a decoded cursor.
+std::optional<InventoryRowKey> cursor_key(const Page& page) {
+    if (!page.next_cursor)
+        return std::nullopt;
+    const auto k = decode_cursor(*page.next_cursor, kFp);
+    REQUIRE(k.has_value());
+    return *k;
+}
+} // namespace
+
+TEST_CASE("project_page: a complete page has no next_cursor and no truncation",
           "[inventory_model]") {
     const std::vector<InventoryRecord> rows{rec("a", "p", "{}", 3), rec("b", "p", "{}", 2)};
-    const auto page = project_page(rows, info(false, false, 2, 2), 0);
+    const auto page = project_page(rows, info(false, false, 2, 2), kFp);
     CHECK(page.count == 2);
     CHECK(page_records(page).size() == 2);
     CHECK(page.excluded_by_poison == 0);
     CHECK(page.excluded_by_size == 0);
     CHECK_FALSE(page.truncated);
-    CHECK_FALSE(page.next_offset.has_value());
+    CHECK_FALSE(page.next_cursor.has_value());
     CHECK(page.records_json ==
           R"([{"agent_id":"a","plugin":"p","data":{},"collected_at":3},)"
           R"({"agent_id":"b","plugin":"p","data":{},"collected_at":2}])");
 }
 
-TEST_CASE("project_page: a full page advances next_offset by the rows returned",
-          "[inventory_model]") {
-    const std::vector<InventoryRecord> rows{rec("a", "p", "{}", 3), rec("b", "p", "{}", 2)};
-    const auto first = project_page(rows, info(true, false, 2, 2), 0);
+TEST_CASE("project_page: a full page names the last row it returned", "[inventory_model]") {
+    const std::vector<InventoryRecord> rows{rec("a", "p", "{}", 3), rec("b", "q", "{}", 2)};
+    const auto first = project_page(rows, info(true, false, 2, 2), kFp);
     CHECK(first.truncated);
-    REQUIRE(first.next_offset.has_value());
-    CHECK(*first.next_offset == 2);
-
-    const auto later = project_page(rows, info(true, false, 2, 2), 40);
-    REQUIRE(later.next_offset.has_value());
-    CHECK(*later.next_offset == 42);
+    const auto key = cursor_key(first);
+    REQUIRE(key.has_value());
+    CHECK(*key == InventoryRowKey{2, "b", "q"});
 }
 
 TEST_CASE("project_page: a byte-capped short page resumes after the rows it returned",
           "[inventory_model]") {
     // Four rows were selected for a limit of 10, the byte cap kept two.
     const std::vector<InventoryRecord> rows{rec("a", "p", "{}", 4), rec("b", "p", "{}", 3)};
-    const auto page = project_page(rows, info(false, true, 4, 2), 6);
+    const auto page = project_page(rows, info(false, true, 4, 2), kFp);
     CHECK(page.count == 2);
     CHECK(page.truncated);
     CHECK(page.excluded_by_size == 0);
-    REQUIRE(page.next_offset.has_value());
-    CHECK(*page.next_offset == 8); // 6 + 2 returned, NOT 6 + limit and NOT 6 + 4 selected
+    const auto key = cursor_key(page);
+    REQUIRE(key.has_value());
+    CHECK(*key == InventoryRowKey{3, "b", "p"}); // after the last RETURNED row, not the last selected
 }
 
 TEST_CASE("project_page: a page whose first row exceeds the byte budget skips it and advances",
           "[inventory_model]") {
-    const auto page = project_page({}, info(false, true, 3, 0), 10);
+    auto i = info(false, true, 3, 0);
+    i.first_candidate = InventoryRowKey{9, "huge", "blob"};
+    const auto page = project_page({}, i, kFp);
     CHECK(page.count == 0);
     CHECK(page.truncated);
     CHECK(page.excluded_by_size == 1);
-    REQUIRE(page.next_offset.has_value());
-    CHECK(*page.next_offset == 11); // never 10: that would make no progress
+    const auto key = cursor_key(page);
+    REQUIRE(key.has_value());
+    CHECK(*key == InventoryRowKey{9, "huge", "blob"}); // the skipped row itself: progress
 }
 
 TEST_CASE("project_page: a poison-shortened page still advances past the excluded rows",
@@ -571,33 +796,77 @@ TEST_CASE("project_page: a poison-shortened page still advances past the exclude
     const std::vector<InventoryRecord> rows{rec("a", "p", "{}", 5),
                                             rec("poisoned", "p", nested(33), 4),
                                             rec("c", "p", "{}", 3)};
-    const auto page = project_page(rows, info(true, false, 3, 3), 0);
+    const auto page = project_page(rows, info(true, false, 3, 3), kFp);
     CHECK(page.count == 2);
     CHECK(page.excluded_by_poison == 1);
     const auto kept = page_records(page);
     CHECK(kept.size() == 2);
     CHECK(page.truncated);
-    REQUIRE(page.next_offset.has_value());
-    CHECK(*page.next_offset == 3); // the store consumed three rows, the poisoned one included
+    const auto key = cursor_key(page);
+    REQUIRE(key.has_value());
+    CHECK(*key == InventoryRowKey{3, "c", "p"});
     for (const auto& r : kept)
         CHECK(r["agent_id"].get<std::string>() != "poisoned");
 }
 
-TEST_CASE("project_page: an unaddressable next page is withheld, truncation still reported",
+TEST_CASE("project_page: a page whose every row is poisoned is empty yet carries a cursor",
           "[inventory_model]") {
-    const std::vector<InventoryRecord> rows{rec("a", "p", "{}", 3), rec("b", "p", "{}", 2)};
-    const auto edge = project_page(rows, info(true, false, 2, 2), 99998);
-    REQUIRE(edge.next_offset.has_value());
-    CHECK(*edge.next_offset == 100000); // the last addressable offset
-    const auto past = project_page(rows, info(true, false, 2, 2), 99999);
-    CHECK(past.truncated);
-    CHECK_FALSE(past.next_offset.has_value()); // 100001 is refused by the parser
+    // All three selected rows nest too deeply: nothing is projected, but the store consumed them,
+    // so the cursor must name the last of them or a paging client would stop (or loop).
+    const std::vector<InventoryRecord> rows{rec("a", "p", nested(33), 5),
+                                            rec("b", "p", nested(33), 4),
+                                            rec("c", "p", nested(33), 3)};
+    const auto page = project_page(rows, info(true, false, 3, 3), kFp);
+    CHECK(page.count == 0);
+    CHECK(page.excluded_by_poison == 3);
+    CHECK(page.records_json == "[]");
+    const auto key = cursor_key(page);
+    REQUIRE(key.has_value());
+    CHECK(*key == InventoryRowKey{3, "c", "p"});
+}
+
+TEST_CASE("project_page: a row whose key no cursor can name ends the walk loudly",
+          "[inventory_model]") {
+    const std::vector<InventoryRecord> rows{rec("a", "p", "{}", 3), rec("bad\nid", "p", "{}", 2)};
+    const auto page = project_page(rows, info(true, false, 2, 2), kFp);
+    CHECK(page.truncated);                      // the client is told more may exist ...
+    CHECK_FALSE(page.next_cursor.has_value()); // ... and that no cursor can name where
 }
 
 TEST_CASE("project_page: an empty permitted set is an empty, complete page", "[inventory_model]") {
-    const auto page = project_page({}, InventoryPageInfo{}, 0);
+    const auto page = project_page({}, InventoryPageInfo{}, kFp);
     CHECK(page.count == 0);
     CHECK(page.records_json == "[]");
     CHECK_FALSE(page.truncated);
-    CHECK_FALSE(page.next_offset.has_value());
+    CHECK_FALSE(page.next_cursor.has_value());
+}
+
+// ── classify_cap: exact row / byte cap verdicts ──────────────────────────────
+
+TEST_CASE("classify_cap: a read of exactly the cap is not cut, one more row is",
+          "[inventory_model][cap]") {
+    // The read asks for cap+1 rows (here cap 5): 5 selected = exactly at the cap = complete.
+    CHECK(classify_cap(info(false, false, 5, 5), 5) == CapReason::kNone);
+    CHECK(classify_cap(info(false, false, 0, 0), 5) == CapReason::kNone);
+    CHECK(classify_cap(info(false, false, 4, 4), 5) == CapReason::kNone);
+    // 6 selected (the probe row exists): the cap cut the result.
+    CHECK(classify_cap(info(true, false, 6, 6), 5) == CapReason::kRowCap);
+}
+
+TEST_CASE("classify_cap: the byte cap is named when it drops a row from within the cap",
+          "[inventory_model][cap]") {
+    CHECK(classify_cap(info(false, true, 4, 2), 5) == CapReason::kByteCap);
+    CHECK(classify_cap(info(false, true, 3, 0), 5) == CapReason::kByteCap); // first row too big
+    CHECK(classify_cap(info(true, true, 6, 3), 5) == CapReason::kByteCap);  // both bind: byte named
+    // Only the probe row was dropped by bytes: the five that count all came back, so it is the
+    // row cap that cut the result.
+    CHECK(classify_cap(info(true, true, 6, 5), 5) == CapReason::kRowCap);
+    // Exactly the cap, the byte cap dropped the last: a real row was lost.
+    CHECK(classify_cap(info(false, true, 5, 4), 5) == CapReason::kByteCap);
+}
+
+TEST_CASE("cap_reason_text: the wire words", "[inventory_model][cap]") {
+    CHECK(cap_reason_text(CapReason::kRowCap) == "row_cap");
+    CHECK(cap_reason_text(CapReason::kByteCap) == "byte_cap");
+    CHECK(cap_reason_text(CapReason::kNone).empty());
 }

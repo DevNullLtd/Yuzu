@@ -94,15 +94,25 @@ struct InventoryTable {
 ///   present, non-empty  only rows whose `agent_id` is in the set.
 ///   present, EMPTY      deny-all: nothing is returned. It is never an unrestricted fallthrough.
 /// The restriction is pushed into the SQL `WHERE` (`agent_id = ANY($n::text[])`, one bind
-/// parameter), so ORDER BY, LIMIT and OFFSET, the aggregate byte cap and the truncation signals are
-/// all computed over the permitted rows only: a page is as full as the permitted rows allow, and a
+/// parameter), so ORDER BY, the keyset position, LIMIT, the aggregate byte cap and the truncation
+/// signals are all computed over the permitted rows only: a page is as full as the permitted rows allow, and a
 /// row outside the set can neither consume a page slot nor truncate a page. It intersects with an
 /// `InventoryQuery::agent_id` filter and never widens it.
 using InventoryAgentScope = std::optional<std::vector<std::string>>;
 
-/// Facts about the page a `query` returned, so a caller can compute the next OFFSET itself. A page
-/// may hold fewer rows than were selected (the aggregate byte cap), so `offset + limit` is not the
-/// next page's start: it is `offset + returned_rows`.
+/// The sort key of one row: the store's total order is `collected_at DESC, agent_id, plugin`, and
+/// `(agent_id, plugin)` is the primary key, so a key names exactly one position.
+struct InventoryRowKey {
+    int64_t collected_at{0};
+    std::string agent_id;
+    std::string plugin;
+    bool operator==(const InventoryRowKey&) const = default;
+};
+
+/// Facts about the page a `query` returned, so a caller can name the next page's start itself. A
+/// page may hold fewer rows than were selected (the aggregate byte cap), so the next page starts
+/// after the last row RETURNED (or, when none was, after `first_candidate`), never after the
+/// last row selected.
 struct InventoryPageInfo {
     /// The selected page reached the effective row limit, so more rows MAY exist (this is also
     /// true when the permitted set holds exactly `limit` rows, the exact-at-cap false positive).
@@ -113,6 +123,10 @@ struct InventoryPageInfo {
     std::int64_t candidate_rows{0};
     /// Rows actually returned (== the returned vector's size).
     std::int64_t returned_rows{0};
+    /// The key of the first selected row, set only when rows were selected but NONE was returned
+    /// (the first row alone is over the byte budget). It is the position a paging client must step
+    /// past, or it would never advance.
+    std::optional<InventoryRowKey> first_candidate;
 };
 
 struct InventoryQuery {
@@ -124,7 +138,11 @@ struct InventoryQuery {
     std::optional<int64_t> since;
     std::optional<int64_t> until;
     int limit{100};
-    int offset{0};
+    /// Keyset position: when set, only rows strictly AFTER this key in the store's order
+    /// (`collected_at DESC, agent_id, plugin`) are read. Pushed into the SQL `WHERE` as bind
+    /// parameters together with the caller's `InventoryAgentScope`, so the scope is re-applied on
+    /// every page and a position can only ever narrow what the caller may already see.
+    std::optional<InventoryRowKey> after;
 };
 
 /// Error type for the authoritative single-record read. The success type is
@@ -201,19 +219,24 @@ public:
     /// empty value = no rows matched. When the result count hits the
     /// effective row limit or the aggregate 8 MiB payload budget, more rows
     /// may exist past what is returned — this is logged and bumps
-    /// `yuzu_inventory_query_truncated_total` so an operator/caller can tell
-    /// "capped at N" from "exactly N" (full keyset pagination is a follow-up).
+    /// `yuzu_inventory_query_truncated_total`. The `limit` caps ONE read; a caller that needs more
+    /// pages by keyset (`q.after`). An exact "cut vs complete" answer for a capped read comes from
+    /// asking for one row more than the cap (`inventory_read::kEvalRowCap`) and reading `page`.
     /// Governance M1 (2026-07-29): pass `truncated` to receive that signal in
     /// process — a caller that PERSISTS the result as a targeting set (the
     /// from-inventory-query result-set route) must refuse a capped read
     /// rather than materialise a silently-incomplete set; the metric alone
-    /// cannot reach that decision point. Cap ceiling + exact-at-cap false
-    /// positive tracked in #2633 (keyset pagination / limit+1 probe).
+    /// cannot reach that decision point. Exact-at-cap false positive: a read of
+    /// exactly `limit` rows reports `truncated`; the `limit`+1 probe above makes
+    /// the verdict exact (#2633).
     /// `scope` restricts which agents' rows are visible (see `InventoryAgentScope`); an engaged,
     /// empty set returns an empty vector and runs no SQL, but only after the open and lease checks,
     /// so a closed or saturated store is still a degrade. Ordering is the total order
-    /// `collected_at DESC, agent_id, plugin`, so successive OFFSETs page deterministically.
-    /// `page` (optional) receives the page facts a caller needs for the next OFFSET.
+    /// `collected_at DESC, agent_id, plugin`, and `q.after` is a keyset position in that order, so
+    /// successive pages are deterministic and a row removed between two page reads does not shift
+    /// a boundary. There is NO snapshot: a row updated between two reads moves to the head of the
+    /// order and is not revisited, and a row written ahead of the position is not seen.
+    /// `page` (optional) receives the page facts a caller needs to name the next page's start.
     [[nodiscard]] std::optional<std::vector<InventoryRecord>>
     query(const InventoryQuery& q, const InventoryAgentScope& scope, bool* truncated = nullptr,
           InventoryPageInfo* page = nullptr) const;
