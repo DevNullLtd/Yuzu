@@ -427,7 +427,7 @@ TEST_CASE("disk_actions plugin: partitions and topology descriptors state what e
         if (name == "partitions" || name == "topology") {
             CHECK(a.macos_leg.support == YUZU_SUPPORT_PLANNED);
             CHECK(a.macos_leg.rung == 1);
-            // H.12: the Linux legs read mountinfo and sysfs. Partitions and volumes are supported;
+            // The Linux legs read mountinfo and sysfs. Partitions and volumes are supported;
             // topology is constrained until an LVM, md or multipath layout has been captured.
             CHECK(a.linux_leg.rung == 1);
             CHECK(a.linux_leg.support ==
@@ -485,7 +485,7 @@ TEST_CASE("disk_actions plugin: an action with no leg on this OS answers one typ
 #endif
 
 #if defined(__linux__)
-// H.12: the real Linux legs against this host. Shapes only: the values are the machine's, and a
+// The real Linux legs against this host. Shapes only: the values are the machine's, and a
 // container host may have no block-device mount and no partitions.
 TEST_CASE("disk_actions plugin: Linux partitions and topology lead with one status row, volumes "
           "answers a typed result",
