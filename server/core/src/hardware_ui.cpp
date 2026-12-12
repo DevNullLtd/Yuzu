@@ -644,13 +644,22 @@ std::vector<std::string> reason_tokens(const std::string& reason) {
     return out;
 }
 
+// What the page knows of one served section when it words a reason token.
+struct SectionFacts {
+    SectionFault fault{SectionFault::None};
+    const DeviceCiSectionDef* def{nullptr}; // the registry entry (null for a kind the registry lacks)
+    std::string_view status;                // the served status
+    std::size_t rows{0};                    // the rows served
+};
+
 // One reason token in words (HTML). A token this page does not know is shown verbatim. The reason
-// is stored text an agent can write, so a server integrity token is worded only when it is the
-// token of the fault this section's own verdict carries (`fault`); on any other section it reads
-// as the unrecognised text it is.
-std::string reason_word(const std::string& t, SectionFault fault) {
-    if (t == section_fault_token(fault)) {
-        switch (fault) {
+// is stored text an agent can write, so a server token is worded only where this section's own
+// verdict backs it: an integrity token when it is the token of the section's typed fault, and
+// `server_cap:<n>` when the section has the shape a real ingest cap leaves. On any other section the
+// token reads as the unrecognised text it is.
+std::string reason_word(const std::string& t, const SectionFacts& f) {
+    if (t == section_fault_token(f.fault)) {
+        switch (f.fault) {
         case SectionFault::RowCount:
             return "The stored rows do not match the row count recorded when the section was written";
         case SectionFault::Content:
@@ -688,9 +697,14 @@ std::string reason_word(const std::string& t, SectionFault fault) {
             return "The agent kept the first " + counts.substr(0, slash) + " of " + counts.substr(slash + 1) +
                    " rows";
     }
-    constexpr std::string_view kCap = "server_cap:";
-    if (t.starts_with(kCap) && is_numeric_dec(t.substr(kCap.size())))
-        return "The server stored at most " + t.substr(kCap.size()) + " rows";
+    // An ingest cap keeps exactly `row_cap` rows of a table-backed kind and serves it `constrained`.
+    // The residual is stated: an agent that sends exactly `row_cap` rows and this token gets the
+    // wording, the outcome it can cause for real by sending one row more.
+    if (t.starts_with(kSectionServerCapPrefix) && f.def && f.def->table && f.status == "constrained") {
+        const std::string cap = std::to_string(f.def->row_cap);
+        if (t.substr(kSectionServerCapPrefix.size()) == cap && f.rows == static_cast<std::size_t>(f.def->row_cap))
+            return "The server stored at most " + cap + " rows";
+    }
     return "<code>" + esc(t) + "</code>";
 }
 
@@ -708,10 +722,14 @@ SectionView section_view(const nlohmann::json& e, SectionFault fault) {
     const std::string* reason = json_str(e, "reason");
     const bool withheld = section_rows_withheld(fault);
     const bool unverified = fault == SectionFault::Unverifiable;
+    const std::string* kind = json_str(e, "kind");
+    const auto reg = kind ? device_ci_section_index(*kind) : std::nullopt;
+    const SectionFacts facts{fault, reg ? &kDeviceCiSections[*reg] : nullptr,
+                             status ? std::string_view(*status) : std::string_view{}, e.at("rows").size()};
     std::string words;
     if (reason)
         for (const std::string& t : reason_tokens(*reason))
-            words += (words.empty() ? "" : "; ") + reason_word(t, fault);
+            words += (words.empty() ? "" : "; ") + reason_word(t, facts);
     const auto pill = [](const char* cls, const char* text) {
         return std::string("<span class=\"hw-pill ") + cls + "\">" + text + "</span>";
     };

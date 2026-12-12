@@ -934,15 +934,49 @@ TEST_CASE("hardware overview: every registered table kind renders heading, statu
     CHECK(has(cpu, "<th>Socket</th>"));
 }
 
+// A section the ingest path capped: the registry's `row_cap` rows, served constrained. Swap has the
+// smallest cap (16), so it is the cheapest section to fill.
+DeviceCiSection capped_swap(std::string reason, std::string level = "constrained") {
+    const int cap = kDeviceCiSections[*device_ci_section_index("swap")].row_cap;
+    std::vector<std::vector<std::string>> rows;
+    for (int i = 0; i < cap; ++i)
+        rows.push_back({"swap" + std::to_string(i), "1024", "registry"});
+    return ci_sec("swap", std::move(level), std::move(reason), std::move(rows));
+}
+
 TEST_CASE("hardware overview: constrained section shows the word, the reason in words and its rows",
           "[hardware][ui]") {
-    const auto html = overview_of(sections_detail(
-        {ci_sec("disk", "constrained", "server_cap:128", {{"0", "SYN-DISK", "512", "ssd", "nvme"}})}));
-    const auto disk = section_slice(html, "disk");
-    CHECK(has(disk, "Constrained"));
-    CHECK(has(disk, "The server stored at most 128 rows"));
-    CHECK(has(disk, "<td>SYN-DISK</td>"));
-    CHECK_FALSE(has(disk, "No rows reported"));
+    const auto html = overview_of(sections_detail({capped_swap("server_cap:16")}));
+    const auto swap = section_slice(html, "swap");
+    CHECK(has(swap, "Constrained"));
+    CHECK(has(swap, "The server stored at most 16 rows"));
+    CHECK(has(swap, "<td>swap0</td>"));
+    CHECK(has(swap, "<td>swap15</td>"));
+    CHECK_FALSE(has(swap, "<code>"));
+    CHECK_FALSE(has(swap, "No rows reported"));
+}
+
+// `server_cap:<n>` rides in the agent's reason text, so the page words it only for the shape a real
+// ingest cap leaves: a table-backed kind served constrained with exactly its registry cap shown.
+// Every other shape is the agent's text and is shown as written.
+TEST_CASE("hardware overview: a server_cap token no ingest cap could have left is shown as written",
+          "[hardware][ui][security]") {
+    const auto few = ci_sec("swap", "constrained", "server_cap:16", {{"swap0", "1", "registry"}});
+    const auto wrong_n = capped_swap("server_cap:128");
+    const auto unpadded = capped_swap("server_cap:016");
+    const auto not_constrained = capped_swap("server_cap:16", "ok");
+    const auto other_kind = ci_sec("disk", "constrained", "server_cap:16", {{"0", "SYN-DISK", "512", "ssd", "nvme"}});
+    for (const auto& sec : {few, wrong_n, unpadded, not_constrained, other_kind}) {
+        INFO(sec.kind << " " << sec.reason << " " << sec.level << " rows=" << sec.rows.size());
+        const auto slice = section_slice(overview_of(sections_detail({sec})), sec.kind);
+        CHECK(has(slice, "<code>" + sec.reason + "</code>"));
+        CHECK_FALSE(has(slice, "The server stored at most"));
+    }
+    // A status-only group has no rows to cap.
+    const auto html = overview_of(sections_detail({ci_sec("chassis", "constrained", "server_cap:16")}));
+    CHECK(has(group_row(html, "chassis"), "<code>server_cap:16</code>"));
+    // The same text does not change what the page serves: REST gives the same rows.
+    CHECK(hardware_ci_sections_json(sample_record(), {few})[0]["rows"].size() == 1);
 }
 
 TEST_CASE("hardware overview: unavailable sections name the OS in words and print no table",
@@ -1235,7 +1269,7 @@ TEST_CASE("hardware overview: goldens", "[hardware][ui][golden]") {
                      win, SectionsRead(std::vector<DeviceCiSection>{
                               ci_sec("chassis", "ok"), ci_sec("baseboard", "ok"), ci_sec("machine_id", "ok"),
                               ci_sec("cpu", "ok", {}, {{"0", "Synthetic CPU", "8", "16", "3000", "SOCKET 0", "1"}}),
-                              ci_sec("dimm", "constrained", "server_cap:1",
+                              ci_sec("dimm", "constrained", "agent_cap:1/2",
                                      {{"DIMM 0", "8192", "DDR4", "3200", "Synthetic Memory", "PN-1", "SN-1"}}),
                               ci_sec("disk", "ok", {}, {{"0", "Synthetic Disk", "512", "ssd", "nvme"}}),
                               ci_sec("swap", "ok", {}, {{"pagefile", "4096", "registry"}}),

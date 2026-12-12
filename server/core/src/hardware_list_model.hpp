@@ -277,6 +277,12 @@ inline constexpr std::string_view kSectionContentDigestMismatchReason = "server:
 inline constexpr std::string_view kSectionContentDigestUnverifiableReason =
     "server:content_digest_unverifiable";
 
+/// The prefix of the reason token the ingest path appends when it keeps only the first `row_cap`
+/// rows of a list kind: `server_cap:<row_cap>` (`device_ci_ingestion.cpp`). It is appended to the
+/// agent's own reason text, so the text alone does not show the server wrote it: a reader names the
+/// cap only where the section's shape agrees (the registry's `row_cap` rows, served `constrained`).
+inline constexpr std::string_view kSectionServerCapPrefix = "server_cap:";
+
 /// Whether a section with this fault is served with `rows: []` (#7165, option (c)): the two
 /// MISMATCH faults withhold, because the rows read are known not to be what the agent reported.
 /// `Unverifiable` does not (the server could not compare, which says nothing about the rows) and

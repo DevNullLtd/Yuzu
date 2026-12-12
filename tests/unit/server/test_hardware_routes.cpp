@@ -2534,7 +2534,7 @@ TEST_CASE("route: the overview fragment shows every section status, reason and c
     DeviceCiSection cpu;
     cpu.kind = "cpu";
     cpu.level = "constrained";
-    cpu.reason = "server_cap:2";
+    cpu.reason = "agent_cap:2/9";
     cpu.rows = {{"0", "CPU-A", "8", "16", "2400", "CPU0", "-"}, {"1", "CPU-B", "8", "16", "2400", "CPU1", "-"}};
     DeviceCiSection dimm;
     dimm.kind = "dimm";
@@ -2584,7 +2584,7 @@ TEST_CASE("route: the overview fragment shows every section status, reason and c
     }
     CHECK(cells > 0);
     CHECK(contains(page->body, "<td>unknown</td>")); // a reported unknown is a value in both
-    CHECK(contains(page->body, "The server stored at most 2 rows"));
+    CHECK(contains(page->body, "The agent kept the first 2 of 9 rows"));
     CHECK(contains(page->body, "The agent does not provide this collection action"));
     for (const char* hidden : {"WITHHELD-VOL", "DENIED-DISK"}) {
         CHECK_FALSE(contains(rest->body, hidden));
