@@ -697,9 +697,10 @@ std::string tool_result_split(std::string_view content_text, std::string_view st
 // ONE object, identical in content[0].text and structuredContent, built from the shared model's
 // page (inventory_model.hpp) so every surface reports the same facts. `next_cursor` is the opaque
 // cursor of the next page, server-computed, or null when the page ended the permitted rows (or,
-// with `result_truncated_by_cap` true, the page ended on a row stored before the ingest bound whose
-// plugin name is too long for a cursor token). `confined` marks a read narrowed to the caller's authority: a status, never
-// a count of hidden rows.
+// with `result_truncated_by_cap` true, the page ended on a row stored before the ingest bounds that
+// no cursor can name: a plugin name too long for a token, or an agent id over 256 bytes).
+// `confined` marks a read narrowed to the caller's authority: a status, never a count of hidden
+// rows.
 std::string inventory_page_result(const inventory_read::Page& page, bool store_truncated,
                                   bool confined) {
     JObj o;
@@ -1014,8 +1015,9 @@ static const ToolDef kTools[] = {
      "JSON), `next_cursor` (null means this page ended the permitted rows; otherwise call again "
      "with it, and do not stop on an empty page, which can still carry one; a page of exactly "
      "`limit` rows can be followed by an empty last page; null while `result_truncated_by_cap` is "
-     "true means the page ended on a row, stored by an earlier build, whose plugin name is too "
-     "long for a cursor, so narrow the query with `since`/`until`, "
+     "true means the page ended on a row, stored by an earlier build, that no cursor can name "
+     "(its plugin name is too long for one, or its agent id is over 256 bytes), so narrow the "
+     "query with `since`/`until`, "
      "`plugin` or `agent_id`), `result_truncated_by_cap` (this page reached the row limit or the "
      "8 MiB response budget: more rows may exist), `results_excluded_by_poison` (rows left out "
      "because the stored blob nests too deeply) and, when one row alone exceeds the response "
@@ -1023,7 +1025,8 @@ static const ToolDef kTools[] = {
      "not shift later pages, but a row re-reported mid-walk moves to the front of the order, so "
      "one the walk had not yet reached is never seen by it, and a row written ahead of the cursor "
      "is not seen either; run a second pass with `since` set to the time the walk started (less "
-     "clock skew and delivery delay: `collected_at` is the agent's collection time). A "
+     "clock skew and delivery delay: `collected_at` is the agent's collection time), or a full "
+     "second walk without `since` where the skew is not known. A "
      "wrong-typed argument is an error, never ignored; an unknown argument such as `offset` is "
      "ignored. Requires Inventory:Read; a "
      "management-group-confined caller reads only its own devices' rows (the scope is applied "
@@ -1061,7 +1064,8 @@ static const ToolDef kTools[] = {
      "`result_truncated_by_cap` true means the page ended on a row, stored by an earlier build, "
      "whose plugin name is too long for a cursor (narrow the read with `plugin`). A walk is not "
      "a snapshot: a row re-reported mid-walk moves to the front of the order, so one the walk had "
-     "not yet reached is never seen by it; call again from the first page to pick it up. A "
+     "not yet reached is never seen by it; this tool takes no `since`, so call again from the "
+     "first page to pick it up. A "
      "wrong-typed argument is an error, never ignored; an unknown argument such as `offset` is "
      "ignored. Requires Inventory:Read; an agent outside a "
      "management-group-confined caller's scope reads as one with no data (an empty `results`). A "
@@ -1784,7 +1788,8 @@ static const ToolDef kTools[] = {
      "changing them does not shorten it: past 5000 records or the 8 MiB payload cap the call is "
      "refused with a message starting `INVENTORY_QUERY_TRUNCATED: row_cap` or "
      "`INVENTORY_QUERY_TRUNCATED: byte_cap`, with no `retry_after_ms` (a retry will not change "
-     "it); exactly 5000 records is whole. A parent_id that is "
+     "it; create_result_set takes explicit device ids instead); exactly 5000 records is whole. "
+     "A parent_id that is "
      "pending or failed is refused -32602 RESULT_SET_NOT_READY; the new set inherits the "
      "parent's agents_failed and agents_unanswered. REST v1 twin: "
      "POST /api/v1/result-sets/from-inventory-query.",
@@ -19776,10 +19781,13 @@ McpServer::HandlerFn McpServer::build_handler(
                             .increment();
                     }
                     (void)audit_fn(req, "result_set.create", "failure", "ResultSet", "",
-                                   "reason=query_truncated source_kind=inventory_query");
+                                   "reason=query_truncated source_kind=inventory_query cap=" +
+                                       std::string(inventory_read::cap_reason_text(cap_reason)));
                     res.set_content(
                         a4_error(kInternalError, inventory_read::cap_refusal_message(cap_reason),
-                                 "narrow the query; a retry will not change this"),
+                                 "no change to this request (conditions, parent_id or a retry) "
+                                 "shortens the read; create the set from explicit device ids "
+                                 "instead with create_result_set (device_ids)"),
                         "application/json");
                     return;
                 }

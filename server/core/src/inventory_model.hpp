@@ -24,14 +24,15 @@
 /// returned, or, when the page's first row alone exceeds the byte budget and nothing was returned,
 /// that row), or null when the page ended the permitted rows (the one exception is on
 /// `Page::next_cursor`). A client passes it back unchanged until it is null; an empty page can
-/// still carry a next cursor, so a client must not stop on an empty page. The next page is the rows strictly after that key, so a row deleted between two
-/// page reads does not shift a boundary. There is NO snapshot. A row re-reported mid-walk gets a
-/// newer `collected_at` and moves to the head of the order: if the walk had not yet reached it,
-/// the walk never sees it (the recovery is a second pass with `since` set to the walk's start
-/// time); if it had, it is not returned again. A row written ahead of the position is not seen.
-/// A row is never returned twice in one walk only while a key's `collected_at` never decreases
-/// (the store's upsert guard keeps that true); a row deleted and re-created mid-walk with an older
-/// `collected_at` can be returned again.
+/// still carry a next cursor, so a client must not stop on an empty page. The next page is the rows
+/// strictly after that key, so a row deleted between two page reads does not shift a boundary.
+/// There is NO snapshot. A row re-reported mid-walk gets a newer `collected_at` and moves to the
+/// head of the order: if the walk had not yet reached it, the walk never sees it (the recovery is a
+/// second pass with `since` set to the walk's start time, or a full second walk where agent clock
+/// skew is unknown; `get_agent_inventory` takes no `since`); if it had, it is not returned again. A
+/// row written ahead of the position is not seen. A row is never returned twice in one walk only
+/// while a key's `collected_at` never decreases (the store's upsert guard keeps that true); a row
+/// deleted and re-created mid-walk with an older `collected_at` can be returned again.
 ///
 /// The cursor is `i1:<fingerprint>:<base64url payload>`. The payload is the last row's
 /// `(collected_at, agent_id, plugin)`; the fingerprint binds it to the request's
@@ -47,7 +48,8 @@
 /// stricter), `agent_id` at most `auth::kMaxAgentIdLength` bytes and `collected_at` any int64;
 /// the ids reach the store only as bind parameters and the cursor text is never logged. The
 /// token is bounded by `kMaxCursorChars`: a key written since the ingest bound (`kMaxPluginBytes`)
-/// always fits it; a plugin name stored by an earlier build and longer than that bound may not.
+/// always fits it; a row stored by an earlier build with a longer plugin name may not, and one
+/// with an `agent_id` over `auth::kMaxAgentIdLength` is never named.
 ///
 /// The stored blob. `data` is the STORED TEXT, spliced into the record untouched: no tree is built
 /// from it, so a big integer, an exponent spelling or a repeated key reaches the client exactly as
@@ -193,10 +195,11 @@ struct Page {
     bool truncated{false};
     /// The cursor of the next page: set when `truncated` and a resume position can be named.
     /// Absent with `truncated` false means this page ended the permitted rows. Absent with
-    /// `truncated` true is only the case of a row whose key `encode_cursor` cannot name: a plugin
-    /// name stored before the ingest bound (`kMaxPluginBytes`) that is too long for a token (or an
-    /// empty or non-UTF-8 id, which the store cannot hold). The walk cannot continue past it and
-    /// a client must narrow the query (a `since`/`until` window, a plugin or an agent).
+    /// `truncated` true is only the case of a row whose key `encode_cursor` cannot name, stored
+    /// before the ingest bounds: a plugin name over `kMaxPluginBytes` that is too long for a token,
+    /// or an `agent_id` over `auth::kMaxAgentIdLength` (or an empty or non-UTF-8 id, which the
+    /// store cannot hold). The walk cannot continue past it and a client must narrow the query (a
+    /// `since`/`until` window, a plugin or an agent).
     std::optional<std::string> next_cursor;
 };
 

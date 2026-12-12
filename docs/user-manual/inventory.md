@@ -1968,7 +1968,9 @@ ingest is failing. Four further series sharpen the picture:
   `pool_acquire_timeout` / `query_error` / `invalid_key` / `stale`) — generic-store
   (ADR-0037) upsert calls that did not persist. `invalid_key` is a blank key, or a
   plugin name over 128 bytes (or an agent id over 256 bytes), which is dropped with a
-  sampled `WARN` while the report's other entries are stored. Ingest is fail-soft (the next
+  sampled `WARN` while the report's other entries are stored. That refusal is permanent: an
+  over-bound key is refused on every report, and a row an earlier build stored under one is
+  never refreshed again. For the other reasons ingest is fail-soft (the next
   changed/full report re-sends the blob, bounded by the weekly full floor), so alert on a
   **sustained rate**, never on presence;
   `reason="stale"` in particular spikes benignly for the duration of a server clock

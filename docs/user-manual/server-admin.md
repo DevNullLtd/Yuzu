@@ -2218,7 +2218,8 @@ After upgrading, refusals are counted by
 (`detail=reason=<reason>`) or `result_set.create|denied`
 (`detail=reason=<reason> source_kind=<kind>`). The same action's `failure` result (#4496 + follow-up, the
 `POST /api/v1/result-sets/from-inventory-query` producer and its MCP twin) carries
-`detail=reason=store_degraded|query_truncated|poison_excluded|parse_error_excluded source_kind=inventory_query` - only
+`detail=reason=store_degraded|query_truncated|poison_excluded|parse_error_excluded source_kind=inventory_query` (a
+`query_truncated` row ends with `cap=row_cap` or `cap=byte_cap`) - only
 the latter three of those four are counted on `yuzu_server_dispatch_target_rejected_total`
 (`route="result_set_inventory_query"`); `store_degraded` is a store-availability failure, not a
 targeting-shape refusal, so it is not on this series. The
@@ -2238,7 +2239,8 @@ read asks for one row more than the cap to tell the two apart). The refusal mess
 `INVENTORY_QUERY_TRUNCATED: row_cap` or `INVENTORY_QUERY_TRUNCATED: byte_cap`, naming which cap, and
 carries no retry hint. The read covers every generic inventory record the caller may see, before the
 request's conditions or parent set apply, and these two routes do not page, so changing the request
-does not shorten it. On a fleet whose inventory has grown past either cap, EVERY call to
+does not shorten it (a set can still be created from explicit device ids: `POST /api/v1/result-sets`
+with `device_ids`, MCP `create_result_set`). On a fleet whose inventory has grown past either cap, EVERY call to
 `POST /api/v1/result-sets/from-inventory-query` or its MCP twin by a caller who may see that much
 refuses with `query_truncated`, and the alert does not clear while such calls continue. If you need
 to silence `YuzuDispatchTargetRejected` on such a fleet, scope the Alertmanager silence to

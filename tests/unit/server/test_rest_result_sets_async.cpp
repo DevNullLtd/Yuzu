@@ -762,6 +762,13 @@ TEST_CASE("#2500 — a supplied parent_id that names no parent is refused, not w
         CHECK(message.starts_with("INVENTORY_QUERY_TRUNCATED: byte_cap."));
         CHECK(message.find("row cap") == std::string::npos);
         CHECK(refused["error"]["retry_after_ms"].is_null());
+        const auto remediation = refused["error"]["remediation"].get<std::string>();
+        CHECK(remediation.starts_with("no change to this request"));
+        CHECK(remediation.find("POST /api/v1/result-sets (device_ids)") != std::string::npos);
+        REQUIRE_FALSE(h.audits.empty());
+        CHECK(h.audits.back().result == "failure");
+        CHECK(h.audits.back().detail ==
+              "reason=query_truncated source_kind=inventory_query cap=byte_cap");
         std::string next;
         CHECK(h.store->list_by_owner("operator-1", "", 50, next).empty());
 
@@ -3258,7 +3265,10 @@ TEST_CASE("POST /api/v1/result-sets/from-inventory-query: refuses a read cut at 
     const auto message = refused["error"]["message"].get<std::string>();
     CHECK(message.starts_with("INVENTORY_QUERY_TRUNCATED: row_cap."));
     CHECK(message.find("byte cap") == std::string::npos);
-    CHECK(refused["error"]["retry_after_ms"].is_null()); // narrowing helps, retrying does not
+    CHECK(refused["error"]["retry_after_ms"].is_null()); // a retry reads the same rows again
+    REQUIRE_FALSE(h.audits.empty());
+    CHECK(h.audits.back().detail ==
+          "reason=query_truncated source_kind=inventory_query cap=row_cap");
     std::string next;
     CHECK(h.store->list_by_owner("operator-1", "", 50, next).size() == 1); // only the first set
 }

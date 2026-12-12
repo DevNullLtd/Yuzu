@@ -75,7 +75,7 @@ argument does not justify here).
   `... DO UPDATE SET ... WHERE EXCLUDED.collected_at >= inventory_data.collected_at`, so a
   reordered/duplicate OLDER report can never clobber a newer row. Because that predicate
   compares the **agent-supplied** `collected_at`, the incoming value is first **clamped to
-  server receipt time** (`min(collected_at, now)`, with `0 → now` as before) — without the
+  server receipt time** (`min(collected_at, now)`, with `<= 0 → now`) — without the
   clamp, one future-skewed or hostile report pins its row forever while every later honest
   report silently updates zero rows (the exact defect the sibling `SoftwareInventoryStore`
   fixed in #1685 / ADR-0016 Update 2026-06-27, and the standing clock-guard rule: on an

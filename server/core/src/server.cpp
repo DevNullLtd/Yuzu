@@ -2844,9 +2844,11 @@ public:
         metrics_.describe(
             "yuzu_inventory_ingest_dropped_total",
             "Generic InventoryStore upsert calls that did not persist, by reason "
-            "(store_not_open/pool_acquire_timeout/query_error/invalid_key/stale) - the next "
-            "changed/full report re-sends the blob (weekly full floor), but a sustained "
-            "non-zero rate means writes are silently not landing",
+            "(store_not_open/pool_acquire_timeout/query_error/invalid_key/stale). invalid_key "
+            "is permanent: a blank or over-bound key is refused on every report, and a stored "
+            "over-bound row is never refreshed. For the other reasons the next changed/full "
+            "report re-sends the blob (weekly full floor), but a sustained non-zero rate means "
+            "writes are silently not landing",
             "counter");
         // Closed reason dimension: seed every reachable path so an idle or
         // newly-started server exports zeros and absent-series alerting remains

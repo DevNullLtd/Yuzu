@@ -54245,7 +54245,11 @@ TEST_CASE("MCP create_result_set_from_inventory_query: a read cut at the row or 
     CHECK(row_msg.starts_with("INVENTORY_QUERY_TRUNCATED: row_cap."));
     CHECK(row_msg.find("byte cap") == std::string::npos);
     CHECK(refused["error"]["data"]["remediation"] ==
-          "narrow the query; a retry will not change this");
+          "no change to this request (conditions, parent_id or a retry) shortens the read; "
+          "create the set from explicit device ids instead with create_result_set (device_ids)");
+    REQUIRE_FALSE(ts.audit_details.empty());
+    CHECK(ts.audit_details.back() ==
+          "reason=query_truncated source_kind=inventory_query cap=row_cap");
     REQUIRE(refused["error"]["data"].contains("retry_after_ms"));
     CHECK(refused["error"]["data"]["retry_after_ms"].is_null());
 
@@ -54259,6 +54263,8 @@ TEST_CASE("MCP create_result_set_from_inventory_query: a read cut at the row or 
     const auto byte_msg = bytes["error"]["message"].get<std::string>();
     CHECK(byte_msg.starts_with("INVENTORY_QUERY_TRUNCATED: byte_cap."));
     CHECK(byte_msg.find("row cap") == std::string::npos);
+    CHECK(ts.audit_details.back() ==
+          "reason=query_truncated source_kind=inventory_query cap=byte_cap");
     REQUIRE(bytes["error"]["data"].contains("retry_after_ms"));
     CHECK(bytes["error"]["data"]["retry_after_ms"].is_null());
 }
