@@ -7,7 +7,7 @@ scope: capability §27 — agent licence discovery, the discovery stores and rea
 context-refs: capability §27 issues #264–#267; #266 (entitlement-register reversal); ADR-0017 flip-wave (#1634, #1715); superseded standalone ADR PR #1870 (rev 1–5 review history); deferred — #1921 (KEK operator surface), #1922 (oidc_client_secret gap), #1923 (round-3 review items)
 ---
 
-# 0024 — Software Licensing & Entitlements (SLE: agent-discovered licences + multi-source entitlements)
+# 3017 — Software Licensing & Entitlements (SLE: agent-discovered licences + multi-source entitlements)
 
 > **Implementation status (2026-09-07 ADR reconciliation):** Shipped — `ProductRegistryStore`/`SoftwareLicensingStore` (`server/core/src/product_registry_store.cpp`, `software_licensing_store.cpp` — not `license_store.cpp`, which is the dormant Yuzu product-licence store of ADR-0048), `sle_routes.cpp`, and the agent `license_scan` plugin all exist and are wired. Shipped: PR #1950 ("feat(sle): PR1a - Software Licensing & Entitlements discovery plane (ADR-3017)"), merged 2026-07-13. Scope note: this covers the in-server discovery plane per the frontmatter `scope:` split — the SAM use-case-engine-module portion (multi-source entitlement ingestion, compliance UI/MCP) remains re-scoped under ADR-1005, unaffected by this flip.
 
@@ -63,8 +63,7 @@ compliance surfaces (re-scoped to the SAM use-case-engine module — see "Placem
 ADR-1005"). It also renames the capability from the map's "Software Catalog & Licensing"
 to **"Software Licensing & Entitlements" (SLE)** — the capability-map §27 entry is retitled
 accordingly. It supersedes the closed standalone ADR PR #1870 (five review rounds; the
-rev 1–5 history remains on that PR), and is numbered 0024 because 0021–0023 are
-reserved by in-flight ADR branches. It records a single, contained deviation from ADR-0016's
+rev 1–5 history remains on that PR). It records a single, contained deviation from ADR-0016's
 machine-scope/no-PII posture — per-user licence probing on the licence source only
 (Decision 11) — which requires maintainer sign-off. Yuzu's own product-licence
 machinery (`LicenseStore`, the `License` RBAC securable, capability §22.3) is
