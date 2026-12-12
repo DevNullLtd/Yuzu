@@ -1120,14 +1120,6 @@ TEST_CASE("encode_request refuses a value that does not fit the 16-bit IPP lengt
 
 // ──────────────────────────────────────────── printer enumeration readers ──
 
-TEST_CASE("kDaemonPrinterEnumFlags / kSessionPrinterEnumFlags: local printers in the daemon, "
-          "connections in the user's session, and never the same bit",
-          "[printing][format]") {
-    CHECK(kDaemonPrinterEnumFlags == 0x2);  // PRINTER_ENUM_LOCAL
-    CHECK(kSessionPrinterEnumFlags == 0x4); // PRINTER_ENUM_CONNECTIONS
-    CHECK((kDaemonPrinterEnumFlags & kSessionPrinterEnumFlags) == 0);
-}
-
 TEST_CASE("printer_connections rows survive the daemon's reduction of helper output",
           "[printing][format][session]") {
     namespace wire = yuzu::shared::session_wire;

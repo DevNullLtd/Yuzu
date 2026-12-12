@@ -282,13 +282,6 @@ inline constexpr uint32_t kJobStatusRestart = 0x00000800;
 
 } // namespace winspool_bits
 
-/// The EnumPrintersW `Flags` each reader passes. The agent daemon lists the printers installed on the
-/// device (PRINTER_ENUM_LOCAL); a printer connection belongs to one user's profile, so it is listed only
-/// by `printer_connections`, which runs in that user's session (PRINTER_ENUM_CONNECTIONS). The two
-/// values are checked against <winspool.h> in printing_plugin.cpp.
-inline constexpr uint32_t kDaemonPrinterEnumFlags = 0x2;
-inline constexpr uint32_t kSessionPrinterEnumFlags = 0x4;
-
 /// PRINTER_INFO_2's `Status`/`cJobs` -> the same idle/processing/stopped/
 /// unknown vocabulary the IPP leg reports (never a fourth Windows-only
 /// state) — an error/offline/not-available/paused printer reports

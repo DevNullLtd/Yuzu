@@ -153,10 +153,6 @@ uint32_t next_request_id() {
 // P93-2's the-rig measurement (admin and SYSTEM, both cancel paths below).
 constexpr DWORD kReadDesiredAccess = PRINTER_ACCESS_USE;
 
-// The two EnumPrintersW flag sets printing_parsers.hpp names (that header includes no SDK header).
-static_assert(kDaemonPrinterEnumFlags == static_cast<uint32_t>(PRINTER_ENUM_LOCAL));
-static_assert(kSessionPrinterEnumFlags == static_cast<uint32_t>(PRINTER_ENUM_CONNECTIONS));
-
 // Round-3 review Should-fix: failure tokens for the Windows leg, mirroring
 // the POSIX leg's <os>:<source>:<detail> taxonomy (kTokConnectFailed et al.
 // below in the #else block) -- the Windows leg previously never called
@@ -495,17 +491,20 @@ int write_printer_rows(yuzu::CommandContext& ctx, DWORD flags) {
     return 0;
 }
 
+// The daemon lists the printers installed on the device (PRINTER_ENUM_LOCAL). A printer connection
+// belongs to one user's profile, so only printer_connections, which runs in that user's session,
+// lists them (PRINTER_ENUM_CONNECTIONS).
 int do_printers(yuzu::CommandContext& ctx) {
-    return write_printer_rows(ctx, kDaemonPrinterEnumFlags);
+    return write_printer_rows(ctx, PRINTER_ENUM_LOCAL);
 }
 
 int do_printer_connections(yuzu::CommandContext& ctx) {
-    return write_printer_rows(ctx, kSessionPrinterEnumFlags);
+    return write_printer_rows(ctx, PRINTER_ENUM_CONNECTIONS);
 }
 
 int do_jobs(yuzu::CommandContext& ctx, const yuzu::Params& params) {
     const std::string filter_printer{params.get("printer")};
-    const auto raw_printers = enum_printers_raw(kDaemonPrinterEnumFlags);
+    const auto raw_printers = enum_printers_raw(PRINTER_ENUM_LOCAL);
     if (!raw_printers.ok) {
         ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
                                format_printer_enum_failure(raw_printers.last_error));
