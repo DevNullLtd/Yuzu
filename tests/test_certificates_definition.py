@@ -587,6 +587,24 @@ class CertificatesScanDefinition(unittest.TestCase):
             with self.subTest(parameter=name):
                 self.assertNotRegex(name, re.compile(r"(^|_)(path|file|dir|host|url|uri|address|destination)(_|$)", re.I))
 
+    def test_the_approval_card_names_the_roots_the_formats_and_the_password_trial(self):
+        # 9572: an approver agrees to what the action does, so the one line the card shows says where it reads,
+        # what it reads and that a keystore password is tried.
+        card = _words(_scan_definition()["spec"]["readablePayload"])
+        for phrase in ("machine and per-user roots", "pem, der, pkcs#7, pkcs#12, jks, jceks", "ssh and openpgp",
+                       "keystore passwords tried", "${keystore_secret_ref}", "the java default",
+                       "${source_kinds}", "${where}"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, card)
+
+    def test_the_reference_description_says_why_a_secret_is_not_delivered_and_that_a_value_is_refused(self):
+        # 9745: secret_not_delivered gives no cause by itself, and a value typed into the field is refused.
+        text = _words(_scan_definition()["spec"]["parameters"]["properties"][SECRET_PARAM]["description"])
+        for phrase in ("secret_not_delivered", "three usual causes", "is mistyped", "no secret is configured",
+                       "not directly connected", "before anything is stored", "a password typed here is refused"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+
     def test_the_source_kind_is_the_one_the_agent_has_and_the_others_are_refused(self):
         kinds = _constant_list(SCAN.parent / "certificates_discover.hpp", "kScanSourceKinds")
         self.assertEqual(kinds, ["file"])
