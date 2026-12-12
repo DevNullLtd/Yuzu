@@ -37,6 +37,7 @@
 #include "test_partial_send_dispatch.hpp"
 
 #include "../test_helpers.hpp"
+#include "../test_log_capture.hpp"
 #include "test_route_sink.hpp"
 
 #include "agent.pb.h"
@@ -1505,6 +1506,7 @@ TEST_CASE("POST /api/v1/commands: a secret denial at build time is worded by its
     const Row rows[] = {
         {detail::DispatchDenialReason::SecretNotConfigured, 400, "secret_not_configured", false},
         {detail::DispatchDenialReason::SecretUnavailable, 500, "secret_unavailable", true},
+        {detail::DispatchDenialReason::SecretNotUtf8, 400, "secret_not_utf8", false},
     };
     for (const auto& row : rows) {
         INFO(row.token);
@@ -1669,4 +1671,51 @@ TEST_CASE("command_v1: a params key with a NUL or control byte is refused 400 pa
               .counter("yuzu_server_dispatch_target_rejected_total",
                        {{"route", "command_v1"}, {"reason", "param_key_invalid"}})
               .value() == 2.0);
+}
+
+TEST_CASE("command_v1: a literal typed into a secret-reference field is refused before any record "
+          "is written, and appears nowhere",
+          "[server][command_v1][dispatch][security]") {
+    constexpr const char* kLiteral = "Hunter2 Sentinel-LITERAL";
+    Rig rig;
+    rig.session.role = auth::Role::admin;
+    rig.visible_agents = Ids{kA};
+    const auto contains_literal = [&](const std::string& s) {
+        return s.find("Hunter2") != std::string::npos || s.find("Sentinel-LITERAL") != std::string::npos;
+    };
+    SECTION("a malformed reference is refused 400 and stored nowhere") {
+        yuzu::test::LogCapture cap;
+        const auto res = rig.post({{"plugin", "certificates"},
+                                   {"action", "scan"},
+                                   {"params", {{"keystore_secret_ref", kLiteral}}},
+                                   {"agent_ids", Ids{kA}}});
+        cap.stop();
+        CHECK(res->status == 400);
+        CHECK(reason_of(res) == "secret_not_configured");
+        CHECK(rig.exec_created == 0);
+        CHECK(rig.exec_params.empty()); // execution.create was never called
+        CHECK(rig.dispatch_calls == 0);
+        CHECK(rig.sent().empty());
+        CHECK_FALSE(contains_literal(res->body));
+        CHECK_FALSE(contains_literal(cap.text()));
+        for (const auto& row : rig.audits)
+            CHECK_FALSE(contains_literal(row.detail + row.target_id));
+        for (const auto& e : rig.emitted)
+            CHECK_FALSE(contains_literal(e.attrs.dump() + e.payload.dump()));
+        CHECK(rig.has_audit("denied", "reason=secret_not_configured"));
+    }
+    SECTION("a well-formed reference still creates the row and dispatches") {
+        ConfinedDispatchOutcome o;
+        o.sent = 1;
+        rig.canned = o;
+        const auto res = rig.post({{"plugin", "certificates"},
+                                   {"action", "scan"},
+                                   {"params", {{"keystore_secret_ref", "it_ks"}}},
+                                   {"agent_ids", Ids{kA}}});
+        CHECK(res->status == 202);
+        CHECK(rig.exec_created == 1);
+        REQUIRE(rig.exec_params.size() == 1);
+        CHECK(rig.exec_params[0].find("it_ks") != std::string::npos);
+        CHECK(rig.dispatch_calls == 1);
+    }
 }

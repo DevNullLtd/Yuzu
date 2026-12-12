@@ -194,7 +194,8 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"discovery", "scan_subnet", kWin | kLin | kMac},
     {"disk_actions", "smart", kWin | kMac},
     {"disk_actions", "volumes", kWin | kLin | kMac},
-    // partitions/topology: applicable on every OS (read on Linux and, for partitions, Windows; planned elsewhere).
+    // partitions: Windows, macOS and Linux read it. topology: macOS and Linux read it, Windows is
+    // planned. Both are applicable on every OS.
     {"disk_actions", "partitions", kWin | kLin | kMac},
     {"disk_actions", "topology", kWin | kLin | kMac},
     {"disk_space", "free", kWin | kLin | kMac},
@@ -241,11 +242,11 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"hardware", "drivers", kWin | kLin},
     {"hardware", "drivers_inventory", kWin | kLin},
     {"hardware", "system", kWin | kLin | kMac},
-    // chassis/baseboard/swap/machine_id: applicable on every leg (read on Windows, planned on Linux/macOS).
-    {"hardware", "chassis", kWin | kLin | kMac},
-    {"hardware", "baseboard", kWin | kLin | kMac},
+    // swap: applicable on every leg. chassis/baseboard/machine_id: unsupported on macOS.
+    {"hardware", "chassis", kWin | kLin},
+    {"hardware", "baseboard", kWin | kLin},
     {"hardware", "swap", kWin | kLin | kMac},
-    {"hardware", "machine_id", kWin | kLin | kMac},
+    {"hardware", "machine_id", kWin | kLin},
     {"http_client", "download", kWin | kLin | kMac},
     {"http_client", "get", kWin | kLin | kMac},
     {"http_client", "head", kWin | kLin | kMac},
@@ -333,6 +334,9 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"runtimes", "dotnet", kWin | kLin | kMac},
     {"runtimes", "jvm", kWin | kLin | kMac},
     {"runtimes", "python", kWin | kLin | kMac},
+    // san_inventory: planned on every leg (applicable).
+    {"san_inventory", "fc_hba", kWin | kLin | kMac},
+    {"san_inventory", "iscsi", kWin | kLin | kMac},
     {"sccm", "client_version", kWin},
     {"sccm", "site", kWin},
     {"script_exec", "exec", kWin | kLin | kMac},

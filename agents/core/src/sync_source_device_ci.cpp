@@ -347,6 +347,8 @@ std::string device_ci_canonical_blob_v2(const CiRecord& rec, const CiSectionInpu
         {&in.volumes, "volumes", "volume", in.disk_actions_loaded},
         {&in.partitions, "partitions", "partition", in.disk_actions_loaded},
         {&in.topology, "topology", "topology", in.disk_actions_loaded},
+        {&in.fc_hba, "fc_hba", "fc_hba", in.san_inventory_loaded},
+        {&in.iscsi, "iscsi", "iscsi", in.san_inventory_loaded},
     };
 
     std::vector<SectionBuild> sections(kCiV2SectionCount);
@@ -607,13 +609,14 @@ SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
                                  const YuzuPluginDescriptor* os_info,
                                  const YuzuPluginDescriptor* network_config,
                                  const YuzuPluginDescriptor* disk_actions,
+                                 const YuzuPluginDescriptor* san_inventory,
                                  std::shared_ptr<CollectorWorkers> workers,
                                  CollectorRunner runner) {
     SyncSource src;
     src.name = "device_ci";
     src.interval = std::chrono::hours{24};
     src.collect = [hardware, device_identity, os_info, network_config, disk_actions,
-                   workers = std::move(workers),
+                   san_inventory, workers = std::move(workers),
                    runner = std::move(runner)]() -> std::optional<std::pair<std::string,
                                                                           std::string>> {
         if (hardware == nullptr || device_identity == nullptr || os_info == nullptr ||
@@ -749,6 +752,12 @@ SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
             if (!run_section(disk_actions, "volumes", inputs.volumes) ||
                 !run_section(disk_actions, "partitions", inputs.partitions) ||
                 !run_section(disk_actions, "topology", inputs.topology))
+                return std::nullopt;
+        }
+        inputs.san_inventory_loaded = san_inventory != nullptr;
+        if (san_inventory != nullptr) {
+            if (!run_section(san_inventory, "fc_hba", inputs.fc_hba) ||
+                !run_section(san_inventory, "iscsi", inputs.iscsi))
                 return std::nullopt;
         }
 

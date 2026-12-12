@@ -3653,8 +3653,10 @@ FileSearchJobRunner::Origin no_origin() { return {}; }
 std::expected<FileSearchJobStore::ResultsPage, std::string>
 read_results(FileSearchJobRunner& runner, const std::string& job, const std::string& actor,
              const ForensicsVisibility& reader, int limit = 200,
-             std::optional<FileSearchJobStore::ResultsCursor> after = std::nullopt) {
-    return runner.results(job, actor, reader, {.after = std::move(after), .limit = limit},
+             std::optional<FileSearchJobStore::ResultsCursor> after = std::nullopt,
+             std::size_t page_bytes = fsj::kResultsPageBytes) {
+    return runner.results(job, actor, reader,
+                          {.after = std::move(after), .limit = limit, .page_bytes = page_bytes},
                           ForensicsSurface::kRest, no_origin());
 }
 
@@ -3880,6 +3882,54 @@ TEST_CASE("FileSearchJobRunner results: the first entry is served whole, even at
     CHECK_FALSE(page->more);
 }
 
+TEST_CASE("FileSearchJobRunner results: a smaller page budget cuts the page and the default does not",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto ids = agents(1);
+    const auto job = fx.create(runner, ids, "alice");
+    store_rows(fx, job, ids[0], control_rows(6, 100'000)); // about 600,000 bytes each on the wire
+
+    const auto whole = read_results(runner, job, "alice", granted());
+    REQUIRE(whole.has_value());
+    CHECK(whole->entries.size() == 6);
+    CHECK_FALSE(whole->more);
+
+    const auto cut = read_results(runner, job, "alice", granted(), 1000, std::nullopt,
+                                  fsj::kMcpResultsPageBytes);
+    REQUIRE(cut.has_value());
+    CHECK(cut->entries.size() == 1);
+    CHECK(cut->more);
+}
+
+TEST_CASE("FileSearchJobRunner results: the largest row is served alone under the MCP budget and the "
+          "next read goes on",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto ids = agents(1);
+    const auto job = fx.create(runner, ids, "alice");
+    auto rows = control_rows(1, fsj::kMaxMatchRowBytes); // about 1.13 MiB on the wire: over budget
+    rows.push_back("second");
+    store_rows(fx, job, ids[0], rows);
+
+    const auto first = read_results(runner, job, "alice", granted(), 1000, std::nullopt,
+                                    fsj::kMcpResultsPageBytes);
+    REQUIRE(first.has_value());
+    REQUIRE(first->entries.size() == 1);
+    CHECK(first->entries.front().row == rows.front());
+    CHECK(first->more);
+
+    const auto next = read_results(
+        runner, job, "alice", granted(), 1000,
+        FileSearchJobStore::ResultsCursor{first->entries.front().agent_id, first->entries.front().seq},
+        fsj::kMcpResultsPageBytes);
+    REQUIRE(next.has_value());
+    REQUIRE(next->entries.size() == 1);
+    CHECK(next->entries.front().row == "second");
+    CHECK_FALSE(next->more);
+}
+
 TEST_CASE("FileSearchJobRunner results: a job id of 300 bytes is cut to 256 and neutralised in a refusal row",
           "[pg][file_search_job]") {
     RunnerPg fx;
@@ -3902,6 +3952,12 @@ TEST_CASE("results_fit keeps the first entry, counts a device's verdict once, an
         const std::vector<ResultsEntry> one{
             entry_of("a", std::string(fsj::kMaxMatchRowBytes, '\x01'), "")};
         CHECK(yuzu::server::results_fit(one, job_id) == 1);
+    }
+    SECTION("a smaller budget keeps fewer entries, and always the first") {
+        std::vector<ResultsEntry> many;
+        for (int i = 0; i < 4; ++i)
+            many.push_back(entry_of("a", std::string(190'000, '\x01'), "", i));
+        CHECK(yuzu::server::results_fit(many, job_id, fsj::kMcpResultsPageBytes) == 1);
     }
     SECTION("one device's rows share one verdict: 22 rows of 190,000 control bytes keep 3") {
         std::vector<ResultsEntry> many;

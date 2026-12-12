@@ -465,28 +465,32 @@ TEST_CASE("estate: the Linux/macOS cpu row builder is byte-identical for ordinar
 TEST_CASE("estate: the Linux and macOS cpu rows are written through format_cpu_row_sampled "
           "(lexical pin, #7040)",
           "[hardware_estate]") {
-    // LEXICAL, not behavioural: /proc/cpuinfo and sysctl are not injectable, so the two call sites
-    // are pinned by reading hardware_plugin.cpp (comments dropped). Reverting either leg to an
-    // inline std::format drops the escape again with every other test green; the macOS block is
-    // not compiled on a Linux host, so this is the only check on it that runs here.
-    const auto path = std::filesystem::path(YUZU_PLUGIN_SRC_DIR) / "hardware" / "src" / "hardware_plugin.cpp";
-    std::ifstream in(path);
-    REQUIRE(in.good());
-    std::string code, line;
-    while (std::getline(in, line)) {
-        const auto cut = line.find("//");
-        code += (cut == std::string::npos ? line : line.substr(0, cut));
-        code += '\n';
+    // LEXICAL, not behavioural: /proc/cpuinfo is not injectable, so the Linux call site is pinned
+    // by reading hardware_plugin.cpp and the macOS one by reading hardware_macos_estate.hpp
+    // (comments dropped). Reverting either leg to an inline std::format drops the escape again with
+    // every other test green on a host that does not compile the Linux block.
+    const auto src = std::filesystem::path(YUZU_PLUGIN_SRC_DIR) / "hardware" / "src";
+    for (const char* file : {"hardware_plugin.cpp", "hardware_macos_estate.hpp"}) {
+        CAPTURE(file);
+        std::ifstream in(src / file);
+        REQUIRE(in.good());
+        std::string code, line;
+        while (std::getline(in, line)) {
+            const auto cut = line.find("//");
+            code += (cut == std::string::npos ? line : line.substr(0, cut));
+            code += '\n';
+        }
+        auto count = [&](std::string_view needle) {
+            std::size_t n = 0;
+            for (auto pos = code.find(needle); pos != std::string::npos;
+                 pos = code.find(needle, pos + 1))
+                ++n;
+            return n;
+        };
+        CHECK(count("format_cpu_row_sampled(") == 1); // one leg per file
+        CHECK(count("{:.0f}|-|-") == 0);              // no inline cpu row format is left
+        CHECK(count("std::format(\"cpu|") == 0);      // nor any other inline `cpu|` format call
     }
-    auto count = [&](std::string_view needle) {
-        std::size_t n = 0;
-        for (auto pos = code.find(needle); pos != std::string::npos; pos = code.find(needle, pos + 1))
-            ++n;
-        return n;
-    };
-    CHECK(count("format_cpu_row_sampled(") == 2); // the Linux leg and the macOS leg
-    CHECK(count("{:.0f}|-|-") == 0);               // no inline cpu row format is left
-    CHECK(count("std::format(\"cpu|") == 0);       // nor any other inline `cpu|` format call
 }
 
 TEST_CASE("estate: dimm row formatter escapes the slot and keeps the column order", "[hardware_estate]") {

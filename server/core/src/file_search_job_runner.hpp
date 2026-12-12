@@ -147,16 +147,19 @@ file_search_job_approval_covers(const ApprovalManager* approvals, const std::str
 struct ResultsRequest {
     std::optional<FileSearchJobStore::ResultsCursor> after;
     int limit{file_search_job::kResultsDefaultRows};
+    /// The page's byte budget: REST keeps this default, the MCP tool asks for less.
+    std::size_t page_bytes{file_search_job::kResultsPageBytes};
 };
 
-/// How many leading entries of a results page one response body holds within
-/// `file_search_job::kResultsPageBytes`, the first always kept and no entry cut. An entry weighs
-/// what it adds to the body: its row text as the route dumps it (compact, invalid UTF-8
+/// How many leading entries of a results page one response body holds within `page_bytes`, the first
+/// always kept (it may exceed a budget smaller than `file_search_job::kResultsPageBytes`) and no
+/// entry cut. An entry weighs what it adds to the body: its row text as the route dumps it (compact, invalid UTF-8
 /// replaced) and its comma, and for the first entry of a device on the page that device's agent id,
 /// state, reason and coverage the same way plus `kResultsDeviceFixedBytes`. The budget is the page
 /// less `kResultsEnvelopeBytes` and the job id's own text. Pure.
 [[nodiscard]] std::size_t results_fit(std::span<const FileSearchJobStore::ResultsEntry> entries,
-                                      std::string_view job_id);
+                                      std::string_view job_id,
+                                      std::size_t page_bytes = file_search_job::kResultsPageBytes);
 
 /// The production read of one slice's stored answer, newest page first, through
 /// the Forensics tier: `visible` is what the visibility resolver answered for the
@@ -409,8 +412,9 @@ public:
     /// One page of a job's stored match rows, read as `reader`, the caller's Forensics visibility
     /// for THIS request (`ForensicsVisibilityFn`: the server's one resolver), and as `actor`, who
     /// may read a job it created, and an administrator any job. This is the ONE reader of
-    /// `job_match`; the route decides no authority and carries the resolver's tri-state here. The
-    /// checks run in this order, and each refusal asks nothing after it: the audit sink (not wired:
+    /// `job_match`; the REST route and the MCP tool decide no authority and carry the resolver's
+    /// tri-state here. The checks run in this order, and each refusal asks nothing after it: the
+    /// audit sink (not wired:
     /// `unavailable`); the reader (Unknown: a `failure` row and `unavailable`; a present set, which
     /// is Denied: a `denied` row `reason=forensics_read_required` and `forensics_read_required`,
     /// before any store is read, so an unentitled caller learns nothing about a job id);
@@ -419,7 +423,8 @@ public:
     /// `reason=not_administrator` and `not_found`; `absent`, an administrator's unknown id:
     /// `not_found` and no row); the page read (a store that cannot answer: a `failure` row and
     /// `unavailable`, never an empty page). The page is then cut with `results_fit` so the whole
-    /// response body stays within `kResultsPageBytes`; a cut page has `more` set. One
+    /// response body stays within `ResultsRequest::page_bytes`; a cut page has `more` set. A page
+    /// always holds its first entry, which fits a REST page and may exceed a smaller budget. One
     /// `response.forensics.read` row (target type `FileSearchJob`, target id the job id, detail
     /// `forensics_rows=<match rows served> plugins=file_search surface=<surface> devices=<n>`) is
     /// written for EVERY served page, a page with no row included, and a row that does not persist

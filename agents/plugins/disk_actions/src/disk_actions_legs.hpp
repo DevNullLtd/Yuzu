@@ -17,9 +17,10 @@
  *   partition|<disk>|<partition>|<size_bytes>|<type>|<mount_points>|<detail>
  *   topology|<kind>|<name>|<uuid>|<members>|<detail>
  *
- * `partitions` is read on Windows (disk_actions_partitions.hpp builds its rows) and on Linux, and
- * `topology` on Linux (disk_actions_linux_parsers.hpp builds the Linux rows); `partitions` on macOS
- * and `topology` on macOS and Windows are PLANNED: until their leg lands they answer one
+ * `partitions` is read on Windows (disk_actions_partitions.hpp builds its rows), on macOS and on
+ * Linux, and `topology` on macOS and Linux (disk_actions_macos_parsers.hpp and
+ * disk_actions_linux_parsers.hpp build the rows); `topology` on Windows is PLANNED: until its leg
+ * lands it answers one
  * `status|<action>|unsupported|<os>:planned` row (agents/shared/planned_leg.hpp). The columns are
  * declared in content/definitions/disk_actions.yaml.
  *
