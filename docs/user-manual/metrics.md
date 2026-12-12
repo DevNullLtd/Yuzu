@@ -3799,8 +3799,8 @@ not control evidence. Its limits:
 - It is a fleet **maximum**, agent-reported, and cannot identify one stuck agent: a maximum at the cap
   on every sample can be one agent whose opens are stuck or different agents taking the cap in turn.
   One agent can raise it.
-- The one-minute step can miss a dip below the cap shorter than a minute; a gap of 5 minutes or more
-  in the gauge restarts the hold; after a server restart the gauge rebuilds as agents report back and a
+- The one-minute step can miss a dip below the cap shorter than a minute; a gap of about five minutes or
+  more in the gauge restarts the hold; after a server restart the gauge rebuilds as agents report back and a
   lower maximum computed first can resolve a firing alert or restart the hold.
 - Refusals are routine on a loaded agent, so firing is not a fault by itself.
 - It reads only the lane maximum. If the health sweep stops publishing (a throw earlier in the

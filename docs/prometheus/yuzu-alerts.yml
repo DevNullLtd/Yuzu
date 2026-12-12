@@ -8182,9 +8182,10 @@ groups:
   # reads the counts (tests/test_spark_registry_export_lexical.py, R9, enforces both).
   #  - Gap policy, the siblings': `last_over_time((...)[5m:1m])` carries the last AGGREGATED fleet
   #    maximum across missing evaluations for under 5 minutes (RV5, RV9a, RV9c), then `for:`
-  #    requires it at or above the cap for 15 minutes. A gap of 5 minutes or more ends the carry
-  #    and restarts the hold (RV9b). A computed value below 4 replaces the carried one at the next
-  #    1 minute step, so recovery is not held back by the window (RV13).
+  #    requires it at or above the cap for 15 minutes. A gap of about five minutes or more ends
+  #    the carry and restarts the hold (RV9b pins a 7 minute gap; no case pins the exact edge). A
+  #    computed value below 4 replaces the carried one at the next 1 minute step, so recovery is
+  #    not held back by the window (RV13).
   #  - NOT `max_over_time(...[5m])`: a temporal maximum keeps a peak for the whole window after the
   #    lane drained, so a lane that touches 4 once every five minutes would read as continuously
   #    saturated (RV15). NOT `sum`: occupancies of different agents do not add, the cap is per
@@ -8280,7 +8281,7 @@ groups:
             fleet MAXIMUM, agent-reported, so neither this expression nor any other form over it
             identifies one stuck agent. A maximum at the cap can be one agent whose opens are stuck or
             different agents taking the cap in turn. The 1 minute subquery step can miss a dip below
-            the cap shorter than a minute, a gap of 5 minutes or more in the gauge restarts the 15
+            the cap shorter than a minute, a gap of about five minutes or more in the gauge restarts the 15
             minute hold, and a server restart can resolve the alert or reset the hold. One agent can
             raise this alert. It is a sample rule and a monitoring signal, not control evidence.
             Setting the agent option --spark-registry-path-verify-interval to 0 is the only way to
