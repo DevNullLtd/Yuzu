@@ -203,8 +203,9 @@ TEST_CASE("LX-01 exit before the open: no row and the process is exited", "[open
     const auto gone = settle_unopened_pid(kPid, ENOENT, ProcVisibility::visible);
     CHECK(gone.outcome == ProcessOutcome::exited);
     CHECK(gone.error == ENOENT);
-    // A zombie and a dead process hold nothing: they are exited, not an empty listing.
-    for (const char state : {'Z', 'X'}) {
+    // A zombie and a dead process (either spelling of the dead state) hold nothing: they are
+    // exited, not an empty listing.
+    for (const char state : {'Z', 'X', 'x'}) {
         FakeProc fake;
         fake.stats = {ok(stat_line(state, 1, 987654, 0))};
         const auto p = run(fake);

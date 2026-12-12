@@ -138,8 +138,14 @@ TEST_CASE("macos descriptors: a clean walk returns every row with its kind, name
     REQUIRE(row_of(p, 8).name.has_value());
     CHECK(row_of(p, 8).name->empty());
     CHECK(row_of(p, 8).object_id == 0xABCDEF);
+    // libproc gives a pipe and a socket no link count, so their link state is unknown (ADR-3012 D7).
+    CHECK(row_of(p, 8).link_state == LinkState::unknown);
     CHECK(row_of(p, 9).kind == DescriptorKind::socket);
     CHECK(row_of(p, 9).object_id == 900);
+    CHECK(row_of(p, 9).link_state == LinkState::unknown);
+    // A socket has no name either: the name is the empty value, not an unread one.
+    REQUIRE(row_of(p, 9).name.has_value());
+    CHECK(row_of(p, 9).name->empty());
     // Every other type is `other` with a fixed label.
     CHECK(row_of(p, 10).kind == DescriptorKind::other);
     CHECK(*row_of(p, 10).name == "kqueue");
