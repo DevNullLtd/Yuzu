@@ -859,6 +859,7 @@ yuzu_server_core_lib = static_library(
     'src/mcp_session.cpp',
     'src/mcp_stream.cpp',
     'src/mcp_stream_bridge.cpp',
+    'src/stream_revalidate.cpp', # #7815: neutral per-tick credential grace machine (moved from mcp_stream)
     'src/mcp_tools_hardware.cpp',
     'src/mcp_tools_containment.cpp',
     'src/mcp_tools_crypto.cpp',
