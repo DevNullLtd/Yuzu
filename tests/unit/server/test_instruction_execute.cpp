@@ -2938,6 +2938,7 @@ TEST_CASE("execute: a build-time denial is worded by its class on the core, the 
     const Case cases[] = {
         {DispatchDenialReason::SecretNotConfigured, 400, "secret_not_configured", false, true},
         {DispatchDenialReason::SecretUnavailable, 500, "secret_unavailable", true, true},
+        {DispatchDenialReason::SecretNotUtf8, 400, "secret_not_utf8", false, true},
         // The permission class keeps today's answer.
         {DispatchDenialReason::Forbidden, 403, "dispatch_denied", false, false},
     };

@@ -3877,18 +3877,19 @@ TEST_CASE("workflow execute: the zero-reach status list is closed, matches what 
     for (const char* own : {"late_denied", "definition_changed", "deadline_exceeded", "run_failed"})
         CHECK(std::count(kWorkflowZeroReachStatuses.begin(), kWorkflowZeroReachStatuses.end(),
                          std::string_view(own)) == 1);
-    // The four chokepoint denials that are not permission refusals carry their own token.
+    // The five chokepoint denials that are not permission refusals carry their own token.
     for (const auto reason : {detail::DispatchDenialReason::Unclassified,
                               detail::DispatchDenialReason::Ambiguous,
                               detail::DispatchDenialReason::SecretNotConfigured,
-                              detail::DispatchDenialReason::SecretUnavailable}) {
+                              detail::DispatchDenialReason::SecretUnavailable,
+                              detail::DispatchDenialReason::SecretNotUtf8}) {
         const auto token = detail::to_string(reason);
         INFO(token);
         CHECK(std::count(kWorkflowZeroReachStatuses.begin(), kWorkflowZeroReachStatuses.end(),
                          token) == 1);
         CHECK(zero_reach_denial(reason).token == token);
     }
-    CHECK(kWorkflowZeroReachStatuses.size() == 18);
+    CHECK(kWorkflowZeroReachStatuses.size() == 19);
 
     // The three remediation texts that used to say a step with no command_id was never sent.
     CHECK(std::string(kStepNotProvenUnsentText).find("may still have been sent") !=

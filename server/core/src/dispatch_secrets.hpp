@@ -28,6 +28,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <yuzu/log_token.hpp> // utf8_sequence_length: the one UTF-8 rule
 #include <yuzu/secure_zero.hpp>
 
 #include "agent.pb.h"
@@ -90,6 +91,7 @@ secret_reference_refusal(const CommandCapability& cap,
 ///   * row malformed, or no opener              -> SecretUnavailable (fail closed, never open);
 ///   * reference not a valid key (`secret_reference_refusal`), not configured, or a value holding
 ///     NUL                                      -> SecretNotConfigured;
+///   * a value that is not valid UTF-8          -> SecretNotUtf8;
 ///   * opener failed or returned an empty value -> SecretUnavailable.
 ///
 /// The opener is called with `cap.plugin` (the catalogue spelling), never the caller's raw
@@ -123,7 +125,11 @@ attach_dispatch_secrets(const CommandCapability& cap,
     const auto bytes = opened->span();
     if (bytes.empty())
         return std::unexpected(denial(DispatchDenialReason::SecretUnavailable));
-    for (const auto b : bytes) {
+    // One pass; the first offending byte decides. The value goes into a protobuf `string` field,
+    // which must be UTF-8: a value that is not would fail at serialization, long after this point.
+    const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    for (std::size_t i = 0; i < text.size();) {
+        const auto b = static_cast<unsigned char>(text[i]);
         if (b == 0) {
             // A secret is a C string on the agent: one holding NUL is not deliverable (ADR-3011
             // D6). The log line names the key only.
@@ -132,10 +138,22 @@ attach_dispatch_secrets(const CommandCapability& cap,
                          cap.plugin, cap.action, pk->key);
             return std::unexpected(denial(DispatchDenialReason::SecretNotConfigured));
         }
+        if (b < 0x80) {
+            ++i;
+            continue;
+        }
+        const std::size_t len = ::yuzu::utf8_sequence_length(text, i);
+        if (len == 0) {
+            spdlog::warn("Dispatch of {}.{} refused: the secret under key '{}' is not valid UTF-8 "
+                         "and cannot be delivered as text",
+                         cap.plugin, cap.action, pk->key);
+            return std::unexpected(denial(DispatchDenialReason::SecretNotUtf8));
+        }
+        i += len;
     }
     auto* out = cmd.add_secrets();
     out->set_key(pk->key);
-    out->set_value(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    out->set_value(text);
     return {};
 }
 

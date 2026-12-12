@@ -1506,6 +1506,7 @@ TEST_CASE("POST /api/v1/commands: a secret denial at build time is worded by its
     const Row rows[] = {
         {detail::DispatchDenialReason::SecretNotConfigured, 400, "secret_not_configured", false},
         {detail::DispatchDenialReason::SecretUnavailable, 500, "secret_unavailable", true},
+        {detail::DispatchDenialReason::SecretNotUtf8, 400, "secret_not_utf8", false},
     };
     for (const auto& row : rows) {
         INFO(row.token);
