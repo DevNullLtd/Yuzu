@@ -52,7 +52,11 @@ non-zero offset and checks both afterwards.
 A row holds the descriptor's `number`, its `kind` (`file`, `directory`, `pipe`, `socket`, `device`,
 `other`), its `name`, an `object_id` (inode on Linux, vnode inode on macOS, pipe handle or socket id
 where the OS gives one), a `link_state` (`linked`, `unlinked`, `unknown`), and for a socket an
-`endpoint_state` (`joined`, `not_ip`, `unavailable`) with an index into the list's `endpoints`.
+`endpoint_state` (`joined`, `not_ip`, `not_in_tables`, `unavailable`) with an index into the list's
+`endpoints`. `not_ip` is the OS's own word that the socket is not an IPv4 or IPv6 TCP or UDP one
+(macOS). `not_in_tables` is Linux's answer for a socket that is in none of the four tables it reads
+(D4); it is not proof that the socket is not an IP socket. `unavailable` means the answer could not
+be read.
 
 The name is the OS's text for the target, byte for byte: nothing is trimmed, decoded or escaped. An
 empty name is a value (a pipe on macOS has none). A name the OS did not give is a cause (`oversized`,
@@ -105,9 +109,12 @@ between.
   `exited`, the answer of a pid that does not exist. Under `hidepid=1` a process the kernel refuses
   the agent answers `refused`. What the packaged unit's capability changes about what the agent is
   shown is in ADR-3009; this decision claims nothing beyond what the kernel shows the agent.
-- **Another network namespace.** The endpoints of a socket come from the agent's own network
-  namespace on Linux. An IP socket in another namespace is in none of the four tables and reads
-  `not_ip`, the answer of a UNIX socket.
+- **The four tables, read once.** The endpoints of a socket come from the agent's own network
+  namespace on Linux, from `/proc/<pid>/net/{tcp,tcp6,udp,udp6}` read once before any process is
+  walked. A socket that is in none of them reads `not_in_tables`: a UNIX-domain, netlink or other
+  non-IP socket, an IP socket in another namespace, a socket opened after the tables were read and
+  one a concurrent change to a table hid from that read all read the same, and none of them is
+  proof that the socket is not an IP socket.
 - **UNIX-domain sockets** carry no path and no peer.
 - **Cached attributes.** `statx` is asked with `AT_STATX_DONT_SYNC`, which asks for cached
   attributes where the filesystem has them. On a network filesystem the link count can be stale, so
@@ -153,8 +160,10 @@ returns an empty list with outcome `failed` and `list_error` 0.
 32 MiB over the whole list; `kDescriptorNameCap` 4,096 for one name; `kProcNetTableCap` 8 MiB for one
 `/proc/net` table. A table that is unreadable, past its cap or holds a line that is not a line of the
 table makes the endpoint join incomplete (`endpoint_tables_complete` false) and the sockets it would
-have held read `unavailable`, not `not_ip`. A missing IPv6 table is an IPv6-less host, not a failed
-read. A TIME_WAIT or SYN_RECV line has inode 0 and belongs to no descriptor.
+have held read `unavailable`, not `not_in_tables`. The tables are read once, before any process is
+walked, and the walk may run for three quarters of the deadline below. A missing IPv6 table is an
+IPv6-less host, not a failed read. A TIME_WAIT or SYN_RECV line has inode 0 and belongs to no
+descriptor.
 
 `kOpenDescriptorsDeadline` is 30,000 ms. The deadline is counted from the call, so the wait for the
 slot is inside it. The worker takes no new process or descriptor after three quarters of it, checked
@@ -170,7 +179,7 @@ wait with the rows it has.
 | `object_id` | inode | vnode inode, pipe handle, socket id | none |
 | `link_state` | from the link count when the answer carries it, else `unknown` | from the vnode's link count; `unknown` for a pipe or socket | none |
 | Socket endpoints | joined by inode to the agent's own `/proc/<pid>/net/{tcp,tcp6,udp,udp6}` | taken from the same libproc answer as the socket id | none |
-| UNIX-domain sockets | `not_ip`, no path | `not_ip`, no path | none |
+| UNIX-domain sockets | `not_in_tables`, no path | `not_ip`, no path | none |
 
 ### D8. Rights used
 
