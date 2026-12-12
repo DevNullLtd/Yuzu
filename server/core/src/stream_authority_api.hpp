@@ -155,7 +155,8 @@ make_stream_watch(std::shared_ptr<const StreamAuthorityApi> api,
                   std::vector<ScopeTarget> targets, std::vector<ScopeSet> attach_scopes);
 
 /// What a close names. `request` is the stream's own copy of the attach request (the audit sink
-/// is handed it; it must outlive the call).
+/// is handed it; it must outlive the call, and a provider must set it: null with a wired audit
+/// sink counts as a failed audit row).
 struct StreamCloseInfo {
     detail::SseSurface surface = detail::SseSurface::kApiEvents;
     const httplib::Request* request = nullptr;
@@ -185,7 +186,10 @@ struct StreamCloseInfo {
 
 /// End a stream on a server-initiated decision. In this order: write the audit row (only for an
 /// audited reason; a failed or throwing sink is logged, counted in
-/// `kMetricStreamCloseAuditFailed` and does not stop the close), bump `kMetricStreamCloses`,
+/// `kMetricStreamCloseAuditFailed` and does not stop the close; a wired sink with nothing to write
+/// to, i.e. a null `info.request` or a surface that has no audit verb, counts the same way, so a
+/// wiring defect is never a silent skip; an EMPTY sink is an audit-off seam and counts nothing),
+/// bump `kMetricStreamCloses`,
 /// write the one final frame, call `sink.done()`.
 ///
 /// Returns what the chunked content provider must return: `true` after `done()` (the body ends

@@ -222,18 +222,26 @@ bool close_stream(httplib::DataSink& sink, const StreamAuthorityApi& api,
         if (close_reason_is_audited(reason)) {
             bool persisted = true;
             const char* action = close_audit_action(info.surface);
-            if (api.audit_for_principal && info.request != nullptr && action[0] != '\0') {
-                const std::string audit_detail = std::string("reason=") + reason_text +
-                                                 " cause=" + close_cause_text(decision.cause) +
-                                                 " cid=" + audit_token(info.correlation_id) +
-                                                 " role_as_of=attach";
-                persisted = detail::try_persist_audit_for_principal(
-                    api.audit_for_principal, *info.request, action, "success", info.principal,
-                    info.target_type, audit_token(info.target_id), audit_detail);
+            if (api.audit_for_principal) {
+                // A wired sink with nothing to write to (no request copy, or a surface with no
+                // verb) is a wiring defect, never an audit-off deployment: it counts as a row that
+                // was not saved, so the evidence gap is visible instead of silent.
+                if (info.request == nullptr || action[0] == '\0') {
+                    persisted = false;
+                } else {
+                    const std::string audit_detail =
+                        std::string("reason=") + reason_text +
+                        " cause=" + close_cause_text(decision.cause) +
+                        " cid=" + audit_token(info.correlation_id) + " role_as_of=attach";
+                    persisted = detail::try_persist_audit_for_principal(
+                        api.audit_for_principal, *info.request, action, "success", info.principal,
+                        info.target_type, info.target_id, audit_detail);
+                }
             }
             if (!persisted) {
                 spdlog::warn("{}: close audit row not saved (surface={} reason={} cid={})",
-                             action, surface_label, reason_text, audit_token(info.correlation_id));
+                             action[0] != '\0' ? action : "stream.close", surface_label,
+                             reason_text, audit_token(info.correlation_id));
                 if (api.metrics)
                     api.metrics->counter(kMetricStreamCloseAuditFailed, {{"surface", surface_label}})
                         .increment();

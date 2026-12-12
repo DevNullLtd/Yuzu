@@ -268,6 +268,39 @@ TEST_CASE("close_stream: a failing or throwing audit sink is counted and the str
     CHECK(r.audit_failed("api_events") == 0.0);
 }
 
+TEST_CASE("close_stream: a wired audit sink with nothing to write to is counted, not skipped",
+          "[stream][close][7815]") {
+    // No request copy: the sink is wired but cannot be handed anything. Never a silent skip.
+    {
+        Rig r;
+        auto info = r.info(det::SseSurface::kApiEvents);
+        info.request = nullptr;
+        CHECK(sr::close_stream(r.sink, r.api, info,
+                               closing(Reason::kCredentialRevoked, Cause::kCredentialRevoked)));
+        CHECK(r.audit_rows.empty());
+        CHECK(r.audit_failed("api_events") == 1.0);
+        CHECK(r.done_calls == 1); // the stream still closes
+    }
+    // A surface with no audit verb (not one of the three) is the same defect.
+    {
+        Rig r;
+        CHECK(sr::close_stream(r.sink, r.api, r.info(det::SseSurface::kMcpGet),
+                               closing(Reason::kAuthorityChanged, Cause::kForbidden)));
+        CHECK(r.audit_rows.empty());
+        CHECK(r.audit_failed("mcp_get") == 1.0);
+    }
+    // An audit-off seam (no sink at all) is not a failure.
+    {
+        Rig r;
+        r.api.audit_for_principal = {};
+        auto info = r.info(det::SseSurface::kApiEvents);
+        info.request = nullptr;
+        CHECK(sr::close_stream(r.sink, r.api, info,
+                               closing(Reason::kCredentialRevoked, Cause::kCredentialRevoked)));
+        CHECK(r.audit_failed("api_events") == 0.0);
+    }
+}
+
 TEST_CASE("close_stream: a dead peer returns false, still audits and counts, never calls done()",
           "[stream][close][7815]") {
     Rig r;
