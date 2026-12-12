@@ -17,7 +17,7 @@
   },
   "dependencies": {
     "@astrojs/markdown-remark": "^7.3.10",
-    "astro": "^7.4.13"
+    "astro": "^7.4.14"
   },
   "devDependencies": {
     "pagefind": "^1.6.0",
