@@ -54,6 +54,7 @@
 #include <nlohmann/json.hpp>
 
 #include "../test_helpers.hpp"
+#include "../test_log_capture.hpp"
 #include "test_policy_fragment_helper.hpp"
 
 #include <algorithm>
@@ -4488,13 +4489,22 @@ TEST_CASE("legacy instruction execute: a malformed secret reference is refused b
         REQUIRE(h.instructions->create_definition(d).has_value());
     }
 
+    yuzu::test::LogCapture cap;
     auto res = h.sink.Post("/api/instructions/def-SR1/execute",
                            R"({"agent_ids":["agent-1"],"params":{"secret_ref":"Hunter2 Sentinel-LITERAL"}})");
+    cap.stop();
     REQUIRE(res);
     CHECK(res->status == 400);
     CHECK(nlohmann::json::parse(res->body)["error"]["reason"] == "secret_not_configured");
     CHECK(res->body.find("Hunter2") == std::string::npos);
     CHECK(res->body.find("Sentinel-LITERAL") == std::string::npos);
+    // The refusal is counted and logged like a chokepoint denial, and the line never carries the value.
+    CHECK(h.metrics.counter("yuzu_server_dispatch_denied_total", {{"reason", "secret_not_configured"}})
+              .value() == 1.0);
+    CHECK(cap.text().find("dispatch denied: test:secret_scan reason=secret_not_configured") !=
+          std::string::npos);
+    CHECK(cap.text().find("Hunter2") == std::string::npos);
+    CHECK(cap.text().find("Sentinel-LITERAL") == std::string::npos);
     CHECK(h.dispatch_calls == 0);
     CHECK(h.tracker->query_executions(ExecutionQuery{}).empty()); // no Execution was created
     REQUIRE_FALSE(h.audit_calls.empty());

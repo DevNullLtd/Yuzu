@@ -16537,6 +16537,23 @@ void RestApiV1::register_routes(
                 const auto text = describe_dispatch_denial(refused->reason, plugin, action,
                                                            *refused, DenialSurface::kRest);
                 const std::string_view reason_label = detail::to_string(refused->reason);
+                // Counted and logged as the chokepoint would count and log it, so a refusal here
+                // reads the same as on every other execute surface; the line names the pair, the
+                // reason and the caller, never a parameter value.
+                spdlog::warn("dispatch denied: {}:{} reason={} securable={} caller={}", plugin,
+                             action, reason_label,
+                             detail::sanitize_detail_value(refused->securable),
+                             detail::sanitize_detail_value(session.username));
+                if (metrics_registry) {
+                    try {
+                        metrics_registry
+                            ->counter("yuzu_server_dispatch_denied_total",
+                                      {{"reason", std::string(reason_label)}})
+                            .increment();
+                    } catch (...) { // NOLINT(bugprone-empty-catch)
+                        // observability must never fail the request
+                    }
+                }
                 bool audit_ok = true;
                 if (audit_fn)
                     audit_ok = audit_fn(req, "result_set.create", "denied", "ResultSet", "",

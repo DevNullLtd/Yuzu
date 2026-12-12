@@ -52,6 +52,7 @@
 #include <vector>
 
 #include "../test_helpers.hpp"
+#include "../test_log_capture.hpp"
 
 using namespace yuzu::server;
 using yuzu::server::pg::PgConn;
@@ -5950,9 +5951,18 @@ TEST_CASE("from-instruction-result: a malformed secret reference is refused befo
                                  {"name", "s"},
                                  {"params", {{"secret_ref", literal}}}};
     int status = 0;
+    yuzu::test::LogCapture cap;
     auto j = h.post("/api/v1/result-sets/from-instruction-result", body.dump(), status);
+    cap.stop();
     CHECK(status == 400);
     CHECK(j["error"]["reason"] == "secret_not_configured");
+    // Counted and logged like a chokepoint denial; the line never carries the value.
+    CHECK(h.metrics.counter("yuzu_server_dispatch_denied_total", {{"reason", "secret_not_configured"}})
+              .value() == 1.0);
+    CHECK(cap.text().find("dispatch denied: filehash:check reason=secret_not_configured") !=
+          std::string::npos);
+    CHECK(cap.text().find("Hunter2") == std::string::npos);
+    CHECK(cap.text().find("Sentinel-LITERAL") == std::string::npos);
     CHECK(h.authorize_calls == 1);
     CHECK(h.calls.empty());                          // the dispatch closure was never called
     CHECK(h.tracker->query_executions({}).empty());  // no execution row

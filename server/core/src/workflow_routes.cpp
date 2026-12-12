@@ -3794,9 +3794,26 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 if (const auto refused = detail::secret_reference_refusal(*cap, params)) {
                     const auto text = describe_dispatch_denial(
                         refused->reason, def.plugin, def.action, *refused, DenialSurface::kRest);
+                    const std::string_view reason_label = detail::to_string(refused->reason);
+                    // Counted and logged as the chokepoint would count and log it, so the
+                    // refusal reads the same here as on every other execute surface; the line
+                    // names the pair, the reason and the caller, never a parameter value.
+                    spdlog::warn("dispatch denied: {}:{} reason={} securable={} caller={}",
+                                 audit_token(def.plugin), audit_token(def.action), reason_label,
+                                 audit_token(refused->securable), audit_token(session->username));
+                    if (metrics) {
+                        try {
+                            metrics
+                                ->counter("yuzu_server_dispatch_denied_total",
+                                          {{"reason", std::string(reason_label)}})
+                                .increment();
+                        } catch (...) { // NOLINT(bugprone-empty-catch)
+                            // observability must never fail the request
+                        }
+                    }
                     if (audit_fn)
                         audit_fn(req, "instruction.execute", "denied", "instruction", def_id,
-                                 "reason=" + std::string(detail::to_string(refused->reason)));
+                                 "reason=" + std::string(reason_label));
                     res.status = denial_http_status(text.cls);
                     res.set_content(
                         detail::a4_error(res, text.message,
