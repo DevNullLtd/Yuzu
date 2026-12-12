@@ -2489,6 +2489,47 @@ TEST_CASE("approval_row_json: a reduced row keeps the two unreadable flags, whic
     CHECK(row["target_count"].is_null());
 }
 
+TEST_CASE("reduced_bound_facts: is the projection the reduced JSON row is built from, and an "
+          "unbound row is not bound (#4654 C2)",
+          "[approval_manager][bound][a4][read_tier]") {
+    const auto check_matches_json = [](const Approval& a) {
+        const auto facts = reduced_bound_facts(a);
+        const auto row = approval_row_json(a, ApprovalReadTier::kReduced);
+        REQUIRE(facts.bound == row.contains("request_digest"));
+        if (!facts.bound)
+            return;
+        CHECK(row["request_digest"] == facts.request_digest);
+        if (facts.target_count)
+            CHECK(row["target_count"] == *facts.target_count);
+        else
+            CHECK(row["target_count"].is_null());
+        CHECK(row.contains("request_unreadable") == facts.request_unreadable);
+        CHECK(row.contains("excluded_roots_unreadable") == facts.excluded_roots_unreadable);
+    };
+    auto two = base_approval();
+    two.request_json = R"({"targets":["a","b"]})";
+    two.request_digest = std::string(64, 'a');
+    check_matches_json(two);
+    CHECK(reduced_bound_facts(two).target_count == 2);
+
+    auto none = base_approval();
+    none.request_json = R"({"other":1})";
+    none.request_digest = std::string(64, 'b');
+    check_matches_json(none);
+    CHECK_FALSE(reduced_bound_facts(none).target_count.has_value());
+
+    auto unreadable = base_approval();
+    unreadable.request_json = "not json";
+    unreadable.request_digest = std::string(64, 'c');
+    unreadable.excluded_roots_unreadable = true;
+    check_matches_json(unreadable);
+    CHECK(reduced_bound_facts(unreadable).request_unreadable);
+
+    auto unbound = base_approval();
+    check_matches_json(unbound);
+    CHECK_FALSE(reduced_bound_facts(unbound).bound);
+}
+
 // -- server.cpp wiring ------------------------------------------------------------
 
 TEST_CASE("server.cpp still wires the precondition-denial counter, its audit observer and the "

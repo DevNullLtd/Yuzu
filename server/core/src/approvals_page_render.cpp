@@ -141,7 +141,9 @@ void append_row(std::string& out, const ApprovalRowView& r, int64_t now) {
     attr(out, "data-by", r.submitted_by);
     // A redacted row (#4654) renders none of the withheld fields: not in a cell, not in a
     // data-* attribute. `bound` and the guards below are the only places that read them.
-    const bool bound = r.redacted ? !r.request_digest.empty() : !r.request_json.empty();
+    const bool bound =
+        r.redacted ? (!r.request_digest.empty() || r.target_count.has_value())
+                   : !r.request_json.empty();
     if (!r.redacted)
         attr(out, "data-scope", truncate_utf8(r.scope_expression, kScopeAttrBytes));
     // The approver cannot read this scope in full: carry the true size so the page can say so
@@ -163,8 +165,11 @@ void append_row(std::string& out, const ApprovalRowView& r, int64_t now) {
     // Both go through attr() = html_escape; the raw JSON never reaches the markup.
     if (r.redacted) {
         // The digest identifies the request without disclosing it (the JSON surfaces keep it).
-        if (bound)
+        if (!r.request_digest.empty())
             attr(out, "data-digest", r.request_digest);
+        // The size of the frozen target list, as the JSON reduced row's `target_count`.
+        if (r.target_count)
+            attr_num(out, "data-targets", *r.target_count);
     } else if (!r.request_json.empty()) {
         const auto summary = summarize_bound_request_detail(r.request_json, r.request_digest);
         attr(out, "data-request", summary.text);
@@ -191,6 +196,9 @@ void append_row(std::string& out, const ApprovalRowView& r, int64_t now) {
         out += R"(<span class="tag">Scope clipped</span>)";
     if (bound)
         out += R"(<span class="tag">Bound</span>)";
+    if (r.redacted && r.target_count)
+        out += R"(<span class="tag">)" + std::to_string(*r.target_count) +
+               (*r.target_count == 1 ? " target" : " targets") + "</span>";
     out += "</span>";
     if (r.name != r.definition_id)
         out += R"(<span class="sub mono">)" + html_escape(r.definition_id) + "</span>";

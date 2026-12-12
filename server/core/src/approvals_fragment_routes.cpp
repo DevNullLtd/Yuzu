@@ -1,6 +1,7 @@
 #include "approvals_fragment_routes.hpp"
 
 #include "approval_manager.hpp"
+#include "approval_model.hpp" // reduced_bound_facts (the one reduced-row projection)
 #include "approval_read_tier.hpp"
 #include "approver_assurance.hpp"
 #include "approvals_page_render.hpp"
@@ -200,7 +201,13 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
                     // also ignores them on a redacted row), and `excluded` is one of them in
                     // effect: it would tell the reader whether they are named in the roots.
                     row.redacted = reduced;
-                    if (!reduced) {
+                    if (reduced) {
+                        // What the JSON reduced row keeps of a bound ticket, from the same
+                        // projection (digest and target count; nothing of the request).
+                        const auto facts = reduced_bound_facts(a);
+                        row.request_digest = facts.request_digest;
+                        row.target_count = facts.target_count;
+                    } else {
                         row.scope_expression = a.scope_expression;
                         row.review_comment = a.review_comment;
                         row.request_json = a.request_json;
@@ -245,6 +252,22 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
                                 html_escape(operate_pages::summarize_bound_request(
                                     a.request_json, a.request_digest)) +
                                 "</pre></details>";
+                    }
+                    if (reduced) {
+                        // What the JSON reduced row keeps of a bound ticket: the definition id,
+                        // the request digest and the target count, from the same projection
+                        // (`reduced_bound_facts`). Nothing of the request itself, no <details>.
+                        const auto facts = reduced_bound_facts(a);
+                        if (facts.bound) {
+                            html += "<div class=\"hint\">Bound request. Definition <code>" +
+                                    html_escape(a.definition_id) + "</code>. " +
+                                    (facts.target_count
+                                         ? std::to_string(*facts.target_count) +
+                                               (*facts.target_count == 1 ? " target" : " targets")
+                                         : std::string("Target count unknown")) +
+                                    ". Digest <code>" + html_escape(facts.request_digest) +
+                                    "</code>.</div>";
+                        }
                     }
                     html += "</td><td class=\"act\">";
                     if (a.status == "pending") {

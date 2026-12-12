@@ -1291,6 +1291,9 @@ TEST_CASE("read tier: /fragments/approvals?view=page withholds a "
     CHECK(res->body.find(" data-mcp=\"0\"") != std::string::npos);
     CHECK(res->body.find(" data-digest=\"") != std::string::npos);
     CHECK(res->body.find("<span class=\"tag\">Bound</span>") != std::string::npos);
+    // The JSON reduced row's target_count (two frozen targets), without naming them.
+    CHECK(res->body.find(" data-targets=\"2\"") != std::string::npos);
+    CHECK(res->body.find("<span class=\"tag\">2 targets</span>") != std::string::npos);
 }
 
 TEST_CASE("read tier: /fragments/approvals withholds a populated "
@@ -1310,6 +1313,14 @@ TEST_CASE("read tier: /fragments/approvals withholds a populated "
     CHECK(res->body.find("(redacted - confined view)") != std::string::npos);
     check_no_withheld_text(res->body);
     CHECK(res->body.find("<details>") == std::string::npos);
+    // What the JSON reduced row keeps of a bound ticket: definition id, digest, target count.
+    CHECK(res->body.find("Bound request. Definition <code>guardian.deploy.r1</code>. 2 targets. "
+                         "Digest <code>") != std::string::npos);
+    const auto stored = f.mgr->get(f.id);
+    REQUIRE(stored.has_value());
+    REQUIRE_FALSE(stored->request_digest.empty());
+    CHECK(res->body.find("Digest <code>" + stored->request_digest + "</code>") !=
+          std::string::npos);
     // A reduced row offers no decision control even if the render hint says the viewer may decide.
     CHECK(res->body.find("hx-post=\"/api/approvals/") == std::string::npos);
 }

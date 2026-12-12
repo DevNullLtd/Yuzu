@@ -944,6 +944,37 @@ TEST_CASE("approvals_page_render: a redacted row carries none of the four withhe
     CHECK(html.find("<span class=\"tag\">Bound</span>") != std::string::npos);
 }
 
+TEST_CASE("approvals_page_render: a redacted bound row shows the target count the JSON reduced row "
+          "keeps, and an unknown count shows none (#4654 C2)",
+          "[ui][approvals][render][read_tier]") {
+    auto r = populated_row();
+    r.redacted = true;
+    r.target_count = 3;
+    auto html = render_approvals_page(make_view({r}));
+    CHECK(html.find(" data-targets=\"3\"") != std::string::npos);
+    CHECK(html.find("<span class=\"tag\">3 targets</span>") != std::string::npos);
+    CHECK(html.find(" data-digest=\"" + std::string(64, 'a') + "\"") != std::string::npos);
+    // The count is not the targets: none of the withheld text appears.
+    for (const char* needle : {"SecretScopeExpr", "SecretComment", "SecretDefName",
+                               "SecretParamValue", "SecretHost-1", "data-request"})
+        CHECK(html.find(needle) == std::string::npos);
+
+    r.target_count = 1;
+    html = render_approvals_page(make_view({r}));
+    CHECK(html.find("<span class=\"tag\">1 target</span>") != std::string::npos);
+
+    r.target_count = std::nullopt; // the JSON null: never rendered as 0
+    html = render_approvals_page(make_view({r}));
+    CHECK(html.find("data-targets") == std::string::npos);
+    CHECK(html.find(" target") == std::string::npos);
+
+    // A full row ignores the field: its summary lists the targets.
+    r.redacted = false;
+    r.target_count = 3;
+    html = render_approvals_page(make_view({r}));
+    CHECK(html.find("data-targets") == std::string::npos);
+}
+
 TEST_CASE("approvals_page_render: a redacted unbound row is not tagged Bound and has no digest; "
           "a full row is unchanged and has no redacted marker",
           "[ui][approvals][render][read_tier]") {

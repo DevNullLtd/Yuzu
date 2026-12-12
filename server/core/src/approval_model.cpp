@@ -2,6 +2,26 @@
 
 namespace yuzu::server {
 
+ReducedBoundFacts reduced_bound_facts(const Approval& a) {
+    ReducedBoundFacts f;
+    f.bound = !a.request_json.empty() || !a.request_digest.empty() || !a.excluded_roots.empty() ||
+              a.excluded_roots_unreadable;
+    if (!f.bound)
+        return f;
+    f.request_digest = a.request_digest;
+    f.request_unreadable = !a.request_json.empty() && !bound_request_is_readable(a.request_json);
+    f.excluded_roots_unreadable = a.excluded_roots_unreadable;
+    if (!a.request_json.empty() && !f.request_unreadable) {
+        const auto doc = nlohmann::json::parse(a.request_json, nullptr, /*allow_exceptions=*/false);
+        if (doc.is_object()) {
+            const auto it = doc.find("targets");
+            if (it != doc.end() && it->is_array())
+                f.target_count = static_cast<std::int64_t>(it->size());
+        }
+    }
+    return f;
+}
+
 nlohmann::json approval_row_json(const Approval& a, ApprovalReadTier tier) {
     const bool reduced = tier == ApprovalReadTier::kReduced;
     nlohmann::json row{
@@ -34,24 +54,14 @@ nlohmann::json approval_row_json(const Approval& a, ApprovalReadTier tier) {
         // Content withheld (#4654): no `request`, no `excluded_roots`. The digest identifies
         // the request without disclosing it. `target_count` is read from the FROZEN request
         // only, and is null (never 0) when that request is absent, unreadable or has no
-        // `targets` array.
-        row["request_digest"] = a.request_digest;
-        nlohmann::json count = nullptr;
-        const bool unreadable =
-            !a.request_json.empty() && !bound_request_is_readable(a.request_json);
-        if (!a.request_json.empty() && !unreadable) {
-            const auto doc =
-                nlohmann::json::parse(a.request_json, nullptr, /*allow_exceptions=*/false);
-            if (doc.is_object()) {
-                const auto it = doc.find("targets");
-                if (it != doc.end() && it->is_array())
-                    count = it->size();
-            }
-        }
-        row["target_count"] = std::move(count);
-        if (unreadable)
+        // `targets` array. The HTML views read the same facts (`reduced_bound_facts`).
+        const auto facts = reduced_bound_facts(a);
+        row["request_digest"] = facts.request_digest;
+        row["target_count"] = facts.target_count ? nlohmann::json(*facts.target_count)
+                                                 : nlohmann::json(nullptr);
+        if (facts.request_unreadable)
             row["request_unreadable"] = true;
-        if (a.excluded_roots_unreadable)
+        if (facts.excluded_roots_unreadable)
             row["excluded_roots_unreadable"] = true;
         return row;
     }

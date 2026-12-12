@@ -17,7 +17,29 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cstdint>
+#include <optional>
+#include <string>
+
 namespace yuzu::server {
+
+/// What a REDUCED row (#4654) keeps of a BOUND ticket, as plain values: the ONE projection
+/// behind `approval_row_json(a, kReduced)` and the two HTML views (the approvals page and the
+/// Instructions-tab fragment), so the JSON and HTML reduced rows cannot disagree on it.
+/// `bound` uses the same test as the full row (any of the request, digest, excluded-roots
+/// columns stored, or an unreadable roots list). Nothing here carries the request, the scope,
+/// the excluded roots or the review comment.
+struct ReducedBoundFacts {
+    bool bound{false};
+    std::string request_digest;
+    /// Size of the FROZEN request's `targets` array; nullopt (JSON null, never 0) when the
+    /// request is absent, unreadable or has no `targets` array.
+    std::optional<std::int64_t> target_count;
+    bool request_unreadable{false};
+    bool excluded_roots_unreadable{false};
+};
+
+[[nodiscard]] ReducedBoundFacts reduced_bound_facts(const Approval& a);
 
 /// Full field set for `GET /api/approvals` (legacy) / `GET /api/v1/approvals`
 /// / `GET /api/v1/approvals/{id}` / MCP `list_pending_approvals` - id,
