@@ -1400,8 +1400,8 @@ agent library's own wait driven by a small program in place of the daemon, and a
 - **`software_actions`, Windows `list_upgradable`.** Unit tests on every OS cover the winget path,
   the forwarded variables, the child deadline (a fractional-second remainder stays exact, and 7 seconds
   or less spawns nothing), the row keys and the failed-read paths, and read the session declaration
-  from the built plugin. The spawn itself is compiled and exercised only on Windows; the real-host
-  figures (the worst healthy run of ten) are in the pull request that added it.
+  from the built plugin. The spawn itself is compiled and exercised only on Windows. No run of it in a
+  signed-in user's session has been taken: the worst healthy time of ten is not measured.
 - **macOS, unit tests on every OS.** The pure rules (account key, session resolution, the peer
   requirement, message and reply classification, the `launchctl` command lines and exit codes, the
   closed provenance set), the channel state (inbox, acknowledgement, wait slots, containment) with

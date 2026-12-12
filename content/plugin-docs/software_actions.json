@@ -225,7 +225,7 @@
     {
       "grant": "`installed_count` reads `HKLM\\...\\Uninstall` natively and needs nothing extra. `list_upgradable` runs in the signed-in user's session, where `%LOCALAPPDATA%` is that user's: it needs the installer-registered task `YuzuSessionHelper` and `yuzu-session-helper.exe` beside the agent, and winget installed for that user (a per-user launcher stub, a Windows \"App Execution Alias\", that does not exist for LocalSystem). No privilege is added to the agent",
       "if_refused": "`list_upgradable`: `status|not_reachable` when nobody is signed in or the task or helper is absent; `UNAVAILABLE` / partial with `subprocess_runner:spawn_error`, `software_actions:localappdata_unset` or `software_actions:no_time_left`. `installed_count`: `UNAVAILABLE` / partial with `software_actions:registry_query_failed`",
-      "measured": "2026-12-12 on bare metal in an elevated administrator session: `installed_count` returned 65. The signed-in-user `list_upgradable` figures are recorded in the pull request that put it on the bridge",
+      "measured": "2026-12-12 on bare metal in an elevated administrator session: `installed_count` returned 65. `list_upgradable` in a signed-in user's session is not measured",
       "os": "Windows",
       "runs_as": "Agent service account: LocalSystem today, not yet the intended virtual service account (`docs/agent-privilege-model.md`); no row for this plugin there"
     },
