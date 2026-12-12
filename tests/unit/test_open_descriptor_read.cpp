@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -48,6 +49,18 @@ using yuzu::agent::OpenDescriptorRead;
 using yuzu::agent::read_open_descriptors;
 using yuzu::agent::read_open_descriptors_for_test;
 namespace sh = yuzu::shared;
+
+// The numbers ADR-3012 states (D1 the process cap, D5 the name cap, D6 the list caps, the table caps
+// and the deadline) and the ADR-3008 paragraph repeats. A change to one is a change to those
+// documents, and it fails here until the code and the documents agree.
+static_assert(sh::kMaxProcessDetailRows == 16384);
+static_assert(sh::kMaxDescriptorsPerProcess == 65536);
+static_assert(sh::kMaxDescriptorRows == 262144);
+static_assert(sh::kMaxDescriptorNameBytes == std::size_t{32} * 1024 * 1024);
+static_assert(sh::kDescriptorNameCap == 4096);
+static_assert(sh::kProcNetTableCap == std::size_t{8} * 1024 * 1024);
+static_assert(sh::kMountInfoCap == std::size_t{1} * 1024 * 1024);
+static_assert(yuzu::agent::kOpenDescriptorsDeadline == 30000ms);
 
 namespace {
 
