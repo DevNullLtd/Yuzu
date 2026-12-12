@@ -49,37 +49,5 @@
     "rest_v1_twin": null,
     "mcp_twin": null,
     "status": "exception:#5955 revisit:2026-11-30 Filter-bar chrome; the underlying data is the results table, which composes get.api-responses-param. UI-only exception recorded by the ADR-1005 2026-10-22 entry (extends #5955)."
-  },
-  {
-    "method": "POST",
-    "path": "/api/v1/file-search/jobs",
-    "capability_id": "post.api-v1-file-search-jobs",
-    "rest_v1_twin": null,
-    "mcp_twin": null,
-    "status": "exception:#8532 revisit:2027-01-31 the MCP tools that twin the file search job routes are owed and reuse the same runner calls, so the gate, the approval flow and the audit rows are specified once; #8532 only satisfies the strict row shape and does not track them (ADR-1005 2026-12-08 entry)"
-  },
-  {
-    "method": "GET",
-    "path": "/api/v1/file-search/jobs/{param}",
-    "capability_id": "get.api-v1-file-search-jobs-param",
-    "rest_v1_twin": null,
-    "mcp_twin": null,
-    "status": "exception:#8532 revisit:2027-01-31 the MCP tools that twin the file search job routes are owed and reuse the same runner calls, so the gate, the approval flow and the audit rows are specified once; #8532 only satisfies the strict row shape and does not track them (ADR-1005 2026-12-08 entry)"
-  },
-  {
-    "method": "POST",
-    "path": "/api/v1/file-search/jobs/{param}/cancel",
-    "capability_id": "post.api-v1-file-search-jobs-param-cancel",
-    "rest_v1_twin": null,
-    "mcp_twin": null,
-    "status": "exception:#8532 revisit:2027-01-31 the MCP tools that twin the file search job routes are owed and reuse the same runner calls, so the gate, the approval flow and the audit rows are specified once; #8532 only satisfies the strict row shape and does not track them (ADR-1005 2026-12-08 entry)"
-  },
-  {
-    "method": "GET",
-    "path": "/api/v1/file-search/jobs/{param}/results",
-    "capability_id": "get.api-v1-file-search-jobs-param-results",
-    "rest_v1_twin": null,
-    "mcp_twin": null,
-    "status": "exception:#10065 revisit:2027-01-31 the MCP tool that twins the job results route is owed and reuses FileSearchJobRunner::results, so the Forensics gate and the audit rows are specified once (ADR-1005 2026-12-10 entry)"
   }
 ]

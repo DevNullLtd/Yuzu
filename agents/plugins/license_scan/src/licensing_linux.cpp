@@ -198,6 +198,9 @@ void run_pkg_metadata_surface(ProbeHost& host, std::vector<LicRecord>& records,
             // installed_apps/vuln_scan presence filter.
             if (fields[2].size() < 2 || fields[2][1] != 'i')
                 continue;
+            // The name is spliced into a path: only a name dpkg itself accepts.
+            if (!is_valid_dpkg_package_name(fields[0]))
+                continue;
             const std::string copyright_path = "/usr/share/doc/" + fields[0] + "/copyright";
             const auto content = host.read_file_prefix(copyright_path, 4096);
             if (!content || !is_dep5_copyright(*content))

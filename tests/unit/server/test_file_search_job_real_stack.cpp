@@ -31,6 +31,8 @@
 #include "forensics_visibility.hpp"
 #include "key_provider.hpp"
 #include "leader_elector.hpp"
+#include "mcp_file_search_job.hpp"
+#include "mcp_server.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/secret_codec.hpp"
 #include "plugin_config_store.hpp"
@@ -925,6 +927,42 @@ TEST_CASE("route 2: a non-administrator asks for an approval, then spends it in 
     CHECK(active_jobs(fx) == 1);
 }
 
+TEST_CASE("approval_always: an administrator is asked for an approval and the approved id starts the "
+          "job",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner(); // the creator is an administrator
+    const auto ports = routes::make_ports(&runner, fx.jobs.get(), fx.approvals.get());
+    const routes::CreateAudit audit = [](std::string_view, const std::string&) { return true; };
+    yuzu::server::file_search_job_api::CreateRequest request{.spec = spec(), .agent_ids = kOneAgent};
+    const auto run = [&](routes::ApprovalRule rule) {
+        return routes::start(ports, &fx.metrics, rule, request, "alice", {}, audit);
+    };
+
+    const auto asked = run(routes::ApprovalRule::approval_always);
+    REQUIRE(asked.kind == routes::StartOutcome::Kind::pending_approval);
+    CHECK(approval_row(*fx.approvals, asked.id).origin == ApprovalOrigin::kFileSearchJob);
+    CHECK(active_jobs(fx) == 0);
+
+    // An id that names no approval is refused: no rule falls back to the role once an id is named.
+    request.approval_id = "00000000000000000000000000000000";
+    const auto bogus = run(routes::ApprovalRule::approval_always);
+    CHECK(bogus.kind == routes::StartOutcome::Kind::refused);
+    CHECK(bogus.token == "approval_refused");
+    CHECK(active_jobs(fx) == 0);
+
+    REQUIRE(fx.approvals->approve(asked.id, "second-reviewer", "").has_value());
+    request.approval_id = asked.id;
+    const auto started = run(routes::ApprovalRule::approval_always);
+    REQUIRE(started.kind == routes::StartOutcome::Kind::started);
+    CHECK(fx.job(started.id).approval_id == asked.id);
+
+    // The REST rule still starts an administrator's own job with no approval.
+    request.approval_id.clear();
+    CHECK(run(routes::ApprovalRule::role_or_approval).kind == routes::StartOutcome::Kind::started);
+    CHECK(active_jobs(fx) == 2);
+}
+
 TEST_CASE("route 3: a ticket spent when the job could not be stored still covers the retry",
           "[pg][file_search_job]") {
     Stack fx;
@@ -1316,4 +1354,297 @@ TEST_CASE("results route 4: two pages of a real job hold every stored row once, 
     CHECK(std::ranges::is_sorted(served_devices));
     CHECK(std::set<std::string>(served_devices.begin(), served_devices.end()) ==
           std::set<std::string>(ids.begin(), ids.end()));
+}
+
+// ── The MCP twins over the production ports and the real stack ──────────────
+
+namespace {
+
+/// The production MCP handler over the SAME `make_ports` binding the routes get.
+struct Mcp {
+    Stack& fx;
+    yuzu::server::auth::Session session;
+    /// What the Forensics resolver answers for every request.
+    ForensicsVisibility forensics{std::in_place, std::nullopt};
+    yuzu::server::mcp::McpServer server;
+    yuzu::server::mcp::McpServer::HandlerFn handler;
+    bool read_only{false};
+    bool disabled{false};
+
+    Mcp(Stack& stack, FileSearchJobRunner& runner, const std::string& tier,
+        const std::string& user = "alice")
+        : fx(stack) {
+        session.username = user;
+        session.role = yuzu::server::auth::Role::user;
+        session.auth_source = "api_token";
+        session.mcp_tier = tier;
+        yuzu::server::mcp::file_search_job_tools::Deps deps;
+        deps.ports = routes::make_ports(&runner, fx.jobs.get(), fx.approvals.get());
+        deps.audit_as_session = [](const httplib::Request&, const yuzu::server::auth::Session&,
+                                   const std::string&, const std::string&, const std::string&,
+                                   const std::string&, const std::string&,
+                                   const std::string&) { return true; };
+        deps.event_for_session = [](const httplib::Request&, const yuzu::server::auth::Session&,
+                                    const std::string&, const std::string&, const std::string&,
+                                    const std::string&, const std::string&) {
+            AuditEvent ev;
+            ev.source_ip = "127.0.0.1";
+            return ev;
+        };
+        deps.metrics = &fx.metrics;
+        server.set_file_search_job_deps(std::move(deps));
+        server.set_forensics_visibility_fn(
+            [this](const httplib::Request&) { return forensics; });
+        handler = server.build_handler(
+            [this](const httplib::Request&, httplib::Response&)
+                -> std::optional<yuzu::server::auth::Session> { return session; },
+            [](const httplib::Request&, httplib::Response&, const std::string&,
+               const std::string&) { return true; },
+            [](const httplib::Request&, const std::string&, const std::string&, const std::string&,
+               const std::string&, const std::string&) { return true; },
+            []() { return json::array(); }, /*rbac_store=*/nullptr, /*instruction_store=*/nullptr,
+            /*execution_tracker=*/nullptr, /*response_store=*/nullptr, /*audit_store=*/nullptr,
+            /*tag_store=*/nullptr, /*inventory_store=*/nullptr, /*policy_store=*/nullptr,
+            /*mgmt_store=*/nullptr, fx.approvals.get(), /*schedule_engine=*/nullptr, read_only,
+            disabled);
+    }
+
+    /// One tools/call: the whole response body.
+    std::string raw(const std::string& tool, const json& arguments) {
+        httplib::Request req;
+        req.method = "POST";
+        req.path = "/mcp/v1/";
+        req.body = json{{"jsonrpc", "2.0"},
+                        {"method", "tools/call"},
+                        {"id", 7},
+                        {"params", {{"name", tool}, {"arguments", arguments}}}}
+                       .dump();
+        req.set_header("Content-Type", "application/json");
+        httplib::Response res;
+        res.status = 200;
+        handler(req, res);
+        return res.body;
+    }
+    /// The served `structuredContent` of a call that succeeded.
+    json ok(const std::string& tool, const json& arguments) {
+        const auto body = json::parse(raw(tool, arguments));
+        INFO(body.dump().substr(0, 600));
+        REQUIRE(body.contains("result"));
+        return body.at("result").at("structuredContent");
+    }
+    /// `error.data.reason` of a call that was refused.
+    std::string refused(const std::string& tool, const json& arguments) {
+        const auto body = json::parse(raw(tool, arguments));
+        REQUIRE(body.contains("error"));
+        return body.at("error").at("data").value("reason", std::string());
+    }
+};
+
+std::int64_t pending_approvals(Stack& fx) {
+    const auto pending = fx.approvals->pending_count_checked();
+    REQUIRE(pending.has_value());
+    return static_cast<std::int64_t>(*pending);
+}
+
+/// A running job of `ids` created by alice with `rows[i]` stored for `ids[i]`.
+std::string job_with_rows(Stack& fx, FileSearchJobRunner& runner,
+                          const std::vector<std::string>& ids,
+                          const std::vector<std::vector<std::string>>& rows) {
+    const auto made = runner.create(spec(), ids, false, "alice");
+    REQUIRE(made.has_value());
+    const FileSearchJobStore::Fence fence{yuzu::server::kServerBackgroundLeaderLock, fx.epoch};
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const auto claimed = fx.jobs->claim_for_dispatch(*made, ids[i], 0, "x-" + ids[i], 1500, fence);
+        REQUIRE((claimed.has_value() && claimed->has_value()));
+        REQUIRE(fx.jobs
+                    ->record_answer(*made, ids[i], "x-" + ids[i], {"done", "", 0, 0, "complete", "", 0},
+                                    rows[i], 1600)
+                    .applied);
+    }
+    return *made;
+}
+
+} // namespace
+
+TEST_CASE("MCP: a supervised administrator's create takes the job's one approval and no other",
+          "[pg][file_search_job][mcp]") {
+    Stack fx;
+    auto runner = fx.make_runner(); // the creator is an administrator
+    Mcp mcp(fx, runner, "supervised");
+
+    const auto asked = mcp.ok("create_file_search_job", Api::body_for(kOneAgent));
+    REQUIRE(asked.at("status") == "pending_approval");
+    const std::string ticket = asked.at("approval_id");
+    CHECK(pending_approvals(fx) == 1); // no `mcp.create_file_search_job` ticket beside it
+    const auto row = approval_row(*fx.approvals, ticket);
+    CHECK(row.definition_id == fsj::kApprovalDefinitionId);
+    CHECK(row.origin == ApprovalOrigin::kFileSearchJob);
+    CHECK(active_jobs(fx) == 0);
+
+    // The submitter, an administrator, cannot approve her own request: a different person must.
+    CHECK_FALSE(fx.approvals->approve(ticket, "alice", "").has_value());
+    REQUIRE(fx.approvals->approve(ticket, "second-reviewer", "").has_value());
+    const auto started =
+        mcp.ok("create_file_search_job", Api::body_for(kOneAgent, "/srv", "*.log", ticket));
+    REQUIRE(started.at("status") == "started");
+    CHECK(fx.job(started.at("job_id")).approval_id == ticket);
+    CHECK(pending_approvals(fx) == 0);
+}
+
+TEST_CASE("MCP: an approved ticket presented with another request is refused and stays unspent",
+          "[pg][file_search_job][mcp]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    Mcp mcp(fx, runner, "supervised");
+    const std::string ticket =
+        mcp.ok("create_file_search_job", Api::body_for(kOneAgent)).at("approval_id");
+    REQUIRE(fx.approvals->approve(ticket, "second-reviewer", "").has_value());
+
+    // The ticket names the pattern it was minted for, and no other.
+    CHECK(mcp.refused("create_file_search_job",
+                      Api::body_for(kOneAgent, "/srv", "*.txt", ticket)) == "approval_refused");
+    CHECK(approval_row(*fx.approvals, ticket).consumed_at == 0);
+    CHECK(active_jobs(fx) == 0);
+
+    // The request it was minted for still spends it.
+    CHECK(mcp.ok("create_file_search_job", Api::body_for(kOneAgent, "/srv", "*.log", ticket))
+              .at("status") == "started");
+}
+
+TEST_CASE("MCP: an unconfirmed request for 101 devices is refused at both tiers and makes nothing",
+          "[pg][file_search_job][mcp]") {
+    std::vector<std::string> ids;
+    for (int i = 0; i < 101; ++i)
+        ids.push_back("agent-" + std::to_string(1000 + i));
+    for (const char* tier : {"operator", "supervised"}) {
+        INFO(tier);
+        Stack fx;
+        auto runner = fx.make_runner();
+        Mcp mcp(fx, runner, tier);
+
+        const auto body = json::parse(mcp.raw("create_file_search_job", Api::body_for(ids)));
+        REQUIRE(body.contains("error"));
+        CHECK(body.at("error").at("code") == yuzu::server::mcp::kInvalidParams);
+        CHECK(body.at("error").at("data").at("reason") == "confirmation_required");
+        CHECK(pending_approvals(fx) == 0);
+        CHECK(active_jobs(fx) == 0);
+
+        // With confirm the same request is judged on its merits.
+        const auto confirmed = mcp.ok("create_file_search_job",
+                                      Api::body_for(ids, "/srv", "*.log", {}, /*confirm=*/true));
+        CHECK(confirmed.at("status") ==
+              (std::string_view(tier) == "supervised" ? "pending_approval" : "started"));
+    }
+}
+
+TEST_CASE("MCP and REST spend each other's approval ids", "[pg][file_search_job][mcp]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    fx.role = yuzu::server::auth::Role::user;
+    Api api(fx, runner);
+    Mcp mcp(fx, runner, "operator");
+
+    const std::string over_rest = approved_ticket(fx, api, kOneAgent);
+    const auto first =
+        mcp.ok("create_file_search_job", Api::body_for(kOneAgent, "/srv", "*.log", over_rest));
+    CHECK(first.at("status") == "started");
+
+    const auto asked = mcp.ok("create_file_search_job", Api::body_for(kOneAgent, "/srv", "*.txt"));
+    REQUIRE(asked.at("status") == "pending_approval");
+    const std::string over_mcp = asked.at("approval_id");
+    REQUIRE(fx.approvals->approve(over_mcp, "second-reviewer", "").has_value());
+    const auto second = api.create(Api::body_for(kOneAgent, "/srv", "*.txt", over_mcp));
+    REQUIRE(second->status == 202);
+    CHECK(data_of(*second).at("status") == "started");
+    CHECK(active_jobs(fx) == 2);
+}
+
+TEST_CASE("MCP: an engine session is refused on all four tools and no approval row is made",
+          "[pg][file_search_job][mcp]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    fx.role = yuzu::server::auth::Role::user; // an engine's create would reach the unbound mint
+    Mcp mcp(fx, runner, "operator", "engine:probe");
+    mcp.session.principal_kind = "engine";
+    mcp.session.auth_source = "engine_token";
+
+    CHECK(mcp.refused("create_file_search_job", Api::body_for(kOneAgent)) ==
+          "engine_session_denied");
+    for (const char* tool :
+         {"get_file_search_job", "cancel_file_search_job", "get_file_search_job_results"})
+        CHECK(mcp.refused(tool, {{"job_id", "any-job"}}) == "engine_session_denied");
+    CHECK(pending_approvals(fx) == 0);
+    CHECK(active_jobs(fx) == 0);
+}
+
+TEST_CASE("MCP and REST serve one results page field for field, and their cursors interchange",
+          "[pg][file_search_job][mcp]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    Api api(fx, runner);
+    Mcp mcp(fx, runner, "operator");
+    const std::string job = job_with_rows(fx, runner, {"agent-0", "agent-1", "agent-2"},
+                                          {{"match|/srv/a.log|file", "match|/srv/b.log|file"},
+                                           {},
+                                           {"match|/srv/c.log|file"}});
+
+    const auto rest = data_of(*api.results(job, "?limit=2"));
+    const auto over = mcp.ok("get_file_search_job_results", {{"job_id", job}, {"limit", 2}});
+    CHECK(over == rest);
+    const std::string cursor = over.at("next_cursor");
+    CHECK(mcp.ok("get_file_search_job_results", {{"job_id", job}, {"cursor", cursor}}) ==
+          data_of(*api.results(job, "?cursor=" + cursor)));
+
+    mcp.forensics = ForensicsVisibility{std::in_place, authz::deny_all()};
+    fx.audit_rows.clear();
+    CHECK(mcp.refused("get_file_search_job_results", {{"job_id", job}}) ==
+          "forensics_read_required");
+    REQUIRE(fx.audit_rows.size() == 1);
+    CHECK(fx.audit_rows.front().action == "file_search_job.results");
+    CHECK(fx.audit_rows.front().result == "denied");
+}
+
+TEST_CASE("MCP results: no answer is larger than the documented maximum and the walk serves every "
+          "row once",
+          "[pg][file_search_job][mcp][bytes]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    Mcp mcp(fx, runner, "operator");
+    for (const char fill : {'\x01', '"'}) {
+        INFO("fill " << static_cast<int>(fill));
+        const std::string widest(fsj::kMaxMatchRowBytes, fill);
+        // Control bytes: one row is over the budget on the wire. Quotes: several rows make one.
+        std::vector<std::string> first(fill == '"' ? 4 : 1, widest);
+        // The store keeps one copy of a repeated row, so the later rows differ in their first byte.
+        for (std::size_t i = 1; i < first.size(); ++i)
+            first[i][0] = static_cast<char>('a' + i);
+        const std::string job = job_with_rows(fx, runner, {"agent-0", "agent-1", "agent-2"},
+                                              {first, {widest}, {"match|/srv/c.log|file"}});
+        std::size_t served = 0;
+        std::vector<std::size_t> sizes;
+        std::string cursor;
+        for (int page = 0; page < 10; ++page) {
+            json args{{"job_id", job}, {"limit", 1000}};
+            if (!cursor.empty())
+                args["cursor"] = cursor;
+            const std::string body = mcp.raw("get_file_search_job_results", args);
+            sizes.push_back(body.size());
+            CHECK(body.size() <= fsj::kMcpResultsAnswerMaxBytes);
+            const auto data = json::parse(body).at("result").at("structuredContent");
+            std::size_t rows = 0;
+            for (const auto& device : data.at("devices"))
+                rows += device.at("rows").size();
+            if (page == 0 && fill != '"') {
+                CHECK(rows == 1);
+                CHECK_FALSE(data.at("next_cursor").is_null());
+            }
+            served += rows;
+            if (data.at("next_cursor").is_null())
+                break;
+            cursor = data.at("next_cursor");
+        }
+        CHECK(served == first.size() + 2);
+        REQUIRE(sizes.size() > 1);
+        CHECK(sizes.front() > fsj::kMcpResultsPageBytes); // the bound is not vacuous
+    }
 }

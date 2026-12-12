@@ -3,11 +3,12 @@
  * hardware-estate actions (`chassis`, `baseboard`, `swap`, `machine_id`), shared by
  * hardware_plugin.cpp's dispatch.
  *
- * Windows (H.5) reads these actions in hardware_estate_win.cpp and Linux (H.11) in
- * hardware_estate_linux.cpp. Until the macOS (H.13) leg PR lands, that leg is PLANNED: the dispatch
- * answers one `status|<action>|unsupported|macos:planned` row through the shared reporter
- * (agents/shared/planned_leg.hpp) and the per-OS mechanism lives in the descriptor table. A leg PR
- * adds its own TU and reuses the row formatters in hardware_estate_parsers.hpp.
+ * Windows reads these actions in hardware_estate_win.cpp and Linux in hardware_estate_linux.cpp.
+ * macOS reads `swap` and answers the other three `unsupported`, naming the absent source
+ * (hardware_macos_estate.hpp). On any other OS the dispatch answers one
+ * `status|<action>|unsupported|<os>:planned` row through the shared reporter
+ * (agents/shared/planned_leg.hpp); the per-OS mechanism lives in the descriptor table. A leg adds
+ * its own TU and reuses the row formatters in hardware_estate_parsers.hpp.
  *
  * ROW SCHEMAS the legs emit (fixed-width, "-" for an absent value; every untrusted field
  * goes through yuzu::util::safe_output_field); the columns are declared in

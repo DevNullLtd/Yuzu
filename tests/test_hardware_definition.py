@@ -19,8 +19,8 @@ DEFINITION = REPO_ROOT / "content" / "definitions" / "hardware.yaml"
 
 ALL_OSES = ["windows", "linux", "darwin"]
 
-# The four estate actions: row_kind first (status, then the action's own kind), then the column
-# schema every OS leg fills. Each is on-demand: no gather block until a sync is wired.
+# The four hardware-estate actions: row_kind first (status, then the action's own kind), then the
+# column schema every leg fills. Each is on-demand: no gather block until a sync is wired.
 ESTATE = {
     "chassis": ["row_kind", "type", "serial", "asset_tag", "source"],
     "baseboard": ["row_kind", "vendor", "product", "serial", "source"],
@@ -29,12 +29,13 @@ ESTATE = {
 }
 
 # processors/memory keep their existing columns and append the identity tail (a value or "-"); the
-# platform sets are the ones committed (memory's DIMM-only columns are Windows and Linux).
+# platform sets are the ones committed (memory's per-DIMM columns are Windows and Linux; macOS answers
+# type and manufacturer on its one total row).
 PROCESSORS_COLUMNS = ["index", "model", "cores", "threads", "clock_mhz", "socket_designation", "stepping"]
 PROCESSORS_APPENDED = {"socket_designation": ALL_OSES, "stepping": ALL_OSES}
 MEMORY_COLUMNS = ["slot", "size_mb", "type", "speed_mhz", "manufacturer", "part_number", "serial"]
 MEMORY_APPENDED = {
-    "manufacturer": ["windows", "linux"],
+    "manufacturer": ALL_OSES,
     "part_number": ["windows", "linux"],
     "serial": ["windows", "linux"],
 }
