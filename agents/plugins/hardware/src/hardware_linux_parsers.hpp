@@ -435,7 +435,7 @@ namespace detail {
         const std::string base_khz = read_file(dir + "base_frequency");
         const std::string max_khz = read_file(dir + "cpuinfo_max_freq");
         const auto clock = nominal_clock_mhz(p.model, base_khz, max_khz);
-        const std::string socket = i < sockets.size() && sockets.size() == packages.size()
+        const std::string socket = sockets.size() == packages.size()
                                        ? est::socket_designation_field(sockets[i])
                                        : std::string{"-"};
         rows.push_back(est::format_cpu_row(p.physical_id, p.model, p.cores, p.threads, clock, socket,
