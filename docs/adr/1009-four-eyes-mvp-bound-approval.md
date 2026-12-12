@@ -440,6 +440,29 @@ keep them green and extend them to the new surface. Test names are the case titl
   `test_approval_routes.cpp`, `test_rest_api_events.cpp`, `test_mcp_server.cpp` and
   `test_approvals_fragment_routes.cpp`. The audit side of the same decision (the legacy list and
   the page write no `approval.read` row where the v1 routes and MCP do) is decided with it.
+
+  > **Update (2026-12-12): read tier decided (#4654).** The owner ruled Option B, applied to ALL
+  > tickets (bound and unbound), not only bound ones. The text above is unchanged; this records the
+  > outcome. A reader gets the full ticket when their CURRENT CREDENTIAL passes `Approval:Approve`
+  > or they are the submitter (an exact, non-empty username match); every other admitted reader gets
+  > a reduced ticket. The withheld fields are the frozen `request`, `scope_expression`,
+  > `excluded_roots` and `review_comment`; a bound reduced ticket keeps `request_digest` and a
+  > `target_count`. The credential rule means a readonly or operator MCP token is reduced on other
+  > people's tickets even when its owner could approve. With RBAC off there is no floor: non-admins
+  > are reduced, admins and submitters are full. The tier check writes no denial row for any
+  > credential; the read row records `tier` and the full and reduced counts. The audit question
+  > above resolved as: `approval.read` is added to the legacy list only (`surface=legacy_list`), not
+  > the legacy count and not the page or the tab. A submitter without `Approval:Read` may read their
+  > own tickets (owner admission), but not through the page or the tab. All six representations now
+  > carry the tier, with one test per surface titled `read tier: <surface> withholds a populated
+  > request from a principal outside the tier`: the legacy list, the v1 list and the v1 get in
+  > `test_approval_routes.cpp` and `test_rest_api_events.cpp`, MCP `list_pending_approvals` in
+  > `test_mcp_server.cpp`, and the Approvals page and Instructions tab fragments in
+  > `test_approvals_fragment_routes.cpp`. The proof's second half (a principal whose management-group
+  > policy would not reach the named targets) has no separate case: the tier does not consult device
+  > reach. A global approver still reads every ticket in full. The decision record, the exposure
+  > measurement and the residuals are in
+  > `docs/security-reviews/approval-queue-read-scope-2026-12.md`.
 - **Integrity refusals get their own kind** (`g8-sg-2`, `g8-co-1`, `g8-up-3`): PR2 reports a
   redemption integrity failure as `kForeignOrigin`, so the MCP audit row reads `refused:
   foreign_origin`, a token the documentation defines as a cross-surface attempt, and the cause is

@@ -21,6 +21,26 @@ Running `dev` between releases? Some entries below describe changes on `dev` tha
 - **What changed:** the `approval.rejected` event used to carry the reviewer's `comment`, and both events carried the approval id as `approval_id`. Both fields are removed; each event now carries the reviewer only. The event types are unchanged, and the audit log rows for approve and reject are unchanged. The reason: analytics events are readable under `Infrastructure:Read` (`GET /api/analytics/recent`) and are exported to configured sinks, so they must not carry review comments or approval ids.
 - **Affected:** an analytics consumer or sink that reads the `comment` attribute of `approval.rejected`, or the `approval_id` of either event, now finds nothing there. Read the review comment and approval id from the audit log (`approval.approve` / `approval.reject` rows) instead.
 
+## ⚠️ Breaking: approval reads withhold the request, scope, excluded reviewers and review comment from readers who cannot approve (#4654)
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version deployment.
+
+**What changed.**
+
+- Every approval ticket is now returned at one of two read tiers. A **full** row goes to a caller whose credential passes `Approval:Approve`, and to the submitter of the ticket. Every other reader who passes `Approval:Read` gets a **reduced** row: `review_comment`, `scope_expression`, `request` and `excluded_roots` are absent and `redacted` is `true`; a bound ticket carries `request_digest` and `target_count` instead. Id, definition, status, submitter, reviewer and timestamps are unchanged, and the tier never removes a row from a list. This applies to `GET /api/approvals`, `GET /api/v1/approvals`, `GET /api/v1/approvals/{id}`, MCP `list_pending_approvals`, the Approvals page and the Instructions tab.
+- The tier follows the credential in use, not the account behind it: a readonly or operator-tier MCP token is reduced on other people's tickets even when its owner is an approver.
+- The Approvals page and the tab show `(redacted - confined view)` where a reduced row's scope would be, and offer no Approve or Reject on a reduced row.
+- If the permission store cannot be read, these routes answer `503` `approval read tier unavailable` (MCP: an internal error, `retry_after_ms` 5000) and return no rows, instead of picking a tier.
+- A submitter who does not hold `Approval:Read` can now read their own tickets: `GET /api/v1/approvals/{id}` for their own id, the legacy and v1 lists and MCP `list_pending_approvals` filtered to their own tickets, and the three pending-count routes answering their own pending count. Another caller's ticket id, and an id that does not exist, answer `403`. The Approvals page and the tab do not do this. Service-scoped tokens and engine principals are refused as before.
+- Audit: `approval.read` now records `full=` and `reduced=` counts on the lists, `tier=full` or `tier=reduced` on the single read, and ` admission=owner` for an owner-admitted read. The tier check writes no `auth.permission_required` row for any credential, so a token that reads reduced rows no longer leaves a denial row for it.
+
+**Affected.**
+
+- Users whose role holds `Approval:Read` but not `Approval:Approve` (the seeded `Viewer` and `PlatformEngineer`), and, with RBAC off (the shipped default), every signed-in non-admin: they no longer see the request, scope, excluded reviewers or review comment of other people's tickets. They still see that the ticket exists, who submitted it and its status.
+- Readonly and operator-tier MCP tokens, including those owned by an approver, read other people's tickets reduced.
+- Scripts and agentic workers that read `scope_expression` or `review_comment` from another person's ticket without approving it now find the field absent. Check for `redacted: true` before relying on those fields.
+- A global approver (an `Operator`, `ITServiceOwner` or `Administrator`, each of which holds `Approval:Approve`) still reads every row in full: there is no group-scoped approver, and the tier does not narrow a global one.
+
 ## ⚠️ Breaking: stricter inputs on management groups and Guardian rules (#8952)
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version deployment.

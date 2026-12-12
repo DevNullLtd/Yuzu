@@ -15329,7 +15329,7 @@ Fetch a single approval by id. This is the **A4 `status_url` target**: when an o
 
 `status` is one of `pending` | `approved` | `rejected` | `expired`. The response always carries an `X-Correlation-Id` header.
 
-**Errors:** `404` `approval not found` when the store is healthy and the id does not exist; `503` when the store read fails (an A4 envelope, `retry_after_ms: 5000` on a transient failure, `null` on a permanent one), never a false `404`. A successful read writes an `approval.read` audit row.
+**Errors:** `404` `approval not found` when the store is healthy and the id does not exist; `503` when the store read fails (an A4 envelope, `retry_after_ms: 5000` on a transient failure, `null` on a permanent one), never a false `404`; `503` `approval read tier unavailable` (`retry_after_ms: 5000`) when the read tier cannot be decided. A successful read writes an `approval.read` audit row with `detail` `status=<status> tier=full` or `tier=reduced`, and ` admission=owner` appended for an owner-admitted read.
 
 **Bound tickets (#6062).** A ticket minted with a frozen request (today only the reserved Guardian rule-deploy surface; nothing in this release mints one yet) additionally carries three fields, so an agentic worker sees exactly what the dashboard's Approvals page shows a reviewer. An ordinary ticket (every MCP, interactive-instruction and scheduled-fire ticket) carries none of them and its body is unchanged:
 
@@ -15341,7 +15341,27 @@ Fetch a single approval by id. This is the **A4 `status_url` target**: when an o
 | `request_unreadable` | boolean | Present (`true`) only when `request` is `null` because the stored request could not be read or exceeds its bounds. Such a ticket cannot be approved (the approve call returns `400`), but it can be rejected. |
 | `excluded_roots_unreadable` | boolean | Present (`true`) only when the stored excluded-roots list could not be read. Such a ticket cannot be approved. |
 
-These fields are readable under the same bare `Approval:Read` gate as the rest of the row and are not confined by management group: a frozen request can name devices in its `targets`, and every holder of `Approval:Read` can already read the ticket's `scope_expression`. The permission gate and the A4 error envelope are unchanged.
+These fields are not confined by management group: a frozen request can name devices in its `targets`. What a reader sees of them depends on the read tier below: a full row carries all three, a reduced row carries only `request_digest` and `target_count`.
+
+**Read tier (#4654).** Every approval row is returned at one of two tiers, decided per row. A reader gets the **full** row when their current credential passes `Approval:Approve` (the check is made for the credential in use, so a readonly or operator MCP token is not full on other people's tickets even when its owner could approve) or when they are the submitter of the ticket. Every other reader the gate admits gets a **reduced** row: `review_comment`, `scope_expression`, `request` and `excluded_roots` are absent, `redacted` is `true`, and a bound ticket carries `target_count` (the number of entries in the frozen request's `targets` array, `null` when that request has no readable `targets` array; never a live resolution) next to `request_digest`. `request_unreadable` and `excluded_roots_unreadable` stay on a reduced row because they name no content. Everything else (`id`, `definition_id`, `status`, `submitted_by`, `submitted_at`, `reviewed_by`, `reviewed_at`) is the same at both tiers, and the tier never hides a row. A user holding a global approver role still reads every row in full; no group-scoped approver exists. With RBAC off, a non-admin is reduced except on their own tickets, and an administrator is full. If the tier cannot be decided because the permission store cannot be read, the route answers `503` `approval read tier unavailable` (an A4 envelope, `retry_after_ms: 5000`) and returns no row.
+
+```json
+{
+  "data": {
+    "id": "…",
+    "definition_id": "…",
+    "status": "pending",
+    "submitted_by": "alice",
+    "submitted_at": 1735689600,
+    "reviewed_by": "",
+    "reviewed_at": 0,
+    "redacted": true
+  },
+  "meta": { "api_version": "v1" }
+}
+```
+
+**Owner admission (#4654).** A submitter who does not hold `Approval:Read` may read their own tickets. This route answers `200` with the full row for a ticket the caller submitted. The list and count routes below, in their legacy and v1 forms, and the MCP twins answer with only the caller's own tickets and own pending count. For any other ticket id, and for an id that does not exist, the answer is the standard `403` `permission denied: Approval:Read`, so the caller cannot tell the two apart. An ordinary user-scoped API or MCP token reads its owner's own tickets this way. A service-scoped token and an engine principal are refused before the owner check and never read through it. The Approvals page and the Instructions tab do not do owner admission. An owner-admitted read is audited with `admission=owner` (see the `approval.read` row in the audit log reference).
 
 **An aged `approved` ticket (#6098):** `status` is only rewritten to `expired` by the next accepted approval submission, so an approved ticket whose `reviewed_at` is more than 7 days old keeps showing `approved` until then, although consuming it and `ScheduleRunner` already refuse it. Read `reviewed_at` as well as `status` before treating an approved ticket as usable.
 
@@ -15349,7 +15369,7 @@ These fields are readable under the same bare `Approval:Read` gate as the rest o
 
 #### `GET /api/v1/approvals`
 
-REST v1 twin of the legacy unversioned `GET /api/approvals` below and the widened MCP `list_pending_approvals` tool. This route, the single-fetch `GET /api/v1/approvals/{id}` route, and MCP `list_pending_approvals` share one JSON-row builder (`approval_row_json`) so those three cannot drift from each other; the legacy route below builds its rows with the same function, so a bound ticket's `request`, `request_digest` and `excluded_roots` (see the single-fetch route above) appear on all of them. **Permission:** bare `Approval:Read` — approval requests carry no per-agent axis for the ADR-0017 admit-then-filter `fleet_read_fn` chokepoint to confine against (same rationale as `GET /api/v1/schedules` above), so this list is fleet-wide for anyone holding the permission; a reviewer approving or rejecting a ticket needs to see the ticket's full `scope_expression` to make that decision, so confinement-filtering this list would break the maker-checker function itself. Accepts `status` and `submitted_by` query parameters, same as the legacy route. **Omitting `status` returns ALL statuses** — unlike MCP `list_pending_approvals`, which defaults to `pending`-only when its own `status` argument is omitted; a caller wiring both a REST dashboard and an MCP agent against the same queue with no filter gets two different result sets. A supplied `status` outside `pending`/`approved`/`rejected`/`expired` is rejected with `400` (governance fix — previously silently produced an empty result, indistinguishable from a genuinely empty match). The underlying query is hard-capped at 100 rows (no caller-visible limit/cursor); `pagination.result_truncated_by_cap` is added when more than 100 approvals match, so `pagination.total` is never presented as the true match count.
+REST v1 twin of the legacy unversioned `GET /api/approvals` below and the widened MCP `list_pending_approvals` tool. This route, the single-fetch `GET /api/v1/approvals/{id}` route, and MCP `list_pending_approvals` share one JSON-row builder (`approval_row_json`) so those three cannot drift from each other; the legacy route below builds its rows with the same function, so a bound ticket's `request`, `request_digest` and `excluded_roots` (see the single-fetch route above) appear on all of them. **Permission:** bare `Approval:Read` — approval requests carry no per-agent axis for the ADR-0017 admit-then-filter `fleet_read_fn` chokepoint to confine against (same rationale as `GET /api/v1/schedules` above), so this list is fleet-wide for anyone holding the permission; a reviewer approving or rejecting a ticket needs to see the ticket's full `scope_expression` to make that decision, so confinement-filtering this list would break the maker-checker function itself. The rows are tiered per row (full or reduced, see the single-fetch route above); the tier changes what a row shows, never which rows are listed. A caller without `Approval:Read` who submitted tickets gets the list filtered to their own tickets in the query (owner admission); a `submitted_by` naming anyone else is the standard `403`. Accepts `status` and `submitted_by` query parameters, same as the legacy route. **Omitting `status` returns ALL statuses** — unlike MCP `list_pending_approvals`, which defaults to `pending`-only when its own `status` argument is omitted; a caller wiring both a REST dashboard and an MCP agent against the same queue with no filter gets two different result sets. A supplied `status` outside `pending`/`approved`/`rejected`/`expired` is rejected with `400` (governance fix — previously silently produced an empty result, indistinguishable from a genuinely empty match). The underlying query is hard-capped at 100 rows (no caller-visible limit/cursor); `pagination.result_truncated_by_cap` is added when more than 100 approvals match, so `pagination.total` is never presented as the true match count.
 
 **Response (200):**
 
@@ -15375,11 +15395,11 @@ REST v1 twin of the legacy unversioned `GET /api/approvals` below and the widene
 
 **An aged `approved` ticket (#6098):** `status` is only rewritten to `expired` by the next accepted approval submission, so an approved ticket whose `reviewed_at` is more than 7 days old keeps showing `approved` until then, although consuming it and `ScheduleRunner` already refuse it. Read `reviewed_at` as well as `status` before treating an approved ticket as usable.
 
-**Errors:** `400` (invalid `status` value); `503` (a genuine store failure, never a false empty list — A4 envelope, `retry_after_ms: 5000` on a transient failure such as pool exhaustion, `retry_after_ms: null` — will NOT clear on retry — on a permanent one such as schema drift or disk-full).
+**Errors:** `400` (invalid `status` value); `503` (a genuine store failure, never a false empty list — A4 envelope, `retry_after_ms: 5000` on a transient failure such as pool exhaustion, `retry_after_ms: null` — will NOT clear on retry — on a permanent one such as schema drift or disk-full). `503` `approval read tier unavailable` with `retry_after_ms: 5000` is answered when the read tier cannot be decided. A successful read writes one `approval.read` audit row: `surface=list count=<n> full=<f> reduced=<r>`, with ` admission=owner` appended for an owner-admitted read.
 
 #### `GET /api/v1/approvals/pending/count`
 
-REST v1 twin of the legacy unversioned `GET /api/approvals/pending/count` below and the new MCP `get_pending_approval_count` tool. Requires `Approval:Read`.
+REST v1 twin of the legacy unversioned `GET /api/approvals/pending/count` below and the new MCP `get_pending_approval_count` tool. Requires `Approval:Read`. A caller without it who has submitted tickets is answered their OWN pending count (owner admission), never the fleet's; the audit row then ends ` admission=owner`. The count discloses no row fields, so it has no read tier.
 
 **Response (200):**
 
@@ -15399,7 +15419,7 @@ List approvals. Accepts `status` and `submitted_by` as query parameters. Respons
 envelope above. A store failure answers `503` (an A4 envelope, `retry_after_ms: 5000` on a
 transient failure, `null` on a permanent one, the same as `GET /api/v1/approvals`), never `200`
 with an empty list; an unconfigured approval store also answers `503`. A successful read writes
-one `approval.read` audit row (`surface=legacy_list count=<n>`); a `400` or `503` writes none.
+one `approval.read` audit row (`surface=legacy_list count=<n> full=<f> reduced=<r>`, with ` admission=owner` appended for an owner-admitted read); a `400` or `503` writes none. Rows are tiered exactly as on `GET /api/v1/approvals` (a reduced row has `redacted: true` and no `review_comment`, `scope_expression`, `request` or `excluded_roots`), and a caller without `Approval:Read` who submitted tickets gets only their own. `503` `approval read tier unavailable` is also answered when the tier cannot be decided.
 `status` is validated against the same enum as the v1/MCP twins — an unrecognized value
 is rejected with `400` (#2146 A2-R4).
 
@@ -15410,12 +15430,13 @@ is rejected with `400` (#2146 A2-R4).
 Return the count of instructions awaiting approval. Response shape: bare `{"count": N}`, not the
 v1 `{data, meta}` envelope above. A store failure, or an unconfigured approval store, answers
 `503` (an A4 envelope for a failed read, the same classification as
-`GET /api/v1/approvals/pending/count`), never `200` with `{"count": 0}`. This route writes no
-audit row, because the navigation badge polls it.
+`GET /api/v1/approvals/pending/count`), never `200` with `{"count": 0}`. A caller without
+`Approval:Read` who submitted tickets is answered their own pending count (owner admission). This
+route writes no audit row, because the navigation badge polls it.
 
 #### `GET /fragments/approvals`
 
-HTML fragment behind the Instructions Approvals tab and the Approvals page (`/approvals`). Requires `Approval:Read`. `view=page` renders the page list (pending by default); `status` is one of `pending`, `approved`, `rejected`, `expired`, and an empty value means every status. An unknown `status` answers `200` with a `data-invalid="status"` note, a failed store read answers `200` with `data-degraded="store"`, and a refused caller gets `200` with `data-denied="true"` (the dashboard drops `4xx` bodies). The page view lists the 100 most recent rows and marks a cut list with `data-truncated="1"`. On both the tab and the page view, Approve and Reject buttons render only for a session that passes the approver class check (an interactive, human, non-engine session), holds `Approval:Approve`, and sees at least one pending request that it did not submit itself; they are a render hint, and `POST /api/approvals/{id}/approve|reject` re-checks everything.
+HTML fragment behind the Instructions Approvals tab and the Approvals page (`/approvals`). Requires `Approval:Read`. Rows are tiered like the JSON routes: a row of another person's ticket for a caller who cannot approve is reduced. A reduced row shows `(redacted - confined view)` where the scope would be, carries `data-redacted="1"`, keeps `data-digest` and the Bound tag for a bound ticket, renders the scope, the review comment, the frozen request and the excluded-roots flag nowhere (not in a cell and not in a `data-*` attribute; `data-excluded` is `0`), and offers no Approve or Reject control. If the tier cannot be decided the fragment answers the `data-degraded="store"` note with no rows. This route does not do owner admission and writes no read audit row. `view=page` renders the page list (pending by default); `status` is one of `pending`, `approved`, `rejected`, `expired`, and an empty value means every status. An unknown `status` answers `200` with a `data-invalid="status"` note, a failed store read answers `200` with `data-degraded="store"`, and a refused caller gets `200` with `data-denied="true"` (the dashboard drops `4xx` bodies). The page view lists the 100 most recent rows and marks a cut list with `data-truncated="1"`. On both the tab and the page view, Approve and Reject buttons render only for a session that passes the approver class check (an interactive, human, non-engine session), holds `Approval:Approve`, and sees at least one pending request that it did not submit itself; they are a render hint, and `POST /api/approvals/{id}/approve|reject` re-checks everything.
 
 #### `POST /api/approvals/{id}/approve`
 
