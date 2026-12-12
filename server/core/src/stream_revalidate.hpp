@@ -1,10 +1,11 @@
 #pragma once
 
 /// @file stream_revalidate.hpp
-/// The neutral per-tick credential re-validation grace machine for held-open
-/// streams (#7815). Extracted unchanged from `mcp_stream.hpp`, where it was
-/// `mcp::RevalidateGrace`, so a surface that is not MCP can use it without
-/// naming an MCP type (`mcp::RevalidateGrace` stays as an alias).
+/// Neutral per-tick authority state machines for held-open streams (#7815): the
+/// credential re-validation grace machine (`RevalidateGrace`, extracted unchanged from
+/// `mcp_stream.hpp`, where it was `mcp::RevalidateGrace`, so a surface that is not MCP can use
+/// it without naming an MCP type; `mcp::RevalidateGrace` stays as an alias) and the SSE
+/// execution streams' `StreamAuthorityWatch`, built on it.
 ///
 /// Invariants this header owns (governance: security-guardian / cpp-safety):
 ///   * Neutral: no MCP, REST, bus or sink type appears here. It is fed one
@@ -17,13 +18,21 @@
 ///   * Fail CLOSED: an authoritative revocation closes at once, an unknown
 ///     verdict closes, and only an INDETERMINATE verdict rides a bounded grace.
 ///
-/// Who may call: the held-open stream pumps (`McpStreamPump`, `McpPostPump`) and,
-/// through `StreamAuthorityWatch`, the SSE execution streams.
+/// Who may call: the held-open stream pumps (`McpStreamPump`, `McpPostPump`) call
+/// `RevalidateGrace`; the SSE execution stream providers call `StreamAuthorityWatch`, which
+/// wraps one `RevalidateGrace` and adds the recheck cadence, the scope comparison and the
+/// lifetime cap (#7815). Neither class is thread safe: one instance per stream, driven from the
+/// stream's own provider thread.
 
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <optional>
+#include <string>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace yuzu::server::auth {
 // Defined in <yuzu/server/auth.hpp>, whose underlying type is pinned there; an
@@ -105,6 +114,171 @@ private:
     // grace_start_ is backdated it can already be in the past when armed, so the expiry test runs
     // on the arming tick too.
     std::optional<std::chrono::steady_clock::time_point> grace_deadline_;
+};
+
+// ── StreamAuthorityWatch (#7815) ────────────────────────────────────────────
+
+/// The cadence of the SSE execution streams' authority recheck. Fixed constants, not
+/// operator flags (#7815 ruling): the revocation bound documented for operators is derived
+/// from them. A new value is a code change with its own review.
+///
+/// Recheck interval, before jitter. Each interval adds a uniform extra in
+/// `[0, kStreamRecheckJitterMax]`, so streams attached together do not recheck together.
+inline constexpr std::chrono::milliseconds kStreamRecheckTick{10000};
+inline constexpr std::chrono::milliseconds kStreamRecheckJitterMax{2000};
+/// How long a stream survives an INDETERMINATE recheck (an auth, RBAC, group or tag store
+/// that cannot answer), measured from the last authoritative confirmation.
+inline constexpr std::chrono::milliseconds kStreamRecheckGrace{30000};
+/// Extra per-stream grace, chosen once per outage spell, so a store brownout does not close
+/// every stream at the same instant.
+inline constexpr std::chrono::milliseconds kStreamRecheckGraceJitterMax{5000};
+/// Maximum lifetime of one stream. These streams never end on their own when the execution
+/// completes, so this bounds the worker and the lease a connected client can hold.
+inline constexpr std::chrono::minutes kStreamMaxLifetime{30};
+
+/// A fleet-read scope. The same type as `authz::VisibleSet` (pinned by a test): `nullopt` is
+/// unfiltered, a present set is a filter, and a present EMPTY set is deny-all. Declared here
+/// so this header stays free of the authorization headers.
+using ScopeSet = std::optional<std::unordered_set<std::string>>;
+
+/// What the fleet-read gate answered for ONE scope on a recheck.
+enum class ScopeAnswer : std::uint8_t {
+    kAdmitted,           ///< admitted; `ScopeRead::scope` is the scope it composed
+    kForbidden,          ///< a definitive deny (403) or a refused unauthenticated read
+    kDegraded,           ///< the gate could not decide (a store was unreadable): NOT a deny
+    kInvariantViolated,  ///< the gate refused an admit it must never grant
+};
+
+struct ScopeRead {
+    /// Defaults to the answer that rides a bounded grace and never widens.
+    ScopeAnswer answer = ScopeAnswer::kDegraded;
+    ScopeSet scope;  ///< meaningful only for kAdmitted
+};
+
+/// One recheck's whole answer: the credential verdict and one `ScopeRead` per attach-time
+/// scope, in the same order. `scopes` is consulted only when the credential is valid.
+///
+/// The default-constructed value is INDETERMINATE (the answer that rides a bounded grace and
+/// never widens). It is defined out of line because this header sees `CredentialCheck` only as
+/// an opaque forward declaration, and a zero-initialised member would read as `kValid`.
+struct StreamRecheck {
+    StreamRecheck();
+    StreamRecheck(auth::CredentialCheck credential_in, std::vector<ScopeRead> scopes_in);
+
+    auth::CredentialCheck credential;
+    std::vector<ScopeRead> scopes;
+};
+
+/// The closed set of reasons a server-initiated close names on the wire (`stream-closed`
+/// frame `reason`) and in the close counter's label.
+enum class StreamCloseReason : std::uint8_t {
+    kCredentialRevoked,
+    kAuthorityChanged,
+    kAuthUnavailable,
+    kLifetimeExpired,
+};
+
+/// The finer cause carried in the audit row's detail. Never on the wire.
+enum class StreamCloseCause : std::uint8_t {
+    kNone,
+    kCredentialRevoked,
+    kScopeShrunk,
+    kScopeGrew,
+    kForbidden,
+    kDegradedGraceExpired,
+    kInvariant,
+    kLifetime,
+};
+
+/// Wire/label text for a reason (`credential_revoked`, `authority_changed`,
+/// `auth_unavailable`, `lifetime_expired`) and for a cause (`credential_revoked`,
+/// `scope_shrunk`, `scope_grew`, `forbidden`, `degraded_grace_expired`, `invariant`,
+/// `lifetime`; `none` for kNone). Both are total over their enums.
+[[nodiscard]] const char* close_reason_text(StreamCloseReason reason) noexcept;
+[[nodiscard]] const char* close_cause_text(StreamCloseCause cause) noexcept;
+
+/// How `now` differs from `attach`, for two scopes both read as admitted: kNone when equal,
+/// kScopeShrunk when `now` lacks anything `attach` had (including a filter replacing
+/// unfiltered), otherwise kScopeGrew. Pure.
+[[nodiscard]] StreamCloseCause classify_scope_change(const ScopeSet& attach,
+                                                     const ScopeSet& now);
+
+/// The per-stream authority state machine for the SSE execution streams (#7815): when to
+/// recheck, what a recheck result means, and when the stream must end.
+///
+/// A stream lives only while a fresh request carrying the same credential would be admitted
+/// as the same principal with the same fleet-read scope(s), and never past its lifetime. The
+/// watch decides that from three inputs it is given: the injected clock, the recheck
+/// callable's answer, and the scopes captured at attach. It does NO I/O of its own, takes no
+/// mutex and starts no thread: the route's provider calls `on_pass()` on its own worker, with
+/// the sink mutex released, and the recheck callable is the only thing that touches a store.
+/// One instance belongs to one provider; it is not thread safe.
+///
+/// Fail closed: a definitive revocation or a changed scope closes at once; an unreadable store
+/// (credential `kIndeterminate`, or a scope read `kDegraded`) rides one bounded grace window
+/// (`RevalidateGrace`) during which the stream keeps its attach-time scope and never widens,
+/// then closes `kAuthUnavailable`; a recheck that throws counts as unreadable; a recheck that
+/// answers a different number of scopes than were captured closes `kAuthorityChanged`.
+///
+/// Once it has decided to close, every later `on_pass()` returns the same decision without
+/// running the recheck again.
+class StreamAuthorityWatch {
+public:
+    using Clock = RevalidateGrace::Clock;
+    using RecheckFn = std::function<StreamRecheck()>;
+
+    struct Config {
+        std::chrono::milliseconds tick = kStreamRecheckTick;
+        std::chrono::milliseconds tick_jitter_max = kStreamRecheckJitterMax;
+        std::chrono::milliseconds grace = kStreamRecheckGrace;
+        std::chrono::milliseconds grace_jitter_max = kStreamRecheckGraceJitterMax;
+        std::chrono::milliseconds lifetime = kStreamMaxLifetime;
+    };
+
+    enum class Action : std::uint8_t { kContinue, kClose };
+
+    struct Decision {
+        Action action = Action::kContinue;
+        StreamCloseReason reason = StreamCloseReason::kAuthUnavailable;  ///< meaningful on kClose
+        StreamCloseCause cause = StreamCloseCause::kNone;                ///< meaningful on kClose
+    };
+
+    /// `principal` and `attach_scopes` are the identity and the scope(s) the stream was
+    /// admitted with (`attach_scopes[i]` is compared with `StreamRecheck::scopes[i]`). The
+    /// first recheck is due one jittered tick after construction, and the lifetime runs from
+    /// construction, both on `clock`.
+    StreamAuthorityWatch(std::string principal, std::vector<ScopeSet> attach_scopes, Config cfg,
+                         Clock clock, RecheckFn recheck);
+
+    /// One provider pass. Runs the recheck only when it is due, never more than once per pass.
+    [[nodiscard]] Decision on_pass();
+
+    /// How long the provider may wait before it must call `on_pass()` again: `cap`, shortened
+    /// to the time left until the next recheck or the lifetime deadline, rounded up to whole
+    /// milliseconds, never negative. Read it with the same lock the wait uses.
+    [[nodiscard]] std::chrono::milliseconds wait_hint(std::chrono::milliseconds cap) const;
+
+    [[nodiscard]] bool closed() const noexcept { return closed_.has_value(); }
+    [[nodiscard]] const std::string& principal() const noexcept { return principal_; }
+
+private:
+    using TimePoint = std::chrono::steady_clock::time_point;
+
+    [[nodiscard]] TimePoint now() const { return clock_ ? clock_() : TimePoint::clock::now(); }
+    [[nodiscard]] TimePoint next_interval_after(TimePoint t) const;
+    /// Judge one recheck answer. kContinue, or the close it demands.
+    [[nodiscard]] Decision judge(const StreamRecheck& answer);
+    Decision close(StreamCloseReason reason, StreamCloseCause cause);
+
+    std::string principal_;
+    std::vector<ScopeSet> attach_scopes_;
+    Config cfg_;
+    Clock clock_;
+    RecheckFn recheck_;
+    RevalidateGrace grace_;
+    TimePoint lifetime_deadline_;
+    TimePoint next_check_;
+    std::optional<Decision> closed_;
 };
 
 }  // namespace yuzu::server::stream_revalidate

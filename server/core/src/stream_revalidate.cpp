@@ -3,6 +3,7 @@
 #include <yuzu/server/auth.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <random>
 
@@ -89,6 +90,186 @@ RevalidateGrace::Outcome RevalidateGrace::on_verdict(auth::CredentialCheck verdi
         return Outcome::kCloseAuthUnavailable;
     }
     return Outcome::kContinue;
+}
+
+// ── StreamAuthorityWatch ────────────────────────────────────────────────────
+
+StreamRecheck::StreamRecheck() : credential(auth::CredentialCheck::kIndeterminate) {}
+
+StreamRecheck::StreamRecheck(auth::CredentialCheck credential_in, std::vector<ScopeRead> scopes_in)
+    : credential(credential_in), scopes(std::move(scopes_in)) {}
+
+const char* close_reason_text(StreamCloseReason reason) noexcept {
+    switch (reason) {
+    case StreamCloseReason::kCredentialRevoked:
+        return "credential_revoked";
+    case StreamCloseReason::kAuthorityChanged:
+        return "authority_changed";
+    case StreamCloseReason::kAuthUnavailable:
+        return "auth_unavailable";
+    case StreamCloseReason::kLifetimeExpired:
+        return "lifetime_expired";
+    }
+    return "auth_unavailable"; // a value outside the enumerators: the fail-closed reason
+}
+
+const char* close_cause_text(StreamCloseCause cause) noexcept {
+    switch (cause) {
+    case StreamCloseCause::kNone:
+        return "none";
+    case StreamCloseCause::kCredentialRevoked:
+        return "credential_revoked";
+    case StreamCloseCause::kScopeShrunk:
+        return "scope_shrunk";
+    case StreamCloseCause::kScopeGrew:
+        return "scope_grew";
+    case StreamCloseCause::kForbidden:
+        return "forbidden";
+    case StreamCloseCause::kDegradedGraceExpired:
+        return "degraded_grace_expired";
+    case StreamCloseCause::kInvariant:
+        return "invariant";
+    case StreamCloseCause::kLifetime:
+        return "lifetime";
+    }
+    return "invariant";
+}
+
+StreamCloseCause classify_scope_change(const ScopeSet& attach, const ScopeSet& now) {
+    if (attach == now)
+        return StreamCloseCause::kNone;
+    // A filter replacing unfiltered authority is a narrowing; unfiltered replacing a filter is
+    // a widening.
+    if (!now.has_value())
+        return StreamCloseCause::kScopeGrew;
+    if (!attach.has_value())
+        return StreamCloseCause::kScopeShrunk;
+    for (const auto& id : *attach)
+        if (!now->contains(id))
+            return StreamCloseCause::kScopeShrunk;
+    return StreamCloseCause::kScopeGrew;
+}
+
+namespace {
+
+// Uniform in [0, max_ms], non-cryptographic: it only decorrelates timers and guards nothing.
+// The span is clamped first so a future operator-controlled value cannot wrap the modulus.
+std::chrono::milliseconds jitter_up_to(std::chrono::milliseconds max) {
+    if (max.count() <= 0)
+        return std::chrono::milliseconds{0};
+    static thread_local std::minstd_rand rng{static_cast<std::uint32_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count())};
+    constexpr std::int64_t kMaxJitterMs = 3600 * 1000;
+    const std::int64_t span = std::min<std::int64_t>(max.count(), kMaxJitterMs);
+    return std::chrono::milliseconds{static_cast<std::int64_t>(rng()) % (span + 1)};
+}
+
+bool credential_is_valid(auth::CredentialCheck c) noexcept {
+    return c == auth::CredentialCheck::kValid || c == auth::CredentialCheck::kValidStale;
+}
+
+} // namespace
+
+StreamAuthorityWatch::StreamAuthorityWatch(std::string principal,
+                                           std::vector<ScopeSet> attach_scopes, Config cfg,
+                                           Clock clock, RecheckFn recheck)
+    : principal_(std::move(principal)), attach_scopes_(std::move(attach_scopes)),
+      cfg_(std::move(cfg)), clock_(std::move(clock)), recheck_(std::move(recheck)),
+      grace_(RevalidateGrace::Config{cfg_.grace, cfg_.grace_jitter_max,
+                                     std::chrono::milliseconds{0}},
+             clock_) {
+    const auto t0 = now();
+    lifetime_deadline_ = t0 + cfg_.lifetime;
+    next_check_ = next_interval_after(t0);
+}
+
+StreamAuthorityWatch::TimePoint StreamAuthorityWatch::next_interval_after(TimePoint t) const {
+    return t + cfg_.tick + jitter_up_to(cfg_.tick_jitter_max);
+}
+
+StreamAuthorityWatch::Decision StreamAuthorityWatch::close(StreamCloseReason reason,
+                                                           StreamCloseCause cause) {
+    closed_ = Decision{Action::kClose, reason, cause};
+    return *closed_;
+}
+
+StreamAuthorityWatch::Decision StreamAuthorityWatch::judge(const StreamRecheck& answer) {
+    auto verdict = answer.credential;
+    if (credential_is_valid(verdict)) {
+        // A scope count that differs from the attach-time count is a wiring fault: the watch
+        // cannot say what it would be comparing, so it must not keep the stream.
+        if (answer.scopes.size() != attach_scopes_.size())
+            return close(StreamCloseReason::kAuthorityChanged, StreamCloseCause::kInvariant);
+        bool degraded = false;
+        for (std::size_t i = 0; i < answer.scopes.size(); ++i) {
+            const auto& read = answer.scopes[i];
+            switch (read.answer) {
+            case ScopeAnswer::kAdmitted: {
+                const auto change = classify_scope_change(attach_scopes_[i], read.scope);
+                if (change != StreamCloseCause::kNone)
+                    return close(StreamCloseReason::kAuthorityChanged, change);
+                break;
+            }
+            case ScopeAnswer::kForbidden:
+                return close(StreamCloseReason::kAuthorityChanged, StreamCloseCause::kForbidden);
+            case ScopeAnswer::kInvariantViolated:
+                return close(StreamCloseReason::kAuthorityChanged, StreamCloseCause::kInvariant);
+            case ScopeAnswer::kDegraded:
+                degraded = true;
+                break;
+            default: // an answer this machine does not know: fail closed
+                return close(StreamCloseReason::kAuthorityChanged, StreamCloseCause::kInvariant);
+            }
+        }
+        // A readable credential with an unreadable scope store is one unreadable spell: it
+        // rides the same grace, measured from the last full confirmation.
+        if (degraded)
+            verdict = auth::CredentialCheck::kIndeterminate;
+    }
+    switch (grace_.on_verdict(verdict)) {
+    case RevalidateGrace::Outcome::kContinue:
+        return Decision{};
+    case RevalidateGrace::Outcome::kCloseCredentialRevoked:
+        return close(StreamCloseReason::kCredentialRevoked, StreamCloseCause::kCredentialRevoked);
+    case RevalidateGrace::Outcome::kCloseAuthUnavailable:
+        return close(StreamCloseReason::kAuthUnavailable,
+                     StreamCloseCause::kDegradedGraceExpired);
+    }
+    return close(StreamCloseReason::kAuthUnavailable, StreamCloseCause::kDegradedGraceExpired);
+}
+
+StreamAuthorityWatch::Decision StreamAuthorityWatch::on_pass() {
+    if (closed_)
+        return *closed_;
+    const auto t = now();
+    if (t >= next_check_) {
+        next_check_ = next_interval_after(t);
+        StreamRecheck answer;
+        try {
+            answer = recheck_ ? recheck_() : StreamRecheck{};
+        } catch (...) {
+            // The recheck is the only thing here that touches a store. A throw is an
+            // unreadable store, never a revocation and never a pass.
+            answer = StreamRecheck{};
+        }
+        const auto decision = judge(answer);
+        if (decision.action == Action::kClose)
+            return decision;
+    }
+    // The lifetime is judged AFTER the recheck so a stream that is both past its lifetime and
+    // no longer authorised closes with the audited reason.
+    if (t >= lifetime_deadline_)
+        return close(StreamCloseReason::kLifetimeExpired, StreamCloseCause::kLifetime);
+    return Decision{};
+}
+
+std::chrono::milliseconds StreamAuthorityWatch::wait_hint(std::chrono::milliseconds cap) const {
+    const auto t = now();
+    const auto until = std::min(next_check_, lifetime_deadline_);
+    if (until <= t)
+        return std::chrono::milliseconds{0};
+    const auto left = std::chrono::ceil<std::chrono::milliseconds>(until - t);
+    return std::min(cap, left);
 }
 
 }  // namespace yuzu::server::stream_revalidate
