@@ -2,7 +2,9 @@
 """Pin: every legacy `/events` htmx SSE consumer stops on the server's `stream-closed` frame (#7815).
 
 The legacy GET /events stream ends with a final `event: stream-closed` frame when the server closes
-it (credential revoked, authority changed, store unavailable, 30 minute lifetime). The htmx SSE
+it because the caller's access is gone (credential revoked, authority changed, store unavailable).
+The 30 minute lifetime end is a different event, `stream-renew`, which no markup may name: the
+client must reconnect after it. The htmx SSE
 extension (static_js_bundle.cpp, `ensureEventSource`) retries a closed EventSource forever, backing
 off to once a minute, UNLESS the element that carries `sse-connect` also carries
 `sse-close="<event>"` and that event arrives: it then calls `source.close()`. So every server-rendered
@@ -29,6 +31,7 @@ SRC = ROOT / "server" / "core" / "src"
 
 CONNECT = re.compile(r"""sse-connect\s*=\s*["']/events["']""")
 CLOSE = re.compile(r"""sse-close\s*=\s*["']stream-closed["']""")
+RENEW = re.compile(r"""sse-close\s*=\s*["']stream-renew["']""")
 MIN_SITES = 3  # dashboard_ui.cpp, groups_ui.cpp, settings_ui.cpp
 
 
@@ -51,6 +54,10 @@ def scan(files: dict):
                 line = text.count("\n", 0, m.start()) + 1
                 fails.append('%s:%d: sse-connect="/events" without sse-close="stream-closed" in the same tag'
                              % (name, line))
+    for name, text in sorted(files.items()):
+        if RENEW.search(text):
+            fails.append('%s: sse-close="stream-renew" would stop the client at the 30 minute lifetime '
+                         'renewal; only stream-closed may stop it' % name)
     return sites, fails
 
 
@@ -75,6 +82,7 @@ def selftest():
     assert len(scan({"a": '<div sse-close="other" sse-connect="/events">'})[1]) == 1, "wrong event must fail"
     assert check({"a": ok}) != [], "fewer than the known sites must fail"
     assert scan({"a": '<div sse-connect="/other">'})[0] == 0, "other URLs are not sites"
+    assert len(scan({"a": ok + '<div sse-close="stream-renew">'})[1]) == 1, "naming stream-renew must fail"
     print("selftest ok")
     return 0
 

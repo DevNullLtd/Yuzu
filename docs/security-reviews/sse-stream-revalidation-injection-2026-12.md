@@ -73,7 +73,7 @@ with, because that identity is the only one that is still known. The comment on 
 amended in the same change so the rule it states and the rule the code follows agree. The rule for every
 **other** probe is unchanged.
 
-A `lifetime_expired` close and a client disconnect write no row; they are counted. A stream that stays
+A `lifetime_expired` close (its final frame is `stream-renew`, so the legacy htmx client reconnects instead of stopping) and a client disconnect write no row; they are counted. A stream that stays
 open writes no row: nothing was denied.
 
 ## Who may set the marker

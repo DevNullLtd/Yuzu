@@ -849,7 +849,7 @@ wire, in the audit row and on the counter.
 | `credential_revoked` | The token is revoked, expired or rebound; the cookie session is signed out, wiped, past its absolute expiry or past its idle window; the account was deactivated or deleted; an engine principal was disabled or deleted. |
 | `authority_changed` | The gate's answer or its scope differs from the one the stream attached with: a grant removed, a group membership change, an agent retagged out of a service scope, JIT elevation lapsed or revoked, RBAC enforcement toggled, or the scope **grew**. Growth closes too, so the reconnect replays under the new scope rather than a stream mixing two. An invariant violation, or a gate answer the watch cannot interpret, also closes as `authority_changed` (`cause=invariant`). |
 | `auth_unavailable` | A store could not answer for longer than the outage grace. During the grace the stream keeps its attach-time scope and never widens. |
-| `lifetime_expired` | The stream reached the maximum lifetime. |
+| `lifetime_expired` | The stream reached the maximum lifetime. Nothing about the caller changed, so the final frame is `stream-renew`, not `stream-closed`: see the close protocol. |
 
 A definitive refusal closes on that tick. An invariant violation or an unknown verdict from the gate
 closes at once. `GET /events` stays open only if the credential is valid, the session is not
@@ -886,30 +886,38 @@ final frame, ends the body and lets the existing releaser return the lease and t
 Frames discarded at the close are still in the ring for a reconnect that is authorised; an
 unauthorised caller never receives them.
 
-- The final frame is `event: stream-closed` with **no `id:` line**, so the client's `Last-Event-ID`
-  does not advance, and an SSE `retry:` line. It is built by the route, never published on the bus and
-  never passed through `classify_execution_event_for_scope`. Its data is
-  `{"type":"stream-closed","reason":"<closed set>","retry_after_ms":<n>,"correlation_id":"<id>"}`,
+- The final frame is `event: stream-closed` for `credential_revoked`, `authority_changed` and
+  `auth_unavailable`, and `event: stream-renew` for `lifetime_expired`, with **no `id:` line** either
+  way, so the client's `Last-Event-ID` does not advance, and an SSE `retry:` line. `build_close_frame`
+  (`stream_authority_api.cpp`) is the one place that picks the name. The frame is built by the route,
+  never published on the bus and never passed through `classify_execution_event_for_scope`. Its data
+  is `{"type":"<the event name>","reason":"<closed set>","retry_after_ms":<n>,"correlation_id":"<id>"}`,
   plus `execution_id` on `GET /api/v1/events`. `retry_after_ms` is jittered per stream (default range
-  1000 to 5000 ms) and is the delay the server wants before a reconnect. It is one event name on
-  all three surfaces, so there is still one taxonomy.
+  1000 to 5000 ms) and is the delay the server wants before a reconnect. The two event names are the
+  same on all three surfaces, so there is still one taxonomy. The split exists for the htmx client of
+  the legacy `/events` stream, which stops on the event named by `sse-close` and nothing else: a revoke
+  must stop it, the lifetime cap must not.
 - The body ends with a clean chunked terminator and the response carries `Connection: close`, so the
   socket closes at once and a client can tell a deliberate close from a network drop. Measured on
   cpp-httplib 0.59.0: without `Connection: close` the terminator is sent but the socket stays in
   keep-alive, which holds a worker that no lease counts; returning without the terminator is a
   truncated body.
-- Reconnect: `EventSource` reconnects by itself after about 3 s (measured with a spec implementation,
-  not a browser) and sends `Last-Event-ID`. The reconnect is a fresh request through the full attach
+- Reconnect: `EventSource` reconnects by itself after the `retry:` delay the frame carries, 1 to 5 s
+  (the EventSource specification's reconnection time; the earlier measurement of about 3 s was made
+  with a spec implementation before the frame carried a `retry:` line, and nothing here was run in a
+  browser), and sends `Last-Event-ID`. The reconnect is a fresh request through the full attach
   path: `401` after a revoke, `403` or `404` after an authority loss, `410` if the execution is
   terminal, otherwise a replay from the in-memory ring projected under the **new** scope, with
   `replay-gap` if the ring has moved on. The durable `event_outbox` is not read by these handlers. The
-  dashboard drawer needs no handler for the frame; the legacy `/events` markup carries
-  `sse-close="stream-closed"` (the dashboard console, the groups page and the Settings pending-agents
-  section) so the htmx extension stops at the frame instead of retrying with its own backoff. The
-  extension stops at ANY `stream-closed`, including the 30 minute `lifetime_expired` close, so the groups
-  and Settings panels stop refreshing live until the page is reloaded; the dashboard console re-attaches
-  through its own 10 s heartbeat watchdog (so it also keeps a slow retry when the session was revoked).
-  Source read, not run in a browser.
+  dashboard drawer needs no handler for either frame, after a `stream-renew` as after a `stream-closed`.
+  The legacy `/events` markup carries `sse-close="stream-closed"` (the dashboard console, the groups
+  page and the Settings pending-agents section), so the htmx extension stops at a `stream-closed`
+  frame instead of retrying with its own backoff, and does not stop at `stream-renew`: after the
+  30 minute cap the browser's own EventSource reconnects after the `retry:` delay, which is a fresh,
+  re-authorised request, and the panels keep refreshing live. A caller who lost access gets
+  `stream-closed` and stops. The dashboard console also re-attaches through its own 10 s heartbeat
+  watchdog, so after a revoke it keeps a slow retry (the watchdog's new connection is refused with no
+  frame to stop on). Source read, not run in a browser.
 
 **Evidence.** Only a server-initiated close for `credential_revoked`, `authority_changed` or
 `auth_unavailable` writes an audit row, one verb per surface (`api.v1.events.close`,
