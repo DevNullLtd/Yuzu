@@ -193,7 +193,8 @@ TEST_CASE("MAC-01b an exited process its parent has not reaped is exited, and no
     CHECK(fake.list_calls == 0);
 }
 
-TEST_CASE("MAC-02 a process that exits mid-walk returns no row", "[open_descriptors][agent]") {
+TEST_CASE("MAC-02 and MAC-04 a process that exits mid-walk returns no row; macOS has no leader state",
+          "[open_descriptors][agent]") {
     SECTION("MAC-02a fdinfo ESRCH, closing sample ESRCH") {
         FakeMac fake;
         fake.vnode(3, "/a").vnode(4, "/b");
@@ -244,6 +245,17 @@ TEST_CASE("MAC-02 a process that exits mid-walk returns no row", "[open_descript
         CHECK(p.outcome == ProcessOutcome::refused);
         CHECK(p.refused == 1);
     }
+}
+
+TEST_CASE("MAC-03 an exec between the two samples keeps the start stamp: the rows are returned (ADR-3012 D4)",
+          "[open_descriptors][agent]") {
+    FakeMac fake;
+    fake.vnode(3, "/before-exec").vnode(4, "/after-exec");
+    fake.lives = {alive(555), alive(555)}; // an exec changes neither the stamp nor the exit stamp
+    const auto p = run(fake);
+    CHECK(p.outcome == ProcessOutcome::complete);
+    CHECK(p.rows.size() == 2);
+    CHECK(p.start_token == 555);
 }
 
 TEST_CASE("MAC-05 an empty table is complete only when the list answered with no error", "[open_descriptors][agent]") {

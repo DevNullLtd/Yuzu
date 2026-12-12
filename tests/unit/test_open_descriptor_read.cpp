@@ -273,7 +273,14 @@ TEST_CASE("a real listing of this process names each kind of descriptor it holds
         const auto* p = row_numbered(self, pipe_fd);
         REQUIRE(p != nullptr);
         CHECK(p->kind == sh::DescriptorKind::pipe);
-        CHECK(p->name.has_value());
+        REQUIRE(p->name.has_value());
+        // ADR-3012 D7: Linux names a pipe with the kernel's own label, which carries the row's own
+        // inode; macOS gives a pipe no name.
+#if defined(__APPLE__)
+        CHECK(p->name->empty());
+#else
+        CHECK(*p->name == "pipe:[" + std::to_string(p->object_id) + "]");
+#endif
     }
 
     const auto* l = row_numbered(self, listener.fd.get());
