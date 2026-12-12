@@ -1304,12 +1304,22 @@ triggered_fires_once_per_appending_cast() ->
 %% re-send CONNECTED, so the replay waits for headroom. The queued entry
 %% is not popped and not stamped. Once a worker finishes, a held notification is
 %% sent, the store drops below half and the replay runs.
+%%
+%% Every notify worker this test starts has finished before it returns. A
+%% worker still blocked in the mock outlives the test and the upstream: when it
+%% returns, meck records the call in the history of whatever yuzu_grpc_client
+%% mock is loaded then, that is in a later test.
 notify_pressure_holds_the_head_unstamped() ->
     watch(),
     A = bind_agent(<<"e19">>),
+    %% 1 once the test is over: a worker that enters the mock then does not block.
+    Open = atomics:new(1, []),
     mock_unary(fun(<<"NotifyStreamStatus">>, _Req, _Hdr) ->
-                       notify({notify_entered, self()}),
-                       receive release -> ok after 10000 -> ok end,
+                       case atomics:get(Open, 1) of
+                           1 -> ok;
+                           0 -> notify({notify_entered, self()}),
+                                receive release -> ok after 10000 -> ok end
+                       end,
                        {ok, #{}, #{}};
                   (M, R, H) -> default_rpc(M, R, H)
                end),
@@ -1325,19 +1335,55 @@ notify_pressure_holds_the_head_unstamped() ->
                    end
                end || I <- lists:seq(1, 10)],
     [Notify(I) || I <- lists:seq(11, 20)],
-    try
-        ok = yuzu_gw_upstream:replay_sessions([sid(A)]),
-        sync(),
-        ?assertMatch([{_, _, _}], up_get(replay_queue)),
-        ?assertEqual(0, proxy_count()),
-        ?assertEqual(#{}, up_get(recent_replays)),
-        hd(Workers) ! release,
-        await(fun() -> replay_hdrs() =/= [] end),
-        await_idle(),
-        ?assertEqual([sid(A)], replay_hdrs())
-    after
-        [W ! release || W <- Workers],
-        [receive {notify_entered, W} -> W ! release after 0 -> ok end || _ <- lists:seq(1, 10)]
+    Outcome = try
+                  ok = yuzu_gw_upstream:replay_sessions([sid(A)]),
+                  sync(),
+                  ?assertMatch([{_, _, _}], up_get(replay_queue)),
+                  ?assertEqual(0, proxy_count()),
+                  ?assertEqual(#{}, up_get(recent_replays)),
+                  hd(Workers) ! release,
+                  await(fun() -> replay_hdrs() =/= [] end),
+                  await_idle(),
+                  ?assertEqual([sid(A)], replay_hdrs())
+              catch
+                  Class:Reason:Stack -> {raised, Class, Reason, Stack}
+              end,
+    %% Released whatever the outcome, and before a failure is raised, so a
+    %% failure here is never hidden behind a worker that would not stop.
+    ok = release_notify_workers(Open, Workers),
+    case Outcome of
+        {raised, C, R, St} -> erlang:raise(C, R, St);
+        _                  -> ok
+    end.
+
+%% Let every notify worker finish, the ones blocked in the mock now and the
+%% ones the upstream starts for the notifications it still holds, and wait
+%% until it has none in flight and holds nothing.
+release_notify_workers(Open, Workers) ->
+    atomics:put(Open, 1, 1),
+    [W ! release || W <- Workers],
+    release_notify_workers_until(erlang:monotonic_time(millisecond) + 5000).
+
+%% A worker that read the gate before it opened may still announce itself, so
+%% every announcement is answered until nothing is in flight or held.
+release_notify_workers_until(Deadline) ->
+    receive
+        {notify_entered, W} ->
+            W ! release,
+            release_notify_workers_until(Deadline)
+    after 10 ->
+        Pids = up_get(notify_pids),
+        Held = yuzu_gw_notify_queue:size(up_get(notify_pending)),
+        case {Pids, Held} of
+            {Empty, 0} when map_size(Empty) =:= 0 ->
+                ok;
+            _ ->
+                case erlang:monotonic_time(millisecond) < Deadline of
+                    true  -> release_notify_workers_until(Deadline);
+                    false -> erlang:error({notify_workers_still_running,
+                                           map_size(Pids), Held})
+                end
+        end
     end.
 
 %% E20: the server answers OK but with accepted=false. The agent is
