@@ -1273,12 +1273,13 @@ retyped_listings(cd::FileLeg leg, std::function<void(const std::string& dir, std
 ///  - user: read with no password on Linux (a home is read: ADR-3010 D10a); never entered on Windows and macOS.
 ///  - machine: a dedicated root reads nothing here; a general root reads by the candidate rule, with the delivered password
 ///    when there is one (`operator_password`; none for a container layer and for the walk).
-/// `accounts` null: a device whose account list names no account.
+/// `accounts` null: an account list that is not known, so no directory is machine and the delivered password reaches none
+/// (the seam fails closed by default). Without a password the rule is the same either way.
 [[nodiscard]] inline std::function<const cd::DirRule*(std::string_view)>
 scan_dir_rule(const ScanRoot& root, const std::function<bool()>& stop, const char* operator_password,
               std::shared_ptr<const Accounts> accounts) {
     if (!accounts)
-        accounts = std::make_shared<const Accounts>();
+        accounts = std::make_shared<const Accounts>(Accounts{.complete = false});
     cd::DirRule with_password;
     if (operator_password != nullptr)
         with_password.parse = scan_parser(stop, operator_password);

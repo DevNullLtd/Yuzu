@@ -3162,7 +3162,7 @@ TEST_CASE("scan passwords: the delivered password reaches every keystore reader,
     const cd::Request req = request_with({}, cd::kScanSourceKinds);
     const auto run = [&](const char* password) {
         std::vector<cd::Source> plan;
-        plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), password));
+        plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), password, accounts_for({})));
         return run_slice_rows(std::move(plan), req);
     };
     const Slice with = run(op::kPassword);
@@ -3183,7 +3183,7 @@ TEST_CASE("scan passwords: the delivered password reaches every keystore reader,
 
 // One file in a fake tree at `root`, scanned through scan_source with `password` as the delivered one.
 static Slice scan_one_file(const scan::ScanRoot& root, const std::string& name, const std::string& bytes, const char* password,
-                           std::shared_ptr<const scan::Accounts> accounts = nullptr) {
+                           std::shared_ptr<const scan::Accounts> accounts) {
     FakeTree tree;
     tree.files[root.path + "/" + name] = bytes;
     std::vector<cd::Source> plan;
@@ -3220,7 +3220,7 @@ TEST_CASE("scan passwords: a per-user root tries none, empty and changeit, and r
     const std::string p12 = op::build_p12("changeit", 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
     for (const auto& [name, bytes] : {std::pair<std::string, std::string>{"b.jks", fx::kJksChangeit}, {"k.p12", p12}}) {
         INFO(name);
-        const Slice on_machine = scan_one_file(machine, name, bytes, "changeit");
+        const Slice on_machine = scan_one_file(machine, name, bytes, "changeit", accounts_for({}));
         CHECK(any_row_has(on_machine, "operator_password"));
         const Slice on_user = scan_one_file(per_user, name, bytes, "changeit", accounts_for({{"alice", "/home/alice"}}));
         CHECK_FALSE(any_row_has(on_user, "operator_password"));
@@ -3252,6 +3252,17 @@ TEST_CASE("scan passwords: a home below a machine root is read without the deliv
     // the control: an account table that is not whole opens nothing with the password
     const auto unread = std::make_shared<const scan::Accounts>(scan::linux_accounts(std::nullopt, {}));
     CHECK_FALSE(any_row_has(scan_srv("/srv/app/k.p12", unread), "operator_password"));
+}
+
+TEST_CASE("scan passwords: a source built with no account list holds no password for any directory",
+          "[certificates_scan][passwords][classifier]") {
+    // the default of the secret seam is closed: with no accounts the delivered password reaches no directory, whatever it is
+    const std::string sealed = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    const Slice unknown = scan_one_file({"/opt", 4}, "app/k.p12", sealed, op::kPassword, nullptr);
+    CHECK_FALSE(any_row_has(unknown, "operator_password"));
+    CHECK(has_coverage(coverage_of(unknown), "partial", "keystore_locked")); // the file is read and stays locked
+    // the control: the same file under an account list known whole is a machine file and opens
+    CHECK(any_row_has(scan_one_file({"/opt", 4}, "app/k.p12", sealed, op::kPassword, accounts_for({})), "operator_password"));
 }
 
 TEST_CASE("scan passwords: the password reaches a parser only for a directory the classifier calls machine",
@@ -3390,7 +3401,7 @@ TEST_CASE("scan nondisclosure: the recovery at the plugin ABI seam logs a fixed 
             env.request = &req;
             env.make_plan = [&] {
                 std::vector<cd::Source> plan;
-                plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), op::kPassword));
+                plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), op::kPassword, accounts_for({})));
                 return plan;
             };
             env.key.fill(0x42);
@@ -3445,7 +3456,7 @@ std::string rotation_file() {
 Slice rotation_slice(FakeTree& tree, const char* password, const std::string& cursor, std::size_t slice_bytes,
                      std::size_t tail_reserve) {
     std::vector<cd::Source> plan;
-    plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), password));
+    plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), password, accounts_for({})));
     std::map<std::string, std::string> params;
     if (!cursor.empty())
         params["cursor"] = cursor;
@@ -4286,7 +4297,7 @@ TEST_CASE("scan secret_ref: a cursor issued under one reference is refused under
                                        cd::kScanSourceKinds);
         const char* password = scan::apply_secret_ref(req, reference, "a-secret");
         std::vector<cd::Source> plan;
-        plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), password));
+        plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), password, accounts_for({})));
         return run_slice_rows(std::move(plan), req, 24u << 10, 8u << 10);
     };
     const Slice first = slice("ref_a", {});
@@ -4945,7 +4956,7 @@ TEST_CASE("scan plan: a profile directory the list names is a user directory whe
     // the directory is absent when the shell probes it and holds a sealed keystore when the walk reaches it
     const std::string sealed = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
     for (const scan::ProfileRoot probe : {scan::ProfileRoot::ok, scan::ProfileRoot::absent}) {
-        INFO(probe == scan::ProfileRoot::ok ? "found" : "absent at the preflight");
+        INFO((probe == scan::ProfileRoot::ok ? "found" : "absent at the preflight"));
         scan::ProfileListFacts facts = whole_profile_list();
         facts.records[1].root = probe;
         FakeTree tree;
