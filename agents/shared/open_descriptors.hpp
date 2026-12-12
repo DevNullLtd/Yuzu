@@ -195,6 +195,15 @@ struct EndpointJoin {
             endpoints.push_back(std::move(endpoint));
         return it->second;
     }
+
+    /// Takes out the endpoints added after the join held `mark` of them, and their sockets: a
+    /// process or row that returns nothing leaves no endpoint behind that no row names.
+    void truncate(std::size_t mark) {
+        if (endpoints.size() <= mark)
+            return;
+        std::erase_if(index_of, [mark](const auto& entry) { return entry.second >= mark; });
+        endpoints.erase(endpoints.begin() + static_cast<std::ptrdiff_t>(mark), endpoints.end());
+    }
 };
 
 namespace detail {
@@ -610,12 +619,14 @@ inline ProcessDescriptors assemble_macos_descriptors(std::uint32_t pid, const Ma
     out.pid = pid;
     detail::ErrorLog errors;
     detail::RowAccount account{budget};
+    const std::size_t endpoints_before = join.endpoints.size();
     const auto finish = [&](ProcessOutcome outcome) {
         out.outcome = outcome;
         out.error = errors.first;
         out.refused = errors.tally.refused;
         if (!outcome_has_rows(outcome)) {
             account.give_back();
+            join.truncate(endpoints_before); // the endpoints of rows that are not returned
             out.rows.clear();
         }
         return std::move(out);
@@ -661,6 +672,7 @@ inline ProcessDescriptors assemble_macos_descriptors(std::uint32_t pid, const Ma
             break;
         }
         const MacFdEntry entry = list.entries[i];
+        const std::size_t endpoints_mark = join.endpoints.size();
         OpenDescriptor row;
         row.number = entry.fd;
         int err = 0;
@@ -729,6 +741,7 @@ inline ProcessDescriptors assemble_macos_descriptors(std::uint32_t pid, const Ma
                 row.endpoint_state = EndpointState::unavailable;
         }
         if (!account.take(row)) {
+            join.truncate(endpoints_mark); // this row is not returned: nor is its endpoint
             note_cut(partial_list_cap);
             break;
         }

@@ -369,6 +369,54 @@ TEST_CASE("MAC-09 socket endpoints come from the socket answer; a socket held by
     CHECK(list.processes[0].rows.at(0).endpoint_index == list.processes[1].rows.at(0).endpoint_index);
 }
 
+TEST_CASE("MAC-09b a process or row that returns nothing leaves no endpoint in the join",
+          "[open_descriptors][agent]") {
+    DescriptorBudget budget;
+    EndpointJoin join;
+
+    SECTION("a process rejected at its closing identity read") {
+        FakeMac gone;
+        gone.tcp(3, 900, 8080).tcp(4, 901, 9090);
+        gone.lives = {alive(1), alive(2)};
+        CHECK(run(gone, budget, join).outcome == ProcessOutcome::changed_during_read);
+        CHECK(join.endpoints.empty());
+        CHECK(join.index_of.empty());
+        // The next process starts the join from the same place: its endpoint is the first.
+        FakeMac next;
+        next.tcp(3, 901, 9090);
+        const auto p = run(next, budget, join);
+        REQUIRE(p.outcome == ProcessOutcome::complete);
+        CHECK(row_of(p, 3).endpoint_index == 0);
+        CHECK(join.endpoints.size() == 1);
+        CHECK(join.endpoints[0].local_port == 9090);
+    }
+    SECTION("an endpoint an earlier process added stays when a later process is rejected") {
+        FakeMac first;
+        first.tcp(3, 900, 8080);
+        REQUIRE(run(first, budget, join).outcome == ProcessOutcome::complete);
+        FakeMac later;
+        later.tcp(3, 900, 8080).tcp(4, 901, 9090);
+        later.lives = {alive(1), alive(2)};
+        CHECK(run(later, budget, join).outcome == ProcessOutcome::changed_during_read);
+        REQUIRE(join.endpoints.size() == 1);
+        CHECK(join.endpoints[0].local_port == 8080);
+        CHECK(join.index_of.size() == 1);
+        CHECK(join.index_of.count(900) == 1);
+    }
+    SECTION("a row the list's cap refuses is not joined") {
+        FakeMac fake;
+        fake.tcp(3, 900, 8080).tcp(4, 901, 9090);
+        budget.rows_left = 1;
+        const auto p = run(fake, budget, join);
+        CHECK(p.outcome == ProcessOutcome::partial_list_cap);
+        REQUIRE(p.rows.size() == 1);
+        CHECK(row_of(p, 3).endpoint_index == 0);
+        REQUIRE(join.endpoints.size() == 1);
+        CHECK(join.endpoints[0].local_port == 8080);
+        CHECK(join.index_of.size() == 1);
+    }
+}
+
 // ── MAC-10 .. MAC-12: caps and budget ───────────────────────────────────────
 
 TEST_CASE("MAC-10 a list that fills the cap+1 buffer is partial_descriptor_cap", "[open_descriptors][agent]") {
