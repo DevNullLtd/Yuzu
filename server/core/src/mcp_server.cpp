@@ -31,6 +31,7 @@
 #include "rotation_confirm_state.hpp" // classify_confirm_state (#2443 confirm_engine_rotation precondition)
 #include "rotation_sweep_naming.hpp" // kApiTokenConfirmTotalMetric (shared REST/MCP metric symbol)
 #include "scope_preview.hpp" // #2146 Batch B2: shared REST v1 + MCP scope-preview builder
+#include "dispatch_secrets.hpp"                // secret_reference_refusal: the one reference check (ADR-3011)
 #include "sensitive_instruction_params.hpp" // redact_sensitive_instruction_params (#3136 blocker)
 #include "inventory_eval.hpp" // #2146 Batch B2: InventoryEvalRequest/evaluate_inventory (create_result_set_from_inventory_query)
 #include "token_rotation_lookup.hpp" // shared REST/MCP human-token rotation successor lookup (P2 #11)
@@ -18730,8 +18731,8 @@ McpServer::HandlerFn McpServer::build_handler(
                             "application/json");
                         return;
                     }
-                    if (auto authz_decision = authorize_dispatch_fn_(caller, plugin, action);
-                        !authz_decision) {
+                    const auto authz_decision = authorize_dispatch_fn_(caller, plugin, action);
+                    if (!authz_decision) {
                         std::optional<std::pair<std::string, std::string>> text;
                         if (authz_decision.error().reason ==
                             yuzu::server::detail::DispatchDenialReason::ApprovalRequired) {
@@ -18745,6 +18746,15 @@ McpServer::HandlerFn McpServer::build_handler(
                                 "run it or to change the definition to a non-gated action");
                         }
                         deny_dispatch_authorization(plugin, action, authz_decision.error(), text);
+                        return;
+                    }
+                    // A value typed into the row's secret-reference field is stored nowhere unless
+                    // it is a well-formed reference (ADR-3011): judged here, before the execution
+                    // row and the result-set row below, which carry the parameters. The echo-query
+                    // source dispatches the fixed echo.sql pair, which declares no secret parameter.
+                    if (const auto refused = yuzu::server::detail::secret_reference_refusal(
+                            *authz_decision, params)) {
+                        deny_dispatch_authorization(plugin, action, *refused);
                         return;
                     }
                 }

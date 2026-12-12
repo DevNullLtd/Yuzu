@@ -70772,3 +70772,104 @@ TEST_CASE("MCP get_dex_device_perf_live / procperf_live: the served registration
         }
     }
 }
+
+// ── A literal typed into a secret-reference field is stored nowhere (ADR-3011) ─────────────────
+//
+// Two MCP sites, one case each so that removing either check fails exactly one of them:
+//   * execute_instruction: refused before the approval ticket (supervised tier), the progress
+//     bridge, the execution row and the dispatch;
+//   * the result-set producer (create_result_set_from_instruction_result): refused before the
+//     execution row, the result-set row and the dispatch.
+namespace {
+constexpr yuzu::server::CommandCapability kMcpSecretRefRow{
+    .plugin = "filehash",
+    .action = "check",
+    .dispatch_class = yuzu::server::DispatchClass::ReadOnly,
+    .mutability = yuzu::server::Mutability::None,
+    .securable = "Infrastructure",
+    .operation = yuzu::server::authz::Operation::Read,
+    .risk_tier = yuzu::server::authz::RiskTier::Medium,
+    .system_reserved = false,
+    .execute_gate = yuzu::server::ExecuteGate::AdminOrApproval,
+    .param_escalation_key = "secret_ref",
+    .param_escalation_securable = "PluginSecret",
+    .secret_param = "secret_ref",
+};
+constexpr const char* kMcpSecretLiteral = "Hunter2 Sentinel-LITERAL";
+
+void wire_secret_ref_row(McpTestServer& ts) {
+    ts.classify_fn_for_test = [](std::string_view, std::string_view)
+        -> std::expected<yuzu::server::CommandCapability, yuzu::server::ClassificationError> {
+        return kMcpSecretRefRow;
+    };
+    ts.authorize_dispatch_fn_for_test =
+        [](const yuzu::server::DispatchCaller&, std::string_view, std::string_view)
+        -> std::expected<yuzu::server::CommandCapability, yuzu::server::detail::DispatchDenial> {
+        return kMcpSecretRefRow;
+    };
+}
+
+bool mcp_audit_holds_literal(const McpTestServer& ts) {
+    for (const auto& d : ts.audit_details)
+        if (d.find("Hunter2") != std::string::npos || d.find("Sentinel-LITERAL") != std::string::npos)
+            return true;
+    return false;
+}
+} // namespace
+
+TEST_CASE("MCP result-set producer: a malformed secret reference is refused before the execution "
+          "row, the result-set row and the dispatch, and the literal is stored nowhere",
+          "[mcp][pg][integration][result-sets][security][dispatch_secrets]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    yuzu::test::ResultSetStorePg rs_bundle;
+    YUZU_REQUIRE_PG_DB_TPL(instr_db, mcp_instr_tpl);
+    pg::PgPool instr_pool{{.conninfo = instr_db.dsn(), .size = 2}};
+    yuzu::server::InstructionStore instr(instr_pool);
+    REQUIRE(instr.is_open());
+    yuzu::server::InstructionDefinition def;
+    def.name = "Hash check";
+    def.version = "1.0";
+    def.plugin = "filehash";
+    def.action = "check";
+    def.type = "action";
+    def.description = "hash check";
+    def.enabled = true;
+    const auto created = instr.create_definition(def);
+    REQUIRE(created.has_value());
+
+    int dispatched = 0;
+    McpTestServer ts;
+    ts.execution_tracker_for_test = tracker_bundle.get();
+    ts.result_set_store_for_test = rs_bundle.get();
+    ts.instruction_store_for_test = &instr;
+    wire_secret_ref_row(ts);
+    ts.start_with_dispatch(
+        [&](const std::string&, const std::string&, const std::vector<std::string>&,
+            const std::string&, const std::unordered_map<std::string, std::string>&,
+            const std::string&, const yuzu::server::DispatchCaller&)
+            -> yuzu::server::ConfinedDispatchOutcome {
+            ++dispatched;
+            return {.sent = 1, .command_id = "cmd-1"};
+        },
+        "operator");
+    const nlohmann::json call = {
+        {"jsonrpc", "2.0"},
+        {"method", "tools/call"},
+        {"id", 1},
+        {"params",
+         {{"name", "create_result_set_from_instruction_result"},
+          {"arguments",
+           {{"instruction_id", *created}, {"params", {{"secret_ref", kMcpSecretLiteral}}}}}}}};
+    auto res = ts.call(call.dump());
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInvalidParams);
+    CHECK(body["error"]["data"]["reason"] == "secret_not_configured");
+    CHECK(res->body.find("Hunter2") == std::string::npos);
+    CHECK(res->body.find("Sentinel-LITERAL") == std::string::npos);
+    CHECK(dispatched == 0);
+    CHECK(tracker_bundle.get()->query_executions({}).empty());
+    CHECK(rs_bundle.get()->count_for_owner("test-user") == 0);
+    CHECK_FALSE(mcp_audit_holds_literal(ts));
+}
