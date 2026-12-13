@@ -243,7 +243,11 @@
       var approveBtn = $('button[data-act="approve"]', detail);
       if (approveBtn) approveBtn.hidden = excluded || d.unreadable === '1' || !!clipped;
       field(detail, 'n-mcp').hidden = !mcp;
-      field(detail, 'n-params').hidden = mcp || !!request;
+      // A reduced BOUND row (it keeps its digest) has a stored request the reader cannot see, so
+      // "not stored" would be false for it; say "withheld" instead (#4654 hp-2).
+      var withheld = redacted && !!d.digest;
+      field(detail, 'n-withheld').hidden = !withheld;
+      field(detail, 'n-params').hidden = mcp || !!request || withheld;
       field(detail, 'notes').hidden = !pending;
 
       field(detail, 'empty').hidden = true;

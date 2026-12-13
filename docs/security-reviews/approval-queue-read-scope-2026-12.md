@@ -29,6 +29,16 @@ by the owner and are not in the repository.
 | Engine principal with no grant | Refused (403) in both RBAC states |
 | Store failure | The legacy list answered `200 {"approvals":[]}`, the legacy count `200 {"count":0}`, and the v1 detail `404 approval not found`: a monitor read a healthy empty queue |
 
+**Before and after, for the two "Refused" rows (management-group-only user, user with no role).** Before
+this change those callers were refused with 403 on the list and count routes. After it (owner
+admission, section 4.3) a named caller without `Approval:Read` is served as the owner of their own
+tickets: the list and count routes answer 200 with an empty list or a count of 0 when the caller
+submitted nothing, with a top-level `"admission": "owner"` field that an `Approval:Read` holder's
+answer never carries; the single-ticket route answers 403 for any ticket that is not theirs. The
+status code of those routes no longer shows whether the caller holds `Approval:Read`. The single
+read is audited as a successful `approval.read ... admission=owner` row, not as an
+`auth.permission_required` denial.
+
 Two more facts from the same measurement. A ticket minted by `POST /api/v1/instructions/{id}/execute`
 with `agent_ids` stores `scope_expression: ""` and no target ids. A per-principal cap of 25 pending
 tickets exists (`kSubmitterPendingCap`, `server/core/src/instruction_execute.hpp:101`); the 26th from
@@ -97,18 +107,23 @@ R10 and R11 are push-time actions, not code. R6 and R7 are stated again where th
   renders its degraded note) and builds no rows. An outage is never read as "denied", so it never
   silently reduces a row.
 - The row builder is `approval_row_json(const Approval&, ApprovalReadTier)`
-  (`server/core/src/approval_model.cpp:5`). The tier argument has no default, so a caller that does
+  (`server/core/src/approval_model.cpp`). The tier argument has no default, so a caller that does
   not decide it fails to compile. A reduced row drops `review_comment`, `scope_expression`,
   `request` and `excluded_roots`, and carries `redacted: true`. A bound reduced row keeps
   `request_digest`, adds `target_count` (the size of the frozen request's `targets` array, `null`
   when there is no readable one, never a live resolution and never a false 0), and keeps the
   `request_unreadable` and `excluded_roots_unreadable` flags because they name no content.
 - The HTML surfaces apply the same tier per row. A reduced page row renders none of the four fields
-  in a cell or in a `data-*` attribute (`server/core/src/approvals_page_render.cpp:133-215`), keeps
-  `data-digest` and the Bound tag, forces `data-excluded="0"`, shows `(redacted - confined view)`
+  in a cell or in a `data-*` attribute (`server/core/src/approvals_page_render.cpp`), keeps
+  `data-digest` and the Bound tag, carries `data-targets` and an `N targets` tag when the target
+  count is known, forces `data-excluded="0"`, shows `(redacted - confined view)`
   where the scope would be, carries `data-redacted="1"`, and offers no decide controls; the
-  controller `server/core/static/yuzu-operate.js` hides them too. The Instructions tab fragment
-  does the same (`server/core/src/approvals_fragment_routes.cpp:148-262`).
+  controller `server/core/static/yuzu-operate.js` hides them too, and tells a reader of a reduced
+  bound row that the request is stored but not shown to them (not that it is "not stored"). The
+  Instructions tab fragment does the same (`server/core/src/approvals_fragment_routes.cpp`): a
+  reduced bound row shows `Bound request. Definition <id>. N targets. Digest <digest>.` (or
+  `Target count unknown`), and an undecidable tier renders a `data-degraded="tier"` note with no
+  rows, distinct from the `data-degraded="store"` note.
 - A caller who is the submitter always reads their own ticket in full; the "mine" test is an exact
   match on a non-empty username.
 - The fragment's pre-existing "can decide" check is unchanged and is separate from the tier
@@ -127,7 +142,10 @@ detail, and the two MCP tools (`list_pending_approvals`, `get_pending_approval_c
    (`docs/auth-architecture.md`, "Service-scoped token fleet-wide confinement"). An unwired owner
    probe leaves the feature off.
 2. The non-auditing `Approval:Read` probe: allowed runs the route's gate; unavailable answers 503
-   and is never an owner admission; denied goes to step 3.
+   and is never an owner admission; denied goes to step 3. The probe's own session lookup (a second
+   one, after the route authenticated the caller) that finds no session answers 401 inside the
+   probe; that is "could not confirm", so it maps to unavailable (503), not to denied. A 403 is the
+   definitive refusal.
 3. A definitively refused caller with a non-empty username is the owner; an empty username falls
    back to the standard 403.
 
@@ -138,7 +156,11 @@ only a ticket the caller submitted. Anything else, including another caller's ti
 nonexistent id and a `submitted_by` filter naming someone else, answers the route's standard 403 and
 its standard `auth.permission_required` row (`refuse_owner_request`), so an owner-mode caller cannot
 learn whether another ticket id exists. An owner-mode read is audited with ` admission=owner`
-appended.
+appended, and its answer carries the top-level `"admission": "owner"` field (v1 list, count and
+detail beside `data` and `meta`; legacy list and count beside `approvals` and `count`; MCP
+`list_pending_approvals` in `structuredContent` only, its text staying the bare array; MCP
+`get_pending_approval_count` in both channels), so a caller can tell their own tickets from the
+queue.
 
 ### 4.4 Audit
 
@@ -152,7 +174,15 @@ appended.
   (`audit_log_for_principal`, called from the cookie resolution at `auth_routes.cpp:617`), which
   does not consult the probe scope, so it is deliberately not withheld; this was read in the code,
   not pinned by a test.
-- The fragments and the legacy count write no read row, as before.
+- A REST approval read refused because the tier or owner admission cannot be decided (503
+  `approval read tier unavailable`) writes one `approval.read` row: result `failure`, target type
+  `Approval`, the ticket id as target on the single fetch, and detail `read tier unavailable;
+  surface=<legacy_list|legacy_count|list|count|detail>` (`approval_read_audit.hpp`, the one helper
+  every REST site calls); MCP writes the same refusal as a `failure` row on its `mcp.*` action. The
+  legacy count's refusal row is written per request, and the navigation badge polls that route every
+  30 seconds in each open, visible tab, so a long permission-store outage writes one row per poll
+  per tab.
+- The fragments write no read row, and the legacy count writes none on a successful read, as before.
 
 ### 4.5 Analytics
 
@@ -162,10 +192,15 @@ both.
 
 ## 5. Residual exposure, stated plainly
 
+- **A caller denied `Approval:Read` now receives an empty list or a zero count, not 403, on the list
+  and count routes, and is audited as a success** (`approval.read ... admission=owner`). The status
+  code no longer shows whether the caller holds the permission; the `admission` field is the signal.
+  A health probe or SIEM rule keyed on the old 403 or on `auth.permission_required` for
+  `Approval:Read` no longer sees these callers.
 - **A global approver still sees every row in full.** No option on the table narrows a global
   approver: it would need a group-scoped approver, which does not exist and is out of scope.
 - **Row metadata stays visible to every admitted reader**: id, definition id, status, submitter,
-  reviewer and timestamps. The tier hides content, not the existence of a ticket (R2).
+  reviewer and timestamps, and for a bound ticket `request_digest` and `target_count` (R2). The tier hides content, not the existence of a ticket (R2).
 - **Audit rows still carry approval ids** under `AuditLog:Read` (floored to administrator when RBAC
   is off).
 - **The fragments do not do owner admission.** A submitter without `Approval:Read` gets the denied
