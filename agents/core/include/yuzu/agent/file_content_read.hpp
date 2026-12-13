@@ -64,10 +64,10 @@
  *     one timestamp tick of the volume; any rewrite on a volume that keeps no change time (FAT, exFAT), where
  *     size and mtime are all there is; a mapped write whose times have not moved yet; and, on Windows, a writer
  *     that sets the change time back (fs_read.hpp).
- *   - The refused-mount list is a test of spelling (ASCII-folded on macOS). A mount that no listed spelling and
- *     no fold reaches (a non-ASCII case or normalisation variant, a reverse firmlink spelling, an unlisted
- *     mount) is opened before the descriptor check refuses the read: a hang guard only, and a hang holds this
- *     call's slot until the OS returns (fs_walk_posix.hpp, REFUSED MOUNTS).
+ *   - The refused-mount list is a test of spelling (on macOS folded by the NFC-plus-case-fold name rule, each entry
+ *     judged in both its Data-volume spellings). A mount nobody listed, or a spelling that fold does not equate,
+ *     is opened before the descriptor check refuses the read: a hang guard only, and a hang holds this call's
+ *     slot until the OS returns (fs_walk_posix.hpp, REFUSED MOUNTS).
  *   - A multi-chunk read can run one chunk call past its own deadline (fs_read.hpp); this call is bounded by
  *     kFileContentDeadline.
  *   - Each chunk opens by full path (hop by hop; on Windows two opens, plus one thread hand-off): fine for a

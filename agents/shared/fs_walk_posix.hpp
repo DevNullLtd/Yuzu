@@ -98,8 +98,8 @@
  * D7 residual, #3925). The walk's own hop and entry tests (acquire_*, list, match_facts, classify_dirent) are exact and
  * unchanged.
  *
- * No Windows code: the Windows leg of this seam is fs_walk_win.hpp, and the file search has had a Windows
- * leg of its own since #8738 (file_search_win.cpp).
+ * No Windows code: the Windows leg of this seam is fs_walk_win.hpp (WinDirLeg), the one every consumer lists
+ * through, the file search included.
  */
 #pragma once
 
