@@ -55,6 +55,7 @@
 
 #include "gateway_forward_guard.hpp" // kGatewayForwardSpawnFailed{Reason,Detail}
 #include "gateway_mgmt_stub_pool.hpp"
+#include "response_frame_budget.hpp"
 
 namespace yuzu::server {
 
@@ -208,8 +209,9 @@ enum class GatewayBatchEnd {
 /// (`process_gateway_response`) is not idempotent.
 class GatewayBatchTally {
 public:
-    GatewayBatchTally(std::string command_id, const std::vector<std::string>& agent_ids)
-        : command_id_(std::move(command_id)) {
+    GatewayBatchTally(std::string command_id, const std::vector<std::string>& agent_ids,
+                      FrameCapLimits frame_cap = {})
+        : command_id_(std::move(command_id)), frame_cap_(frame_cap) {
         for (const auto& id : agent_ids)
             state_.try_emplace(id, AgentState{});
     }
@@ -220,6 +222,7 @@ public:
         kRefuseNotInBatch,      ///< names an agent this request did not target (possible forgery)
         kRefuseCommandMismatch, ///< names another command than this request's
         kRefuseAfterTerminal,   ///< this agent already has its terminal outcome
+        kDropCapped,            ///< over the agent's frame budget (response_frame_budget.hpp)
     };
 
     struct Verdict {
@@ -228,6 +231,10 @@ public:
         bool not_connected = false;
         /// The frame is terminal (not RUNNING); meaningful for the two apply actions.
         bool terminal = false;
+        /// For kDropCapped: what was dropped, and the agent's budget (owned by the tally, valid
+        /// until it is destroyed) for the caller's drop bookkeeping.
+        FrameCapVerdict cap = FrameCapVerdict::kAdmit;
+        PairFrameBudget* budget = nullptr;
     };
 
     /// Classifies one frame and records it. Mutates state: after a terminal apply verdict the
@@ -258,6 +265,17 @@ public:
             return {Action::kRefuseCommandMismatch};
         }
         const bool terminal = is_terminal_command_status(resp.response().status());
+        // The agent's frame budget, BEFORE anything is applied: a frame over it reaches neither
+        // the ingest gate nor the database, so a flooding agent cannot hold this stream (and its
+        // batch-mates) behind its own frames. The command is the batch's, so a made-up command id
+        // never gets here (refused above). A terminal frame is the agent's first (later ones are
+        // refused above), which the budget always admits.
+        const FrameCapVerdict cap = st.budget.admit(
+            terminal ? ResponseFrameKind::kTerminal
+                     : classify_response_frame(true, resp.response().output()),
+            PairFrameBudget::Clock::now(), frame_cap_);
+        if (cap != FrameCapVerdict::kAdmit)
+            return {Action::kDropCapped, false, false, cap, &st.budget};
         if (terminal) {
             st.terminal = true;
             st.not_connected = not_connected;
@@ -359,8 +377,10 @@ private:
     struct AgentState {
         bool terminal = false;
         bool not_connected = false;
+        PairFrameBudget budget;
     };
     std::string command_id_;
+    FrameCapLimits frame_cap_;
     std::unordered_map<std::string, AgentState> state_;
     bool saw_foreign_frame_ = false;
     bool saw_member_frame_ = false;

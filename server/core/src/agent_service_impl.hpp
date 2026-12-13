@@ -37,6 +37,7 @@
 #include "ota_total_admission.hpp"
 #include "principal_quota.hpp"
 #include "rate_limiter.hpp"
+#include "response_frame_budget.hpp"
 #include "response_ingest_gate.hpp"
 #include "response_provenance.hpp"
 #include "rundown_gate.hpp"
@@ -214,6 +215,24 @@ public:
         ingest_gate_.set_wait_observer(std::move(obs));
     }
     [[nodiscard]] ResponseIngestGate& response_ingest_gate() noexcept { return ingest_gate_; }
+    /// The per-agent response frame budget (response_frame_budget.hpp), checked before the ingest
+    /// gate on both paths. `output_frames` is the response store's `--response-max-rows-per-agent`,
+    /// so no frame the store would keep is dropped. Set at boot, before the listener starts.
+    void set_response_frame_cap(std::uint32_t output_frames) {
+        frame_cap_.output_frames = output_frames == 0 ? 1 : output_frames;
+    }
+    [[nodiscard]] const FrameCapLimits& response_frame_cap() const noexcept { return frame_cap_; }
+    /// A frame the frame budget dropped (both paths; the gateway executor calls it through
+    /// `GatewayForwardIo::capped`). No response database work and no ingest-gate wait: a dropped
+    /// output frame is counted on `yuzu_server_response_ingest_dropped_total{reason=
+    /// "per_agent_cap"}` and its pair recorded once as not fully stored (the unverified-frame
+    /// record); a dropped control frame on `yuzu_server_response_control_frames_capped_total{kind}`.
+    /// Owed registry audit rows are written past the gate within the pair's allowance
+    /// (`audit_registry_frame_past_gate`, never waiting for a slot). False when owed rows were not
+    /// written (the Subscribe site turns it into the audit-failed trailer).
+    [[nodiscard]] bool note_capped_frame(const std::string& agent_id,
+                                         const pb::CommandResponse& resp, FrameCapVerdict verdict,
+                                         PairFrameBudget& budget);
     /// Whether the in-memory record reports (command, agent) as possibly not fully stored.
     [[nodiscard]] bool response_recorded_unverified(const std::string& command_id,
                                                     const std::string& agent_id) {
@@ -726,6 +745,7 @@ private:
     ResponseIngestGate ingest_gate_; // see set_response_ingest_capacity
     // A frame whose permit wait ran out: counted drop + in-memory unverified record, no DB work.
     void note_ingest_gate_timeout(const std::string& command_id, const std::string& agent_id);
+    FrameCapLimits frame_cap_{}; // see set_response_frame_cap
     const ForensicsPluginSet* forensics_plugins_{nullptr}; // #4990, borrowed
     TagStore* tag_store_{nullptr};
     std::weak_ptr<AnalyticsEventStore> analytics_store_;
@@ -766,7 +786,9 @@ private:
     };
     /// Re-entrant on one thread (the drop path takes a slot for its provenance read and the hook
     /// it then calls reuses it).
-    [[nodiscard]] RegistryAuditBypassSlot enter_registry_audit_bypass();
+    /// `wait` false: take a slot only if one is free now (the frame-budget drop path, which must
+    /// not hold its reading thread).
+    [[nodiscard]] RegistryAuditBypassSlot enter_registry_audit_bypass(bool wait = true);
     std::mutex registry_audit_bypass_mu_;
     std::condition_variable registry_audit_bypass_cv_;
     std::size_t registry_audit_bypass_in_use_ = 0;
@@ -780,9 +802,12 @@ private:
     /// pre-filter first, so a frame that cannot owe a row (no output, a non-mutating action, an id
     /// that is not a minted registry id) does no work at all. Returns false when owed rows were
     /// not written (counted), true otherwise; the Subscribe drop site turns false into the
-    /// audit-failed trailer.
+    /// audit-failed trailer. `capped` is set for a frame the frame budget dropped
+    /// (note_capped_frame): the pair's allowance is charged first (spent: the rows are counted on
+    /// `reason="frame_cap"`) and no slot is waited for.
     [[nodiscard]] bool audit_registry_frame_past_gate(const std::string& agent_id,
-                                                      const pb::CommandResponse& resp);
+                                                      const pb::CommandResponse& resp,
+                                                      PairFrameBudget* capped = nullptr);
     AgentHealthStore* health_store_{nullptr};
     ManagementGroupStore* mgmt_group_store_{nullptr};
     NotificationStore* notification_store_{nullptr};

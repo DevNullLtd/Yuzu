@@ -269,13 +269,13 @@ AgentServiceImpl::RegistryAuditBypassSlot::~RegistryAuditBypassSlot() {
     registry_audit_bypass_held = false;
 }
 
-AgentServiceImpl::RegistryAuditBypassSlot AgentServiceImpl::enter_registry_audit_bypass() {
+AgentServiceImpl::RegistryAuditBypassSlot AgentServiceImpl::enter_registry_audit_bypass(bool wait) {
     if (registry_audit_bypass_held)
         return RegistryAuditBypassSlot{nullptr, true}; // re-entry on this thread: reuse its slot
     std::unique_lock lock(registry_audit_bypass_mu_);
-    if (!registry_audit_bypass_cv_.wait_for(lock, registry_audit_bypass_wait_, [this] {
-            return registry_audit_bypass_in_use_ < registry_audit_bypass_cap_;
-        }))
+    if (!registry_audit_bypass_cv_.wait_for(
+            lock, wait ? registry_audit_bypass_wait_ : std::chrono::milliseconds{0},
+            [this] { return registry_audit_bypass_in_use_ < registry_audit_bypass_cap_; }))
         return RegistryAuditBypassSlot{nullptr, false};
     ++registry_audit_bypass_in_use_;
     registry_audit_bypass_held = true;
@@ -299,7 +299,8 @@ void AgentServiceImpl::book_registry_audit_ingest_timeout(const std::string& age
 }
 
 bool AgentServiceImpl::audit_registry_frame_past_gate(const std::string& agent_id,
-                                                      const pb::CommandResponse& resp) {
+                                                      const pb::CommandResponse& resp,
+                                                      PairFrameBudget* capped) {
     // Pure: a frame that cannot owe a row whatever its recorded plugin does no work at all, so a
     // flood of ordinary dropped frames costs nothing here.
     if (resp.output().empty() || !is_registry_mutating_action(resp.action()) ||
@@ -310,8 +311,25 @@ bool AgentServiceImpl::audit_registry_frame_past_gate(const std::string& agent_i
     const std::size_t owed_unread = extract_registry_audit_lines(resp.output()).lines.size();
     if (owed_unread == 0)
         return true;
+    // A frame the frame budget dropped: at most the pair's allowance of such frames reaches the
+    // database below; past it the rows are counted, not written (response_frame_budget.hpp).
+    if (capped != nullptr && !capped->take_capped_audit_frame(frame_cap_)) {
+        metrics_.counter("yuzu_server_registry_audit_dropped_total", {{"reason", "frame_cap"}})
+            .increment(static_cast<double>(owed_unread));
+        static RefusalLogThrottle log_throttle(std::chrono::seconds(60));
+        if (log_throttle.should_warn(agent_id))
+            spdlog::error("[audit] registry.write: {} row(s) of a frame not recorded: the agent "
+                          "sent more frames for this command than its frame budget allows and "
+                          "the frames over it that may still be audited are spent (agent={}, "
+                          "command={}; counted on registry_audit_dropped_total{{reason=frame_cap}}, "
+                          "this line is throttled per agent)",
+                          owed_unread, yuzu::log_id_token(agent_id),
+                          yuzu::log_id_token(resp.command_id()));
+        return false;
+    }
     // The provenance read is database work too: it runs inside the slot the hook then reuses.
-    const auto bypass = enter_registry_audit_bypass();
+    // A frame-budget drop never waits for one: it must not hold its reading thread.
+    const auto bypass = enter_registry_audit_bypass(capped == nullptr);
     if (!bypass.admitted()) {
         book_registry_audit_ingest_timeout(agent_id, resp.command_id(), owed_unread);
         return false;
@@ -324,6 +342,37 @@ bool AgentServiceImpl::audit_registry_frame_past_gate(const std::string& agent_i
         return false;
     }
     return audit_registry_frame(agent_id, resp, prov.plugin);
+}
+
+bool AgentServiceImpl::note_capped_frame(const std::string& agent_id,
+                                         const pb::CommandResponse& resp, FrameCapVerdict verdict,
+                                         PairFrameBudget& budget) {
+    if (verdict == FrameCapVerdict::kAdmit)
+        return true;
+    if (verdict == FrameCapVerdict::kDropOutput) {
+        // Answer data the store would have refused at the same bound, refused before the database
+        // instead: the store's reason, and the pair reads as not fully stored (once per pair).
+        metrics_.counter("yuzu_server_response_ingest_dropped_total", {{"reason", "per_agent_cap"}})
+            .increment();
+        if (budget.note_once())
+            note_unverified_frame(resp.command_id(), agent_id);
+    } else {
+        metrics_
+            .counter("yuzu_server_response_control_frames_capped_total",
+                     {{"kind", std::string(frame_cap_kind_label(verdict))}})
+            .increment();
+    }
+    static RefusalLogThrottle log_throttle(std::chrono::seconds(60));
+    if (log_throttle.should_warn(agent_id))
+        spdlog::warn("[ingest] agent {} sent more frames for command {} than its frame budget "
+                     "allows ({} output frames, --response-max-rows-per-agent); the excess is "
+                     "dropped before any database work (counted on "
+                     "response_ingest_dropped_total{{reason=per_agent_cap}} and "
+                     "response_control_frames_capped_total; this line is throttled per agent)",
+                     yuzu::log_id_token(agent_id), yuzu::log_id_token(resp.command_id()),
+                     frame_cap_.output_frames);
+    // Its registry audit rows are still owed (the drop is of the response, not the evidence).
+    return audit_registry_frame_past_gate(agent_id, resp, &budget);
 }
 
 // -- Constructor --------------------------------------------------------------
@@ -1780,6 +1829,9 @@ grpc::Status AgentServiceImpl::Subscribe(
 
     // Read loop -- process responses from the agent
     pb::CommandResponse resp;
+    // This stream's per-command frame budgets (response_frame_budget.hpp; one agent, read by this
+    // thread only).
+    StreamFrameBudgets frame_budgets;
     // The audit-failed trailer is added once per stream: AddTrailingMetadata appends to a multimap
     // for the life of the call, and the trailer is delivered only when the stream closes.
     bool audit_failed_signalled = false;
@@ -1818,6 +1870,25 @@ grpc::Status AgentServiceImpl::Subscribe(
         // not here.)
         if (resp.plugin() == "__guard__")
             continue;
+
+        // Per-agent frame budget (response_frame_budget.hpp), BEFORE the ingest gate: a frame over
+        // it waits for no permit and does no response database work. Its audit rows are still
+        // owed (note_capped_frame), and a failure to write them sets the audit-failed trailer.
+        {
+            PairFrameBudget* budget = nullptr;
+            const FrameCapVerdict cap = frame_budgets.admit(
+                resp.command_id(),
+                classify_response_frame(resp.status() == pb::CommandResponse::RUNNING,
+                                        resp.output()),
+                PairFrameBudget::Clock::now(), frame_cap_, &budget);
+            if (cap != FrameCapVerdict::kAdmit) {
+                if (!note_capped_frame(agent_id, resp, cap, *budget) && !audit_failed_signalled) {
+                    signal_grpc_audit_failed(context);
+                    audit_failed_signalled = true;
+                }
+                continue;
+            }
+        }
 
         // Response ingest admission (response_ingest_gate.hpp): this frame's store and tracker
         // writes run only once a permit is free (FIFO among direct streams; the gateway path keeps

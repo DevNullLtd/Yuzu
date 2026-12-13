@@ -278,6 +278,38 @@ TEST_CASE("GatewayBatchTally: a failed stream resolves only the agents without a
     }
 }
 
+TEST_CASE("GatewayBatchTally: an agent's frames past its frame budget are dropped, its terminal "
+          "frame is not, and its batch-mates are untouched",
+          "[gateway_forward_batch][frame_budget]") {
+    FrameCapLimits cap;
+    cap.output_frames = 3;
+    GatewayBatchTally t("c1", {"flood", "mate"}, cap);
+    for (int i = 0; i < 3; ++i)
+        CHECK(t.on_frame(frame("flood", "c1", apb::CommandResponse::RUNNING)).action ==
+              GatewayBatchTally::Action::kApply);
+    for (int i = 0; i < 50; ++i) {
+        const auto v = t.on_frame(frame("flood", "c1", apb::CommandResponse::RUNNING));
+        CHECK(v.action == GatewayBatchTally::Action::kDropCapped);
+        CHECK(v.cap == FrameCapVerdict::kDropOutput);
+        CHECK(v.budget != nullptr);
+    }
+    CHECK(t.on_frame(frame("mate", "c1", apb::CommandResponse::RUNNING)).action ==
+          GatewayBatchTally::Action::kApply);
+    const auto term = t.on_frame(frame("flood", "c1", apb::CommandResponse::SUCCESS, ""));
+    CHECK(term.action == GatewayBatchTally::Action::kApply);
+    CHECK(term.terminal);
+    // Keepalive cadence is its own budget; timing frames too.
+    const auto ka = t.on_frame(frame("mate", "c1", apb::CommandResponse::RUNNING, "__keepalive__"));
+    CHECK(ka.action == GatewayBatchTally::Action::kApply);
+    const auto ka2 = t.on_frame(frame("mate", "c1", apb::CommandResponse::RUNNING, "__keepalive__"));
+    CHECK(ka2.action == GatewayBatchTally::Action::kDropCapped);
+    CHECK(ka2.cap == FrameCapVerdict::kDropKeepalive);
+    const auto out = t.finish(GatewayBatchEnd::kOk);
+    CHECK(out.ok_count == 1);
+    REQUIRE(out.resolutions.size() == 1);
+    CHECK(out.resolutions[0].agent_id == "mate");
+}
+
 // ── Executor against an in-process fake gateway ──────────────────────────────────────────────
 
 namespace {
@@ -329,6 +361,7 @@ struct Harness {
     std::mutex mu;
     std::map<std::string, std::vector<apb::CommandResponse>> applied; // agent -> frames
     std::map<std::string, double> counted;                            // status -> n
+    std::map<std::string, int> capped;                                // agent -> frames
 
     Harness() {
         grpc::ServerBuilder b;
@@ -356,7 +389,13 @@ struct Harness {
                         std::lock_guard lock(mu);
                         counted[std::string(s)] += n;
                     },
-                .depth = {}};
+                .depth = {},
+                .capped =
+                    [this](const std::string& a, const apb::CommandResponse&, FrameCapVerdict,
+                           PairFrameBudget&) {
+                        std::lock_guard lock(mu);
+                        ++capped[a];
+                    }};
     }
 
     GatewayForwardBatch batch(const std::string& cmd_id, int n, const std::string& prefix = "a") {
@@ -592,4 +631,33 @@ TEST_CASE("GatewayForwardExecutor: an empty batch is refused (it would be a gate
     b.cmd = make_cmd("c1");
     CHECK_FALSE(ex.submit(std::move(b)));
     CHECK(ex.workers() == 0);
+}
+
+TEST_CASE("GatewayForwardExecutor: a flooding agent's frames past its budget are never applied; "
+          "every batch-mate is answered",
+          "[gateway_forward_batch][grpc][frame_budget]") {
+    Harness h;
+    // agent a0 floods 2,000 RUNNING frames before its terminal; the others answer once.
+    h.gw.script = [](grpc::ServerContext*, const mgmt::SendCommandRequest& req,
+                     grpc::ServerWriter<mgmt::SendCommandResponse>* w) {
+        const auto& cmd = req.command().command_id();
+        for (int i = 0; i < 2000; ++i)
+            w->Write(frame(req.agent_ids(0), cmd, apb::CommandResponse::RUNNING, "row"));
+        for (const auto& a : req.agent_ids())
+            w->Write(frame(a, cmd, apb::CommandResponse::SUCCESS, ""));
+        return grpc::Status::OK;
+    };
+    GatewayForwardPolicy policy;
+    policy.frame_cap.output_frames = 256;
+    GatewayForwardExecutor ex(1, h.io(), fast_timing(), policy);
+    REQUIRE(ex.submit(h.batch("c1", 10)));
+    REQUIRE(ex.wait_idle(20s));
+    const auto terminals = h.one_terminal_each(10);
+    for (const auto& [a, r] : terminals)
+        CHECK(r.status() == apb::CommandResponse::SUCCESS);
+    std::lock_guard lock(h.mu);
+    CHECK(h.applied["a0"].size() == 256 + 1); // the budget, then its own terminal frame
+    CHECK(h.capped["a0"] == 2000 - 256);
+    CHECK(h.capped.size() == 1);
+    CHECK(h.counted["ok"] == 10);
 }

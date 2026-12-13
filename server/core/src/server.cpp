@@ -984,14 +984,16 @@ public:
         // alert or dashboard sees zero, not "no data". Units differ by reason: rows for
         // `suppressed` (refused by the per-agent budget) and `persist_failed`; whole frames for
         // `unmintable_id` (ignored) and `truncated` (a bound was hit); rows for
-        // `ingest_gate_timeout` (a frame outside an ingest permit that got no audit bypass slot).
+        // `ingest_gate_timeout` (a frame outside an ingest permit that got no audit bypass slot)
+        // and `frame_cap` (a frame over its agent's frame budget past the pair's allowance of
+        // audited dropped frames, response_frame_budget.hpp).
         metrics_.describe("yuzu_server_registry_audit_dropped_total",
                           "registry.write audit evidence not recorded, by reason: rows for "
-                          "suppressed, persist_failed and ingest_gate_timeout, frames for "
-                          "unmintable_id and truncated",
+                          "suppressed, persist_failed, ingest_gate_timeout and frame_cap, frames "
+                          "for unmintable_id and truncated",
                           "counter");
-        for (auto reason :
-             {"suppressed", "persist_failed", "unmintable_id", "truncated", "ingest_gate_timeout"})
+        for (auto reason : {"suppressed", "persist_failed", "unmintable_id", "truncated",
+                            "ingest_gate_timeout", "frame_cap"})
             metrics_.counter("yuzu_server_registry_audit_dropped_total", {{"reason", reason}});
 
         metrics_.describe("yuzu_ota_download_peers_tracked",
@@ -2946,6 +2948,18 @@ public:
              {"store_not_open", "pool_acquire_timeout", "query_error", "malformed_identity_field",
               "per_agent_cap", "unverified_registry_overflow", "ingest_gate_timeout"})
             metrics_.counter("yuzu_server_response_ingest_dropped_total", {{"reason", reason}});
+        // response_frame_budget.hpp: frames over an agent's frame budget that carry no answer
+        // data (the output frames it drops count on ingest_dropped_total{reason=per_agent_cap}).
+        metrics_.describe("yuzu_server_response_control_frames_capped_total",
+                          "Command-response frames dropped before any database work because the "
+                          "agent sent more of them for one command than its frame budget allows, "
+                          "and that carry no answer data, by kind (timing: more than 4 timing "
+                          "frames; keepalive: a claim keepalive within 60 s of the last one; "
+                          "repeat_terminal: a further terminal frame once the pair's output "
+                          "budget is spent, the first terminal frame always being kept)",
+                          "counter");
+        for (const auto kind : {"timing", "keepalive", "repeat_terminal"})
+            metrics_.counter("yuzu_server_response_control_frames_capped_total", {{"kind", kind}});
         for (const auto reason : {"store_not_open", "pool_acquire_timeout", "query_error"})
             metrics_.counter("yuzu_server_response_read_degrade_total",
                              {{"reason", reason}, {"source", "response_store"}});
@@ -7973,6 +7987,10 @@ public:
         // Wire up store pointers for AgentServiceImpl
         if (response_store_)
             agent_service_.set_response_store(response_store_.get());
+        // The per-agent frame budget drops, before the database, exactly the output frames the
+        // response store would refuse (response_frame_budget.hpp).
+        agent_service_.set_response_frame_cap(
+                static_cast<std::uint32_t>(cfg_.response_max_rows_per_agent));
         // Response ingest admission (response_ingest_gate.hpp): half the effective pool, so a
         // fleet-wide answer waits on its reading threads instead of losing frames to pool
         // acquire timeouts, and never takes the whole pool from auth, audit and the dashboard.
@@ -10531,7 +10549,17 @@ public:
                                     .set(static_cast<double>(queued));
                                 m->gauge("yuzu_server_gateway_forward_inflight_batches")
                                     .set(static_cast<double>(in_flight));
-                            }});
+                            },
+                        .capped =
+                            [svc = &agent_service_](const std::string& agent_id,
+                                                    const ::yuzu::agent::v1::CommandResponse& r,
+                                                    yuzu::server::FrameCapVerdict v,
+                                                    yuzu::server::PairFrameBudget& budget) {
+                                (void)svc->note_capped_frame(agent_id, r, v, budget);
+                            }},
+                    yuzu::server::GatewayForwardTiming{},
+                    yuzu::server::GatewayForwardPolicy{
+                        .frame_cap = agent_service_.response_frame_cap()});
                 if (gw_mgmt_pool_->multi_cluster_mode()) {
                     spdlog::info(
                         "Gateway command forwarding enabled: multi-cluster mode, {} cluster(s) "

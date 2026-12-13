@@ -1931,3 +1931,105 @@ TEST_CASE("registry audit past the ingest gate: a dropped Subscribe frame writes
                   .value() == 2.0);
     }
 }
+
+// ── frames over the agent's frame budget (response_frame_budget.hpp) ─────
+//
+// The budget is checked BEFORE the response ingest gate on both paths: a frame over it waits for
+// no permit and does no response database work, is counted (output on
+// ingest_dropped_total{reason="per_agent_cap"}, control frames on their own series), and its pair
+// reads as not fully stored. Its registry audit rows are still owed, within the pair's allowance.
+
+namespace {
+
+double frame_cap_dropped(yuzu::MetricsRegistry& m) {
+    return m.counter("yuzu_server_response_ingest_dropped_total", {{"reason", "per_agent_cap"}})
+        .value();
+}
+
+} // namespace
+
+TEST_CASE("frame budget, direct Subscribe: frames past the cap never wait for the ingest gate, "
+          "the terminal frame does",
+          "[pg][server][registry_audit][subscribe][frame_budget]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, registry_audit_tpl);
+    LiveHarness h(db.dsn(), [](AgentServiceImpl& svc) { svc.set_response_frame_cap(2); });
+    // Every admitted frame times out at the saturated gate (50 ms each): what reaches the gate is
+    // counted on ingest_gate_timeout, what the budget drops on per_agent_cap.
+    SaturatedGate gate(h.svc);
+    std::vector<apb::CommandResponse> frames;
+    for (int i = 0; i < 40; ++i)
+        frames.push_back(IngestHarness::frame("cmd-flood", apb::CommandResponse::RUNNING, "",
+                                              "row|" + std::to_string(i)));
+    frames.push_back(IngestHarness::frame("cmd-flood", apb::CommandResponse::SUCCESS, "", ""));
+    // Repeated terminal frames are charged to the spent budget: dropped, not a way past it.
+    for (int i = 0; i < 5; ++i)
+        frames.push_back(IngestHarness::frame("cmd-flood", apb::CommandResponse::SUCCESS, "", ""));
+    CHECK(subscribe_with(h, "agent-flood", frames) == 0U);
+    CHECK(ingest_dropped(h.metrics) == 3);       // 2 output frames + the first terminal
+    CHECK(frame_cap_dropped(h.metrics) == 38);   // the output frames past the cap
+    CHECK(h.metrics
+              .counter("yuzu_server_response_control_frames_capped_total",
+                       {{"kind", "repeat_terminal"}})
+              .value() == 5);
+    CHECK(h.svc.response_recorded_unverified("cmd-flood", "agent-flood"));
+}
+
+TEST_CASE("frame budget, direct Subscribe: a dropped registry frame still writes its rows; past "
+          "the allowance they are counted and the trailer is set",
+          "[pg][server][registry_audit][subscribe][frame_budget]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, registry_audit_tpl);
+    LiveHarness h(db.dsn(), [](AgentServiceImpl& svc) { svc.set_response_frame_cap(1); });
+    const auto id = rid(0xc7);
+    std::vector<apb::CommandResponse> frames;
+    // 1 admitted + 8 dropped-but-audited + 2 dropped-and-counted.
+    for (int i = 0; i < 11; ++i)
+        frames.push_back(IngestHarness::frame(id, apb::CommandResponse::RUNNING, "set_value",
+                                              std::string{kOkLine}));
+    CHECK(subscribe_with(h, "agent-capaudit", frames) == 1U);
+    AuditQuery q;
+    q.action = "registry.write";
+    q.limit = 100;
+    const auto rows = h.audit->query(q);
+    REQUIRE(rows.has_value());
+    CHECK(rows->size() == 9);
+    CHECK(frame_cap_dropped(h.metrics) == 10);
+    CHECK(h.metrics.counter("yuzu_server_registry_audit_dropped_total", {{"reason", "frame_cap"}})
+              .value() == 2.0);
+}
+
+TEST_CASE("frame budget, gateway: note_capped_frame counts, records the pair once, and audits "
+          "without waiting for a bypass slot",
+          "[pg][server][registry_audit][frame_budget]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, registry_audit_tpl);
+    IngestHarness h(db.dsn());
+    yuzu::server::PairFrameBudget budget;
+    const auto out = IngestHarness::frame(rid(0xc8), apb::CommandResponse::RUNNING, "set_value",
+                                          std::string{kOkLine});
+    CHECK(h.svc.note_capped_frame("agent-1", out, yuzu::server::FrameCapVerdict::kDropOutput,
+                                  budget));
+    CHECK(h.svc.note_capped_frame("agent-1", out, yuzu::server::FrameCapVerdict::kDropOutput,
+                                  budget));
+    CHECK(frame_cap_dropped(h.metrics) == 2);
+    CHECK(h.rows().size() == 2);
+    CHECK(h.svc.response_recorded_unverified(rid(0xc8), "agent-1"));
+
+    // No free bypass slot: never waited for (a full second per frame would hold the gateway
+    // stream), the rows are counted.
+    h.svc.set_registry_audit_bypass_slots(0, std::chrono::milliseconds{5000});
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK_FALSE(h.svc.note_capped_frame("agent-1", out, yuzu::server::FrameCapVerdict::kDropOutput,
+                                        budget));
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds{1000});
+    CHECK(h.dropped("ingest_gate_timeout") == 1.0);
+
+    // A control frame is counted on its own series and records nothing as missing.
+    yuzu::server::PairFrameBudget other;
+    const auto ka = IngestHarness::frame("cmd-ka", apb::CommandResponse::RUNNING, "",
+                                         "__keepalive__");
+    CHECK(h.svc.note_capped_frame("agent-1", ka, yuzu::server::FrameCapVerdict::kDropKeepalive,
+                                  other));
+    CHECK(h.metrics
+              .counter("yuzu_server_response_control_frames_capped_total", {{"kind", "keepalive"}})
+              .value() == 1);
+    CHECK_FALSE(h.svc.response_recorded_unverified("cmd-ka", "agent-1"));
+}

@@ -359,6 +359,13 @@ operator-visible notes:
     place (no new row), after which a further terminal frame at the cap is refused as a replay. A
     redelivered terminal frame on a command and device already at the cap is refused the same way, so
     it also counts as a cap drop and marks the row.
+  - **Refused before the database.** The same bound is applied, per command and device, before an
+    answer frame takes its place in the ingest queue (the agent's frame budget, see "command answers
+    wait for the database" in [upgrading.md](upgrading.md)): output frames past it are dropped
+    without any database work, so a capped stream no longer costs a database write per extra frame.
+    Such a frame leaves no marker on the stored rows; the execution reports the device's answer as
+    not fully stored instead. The store's own check still runs for the frames admitted, which
+    matters when a direct stream and a gateway forward write for the same pair.
   - **Counting.** Each refused frame counts on
     `yuzu_server_response_ingest_dropped_total{reason="per_agent_cap"}` (see [metrics.md](metrics.md))
     and logs a rate-limited warning. To find the command and device, grep the server log for

@@ -26,6 +26,16 @@ Subscribe loop has no unit harness (bidi gRPC stream), so this pin is its covera
      permit in a store retry yield runs no tracker write).
   5. server.cpp sets the capacity from `resolve_response_ingest_capacity(` exactly once and wires
      the store's retry yield to the gate's `yield_for_retry()` exactly once.
+  6. The per-agent frame budget (response_frame_budget.hpp) is checked BEFORE the gate on both
+     paths, so a frame over it waits for no permit and does no response database work: in the
+     Subscribe loop `frame_budgets.admit(` sits after the solicited `__guard__` drop and before the
+     direct permit, and its drop branch calls `note_capped_frame(` with the audit-failed trailer
+     and `continue`s; on the gateway path GatewayBatchTally::on_frame returns `kDropCapped` from its
+     budget check before it can return an apply verdict, and the executor's `kDropCapped` case
+     hands the frame to `capped_guarded(` and `continue`s (never `apply_guarded(`).
+     note_capped_frame owes the dropped frame's audit rows through
+     `audit_registry_frame_past_gate(agent_id, resp, &budget)`. server.cpp sets the budget from
+     `--response-max-rows-per-agent` and passes it and `note_capped_frame` to the executor.
 
 `//` comments are stripped and whitespace collapsed before matching. The self-test applies
 in-memory mutations and requires problems() to be non-empty on each.
@@ -59,6 +69,16 @@ LOOP = "while (stream->Read(&resp)) {"
 GUARD_DROP = 'if (resp.plugin() == "__guard__") continue;'
 DIRECT_SPLIT = "if (resp.status() == pb::CommandResponse::RUNNING) {"
 GW_FN = "void AgentServiceImpl::process_gateway_response("
+BUDGET_ADMIT = "const FrameCapVerdict cap = frame_budgets.admit("
+BUDGET_DROP = ("if (cap != FrameCapVerdict::kAdmit) { if (!note_capped_frame(agent_id, resp, cap, "
+               "*budget) && !audit_failed_signalled) { signal_grpc_audit_failed(context); "
+               "audit_failed_signalled = true; } continue; }")
+CAPPED_AUDIT = "return audit_registry_frame_past_gate(agent_id, resp, &budget);"
+TALLY_ON_FRAME = "[[nodiscard]] Verdict on_frame("
+TALLY_DROP = ("if (cap != FrameCapVerdict::kAdmit) return {Action::kDropCapped, false, false, cap, "
+              "&st.budget};")
+EXEC_DROP = ("case GatewayBatchTally::Action::kDropCapped: capped_guarded(resp.agent_id(), "
+             "resp.response(), verdict.cap, *verdict.budget); continue;")
 
 
 def normalise(text: str) -> str:
@@ -66,7 +86,49 @@ def normalise(text: str) -> str:
     return re.sub(r"\s+", " ", text)
 
 
-def problems(svc: str, server: str) -> list[str]:
+def budget_problems(s: str, server: str, tally: str, executor: str) -> list[str]:
+    """Invariant 6 over normalised sources."""
+    out: list[str] = []
+    loop = s.find(LOOP)
+    guard = s.find(GUARD_DROP, loop)
+    admit = s.find(BUDGET_ADMIT, loop)
+    first = ENTER.search(s, loop)
+    if s.count(BUDGET_ADMIT) != 1 or admit < 0 or first is None or \
+            not (guard < admit < first.start()):
+        out.append("the Subscribe loop must check its frame budget once, after the solicited"
+                   " __guard__ drop and before the direct ingest permit")
+    elif s.find(BUDGET_DROP, admit) < 0 or not (s.find(BUDGET_DROP, admit) < first.start()):
+        out.append("the Subscribe loop's frame-budget drop must call note_capped_frame with the"
+                   " audit-failed trailer and continue, before the ingest permit")
+    fn = s.find("bool AgentServiceImpl::note_capped_frame(")
+    end = s.find("AgentServiceImpl::AgentServiceImpl(", fn) if fn >= 0 else -1
+    if fn < 0 or end < 0 or CAPPED_AUDIT not in s[fn:end]:
+        out.append("note_capped_frame must owe the dropped frame's audit rows through"
+                   " audit_registry_frame_past_gate(agent_id, resp, &budget)")
+    on = tally.find(TALLY_ON_FRAME)
+    on_end = tally.find("[[nodiscard]]", on + 1) if on >= 0 else -1
+    body = tally[on:on_end] if on >= 0 and on_end >= 0 else ""
+    drop = body.find(TALLY_DROP)
+    if drop < 0 or body.find("return {action, not_connected, terminal};") < drop:
+        out.append("GatewayBatchTally::on_frame must return kDropCapped from its frame budget"
+                   " before it can return an apply verdict")
+    if executor.count(EXEC_DROP) != 1:
+        out.append("the executor's kDropCapped case must hand the frame to capped_guarded and"
+                   " continue, never apply it")
+    if server.count("agent_service_.set_response_frame_cap( "
+                    "static_cast<std::uint32_t>(cfg_.response_max_rows_per_agent));") != 1 or \
+            server.count(".frame_cap = agent_service_.response_frame_cap()") != 1 or \
+            server.count("svc->note_capped_frame(agent_id, r, v, budget)") != 1:
+        out.append("server.cpp must set the frame budget from --response-max-rows-per-agent and"
+                   " pass it and note_capped_frame to the gateway executor")
+    return out
+
+
+def problems(svc: str, server: str, tally: str = "", executor: str = "") -> list[str]:
+    if not tally:
+        tally = (SRC / "gateway_forward_batch.hpp").read_text(encoding="utf-8")
+    if not executor:
+        executor = (SRC / "gateway_forward_executor.cpp").read_text(encoding="utf-8")
     out: list[str] = []
     s = normalise(svc)
     if len(ANY_ENTER.findall(s)) != 2 or len(ENTER.findall(s)) != 2:
@@ -111,11 +173,12 @@ def problems(svc: str, server: str) -> list[str]:
     past = s.find(PAST_GATE_FN)
     past_end = s.find("AgentServiceImpl::AgentServiceImpl(", past) if past >= 0 else -1
     body = s[past:past_end] if past >= 0 and past_end >= 0 else ""
-    if not body or body.find("enter_registry_audit_bypass()") < 0 or \
-            not (body.find("enter_registry_audit_bypass()")
+    if not body or body.find("enter_registry_audit_bypass(") < 0 or \
+            not (body.find("enter_registry_audit_bypass(")
                  < body.find("resolve_response_provenance(")):
         out.append("audit_registry_frame_past_gate must read the frame's provenance only inside"
                    " a registry audit bypass slot")
+    out += budget_problems(s, normalise(server), normalise(tally), normalise(executor))
     if normalise(server).count("resolve_response_ingest_capacity(") != 1:
         out.append("server.cpp must set the ingest capacity from"
                    " resolve_response_ingest_capacity( exactly once")
@@ -172,9 +235,43 @@ class Gate(unittest.TestCase):
         self.assertTrue(problems(m, self.server))
 
     def test_selftest_provenance_read_before_bypass(self):
-        m = self._mutated("    const auto bypass = enter_registry_audit_bypass();\n",
+        m = self._mutated("    const auto bypass = enter_registry_audit_bypass(capped == nullptr);\n",
                           "", self.svc)
         self.assertTrue(problems(m, self.server))
+
+    def test_selftest_budget_after_gate(self):
+        m = self._mutated("const FrameCapVerdict cap = frame_budgets.admit(",
+                          "const FrameCapVerdict cap = FrameCapVerdict::kAdmit; (void)(", self.svc)
+        self.assertTrue(problems(m, self.server))
+
+    def test_selftest_budget_drop_without_trailer(self):
+        m = self._mutated("if (!note_capped_frame(agent_id, resp, cap, *budget) && "
+                          "!audit_failed_signalled) {\n                    signal_grpc_audit_failed",
+                          "if (!note_capped_frame(agent_id, resp, cap, *budget) && "
+                          "!audit_failed_signalled) {\n                    (void)0; (void)",
+                          self.svc)
+        self.assertTrue(problems(m, self.server))
+
+    def test_selftest_capped_frame_not_audited(self):
+        m = self._mutated("    return audit_registry_frame_past_gate(agent_id, resp, &budget);",
+                          "    return true;", self.svc)
+        self.assertTrue(problems(m, self.server))
+
+    def test_selftest_tally_budget_ignored(self):
+        tally = (SRC / "gateway_forward_batch.hpp").read_text(encoding="utf-8")
+        m = self._mutated("        if (cap != FrameCapVerdict::kAdmit)\n",
+                          "        if (false)\n", tally)
+        self.assertTrue(problems(self.svc, self.server, tally=m))
+
+    def test_selftest_executor_applies_capped(self):
+        ex = (SRC / "gateway_forward_executor.cpp").read_text(encoding="utf-8")
+        m = self._mutated("capped_guarded(resp.agent_id(), resp.response(), verdict.cap, "
+                          "*verdict.budget);", "break;", ex)
+        self.assertTrue(problems(self.svc, self.server, executor=m))
+
+    def test_selftest_frame_cap_unset(self):
+        m = self._mutated("agent_service_.set_response_frame_cap(", "(void)(", self.server)
+        self.assertTrue(problems(self.svc, m))
 
     def test_selftest_wrong_path(self):
         m = self._mutated("ingest_gate_.enter(IngestPath::kGateway)",

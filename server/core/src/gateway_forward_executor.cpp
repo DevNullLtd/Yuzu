@@ -14,8 +14,10 @@ namespace pb = ::yuzu::agent::v1;
 namespace mgmt = ::yuzu::server::v1;
 
 GatewayForwardExecutor::GatewayForwardExecutor(std::size_t max_workers, GatewayForwardIo io,
-                                               GatewayForwardTiming timing)
-    : max_workers_(std::max<std::size_t>(1, max_workers)), io_(std::move(io)), timing_(timing) {}
+                                               GatewayForwardTiming timing,
+                                               GatewayForwardPolicy policy)
+    : max_workers_(std::max<std::size_t>(1, max_workers)), io_(std::move(io)), timing_(timing),
+      policy_(policy) {}
 
 GatewayForwardExecutor::~GatewayForwardExecutor() {
     stop();
@@ -134,6 +136,23 @@ void GatewayForwardExecutor::apply_guarded(const std::string& agent_id,
     }
 }
 
+void GatewayForwardExecutor::capped_guarded(const std::string& agent_id,
+                                            const pb::CommandResponse& r, FrameCapVerdict v,
+                                            PairFrameBudget& budget) {
+    if (!io_.capped)
+        return;
+    try {
+        io_.capped(agent_id, r, v, budget);
+    } catch (...) {
+        try {
+            spdlog::error("Gateway forwarding: recording a frame dropped by the frame budget for "
+                          "agent {} command {} threw",
+                          ::yuzu::log_id_token(agent_id), ::yuzu::log_id_token(r.command_id()));
+        } catch (...) { // NOLINT(bugprone-empty-catch): last resort
+        }
+    }
+}
+
 void GatewayForwardExecutor::resolve_outcome(const GatewayForwardBatch& batch,
                                              const GatewayBatchTally::Outcome& out) {
     const std::string& label = batch.route.label;
@@ -163,7 +182,7 @@ void GatewayForwardExecutor::resolve_outcome(const GatewayForwardBatch& batch,
 void GatewayForwardExecutor::resolve_all(const GatewayForwardBatch& batch, GatewayBatchEnd end,
                                          int grpc_code) {
     try {
-        const GatewayBatchTally tally(batch.cmd.command_id(), batch.agent_ids);
+        const GatewayBatchTally tally(batch.cmd.command_id(), batch.agent_ids, policy_.frame_cap);
         resolve_outcome(batch, tally.finish(end, grpc_code));
     } catch (...) {
         try {
@@ -226,7 +245,7 @@ void GatewayForwardExecutor::run_batch(const GatewayForwardBatch& batch) {
     *req.mutable_command() = batch.cmd;
     req.set_timeout_seconds(timing_.timeout_seconds);
 
-    GatewayBatchTally tally(cmd_id, batch.agent_ids);
+    GatewayBatchTally tally(cmd_id, batch.agent_ids, policy_.frame_cap);
     grpc::ClientContext ctx;
     ctx.set_deadline(std::chrono::system_clock::now() +
                      std::chrono::seconds(timing_.timeout_seconds) + timing_.deadline_slack);
@@ -281,6 +300,11 @@ void GatewayForwardExecutor::run_batch(const GatewayForwardBatch& batch) {
                          "answer — refused",
                          ::yuzu::log_id_token(cmd_id), ::yuzu::log_id_token(resp.agent_id()));
             count_guarded(label, "duplicate", 1);
+            continue;
+        case GatewayBatchTally::Action::kDropCapped:
+            // Over the agent's frame budget: never applied (invariant 5). Its command id is the
+            // batch's (checked by the tally), so the bookkeeping keys on the server's command.
+            capped_guarded(resp.agent_id(), resp.response(), verdict.cap, *verdict.budget);
             continue;
         case GatewayBatchTally::Action::kApply:
         case GatewayBatchTally::Action::kApplyRepaired:

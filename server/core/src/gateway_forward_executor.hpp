@@ -27,6 +27,10 @@
 ///      (`ClientContext::TryCancel`), joins every worker, then resolves each batch still queued
 ///      as not delivered. After `stop()` returns no worker runs, so the stores `apply` reaches may
 ///      be released. `submit` after `stop()` returns false and the caller resolves the batch.
+///   5. Frame budget. A frame over its agent's budget (response_frame_budget.hpp) is never handed
+///      to `apply`, so it costs no ingest-gate wait and no database work; it goes to `capped`
+///      instead. One flooding agent therefore cannot hold the batch's single reading thread, and
+///      so its batch-mates, behind its own frames.
 ///
 /// The I/O is injected (`GatewayForwardIo`), so the unit tests drive a real in-process gRPC
 /// ManagementService and record what is applied and counted.
@@ -64,6 +68,13 @@ struct GatewayForwardIo {
     std::function<void(const std::string& label, std::string_view status, double n)> count;
     /// Publishes the queued and in-flight batch counts. Optional.
     std::function<void(std::size_t queued, std::size_t in_flight)> depth;
+    /// A frame the agent's frame budget dropped instead of applying it
+    /// (`AgentServiceImpl::note_capped_frame` in production: counted, the answer recorded as not
+    /// fully stored, owed registry audit rows written past the gate). `budget` is the agent's,
+    /// valid for the call. Optional; may throw (contained, logged).
+    std::function<void(const std::string& agent_id, const ::yuzu::agent::v1::CommandResponse&,
+                       FrameCapVerdict, PairFrameBudget& budget)>
+        capped;
 };
 
 struct GatewayForwardTiming {
@@ -79,10 +90,16 @@ struct GatewayForwardTiming {
     std::chrono::milliseconds backoff_base{1000};
 };
 
+/// What the executor admits. `frame_cap`'s output budget is the response store's
+/// `--response-max-rows-per-agent` in production (response_frame_budget.hpp).
+struct GatewayForwardPolicy {
+    FrameCapLimits frame_cap{};
+};
+
 class GatewayForwardExecutor {
 public:
     GatewayForwardExecutor(std::size_t max_workers, GatewayForwardIo io,
-                           GatewayForwardTiming timing = {});
+                           GatewayForwardTiming timing = {}, GatewayForwardPolicy policy = {});
     ~GatewayForwardExecutor();
     GatewayForwardExecutor(const GatewayForwardExecutor&) = delete;
     GatewayForwardExecutor& operator=(const GatewayForwardExecutor&) = delete;
@@ -121,10 +138,13 @@ private:
                        const std::string& command_id);
     void count_guarded(const std::string& label, std::string_view status, double n);
     void resolve_outcome(const GatewayForwardBatch& batch, const GatewayBatchTally::Outcome& out);
+    void capped_guarded(const std::string& agent_id, const ::yuzu::agent::v1::CommandResponse& r,
+                        FrameCapVerdict v, PairFrameBudget& budget);
 
     const std::size_t max_workers_;
     GatewayForwardIo io_;
     GatewayForwardTiming timing_;
+    GatewayForwardPolicy policy_;
 
     mutable std::mutex mu_;
     std::condition_variable cv_; // queue / stop / idle
