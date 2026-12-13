@@ -185,6 +185,12 @@ long outq(int fd) {
     return v;
 }
 
+/// True when `fd` is open and has FD_CLOEXEC; a failed fcntl (-1) is "not set", never "set".
+bool is_cloexec(int fd) {
+    const int fl = ::fcntl(fd, F_GETFD);
+    return fl >= 0 && (fl & FD_CLOEXEC) != 0;
+}
+
 /// A send queue that stays unacknowledged: small send buffer filled against a receiver that never
 /// reads (window shut), past the peer's delayed ACK, so what remains is durable.
 long fill_durable(int c, int sndbuf = 4096) {
@@ -306,7 +312,7 @@ rlimit lower_nofile_to_none_free() {
     if (r.refused_by_shutdown) // descriptors were available: the AF_UNIX replacement ran
         ::_exit(kChildNoFallback);
     // The refusal socket is not inheritable (S8): dup3(O_CLOEXEC), not dup2.
-    if ((::fcntl(a.sock, F_GETFD) & FD_CLOEXEC) == 0)
+    if (!is_cloexec(a.sock))
         ::_exit(kChildCloexec);
     const sockaddr_in to = loopback(a.port);
     if (::connect(a.sock, reinterpret_cast<const sockaddr*>(&to), sizeof to) == 0)
@@ -471,16 +477,21 @@ TEST_CASE("close guard J.3: before our FIN every queued byte is payload (no FIN 
 
 TEST_CASE("close guard J.3: in FIN_WAIT1 only the FIN is subtracted", "[outbound_close_guard]") {
     // Payload the peer never acknowledges (window shut, past its delayed ACK), then our FIN. One
-    // settled reading is checked against itself, so no earlier sample can be moved by a late ACK.
+    // settled reading is checked against itself, and against the durable queue sampled before the
+    // FIN (window shut, so `q` cannot move): SIOCOUTQ counts our FIN as one unit, the kernel fact
+    // the guard's -1 rests on. If it did not, the guard would under-count by one byte.
     Conn p(2048);
-    REQUIRE(fill_durable(p.c) > 0);
+    const long q = fill_durable(p.c);
+    REQUIRE(q > 0);
     ::shutdown(p.c, SHUT_WR);
     const UnackedReading u = read_unacked_payload(p.c);
-    INFO("state " << u.state << " outq " << u.outq << " unacked " << u.value);
+    INFO("queued " << q << " state " << u.state << " outq " << u.outq << " unacked " << u.value);
     CHECK(u.settled);
     CHECK(u.state == TCP_FIN_WAIT1);
     CHECK(u.outq > 1);            // payload is still queued behind the FIN
+    CHECK(u.outq == q + 1);       // the FIN is exactly one unit of SIOCOUTQ
     CHECK(u.value == u.outq - 1); // exactly the FIN is subtracted
+    CHECK(u.value == q);          // and what is left is the payload
 }
 
 TEST_CASE("close guard J.3: FIN acknowledged and nothing queued reads 0",
@@ -1263,12 +1274,12 @@ TEST_CASE("close guard S8: the guard's dup is close-on-exec after every adopt",
     Conn b;
     ReleaseRecord r;
     CloseGuard g(r);
-    CHECK((::fcntl(g.fd(), F_GETFD) & FD_CLOEXEC) != 0); // the reservation
+    CHECK(is_cloexec(g.fd())); // the reservation
     REQUIRE(g.adopt(a.c));
-    CHECK((::fcntl(g.fd(), F_GETFD) & FD_CLOEXEC) != 0);
+    CHECK(is_cloexec(g.fd()));
     a.close_client();
     REQUIRE(g.adopt(b.c));
-    CHECK((::fcntl(g.fd(), F_GETFD) & FD_CLOEXEC) != 0);
+    CHECK(is_cloexec(g.fd()));
     b.close_client();
 }
 
