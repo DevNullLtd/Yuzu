@@ -1,25 +1,32 @@
 #pragma once
 
 /// @file outbound_send_outcome.hpp
-/// What one outbound send (PR 0.2 transport, `outbound_transport.hpp`) tells its caller about the
-/// request's effect at the destination: the four-valued `SendOutcome` and the closed set of
-/// `OutcomeReason`s, each of which implies exactly one outcome (`outcome_of`).
+/// What one outbound send (made by the outbound transport, which arrives in the next PR) tells its
+/// caller about the request's effect at the destination: the four-valued `SendOutcome` and the
+/// closed set of `OutcomeReason`s, each of which implies exactly one outcome (`outcome_of`).
 ///
-///  - `NotSent`: no byte of the request can have reached the peer. Only reasons set before any
-///    client exists, plus `PreWriteError` (an allow-listed connect-class error while the header
-///    writer never fired, spike-plan §0 C5) and `DeadlineDuringConnect` (that same state at the end
-///    of the address loop, with the watchdog's cut). A caller may retry a `NotSent` freely.
+///  - `NotSent`: no byte of the request can have reached the peer. Reasons set before any client
+///    exists, `LocalResourceUnavailable` (set outside classify: a guard that is not ready before
+///    any client exists, or a failed adopt, which happens inside the client's connect loop after
+///    the socket exists but is refused, so no byte leaves), `PreWriteError` (an allow-listed
+///    connect-class error while the header writer never fired, spike-plan §0 C5) and
+///    `DeadlineDuringConnect` (that same state at the end of the address loop, with the
+///    watchdog's cut). A caller may retry a `NotSent` freely.
 ///  - `Ambiguous`: request bytes may have left; the effect is unknown.
 ///  - `EffectAssumed`: a 2xx status line was read after the whole request body was written, but the
 ///    response did not complete (§0 C6 / Q1), or its body was not identity-encoded.
-///  - `Definite`: a complete response (status, headers, identity body within the cap) was received.
+///  - `Definite`: a complete response was received: a final status (200 or above; a 1xx is never
+///    final), the headers, and a body within the cap that was read whole. A 2xx must also have an
+///    identity body (else `EffectAssumed`); a non-2xx with an encoded body is still `Definite`,
+///    its bytes dropped.
 ///
 /// The reason goes to logs; only the outcome is a metric label (`kSendOutcomeLabels`, the seed of
 /// `yuzu_server_outbound_send_outcomes_total{outcome}`).
 ///
-/// No httplib here: `outbound_transport.hpp` includes this header for its result types. The facts
-/// and `classify` that pick a reason after an httplib send are in `outbound_send_classify.hpp`,
-/// which only the transport's .cpp and its unit test include.
+/// No httplib here: the transport's header (next PR) will include this one for its result types.
+/// The facts and `classify` that pick a reason after an httplib send are in
+/// `outbound_send_classify.hpp`, which only the transport's .cpp (next PR) and the unit test are to
+/// include.
 ///
 /// Pure: no I/O.
 
@@ -46,7 +53,7 @@ enum class OutcomeReason : std::uint8_t {
     DestinationUnresolved,    ///< the name did not resolve
     DestinationResolverBusy,  ///< the shared resolver pool had no slot
     DeadlineBeforeConnect,    ///< D reached before any client was constructed
-    LocalResourceUnavailable, ///< guard reserve, watchdog thread or adopt failed; no request byte
+    LocalResourceUnavailable, ///< guard not ready, watchdog thread or adopt failed; no request byte
     PreWriteError,            ///< allow-listed error AND the header writer never fired (C5)
     DeadlineDuringConnect,    ///< the loop ended on a PreWriteError attempt the watchdog cut
     // Ambiguous
@@ -162,10 +169,11 @@ inline constexpr std::size_t kOutcomeReasonCount = static_cast<std::size_t>(Outc
     return "unknown";
 }
 
-/// Reasons the transport sets itself, never `classify` (spec d2.1 A-NN11): the pre-client reasons,
-/// `ExceptionDuringSend` (no facts exist after a throw) and `DeadlineDuringConnect` (a relabel of
-/// the last attempt's `PreWriteError` when the loop ends, A-NN1). `classify` returns every other
-/// reason, `PreWriteError` included; the unit test's exhaustive walk checks both halves.
+/// Reasons the transport (next PR) will set itself, never `classify` (spec d2.1 A-NN11): the
+/// pre-client reasons, `ExceptionDuringSend` (no facts exist after a throw) and
+/// `DeadlineDuringConnect` (a relabel of the last attempt's `PreWriteError` when the loop ends,
+/// A-NN1). `classify` returns every other reason, `PreWriteError` included; the unit test's
+/// exhaustive walk checks both halves.
 [[nodiscard]] constexpr bool set_outside_classify(OutcomeReason r) noexcept {
     using R = OutcomeReason;
     switch (r) {

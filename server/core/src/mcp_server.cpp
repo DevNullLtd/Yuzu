@@ -64,7 +64,7 @@
 #include "crypto_library_model.hpp" // crypto_library::dump_safe (list_issued_certs)
 #include "crypto_widget_catalogue.hpp" // the /crypto widget, layout and Yuzu-issued twins (shared model)
 #include "software_inventory_store.hpp"  // query_installed_software (typed daily-sync store)
-#include "software_licensing_store.hpp"  // query_software_licenses (ADR-0024 discovery store)
+#include "software_licensing_store.hpp"  // query_software_licenses (ADR-3018 discovery store)
 #include "software_curation_api.hpp"    // SAM-29: the five curation twins' shared body
 #include "software_curation_routes.hpp"  // SAM-29: curation_keys::kMaxKeyBytes (the reject key bound)
 #include "software_lifecycle_api.hpp"    // SAM-29: the three lifecycle-rule twins' shared body
@@ -808,7 +808,7 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{"devices":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"hostname":{"type":"string"},"os":{"type":"string"},"arch":{"type":"string"},"agent_version":{"type":"string"},"online":{"type":"boolean"}},"required":["agent_id","hostname","os","arch","agent_version","online"]}}},"required":["devices"]})j"},
 
     {"list_echo_capture_sources_devices",
-     "List the operator-scoped device picker for the Echo capture-sources (ADR-0015 "
+     "List the operator-scoped device picker for the Echo capture-sources (ADR-3016 "
      "enable/disable) frame. Same row shape as list_echo_process_tree_devices — "
      "`online` is always true today, same reason. Requires Infrastructure:Read. "
      "Read-only twin of GET /fragments/echo/capture-sources's device picker / "
@@ -4480,7 +4480,7 @@ static const ToolDef kTools[] = {
      // typed generically for the same reason as discover_instructions above.
      R"j({"type":"object","properties":{"version":{"type":"integer"},"description":{"type":"string"},"limitation":{"type":"string"},"actions_enriched_with_schema":{"type":"integer"},"plugins":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"version":{"type":"string"},"description":{"type":"string"},"docs":{"type":["object","null"],"description":"Build-embedded documentation summary {summary, kind, platforms, readme, resource} when the plugin has adopted the README standard; null when it has not. kind says whether the plugin is a read-only collector or mutates state and whether it runs on a gather schedule. resource is the per-plugin yuzu://plugin-docs/<name> resource template; the whole catalog is the yuzu://plugin-docs resource.","properties":{"summary":{"type":"string"},"kind":{"type":"object","properties":{"collector":{"type":"boolean"},"mutating":{"type":"boolean"},"gathered":{"type":"boolean"}},"required":["collector","mutating","gathered"]},"platforms":{"type":"object","properties":{"windows":{"type":"string","enum":["supported","constrained","planned","unsupported","undeclared"]},"macos":{"type":"string","enum":["supported","constrained","planned","unsupported","undeclared"]},"linux":{"type":"string","enum":["supported","constrained","planned","unsupported","undeclared"]}},"required":["windows","macos","linux"]},"readme":{"type":"string"},"resource":{"type":"string"}},"required":["summary","kind","platforms","readme","resource"]},"actions":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"parameter_schema":{"type":"object","description":"Present only when the action has a matching published InstructionDefinition"}},"required":["name","description"]}}},"required":["name","version","description","docs","actions"]}},"commands":{"type":"array","items":{"type":"string"}}},"required":["version","description","limitation","actions_enriched_with_schema","plugins","commands"]})j"},
     {"query_software_licenses",
-     "Query a single agent's discovered software licences (ADR-0024 discovery plane) — the "
+     "Query a single agent's discovered software licences (ADR-3018 discovery plane) — the "
      "MCP twin of GET /api/v1/sle/agents/{id}. Returns each detected licence's product, "
      "vendor, version, type, effective state, expiry, channel, key_hint, detector, and "
      "confidence. MACHINE-SCOPE FACTS ONLY: the per-user user_ref personal data (Decision "
@@ -15732,7 +15732,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 return;
             }
 
-            // ── query_software_licenses (ADR-0024 discovery plane) ─────────
+            // ── query_software_licenses (ADR-3018 discovery plane) ─────────
             // The MCP twin of GET /api/v1/sle/agents/{id}: one agent's discovered-
             // licence FACTS. Machine-scope only — user_scope/user_ref (Decision 11
             // personal data) are DELIBERATELY omitted; that PII is served only by the

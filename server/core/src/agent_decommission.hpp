@@ -1,7 +1,7 @@
 #pragma once
 
 /// @file agent_decommission.hpp
-/// The agent-decommission cascade (ADR-0024 Decision 11 / roadmap D-3): a single
+/// The agent-decommission cascade (ADR-3018 Decision 11 / roadmap D-3): a single
 /// entry point that fans `delete_agent(agent_id)` across EVERY per-agent store,
 /// so that an operator decommission CAN durably erase a machine's stored rows (see
 /// "WHAT `Deleted` MEANS IS PER STORE" below for what that means per store).
@@ -9,7 +9,7 @@
 /// exist on each store but had ZERO production callers before this seam (they
 /// were invoked only from unit tests). The PRODUCTION TRIGGER is now LIVE:
 /// `DELETE /api/v1/sle/agents/{id}` — see `sle_routes.cpp`. It is gated on ONE
-/// SCOPED securable, `Decommission:Delete` (ADR-0024 Decision 9, amended Wave 7
+/// SCOPED securable, `Decommission:Delete` (ADR-3018 Decision 9, amended Wave 7
 /// PR7.2), that authorizes for the cascade's WHOLE blast radius rather than the
 /// per-store securables each store's READ routes gate on, plus audit-before-erase
 /// fail-closed. It calls `ServerImpl::decommission_agent`, which builds this
@@ -36,7 +36,7 @@
 /// two failing-census counts and the two failing-membership counts: nine numeric sites in six
 /// tests, plus `_MIN_FIELDS` in `tests/test_decommission_wiring_lexical.py`), (d) add
 /// the store to the blast-radius lists in `sle_routes.hpp`/`.cpp`, `rest_api_v1.cpp`'s delete
-/// block, ADR-0024 Decisions 9/11, and `rest-api.md`, (e) hand the live pointer over in
+/// block, ADR-3018 Decisions 9/11, and `rest-api.md`, (e) hand the live pointer over in
 /// `ServerImpl::decommission_agent` (`server.cpp`). The drift guard in
 /// `test_agent_decommission.cpp` fails until (c) is done, so the store list and the documented
 /// radius cannot silently diverge; `tests/test_decommission_wiring_lexical.py` fails until (e) is
@@ -53,7 +53,7 @@
 /// result the caller can audit (which stores were deleted / skipped / failed).
 /// A store that returns false (a delete that is not confirmed committed) is
 /// recorded `Failed`, never `Deleted`, so a `DecommissionResult` can never claim
-/// erasure that a silently-rolled-back DELETE did not achieve (the ADR-0024
+/// erasure that a silently-rolled-back DELETE did not achieve (the ADR-3018  // cutover-ok: a database transaction rollback, not a build
 /// Decision 11 Art.17 evidence must be truthful). `Failed` is "not confirmed",
 /// not "nothing happened": the cascade is idempotent, so re-issuing it is the
 /// retry.

@@ -1,4 +1,4 @@
-// AgentDecommission cascade tests (ADR-0024 Decision 11 / roadmap D-3): the
+// AgentDecommission cascade tests (ADR-3018 Decision 11 / roadmap D-3): the
 // single decommission entry point that fans `delete_agent(agent_id)` across
 // EVERY per-agent store, so an operator decommission durably erases a machine's
 // stored rows (see agent_decommission.hpp for what Deleted means per store), the
@@ -1261,8 +1261,8 @@ TEST_CASE("AgentDecommission reports a closed presence store as Failed", "[decom
 // ─────────────────────────── DRIFT GUARD (the root cause) ───────────────────────
 //
 // The erasure route's authorization gate is now the single, fixed securable
-// `Decommission:Delete` (ADR-0024 Decision 9, amended Wave 7 PR7.2) — it no longer
-// changes as stores are added, which is the whole point of the promotion. But the
+// `Decommission:Delete` (ADR-3018 Decision 9, amended Wave 7 PR7.2) — it does not
+// change as stores are added, which is the whole point of the promotion. But the
 // securable being fixed does NOT mean the blast radius is: adding a
 // store still widens what ONE Decommission:Delete grant destroys, so this test
 // ties the store list to the documented radius instead of to a conjunction.
@@ -1270,13 +1270,13 @@ TEST_CASE("AgentDecommission reports a closed presence store as Failed", "[decom
 // This test is the tie. It fails the moment a store joins AgentDecommissionStores,
 // forcing whoever adds it to answer: is the new store's governing securable's READ
 // listed in the blast-radius docs (sle_routes.hpp/.cpp, rest_api_v1.cpp's delete
-// block, ADR-0024 Decisions 9/11, rest-api.md)?
+// block, ADR-3018 Decisions 9/11, rest-api.md)?
 //
 // If you are here because this test failed:
 //   1. Update kCascadeStoreCount below.
 //   2. Add the store to the blast-radius lists in sle_routes.hpp/.cpp,
 //      agent_decommission.hpp, the OpenAPI `delete` block in rest_api_v1.cpp, and
-//      ADR-0024 Decisions 9/11 — naming the securable that governs its READ.
+//      ADR-3018 Decisions 9/11 — naming the securable that governs its READ.
 //   3. The gate itself (`Decommission:Delete`) does NOT change — that is the
 //      reversal this promotion delivered.
 TEST_CASE("decommission cascade: store list is pinned to the DELETE route's documented radius",
