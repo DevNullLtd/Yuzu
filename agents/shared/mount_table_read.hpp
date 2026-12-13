@@ -1,7 +1,12 @@
 /**
  * mount_table_read.hpp -- the bounded reading of a mount table: the chunk and line loop that streams a
- * /proc/<pid>/mountinfo-format table, and the two stream readers over it. One reading of the table for the file
- * search, the component inventory, the certificates walk and the plugins that judge a path against it.
+ * /proc/<pid>/mountinfo-format table, the stream readers over it, and the one read of the host's table per OS
+ * (read_mount_table, read_strict_network_mounts). One reading of the table for the file search, the component
+ * inventory, the certificates walk and the plugins that judge a path against it.
+ *
+ * Linux reads /proc/<pid>/mountinfo hop by hop from "/", streamed, never held whole. macOS reads
+ * getmntinfo_r_np(MNT_NOWAIT), the kernel's cache. Every parsed mount goes to a rule before anything is dropped:
+ * keep_mounts for a table, StrictNetworkMounts for the path guard's strict reading.
  *
  * Read-only, no process, no network. Header-only (agents/shared is header-only by rule): every function is inline.
  * The whole body is compiled out on Windows, which has no mount table.
@@ -11,6 +16,11 @@
 #if !defined(_WIN32)
 
 #include <network_fstype.hpp>
+#if defined(__linux__)
+#include <posix_secure_read.hpp>
+#elif defined(__APPLE__)
+#include <macos_network_mounts.hpp>
+#endif
 
 #include <cerrno>
 #include <cstddef>
@@ -23,6 +33,7 @@
 #include <vector>
 
 #include <sys/types.h>
+#include <unistd.h>
 
 namespace yuzu::shared::fs_walk {
 
@@ -150,6 +161,90 @@ read_mount_entries_stream(const ReadChunk& read_chunk, const MountKeep& keep,
         return std::nullopt;
     return std::move(kept.table);
 }
+
+/// The mount points of the strict network mounts (shared::StrictNetworkMounts) in a /proc/<pid>/mountinfo-format
+/// table streamed through `read_chunk`: every batch of complete lines goes to the rule, and the answer is asked for
+/// once, after the whole table, so an overlay listed before its backing mount is decided against it. The same reading
+/// as network_mount_points(text, /*strict=*/true), whatever the chunking. nullopt in the same cases as
+/// read_mountinfo_stream (a failed read, a table over `max_total`, a line over 1 MiB), never the part read so far.
+[[nodiscard]] inline std::optional<std::vector<std::string>>
+read_strict_network_mounts_stream(const ReadChunk& read_chunk, std::size_t max_total = kMaxMountTable) {
+    shared::StrictNetworkMounts rule;
+    const bool ok = posix_detail::stream_mount_lines(read_chunk, max_total, [&rule](std::string_view lines) {
+        rule.add_text(lines);
+        return true;
+    });
+    if (!ok)
+        return std::nullopt;
+    return rule.finish();
+}
+
+#if defined(__linux__)
+
+namespace posix_detail {
+
+/// /proc/<pid>/mountinfo reached hop by hop from "/" with no link followed (/proc/self is itself a link), and
+/// `use(read_chunk)` over the open file. nullopt when it cannot be opened. `use` answers an optional, which is what this
+/// returns.
+template <typename Use>
+[[nodiscard]] inline auto with_mountinfo(Use&& use) -> decltype(use(std::declval<const ReadChunk&>())) {
+    const shared::DirOpen top = shared::open_dir_no_follow("/");
+    if (!top.opened())
+        return std::nullopt;
+    const shared::DirOpen proc = shared::open_dir_no_follow_at(top.dir.fd(), "proc");
+    if (!proc.opened())
+        return std::nullopt;
+    const std::string pid = std::to_string(::getpid());
+    const shared::DirOpen mine = shared::open_dir_no_follow_at(proc.dir.fd(), pid.c_str());
+    if (!mine.opened())
+        return std::nullopt;
+    const shared::FileOpen table = shared::open_file_no_follow_at(mine.dir.fd(), "mountinfo");
+    if (!table.opened())
+        return std::nullopt;
+    return use(ReadChunk{[fd = table.file.fd()](char* buf, std::size_t len) { return ::read(fd, buf, len); }});
+}
+
+} // namespace posix_detail
+
+/// The host's mount table, streamed through `keep` (an empty `keep` accepts all). nullopt when it cannot be had in
+/// full: see read_mount_entries_stream.
+[[nodiscard]] inline std::optional<shared::MountTable> read_mount_table(const MountKeep& keep,
+                                                                       std::size_t max_kept = kMaxKeptMounts) {
+    return posix_detail::with_mountinfo(
+        [&](const ReadChunk& chunk) { return read_mount_entries_stream(chunk, keep, kMaxMountTable, max_kept); });
+}
+
+/// The host's strict network mounts (read_strict_network_mounts_stream over its mount table); nullopt when the table
+/// cannot be had in full, which a guard must treat as a refusal, never as "no network mounts".
+[[nodiscard]] inline std::optional<std::vector<std::string>>
+read_strict_network_mounts(std::size_t max_total = kMaxMountTable) {
+    return posix_detail::with_mountinfo(
+        [&](const ReadChunk& chunk) { return read_strict_network_mounts_stream(chunk, max_total); });
+}
+
+#elif defined(__APPLE__)
+
+/// The host's mount table: getmntinfo_r_np(MNT_NOWAIT), the kernel's cache, answered without a call into any server.
+/// The same keep rule as the Linux read; a table of zero entries is a failed read (the root mount is always listed),
+/// as is one with more kept mounts than `max_kept`.
+[[nodiscard]] inline std::optional<shared::MountTable> read_mount_table(const MountKeep& keep,
+                                                                       std::size_t max_kept = kMaxKeptMounts) {
+    return shared::with_macos_mount_table([&](const struct statfs* table, int n) -> std::optional<shared::MountTable> {
+        KeptMounts kept;
+        if (!keep_mounts(kept, shared::macos_mount_entries(table, n), keep, max_kept))
+            return std::nullopt;
+        return std::move(kept.table);
+    });
+}
+
+/// The host's strict network mounts: a mount is one when its filesystem type is a network one
+/// (shared::is_network_mount_fstype), with the Data-volume spelling of each (macos_network_mounts.hpp). The kernel's
+/// table is not a byte stream, so there is no byte bound to take.
+[[nodiscard]] inline std::optional<std::vector<std::string>> read_strict_network_mounts(std::size_t = kMaxMountTable) {
+    return shared::read_macos_network_mounts();
+}
+
+#endif
 
 } // namespace yuzu::shared::fs_walk
 

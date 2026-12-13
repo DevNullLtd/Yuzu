@@ -1,12 +1,17 @@
-// Pure tests for the keep-and-bound rule of a mount-table read (agents/shared/mount_table_read.hpp): parsed entries
-// in, kept entries out, no read and no OS call.
+// Tests for the bounded reading of a mount table (agents/shared/mount_table_read.hpp): the keep-and-bound rule (parsed
+// entries in, kept entries out, no read and no OS call), the strict stream reader over a scripted ReadChunk, and one
+// smoke case on the host's own table.
 #include <catch2/catch_test_macros.hpp>
 
 #include <mount_table_read.hpp>
 #include <network_fstype.hpp>
 
+#include <algorithm>
+#include <cerrno>
 #include <cstddef>
+#include <cstring>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -23,6 +28,45 @@ MountEntry mount(const std::string& point, const std::string& fstype = "ext4") {
     e.fstype = fstype;
     return e;
 }
+
+// A table served in reads of at most `slice` bytes, then end of table (err == 0) or a failed read with errno = err.
+[[nodiscard]] ReadChunk serve(std::string table, std::size_t slice, int err = 0) {
+    return [table = std::move(table), pos = std::size_t{0}, slice, err](char* buf, std::size_t len) mutable -> ssize_t {
+        if (pos >= table.size()) {
+            if (err == 0)
+                return 0;
+            errno = err;
+            return -1;
+        }
+        const std::size_t n = std::min({slice, len, table.size() - pos});
+        std::memcpy(buf, table.data() + pos, n);
+        pos += n;
+        return static_cast<ssize_t>(n);
+    };
+}
+
+// A table served one line per read, so no line shares a chunk with another, then end of table or a failed read.
+[[nodiscard]] ReadChunk one_line_per_call(std::string table, int err = 0) {
+    return [table = std::move(table), pos = std::size_t{0}, err](char* buf, std::size_t len) mutable -> ssize_t {
+        if (pos >= table.size()) {
+            if (err == 0)
+                return 0;
+            errno = err;
+            return -1;
+        }
+        const auto nl = table.find('\n', pos);
+        const std::size_t end = nl == std::string::npos ? table.size() : nl + 1;
+        const std::size_t n = std::min(len, end - pos);
+        std::memcpy(buf, table.data() + pos, n);
+        pos += n;
+        return static_cast<ssize_t>(n);
+    };
+}
+
+const std::string kOverlayOverNfs =
+    "35 22 0:30 / /var/lib/ctr rw - overlay overlay rw,lowerdir=/mnt/nfs/lower:/ro,upperdir=/var/up,workdir=/var/w\n";
+const std::string kNfs = "30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw\n";
+const std::string kLocal = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n";
 
 MountTable batch_of(std::size_t first, std::size_t count) {
     MountTable t;
@@ -100,6 +144,115 @@ TEST_CASE("keep_mounts: a kept entry holds no super-options, whether it is new o
     again.entries[0].super_options = "rw,lowerdir=/x";
     REQUIRE(keep_mounts(kept, std::move(again), {}, 4));
     CHECK(kept.table.entries[0].super_options.empty());
+}
+
+// ---- the strict stream reader ----
+
+TEST_CASE("read_strict_network_mounts_stream: an overlay listed in an earlier chunk than its NFS backing mount is reported",
+          "[mount_table_read][strict]") {
+    const std::vector<std::string> want{"/mnt/nfs", "/var/lib/ctr"};
+    // one line per read: the overlay is wholly delivered, and handed to the rule, before its backing mount is seen
+    CHECK(read_strict_network_mounts_stream(one_line_per_call(kLocal + kOverlayOverNfs + kNfs)) == want);
+    // and the other way round
+    CHECK(read_strict_network_mounts_stream(one_line_per_call(kLocal + kNfs + kOverlayOverNfs)) == want);
+    // with no backing mount in the table the overlay is a local one
+    const auto none = read_strict_network_mounts_stream(one_line_per_call(kLocal + kOverlayOverNfs));
+    REQUIRE(none.has_value());
+    CHECK(none->empty());
+}
+
+TEST_CASE("read_strict_network_mounts_stream: a failed read is nullopt, never the part read so far",
+          "[mount_table_read][strict]") {
+    // the overlay line was read, then the table failed: the mount it may sit over was not seen
+    CHECK_FALSE(read_strict_network_mounts_stream(one_line_per_call(kOverlayOverNfs, EIO)).has_value());
+    CHECK_FALSE(read_strict_network_mounts_stream(one_line_per_call(kNfs + kOverlayOverNfs, EIO)).has_value());
+    CHECK_FALSE(read_strict_network_mounts_stream(serve("", 4096, EIO)).has_value());
+    // the same tables read to their end are answered
+    CHECK(read_strict_network_mounts_stream(one_line_per_call(kOverlayOverNfs)).has_value());
+    // EINTR is retried
+    bool interrupted = false;
+    ReadChunk inner = serve(kNfs, 4096);
+    const ReadChunk eintr_once = [&](char* buf, std::size_t len) -> ssize_t {
+        if (!interrupted) {
+            interrupted = true;
+            errno = EINTR;
+            return -1;
+        }
+        return inner(buf, len);
+    };
+    CHECK(read_strict_network_mounts_stream(eintr_once) == std::vector<std::string>{"/mnt/nfs"});
+}
+
+TEST_CASE("read_strict_network_mounts_stream: the byte bound and the line bound are refusals", "[mount_table_read][strict]") {
+    const std::string table = kLocal + kNfs;
+    CHECK(read_strict_network_mounts_stream(serve(table, 7), table.size()).has_value());
+    CHECK_FALSE(read_strict_network_mounts_stream(serve(table, 7), table.size() - 1).has_value());
+    constexpr std::size_t kMiB = 1024 * 1024;
+    CHECK(read_strict_network_mounts_stream(serve(std::string(kMiB, 'x') + "\n" + kNfs, 64 * 1024)).has_value());
+    CHECK_FALSE(read_strict_network_mounts_stream(serve(std::string(kMiB + 1, 'x') + "\n" + kNfs, 64 * 1024)).has_value());
+    CHECK_FALSE(read_strict_network_mounts_stream(serve(kNfs + std::string(kMiB + 1, 'x'), 64 * 1024)).has_value());
+}
+
+TEST_CASE("read_strict_network_mounts_stream: the text function's answer on every mountinfo fixture, however it is read",
+          "[mount_table_read][strict]") {
+    const std::vector<std::string> fixtures{
+        // the real-shape table of the mount_entries tests
+        "22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw,errors=remount-ro\n"
+        "30 22 8:1 / /boot/efi rw,relatime shared:7 master:2 - vfat /dev/sda1 rw,fmask=0077\n"
+        "31 22 0:25 / /proc rw,nosuid,nodev,noexec,relatime shared:13 - proc proc rw\n"
+        "40 22 0:40 / /mnt/my\\040share rw,relatime shared:20 - nfs4 srv:/export/my\\040share rw,vers=4.2\n"
+        "41 22 0:41 / /var/lib/docker/overlay2/x/merged rw,relatime - overlay overlay rw,lowerdir=/a\n"
+        "42 22 8:2 /sub /bind rw,relatime shared:1 - ext4 /dev/sda2 rw\n"
+        "43 22 0:44 /@home /home rw,relatime shared:30 - btrfs /dev/nvme0n1p3 rw,subvol=/@home\n",
+        // the certificates protocols leg's strict table
+        "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+        "36 22 0:30 / /mnt/nfs rw,relatime shared:1 - nfs4 server:/export rw,vers=4.2\n"
+        "40 22 0:35 / /mnt/fuse rw - fuse.unknownfs unknown rw\n"
+        "41 22 0:36 / /var/lib/overlay rw - overlay overlay rw,lowerdir=/mnt/nfs/lower,upperdir=/var/u,workdir=/var/w\n",
+        // the strict rule's own table: every kind of FUSE client and three overlays
+        "30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw\n"
+        "31 22 0:26 / /mnt/gcs rw - fuse.gcsfuse bucket rw\n"
+        "32 22 0:27 / /mnt/unknown rw - fuse.chaosfs chaos rw\n"
+        "33 22 0:28 / /mnt/plain rw - fuse plain rw\n"
+        "34 22 0:29 / /run/portal rw - fuse.portal portal rw\n" + kOverlayOverNfs +
+            "36 22 0:31 / /var/lib/ok rw - overlay overlay rw,lowerdir=/usr/share/lower,upperdir=/var/up2,workdir=/var/w2\n"
+            "37 22 0:32 / /srv/uponfs rw - overlay overlay rw,lowerdir=/ro,upperdir=/mnt/nfs/up,workdir=/mnt/nfs/w\n",
+        // the path guard's own table
+        "30 1 0:27 / / rw - ext4 /dev/sda1 rw\n41 30 0:38 / /mnt/share rw - nfs4 srv:/export rw\n",
+        // lines the line parser refuses and lines only the lenient reading names, an unterminated last line, blanks
+        "40 22 8:x / /mnt/nfs rw - nfs4 srv:/e rw\n\nno separator here\n41 22 0:9 / rw - ext4 /dev/sda1 rw\n"
+        "50 22 0:50 / /mnt/last rw - nfs4 srv:/e rw",
+        kOverlayOverNfs + kNfs,
+        "",
+        "\n\n",
+    };
+    for (const auto& text : fixtures) {
+        INFO(text);
+        const auto want = network_mount_points(text, /*strict=*/true);
+        CHECK(read_strict_network_mounts_stream(serve(text, 4096)) == want);
+        CHECK(read_strict_network_mounts_stream(serve(text, 1)) == want);
+        CHECK(read_strict_network_mounts_stream(serve(text, 7)) == want);
+        CHECK(read_strict_network_mounts_stream(one_line_per_call(text)) == want);
+    }
+}
+
+// ---- the host's own table ----
+
+TEST_CASE("read_mount_table and read_strict_network_mounts: the host's table lists its root mount", "[mount_table_read][host]") {
+    const auto all = read_mount_table({});
+    REQUIRE(all.has_value());
+    CHECK(std::any_of(all->entries.begin(), all->entries.end(), [](const MountEntry& e) { return e.mount_point == "/"; }));
+    for (const auto& e : all->entries)
+        CHECK(e.super_options.empty());
+
+    const auto none = read_mount_table([](const MountEntry&) { return false; });
+    REQUIRE(none.has_value());
+    CHECK(none->entries.empty());
+
+    // a bound of zero kept mounts refuses a table that has a root mount
+    CHECK_FALSE(read_mount_table({}, 0).has_value());
+
+    CHECK(read_strict_network_mounts().has_value());
 }
 
 #endif // !defined(_WIN32)
