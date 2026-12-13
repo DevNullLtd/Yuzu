@@ -199,8 +199,10 @@ std::optional<HandleHashFacts> facts_of(HANDLE h, std::uint32_t& os_error) {
 }
 
 /// The OS calls of one hash, over the handles `os` owns. The caller hands `os` over and keeps no
-/// reference to it.
-std::unique_ptr<HandleHashOps> os_ops(std::shared_ptr<OsFile> os) {
+/// reference to it. The parameter is emptied first: a by-value parameter can outlive the call on some ABIs,
+/// and a fifth owner of the handles would close them on the calling thread, after the worker is done.
+std::unique_ptr<HandleHashOps> os_ops(std::shared_ptr<OsFile> os_in) {
+    const std::shared_ptr<OsFile> os = std::move(os_in);
     auto ops = std::make_unique<HandleHashOps>();
     ops->held_facts = [os](std::uint32_t& os_error) { return facts_of(os->held.get(), os_error); };
     ops->reopen = [os]() -> std::uint32_t {
