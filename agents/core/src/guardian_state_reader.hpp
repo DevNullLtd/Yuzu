@@ -53,6 +53,17 @@
 
 namespace yuzu::agent {
 
+/// While one is alive on a thread, GuardianStateReader reads Registry and Service state on
+/// that thread with no deadline, instead of on an executor worker. For a fixer thread,
+/// whose stall holds up its own key only.
+class ScopedInlineReads {
+public:
+    ScopedInlineReads() noexcept;
+    ~ScopedInlineReads();
+    ScopedInlineReads(const ScopedInlineReads&) = delete;
+    ScopedInlineReads& operator=(const ScopedInlineReads&) = delete;
+};
+
 /// The registry read the state reader makes, on the calling thread with no deadline.
 /// For a caller that is already a bounded worker (the Windows fix actions).
 [[nodiscard]] RegistryRead read_registry_unbounded(const RegistrySparkParams& p,

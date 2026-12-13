@@ -471,6 +471,9 @@ public:
     /// never consulted by any eval/dispatch/commit decision.
     void evaluate_key(const std::string& key, EvalReason reason,
                        std::optional<EvalTrigger> trigger = std::nullopt);
+    /// evaluate_key with `dispatched` true: the calling thread is a fixer thread.
+    void evaluate_key_on(const std::string& key, EvalReason reason,
+                         std::optional<EvalTrigger> trigger, bool dispatched);
 
     /// #2818 poll backstop: scan every armed key and query the backend's
     /// subscription_health() for it, cheaply (no I/O). A Dead subscription is
@@ -1308,6 +1311,11 @@ public:
     /// and if the observer throws, the runtime sends the drift itself.
     using FixObserver = std::function<void(const std::vector<FixSignal>&)>;
     void set_fix_observer(FixObserver observer);
+    /// Given a Registry or Service event, the dispatcher may take its evaluation to run on
+    /// another thread (true); otherwise the event thread evaluates it. There the reads run
+    /// on that thread, without the reader's deadline. Pass {} to clear.
+    using FixDispatch = std::function<bool(const std::string&, std::function<void()>)>;
+    void set_fix_dispatcher(FixDispatch dispatcher);
     /// True while `generation` is the active generation of `rule_id`.
     [[nodiscard]] bool still_current(const std::string& rule_id, std::uint64_t generation) const;
 
@@ -1435,6 +1443,11 @@ private:
         SparkSpec spec;
         std::uint64_t subscription{0};
         std::mutex eval_mu;
+        /// Set once a dispatched evaluation has run for this key, and when the current one
+        /// started (steady ns, 0 = none). Its reads are unbounded, so other callers give
+        /// up on a stalled one instead of waiting on eval_mu.
+        std::atomic<bool> has_dispatched{false};
+        std::atomic<std::int64_t> dispatched_since_ns{0};
         /// rule_ids awaiting a first Known eval (registry_mu_-guarded). A demoted
         /// entry stays a MEMBER (see PendingState::demoted) - reads are per-KEY, so a
         /// demoted rule sharing this key with a fresh non-demoted sibling still gets
@@ -3013,6 +3026,8 @@ private:
     /// Called outside BOTH locks after any outbox_/lifecycle_log_ mutation.
     std::function<void()> outbox_enqueue_waker_;
     FixObserver fix_observer_; ///< registry_mu_-guarded, like the wakers above
+    FixDispatch fix_dispatch_; ///< registry_mu_-guarded
+    bool dispatch_event(const std::string& key, const std::optional<EvalTrigger>& trigger);
     std::atomic<bool> fail_next_fix_signal_for_test_{false};
     std::function<std::string()> agent_id_fn_;    ///< registry_mu_-guarded; wired by GuardianEngine::wire_spark_engine (#2237)
     /// #4045: baseline-on-arm captures awaiting the engine-owned persister, keyed by rule_id

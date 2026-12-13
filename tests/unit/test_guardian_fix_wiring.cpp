@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace yuzu::agent;
@@ -35,6 +36,8 @@ struct World {
     std::string value{"bad"};
     ReadResult<ServiceRunState> svc{read_known(ServiceRunState::Stopped)};
     std::atomic<int> writes{0};
+    std::atomic<bool> hold_read{false};
+    std::atomic<bool> read_held{false};
 };
 
 struct Reader : IStateReader {
@@ -44,6 +47,10 @@ struct Reader : IStateReader {
         return read_known(FileSnapshot{.exists = true});
     }
     RegistryRead read_registry(const RegistrySparkParams&, const RegistryReadPlan& plan) override {
+        for (int i = 0; w->hold_read.load() && i < 20000; ++i) { // bounded: fail, not hang
+            w->read_held.store(true);
+            std::this_thread::sleep_for(1ms);
+        }
         std::lock_guard<std::mutex> lk{w->mu};
         RegistryRead out;
         for (const auto& name : plan.value_names)
@@ -148,6 +155,71 @@ TEST_CASE("fix wiring: a drift is fixed and reported once, as a result", "[guard
     j.settle();
     CHECK(drain_all(*j.rt).empty());
     CHECK(j.world->writes.load() == 1);
+}
+
+namespace {
+SparkEvent fired(const std::string& key) {
+    SparkEvent ev;
+    ev.key = key;
+    ev.type = SparkType::Registry;
+    ev.at = std::chrono::system_clock::now();
+    return ev;
+}
+} // namespace
+
+TEST_CASE("fix wiring: an event for an enforce rule is evaluated and fixed on the key's thread",
+          "[guardian][fix]") {
+    Joined j;
+    auto taken = std::make_shared<std::atomic<int>>(0);
+    j.rt->set_fix_dispatcher([taken, d = j.co.dispatcher()](const std::string& key,
+                                                            std::function<void()> job) {
+        const bool ok = d(key, std::move(job));
+        *taken += ok ? 1 : 0;
+        return ok;
+    });
+    j.co.set_enabled(false);
+    j.rt->evaluate_key(j.key, EvalReason::Initial); // the key gets its thread
+    j.settle();
+    drain_all(*j.rt);
+    j.co.set_enabled(true);
+    {
+        std::lock_guard<std::mutex> lk{j.world->mu};
+        j.world->value = "worse";
+    }
+    const auto handler = GuardianSparkRuntime::make_handler(j.rt);
+    handler(fired(j.key));
+    CHECK(taken->load() == 1);
+    std::vector<OutboxEntry> sent;
+    REQUIRE(yuzu::test::spin_until([&] {
+        for (auto& e : drain_all(*j.rt))
+            sent.push_back(std::move(e));
+        return !sent.empty();
+    }));
+    j.settle();
+    CHECK(j.world->writes.load() == 1);
+    REQUIRE(sent.size() == 1);
+    CHECK(sent[0].drift.remediation_success);
+    CHECK(sent[0].drift.detected_value == "worse");
+    j.rt->set_fix_dispatcher({});
+}
+
+TEST_CASE("fix wiring: a stuck dispatched read does not block another evaluation of the key",
+          "[guardian][fix]") {
+    Joined j;
+    j.rt->set_fix_dispatcher(j.co.dispatcher());
+    j.rt->evaluate_key(j.key, EvalReason::Initial);
+    j.settle();
+    j.world->hold_read.store(true);
+    GuardianSparkRuntime::make_handler(j.rt)(fired(j.key));
+    REQUIRE(yuzu::test::spin_until([&] { return j.world->read_held.load(); }));
+    const auto t0 = std::chrono::steady_clock::now();
+    j.rt->evaluate_key(j.key, EvalReason::Convergence); // gives up once the read has stalled
+    const auto waited = std::chrono::steady_clock::now() - t0;
+    j.world->hold_read.store(false);
+    CHECK(waited >= 4s);
+    CHECK(waited < 20s);
+    j.settle();
+    j.rt->set_fix_dispatcher({});
 }
 
 TEST_CASE("fix wiring: with fixing disabled the drift is reported and nothing is written",

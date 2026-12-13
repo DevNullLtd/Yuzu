@@ -1,5 +1,7 @@
 #include "guardian_spark_runtime.hpp"
 
+#include "guardian_state_reader.hpp" // ScopedInlineReads
+
 #include "guardian_scope_guard.hpp" // GuardianRollback (terminate-safe rollback)
 #include "spark_key_rule_index.hpp"
 
@@ -4456,7 +4458,8 @@ void GuardianSparkRuntime::on_event(const SparkEvent& ev) {
         trigger.handler_mono_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                        handler_mono.time_since_epoch()).count();
         trigger.seq = ev.seq;
-        evaluate_key(ev.key, EvalReason::Event, trigger);
+        if (!dispatch_event(ev.key, trigger))
+            evaluate_key(ev.key, EvalReason::Event, trigger);
         return;
     }
     case SparkEventKind::Lost:
@@ -4471,8 +4474,39 @@ void GuardianSparkRuntime::on_event(const SparkEvent& ev) {
     }
 }
 
+bool GuardianSparkRuntime::dispatch_event(const std::string& key,
+                                          const std::optional<EvalTrigger>& trigger) {
+    try {
+        FixDispatch dispatch;
+        {
+            std::lock_guard<std::mutex> lk{registry_mu_};
+            const auto kit = keys_.find(key);
+            if (stopping_ || kit == keys_.end() || (kit->second->spec.type != SparkType::Registry &&
+                                                    kit->second->spec.type != SparkType::Service))
+                return false;
+            dispatch = fix_dispatch_;
+        }
+        return dispatch && dispatch(key, [self = shared_from_this(), key, trigger] {
+                   const ScopedInlineReads inline_reads;
+                   self->evaluate_key_on(key, EvalReason::Event, trigger, true);
+               });
+    } catch (...) {
+        return false;
+    }
+}
+
+void GuardianSparkRuntime::set_fix_dispatcher(FixDispatch dispatcher) {
+    std::lock_guard<std::mutex> lk{registry_mu_};
+    fix_dispatch_ = std::move(dispatcher);
+}
+
 void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reason,
                                         std::optional<EvalTrigger> trigger) {
+    evaluate_key_on(key, reason, std::move(trigger), false);
+}
+
+void GuardianSparkRuntime::evaluate_key_on(const std::string& key, EvalReason reason,
+                                           std::optional<EvalTrigger> trigger, bool dispatched) {
     std::shared_ptr<PerKey> pk;
     SparkSpec spec;
     {
@@ -4491,7 +4525,36 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
     // compliance). Per-key, so sibling keys run concurrently. unique_lock (not
     // lock_guard) so #4606 criterion-10's deferred log emission below can explicitly
     // release it before doing any I/O.
-    std::unique_lock<std::mutex> eval_lk{pk->eval_mu};
+    const auto steady_ns = [] {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    };
+    // Cleared after eval_lk is released (declared first, so destroyed last).
+    struct DispatchedMark {
+        std::atomic<std::int64_t>* since{nullptr};
+        ~DispatchedMark() {
+            if (since)
+                since->store(0);
+        }
+    } mark;
+    std::unique_lock<std::mutex> eval_lk{pk->eval_mu, std::defer_lock};
+    if (dispatched) {
+        pk->has_dispatched.store(true);
+        eval_lk.lock();
+        pk->dispatched_since_ns.store(steady_ns());
+        mark.since = &pk->dispatched_since_ns;
+    } else if (!pk->has_dispatched.load()) {
+        eval_lk.lock();
+    } else {
+        constexpr std::int64_t kStallNs = 5'000'000'000;
+        while (!eval_lk.try_lock()) {
+            const std::int64_t since = pk->dispatched_since_ns.load();
+            if (since != 0 && steady_ns() - since > kStallNs)
+                return; // that key's thread is stuck; the next sweep tries again
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
+    }
 
     const bool is_file = spec.type == SparkType::File;
     const bool is_reg = spec.type == SparkType::Registry;

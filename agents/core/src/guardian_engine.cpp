@@ -1370,6 +1370,7 @@ void GuardianEngine::stop() {
     // No more writes from here. The observer is cleared first, so no pass leaves a
     // drift for a coordinator that has stopped listening.
     if (fix_coordinator_) {
+        spark_runtime_->set_fix_dispatcher({});
         spark_runtime_->set_fix_observer({});
         fix_coordinator_->request_stop();
     }
@@ -4364,6 +4365,7 @@ void GuardianEngine::wire_spark_engine(SparkEngine* engine, bool spark_disabled_
                     std::move(actions), std::make_shared<RuntimeFixPort>(spark_runtime_));
                 fix_coordinator_->set_enabled(!spark_fix_disabled_);
                 spark_runtime_->set_fix_observer(fix_coordinator_->observer());
+                spark_runtime_->set_fix_dispatcher(fix_coordinator_->dispatcher());
                 if (!spark_fix_disabled_)
                     spdlog::info("Guardian: spark fixing enabled");
                 else
@@ -4399,6 +4401,7 @@ void GuardianEngine::rollback_spark_wiring_locked(SparkEngine* engine, bool regi
     if (lifecycle_journal_)
         lifecycle_journal_->request_stop();
     if (fix_coordinator_) {
+        spark_runtime_->set_fix_dispatcher({});
         spark_runtime_->set_fix_observer({});
         fix_coordinator_.reset();
     }

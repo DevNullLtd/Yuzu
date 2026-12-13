@@ -4,16 +4,19 @@
  * guardian_fix_coordinator.hpp - decides WHEN to fix a drifted enforce rule.
  *
  * Input is FixSignal batches from GuardianSparkRuntime's evaluations (observer()).
- * Writes run through IFixActions on this object's own GuardianIoExecutor. Results
+ * Writes run through IFixActions on one parked thread per watched key. Results
  * and drift alerts go back through IFixPort. Nothing here reads or writes endpoint
  * state itself, and nothing arms or disarms a rule.
  *
- * THREADS. observer() only appends to an inbox. One owned policy thread holds all
- * per-rule state and makes every IFixPort::report call. A second owned thread makes
- * every IFixPort::request_recheck call, because a recheck performs a blocking read.
- * Executor workers run the pre-write checks and IFixActions::apply, then post the
- * outcome to the inbox. The inbox mutex is a leaf: no port or action call is made
- * with it held.
+ * THREADS. Each watched key has a detached fixer thread. dispatcher() hands it the
+ * key's event evaluation; the signals that evaluation raises are decided on that
+ * same thread and the write follows with no hand-off. Signals from any other thread
+ * go to an inbox read by one owned policy thread, which queues writes to the fixer.
+ * Per-rule state is guarded by a state mutex. The policy thread makes every
+ * IFixPort::report call. A second owned thread makes every IFixPort::request_recheck
+ * call, because a recheck performs a blocking read. No mutex here is held across a
+ * report, a recheck or an action call. A read or write that never returns holds its
+ * own key's thread only; after 5 s that key's events are no longer dispatched to it.
  *
  * WHEN IT ACTS. A Drifted signal is acted on when its reason is Event, when the
  * previous verdict for that generation was not Drifted, or when the coordinator
@@ -39,6 +42,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -53,8 +57,8 @@ public:
         /// Between starts of a service that is not installed. Nothing signals its
         /// installation, so the rule is re-read on a timer (the legacy guard's cadence).
         std::chrono::milliseconds absent_retry{30000};
-        int registry_quota{3};
-        int service_quota{3};
+        /// A key's fixer busy this long is not given that key's next event.
+        std::chrono::milliseconds fixer_stall{5000};
         std::size_t max_pending_records{256}; ///< refused records kept; oldest dropped beyond it
     };
     using Clock = std::function<std::chrono::steady_clock::time_point()>;
@@ -73,6 +77,11 @@ public:
     /// after destruction is safe and does nothing.
     [[nodiscard]] std::function<void(const std::vector<FixSignal>&)> observer();
 
+    /// For GuardianSparkRuntime::set_fix_dispatcher: run an event evaluation on the
+    /// key's fixer thread. False = not taken, the caller evaluates it itself. Same
+    /// lifetime safety as observer().
+    [[nodiscard]] std::function<bool(const std::string&, std::function<void()>)> dispatcher();
+
     /// The off switch. While false nothing is written; drifts are still reported.
     void set_enabled(bool enabled) noexcept;
 
@@ -82,7 +91,7 @@ public:
     /// waited for; a write already running is not.
     void stop() noexcept;
 
-    /// Executor workers still alive, for GuardianEngine::active_io_workers().
+    /// Fixer threads inside a read or write (every live one once stopping), for GuardianEngine::active_io_workers().
     [[nodiscard]] std::size_t active_workers() const;
     /// Records dropped because max_pending_records was exceeded.
     [[nodiscard]] std::uint64_t dropped_records() const noexcept;

@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace yuzu::agent;
@@ -28,10 +29,12 @@ struct Actions : IFixActions {
     bool hold{false};
     FixOutcome result{.attempted = true, .success = true, .action = "registry-write"};
     std::vector<std::string> wrote; ///< value_name of every apply
+    std::thread::id wrote_on;       ///< thread of the latest apply
 
     FixOutcome apply(const SparkSpec&, const RuleAssertion& a) noexcept override {
         std::unique_lock<std::mutex> lk{mu};
         wrote.push_back(a.value_name);
+        wrote_on = std::this_thread::get_id();
         cv.wait_for(lk, 30s, [this] { return !hold; });
         return result;
     }
@@ -485,4 +488,45 @@ TEST_CASE("fix coordinator: stop returns with a write hung, and drops what comes
     CHECK(rig.port->record_count() == 0);
     rig.co.reset();
     rig.feed({drift(rig, "c")}); // the observer outlives the coordinator
+}
+
+TEST_CASE("fix coordinator: a dispatched evaluation is fixed on the thread that ran it",
+          "[guardian][fix]") {
+    Rig rig;
+    const auto dispatch = rig.co->dispatcher();
+    CHECK_FALSE(dispatch("key", [] {})); // no rule seen for the key yet
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    rig.advance(6s); // past the write spacing
+    std::thread::id evaluated_on;
+    REQUIRE(dispatch("key", [&] {
+        evaluated_on = std::this_thread::get_id();
+        rig.feed({drift(rig, "a")});
+    }));
+    rig.expect(2, 2);
+    CHECK(evaluated_on != std::this_thread::get_id());
+    CHECK(rig.actions->wrote_on == evaluated_on);
+    rig.co->set_enabled(false);
+    CHECK_FALSE(dispatch("key", [] {}));
+}
+
+TEST_CASE("fix coordinator: a stalled fixer is not given more events and does not hold up stop",
+          "[guardian][fix]") {
+    Rig rig{GuardianFixCoordinator::Config{.fixer_stall = 20ms}};
+    const auto dispatch = rig.co->dispatcher();
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    auto release = std::make_shared<std::atomic<bool>>(false);
+    auto entered = std::make_shared<std::atomic<bool>>(false);
+    REQUIRE(dispatch("key", [release, entered] {
+        entered->store(true);
+        while (!release->load())
+            std::this_thread::sleep_for(1ms);
+    }));
+    REQUIRE(yuzu::test::spin_until([&] { return entered->load(); }));
+    REQUIRE(yuzu::test::spin_until([&] { return !dispatch("key", [] {}); }));
+    rig.co->stop();
+    CHECK(rig.co->active_workers() == 1);
+    release->store(true);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.co->active_workers() == 0; }));
 }
