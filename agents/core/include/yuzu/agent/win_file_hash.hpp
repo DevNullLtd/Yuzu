@@ -152,8 +152,9 @@ inline constexpr std::chrono::milliseconds kHandleHashDeadlineCeiling{30 * 60 * 
 
 /// SHA-256 of the file behind `file_handle` (a HANDLE the caller holds open and keeps open for the call;
 /// null or INVALID_HANDLE_VALUE is `unknown`), at most `max_bytes` of it, waiting at most `deadline`
-/// (clamped to kHandleHashDeadlineCeiling; a budget that is not positive is `TimedOut`). No default
-/// argument and no std::function: see ADR-3008 D5. Out-of-line (agent-core only).
+/// (clamped to kHandleHashDeadlineCeiling; a budget that is not positive is `TimedOut` at once, with no
+/// worker, unless a call in flight answers `Busy` or `Abandoned` first). No default argument and no
+/// std::function: see ADR-3008 D5. Out-of-line (agent-core only).
 [[nodiscard]] YUZU_EXPORT HandleHashResult hash_file_handle_bounded(
     void* file_handle, std::uint64_t max_bytes, std::chrono::milliseconds deadline,
     std::shared_ptr<const std::atomic<bool>> cancel, HashIoMode io_mode);

@@ -257,7 +257,8 @@ struct BackgroundIo { // no thread mode off Windows
 HandleHashResult run(SingleFlightSlot& slot, std::unique_ptr<HandleHashOps> ops, std::uint64_t max_bytes,
                      std::chrono::milliseconds deadline, std::shared_ptr<const std::atomic<bool>> cancel,
                      HashIoMode io_mode) {
-    deadline = (std::min)(deadline, kHandleHashDeadlineCeiling);
+    // Both ends: a huge budget would overflow the clock below, and so would the most negative one.
+    deadline = (std::clamp)(deadline, std::chrono::milliseconds::zero(), kHandleHashDeadlineCeiling);
     // Taken before the driver's own, so the worker's loop ends no later than the driver gives up.
     const auto stop_at = yuzu::shared::HashClock::now() + deadline;
     // The worker owns its copies of everything it touches: it can outlive this call. One call in flight:

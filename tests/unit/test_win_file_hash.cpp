@@ -417,6 +417,22 @@ TEST_CASE("a 1 ms budget is a bounded TimedOut, never an unbounded wait",
     REQUIRE(slot_recovered(slot));
 }
 
+TEST_CASE("a budget that is not positive is TimedOut at once: no op runs and the slot stays free",
+          "[win_file_hash][bounded_os_call][agent]") {
+    // The most negative budget would overflow the clock's own unit if it were added as given.
+    for (const auto budget : {0ms, -1ms, std::chrono::milliseconds::min()}) {
+        INFO(budget.count());
+        auto& slot = fresh_slot();
+        auto calls = std::make_shared<Calls>();
+        const auto r = hash_file_handle_for_test(slot, counted_ops(calls, regular_file(1)), 100, budget, nullptr);
+        CHECK(r.status == BoundedStatus::TimedOut);
+        CHECK(r.hex.empty());
+        CHECK(calls->held == 0);
+        CHECK(slot.try_acquire().result == SingleFlightSlot::Acquire::acquired);
+        slot.release();
+    }
+}
+
 TEST_CASE("a second call while one is in flight answers Busy at once and starts no worker",
           "[win_file_hash][bounded_os_call][agent]") {
     auto& slot = fresh_slot();
