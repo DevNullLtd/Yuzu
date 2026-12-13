@@ -195,18 +195,13 @@ MUTANTS = [
         ("                rc = ::dup3(library_socket, fd_, O_CLOEXEC);",
          "                rc = ::dup3(library_socket, fd_, 0);")]),
     ("refusal-inheritable", "R-c-0.2a S8", "run", [
-        ("            rc = ::dup3(u, library_socket, O_CLOEXEC);",
-         "            rc = ::dup3(u, library_socket, 0);")]),
+        ("        rc = ::dup3(refusal_socket, library_socket, O_CLOEXEC);",
+         "        rc = ::dup3(refusal_socket, library_socket, 0);")]),
     ("replaced-counted-early", "R-c-0.2a N4", "run", [
         ("        if (replacing)\n            close_guard_detail::set_linger_abort(fd_);\n",
          "        if (replacing) {\n            close_guard_detail::set_linger_abort(fd_);\n"
          "            ++record_.replaced_abortive;\n        }\n"),
         ("        if (replacing)\n            ++record_.replaced_abortive;\n", "")]),
-    ("fallback-no-shutdown", "R-c-0.2a S3", "run", [
-        ("        (void)::shutdown(library_socket, SHUT_RDWR);\n        return true;",
-         "        return true;")]),
-    ("fallback-not-recorded", "R-c-0.2a S3", "run", [
-        ("            record_.refused_by_shutdown = true;", "            (void)0;")]),
     # ---- review R-c-0.2a S5: decisions the spec names that had no mutant
     ("send-failed-unchecked", "R-c-0.2a S5 (J.2)", "run", [
         ("        if (!p.send_ok) {\n            d.reason = CleanReason::AbortSendFailed;\n"
@@ -232,6 +227,15 @@ MUTANTS = [
         ("        if (!adopted_) {\n            // A-G1: nothing was adopted (the library's socket never reached `adopt`), so no reading\n"
          "            // of ours describes the connection. A release reason like the others, never a CLEAN.\n"
          "            d.reason = CleanReason::AbortNotAdopted;\n            return latch(d);\n        }\n", "")]),
+    # A-G3: no shutdown fallback (the mutants fallback-no-shutdown and fallback-not-recorded went
+    # with it). The refusal socket is made in the constructor and a failure there is reported.
+    ("construction-failure-ignored", "A-G3", "run", [
+        ("            if (refusal_fd_ < 0) { // not ready: hold nothing (A-G3)\n                ::close(fd_);\n"
+         "                fd_ = -1;\n            }\n", "")]),
+    ("refusal-needs-new-fd", "A-G3", "run", [
+        ("    if (refusal_socket < 0)\n        return;\n",
+         "    refusal_socket = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0); // a new descriptor each time\n"
+         "    if (refusal_socket < 0)\n        return;\n")]),
     ("cut-no-adopt-check", "A-G2", "run", [
         ("        if (!adopted_ || fd_ < 0)\n            return false;\n        (void)::shutdown(fd_, SHUT_RDWR);",
          "        if (fd_ < 0)\n            return false;\n        (void)::shutdown(fd_, SHUT_RDWR);")]),
