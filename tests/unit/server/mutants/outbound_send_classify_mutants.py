@@ -7,9 +7,13 @@ and tests/unit/server/test_outbound_send_outcome.cpp beside it in the same relat
 is built standalone (Catch2Main, plain-HTTP httplib from the vcpkg tree) and run. The real files are
 only ever read: their SHA-256 is checked before and after the run, and the script fails if one moved.
 
-  * The unmodified copy (baseline) must pass every case.
-  * A mutant is KILLED (run) when the build succeeds and at least one case fails.
-  * The classify header carries static_asserts of its own (and the build of the test pins more). A
+  * The unmodified copy (baseline) must pass every case, and must run at least one. Its test-case
+    count is recorded; every mutant run must report the same count, or it is an ERROR. If the
+    baseline fails, no mutant is run.
+  * A mutant is KILLED (run) when the build succeeds, the run ends normally with the baseline's
+    case count, and at least one case fails. A timeout, a crash, unparsable output or a different
+    case count is an ERROR, never a kill (these mutants are loop-free, so none can hang or crash).
+  * The classify header carries static_asserts of its own. A
     mutant whose ONLY build errors are static_assert failures inside outbound_send_classify.hpp is
     KILLED (compile): the production header refuses it before any test runs. For each such mutant
     the suite then builds it a second time with the header's fixed-case static_asserts stripped, to
@@ -17,9 +21,12 @@ only ever read: their SHA-256 is checked before and after the run, and the scrip
     second build never changes the verdict; it tells you whether the test file leans on the header.
   * "expect" is what the author predicted ("run" or "compile"); a mutant killed the other way is
     still killed, and the note says so.
-  * Any other build failure, and a patch whose anchor text is not found exactly once, is an ERROR.
+  * Any other build failure (the g++ step times out after 900 s), and a patch whose anchor text is
+    not found exactly once, is an ERROR.
+  * Compilers run with LC_ALL=C and no colour; "|" in a table cell is escaped; the report records the
+    git commit.
 
-Not a meson test: it builds about thirty binaries, so it is run by hand, one C++ build at a time,
+Not a meson test: it builds about twenty-six binaries (baseline, mutants, tests-alone rebuilds), so it is run by hand, one C++ build at a time,
 at nice 19:
   flock /tmp/yuzu-build.lock nice -n 19 python3 <this file> --vcpkg DIR --report FILE
 
@@ -27,13 +34,17 @@ usage: outbound_send_classify_mutants.py [--vcpkg DIR] [--cxx CXX] [--only SUBST
                                          [--report FILE]
   --vcpkg  vcpkg installed triplet dir (default: <repo>/vcpkg_installed/x64-linux); needs
            include/catch2, include/httplib.h, lib/libCatch2.a, lib/manual-link/libCatch2Main.a
-Exit 0 only when the baseline passes and every mutant is killed.
+  --only   run only the mutants whose name contains SUBSTR. No match exits 2 before building; a
+           filtered run prints "PARTIAL RUN", never "ALL MUTANTS KILLED".
+  --report refused (exit 2) when it is one of the hashed inputs, this script, or under server/.
+Exit 0 only when the baseline passes and every selected mutant is killed.
 """
 import argparse
 import hashlib
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -172,6 +183,11 @@ def strip_static_asserts(src):
 
 ERROR_LINE = re.compile(r"^(?P<file>[^\s:]+):\d+:\d+: error: (?P<msg>.*)$")
 
+# English, uncoloured compiler output: ERROR_LINE and the static_assert test below parse it.
+CHILD_ENV = {**os.environ, "LC_ALL": "C", "LANG": "C", "GCC_COLORS": "", "NO_COLOR": "1"}
+BUILD_TIMEOUT = 900
+RUN_TIMEOUT = 600
+
 
 def header_static_assert_only(stderr):
     """True when every compiler error is a static_assert failure located in the classify header."""
@@ -182,7 +198,23 @@ def header_static_assert_only(stderr):
                re.search(r"static[ _]assert", m["msg"]) for m in errs)
 
 
+def run_child(cmd, timeout):
+    """Run cmd in its own process group; on timeout kill the whole group. None means timed out."""
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         encoding="utf-8", errors="replace", env=CHILD_ENV,
+                         start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        return None
+    return p.returncode, out, err
+
+
 def build_and_run(work, name, header_text, files, args):
+    """Build and run one copy. Returns (status, failing case names, note, number of test cases run).
+    status: pass | fail | build_failed | build_timeout | timeout | crashed | unparsed."""
     d = work / name
     for rel, text in [(HEADER_REL, header_text)] + files:
         (d / rel.parent).mkdir(parents=True, exist_ok=True)
@@ -190,33 +222,73 @@ def build_and_run(work, name, header_text, files, args):
     exe = d / "t"
     v = Path(args.vcpkg)
     cmd = ["nice", "-n", "19", args.cxx, "-std=c++23", "-O1", "-Wall", "-pthread",
+           "-fdiagnostics-color=never",
            "-isystem", str(v / "include"),
            str(d / TEST_REL), "-o", str(exe),
            str(v / "lib" / "manual-link" / "libCatch2Main.a"), str(v / "lib" / "libCatch2.a")]
-    b = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if b.returncode != 0:
-        return "build_failed", [], b.stderr
-    try:
-        p = subprocess.run(["nice", "-n", "19", str(exe), TAG, "--reporter", "xml"],
-                           capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=600)
-    except subprocess.TimeoutExpired:
-        return "timeout", [], ""
+    b = run_child(cmd, BUILD_TIMEOUT)
+    if b is None:
+        return "build_timeout", [], f"compile did not end in {BUILD_TIMEOUT} s", 0
+    if b[0] != 0:
+        return "build_failed", [], b[2], 0
+    r = run_child(["nice", "-n", "19", str(exe), TAG, "--reporter", "xml"], RUN_TIMEOUT)
+    if r is None:
+        return "timeout", [], f"the run did not end in {RUN_TIMEOUT} s", 0
+    rc, out, err = r
     failing = []
+    n = 0
     try:
-        root = ET.fromstring(p.stdout)
+        root = ET.fromstring(out)
         for tc in root.iter("TestCase"):
+            n += 1
             res = tc.find("OverallResult")
-            if res is not None and res.get("success") != "true":
+            if res is None or res.get("success") != "true":
                 failing.append(tc.get("name"))
     except ET.ParseError:
-        return ("crashed" if p.returncode != 0 else "unparsed"), [], p.stderr[-800:]
-    return ("pass" if p.returncode == 0 and not failing else "fail"), failing, ""
+        return ("crashed" if rc != 0 else "unparsed"), [], f"exit code {rc}; " + err[-800:], 0
+    return ("pass" if rc == 0 and not failing else "fail"), failing, f"exit code {rc}", n
 
 
 def short(names):
-    """The case-name prefix up to the first space (T4c/d, EF-200-fit, A-S4, ...), for the table."""
+    """The failing case names, minus the "outcome: " prefix, joined for the table."""
     return "; ".join(n.removeprefix("outcome: ") for n in names)
+
+
+def judge(st, failing, note, n, base_n):
+    """Score one finished run against the baseline: ("killed" | "survived" | "error", text).
+    Only a normal run (exit with parsed results, same case count as the baseline) can kill or survive.
+    A timeout, a crash, unparsable output or a different case count is an ERROR, never a kill."""
+    if st in ("pass", "fail"):
+        if n != base_n:
+            return "error", f"ran {n} test cases, the baseline ran {base_n}"
+        if st == "fail":
+            if not failing:
+                return "error", f"non-zero exit with no failing case ({note})"
+            return "killed", short(failing)
+        return "survived", "pass"
+    return "error", f"{st}: " + " ".join(note.split())[-300:]
+
+
+def cell(s):
+    return str(s).replace("|", "\\|")
+
+
+def row(*cells):
+    return "| " + " | ".join(cell(c) for c in cells) + " |"
+
+
+def git_state(paths):
+    """HEAD commit and whether any of paths differs from it (for the report)."""
+    try:
+        head = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True,
+                              text=True, check=True).stdout.strip()
+        st = subprocess.run(["git", "-C", str(REPO), "status", "--porcelain", "--untracked-files=no",
+                             "--"] + [str(p) for p in paths],
+                            capture_output=True, text=True, check=True).stdout.strip()
+        return head + (" (dirty: " + " ".join(ln.strip() for ln in st.splitlines()) + ")"
+                       if st else "")
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
 
 
 def main():
@@ -229,7 +301,19 @@ def main():
     args = ap.parse_args()
 
     paths = [REPO / HEADER_REL, REPO / OUTCOME_REL, REPO / TEST_REL]
+    selected = [m for m in MUTANTS if not args.only or args.only in m[0]]
+    if not selected:
+        print(f"error: --only {args.only!r} matches no mutant", file=sys.stderr)
+        sys.exit(2)
+    if args.report:
+        rp = Path(args.report).resolve()
+        if rp in [p.resolve() for p in paths + [Path(__file__)]] or (REPO / "server").resolve() in rp.parents:
+            print(f"error: --report {args.report} is one of the inputs or under server/", file=sys.stderr)
+            sys.exit(2)
+    partial = len(selected) < len(MUTANTS)
+
     before = [sha256(p) for p in paths]
+    commit = git_state(paths + [Path(__file__)])
     header = paths[0].read_text(encoding="utf-8")
     others = [(OUTCOME_REL, paths[1].read_text(encoding="utf-8")),
               (TEST_REL, paths[2].read_text(encoding="utf-8"))]
@@ -237,61 +321,69 @@ def main():
     lines = ["| Mutant | Origin | Expect | Result | Killing cases / note | Time (s) |",
              "|---|---|---|---|---|---|"]
     ok = True
+    base_ok = False
+    base_n = 0
     try:
         t0 = time.monotonic()
-        st, failing, err = build_and_run(work, "baseline", header, others, args)
-        base_ok = st == "pass"
+        st, failing, note, base_n = build_and_run(work, "baseline", header, others, args)
+        base_ok = st == "pass" and base_n >= 1
         ok = base_ok
-        lines.append(f"| (none) | baseline | pass | {'all pass' if base_ok else st.upper()} | "
-                     f"{short(failing) or ' '.join(err.split())[-300:] or '-'} | "
-                     f"{time.monotonic() - t0:.0f} |")
+        if base_ok:
+            base_note = f"all pass ({base_n} test cases)"
+        elif st == "pass":
+            base_note = "no test case ran"
+        else:
+            base_note = short(failing) or " ".join(note.split())[-300:] or "-"
+        lines.append(row("(none)", "baseline", "pass", "all pass" if base_ok else st.upper(),
+                         base_note, f"{time.monotonic() - t0:.0f}"))
         print(lines[-1], flush=True)
-        for name, origin, expect, patches in MUTANTS:
-            if args.only and args.only not in name:
-                continue
+        for name, origin, expect, patches in (selected if base_ok else []):
             t0 = time.monotonic()
             try:
                 text = patched_header(header, patches, name)
             except ValueError as e:
                 ok = False
-                lines.append(f"| {name} | {origin} | {expect} | **ERROR** | {e} | 0 |")
+                lines.append(row(name, origin, expect, "**ERROR**", e, 0))
                 print(lines[-1], flush=True)
                 continue
-            st, failing, err = build_and_run(work, name, text, others, args)
+            st, failing, note, n = build_and_run(work, name, text, others, args)
             killed = False
-            if st == "build_failed" and header_static_assert_only(err):
-                killed = True
-                verdict = "killed (compile)"
-                st2, failing2, err2 = build_and_run(work, name + "_tests_alone",
-                                                    strip_static_asserts(text), others, args)
-                if st2 == "fail" or st2 == "crashed" or st2 == "timeout":
-                    note = "header static_assert refused it; tests alone: " + (short(failing2) or st2)
-                elif st2 == "pass":
-                    note = "header static_assert refused it; tests alone: **SURVIVE**"
+            if st == "build_failed" and header_static_assert_only(note):
+                try:
+                    stripped = strip_static_asserts(text)
+                except ValueError as e:
+                    verdict = "**ERROR**"
+                    note = f"header static_assert refused it, but the tests-alone build failed: {e}"
                 else:
-                    note = "header static_assert refused it; tests alone: build " + st2
-                if expect != "compile":
-                    note += " [expected run]"
+                    killed = True
+                    verdict = "killed (compile)"
+                    st2, failing2, note2, n2 = build_and_run(work, name + "_tests_alone", stripped,
+                                                             others, args)
+                    kind2, text2 = judge(st2, failing2, note2, n2, base_n)
+                    if kind2 == "killed":
+                        note = "header static_assert refused it; tests alone: " + text2
+                    elif kind2 == "survived":
+                        note = "header static_assert refused it; tests alone: **SURVIVE**"
+                    else:
+                        note = "header static_assert refused it; tests alone: not judged, " + text2
+                    if expect != "compile":
+                        note += " [expected run]"
             elif st == "build_failed":
-                ok = False
                 verdict = "**ERROR**"
-                note = "BUILD FAILED (not a static_assert kill): " + " ".join(err.split())[-300:]
-            elif st in ("fail", "crashed", "timeout") and (bool(failing) or st != "fail"):
-                killed = True
-                if st == "timeout":
-                    verdict = "killed (TIMEOUT)"
-                    note = "the run did not end in 600 s: a hang counts as a kill, but look at it"
-                else:
-                    verdict = "killed (run)"
-                    note = short(failing) or st
-                if expect != "run":
-                    note += " [expected compile]"
+                note = "BUILD FAILED (not a static_assert kill): " + " ".join(note.split())[-300:]
             else:
-                verdict = "**SURVIVED**"
-                note = st
+                kind, note = judge(st, failing, note, n, base_n)
+                if kind == "killed":
+                    killed = True
+                    verdict = "killed (run)"
+                    if expect != "run":
+                        note += " [expected compile]"
+                elif kind == "survived":
+                    verdict = "**SURVIVED**"
+                else:
+                    verdict = "**ERROR**"
             ok = ok and killed
-            lines.append(f"| {name} | {origin} | {expect} | {verdict} | {note} | "
-                         f"{time.monotonic() - t0:.0f} |")
+            lines.append(row(name, origin, expect, verdict, note, f"{time.monotonic() - t0:.0f}"))
             print(lines[-1], flush=True)
     finally:
         after = [sha256(p) for p in paths]
@@ -300,13 +392,21 @@ def main():
     if after != before:
         print("FATAL: a real file changed during the run", file=sys.stderr)
         sys.exit(2)
-    txt = "\n".join(lines) + "\n\n" + ("ALL MUTANTS KILLED, baseline passes" if ok else "**NOT OK**") + "\n"
+    if not base_ok:
+        headline = "**NOT OK**: the baseline did not pass; no mutant was run"
+    elif partial:
+        headline = (f"PARTIAL RUN (--only {args.only}): {len(selected)} of {len(MUTANTS)} mutants run, "
+                    + ("all killed" if ok else "**NOT OK**") + "; not a full result")
+    else:
+        headline = f"ALL MUTANTS KILLED, baseline passes ({base_n} test cases)" if ok else "**NOT OK**"
+    txt = "\n".join(lines) + "\n\n" + headline + "\n"
     print(txt)
     if args.keep:
         print("kept", work)
     if args.report:
         Path(args.report).write_text(
             f"# send classifier mutation run {time.strftime('%Y-%m-%dT%H:%M:%S')}\n\n"
+            f"commit {commit}\n\n"
             "sha256 " + ", ".join(f"{p.name} {h}" for p, h in zip(paths, before)) + "\n\n" + txt,
             encoding="utf-8")
     sys.exit(0 if ok else 1)
