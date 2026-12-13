@@ -24,7 +24,7 @@ builds-on: >-
   ADR-3009 (capabilities of the packaged Linux agent), ADR-3010 (on-demand certificate discovery),
   ADR-0033 (access-control spine)
 related: ["3010-on-demand-certificate-discovery", "3012-open-descriptors-of-a-process"]
-context-refs: ["agents/plugins/file_search/README.md", "agents/plugins/certificates/README.md", "agents/plugins/filesystem/README.md", "agents/plugins/component_inventory/README.md", "agents/shared/fs_walk.hpp", "docs/agent-privilege-model.md"]
+context-refs: ["agents/plugins/file_search/README.md", "agents/plugins/certificates/README.md", "agents/plugins/filesystem/README.md", "agents/plugins/component_inventory/README.md", "agents/shared/fs_walk.hpp", "docs/agent-privilege-model.md", "docs/shared-walker.md"]
 ---
 
 # ADR-3013: The shared walker: one framework for walking a disk
@@ -253,6 +253,8 @@ The framework is layered, so that most of it can be tested without a disk.
   place in that plan, which is how a continuation is refused if the question changed.
 - **A plugin is a thin consumer.** Its code is a matcher, an optional reader and the shape of its rows.
 - **The server job is the only place a search spans devices.** An agent never talks to another agent.
+
+The guide and architecture overview, with the file map of each layer, is `docs/shared-walker.md`.
 
 ## Standing invariants
 
