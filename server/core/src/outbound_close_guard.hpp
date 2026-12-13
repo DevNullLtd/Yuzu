@@ -380,6 +380,10 @@ struct ReleaseRecord {
     ReleaseAnnotation annotation = ReleaseAnnotation::None;
 };
 
+/// The guard is the RAII owner of its reserved descriptor, and that descriptor is a raw int and not
+/// a `ScopedFd` on purpose: `dup3` re-targets this one number onto each library socket, and its
+/// close must follow the library's fd (J.5, `release(close_library)`), an order a generic owner
+/// cannot express.
 class CloseGuard {
 public:
     /// `record` must outlive the guard; it is reset here.
