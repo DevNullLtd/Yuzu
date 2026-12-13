@@ -45,7 +45,7 @@ Invariants:
        inside it, it would be re-armed per frame and the trailer would be added per failed frame.
     7. The hook body reads the store only through the statement
        `const auto store = registry_audit_store_.lock();`, once, and neither it nor
-       process_gateway_response (the detached forwarder threads' entry) reads the raw
+       process_gateway_response or process_gateway_synthetic_outcomes (the forwarder's entries) reads the raw
        `audit_store_` the other sites use and stop() unwires: that would be a use-after-free
        (#3279). String literals and `//` comments naming it do not count.
     8. The hook's `try {` opens before the pure verdict, so what the verdict raises is reported.
@@ -142,6 +142,8 @@ HOOK_SIG = "bool AgentServiceImpl::audit_registry_frame("
 PAST_GATE_SIG = "bool AgentServiceImpl::audit_registry_frame_past_gate("
 PAST_GATE_HOOK = "return audit_registry_frame(agent_id, resp, prov.plugin);"
 FORWARDER_SIG = "void AgentServiceImpl::process_gateway_response("
+# The forwarder's batch-end entry (governance F3): one permit for a batch's synthetic outcomes.
+SYNTH_SIG = "void AgentServiceImpl::process_gateway_synthetic_outcomes("
 WEAK_LOCK = "const auto store = registry_audit_store_.lock();"
 ENTER = "const auto in_flight = registry_audit_gate_.try_enter();"
 ENTER_GUARD = "if (!in_flight) return true;"
@@ -291,16 +293,19 @@ def server_problems(src):
     out = []
     body = body_of(t, HOOK_SIG)
     forwarder = body_of(t, FORWARDER_SIG)
+    synth = body_of(t, SYNTH_SIG)
     if (
         body is None
         or forwarder is None
+        or synth is None
+        or raw_store_read(synth)
         or body.count(WEAK_LOCK) != 1
         or raw_store_read(body)
         or raw_store_read(forwarder)
     ):
         out.append(
             f"agent_service_impl.cpp: audit_registry_frame must read the store only through one"
-            f" `{WEAK_LOCK}` and process_gateway_response not at all (never the raw `audit_store_`,"
+            f" `{WEAK_LOCK}` and process_gateway_response / process_gateway_synthetic_outcomes not at all (never the raw `audit_store_`,"
             " which stop() unwires and frees while detached forwarder threads still run)"
         )
     if body is not None:
@@ -541,7 +546,12 @@ SERVER_MUTATIONS = [
     # a raw store read in the forwarder threads' entry point
     (
         r"(void AgentServiceImpl::process_gateway_response\(const std::string& agent_id,\s*"
-        r"const pb::CommandResponse& resp\) \{)",
+        r"const pb::CommandResponse& resp,\s*bool protective_terminal\) \{)",
+        r"\1 (void)audit_store_->is_open();",
+    ),
+    # a raw store read in the forwarder's batch-end entry point
+    (
+        r"(void AgentServiceImpl::process_gateway_synthetic_outcomes\([^)]*\) \{)",
         r"\1 (void)audit_store_->is_open();",
     ),
     # only the overflow declaration deleted (the charge still names it)

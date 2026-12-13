@@ -1895,7 +1895,15 @@ grpc::Status AgentServiceImpl::Subscribe(
         // its reserved share); until then this stream is read no further (backpressure to the
         // agent). Held to the end of this iteration. A wait past the budget drops the frame on the
         // counted, operator-visible path and touches no database.
-        const auto ingest_permit = ingest_gate_.enter(IngestPath::kDirect);
+        //
+        // Governance F2: the terminal answer to a protective command this server wrote to THIS
+        // stream (the registry's per-session record, consumed here, never the frame's own plugin
+        // or action) takes the protective route, which a flood of other frames cannot fill.
+        const bool protective_terminal =
+            resp.status() != pb::CommandResponse::RUNNING &&
+            registry_.take_protective_answer(agent_id, resp.command_id());
+        const auto ingest_permit = ingest_gate_.enter(protective_terminal ? IngestPath::kProtective
+                                                                          : IngestPath::kDirect);
         if (!ingest_permit.admitted()) {
             note_ingest_gate_timeout(resp.command_id(), agent_id);
             // The frame's registry audit rows are still owed: written past the gate (bounded),
@@ -2386,14 +2394,56 @@ void AgentServiceImpl::record_command_dispatch(const std::string& command_id,
 
 // -- process_gateway_response -------------------------------------------------
 
+void AgentServiceImpl::process_gateway_synthetic_outcomes(
+    const std::vector<GatewaySyntheticOutcome>& outcomes, bool protective,
+    const std::atomic<bool>& abandon) {
+    const IngestPath path = protective ? IngestPath::kProtective : IngestPath::kGateway;
+    std::optional<ResponseIngestGate::Permit> permit;
+    for (std::size_t i = 0; i < outcomes.size(); ++i) {
+        const auto& o = outcomes[i];
+        if (!permit || ingest_gate_.this_thread_lost_slot()) {
+            permit.reset(); // a lost slot holds nothing; releasing resets this thread's state
+            permit.emplace(ingest_gate_.enter_until_admitted(path, abandon));
+        }
+        if (!permit->admitted()) {
+            // Only at shutdown (`abandon` set and a further wait budget passed): the rest are
+            // dropped on the counted path, never left to wait one budget each.
+            for (std::size_t j = i; j < outcomes.size(); ++j) {
+                try {
+                    note_ingest_gate_timeout(outcomes[j].response.command_id(),
+                                             outcomes[j].agent_id);
+                } catch (...) { // NOLINT(bugprone-empty-catch): counted best effort
+                }
+            }
+            return;
+        }
+        try {
+            process_gateway_response(o.agent_id, o.response, protective);
+        } catch (...) {
+            try {
+                spdlog::error("Gateway forwarding: applying the synthetic outcome for agent {} "
+                              "command {} threw; not retried (not idempotent), so the execution "
+                              "can stay running until an operator cancels it",
+                              yuzu::log_id_token(o.agent_id),
+                              yuzu::log_id_token(o.response.command_id()));
+            } catch (...) { // NOLINT(bugprone-empty-catch): last resort
+            }
+        }
+    }
+}
+
 void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
-                                                const pb::CommandResponse& resp) {
+                                                const pb::CommandResponse& resp,
+                                                bool protective_terminal) {
     const GatewayFrameScope from_gateway; // #2673: read by notify_exec_tracker
     // Response ingest admission (response_ingest_gate.hpp), shared with the direct Subscribe
     // loop: the calling forwarder stops reading its gateway stream until a permit of the gateway
     // path is free (direct streams cannot take its reserved share). A wait past the budget drops
-    // the frame on the counted path, well inside the gateway's 30 s send-stall.
-    const auto ingest_permit = ingest_gate_.enter(IngestPath::kGateway);
+    // the frame on the counted path, well inside the gateway's 30 s send-stall. The terminal
+    // answer of a protective batch (decided by the forwarder from the batch's command, governance
+    // F2) takes the protective route instead.
+    const auto ingest_permit = ingest_gate_.enter(protective_terminal ? IngestPath::kProtective
+                                                                      : IngestPath::kGateway);
     if (!ingest_permit.admitted()) {
         note_ingest_gate_timeout(resp.command_id(), agent_id);
         // Registry audit rows are still owed (see the Subscribe twin); no trailer on this path,

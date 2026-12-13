@@ -22,6 +22,10 @@ Subscribe loop has no unit harness (bidi gRPC stream), so this pin is its covera
      stored frame is admitted and the Guardian side-channel is not.
   3. The `IngestPath::kGateway` one is in `AgentServiceImpl::process_gateway_response`, before its
      RUNNING split (the gateway path keeps its reserved share only if it names its own path).
+  3a. Each permit names `protective_terminal ? IngestPath::kProtective : <its path>` (governance
+     F2); on the Subscribe path the flag comes only from `registry_.take_protective_answer` (the
+     server's record of what it wrote), never from the frame; the gateway forwarder's synthetic
+     outcomes take their one permit with `enter_until_admitted` (F3).
   4. notify_exec_tracker checks `ingest_gate_.this_thread_lost_slot()` (a frame that lost its
      permit in a store retry yield runs no tracker write).
   5. server.cpp sets the capacity from `resolve_response_ingest_capacity(` exactly once and wires
@@ -51,8 +55,12 @@ SRC = Path(__file__).resolve().parent.parent / "server" / "core" / "src"
 HINT = (" (this gate pins the response ingest admission wiring; if the ingest paths were"
         " legitimately restructured, update tests/test_response_ingest_gate_wiring_lexical.py)")
 
+# Governance F2: each permit is `enter(protective_terminal ? IngestPath::kProtective :
+# IngestPath::k<Path>)`, the protective route chosen by the caller from the server's own dispatch
+# record (PROTECTIVE below pins where that flag comes from).
 ENTER = re.compile(
-    r"const auto (\w+) = ingest_gate_\.enter\(IngestPath::k(Direct|Gateway)\); "
+    r"const auto (\w+) = ingest_gate_\.enter\(protective_terminal \? IngestPath::kProtective : "
+    r"IngestPath::k(Direct|Gateway)\); "
     r"if \(!\1\.admitted\(\)\) \{ note_ingest_gate_timeout\(resp\.command_id\(\), agent_id\); "
     r"(if \(!audit_registry_frame_past_gate\(agent_id, resp\) && !audit_failed_signalled\) \{ "
     r"signal_grpc_audit_failed\(context\); audit_failed_signalled = true; \} "
@@ -79,6 +87,14 @@ TALLY_DROP = ("if (cap != FrameCapVerdict::kAdmit) return {Action::kDropCapped, 
               "&st.budget};")
 EXEC_DROP = ("case GatewayBatchTally::Action::kDropCapped: capped_guarded(resp.agent_id(), "
              "resp.response(), verdict.cap, *verdict.budget); continue;")
+
+
+DIRECT_PERMIT_RE = (r"const auto ingest_permit = ingest_gate_\.enter\(protective_terminal \? "
+                    r"IngestPath::kProtective\s*: IngestPath::kDirect\);")
+DIRECT_PROTECTIVE = ("const bool protective_terminal = resp.status() != "
+                     "pb::CommandResponse::RUNNING && registry_.take_protective_answer(agent_id, "
+                     "resp.command_id());")
+SYNTH_ENTER = "permit.emplace(ingest_gate_.enter_until_admitted(path, abandon));"
 
 
 def normalise(text: str) -> str:
@@ -149,6 +165,13 @@ def problems(svc: str, server: str, tally: str = "", executor: str = "") -> list
             not first.group(3).startswith(DIRECT_AUDIT):
         out.append("the Subscribe-loop permit must name IngestPath::kDirect, audit the dropped"
                    " frame with the audit-failed trailer, and `continue`")
+    if first is not None and (s.count(DIRECT_PROTECTIVE) != 1 or
+                              not (loop < s.find(DIRECT_PROTECTIVE) < first.start())):
+        out.append("the Subscribe loop must decide its protective route once, from"
+                   " registry_.take_protective_answer, just before its permit")
+    if s.count(SYNTH_ENTER) != 1:
+        out.append("process_gateway_synthetic_outcomes must take its one permit with"
+                   " enter_until_admitted")
     fn = s.find(GW_FN)
     if fn < 0:
         out.append("process_gateway_response definition not found")
@@ -197,18 +220,32 @@ class Gate(unittest.TestCase):
         p = problems(self.svc, self.server)
         self.assertEqual(p, [], "; ".join(p) + HINT)
 
+    def _sub(self, pattern: str, new: str, text: str) -> str:
+        m = re.sub(pattern, new, text, count=1)
+        self.assertNotEqual(m, text, f"self-test mutation pattern no longer matches: {pattern!r}")
+        return m
+
+    def test_selftest_protective_route_from_frame(self):
+        m = self._sub(r"registry_\.take_protective_answer\(agent_id, resp\.command_id\(\)\)",
+                      'resp.plugin() == "firewall"', self.svc)
+        self.assertTrue(problems(m, self.server))
+
+    def test_selftest_synthetic_outcomes_droppable(self):
+        m = self._sub(r"ingest_gate_\.enter_until_admitted\(path, abandon\)",
+                      "ingest_gate_.enter(path)", self.svc)
+        self.assertTrue(problems(m, self.server))
+
     def _mutated(self, old: str, new: str, text: str) -> str:
         self.assertIn(old, text, f"self-test mutation pattern no longer matches: {old!r}")
         return text.replace(old, new, 1)
 
     def test_selftest_dropped_direct_permit(self):
-        m = self._mutated("const auto ingest_permit = ingest_gate_.enter(IngestPath::kDirect);",
-                          "", self.svc)
+        m = self._sub(DIRECT_PERMIT_RE, "", self.svc)
         self.assertTrue(problems(m, self.server))
 
     def test_selftest_discarded_temporary(self):
-        m = self._mutated("const auto ingest_permit = ingest_gate_.enter(IngestPath::kDirect);",
-                          "(void)ingest_gate_.enter(IngestPath::kDirect);", self.svc)
+        m = self._sub(DIRECT_PERMIT_RE, "(void)ingest_gate_.enter(IngestPath::kDirect);",
+                      self.svc)
         self.assertTrue(problems(m, self.server))
 
     def test_selftest_direct_drop_skips_audit(self):
@@ -274,8 +311,7 @@ class Gate(unittest.TestCase):
         self.assertTrue(problems(self.svc, m))
 
     def test_selftest_wrong_path(self):
-        m = self._mutated("ingest_gate_.enter(IngestPath::kGateway)",
-                          "ingest_gate_.enter(IngestPath::kDirect)", self.svc)
+        m = self._sub(r": IngestPath::kGateway\);", ": IngestPath::kDirect);", self.svc)
         self.assertTrue(problems(m, self.server))
 
     def test_selftest_timeout_not_dropped(self):

@@ -39,10 +39,33 @@
 ///      `reserved` workers are always free of fleet questions that can hold a worker for up to
 ///      `timeout_seconds + deadline_slack` (360 s by default). The lane guarantees a worker, not
 ///      completion: the gateway, the agent's link and the response ingest gate are shared.
+///   7. Unanswered protective batches never starve a new one (governance F1, 2026-12-13). The
+///      threat: compromised, quarantined agents that accept every protective command and never
+///      answer. The containment reconciler sends each such device a status read every 300 s and
+///      a re-apply after 60 s, so with the router's 360 s hold a few such devices could occupy
+///      every reserved worker and queue a new quarantine for another device behind them. Three
+///      measures, each closing a different part:
+///        a. A protective batch is sent with `protective_timeout_seconds` (60 s) and held at most
+///           that plus `protective_deadline_slack` (15 s), not 360 s. A protective action is a
+///           local firewall or rule-store change the agent runs on its own reserved worker
+///           (ADR-2005); an honest agent answers in seconds.
+///        b. At most ONE protective batch is in flight per agent (`protective_agents_`). A later
+///           protective batch naming a busy agent waits for that agent only: its other agents
+///           are split off and sent at once. So an unanswering device holds at most one worker,
+///           whatever the reconciler sends it, and a second command for it queues behind its
+///           own first one, never behind another device's.
+///        c. A protective batch that finds no idle worker starts one more, up to
+///           `max_workers + protective_overflow` threads (128 by default), instead of waiting.
+///      Together: a new protective batch for a device with nothing in flight starts at once
+///      unless at least `reserved + protective_overflow` OTHER devices (72 by default) each hold
+///      an unanswered protective command at that moment, and even then waits at most 75 s.
+///      The overflow threads are ordinary members of the pool (joined by stop(); idle ones wait
+///      on `cv_`) and never raise the ordinary bound.
 ///
 /// The I/O is injected (`GatewayForwardIo`), so the unit tests drive a real in-process gRPC
 /// ManagementService and record what is applied and counted.
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -59,6 +82,7 @@
 
 #include <yuzu/protective_actions.hpp>
 
+#include "gateway_delivery_failure.hpp" // GatewaySyntheticOutcome
 #include "gateway_forward_batch.hpp"
 
 namespace yuzu::server {
@@ -70,10 +94,24 @@ namespace yuzu::server {
 inline constexpr std::size_t kGatewayForwardDefaultWorkers = 64;
 
 struct GatewayForwardIo {
-    /// Applies one frame or one synthetic terminal frame for `agent_id`
-    /// (`AgentServiceImpl::process_gateway_response` in production). May throw.
-    std::function<void(const std::string& agent_id, const ::yuzu::agent::v1::CommandResponse&)>
+    /// Applies one agent frame for `agent_id` (`AgentServiceImpl::process_gateway_response` in
+    /// production). `protective_terminal` is true only for the one terminal frame of an agent of
+    /// a PROTECTIVE batch (decided by the executor from the batch's own command, the server's
+    /// dispatch record, never from the frame): production admits it on the ingest gate's
+    /// protective route. May throw.
+    std::function<void(const std::string& agent_id, const ::yuzu::agent::v1::CommandResponse&,
+                       bool protective_terminal)>
         apply;
+    /// Applies every synthetic terminal outcome of one batch end, in order (governance F3).
+    /// Production (`AgentServiceImpl::process_gateway_synthetic_outcomes`) takes ONE ingest
+    /// permit for the whole set, on the protective route when `protective`, and waits for it
+    /// until admitted: a server-made outcome is never dropped by the gate's per-frame deadline,
+    /// since dropping it would leave the agent's execution with no terminal outcome. Once
+    /// `abandon` is set (stop()) it waits at most one wait budget more. Optional: absent, each
+    /// outcome goes through `apply`. May throw (contained, logged, not retried).
+    std::function<void(const std::vector<GatewaySyntheticOutcome>&, bool protective,
+                       const std::atomic<bool>& abandon)>
+        apply_synthetic;
     /// Adds `n` to `yuzu_server_gateway_forward_total{cluster_id=label,status=status}`.
     std::function<void(const std::string& label, std::string_view status, double n)> count;
     /// Publishes the queued and in-flight batch counts. Optional.
@@ -98,7 +136,13 @@ struct GatewayForwardTiming {
     int connect_attempts = 3;
     std::chrono::milliseconds connect_wait{5000};
     std::chrono::milliseconds backoff_base{1000};
+    /// Invariant 7a: the router time limit and deadline slack of a PROTECTIVE batch.
+    int protective_timeout_seconds = 60;
+    std::chrono::seconds protective_deadline_slack{15};
 };
+
+/// Invariant 7c: threads a protective batch may start past `max_workers` when no worker is idle.
+inline constexpr std::size_t kGatewayForwardProtectiveOverflowWorkers = 64;
 
 /// Workers held back for protective batches (invariant 6) at the default pool size: 8 of 64.
 /// A protective batch is usually one device (a quarantine, a release, a containment re-apply, a
@@ -126,6 +170,8 @@ inline constexpr std::size_t kGatewayForwardReservedProtectiveWorkers = 8;
 struct GatewayForwardPolicy {
     FrameCapLimits frame_cap{};
     std::size_t reserved_protective = kGatewayForwardReservedProtectiveWorkers;
+    /// Invariant 7c. 0 disables the growth (tests of the fixed pool).
+    std::size_t protective_overflow = kGatewayForwardProtectiveOverflowWorkers;
 };
 
 class GatewayForwardExecutor {
@@ -136,7 +182,8 @@ public:
     GatewayForwardExecutor(const GatewayForwardExecutor&) = delete;
     GatewayForwardExecutor& operator=(const GatewayForwardExecutor&) = delete;
 
-    /// Queues one batch (in the protective queue when `is_protective_forward(batch.cmd)`). False when the executor is stopped, the batch is empty (an empty
+    /// Queues one batch (in the protective queue when `is_protective_forward(batch.cmd)`). False
+    /// when the executor is stopped, the batch is empty (an empty
     /// `agent_ids` is a gateway-wide broadcast, never sent), or no worker could be started: the
     /// caller then resolves the batch's agents itself. Does not throw on a refused batch; it may
     /// throw `bad_alloc` while queueing, in which case nothing was queued.
@@ -165,16 +212,29 @@ public:
     /// Never throws; a failed apply is logged and not retried.
     void resolve_all(const GatewayForwardBatch& batch, GatewayBatchEnd end, int grpc_code = 0);
 
+    /// Agents with a protective batch in flight (invariant 7b; tests).
+    [[nodiscard]] std::size_t protective_agents_in_flight() const;
+
 private:
     void worker_loop();
     void publish_depth_locked();
     /// Invariant 6's one admission rule for an ordinary batch.
     [[nodiscard]] bool ordinary_may_start_locked() const noexcept;
-    [[nodiscard]] bool work_ready_locked() const noexcept;
+    [[nodiscard]] bool work_ready_locked();
+    /// Invariant 7b: moves the first protective batch, or the part of it whose agents have no
+    /// protective batch in flight, into `out` and marks those agents busy. False when every
+    /// queued protective batch names only busy agents.
+    bool take_protective_locked(GatewayForwardBatch& out);
     bool sleep_unless_stopping(std::chrono::milliseconds d);
     void apply_guarded(const std::string& agent_id, const ::yuzu::agent::v1::CommandResponse& r,
-                       const std::string& command_id);
+                       const std::string& command_id, bool protective_terminal);
     void count_guarded(const std::string& label, std::string_view status, double n);
+    /// Counts `out` and appends its synthetic outcomes to `sink`.
+    void collect_outcome(const GatewayForwardBatch& batch, const GatewayBatchTally::Outcome& out,
+                         std::vector<GatewaySyntheticOutcome>& sink);
+    /// Applies `outcomes` through `apply_synthetic` (one call) or `apply` (one each).
+    void apply_synthetic_guarded(const std::vector<GatewaySyntheticOutcome>& outcomes,
+                                 bool protective, const std::string& command_id);
     void resolve_outcome(const GatewayForwardBatch& batch, const GatewayBatchTally::Outcome& out);
     void capped_guarded(const std::string& agent_id, const ::yuzu::agent::v1::CommandResponse& r,
                         FrameCapVerdict v, PairFrameBudget& budget);
@@ -194,7 +254,10 @@ private:
     std::size_t in_flight_ = 0;          // every batch being sent
     std::size_t ordinary_in_flight_ = 0; // the ordinary ones among them
     bool stopping_ = false;
+    std::atomic<bool> stop_requested_{false}; // stopping_, readable without mu_ (apply_synthetic)
     std::unordered_set<grpc::ClientContext*> live_contexts_;
+    std::unordered_set<std::string> protective_agents_; // invariant 7b
+    bool protective_dirty_ = false; // a queued protective batch may have become runnable
 };
 
 } // namespace yuzu::server

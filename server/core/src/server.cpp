@@ -2222,13 +2222,20 @@ public:
         // `--gateway-cluster-addr` key, matching the pool's own resolution
         // rule exactly (GatewayMgmtStubPool's file header comment).
         metrics_.describe("yuzu_server_gateway_forward_total",
-                          "Gateway SendCommand forwards by terminal outcome (ok / "
-                          "unauthenticated = rejected by the gateway's #1422 mgmt-plane "
-                          "peer pin / unavailable = dropped after 3 attempts / "
-                          "unknown_cluster = no configured address for the resolved "
-                          "cluster / not_connected = agent not connected on the dialed "
-                          "cluster / agent_mismatch = response named a different agent, "
-                          "refused / other), labelled by the resolved cluster_id "
+                          "Gateway command forwarding outcomes, one per agent of a batch "
+                          "unless noted (ok / not_connected = agent not connected on the "
+                          "dialed cluster / no_response = the gateway ended the batch "
+                          "without the agent's terminal answer / unauthenticated = "
+                          "rejected by the gateway's mgmt-plane peer authorization / "
+                          "unavailable = the connection never became ready (nothing "
+                          "sent), failed after sending (not re-sent), or forwarding is "
+                          "configured but unusable / unknown_cluster = no configured "
+                          "address for the resolved cluster / other = any other RPC "
+                          "failure / shutdown = the server stopped before sending; per "
+                          "refused frame: agent_mismatch = named an agent the batch did "
+                          "not target / command_mismatch = named another command / "
+                          "duplicate = after the agent's terminal answer), labelled by "
+                          "the resolved cluster_id "
                           "(config key, or 'unknown' - never the raw gateway-asserted "
                           "value). Any non-ok movement means commands to gateway-connected "
                           "agents are being lost. A DISTINCT, non-dispatch outcome shares "
@@ -2253,8 +2260,10 @@ public:
             // that signal's absent-vs-zero convention holds in both modes.
             cluster_labels.insert(std::string(yuzu::server::kUnknownGatewayClusterLabel));
             for (const auto& cl : cluster_labels) {
-                for (const char* st : {"ok", "unauthenticated", "unavailable", "other",
-                                       "unknown_cluster", "not_connected", "agent_mismatch"}) {
+                for (const char* st :
+                     {"ok", "unauthenticated", "unavailable", "other", "unknown_cluster",
+                      "not_connected", "agent_mismatch", "command_mismatch", "duplicate",
+                      "no_response", "shutdown"}) {
                     metrics_.counter("yuzu_server_gateway_forward_total",
                                      {{"cluster_id", cl}, {"status", st}});
                 }
@@ -8039,7 +8048,8 @@ public:
                               "wait ended",
                               "gauge");
             for (const auto path : {yuzu::server::IngestPath::kDirect,
-                                    yuzu::server::IngestPath::kGateway}) {
+                                    yuzu::server::IngestPath::kGateway,
+                                    yuzu::server::IngestPath::kProtective}) {
                 const std::string label = yuzu::server::ingest_path_label(path);
                 for (const auto result : {"admitted", "timeout"})
                     metrics_.counter("yuzu_server_response_ingest_waited_total",
@@ -10546,8 +10556,16 @@ public:
                     yuzu::server::GatewayForwardIo{
                         .apply =
                             [svc = &agent_service_](const std::string& agent_id,
-                                                    const ::yuzu::agent::v1::CommandResponse& r) {
-                                svc->process_gateway_response(agent_id, r);
+                                                    const ::yuzu::agent::v1::CommandResponse& r,
+                                                    bool protective_terminal) {
+                                svc->process_gateway_response(agent_id, r, protective_terminal);
+                            },
+                        .apply_synthetic =
+                            [svc = &agent_service_](
+                                const std::vector<yuzu::server::GatewaySyntheticOutcome>& outcomes,
+                                bool protective, const std::atomic<bool>& abandon) {
+                                svc->process_gateway_synthetic_outcomes(outcomes, protective,
+                                                                        abandon);
                             },
                         .count =
                             [m = &metrics_](const std::string& label, std::string_view status,
@@ -16790,37 +16808,13 @@ private:
     }
 
     /// #4672: apply a terminal FAILURE `CommandResponse` (built by
-    /// `yuzu::server::build_gateway_forward_terminal_failure`, the free function in the
-    /// gateway-forward response header) for a
-    /// gateway-forwarded command whose delivery will never otherwise resolve
-    /// (`forward_gateway_pending`'s `unauthenticated` / exhausted
-    /// `unavailable` / `unknown_cluster` / no-legitimate-resolution
-    /// `agent_mismatch` branches, the generic "other" branch, and the
-    /// spawn/setup guard `gateway_forward_spawn_failed` that resolves a
-    /// command whose forward thread could not be started — see that
-    /// function's own comments). Routes
-    /// through `process_gateway_response` — the SAME mechanism every real
-    /// gateway response already takes at this function's other call sites —
-    /// so the command_id resolves via the one established
-    /// `notify_exec_tracker` terminal-write path (executions-history-ladder
-    /// routed concern: exactly once, never a bespoke second mechanism).
-    ///
-    /// STATIC and takes `svc` explicitly (never `this`) ON PURPOSE: every
-    /// call site inside `forward_gateway_pending`'s detached per-command
-    /// thread reaches this through the ALREADY-captured `svc = &agent_service_`
-    /// raw pointer — that thread is `std::thread(...).detach()`ed and,
-    /// per #3279 (see the block a few hundred lines up this file, "KNOWN GAP,
-    /// filed as #3279, NOT fixed here"), is untracked by every shutdown
-    /// drain/quiesce mechanism this server has. #3279's own destruction-order
-    /// analysis is scoped to the raw pointers ALREADY captured there
-    /// (`svc`/`metrics`/the resolved `Stub*`); widening that detached thread's
-    /// reach with a fresh `this` capture — which this synthesis could
-    /// otherwise be tempted to take, to reach `command_outbox_store_`/
-    /// `leader_elector_` for a durable-outbox re-drive — would extend a
-    /// KNOWN, separately-tracked, human-adjudicated lifetime hazard rather
-    /// than closing this issue's own scope. See `forward_gateway_pending`'s
-    /// doc comment for the resulting, deliberate design boundary: every
-    /// branch here resolves IMMEDIATELY rather than rescheduling.
+    /// `yuzu::server::build_gateway_forward_terminal_failure`) for a gateway-forwarded command
+    /// that `forward_gateway_pending` resolves itself, before the executor: an unusable mgmt
+    /// pool, a planning failure, an unconfigured cluster, or a batch the executor did not accept.
+    /// Routes through `process_gateway_response`, the mechanism every gateway answer takes, so the
+    /// command resolves via the one `notify_exec_tracker` terminal-write path (executions-history
+    /// ladder: exactly once, never a second mechanism). Static and takes `svc` explicitly so it
+    /// reaches nothing of ServerImpl beyond the agent service.
     static void apply_gateway_forward_terminal_response(
         detail::AgentServiceImpl* svc, const std::string& agent_id,
         const ::yuzu::agent::v1::CommandResponse& resp) {
@@ -16845,119 +16839,46 @@ private:
 
     /// Forward any commands queued for gateway-connected agents.
     ///
-    /// BATCHED (2026-12-12 load test: one detached thread per queued per-agent command reached
-    /// 19,637 threads at 20,000 agents). The drained entries are planned into batches
-    /// (gateway_forward_batch.hpp) and sent by the bounded, joined `gw_forward_executor_`
-    /// (gateway_forward_executor.hpp), one SendCommand per batch. Where the text below speaks of
-    /// the per-command retry loop and the detached thread, read: the executor's pre-send
-    /// connection retry (the only retry: a sent batch is never re-sent) and its joined workers.
-    /// The terminal-resolution contract it describes (every command resolves exactly once,
-    /// immediately, through process_gateway_response) is unchanged and now also covers a clean
-    /// stream end with no answer for an agent (#4691, `gateway_no_response`).
+    /// The drained entries are planned into batches (gateway_forward_batch.hpp: one cluster,
+    /// identical command bytes, at most 1000 agents and about 1 MiB of request each) and sent by
+    /// the bounded, joined `gw_forward_executor_` (gateway_forward_executor.hpp), one
+    /// SendCommand per batch. That header states the invariants: no re-send once a batch is sent,
+    /// one terminal outcome per agent, foreign frames refused, the protective lane, shutdown
+    /// joins.
     ///
-    /// #4672 (durable resolution of the terminal-failure branches — this
-    /// function's own catastrophic-if-violated gap before this change: a
-    /// command hitting `unauthenticated`, exhausted `unavailable`,
-    /// `unknown_cluster`, `agent_mismatch`, or a generic non-UNAVAILABLE
-    /// grpc status ("other") was logged, counted, and dropped — the
-    /// dispatching operator's command_id then NEVER resolved, silently,
-    /// forever). Every one of those FIVE branches (pr-rev finding
-    /// FortitudeEtc/Codex+Kimi, MINOR, 2026-09-22: this comment previously
-    /// said "four", undercounting the pre-existing "other" branch this same
-    /// PR also fixed — see `gateway_mgmt_stub_pool.hpp`'s reason-code list)
-    /// now resolves the command terminally exactly once before giving up: four of them
-    /// through `apply_gateway_forward_terminal_failure`, and the unknown-cluster branch by
-    /// building the response itself and calling `apply_gateway_forward_terminal_response`
-    /// directly (so the handler can tell whether the apply half was reached). (A SIXTH
-    /// reason code, at a further call site: the spawn/setup guard around
-    /// the whole per-command body, resolves a command whose forwarding could not be set up
-    /// or started with `gateway_forward_spawn_failed`; it is best effort, since
-    /// the resolver allocates too and can fail under the same pressure, which
-    /// is logged at error level), gated on `applied_terminal` so a genuinely
-    /// unresolved command_id ALWAYS eventually reaches a terminal state —
-    /// "ALWAYS" describes the per-command retry loop below; the null/empty
-    /// `gw_mgmt_pool_` short-circuit above this function's retry loop, and
-    /// a clean `Finish()` with zero frames (#4691, still open), are the
-    /// two paths outside that loop the same claim must also hold for or be
-    /// scoped around — the former is now resolved through the same helper
-    /// (see that branch's own comment); the latter is not, and is tracked.
+    /// Every drained command reaches exactly one terminal outcome, immediately, through
+    /// `process_gateway_response` (#4672, #4691): the agent's own answer, or a synthetic FAILURE
+    /// whose reason code names the cause (the list: docs/user-manual/server-admin.md, the
+    /// gateway-forward reason codes). This function resolves four cases itself, before the
+    /// executor: an unusable mgmt pool (`gateway_unreachable`: nothing was sent), a planning
+    /// allocation failure and a batch the executor did not accept (`gateway_forward_spawn_failed`,
+    /// or `gateway_forward_shutdown` once it is stopping), and an unconfigured cluster
+    /// (`gateway_unknown_cluster`). A terminal write that throws is logged and not retried
+    /// (`process_gateway_response` is not idempotent).
     ///
-    /// DELIBERATELY immediate-terminal, not a durable outbox re-drive, for
-    /// ALL FIVE branches (and the spawn/setup guard) — including the
-    /// transient-looking exhausted-`unavailable` case, which ADR-2002 §7's design note originally
-    /// intended to "stay pending... and be re-driven [with backoff]" the way
-    /// WS-3 3.3's `command_outbox_store`/`command_outbox_delivery` already
-    /// does for `route_unreadable`/`containment_unreadable`. Two independent
-    /// reasons that mechanism cannot be safely reused here without a
-    /// SEPARATE, dedicated change (tracked as a documented follow-up, not
-    /// silently deferred):
-    ///
-    ///   1. GRANULARITY MISMATCH. `command_outbox_store`'s producer API
-    ///      (`claim_and_enqueue`) is epoch-fenced and its ONLY existing
-    ///      producer (`ScheduleRunner`) runs strictly inside a
-    ///      `FencedLeaderOnly`-gated loop (`background_jobs.hpp`) — the whole
-    ///      point of the fence is that only a caller who has ALREADY
-    ///      confirmed leadership calls it. `forward_gateway_pending` is
-    ///      reachable from every replica via ordinary operator-synchronous
-    ///      dispatch (REST/MCP/dashboard), never gated on leadership, so an
-    ///      enqueue attempt here would silently no-op on a non-leader
-    ///      replica (`LeaderElector::epoch()` returns `nullopt` — there is no
-    ///      epoch to embed) — an inconsistent, replica-dependent retry that
-    ///      is worse than today's uniform drop. And `command_outbox_delivery`'s
-    ///      own "sent" means "the confined-dispatch resolution QUEUED it"
-    ///      (`ConfinedDispatchOutcome::sent`), not "the gateway RPC actually
-    ///      completed" — reusing its generic `DispatchFn` path for a
-    ///      redelivery would mark the occurrence `sent`/terminal in the
-    ///      outbox the instant `send_to` re-queues it, racing and swallowing
-    ///      the very gateway failure this redelivery exists to observe.
-    ///
-    ///   2. #3279 (see the KNOWN GAP block documented a few hundred lines up
-    ///      this file). This function's own detached per-command
-    ///      `std::thread(...).detach()` is untracked by every shutdown
-    ///      drain/quiesce mechanism this server has, and its raw-pointer
-    ///      capture list (`svc`, `metrics`, the resolved `Stub*`) is a
-    ///      carefully-scoped, individually-justified exception to that gap —
-    ///      not a precedent to extend. A durable-retry producer would need
-    ///      that thread to ALSO touch `command_outbox_store_`/
-    ///      `leader_elector_`, widening #3279's reach into two more
-    ///      ServerImpl-owned stores with no existing destruction-order
-    ///      analysis covering them. #3279 is explicitly "deferred to Dave to
-    ///      adjudicate" — expanding its blast radius as a side effect of this
-    ///      issue would be scope creep into a separately-tracked, human-owned
-    ///      decision, not a fix for it.
-    ///
-    /// `docs/adr/2002-high-availability-architecture.md` §7 is updated
-    /// alongside this change to describe the gateway-forwarding path
-    /// accurately: immediate terminal resolution today, with the durable
-    /// re-drive this function's comment above describes as a documented,
-    /// scoped-out follow-up (blocked on #3279).
+    /// DELIBERATELY immediate-terminal, not a durable outbox re-drive (ADR-2002 §7; the follow-up
+    /// is #4690): `command_outbox_store`'s producer is epoch-fenced and leader-only, while this
+    /// runs on every replica from operator-synchronous dispatch; and the outbox's "sent" means
+    /// the confined dispatch queued the command, not that the gateway delivered it, so a
+    /// redelivery through it would mark the occurrence terminal before the gateway failure it
+    /// exists to observe could be seen.
     void forward_gateway_pending() {
         auto gw_pending = registry_.drain_gateway_pending();
         if (gw_pending.empty())
             return;
         if (!gw_mgmt_pool_ || gw_mgmt_pool_->empty() || !gw_forward_executor_) {
-            // unhappy-path Gate 4 finding (UP-1): this shape (drain, then
-            // silently drop everything if the pool/stub isn't usable) is
-            // PRE-EXISTING — not introduced by HA WS-4 4.3 — but was already
-            // silent pre-4.3 too (no log, no metric). Gateway command
-            // forwarding being unconfigured at all is the common, silent-by
-            // -design case (no flag set); but gw_mgmt_pool_ null/empty
-            // DESPITE gateway_command_address/gateway_cluster_addresses being
-            // configured means credential construction failed at boot (see
-            // the "Gateway command forwarding NOT enabled" error a few lines
-            // up the constructor) — a real, fleet-wide, otherwise-silent loss
-            // of every gateway-routed command from then on. Surface it here,
-            // once per drain, rather than leaving an operator to notice only
-            // via the absence of expected agent activity.
+            // Forwarding unconfigured (no flag set) is the silent-by-design case. Configured but
+            // unusable means mutual-TLS credential construction failed at boot (the "Gateway
+            // command forwarding NOT enabled" error in the constructor): every gateway-routed
+            // command is lost from then on, so say so on each drain, count it, and resolve each
+            // drained command, since nothing was sent.
             if (!cfg_.gateway_command_address.empty() || !cfg_.gateway_cluster_addresses.empty()) {
                 spdlog::error(
                     "Gateway command forwarding is CONFIGURED but not usable ({} command(s) "
                     "just dropped) — see the earlier boot-time error for why "
                     "(mutual-TLS credential construction likely failed)",
                     gw_pending.size());
-                // Observability must not block the resolution below: the counter builds a label
-                // map under a lock and can throw (bad_alloc, system_error); an escape here would
-                // skip every drained command's terminal response.
+                // Observability must not block the resolution below: the counter can throw.
                 try {
                     metrics_
                         .counter("yuzu_server_gateway_forward_total",
@@ -16967,26 +16888,17 @@ private:
                         .increment(static_cast<double>(gw_pending.size()));
                 } catch (...) { // NOLINT(bugprone-empty-catch): a lost increment only
                 }
-                // pr-rev finding (FortitudeEtc/Codex+Kimi, SHOULD, 2026-09-22):
-                // the metric/log above previously left every drained command's
-                // command_id unresolved -- the exact "stuck forever" shape
-                // #4672 exists to close, just reached via a different branch
-                // (an unusable pool/stub rather than a per-command RPC
-                // failure). Resolve each one through the SAME helper the
-                // per-command retry loop below uses, so this path is no
-                // longer a silent exception to the "always reaches a
-                // terminal state" contract.
-                // Each resolution runs under its own guard (up-2): one throw (bad_alloc
-                // building the response, or process_gateway_response failing) must not
-                // unwind this loop and leave every later drained command, already counted as
-                // SENT, with no terminal response. A failed resolution is logged and NOT
-                // retried (process_gateway_response is not idempotent).
+                // `gateway_unreachable`, not `gateway_unavailable`: nothing was sent, so the
+                // outcome is "not delivered" (gateway_delivery_failure.hpp). Each resolution runs
+                // under its own guard so one throw cannot leave the later commands unresolved; a
+                // failed one is logged and not retried (process_gateway_response is not
+                // idempotent).
                 yuzu::server::for_each_resolution_guarded(
                     gw_pending,
                     [&](auto& gp) {
                         apply_gateway_forward_terminal_failure(
                             &agent_service_, gp.agent_id, gp.cmd.command_id(),
-                            "gateway_unavailable",
+                            "gateway_unreachable",
                             "Gateway command forwarding is configured but not usable "
                             "(mutual-TLS credential construction likely failed at boot) "
                             "— command not delivered");

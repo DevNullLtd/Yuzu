@@ -25,8 +25,71 @@ bool GatewayForwardExecutor::ordinary_may_start_locked() const noexcept {
     return ordinary_in_flight_ < max_workers_ - reserved_protective_;
 }
 
-bool GatewayForwardExecutor::work_ready_locked() const noexcept {
-    return !protective_.empty() || (!queue_.empty() && ordinary_may_start_locked());
+bool GatewayForwardExecutor::work_ready_locked() {
+    if (!queue_.empty() && ordinary_may_start_locked())
+        return true;
+    if (protective_.empty() || !protective_dirty_)
+        return false;
+    // Invariant 7b: runnable only if some queued protective batch names an agent with nothing in
+    // flight. Re-checked only after a push or a release (`protective_dirty_`), so idle workers
+    // woken for other reasons do not rescan a queue that cannot have changed.
+    for (const auto& b : protective_) {
+        for (const auto& id : b.agent_ids) {
+            if (!protective_agents_.contains(id))
+                return true;
+        }
+    }
+    protective_dirty_ = false;
+    return false;
+}
+
+bool GatewayForwardExecutor::take_protective_locked(GatewayForwardBatch& out) {
+    if (protective_.empty() || !protective_dirty_)
+        return false;
+    for (auto it = protective_.begin(); it != protective_.end(); ++it) {
+        std::vector<std::string> free_ids;
+        std::vector<std::string> busy_ids;
+        for (const auto& id : it->agent_ids)
+            (protective_agents_.contains(id) ? busy_ids : free_ids).push_back(id);
+        if (free_ids.empty())
+            continue;
+        // Everything that can throw (the copies, the inserts) happens before the queue changes;
+        // a failed insert is rolled back, so a throw leaves the queue and the busy set as they were.
+        const bool split = !busy_ids.empty();
+        GatewayForwardBatch part;
+        if (split) {
+            part.route = it->route;
+            part.cmd = it->cmd;
+            part.agent_ids = std::move(free_ids);
+        }
+        const auto& marking = split ? part.agent_ids : it->agent_ids;
+        std::size_t inserted = 0;
+        try {
+            for (; inserted < marking.size(); ++inserted)
+                protective_agents_.insert(marking[inserted]);
+        } catch (...) {
+            for (std::size_t i = 0; i < inserted; ++i)
+                protective_agents_.erase(marking[i]);
+            throw;
+        }
+        if (split) {
+            // The free agents go now; the busy ones keep the queued batch (same command, same
+            // route), each agent still in exactly one batch (invariant 2).
+            out = std::move(part);
+            it->agent_ids = std::move(busy_ids);
+        } else {
+            out = std::move(*it);
+            protective_.erase(it);
+        }
+        return true;
+    }
+    protective_dirty_ = false;
+    return false;
+}
+
+std::size_t GatewayForwardExecutor::protective_agents_in_flight() const {
+    std::lock_guard lock(mu_);
+    return protective_agents_.size();
 }
 
 GatewayForwardExecutor::~GatewayForwardExecutor() {
@@ -42,8 +105,14 @@ bool GatewayForwardExecutor::submit(GatewayForwardBatch batch) {
         return false;
     // Start a worker when none is idle and the bound allows one. Workers are started lazily so a
     // server that never forwards holds none. Both queues count: an idle worker held back by the
-    // ordinary bound still takes a protective batch.
-    if (idle_workers_ <= queue_.size() + protective_.size() && threads_.size() < max_workers_) {
+    // ordinary bound still takes a protective batch. A protective batch may start one past
+    // `max_workers`, up to the overflow (invariant 7c), so it never waits for a worker held by
+    // an unanswered earlier batch.
+    const std::size_t thread_bound =
+        protective ? max_workers_ + policy_.protective_overflow : max_workers_;
+    const std::size_t waiting_work =
+        protective ? protective_.size() : queue_.size() + protective_.size();
+    if (idle_workers_ <= waiting_work && threads_.size() < thread_bound) {
         try {
             threads_.emplace_back([this] { worker_loop(); });
         } catch (const std::exception& e) {
@@ -60,6 +129,8 @@ bool GatewayForwardExecutor::submit(GatewayForwardBatch batch) {
         }
     }
     (protective ? protective_ : queue_).push_back(std::move(batch));
+    if (protective)
+        protective_dirty_ = true;
     publish_depth_locked();
     lock.unlock();
     // notify_all: cv_ is shared with wait_idle and the pre-send backoff sleep, so a single
@@ -77,11 +148,23 @@ void GatewayForwardExecutor::worker_loop() {
         if (stopping_)
             return; // stop() resolves what is still queued
         // Invariant 6: a protective batch first, on any worker; an ordinary one only under the
-        // ordinary bound (work_ready_locked held, so one of the two is available).
-        const bool protective = !protective_.empty();
-        auto& from = protective ? protective_ : queue_;
-        GatewayForwardBatch batch = std::move(from.front());
-        from.pop_front();
+        // ordinary bound (work_ready_locked held, so one of the two is available). Invariant 7b:
+        // only the protective agents with nothing protective in flight.
+        GatewayForwardBatch batch;
+        bool protective = false;
+        try {
+            protective = take_protective_locked(batch);
+        } catch (...) {
+            // An allocation failure while splitting or marking: nothing was taken. Wait for the
+            // next push or release before scanning again, so this worker does not spin.
+            protective_dirty_ = false;
+        }
+        if (!protective) {
+            if (queue_.empty() || !ordinary_may_start_locked())
+                continue; // the runnable protective work was taken by another worker
+            batch = std::move(queue_.front());
+            queue_.pop_front();
+        }
         ++in_flight_;
         if (!protective)
             ++ordinary_in_flight_;
@@ -102,8 +185,13 @@ void GatewayForwardExecutor::worker_loop() {
         }
         lock.lock();
         --in_flight_;
-        if (!protective)
+        if (protective) {
+            for (const auto& id : batch.agent_ids)
+                protective_agents_.erase(id);
+            protective_dirty_ = true; // a batch waiting for these agents may run now
+        } else {
             --ordinary_in_flight_;
+        }
         publish_depth_locked();
         cv_.notify_all(); // wait_idle
     }
@@ -135,9 +223,10 @@ void GatewayForwardExecutor::count_guarded(const std::string& label, std::string
 
 void GatewayForwardExecutor::apply_guarded(const std::string& agent_id,
                                            const pb::CommandResponse& r,
-                                           const std::string& command_id) {
+                                           const std::string& command_id,
+                                           bool protective_terminal) {
     try {
-        io_.apply(agent_id, r);
+        io_.apply(agent_id, r, protective_terminal);
     } catch (const std::exception& e) {
         try {
             spdlog::error("Gateway forwarding: applying the outcome for agent {} command {} "
@@ -175,17 +264,17 @@ void GatewayForwardExecutor::capped_guarded(const std::string& agent_id,
     }
 }
 
-void GatewayForwardExecutor::resolve_outcome(const GatewayForwardBatch& batch,
-                                             const GatewayBatchTally::Outcome& out) {
+void GatewayForwardExecutor::collect_outcome(const GatewayForwardBatch& batch,
+                                             const GatewayBatchTally::Outcome& out,
+                                             std::vector<GatewaySyntheticOutcome>& sink) {
     const std::string& label = batch.route.label;
     count_guarded(label, "ok", static_cast<double>(out.ok_count));
     for (const auto& r : out.resolutions) {
         if (!r.metric_status.empty())
             count_guarded(label, r.metric_status, 1);
-        pb::CommandResponse synth;
         try {
-            synth = build_gateway_forward_terminal_failure(batch.cmd.command_id(), r.reason_code,
-                                                           r.detail);
+            sink.push_back({r.agent_id, build_gateway_forward_terminal_failure(
+                                            batch.cmd.command_id(), r.reason_code, r.detail)});
         } catch (...) {
             try {
                 spdlog::error("Gateway forwarding: could not build the terminal outcome for "
@@ -195,10 +284,42 @@ void GatewayForwardExecutor::resolve_outcome(const GatewayForwardBatch& batch,
                               ::yuzu::log_id_token(batch.cmd.command_id()));
             } catch (...) { // NOLINT(bugprone-empty-catch): last resort
             }
-            continue;
         }
-        apply_guarded(r.agent_id, synth, batch.cmd.command_id());
     }
+}
+
+void GatewayForwardExecutor::apply_synthetic_guarded(
+    const std::vector<GatewaySyntheticOutcome>& outcomes, bool protective,
+    const std::string& command_id) {
+    if (outcomes.empty())
+        return;
+    if (!io_.apply_synthetic) {
+        for (const auto& o : outcomes)
+            apply_guarded(o.agent_id, o.response, o.response.command_id(), protective);
+        return;
+    }
+    try {
+        io_.apply_synthetic(outcomes, protective, stop_requested_);
+    } catch (...) {
+        try {
+            spdlog::error("Gateway forwarding: applying {} synthetic terminal outcome(s) of "
+                          "command {} threw; not retried (not idempotent), so some executions "
+                          "can stay running until an operator cancels them",
+                          outcomes.size(), ::yuzu::log_id_token(command_id));
+        } catch (...) { // NOLINT(bugprone-empty-catch): last resort
+        }
+    }
+}
+
+void GatewayForwardExecutor::resolve_outcome(const GatewayForwardBatch& batch,
+                                             const GatewayBatchTally::Outcome& out) {
+    std::vector<GatewaySyntheticOutcome> outcomes;
+    try {
+        outcomes.reserve(out.resolutions.size());
+    } catch (...) { // NOLINT(bugprone-empty-catch): push_back below reports what it cannot hold
+    }
+    collect_outcome(batch, out, outcomes);
+    apply_synthetic_guarded(outcomes, is_protective_forward(batch.cmd), batch.cmd.command_id());
 }
 
 void GatewayForwardExecutor::resolve_all(const GatewayForwardBatch& batch, GatewayBatchEnd end,
@@ -222,6 +343,14 @@ void GatewayForwardExecutor::run_batch(const GatewayForwardBatch& batch) {
     const std::string& label = batch.route.label;
     if (batch.agent_ids.empty())
         return; // never sent (broadcast), nothing to resolve
+    // Invariant 7a: a protective batch has the short time limit; its terminal frames take the
+    // ingest gate's protective route (decided here from the server's own command, never from a
+    // frame).
+    const bool protective = is_protective_forward(batch.cmd);
+    const int timeout_seconds =
+        protective ? timing_.protective_timeout_seconds : timing_.timeout_seconds;
+    const auto deadline_slack =
+        protective ? timing_.protective_deadline_slack : timing_.deadline_slack;
 
     // Pre-send: wait for a READY connection. Nothing has been sent, so this is the one place a
     // retry is safe (invariant 1).
@@ -265,12 +394,12 @@ void GatewayForwardExecutor::run_batch(const GatewayForwardBatch& batch) {
     for (const auto& id : batch.agent_ids)
         req.add_agent_ids(id);
     *req.mutable_command() = batch.cmd;
-    req.set_timeout_seconds(timing_.timeout_seconds);
+    req.set_timeout_seconds(timeout_seconds);
 
     GatewayBatchTally tally(cmd_id, batch.agent_ids, policy_.frame_cap);
     grpc::ClientContext ctx;
-    ctx.set_deadline(std::chrono::system_clock::now() +
-                     std::chrono::seconds(timing_.timeout_seconds) + timing_.deadline_slack);
+    ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(timeout_seconds) +
+                     deadline_slack);
     // Registered under the same lock stop() takes, so either stop() sees this context and cancels
     // it, or this batch sees `stopping_` and is not sent at all.
     bool registered = false;
@@ -299,28 +428,40 @@ void GatewayForwardExecutor::run_batch(const GatewayForwardBatch& batch) {
     auto reader = batch.route.stub->SendCommand(&ctx, req);
     mgmt::SendCommandResponse resp;
     std::size_t frames = 0;
+    // Refused frames are logged once per kind per batch, then counted (governance F5): a stream
+    // the gateway or an agent fills with refused frames costs one line per kind, not one each.
+    // Every refusal is still counted on yuzu_server_gateway_forward_total.
+    std::size_t refused_not_in_batch = 0;
+    std::size_t refused_command = 0;
+    std::size_t refused_after_terminal = 0;
     while (reader->Read(&resp)) {
         ++frames;
         const auto verdict = tally.on_frame(resp);
         switch (verdict.action) {
         case GatewayBatchTally::Action::kRefuseNotInBatch:
-            spdlog::error("Gateway SendCommand for {} received a response for agent '{}', which "
-                          "this request did not target — REFUSING to apply it (possible "
-                          "cross-cluster response forgery)",
-                          ::yuzu::log_id_token(cmd_id), ::yuzu::log_id_token(resp.agent_id()));
+            if (refused_not_in_batch++ == 0)
+                spdlog::error("Gateway SendCommand for {} received a response for agent '{}', "
+                              "which this request did not target — REFUSING to apply it "
+                              "(possible cross-cluster response forgery; later such frames of "
+                              "this batch are counted, not logged)",
+                              ::yuzu::log_id_token(cmd_id), ::yuzu::log_id_token(resp.agent_id()));
             count_guarded(label, "agent_mismatch", 1);
             continue;
         case GatewayBatchTally::Action::kRefuseCommandMismatch:
-            spdlog::error("Gateway SendCommand for {} received a response for agent '{}' naming "
-                          "command '{}' — REFUSING to apply it",
-                          ::yuzu::log_id_token(cmd_id), ::yuzu::log_id_token(resp.agent_id()),
-                          ::yuzu::log_id_token(resp.response().command_id()));
+            if (refused_command++ == 0)
+                spdlog::error("Gateway SendCommand for {} received a response for agent '{}' "
+                              "naming command '{}' — REFUSING to apply it (later such frames of "
+                              "this batch are counted, not logged)",
+                              ::yuzu::log_id_token(cmd_id), ::yuzu::log_id_token(resp.agent_id()),
+                              ::yuzu::log_id_token(resp.response().command_id()));
             count_guarded(label, "command_mismatch", 1);
             continue;
         case GatewayBatchTally::Action::kRefuseAfterTerminal:
-            spdlog::warn("Gateway SendCommand for {}: agent '{}' sent a frame after its terminal "
-                         "answer — refused",
-                         ::yuzu::log_id_token(cmd_id), ::yuzu::log_id_token(resp.agent_id()));
+            if (refused_after_terminal++ == 0)
+                spdlog::warn("Gateway SendCommand for {}: agent '{}' sent a frame after its "
+                             "terminal answer — refused (later such frames of this batch are "
+                             "counted, not logged)",
+                             ::yuzu::log_id_token(cmd_id), ::yuzu::log_id_token(resp.agent_id()));
             count_guarded(label, "duplicate", 1);
             continue;
         case GatewayBatchTally::Action::kDropCapped:
@@ -334,16 +475,23 @@ void GatewayForwardExecutor::run_batch(const GatewayForwardBatch& batch) {
         }
         if (verdict.not_connected)
             count_guarded(label, "not_connected", 1);
+        const bool protective_terminal =
+            protective && resp.response().status() != pb::CommandResponse::RUNNING;
         if (verdict.action == GatewayBatchTally::Action::kApplyRepaired) {
             // A gateway built before 4.3 sends not_connected with an empty command id; the server
             // knows the command it sent.
             pb::CommandResponse repaired = resp.response();
             repaired.set_command_id(cmd_id);
-            apply_guarded(resp.agent_id(), repaired, cmd_id);
+            apply_guarded(resp.agent_id(), repaired, cmd_id, protective_terminal);
         } else {
-            apply_guarded(resp.agent_id(), resp.response(), cmd_id);
+            apply_guarded(resp.agent_id(), resp.response(), cmd_id, protective_terminal);
         }
     }
+    if (refused_not_in_batch + refused_command + refused_after_terminal > 1)
+        spdlog::warn("Gateway SendCommand for {}: refused {} frame(s) for agents outside the "
+                     "batch, {} naming another command and {} after a terminal answer",
+                     ::yuzu::log_id_token(cmd_id), refused_not_in_batch, refused_command,
+                     refused_after_terminal);
     const grpc::Status status = reader->Finish();
 
     GatewayBatchEnd end = GatewayBatchEnd::kOk;
@@ -385,6 +533,7 @@ void GatewayForwardExecutor::stop() noexcept {
         if (stopping_ && threads_.empty() && queue_.empty() && protective_.empty())
             return;
         stopping_ = true;
+        stop_requested_ = true;
         for (auto* ctx : live_contexts_)
             ctx->TryCancel();
         leftover_protective.swap(protective_);
@@ -397,10 +546,29 @@ void GatewayForwardExecutor::stop() noexcept {
         if (t.joinable())
             t.join();
     }
-    for (const auto& batch : leftover_protective)
-        resolve_all(batch, GatewayBatchEnd::kShutdownNotSent);
-    for (const auto& batch : leftover)
-        resolve_all(batch, GatewayBatchEnd::kShutdownNotSent);
+    // Governance F3: every queued batch's outcomes are applied in ONE call per lane, so stop()
+    // waits for at most one ingest admission per lane (`apply_synthetic` waits one wait budget
+    // once `stop_requested_` is set), not one per batch or per agent.
+    for (const auto* q : {&leftover_protective, &leftover}) {
+        if (q->empty())
+            continue;
+        std::vector<GatewaySyntheticOutcome> outcomes;
+        try {
+            for (const auto& batch : *q) {
+                const GatewayBatchTally tally(batch.cmd.command_id(), batch.agent_ids,
+                                              policy_.frame_cap);
+                collect_outcome(batch, tally.finish(GatewayBatchEnd::kShutdownNotSent), outcomes);
+            }
+        } catch (...) {
+            try {
+                spdlog::error("Gateway forwarding: could not resolve every queued batch at "
+                              "shutdown (allocation failure); their executions can stay running "
+                              "until an operator cancels them");
+            } catch (...) { // NOLINT(bugprone-empty-catch): last resort
+            }
+        }
+        apply_synthetic_guarded(outcomes, q == &leftover_protective, "<shutdown>");
+    }
 }
 
 bool GatewayForwardExecutor::wait_idle(std::chrono::milliseconds timeout) {

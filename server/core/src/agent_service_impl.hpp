@@ -37,6 +37,7 @@
 #include "ota_total_admission.hpp"
 #include "principal_quota.hpp"
 #include "rate_limiter.hpp"
+#include "gateway_delivery_failure.hpp"
 #include "response_frame_budget.hpp"
 #include "response_ingest_gate.hpp"
 #include "response_provenance.hpp"
@@ -510,8 +511,22 @@ public:
         command_record_lookup_override_ = std::move(fn);
     }
 
-    // Process a CommandResponse forwarded from the gateway.
-    void process_gateway_response(const std::string& agent_id, const pb::CommandResponse& resp);
+    // Process a CommandResponse forwarded from the gateway. `protective_terminal`: the caller (the
+    // gateway forwarder) decided from the batch's own command that this is the terminal answer of
+    // a protective command, so it is admitted on the ingest gate's protective route
+    // (response_ingest_gate.hpp, governance F2). Never derived from the frame.
+    void process_gateway_response(const std::string& agent_id, const pb::CommandResponse& resp,
+                                  bool protective_terminal = false);
+
+    /// The gateway forwarder's synthetic terminal outcomes of one batch end, in order (governance
+    /// F3; `GatewayForwardIo::apply_synthetic`). ONE ingest permit, taken with
+    /// `ResponseIngestGate::enter_until_admitted` on the protective route when `protective`,
+    /// else the gateway path, covers the whole set (re-taken only if a store retry lost it), so
+    /// a thousand outcomes cost one admission, and none is dropped by the per-frame deadline.
+    /// Once `abandon` is set (shutdown) the wait is bounded by one wait budget; outcomes left
+    /// unadmitted then take the counted drop path. Each outcome is applied under its own guard.
+    void process_gateway_synthetic_outcomes(const std::vector<GatewaySyntheticOutcome>& outcomes,
+                                            bool protective, const std::atomic<bool>& abandon);
 
     // -- Server-rendered SSE row helpers ----------------------------------------
     // Parsing utilities (columns_for_plugin, split_fields, etc.) are in

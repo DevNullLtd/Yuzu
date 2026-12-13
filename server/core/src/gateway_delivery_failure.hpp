@@ -20,9 +20,17 @@
 
 #include <algorithm>
 #include <array>
+#include <string>
 #include <string_view>
 
 namespace yuzu::server {
+
+/// One server-made terminal outcome of a gateway batch end (`build_gateway_forward_terminal_failure`),
+/// applied by `AgentServiceImpl::process_gateway_synthetic_outcomes`.
+struct GatewaySyntheticOutcome {
+    std::string agent_id;
+    ::yuzu::agent::v1::CommandResponse response;
+};
 
 // `gateway_unreachable` (no connection was ever ready, nothing sent) and
 // `gateway_forward_shutdown` (the server stopped before sending) come from the batched forwarder
