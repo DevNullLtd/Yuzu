@@ -463,7 +463,7 @@ std::optional<std::vector<std::wstring>> read_dns_cache_names() {
 // happens before anything touches the path: a UNC path makes a LocalSystem agent authenticate to
 // the named host, and a path under a network mount can pin a worker on a dead server. POSIX then
 // opens the RESOLVED path component by component relative to its parent descriptor with no symlink
-// followed (posix_open_checked) and checks the opened file's filesystem type, so there is no window
+// followed (PosixFs::open_checked) and checks the opened file's filesystem type, so there is no window
 // between judging and opening; hashing reads only a regular file of at most kMaxHashFileBytes. A
 // resolved path under /proc, /sys or /dev is never examined (/proc/kmsg would consume the kernel
 // ring buffer). Windows normalises the spelling (relative, dotted and `\\?\X:\` forms become one

@@ -41,6 +41,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -54,6 +55,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <unordered_set>
 #include <utility>
@@ -62,6 +64,9 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -1203,6 +1208,80 @@ TEST_CASE("fs_walk_posix: open_checked refuses a dot segment, and a pseudo-files
     CHECK(reason("/dev/null", OpenMode{}).status == ReadStatus::not_regular);
     // /devices is not under /dev: the boundary is a path segment.
     CHECK(reason("/devices/x", OpenMode{.refuse_pseudo_paths = true}).status != ReadStatus::mount_refused);
+}
+
+TEST_CASE("fs_walk_posix: open_checked refuses a component swapped for a link and a leaf link, never following either",
+          "[fs_walk][fs_posix]") {
+    using fs_read::ReadStatus;
+    Tree t;
+    write_file(t.root / "f.txt", "plain");
+    // Absent is a definitive answer, distinct from every refusal.
+    CHECK(PosixFs{}.open_checked_detail((t.root / "nope.txt").string()).error().status == ReadStatus::not_found);
+    CHECK(PosixFs{}.open_checked_detail((t.root / "nodir" / "f").string()).error().status == ReadStatus::not_found);
+    // A symlink in the path (a component swapped in after judging) is refused, never followed.
+    fs::create_directory(t.root / "real");
+    write_file(t.root / "real" / "f.txt", "real");
+    fs::create_directory_symlink(t.root / "real", t.root / "swapped");
+    CHECK(PosixFs{}.open_checked((t.root / "swapped" / "f.txt").string()).error() == ReadStatus::link);
+    fs::create_symlink(t.root / "f.txt", t.root / "leaf_link");
+    CHECK(PosixFs{}.open_checked((t.root / "leaf_link").string()).error() == ReadStatus::link);
+    CHECK(PosixFs{}.open_checked((t.root / "f.txt").string()).has_value());
+}
+
+#if defined(__linux__)
+TEST_CASE("fs_walk_posix: a rename-swap race never opens through the swapped-in link", "[fs_walk][fs_posix]") {
+    // A component is exchanged (renameat2 RENAME_EXCHANGE) between a real directory and a symlink to ANOTHER
+    // directory while the checked open runs. Every open must see the real file or be refused; none may land on the
+    // other directory's file.
+    Tree t;
+    fs::create_directory(t.root / "p");
+    fs::create_directory(t.root / "other");
+    write_file(t.root / "p" / "f", "real");
+    write_file(t.root / "other" / "f", "FORBIDDEN");
+    fs::create_directory_symlink(t.root / "other", t.root / "q");
+    std::atomic<bool> stop{false};
+    std::thread flipper([&] {
+        const std::string a = (t.root / "p").string(), b = (t.root / "q").string();
+        while (!stop.load()) {
+            if (::syscall(SYS_renameat2, AT_FDCWD, a.c_str(), AT_FDCWD, b.c_str(), 2 /*RENAME_EXCHANGE*/) != 0)
+                break;
+        }
+    });
+    int landed_forbidden = 0, opened_real = 0;
+    const std::string target = (t.root / "p" / "f").string();
+    for (int i = 0; i < 4000; ++i) {
+        const auto o = PosixFs{}.open_checked(target);
+        if (!o)
+            continue;
+        char buf[16]{};
+        const auto n = ::read(o->file.fd(), buf, sizeof(buf));
+        const std::string got(buf, n > 0 ? static_cast<std::size_t>(n) : 0);
+        if (got == "FORBIDDEN")
+            ++landed_forbidden;
+        if (got == "real")
+            ++opened_real;
+    }
+    stop = true;
+    flipper.join();
+    CHECK(landed_forbidden == 0);
+    INFO("opened_real=" << opened_real);
+}
+#endif
+
+TEST_CASE("fs_walk_posix: a FIFO, a /dev/zero link and a device are refused without being opened for a read",
+          "[fs_walk][fs_posix]") {
+    using fs_read::ReadStatus;
+    Tree t;
+    const auto fifo = (t.root / "trap.fifo").string();
+    REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
+    fs::create_symlink("/dev/zero", t.root / "zero_link");
+    write_file(t.root / "ok.txt", "x");
+    // The FIFO is typed before it is opened, so a leaf with no writer is never waited on: a hang here is the
+    // failure, and the suite's own timeout reports it.
+    CHECK(PosixFs{}.open_checked(fifo).error() == ReadStatus::not_regular);
+    CHECK(PosixFs{}.open_checked((t.root / "zero_link").string()).error() == ReadStatus::link);
+    CHECK(PosixFs{}.open_checked("/dev/zero").error() == ReadStatus::not_regular);
+    CHECK(PosixFs{}.open_checked((t.root / "ok.txt").string()).has_value());
 }
 
 TEST_CASE("fs_walk_posix: a refused mount is judged on one spelling before anything is opened (GOV-B1)",

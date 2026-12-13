@@ -27,10 +27,11 @@
 //     in its strict form: unlisted FUSE and an overlay over a network mount count) is refused.
 //     A `..` that follows a missing component cannot be resolved and fails closed. The resolved
 //     path is returned so a caller can apply a further policy to it (ioc refuses /proc /sys /dev
-//     for hashing). A caller that OPENS the file uses `posix_open_checked`, which has no window
-//     between judging and opening: the path is opened component by component relative to its
-//     parent descriptor (O_NOFOLLOW|O_PATH|O_DIRECTORY), and the OPENED file's filesystem type is
-//     checked (network, FUSE and pseudo filesystems are refused whatever the path text said).
+//     for hashing). A caller that OPENS the file uses `PosixFs::open_checked` (fs_walk_posix.hpp),
+//     which has no window between judging and opening: the path is opened component by component
+//     relative to its parent descriptor (O_NOFOLLOW|O_PATH|O_DIRECTORY), and the OPENED file's
+//     filesystem type is checked (network, FUSE and pseudo filesystems are refused whatever the
+//     path text said).
 //   /proc magic links -- the walk above resolves `/proc/<pid>/exe`, `cwd`, `root` and `fd/<n>` to
 //     their targets, so the resolved path no longer names /proc. A caller that refuses them judges
 //     the caller's own spelling first (`posix_spelling_matches`: absolute, `//` and `.` collapsed,
@@ -47,7 +48,7 @@
 //     follows one. filesystem (validate_path and its canonical re-check), disk_space, the
 //     http_client download destination (fs::canonical runs before the re-judge) and, on Windows and
 //     macOS, processes/procfetch's path-resolving sha256_file (macOS procfetch opens through
-//     posix_open_checked) are lexical-refusal-only; link traversal is a residual there with no fix in
+//     PosixFs::open_checked) are lexical-refusal-only; link traversal is a residual there with no fix in
 //     this build. `posix_refusal` (lexical) has no production caller: tests only.
 //   * POSIX: a stacked filesystem (overlay or ecryptfs over a network mount), a network type the
 //     deny-list does not name, a bind-mounted NFS subdirectory whose mount point is not itself in
@@ -526,29 +527,13 @@ struct Judged {
     return {Refusal::none, std::move(cur)};
 }
 
-/// The file the judged path names, opened WITHOUT a window between judging and opening: every
-/// component of the (already resolved, symlink-free) path is opened relative to its parent
-/// descriptor with O_NOFOLLOW|O_DIRECTORY|O_PATH, so a component swapped for a symlink or a
-/// directory renamed away after the judgement fails the open (`unresolvable`) instead of being
-/// followed; the final component is opened with `final_flags | O_NOFOLLOW`; and the OPENED file's
-/// filesystem is checked with fstatfs/fstatfs-equivalents: a network, FUSE or pseudo filesystem is
-/// refused whatever the path text said (this also catches an unlisted network mount and an
-/// overlay the mount table could not name). `absent` distinguishes a clean ENOENT/ENOTDIR (a
-/// definitive "not there") from every refusal.
+/// The flag a directory hop is opened with where only the search right is wanted: O_PATH where the OS has it. The one
+/// open of a judged path, PosixFs::open_checked (fs_walk_posix.hpp), opens every hop with it.
 #if defined(O_PATH)
 inline constexpr int kPathFlag = O_PATH; // Linux: a directory handle that needs no read permission
 #else
 inline constexpr int kPathFlag = O_RDONLY; // macOS: no O_PATH; a directory is opened for reading
 #endif
-
-struct CheckedOpen {
-    yuzu::shared::ScopedFile file;
-    Refusal refusal{Refusal::none};
-    bool absent{false};
-    bool not_regular{false}; ///< `require_regular` was set and the leaf is a FIFO/device/socket/directory
-    int err{0};
-    [[nodiscard]] bool opened() const noexcept { return file.valid(); }
-};
 
 namespace detail {
 
@@ -590,8 +575,7 @@ namespace detail {
 /// The refusal for the filesystem an OPEN descriptor lives on, whatever path text reached it: a network, FUSE or
 /// pseudo filesystem is refused (this also catches an unlisted network mount and an overlay the mount table could
 /// not name). `unresolvable` when fstatfs fails, with errno in `err`; `none` where there is nothing to judge. The
-/// tail of posix_open_checked, shared with a caller that opens by its own means (the bounded content read,
-/// fs_walk_posix.hpp), so the filesystem rule is stated once.
+/// tail of PosixFs::open_checked (fs_walk_posix.hpp), so the filesystem rule is stated once.
 [[nodiscard]] inline Refusal posix_fd_refusal([[maybe_unused]] int fd, [[maybe_unused]] int& err) noexcept {
 #if defined(__linux__) || defined(__APPLE__)
     struct statfs sfs{};
@@ -607,83 +591,6 @@ namespace detail {
 #else
     return Refusal::none;
 #endif
-}
-
-///
-/// The LEAF is always opened with O_NONBLOCK added, whatever `path_flag` is: where there is no
-/// O_PATH (macOS) the leaf is opened O_RDONLY, and a plain O_RDONLY open of a FIFO with no writer
-/// (or a device node) blocks in open(2) before any fstat could refuse it. `require_regular` fstat's
-/// the opened descriptor and refuses (closing it, `not_regular`) anything but a regular file, so a
-/// FIFO, a device, a socket or a symlink-to-/dev/zero is refused without being read. `path_flag` is a
-/// seam: tests pass O_RDONLY to force the non-O_PATH (macOS) code path on Linux.
-[[nodiscard]] inline CheckedOpen posix_open_checked(const std::string& resolved, int final_flags,
-                                                    bool require_regular = false,
-                                                    int path_flag = kPathFlag) {
-    CheckedOpen out;
-    if (resolved.empty() || resolved.front() != '/') {
-        out.refusal = Refusal::unresolvable;
-        return out;
-    }
-    std::vector<std::string> parts;
-    for (std::size_t start = 1; start <= resolved.size();) {
-        const auto slash = resolved.find('/', start);
-        const auto comp = resolved.substr(start, slash == std::string::npos ? std::string::npos : slash - start);
-        if (comp == "..") { // a resolved path has none: refuse rather than interpret
-            out.refusal = Refusal::unresolvable;
-            return out;
-        }
-        if (!comp.empty() && comp != ".")
-            parts.push_back(comp);
-        if (slash == std::string::npos)
-            break;
-        start = slash + 1;
-    }
-    yuzu::shared::ScopedFile dir{::open("/", path_flag | O_DIRECTORY | O_CLOEXEC)};
-    if (!dir.valid()) {
-        out.err = errno;
-        out.refusal = Refusal::unresolvable;
-        return out;
-    }
-    for (std::size_t i = 0; i < parts.size(); ++i) {
-        const bool last = i + 1 == parts.size();
-        const int flags = last ? (final_flags | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY | O_NONBLOCK)
-                               : (path_flag | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        yuzu::shared::ScopedFile next{::openat(dir.fd(), parts[i].c_str(), flags)};
-        if (!next.valid()) {
-            out.err = errno;
-            if (errno == ENOENT || (errno == ENOTDIR && !last)) {
-                // ENOTDIR on a non-final component with O_DIRECTORY|O_NOFOLLOW is also what a
-                // component swapped for a symlink reports: tell them apart by looking.
-                struct stat lst{};
-                if (errno == ENOENT || ::fstatat(dir.fd(), parts[i].c_str(), &lst, AT_SYMLINK_NOFOLLOW) != 0) {
-                    out.absent = true;
-                    return out;
-                }
-                out.refusal = Refusal::unresolvable; // exists but is a link / not a directory
-                return out;
-            }
-            out.refusal = (errno == ELOOP || errno == ENOTDIR) ? Refusal::unresolvable : Refusal::none;
-            return out; // EACCES/EIO/...: err carries it, refusal none, absent false
-        }
-        dir = std::move(next);
-    }
-    out.file = std::move(dir); // the opened leaf (or the root itself for "/")
-    if (require_regular) {
-        struct stat lst{};
-        if (::fstat(out.file.fd(), &lst) != 0 || !S_ISREG(lst.st_mode)) {
-            out.err = errno;
-            out.file = yuzu::shared::ScopedFile{};
-            out.not_regular = true;
-            return out;
-        }
-    }
-    int fs_err = 0;
-    if (const auto r = posix_fd_refusal(out.file.fd(), fs_err); r != Refusal::none) {
-        out.err = fs_err;
-        out.file = yuzu::shared::ScopedFile{};
-        out.refusal = r;
-    }
-    return out;
 }
 
 #endif // !_WIN32
