@@ -126,9 +126,9 @@ struct InventoryTable {
 ///   present, EMPTY      deny-all: nothing is returned. It is never an unrestricted fallthrough.
 /// The restriction is pushed into the SQL `WHERE` (`agent_id = ANY($n::text[])`, one bind
 /// parameter), so ORDER BY, the keyset position, LIMIT, the aggregate byte cap and the truncation
-/// signals are all computed over the permitted rows only: a page is as full as the permitted rows allow, and a
-/// row outside the set can neither consume a page slot nor truncate a page. It intersects with an
-/// `InventoryQuery::agent_id` filter and never widens it.
+/// signals are all computed over the permitted rows only: a page is as full as the permitted rows
+/// allow, and a row outside the set can neither consume a page slot nor truncate a page. It
+/// intersects with an `InventoryQuery::agent_id` filter and never widens it.
 using InventoryAgentScope = std::optional<std::vector<std::string>>;
 
 /// The position of one row in the PAGED order: `(agent_id, plugin)`, the primary key, compared as

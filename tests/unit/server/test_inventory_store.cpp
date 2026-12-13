@@ -2,8 +2,8 @@
 // Postgres migration. Covers the authoritative read contract (degrade vs
 // genuinely-absent vs found/empty), fail-soft ingest, delete_agent's
 // empty-id guard, and the Postgres schema-migration-runner upgrade path
-// (published v2 -> v5, repairing an incomplete v3 state, then dropping
-// backfill_state at v5).
+// (published v2 -> v6, repairing an incomplete v3 state, dropping
+// backfill_state at v5, adding the paged-order index at v6).
 //
 // No legacy-SQLite backfill test coverage: `InventoryStore::migrate_from_sqlite()` itself was
 // retired (chore/retire-migrate-from-sqlite-batch-a, #3623, ADR-0037 Update, 2026-09-03) -- no
@@ -1527,6 +1527,39 @@ TEST_CASE("InventoryStore keyset: the order and the cursor position are byte ord
         CHECK(info.byte_capped);
         CHECK(keys_of(*first) == std::vector<std::string>{"B/p", "_/p"});
         CHECK(cursor_walk(store, 10) == std::vector<std::string>{"B/p", "_/p", "a/p"});
+    }
+    SECTION("the newest-first read breaks a collected_at tie by byte order") {
+        for (const char* agent : {"a", "_", "B"})
+            seed_blob(pool, agent, "p", 2, 1000);
+        for (const char* plugin : {"a", "_", "B"})
+            seed_blob(pool, "x", plugin, 2, 1000);
+        auto rows = store.query(InventoryQuery{}, std::nullopt);
+        REQUIRE(rows.has_value());
+        CHECK(keys_of(*rows) == std::vector<std::string>{"B/p", "_/p", "a/p", "x/B", "x/_", "x/a"});
+    }
+    SECTION("the excluded list of a bulk read is in byte order") {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto res = pg::exec_params(
+            lease.get(),
+            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, "
+            "collected_at) "
+            "SELECT a, 'p-' || g, '{}', 100 FROM generate_series(1, 33) AS g, "
+            "(SELECT 'm-' || lpad(n::text, 3, '0') AS a FROM generate_series(1, 101) AS n "
+            "UNION ALL SELECT 'B' UNION ALL SELECT '_u') AS agents",
+            std::vector<std::string>{});
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+        InventoryQuery q;
+        q.exclude_oversize_agents = true;
+        InventoryPageInfo info;
+        auto rows = store.query(q, std::nullopt, nullptr, &info);
+        REQUIRE(rows.has_value());
+        CHECK(info.excluded_agent_count == 103);
+        REQUIRE(info.excluded_agents.size() == 100);
+        CHECK(info.excluded_agents[0] == "B");
+        CHECK(info.excluded_agents[1] == "_u");
+        CHECK(info.excluded_agents[2] == "m-001");
+        CHECK(info.excluded_agents.back() == "m-098");
     }
     SECTION("a first row over the byte budget") {
         seed_blob(pool, "B", "p", 9 * 1024 * 1024, 1000);

@@ -518,20 +518,22 @@ TEST_CASE("REST inventory query: a row stored before the ingest bound that no cu
     CHECK(j.at("next_cursor").is_null());
 }
 
-// Kills: the cursor page dropping `until` (rows later than the window appear; `since` cannot be
-// seen to drop there, ids and times rise together so the cursor already sits above it), or the
-// clamped limit not applying to a page that carries a cursor.
+// Kills: the cursor page dropping `until` (rows later than the window appear) or `since` (the one
+// row collected before the window, which sorts inside the last page, appears), or the clamped limit
+// not applying to a page that carries a cursor.
 TEST_CASE("REST inventory query: a walk keeps since, until and the clamped limit on the cursor page",
           "[rest][inventory_reads][pg]") {
     REQUIRE_PG_RIG(rig);
     {
         auto lease = rig.pool->acquire();
         REQUIRE(lease);
-        auto r = yuzu::server::pg::exec_params(
-            lease.get(),
-            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, collected_at) "
-            "SELECT 'agent-' || lpad(g::text, 4, '0'), 'src_w', '{}', g FROM generate_series(1, 2010) AS g",
-            std::vector<std::string>{});
+        auto r = yuzu::server::pg::exec_params(lease.get(),
+                                               "INSERT INTO inventory_store.inventory_data "
+                                               "(agent_id, plugin, data_json, collected_at) "
+                                               "SELECT 'agent-' || lpad(g::text, 4, '0'), 'src_w', "
+                                               "'{}', g FROM generate_series(1, 2010) AS g "
+                                               "UNION ALL SELECT 'agent-2004x', 'src_w', '{}', 1",
+                                               std::vector<std::string>{});
         REQUIRE(r.status() == PGRES_COMMAND_OK);
     }
     ReadsHarness h{&*rig.store};

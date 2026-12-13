@@ -237,8 +237,8 @@ void InventoryStore::upsert(const std::string& agent_id, const std::string& plug
     // GDPR orphan guard (IS5/UP-7): reject before ever reaching SQL — a blank
     // key would be un-erasable by the decommission cascade's empty-id guard.
     if (is_blank(agent_id) || is_blank(plugin)) {
-        spdlog::warn("InventoryStore: upsert rejected: blank agent_id/plugin (plugin={})",
-                     token(plugin));
+        spdlog::warn("InventoryStore: upsert rejected: blank agent_id/plugin (agent={} plugin={})",
+                     token(agent_id), token(plugin));
         note_ingest_dropped(metrics_, kReasonInvalidKey);
         return;
     }
@@ -506,6 +506,8 @@ InventoryStore::query(const InventoryQuery& q, const InventoryAgentScope& scope,
         where += " AND collected_at <= $" + std::to_string(++p) + "::bigint";
         params.push_back(std::to_string(*q.until));
     }
+    // The rows the read's filters and scope match, without a page's walk position.
+    const std::string matched = where;
     if (q.walk && q.walk->after) {
         // Keyset position over the paged order `(agent_id, plugin)`. The row comparison and every
         // ORDER BY below spell the two ids `COLLATE "C"` (byte order), so they agree and neither
@@ -520,9 +522,9 @@ InventoryStore::query(const InventoryQuery& q, const InventoryAgentScope& scope,
         params.push_back(q.walk->after->agent_id);
         params.push_back(q.walk->after->plugin);
     }
-    // Devices over a per-agent bound are decided over the same rows the read matches (`where`,
-    // before the walk position) and removed BEFORE the order, the limit and the byte cap, in the
-    // same statement, so the list and the rows come from one snapshot.
+    // Devices over a per-agent bound are decided over the rows the read matches (`matched`) and
+    // removed BEFORE the order, the limit and the byte cap, in the same statement, so the list and
+    // the rows come from one snapshot.
     std::string oversize_ctes;
     std::string oversize_filter;
     std::string oversize_meta;
@@ -534,8 +536,9 @@ InventoryStore::query(const InventoryQuery& q, const InventoryAgentScope& scope,
         params.push_back(std::to_string(kBulkReadMaxRowsPerAgent));
         params.push_back(std::to_string(kBulkReadMaxBytesPerAgent));
         params.push_back(std::to_string(kMaxExcludedAgentsListed));
-        oversize_ctes = "oversize AS (SELECT agent_id FROM inventory_store.inventory_data" + where +
-                        " GROUP BY agent_id HAVING COUNT(*) > $" + std::to_string(rows_param) +
+        oversize_ctes = "oversize AS (SELECT agent_id FROM inventory_store.inventory_data" +
+                        matched + " GROUP BY agent_id HAVING COUNT(*) > $" +
+                        std::to_string(rows_param) +
                         "::bigint OR SUM(octet_length(data_json)::bigint + octet_length(agent_id)"
                         " + octet_length(plugin) + 8) > $" +
                         std::to_string(bytes_param) + "::bigint), ";

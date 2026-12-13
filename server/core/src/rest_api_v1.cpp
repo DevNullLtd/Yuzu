@@ -17348,9 +17348,8 @@ void RestApiV1::register_routes(
         // narrowed to that set's current members.
         sink.Post("/api/v1/result-sets/from-inventory-query",
                   [auth_fn, fleet_read_fn, audit_fn, result_set_store, inventory_store,
-                   metrics_registry, rs_to_json, rs_err, load_owned,
-                   deny_fleet_wide_service_scoped](const httplib::Request& req,
-                                                    httplib::Response& res) {
+                   metrics_registry, rs_err, load_owned, deny_fleet_wide_service_scoped](
+                      const httplib::Request& req, httplib::Response& res) {
                       // #4980: this tool's 8 non-dispatch siblings in the
                       // result-sets family hard-deny a service-scoped token
                       // outright via this same helper (see the GET/POST
