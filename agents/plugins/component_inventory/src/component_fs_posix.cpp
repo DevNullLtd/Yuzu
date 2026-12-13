@@ -47,15 +47,19 @@ namespace {
 
 #else
 
-// /proc/<pid>/mountinfo, reached hop by hop (/proc/self is itself a link) and streamed.
+// /proc/<pid>/mountinfo through the shared bounded reader, keeping the network mounts. A line the parser cannot read is
+// a mount this plan did not see, so it makes the table unreadable, as does a table of more mount points than the reader
+// keeps.
 [[nodiscard]] std::optional<std::vector<std::string>> read_network_mounts() {
-    const Acquired proc = PosixFs{}.acquire("/proc/" + std::to_string(::getpid()));
-    if (!proc.opened())
+    auto table = shared::fs_walk::read_mount_table(
+        [](const shared::MountEntry& e) { return shared::is_network_fstype(e.fstype); });
+    if (!table || table->malformed > 0)
         return std::nullopt;
-    const shared::FileOpen f = shared::open_file_no_follow_at(proc.fd(), "mountinfo");
-    if (!f.opened())
-        return std::nullopt;
-    return read_mountinfo_stream([fd = f.file.fd()](char* buf, std::size_t len) { return ::read(fd, buf, len); });
+    std::vector<std::string> mounts;
+    mounts.reserve(table->entries.size());
+    for (auto& e : table->entries)
+        mounts.push_back(std::move(e.mount_point));
+    return mounts;
 }
 
 #endif
