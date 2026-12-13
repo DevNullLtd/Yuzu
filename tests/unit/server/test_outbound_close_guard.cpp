@@ -1217,6 +1217,65 @@ TEST_CASE("close guard B4: released while the library still holds the fd: record
 }
 
 // ---------------------------------------------------------------------------------------------
+// A-G2: cut() is the watchdog's only way in; it shares a mutex with adopt and the close.
+
+TEST_CASE("close guard A-G2: cut() before adopt is a no-op, after adopt it shuts the socket down",
+          "[outbound_close_guard]") {
+    Conn p;
+    ReleaseRecord r;
+    CloseGuard g(r);
+    CHECK_FALSE(g.cut()); // only the /dev/null reservation: nothing to cut
+    CHECK(peer_end(p.s, 50ms) == "open");
+    REQUIRE(g.adopt(p.c));
+    p.close_client(); // the library's fd is gone; the guard's dup holds the socket
+    CHECK(g.cut());
+    CHECK(peer_end(p.s, kPeerWait) == "FIN"); // SHUT_RDWR sent our FIN
+}
+
+TEST_CASE("close guard A-G2: cut() after the close is a no-op and never touches a reused number",
+          "[outbound_close_guard]") {
+    Conn p;
+    ReleaseRecord r;
+    CloseGuard g(r);
+    REQUIRE(g.adopt(p.c));
+    g.release([&]() noexcept { p.close_client(); });
+    REQUIRE(r.released);
+    // New sockets take the lowest free numbers, likely the one the guard just closed.
+    Conn q;
+    CHECK_FALSE(g.cut());
+    CHECK(peer_end(q.s, 50ms) == "open"); // q's connection was not shut down
+    REQUIRE(::send(q.c, "x", 1, MSG_NOSIGNAL) == 1);
+}
+
+TEST_CASE("close guard A-G2: a second thread cuts while the main thread adopts, marks and releases",
+          "[outbound_close_guard]") {
+    // For TSan: cut() reads the guard's descriptor and flags, the main thread writes them. No sleep
+    // orders the two: the cutter announces itself, then cuts in a loop until told to stop.
+    Conn p;
+    ReleaseRecord r;
+    CloseGuard g(r);
+    std::atomic<bool> started{false};
+    std::atomic<long> cuts{0};
+    std::jthread cutter([&](std::stop_token st) {
+        started = true;
+        while (!st.stop_requested()) {
+            if (g.cut())
+                ++cuts;
+        }
+    }); // declared after `g`: joined first on any exit
+    while (!started)
+        std::this_thread::yield();
+    REQUIRE(g.adopt(p.c));
+    g.release([&]() noexcept { p.close_client(); });
+    cutter.request_stop();
+    cutter.join();
+    CHECK(r.released);
+    CHECK(g.fd() == -1);
+    CHECK_FALSE(g.cut()); // after the close
+    INFO("cuts that reached the adopted socket: " << cuts.load());
+}
+
+// ---------------------------------------------------------------------------------------------
 // R-a additions: the reserved descriptor, adopt failure, the second adopt.
 
 TEST_CASE("close guard R-a: the descriptor is reserved at construction", "[outbound_close_guard]") {
