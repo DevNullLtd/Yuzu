@@ -1950,7 +1950,10 @@ static const ToolDef kTools[] = {
      "rung), errored_rules (real, management-group-confined for a non-global caller; counts a "
      "rule only when an online agent reports it errored), offline_errored_rules (rules reported "
      "errored only by agents that are not online, same confinement; read separately, so not one "
-     "snapshot with errored_rules). Mirrors "
+     "snapshot with errored_rules). Online means a live session on any replica; a disconnect "
+     "that no server recorded can leave an agent counted online for up to the agent session "
+     "timeout (90 s by default). A degraded store or agent-presence read is a retryable error "
+     "(retry_after_ms 5000), never a zero count; a permission refusal is terminal. Mirrors "
      "GET /api/v1/guaranteed-state/status exactly — same shared builder, same "
      "require_list_read (ADR-0017) confinement. uncertain_rules counts live rules with at least "
      "one reported (agent, rule) pair whose census ordering cannot be proven (order_uncertain) or "
@@ -2389,7 +2392,10 @@ static const ToolDef kTools[] = {
      "audit-logged (guardian.device.view). Per-device scoped (management-group aware) via "
      "the SAME gate get_guardian_device_guards uses; a service-scoped API token is confined "
      "to its own service's agents rather than denied outright. agent_online says whether the "
-     "device is online now; when false the counts are its last reported states. "
+     "device has a live session on any replica; a disconnect that no server recorded can read "
+     "true for up to the agent session timeout (90 s by default). When false the counts are its "
+     "last reported states. A degraded store or agent-presence read is a retryable error "
+     "(retry_after_ms 5000), never an all-zero result; a permission refusal is terminal. "
      "uncertain_rules counts this "
      "device's rules whose row is order_uncertain or projection_pending; 0 does not prove "
      "freshness. This rollup counts only pairs that have a census row; a device whose only "
@@ -23529,7 +23535,7 @@ McpServer::HandlerFn McpServer::build_handler(
                                 "drifted_rules land with full status ingest in a later rung; "
                                 "uncertain_rules counts this device's rules whose row is "
                                 "order-uncertain or pending, and 0 does not prove freshness; "
-                                "agent_online says whether the device is online now, and when "
+                                "agent_online says whether the device is counted online (an unrecorded disconnect can lag), and when "
                                 "it is false the counts are its last reported states");
                 if (!audit_ok)
                     payload.add("audit_persisted", false);

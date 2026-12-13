@@ -897,7 +897,7 @@ const std::string& openapi_spec() {
           "drifted_rules": {"type": "integer"},
           "errored_rules": {"type": "integer", "description": "Fleet route: distinct live rules reported errored by at least one online agent in the caller's scope. Per-agent route: this agent's live rules last reported errored, online or not (see agent_online)."},
           "offline_errored_rules": {"type": "integer", "minimum": 0, "description": "Fleet route only (absent on the per-agent route). Live rules reported errored in the caller's scope only by agents that are not online. Read separately from errored_rules, so the two are not one snapshot."},
-          "agent_online": {"type": "boolean", "description": "Per-agent route only (absent on the fleet route). Whether the agent is online now; when false the counts are its last reported states."},
+          "agent_online": {"type": "boolean", "description": "Per-agent route only (absent on the fleet route). Whether the agent is counted online (an unrecorded disconnect can lag); when false the counts are its last reported states."},
           "uncertain_rules": {"type": "integer", "description": "Live rules with at least one reported (agent, rule) pair whose ordering cannot be proven or whose retained event is not yet reflected, within the caller's scope. Zero does not prove freshness or completeness."},
           "unordered_agents": {"type": "integer", "minimum": 0, "description": "Fleet route only (absent on the per-agent route). Exact number of agents, within the caller's scope, whose latest accepted event without an emit-order pair (boot_epoch, emit_seq) is later than the time their pair clock last advanced, or whose pair clock is recorded more than 300 s in the database's future; an agent that never sent a pair counts. The server orders a census verdict by the emit-order pair when the event and the stored verdict both carry one, and holds an event without a pair (refused, row flagged) while the agent's pair clock is fresh, so a nonzero count measures agents that send no pair, or whose pair clock is recorded in the database's future, not a wrong verdict. Zero does not prove every agent sends a pair: an agent with no census-bearing event has no order row and is in neither figure. An agent whose first deliveries all failed the per-agent order step has no order row, or only a blank one a redelivery repair left, so it is in neither figure and not in the id list until its next successful first delivery; read the count with yuzu_server_guardian_census_proj_failures_total and yuzu_server_guardian_census_pending_events."},
           "unordered_agent_ids": {"type": "array", "maxItems": 50, "uniqueItems": true, "items": {"type": "string"}, "description": "Fleet route only (absent on the per-agent route). First 50 of those agent ids in ascending byte order; unordered_agents greater than the list length means truncation. Scoped exactly like the count: a management-group-confined caller never sees a hidden agent's id."},
@@ -24966,10 +24966,10 @@ void RestApiV1::register_routes(
     // guaranteed_state_rules with ON DELETE CASCADE, so delete_rule removes the rows in
     // the same statement, and a late event for a deleted rule has its census write
     // refused (SQLSTATE 23503). The intersection is kept as defense in depth in case
-    // that constraint is ever missing. One remaining deliberate delta from the dashboard:
-    // no offline-agent fold to "unknown" (this route counts a rule as errored if ANY agent
-    // currently reports it errored, regardless of that agent's liveness) — documented in
-    // the note field.
+    // that constraint is ever missing. As on the dashboard, an offline agent's errored row
+    // does not count in errored_rules (#7553); rules errored only on offline agents are
+    // reported as offline_errored_rules. The online sets can differ: this route uses
+    // cross-replica presence, the dashboard only this replica's sessions.
     //
     // World-A / ADR-0017: this route's SOLE authorization gate is
     // AuthRoutes::require_list_read (list_read_fn below) — never perm_fn, and
@@ -25255,7 +25255,7 @@ void RestApiV1::register_routes(
                                         "ingest in a later rung; uncertain_rules counts this "
                                         "device's rules whose row is order-uncertain or "
                                         "pending, and 0 does not prove freshness; agent_online "
-                                        "says whether the device is online now, and when it is "
+                                        "says whether the device is counted online (an unrecorded disconnect can lag), and when it is "
                                         "false the counts are its last reported states")
                             .str()),
                 "application/json");

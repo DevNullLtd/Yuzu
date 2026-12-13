@@ -2836,7 +2836,8 @@ TEST_CASE("baseline page banner and status card: the pending signal follows the 
 }
 
 // #7553: REST and MCP `errored_rules` come from GuardianApi::status; the dashboard folds an
-// offline agent to unknown. The two must give the same number.
+// offline agent to unknown. Given the same online set, as here, the two give the same number.
+// In production the sets can differ: the dashboard sees only its own replica's sessions.
 TEST_CASE("dashboard and GuardianApi::status agree on errored rules when an agent is offline",
           "[pg][guardian_routes][guard][status]") {
     Harness h;
