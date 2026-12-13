@@ -948,6 +948,21 @@
       return m || 'The request failed. Nothing was created.';
     }
 
+    /* An inventory query leaves devices over the per-device limit unjudged and names them
+       (excluded_agents, at most 100; excluded_agent_count is exact). The set is then partial.
+       Ids are agent-supplied, so they reach the page as text only. */
+    function excludedNote(d) {
+      var n = d ? Number(d.excluded_agent_count) : 0;
+      if (!(n > 0)) return;
+      var ids = Array.isArray(d.excluded_agents) ? d.excluded_agents : [];
+      var names = ids.length ? ': ' + ids.join(', ') : '';
+      if (ids.length && n > ids.length) names += ' and ' + (n - ids.length) + ' more';
+      out.appendChild(el('div', 'ox-note warn',
+        n + (n === 1 ? ' device was' : ' devices were') +
+        ' left out as over the per-device inventory limit and not judged' + names +
+        '. The set is marked partial.'));
+    }
+
     /* Run one producer call: dialogs finished, show the outcome, reload the list. */
     function send(url, json, what) {
       if (busy) return Promise.resolve();
@@ -960,6 +975,7 @@
           say('ok', what + ' ' + (r.status === 202 ? 'started' : 'created') +
               (d && d.name ? ': ' + d.name : '') + '.' +
               (r.status === 202 ? ' It stays Pending until devices respond.' : ''));
+          excludedNote(d);
           refresh();
         } else {
           say('bad', failText(r));

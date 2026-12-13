@@ -4382,6 +4382,16 @@ test('tokens page rotate behaviour',
   timeout: 60,
 )
 
+# Result sets page, inventory query outcome: runs the real server/core/static/yuzu-operate-extras.js
+# under node against a fake DOM and asserts the warning naming devices left out of the read; skips
+# (77) without node.
+test('result sets inventory warning behaviour',
+  _python3_test,
+  args: [files('test_result_sets_inventory_warning.py')],
+  suite: ['server', 'docs'],
+  timeout: 60,
+)
+
 # Echo timeline page script: runs server/core/static/yuzu-echo-timeline.js under node (pure helpers as
 # tables; the DOM shell against a fake DOM, a recording fetch and a fake clock, never a sleep).
 # Skips (77) without node.
