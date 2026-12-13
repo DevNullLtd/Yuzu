@@ -10551,6 +10551,12 @@ public:
                 metrics_.describe("yuzu_server_gateway_forward_queued_batches",
                                   "Gateway command batches waiting for a forwarding worker",
                                   "gauge");
+                metrics_.describe(
+                    "yuzu_server_gateway_forward_cancel_check_unreadable_total",
+                    "Ordinary gateway command batches sent although whether their execution was "
+                    "cancelled could not be read (the execution store was degraded or not open)",
+                    "counter");
+                metrics_.counter("yuzu_server_gateway_forward_cancel_check_unreadable_total");
                 metrics_.describe("yuzu_server_gateway_forward_inflight_batches",
                                   "Gateway command batches being forwarded right now (one "
                                   "SendCommand call each)",
@@ -10598,15 +10604,28 @@ public:
                         // a degraded read answers false and the batch is sent. Called only by
                         // the executor's workers, which stop() joins before the tracker goes.
                         .cancelled =
-                            [this](const std::string& command_id) {
+                            [this](const std::string& command_id) -> std::optional<bool> {
                                 auto* tracker = execution_tracker_.get();
                                 if (tracker == nullptr)
+                                    return std::nullopt;
+                                std::string degrade;
+                                const auto rec =
+                                    tracker->lookup_command_record(command_id, &degrade);
+                                if (!rec)
+                                    return degrade.empty() ? std::optional<bool>{false}
+                                                           : std::nullopt;
+                                if (rec->execution_id.empty())
                                     return false;
-                                const auto rec = tracker->lookup_command_record(command_id);
-                                if (!rec || rec->execution_id.empty())
-                                    return false;
-                                const auto exec = tracker->get_execution(rec->execution_id);
-                                return exec && exec->status == "cancelled";
+                                const auto exec = tracker->get_execution_checked(rec->execution_id);
+                                if (!exec)
+                                    return std::nullopt;
+                                return exec->has_value() && (*exec)->status == "cancelled";
+                            },
+                        .cancel_unreadable =
+                            [m = &metrics_] {
+                                m->counter("yuzu_server_gateway_forward_cancel_check_unreadable_"
+                                           "total")
+                                    .increment();
                             }},
                     yuzu::server::GatewayForwardTiming{},
                     yuzu::server::GatewayForwardPolicy{

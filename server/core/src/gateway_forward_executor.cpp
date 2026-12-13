@@ -56,6 +56,13 @@ bool GatewayForwardExecutor::conn_admits_locked(const GatewayForwardBatch& b,
         ticket = Ticket::kSend;
         return true;
     }
+    // GetState(false) neither connects nor blocks. A READY connection is sent on whatever its
+    // circuit says (Gate 5 M1): the hold is about a connection that failed, and this one has
+    // recovered since (the circuit is closed by the send's own connection check).
+    if (ch->GetState(false) == GRPC_CHANNEL_READY) {
+        ticket = Ticket::kSend;
+        return true;
+    }
     const auto it = conn_gates_.find(conn_key(b));
     if (it != conn_gates_.end()) {
         if (std::chrono::steady_clock::now() < it->second.open_until) {
@@ -65,8 +72,7 @@ bool GatewayForwardExecutor::conn_admits_locked(const GatewayForwardBatch& b,
         if (it->second.probing)
             return false; // invariant 8: one worker waits for this connection, the batch stays
     }
-    // GetState(false) neither connects nor blocks.
-    ticket = ch->GetState(false) == GRPC_CHANNEL_READY ? Ticket::kSend : Ticket::kProbe;
+    ticket = Ticket::kProbe;
     return true;
 }
 
@@ -155,6 +161,13 @@ void GatewayForwardExecutor::conn_result(const ConnKey& key, Ticket ticket, bool
         }
     }
     cv_.notify_all();
+}
+
+void GatewayForwardExecutor::close_circuit(const ConnKey& key) {
+    std::lock_guard lock(mu_);
+    if (auto it = conn_gates_.find(key);
+        it != conn_gates_.end() && it->second.open_until != std::chrono::steady_clock::time_point{})
+        it->second.open_until = {};
 }
 
 void GatewayForwardExecutor::reap_retired() {
@@ -322,24 +335,28 @@ void GatewayForwardExecutor::worker_loop() {
         Slot slot = Slot::kOrdinary;
         Ticket ticket = Ticket::kSend;
         bool taken = false;
+        bool* scanning = nullptr; // the dirty flag of the queue being taken from
         try {
+            scanning = &containment_dirty_;
             if (take_protective_locked(containment_, containment_dirty_, batch, ticket)) {
                 slot = Slot::kContainment;
                 taken = true;
-            } else if (guard_may_start_locked() &&
+            } else if (scanning = &guard_dirty_;
+                       guard_may_start_locked() &&
                        take_protective_locked(guard_, guard_dirty_, batch, ticket)) {
                 slot = guard_in_flight_ < guard_reserve_ ? Slot::kGuardReserve : Slot::kGuardSpill;
                 taken = true;
-            } else if (ordinary_may_start_locked() && take_ordinary_locked(batch, ticket)) {
+            } else if (scanning = &ordinary_dirty_;
+                       ordinary_may_start_locked() && take_ordinary_locked(batch, ticket)) {
                 taken = true;
             }
         } catch (...) {
-            // An allocation failure while splitting or marking: nothing was taken. Wait for the
-            // next push, release or probe result before scanning again, so this worker does not
-            // spin.
-            containment_dirty_ = false;
-            guard_dirty_ = false;
-            ordinary_dirty_ = false;
+            // An allocation failure while splitting or marking: nothing was taken from that
+            // queue. Only ITS dirty flag is cleared (it waits for the next push, release or probe
+            // result, so this worker does not spin on it); the other queues stay as they were, so
+            // a failure in a protective take never strands runnable ordinary work (Gate 5 L2).
+            if (scanning != nullptr)
+                *scanning = false;
         }
         if (!taken)
             continue; // the runnable work was taken by another worker
@@ -616,6 +633,8 @@ void GatewayForwardExecutor::run_batch(const GatewayForwardBatch& batch, Ticket 
         if (ticket == Ticket::kProbe || !ready) {
             probe_guard.armed = false;
             conn_result(conn_key(batch), ticket, ready, stopping);
+        } else {
+            close_circuit(conn_key(batch)); // M1: a READY send ends a hold left by a failed probe
         }
         if (!ready) {
             if (!stopping)
@@ -640,13 +659,26 @@ void GatewayForwardExecutor::run_batch(const GatewayForwardBatch& batch, Ticket 
         resolve_all(batch, GatewayBatchEnd::kExpired);
         return;
     }
-    if (io_.cancelled) {
-        bool cancelled = false;
+    // A protective batch is never held for a database read (invariant 7, Gate 5 D1): it is sent.
+    if (io_.cancelled && !protective) {
+        std::optional<bool> cancelled;
         try {
             cancelled = io_.cancelled(cmd_id);
-        } catch (...) { // NOLINT(bugprone-empty-catch): unreadable reads as not cancelled
+        } catch (...) { // NOLINT(bugprone-empty-catch): a throw reads as unreadable, below
         }
-        if (cancelled) {
+        if (!cancelled.has_value()) {
+            // Gate 6 C6-3: the batch is sent; say so and count it.
+            spdlog::warn("Gateway SendCommand for {} ({} agents, cluster '{}'): whether the "
+                         "execution was cancelled could not be read; sent anyway",
+                         ::yuzu::log_id_token(cmd_id), batch.agent_ids.size(), label);
+            if (io_.cancel_unreadable) {
+                try {
+                    io_.cancel_unreadable();
+                } catch (...) { // NOLINT(bugprone-empty-catch): a lost increment only
+                }
+            }
+        }
+        if (cancelled.value_or(false)) {
             spdlog::info("Gateway SendCommand for {} ({} agents): the execution was cancelled "
                          "while queued; not sent",
                          ::yuzu::log_id_token(cmd_id), batch.agent_ids.size());

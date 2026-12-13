@@ -67,7 +67,10 @@
 ///      could be started. In that case it waits for one of those to end, each held at most 75 s
 ///      once SENT; before sending, a worker can also spend up to `connect_attempts` connection
 ///      waits and their backoff on an unreachable gateway (about 21 s by default), and after the
-///      stream ends it applies the batch's outcomes through the ingest gate. A device's second
+///      stream ends it applies the batch's outcomes through the ingest gate. Between the
+///      connection wait and the send a protective batch does no database work: the pre-send
+///      cancel read (invariant 9) is skipped for it (Gate 5 D1), so a slow or saturated database
+///      cannot delay a quarantine, a release or a rule push before it is sent. A device's second
 ///      protective command waits behind its own first one. Rule pushes queue behind each other
 ///      and behind containment, never the other way round. The overflow threads are ordinary
 ///      members of the pool (joined by stop(); idle ones wait on `cv_`) and never raise the
@@ -81,13 +84,18 @@
 ///      `unreachable_hold` (15 s): a batch for it taken in that time is resolved at once as
 ///      `gateway_unreachable`, not delivered, without waiting. The first batch taken after the
 ///      hold is the next probe; a probe that connects closes the circuit and releases the queued
-///      batches. A batch whose connection is READY is never held back. So an unreachable cluster
-///      costs at most one worker per connection, for one probe at a time, whatever its backlog.
+///      batches. A batch whose connection is READY is never held back and never failed fast:
+///      READY is read first, before the circuit, and a send on a READY connection closes a
+///      circuit left open (Gate 5 M1), so the hold applies only while the connection is not
+///      READY. So an unreachable cluster costs at most one worker per connection, for one probe
+///      at a time, whatever its backlog.
 ///   9. Checked just before sending (Gate 4 UP-2), after the connection wait: a batch whose
-///      command's `expires_at` has passed is resolved as `gateway_forward_expired`, and one whose
-///      execution was cancelled (`GatewayForwardIo::cancelled`) as `gateway_forward_cancelled`;
-///      both not delivered, nothing sent. The cancel read is best effort: if it cannot be read,
-///      the batch is sent (as the direct path would have sent it at once).
+///      command's `expires_at` has passed is resolved as `gateway_forward_expired`, and an
+///      ORDINARY batch whose execution was cancelled (`GatewayForwardIo::cancelled`) as
+///      `gateway_forward_cancelled`; both not delivered, nothing sent. The cancel read is best
+///      effort: if it cannot be read, the batch is sent (as the direct path would have sent it at
+///      once), with a warning and a count (`cancel_unreadable`, Gate 6 C6-3). A protective batch
+///      is never given the cancel read (invariant 7).
 ///
 /// The I/O is injected (`GatewayForwardIo`), so the unit tests drive a real in-process gRPC
 /// ManagementService and record what is applied and counted.
@@ -100,6 +108,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -152,10 +161,15 @@ struct GatewayForwardIo {
     std::function<void(const std::string& agent_id, const ::yuzu::agent::v1::CommandResponse&,
                        FrameCapVerdict, PairFrameBudget& budget)>
         capped;
-    /// Invariant 9: true when the execution of `command_id` was cancelled. Called once per batch
-    /// just before sending. Optional; must not throw for a missing or unreadable record (answer
-    /// false), but a throw is contained and read as false.
-    std::function<bool(const std::string& command_id)> cancelled;
+    /// Invariant 9: true when the execution of `command_id` was cancelled, false when it was not
+    /// (or has no record), nullopt when that could not be read. Called once per ORDINARY batch
+    /// just before sending (never for a protective one). Optional; a throw is contained and read
+    /// as nullopt. An unreadable answer sends the batch, logs a warning and calls
+    /// `cancel_unreadable`.
+    std::function<std::optional<bool>(const std::string& command_id)> cancelled;
+    /// Gate 6 C6-3: called once per batch sent because `cancelled` could not be read. Optional;
+    /// a throw is contained.
+    std::function<void()> cancel_unreadable;
 };
 
 struct GatewayForwardTiming {
@@ -278,6 +292,7 @@ private:
     /// `ticket`. Does not mark anything.
     [[nodiscard]] bool conn_admits_locked(const GatewayForwardBatch& b, Ticket& ticket) const;
     /// Records the result of a pre-send wait and re-arms the queue scans.
+    void close_circuit(const ConnKey& key);
     void conn_result(const ConnKey& key, Ticket ticket, bool ready, bool stopping);
     /// Overflow threads that ended (UP-11); joined by `submit` and `stop()`.
     void reap_retired();

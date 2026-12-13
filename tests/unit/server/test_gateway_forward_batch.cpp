@@ -30,7 +30,9 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -1619,4 +1621,87 @@ TEST_CASE("GatewayForwardExecutor: idle overflow threads end; the pool returns t
     REQUIRE(ex.submit(h.batch("after", 1, "after")));
     REQUIRE(ex.wait_idle(10s));
     CHECK(answered(h, "after0"));
+}
+
+// ── Gate 5 / Gate 6 ─────────────────────────────────────────────────────────────────────────────
+
+TEST_CASE("GatewayForwardExecutor: a connection that is READY again during the hold is sent on, "
+          "not failed fast (Gate 5 M1)",
+          "[gateway_forward_batch][grpc][g5]") {
+    Harness h;
+    const int port = closed_port();
+    auto ch = quick_channel(port);
+    auto stub = mgmt::ManagementService::NewStub(ch);
+    auto t = fast_timing();
+    t.connect_attempts = 1;
+    t.connect_wait = 1s;
+    t.unreachable_hold = 60s; // far longer than the test: only READY can end it
+    GatewayForwardExecutor ex(2, h.io(), t);
+    auto on = [&](const std::string& id) {
+        auto b = h.batch(id, 1, id + "-");
+        b.route = {stub.get(), ch.get(), "flaky"};
+        return b;
+    };
+    REQUIRE(ex.submit(on("m1")));
+    REQUIRE(ex.wait_idle(10s));
+    CHECK(resolved_with(h, "m1-0", "gateway_unreachable")); // the circuit is open now
+    FakeGateway gw2;
+    gw2.script = answer_all;
+    grpc::ServerBuilder b;
+    b.AddListeningPort("127.0.0.1:" + std::to_string(port), grpc::InsecureServerCredentials());
+    b.RegisterService(&gw2);
+    auto server = b.BuildAndStart();
+    REQUIRE(server != nullptr);
+    // The connection recovers (something else on the channel connected it) inside the hold.
+    REQUIRE(ch->WaitForConnected(std::chrono::system_clock::now() + 5s));
+    REQUIRE(ch->GetState(false) == GRPC_CHANNEL_READY);
+    REQUIRE(ex.submit(on("m2")));
+    REQUIRE(ex.wait_idle(10s));
+    CHECK(answered(h, "m2-0"));
+    CHECK(gw2.calls == 1);
+    server->Shutdown(std::chrono::system_clock::now() + 2s);
+}
+
+TEST_CASE("GatewayForwardExecutor: a protective batch is never given the cancel read; an "
+          "unreadable cancel check sends the batch and is counted (Gate 5 D1, Gate 6 C6-3)",
+          "[gateway_forward_batch][grpc][g5]") {
+    Harness h;
+    h.gw.script = answer_all;
+    auto io = h.io();
+    std::mutex mu;
+    std::vector<std::string> asked;
+    io.cancelled = [&](const std::string& cmd) -> std::optional<bool> {
+        std::lock_guard lock(mu);
+        asked.push_back(cmd);
+        if (cmd == "unreadable")
+            return std::nullopt;
+        if (cmd == "throws")
+            throw std::runtime_error("store down");
+        return true; // everything asked is "cancelled"
+    };
+    std::atomic<int> unreadable{0};
+    io.cancel_unreadable = [&] { ++unreadable; };
+    GatewayForwardExecutor ex(2, io, fast_timing());
+    auto q = h.batch("quarantine-1", 2, "q");
+    q.cmd.set_plugin("firewall");
+    q.cmd.set_action("quarantine");
+    REQUIRE(ex.submit(std::move(q)));
+    auto g = h.batch("push-1", 1, "g");
+    g.cmd.set_plugin("__guard__");
+    g.cmd.set_action("push_rules");
+    REQUIRE(ex.submit(std::move(g)));
+    REQUIRE(ex.submit(h.batch("unreadable", 1, "u")));
+    REQUIRE(ex.submit(h.batch("throws", 1, "t")));
+    REQUIRE(ex.wait_idle(10s));
+    // Protective: sent although the hook would answer "cancelled", and the hook was not asked.
+    CHECK(answered(h, "q0"));
+    CHECK(answered(h, "q1"));
+    CHECK(answered(h, "g0"));
+    // Unreadable (nullopt or a throw): sent, and counted once per batch.
+    CHECK(answered(h, "u0"));
+    CHECK(answered(h, "t0"));
+    CHECK(unreadable.load() == 2);
+    std::lock_guard lock(mu);
+    std::ranges::sort(asked);
+    CHECK(asked == std::vector<std::string>{"throws", "unreadable"});
 }
