@@ -21,6 +21,7 @@
  *    case (each refusal compares the file byte for byte and its mode afterwards: nothing is repaired).
  *  - windows (real files): a load that skips the DACL read, accepts an unprotected, NULL or foreign-trustee
  *    DACL, or repairs one, fails the Windows DACL case (it compares the file's bytes and DACL before and after).
+ *    A directory at the name that answers anything but not_regular, or is removed, fails the directory case.
  *  - rotation (real files): a rotate that does not replace the file, or that does not step the
  *    generation, fails the rotation case.
  *  - linux: an open_or_create or rotate that answers anything but unsupported, or that creates a file,
@@ -1035,6 +1036,20 @@ TEST_CASE("tag key store (Windows): a key file whose DACL is not the protected o
     const auto loaded = ag::TagKey::open_or_create(dir.path);
     CHECK(loaded.status == ag::TagKeyStatus::ready);
     CHECK(read_all(file) == stored);
+}
+
+TEST_CASE("tag key store (Windows): a directory at the key name is not_regular and is left in place",
+          "[tag_key][store][windows]") {
+    const yuzu::test::TempDir dir("yuzu_test_tagkey_");
+    std::filesystem::create_directories(dir.path);
+    const auto file = key_file_in(dir.path);
+    std::filesystem::create_directory(file);
+    const auto refused = ag::TagKey::open_or_create(dir.path);
+    CHECK(refused.status == ag::TagKeyStatus::unavailable);
+    CHECK(refused.reason == TagKeyReason::not_regular);
+    CHECK_FALSE(refused.key.has_value());
+    CHECK(std::filesystem::is_directory(file));
+    CHECK(entries_in(dir.path) == 1);
 }
 
 #endif // _WIN32

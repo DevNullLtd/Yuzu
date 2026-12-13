@@ -49,6 +49,8 @@ namespace {
 namespace tk = yuzu::shared::tag_key;
 
 constexpr NTSTATUS kStatusReparsePointEncountered = static_cast<NTSTATUS>(0xC000050BL);
+// The open asks for a non-directory (FILE_NON_DIRECTORY_FILE), so a directory at the name is refused with this.
+constexpr NTSTATUS kStatusFileIsADirectory = static_cast<NTSTATUS>(0xC00000BAL);
 
 /// Owns a DPAPI output buffer: wipes it, then frees it with LocalFree.
 class DpapiBlob {
@@ -128,10 +130,12 @@ TagKeyFileRead read_file(const std::filesystem::path& file) {
     case yuzu::win::NoReparseOpen::absent:
         out.absent = true;
         return out;
-    case yuzu::win::NoReparseOpen::refused:
-        out.reason = opened.nt_status == kStatusReparsePointEncountered ? TagKeyReason::not_regular
-                                                                        : TagKeyReason::io_error;
+    case yuzu::win::NoReparseOpen::refused: {
+        const bool link_or_directory = opened.nt_status == kStatusReparsePointEncountered ||
+                                       opened.nt_status == kStatusFileIsADirectory;
+        out.reason = link_or_directory ? TagKeyReason::not_regular : TagKeyReason::io_error;
         return out;
+    }
     case yuzu::win::NoReparseOpen::unsupported:
         out.reason = TagKeyReason::io_error;
         return out;
