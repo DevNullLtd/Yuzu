@@ -910,7 +910,7 @@ TEST_CASE("ManagementGroupStore: assign_role refuses a group-scoped ITServiceOwn
         CHECK(store.get_group_roles(*group_id).empty());
     }
 
-    SECTION("other roles are accepted, built-in and custom") {
+    SECTION("Operator, Viewer and a custom role are accepted") {
         REQUIRE(store.assign_role(make("user", "alice", "Operator")).has_value());
         REQUIRE(store.assign_role(make("user", "alice", "Viewer")).has_value());
         REQUIRE(store.assign_role(make("user", "alice", "ForensicsScoped")).has_value());
@@ -1673,6 +1673,64 @@ TEST_CASE("ManagementGroupStore: get_group_checked distinguishes a genuine "
 }
 
 
+// #7858: the role LISTING is the remediation read for a leftover row, so a degrade must never read
+// as "this group has no roles". get_group_roles_checked() reports it; the legacy get_group_roles()
+// stays fail-soft (empty vector) for the fixtures that only count rows.
+TEST_CASE("ManagementGroupStore: get_group_roles_checked degrades on a closed store, "
+          "get_group_roles stays fail-soft (#7858)",
+          "[management_group][degrade][roles]") {
+    PgPool pool{{.conninfo = "yuzu_invalid_keyword=1", .size = 1}};
+    ManagementGroupStore store{pool};
+    REQUIRE(!store.is_open());
+
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+
+    CHECK(!store.get_group_roles_checked("deadbeef0000").has_value());
+    CHECK(store.get_group_roles("deadbeef0000").empty());
+    // Two degraded reads, two counts: the fail-soft wrapper delegates to the checked read.
+    CHECK(metrics
+              .counter("yuzu_server_mgmt_group_read_degrade_total", {{"reason", "store_not_open"}})
+              .value() == 2.0);
+}
+
+TEST_CASE("ManagementGroupStore: get_group_roles_checked separates an empty group from a "
+          "populated one and still lists a leftover row (#7858)",
+          "[pg][management_group][degrade][roles]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+
+    ManagementGroup g;
+    g.name = "roles-checked";
+    g.membership_type = "static";
+    g.created_by = "tester";
+    auto group_id = store.create_group(g);
+    REQUIRE(group_id.has_value());
+
+    // A genuinely empty group, and a group id that names nothing, are values, never `unexpected`.
+    auto empty = store.get_group_roles_checked(*group_id);
+    REQUIRE(empty.has_value());
+    CHECK(empty->empty());
+    auto absent = store.get_group_roles_checked("deadbeef0000");
+    REQUIRE(absent.has_value());
+    CHECK(absent->empty());
+
+    GroupRoleAssignment viewer{*group_id, "user", "alice", "Viewer"};
+    REQUIRE(store.assign_role(viewer).has_value());
+    // Planted by SQL: the store refuses a group-scoped ITServiceOwner. The listing is unfiltered.
+    yuzu::test::plant_group_role_row_confirmed(
+        db.dsn(), store, GroupRoleAssignment{*group_id, "user", "bob", "ITServiceOwner"});
+
+    auto roles = store.get_group_roles_checked(*group_id);
+    REQUIRE(roles.has_value());
+    REQUIRE(roles->size() == 2);
+    CHECK((*roles)[0].role_name == "ITServiceOwner"); // ORDER BY role_name
+    CHECK((*roles)[1].role_name == "Viewer");
+}
+
 // The groups page reads the tree and the per-group member counts through degrade-distinguishable
 // twins, so a failed read cannot render as "no groups" or "0 members".
 TEST_CASE("ManagementGroupStore: list_groups_checked and count_members_by_group_checked degrade "
@@ -1720,6 +1778,44 @@ TEST_CASE("ManagementGroupStore: a failed query degrades both checked reads and 
     exec_sql(db.dsn(), "DROP TABLE management_group_store.management_group_members");
     CHECK(!store.count_members_by_group_checked().has_value());
     CHECK(query_errors() == 2.0);
+}
+
+TEST_CASE("ManagementGroupStore: a pool timeout degrades the checked group-role listing and is "
+          "counted (#7858)",
+          "[pg][management_group][degrade][roles]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    REQUIRE(pool.valid());
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+
+    auto held = pool.acquire(); // the one connection of this pool
+    REQUIRE(held);
+    CHECK(!store.get_group_roles_checked("deadbeef0000").has_value());
+    CHECK(metrics
+              .counter("yuzu_server_mgmt_group_read_degrade_total",
+                       {{"reason", "pool_acquire_timeout"}})
+              .value() == 1.0);
+}
+
+TEST_CASE("ManagementGroupStore: a failed group-role query degrades the checked listing and is "
+          "counted (#7858)",
+          "[pg][management_group][degrade][roles]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+
+    exec_sql(db.dsn(), "DROP TABLE management_group_store.management_group_roles");
+    CHECK(!store.get_group_roles_checked("deadbeef0000").has_value());
+    CHECK(metrics
+              .counter("yuzu_server_mgmt_group_read_degrade_total", {{"reason", "query_error"}})
+              .value() == 1.0);
 }
 
 TEST_CASE("ManagementGroupStore: list_groups_checked lists groups and "
@@ -3381,4 +3477,228 @@ TEST_CASE("ManagementGroupStore: the idle-in-transaction bound does not leak pas
         locker.rollback();
         CHECK(show_setting(pool, "idle_in_transaction_session_timeout") == idle_before);
     }
+}
+
+// ── #7858: a group role row the store refuses to create confers no authority ───────────────────
+//
+// `kRefusedGroupScopedRoles` is the list `assign_role` refuses from. The allow-only visibility
+// join (`get_visible_agents`) skips a row of such a role. The scoped resolver's input
+// (`get_assignments_for_principal`) returns it, because a deny on its role still applies, and the
+// resolver skips its allow (test_group_role_authority_filter.cpp, D6 and D8). The LISTING reads
+// show it too, so a leftover row stays visible and removable. Refused rows are stood up ONLY
+// through `plant_group_role_row_confirmed`, which proves the row is stored (through the listing
+// read) before any case asserts anything about it.
+
+namespace {
+GroupRoleAssignment pa_row(const std::string& group, const std::string& ptype,
+                           const std::string& pid, const std::string& role) {
+    GroupRoleAssignment a;
+    a.group_id = group;
+    a.principal_type = ptype;
+    a.principal_id = pid;
+    a.role_name = role;
+    return a;
+}
+
+// "group|type|principal|role" for every row, sorted: the exact set, never "non-empty".
+std::vector<std::string> row_keys(const std::vector<GroupRoleAssignment>& rows) {
+    std::vector<std::string> out;
+    for (const auto& r : rows)
+        out.push_back(r.group_id + "|" + r.principal_type + "|" + r.principal_id + "|" + r.role_name);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+} // namespace
+
+TEST_CASE("ManagementGroupStore (#7858): get_assignments_for_principal returns a refused role's "
+          "row too, on the user arm and on the group arm",
+          "[pg][management_group][roles][authority_filter]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto g1 = dg_group(store, "pa-g1");
+    const auto g2 = dg_group(store, "pa-g2");
+
+    SECTION("S1/S2: both arms return the refused rows beside the accepted ones") {
+        // The resolver needs them: a deny on a refused role still applies.
+        yuzu::test::plant_group_role_row_confirmed(db.dsn(), store,
+                                                   pa_row(g1, "user", "bob", "ITServiceOwner"));
+        yuzu::test::plant_group_role_row_confirmed(db.dsn(), store,
+                                                   pa_row(g1, "group", "ops", "ITServiceOwner"));
+        REQUIRE(store.assign_role(pa_row(g2, "group", "ops", "Viewer")).has_value());
+        REQUIRE(store.assign_role(pa_row(g2, "user", "bob", "Operator")).has_value());
+
+        auto r = store.get_assignments_for_principal("bob", {"ops"});
+        REQUIRE(r.has_value());
+        std::vector<std::string> expected{g1 + "|group|ops|ITServiceOwner",
+                                          g1 + "|user|bob|ITServiceOwner", g2 + "|group|ops|Viewer",
+                                          g2 + "|user|bob|Operator"};
+        std::sort(expected.begin(), expected.end());
+        CHECK(row_keys(*r) == expected);
+        auto user_only = store.get_assignments_for_principal("bob", {});
+        REQUIRE(user_only.has_value());
+        std::vector<std::string> expected_user{g1 + "|user|bob|ITServiceOwner",
+                                               g2 + "|user|bob|Operator"};
+        std::sort(expected_user.begin(), expected_user.end());
+        CHECK(row_keys(*user_only) == expected_user);
+    }
+
+    SECTION("S3: the predicate matches exact bytes, so a variant of a name is a custom role") {
+        CHECK(ManagementGroupStore::role_refused_at_group_scope("ITServiceOwner"));
+        CHECK_FALSE(ManagementGroupStore::role_refused_at_group_scope("itserviceowner"));
+        CHECK_FALSE(ManagementGroupStore::role_refused_at_group_scope("ITServiceOwner "));
+        CHECK_FALSE(ManagementGroupStore::role_refused_at_group_scope("Operator"));
+        CHECK_FALSE(ManagementGroupStore::role_refused_at_group_scope("Viewer"));
+        CHECK_FALSE(ManagementGroupStore::role_refused_at_group_scope(""));
+    }
+
+    SECTION("a degraded read is still an error, not an empty answer (S7)") {
+        yuzu::test::plant_group_role_row_confirmed(db.dsn(), store,
+                                                   pa_row(g1, "user", "alice", "ITServiceOwner"));
+        exec_sql(db.dsn(), "DROP TABLE management_group_store.management_group_roles");
+        auto r = store.get_assignments_for_principal("alice", {"ops"});
+        CHECK_FALSE(r.has_value());
+    }
+}
+
+TEST_CASE("ManagementGroupStore (#7858): get_visible_agents skips a row of a refused role",
+          "[pg][management_group][roles][rbac][authority_filter]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto g1 = dg_group(store, "pv-g1");
+    const auto g2 = dg_group(store, "pv-g2");
+    REQUIRE(store.add_member(g1, "a1").has_value());
+    REQUIRE(store.add_member(g1, "a2").has_value());
+    REQUIRE(store.add_member(g2, "a3").has_value());
+    yuzu::test::plant_group_role_row_confirmed(db.dsn(), store,
+                                               pa_row(g1, "user", "alice", "ITServiceOwner"));
+
+    SECTION("S4: RBAC on: the only row is refused, so the answer is engaged and empty") {
+        store.set_rbac_enabled_probe([] { return true; });
+        auto v = store.get_visible_agents("alice");
+        REQUIRE(v.has_value()); // not nullopt: this is an answer, not a degrade
+        CHECK(v->empty());
+    }
+
+    SECTION("S4b: a kept row on another group is still honoured") {
+        store.set_rbac_enabled_probe([] { return true; });
+        REQUIRE(store.assign_role(pa_row(g2, "user", "alice", "Viewer")).has_value());
+        auto v = store.get_visible_agents("alice");
+        REQUIRE(v.has_value());
+        CHECK(sorted_ids(*v) == std::vector<std::string>{"a3"});
+    }
+
+    SECTION("S4b: a kept row on the SAME group restores that group's members") {
+        store.set_rbac_enabled_probe([] { return true; });
+        REQUIRE(store.assign_role(pa_row(g1, "user", "alice", "Operator")).has_value());
+        auto v = store.get_visible_agents("alice");
+        REQUIRE(v.has_value());
+        CHECK(sorted_ids(*v) == std::vector<std::string>{"a1", "a2"});
+    }
+
+    SECTION("S4c: RBAC off: the legacy full-fleet answer is unchanged, an engine still sees none") {
+        store.set_rbac_enabled_probe([] { return false; });
+        auto v = store.get_visible_agents("alice");
+        REQUIRE(v.has_value());
+        CHECK(sorted_ids(*v) == std::vector<std::string>{"a1", "a2", "a3"});
+        auto engine = store.get_visible_agents("engine:x");
+        REQUIRE(engine.has_value());
+        CHECK(engine->empty());
+    }
+
+    SECTION("S4d: probe unset: role-scoped and fail-closed, the refused row gives nothing") {
+        auto v = store.get_visible_agents("alice");
+        REQUIRE(v.has_value());
+        CHECK(v->empty());
+    }
+
+    SECTION("an engine user row of a refused role is filtered too") {
+        store.set_rbac_enabled_probe([] { return true; });
+        yuzu::test::plant_group_role_row_confirmed(
+            db.dsn(), store, pa_row(g2, "user", "engine:vuln", "ITServiceOwner"));
+        auto v = store.get_visible_agents("engine:vuln");
+        REQUIRE(v.has_value());
+        CHECK(v->empty());
+    }
+}
+
+TEST_CASE("ManagementGroupStore (#7858): the listing reads and the delete still see a refused "
+          "role's row, and it stays removable",
+          "[pg][management_group][roles][authority_filter]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto parent = dg_group(store, "pl-parent");
+    const auto child = dg_group(store, "pl-child", parent);
+    yuzu::test::plant_group_role_row_confirmed(db.dsn(), store,
+                                               pa_row(child, "user", "alice", "ITServiceOwner"));
+    REQUIRE(store.assign_role(pa_row(child, "user", "alice", "Viewer")).has_value());
+
+    // The listing shows both rows.
+    CHECK(store.get_group_roles(child).size() == 2);
+
+    SECTION("S5: deleting the parent records the refused row among the removed grants") {
+        auto res = store.delete_group_recording_grants(parent, 100);
+        REQUIRE(res.has_value());
+        CHECK(res->total == 2);
+        CHECK(row_keys(res->grants) == std::vector<std::string>{child + "|user|alice|ITServiceOwner",
+                                                                child + "|user|alice|Viewer"});
+    }
+
+    SECTION("unassign_role removes it") {
+        auto d = store.unassign_role(child, "user", "alice", "ITServiceOwner");
+        REQUIRE(d.has_value());
+        CHECK(*d);
+        CHECK(store.get_group_roles(child).size() == 1);
+    }
+}
+
+// S6: the list is ONE list. For each role name, `assign_role` refuses it at group scope IF AND ONLY
+// IF `role_refused_at_group_scope` says so AND a planted row of that name shows its holder nothing
+// through `get_visible_agents`. Pins the SQL filter and the resolver's predicate to the refusal by
+// behaviour, without exporting the list.
+TEST_CASE("ManagementGroupStore (#7858): a role is refused by assign_role if and only if a planted "
+          "row of it grants nothing (one list)",
+          "[pg][management_group][roles][authority_filter][parity]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto g = dg_group(store, "parity-g");
+    REQUIRE(store.add_member(g, "a1").has_value());
+    store.set_rbac_enabled_probe([] { return true; });
+    const std::string kFixedRefusal = "this role cannot be assigned at management-group scope";
+
+    const std::vector<std::string> names = {
+        "ITServiceOwner",   "Administrator",   "Operator",        "Viewer",
+        "PlatformEngineer", "ApiTokenManager", "Auditor",         "Reviewer",
+        "ForensicsAnalyst", "SecurityAnalyst", "itserviceowner",  "ITSERVICEOWNER",
+        "ITServiceOwner ",  " ITServiceOwner", "ITServiceOwner2", "ITServiceOwne",
+        "administrator",    "Administrator ",  "CustomRole"};
+    int refused_count = 0;
+    int i = 0;
+    for (const auto& role : names) {
+        INFO("role [" << role << "]");
+        const std::string user = "parity-user-" + std::to_string(i++);
+        auto assigned = store.assign_role(pa_row(g, "user", user, role));
+        const bool refused = !assigned.has_value();
+        if (refused) {
+            // Only the role refusal counts here, not the field bounds or the engine refusal.
+            REQUIRE(assigned.error() == kFixedRefusal);
+            ++refused_count;
+            yuzu::test::plant_group_role_row_confirmed(db.dsn(), store,
+                                                       pa_row(g, "user", user, role));
+        }
+        CHECK(ManagementGroupStore::role_refused_at_group_scope(role) == refused);
+        auto visible = store.get_visible_agents(user);
+        REQUIRE(visible.has_value());
+        CHECK(visible->empty() == refused);
+    }
+    // Exactly the six built-in roles other than Operator and Viewer; every variant and custom name
+    // stores and counts.
+    CHECK(refused_count == 6);
 }

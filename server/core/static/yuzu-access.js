@@ -232,7 +232,7 @@
                 'but is never counted by the last-Administrator guard.' },
         { name: 'role', label: 'Role', type: 'select', value: roles.indexOf('Viewer') >= 0 ? 'Viewer' : roles[0],
           options: roles.map(function (r) { return { value: r, label: r }; }),
-          hint: 'ITServiceOwner is not offered: it needs a management group.' }
+          hint: 'ITServiceOwner is not offered: it is not assignable to a person.' }
       ],
       submitLabel: 'Assign role',
       // The role is a path segment: only a value the server offered, and only as a vetted segment.
