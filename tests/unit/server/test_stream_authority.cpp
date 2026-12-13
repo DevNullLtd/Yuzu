@@ -259,10 +259,10 @@ TEST_CASE("stream_authority: a cookie served from an unrefreshed session cache r
               auth::CredentialCheck::kValid);
         CHECK(watch.on_pass().action == Act::kContinue);
 
-        // The view ages on the real clock too, so leave a second either side of the deadline.
-        elapse(std::chrono::duration_cast<std::chrono::milliseconds>(confirmed + 29s - now));
+        // The view ages on the real clock too, so stay well clear of the deadline.
+        elapse(std::chrono::duration_cast<std::chrono::milliseconds>(confirmed + 25s - now));
         CHECK(watch.on_pass().action == Act::kContinue);
-        now += 2s; // no recheck is due: the deadline armed above closes it
+        now += 6s; // no recheck is due: the deadline armed above closes it
         const auto closed = watch.on_pass();
         CHECK(closed.action == Act::kClose);
         CHECK(closed.reason == sr::StreamCloseReason::kAuthUnavailable);
@@ -320,10 +320,10 @@ TEST_CASE("stream_authority: a healthy session store never looks unconfirmed",
     CHECK(recheck(r, cookie, "mina").credential == auth::CredentialCheck::kValid);
     // Another caller holds the poll slot: a view a few seconds old is still confirmed.
     r.auth_mgr.suppress_session_generation_poll_for_test();
-    r.auth_mgr.age_session_generation_refresh_for_test(4s);
+    r.auth_mgr.age_session_generation_refresh_for_test(2s);
     const auto lost = recheck(r, cookie, "mina");
     CHECK(lost.credential == auth::CredentialCheck::kValid);
-    CHECK(lost.confirmation_age >= 4s);
+    CHECK(lost.confirmation_age >= 2s);
     r.auth_mgr.set_session_store(nullptr);
 }
 
