@@ -420,6 +420,29 @@ TEST_CASE("GET /api/v1/executions/:id/targets: a confined caller sees exactly it
     CHECK(page["data"]["has_more"] == false);
 }
 
+TEST_CASE("GET /api/v1/executions/:id/targets: a confined dispatcher who can see none of the "
+          "targets gets an empty page, not another device's id",
+          "[pg][rest][executions][v1][targets][confinement][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::execution_tracker_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    TargetsHarness h(pool);
+    h.session_username = "bob";
+    h.fleet_read_scope = visible({"a1"});
+    // bob dispatched the run, so it is his to read, but every target is outside his scope.
+    const auto id = h.make_run("bob", {{"z1", TargetDisposition::Offline},
+                                       {"z2", TargetDisposition::Withheld}});
+
+    const auto body = h.get_json("/api/v1/executions/" + id + "/targets");
+    CHECK(body["data"]["targets"].empty());
+    CHECK(body["data"]["has_more"] == false);
+    CHECK(body["data"]["population"].is_null());
+    CHECK(body["data"]["targets_state"] == "recorded");
+    CHECK(body.dump().find("z1") == std::string::npos);
+    CHECK(body.dump().find("z2") == std::string::npos);
+    CHECK(h.audit_log.size() == 1);
+    CHECK(audited(h, "execution.targets.fetch", "success"));
+}
+
 TEST_CASE("GET /api/v1/executions/:id/targets: not found and out of scope are one byte-identical "
           "404, and only a confined caller leaves a denied row",
           "[pg][rest][executions][v1][targets][confinement][security]") {
