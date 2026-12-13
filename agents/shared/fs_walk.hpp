@@ -452,8 +452,7 @@ private:
         if (charge > max_retained_ - retained_)
             return skip_dir(path, Cause::memory_cap);
 
-        bool replaced = false;
-        const bool on_path = settle_identity(depth, recorded, lr, replaced);
+        const bool on_path = settle_identity(depth, recorded, lr).on_path;
 
         retained_ += charge;
         out_.retained_bytes_peak = (std::max)(out_.retained_bytes_peak, retained_);
@@ -462,18 +461,24 @@ private:
         return done;
     }
 
-    /// The identity of a listing against what the resume position (the root) or the frame (an entered
-    /// directory) recorded. Returns whether the directory is still on the resume path; `replaced` is set when its
-    /// identity changed, which has restarted that subtree (or the root).
-    bool settle_identity(std::size_t depth, const fsr::Frame* recorded, const ListResult& lr, bool& replaced) {
+    /// What settle_identity decided: whether the directory is still on the resume path, and whether its identity
+    /// changed (which restarted that subtree, or the root).
+    struct IdentityVerdict {
         bool on_path = true;
+        bool replaced = false;
+    };
+
+    /// The identity of a listing against what the resume position (the root) or the frame (an entered
+    /// directory) recorded.
+    IdentityVerdict settle_identity(std::size_t depth, const fsr::Frame* recorded, const ListResult& lr) {
+        IdentityVerdict v;
         if (depth == 0) {
             // The RAW reading is compared: a half the record knows that now reads as unknown is a
             // change (a replaced root whose identity cannot be read), not a half to keep.
             if (identity_changed(resume_.root_dev, resume_.root_file_id, lr.dev, lr.file_id)) {
                 restart();
                 resume_ = fsr::Position{}; // the whole root starts again
-                replaced = true;
+                v.replaced = true;
             }
             pos_root_dev_ = known(lr.dev, resume_.root_dev);
             pos_root_id_ = known(lr.file_id, resume_.root_file_id);
@@ -483,15 +488,15 @@ private:
                 restart();
                 f.dev = lr.dev;
                 f.file_id = lr.file_id;
-                on_path = false; // the replaced subtree starts from its first entry
-                replaced = true;
+                v.on_path = false; // the replaced subtree starts from its first entry
+                v.replaced = true;
             } else {
                 f.dev = known(lr.dev, f.dev);
                 f.file_id = known(lr.file_id, f.file_id);
-                on_path = recorded != nullptr;
+                v.on_path = recorded != nullptr;
             }
         }
-        return on_path;
+        return v;
     }
 
     /// Where the first page of a directory starts when it is resumed: at the frame name (inclusive: the entry is
@@ -580,9 +585,9 @@ private:
                 return skip_dir(path, Cause::memory_cap);
 
             if (first) {
-                bool replaced = false;
-                on_path = settle_identity(depth, recorded, lr, replaced);
-                if (replaced && !floor.name.empty()) {
+                const IdentityVerdict settled = settle_identity(depth, recorded, lr);
+                on_path = settled.on_path;
+                if (settled.replaced && !floor.name.empty()) {
                     // The page was cut from the stale resume position of a directory that was replaced: list
                     // it from its start instead.
                     floor = {};
