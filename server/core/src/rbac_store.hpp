@@ -1145,9 +1145,10 @@ private:
 /// in this comment.
 ///
 /// ONE EXCEPTION to that test and to the one-snapshot condition:
-/// `AuthRoutes::stream_authority`, the recheck of an already open SSE stream (#7815). It samples
-/// the label before AND after the fleet-read gate, and if either sample is `kDegraded` it turns a
-/// `Forbidden` into `Degraded` and marks a narrowed admit as from a stale view
+/// `AuthRoutes::stream_authorities` (in its `read_stream_scope`), the recheck of an already open
+/// SSE stream (#7815). It samples the label before AND after the fleet-read gate, and if either
+/// sample is `kDegraded` it turns a `Forbidden` into `Degraded` and marks a narrowed admit as from
+/// a stale view
 /// (`authz::stale_view_unreliable`). So it DOES change what is acted on: a marked admit equal to
 /// the attach-time scope confirms the stream, and a different one is not acted on. It adds no admit
 /// at attach. Its effect on an open stream with a different answer is to CONTINUE it, with the

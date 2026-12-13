@@ -773,8 +773,10 @@ void AuthManager::maybe_refresh_session_generation() const {
     // here; a counter that passed it differs and is. The recovery runbook
     // keeps "restart every replica" as defence in depth.
     //
-    // ORDER (#7815): the poll is stamped as successful only AFTER the clear, so no reader can see
-    // a freshly confirmed view over entries the change has not yet dropped.
+    // ORDER (#7815): a poll that finds a change stamps success only AFTER its clear, so it does not
+    // present that change as freshly confirmed over entries it has not yet dropped. This does not
+    // cover a second, slower poll that read the old value: it can still stamp success while this
+    // clear is pending.
     bool changed = false;
     {
         std::lock_guard<std::mutex> g(session_gen_mtx_);

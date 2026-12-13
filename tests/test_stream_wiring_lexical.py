@@ -30,8 +30,8 @@ comments and string literals blanked:
      `set_chunked_content_provider`, and dismisses it only after that call: the releaser that
      undoes the subscription exists only once the provider is installed. A gauge the block bumps is
      bumped only after that guard, so a throwing subscribe cannot leave it one too high.
-  G. every `set_chunked_content_provider(` call under server/core/src is one counted in
-     PROVIDER_SITES. A new held-open response fails here until someone says how it is ended when
+  G. every `set_chunked_content_provider(` call in a source or header under server/core is one
+     counted in PROVIDER_SITES. A new held-open response fails here until someone says how it is ended when
      the caller's authority changes (or why it need not be).
 
 WHAT THIS DOES NOT PROVE (a lexical gate is not a C++ parser): a call kept in a block but made
@@ -53,6 +53,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import cpp_lex_helper as lexh  # noqa: E402
 
 SRC = "server/core/src/"
+CORE = "server/core/"
+SUFFIXES = {".cpp", ".cc", ".hpp", ".h"}
 
 # The surfaces whose recheck loop has landed (check B). Add a key here in the SAME commit that adds
 # the watch call to that route. Keys are the ROUTES keys below.
@@ -266,7 +268,7 @@ def check_frame(files):
 def check_provider_sites(files):
     found = {}
     for rel, text in files.items():
-        if not rel.startswith(SRC) or "set_chunked_content_provider" not in text:
+        if not rel.startswith(CORE) or "set_chunked_content_provider" not in text:
             continue
         n = len(re.findall(r"set_chunked_content_provider\s*\(", blank(text)))
         if n:
@@ -293,9 +295,9 @@ def load():
     for rel in {r[0] for r in ROUTES.values()} | {SRC + "server.cpp", SRC + "auth_routes.cpp",
                                                    SRC + "stream_authority_api.cpp"}:
         files[rel] = (ROOT / rel).read_text(encoding="utf-8", errors="replace")
-    for path in sorted((ROOT / SRC).glob("*.cpp")):
-        rel = SRC + path.name
-        if rel not in files:
+    for path in sorted((ROOT / CORE).rglob("*")):
+        rel = path.relative_to(ROOT).as_posix()
+        if path.suffix in SUFFIXES and path.is_file() and rel not in files:
             text = path.read_text(encoding="utf-8", errors="replace")
             if "set_chunked_content_provider" in text:
                 files[rel] = text
@@ -380,6 +382,12 @@ def selftest():
                              "void f() { res.set_chunked_content_provider(a, b); }"})
     if not check(new_file):
         failures.append("mutation not caught: a chunked response in a new file")
+    for label, rel in (("a header", SRC + "brand_new.hpp"),
+                       ("a subdirectory", SRC + "pg/brand_new.cpp"),
+                       ("the include tree", CORE + "include/yuzu/server/brand_new.hpp")):
+        extra = dict(base, **{rel: "inline void f() { res.set_chunked_content_provider(a, b); }"})
+        if not check(extra):
+            failures.append("mutation not caught: a chunked response in " + label)
     mutate("rest: a second chunked response", rest, "undo_subscribe.dismiss();",
            "undo_subscribe.dismiss(); res.set_chunked_content_provider(a, b);")
     mutate("rest: gauge bumped before the guard", rest, "bool counted_active = false;",
@@ -387,7 +395,7 @@ def selftest():
     if failures:
         print("\n".join(failures))
         return 1
-    print("OK: 22 mutations caught, check B is not vacuous")
+    print("OK: 25 mutations caught, check B is not vacuous")
     return 0
 
 

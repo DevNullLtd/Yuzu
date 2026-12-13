@@ -16,7 +16,7 @@ on code with comments and string literals blanked:
   3. `stream_recheck` is READ only in `require_auth` and `audit_log`;
   4. `fleet_read_for_stream_recheck(` has exactly one call, inside
      `AuthRoutes::read_stream_scope(`, and `read_stream_scope(` has exactly one call, inside
-     `AuthRoutes::stream_authorities(`;
+     `AuthRoutes::stream_authorities(`; neither is named outside auth_routes.{cpp,hpp};
   5. `AuditProbeScope` is named in no file other than auth_routes.cpp (it stays file-local, so no
      other translation unit can build a scope).
 
@@ -141,8 +141,9 @@ def check(files):
         fails.append("(4) `read_stream_scope(` must be called exactly once, inside "
                      "AuthRoutes::stream_authorities (found %d)" % len(reads))
     for rel, c in code.items():
-        if rel != HOME and "fleet_read_for_stream_recheck" in c and not rel.endswith("auth_routes.hpp"):
-            fails.append("(4) fleet_read_for_stream_recheck named outside its home (%s)" % rel)
+        for name in ("fleet_read_for_stream_recheck", "read_stream_scope"):
+            if rel != HOME and name in c and not rel.endswith("auth_routes.hpp"):
+                fails.append("(4) %s named outside its home (%s)" % (name, rel))
 
     # 5. the scope type stays file-local.
     for rel, c in code.items():
@@ -188,10 +189,13 @@ def selftest():
     mutate("injected read outside require_auth", HOME, "bool AuthRoutes::audit_log(",
            "bool leak_injected() { return g_probe_scope->injected_session.has_value(); }\n"
            "bool AuthRoutes::audit_log(")
+    mutate("scope read named in another file", "server/core/src/authz_gates.cpp",
+           "namespace yuzu::server",
+           "void leak_scope(AuthRoutes& a) { a.read_stream_scope(); }\nnamespace yuzu::server")
     if failures:
         print("\n".join(failures))
         return 1
-    print("OK: %d mutations caught" % 5)
+    print("OK: %d mutations caught" % 6)
     return 0
 
 
