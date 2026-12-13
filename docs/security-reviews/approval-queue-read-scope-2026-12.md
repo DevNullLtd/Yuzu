@@ -71,7 +71,7 @@ would break the maker-checker function itself.
 | R4 | PR shape | ONE PR: outage honesty, this record, the tier, owner admission and the analytics fix together |
 | R5 | RBAC off | No floor. Non-admins get reduced rows; admins and submitters get full rows |
 | R6 | Tier audit | The tier check writes no denial row for any credential. The read row records `tier` and the counts. A deliberate, recorded exception to the PR #5859 stance that token and engine callers keep their probe denial rows |
-| R7 | Read audit | `approval.read` is added to the legacy list only, not the legacy count and not the fragments |
+| R7 | Read audit | `approval.read` is added to the legacy list only, not the legacy count (on success) and not the fragments; a refusal of the legacy count writes the failure row (section 4.4) |
 | R8 | Owner admission | Added (against the recommendation): a submitter without `Approval:Read` may read their own tickets |
 | R8a | Owner scope | Detail plus own lists: `GET /api/v1/approvals/{id}` for own tickets, and the three lists (legacy, v1, MCP) answer with only the caller's own tickets when the caller lacks `Approval:Read`. Service-scoped and engine tokens stay refused |
 | R9 | Side leaks | Fixed in this PR (against the recommendation): the reject comment and the approval id are removed from the `approval.approved` and `approval.rejected` analytics events. Audit rows are unchanged |
@@ -182,7 +182,7 @@ queue.
   legacy count's refusal row is written per request, and the navigation badge polls that route every
   30 seconds in each open, visible tab, so a long permission-store outage writes one row per poll
   per tab.
-- The fragments write no read row, and the legacy count writes none on a successful read, as before.
+- The fragments write no read row, and the legacy count writes none on a successful read, as before (a refusal writes the failure row above).
 
 ### 4.5 Analytics
 
@@ -228,6 +228,17 @@ before the upgrade keep the text; this change cannot remove them.
 - **A readonly or operator MCP token reads others' tickets reduced even when its owner could
   approve** (R3). That is the intended credential rule, and it follows from the MCP tier check, not
   from anything this change adds.
+- **With RBAC off, an API token's creator role floors to user when the store read fails** (#4068).
+  The token's session is built by re-reading its creator's role, and a `get_user_role` error floors
+  to `Role::user` on purpose (`auth_routes.cpp:530-531`). The tier probe for `Approval:Approve` then
+  answers denied, so an administrator's token can be served REDUCED rows for other people's tickets
+  during a store blip. This only narrows (never widens), and each reduced row carries
+  `"redacted": true`, so the caller can see content was withheld.
+- **The outage failure row can carry an empty principal and an empty session id.** The REST
+  refusal row is written through `AuthRoutes::audit_log`, which re-resolves the caller's session
+  (`make_audit_event`, `auth_routes.cpp:1903-1936`). When the session ended between the route's
+  lookup and the probe, that lookup fails too, so the row has no principal and no session id; it
+  still has the source IP, the user agent, the surface and the ticket id.
 - **Not verified:** whether analytics sinks were configured or delivered approval events, and the
   runtime content of the `approval.approved` and `approval.rejected` events before this change (the
   rig never approved or rejected); the strip is read from the code.
@@ -298,7 +309,15 @@ with `file:line` at branch commit `d96388eb95` (see the note at the top about dr
     sign-in does not use it as the session username (the previous point);
   - removal of an account is a soft delete (`auth_db_sql_helpers.hpp:57-69`; no `DELETE FROM
     auth.users` statement appears in `server/core/src`) and an insert under an existing name is
-    refused (`auth_db.cpp:1002-1008`), so a local name keeps referring to the one account row.
+    refused (`auth_db.cpp:1002-1008`), so a local name keeps referring to the one account row;
+  - a SCIM POST for a SCIM tombstone REVIVES that row instead of inserting a new one
+    (`scim_routes.cpp:2494-2501` calls `AuthManager::reactivate_user`, `auth.cpp:2750`), so if an
+    IdP reuses a `userName` for a different person the revived bare-name row is the same row with a
+    different human behind it. This is harmless for approvals: the row keeps its discarded
+    password (the revive does not touch credentials, `scim_routes.cpp:2496-2499`, and the reset
+    routes refuse a SCIM-provisioned row), so nobody can sign in under the bare name, and the
+    person's SSO sessions use `oidc:` or `saml:` principals (first point). A local account is never
+    adopted or revived by SCIM (a non-SCIM source answers 409, `scim_routes.cpp:2420-2431`).
   The decision is therefore to add no stable-id column to `approval_manager.approvals`.
 - **Three residuals, stated plainly.** A follow-up issue tracks all three (number to be filled at
   push).

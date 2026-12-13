@@ -15847,6 +15847,10 @@ analytics collection is disabled. Degrade-distinguishable (ADR-0049): a Postgres
 returns `503` with the same envelope shape as `/api/analytics/status` above, rather than a
 possibly-inaccurate `200`.
 
+Stored `approval.*` events have `review_comment`, `approval_id` and `comment` removed on read, at
+the top level of `attributes` and of `payload`. Events written before the approval read tier
+(#4654) can still hold them in the buffer; they are not rewritten, and every other field is kept.
+
 #### `GET /api/nvd/status`
 
 Returns the status of the NVD (National Vulnerability Database) sync.
