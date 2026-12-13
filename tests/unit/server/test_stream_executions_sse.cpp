@@ -11,10 +11,11 @@
  * jitter, and the test moves the clock. A queued frame makes the provider's 3 s wait return at
  * once, so each `drive_chunked_provider_once` is one provider pass.
  *
- * Every close case asserts the exact bytes: one final frame (`stream-closed`, `stream-renew` for a lifetime close) and nothing else (the frames
- * queued before the recheck are dropped unwritten), the provider's return value and `done()`, the
- * audit row naming the ATTACH-TIME principal, the close counter, and, after the response is
- * destroyed, the lease, the bus subscription and the listener back at baseline.
+ * Every close case asserts the exact bytes: one final frame (`stream-closed`, or `stream-renew` for
+ * a lifetime or auth_unavailable close) and nothing else (the frames queued before the recheck are
+ * dropped unwritten), the provider's return value and `done()`, the audit row naming the
+ * ATTACH-TIME principal, the close counter, and, after the response is destroyed, the lease, the
+ * bus subscription and the listener back at baseline.
  */
 
 #include "test_execution_owner_scope_rig.hpp"
@@ -248,7 +249,7 @@ std::unique_ptr<httplib::Response> attach_and_deliver(Live& L, const std::string
 
 /// What a close pass must look like: the clock moves past the tick, a frame is queued BEFORE the
 /// recheck, and the provider ends the body with exactly one final frame (`stream-closed`, or
-/// `stream-renew` for a lifetime close).
+/// `stream-renew` for a lifetime or auth_unavailable close).
 struct ClosePass {
     bool returned{false};
     bool done_called{false};
@@ -275,8 +276,11 @@ void expect_one_close_frame(const ClosePass& p, const httplib::Response& res, co
     // Exactly one frame: no queued agent frame, no heartbeat.
     REQUIRE(p.frames.size() == 1);
     const auto& f = p.frames[0];
-    // A lifetime close is a renewal; the other three reasons end the client's stream for good.
-    const std::string name = std::string{reason} == "lifetime_expired" ? "stream-renew" : "stream-closed";
+    // Lifetime and auth_unavailable closes are renewals; the other two end the stream for good.
+    const std::string name =
+        std::string{reason} == "lifetime_expired" || std::string{reason} == "auth_unavailable"
+            ? "stream-renew"
+            : "stream-closed";
     CHECK(f.event == name);
     CHECK(f.id.empty()); // the client's Last-Event-ID is not advanced
     CHECK(p.body.rfind("id:", 0) == std::string::npos);

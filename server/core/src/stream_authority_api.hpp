@@ -15,12 +15,13 @@
 ///   * Fail CLOSED when unwired: a route whose seam is null answers 503 at attach, before it
 ///     takes a lease or a bus subscription. A null seam never means "no recheck".
 ///   * `close_stream` is the only writer of the final frame (`stream-closed`, or `stream-renew` for
-///     a lifetime close: see `close_event_name`). The frame is a
+///     a lifetime or auth_unavailable close: see `close_event_name`). The frame is a
 ///     route-level synthetic: it is never published on a bus, never passed through
 ///     `classify_execution_event_for_scope`, and carries NO `id:` line, so a client's
 ///     `Last-Event-ID` is not advanced past a frame the bus never numbered.
 ///   * Audit only the server-initiated closes that change what a caller may see
-///     (`credential_revoked`, `authority_changed`, `auth_unavailable`). `lifetime_expired` and a
+///     (`credential_revoked`, `authority_changed`, `auth_unavailable`; the last is audited even
+///     though its frame is `stream-renew`). `lifetime_expired` and a
 ///     client disconnect are counted, not audited (volume; a reconnect already writes a
 ///     subscribe row). The row names the ATTACH-TIME principal, role and class, because the
 ///     credential that produced them may no longer resolve.
@@ -174,15 +175,19 @@ struct StreamCloseInfo {
 };
 
 /// The two final-frame event names. `stream-closed` ends the client's stream for good: the htmx
-/// SSE extension's `sse-close="stream-closed"` stops its reconnect on it. `stream-renew` is the
-/// 30 minute lifetime close: nothing about the caller changed, so no markup names it and the
-/// client reconnects by itself (a fresh request is authenticated and authorised again).
+/// SSE extension's `sse-close="stream-closed"` stops its reconnect on it. It is sent only when
+/// the server KNOWS the caller's authority is gone or different (`credential_revoked`,
+/// `authority_changed`). `stream-renew` is sent for the 30 minute lifetime close and for
+/// `auth_unavailable` (authority could not be confirmed, which is not a finding about the
+/// caller): no markup names it and the client reconnects (a fresh request is authenticated and
+/// authorised again, and may be refused while the outage lasts).
 inline constexpr char kClosedEventName[] = "stream-closed";
 inline constexpr char kRenewEventName[] = "stream-renew";
 
 /// The final frame's event name (and its JSON `type`) for a reason: `stream-renew` for
-/// `lifetime_expired`, `stream-closed` for the other three. Total over the enum; an unknown value
-/// reads as `stream-closed` (fail toward stopping the client).
+/// `lifetime_expired` and `auth_unavailable`, `stream-closed` for `credential_revoked` and
+/// `authority_changed`. Total over the enum; an unknown value reads as `stream-closed` (fail
+/// toward stopping the client).
 [[nodiscard]] const char* close_event_name(StreamCloseReason reason) noexcept;
 
 /// Whether `reason` is a close that writes an audit row (all but `lifetime_expired`).
@@ -192,7 +197,8 @@ inline constexpr char kRenewEventName[] = "stream-renew";
 [[nodiscard]] const char* close_audit_action(detail::SseSurface surface) noexcept;
 
 /// The exact bytes of the final frame: `event: <close_event_name(reason)>` (`stream-closed`, or
-/// `stream-renew` for `lifetime_expired`), a `retry:` line, then one `data:` line of JSON
+/// `stream-renew` for `lifetime_expired` and `auth_unavailable`), a `retry:` line, then one `data:`
+/// line of JSON
 /// `{"type":<same name>,"reason":...,"retry_after_ms":N,"correlation_id":...}` plus
 /// `"execution_id"` when `info.execution_id` is non-empty. No `id:` line. Pure.
 [[nodiscard]] std::string build_close_frame(const StreamCloseInfo& info, StreamCloseReason reason,

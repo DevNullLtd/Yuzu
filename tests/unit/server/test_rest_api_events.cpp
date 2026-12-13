@@ -885,7 +885,7 @@ TEST_CASE("OpenAPI spec describes the stream-closed and stream-renew final frame
     const auto& frame = schemas.at("ExecutionStreamClosedEvent");
     CHECK(frame.at("properties").at("type").at("enum") == nlohmann::json::array({"stream-closed"}));
     CHECK(frame.at("properties").at("reason").at("enum") ==
-          nlohmann::json::array({"credential_revoked", "authority_changed", "auth_unavailable"}));
+          nlohmann::json::array({"credential_revoked", "authority_changed"}));
     for (const char* field :
          {"type", "reason", "retry_after_ms", "correlation_id", "execution_id"}) {
         INFO(field);
@@ -897,7 +897,7 @@ TEST_CASE("OpenAPI spec describes the stream-closed and stream-renew final frame
     const auto& renew = schemas.at("ExecutionStreamRenewEvent");
     CHECK(renew.at("properties").at("type").at("enum") == nlohmann::json::array({"stream-renew"}));
     CHECK(renew.at("properties").at("reason").at("enum") ==
-          nlohmann::json::array({"lifetime_expired"}));
+          nlohmann::json::array({"lifetime_expired", "auth_unavailable"}));
     for (const char* field :
          {"type", "reason", "retry_after_ms", "correlation_id", "execution_id"}) {
         INFO(field);

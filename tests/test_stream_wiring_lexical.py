@@ -225,8 +225,9 @@ def check_frame(files):
     # The frame's event line is built from the two event-name constants (one place decides).
     if '"event: "' not in text:
         fails.append("E: the close frame's `event: ` prefix is missing")
-    if "kLifetimeExpired ? kRenewEventName : kClosedEventName" not in text:
-        fails.append("E: the lifetime close is no longer the only reason that renews")
+    if not re.search(r"renew\s*=\s*reason == StreamCloseReason::kLifetimeExpired \|\|\s*"
+                     r"reason == StreamCloseReason::kAuthUnavailable;", text):
+        fails.append("E: the renewing reasons must be exactly lifetime_expired and auth_unavailable")
     return fails
 
 

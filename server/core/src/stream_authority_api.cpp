@@ -137,14 +137,15 @@ StreamAuthorityApi::PrincipalAuditFn principal_audit_via_auth_routes(AuthRoutes&
 }
 
 void describe_and_seed_stream_close_metrics(yuzu::MetricsRegistry& metrics) {
-    metrics.describe(kMetricStreamCloses,
-                     "Held-open SSE execution streams ended, by surface (api_events, "
-                     "dashboard_exec, legacy_events) and reason: credential_revoked, "
-                     "authority_changed, auth_unavailable and lifetime_expired are server "
-                     "initiated closes that wrote a final frame (stream-closed, or stream-renew for "
-                     "lifetime_expired); client_disconnect is a "
-                     "stream whose client left",
-                     "counter");
+    metrics.describe(
+        kMetricStreamCloses,
+        "Held-open SSE execution streams ended, by surface (api_events, "
+        "dashboard_exec, legacy_events) and reason: credential_revoked, "
+        "authority_changed, auth_unavailable and lifetime_expired are server "
+        "initiated closes that wrote a final frame (stream-closed, or stream-renew for "
+        "lifetime_expired and auth_unavailable); client_disconnect is a "
+        "stream whose client left",
+        "counter");
     metrics.describe(kMetricStreamCloseAuditFailed,
                      "Server-initiated stream closes whose audit row could not be saved, by "
                      "surface. The stream was closed anyway",
@@ -177,7 +178,9 @@ StreamAuthorityWatch make_stream_watch(std::shared_ptr<const StreamAuthorityApi>
 }
 
 const char* close_event_name(StreamCloseReason reason) noexcept {
-    return reason == StreamCloseReason::kLifetimeExpired ? kRenewEventName : kClosedEventName;
+    const bool renew = reason == StreamCloseReason::kLifetimeExpired ||
+                       reason == StreamCloseReason::kAuthUnavailable;
+    return renew ? kRenewEventName : kClosedEventName;
 }
 
 bool close_reason_is_audited(StreamCloseReason reason) noexcept {
@@ -199,9 +202,9 @@ const char* close_audit_action(detail::SseSurface surface) noexcept {
 
 std::string build_close_frame(const StreamCloseInfo& info, StreamCloseReason reason,
                               std::chrono::milliseconds retry_after) {
-    // One place decides the event name: a lifetime close is a RENEWAL (the client should come
-    // straight back), every other reason ends the client's stream for good. The body's `type`
-    // always equals the event name.
+    // One place decides the event name (`close_event_name`): a lifetime or auth_unavailable
+    // close asks the client to come back, the other two end its stream for good. The body's
+    // `type` always equals the event name.
     const char* const event_name = close_event_name(reason);
     nlohmann::json body = {{"type", event_name},
                            {"reason", close_reason_text(reason)},

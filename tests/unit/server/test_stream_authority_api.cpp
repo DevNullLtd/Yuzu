@@ -135,8 +135,9 @@ TEST_CASE("close frame: exact bytes, a retry line, no id line", "[stream][close]
     CHECK(frame.find("\nid:") == std::string::npos);
 }
 
-TEST_CASE("close frame: a lifetime close is stream-renew, the other three reasons stream-closed",
-          "[stream][close][7815]") {
+TEST_CASE(
+    "close frame: lifetime and auth_unavailable are stream-renew, the other two stream-closed",
+    "[stream][close][7815]") {
     Rig r;
     const auto info = r.info(det::SseSurface::kApiEvents);
 
@@ -151,10 +152,19 @@ TEST_CASE("close frame: a lifetime close is stream-renew, the other three reason
     CHECK(renew.find("\nid:") == std::string::npos);
     CHECK(std::string{sr::close_event_name(Reason::kLifetimeExpired)} == "stream-renew");
 
-    // The other three keep the event name `sse-close="stream-closed"` listens for, in the event line
+    // An unconfirmed authority is not a finding about the caller: it renews too.
+    for (const auto surface : {det::SseSurface::kApiEvents, det::SseSurface::kDashboardExec,
+                               det::SseSurface::kLegacyEvents}) {
+        const auto frame = sr::build_close_frame(r.info(surface), Reason::kAuthUnavailable, 1000ms);
+        CHECK(frame.rfind("event: stream-renew\nretry: 1000\ndata: ", 0) == 0);
+        CHECK(frame.find("\"type\":\"stream-renew\"") != std::string::npos);
+        CHECK(frame.find("\"reason\":\"auth_unavailable\"") != std::string::npos);
+        CHECK(frame.find("stream-closed") == std::string::npos);
+    }
+
+    // The other two keep the event name `sse-close="stream-closed"` listens for, in the event line
     // and in the body, on every surface.
-    for (const auto reason :
-         {Reason::kCredentialRevoked, Reason::kAuthorityChanged, Reason::kAuthUnavailable}) {
+    for (const auto reason : {Reason::kCredentialRevoked, Reason::kAuthorityChanged}) {
         INFO(sr::close_reason_text(reason));
         CHECK(std::string{sr::close_event_name(reason)} == "stream-closed");
         for (const auto surface : {det::SseSurface::kApiEvents, det::SseSurface::kDashboardExec,

@@ -290,8 +290,10 @@ struct EventsRig {
     // The exact bytes of the one close frame this route writes (retry delay pinned above).
     static std::string close_frame(const httplib::Response& res, const std::string& exec,
                                    const std::string& reason) {
-        // A lifetime close is a renewal: the other three reasons end the client's stream for good.
-        const std::string name = reason == "lifetime_expired" ? "stream-renew" : "stream-closed";
+        // Lifetime and auth_unavailable closes are renewals; the other two end the stream for good.
+        const std::string name = reason == "lifetime_expired" || reason == "auth_unavailable"
+                                     ? "stream-renew"
+                                     : "stream-closed";
         return "event: " + name + "\nretry: " + std::to_string(kRetryMs) +
                "\ndata: {\"correlation_id\":\"" + res.get_header_value("X-Correlation-Id") +
                "\",\"execution_id\":\"" + exec + "\",\"reason\":\"" + reason +
