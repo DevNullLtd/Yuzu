@@ -1203,9 +1203,9 @@ Confinement of these reads to a caller's own devices applies only while RBAC enf
 
 Reads of this store are confined to the caller's own devices (the scope is applied inside the query, on every page and before `limit`), the MCP tools are gated on `Inventory:Read`, and a row whose stored text nests deeper than the shared depth bound is left out of a read and counted (see Troubleshooting below).
 
-**Per-device limit on the fleet-wide reads.** In `POST /api/v1/inventory/evaluate` and in a result set created from an inventory query, a device whose generic records visible to that read are more than 32, or more than 1 MiB (each record counting its data, both ids and 8 bytes, the same measure the 8 MiB read budget uses), is left out of the read whole and named in the response (`excluded_agents`, at most 100, and `excluded_agent_count`). The limits are fixed; there is no server flag. A result set made from a read that left devices out counts them in `agents_unanswered`, so it reads `partial`; the exclusion is decided before `conditions` and `parent_id`, so the list can name devices outside the parent set. This read limit refuses and deletes nothing, and the paged reads return the device's rows. The limit stops one device from filling the read budget, not several together. See "Generic inventory per-device read limit" in the server administration guide.
+**Per-device limit on the fleet-wide reads.** In `POST /api/v1/inventory/evaluate` and in a result set created from an inventory query, a device whose generic records visible to that read are more than 32, or more than 1 MiB (each record counting its data, both ids and 8 bytes, the same measure the 8 MiB read budget uses), is left out of the read whole and named in the response (`excluded_agents`, at most 100, and `excluded_agent_count`). The limits are fixed; there is no server flag. Left-out devices also count in the new result set's `agents_unanswered`, so it reads `partial`: all of them with no `parent_id`, only the members of the parent with one (all of them when more than 100 were left out). The list and counts in the response are those of the read, which is made before `conditions` and `parent_id` apply. This read limit refuses and deletes nothing, and the paged reads return the device's rows. The limit stops one device from filling the read budget, not several together. See "Generic inventory per-device read limit" in the server administration guide.
 
-**Sources per device.** Ingest holds at most 1,000 distinct generic source names per device. A new name past that is dropped and counted (`reason="source_limit"`); a name already held is still written.
+**Sources per device.** Ingest refuses a new generic source name from a device that already holds 1,000 (entries written at the same moment can pass that by the number in flight). The refused entry is dropped and counted (`reason="source_limit"`); a name already held is still written.
 
 ### Exporting the installed-software inventory
 
@@ -1988,7 +1988,7 @@ ingest is failing. Four further series sharpen the picture:
   than `stale`, `invalid_key` or `source_limit` remains non-zero for 15 minutes, avoiding alerts
   for a single self-healing report or expected clock-step stale suppression;
   `invalid_key` and `source_limit` refusals are left to `YuzuInventoryReportEntriesRefused`.
-- `yuzu_inventory_bulk_read_excluded_devices_total` (counter) — devices the fleet-wide reads
+- `yuzu_inventory_bulk_read_excluded_devices_total` (counter): devices the fleet-wide reads
   (evaluate and from-inventory-query) left out for the per-device limit, summed over reads, so
   one device counts once per read. Present at 0 on every boot.
 - `yuzu_inventory_typed_purge_rows_total` (counter) — stray typed-source rows removed from the

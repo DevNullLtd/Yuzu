@@ -6394,12 +6394,18 @@ limit can together still reach the 5000-record or 8 MiB limit of a read.
 **Which device is left out.** Both answers carry `excluded_agents` (agent ids in byte order, at
 most 100) and `excluded_agent_count` (exact). The list holds only devices the caller may read.
 The successful `result_set.create` audit row carries `excluded_agent_count=N` in its detail, not
-the ids. When that count is above zero the new result set adds it to its `agents_unanswered`, so it
-reads `partial` and a scope that negates it aborts with `result_set_unusable`; the set does not keep the ids, so
-keep the create response if you need them later. An excluded device is not judged: it is absent
-from `evaluate` results and from the new set whether or not it would have matched. The exclusion
-is decided before `conditions` and `parent_id` apply, so the list can name devices outside the
-parent set.
+the ids. An excluded device is not judged: it is absent from `evaluate` results and from the new
+set whether or not it would have matched. The list and both counts in the response and the audit
+row are those of the read, so with a `parent_id` they can include devices outside the parent set.
+
+**What it does to the new set.** While a device stays over a limit, every set a caller who may
+read it builds from an inventory query with no `parent_id`, or under a parent that holds it (under
+any parent when more than 100 devices are left out), reads `partial`, so a scope using `NOT`, `LEN` or `STARTSWITH` on that set aborts with `result_set_unusable`, and
+running the query again does not clear it. The left-out devices are added to the set's
+`agents_unanswered`: all of them with no `parent_id`, only the members of the parent with one
+(all of them when more than 100 were left out, because the ids are then not all known), on top of
+any count inherited from the parent. The set does not keep the ids, so keep the create response if
+you need them later.
 
 **Noticing it.** `yuzu_inventory_bulk_read_excluded_devices_total` adds the number of devices
 each such read left out, and a sampled `WARN` (`InventoryStore: fleet-wide read left out`) names
@@ -6423,7 +6429,8 @@ ORDER BY bytes DESC
 LIMIT 100;
 ```
 
-The query lists at most 100 devices, the largest first: run it again after dealing with them.
+The query lists the 100 largest, and running it again returns the same ones until they change:
+raise or remove the `LIMIT` to list them all.
 
 **Bringing a device back.** It is read again as soon as its stored records are within both
 limits. A source that reports less replaces its row, which can bring a device under 1 MiB. The
@@ -6433,8 +6440,8 @@ one source's row, so a device over 32 records stays excluded. Only a device deco
 irreversible and only for a device being retired. It also erases the device's data in the other
 per-device stores and removes the device from every management group, which ends its coverage by
 group-targeted compliance policy, Guardian and collection settings (see that route in the REST
-API reference). A device that is enrolled again and still reports more than 32 sources is left out
-again.
+API reference). Decommission does not unenrol the agent: the same id can reconnect and report
+again, and is left out again if it then holds more than 32 sources or more than 1 MiB.
 
 **The most sources one device can hold.** At ingest, a device that already holds 1,000 generic
 records cannot add a new source name: that report entry is dropped, with a sampled `WARN`
@@ -6444,7 +6451,10 @@ records cannot add a new source name: that report entry is dropped, with a sampl
 The limit is fixed and is checked inside the write statement without a lock, so entries for one
 device written at the same moment can pass it by the number in flight. Rows of sources a device
 stops reporting are never removed, so a device whose source names keep changing collects them up
-to the limit. The refused source has no row, so a read filtered to it returns nothing for the
+to the limit. The `WARN` is sampled, so only debug logging names every refused entry. To deal with
+it, find what is producing new source names on that device and stop it. A name the device does not
+hold stays refused while it holds 1,000 records, and stored records go only with a device
+decommission, which is irreversible (see "Bringing a device back" above). The refused source has no row, so a read filtered to it returns nothing for the
 device; a device at the limit holds more than 32 records, so the two fleet-wide reads leave it
 out.
 

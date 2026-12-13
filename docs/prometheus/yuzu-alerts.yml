@@ -7259,10 +7259,12 @@ groups:
             day. invalid_key is a blank source name or agent id, a source name over 128
             bytes or an agent id over 256 bytes (a row stored under that key by an
             earlier build stays as it was). source_limit is a new source name from a
-            device that already holds 1000. Find the agent in the server log
-            (InventoryStore: upsert rejected). The alert clearing does not mean the
-            cause is fixed: an entry re-sent only with the weekly full report is still
-            refused.
+            device that already holds 1000: find what is producing new source names
+            there and stop it; stored rows go only with a device decommission, which
+            is irreversible. Find the agent in the server log (InventoryStore: upsert
+            rejected); that WARN is sampled, so only debug logging names every refused
+            entry. The alert clearing does not mean the cause is fixed: an entry
+            re-sent only with the weekly full report is still refused.
           runbook_url: "https://docs.yuzu.io/runbooks/inventory-ingest"
       - alert: YuzuInventoryReadDegraded
         # An AUTHORITATIVE inventory read (query_software / get_agent_software)

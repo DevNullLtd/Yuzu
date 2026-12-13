@@ -270,13 +270,15 @@ constants, no flag). The decision is made in the read's own statement, over the 
 and the caller's scope match, before the row and byte limits, and the response names the devices
 (`excluded_agents`, at most 100, and `excluded_agent_count`, exact). The read limit refuses and
 deletes nothing; the paged reads are unaffected. A result set made from such a read adds the
-count to its `agents_unanswered` (no schema change), so it is `partial`; the count is taken before
-the conditions and the parent set, so it can be higher than the number of devices the set lost.
+left-out devices to its `agents_unanswered` (no schema change), so it is `partial`. Owner ruling
+(2026-12-13): with a `parent_id` only the left-out devices that are members of the parent count,
+while the id list is complete (at most 100); above that the full count is kept. The count does not
+depend on the conditions, so it can be higher than the number of devices the set lost.
 
 An earlier ruling of the same day limited ingest instead; it was replaced before release.
 
-Owner ruling (2026-12-13): ingest holds at most 1,000 distinct source names per device
-(`kMaxSourcesPerAgent`). A new name past it is dropped and counted `source_limit`; a held name is
+Owner ruling (2026-12-13): ingest stops accepting new source names from a device that holds
+1,000 (`kMaxSourcesPerAgent`). A new name past it is dropped and counted `source_limit`; a held name is
 always written. One statement decides and writes, with no lock, so concurrent writers for one
 device can pass the number by those in flight. There is no delete of one source's row.
 
