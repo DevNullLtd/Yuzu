@@ -26097,8 +26097,11 @@ void RestApiV1::register_routes(
         // Until the releaser below is installed, a throw must not leave the listener on the bus
         // or the active gauge one too high.
         detail::UnwindGuard undo_subscribe{[&]() noexcept {
+            // Separate tries: a throwing unsubscribe must not skip the gauge.
             try {
                 bus->unsubscribe(exec_id, sink_state->sub_id);
+            } catch (...) {}
+            try {
                 if (metrics_registry)
                     metrics_registry->gauge("yuzu_server_sse_api_active", {{"route", "events"}})
                         .decrement();
