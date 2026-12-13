@@ -491,8 +491,9 @@ private key file, a certificate file (`*.crt`, `*.pem`) and an extensionless fil
 parsed only when root or the owner of its CONTAINING directory owns it and it has one hard link, otherwise it is
 `partial` with `owner_or_link_refused`; the directory's owner is the owner field of one listing of that directory, and a
 directory whose owner is unknown (a failed listing; the Windows leg reports none) refuses its files before any read. A
-key directory that a dedicated root of the same plan reads (a passwd home's `~/.ssh` or `~/.gnupg`) is left to that root,
-on a component boundary, so each file is read by one source. macOS: `/private/etc` 4, `/opt` 4, `/usr/local/etc` 3, the Java virtual machines 6, `/Library/Application
+key directory that a dedicated root of the same plan reads (a passwd home's `~/.ssh` or `~/.gnupg`) is left to that root
+by every other root, on a component boundary and in both nestings (a key directory below a root, and a root that starts at or
+below a key directory), so each file is read by one source. macOS: `/private/etc` 4, `/opt` 4, `/usr/local/etc` 3, the Java virtual machines 6, `/Library/Application
 Support` 3. Windows, from the known-folder API: `ProgramData` 4, the Java vendors, Apache, OpenVPN and PostgreSQL
 directories under both Program Files folders, and the nginx, Apache and XAMPP configuration directories of the
 system drive. **The per-user profile directories of Windows and macOS are not read.** Nothing
@@ -596,18 +597,48 @@ ruled on 2026-12-06 that the parameter `keystore_secret_ref` names a secret (a k
 namespace, ADR-3011), never a value: no password is a parameter value, a stored parameter, an audit row or part of
 the cursor. The agent reads the secret the reference names once, on the execute thread, as a pointer valid until the
 call returns, hands that pointer to the keystore readers and keeps no copy of it. A call that names a reference and is
-given no secret reads nothing: it answers `invalid` with `secret_not_delivered`. On a machine root the candidates, in
+given no secret reads nothing: it answers `invalid` with `secret_not_delivered`. In a machine directory (below) the candidates, in
 order, are the delivered secret, then none, the empty password and Java's default: a PKCS#12 is tried with all four, a
 JKS, JCEKS or BKS with the delivered secret, the empty password and Java's default (a null password skips a Java
 store's integrity check, so nothing is verified by it and the store reads `not_verified`), each against the integrity
 value or MAC only (a PKCS#12 with no MAC has none: its first encrypted safe is tried instead, the delivered secret
-first there too, and each such try is a decrypt the budget is asked for first). **The delivered secret is used on
-machine roots only, never on a container layer or a profile payload, and a profile's own password is never read.** A root
-that belongs to a local account (on Linux each per-user profile directory: a root with a
-user; an account whose name field is empty is left out and counted) is scanned with the candidates a scan that names
-no reference tries and never with the delivered secret: a PKCS#12 there is tried with none, the empty password and
-Java's default, a JKS, JCEKS or BKS with the empty password and Java's default, and no row from such a root says
-`operator_password`. A container layer (D10a) is scanned the same way. A PKCS#12 payload of a profile is tried with none, the
+first there too, and each such try is a decrypt the budget is asked for first). **The delivered secret is used in machine directories only, never on a container layer or a profile payload, and a profile's
+own password is never read.** *Amendment (2026-12-12).* ONE classifier, `classify_dir` (`certificates_scan.hpp`), decides for every directory a
+root reads whether it is a **user**, **key** or **machine** directory, and its verdict is the only input of the
+candidate rule, the parser, whether the delivered secret is tried, the owner and one-link rule of the read, and the
+walk's user-directory test: a directory is classified by who can write it, never by which table or root reached it.
+A directory is a **user directory** when it is, or lies below, a home:
+on Linux the home of any account `/etc/passwd` names (a service account's too, whatever its uid; an account whose home is
+`/`, `/nonexistent` or empty has no home), on macOS a path under `/Users/<name>` or `/private/var/root` (the same
+below a `/Volumes/<name>` volume), on Windows a path under `<volume>:\Users\<name>` or a profile directory the
+ProfileList names, wherever it is kept and whether or not it exists when the list is read, except the profile
+directories of the three system accounts (LocalSystem, LocalService and NetworkService: S-1-5-18, S-1-5-19 and
+S-1-5-20), which are not user directories. A directory is a **key
+directory** when it is, or lies below, a directory named `.ssh` or `.gnupg` (the outermost such component decides, in
+ASCII lower case): it is read by file name only, under the owner and one-link rule (D4), and never with the delivered
+secret. The two tests run in an order that depends on the OS. On Windows and macOS the user test comes first: a user
+directory there is never entered, so nothing below one is a key directory. On Linux the key test comes first: a home is
+read, and a key directory in it is read by file name under its owner rule. Every directory that is neither is a
+**machine directory**, and only a machine directory is tried with the delivered secret. A user directory is read on Linux (D10a) with the candidates a scan that
+names no reference tries and never with the delivered secret: a PKCS#12 there is tried with none, the empty password
+and Java's default, a JKS, JCEKS or BKS with the empty password and Java's default, and no row from it says
+`operator_password`; so a home below `/srv`, `/opt` or `/usr/local/etc` is read by the root above it with no secret,
+while a directory of that root that is nobody's home is read with it. On Windows and macOS a user directory is not
+entered, from any root: a scan root that is, or lies below, one answers `not_attempted` with `user_dir_unmeasured` and is
+not opened. A dedicated `.ssh` or `.gnupg` root of an account reads its own directory and nothing else, and
+every other root leaves that directory to it, in both nestings (a key directory below a root, and a root that starts at
+or below a key directory), so each file is read by one source. **The accounts input is read once per slice and
+is part of no cursor.** Linux: `/etc/passwd`, every account in it, not only the at most 64 whose homes a scan reads
+(uid 0 and from 1000); a passwd that could not be read (one over the read bound included) or that has a line the plan
+cannot read (fewer than seven fields, a uid that is no number, a home that is not a usable path) is not a whole list: no
+directory is then a machine directory, the delivered secret reaches none, and the directories are read as user directories
+(a key directory is still read by file name); the `scan:users` row reports it as `partial` with `walk_budget`. Windows: the ProfileList, read through the one shell function the walk
+uses and judged whole by the one function the walk uses (`judge_profile_list`) before any root is walked: a list that
+could not be read in full, a path with no drive-absolute label, a profile directory whose state is unknown, a truncated
+or capped list, or a profile directory that is, or is reached through, a link or a mount point, walks no root, and each
+root is one coverage row with the walk's state and reason (`inaccessible` with `read_failed`, `not_attempted` with
+`root_is_link`, `partial` with `walk_budget`); a walk's scan stage takes the snapshot the walk already read. macOS: no
+list, a path rule. A container layer (D10a) is scanned the same way, with no secret. A PKCS#12 payload of a profile is tried with none, the
 empty password and Java's default, and with neither the delivered secret nor the password the profile gives that payload,
 which is a sibling key the profile reader never looks at. The row says which opened it (`ks.opened_with`: `operator_password`, `no_password`,
 `empty_password`, `default_password` or `not_verified`) and never says the password. Because the delivered secret is
@@ -616,13 +647,18 @@ it. A password is tried on offline keystore files only, never on a keychain, tok
 derivation an attempt needs is charged to the file's budget (D10d), whose limits are the ones D10d states; a JKS or
 JCEKS check derives no key. The text of the password reaches no row, cursor, log line, audit row or stored parameter;
 the UTF-16 form a JKS or JCEKS digest needs, each digest and each derived key are wiped on every exit, a throw
-included. **Residuals.** A keystore reached as a per-user root is never tried with the delivered secret, so a local
-account that places keystore files in its own profile directories (the four the scan walks below a home) learns
-nothing about the secret from that walk, by rows or by timing. A home that is itself below a machine root (a service
-account whose home is under `/srv`, `/opt` or `/usr/local/etc`) is also walked as that machine root, so a file its
-account writes anywhere in the home, within that root's depth and those profile directories included, is tried with
-the secret, and that account has the machine-root oracle below. On a machine root the guess oracle remains. Whoever
-can place a keystore file under a root of the machine table learns, for each planted file, whether its password equals
+included. **Residuals.** A keystore in a user directory is never tried with the delivered secret, wherever the root that reaches
+it sits, so a local account that places keystore files in its own home (a service account's home below `/srv` or `/opt`
+included) learns nothing about the secret from that walk, by rows or by timing. The claim is bounded by the account
+list: an account the operating system resolves by a name service and `/etc/passwd` does not name (the read of the file
+has no enumeration call that avoids a lookup, ADR-3008 D7) has no home in the list, and a home of such an account below a
+machine root is a machine directory; a macOS home kept outside `/Users`, a volume's `/Users` and `/private/var/root`
+is a machine directory (the rule is a path rule); a Windows profile the ProfileList does not name and that is not under a
+`Users` directory is a machine directory; and so is the profile directory of LocalSystem, LocalService or NetworkService,
+which the ProfileList names and the one judgement shared with the walk's drive plan leaves out of the user directories
+(all three default under the Windows directory, which no scan root reaches, so it is a machine directory only where an
+administrator kept one below a scan root). In a machine directory the guess oracle remains. Whoever
+can place a keystore file in a machine directory of a root of the machine table learns, for each planted file, whether its password equals
 the configured secret, and needs no row to do it. On Linux (`/etc`, `/opt`, `/srv`, `/usr/local/etc`, `/usr/lib/jvm`
 and `/usr/java`) an ordinary account cannot write there on a default install, and an operator or a service may have
 made it so; on Windows an ordinary account can, on a default install, create files under `ProgramData` and folders at
@@ -761,7 +797,8 @@ that is wiped, and no block labelled as a key is decoded), spawns nothing and fo
   a file with such a block is `not_a_certificate`), and takes the SHA-256 of the DER, so `cert_id` is the `id` of
   discover's `cert` row by shared code, not by a copied recipe. A thumbprint is one bounded system-store find
   (`read_cert_store_item_by_sha1`, ADR-3008 D6) that returns only the identity, in a store whose name passed
-  `valid_cert_store_name`. A `presented` binding that names a file with several certificates takes the first, in
+  `valid_cert_store_name` (valid UTF-8 of 1 to 255 UTF-16 units with no backslash, control byte, DEL or NUL, and not only dots: any
+  name a system store's registry key can hold). A `presented` binding that names a file with several certificates takes the first, in
   block order, so a chain file names its leaf. A certificate file can hold a private key block: it is read into a
   buffer zeroed on every exit (its capacity, though not the heap blocks a growing read freed: #9493) and no block
   labelled as a key is decoded.
@@ -835,7 +872,7 @@ directory, where it opens only the names D4 admits there, by file name and never
 or the sniff, and parses a file only when the stamp of the read that delivered its bytes says root or the owner of the file's
 own directory and one hard link; a directory whose owner is not known refuses its files before any read, and a refused file is
 `partial` with `owner_or_link_refused`. This is the rule a `scan` root applies (D4), through the one helper both actions use
-(`general_key_dir`) (owner amendment, 2026-12-08). Outside those directories a
+(`scan_dir_rule`) (owner amendment, 2026-12-08). Outside those directories a
 name the rule skips (`.key` among them) is never opened, and a name it recognises without a reader (`cert8.db`) is
 `unsupported` with `format_unsupported` and is not read.
 

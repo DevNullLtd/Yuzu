@@ -23,9 +23,13 @@
 // partial (reason value_over_bound), so kMaxProtoRowBytes bounds the largest row a source can emit.
 //
 // Secrets: a parser copies only the keys of its constexpr allow-list into a Setting; nothing else of a
-// file reaches the model (see AllowList). Of what is copied, a certificate reference is cut by make_binding
-// and a setting value that names a PIN is withheld by make_setting, the one constructor of each, so no
-// emitter shows either.
+// file reaches the model (see AllowList). Two parsers copy a name an administrator chose and are the
+// exceptions: parse_crypto_policy_name copies the first meaningful line of a crypto-policies file (the policy
+// and sub-policies in force) and parse_gnutls_config copies every `[priorities]` key with its value (the
+// priority strings the configuration names). Each emits that text as a Setting's name or value and nothing
+// else of the file, bounded by kMaxProtoValueBytes like every value. Of what is copied, a certificate
+// reference is cut by make_binding and a setting value that names a PIN is withheld by make_setting, the one
+// constructor of each, so no emitter shows either.
 
 #include <row_field.hpp>
 #include <wire_utf8.hpp>
