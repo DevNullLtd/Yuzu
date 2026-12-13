@@ -982,3 +982,28 @@ TEST_CASE("cap_reason_text: the wire words", "[inventory_model][cap]") {
     CHECK(cap_reason_text(CapReason::kByteCap) == "byte_cap");
     CHECK(cap_reason_text(CapReason::kNone).empty());
 }
+
+// Kills: the parent filter being dropped (a device outside the parent marks the child partial), and
+// the filter being applied to a cut id list (devices past the 100 named ones would be lost).
+TEST_CASE("unjudged_count: every left-out device without a parent, the parent's members with one, "
+          "the full count when the id list is cut",
+          "[inventory_model]") {
+    const auto left_out = [](std::size_t listed, std::int64_t count) {
+        InventoryPageInfo info;
+        for (std::size_t i = 0; i < listed; ++i)
+            info.excluded_agents.push_back("d" + std::to_string(i));
+        info.excluded_agent_count = count;
+        return info;
+    };
+    const std::unordered_set<std::string> one{"d1", "other"};
+    const std::unordered_set<std::string> none;
+
+    CHECK(unjudged_count(left_out(3, 3), nullptr) == 3);
+    CHECK(unjudged_count(left_out(3, 3), &one) == 1);
+    CHECK(unjudged_count(left_out(3, 3), &none) == 0);
+    CHECK(unjudged_count(left_out(0, 0), &one) == 0);
+    CHECK(unjudged_count(left_out(100, 100), &one) == 1);
+    CHECK(unjudged_count(left_out(100, 101), &one) == 101);
+    CHECK(unjudged_count(left_out(100, 101), &none) == 101);
+    CHECK(unjudged_count(left_out(100, 101), nullptr) == 101);
+}

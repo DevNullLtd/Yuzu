@@ -6168,13 +6168,6 @@ TEST_CASE("REST inventory evaluate and from-inventory-query leave out a device o
     const auto limited_id = created["data"]["id"].get<std::string>();
     const auto owner = created["data"]["owner_principal"].get<std::string>();
 
-    // A child adds its own read's count to the parent's.
-    auto child = h.post(
-        "/api/v1/result-sets/from-inventory-query",
-        R"({"name":"child","parent_id":")" + limited_id + R"(",)" + conditions + "}", status);
-    REQUIRE(status == 201);
-    CHECK(child["data"]["agents_unanswered"] == 2);
-
     // A scope that needs the set to be complete aborts; a plain reference still resolves.
     {
         yuzu::server::detail::EventBus bus;
@@ -6222,4 +6215,55 @@ TEST_CASE("REST inventory evaluate and from-inventory-query leave out a device o
     CHECK(created["data"]["excluded_agent_count"] == 0);
     CHECK(created["data"]["agents_unanswered"] == 0);
     CHECK(created["data"]["partial"] == false);
+
+    // With a parent, a device the read left out counts only when the parent holds it. The
+    // response and the audit row still report every device the read left out, and the parent's
+    // counts still add.
+    h.fleet_read_scope_override.reset();
+    const auto parent_of = [&](const std::vector<std::string>& ids, std::int64_t unanswered) {
+        CreateRequest cr;
+        cr.owner_principal = owner;
+        cr.source_kind = std::string(source_kind::kManualCurate);
+        cr.agents_unanswered = unanswered;
+        auto set = h.store->create_materialized(cr, ids);
+        REQUIRE(set.has_value());
+        return set->id;
+    };
+    const auto child_of = [&](const std::string& parent_id, const std::string& name) {
+        auto j = h.post("/api/v1/result-sets/from-inventory-query",
+                        R"({"name":")" + name + R"(","parent_id":")" + parent_id + R"(",)" +
+                            conditions + "}",
+                        status);
+        REQUIRE(status == 201);
+        return j["data"];
+    };
+    const auto outside = child_of(parent_of({"dev-ok"}, 0), "outside");
+    CHECK(outside["excluded_agents"] == nlohmann::json::array({"dev-heavy"}));
+    CHECK(outside["excluded_agent_count"] == 1);
+    CHECK(outside["agents_unanswered"] == 0);
+    CHECK(outside["partial"] == false);
+    CHECK(h.audits.back().detail == "inventory_query excluded_agent_count=1");
+    const auto inside = child_of(parent_of({"dev-ok", "dev-heavy"}, 0), "inside");
+    CHECK(inside["agents_unanswered"] == 1);
+    CHECK(inside["partial"] == true);
+    CHECK(child_of(parent_of({"dev-ok", "dev-heavy"}, 3), "sum")["agents_unanswered"] == 4);
+    CHECK(child_of(parent_of({"dev-ok"}, 3), "inherited")["agents_unanswered"] == 3);
+
+    // More than 100 left out: the id list is cut and cannot be intersected, so the full count
+    // stands even though the parent holds none of them.
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto seeded = yuzu::server::pg::exec_params(
+            lease.get(),
+            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, "
+            "collected_at) SELECT 'many-' || a, 'p-' || g, '{}', 100 "
+            "FROM generate_series(1, 100) AS a, generate_series(1, 33) AS g",
+            std::vector<std::string>{});
+        REQUIRE(seeded.status() == PGRES_COMMAND_OK);
+    }
+    const auto cut = child_of(parent_of({"dev-ok"}, 0), "cut");
+    CHECK(cut["excluded_agent_count"] == 101);
+    CHECK(cut["agents_unanswered"] == 101);
+    CHECK(cut["partial"] == true);
 }

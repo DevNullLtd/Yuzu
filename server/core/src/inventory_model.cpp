@@ -371,6 +371,16 @@ CapReason classify_cap(const InventoryPageInfo& info, int row_cap) noexcept {
     return CapReason::kNone;
 }
 
+std::int64_t unjudged_count(const InventoryPageInfo& info,
+                            const std::unordered_set<std::string>* parent_members) noexcept {
+    const bool list_complete =
+        static_cast<std::int64_t>(info.excluded_agents.size()) == info.excluded_agent_count;
+    if (parent_members == nullptr || !list_complete)
+        return info.excluded_agent_count;
+    return std::count_if(info.excluded_agents.begin(), info.excluded_agents.end(),
+                         [&](const std::string& id) { return parent_members->contains(id); });
+}
+
 std::string_view cap_reason_text(CapReason r) noexcept {
     switch (r) {
     case CapReason::kRowCap:

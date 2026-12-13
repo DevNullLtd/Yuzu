@@ -69,6 +69,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace yuzu::server::inventory_read {
@@ -229,6 +230,15 @@ inline constexpr std::string_view kQueryTruncatedToken = "INVENTORY_QUERY_TRUNCA
 /// otherwise `kRowCap` when more than `row_cap` rows were selected; otherwise `kNone`. A read of
 /// exactly `row_cap` rows is `kNone`. When both limits bind, the byte cap is the one named.
 [[nodiscard]] CapReason classify_cap(const InventoryPageInfo& info, int row_cap) noexcept;
+
+/// How many of the devices a bulk read left out count against a set made from it (added to its
+/// `agents_unanswered`; owner ruling 2026-12-13). With no parent (`parent_members` null): every
+/// one. With a parent: only the left-out devices that are its members, when the id list is complete
+/// (at most `kMaxExcludedAgentsListed`). A cut list cannot be intersected, so the full count
+/// stands.
+[[nodiscard]] std::int64_t
+unjudged_count(const InventoryPageInfo& info,
+               const std::unordered_set<std::string>* parent_members) noexcept;
 
 /// Project one record to its JSON object text (the same bytes a page holds for the row), or
 /// `std::nullopt` when its blob nests deeper than the shared bound (it reads as absent).

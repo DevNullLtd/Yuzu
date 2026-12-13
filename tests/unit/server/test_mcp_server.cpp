@@ -23986,7 +23986,9 @@ TEST_CASE("MCP preview_scope_targets: result_set_unusable carries an honest retr
                                                                 set->id) != std::string::npos);
         CHECK(body["error"]["data"]["retry_after_ms"].is_null());
         CHECK(body["error"]["data"].value("remediation", "") ==
-              "re-run the producer that created the set, then use the new set");
+              "re-run the producer that created the set, then use the new set; a set that is "
+              "partial because an inventory query left a device out over the per-device limit "
+              "stays partial until that device is within the limit");
     }
 }
 
@@ -54254,13 +54256,35 @@ TEST_CASE("MCP create_result_set_from_inventory_query: a device over the per-dev
     const auto limited_id = payload["id"].get<std::string>();
     const auto owner = payload["owner_principal"].get<std::string>();
 
-    // A child adds its own read's count to the parent's.
-    auto child_args = args;
-    child_args["name"] = "limit-child";
-    child_args["parent_id"] = limited_id;
-    auto child = mcp_inventory_call(ts, "create_result_set_from_inventory_query", child_args);
-    REQUIRE(child.contains("result"));
-    CHECK(mcp_inventory_text(child)["agents_unanswered"] == 2);
+    // With a parent, a device the read left out counts only when the parent holds it; the
+    // result still reports every device the read left out, and the parent's counts still add.
+    const auto parent_of = [&](const std::vector<std::string>& ids, std::int64_t unanswered) {
+        yuzu::server::CreateRequest cr;
+        cr.owner_principal = owner;
+        cr.source_kind = std::string(yuzu::server::source_kind::kManualCurate);
+        cr.agents_unanswered = unanswered;
+        auto set = rs_bundle.get()->create_materialized(cr, ids);
+        REQUIRE(set.has_value());
+        return set->id;
+    };
+    const auto child_of = [&](const std::string& parent_id, const std::string& name) {
+        auto child_args = args;
+        child_args["name"] = name;
+        child_args["parent_id"] = parent_id;
+        auto child = mcp_inventory_call(ts, "create_result_set_from_inventory_query", child_args);
+        REQUIRE(child.contains("result"));
+        return mcp_inventory_text(child);
+    };
+    const auto outside = child_of(parent_of({"agent-ok"}, 0), "outside");
+    CHECK(outside["excluded_agents"] == nlohmann::json::array({"agent-heavy"}));
+    CHECK(outside["excluded_agent_count"] == 1);
+    CHECK(outside["agents_unanswered"] == 0);
+    CHECK(outside["partial"] == false);
+    const auto inside = child_of(parent_of({"agent-ok", "agent-heavy"}, 0), "inside");
+    CHECK(inside["agents_unanswered"] == 1);
+    CHECK(inside["partial"] == true);
+    CHECK(child_of(parent_of({"agent-ok", "agent-heavy"}, 3), "sum")["agents_unanswered"] == 4);
+    CHECK(child_of(parent_of({"agent-ok"}, 3), "inherited")["agents_unanswered"] == 3);
 
     // A scope that needs the set to be complete aborts; a plain reference still resolves.
     {
@@ -54290,6 +54314,24 @@ TEST_CASE("MCP create_result_set_from_inventory_query: a device over the per-dev
     const auto page = mcp_inventory_text(mcp_inventory_call(
         ts, "get_agent_inventory", {{"agent_id", "agent-heavy"}}));
     CHECK(page["results"].size() == 33);
+
+    // More than 100 left out: the id list is cut and cannot be intersected, so the full count
+    // stands even though the parent holds none of them.
+    {
+        auto lease = rs_bundle.pool().acquire();
+        REQUIRE(lease);
+        auto seeded = yuzu::server::pg::exec_params(
+            lease.get(),
+            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, "
+            "collected_at) SELECT 'many-' || a, 'p-' || g, '{}', 100 "
+            "FROM generate_series(1, 100) AS a, generate_series(1, 33) AS g",
+            std::vector<std::string>{});
+        REQUIRE(seeded.status() == PGRES_COMMAND_OK);
+    }
+    const auto cut = child_of(parent_of({"agent-ok"}, 0), "cut");
+    CHECK(cut["excluded_agent_count"] == 101);
+    CHECK(cut["agents_unanswered"] == 101);
+    CHECK(cut["partial"] == true);
 }
 
 // UP-9 on the MCP twin of from-inventory-query: the tool materialises a TARGETING set, so a read cut

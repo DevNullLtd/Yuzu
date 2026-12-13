@@ -94,7 +94,10 @@ struct ScopeAbortAdvice {
 [[nodiscard]] inline ScopeAbortAdvice scope_abort_advice(std::optional<ScopeEvalError::Kind> kind,
                                                          std::int64_t transient_retry_ms) {
     if (kind == ScopeEvalError::Kind::ResultSetUnusablePermanent)
-        return {"re-run the producer that created the set, then use the new set", std::nullopt};
+        return {"re-run the producer that created the set, then use the new set; a set that is "
+                "partial because an inventory query left a device out over the per-device limit "
+                "stays partial until that device is within the limit",
+                std::nullopt};
     if (kind == ScopeEvalError::Kind::ResultSetUnusable)
         return {"wait until the set is materialized, then retry", transient_retry_ms};
     if (kind && scope_abort_is_permanent(*kind))

@@ -179,7 +179,8 @@ struct ResultSet {
     /// stored. The fill pass stores at least 1 when it cannot prove every agent answered (no
     /// tracker data, or none targeted), so 1 can mean "not known complete" rather than an exact
     /// count. A set made from an inventory query also counts here the devices left out of that read
-    /// for the per-device limit. Inherited and summed along a lineage exactly like `agents_failed`.
+    /// for the per-device limit (`inventory_read::unjudged_count`: under a parent, only its
+    /// members). Inherited and summed along a lineage exactly like `agents_failed`.
     int64_t agents_unanswered{0};
 };
 

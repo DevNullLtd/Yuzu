@@ -588,7 +588,10 @@ TEST_CASE("scope preview: abort advice covers every Kind and no Kind",
         {K::PresenceDegraded, ready, kHint},
         {K::ResultSetUnusable, "wait until the set is materialized, then retry", kHint},
         {K::ResultSetUnusablePermanent,
-         "re-run the producer that created the set, then use the new set", std::nullopt},
+         "re-run the producer that created the set, then use the new set; a set that is partial "
+         "because an inventory query left a device out over the per-device limit stays partial "
+         "until that device is within the limit",
+         std::nullopt},
         {std::nullopt, ready, kHint},
     };
     for (const auto& row : rows) {
