@@ -76,8 +76,9 @@
  * that is on, under or contains a network mount (yuzu::shared::is_network_fstype) is
  * skipped BEFORE any syscall touches it and records `network_fs_skipped`. A healthy
  * network-mounted JDK is skipped too, and a network-typed `/` skips every candidate.
- * When the table cannot be read in full, or one of its lines cannot be parsed, the
- * walk runs guarded only by the mounts read (`mountinfo_unreadable`).
+ * When one line of the table cannot be parsed the walk runs guarded by the mounts parsed from the
+ * other lines; when the read fails or passes a bound of the shared reader there are no mounts and the
+ * walk has no mount guard. Either way it records `mountinfo_unreadable`.
  * Residuals a plugin cannot close: a mount that appears after the snapshot, a
  * STACKED filesystem (an overlay, ecryptfs or loop device over a dead network mount
  * reports its own local type), a network or FUSE type the deny-list does not name
@@ -163,8 +164,9 @@ struct WalkLimits {
 
 /// Everything a walk needs besides the root: its bounds and the absolute mount points of the
 /// network filesystems to keep away from (empty: no guard, the unit-suite default).
-/// `mountinfo_unreadable`: the mount table could not be read in full, or one of its lines could not be
-/// parsed (the walk still runs, guarded by the mounts read).
+/// `mountinfo_unreadable`: the mount table was not read whole. A line that could not be parsed leaves the
+/// mounts parsed from the other lines as the guard; a read that failed or passed a bound leaves no mounts, so
+/// the walk has no mount guard.
 struct WalkConfig {
     WalkLimits limits{};
     std::vector<std::string> network_mounts{};
@@ -859,9 +861,9 @@ inline bool home_has_java_binary(DIR* home, ConstraintAccumulator& acc) {
 }
 
 /// Production's WalkConfig: the default bounds plus the network mount points the shared reader found
-/// (`mountinfo_unreadable` when the table could not be read in full or a line of it could not be parsed; the
-/// mounts that were parsed still guard the walk). The reader is a parameter (the live read by default) so a test
-/// can feed a failed, a partial or a clean one.
+/// (`mountinfo_unreadable` when the table was not read whole: a line that could not be parsed leaves the mounts
+/// parsed from the other lines as the guard, a read that failed or passed a bound leaves none). The reader is a
+/// parameter (the live read by default) so a test can feed a failed, a partial or a clean one.
 [[nodiscard]] inline WalkConfig production_config(
     yuzu::shared::fs_walk::NetworkMounts (*read_mounts)() = &yuzu::shared::fs_walk::read_network_mounts) {
     auto read = read_mounts();
