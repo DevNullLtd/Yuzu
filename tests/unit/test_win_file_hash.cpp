@@ -437,6 +437,17 @@ TEST_CASE("a budget that is not positive is TimedOut at once: no op runs and the
     }
 }
 
+TEST_CASE("the largest budget is held to the ceiling: the call completes and the clock does not overflow",
+          "[win_file_hash][bounded_os_call][agent]") {
+    // Added to the clock as given, the largest budget wraps to a stop point in the past and ends the call TimedOut.
+    const auto abc = std::make_shared<const std::string>("abc");
+    const auto r = hash_file_handle_for_test(fresh_slot(), serving_ops(std::make_shared<Calls>(), abc, 3, nullptr), 3,
+                                             std::chrono::milliseconds::max(), nullptr);
+    CHECK(r.status == BoundedStatus::Completed);
+    CHECK(r.outcome == HandleHashOutcome::ok);
+    CHECK(r.hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+}
+
 TEST_CASE("a second call while one is in flight answers Busy at once and starts no worker",
           "[win_file_hash][bounded_os_call][agent]") {
     auto& slot = fresh_slot();
