@@ -113,6 +113,7 @@
 
 #include <fs_read.hpp>
 #include <fs_walk.hpp>
+#include <fs_walk_win_rules.hpp>
 #include <win_no_reparse_open.hpp> // yuzu::win::is_drive_letter: the one letter rule (the Windows body is guarded)
 
 #include <algorithm>
@@ -734,6 +735,10 @@ using ReadOnce = std::function<std::optional<std::size_t>(std::uint64_t offset, 
 #endif
 #include <windows.h>
 
+#include <yuzu/agent/confined_fs.hpp> // after windows.h: the one handle-relative opener the leg binds
+
+#include <filesystem>
+
 namespace yuzu::shared::fs_walk {
 
 namespace win_detail {
@@ -870,6 +875,177 @@ namespace win_detail {
     page.file_id = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
     return page;
 }
+
+/// How a leg is asked to read one directory. Everything but the volume is optional.
+struct WinDirLegOptions {
+    /// The reparse policy of every directory open (confined_fs::ReparseDirs): `refuse` for a leg that never
+    /// enters a reparse point, `allow_populated_cloud` for one that lists a populated cloud folder.
+    yuzu::agent::confined_fs::ReparseDirs reparse{yuzu::agent::confined_fs::ReparseDirs::refuse};
+    /// The filesystem's name ("NTFS"), when the caller already holds it; read from the opened volume root when absent.
+    std::optional<std::string> fs_name;
+    /// Asked ONCE, before the volume root is opened (the drive-type rule); false refuses every call of the leg.
+    std::function<bool()> admit;
+};
+
+/// THE ONE WINDOWS DIRECTORY LEG. One volume, opened once and then held: the volume root by `open_root`, every
+/// directory below it by `open_dir_at` from the deepest handle already held, so no open ever resolves a path and
+/// a directory swapped for a junction after it was listed is the held handle's directory, never the junction's.
+/// Not thread-safe: one walk per leg, as the POSIX leg. Everything it opens, it opens lazily, on first use, on the
+/// thread that walks, and closes in its destructor.
+///
+/// THE WALK ROOT. `walk_root` names the directory (components below the volume root) the leg opens first and holds
+/// as frame 0; the frames below it are the directories of the current path. A caller whose walk starts at the
+/// volume root passes none. `place` turns a walk directory into its components below the walk root (nullopt for a
+/// directory this leg does not serve), so the label spelling a consumer uses is its own and no label is ever
+/// handed to the OS. At most kMaxPositionDepth + 1 frames are held (a Position names at most kMaxPositionDepth
+/// directories below the walk root); a deeper directory is a failed open.
+///
+/// WHAT KEEPS THE LEG FROM RECALLING A CLOUD PLACEHOLDER is the rule file_search states once (its banner): every
+/// directory's attributes are re-read on the OPENED handle and a recall or offline bit closes it unread
+/// (a `dataless` failure), and no open flag is relied on.
+class WinDirLeg {
+public:
+    using Place = std::function<std::optional<std::vector<std::string>>(const std::string& dir)>;
+
+    /// A directory of the current path: its handle (owned by the leg, valid until the next call), or why it
+    /// could not be had.
+    struct Acquired {
+        HANDLE handle{INVALID_HANDLE_VALUE};
+        std::optional<win_rules::OpenFailure> failure;
+    };
+
+    WinDirLeg(std::string volume_root, std::vector<std::string> walk_root, Place place, WinDirLegOptions options = {})
+        : volume_root_(std::move(volume_root)), walk_root_(std::move(walk_root)), place_(std::move(place)),
+          options_(std::move(options)) {}
+
+    /// The volume root and the walk root: ok, or what the first failed open says. Opens them on the first call.
+    [[nodiscard]] RootState root_state() {
+        ensure_open();
+        return failure_ ? failure_->root : RootState::ok;
+    }
+
+    /// The directory `dir`: the held frames' common prefix with its path is kept by exact name, the rest is closed,
+    /// and only the missing hops are opened, each from the deepest held handle. A hop the OS refuses, a placeholder
+    /// and a path deeper than the frame bound are failures.
+    [[nodiscard]] Acquired acquire(const std::string& dir) {
+        Acquired out;
+        ensure_open();
+        if (failure_) {
+            out.failure = failure_;
+            return out;
+        }
+        const auto parts = place_ ? place_(dir) : std::nullopt;
+        if (!parts || stack_.empty() || parts->size() + 1 > yuzu::shared::file_search::kMaxPositionDepth + 1) {
+            out.failure = win_rules::OpenFailure{};
+            return out;
+        }
+        std::size_t keep = 0; // frames below the walk root that match the path
+        while (keep < parts->size() && keep + 1 < stack_.size() && stack_[keep + 1].name == (*parts)[keep])
+            ++keep;
+        stack_.erase(stack_.begin() + static_cast<std::ptrdiff_t>(keep) + 1, stack_.end());
+        for (std::size_t i = keep; i < parts->size(); ++i) {
+            yuzu::agent::confined_fs::OpenDirResult r = yuzu::agent::confined_fs::open_dir_at(
+                stack_.back().handle.get(), (*parts)[i], volume_->identity(), options_.reparse);
+            if (r.reason != yuzu::agent::confined_fs::Reason::None) {
+                out.failure = win_rules::failure_of(r.reason, r.os_error, r.reparse_tag);
+                return out;
+            }
+            // The recheck on the OPENED handle, before anything is enumerated: a placeholder is closed unread.
+            if (win_rules::has_recall(r.attributes)) {
+                out.failure = win_rules::dataless_failure();
+                return out;
+            }
+            stack_.push_back({(*parts)[i], std::move(r.h)});
+        }
+        out.handle = stack_.back().handle.get();
+        return out;
+    }
+
+    /// The identity of the volume root, for the opens a caller makes below a handle this leg holds. Valid once a
+    /// call has succeeded.
+    [[nodiscard]] const yuzu::agent::confined_fs::FileIdentity& identity() const { return volume_->identity(); }
+
+    /// Whether the volume's listing ids are stable (NTFS only), known once the root is open.
+    [[nodiscard]] bool stable_ids() const noexcept { return stable_; }
+
+private:
+    struct Frame {
+        std::string name; // empty for the walk root
+        yuzu::agent::confined_fs::WinHandle handle;
+    };
+
+    /// Opens the volume root, then the walk root hop by hop. Once. A failure is kept and answered by every call.
+    /// A hop is never enumerated: only the walk root's handle is kept.
+    void ensure_open() {
+        namespace cfs = yuzu::agent::confined_fs;
+        if (opened_)
+            return;
+        opened_ = true;
+        if (options_.admit && !options_.admit()) {
+            failure_ = win_rules::OpenFailure{};
+            return;
+        }
+        const auto wide = utf16_from_wtf8(volume_root_);
+        if (!wide) {
+            failure_ = win_rules::OpenFailure{};
+            return;
+        }
+        auto root = cfs::open_root(std::filesystem::path(win_detail::to_wstring(*wide)));
+        if (!root.root) {
+            failure_ = win_rules::failure_of(root.reason, root.os_error, 0);
+            return;
+        }
+        volume_ = std::move(*root.root);
+        stable_ = win_rules::fs_has_stable_ids(options_.fs_name ? *options_.fs_name : volume_fs_name(volume_->h_.get()));
+        HANDLE parent = volume_->h_.get();
+        cfs::WinHandle held; // the hop just opened; the previous hop closes when it is replaced
+        for (const std::string& hop : walk_root_) {
+            cfs::OpenDirResult r = cfs::open_dir_at(parent, hop, volume_->identity(), options_.reparse);
+            if (r.reason != cfs::Reason::None) {
+                failure_ = win_rules::failure_of(r.reason, r.os_error, r.reparse_tag);
+                return;
+            }
+            if (win_rules::has_recall(r.attributes)) { // a placeholder hop: closed unread
+                failure_ = win_rules::dataless_failure();
+                return;
+            }
+            held = std::move(r.h);
+            parent = held.get();
+        }
+        stack_.push_back({{}, std::move(held)}); // frame 0: the walk root (no hops gives the volume root)
+        if (!stack_.front().handle.valid()) {
+            stack_.front().handle = cfs::WinHandle(duplicate_of(volume_->h_.get()));
+            if (!stack_.front().handle.valid())
+                failure_ = win_rules::OpenFailure{}; // no handle for the walk root: it cannot be listed
+        }
+    }
+
+    [[nodiscard]] static HANDLE duplicate_of(HANDLE h) {
+        HANDLE dup = INVALID_HANDLE_VALUE;
+        if (::DuplicateHandle(::GetCurrentProcess(), h, ::GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS) == 0)
+            return INVALID_HANDLE_VALUE;
+        return dup;
+    }
+
+    /// The filesystem name of the volume `root` is on; empty when the OS does not answer (the ids are then not stable).
+    [[nodiscard]] static std::string volume_fs_name(HANDLE root) {
+        wchar_t name[MAX_PATH + 1] = {};
+        if (::GetVolumeInformationByHandleW(root, nullptr, 0, nullptr, nullptr, nullptr, name, MAX_PATH + 1) == 0)
+            return {};
+        const std::wstring_view w{name};
+        return wtf8_from_utf16(std::u16string(w.begin(), w.end()));
+    }
+
+    std::string volume_root_;
+    std::vector<std::string> walk_root_;
+    Place place_;
+    WinDirLegOptions options_;
+    bool stable_{false};
+    bool opened_{false};
+    std::optional<win_rules::OpenFailure> failure_;
+    std::optional<yuzu::agent::confined_fs::ConfinedRoot> volume_;
+    std::vector<Frame> stack_; // [0] the walk root, then one frame per directory below it
+};
 
 /// One positioned ReadFile on `h` as read_range's ReadOnce: the count read (0 at end of file), nullopt when the
 /// OS failed; a failure stores content_read_failure of its error through `why` when one is given. `h` must stay
