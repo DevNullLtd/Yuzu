@@ -350,7 +350,7 @@ check_header_value(std::string_view value) noexcept {
 }
 
 /// True (empty expected) when `path` is canonical and is `prefix` or below it, compared segment
-/// by segment and case-sensitively ("/api/now/tablex" is not below "/api/now/table").
+/// by segment and case-sensitively ("/api/v1/recordsx" is not below "/api/v1/records").
 [[nodiscard]] constexpr std::expected<void, PathFault>
 check_path_within_prefix(std::string_view prefix, std::string_view path) noexcept {
     const auto canon = detail::canonical_prefix(prefix);

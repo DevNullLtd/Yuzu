@@ -94,7 +94,7 @@ TEST_CASE("strict json: a duplicate key in a nested object is refused", "[outbou
 TEST_CASE("strict json: a duplicate key inside an array of objects is refused",
           "[outbound_strict_json]") {
     CHECK(outcome(R"([{"a":1},{"a":1,"a":2}])") == "duplicate_key");
-    CHECK(outcome(R"({"result":[{"sys_id":"1"},{"sys_id":"2","sys_id":"3"}]})") == "duplicate_key");
+    CHECK(outcome(R"({"result":[{"ref_id":"1"},{"ref_id":"2","ref_id":"3"}]})") == "duplicate_key");
     CHECK(outcome(R"([[[{"k":1,"k":2}]]])") == "duplicate_key");
 }
 
@@ -331,7 +331,7 @@ TEST_CASE("strict json: an integer beyond 64 bits is refused, not rounded",
     CHECK(outcome("18446744073709551616") == "malformed");
     CHECK(outcome("-9223372036854775809") == "malformed");
     CHECK(outcome("123456789012345678901234567890") == "malformed");
-    CHECK(outcome(R"({"sys_id":99999999999999999999})") == "malformed");
+    CHECK(outcome(R"({"ref_id":99999999999999999999})") == "malformed");
 }
 
 TEST_CASE("strict json: a non-finite number is refused", "[outbound_strict_json]") {

@@ -234,8 +234,8 @@ TEST_CASE("encode_query_value: breakout characters are encoded, never passed",
     CHECK(encode_query_value("%26admin%3Dtrue").value() == "%2526admin%253Dtrue");
     CHECK(encode_query_value("\xC3\xA9").value() == "%C3%A9");
     // The classic second-parameter injection stays one value.
-    const auto inj = encode_query_value("x&sysparm_limit=100000#frag").value();
-    CHECK(inj == "x%26sysparm_limit%3D100000%23frag");
+    const auto inj = encode_query_value("x&limit=100000#frag").value();
+    CHECK(inj == "x%26limit%3D100000%23frag");
     CHECK(inj.find_first_of("&=#+?/ ") == std::string::npos);
 }
 
@@ -292,7 +292,7 @@ TEST_CASE("encode_query_value: every two-byte input that is accepted round-trips
 }
 
 TEST_CASE("check_query_name: names are constants from the unreserved set", "[outbound_encoders]") {
-    for (const char* n : {"sysparm_query", "sysparm_limit", "api-version", "a.b~c", "X1"})
+    for (const char* n : {"q", "limit", "api-version", "a.b~c", "X1"})
         CHECK(check_query_name(n).has_value());
     for (const auto& n : {""s, "a=b"s, "a&b"s, "a b"s, "a#"s, "a?"s, "a+b"s, "$filter"s,
                           "fields[]"s, "a/b"s, "a%20b"s, "\xC3\xA9"s, "a\0"s, "a\r\n"s})
@@ -365,11 +365,10 @@ TEST_CASE("check_header_value: all 256 byte values", "[outbound_encoders]") {
 // ---------------------------------------------------------------------------------------------
 
 TEST_CASE("join_and_canonicalise: joins encoded segments under the prefix", "[outbound_encoders]") {
-    CHECK(join("/api/now/table", {"incident", "abc123"}).value() ==
-          "/api/now/table/incident/abc123");
-    CHECK(join("/api/now/table/", {"incident"}).value() == "/api/now/table/incident");
-    CHECK(join("/api/now/table", {}).value() == "/api/now/table");
-    CHECK(join("/api/now/table/", {}).value() == "/api/now/table");
+    CHECK(join("/api/v1/records", {"item", "abc123"}).value() == "/api/v1/records/item/abc123");
+    CHECK(join("/api/v1/records/", {"item"}).value() == "/api/v1/records/item");
+    CHECK(join("/api/v1/records", {}).value() == "/api/v1/records");
+    CHECK(join("/api/v1/records/", {}).value() == "/api/v1/records");
     CHECK(join("", {"x"}).value() == "/x");
     CHECK(join("/", {"x", "y"}).value() == "/x/y");
     CHECK(join("", {}).value() == "/");
@@ -421,27 +420,27 @@ TEST_CASE("join_and_canonicalise: an invalid prefix is refused", "[outbound_enco
 }
 
 TEST_CASE("check_path_within_prefix: segment-wise prefix match", "[outbound_encoders]") {
-    CHECK(check_path_within_prefix("/api/now/table", "/api/now/table/x").has_value());
-    CHECK(check_path_within_prefix("/api/now/table", "/api/now/table").has_value());
-    CHECK(check_path_within_prefix("/api/now/table/", "/api/now/table/x/y").has_value());
+    CHECK(check_path_within_prefix("/api/v1/records", "/api/v1/records/x").has_value());
+    CHECK(check_path_within_prefix("/api/v1/records", "/api/v1/records").has_value());
+    CHECK(check_path_within_prefix("/api/v1/records/", "/api/v1/records/x/y").has_value());
     CHECK(check_path_within_prefix("", "/anything").has_value());
     CHECK(check_path_within_prefix("/", "/").has_value());
     for (const char* p :
-         {"/api/now/tablex", "/api/now", "/", "/API/now/table/x", "api/now/table/x", "", "x"})
-        CHECK(check_path_within_prefix("/api/now/table", p).error() == PathFault::OutsidePrefix);
-    CHECK(check_path_within_prefix("/api/now/table", "/api/now/table/../../x").error() ==
+         {"/api/v1/recordsx", "/api/v1", "/", "/API/v1/records/x", "api/v1/records/x", "", "x"})
+        CHECK(check_path_within_prefix("/api/v1/records", p).error() == PathFault::OutsidePrefix);
+    CHECK(check_path_within_prefix("/api/v1/records", "/api/v1/records/../../x").error() ==
           PathFault::DotSegment);
-    CHECK(check_path_within_prefix("/api/now/table", "/api/now/table/%2e%2e/x").error() ==
+    CHECK(check_path_within_prefix("/api/v1/records", "/api/v1/records/%2e%2e/x").error() ==
           PathFault::DotSegment);
-    CHECK(check_path_within_prefix("/api/now/table", "/api/now/table/a%2Fb").error() ==
+    CHECK(check_path_within_prefix("/api/v1/records", "/api/v1/records/a%2Fb").error() ==
           PathFault::EncodedSeparator);
-    CHECK(check_path_within_prefix("/api/now/table", "/api/now/table/%252F").error() ==
+    CHECK(check_path_within_prefix("/api/v1/records", "/api/v1/records/%252F").error() ==
           PathFault::DoubleEncoding);
-    CHECK(check_path_within_prefix("/api/now/table", "/api/now/table//x").error() ==
+    CHECK(check_path_within_prefix("/api/v1/records", "/api/v1/records//x").error() ==
           PathFault::EmptySegment);
-    CHECK(check_path_within_prefix("/api/now/table", "/api/now/table/x/").error() ==
+    CHECK(check_path_within_prefix("/api/v1/records", "/api/v1/records/x/").error() ==
           PathFault::EmptySegment);
-    CHECK(check_path_within_prefix("/api/now/table", "/api/now/table/x?y=1").error() ==
+    CHECK(check_path_within_prefix("/api/v1/records", "/api/v1/records/x?y=1").error() ==
           PathFault::InvalidSegmentByte);
     CHECK(check_path_within_prefix("/a//b", "/a/b").error() == PathFault::InvalidPrefix);
 }
@@ -467,9 +466,9 @@ TEST_CASE("join_and_canonicalise: every encoder output joins and stays inside th
             const auto seg = encode_path_segment(byte_str(a) + byte_str(b));
             if (!seg.has_value())
                 continue;
-            const auto r = join("/api/now", {*seg});
-            if (!r.has_value() || *r != "/api/now/" + *seg ||
-                !check_path_within_prefix("/api/now", *r).has_value())
+            const auto r = join("/api/v1", {*seg});
+            if (!r.has_value() || *r != "/api/v1/" + *seg ||
+                !check_path_within_prefix("/api/v1", *r).has_value())
                 wrong.push_back(a * 256 + b);
         }
     }

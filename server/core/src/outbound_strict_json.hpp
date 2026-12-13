@@ -40,8 +40,8 @@ namespace yuzu::server::outbound {
 /// Deepest nesting accepted, counted the way `mcp::json_exceeds_depth` counts: the outermost
 /// array or object is depth 1, so 32 nested containers parse and 33 are refused. The same value
 /// as `mcp::kMcpMaxJsonDepth` (pinned by a static_assert in the .cpp), so every JSON parse in the
-/// server refuses the same depth. A vendor response is shallow (a ServiceNow Table API record is
-/// three levels), so 32 is headroom, not a fit.
+/// server refuses the same depth. A vendor response is shallow (a typical single-record API
+/// response is three levels), so 32 is headroom, not a fit.
 inline constexpr int kMaxJsonDepth = 32;
 
 /// Most structural values a document may hold, as counted by `json_exceeds_value_count` (one per
