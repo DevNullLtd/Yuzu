@@ -1,7 +1,8 @@
 // certificates_scan_win.cpp -- the Windows shell of the certificates `scan` action (ADR-3010): the roots of
 // certificates_scan.hpp's tables, resolved through the known-folder API (never an environment variable), each a walk
-// source over the shared file source. The leg is the shared Windows walker (fs_walk_win.hpp: no reparse point is
-// followed at any component, fixed local volumes only, re-asked at every open) and the bounded one-call content
+// source over the shared file source. The leg is the shared Windows walker (fs_walk_win.hpp: one directory leg per
+// volume, opened relative to its volume root, no reparse point followed at any component, fixed local volumes only,
+// the drive type judged when each volume opens and again at every file open) and the bounded one-call content
 // reader. The per-user profile directories are not read (ADR-3010 D10a: nothing measured them under antivirus and cloud
 // placeholders): one coverage row, `not_attempted` with `user_dir_unmeasured`. No path in this file is built under
 // the users directory.
@@ -23,7 +24,6 @@
 #include <shlobj.h> // SHGetKnownFolderPath, FOLDERID_*
 
 #include <fs_walk_win.hpp>
-#include <win_no_reparse_open.hpp>
 
 #include <yuzu/agent/file_content_read.hpp>
 
@@ -51,23 +51,6 @@ namespace fsw = ::yuzu::shared::fs_walk;
     return fsw::walk_path_from_native(fsw::wtf8_from_utf16(std::u16string(w.begin(), w.end())));
 }
 
-/// What a root is, asked of the OS without following a link: only an absent directory is `not_found`. A drive root and a
-/// root below one go through the same answer (the shared listing open, which re-asks the drive class and opens a bare
-/// root through the opener's root handle); a drive root never reads as a link.
-[[nodiscard]] fsw::RootState root_state_of(const std::string& walk_path, const fsw::DriveClassTest& drive_class) {
-    const auto opened = fsw::win_detail::open_dir_for_listing(walk_path, drive_class);
-    switch (opened.status) {
-    case yuzu::win::NoReparseOpen::ok: return fsw::RootState::ok;
-    case yuzu::win::NoReparseOpen::absent: return fsw::RootState::not_found;
-    case yuzu::win::NoReparseOpen::refused:
-        return opened.nt_status == static_cast<NTSTATUS>(0xC000050B) // STATUS_REPARSE_POINT_ENCOUNTERED
-                   ? fsw::RootState::is_link
-                   : fsw::RootState::other;
-    case yuzu::win::NoReparseOpen::unsupported: break;
-    }
-    return fsw::RootState::other;
-}
-
 } // namespace
 
 } // namespace yuzu::certificates_scan
@@ -80,11 +63,11 @@ std::optional<std::string> known_folder_program_data() {
 
 FileLeg make_win_file_leg(std::function<bool()> stop) {
     const fsw::DriveClassTest drive_class = fsw::live_drive_class;
+    // One set of volume legs for the listing and the root check: a root is judged by the same open a listing makes.
+    const auto legs = std::make_shared<fsw::WinVolumeLegs>(drive_class);
     FileLeg leg;
-    leg.fs = fsw::make_fs_ops(drive_class);
-    leg.root_state = [drive_class](const std::string& path) {
-        return ::yuzu::certificates_scan::root_state_of(path, drive_class);
-    };
+    leg.fs = fsw::make_fs_ops(legs, drive_class);
+    leg.root_state = [legs](const std::string& path) { return legs->root_state(path); };
     leg.read_chunk = [](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
         return yuzu::agent::chunk_of(
             yuzu::agent::read_file_content_chunk(path, {}, offset, max_bytes, yuzu::agent::kFileContentDeadline));

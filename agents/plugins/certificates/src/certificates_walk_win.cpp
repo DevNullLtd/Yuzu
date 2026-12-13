@@ -4,7 +4,7 @@
 // too doubtful to walk any drive. This file copies the facts over whole and filters nothing: the ProfileList read as
 // win_profiles.hpp made it (its three registry codes, the cap and truncated flags, the count of failed reads, every
 // record), and for each record with a path the root state of its profile directory, asked of the one Windows leg
-// (certificates_scan_win.cpp's cd::make_win_file_leg: the no-reparse open of the directory, nothing listed). No
+// (certificates_scan_win.cpp's cd::make_win_file_leg: the directory leg's open of it, no link followed, nothing listed). No
 // privilege is taken and no thread is started; a drive's type is the shared leg's own call (fsw::live_drive_class).
 
 #include "certificates_file_leg.hpp"
