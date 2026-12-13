@@ -20904,7 +20904,10 @@ TEST_CASE("File spark (real mechanism): a retired watch whose cancelled read nev
         kDeafBound));
     CHECK(raw->stats().retiring == 0);
     CHECK(stuck_gauge(*raw) == 1);
+    // Nothing else is watched, so no pass runs to re-cancel it: a real change in the directory
+    // completes the parked read instead.
     blk->block.store(false, std::memory_order_release);
+    { std::ofstream(tree.parent / "late.txt") << "late"; }
     REQUIRE(eventually(
         [&] {
             return stuck_gauge(*raw) == 0 &&

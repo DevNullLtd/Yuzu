@@ -2488,8 +2488,17 @@ private:
         ::CancelIoEx(w.handle.get(), &w.ov);
     }
 
+    /// #7875: this directory key already has a parked stuck read (the one-per-key bound).
+    [[nodiscard]] bool stuck_key_parked(const std::wstring& map_key) const noexcept {
+        for (const auto& p : stuck_reads_)
+            if (p && p->map_key == map_key)
+                return true;
+        return false;
+    }
+
     /// #7875, each sweep: re-cancel every parked stuck read (idempotent; a cancel that raced
-    /// the read's own completion posting converges), then park any retired watch whose
+    /// the read's own completion posting converges; no pass is scheduled for it, so with
+    /// nothing else to do the re-cancel waits for the next pass), then park any retired watch whose
     /// cancelled read has outlasted the stuck deadline, so a read that never drains holds no
     /// retiring_ slot and cannot bring watch() to its refusal. Same bounds as the escalation:
     /// one parked read per directory key and stuck_read_cap() in all; a retired watch that
@@ -2507,11 +2516,7 @@ private:
                 ++i;
                 continue;
             }
-            bool key_parked = false;
-            for (const auto& p : stuck_reads_)
-                if (p && p->map_key == r->map_key)
-                    key_parked = true;
-            if (key_parked) {
+            if (stuck_key_parked(r->map_key)) {
                 ++i;
                 continue;
             }
@@ -2573,10 +2578,7 @@ private:
     bool escalate_stuck_read_locked(std::unique_ptr<DirWatch>& slot, FilePassWork& work,
                                     Clock::time_point now) {
         DirWatch& old = *slot;
-        bool key_parked = false;
-        for (const auto& p : stuck_reads_)
-            if (p && p->map_key == old.map_key)
-                key_parked = true;
+        const bool key_parked = stuck_key_parked(old.map_key);
         if (key_parked || stuck_reads_.size() >= stuck_read_cap()) {
             if (!old.stuck_refused_warned) {
                 old.stuck_refused_warned = true;
@@ -5045,6 +5047,19 @@ private:
                 wake = std::min(wake, aslot->shelter_reconfirm_at);
                 any = true;
             }
+        }
+        // #7875: a retired read still outstanding is parked once it outlasts the stuck deadline
+        // (sweep_stuck_reads_locked), and that needs a pass even when nothing else is watched.
+        // Only entries the sweep could park: with the parked set full, or this key already
+        // parked, the move is refused, and waking for it would spin.
+        if (stuck_reads_.size() < stuck_read_cap()) {
+            const auto dl = path_lost_stuck_deadline();
+            for (const auto& r : retiring_)
+                if (r && r->io_pending && r->retired_at != Clock::time_point{} &&
+                    !stuck_key_parked(r->map_key)) {
+                    wake = std::min(wake, r->retired_at + dl);
+                    any = true;
+                }
         }
         // Pass-failure backoff (#4658): an open failure episode always has a
         // retry scheduled, and the wake IS that retry, so `any` is set: an
