@@ -1,9 +1,7 @@
 /**
  * test_interaction_parsers.cpp — pure interaction helpers
- * (interaction_parsers.hpp): the zenity capture classification, the
- * notification answer and the do-not-disturb rule, pinned on every host (the
- * licensing_parsers.hpp pattern). The runner-backed spawn in
- * interaction_plugin.cpp is the impure shell.
+ * (interaction_parsers.hpp): the notification answer and the do-not-disturb
+ * rule, pinned on every host (the licensing_parsers.hpp pattern).
  */
 
 #include "interaction_parsers.hpp"
@@ -12,25 +10,6 @@
 #include <string_view>
 
 using namespace yuzu::interaction;
-
-TEST_CASE("classify_posix_capture: -1 is a genuine runner failure, "
-          "never a fabricated zenity Cancel",
-          "[interaction][runner_status]") {
-    using yuzu::interaction::classify_posix_capture;
-    using yuzu::interaction::PosixCaptureOutcome;
-
-    // run_command_capture's documented sentinel for spawn error / deadline /
-    // signal death -- the runner never produced a real zenity exit status.
-    CHECK(classify_posix_capture(-1) == PosixCaptureOutcome::runner_failure);
-
-    // zenity's own contract: 1 = Cancel/dismiss, 5 = ESC/timeout -- both are
-    // real user outcomes, not runner failures.
-    CHECK(classify_posix_capture(1) == PosixCaptureOutcome::cancelled);
-    CHECK(classify_posix_capture(5) == PosixCaptureOutcome::cancelled);
-
-    // A clean exit is genuine output the caller should parse.
-    CHECK(classify_posix_capture(0) == PosixCaptureOutcome::real_output);
-}
 
 TEST_CASE("classify_notify_add: an icon that was not added is never reported as shown",
           "[interaction]") {

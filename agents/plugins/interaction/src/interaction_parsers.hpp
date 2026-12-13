@@ -1,16 +1,13 @@
 #pragma once
 
 /**
- * interaction_parsers.hpp — pure helpers for the interaction plugin: the POSIX
- * zenity dialog-capture exit-code/runner-state classification used by the
- * Linux input/survey legs, the answer of the notification legs (Windows icon,
- * macOS panel), and the do-not-disturb rule every OS shares.
+ * interaction_parsers.hpp — pure helpers for the interaction plugin: the answer of the notification
+ * legs (Windows icon, macOS panel, Linux notify-send) and the do-not-disturb rule every OS shares.
  *
  * Header-only and OS-free so the parsing is unit-tested on every host
- * (test_interaction_parsers.cpp — the licensing_parsers.hpp pattern); the
- * runner-backed shell-out in interaction_plugin.cpp is the impure shell, and
- * the operator-supplied title/message it passes on are already run through
- * sanitize() there, so nothing attacker-controlled reaches these helpers.
+ * (test_interaction_parsers.cpp — the licensing_parsers.hpp pattern); the OS shells are the impure
+ * part, and the operator-supplied text they show is already run through sanitize() in
+ * interaction_plugin.cpp, so nothing attacker-controlled reaches these helpers.
  */
 
 #include <charconv>
@@ -22,24 +19,9 @@
 
 namespace yuzu::interaction {
 
-/// Outcome of a POSIX run_command_capture() exit-code classification for the
-/// Linux zenity `--entry`/`--list` captures (input text, survey text/choice).
-/// zenity's own contract makes a nonzero exit code a REAL domain signal (Cancel/
-/// dismiss = 1, ESC/timeout = 5) -- but run_command_capture's documented -1
-/// sentinel means the tool never produced a real exit status at all (spawn
-/// error, deadline, or signal death; see subprocess_runner.hpp), which must
-/// never be misread as the user clicking Cancel.
-enum class PosixCaptureOutcome { runner_failure, cancelled, real_output };
-
-[[nodiscard]] inline PosixCaptureOutcome classify_posix_capture(int exit_code) {
-    if (exit_code == -1) return PosixCaptureOutcome::runner_failure;
-    if (exit_code != 0) return PosixCaptureOutcome::cancelled;
-    return PosixCaptureOutcome::real_output;
-}
-
 /// What a notification leg answers, from whether the OS showed it (the Windows shell accepted the icon,
-/// the macOS panel was made): a notification that was never added shows nothing, so it is never
-/// reported as shown.
+/// the macOS panel was made, notify-send exited 0): a notification that was never added shows nothing,
+/// so it is never reported as shown.
 struct NotifyDecision {
     std::string output_line;
     int rc = 0;

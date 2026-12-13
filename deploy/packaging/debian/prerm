@@ -14,6 +14,16 @@ case "$1" in
         if [ -d /run/systemd/system ]; then
             systemctl stop "${SVC_NAME}.service" || true
             systemctl disable "${SVC_NAME}.service" || true
+
+            # The agent's user-session helper: stop the path unit, and a helper it started, in each
+            # signed-in user's manager (see postinst for why runuser and not `systemctl --user -M`).
+            if [[ "$COMPONENT" == "yuzu-agent" ]]; then
+                loginctl list-users --no-legend 2>/dev/null | while read -r uid name _; do
+                    case "$uid" in ''|0|*[!0-9]*) continue ;; esac
+                    case "$name" in ''|-*) continue ;; esac
+                    runuser -u "$name" -- env XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user stop yuzu-session-helper.path yuzu-session-helper.service </dev/null || true
+                done || true
+            fi
         fi
         ;;
 esac

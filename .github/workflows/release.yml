@@ -281,6 +281,8 @@ jobs:
           # at build time — no content/ directory shipped).
           cp build-linux/server/core/yuzu-server "${STAGING}/bin/"
           cp build-linux/agents/core/yuzu-agent "${STAGING}/bin/"
+          # The user-session helper a user's own systemd manager runs (docs/user-session-bridge.md, "Linux")
+          cp build-linux/agents/core/yuzu-session-helper "${STAGING}/bin/"
 
           # Agent core shared library
           find build-linux -name 'libyuzu_agent_core.so*' -exec cp {} "${STAGING}/bin/" \;

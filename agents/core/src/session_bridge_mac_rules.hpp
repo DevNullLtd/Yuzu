@@ -1,11 +1,10 @@
 #pragma once
 
-// session_bridge_mac_rules.hpp -- the pure rules of the macOS session backend: the names, the account key
-// of a user, which graphical session a call reaches, the code-signing requirement a helper must meet,
-// how an XPC message or reply is classified, the launchctl command lines that start the helper and what
-// their exit codes mean, and the closed set of provenance tokens. No XPC, CoreFoundation or launchctl
-// call and no clock: it compiles and is tested on every OS. The calls are in session_bridge_mac.mm and
-// mac_session_trigger.cpp.
+// session_bridge_mac_rules.hpp -- the pure rules of the macOS session backend: the names, which graphical
+// session a call reaches, the code-signing requirement a helper must meet, how an XPC message or reply is
+// classified, the launchctl command lines that start the helper and what their exit codes mean, and the
+// closed set of provenance tokens. No XPC, CoreFoundation or launchctl call and no clock: it compiles and
+// is tested on every OS. The calls are in session_bridge_mac.mm and mac_session_trigger.cpp.
 
 #include "mac_gui_sessions.hpp"
 #include "session_bridge_route.hpp"
@@ -15,7 +14,6 @@
 #include <session_bridge_wire.hpp>
 
 #include <algorithm>
-#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -25,7 +23,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <vector>
 
 namespace yuzu::agent {
@@ -54,29 +51,6 @@ inline constexpr std::chrono::seconds kMacConnectBound{10};
 /// this time is wedged: the channel is closed rather than hold the connection's queue for ever.
 inline constexpr std::chrono::seconds kMacInboxPushBound{10};
 
-// ── The account key ──────────────────────────────────────────────────────────
-
-[[nodiscard]] inline std::string user_key_of_uid(std::uint32_t uid) {
-    return std::format("uid:{}", uid);
-}
-
-/// The uid a key names: `uid:` and then decimal digits only (no sign, no leading zero, no trailing
-/// byte) that fit in 32 bits. Anything else, a stored or hostile text included, names no uid.
-[[nodiscard]] inline std::optional<std::uint32_t> uid_of_user_key(std::string_view key) {
-    constexpr std::string_view prefix = "uid:";
-    if (!key.starts_with(prefix))
-        return std::nullopt;
-    const std::string_view digits = key.substr(prefix.size());
-    if (digits.empty() || (digits.size() > 1 && digits.front() == '0') ||
-        !std::ranges::all_of(digits, [](char c) { return c >= '0' && c <= '9'; }))
-        return std::nullopt;
-    std::uint32_t uid = 0;
-    const auto [end, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), uid);
-    if (ec != std::errc{} || end != digits.data() + digits.size())
-        return std::nullopt;
-    return uid;
-}
-
 // ── Sessions ─────────────────────────────────────────────────────────────────
 
 inline constexpr std::size_t kMaxMacUserBytes = 256;
@@ -84,33 +58,49 @@ inline constexpr std::size_t kMaxMacUserBytes = 256;
 /// The sessions a call reaches, from one read of the dynamic store.
 ///
 /// A target is a session that is on the console and past the login window, of an account other than
-/// root: its session id is the audit session id and its key is `uid:<n>`. A read that did not complete,
-/// or any row that is malformed (a key missing, or an account name that is empty, over 256 bytes or not
-/// printable), makes the whole list unavailable: a session left out would be a user a survey never
-/// reaches, so nothing starts. More on-console rows than kMaxCallSessions is too_many.
+/// root: its session id is the audit session id and its key is `uid:<n>`. A background target is the
+/// same for a session that is not on the console, of a uid that has no target: one per uid, because
+/// launchd has one `gui/<uid>` domain per uid. A call reaches a background target only by naming its
+/// account (select_targets). A read that did not complete, or any row that is malformed (a key
+/// missing, or an account name that is empty, over 256 bytes or not printable), makes the whole list
+/// unavailable: a session left out would be a user a survey never reaches, so nothing starts. More
+/// on-console rows than kMaxCallSessions is too_many.
 [[nodiscard]] inline SessionListing resolve_mac_sessions(const GuiSessionsRead& read) {
     SessionListing out;
     if (read.status != BoundedStatus::Completed || !read.well_formed)
         return out;
     std::size_t on_console = 0;
     std::vector<SessionTarget> targets;
+    std::vector<SessionTarget> background;
     for (const auto& s : read.sessions) {
         if (s.user.empty() || s.user.size() > kMaxMacUserBytes ||
             yuzu::shared::session_wire::printable_text(s.user) != s.user)
             return out;
-        if (!s.on_console)
+        if (!s.on_console) {
+            if (s.login_done && s.uid != 0)
+                background.push_back({s.asid, s.user, user_key_of_uid(s.uid)});
             continue;
+        }
         ++on_console;
         if (!s.login_done || s.uid == 0)
             continue;
         targets.push_back({s.asid, s.user, user_key_of_uid(s.uid)});
     }
+    // One target per uid: a uid with a console target, or an earlier background row, is not added again.
+    const auto has_key = [](const std::vector<SessionTarget>& list, const std::string& key) {
+        return std::ranges::any_of(list, [&](const SessionTarget& t) { return t.user_key == key; });
+    };
+    std::vector<SessionTarget> kept;
+    for (auto& b : background)
+        if (!has_key(targets, b.user_key) && !has_key(kept, b.user_key))
+            kept.push_back(std::move(b));
     if (on_console > kMaxCallSessions) {
         out.state = ListingState::too_many;
         return out;
     }
     out.state = ListingState::usable;
     out.targets = std::move(targets);
+    out.background = std::move(kept);
     return out;
 }
 

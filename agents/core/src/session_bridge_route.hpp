@@ -10,13 +10,16 @@
 #include <session_bridge_wire.hpp> // printable_text, the storage-key limit
 
 #include <algorithm>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <format>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -260,8 +263,8 @@ struct RouteReply {
 struct SessionTarget {
     std::uint32_t session_id{0};
     std::string account; ///< DOMAIN\name, resolved by the daemon
-    /// The account's OS identity: a SID on Windows, `uid:<decimal>` on macOS; empty when it could not be
-    /// established.
+    /// The account's OS identity: a SID on Windows, `uid:<decimal>` on macOS and Linux; empty when it
+    /// could not be established.
     std::string user_key;
 };
 
@@ -270,10 +273,38 @@ enum class ListingState { usable, unavailable, too_many };
 struct SessionListing {
     ListingState state{ListingState::unavailable};
     std::vector<SessionTarget> targets;
+    /// Signed-in sessions that are not the ones `targets` names (macOS: a user who is not on the console).
+    /// A call reaches one only when it names that account; an unnamed call and a survey read `targets`
+    /// alone. Windows and Linux leave it empty.
+    std::vector<SessionTarget> background;
 };
 
-/// ASCII case folding only: names that differ in the case of a non-ASCII letter do not match, so a
-/// named user is then reported not reachable, never someone else.
+// ── The uid account key (macOS and Linux) ────────────────────────────────────
+
+[[nodiscard]] inline std::string user_key_of_uid(std::uint32_t uid) {
+    return std::format("uid:{}", uid);
+}
+
+/// The uid a key names: `uid:` and then decimal digits only (no sign, no leading zero, no trailing
+/// byte) that fit in 32 bits. Anything else, a stored or hostile text included, names no uid.
+[[nodiscard]] inline std::optional<std::uint32_t> uid_of_user_key(std::string_view key) {
+    constexpr std::string_view prefix = "uid:";
+    if (!key.starts_with(prefix))
+        return std::nullopt;
+    const std::string_view digits = key.substr(prefix.size());
+    if (digits.empty() || (digits.size() > 1 && digits.front() == '0') ||
+        !std::ranges::all_of(digits, [](char c) { return c >= '0' && c <= '9'; }))
+        return std::nullopt;
+    std::uint32_t uid = 0;
+    const auto [end, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), uid);
+    if (ec != std::errc{} || end != digits.data() + digits.size())
+        return std::nullopt;
+    return uid;
+}
+
+/// ASCII case folding only. Where account names are case-insensitive (Windows), a name that differs only in the
+/// case of a non-ASCII letter does not match, so that user is reported not reachable. Where they are
+/// case-sensitive (Linux), `alice` also reaches `Alice`.
 [[nodiscard]] inline bool same_account(std::string_view a, std::string_view b) {
     const auto fold = [](char c) {
         return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
@@ -281,14 +312,21 @@ struct SessionListing {
     return std::ranges::equal(a, b, {}, fold, fold);
 }
 
-/// The sessions a call reaches: every one listed, or those of `session_user` when it is not empty.
-/// The error is the refusal text when there are too many to reach.
+/// The sessions a call reaches: every one in `targets`, or, when `session_user` is not empty, those of
+/// that account in `targets` and, when `allow_background`, in `background`. A call that names nobody
+/// never reaches `background`, and neither does a call whose action is a survey. The error is the
+/// refusal text when there are too many to reach.
 [[nodiscard]] inline std::expected<std::vector<SessionTarget>, std::string>
-select_targets(const SessionListing& listing, std::string_view session_user) {
+select_targets(const SessionListing& listing, std::string_view session_user,
+               bool allow_background = false) {
     std::vector<SessionTarget> out;
     for (const auto& t : listing.targets)
         if (session_user.empty() || same_account(t.account, session_user))
             out.push_back(t);
+    if (allow_background && !session_user.empty() && listing.state == ListingState::usable)
+        for (const auto& t : listing.background)
+            if (same_account(t.account, session_user))
+                out.push_back(t);
     if (listing.state == ListingState::too_many || out.size() > kMaxCallSessions)
         return std::unexpected("too many sessions (limit 32)");
     return out;

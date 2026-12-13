@@ -96,6 +96,9 @@ TABLE = {
         "the fixed cloud instance-metadata address by design (it reads this VM's own identity)"),
     "agents/core/src/server_address_resolver.cpp": (I, [], False,
         "resolves the agent's own configured server address for quarantine containment"),
+    "agents/core/src/session_bridge_linux.cpp": (I, [], False,
+        "the session helper's dial to the daemon's own per-start unix socket under "
+        "/run/yuzu-agent-session: a fixed local path, no name resolution, never a caller-named destination"),
 }
 
 # Constructs that open or aim an outbound connection (searched in BLANKED text).

@@ -17,6 +17,11 @@ endif
 # link needs apple_objcpp_link_args or the plugin stops loading on the project's macOS floor
 # (docs/native-objcpp-conventions.md; tests/test_macos_deployment_target.py guards it).
 interaction_sources = files('src/interaction_form_win.cpp', 'src/interaction_plugin.cpp')
+# Linux: the dialogs are zenity and notify-send run in the user's session (interaction_form_linux.cpp);
+# their argv and every decision are in interaction_form_tools.hpp, and the bounded runner is agent core's.
+if host_machine.system() == 'linux'
+  interaction_sources += files('src/interaction_form_linux.cpp')
+endif
 interaction_objcpp_args = []
 interaction_link_args = []
 if host_machine.system() == 'darwin'

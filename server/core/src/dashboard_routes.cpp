@@ -471,7 +471,7 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
             "rate_limited / no_visible_agents / no_connected_agents / denied, or the "
             "chokepoint's refusal reason when the dispatch itself was refused: unclassified / "
             "ambiguous / anonymous_operator / forbidden / approval_required / kill_switched / "
-            "secret_not_configured / secret_unavailable).",
+            "secret_not_configured / secret_unavailable / secret_not_utf8).",
             "counter");
         // yuzu_echo_source_reenable_total / yuzu_echo_source_purge_total: described and every
         // {result, surface} series created at 0 by the shared Echo action rules. This one call

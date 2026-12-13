@@ -18,6 +18,7 @@
 #include "guardian_backend_fleet_tags.hpp" // yuzu.guardian_backend fleet rollup + device accessors (#2240)
 #include "guardian_health_fleet_tags.hpp" // Guardian M1 health-stream fleet telemetry table (#2298 gate 3, item 6d)
 #include "spark_file_verify_fleet_tags.hpp" // File verification count set (#7658)
+#include "spark_registry_verify_fleet_tags.hpp" // Registry verification set with a MAX row (#7658)
 #include "guardian_arm_fleet_tags.hpp" // Guardian arm-ledger fleet telemetry table (rung 9c PR-3)
 #include "guardian_baseline_fleet_tags.hpp" // Guardian baseline-persistence fleet telemetry table (#5605)
 #include "guardian_io_ceiling_fleet_tags.hpp" // Guardian io-ceiling fleet telemetry table (rung 9c PR-3)
@@ -1268,15 +1269,15 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"hardware.memory", "Installed memory modules (DIMMs) with size and type"},
         {"hardware.disks", "Physical disk drives with size and media type"},
         {"hardware.drivers", "Installed device drivers with version, date, provider, class"},
-        {"hardware.chassis", "Chassis type, serial and asset tag (read on Windows; planned on Linux and macOS this release: one unsupported status row)"},
-        {"hardware.baseboard", "Baseboard vendor, product and serial (read on Windows; planned on Linux and macOS this release: one unsupported status row)"},
-        {"hardware.swap", "Swap devices and page files with total and used size (read on Windows; planned on Linux and macOS this release: one unsupported status row)"},
-        {"hardware.machine_id", "Fixed-label HMAC-SHA256 of the OS machine identifier, a stable pseudonym that is not secret from a holder of the raw id (read on Windows; planned on Linux and macOS this release: one unsupported status row)"},
+        {"hardware.chassis", "Chassis type, serial and asset tag (read on Windows; macOS has no public source and answers one unsupported status row; planned on Linux: one unsupported status row)"},
+        {"hardware.baseboard", "Baseboard vendor, product and serial (read on Windows; macOS has no public source and answers one unsupported status row; planned on Linux: one unsupported status row)"},
+        {"hardware.swap", "Swap devices and page files with total and used size (read on Windows and macOS; the macOS total is the swap allocated at the time of the read; planned on Linux: one unsupported status row)"},
+        {"hardware.machine_id", "Fixed-label HMAC-SHA256 of the OS machine identifier, a stable pseudonym that is not secret from a holder of the raw id (read on Windows; macOS has no OS machine identifier beyond the hardware UUID and answers one unsupported status row; planned on Linux: one unsupported status row)"},
         // disk_actions
         {"disk_actions.smart", "Per-physical-drive health: model, transport, media type and, where the OS exposes it, wear indicators"},
-        {"disk_actions.volumes", "Mapping between physical drives and the logical volumes they back, with mount points"},
-        {"disk_actions.partitions", "Partitions of each physical disk with size, type and mount points (read on Windows via WMI: Win32_DiskPartition view, no Microsoft Reserved partition, drive letters only, unmeasured on dynamic disks/BitLocker/Storage Spaces; planned on Linux and macOS: one unsupported status row)"},
-        {"disk_actions.topology", "LVM, md, multipath and APFS container layers above the physical disks (planned on every OS this release; one unsupported status row)"},
+        {"disk_actions.volumes", "Mapping between physical drives and the logical volumes they back, with mount points (block-device mounts only on Linux)"},
+        {"disk_actions.partitions", "Partitions of each physical disk with size, type and mount points (read on Windows via WMI: Win32_DiskPartition view, no Microsoft Reserved partition, drive letters only, unmeasured on dynamic disks/BitLocker/Storage Spaces; read on macOS via diskutil: internal physical disks only; read on Linux from /proc/self/mountinfo and /sys/class/block, with the filesystem type as the partition type)"},
+        {"disk_actions.topology", "LVM, md, multipath and APFS container layers above the physical disks (read on macOS: APFS containers on internal physical disks; read on Linux from sysfs, constrained: LVM, md and multipath layouts are not captured on real hardware; planned on Windows: one unsupported status row)"},
         // os_info
         {"os_info.os_name", "Full OS product name"},
         {"os_info.os_version", "OS version string"},
@@ -1456,6 +1457,9 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"peripherals.usb", "List attached USB devices (vendor/product ids, class, names, serial, hub flag)"},
         {"peripherals.pci", "List PCI devices (vendor/device/class codes, driver)"},
         {"peripherals.thunderbolt", "List Thunderbolt/USB4 controllers and attached devices"},
+        // san_inventory
+        {"san_inventory.fc_hba", "Fibre Channel adapters with port and node WWN (planned on every OS; one unsupported status row)"},
+        {"san_inventory.iscsi", "iSCSI sessions with initiator name, target and portal (planned on every OS; one unsupported status row)"},
         // pkg_inventory
         {"pkg_inventory.managers",
          "List package managers present on the host with manager-level config facts "
@@ -3638,6 +3642,25 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
             keys[i] = kSparkFileVerifyRows[i].tag;
         return keys;
     }();
+    // #7658 PR 3: the Registry mechanism's path-verification set (kSparkRegistryVerifyRows plus its
+    // one MAX row): a count of agents per normalized `os` for the seven count rows and the fleet
+    // MAXIMUM of the lane gauge, one combined bucket per os built from THIS sweep only.
+    std::unordered_map<std::string, SparkCountMaxOsBucket<kNSparkRegistryVerifyRows,
+                                                          kNSparkRegistryVerifyMaxRows>>
+        srv_os;
+    // Same static-destruction-safety rationale as gj_keys above.
+    static const std::array<std::string, kNSparkRegistryVerifyRows> srv_keys = [] {
+        std::array<std::string, kNSparkRegistryVerifyRows> keys;
+        for (std::size_t i = 0; i < kNSparkRegistryVerifyRows; ++i)
+            keys[i] = kSparkRegistryVerifyRows[i].tag;
+        return keys;
+    }();
+    static const std::array<std::string, kNSparkRegistryVerifyMaxRows> srv_max_keys = [] {
+        std::array<std::string, kNSparkRegistryVerifyMaxRows> keys;
+        for (std::size_t i = 0; i < kNSparkRegistryVerifyMaxRows; ++i)
+            keys[i] = kSparkRegistryVerifyMaxRows[i].tag;
+        return keys;
+    }();
     // Same static-destruction-safety rationale as gj_keys above.
     static const std::array<std::string, kNGuardianHealthMetrics> gh_keys = [] {
         std::array<std::string, kNGuardianHealthMetrics> keys;
@@ -4144,6 +4167,18 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
             }
         }
 
+        // #7658 PR 3: the Registry verification set, a count of agents per os plus a fleet MAX.
+        // The bucket is touched for EVERY agent so `_reporting`/`_tag_rejected` publish (0
+        // included) for each os the sweep saw. Measured only if the presence row (a 0/1 witness
+        // the agent writes LAST) is valid AND all eight tags are present; a partial set or a
+        // refused value (the lane value above 16 included) is counted once in `rejected`, and a
+        // partial set is in no count and no MAX. A measured agent with a refused sibling is in
+        // `reporting` AND `rejected`; its valid count rows count, its refused MAX value is unused.
+        // A fully absent set is skipped (every released agent today). Eight in-place lookups
+        // under the existing mu_ pass: no copy, no new lock.
+        accumulate_spark_count_max_set(snap.status_tags, srv_keys, kSparkRegistryVerifyPresenceIndex,
+                                       srv_max_keys, kSparkRegistryVerifyMaxRows, srv_os[net_os]);
+
         // Guardian durable lifecycle-journal telemetry (#2298 gate 3). Unconditional -
         // unlike spark there is no posture/denominator tag to gate on: the writer is
         // sparse, so simply having a key IS the report. Reads go through get_view() so
@@ -4578,6 +4613,15 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     // ages out every series for that os disappears at the next sweep.
     publish_spark_count_set(metrics, kSparkFileVerifyRows, kSparkFileVerifyReportingGauge,
                             kSparkFileVerifyTagRejectedGauge, sfv_os);
+
+    // #7658 PR 3: the Registry verification set, published from the SAME tables the HELP is
+    // registered from, by ONE ordered call (`_reporting` cleared first and set last, the seven
+    // counts and the MAX family between). The MAX gauge exists only for an os whose `_reporting`
+    // is above 0 and that saw a valid value: never a fabricated 0. Not scrape-atomic (see the
+    // publisher's note).
+    publish_spark_count_max_set(metrics, kSparkRegistryVerifyRows, kSparkRegistryVerifyMaxRows,
+                                kSparkRegistryVerifyReportingGauge,
+                                kSparkRegistryVerifyTagRejectedGauge, srv_os);
 
     // #7658: reached only when every step above completed (a throw leaves the previous value). A
     // sweep that throws part-way leaves the families above half-published, which is why this
