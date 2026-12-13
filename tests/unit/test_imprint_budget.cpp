@@ -7,6 +7,7 @@
 
 #include "imprint_budget.hpp"
 
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,25 @@ BudgetInputs inputs_for(int64_t budget, const StorageBytes& bytes, int64_t free_
 }
 
 } // namespace
+
+TEST_CASE("imprint budget: the largest budget an operator can state derives a ceiling and a target",
+          "[imprint][budget]") {
+    // ADR-3019 D8 item 2: "any size". The top of the range must not wrap to a small ceiling.
+    constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+    const int64_t ceiling = hard_ceiling_pages(kMax, kPage);
+    CHECK(ceiling == (kMax - kWalAllowanceBytes) / kPage);
+    CHECK(ceiling > hard_ceiling_pages(kDefaultBudgetBytes, kPage));
+    CHECK(admission_target_pages(kMax, kPage) == ceiling - kMaintenanceHeadroomBytes / kPage);
+
+    // A store of the default's size is nowhere near it: active, never capped or pending.
+    BudgetInputs in;
+    in.budget_bytes = kMax;
+    in.free_disk_bytes = 100 * kGiB;
+    in.bytes.page_count = 1000;
+    in.bytes.page_size = kPage;
+    in.bytes.ok = true;
+    CHECK(indexing_state(in) == IndexingState::active);
+}
 
 TEST_CASE("imprint budget: ceiling and admission target come from the budget less the log and "
           "the headroom",

@@ -304,6 +304,25 @@ TEST_CASE("imprint plugin: a budget below the minimum is accepted and reported a
     CHECK(rows[4] == "indexing|state|disabled_budget_too_small");
 }
 
+TEST_CASE("imprint plugin: the largest budget is stored and answered, and one past it is refused",
+          "[imprint][actions]") {
+    // ADR-3019 D8 item 2: a budget "of any size". 2^63 - 1 is the top of what a whole number of
+    // bytes can be; one more is not a whole number of bytes and stores nothing.
+    Running r;
+    r.start();
+    const auto top = r.run({{"budget_bytes", "9223372036854775807"}, {"free_disk_floor_bytes", "0"}});
+    CHECK(top.rc == 0);
+    const auto rows = captured_rows(top.captured);
+    REQUIRE(rows.size() == 8);
+    CHECK(rows[2] == "setting|budget_bytes|9223372036854775807");
+    CHECK(rows[4] == "indexing|state|active");
+    CHECK(stored_settings(r.store()).budget_bytes == 9223372036854775807LL);
+
+    const auto over = r.run({{"budget_bytes", "9223372036854775808"}});
+    CHECK(over.rc == 1);
+    CHECK(stored_settings(r.store()).budget_bytes == 9223372036854775807LL);
+}
+
 TEST_CASE("imprint plugin: a malformed parameter refuses the whole request", "[imprint][actions]") {
     Running r;
     r.start();

@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <semaphore>
 #include <stdexcept>
@@ -653,6 +654,23 @@ TEST_CASE("imprint db: the page ceiling follows the budget and never drops below
     const auto tiny = s.db->apply_budget(kMiB);
     REQUIRE(tiny.has_value());
     CHECK(*tiny == s.db->storage_bytes().page_count);
+}
+
+TEST_CASE("imprint db: the largest budget an operator can state is applied, never wrapped",
+          "[imprint][db][budget]") {
+    // The budget is a 64-bit byte count; `PRAGMA max_page_count` takes SQLite's own maximum. The
+    // limit read back is above the default's and the store keeps admitting.
+    Store s{"yuzu_test_imprint_maxbudget_"};
+    const int64_t page_size = *s.db->pragma_value("page_size");
+    constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+    const auto limit = s.db->apply_budget(kMax);
+    REQUIRE(limit.has_value());
+    CHECK(*limit > hard_ceiling_pages(kDefaultBudgetBytes, page_size));
+    CHECK(*limit == *s.db->pragma_value("max_page_count"));
+    Settings settings;
+    settings.budget_bytes = kMax;
+    CHECK(s.db->indexing_state_now(settings, 100 * kGiB) == IndexingState::active);
+    CHECK(*s.db->admit(s.volume, settings, 100 * kGiB, 1) == IndexingState::active);
 }
 
 TEST_CASE("imprint db: byte accounting reads used pages plus the log, and a failed read is not zero",
