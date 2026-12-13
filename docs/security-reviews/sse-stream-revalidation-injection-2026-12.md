@@ -33,8 +33,8 @@ into that scope, and `audit_log` consults it. The change extends that scope with
 to `auth_routes.cpp`:
 
 1. a **pre-resolved session**, which `require_auth` returns instead of resolving the request, and
-2. a **stream-recheck marker**, which makes `audit_log` withhold the gate's own refusal row for every caller
-   class while it is set.
+2. a **stream-recheck marker**, which makes `audit_log` withhold every row (denied or failure, for every
+   caller class) while it is set.
 
 A new entry point, `AuthRoutes::stream_authority`, validates the credential first (always through the
 authoritative read; a cookie session through the non-touching session mode), builds the session it
@@ -59,11 +59,13 @@ branches, to avoid one controlled seam. Leaving the gate untouched means:
 The cost is ambient thread-local state read by `require_auth`. That is the risk the controls below exist
 for.
 
-## Suppressed denial rows, and who compensates
+## Suppressed rows, and who compensates
 
 Today `audit_log` withholds a probe's denial row only for an interactive cookie sign-in, because a token
 caller's denial row must never be withheld (the rule in the comment on `AuditProbeScope`). A recheck
-withholds it for **every** caller class. The reasons: after a revoke the gate's `make_audit_event` has no
+withholds **every** row `audit_log` is asked to write while the marker is set, for every caller class,
+`failure` rows such as "authorization invariant violated" included (the gate's log line and counters are
+unchanged). The reasons: after a revoke the gate's `make_audit_event` has no
 principal to name, and with a degraded store it would write one row per stream per tick.
 
 The compensating evidence is the close row. A server-initiated close for `credential_revoked`,
@@ -90,9 +92,10 @@ ignored. The scope is RAII and restores the previous scope on every exit includi
 
 | Control | What it catches |
 |---|---|
-| Unit test: after `stream_authority` returns, `require_auth` on the same thread resolves its request again; a nested probe restores the outer scope | the scope leaking into the next request on a reused worker thread |
+| Unit test: after `stream_authority` returns, `require_auth` on the same thread resolves its request again | the scope leaking into the next request on a reused worker thread. Restoring an ENCLOSING scope has no test: the type is file-local, and it rests on the destructor |
 | Lexical tripwire: `require_auth` reads the injected session only under the marker, and the marker is set in exactly one function | a second setter, or an injected session read without the marker |
-| Unit tests per surface and per trigger (revoked token, ended session, grant removed, retag, RBAC toggled, elevation lapsed, scope grown) | a gate branch that stops closing the stream |
+| Unit tests on the real gate for `/api/v1/events` and `/sse/executions/{id}` (revoked token, ended session, grant removed, retag, RBAC toggled, elevation lapsed, scope grown) | a gate branch that stops closing the stream |
+| `GET /events`: close cases against a scripted recheck, and one token-revoke case on the production recheck. It has no elevation-lapse, grant-removal or retag case of its own | the legacy route not acting on a verdict, or not being wired to the gate |
 | Unit test: N rechecks of a cookie stream do not move `last_activity_at` or call `touch_activity`; control: a normal request does | a regression that makes a recheck count as activity |
 | Unit test: the close row names the attach-time principal after the credential is gone, and a failing audit sink still closes and counts | the compensating evidence being lost |
 | Unit test: an unwired recheck seam answers `503` at attach on all three routes | a stream with no recheck |
