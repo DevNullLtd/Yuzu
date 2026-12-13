@@ -591,31 +591,47 @@ TEST_CASE("fs_walk_win: content_read_failure is busy for a lock violation and io
     CHECK(content_read_failure(0) == S::io);
 }
 
-TEST_CASE("fs_walk_win: list_page_from_batches selects a sorted page above a floor from records across batches",
+namespace {
+/// The page a pass over `source` serves above `floor`: the pass fills a PageSet that covers the floor, which is sealed
+/// and asked for `cap` entries. `end` receives how the pass ended.
+[[nodiscard]] ListResult page_over(const DirBatchSource& source, const ListFloor& floor, std::size_t cap,
+                                   PassEnd* end = nullptr) {
+    PageSet set(floor, kPageSetBytes);
+    const PassEnd ended = fill_page_set(source, set, {}, [](DirEntry&) {});
+    if (end != nullptr)
+        *end = ended;
+    if (ended != PassEnd::done)
+        return {};
+    set.seal();
+    return set.page(floor, cap);
+}
+} // namespace
+
+TEST_CASE("fs_walk_win: a pass over records across batches serves a sorted page above a floor",
           "[fs_walk][fs_win]") {
     const auto source = [] {
         return serve({batch({Rec{u"b"}, Rec{u"d"}, dot(u".")}), batch({Rec{u"a"}, Rec{u"c"}, Rec{u"e"}, dot(u"..")})});
     };
     const auto names = [](const ListResult& r) { return names_of(r); };
 
-    const ListResult capped = list_page_from_batches(source(), {}, 3);
+    const ListResult capped = page_over(source(), {}, 3);
     CHECK_FALSE(capped.error);
     CHECK(names(capped) == std::vector<std::string>{"a", "b", "c"});
     CHECK(capped.truncated);
-    CHECK(capped.dev == 0); // the identity is the shell's to fill
+    CHECK(capped.dev == 0); // the identity is the leg's to fill
     CHECK(capped.file_id == 0);
 
-    const ListResult all = list_page_from_batches(source(), {}, 5);
+    const ListResult all = page_over(source(), {}, 5);
     CHECK(names(all) == std::vector<std::string>{"a", "b", "c", "d", "e"});
     CHECK_FALSE(all.truncated); // exactly full is not a cut
 
-    CHECK(names(list_page_from_batches(source(), {"b", false}, 9)) == std::vector<std::string>{"c", "d", "e"});
-    CHECK(names(list_page_from_batches(source(), {"b", true}, 9)) == std::vector<std::string>{"b", "c", "d", "e"});
-    const ListResult cut = list_page_from_batches(source(), {"b", true}, 2);
+    CHECK(names(page_over(source(), {"b", false}, 9)) == std::vector<std::string>{"c", "d", "e"});
+    CHECK(names(page_over(source(), {"b", true}, 9)) == std::vector<std::string>{"b", "c", "d", "e"});
+    const ListResult cut = page_over(source(), {"b", true}, 2);
     CHECK(names(cut) == std::vector<std::string>{"b", "c"});
     CHECK(cut.truncated);
     // Unpaired-surrogate names are listed as WTF-8, as list() lists them.
-    CHECK(names(list_page_from_batches(serve({batch({Rec{std::u16string{u'x', char16_t{0xD800}}}})}), {}, 4)) ==
+    CHECK(names(page_over(serve({batch({Rec{std::u16string{u'x', char16_t{0xD800}}}})}), {}, 4)) ==
           std::vector<std::string>{wtf8_from_utf16(std::u16string{u'x', char16_t{0xD800}})});
 }
 
@@ -746,41 +762,42 @@ TEST_CASE("fs_walk_win: a name a page cannot take is not built into an entry; a 
                            [](std::string_view) { return false; }) == BatchResult::malformed);
 }
 
-TEST_CASE("fs_walk_win: list_page_from_batches asks the stop hook before every batch and a true answer is an "
-          "interrupted page",
+TEST_CASE("fs_walk_win: a pass asks the stop hook before every batch and a true answer abandons it",
           "[fs_walk][fs_win][interrupted]") {
     const auto source = [] { return serve({batch({Rec{u"a"}}), batch({Rec{u"b"}}), batch({Rec{u"c"}})}); };
+    const auto fill = [&source](const std::function<bool()>& stop, PageSet& set) {
+        return fill_page_set(source(), set, stop, [](DirEntry&) {});
+    };
     int asked = 0;
-    // Positive control: a hook that never fires leaves the page whole; it is asked before each of three batches and
+    // Positive control: a hook that never fires leaves the pass whole; it is asked before each of three batches and
     // before the end-of-directory answer.
-    const ListResult whole = list_page_from_batches(source(), {}, 9, [&asked] {
-        ++asked;
-        return false;
-    });
-    CHECK(whole.cause == ListError::none);
-    CHECK(names_of(whole) == std::vector<std::string>{"a", "b", "c"});
+    PageSet whole(ListFloor{}, kPageSetBytes);
+    CHECK(fill([&asked] {
+              ++asked;
+              return false;
+          },
+              whole) == PassEnd::done);
+    whole.seal();
+    CHECK(names_of(whole.page({}, 9)) == std::vector<std::string>{"a", "b", "c"});
     CHECK(asked == 4);
 
-    // Firing on the third ask abandons the page after two batches: no entries, no truncation, an error whose cause
-    // is `interrupted`.
+    // Firing on the third ask abandons the pass after two batches.
     asked = 0;
-    const ListResult cut = list_page_from_batches(source(), {}, 9, [&asked] { return ++asked == 3; });
-    CHECK(cut.cause == ListError::interrupted);
-    CHECK(cut.error);
-    CHECK_FALSE(cut.truncated);
-    CHECK(cut.entries.empty());
+    PageSet cut(ListFloor{}, kPageSetBytes);
+    CHECK(fill([&asked] { return ++asked == 3; }, cut) == PassEnd::interrupted);
     CHECK(asked == 3);
-    CHECK(list_page_from_batches(source(), {}, 9, {}).entries.size() == 3); // an empty hook is never asked
-    CHECK(list_page_from_batches(source(), {}, 9, {}).cause == ListError::none); // so its page is never interrupted
+    PageSet unasked(ListFloor{}, kPageSetBytes);
+    CHECK(fill({}, unasked) == PassEnd::done); // an empty hook is never asked, so its pass is never interrupted
 }
 
-TEST_CASE("fs_walk_win: a malformed batch or a failed source is a page error with no entries", "[fs_walk][fs_win]") {
-    ListResult bad = list_page_from_batches(serve({batch({Rec{u"a"}}), std::string(10, 'x')}), {}, 8);
-    CHECK(bad.error);
-    CHECK(bad.entries.empty());
-    bad = list_page_from_batches(serve({batch({Rec{u"a"}}), batch({Rec{u"b"}})}, 1), {}, 8);
-    CHECK(bad.error);
-    CHECK(bad.entries.empty());
+TEST_CASE("fs_walk_win: a malformed batch or a failed source is a failed pass, never a short page",
+          "[fs_walk][fs_win]") {
+    PassEnd end = PassEnd::done;
+    CHECK(page_over(serve({batch({Rec{u"a"}}), std::string(10, 'x')}), {}, 8, &end).entries.empty());
+    CHECK(end == PassEnd::failed);
+    end = PassEnd::done;
+    CHECK(page_over(serve({batch({Rec{u"a"}}), batch({Rec{u"b"}})}, 1), {}, 8, &end).entries.empty());
+    CHECK(end == PassEnd::failed);
 }
 
 TEST_CASE("fs_walk_win: the no-reparse opener's drive letter is an ASCII letter", "[fs_walk][fs_win]") {
