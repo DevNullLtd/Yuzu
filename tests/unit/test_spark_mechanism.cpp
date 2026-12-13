@@ -38265,7 +38265,7 @@ struct HeldGateOpener {
 // opening anything -> the probe, install and open counts move.
 TEST_CASE("Registry held check (real mechanism): a sibling change is answered on the held handles "
           "with no open and no new chain, and the fired node signals again (#9604)",
-          "[spark][windows][5719][9604]") {
+          "[spark][mechanism][windows][5719][9604]") {
     ChainRig rig("held_same");
     REQUIRE(rig.ok);
     auto st = std::make_shared<ChainHookState>();
@@ -38320,7 +38320,7 @@ TEST_CASE("Registry held check (real mechanism): a sibling change is answered on
 // the periodic stamp taken with it -> the held check launches while verify_launched stands still.
 TEST_CASE("Registry held check (real mechanism): a periodic check due with an event check runs "
           "first, by path, and the debt stays owed (#9604)",
-          "[spark][windows][5719][9604]") {
+          "[spark][mechanism][windows][5719][9604]") {
     ChainRig rig("held_due");
     REQUIRE(rig.ok);
     auto st = std::make_shared<ChainHookState>();
@@ -38367,7 +38367,7 @@ TEST_CASE("Registry held check (real mechanism): a periodic check due with an ev
 // unverifiable_streak -> no fault; resetting undecided_warned -> a second warn.
 TEST_CASE("Registry held check (real mechanism): a held Same between two undecided periodic checks "
           "does not reset the strike streak (#9604)",
-          "[spark][windows][5719][9604]") {
+          "[spark][mechanism][windows][5719][9604]") {
     ChainRig rig("held_strike");
     REQUIRE(rig.ok);
     auto st = std::make_shared<ChainHookState>();
@@ -38405,7 +38405,7 @@ TEST_CASE("Registry held check (real mechanism): a held Same between two undecid
 // no fall-through and no by-path check.
 TEST_CASE("Registry held check (real mechanism): a check that finds no fired node falls through to "
           "the by-path check and is counted (#9604)",
-          "[spark][windows][5719][9604]") {
+          "[spark][mechanism][windows][5719][9604]") {
     ChainRig rig("held_nofired");
     REQUIRE(rig.ok);
     auto st = std::make_shared<ChainHookState>();
@@ -38440,7 +38440,7 @@ TEST_CASE("Registry held check (real mechanism): a check that finds no fired nod
 // no fault.
 TEST_CASE("Registry held check (real mechanism): a renamed ancestor falls through to the by-path "
           "check, which faults the watch as moved (#9604)",
-          "[spark][windows][5719][9604]") {
+          "[spark][mechanism][windows][5719][9604]") {
     ChainRig rig("held_moved");
     REQUIRE(rig.ok);
     const RegRenameKeyFn rename_key = resolve_reg_rename_key();
@@ -38474,7 +38474,7 @@ TEST_CASE("Registry held check (real mechanism): a renamed ancestor falls throug
 // Same -> no fall-through.
 TEST_CASE("Registry held check (real mechanism): an unreadable held name or a refused "
           "re-registration falls through to the by-path check (#9604)",
-          "[spark][windows][5719][9604]") {
+          "[spark][mechanism][windows][5719][9604]") {
     const int leg = GENERATE(0, 1, 2);
     INFO("leg " << leg << " (0 unreadable, 1 deleted answer, 2 refused registration)");
     ChainRig rig("held_fall");
@@ -38519,7 +38519,7 @@ TEST_CASE("Registry held check (real mechanism): an unreadable held name or a re
 // stays unarmed and the second write fires nothing.
 TEST_CASE("Registry held check (real mechanism): a change to the target during a held check "
           "re-arms the watch (#9604)",
-          "[spark][windows][5719][9604]") {
+          "[spark][mechanism][windows][5719][9604]") {
     ChainRig rig("held_fire");
     REQUIRE(rig.ok);
     auto st = std::make_shared<ChainHookState>();
@@ -38556,7 +38556,7 @@ TEST_CASE("Registry held check (real mechanism): a change to the target during a
 // never released shows.
 TEST_CASE("Registry held check (real mechanism): a watch retired or stopped during a held check "
           "releases its handle sets (#9604)",
-          "[spark][windows][5719][9604]") {
+          "[spark][mechanism][windows][5719][9604]") {
     ChainRig rig("held_retire");
     REQUIRE(rig.ok);
     int sibling = 0;
