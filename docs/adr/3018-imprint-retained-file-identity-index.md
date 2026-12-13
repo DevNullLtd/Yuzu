@@ -20,7 +20,7 @@ related: ["3007-os-activated-read-helpers", "3010-on-demand-certificate-discover
 context-refs: ["agents/plugins/file_search/README.md", "agents/plugins/echo/README.md", "docs/agent-privilege-model.md"]
 ---
 
-# ADR-3012: Imprint — a retained file identity index on every device
+# ADR-3018: Imprint — a retained file identity index on every device
 
 ## Context
 
