@@ -18,6 +18,7 @@
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
 #include "win_bounded_run.hpp" // agents/core/src
+#include "win_junction_test_support.hpp" // empty off Windows
 
 #include <fs_walk_win.hpp>
 #include <sha256.hpp>
@@ -994,6 +995,35 @@ TEST_CASE("a directory handle and a file with the offline attribute are refused"
                                       FILE_ATTRIBUTE_NORMAL, nullptr)};
     REQUIRE(file.ok());
     check_ended(hash_of(file.h), HandleHashOutcome::placeholder);
+}
+
+TEST_CASE("a junction opened as the reparse point itself is not_regular: the directory bit is judged first",
+          "[win_file_hash][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_hash_"};
+    std::filesystem::create_directories(dir.path / "target");
+    REQUIRE(yuzu::test::create_junction(dir.path / "junc", dir.path / "target"));
+    const TestHandle junction{CreateFileW((dir.path / "junc").c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, kAllShares,
+                                          nullptr, OPEN_EXISTING,
+                                          FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
+    REQUIRE(junction.ok());
+    check_ended(hash_of(junction.h), HandleHashOutcome::not_regular);
+}
+
+TEST_CASE("a file symbolic link opened as the reparse point itself is link",
+          "[win_file_hash][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_hash_"};
+    const auto target = make_file(dir, "abc.bin", "abc");
+    std::error_code ec;
+    std::filesystem::create_symlink(target, dir.path / "abc_link.bin", ec); // may need a privilege
+    if (ec) {
+        WARN("symbolic-link case skipped: the account cannot create a symbolic link");
+        return;
+    }
+    const TestHandle symlink_handle{CreateFileW((dir.path / "abc_link.bin").c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                                kAllShares, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT,
+                                                nullptr)};
+    REQUIRE(symlink_handle.ok());
+    check_ended(hash_of(symlink_handle.h), HandleHashOutcome::link);
 }
 
 TEST_CASE("a file another handle holds against readers answers sharing_violation with its code",
