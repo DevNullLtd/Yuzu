@@ -7,7 +7,8 @@
 /// WHAT IT DECIDES. Only how the connection's socket is released: a normal close (FIN) or an
 /// abortive one (`SO_LINGER {1, 0}`: the kernel discards the send queue and sends RST). It never
 /// reads or changes the call's outcome: its inputs are two booleans and two times, its outputs are
-/// its own `CleanDecision` and `ReleaseRecord`, and this header includes no outcome or library type.
+/// its own `CleanDecision` and `ReleaseRecord`, and this header includes no outcome or library
+/// type.
 ///
 /// RULES (spike-plan §0 J.S).
 ///  - J.1 / J.4 RAII. The guard starts not-CLEAN. The release happens in the destructor (or in
@@ -199,9 +200,9 @@ enum class LibFdState : std::uint8_t {
 }
 
 struct UnackedReading {
-    long value = -1;        ///< unacked payload bytes; -1 when not settled
-    int state = -1;         ///< tcpi_state of the settled reading
-    long outq = -1;         ///< raw SIOCOUTQ of the settled reading
+    long value = -1; ///< unacked payload bytes; -1 when not settled
+    int state = -1;  ///< tcpi_state of the settled reading
+    long outq = -1;  ///< raw SIOCOUTQ of the settled reading
     bool settled = false;
     bool no_socket = false; ///< not a TCP socket (nothing adopted)
     int tries = 0;
@@ -261,8 +262,8 @@ inline void refuse_connect(int library_socket) noexcept {
 } // namespace close_guard_detail
 
 /// J.3 reading, settled with a bounded retry.
-[[nodiscard]] inline UnackedReading read_unacked_payload(int fd,
-                                                         int max_tries = kUnackedSettleTries) noexcept {
+[[nodiscard]] inline UnackedReading
+read_unacked_payload(int fd, int max_tries = kUnackedSettleTries) noexcept {
     UnackedReading u;
     for (int t = 1; t <= max_tries; ++t) {
         u.tries = t;
@@ -333,16 +334,16 @@ struct CleanDecision {
 
 /// What a release did, for logs. Written by the guard; never read back by it.
 struct ReleaseRecord {
-    CleanDecision decision{};     ///< copy of the latched decision
-    bool reserved = false;        ///< the descriptor was reserved at construction
+    CleanDecision decision{}; ///< copy of the latched decision
+    bool reserved = false;    ///< the descriptor was reserved at construction
     bool adopted = false;
-    bool adopt_failed = false;    ///< an adopt failed closed (the connect was refused)
-    int replaced_abortive = 0;    ///< earlier attempts' dups released with RST (J.1)
+    bool adopt_failed = false; ///< an adopt failed closed (the connect was refused)
+    int replaced_abortive = 0; ///< earlier attempts' dups released with RST (J.1)
     bool released = false;
     bool abortive = false;
     bool library_close_called = false; ///< release(close_library) ran the callback first
     LibFdState lib_fd = LibFdState::NotAdopted;
-    UnackedReading at_release{};  ///< J.7: recorded only
+    UnackedReading at_release{}; ///< J.7: recorded only
     long drained = 0;
     std::chrono::microseconds drain_time{0};
     DrainEnd drain_end = DrainEnd::None;
@@ -433,7 +434,8 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         d.wait = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0);
-        d.at_mark = read_unacked_payload(fd_); // settle (J.3 retry), then judge every condition once
+        // Settle (J.3 retry), then judge every condition once.
+        d.at_mark = read_unacked_payload(fd_);
         d.recvq_at_mark = d.at_mark.no_socket ? 0 : recv_queue_bytes(fd_);
         const bool unacked_ok = d.at_mark.settled && d.at_mark.value == 0;
         const bool recvq_ok = d.recvq_at_mark >= 0 && d.recvq_at_mark <= kRecvDrainCap;
@@ -544,7 +546,8 @@ private:
         record_.drain_end = end;
         if (end == DrainEnd::RstObserved)
             record_.annotation = ReleaseAnnotation::RstAfterClean; // the decision stays CLEAN
-        record_.drain_time = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0);
+        record_.drain_time =
+            std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0);
     }
 
     ReleaseRecord& record_;

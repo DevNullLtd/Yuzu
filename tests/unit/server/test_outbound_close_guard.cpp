@@ -33,6 +33,7 @@
 #include <arpa/inet.h>
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 
 using namespace yuzu::server::outbound;
 using namespace std::chrono_literals;
@@ -170,8 +171,7 @@ long fill_durable(int c, int sndbuf = 4096) {
     char blk[1024];
     std::memset(blk, 'z', sizeof blk);
     for (int round = 0; round < 3; ++round) {
-        while (::send(c, blk, sizeof blk, MSG_NOSIGNAL) > 0) {
-        }
+        while (::send(c, blk, sizeof blk, MSG_NOSIGNAL) > 0) {}
         std::this_thread::sleep_for(100ms);
     }
     ::fcntl(c, F_SETFL, fl);
@@ -208,25 +208,55 @@ private:
     std::thread th_;
 };
 
-/// Lowers RLIMIT_NOFILE so the next open() fails with EMFILE; restored on destruction.
-class NoFreeDescriptors {
-public:
-    NoFreeDescriptors() {
-        REQUIRE(::getrlimit(RLIMIT_NOFILE, &saved_) == 0);
-        const int probe = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
-        REQUIRE(probe >= 0);
-        ::close(probe); // `probe` is the lowest free number: a limit of it leaves none free
-        rlimit lim = saved_;
-        lim.rlim_cur = static_cast<rlim_t>(probe);
-        REQUIRE(::setrlimit(RLIMIT_NOFILE, &lim) == 0);
-    }
-    NoFreeDescriptors(const NoFreeDescriptors&) = delete;
-    NoFreeDescriptors& operator=(const NoFreeDescriptors&) = delete;
-    ~NoFreeDescriptors() { ::setrlimit(RLIMIT_NOFILE, &saved_); }
-
-private:
-    rlimit saved_{};
+/// Child exit codes of the no-descriptor case (0 = every check held).
+enum NoReserveExit : int {
+    kNoReserveOk = 0,
+    kNoReserveRlimit = 10,    ///< getrlimit / setrlimit failed
+    kNoReserveProbe = 11,     ///< could not find the lowest free number
+    kNoReserveReserved = 12,  ///< reserved() true with no descriptor free
+    kNoReserveRecord = 13,    ///< ReleaseRecord::reserved true
+    kNoReserveAdoptOk = 14,   ///< adopt returned true
+    kNoReserveNotFailed = 15, ///< ReleaseRecord::adopt_failed false
+    kNoReserveConnected = 16, ///< the refused socket still connected
+    kNoReserveReason = 17,    ///< mark_clean did not give ABORT_ADOPT_FAILED
 };
+
+/// The child of the no-descriptor case. Lowers RLIMIT_NOFILE so the guard's reservation fails
+/// with EMFILE, restores it (so the refusal can make its AF_UNIX socket), then checks adopt.
+/// Only syscalls and the guard (no allocation, no Catch2) run here, since the parent may have
+/// other threads; it ends with _exit.
+[[noreturn]] void no_reserve_child(int sock, int port) {
+    rlimit saved{};
+    if (::getrlimit(RLIMIT_NOFILE, &saved) != 0)
+        ::_exit(kNoReserveRlimit);
+    const int probe = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (probe < 0)
+        ::_exit(kNoReserveProbe);
+    ::close(probe); // `probe` is the lowest free number: a limit of it leaves none free
+    rlimit lim = saved;
+    lim.rlim_cur = static_cast<rlim_t>(probe);
+    if (::setrlimit(RLIMIT_NOFILE, &lim) != 0)
+        ::_exit(kNoReserveRlimit);
+    ReleaseRecord r;
+    CloseGuard g(r);
+    if (::setrlimit(RLIMIT_NOFILE, &saved) != 0)
+        ::_exit(kNoReserveRlimit);
+    if (g.reserved())
+        ::_exit(kNoReserveReserved);
+    if (r.reserved)
+        ::_exit(kNoReserveRecord);
+    if (g.adopt(sock)) // must fail closed
+        ::_exit(kNoReserveAdoptOk);
+    if (!r.adopt_failed)
+        ::_exit(kNoReserveNotFailed);
+    const sockaddr_in a = loopback(port);
+    if (::connect(sock, reinterpret_cast<const sockaddr*>(&a), sizeof a) == 0)
+        ::_exit(kNoReserveConnected);
+    const CleanDecision d = g.mark_clean(DrainParams{true, true, kDrainFloor, far_end()});
+    if (d.reason != CleanReason::AbortAdoptFailed)
+        ::_exit(kNoReserveReason);
+    ::_exit(kNoReserveOk);
+}
 
 std::string header_code_without_comments() {
     std::ifstream in(std::string(YUZU_SERVER_SRC_DIR) + "/outbound_close_guard.hpp");
@@ -251,8 +281,8 @@ TEST_CASE("close guard J.3: fin_outstanding is 1 only in FIN_WAIT1, CLOSING and 
         int st;
         int want;
     };
-    const Row rows[] = {{TCP_ESTABLISHED, 0}, {TCP_SYN_SENT, 0}, {TCP_SYN_RECV, 0},
-                        {TCP_FIN_WAIT1, 1},   {TCP_FIN_WAIT2, 0}, {TCP_TIME_WAIT, 0},
+    const Row rows[] = {{TCP_ESTABLISHED, 0}, {TCP_SYN_SENT, 0},   {TCP_SYN_RECV, 0},
+                        {TCP_FIN_WAIT1, 1},   {TCP_FIN_WAIT2, 0},  {TCP_TIME_WAIT, 0},
                         {TCP_CLOSE, 0},       {TCP_CLOSE_WAIT, 0}, {TCP_LAST_ACK, 1},
                         {TCP_LISTEN, 0},      {TCP_CLOSING, 1}};
     for (const auto& r : rows) {
@@ -282,8 +312,7 @@ TEST_CASE("close guard J.3: in FIN_WAIT1 only the FIN is subtracted", "[outbound
     ::fcntl(p.c, F_SETFL, fl | O_NONBLOCK);
     char blk[4096];
     std::memset(blk, 'x', sizeof blk);
-    while (::send(p.c, blk, sizeof blk, MSG_NOSIGNAL) > 0) {
-    }
+    while (::send(p.c, blk, sizeof blk, MSG_NOSIGNAL) > 0) {}
     ::fcntl(p.c, F_SETFL, fl);
     std::this_thread::sleep_for(5ms);
     const long before = outq(p.c);
@@ -297,7 +326,8 @@ TEST_CASE("close guard J.3: in FIN_WAIT1 only the FIN is subtracted", "[outbound
     CHECK(u.value == before);
 }
 
-TEST_CASE("close guard J.3: FIN acknowledged and nothing queued reads 0", "[outbound_close_guard]") {
+TEST_CASE("close guard J.3: FIN acknowledged and nothing queued reads 0",
+          "[outbound_close_guard]") {
     Conn p;
     ::shutdown(p.c, SHUT_WR);
     std::this_thread::sleep_for(5ms);
@@ -343,8 +373,7 @@ TEST_CASE("close guard B1: an exception unwinding through an unmarked guard rele
         REQUIRE(g.adopt(p.c));
         p.close_client(); // the library closes its own fd
         throw std::runtime_error("send threw");
-    } catch (const std::runtime_error&) {
-    }
+    } catch (const std::runtime_error&) {}
     const std::string e = peer_end(p.s, 200ms);
     CHECK(e == "RST");
     CHECK(r.released);
@@ -648,8 +677,8 @@ TEST_CASE("close guard: D_drain is floored and capped, then bounded by the hard 
     const auto t = Clock::now();
     CHECK(bounded_drain(300ms, t, t + 10s) == 300ms);
     CHECK(bounded_drain(1000ms, t, t + 501ms) == 451ms);
-    CHECK(bounded_drain(300ms, t, t + 20ms) == 0ms);  // inside the margin: no budget
-    CHECK(bounded_drain(300ms, t, t - 1s) == 0ms);    // already past: never negative
+    CHECK(bounded_drain(300ms, t, t + 20ms) == 0ms); // inside the margin: no budget
+    CHECK(bounded_drain(300ms, t, t - 1s) == 0ms);   // already past: never negative
     CHECK(bounded_drain(0ms, t, t + 10s) == kDrainFloor);
 
     // A 0 ms request against an unacked peer still waits the floor.
@@ -875,29 +904,33 @@ TEST_CASE("close guard R-a: the descriptor is reserved at construction", "[outbo
 TEST_CASE("close guard R-a: no descriptor to reserve: reserved() is false and adopt refuses the "
           "connect",
           "[outbound_close_guard]") {
+    // Run in a forked child: lowering RLIMIT_NOFILE in the shared test process could make another
+    // thread's open() fail with EMFILE.
     ignore_sigpipe();
     int port = 0;
     const int l = make_listener(0, port);
     const int sock = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0); // made before the limit
     REQUIRE(sock >= 0);
-    ReleaseRecord r;
-    std::optional<CloseGuard> g;
-    {
-        NoFreeDescriptors limit;
-        g.emplace(r);
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0)
+        no_reserve_child(sock, port);
+    int status = 0;
+    pid_t got = 0;
+    const auto dl = Clock::now() + 10s;
+    while ((got = ::waitpid(pid, &status, WNOHANG)) == 0 && Clock::now() < dl)
+        std::this_thread::sleep_for(5ms);
+    if (got == 0) {
+        ::kill(pid, SIGKILL);
+        ::waitpid(pid, &status, 0);
     }
-    CHECK_FALSE(g->reserved());
-    CHECK_FALSE(r.reserved);
-    CHECK_FALSE(g->adopt(sock)); // fails closed
-    CHECK(r.adopt_failed);
-    const sockaddr_in a = loopback(port);
-    CHECK(::connect(sock, reinterpret_cast<const sockaddr*>(&a), sizeof a) != 0);
-    const CleanDecision d = g->mark_clean(ok_params(kDrainFloor));
-    CHECK(d.reason == CleanReason::AbortAdoptFailed);
-    CHECK(clean_reason_name(d.reason) == "ABORT_ADOPT_FAILED");
-    g.reset();
     ::close(sock);
     ::close(l);
+    REQUIRE(got == pid); // the child ended within 10 s
+    INFO("child status " << status);
+    REQUIRE(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == kNoReserveOk);
+    CHECK(clean_reason_name(CleanReason::AbortAdoptFailed) == "ABORT_ADOPT_FAILED");
 }
 
 TEST_CASE("close guard R-a: adopting a second socket releases the earlier attempt's dup with RST",
@@ -963,8 +996,8 @@ TEST_CASE("close guard B5: the API carries only the guard's own values", "[outbo
 
 TEST_CASE("close guard B5: the header names no outcome or library type", "[outbound_close_guard]") {
     const std::string code = header_code_without_comments();
-    for (const char* banned : {"outbound_send_outcome", "outbound_transport", "httplib", "SendFacts",
-                               "SendResult", "SendOutcome", "OutcomeReason"}) {
+    for (const char* banned : {"outbound_send_outcome", "outbound_transport", "httplib",
+                               "SendFacts", "SendResult", "SendOutcome", "OutcomeReason"}) {
         INFO("banned token: " << banned);
         CHECK(code.find(banned) == std::string::npos);
     }
