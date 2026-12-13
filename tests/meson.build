@@ -2186,6 +2186,8 @@ if build_server
       'unit/server/test_analytics_sink_destination.cpp', # #8277: ClickHouse sink destination guard (parse table, vetted refusal, pin, over-cap, redirect, log hygiene)
       'unit/server/test_directory_sync_tenant.cpp', # #8277: Entra tenant id shape check (pure)
       'unit/server/test_outbound_destination_guard.cpp', # (#4816): pure webhook/offload destination-address guard (refused tier, resolve-once pin)
+      'unit/server/test_outbound_encoders.cpp', # outbound REST engine (PR 1.1a): position-specific encoders + path canonicalisation (pure, no PG)
+      'unit/server/test_outbound_strict_json.cpp', # outbound REST engine (PR 1.1a): strict JSON parser cases (pure, no PG)
       'unit/server/test_oidc_egress_policy.cpp', # #5692: pure address-class policy for OIDC fetches
       'unit/server/test_oidc_egress.cpp', # #5692: the policy applied to real fetches (pin, refusal, cross-host)
       'unit/server/test_bounded_resolver.cpp', # bounded resolver + resolver error classifier
@@ -5322,6 +5324,17 @@ test('agent outbound destination guard wiring lexical gate (#8277)',
   args: [files('test_outbound_destination_wiring_lexical.py')],
   suite: 'agent',
   timeout: 120,
+)
+
+# Outbound REST engine (PR 1.1a): the request-seam gate. 1.1 leaf files (encoders, strict JSON)
+# include no transport, store, secret or logging header, and no outbound_* file or test names a
+# vendor; the routed-concerns row for the engine exists and cites its contract doc. Lexical; carries
+# its own mutation self-tests.
+test('outbound REST engine seam lexical gate (PR 1.1a)',
+  _python3_test,
+  args: [files('test_outbound_seam_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
 )
 
 # ADR-3008: plugin code makes no direct call to the Windows APIs agent-core bounds, never includes
