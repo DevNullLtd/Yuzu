@@ -26,8 +26,9 @@ only ever read: their SHA-256 is checked before and after the run, and the scrip
   * Compilers run with LC_ALL=C and no colour; "|" in a table cell is escaped; the report records the
     git commit.
 
-Not a meson test: it builds about twenty-six binaries (baseline, mutants, tests-alone rebuilds), so it is run by hand, one C++ build at a time,
-at nice 19:
+Not a meson test: it builds about twenty-eight binaries (the baseline, one per mutant, and a
+tests-alone rebuild for each mutant the header's static_asserts refuse), so it is run by hand, one
+C++ build at a time, at nice 19:
   nice -n 19 python3 <this file> --vcpkg DIR --report FILE
 
 usage: outbound_send_classify_mutants.py [--vcpkg DIR] [--cxx CXX] [--only SUBSTR] [--keep]
@@ -201,17 +202,32 @@ def header_static_assert_only(stderr):
                re.search(r"static[ _]assert", m["msg"]) for m in errs)
 
 
+def kill_group(p):
+    """SIGKILL the child's process group; the group may already be gone."""
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 def run_child(cmd, timeout):
     """Run cmd in its own process group; on timeout kill the whole group. None means timed out."""
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                          encoding="utf-8", errors="replace", env=CHILD_ENV,
                          start_new_session=True)
     try:
-        out, err = p.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        os.killpg(p.pid, signal.SIGKILL)
-        p.communicate()
-        return None
+        try:
+            out, err = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_group(p)
+            p.communicate()
+            return None
+    except BaseException:
+        # Ctrl-C or any other abort: the child sits in its own session, so the terminal's SIGINT
+        # does not reach it. Kill the group and reap it before the exception goes on.
+        kill_group(p)
+        p.wait()
+        raise
     return p.returncode, out, err
 
 
