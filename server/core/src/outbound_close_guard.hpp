@@ -7,17 +7,22 @@
 ///
 /// WHAT IT DECIDES. Only how the connection's socket is released: a normal close (FIN) or an
 /// abortive one (`SO_LINGER {1, 0}`: the kernel discards the send queue and sends RST). It never
-/// reads or changes the call's outcome: its inputs are two booleans and two times, its outputs are
-/// its own `CleanDecision` and `ReleaseRecord`, and this header includes no outcome or library
-/// type.
+/// reads or changes the call's outcome: its inputs are three booleans (`send_ok`,
+/// `response_complete`, `body_handed`) and two times, its outputs are its own `CleanDecision` and
+/// `ReleaseRecord`, and this header includes no outcome or library type.
 ///
 /// RULES (spike-plan §0 J.S).
 ///  - J.1 / J.4 RAII. The guard starts not-CLEAN. The release happens in the destructor (or in
-///    `release`) and is abortive on every path that did not call `mark_clean` with a CLEAN result,
-///    exceptions and early returns included.
+///    `release`). If a socket was adopted, the release is abortive on every path that did not call
+///    `mark_clean` with a CLEAN result, exceptions and early returns included. If none was
+///    adopted there is nothing to abort: the record shows `abortive == false`. The decision is
+///    never CLEAN either way.
 ///  - J.2 / J.2-A1. `mark_clean` is the success path's only call. It refuses at once when `send()`
 ///    did not return true, the response is not complete (A-G6) or the whole body was not handed to
-///    the library. Otherwise it WAITS for
+///    the library; the reason is the first check that fails: `AbortSendFailed`,
+///    `AbortResponseIncomplete`, `AbortBodyNotHanded`, then `AbortAdoptFailed` (a failed or refused
+///    adopt), and `AbortNotAdopted` only when no socket was adopted and those checks pass. If
+///    `mark_clean` never ran the reason is `NotMarked`. Otherwise it WAITS for
 ///    the FIN-aware unacknowledged payload (J.3) to reach 0, on one deadline that the J.6 drain
 ///    then shares; settles; and judges every condition ONCE, the receive queue (SIOCINQ, at most
 ///    `kRecvDrainCap`) included.
@@ -46,9 +51,12 @@
 ///    annotation `RST_AFTER_CLEAN`; the decision stays CLEAN and it is never an error.
 ///
 /// THE WAIT IS BOUNDED. `mark_clean`'s deadline is now + `bounded_drain(d_drain, now, hard_end)`:
-/// the caller's D_drain clamped to [`kDrainFloor`, `kDrainCeiling`], then cut so the guard is
-/// finished `kReturnMargin` before `hard_end` (the caller passes D + 500 ms), and never negative.
-/// The wait and the drain together never pass that deadline.
+/// the caller's D_drain clamped to [`kDrainFloor`, `kDrainCeiling`], then cut so the guard aims to
+/// finish `kReturnMargin` before `hard_end` (the caller passes D + 500 ms), and never negative.
+/// The wait and the drain aim to end by that deadline. Each checks the clock once per round of
+/// about 1 ms, so they can overshoot it by about one round plus scheduling delay; and the drain
+/// starts when the caller calls `release`, which may already be past the deadline, and still runs
+/// one pass.
 ///
 /// RESERVED DESCRIPTORS (A-G3). The constructor reserves two descriptors: `/dev/null`, so taking
 /// the dup with `dup3` onto it cannot fail with EMFILE, and an AF_UNIX socket for the refusal. If
@@ -62,8 +70,11 @@
 /// returns false: the library's socket is replaced by a `dup3` of the refusal socket, so its
 /// connect fails (the spike's M4 refusal). That needs no new descriptor, so exhaustion cannot make
 /// the refusal fail; there is no shutdown fallback. A failed adopt is sticky: every later adopt
-/// on the guard is refused too (spec A-S2). Residual: `dup3` itself can fail only on an invalid
-/// library socket (it could not connect either) or the kernel's EBUSY race in dup3(2).
+/// on the guard is refused too (spec A-S2). The refusal works only on a ready guard (`reserved()`
+/// true); on a guard that is not ready nothing is refused, so the caller must have built no
+/// client. Residual: with two valid descriptors `dup3` can fail only on the kernel's EBUSY race in
+/// dup3(2) (EINTR is retried); its result is not checked, so then the library's socket is left
+/// as it was and could connect.
 ///
 /// THREADS (A-G2, A-G5). The request thread calls every member except `cut()`. The watchdog calls
 /// `cut()` from its own thread and never `fd()`: the descriptor number is not lent to other
@@ -76,11 +87,12 @@
 /// still running, or starts, during or after the guard's destruction is undefined behaviour.
 ///
 /// NO RESEND (A-G4). A guard must refuse any socket once the request may have left. `adopt` takes a
-/// REPLACEMENT only when the earlier adopted socket never connected (`getpeername` on the guard's
-/// dup fails with ENOTCONN); a connected socket, or any other `getpeername` failure, makes it
-/// refuse the new socket and latch (fail closed). The request thread also calls
-/// `mark_request_written()` when the request's first byte may be on the wire; after it every adopt
-/// is refused. A refusal sets `ReleaseRecord::resend_refused` (distinct from `adopt_failed`) and
+/// REPLACEMENT only when `getpeername` on the guard's dup of the earlier socket fails with
+/// ENOTCONN; a connected socket, or any other `getpeername` failure, makes it refuse the new
+/// socket and latch (fail closed). A connection the peer reset also reads ENOTCONN, so that test
+/// does not show the request never left. The caller closes that case: the request thread must call
+/// `mark_request_written()` before any request byte can be on the wire; after it every adopt is
+/// refused. A refusal sets `ReleaseRecord::resend_refused` (distinct from `adopt_failed`) and
 /// every later decision is ABORT. The refusal never yields "not sent": the request facts already
 /// say the request was sent, and the classifier is unchanged for this.
 
@@ -111,8 +123,7 @@ namespace yuzu::server::outbound {
 inline constexpr long kRecvDrainCap = 64L * 1024;
 
 /// D_drain bounds. The caller supplies D_drain (expected RTT + 200 ms, J.2-A1; default 250 ms).
-///  - floor 50 ms: the only value the spike validated (loopback, Stage 2); its measured loopback
-///    TLS close_notify acks took 6-8 ms.
+///  - floor 50 ms: the only value the spike validated (loopback, Stage 2).
 ///  - ceiling 1000 ms: an RTT of up to 800 ms; past that a CLEAN release is not worth the wait.
 ///  - margin 50 ms: what the guard leaves before the caller's hard end (D + 500 ms, EC2) for the
 ///    rest of the return path.
@@ -132,8 +143,9 @@ clamp_drain(std::chrono::milliseconds requested) noexcept {
 
 /// The budget `mark_clean` arms: min(clamp_drain(requested), hard_end - now - kReturnMargin),
 /// never below 0. Accepted range: `hard_end` and `now` are real steady-clock readings a few
-/// seconds apart (the caller's D + 500 ms); `time_point::min()` or `max()` as "no deadline" would
-/// overflow the subtraction, so a caller passes a finite hard end.
+/// seconds apart (the caller's D + 500 ms). `time_point::min()` as "no deadline" would overflow the
+/// subtraction; `max()` would not (the result is clamped), but a caller still passes a finite hard
+/// end.
 [[nodiscard]] constexpr std::chrono::milliseconds
 bounded_drain(std::chrono::milliseconds requested, std::chrono::steady_clock::time_point now,
               std::chrono::steady_clock::time_point hard_end) noexcept {
@@ -144,7 +156,7 @@ bounded_drain(std::chrono::milliseconds requested, std::chrono::steady_clock::ti
 
 /// Why the release is CLEAN or abortive (J.2-A1 (d); the spike's names, plus ABORT_ADOPT_FAILED).
 enum class CleanReason : std::uint8_t {
-    NotMarked,           ///< mark_clean never ran: the default, abortive
+    NotMarked,           ///< mark_clean never ran: the default (abortive if adopted)
     CleanImmediate,      ///< unacked 0 at the first poll
     CleanAfterWait,      ///< unacked reached 0 during the wait
     AbortUnackedTimeout, ///< payload still unacknowledged at the deadline
@@ -153,7 +165,7 @@ enum class CleanReason : std::uint8_t {
     AbortSendFailed,     ///< send() did not return true
     AbortBodyNotHanded,  ///< the whole body was not handed to the library
     AbortAdoptFailed,    ///< a socket of this request could not be guarded (adopt failed)
-    AbortNotAdopted, ///< no socket was ever adopted: the guard cannot vouch for a connection (A-G1)
+    AbortNotAdopted, ///< none adopted, and the earlier checks passed: no reading to vouch (A-G1)
     AbortResponseIncomplete, ///< the response is not complete: no CLEAN close (A-G6)
     kCount
 };
@@ -282,8 +294,9 @@ inline void set_linger_abort(int fd) noexcept {
 }
 
 /// The spike's M4 refusal: put a copy of the guard's AF_UNIX refusal socket (made in the
-/// constructor, A-G3) under the library's number so its connect fails. No descriptor is needed.
-/// With no refusal socket (the guard is not ready) there is nothing to do.
+/// constructor, A-G3) under the library's number so its connect fails. No new descriptor is
+/// needed. The result of dup3 is not checked. With no refusal socket (the guard is not ready)
+/// nothing is refused, so the caller must have built no client.
 inline void refuse_connect(int refusal_socket, int library_socket) noexcept {
     if (refusal_socket < 0)
         return;
@@ -375,15 +388,16 @@ struct CleanDecision {
     [[nodiscard]] constexpr bool clean() const noexcept { return is_clean(reason); }
 };
 
-/// What a release did, for logs. Written by the guard; never read back by it.
+/// What a release did, for logs. Written by the guard, which reads back only `drained` and
+/// `replaced_abortive`, as its own counters.
 struct ReleaseRecord {
     CleanDecision decision{}; ///< copy of the latched decision
     bool reserved = false;    ///< both descriptors were reserved at construction (ready)
     bool adopted = false;
-    bool adopt_failed = false; ///< an adopt failed closed (the connect was refused)
+    bool adopt_failed = false; ///< an adopt failed closed (ready guard: connect refused)
     bool resend_refused =
         false; ///< a replacement socket was refused: the request may have left (A-G4)
-    int replaced_abortive = 0; ///< earlier attempts' dups released with RST (J.1)
+    int replaced_abortive = 0; ///< earlier dups given linger {1, 0} before the replacement (J.1)
     bool released = false;
     bool abortive = false;
     bool library_close_called = false; ///< release(close_library) ran the callback first
@@ -461,13 +475,17 @@ public:
     }
 
     /// httplib's `set_socket_options` callback: after socket(), before connect(). A second adopt
-    /// (another address) is taken only when the earlier socket never connected (A-G4: `getpeername`
-    /// on the guard's dup fails with ENOTCONN) and the request was not marked written; it releases
-    /// the earlier attempt's dup abortively first (J.1). Otherwise the new socket is refused as a
+    /// (another address) is taken only when `getpeername` on the guard's dup of the earlier socket
+    /// fails with ENOTCONN (A-G4) and the request was not marked written; a connection the peer
+    /// reset also reads ENOTCONN, so `mark_request_written()` before any byte is what closes the
+    /// resend case. A taken replacement first gives the earlier dup linger {1, 0} (J.1); that
+    /// socket never connected, so no RST reaches a peer. Otherwise the new socket is refused as a
     /// resend (`ReleaseRecord::resend_refused`, STICKY, every later decision ABORT). On a failed
-    /// dup the library's socket is refused (see RESERVED DESCRIPTOR above) and every later decision
-    /// is ABORT. A failed adopt is STICKY (spec A-S2): every later adopt on this guard is refused
-    /// too, so no connection can carry the request while `adopt_failed` is set.
+    /// dup the library's socket is refused (see RESERVED DESCRIPTORS above) and every later
+    /// decision is ABORT. A failed adopt is STICKY (spec A-S2): every later adopt on this guard is
+    /// refused too. A refusal is a `dup3` of the refusal socket over the library's socket
+    /// (retried on EINTR). It works only on a ready guard (`reserved()` true): on a guard that is
+    /// not ready nothing is refused, and the caller must have built no client.
     [[nodiscard]] bool adopt(int library_socket) noexcept {
         const std::lock_guard<std::mutex> lock(mu_); // against cut(): adopted_ and the dup target
         if (adopt_failed_ || resend_refused_) {
@@ -581,8 +599,10 @@ public:
     }
 
 private:
-    /// A-G4: the earlier adopted socket never connected (`getpeername` fails with ENOTCONN). Any
-    /// other answer, success included, is "may have connected". Called with `mu_` held.
+    /// A-G4: `getpeername` on the earlier adopted socket fails with ENOTCONN. Any other answer,
+    /// success included, is "may have connected". A connection the peer reset also reads ENOTCONN,
+    /// so this does not prove the request never left; `mark_request_written()` closes that case.
+    /// Called with `mu_` held.
     [[nodiscard]] bool earlier_never_connected() const noexcept {
         sockaddr_storage peer{};
         socklen_t len = sizeof peer;
