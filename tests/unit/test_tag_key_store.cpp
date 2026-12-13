@@ -821,6 +821,7 @@ TEST_CASE("tag key store: a known key never appears in a reason string, or in a 
     refused.put(tk::encode_payload(0, injected) + "x");
     const auto refusal = ag::TagKey::open_or_create_for_test(kDir, refused.ops());
     CHECK(refusal.reason == TagKeyReason::oversize);
+    CHECK(key_copies_in(refusal, injected) == 0);
     fs.next_key = key_of(0xB0);
     REQUIRE(ag::TagKey::rotate_for_test(kDir, fs.ops()).created);
     capture.stop();
