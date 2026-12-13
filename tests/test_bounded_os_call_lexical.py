@@ -263,7 +263,7 @@ def core_problems(core_srcs):
             found.append(f"{rel}: spells {m[1]}: the handle hash enables no privilege, moves no file pointer "
                          "and logs nothing per file (ADR-3008)")
         if rel.endswith("win_file_hash.cpp") and not HANDLE_HASH_OPS_OWNER.search(code):
-            found.append(f"{rel}: os_ops no longer empties its by-value parameter into a local: a fifth owner of "
+            found.append(f"{rel}: os_ops does not empty its by-value parameter into a local: a fifth owner of "
                          "the handles can close them on the calling thread, after the worker is done (ADR-3008 D3)")
         for m in HANDLE_HASH_SIGNATURE.finditer(code):
             found.append(f"{rel}: hash_file_handle_bounded takes {m[1]!r}: an exported production function "
@@ -458,7 +458,7 @@ class BoundedOsCall(unittest.TestCase):
         self.assertNotEqual(weakened, source_text)
         got = core_problems({**self.core, source: weakened})
         self.assertEqual(len(got), 1, got)
-        self.assertIn("empties its by-value parameter", got[0])
+        self.assertIn("does not empty its by-value parameter", got[0])
         self.assertEqual(len(core_problems({header: self.core[header]})), 1)  # a missing file is flagged
 
     def test_selftest_the_table_only_ratchets_down(self):
