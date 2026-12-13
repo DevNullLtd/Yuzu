@@ -928,6 +928,112 @@ TEST_CASE("fs_walk_win: a failed open reads in the walk's two vocabularies", "[f
     CHECK(wr::dataless_failure().root == RootState::other);
 }
 
+TEST_CASE("fs_walk_win: a leg that refuses reparse directories types every reparse entry a link", "[fs_walk][fs_win]") {
+    namespace wr = win_rules;
+    namespace cfs = yuzu::agent::confined_fs;
+    constexpr std::uint32_t kDir = 0x10, kReparse = 0x400, kRecall = 0x40000;
+    constexpr std::uint32_t kCloudDir = 0x9000001A; // a cloud-family tag (the mask, never one value)
+
+    // Under `refuse`, the reparse attribute alone decides: a junction, a symlink, a cloud folder and an unknown tag
+    // are all links, and none is a gap (the walk counts a link and never opens it).
+    for (const std::uint32_t tag : {wr::kTagMountPoint, wr::kTagSymlink, kCloudDir, 0x12345678u}) {
+        INFO("tag " << tag);
+        const wr::Listed l = wr::classify_for(cfs::ReparseDirs::refuse, kDir | kReparse, tag);
+        CHECK(l.type == DirEntry::Type::link);
+        CHECK_FALSE(l.gap.has_value());
+    }
+    // Without the reparse attribute the two policies agree, a placeholder directory's gap included.
+    for (const cfs::ReparseDirs policy : {cfs::ReparseDirs::refuse, cfs::ReparseDirs::allow_populated_cloud}) {
+        CHECK(wr::classify_for(policy, kDir, 0).type == DirEntry::Type::dir);
+        CHECK(wr::classify_for(policy, 0, 0).type == DirEntry::Type::file);
+        CHECK(wr::classify_for(policy, kDir | kRecall, 0).gap == yuzu::shared::file_search::GapCause::dataless);
+    }
+    // A leg that admits populated cloud directories reads the tag: the same cloud entry is a directory to enter.
+    CHECK(wr::classify_for(cfs::ReparseDirs::allow_populated_cloud, kDir | kReparse, kCloudDir).type ==
+          DirEntry::Type::dir);
+    CHECK(wr::classify_for(cfs::ReparseDirs::allow_populated_cloud, kDir | kReparse, wr::kTagMountPoint).type ==
+          DirEntry::Type::link);
+    // A name no UTF-8 can spell is a gap whatever the policy says about the entry.
+    CHECK(wr::classify_for(cfs::ReparseDirs::refuse, kDir | kReparse, wr::kTagMountPoint, true).gap ==
+          yuzu::shared::file_search::GapCause::name_too_long);
+    CHECK(wr::classify_for(cfs::ReparseDirs::allow_populated_cloud, 0, 0, true).gap ==
+          yuzu::shared::file_search::GapCause::name_too_long);
+}
+
+TEST_CASE("fs_walk_win: the components of a walk path below its drive", "[fs_walk][fs_win]") {
+    using V = std::vector<std::string>;
+    CHECK(walk_components("C:/") == V{});
+    CHECK(walk_components("c:/Program Files") == V{"Program Files"});
+    CHECK(walk_components("C:/a/b/c") == V{"a", "b", "c"});
+    CHECK(walk_components("C:/a/b/") == V{"a", "b"}); // a trailing separator adds no segment
+    // The opener refuses these; the split keeps them.
+    CHECK(walk_components("C://a") == V{"", "a"});
+    CHECK(walk_components("C:/a/../b") == V{"a", "..", "b"});
+    for (const std::string_view path : {std::string_view{""}, std::string_view{"C:"}, std::string_view{"/"},
+                                        std::string_view{"//srv/share/x"}, std::string_view{"C:\\x"},
+                                        std::string_view{"C:/x:stream"}, std::string_view{"1:/x"}, kRootWithNul}) {
+        INFO("path of " << path.size() << " bytes");
+        CHECK_FALSE(walk_components(path).has_value());
+    }
+}
+
+TEST_CASE("fs_walk_win: the creation time of a directory is the microseconds its identity carries",
+          "[fs_walk][fs_win]") {
+    constexpr std::uint64_t kEpoch = 116444736000000000; // 1970-01-01 in FILETIME ticks
+    CHECK(birth_micros_from_filetime(0) == 0);           // a volume that keeps none
+    CHECK(birth_micros_from_filetime(1) == 0);           // 1601: before the epoch
+    CHECK(birth_micros_from_filetime(kEpoch) == 0);      // the epoch itself is the OS saying it does not know
+    CHECK(birth_micros_from_filetime(kEpoch + 10'000'000) == 1'000'000);
+    CHECK(birth_micros_from_filetime(kEpoch + 10'000'000 + 19) == 1'000'001); // below a microsecond is cut
+    CHECK(birth_micros_from_filetime(kEpoch + 800'000'000'000'000'000ULL) == 0); // past kBirthMicrosMax
+}
+
+TEST_CASE("fs_walk_win: a pass over a directory fills the page set and says how it ended", "[fs_walk][fs_win]") {
+    const auto source = [] {
+        return serve({batch({Rec{u"b"}, Rec{u"d"}, dot(u".")}), batch({Rec{u"a"}, Rec{u"c"}, Rec{u"e"}, dot(u"..")})});
+    };
+    const auto names = [](const ListResult& r) { return names_of(r); };
+    int typed = 0;
+    const auto finish = [&typed](DirEntry& e) {
+        ++typed;
+        e.file_id = 7;
+    };
+
+    PageSet set(ListFloor{}, kPageSetBytes);
+    CHECK(fill_page_set(source(), set, {}, finish) == PassEnd::done);
+    set.seal();
+    CHECK(typed == 5); // every real entry, no dot entry
+    const ListResult all = set.page({}, 9);
+    CHECK(names(all) == std::vector<std::string>{"a", "b", "c", "d", "e"});
+    CHECK(all.entries.front().file_id == 7);
+    CHECK(names(set.page({"b", false}, 2)) == std::vector<std::string>{"c", "d"});
+
+    // A floor: a name at or below it is never typed.
+    typed = 0;
+    PageSet above(ListFloor{"c", false}, kPageSetBytes);
+    CHECK(fill_page_set(source(), above, {}, finish) == PassEnd::done);
+    CHECK(typed == 2);
+    above.seal();
+    CHECK(names(above.page({"c", false}, 9)) == std::vector<std::string>{"d", "e"});
+
+    // The stop hook is asked before every batch: three asks for two batches and the end, and a true answer on the
+    // second abandons the pass after one batch.
+    int asked = 0;
+    PageSet whole(ListFloor{}, kPageSetBytes);
+    CHECK(fill_page_set(source(), whole, [&asked] { return ++asked < 0; }, finish) == PassEnd::done);
+    CHECK(asked == 3);
+    asked = 0;
+    PageSet cut(ListFloor{}, kPageSetBytes);
+    CHECK(fill_page_set(source(), cut, [&asked] { return ++asked == 2; }, finish) == PassEnd::interrupted);
+    CHECK(asked == 2);
+
+    // A failed source and a malformed batch are a failed pass, never a short page.
+    PageSet failed(ListFloor{}, kPageSetBytes);
+    CHECK(fill_page_set(serve({batch({Rec{u"a"}})}, 1), failed, {}, finish) == PassEnd::failed);
+    PageSet bad(ListFloor{}, kPageSetBytes);
+    CHECK(fill_page_set(serve({batch({Rec{u"a"}}), std::string(10, 'x')}), bad, {}, finish) == PassEnd::failed);
+}
+
 // ---- Windows only: the real leg over a real tree ----
 
 #if defined(_WIN32)

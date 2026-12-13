@@ -333,6 +333,23 @@ namespace win_detail {
     return wide;
 }
 
+/// Pure. The components of a walk path below its drive designator: `X:/a/b` gives {a, b} and a bare root gives none.
+/// nullopt for any other spelling (UNC, relative, `X:` alone, an embedded NUL, a data stream). An empty segment, `.` and
+/// `..` are kept as they are: the opener refuses them, a refusal is a refusal there and never a quiet repair here.
+[[nodiscard]] inline std::optional<std::vector<std::string>> walk_components(std::string_view walk_path) {
+    if (!is_drive_root_walk_path(walk_path) && !(win_detail::is_drive_relative_walk_path(walk_path) && !names_data_stream(walk_path)))
+        return std::nullopt;
+    std::vector<std::string> out;
+    for (std::size_t at = 3; at < walk_path.size();) {
+        const std::size_t slash = walk_path.find('/', at);
+        out.emplace_back(walk_path.substr(at, slash == std::string_view::npos ? std::string_view::npos : slash - at));
+        if (slash == std::string_view::npos)
+            break;
+        at = slash + 1;
+    }
+    return out;
+}
+
 /// What a volume is to the one question the leg asks of it: may it be read. The three answers carry
 /// three different consequences, so the leg never folds them into a bool.
 enum class DriveClass {
@@ -675,6 +692,42 @@ using DirBatchSource = std::function<std::optional<std::span<const std::byte>>()
     return out;
 }
 
+/// What one pass over a directory's records ended with.
+enum class PassEnd {
+    done,        ///< the end of the directory: every record was offered
+    interrupted, ///< the stop hook fired before a batch: nothing of the pass is to be used
+    failed,      ///< the source failed or a batch was malformed: a half-read directory is never a page
+};
+
+/// One pass over every record of a directory into `set` (the pass of a PageSet leg): each record is decoded, the
+/// ones `set` offers are typed by `finish(DirEntry&)` and added. `stop` (may be empty) is asked before every batch,
+/// so a pass is abandoned after at most one 64 KiB batch (about 600 records at the 106-byte minimum record) past the
+/// moment it turns true. The caller seals the set on `done` and drops it on anything else.
+template <class Finish>
+[[nodiscard]] PassEnd fill_page_set(const DirBatchSource& next_batch, PageSet& set, const std::function<bool()>& stop,
+                                    Finish&& finish) {
+    for (;;) {
+        if (stop && stop())
+            return PassEnd::interrupted;
+        const auto batch = next_batch();
+        if (!batch)
+            return PassEnd::failed;
+        if (batch->empty())
+            return PassEnd::done;
+        if (decode_dir_batch(
+                *batch,
+                [&](DirEntry&& e) {
+                    finish(e);
+                    set.add(std::move(e));
+                    return true;
+                },
+                [&set](std::string_view name) { return set.offer(name); },
+                [&set](std::u16string_view units) { return utf16_clears_floor(units, set.floor()); }) ==
+            BatchResult::malformed)
+            return PassEnd::failed;
+    }
+}
+
 // ---- one file: times and ranged reads ----
 
 /// A Windows FILETIME (100 ns ticks since 1601-01-01 UTC) as Unix seconds, rounded toward the past.
@@ -687,6 +740,15 @@ using DirBatchSource = std::function<std::optional<std::span<const std::byte>>()
 /// a zero, which is what a volume that keeps none reports. Never a stand-in such as the write time.
 [[nodiscard]] constexpr std::optional<std::int64_t> birth_seconds_from_filetime(std::uint64_t created) noexcept {
     return created == 0 ? std::nullopt : std::optional<std::int64_t>{unix_seconds_from_filetime(created)};
+}
+
+/// The creation time of a directory as the microseconds its identity carries (birth_micros_of): 0 (unknown) for a
+/// zero CreationTime, which is what a volume that keeps none reports, for one before the epoch and for one that does
+/// not fit kBirthMicrosMax. Never a stand-in such as the write time.
+[[nodiscard]] constexpr std::uint64_t birth_micros_from_filetime(std::uint64_t created) noexcept {
+    return created == 0 ? 0
+                        : birth_micros_of(unix_seconds_from_filetime(created),
+                                          static_cast<std::int64_t>(created % 10000000u) * 100);
 }
 
 /// The most one read_at call serves; a larger request is refused, never cut, because a short answer

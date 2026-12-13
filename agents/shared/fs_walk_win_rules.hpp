@@ -235,6 +235,22 @@ struct Listed {
     return fsw::ListError::unreadable;
 }
 
+/// What `classify` says under the leg's reparse policy. A leg that REFUSES reparse directories (ReparseDirs::refuse)
+/// never opens, lists or reads anything a reparse point names, whatever kind it is: an entry with the reparse
+/// attribute is a `link` (counted by the walk, never entered). Only a leg that admits populated cloud directories
+/// reads the tag to tell a cloud file or folder from a link. A name no UTF-8 can spell is a gap either way.
+[[nodiscard]] constexpr Listed classify_for(cfs::ReparseDirs policy, std::uint32_t attributes, std::uint32_t reparse_tag,
+                                            bool name_invalid = false) noexcept {
+    if (policy == cfs::ReparseDirs::refuse && (attributes & cfs::kAttrReparsePoint) != 0) {
+        Listed out;
+        out.type = fsw::DirEntry::Type::link;
+        if (name_invalid)
+            out.gap = fsr::GapCause::name_too_long;
+        return out;
+    }
+    return classify(attributes, reparse_tag, name_invalid);
+}
+
 /// Why a hop or a directory could not be had, already read in the walk's two vocabularies.
 struct OpenFailure {
     fsw::RootState root{fsw::RootState::other};
