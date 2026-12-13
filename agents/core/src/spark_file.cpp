@@ -154,6 +154,7 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -813,18 +814,17 @@ struct ParentSentinel {
 /// EXCEPT that a retired watch (removing=true, moved into retiring_) is owned
 /// by whichever code eventually reaps it (run()'s own drop_watch(), or
 /// stop()'s reap loop) — touched only for its OS handles from that point on.
-struct DirWatch {
-    const std::uint64_t id{next_watch_id()}; ///< stash identity only (see next_watch_id)
-    DirHandle handle;               ///< CreateFileW(FILE_LIST_DIRECTORY, OVERLAPPED), IOCP-associated
-    OVERLAPPED ov{};                ///< distinct per dir — the IOCP key back to this struct
-    alignas(DWORD) std::byte buf[32 * 1024]; ///< FILE_NOTIFY_INFORMATION landing buffer
+/// The logical state of a DirWatch: everything except the read it holds (the handle, the
+/// OVERLAPPED, the buffer, and the two flags about that read). Split out (#7875) so a watch
+/// whose cancelled read never completes can hand ALL of it to a fresh DirWatch in one
+/// move-assignment (escalate_stuck_read_locked): a field added here moves with the rest and
+/// cannot be missed. A field about the read itself belongs on DirWatch, below.
+struct DirWatchState {
     std::wstring dir;               ///< original-casing path this watch is FOR
     std::wstring map_key;           ///< the fold_ci'd key this entry is stored under (dirs_ or
                                     ///< ancestors_) — stored directly (mirrors spark_registry.cpp's
                                     ///< RegWatch::spark_key) so a completion callback holding only a
                                     ///< DirWatch* can re-find its own map entry without a linear scan
-    bool io_pending{false};         ///< a ReadDirectoryChangesW is outstanding
-    bool removing{false};           ///< unwatch/teardown drained this dir; free once the last I/O returns
 
     // Fan-out (real dirs only).
     std::unordered_map<std::wstring, std::unordered_set<std::string>> keys; ///< fname → spark keys
@@ -1024,6 +1024,22 @@ struct DirWatch {
     /// fault_reason pointer cannot serve, a failed re-establishment overwrites it.
     bool loss_episode{false};
     Clock::time_point committed_at{};    ///< the last successful commit (ends a flap run on age)
+    bool stuck_refused_warned{false};    ///< #7875: this episode's refused escalation was counted
+};
+// escalate_stuck_read_locked moves the whole state between two live objects between its
+// throwing steps and its pointer swap: that move must not throw.
+static_assert(std::is_nothrow_move_assignable_v<DirWatchState>);
+
+struct DirWatch : DirWatchState {
+    const std::uint64_t id{next_watch_id()}; ///< stash identity only (see next_watch_id)
+    DirHandle handle;               ///< CreateFileW(FILE_LIST_DIRECTORY, OVERLAPPED), IOCP-associated
+    OVERLAPPED ov{};                ///< distinct per dir — the IOCP key back to this struct
+    alignas(DWORD) std::byte buf[32 * 1024]; ///< FILE_NOTIFY_INFORMATION landing buffer
+    bool io_pending{false};         ///< a ReadDirectoryChangesW is outstanding
+    bool removing{false};           ///< unwatch/teardown drained this dir; free once the last I/O returns
+    /// #7875: when this object stopped being live (moved to retiring_ or parked as a stuck
+    /// read); a retired read still outstanding after the stuck deadline is parked.
+    Clock::time_point retired_at{};
 };
 
 /// Everything one pass wants to do OUTSIDE mu_: launches, dispatch, and the
@@ -1163,6 +1179,10 @@ public:
     /// PR-B2 — this gate is about I/O TEARDOWN backlog, orthogonal to the new
     /// discovery-probe machinery below.
     static constexpr std::size_t kRetiringCap = 256;
+    /// #7875: cap on reads parked as stuck (stuck_reads_), apart from kRetiringCap so a dead
+    /// share can never block new arms through it. At most one per directory key. ~32 *
+    /// sizeof(DirWatch) is about 1 MiB pinned while they stay stuck.
+    static constexpr std::size_t kStuckReadCap = 32;
 
     /// `path_verify` is the periodic identity-verification interval; zero is OFF (no
     /// verification is ever scheduled, see verify_scheduled), a negative value is the
@@ -1628,8 +1648,16 @@ public:
             if (!w)
                 return;
             if (w->handle && w->io_pending) {
-                ::CancelIoEx(w->handle.get(), &w->ov);
-                ++pending;
+                bool block = false; // #7875 test seam: model a cancel the OS never completes
+                if (cancel_block_in_stop_ && cancel_block_hook_) {
+                    try {
+                        block = cancel_block_hook_(w->dir);
+                    } catch (...) {
+                    }
+                }
+                if (!block)
+                    ::CancelIoEx(w->handle.get(), &w->ov);
+                ++pending; // counted even when blocked: an uncounted read could end the reap early
             }
         };
         for (auto& [k, w] : dirs_)
@@ -1637,6 +1665,12 @@ public:
         for (auto& [k, w] : ancestors_)
             cancel(w);
         for (auto& w : retiring_)
+            cancel(w);
+        // #7875: parked stuck reads are outstanding too and MUST be counted. The reap below
+        // decrements `pending` for any non-control completion without identifying it, so an
+        // uncounted stuck read that drains here would end the loop one completion early, and
+        // the clears after it would free a watch whose read is still outstanding.
+        for (auto& w : stuck_reads_)
             cancel(w);
         // The parent watches (#7877 F2) drain in the SAME loop: cancel every outstanding read
         // in both sentinel containers, count it, and let the reap below clear each slot's
@@ -1696,6 +1730,11 @@ public:
                     s_quarantine.push_back(std::move(w));
                     ++leaked;
                 }
+            for (auto& w : stuck_reads_) // #7875: same rule
+                if (w && w->io_pending) {
+                    s_quarantine.push_back(std::move(w));
+                    ++leaked;
+                }
             // Sentinel slots whose completion never came: same rule, process lifetime.
             static std::vector<std::unique_ptr<ParentSentinel>> s_sentinel_quarantine;
             for (auto& [k, s] : sentinels_)
@@ -1719,6 +1758,8 @@ public:
         ancestors_.clear();
         retiring_gauge_.fetch_sub(retiring_.size(), std::memory_order_relaxed);
         retiring_.clear();
+        stuck_reads_gauge_.fetch_sub(stuck_reads_.size(), std::memory_order_relaxed);
+        stuck_reads_.clear();
         sentinel_by_id_ = {};
         sentinels_.clear();
         sentinel_retiring_.clear();
@@ -1857,6 +1898,11 @@ public:
                 [h = std::move(c.verify_hook)](std::wstring_view d) { return static_cast<DWORD>(h(d)); });
         else
             verify_hook_.reset();
+        // #7875: the stuck-read seams.
+        cancel_block_hook_ = std::move(c.cancel_block_hook);
+        cancel_block_in_stop_ = c.cancel_block_in_stop;
+        if (c.stuck_read_cap != 0)
+            stuck_read_cap_override_.store(c.stuck_read_cap, std::memory_order_relaxed);
         // Completion suppression: reserve up front so the worker never allocates to stash.
         completion_suppress_hook_ = std::move(c.completion_suppress_hook);
         if (completion_suppress_hook_) {
@@ -1927,6 +1973,11 @@ public:
         d.verify_refused = verify_refused_.load(std::memory_order_relaxed);
         d.verify_launch_failed = verify_launch_failed_.load(std::memory_order_relaxed);
         d.path_lost_stuck = path_lost_stuck_.load(std::memory_order_relaxed);
+        d.path_lost_escalated = path_lost_escalated_.load(std::memory_order_relaxed);
+        d.stuck_read_refused = stuck_read_refused_.load(std::memory_order_relaxed);
+        d.stuck_read_from_retiring = stuck_read_from_retiring_.load(std::memory_order_relaxed);
+        d.stuck_read_drained = stuck_read_drained_.load(std::memory_order_relaxed);
+        d.stuck_reads = stuck_reads_gauge_.load(std::memory_order_relaxed);
         d.path_lost_drained_ok = path_lost_drained_ok_.load(std::memory_order_relaxed);
         d.path_lost_flaps = path_lost_flaps_.load(std::memory_order_relaxed);
         d.verify_starved = verify_starved_.load(std::memory_order_relaxed);
@@ -2059,6 +2110,10 @@ private:
     }
     [[nodiscard]] std::chrono::milliseconds path_lost_stuck_deadline() const {
         return std::chrono::milliseconds(path_lost_stuck_ms_.load(std::memory_order_relaxed));
+    }
+    [[nodiscard]] std::size_t stuck_read_cap() const {
+        const auto ov = stuck_read_cap_override_.load(std::memory_order_relaxed);
+        return ov ? ov : kStuckReadCap;
     }
     [[nodiscard]] std::size_t retiring_cap() const {
         const auto ov = retiring_cap_override_.load(std::memory_order_relaxed);
@@ -2415,6 +2470,173 @@ private:
     /// consumed, so the cancelled read's completion (process_completion_locked,
     /// path_lost) is what hands the watch to the ordinary retry. The damping seed
     /// (lost_flaps -> backend_attempts, see the banner) is one more scalar stamp. Under mu_.
+    /// Cancel `w`'s outstanding read, if it has one. Every cancel of a DirWatch read outside
+    /// stop() goes through here, so the #7875 test seam (cancel_block_hook) can hold a read
+    /// outstanding the way a redirector that never completes a cancel would. Under mu_.
+    void cancel_read_locked(DirWatch& w) {
+        if (!w.handle || !w.io_pending)
+            return;
+        if (cancel_block_hook_) {
+            bool block = false;
+            try {
+                block = cancel_block_hook_(w.dir);
+            } catch (...) {
+            }
+            if (block)
+                return;
+        }
+        ::CancelIoEx(w.handle.get(), &w.ov);
+    }
+
+    /// #7875, each sweep: re-cancel every parked stuck read (idempotent; a cancel that raced
+    /// the read's own completion posting converges), then park any retired watch whose
+    /// cancelled read has outlasted the stuck deadline, so a read that never drains holds no
+    /// retiring_ slot and cannot bring watch() to its refusal. Same bounds as the escalation:
+    /// one parked read per directory key and stuck_read_cap() in all; a retired watch that
+    /// cannot be parked stays in retiring_ (the pre-#7875 behaviour). Allocates only through
+    /// the emplace_back, before the move. Under mu_.
+    void sweep_stuck_reads_locked(Clock::time_point now) {
+        for (auto& p : stuck_reads_)
+            if (p)
+                cancel_read_locked(*p);
+        const auto deadline = path_lost_stuck_deadline();
+        for (std::size_t i = 0; i < retiring_.size() && stuck_reads_.size() < stuck_read_cap();) {
+            DirWatch* r = retiring_[i].get();
+            if (!r || !r->io_pending || r->retired_at == Clock::time_point{} ||
+                now - r->retired_at < deadline) {
+                ++i;
+                continue;
+            }
+            bool key_parked = false;
+            for (const auto& p : stuck_reads_)
+                if (p && p->map_key == r->map_key)
+                    key_parked = true;
+            if (key_parked) {
+                ++i;
+                continue;
+            }
+            stuck_reads_.emplace_back(); // may throw: nothing moved yet, the next sweep retries
+            stuck_reads_.back() = std::move(retiring_[i]);
+            retiring_.erase(retiring_.begin() + static_cast<std::ptrdiff_t>(i));
+            retiring_gauge_.fetch_sub(1, std::memory_order_relaxed);
+            stuck_reads_gauge_.fetch_add(1, std::memory_order_relaxed);
+            stuck_read_from_retiring_.fetch_add(1, std::memory_order_relaxed);
+            try {
+                spdlog::warn("spark_file: retired watch of '{}' has a cancelled read that has not "
+                             "drained after {} ms; set aside ({} of {} parked), it no longer counts "
+                             "against the retiring cap",
+                             ::yuzu::log_key_token(fs::path(stuck_reads_.back()->dir).string()),
+                             deadline.count(), stuck_reads_.size(), stuck_read_cap());
+            } catch (...) {
+            }
+        }
+    }
+
+    /// A lost path's read is no longer this object's problem: either it drained
+    /// (process_completion_locked) or it was parked as stuck and this is the fresh object that
+    /// took over (escalate_stuck_read_locked). Enter the ordinary retry. The retry is not a
+    /// slow establishment: counting its wait as one would bump slow_op_total and overwrite the
+    /// reason on the next sweep (accepted_at is from the original establishment), so the grace
+    /// is marked spent. The fault reason is the one detection stamped. The caller has already
+    /// released or never had a handle. Under mu_; nothing here allocates.
+    void enter_loss_retry_locked(DirWatch& w) {
+        w.path_lost = false;
+        w.path_lost_stuck_warned = false;
+        w.stuck_refused_warned = false;
+        defer_backend_retry_locked(w, w.fault_reason, 0, /*log=*/false);
+        w.grace_counted = true;
+        if (w.debt.pull_pending) {
+            // A record named this directory while its cancelled read was still draining:
+            // apply the pull now that the retry it moves exists (#7877 F2).
+            w.debt.pull_pending = false;
+            if (fsn::pull_retry(w.debt, Clock::now(), sentinel_floor(), w.next_retry_at))
+                sentinel_retry_pulled_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    /// #7875: `slot` (a dirs_ entry) is a lost path whose cancelled read has outlasted the stuck
+    /// deadline. Hand its whole state to a fresh DirWatch, which enters the ordinary retry, and
+    /// park the old object, still holding its read, OVERLAPPED, buffer and handle, in
+    /// stuck_reads_ until that read completes (run() then frees it off the lock) or stop()
+    /// quarantines it. The handle is NOT closed here: closing does not release the buffer (the
+    /// kernel may write it until the completion is dequeued), and a close that blocks in a dead
+    /// redirector would stall the one worker. The completion key is the old object, so its
+    /// late completion, ok or not and whatever its buffer holds, lands on a `removing` object
+    /// and is discarded unread; the gap is covered by the resync fire owed since detection
+    /// (needs_resync moves with the state).
+    ///
+    /// Bounded: refused while this directory key already has a parked read, or while the
+    /// parked set is at stuck_read_cap(); the watch then stays faulted, counted and warned once
+    /// per episode, and the next sweep tries again. Every step that can throw runs before the
+    /// first write; from the state move on nothing throws. Returns true when `slot` now holds
+    /// the fresh object: the caller must not touch the old reference again. Under mu_.
+    bool escalate_stuck_read_locked(std::unique_ptr<DirWatch>& slot, FilePassWork& work,
+                                    Clock::time_point now) {
+        DirWatch& old = *slot;
+        bool key_parked = false;
+        for (const auto& p : stuck_reads_)
+            if (p && p->map_key == old.map_key)
+                key_parked = true;
+        if (key_parked || stuck_reads_.size() >= stuck_read_cap()) {
+            if (!old.stuck_refused_warned) {
+                old.stuck_refused_warned = true;
+                stuck_read_refused_.fetch_add(1, std::memory_order_relaxed);
+                try {
+                    spdlog::warn("spark_file: '{}' lost-path read is stuck and cannot be set aside "
+                                 "({}); the watch stays faulted and it is retried every sweep",
+                                 ::yuzu::log_key_token(fs::path(old.dir).string()),
+                                 key_parked ? "this directory already has a stuck read"
+                                            : "the stuck-read cap is reached");
+                } catch (...) {
+                }
+            }
+            return false;
+        }
+        // Throwing steps, before any write. A failure leaves everything as it was: the watch
+        // stays faulted and the next sweep tries again (no counter: an allocation failure).
+        std::unique_ptr<DirWatch> fresh;
+        std::wstring keep_dir; // the parked object still names its directory
+        std::wstring keep_key; // ... and its key (the one-per-key bound)
+        try {
+            fresh = std::make_unique<DirWatch>();
+            keep_dir = old.dir;
+            keep_key = old.map_key;
+            stuck_reads_.emplace_back();
+        } catch (...) {
+            return false;
+        }
+        // No-throw from here.
+        DirWatch* const old_ptr = &old;
+        static_cast<DirWatchState&>(*fresh) = std::move(static_cast<DirWatchState&>(old));
+        old.dir = std::move(keep_dir);
+        old.map_key = std::move(keep_key);
+        old.call.reset(); // a moved-from optional stays engaged; leave nothing on the old object
+        old.verify_call.reset();
+        old.sentinel_call.reset();
+        old.keys.clear();
+        old.removing = true;
+        old.retired_at = now;
+        stuck_reads_.back() = std::move(slot);
+        slot = std::move(fresh);
+        stuck_reads_gauge_.fetch_add(1, std::memory_order_relaxed);
+        path_lost_escalated_.fetch_add(1, std::memory_order_relaxed);
+        // A notice this pass staged for the old object names it by pointer (identity only):
+        // re-point it, or dispatch would drop it as staged for a different watch.
+        DirWatch* const fresh_ptr = slot.get();
+        for (auto& n : work.notices)
+            if (n.watch == old_ptr)
+                n.watch = fresh_ptr;
+        enter_loss_retry_locked(*slot);
+        try {
+            spdlog::warn("spark_file: '{}' stuck lost-path read set aside ({} of {} parked); the "
+                         "watch is re-established",
+                         ::yuzu::log_key_token(fs::path(slot->dir).string()), stuck_reads_.size(),
+                         stuck_read_cap());
+        } catch (...) {
+        }
+        return true;
+    }
+
     void mark_path_lost_locked(DirWatch& w, FilePassWork& work, const char* reason) {
         w.path_lost = true;
         w.path_lost_since = Clock::now();
@@ -2434,8 +2656,7 @@ private:
         mark_coverage_locked(w, SparkCoverage::None);
         w.health_desired_faulted = true;
         w.fault_reason = reason;
-        if (w.handle && w.io_pending)
-            ::CancelIoEx(w.handle.get(), &w.ov); // the completion is delivered either way
+        cancel_read_locked(w); // the completion is delivered either way
         check_health_edge_locked(w, work);
         try {
             spdlog::warn("spark_file: '{}' watch is deaf and reported faulted: {}",
@@ -3413,7 +3634,7 @@ private:
         detach_sentinel_locked(*it->second, fsn::MemberKind::Shelter); // before the retire below
         if (it->second->handle && it->second->io_pending) {
             it->second->removing = true;
-            ::CancelIoEx(it->second->handle.get(), &it->second->ov);
+            cancel_read_locked(*it->second);
             try {
                 push_retiring(it->second);
             } catch (...) {
@@ -3986,7 +4207,7 @@ private:
                 // retiring_ until its completion drains, so the kernel never
                 // writes into freed buf/ov.
                 anc.removing = true;
-                ::CancelIoEx(anc.handle.get(), &anc.ov);
+                cancel_read_locked(anc);
                 sentinel_shelter_live_teardowns_.fetch_add(1, std::memory_order_relaxed);
                 try {
                     push_retiring(ait->second);
@@ -4149,20 +4370,10 @@ private:
             // wait as one would bump slow_op_total and overwrite the reason on the
             // next sweep (accepted_at is from the original establishment), so the
             // grace is marked spent.
-            w.path_lost = false;
-            w.path_lost_stuck_warned = false;
             if (ok)
                 path_lost_drained_ok_.fetch_add(1, std::memory_order_relaxed);
             w.handle.reset();
-            defer_backend_retry_locked(w, w.fault_reason, 0, /*log=*/false);
-            w.grace_counted = true;
-            if (w.debt.pull_pending) {
-                // A record named this directory while its cancelled read was still draining:
-                // apply the pull now that the retry it moves exists (#7877 F2).
-                w.debt.pull_pending = false;
-                if (fsn::pull_retry(w.debt, Clock::now(), sentinel_floor(), w.next_retry_at))
-                    sentinel_retry_pulled_.fetch_add(1, std::memory_order_relaxed);
-            }
+            enter_loss_retry_locked(w);
             try {
                 spdlog::info("spark_file: '{}' stale read drained after path loss ({}); "
                              "re-establishment retry scheduled (repeat losses without a "
@@ -4315,6 +4526,7 @@ private:
     /// future scale concern, not addressed by this PR — see this file's
     /// final status notes).
     void sweep_probes_locked(FilePassWork& work, Clock::time_point now) {
+        sweep_stuck_reads_locked(now); // #7875, ahead of everything: it only moves parked objects
         // Finish any ancestor invalidation unwind_pass_locked's noexcept
         // recovery path could only MARK, not perform (DirWatch::
         // dead_pending_invalidate's doc comment; #2012/#3840 review finding
@@ -4481,21 +4693,26 @@ private:
                     // raced the read's own completion posting (idempotent). This
                     // also converges the OK-completion unwind route that reissued
                     // a read on the invalidated handle (unwind_pass_locked).
-                    if (w.handle && w.io_pending)
-                        ::CancelIoEx(w.handle.get(), &w.ov);
-                    if (!w.path_lost_stuck_warned && now - w.path_lost_since >= path_lost_stuck_deadline()) {
-                        // A completion that never comes (a driver or redirector that
-                        // never completes the cancelled read): observed once, per
-                        // episode; no escalation, the 20 Hz re-cancel stands.
-                        w.path_lost_stuck_warned = true;
-                        path_lost_stuck_.fetch_add(1, std::memory_order_relaxed);
-                        try {
-                            spdlog::warn("spark_file: '{}' lost-path read has not drained after {} ms; "
-                                         "the watch stays faulted until it does",
-                                         ::yuzu::log_key_token(fs::path(w.dir).string()),
-                                         path_lost_stuck_deadline().count());
-                        } catch (...) {
+                    cancel_read_locked(w);
+                    if (now - w.path_lost_since >= path_lost_stuck_deadline()) {
+                        // A completion that has not come (a driver or redirector that does
+                        // not complete the cancelled read promptly). Observed once per
+                        // episode, then escalated (#7875): the read is set aside on the old
+                        // object and a fresh one re-establishes. While the escalation is
+                        // refused (bounded) the 20 Hz re-cancel stands and the next sweep
+                        // tries again.
+                        if (!w.path_lost_stuck_warned) {
+                            w.path_lost_stuck_warned = true;
+                            path_lost_stuck_.fetch_add(1, std::memory_order_relaxed);
+                            try {
+                                spdlog::warn("spark_file: '{}' lost-path read has not drained after {} ms",
+                                             ::yuzu::log_key_token(fs::path(w.dir).string()),
+                                             path_lost_stuck_deadline().count());
+                            } catch (...) {
+                            }
                         }
+                        if (w.handle && w.io_pending && escalate_stuck_read_locked(slot, work, now))
+                            break; // `w` is the parked old object now: never touch it again
                     }
                     break;
                 }
@@ -5569,7 +5786,7 @@ private:
         release_ancestor_locked(w);
         if (w.io_pending && w.handle) {
             w.removing = true;
-            ::CancelIoEx(w.handle.get(), &w.ov);
+            cancel_read_locked(w);
             push_retiring(di->second); // may throw — see push_retiring's own contract; on a throw
                                        // di->second stays whole (already removing+cancelled) for
                                        // drop_watch() to reclaim, matching every other call site
@@ -5597,6 +5814,8 @@ private:
             hook();
         }
         retiring_.emplace_back();        // MAY THROW — `w` untouched, caller keeps ownership
+        if (w && w->retired_at == Clock::time_point{})
+            w->retired_at = Clock::now(); // #7875: the stuck-deadline anchor (sweep_stuck_reads_locked)
         retiring_.back() = std::move(w); // noexcept: unique_ptr move-assign
         const auto prev = retiring_gauge_.fetch_add(1, std::memory_order_relaxed);
         if (prev + 1 == retiring_cap() / 2) {
@@ -5656,6 +5875,25 @@ private:
                 retiring_gauge_.fetch_sub(1, std::memory_order_relaxed);
                 return;
             }
+        // A parked stuck read is destroyed here, under mu_, only on the paths that do not take
+        // it first: run() takes a drained one off the lock (take_stuck_read_locked) before
+        // reaching any drop_watch call.
+        (void)take_stuck_read_locked(w);
+    }
+
+    /// #7875: if `w` is a parked stuck read, remove it from stuck_reads_ and hand it back (its
+    /// completion has been dequeued, so nothing outstanding refers to its buffer); else null.
+    /// Under mu_; never throws.
+    std::unique_ptr<DirWatch> take_stuck_read_locked(DirWatch* w) noexcept {
+        for (auto it = stuck_reads_.begin(); it != stuck_reads_.end(); ++it)
+            if (it->get() == w) {
+                std::unique_ptr<DirWatch> out = std::move(*it);
+                stuck_reads_.erase(it);
+                stuck_reads_gauge_.fetch_sub(1, std::memory_order_relaxed);
+                stuck_read_drained_.fetch_add(1, std::memory_order_relaxed);
+                return out;
+            }
+        return nullptr;
     }
 
     void run() {
@@ -5819,6 +6057,15 @@ private:
                     // true). Matches process_completion_locked's own
                     // (now-redundant for this exact path, still needed for
                     // its other callers) removing check.
+                    if (auto dead = take_stuck_read_locked(w)) {
+                        // #7875: a parked stuck read has finally drained. Its handle may be on a
+                        // redirector whose close blocks, so it is destroyed with mu_ released
+                        // (#4278). Nothing else refers to it any more.
+                        lk.unlock();
+                        dead.reset();
+                        lk.lock();
+                        continue;
+                    }
                     drop_watch(w);
                     continue;
                 }
@@ -5959,6 +6206,13 @@ private:
     std::unordered_map<std::wstring, std::unique_ptr<DirWatch>> dirs_;      ///< real watched dirs
     std::unordered_map<std::wstring, std::unique_ptr<DirWatch>> ancestors_; ///< recreate-recovery
     std::vector<std::unique_ptr<DirWatch>> retiring_; ///< watches awaiting a drained completion
+    /// #7875: reads whose cancel outlasted the stuck deadline: a lost path's old object after
+    /// escalate_stuck_read_locked handed its state to a fresh watch, or a retired watch moved
+    /// out of retiring_ (park_stuck_retiring_locked). Each is `removing`, keeps its handle,
+    /// OVERLAPPED and buffer, is re-cancelled every sweep, and is freed only when its own
+    /// completion is dequeued (off the lock, in run()), or quarantined by stop(). Never
+    /// counted against kRetiringCap; bounded by stuck_read_cap() and one per map_key.
+    std::vector<std::unique_ptr<DirWatch>> stuck_reads_;
     std::unordered_map<std::string, KeyBinding> key_index_; ///< key→(dir,fname,gen,incarnation)
     /// Mechanism-global: bumped every time a key is (re-)registered via
     /// watch() (#2012/#3840 review finding 8) — a Notice staged for one
@@ -6067,6 +6321,12 @@ private:
     std::atomic<std::uint64_t> verify_refused_{0};       ///< verify launch refused by a full lane
     std::atomic<std::uint64_t> verify_launch_failed_{0}; ///< verify launch failed (thread creation)
     std::atomic<std::uint64_t> path_lost_stuck_{0};      ///< lost paths whose drain exceeded the deadline
+    std::atomic<std::uint64_t> path_lost_escalated_{0};  ///< #7875: see FileMechanismDebugCounters
+    std::atomic<std::uint64_t> stuck_read_refused_{0};
+    std::atomic<std::uint64_t> stuck_read_from_retiring_{0};
+    std::atomic<std::uint64_t> stuck_read_drained_{0};
+    std::atomic<std::size_t> stuck_reads_gauge_{0};
+    std::atomic<std::size_t> stuck_read_cap_override_{0}; ///< 0 = use kStuckReadCap
     std::atomic<std::uint64_t> path_lost_drained_ok_{0}; ///< drains whose completion carried `ok`
     std::atomic<std::uint64_t> path_lost_flaps_{0};      ///< losses counted as flaps (backoff seeded)
     std::atomic<std::uint64_t> verify_starved_{0};       ///< due verifications unlaunched past the threshold
@@ -6152,6 +6412,8 @@ private:
         DWORD bytes;
     };
     std::function<bool(std::wstring_view, bool, unsigned long)> completion_suppress_hook_;
+    std::function<bool(std::wstring_view)> cancel_block_hook_; ///< #7875 test seam, under mu_
+    bool cancel_block_in_stop_{false};                         ///< #7875 test seam, under mu_
     std::vector<StashedCompletion> suppressed_;
     std::vector<StashedCompletion> replay_;
     std::function<void()> pass_fail_hook_; ///< test seam (#4658); only under mu_
