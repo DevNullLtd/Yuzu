@@ -235,4 +235,20 @@ struct Listed {
     return fsw::ListError::unreadable;
 }
 
+/// Why a hop or a directory could not be had, already read in the walk's two vocabularies.
+struct OpenFailure {
+    fsw::RootState root{fsw::RootState::other};
+    fsw::ListError list{fsw::ListError::unreadable};
+};
+
+[[nodiscard]] constexpr OpenFailure failure_of(cfs::Reason reason, int os_error, std::uint32_t tag) noexcept {
+    return {root_state_of(reason, static_cast<std::uint32_t>(os_error), tag),
+            list_error_of(reason, static_cast<std::uint32_t>(os_error), tag)};
+}
+
+/// A directory the handle says is a placeholder (recall or offline bit): closed unread and a dataless gap.
+[[nodiscard]] constexpr OpenFailure dataless_failure() noexcept {
+    return {fsw::RootState::other, fsw::ListError::dataless};
+}
+
 } // namespace yuzu::shared::fs_walk::win_rules

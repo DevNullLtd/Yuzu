@@ -916,6 +916,18 @@ TEST_CASE("fs_walk_win: which open a listing takes", "[fs_walk][fs_win]") {
     CHECK(asked.empty());
 }
 
+TEST_CASE("fs_walk_win: a failed open reads in the walk's two vocabularies", "[fs_walk][fs_win]") {
+    namespace wr = win_rules;
+    namespace cfs = yuzu::agent::confined_fs;
+    const auto f = wr::failure_of(cfs::Reason::OsError, 2, 0); // ERROR_FILE_NOT_FOUND
+    CHECK(f.root == RootState::not_found);
+    CHECK(f.list == ListError::unreadable);
+    CHECK(wr::failure_of(cfs::Reason::OsError, 5, 0).list == ListError::permission_denied);
+    CHECK(wr::failure_of(cfs::Reason::ReparseRejected, 0, wr::kTagMountPoint).root == RootState::is_link);
+    CHECK(wr::dataless_failure().list == ListError::dataless);
+    CHECK(wr::dataless_failure().root == RootState::other);
+}
+
 // ---- Windows only: the real leg over a real tree ----
 
 #if defined(_WIN32)
