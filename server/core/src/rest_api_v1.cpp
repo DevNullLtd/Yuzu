@@ -110,6 +110,7 @@
 #include "software_catalog_rules.hpp" // kEcosystemFamilies: the published ecosystem vocabulary
 #include "software_catalogue_model.hpp" // shared REST+MCP software catalogue model
 #include "software_list_model.hpp"      // SAM-17: lookup list/components model (totals, status, range)
+#include "inventory_model.hpp" // shared parse/projection/paging of the generic inventory reads
 #include "software_inventory_store.hpp" // ADR-0016: typed installed-software fleet read
 #include "store_errors.hpp"
 #include "visualization_engine.hpp"
@@ -1257,7 +1258,7 @@ const std::string& openapi_spec() {
       "ExecutionResponseRow": {"type": "object", "required": ["agent_id", "execution_id", "status", "output", "timestamp"], "properties": {"agent_id": {"type": "string"}, "execution_id": {"type": "string"}, "status": {"type": "integer", "description": "Numeric CommandResponse status code as stored."}, "output": {"type": "string"}, "timestamp": {"type": "integer", "format": "int64", "description": "Agent-reported epoch seconds."}}},
 )json"
         R"json(
-      "ResultSet": {"type": "object", "required": ["id", "name", "owner_principal", "created_at", "ttl_at", "last_used_at", "pinned", "parent_id", "source_kind", "status", "source_execution_id", "device_count", "agents_failed", "agents_unanswered", "partial"], "properties": {"id": {"type": "string", "description": "rs_ followed by lowercase hex."}, "name": {"type": "string", "description": "Operator alias, unique per owner; empty when unnamed."}, "owner_principal": {"type": "string"}, "created_at": {"type": "integer", "format": "int64", "description": "Epoch seconds."}, "ttl_at": {"type": "integer", "format": "int64", "description": "Epoch seconds; the set is garbage-collected after this unless pinned."}, "last_used_at": {"type": "integer", "format": "int64", "description": "Epoch seconds."}, "pinned": {"type": "boolean"}, "parent_id": {"type": "string", "description": "Empty for a set with no lineage parent."}, "source_kind": {"type": "string", "description": "For example inventory_query, echo_query, instruction_result, manual_curate; open string."}, "status": {"type": "string", "enum": ["pending", "materialized", "failed"], "description": "pending until an asynchronous producer's fill completes, then materialized. failed when the fill was abandoned: the execution stored more than 100000 response rows (the bound of the members read). A failed set reads device_count 0, agents_failed 0 and partial false; the reason is in the server log, not in this document."}, "source_execution_id": {"type": "string", "description": "Set for asynchronous producers; empty otherwise."}, "device_count": {"type": "integer", "format": "int64"}, "agents_failed": {"type": "integer", "format": "int64", "description": "Agents that answered with a failure (a non-success status, output starting error|, an answer whose schema lacks the matcher's column, or an answer the plugin reported as constrained, that is only partly completed, when the instruction definition sets partialWhenConstrained and the matcher's column is one the definition declares) and never matched. They are absent from the set because their query failed or was incomplete, not because they do not match. Agents that never answered are counted in agents_unanswered instead. 0 for a set created from explicit device ids and for a failed set; a set created from a parent's members carries the parent's count, summed along a lineage."}, "agents_unanswered": {"type": "integer", "format": "int64", "description": "Targeted agents absent from the set because they never answered before it was filled (a set is filled at the five-minute timeout at the latest), or because their answer was not fully stored. They are absent because no complete answer was seen, not because they do not match. 1 can mean not known complete rather than an exact count. 0 for a set created from explicit device ids and for a failed set; a set created from a parent's members carries the parent's count, summed along a lineage."}, "partial": {"type": "boolean", "description": "True when agents_failed or agents_unanswered is above zero: the set may be missing devices. False for a failed set; only partial is a reliable signal along a lineage."}}},
+      "ResultSet": {"type": "object", "required": ["id", "name", "owner_principal", "created_at", "ttl_at", "last_used_at", "pinned", "parent_id", "source_kind", "status", "source_execution_id", "device_count", "agents_failed", "agents_unanswered", "partial"], "properties": {"id": {"type": "string", "description": "rs_ followed by lowercase hex."}, "name": {"type": "string", "description": "Operator alias, unique per owner; empty when unnamed."}, "owner_principal": {"type": "string"}, "created_at": {"type": "integer", "format": "int64", "description": "Epoch seconds."}, "ttl_at": {"type": "integer", "format": "int64", "description": "Epoch seconds; the set is garbage-collected after this unless pinned."}, "last_used_at": {"type": "integer", "format": "int64", "description": "Epoch seconds."}, "pinned": {"type": "boolean"}, "parent_id": {"type": "string", "description": "Empty for a set with no lineage parent."}, "source_kind": {"type": "string", "description": "For example inventory_query, echo_query, instruction_result, manual_curate; open string."}, "status": {"type": "string", "enum": ["pending", "materialized", "failed"], "description": "pending until an asynchronous producer's fill completes, then materialized. failed when the fill was abandoned: the execution stored more than 100000 response rows (the bound of the members read). A failed set reads device_count 0, agents_failed 0 and partial false; the reason is in the server log, not in this document."}, "source_execution_id": {"type": "string", "description": "Set for asynchronous producers; empty otherwise."}, "device_count": {"type": "integer", "format": "int64"}, "agents_failed": {"type": "integer", "format": "int64", "description": "Agents that answered with a failure (a non-success status, output starting error|, an answer whose schema lacks the matcher's column, or an answer the plugin reported as constrained, that is only partly completed, when the instruction definition sets partialWhenConstrained and the matcher's column is one the definition declares) and never matched. They are absent from the set because their query failed or was incomplete, not because they do not match. Agents that never answered are counted in agents_unanswered instead. 0 for a set created from explicit device ids and for a failed set; a set created from a parent's members carries the parent's count, summed along a lineage."}, "agents_unanswered": {"type": "integer", "format": "int64", "description": "Targeted agents absent from the set because they never answered before it was filled (a set is filled at the five-minute timeout at the latest), or because their answer was not fully stored. They are absent because no complete answer was seen, not because they do not match. 1 can mean not known complete rather than an exact count. A set made from an inventory query also counts here the devices left out of that read for the per-device limit (with a parent_id, only members of the parent, or all of them when more than 100 were left out). 0 for a set created from explicit device ids and for a failed set; a set created from a parent's members carries the parent's count, summed along a lineage."}, "partial": {"type": "boolean", "description": "True when agents_failed or agents_unanswered is above zero: the set may be missing devices. False for a failed set; only partial is a reliable signal along a lineage."}}},
       "ResultSetLineageNode": {"type": "object", "required": ["id", "name", "source_kind", "device_count"], "properties": {"id": {"type": "string"}, "name": {"type": "string"}, "source_kind": {"type": "string"}, "device_count": {"type": "integer", "format": "int64"}}},
       "ScopeValidateResult": {"type": "object", "required": ["valid"], "properties": {"valid": {"type": "boolean"}, "expression": {"type": "string", "description": "The input expression echoed verbatim; present only when valid is true."}, "error": {"type": "string", "description": "Parse error message; present only when valid is false."}}},
       "ScopePreviewResult": {"type": "object", "required": ["expression", "matched_count", "matched_agents"], "properties": {"expression": {"type": "string"}, "matched_count": {"type": "integer", "description": "Number of matched agents after confinement to the caller's visible devices."}, "matched_agents": {"type": "array", "items": {"type": "string"}, "description": "Agent ids; narrowed to the caller's visible devices."}, "warning": {"type": "string", "description": "Present only when more than 50 agents match."}}},
@@ -1372,7 +1373,7 @@ const std::string& openapi_spec() {
         R"json(
       "DiscoverPluginDocManifest": {"type": "object", "properties": {"manifest_version": {"type": "integer"}, "name": {"type": "string"}, "version": {"type": "string"}, "description": {"type": "string"}, "kind": {"$ref": "#/components/schemas/DiscoverPluginKind"}, "platforms": {"$ref": "#/components/schemas/DiscoverPluginPlatforms"}, "security": {"type": "array", "items": {"type": "object", "properties": {"action": {"type": "string"}, "dispatch_class": {"type": "string"}, "execute_gate": {"type": "string"}, "mutability": {"type": "string"}, "operation": {"type": "string"}, "risk_tier": {"type": "string"}, "securable": {"type": "string"}}, "required": ["action", "dispatch_class", "execute_gate", "mutability", "operation", "risk_tier", "securable"]}}, "actions": {"type": "array", "items": {"type": "object", "properties": {"action": {"type": "string"}, "definition_ids": {"type": "array", "items": {"type": "string"}}, "legs": {"type": "object", "properties": {"windows": {"type": "object", "properties": {"fallback": {"type": "string"}, "mechanism": {"type": "string"}, "rung": {"type": "string", "description": "Empty string when not applicable."}, "support": {"type": "string"}}, "required": ["fallback", "mechanism", "rung", "support"]}, "macos": {"type": "object", "properties": {"fallback": {"type": "string"}, "mechanism": {"type": "string"}, "rung": {"type": "string", "description": "Empty string when not applicable."}, "support": {"type": "string"}}, "required": ["fallback", "mechanism", "rung", "support"]}, "linux": {"type": "object", "properties": {"fallback": {"type": "string"}, "mechanism": {"type": "string"}, "rung": {"type": "string", "description": "Empty string when not applicable."}, "support": {"type": "string"}}, "required": ["fallback", "mechanism", "rung", "support"]}}, "required": ["windows", "macos", "linux"]}}, "required": ["action", "definition_ids", "legs"]}}, "definitions": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "display_name": {"type": "string"}, "description": {"type": "string"}, "approval_mode": {"type": "string", "description": "auto, role-gated, or empty."}, "author_roles": {"type": "array", "items": {"type": "string"}}, "execute_roles": {"type": "array", "items": {"type": "string"}}, "platforms": {"type": "array", "items": {"type": "string", "description": "windows, linux or darwin."}}, "gather": {"type": "object", "additionalProperties": true, "description": "Gather schedule; carries ttlSeconds when scheduled, otherwise empty."}}, "required": ["id", "display_name", "description", "approval_mode", "author_roles", "execute_roles", "platforms", "gather"]}}, "inputs": {"type": "array", "items": {"type": "object", "properties": {"definition_id": {"type": "string"}, "name": {"type": "string"}, "type": {"type": "string"}, "required": {"type": "boolean"}, "description": {"type": "string"}, "default": {"description": "String, integer or null."}, "constraints": {"type": "object", "nullable": true, "description": "Any of pattern, minimum, maximum, minLength, maxLength, enum.", "additionalProperties": true}}, "required": ["definition_id", "name", "type", "required", "description", "default", "constraints"]}}, "outputs": {"type": "array", "items": {"type": "object", "properties": {"definition_id": {"type": "string"}, "columns": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "type": {"type": "string"}, "description": {"type": "string", "nullable": true}, "example": {"description": "String, integer, boolean or null."}, "platforms": {"type": "array", "nullable": true, "items": {"type": "string"}}, "values": {"type": "array", "nullable": true, "items": {"type": "string"}}}, "required": ["name", "type", "description", "example", "platforms", "values"]}}}, "required": ["definition_id", "columns"]}}, "how_it_works": {"type": "string"}, "outputs_note": {"type": "string"}, "privileges": {"type": "array", "items": {"type": "object", "properties": {"os": {"type": "string"}, "runs_as": {"type": "string"}, "grant": {"type": "string"}, "if_refused": {"type": "string"}, "measured": {"type": "string"}}, "required": ["os", "runs_as", "grant", "if_refused", "measured"]}}, "result_status": {"type": "array", "items": {"type": "object", "properties": {"status": {"type": "string"}, "when": {"type": "string"}, "completeness": {"type": "string"}, "provenance": {"type": "string"}}, "required": ["status", "when", "completeness", "provenance"]}}, "where_the_data_goes": {"type": "array", "items": {"type": "string"}}, "samples": {"type": "object", "additionalProperties": true, "description": "Keyed by OS (windows, macos, linux; any may be absent). Each value holds a stamp object and the sampled actions with params, rc, rows and row_count."}, "caveats": {"type": "array", "items": {"type": "string"}}, "source": {"type": "object", "properties": {"plugin": {"type": "array", "items": {"type": "string"}}, "tests": {"type": "array", "items": {"type": "string"}}, "definitions": {"type": "array", "items": {"type": "string"}}, "capability_rows": {"type": "array", "items": {"type": "string"}}, "changelog": {"type": "array", "items": {"type": "string"}}, "privilege_row": {"type": "boolean"}}, "required": ["plugin", "tests", "definitions", "capability_rows", "changelog", "privilege_row"]}, "readme": {"type": "string", "description": "Repo-relative README path."}, "leg_hash": {"type": "string", "description": "Short hash of the per-OS leg data."}}, "required": ["manifest_version", "name", "version", "description", "kind", "platforms", "security", "actions", "definitions", "inputs", "outputs", "how_it_works", "outputs_note", "privileges", "result_status", "where_the_data_goes", "samples", "caveats", "source", "readme", "leg_hash"]},
       "DiscoverPluginDocsCatalog": {"type": "object", "properties": {"catalog": {"type": "string", "enum": ["plugin-docs"]}, "version": {"type": "integer"}, "source": {"type": "string", "enum": ["build-embedded"]}, "description": {"type": "string"}, "plugin_count": {"type": "integer"}, "skipped_invalid": {"type": "integer", "description": "Embedded manifests dropped for failing the minimum shape; expected 0."}, "plugins": {"type": "array", "items": {"$ref": "#/components/schemas/DiscoverPluginDocManifest"}}}, "required": ["catalog", "version", "source", "description", "plugin_count", "skipped_invalid", "plugins"]},
-      "InventoryDataRecord": {"type": "object", "properties": {"agent_id": {"type": "string"}, "plugin": {"type": "string"}, "data": {"description": "The plugin's stored JSON blob embedded as-is; falls back to the raw string when the stored text is not valid JSON."}, "collected_at": {"type": "integer", "format": "int64", "description": "Epoch seconds the agent collected the data."}}, "required": ["agent_id", "plugin", "data", "collected_at"]},
+      "InventoryDataRecord": {"type": "object", "properties": {"agent_id": {"type": "string"}, "plugin": {"type": "string"}, "data": {"description": "The plugin's stored JSON text embedded as stored, byte for byte (only the ASCII whitespace around it is trimmed); a JSON string holding the stored text when it is not valid JSON."}, "collected_at": {"type": "integer", "format": "int64", "description": "Epoch seconds the agent collected the data."}}, "required": ["agent_id", "plugin", "data", "collected_at"]},
       "InventoryEvalResult": {"type": "object", "properties": {"agent_id": {"type": "string"}, "match": {"type": "boolean", "description": "Whether the agent's records satisfy the conditions under the requested combine mode."}, "matched_value": {"type": "string", "description": "The value that was compared; empty when nothing matched or no value applies."}, "plugin": {"type": "string"}, "collected_at": {"type": "integer", "format": "int64"}}, "required": ["agent_id", "match", "matched_value", "plugin", "collected_at"]},
 )json"
         R"json(
@@ -1832,11 +1833,14 @@ const std::string& openapi_spec() {
         // Group guides (16 of 30). Own segment (MSVC C2026 16,380-byte cap).
         R"json(
     {"name": "Inventory", "description": "Read the installed software on every device, rolled up by title or listed per install, plus the generic per-source inventory data and a condition evaluator over it.", "x-yuzu-guide": {
-      "overview": ["Each agent reports its installed software to the server once a day. The software routes read that data from a typed store, either one row per install (/inventory/software) or one row per software title with fleet totals (/inventory/software/catalogue and its versions drill).", "The other routes (/inventory/tables, /inventory/{agent_id}/{plugin}, /inventory/query and /inventory/evaluate) read a separate, generic store of per-source inventory blobs. It holds every source that has no typed store of its own. It does not hold installed software, device identity, app performance, software licensing or app usage."],
+      "overview": ["Each agent reports its installed software to the server once a day. The software routes read that data from a typed store, either one row per install (/inventory/software) or one row per software title with fleet totals (/inventory/software/catalogue and its versions drill).", "The other routes (/inventory/tables, /inventory/{agent_id}/{plugin}, /inventory/query and /inventory/evaluate) read a separate, generic store of per-source inventory blobs. It holds every source that has no typed store of its own, and it does not hold installed software, device identity, app performance, software licensing or app usage. The agent's own sources are all typed, so on a stock deployment this store is empty and an empty answer from these routes is normal."],
       "how_it_works": [{"title": "Agent collects", "text": "Eleven in-process actions run on the endpoint (installed_apps, three pkg_inventory actions, windows_optional_features, msi_packages, runtimes.python, runtimes.dotnet, runtimes.jvm, middleware ibm_mq and hardware.drivers_inventory), each as its own section of one report."}, {"title": "Daily sync", "text": "The report is sent about every 24 hours at a stable per-agent offset: a section in full on first contact and when the server asks for it, a row-hash delta when it changed, nothing while it is unchanged; an unchanged report is skipped by hash."}, {"title": "Server stores", "text": "The server keeps the rows of each device, one section per source. A source that cannot answer in full (a constrained read, a timeout, an oversize listing, an unsupported OS) sends a status-only section instead of rows; the server keeps that source's stored rows, shows them as unconfirmed until a full section confirms them, and the other sources are unaffected."}, {"title": "Operators read", "text": "These routes, the MCP tool query_installed_software and the dashboard Software page read the same store."}],
-      "tables": [{"title": "Where software rows come from", "caption": "The source field of each row names its producer.", "columns": ["Producer", "Platform", "What it contributes"], "rows": [["installed_apps.list_inventory", "All", "Windows registry Uninstall keys, Linux dpkg, rpm, pacman and apk packages, macOS apps and installer receipts. Without it nothing is sent."], ["pkg_inventory.packages", "macOS, Windows", "Homebrew formulae and casks on macOS; Chocolatey packages on Windows."], ["pkg_inventory.managers", "macOS, Windows", "One presence row per manager: homebrew on macOS, chocolatey and winget on Windows."], ["pkg_inventory.store_packages", "Linux, Windows", "Active snaps and flatpaks on Linux; Appx and MSIX packages on Windows. A flatpak row has an empty version because its branch is a ref, not a version."], ["windows_optional_features.list", "Windows", "Every optional feature the host knows, enabled or not. The version field holds the feature state."], ["msi_packages.list_inventory", "Windows", "Machine-context MSI products. The product code is returned as package_id."], ["runtimes.python", "All", "Python interpreters at the standard machine roots (major.minor only on Linux). A constrained read is a status-only section; the stored rows are kept as unconfirmed."], ["runtimes.dotnet", "All", ".NET runtimes, SDKs and .NET Framework (Windows registry, macOS and Linux directory walks). A constrained read is a status-only section; the stored rows are kept as unconfirmed."], ["runtimes.jvm", "All", "Installed JVMs by image type, version, home and vendor (Windows registry, macOS JavaVirtualMachines, Linux standard roots). A constrained read is a status-only section; the stored rows are kept as unconfirmed."], ["middleware.ibm_mq", "Linux, Windows", "Registered IBM MQ installations, read from the installer metadata on Linux and from the registry on Windows, with no process started. On Linux the version is version.release.modification and the fix pack is not carried; on Windows it is the full VRMF value. A constrained read is a status-only section; the stored rows are kept as unconfirmed."], ["hardware.drivers_inventory", "Windows, Linux", "Signed PnP drivers on Windows (kind driver, publisher the provider or the signer) and loaded kernel modules on Linux (ecosystem kernel_module). macOS reports the source as not collected. Drivers carry no CPE identity."]]}, {"title": "Which store each route reads", "columns": ["Route", "Store", "Gate"], "rows": [["/inventory/software", "Typed software store", "Fleet-read gate, narrowed to the caller's scope"], ["/inventory/software/catalogue", "Typed software store, hourly rollup", "Fleet-read gate, unconfined for the fleet view"], ["/inventory/software/catalogue/versions", "Typed software store, hourly rollup", "Fleet-read gate, unconfined for the fleet view"], ["/inventory/tables", "Generic blob store", "Plain Inventory:Read check"], ["/inventory/{agent_id}/{plugin}", "Generic blob store", "Plain Inventory:Read check"], ["/inventory/query", "Generic blob store", "Plain Inventory:Read check"], ["/inventory/evaluate", "Generic blob store", "Fleet-read gate, narrowed to the caller's scope"]]}],
-      "access": {"permissions": ["Inventory:Read through the fleet-read check, for /inventory/software and /inventory/evaluate. A management-group-confined operator sees only the devices in scope, and a service-scoped token is admitted only while RBAC enforcement is on, then narrowed to its service's devices.", "Inventory:Read through the fleet-read check, for the two catalogue routes. The fleet-wide view needs an unconfined caller, and a confined caller gets 403. Passing agent_id gives a per-device view for a device in scope. Service-scoped tokens are refused on both routes.", "A GLOBAL Inventory:Write grant for POST and DELETE /inventory/software/lifecycle/rules, and a GLOBAL Inventory:Read grant for the GET. The imported rules are fleet-wide, so a management-group-confined caller is refused and a service-scoped token is denied.", "Inventory:Read as a plain permission check, for /inventory/tables, /inventory/{agent_id}/{plugin} and /inventory/query. These routes apply no per-device filter, so a caller who passes the check reads every device's blobs. Service-scoped tokens are refused."], "audit": ["inventory.software.query, written for each served read of /inventory/software, as a failure row when the store is degraded, and as a denied row when the scope hid devices", "inventory.software.export, written for a format=json or format=csv export of /inventory/software and for the titles CSV export of the catalogue", "inventory.software.catalog, written for each served catalogue page, and as a denied row for a confined caller or an out-of-scope device", "inventory.software.versions, written for each served per-title version read, and as a denied row for a confined caller or an out-of-scope device", "software_estate.lifecycle_rules.import and software_estate.lifecycle_rules.delete, written as a requested row ahead of the write and again with the outcome, and as a denied row for a refused file; software_estate.lifecycle_rules.read, written only for a refused source"], "notes": ["The software routes are set-and-proceed on audit. If a row cannot be written the data is still served, the JSON body carries audit_persisted false and a CSV carries Sec-Audit-Failed.", "The four generic routes write no audit row of their own on success. A refused permission check is audited by the gate.", "A service-scoped token is refused on the catalogue routes with a 403 that names no permission, because no grant would admit it."]},
-      "good_to_know": [{"label": "Fail closed", "text": "If a store or the scope lookup cannot be read, the routes answer 503. They never answer 200 with an empty list, so an outage cannot be read as software installed nowhere. The software routes add retry_after_ms."}, {"label": "Catalogue building", "text": "Before the first catalogue refresh the JSON catalogue answers 200 with kpis.building set. The fleet CSV export and the unfiltered versions read answer 503 with a retry hint, because an empty file would read as no titles."}, {"label": "Empty fields", "text": "A field the source does not store is an empty string, never a placeholder. Test for an empty string, not for a missing key."}, {"label": "Paging", "text": "Software reads use an opaque cursor tied to the filter set. Keep paging until next_cursor is null, because a page can be short or empty while the cursor is still set. A catalogue cursor also expires when the catalogue refreshes, and a 400 tells you to restart from the first page."}, {"label": "Exports", "text": "format=json or format=csv on /inventory/software exports install rows, and format=csv on the catalogue exports titles. The limit is then a total cap with a ceiling of 10000, and X-Result-Truncated-By-Cap says the cap was reached."}, {"label": "Generic reads", "text": "POST /inventory/query does not page. Its pagination object always reports start 0 and page_size 50 whatever limit you send, so read result_truncated_by_cap to learn whether the read was cut."}, {"label": "Evaluate limits", "text": "POST /inventory/evaluate reads at most 5000 inventory records and flags a cut read with result_truncated_by_cap. A request with more than 500 conditions is a 400. Records excluded as over-nested or unparseable are counted in results_excluded_by_poison and results_excluded_by_parse_error."}, {"label": "Privacy", "text": "Only machine-scope software is collected. On Windows the registry walk reads the machine hive and the agent service account's own hive, and no other user's software or user name is collected. The agent flag --inventory-disable stops the whole daily sync."}, {"label": "Sync now", "text": "The Software page's Sync now button calls POST /hardware/sync, which is documented under the Hardware group."}, {"label": "Lifecycle rules", "text": "POST /inventory/software/lifecycle/rules replaces the whole imported lifecycle rule set with a csv or cle file and never touches the shipped or external rules. An imported CLE rule applies to every version of a product: a record that names one exact version or a range is skipped and counted in skipped, never stored as a prefix. The file is read all or nothing. GET lists one source and DELETE empties the imported set. A degraded store is a 503, never an empty list."}],
+      "tables": [{"title": "Where software rows come from", "caption": "The source field of each row names its producer.", "columns": ["Producer", "Platform", "What it contributes"], "rows": [["installed_apps.list_inventory", "All", "Windows registry Uninstall keys, Linux dpkg, rpm, pacman and apk packages, macOS apps and installer receipts. Without it nothing is sent."], ["pkg_inventory.packages", "macOS, Windows", "Homebrew formulae and casks on macOS; Chocolatey packages on Windows."], ["pkg_inventory.managers", "macOS, Windows", "One presence row per manager: homebrew on macOS, chocolatey and winget on Windows."], ["pkg_inventory.store_packages", "Linux, Windows", "Active snaps and flatpaks on Linux; Appx and MSIX packages on Windows. A flatpak row has an empty version because its branch is a ref, not a version."], ["windows_optional_features.list", "Windows", "Every optional feature the host knows, enabled or not. The version field holds the feature state."], ["msi_packages.list_inventory", "Windows", "Machine-context MSI products. The product code is returned as package_id."], ["runtimes.python", "All", "Python interpreters at the standard machine roots (major.minor only on Linux). A constrained read is a status-only section; the stored rows are kept as unconfirmed."], ["runtimes.dotnet", "All", ".NET runtimes, SDKs and .NET Framework (Windows registry, macOS and Linux directory walks). A constrained read is a status-only section; the stored rows are kept as unconfirmed."], ["runtimes.jvm", "All", "Installed JVMs by image type, version, home and vendor (Windows registry, macOS JavaVirtualMachines, Linux standard roots). A constrained read is a status-only section; the stored rows are kept as unconfirmed."], ["middleware.ibm_mq", "Linux, Windows", "Registered IBM MQ installations, read from the installer metadata on Linux and from the registry on Windows, with no process started. On Linux the version is version.release.modification and the fix pack is not carried; on Windows it is the full VRMF value. A constrained read is a status-only section; the stored rows are kept as unconfirmed."], ["hardware.drivers_inventory", "Windows, Linux", "Signed PnP drivers on Windows (kind driver, publisher the provider or the signer) and loaded kernel modules on Linux (ecosystem kernel_module). macOS reports the source as not collected. Drivers carry no CPE identity."]]}, {"title": "Which store each route reads", "columns": ["Route", "Store", "Gate"], "rows": [["/inventory/software", "Typed software store", "Fleet-read gate, narrowed to the caller's scope"], ["/inventory/software/catalogue", "Typed software store, hourly rollup", "Fleet-read gate, unconfined for the fleet view"], ["/inventory/software/catalogue/versions", "Typed software store, hourly rollup", "Fleet-read gate, unconfined for the fleet view"], ["/inventory/tables", "Generic blob store", "Fleet-read gate, narrowed to the caller's scope"], ["/inventory/{agent_id}/{plugin}", "Generic blob store", "Fleet-read gate, narrowed to the caller's scope"], ["/inventory/query", "Generic blob store", "Fleet-read gate, narrowed to the caller's scope"], ["/inventory/evaluate", "Generic blob store", "Fleet-read gate, narrowed to the caller's scope"]]}],
+)json"
+        // Split (docs-lint 15000 byte and MSVC C2026 per-literal caps): the Inventory group guide
+        // grew.
+        R"json(      "access": {"permissions": ["Inventory:Read through the fleet-read check, for /inventory/software. A management-group-confined operator sees only the devices in scope, and a service-scoped token is admitted only while RBAC enforcement is on, then narrowed to its service's devices.", "Inventory:Read through the fleet-read check, for the two catalogue routes. The fleet-wide view needs an unconfined caller, and a confined caller gets 403. Passing agent_id gives a per-device view for a device in scope. Service-scoped tokens are refused on both routes.", "A GLOBAL Inventory:Write grant for POST and DELETE /inventory/software/lifecycle/rules, and a GLOBAL Inventory:Read grant for the GET. The imported rules are fleet-wide, so a management-group-confined caller is refused and a service-scoped token is denied.", "Inventory:Read through the fleet-read check, for /inventory/tables, /inventory/{agent_id}/{plugin}, /inventory/query and /inventory/evaluate. A management-group-confined operator reads only the devices in scope: the scope is applied inside the store query, so a page is full of the caller's own records and a device outside the scope reads exactly like one that has reported nothing. Service-scoped tokens are refused on all four, before any permission is checked."], "audit": ["inventory.generic.access_denied, written as a denied row when a service-scoped token is refused on one of the four generic routes", "inventory.software.query, written for each served read of /inventory/software, as a failure row when the store is degraded, and as a denied row when the scope hid devices", "inventory.software.export, written for a format=json or format=csv export of /inventory/software and for the titles CSV export of the catalogue", "inventory.software.catalog, written for each served catalogue page, and as a denied row for a confined caller or an out-of-scope device", "inventory.software.versions, written for each served per-title version read, and as a denied row for a confined caller or an out-of-scope device", "software_estate.lifecycle_rules.import and software_estate.lifecycle_rules.delete, written as a requested row ahead of the write and again with the outcome, and as a denied row for a refused file; software_estate.lifecycle_rules.read, written only for a refused source"], "notes": ["The software routes are set-and-proceed on audit. If a row cannot be written the data is still served, the JSON body carries audit_persisted false and a CSV carries Sec-Audit-Failed.", "The four generic routes write no audit row of their own on success. A refused permission check is audited by the gate, and a refused service-scoped token by inventory.generic.access_denied.", "A service-scoped token is refused on the catalogue routes with a 403 that names no permission, because no grant would admit it."]},
+      "good_to_know": [{"label": "Fail closed", "text": "If a store or the scope lookup cannot be read, the routes answer 503. They never answer 200 with an empty list, so an outage cannot be read as software installed nowhere. The software routes add retry_after_ms."}, {"label": "Catalogue building", "text": "Before the first catalogue refresh the JSON catalogue answers 200 with kpis.building set. The fleet CSV export and the unfiltered versions read answer 503 with a retry hint, because an empty file would read as no titles."}, {"label": "Empty fields", "text": "A field the source does not store is an empty string, never a placeholder. Test for an empty string, not for a missing key."}, {"label": "Paging", "text": "Software reads use an opaque cursor tied to the filter set. Keep paging until next_cursor is null, because a page can be short or empty while the cursor is still set. A catalogue cursor also expires when the catalogue refreshes, and a 400 tells you to restart from the first page."}, {"label": "Exports", "text": "format=json or format=csv on /inventory/software exports install rows, and format=csv on the catalogue exports titles. The limit is then a total cap with a ceiling of 10000, and X-Result-Truncated-By-Cap says the cap was reached."}, {"label": "Generic reads", "text": "A degraded permission lookup answers 503 with retry_after_ms, never 403. POST /inventory/query pages by cursor: send the next_cursor of a response as the cursor of the next request, with the same agent_id, plugin, since and until, and stop when it is null. A cursor is opaque; a malformed one, or one issued for other filters, is a 400 and the loop restarts from the first page. Records are ordered by agent_id, then plugin, in byte order (not by collection time), and the next page starts strictly after the last record the previous page reached. A page of exactly the limit carries a next_cursor and the next read can be empty; a page with no rows but a next_cursor is not the end, as records that cannot be served are skipped: follow the next_cursor. A page can be shorter than the limit. Paging has no snapshot: no (agent_id, plugin) is returned twice in one loop, and a record that matches the filters for the whole loop is met once however often it is re-reported. A record added behind the position is not seen, and a record already returned is not returned again with its newer data: read again from the first page. With until, a record re-reported past it mid-loop may not be seen. result_truncated_by_cap true with a null next_cursor means the listing is cut short and no cursor can resume it: narrow the query. The cursor never widens a page beyond the scope in effect when that page is requested. An offset key is ignored. The pagination object reports this page: total is the records in it and page_size the limit. Records whose stored data nests deeper than the shared depth bound are left out and counted in results_excluded_by_poison; result_truncated_by_cap says the read hit its row limit or byte cap, so more records may exist."}, {"label": "Evaluate limits", "text": "POST /inventory/evaluate reads at most 5000 inventory records and always reports truncated (true when the read was cut) and truncated_reason (row_cap, byte_cap or null); a read of exactly 5000 records is not cut. A request with more than 500 conditions is a 400. Records excluded as over-nested or unparseable are counted in results_excluded_by_poison and results_excluded_by_parse_error."}, {"label": "Privacy", "text": "Only machine-scope software is collected. On Windows the registry walk reads the machine hive and the agent service account's own hive, and no other user's software or user name is collected. The agent flag --inventory-disable stops the whole daily sync."}, {"label": "Sync now", "text": "The Software page's Sync now button calls POST /hardware/sync, which is documented under the Hardware group."}, {"label": "Lifecycle rules", "text": "POST /inventory/software/lifecycle/rules replaces the whole imported lifecycle rule set with a csv or cle file and never touches the shipped or external rules. An imported CLE rule applies to every version of a product: a record that names one exact version or a range is skipped and counted in skipped, never stored as a prefix. The file is read all or nothing. GET lists one source and DELETE empties the imported set. A degraded store is a 503, never an empty list."}],
       "docs": ["docs/user-manual/inventory.md"]
     }},
     {"name": "License Management", "description": "Activate, read and remove the platform license, and list its expiry and seat-limit alerts. These routes are not served by this server. They appear in the document for reference only.", "x-yuzu-guide": {
@@ -1935,7 +1939,7 @@ const std::string& openapi_spec() {
       "how_it_works": [{"title": "Produce a set", "text": "An inventory query or a direct create fills the set at once. An Echo SQL query or an instruction run dispatches a command to agents and returns a pending set with no members yet."}, {"title": "Wait for answers", "text": "A background pass runs about every two seconds. It fills a pending set when every targeted agent has answered, or after five minutes with whatever has answered by then. Only successful replies that match the set's matcher become members."}, {"title": "Narrow further", "text": "Pass a set as parent_id when producing the next set, or use from_result_set:<id> in a scope expression. The producers that run a query limit it to the devices the earlier set holds."}, {"title": "Keep or expire", "text": "Pin a set to keep it. Unpinned sets are removed by a sweep that runs about every five minutes once their expiry has passed."}],
       "tables": [{"title": "Ways to make a set", "columns": ["Route", "What runs", "Result", "Permission"], "rows": [["POST /result-sets", "Nothing. You supply device_ids", "materialized at once", "Ownership only. Infrastructure:Read scope applies when device_ids is not empty"], ["POST /result-sets/from-inventory-query", "An inventory query on the server", "materialized at once", "Inventory:Read, management group scoped"], ["POST /result-sets/from-echo-query", "SQL sent to agents (echo sql)", "pending, filled later", "Execution:Execute"], ["POST /result-sets/from-instruction-result", "A stored instruction definition sent to agents", "pending, filled later", "Execution:Execute"], ["POST /result-sets/{id}/re-eval", "The set's own source query, run again", "new pending set", "Execution:Execute"]]}, {"title": "Limits", "columns": ["Limit", "Value", "When it is reached"], "rows": [["Default lifetime", "1 hour", "The sweep removes the set unless it is pinned"], ["Sets per owner", "10000", "Creating another set is refused"], ["Members per set", "100000", "A direct create is refused"], ["Response rows read to fill a pending set", "100000", "The set is marked failed, not filled: it reads device_count 0, agents_failed 0 and partial false, and the reason is in the server log"],["Pinned sets per owner", "50", "Pinning another set is refused"], ["Wait for a pending set", "5 minutes", "The set is filled with the replies received so far"], ["Inventory rows read", "5000", "The inventory query is refused, never cut short"], ["SQL text length", "100000 bytes", "The request is refused"], ["List page size", "50 by default, up to 500", "A whole number outside 1 to 500 falls back to 50. Anything that is not a whole number is a 400"], ["Member page size", "1000 by default, up to 10000", "A whole number outside 1 to 10000 falls back to 1000. Anything that is not a whole number is a 400"]]}],
       "access": {"permissions": ["Execution:Execute gates from-echo-query, from-instruction-result and re-eval. The dispatch is limited to devices the caller may reach, so hidden devices are never sent the command.", "Inventory:Read, management group scoped, gates from-inventory-query. Devices outside the caller's scope are left out of the match.", "Infrastructure:Read, management group scoped, gates the members list and is applied before paging. It also gates a direct create whose device_ids list is not empty.", "Infrastructure:Write (create, pin, unpin) and Infrastructure:Delete (delete) are borrowed labels for the MCP tier check. They are not grantable RBAC permissions."], "audit": ["result_set.create, written for each create or re-eval attempt that passes validation. The outcome is success, denied or failure, and the detail carries a reason token. The success row is written after the set exists and a failed write does not undo it. A request refused at validation with a 400 (bad JSON) writes no row, except that a missing or oversized sql, or a sql over a raw capture table (RESULT_SET_REEVAL_STALE_SOURCE), on from-echo-query and re-eval writes a result_set.create row with outcome denied and reason=sql_missing, sql_too_large or stale_source (never the sql text), the same stale_source refusal of an echo.sql instruction, on from-instruction-result and on re-eval of an instruction_result set, writes one with source_kind=instruction_result, and a refusal for a NUL byte in the name, the sql, an instruction parameter or parent_id writes a result_set.create row with outcome denied and reason=field_contains_nul, and a RESULT_SET_SOURCE_NOT_SUPPORTED refusal (a Forensics-tier source) writes one with reason=forensics_source and source_kind. A 409 RESULT_SET_NOT_READY refusal (a pending or failed parent) writes no row.", "result_set.pin, result_set.unpin and result_set.delete, written on success.", "result_set.access, outcome denied, written when an id is not found or not owned by the caller.", "result_set.list, result_set.members and result_set.lineage, outcome failure only, written when the store read fails. Successful reads are not audited.", "result_set.heal, written when re-eval discards a stored query that nests too deeply.", "result_set.create.access_denied, result_set.list.access_denied and the matching verbs for detail, members, lineage, pin, unpin and delete, outcome denied, written when a service-scoped token is refused."], "notes": ["Service-scoped API tokens get a 403 on the nine routes that do not dispatch, and the error names no permission to ask for. The three routes that dispatch (from-echo-query, from-instruction-result, re-eval) rely on the Execution:Execute check instead.", "A token that carries an MCP tier is also held to that tier's policy on create, pin, unpin and delete. Plain sessions and tokens without a tier are not affected by that check.", "Every route here has an MCP twin, for example list_result_sets, create_result_set_from_echo_query and reevaluate_result_set."]},
-      "good_to_know": [{"label": "Pending sets", "text": "The two dispatching producers and re-eval answer 202 with status pending and device_count 0. Poll GET /result-sets/{id} until status is materialized, or watch source_execution_id on the events stream. A direct create and an inventory query answer 201 with the finished set."}, {"label": "After a dispatch", "text": "If the store fails or the quota is hit after the command was already sent, the error message says so and carries the execution id. Do not send the request again. Look up that execution to see what happened."}, {"label": "Nobody reached", "text": "A 503 with RESULT_SET_NO_AGENTS means the command reached no agent. Targets may be unreachable, hidden from the caller, quarantined, or withheld because containment state could not be read. The response does not say which, because hidden devices must stay hidden."}, {"label": "Parent ids", "text": "On the two dispatching producers parent_id may be an rs_ id or the name of one of the caller's own sets. A direct create and the inventory query take the rs_ id only, and the id in a route path is always an rs_ id. A parent_id that is empty or not a string is rejected with 400 and never ignored."}, {"label": "Inventory query", "text": "The query reads at most 5000 inventory rows. If the read is cut short, or a record cannot be parsed, the route answers 503 and creates nothing, so a set is never narrower than the true match. With parent_id, only members of that parent are kept."}, {"label": "Re-eval", "text": "Only sets made by an Echo query or an instruction run can be re-evaluated. The result is a new set, and a named original gives it the same name with the suffix (re-eval). The original is left alone. The caller's current permission and visibility apply, so the new members can differ. It is refused with 400 if the original was built from a parent set that has since been deleted."}, {"label": "Members and counts", "text": "The members list shows only devices the caller can see, and that narrowing happens before the page limit. The device_count on the set record is not narrowed, so it can be larger than what the list returns."}, {"label": "Unknown ids on create", "text": "If any id in device_ids is unknown or hidden from the caller the whole request is refused with 400. The message names up to 20 of them. An unknown id and a hidden one look the same."}, {"label": "Fail-closed reads", "text": "List, members and lineage answer 503 with retry_after_ms 5000 when the store cannot be read. They never return an empty list for a failed read."}, {"label": "Pin and delete", "text": "A pinned set cannot be deleted until it is unpinned, and the 51st pin is refused. A delete answers 200 with deleted true, not 204."}, {"label": "Input checks", "text": "Each inventory condition is checked before the query runs: plugin, field and op must be strings, and the value must be a string, a number (with a comparison operator) or a boolean (with == or !=). A bad condition is a 400. On from-instruction-result a matcher that is present but not a JSON object, or has a malformed threshold, is a 400 and nothing is dispatched."}, {"label": "Who becomes a member", "text": "An Echo query keeps agents that returned at least one row, or every successful responder when include_empty is true. An instruction run with no matcher keeps every successful responder, and its matcher can ask for any response, a minimum number of Echo rows, or a test on one output column. A responder that failed never qualifies."}],
+      "good_to_know": [{"label": "Pending sets", "text": "The two dispatching producers and re-eval answer 202 with status pending and device_count 0. Poll GET /result-sets/{id} until status is materialized, or watch source_execution_id on the events stream. A direct create and an inventory query answer 201 with the finished set."}, {"label": "After a dispatch", "text": "If the store fails or the quota is hit after the command was already sent, the error message says so and carries the execution id. Do not send the request again. Look up that execution to see what happened."}, {"label": "Nobody reached", "text": "A 503 with RESULT_SET_NO_AGENTS means the command reached no agent. Targets may be unreachable, hidden from the caller, quarantined, or withheld because containment state could not be read. The response does not say which, because hidden devices must stay hidden."}, {"label": "Parent ids", "text": "On the two dispatching producers parent_id may be an rs_ id or the name of one of the caller's own sets. A direct create and the inventory query take the rs_ id only, and the id in a route path is always an rs_ id. A parent_id that is empty or not a string is rejected with 400 and never ignored."}, {"label": "Inventory query", "text": "The query reads at most 5000 inventory rows. If the read is cut short, or a record cannot be parsed, the route answers 503 and creates nothing. A device over the per-device limit (more than 32 records or 1 MiB) is left out unjudged, so the set can be narrower than the true match: the response names it, and the set counts it in agents_unanswered and reads partial. With parent_id, only members of that parent are kept, and a left-out device counts only if it is a member of the parent, or when more than 100 were left out."}, {"label": "Re-eval", "text": "Only sets made by an Echo query or an instruction run can be re-evaluated. The result is a new set, and a named original gives it the same name with the suffix (re-eval). The original is left alone. The caller's current permission and visibility apply, so the new members can differ. It is refused with 400 if the original was built from a parent set that has since been deleted."}, {"label": "Members and counts", "text": "The members list shows only devices the caller can see, and that narrowing happens before the page limit. The device_count on the set record is not narrowed, so it can be larger than what the list returns."}, {"label": "Unknown ids on create", "text": "If any id in device_ids is unknown or hidden from the caller the whole request is refused with 400. The message names up to 20 of them. An unknown id and a hidden one look the same."}, {"label": "Fail-closed reads", "text": "List, members and lineage answer 503 with retry_after_ms 5000 when the store cannot be read. They never return an empty list for a failed read."}, {"label": "Pin and delete", "text": "A pinned set cannot be deleted until it is unpinned, and the 51st pin is refused. A delete answers 200 with deleted true, not 204."}, {"label": "Input checks", "text": "Each inventory condition is checked before the query runs: plugin, field and op must be strings, and the value must be a string, a number (with a comparison operator) or a boolean (with == or !=). A bad condition is a 400. On from-instruction-result a matcher that is present but not a JSON object, or has a malformed threshold, is a 400 and nothing is dispatched."}, {"label": "Who becomes a member", "text": "An Echo query keeps agents that returned at least one row, or every successful responder when include_empty is true. An instruction run with no matcher keeps every successful responder, and its matcher can ask for any response, a minimum number of Echo rows, or a test on one output column. A responder that failed never qualifies."}],
       "docs": ["docs/user-manual/rbac.md"]
     }},
 )json"
@@ -2331,13 +2335,13 @@ const std::string& openapi_spec() {
         // at compile time, byte-identical JSON.
         R"json(
     "/inventory/tables": {
-      "get": {"operationId": "getInventoryTables", "summary": "List available inventory data types", "tags": ["Inventory"], "description": "Lists distinct plugins that have reported inventory data, with agent counts and last collection timestamps.", "responses": {"200": {"description": "{data:[{plugin, agent_count, last_collected}], pagination, meta}", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "pagination", "meta"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/InventoryTable"}}, "pagination": {"$ref": "#/components/schemas/ApiPagination"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}}}
+      "get": {"operationId": "getInventoryTables", "summary": "List available inventory data types", "tags": ["Inventory"], "description": "Lists distinct plugins that have reported inventory data, with agent counts and last collection timestamps. Sources that have a typed store of their own are not listed. Requires Inventory:Read; a management-group-confined caller sees the counts and timestamps over its own devices only. A service-scoped token is refused with 403.", "responses": {"200": {"description": "{data:[{plugin, agent_count, last_collected}], pagination, meta}", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "pagination", "meta"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/InventoryTable"}}, "pagination": {"$ref": "#/components/schemas/ApiPagination"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "403": {"description": "A service-scoped API token (refused before any permission is checked; the audit action is inventory.generic.access_denied and the body names no permission), or a caller without Inventory:Read", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "503": {"description": "The permission lookup could not be read, or the inventory store is degraded: the error envelope carries retry_after_ms. A store that is not open, or a fleet-read check that is not wired, is a 503 without retry_after_ms. The list is never answered empty on a read failure.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
     },
     "/inventory/{agent_id}/{plugin}": {
-      "get": {"operationId": "getInventoryByAgentIdByPlugin", "summary": "Get inventory data for a specific agent and plugin", "tags": ["Inventory"], "parameters": [{"name": "agent_id", "in": "path", "required": true, "schema": {"type": "string"}}, {"name": "plugin", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "Inventory record", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"$ref": "#/components/schemas/InventoryDataRecord"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "404": {"description": "No inventory data found"}}}
+      "get": {"operationId": "getInventoryByAgentIdByPlugin", "summary": "Get inventory data for a specific agent and plugin", "description": "Returns the one stored record for a device and a source. Requires Inventory:Read; a device outside the caller's management-group scope answers 404, the same as a record that does not exist, and a service-scoped token is refused with 403. A record whose stored data nests too deeply to be served is not returned: it answers 404, the same as a record that does not exist.", "tags": ["Inventory"], "parameters": [{"name": "agent_id", "in": "path", "required": true, "schema": {"type": "string"}}, {"name": "plugin", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "Inventory record", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"$ref": "#/components/schemas/InventoryDataRecord"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "The agent_id or plugin carries a byte below 0x20, or the agent_id is over 256 bytes", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "403": {"description": "A service-scoped API token (refused before any permission is checked; the audit action is inventory.generic.access_denied and the body names no permission), or a caller without Inventory:Read", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "404": {"description": "No inventory data found for this device and source, the device is outside the caller's management-group scope (the same answer and body as an absent record), or the stored data nests deeper than the shared depth bound and is not served"}, "503": {"description": "The permission lookup could not be read, or the inventory store is degraded: the error envelope carries retry_after_ms. A store that is not open, or a fleet-read check that is not wired, is a 503 without retry_after_ms. A read failure is never answered as 404.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
     },
     "/inventory/query": {
-      "post": {"operationId": "postInventoryQuery", "summary": "Query inventory across agents with filter expression", "tags": ["Inventory"], "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": {"agent_id": {"type": "string", "description": "Filter by agent ID"}, "plugin": {"type": "string", "description": "Filter by plugin name"}, "since": {"type": "integer", "minimum": 0, "description": "Inclusive lower bound on collected_at, epoch seconds. Omit for no lower bound; 0 is accepted and matches the same rows as omitting it; a negative value or a non-integer is rejected with 400."}, "until": {"type": "integer", "minimum": 1, "description": "Inclusive upper bound on collected_at, epoch seconds. Omit for no upper bound; 0, a negative value or a non-integer is rejected with 400 (0 is not a way to say unbounded)."}, "limit": {"type": "integer", "default": 100, "minimum": 1, "maximum": 1000, "description": "Max results; an integer above 1000 is clamped to 1000, a value below 1 or a non-integer is rejected with 400."}}}}}}, "responses": {"200": {"description": "Matching inventory records", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "pagination", "meta", "result_truncated_by_cap"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/InventoryDataRecord"}}, "pagination": {"$ref": "#/components/schemas/ApiPagination"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}, "result_truncated_by_cap": {"type": "boolean", "description": "True when the underlying read hit its row or payload cap, so absent agents may simply not have been read."}}}}}}, "400": {"description": "Malformed JSON body, a limit below 1 or not an integer, a negative or non-integer since, or an until of 0 or below or non-integer (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
+      "post": {"operationId": "postInventoryQuery", "summary": "Query inventory across agents with filter expression", "tags": ["Inventory"], "description": "Requires Inventory:Read. A management-group-confined caller reads only the records of its own devices, and a page is full of them (the scope is applied before the limit, on every page). A service-scoped token is refused with 403.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": {"agent_id": {"type": "string", "description": "Filter by agent ID. Must be a string when present."}, "plugin": {"type": "string", "description": "Filter by plugin name (the source). Must be a string when present."}, "since": {"type": "integer", "minimum": 0, "description": "Inclusive lower bound on collected_at, epoch seconds. Omit for no lower bound; 0 is accepted and matches the same rows as omitting it; a negative value or a non-integer is rejected with 400."}, "until": {"type": "integer", "minimum": 1, "description": "Inclusive upper bound on collected_at, epoch seconds. Omit for no upper bound; 0, a negative value or a non-integer is rejected with 400 (0 is not a way to say unbounded)."}, "limit": {"type": "integer", "default": 100, "minimum": 1, "maximum": 1000, "description": "Max results; an integer above 1000 is clamped to 1000, a value below 1 or a non-integer is rejected with 400."}, "cursor": {"type": "string", "minLength": 1, "maxLength": 2048, "description": "The next_cursor of the previous response. Send it with the same agent_id, plugin, since and until as the request that issued it; a malformed cursor, or one issued for other filters, is rejected with 400. Omit it to read the first page. An offset key is ignored. Records are ordered by agent_id, then plugin, in byte order, not newest first."}}}}}}, "responses": {"200": {"description": "Matching inventory records", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "pagination", "meta", "result_truncated_by_cap", "next_cursor", "results_excluded_by_poison"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/InventoryDataRecord"}}, "pagination": {"$ref": "#/components/schemas/ApiPagination"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}, "result_truncated_by_cap": {"type": "boolean", "description": "True when the underlying read hit its row or payload cap, so absent agents may simply not have been read."}, "next_cursor": {"type": ["string", "null"], "description": "The cursor to send for the next page, with the same agent_id, plugin, since and until. Null when the page ended the records the caller may read, except that result_truncated_by_cap true with a null next_cursor means the listing is cut short and no cursor can resume it, so narrow the query. The server computes it: a page can hold fewer records than the limit (the response size cap, or records left out), and it names the last record the read reached, so the next page starts strictly after it. A page that holds exactly the limit carries a non-null next_cursor even when nothing follows, and the next read then returns an empty page: stop when next_cursor is null. A page with no rows can still carry a next_cursor (a row too large or too deeply nested to serve is skipped and counted), so follow next_cursor. There is no snapshot: no key (agent_id, plugin) is returned twice, a record that exists and matches the filters for the whole loop is met once however it is re-reported, a record added behind the position is not seen (one added ahead is), and with until a record re-reported past it mid-loop may not be seen. The caller's visible set is not part of the cursor: a change of management-group scope in the middle of a loop applies to the remaining pages, and the cursor itself never widens a page beyond the scope in effect when that page is requested."}, "results_excluded_by_poison": {"type": "integer", "description": "Records left out of this page because their stored data nests deeper than the shared depth bound. The count never names them."}, "results_excluded_by_size": {"type": "integer", "description": "Present only when not zero: records left out because a single record is larger than the response size cap. The next page starts after it."}}}}}}, "400": {"description": "Malformed JSON body, an agent_id or plugin that is not a string, an agent_id or plugin with a byte below 0x20 or an agent_id over 256 bytes, a limit below 1 or not an integer, a cursor that is not a string, malformed, over 2048 characters or issued for other filters, a negative or non-integer since, or an until of 0 or below or non-integer (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "403": {"description": "A service-scoped API token (refused before any permission is checked; the audit action is inventory.generic.access_denied and the body names no permission), or a caller without Inventory:Read", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "503": {"description": "The permission lookup could not be read, or the inventory store is degraded: the error envelope carries retry_after_ms. A store that is not open, or a fleet-read check that is not wired, is a 503 without retry_after_ms. A read failure is never answered as an empty page.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
     },)json"
         R"json(
     "/inventory/software": {
@@ -3062,7 +3066,7 @@ const std::string& openapi_spec() {
       "get": {"operationId": "getEchoRetentionPaused", "summary": "Echo retention-paused source list", "tags": ["Dashboard Echo"], "description": "Requires Infrastructure:Read. JSON twin of GET /fragments/echo/retention-paused: the CALLING OPERATOR'S most recent echo.status scan (per-username state), filtered to the agents that operator can see, one row per (agent, paused source). scan_id is \"\" when the operator has not dispatched a scan yet -- POST /fragments/echo/retention-paused/scan is dashboard-only today (it is a mutating dispatch route). result_truncated_by_cap is true when the scan's response read reached its 10,000-row or 50 MiB cap, so rows and the counters are PARTIAL (a dropped response reads as an agent that never answered); store_degraded is then also true so a client that does not know the newer field still sees the result is incomplete, and result_truncated_by_cap tells a cut apart from a failed read. Cache-Control: no-store, private + Vary: Cookie (per-operator-scoped data). Unaudited on success -- scan/config metadata, not per-device behavioral content (matches this fragment's own today-unaudited posture).", "responses": {"200": {"description": "{data: {scan_id, scan_count, scan_at, agents_responded, agents_with_no_paused_sources, agents_filtered_out_of_scope, store_degraded, result_truncated_by_cap, rows: [{agent_id, agent_display, source, paused_at, hourly_rows, oldest_ts, value_error, enabled_raw}]}}", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"$ref": "#/components/schemas/EchoRetentionPausedScan"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "401": {"description": "Not authenticated"}, "403": {"description": "RBAC denied (Infrastructure:Read)"}}}
     },
     "/inventory/evaluate": {
-      "post": {"operationId": "postInventoryEvaluate", "summary": "Evaluate inventory conditions across agents", "tags": ["Inventory"], "description": "Always available in a running server; the server refuses to start if the inventory store cannot be built (for example Postgres unreachable at boot). Requires Inventory:Read. Returns agents whose generic-inventory data matches the supplied conditions (all/any combine; any value other than \"any\" means all).", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["conditions"], "properties": {"agent_id": {"type": "string", "description": "Scope to a single agent"}, "combine": {"type": "string", "enum": ["all", "any"], "default": "all", "description": "Any value other than \"any\" is treated as \"all\" (AND)."}, "conditions": {"type": "array", "items": {"type": "object", "properties": {"plugin": {"type": "string"}, "field": {"type": "string"}, "op": {"type": "string", "enum": ["==", "!=", ">", ">=", "<", "<=", "contains", "exists", "version_gte", "version_lte"], "description": "An unrecognized op silently matches nothing for that condition."}, "value": {"oneOf": [{"type": "string"}, {"type": "integer"}, {"type": "boolean"}], "description": "A string, or a JSON number for ==, !=, >, >=, <, <= (== and != then compare numerically and exactly, and a stored numeric string counts as a number; JSON integers are exact and every JSON float (a decimal point or exponent: 5.0, 1e3, 5.5) is refused, so send an integer, or the decimal as a string under >, >=, <, <= (at most 15 significant digits, below 2^53, not subnormal); write a whole number as an integer up to 18446744073709551615, or as digits or an exponent form such as \"1e16\" (read exactly)), or a boolean for == and != only. Null, an array, an object, or a number/boolean under any other op is refused (400)."}}}}}}}}}, "responses": {"200": {"description": "{data: [{agent_id, match, matched_value, plugin, collected_at}]}. Top-level result_truncated_by_cap (bool, optional) is present and true when the underlying read hit its row (5000) or 8 MiB aggregate payload cap — absent devices may simply not have been read, not non-matching.", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "pagination", "meta"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/InventoryEvalResult"}}, "pagination": {"$ref": "#/components/schemas/ApiPagination"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}, "result_truncated_by_cap": {"type": "boolean", "description": "Present and true when the inventory read hit its 5000-row or 8 MiB cap; absent devices may not have been read."}, "results_excluded_by_poison": {"type": "integer", "description": "Present only when non-zero: records skipped for exceeding the JSON nesting guard."}, "results_excluded_by_parse_error": {"type": "integer", "description": "Present only when non-zero: records skipped because their stored data failed to parse."}}}}}}, "400": {"description": "Invalid JSON, agent_id or combine not a JSON string, conditions larger than 500 entries, or a condition that is not an object, has a non-string plugin/field/op, or has a value of a refused type (see the value schema)"}, "503": {"description": "Inventory store unavailable or degraded"}}}
+      "post": {"operationId": "postInventoryEvaluate", "summary": "Evaluate inventory conditions across agents", "tags": ["Inventory"], "description": "Always available in a running server; the server refuses to start if the inventory store cannot be built (for example Postgres unreachable at boot). Requires Inventory:Read; a management-group-confined caller is evaluated over its own devices only, and a service-scoped token is refused with 403. Returns agents whose generic-inventory data matches the supplied conditions (all/any combine; any value other than \"any\" means all). A device whose generic records visible to this read are more than 32, or more than 1 MiB (data, both ids and 8 bytes per record), is left out whole and is not judged: excluded_agent_count counts such devices and excluded_agents names at most 100. This is decided before the conditions, so it can name a device that would not have matched.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["conditions"], "properties": {"agent_id": {"type": "string", "description": "Scope to a single agent"}, "combine": {"type": "string", "enum": ["all", "any"], "default": "all", "description": "Any value other than \"any\" is treated as \"all\" (AND)."}, "conditions": {"type": "array", "items": {"type": "object", "properties": {"plugin": {"type": "string"}, "field": {"type": "string"}, "op": {"type": "string", "enum": ["==", "!=", ">", ">=", "<", "<=", "contains", "exists", "version_gte", "version_lte"], "description": "An unrecognized op silently matches nothing for that condition."}, "value": {"oneOf": [{"type": "string"}, {"type": "integer"}, {"type": "boolean"}], "description": "A string, or a JSON number for ==, !=, >, >=, <, <= (== and != then compare numerically and exactly, and a stored numeric string counts as a number; JSON integers are exact and every JSON float (a decimal point or exponent: 5.0, 1e3, 5.5) is refused, so send an integer, or the decimal as a string under >, >=, <, <= (at most 15 significant digits, below 2^53, not subnormal); write a whole number as an integer up to 18446744073709551615, or as digits or an exponent form such as \"1e16\" (read exactly)), or a boolean for == and != only. Null, an array, an object, or a number/boolean under any other op is refused (400)."}}}}}}}}}, "responses": {"200": {"description": "{data: [{agent_id, match, matched_value, plugin, collected_at}]}. Top-level truncated (bool) and truncated_reason (\"row_cap\", \"byte_cap\" or null) are always present: truncated is true when the underlying read was cut at its row (5000) or 8 MiB aggregate payload cap, and then absent devices may simply not have been read, not non-matching; a read of exactly 5000 rows is not cut. result_truncated_by_cap (bool) is also present, and true, when truncated is true.", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "pagination", "meta", "truncated", "truncated_reason", "excluded_agents", "excluded_agent_count"], "properties": {"excluded_agents": {"type": "array", "maxItems": 100, "items": {"type": "string"}, "description": "Devices left out of the read for being over the per-device record or byte limit, in byte order, at most 100, only devices the caller may read."}, "excluded_agent_count": {"type": "integer", "minimum": 0, "description": "Exact number of devices left out for that reason."}, "data": {"type": "array", "items": {"$ref": "#/components/schemas/InventoryEvalResult"}}, "pagination": {"$ref": "#/components/schemas/ApiPagination"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}, "truncated": {"type": "boolean", "description": "True when the inventory read was cut at its 5000-row or 8 MiB cap: absent devices may not have been read, so the answer is not a verdict over the whole fleet. Exact: a read of exactly 5000 rows is not cut."}, "truncated_reason": {"type": ["string", "null"], "enum": ["row_cap", "byte_cap", null], "description": "Which cap cut the read; null when truncated is false. When both bound, byte_cap."}, "result_truncated_by_cap": {"type": "boolean", "description": "Present and true when truncated is true (the earlier flag, kept for existing callers)."}, "results_excluded_by_poison": {"type": "integer", "description": "Present only when non-zero: records skipped for exceeding the JSON nesting guard."}, "results_excluded_by_parse_error": {"type": "integer", "description": "Present only when non-zero: records skipped because their stored data failed to parse."}}}}}}, "400": {"description": "Invalid JSON, agent_id or combine not a JSON string, an agent_id with a byte below 0x20 or over 256 bytes, conditions larger than 500 entries, or a condition that is not an object, has a non-string plugin/field/op, or has a value of a refused type (see the value schema)"}, "403": {"description": "A service-scoped API token (refused before any permission is checked; the audit action is inventory.generic.access_denied and the body names no permission), or a caller without Inventory:Read", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "503": {"description": "The permission lookup could not be read, or the inventory store is degraded: the error envelope carries retry_after_ms. A store that is not open, or a fleet-read check that is not wired, is a 503 without retry_after_ms."}}}
     },)json"
         // Fresh literal split (MSVC C2026 16,380-byte cap) — #3992 F2 backfill
         // continues: device-token / result-set CRUD.
@@ -3084,7 +3088,7 @@ const std::string& openapi_spec() {
         // idiom as the #3992 F2 / #4540 splits elsewhere in this file.
         R"json(
     "/result-sets/from-inventory-query": {
-      "post": {"operationId": "postResultSetsFromInventoryQuery", "summary": "Create an owner-scoped result set from a synchronous inventory query", "tags": ["Result Sets"], "description": "Always available in a running server. If the result-set store cannot be constructed (for example Postgres is unreachable at boot) the server refuses to start; it never runs in a degraded mode without it. Requires Inventory:Read (a synchronous read of the inventory store, not a dispatch; same securable as GET /api/v1/inventory/software). Service-scoped API tokens are denied outright (403), for the same cross-service-reach reason as the other result-set routes that do not dispatch: management-group confinement, which this route also applies, does not by itself close that gap, since the created set is owned by the minting principal's identity, not the token's own service tag. Membership is every agent matching the supplied conditions, optionally narrowed to an owned parent set's current members. When the underlying inventory read hits the server row (5000) or 8 MiB aggregate payload cap, the route returns 503 rather than persisting a silently-incomplete set (a fleet-targeting set is never silently narrowed).", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["conditions"], "properties": {"name": {"type": "string"}, "combine": {"type": "string", "enum": ["all", "any"], "default": "all"}, "conditions": {"type": "array", "items": {"type": "object", "properties": {"plugin": {"type": "string"}, "field": {"type": "string"}, "op": {"type": "string"}, "value": {"oneOf": [{"type": "string"}, {"type": "integer"}, {"type": "boolean"}], "description": "A string, or a JSON number for ==, !=, >, >=, <, <= (== and != then compare numerically and exactly, and a stored numeric string counts as a number; JSON integers are exact and every JSON float (a decimal point or exponent: 5.0, 1e3, 5.5) is refused, so send an integer, or the decimal as a string under >, >=, <, <= (at most 15 significant digits, below 2^53, not subnormal); write a whole number as an integer up to 18446744073709551615, or as digits or an exponent form such as \"1e16\" (read exactly)), or a boolean for == and != only. Null, an array, an object, or a number/boolean under any other op is refused (400)."}}}}, "parent_id": {"type": "string", "maxLength": 64}}}}}}, "responses": {"201": {"description": "<ResultSet {id, name, owner_principal, created_at, ttl_at, last_used_at, pinned, parent_id, source_kind, status, source_execution_id, device_count, agents_failed, agents_unanswered, partial}>", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ResultSetEnvelope"}}}}, "400": {"description": "Invalid JSON, parent_id supplied but names no parent set (RESULT_SET_BAD_PARENT), parent_id exceeds 64 bytes, or a condition that is not an object, has a non-string plugin/field/op, or has a value of a refused type"}, "403": {"description": "Result-set create denied to a service-scoped token (checked before any other gate); unlike the other result-set routes that do not dispatch, this route also has a real Inventory:Read RBAC gate underneath that check, so a caller past the service-scope check can still be denied here by that gate: no management-group grant for Inventory:Read, an MCP-tier restriction, or, for an engine principal, RBAC disabled or no grant for Inventory:Read"}, "404": {"description": "parent_id not owned by the caller"}, "409": {"description": "RESULT_SET_NOT_READY: parent_id names a set that is still pending (retry_after_ms 5000; remediation: wait until it is materialized) or has failed (retry_after_ms null; remediation: re-create it). A materialized but incomplete parent is accepted"}, "429": {"description": "Owner is at the per-owner set cap (RESULT_SET_QUOTA)"}, "503": {"description": "Inventory store unavailable/degraded, or the query was truncated at the row/byte cap (refuses to materialise a partial set); or, when parent_id is supplied, RESULT_SET_STORE_UNAVAILABLE reading the parent set's own members page mid-pagination (a distinct cause from the inventory store read degrading)"}}}
+      "post": {"operationId": "postResultSetsFromInventoryQuery", "summary": "Create an owner-scoped result set from a synchronous inventory query", "tags": ["Result Sets"], "description": "Always available in a running server. If the result-set store cannot be constructed (for example Postgres is unreachable at boot) the server refuses to start; it never runs in a degraded mode without it. Requires Inventory:Read (a synchronous read of the inventory store, not a dispatch; same securable as GET /api/v1/inventory/software). Service-scoped API tokens are denied outright (403), for the same cross-service-reach reason as the other result-set routes that do not dispatch: management-group confinement, which this route also applies, does not by itself close that gap, since the created set is owned by the minting principal's identity, not the token's own service tag. Membership is every agent matching the supplied conditions, optionally narrowed to an owned parent set's current members. When the underlying inventory read hits the server row (5000) or 8 MiB aggregate payload cap, the route returns 503 rather than persisting a silently-incomplete set (a fleet-targeting set is never silently narrowed). The message starts with INVENTORY_QUERY_TRUNCATED: row_cap or INVENTORY_QUERY_TRUNCATED: byte_cap, carries no retry_after_ms, and a retry will not change it. The read covers every generic inventory record the caller may see, before the conditions and parent_id apply, so changing them does not shorten it; a set can instead be created from explicit device ids with POST /result-sets. A read of exactly 5000 records is whole and is materialised. A device whose generic records visible to this read are more than 32, or more than 1 MiB (data, both ids and 8 bytes per record), is left out whole, before those caps, and is not judged; data always carries excluded_agents and excluded_agent_count. The new set counts them in agents_unanswered and is partial: with no parent_id every one, with a parent_id only members of the parent (every one when more than 100 were left out). excluded_agents and excluded_agent_count in the response are those of the read, made before conditions and parent_id apply.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["conditions"], "properties": {"name": {"type": "string"}, "combine": {"type": "string", "enum": ["all", "any"], "default": "all"}, "conditions": {"type": "array", "items": {"type": "object", "properties": {"plugin": {"type": "string"}, "field": {"type": "string"}, "op": {"type": "string"}, "value": {"oneOf": [{"type": "string"}, {"type": "integer"}, {"type": "boolean"}], "description": "A string, or a JSON number for ==, !=, >, >=, <, <= (== and != then compare numerically and exactly, and a stored numeric string counts as a number; JSON integers are exact and every JSON float (a decimal point or exponent: 5.0, 1e3, 5.5) is refused, so send an integer, or the decimal as a string under >, >=, <, <= (at most 15 significant digits, below 2^53, not subnormal); write a whole number as an integer up to 18446744073709551615, or as digits or an exponent form such as \"1e16\" (read exactly)), or a boolean for == and != only. Null, an array, an object, or a number/boolean under any other op is refused (400)."}}}}, "parent_id": {"type": "string", "maxLength": 64}}}}}}, "responses": {"201": {"description": "<ResultSet {id, name, owner_principal, created_at, ttl_at, last_used_at, pinned, parent_id, source_kind, status, source_execution_id, device_count, agents_failed, agents_unanswered, partial}>", "content": {"application/json": {"schema": {"allOf": [{"$ref": "#/components/schemas/ResultSetEnvelope"}, {"type": "object", "required": ["data"], "properties": {"data": {"type": "object", "required": ["excluded_agents", "excluded_agent_count"], "properties": {"excluded_agents": {"type": "array", "maxItems": 100, "items": {"type": "string"}, "description": "Devices left out of the read for being over the per-device record or byte limit, in byte order, at most 100, only devices the caller may read."}, "excluded_agent_count": {"type": "integer", "minimum": 0, "description": "Exact number of devices left out for that reason."}}}}}]}}}}, "400": {"description": "Invalid JSON, parent_id supplied but names no parent set (RESULT_SET_BAD_PARENT), parent_id exceeds 64 bytes, or a condition that is not an object, has a non-string plugin/field/op, or has a value of a refused type"}, "403": {"description": "Result-set create denied to a service-scoped token (checked before any other gate); unlike the other result-set routes that do not dispatch, this route also has a real Inventory:Read RBAC gate underneath that check, so a caller past the service-scope check can still be denied here by that gate: no management-group grant for Inventory:Read, an MCP-tier restriction, or, for an engine principal, RBAC disabled or no grant for Inventory:Read"}, "404": {"description": "parent_id not owned by the caller"}, "409": {"description": "RESULT_SET_NOT_READY: parent_id names a set that is still pending (retry_after_ms 5000; remediation: wait until it is materialized) or has failed (retry_after_ms null; remediation: re-create it). A materialized but incomplete parent is accepted"}, "429": {"description": "Owner is at the per-owner set cap (RESULT_SET_QUOTA)"}, "503": {"description": "Inventory store unavailable/degraded, or the query was truncated at the row/byte cap (refuses to materialise a partial set; the message starts with INVENTORY_QUERY_TRUNCATED: row_cap or INVENTORY_QUERY_TRUNCATED: byte_cap and there is no retry_after_ms); or, when parent_id is supplied, RESULT_SET_STORE_UNAVAILABLE reading the parent set's own members page mid-pagination (a distinct cause from the inventory store read degrading; a degraded inventory store read carries retry_after_ms 5000 and nothing was created, so the retry is safe)"}}}
     },
     "/result-sets/from-echo-query": {
       "post": {"operationId": "postResultSetsFromEchoQuery", "summary": "Create a result set from an async dispatched Echo SQL query", "tags": ["Result Sets"], "description": "Always available in a running server. If the result-set store cannot be constructed (for example Postgres is unreachable at boot) the server refuses to start; it never runs in a degraded mode without it. Requires Execution:Execute, confined per-device via the caller's derived visible set (the ONLY per-device authorization on this dispatch surface). Dispatches sql to the echo plugin in parent_id's scope (or __all__ when parent_id is omitted); the SQL runs agent-side in a read-only sandbox, and the server only length-checks it (max 100 KiB). Membership is every agent that returned >= 1 row, or every responder when include_empty=true. Async: lands a pending row that the maintenance thread materialises once the dispatched execution reaches a terminal state; poll GET /result-sets/{id} or subscribe to /api/v1/events on the execution. An agent whose query failed is not a member: the filled set reports how many in agents_failed and sets partial.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["sql"], "properties": {"sql": {"type": "string", "maxLength": 100000}, "include_empty": {"type": "boolean", "default": false, "description": "Include responders with zero matching rows in membership"}, "parent_id": {"type": "string", "maxLength": 64}, "name": {"type": "string"}}}}}}, "responses": {"202": {"description": "<ResultSet {id, name, owner_principal, created_at, ttl_at, last_used_at, pinned, parent_id, source_kind, status, source_execution_id, device_count, agents_failed, agents_unanswered, partial}> with status=pending", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ResultSetEnvelope"}}}}, "400": {"description": "Invalid JSON, missing/empty sql, sql exceeds 100 KiB, sql reads a raw capture table - a $<Source>_Live name or a <source>_live table, which Echo no longer keeps (RESULT_SET_REEVAL_STALE_SOURCE; query the hourly roll-up instead, for example $Process_Hourly), parent_id supplied but names no parent set (RESULT_SET_BAD_PARENT), parent_id exceeds 64 bytes, or name, sql or parent_id contains a NUL byte (RESULT_SET_BAD_REQUEST; nothing is dispatched and a result_set.create denied row is written)"}, "404": {"description": "parent_id not owned by the caller"}, "409": {"description": "RESULT_SET_NOT_READY: parent_id names a set that is still pending (retry_after_ms 5000; remediation: wait until it is materialized) or has failed (retry_after_ms null; remediation: re-create it). A materialized but incomplete parent is accepted"}, "429": {"description": "Owner is at the per-owner set cap"}, "500": {"description": "RESULT_SET_GATE_UNCONFIGURED: the server's dispatch-visibility gate is not wired; fails closed, nothing dispatched. Or RESULT_SET_STORE_FAULT_AFTER_DISPATCH: a command was already dispatched but the store fault occurred persisting the pending row afterward; do not re-send, poll GET /api/v1/executions/{id} instead"}, "503": {"description": "RESULT_SET_NO_AGENTS (no agents reached in scope), dispatch unavailable/failed, or RESULT_SET_STORE_UNAVAILABLE (pre-dispatch): the per-owner quota could not be verified before dispatch; nothing sent, safe to retry"}}}
@@ -3124,7 +3128,7 @@ const std::string& openapi_spec() {
       "post": {"operationId": "postScopeValidate", "summary": "Validate a scope expression's syntax", "tags": ["Scope"], "description": "Versioned twin of the legacy POST /api/scope/validate and MCP validate_scope; all three use the same scope parser. This route needs only an authenticated session and no RBAC permission (a syntax-only check with no data disclosure).", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["expression"], "properties": {"expression": {"type": "string"}}}}}}, "responses": {"200": {"description": "{valid: true, expression} or {valid: false, error}", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"$ref": "#/components/schemas/ScopeValidateResult"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "expression missing or empty"}}}
     },
     "/scope/preview": {
-      "post": {"operationId": "postScopePreview", "summary": "Show which agents currently match a scope expression", "tags": ["Scope"], "description": "Versioned twin of MCP preview_scope_targets: both use the same matching code, so the matched-agent set cannot drift between transports. No legacy unversioned twin exists (POST /api/scope/estimate is a different capability that returns only matched/total counts for the workflow builder). This route runs the same evaluation a real dispatch uses (owner-check gate included), so tag:<key>, props.<key>, and from_result_set:<id> atoms all resolve exactly as they would in a real dispatch. A service-scoped API token is denied outright (403) before the fleet-read check or the evaluation runs, for the same cross-service-reach reason as POST /api/v1/result-sets/from-inventory-query: a from_result_set:<id>/props.<key> atom resolves against the minting operator's identity, not the token's own scope. Requires Infrastructure:Read. A caller whose access is confined to some management groups sees matched_agents/matched_count narrowed to their own visible devices, never the whole fleet; the scope is evaluated fleet-wide first, then intersected with the caller's visibility.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["expression"], "properties": {"expression": {"type": "string"}}}}}}, "responses": {"200": {"description": "{expression, matched_count, matched_agents: [agent_id, ...], warning?} — warning present only above the 50-agent display threshold", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"$ref": "#/components/schemas/ScopePreviewResult"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "expression missing/empty, or fails to parse/validate"}, "403": {"description": "Service-scoped API token — denied outright, before the fleet-read check ever runs. No .permission field in the error body: a service-scoped caller holding Infrastructure:Read is still denied, so naming it would be a false self-remediation claim."}, "404": {"description": "a from_result_set:<id> atom references a result set that is absent, expired, or not owned by the caller (RESULT_SET_NOT_FOUND)"}, "503": {"description": "Scope evaluation aborted — never silently under-reports the match set. A store preload (tag/props/result-set) failure or the cross-replica presence read failure is TRANSIENT (db_degraded/presence_degraded, retry_after_ms: 5000); a referenced result set that is still pending is result_set_unusable (retry_after_ms: 5000); one that has failed, or is incomplete (an agent failed or never answered) and referenced under NOT, LEN or STARTSWITH, is result_set_unusable with retry_after_ms: null (re-run its producer); the message names the set and the cause (pending, failed or incomplete); no dispatching principal being resolvable, a required store not being wired (unresolvable), or the evaluator itself being unwired (misconfiguration) is PERMANENT — retry_after_ms: null, since a retry cannot fix any of the three without an operator intervening first."}}}
+      "post": {"operationId": "postScopePreview", "summary": "Show which agents currently match a scope expression", "tags": ["Scope"], "description": "Versioned twin of MCP preview_scope_targets: both use the same matching code, so the matched-agent set cannot drift between transports. No legacy unversioned twin exists (POST /api/scope/estimate is a different capability that returns only matched/total counts for the workflow builder). This route runs the same evaluation a real dispatch uses (owner-check gate included), so tag:<key>, props.<key>, and from_result_set:<id> atoms all resolve exactly as they would in a real dispatch. A service-scoped API token is denied outright (403) before the fleet-read check or the evaluation runs, for the same cross-service-reach reason as POST /api/v1/result-sets/from-inventory-query: a from_result_set:<id>/props.<key> atom resolves against the minting operator's identity, not the token's own scope. Requires Infrastructure:Read. A caller whose access is confined to some management groups sees matched_agents/matched_count narrowed to their own visible devices, never the whole fleet; the scope is evaluated fleet-wide first, then intersected with the caller's visibility.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["expression"], "properties": {"expression": {"type": "string"}}}}}}, "responses": {"200": {"description": "{expression, matched_count, matched_agents: [agent_id, ...], warning?} — warning present only above the 50-agent display threshold", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"$ref": "#/components/schemas/ScopePreviewResult"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "expression missing/empty, or fails to parse/validate"}, "403": {"description": "Service-scoped API token — denied outright, before the fleet-read check ever runs. No .permission field in the error body: a service-scoped caller holding Infrastructure:Read is still denied, so naming it would be a false self-remediation claim."}, "404": {"description": "a from_result_set:<id> atom references a result set that is absent, expired, or not owned by the caller (RESULT_SET_NOT_FOUND)"}, "503": {"description": "Scope evaluation aborted — never silently under-reports the match set. A store preload (tag/props/result-set) failure or the cross-replica presence read failure is TRANSIENT (db_degraded/presence_degraded, retry_after_ms: 5000); a referenced result set that is still pending is result_set_unusable (retry_after_ms: 5000); one that has failed, or is incomplete (an agent failed or never answered, or an inventory query left a device out over the per-device limit) and referenced under NOT, LEN or STARTSWITH, is result_set_unusable with retry_after_ms: null (re-run its producer; for a left-out device the new set is partial again until that device is within the limit); the message names the set and the cause (pending, failed or incomplete); no dispatching principal being resolvable, a required store not being wired (unresolvable), or the evaluator itself being unwired (misconfiguration) is PERMANENT — retry_after_ms: null, since a retry cannot fix any of the three without an operator intervening first."}}}
     },
 )json"
         R"json(
@@ -12899,9 +12903,43 @@ void RestApiV1::register_routes(
 
     // ── Inventory (/api/v1/inventory) ──────────────────────────────────
 
-    sink.Get("/api/v1/inventory/tables", [perm_fn, inventory_store](const httplib::Request& req,
-                                                                    httplib::Response& res) {
-        if (!perm_fn(req, res, "Inventory", "Read"))
+    // The three generic reads below (tables, {agent_id}/{plugin}, query) project through
+    // `inventory_read` (inventory_model.hpp): one parse, one projection, one paging rule. A store
+    // degrade is ALWAYS a 503 carrying `retry_after_ms`, never an empty 200 or a 404. A store that
+    // is absent or closed, or a fleet-read gate that is unwired, is a wiring fault, not a transient
+    // one, so it carries no retry hint.
+    auto inv_degraded = [](httplib::Response& res) {
+        res.status = 503;
+        res.set_header("Retry-After", "5");
+        res.set_content(detail::a4_error(res, "inventory store degraded",
+                                         {.retry_after_ms = 5000,
+                                          .remediation = "retry the request"}),
+                        "application/json");
+    };
+
+    // The gate prologue every generic inventory read shares, spelled in each handler body (the
+    // api-parity gate reads the pair lexically, so it never sits behind a helper): a service-scoped
+    // token is refused FIRST (the fleet-read gate would admit a narrowed one, and a generic blob
+    // read has no per-token confinement), then an unwired gate is a 503, then the admit-then-filter
+    // gate. The deny helper's arguments are (action, target_type, detail, message, target_id,
+    // permission); `permission` is "" because no grant would admit that token.
+    sink.Get("/api/v1/inventory/tables", [fleet_read_fn, inventory_store, inv_degraded,
+                                          deny_fleet_wide_service_scoped](
+                                             const httplib::Request& req, httplib::Response& res) {
+        if (deny_fleet_wide_service_scoped(
+                req, res, "inventory.generic.access_denied", "Inventory",
+                "service-scoped token denied on the generic inventory reads",
+                "service-scoped tokens may not read the generic inventory", "", ""))
+            return;
+        if (!fleet_read_fn) {
+            spdlog::error("inventory.tables: fleet_read_fn unwired - misconfigured call site; "
+                          "failing closed");
+            res.status = 503;
+            res.set_content(detail::a4_error(res, "service unavailable"), "application/json");
+            return;
+        }
+        auto gate = fleet_read_fn(req, res, "Inventory", "Read");
+        if (!gate.admitted)
             return;
         if (!inventory_store || !inventory_store->is_open()) {
             res.status = 503;
@@ -12909,20 +12947,14 @@ void RestApiV1::register_routes(
             return;
         }
 
-        auto tables = inventory_store->list_tables();
+        auto tables = inventory_store->list_tables(
+            inventory_read::effective_agent_set(gate.scope, std::string()));
         if (!tables) {
-            res.status = 503;
-            res.set_content(detail::a4_error(res, "inventory store degraded"), "application/json");
+            inv_degraded(res);
             return;
         }
-        JArr arr;
-        for (const auto& t : *tables) {
-            arr.add(JObj()
-                        .add("plugin", t.plugin)
-                        .add("agent_count", t.agent_count)
-                        .add("last_collected", t.last_collected));
-        }
-        res.set_content(list_json(arr.str(), static_cast<int64_t>(tables->size())),
+        res.set_content(list_json(inventory_read::json_text(inventory_read::project_tables(*tables)),
+                                  static_cast<int64_t>(tables->size())),
                         "application/json");
     });
 
@@ -13344,8 +13376,23 @@ void RestApiV1::register_routes(
         });
 
     sink.Get(R"(/api/v1/inventory/([^/]+)/([^/]+))",
-             [perm_fn, inventory_store](const httplib::Request& req, httplib::Response& res) {
-                 if (!perm_fn(req, res, "Inventory", "Read"))
+             [fleet_read_fn, inventory_store, inv_degraded, deny_fleet_wide_service_scoped](
+                 const httplib::Request& req, httplib::Response& res) {
+                 if (deny_fleet_wide_service_scoped(
+                         req, res, "inventory.generic.access_denied", "Inventory",
+                         "service-scoped token denied on the generic inventory reads",
+                         "service-scoped tokens may not read the generic inventory", "", ""))
+                     return;
+                 if (!fleet_read_fn) {
+                     spdlog::error("inventory.get: fleet_read_fn unwired - misconfigured call "
+                                   "site; failing closed");
+                     res.status = 503;
+                     res.set_content(detail::a4_error(res, "service unavailable"),
+                                     "application/json");
+                     return;
+                 }
+                 auto gate = fleet_read_fn(req, res, "Inventory", "Read");
+                 if (!gate.admitted)
                      return;
                  if (!inventory_store || !inventory_store->is_open()) {
                      res.status = 503;
@@ -13354,39 +13401,55 @@ void RestApiV1::register_routes(
                      return;
                  }
 
-                 auto agent_id = req.matches[1].str();
-                 auto plugin = req.matches[2].str();
-
-                 auto record = inventory_store->get(agent_id, plugin);
-                 if (!record.has_value()) {
-                     res.status = 503;
-                     res.set_content(detail::a4_error(res, "inventory store degraded"),
-                                     "application/json");
+                 const auto agent_id = req.matches[1].str();
+                 const auto plugin = req.matches[2].str();
+                 // A NUL or another byte below 0x20 cannot be bound by the store: refuse it here,
+                 // before any store call, with the message every surface shares.
+                 if (const auto bad = inventory_read::validate_request_ids(agent_id, plugin)) {
+                     res.status = 400;
+                     res.set_content(detail::a4_error(res, bad->message), "application/json");
                      return;
                  }
-                 if (!record->has_value()) {
+
+                 // A device outside the caller's scope reads as an absent record: the scope is the
+                 // store's pushdown (an out-of-scope named agent is the empty set), so the 404
+                 // below is the same answer, with the same body, for both.
+                 auto record = inventory_store->get(
+                     agent_id, plugin, inventory_read::effective_agent_set(gate.scope, agent_id));
+                 if (!record.has_value()) {
+                     inv_degraded(res);
+                     return;
+                 }
+                 // A genuinely absent record and a stored blob nested deeper than the shared
+                 // depth bound answer the same 404: the second is never served.
+                 std::optional<std::string> projected;
+                 if (record->has_value())
+                     projected = inventory_read::project_record(**record);
+                 if (!projected) {
                      res.status = 404;
                      res.set_content(detail::a4_error(res, "no inventory data found"), "application/json");
                      return;
                  }
-
-                 const InventoryRecord& rec = **record;
-                 // Embed data_json as raw JSON if valid, otherwise as a quoted string
-                 auto parsed = nlohmann::json::parse(rec.data_json, nullptr, false);
-                 JObj data;
-                 data.add("agent_id", rec.agent_id).add("plugin", rec.plugin);
-                 if (!parsed.is_discarded()) {
-                     data.raw("data", rec.data_json);
-                 } else {
-                     data.add("data", rec.data_json);
-                 }
-                 data.add("collected_at", rec.collected_at);
-                 res.set_content(ok_json(data.str()), "application/json");
+                 res.set_content(ok_json(*projected), "application/json");
              });
 
-    sink.Post("/api/v1/inventory/query", [perm_fn, inventory_store](const httplib::Request& req,
-                                                                    httplib::Response& res) {
-        if (!perm_fn(req, res, "Inventory", "Read"))
+    sink.Post("/api/v1/inventory/query", [fleet_read_fn, inventory_store, inv_degraded,
+                                          deny_fleet_wide_service_scoped](
+                                             const httplib::Request& req, httplib::Response& res) {
+        if (deny_fleet_wide_service_scoped(
+                req, res, "inventory.generic.access_denied", "Inventory",
+                "service-scoped token denied on the generic inventory reads",
+                "service-scoped tokens may not read the generic inventory", "", ""))
+            return;
+        if (!fleet_read_fn) {
+            spdlog::error("inventory.query: fleet_read_fn unwired - misconfigured call site; "
+                          "failing closed");
+            res.status = 503;
+            res.set_content(detail::a4_error(res, "service unavailable"), "application/json");
+            return;
+        }
+        auto gate = fleet_read_fn(req, res, "Inventory", "Read");
+        if (!gate.admitted)
             return;
         if (!inventory_store || !inventory_store->is_open()) {
             res.status = 503;
@@ -13401,57 +13464,60 @@ void RestApiV1::register_routes(
             return;
         }
 
-        InventoryQuery q;
-        q.agent_id = body.value("agent_id", "");
-        q.plugin = body.value("plugin", "");
-        // #4644: since/until are presence-tracked: omitted is unbounded, a supplied value must be
-        // a JSON integer (`since >= 0`, `until >= 1`), else 400. `body.value()` threw on a
-        // wrong-typed value and treated an explicit 0 as "unbounded".
-        if (const auto bound_err = read_json_epoch_window(body, q.since, q.until)) {
+        // Strict, shared parsing: a wrong-typed `agent_id`/`plugin`/`limit`/`cursor`, a malformed
+        // `since`/`until` and a `cursor` that is malformed or was issued for other filters are a
+        // 400 (never silently dropped, which would widen the read).
+        const auto args = inventory_read::parse_query_args(body);
+        if (!args) {
             res.status = 400;
-            res.set_content(detail::a4_error(res, *bound_err), "application/json");
-            return;
-        }
-        // #4644: `limit` is read as 64 bits and range-checked before narrowing (a JSON
-        // 4294967297 wrapped to 1 through the int read); below 1 or non-integer is a 400.
-        if (const auto limit_err = read_json_page_limit(body, "limit", 100, 1000, q.limit)) {
-            res.status = 400;
-            res.set_content(detail::a4_error(res, *limit_err), "application/json");
+            res.set_content(detail::a4_error(res, args.error().message), "application/json");
             return;
         }
 
+        InventoryQuery q;
+        q.agent_id = args->agent_id;
+        q.plugin = args->plugin;
+        q.since = args->since;
+        q.until = args->until;
+        q.limit = args->limit;
+        q.walk = InventoryKeyWalk{args->after};
+
         bool inventory_truncated = false;
-        auto records = inventory_store->query(q, &inventory_truncated);
+        InventoryPageInfo page_info;
+        // The gate's scope is the store's pushdown and is applied on every page, so the keyset
+        // position and LIMIT apply after confinement: a page is full of the caller's own rows,
+        // never short because foreign rows sorted first.
+        auto records = inventory_store->query(
+            q, inventory_read::effective_agent_set(gate.scope, q.agent_id), &inventory_truncated,
+            &page_info);
         if (!records) {
-            res.status = 503;
-            res.set_content(detail::a4_error(res, "inventory store degraded"), "application/json");
+            inv_degraded(res);
             return;
         }
-        JArr arr;
-        for (const auto& r : *records) {
-            auto parsed = nlohmann::json::parse(r.data_json, nullptr, false);
-            JObj item;
-            item.add("agent_id", r.agent_id).add("plugin", r.plugin);
-            if (!parsed.is_discarded()) {
-                item.raw("data", r.data_json);
-            } else {
-                item.add("data", r.data_json);
-            }
-            item.add("collected_at", r.collected_at);
-            arr.add(item);
-        }
+        const auto page = inventory_read::project_page(*records, page_info, args->cursor_fp);
+        // `pagination` is this page's own window: `total` is the rows in this page (the store keeps
+        // no fleet-wide count, and one would be an existence oracle) and `page_size` the limit
+        // applied; there is no `start`, a keyset page has no row index. The next page starts at
+        // `next_cursor`, which the server computes (a page can be shorter than the limit), or null
+        // when this page ended the permitted rows. One exception: a cut page whose last row no
+        // cursor can name (a key over the ingest bound) is flagged truncated with a null cursor.
         const auto pagination = JObj()
-                                    .add("total", static_cast<int64_t>(records->size()))
-                                    .add("start", int64_t{0})
-                                    .add("page_size", int64_t{50})
+                                    .add("total", static_cast<int64_t>(page.count))
+                                    .add("page_size", static_cast<int64_t>(args->limit))
                                     .str();
-        res.set_content(JObj()
-                            .raw("data", arr.str())
-                            .raw("pagination", pagination)
-                            .raw("meta", R"({"api_version":"v1"})")
-                            .add("result_truncated_by_cap", inventory_truncated)
-                            .str(),
-                        "application/json");
+        JObj out;
+        out.raw("data", page.records_json)
+            .raw("pagination", pagination)
+            .raw("meta", R"({"api_version":"v1"})")
+            .add("result_truncated_by_cap", inventory_truncated);
+        if (page.next_cursor)
+            out.add("next_cursor", *page.next_cursor);
+        else
+            out.raw("next_cursor", "null");
+        out.add("results_excluded_by_poison", static_cast<int64_t>(page.excluded_by_poison));
+        if (page.excluded_by_size > 0)
+            out.add("results_excluded_by_size", static_cast<int64_t>(page.excluded_by_size));
+        res.set_content(out.str(), "application/json");
     });
 
     // GET /api/v1/inventory/software — typed daily-sync installed-software FLEET read
@@ -13475,10 +13541,10 @@ void RestApiV1::register_routes(
     // route): a management-group-confined operator and a correctly-confined
     // service-scoped token both get a real, working, filtered read here, where
     // previously the former saw an unfiltered fleet and the latter was denied
-    // outright by #2298 PR 3's default-deny flip. CONSISTENCY NOTE: the sibling
-    // generic /api/v1/inventory/* routes above share the Inventory:Read securable
-    // but are not yet migrated onto this pattern — they still apply no per-agent
-    // filter at all. Agentic-first A1: a fleet software dashboard + a /device
+    // outright by #2298 PR 3's default-deny flip. The sibling generic
+    // /api/v1/inventory/* routes above share the Inventory:Read securable and the
+    // same gate, but refuse a service-scoped token outright and push the scope into
+    // the store query. Agentic-first A1: a fleet software dashboard + a /device
     // drill-down section (planned follow-ons) sit on this same data + scope
     // contract.
     //
@@ -16029,8 +16095,19 @@ void RestApiV1::register_routes(
 
     if (inventory_store) {
         sink.Post("/api/v1/inventory/evaluate",
-                  [fleet_read_fn, inventory_store](const httplib::Request& req,
-                                                    httplib::Response& res) {
+                  [fleet_read_fn, inventory_store, deny_fleet_wide_service_scoped](
+                      const httplib::Request& req, httplib::Response& res) {
+                      // A service-scoped token reaches NO generic inventory read, this one
+                      // included: it returns the matched attribute values of every device in
+                      // scope. Refused before the gate (which would admit a narrowed token). The
+                      // deny helper's arguments are (action, target_type, detail, message,
+                      // target_id, permission); `permission` is "" because no grant would admit
+                      // that token.
+                      if (deny_fleet_wide_service_scoped(
+                              req, res, "inventory.generic.access_denied", "Inventory",
+                              "service-scoped token denied on the generic inventory reads",
+                              "service-scoped tokens may not read the generic inventory", "", ""))
+                          return;
                       // SECURITY (CWE-862, missing authorization) - Gate 8 BLOCKING
                       // fix (#2146 Batch B2 review): this is the third caller of
                       // evaluate_inventory() and was the ONE left on a bare
@@ -16063,7 +16140,7 @@ void RestApiV1::register_routes(
                           return;
                       }
                       auto body = nlohmann::json::parse(req.body, nullptr, false);
-                      if (body.is_discarded()) {
+                      if (body.is_discarded() || !body.is_object()) {
                           res.status = 400;
                           res.set_content(detail::a4_error(res, "invalid JSON"), "application/json");
                           return;
@@ -16088,6 +16165,14 @@ void RestApiV1::register_routes(
                       InventoryEvalRequest eval_req;
                       eval_req.agent_id = body.value("agent_id", "");
                       eval_req.combine = body.value("combine", "all");
+                      // A NUL or another byte below 0x20 in the agent_id cannot be bound by the
+                      // store: refuse it before any store call, with the shared message.
+                      if (const auto bad =
+                              inventory_read::validate_request_ids(eval_req.agent_id, "")) {
+                          res.status = 400;
+                          res.set_content(detail::a4_error(res, bad->message), "application/json");
+                          return;
+                      }
                       if (body.contains("conditions") && body["conditions"].is_array()) {
                           // Gate 8 fix (#2146 Batch B2 follow-up): same
                           // kMaxInventoryConditions pre-check as the result-set
@@ -16130,25 +16215,37 @@ void RestApiV1::register_routes(
                       InventoryQuery iq;
                       if (!eval_req.agent_id.empty())
                           iq.agent_id = eval_req.agent_id;
-                      iq.limit = 5000;
-                      bool inv_truncated = false;
-                      auto records_raw = inventory_store->query(iq, &inv_truncated);
+                      // One row MORE than the cap is asked for, so a read of exactly
+                      // kEvalRowCap rows is not reported as cut (UP-9: `truncated` is exact).
+                      iq.limit = inventory_read::kEvalRowCap + 1;
+                      iq.exclude_oversize_agents = true;
+                      InventoryPageInfo read_info;
+                      // The gate's scope is pushed into the store, so the row cap
+                      // applies AFTER confinement: a confined caller's evaluation is never
+                      // truncated by foreign rows it cannot see.
+                      auto records_raw = inventory_store->query(
+                          iq, inventory_read::effective_agent_set(gate.scope, eval_req.agent_id),
+                          nullptr, &read_info);
                       if (!records_raw) {
                           res.status = 503;
-                          res.set_content(detail::a4_error(res, "inventory store degraded"),
-                                          "application/json");
+                          res.set_header("Retry-After", "5");
+                          res.set_content(
+                              detail::a4_error(res, "inventory store degraded",
+                                               {.retry_after_ms = 5000,
+                                                .remediation = "retry the request"}),
+                              "application/json");
                           return;
                       }
-                      // Narrow to the caller's admitted scope BEFORE evaluation -
-                      // gate.scope is the sole filter, mirroring
-                      // from-inventory-query's own identical fix above.
+                      const auto cap_reason =
+                          inventory_read::classify_cap(read_info, inventory_read::kEvalRowCap);
+                      const bool inv_truncated = cap_reason != inventory_read::CapReason::kNone;
+                      // The probe row only proves the cut: it is not evaluated.
+                      if (records_raw->size() > static_cast<std::size_t>(inventory_read::kEvalRowCap))
+                          records_raw->resize(static_cast<std::size_t>(inventory_read::kEvalRowCap));
                       std::vector<std::pair<std::string, std::string>> records;
                       records.reserve(records_raw->size());
-                      for (const auto& r : *records_raw) {
-                          if (!authz::in_scope(gate.scope, r.agent_id))
-                              continue;
+                      for (const auto& r : *records_raw)
                           records.emplace_back(r.agent_id + "|" + r.plugin, r.data_json);
-                      }
 
                       std::size_t excluded_by_poison = 0;
                       std::size_t excluded_by_parse_error = 0;
@@ -16164,10 +16261,13 @@ void RestApiV1::register_routes(
                                       .add("collected_at", r.collected_at));
                       }
                       // Governance M1: an evaluation computed over a CAPPED
-                      // inventory read is honest about it — absent agents may
-                      // simply not have been read (same flag name as the
-                      // typed-store route, result_truncated_by_cap). Same
-                      // data/pagination/meta shape as list_json, plus the flag.
+                      // inventory read is honest about it: absent agents may
+                      // simply not have been read. UP-9: every response states
+                      // it, as `truncated` (exact: a read of exactly the cap is
+                      // not cut) and `truncated_reason` ("row_cap" | "byte_cap",
+                      // null when complete). `result_truncated_by_cap` keeps its
+                      // earlier meaning (same flag name as the typed-store
+                      // route) and is present only when true.
                       //
                       // #4496: a poisoned (over-nested) record excluded by
                       // evaluate_inventory()'s #2437-class depth guard is the
@@ -16182,29 +16282,35 @@ void RestApiV1::register_routes(
                       // `results_excluded_by_parse_error` field, kept separate
                       // from `results_excluded_by_poison` so a caller can
                       // tell WHICH guard excluded a record.
-                      if (inv_truncated || excluded_by_poison > 0 || excluded_by_parse_error > 0) {
-                          auto pag = JObj()
-                                         .add("total", static_cast<int64_t>(results.size()))
-                                         .add("start", int64_t{0})
-                                         .add("page_size", int64_t{50})
-                                         .str();
-                          JObj envelope;
-                          envelope.raw("data", arr.str());
-                          if (inv_truncated)
-                              envelope.add("result_truncated_by_cap", true);
-                          if (excluded_by_poison > 0)
-                              envelope.add("results_excluded_by_poison",
-                                           static_cast<int64_t>(excluded_by_poison));
-                          if (excluded_by_parse_error > 0)
-                              envelope.add("results_excluded_by_parse_error",
-                                           static_cast<int64_t>(excluded_by_parse_error));
-                          envelope.raw("pagination", pag);
-                          envelope.raw("meta", R"({"api_version":"v1"})");
-                          res.set_content(envelope.str(), "application/json");
-                          return;
-                      }
-                      res.set_content(list_json(arr.str(), static_cast<int64_t>(results.size())),
-                                      "application/json");
+                      auto pag = JObj()
+                                     .add("total", static_cast<int64_t>(results.size()))
+                                     .add("start", int64_t{0})
+                                     .add("page_size", int64_t{50})
+                                     .str();
+                      JObj envelope;
+                      envelope.raw("data", arr.str());
+                      envelope.add("truncated", inv_truncated);
+                      if (inv_truncated)
+                          envelope.add("truncated_reason",
+                                       std::string(inventory_read::cap_reason_text(cap_reason)));
+                      else
+                          envelope.raw("truncated_reason", "null");
+                      if (inv_truncated)
+                          envelope.add("result_truncated_by_cap", true);
+                      // Devices over a per-agent bound were left out of the read; always
+                      // stated, so an absent verdict for one is never read as "no match".
+                      envelope.raw("excluded_agents",
+                                   nlohmann::json(read_info.excluded_agents).dump());
+                      envelope.add("excluded_agent_count", read_info.excluded_agent_count);
+                      if (excluded_by_poison > 0)
+                          envelope.add("results_excluded_by_poison",
+                                       static_cast<int64_t>(excluded_by_poison));
+                      if (excluded_by_parse_error > 0)
+                          envelope.add("results_excluded_by_parse_error",
+                                       static_cast<int64_t>(excluded_by_parse_error));
+                      envelope.raw("pagination", pag);
+                      envelope.raw("meta", R"({"api_version":"v1"})");
+                      res.set_content(envelope.str(), "application/json");
                   });
     }
 
@@ -17250,9 +17356,8 @@ void RestApiV1::register_routes(
         // narrowed to that set's current members.
         sink.Post("/api/v1/result-sets/from-inventory-query",
                   [auth_fn, fleet_read_fn, audit_fn, result_set_store, inventory_store,
-                   metrics_registry, rs_to_json, rs_err, load_owned,
-                   deny_fleet_wide_service_scoped](const httplib::Request& req,
-                                                    httplib::Response& res) {
+                   metrics_registry, rs_err, load_owned, deny_fleet_wide_service_scoped](
+                      const httplib::Request& req, httplib::Response& res) {
                       // #4980: this tool's 8 non-dispatch siblings in the
                       // result-sets family hard-deny a service-scoped token
                       // outright via this same helper (see the GET/POST
@@ -17305,12 +17410,14 @@ void RestApiV1::register_routes(
                       auto gate = fleet_read_fn(req, res, "Inventory", "Read");
                       if (!gate.admitted)
                           return;
-                      const auto audit_failure = [&](std::string_view reason) {
+                      const auto audit_failure = [&](std::string_view reason,
+                                                     std::string_view extra = {}) {
                           bool ok = true;
                           if (audit_fn)
-                              ok = audit_fn(req, "result_set.create", "failure", "ResultSet", "",
-                                            "reason=" + std::string(reason) +
-                                                " source_kind=inventory_query");
+                              ok =
+                                  audit_fn(req, "result_set.create", "failure", "ResultSet", "",
+                                           "reason=" + std::string(reason) +
+                                               " source_kind=inventory_query" + std::string(extra));
                           if (!ok)
                               res.set_header("Sec-Audit-Failed", "true");
                       };
@@ -17523,42 +17630,59 @@ void RestApiV1::register_routes(
                       cr.source_payload = body.dump();
 
                       InventoryQuery iq;
-                      iq.limit = 5000;
-                      bool inv_truncated = false;
-                      auto records_raw = inventory_store->query(iq, &inv_truncated);
+                      // One row MORE than the cap, so a read of exactly kEvalRowCap rows is
+                      // materialised and only a read that really lost a row is refused.
+                      iq.limit = inventory_read::kEvalRowCap + 1;
+                      iq.exclude_oversize_agents = true;
+                      InventoryPageInfo read_info;
+                      // The gate's scope is pushed into the store: the cap applies after
+                      // confinement, and a capped read is still refused below.
+                      auto records_raw = inventory_store->query(
+                          iq, inventory_read::effective_agent_set(gate.scope, std::string()),
+                          nullptr, &read_info);
                       if (!records_raw) {
                           audit_failure("store_degraded");
-                          rs_err(res, 503, "inventory store degraded");
+                          // Nothing was created yet, so the retry is safe: same hint as the MCP
+                          // twin (kMcpStoreFaultRetryMs) and the parent-members branch above.
+                          rs_err(res, 503, "inventory store degraded",
+                                 {.retry_after_ms = mcp::kMcpStoreFaultRetryMs,
+                                  .remediation = "retry the request"});
                           return;
                       }
-                      if (inv_truncated) {
+                      if (const auto cap_reason = inventory_read::classify_cap(
+                              read_info, inventory_read::kEvalRowCap);
+                          cap_reason != inventory_read::CapReason::kNone) {
                           // Governance M1: a capped read must NEVER be
                           // materialised as a targeting set — the missing tail
                           // silently changes who gets acted on (#2500/#2492
                           // dispatch-targeting invariant class). 503 rather
-                          // than a partial set; raising the cap / keyset
-                          // pagination is the tracked follow-up (#2633).
+                          // than a partial set, and the refusal names which cap
+                          // cut the read (UP-9), so the caller can tell a row
+                          // cut from a byte cut; a retry will not help, the
+                          // query must be narrowed.
                           if (metrics_registry)
                               metrics_registry
                                   ->counter("yuzu_server_dispatch_target_rejected_total",
                                             {{"route", "result_set_inventory_query"},
                                              {"reason", std::string(kReasonQueryTruncated)}})
                                   .increment();
-                          audit_failure("query_truncated");
-                          rs_err(res, 503,
-                                 "inventory query truncated at the row or byte cap - refusing to "
-                                 "materialise a partial result set");
+                          audit_failure(
+                              "query_truncated",
+                              " cap=" + std::string(inventory_read::cap_reason_text(cap_reason)));
+                          rs_err(
+                              res, 503, inventory_read::cap_refusal_message(cap_reason),
+                              {.remediation =
+                                   "no change to this request (conditions, parent_id or a retry) "
+                                   "shortens the read; create the set from explicit device ids "
+                                   "instead with POST /api/v1/result-sets (device_ids)"});
                           return;
                       }
-                      // Narrow to the caller's admitted scope BEFORE evaluation -
-                      // gate.scope is the sole filter (see the SECURITY comment above).
+                      // gate.scope is the sole filter and was applied by the store read above
+                      // (see the SECURITY comment above).
                       std::vector<std::pair<std::string, std::string>> records;
                       records.reserve(records_raw->size());
-                      for (const auto& r : *records_raw) {
-                          if (!authz::in_scope(gate.scope, r.agent_id))
-                              continue;
+                      for (const auto& r : *records_raw)
                           records.emplace_back(r.agent_id + "|" + r.plugin, r.data_json);
-                      }
 
                       // #4496: fold poison-exclusion into the SAME M1
                       // dispatch-targeting-invariant refusal as inv_truncated
@@ -17619,6 +17743,11 @@ void RestApiV1::register_routes(
                               members.push_back(r.agent_id);
                       }
 
+                      // A device left out of the read was not judged: the set may be missing it
+                      // (with a parent, only if it is a member of it). Added after
+                      // inherit_completeness, which assigns the parent's counts.
+                      cr.agents_unanswered += inventory_read::unjudged_count(
+                          read_info, parent_members ? &*parent_members : nullptr);
                       auto created = result_set_store->create_materialized(cr, members);
                       if (!created) {
                           if (metrics_registry &&
@@ -17636,9 +17765,13 @@ void RestApiV1::register_routes(
                                         {{"source_kind", cr.source_kind}, {"result", "created"}})
                               .increment();
                       audit_fn(req, "result_set.create", "success", "ResultSet", created->id,
-                               cr.source_kind);
+                               cr.source_kind + " excluded_agent_count=" +
+                                   std::to_string(read_info.excluded_agent_count));
                       res.status = 201;
-                      res.set_content(ok_json(rs_to_json(*created)), "application/json");
+                      auto payload = result_set_json(*created);
+                      payload["excluded_agents"] = read_info.excluded_agents;
+                      payload["excluded_agent_count"] = read_info.excluded_agent_count;
+                      res.set_content(ok_json(payload.dump()), "application/json");
                   });
 
         // POST /api/v1/result-sets/from-echo-query — async producer (design §6).

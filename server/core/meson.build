@@ -955,6 +955,7 @@ yuzu_server_core_lib = static_library(
     'src/dex_app_version_failures_owner.cpp',
     'src/inventory_ingestion.cpp',
     'src/inventory_store.cpp',
+    'src/inventory_model.cpp', # pure shared generic-inventory read model (REST v1, legacy and MCP reads)
     'src/software_inventory_store.cpp',
     'src/vuln_finding_store.cpp',
     'src/product_normalize.cpp',

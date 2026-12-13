@@ -355,6 +355,12 @@ A sustained non-zero rate means callers are walking in parallel or the cap is to
 | `yuzu_inventory_typed_purge_rows_total` | counter | Stray typed-source rows removed from the generic inventory store by the once-per-boot background purge. Present at 0 on every boot; non-zero only after an upgrade or rollback that left such rows. |
 | `yuzu_inventory_typed_purge_failures_total` | counter | Background typed-source purge passes that gave up: a batch kept failing (closed store, pool timeout, SQL error, 20 s statement timeout) through its retries, which halve the batch size down to 100 rows, or typed rows stayed locked by another session across the retries (the locked path retries with backoff but does not halve). A restart re-runs the pass. No alert ships for it: stray rows are already unreadable (the read filter is the control), the pass is hygiene, and it runs once per boot, so a rate or sustained-value rule has nothing to measure; check it after an upgrade if the warning `Typed-source purge failed` appears. See [Inventory](inventory.md). |
 
+## Generic inventory per-device limit
+
+| Metric | Type | Description |
+|---|---|---|
+| `yuzu_inventory_bulk_read_excluded_devices_total` | counter | Devices left out of a fleet-wide generic inventory read (`evaluate`, `from-inventory-query` and its MCP twin) for holding more than 32 records or 1 MiB, summed over reads. Present at 0 on every boot. |
+
 ## Software title normalisation metrics
 
 The hourly software title normalisation job (see [Inventory](inventory.md)) exports seven families. No label carries a title or an agent id, and every label set is bounded except `pack_version`, which holds one series per alias pack version the process has seen (a handful over a server's life). A degraded read of the gauge inputs leaves the previous values in place rather than writing zeros.

@@ -866,7 +866,7 @@ Not implemented. List all active survey/question responses waiting for user inpu
 
 ### 15.3 Inventory Table Enumeration :white_check_mark: `T2`
 
-`InventoryStore::list_tables()` returns all distinct inventory "tables" (one per plugin) with agent count and last collection timestamp. REST API endpoint and MCP `list_inventory_tables` tool expose this data.
+`InventoryStore::list_tables()` returns all distinct inventory "tables" (one per plugin) with agent count and last collection timestamp, counted over an agent set the caller supplies (every device, or only the devices a management-group-confined caller may read). REST API endpoint and MCP `list_inventory_tables` tool expose this data through the fleet-read check on `Inventory:Read`; a service-scoped token is refused.
 
 ### 15.4 Inventory Evaluation (Item Lookup) :white_check_mark: `T2`
 
