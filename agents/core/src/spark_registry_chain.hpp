@@ -22,8 +22,9 @@
  * chain debt (a row in a function that has its own table, such as resolve_verify_locked's verdict
  * list, means that function's row):
  *   1  a signal (an ancestor's name notification: `note_signal`).
- *   2  an event verification is staged (`stage`); 2b a periodic due test that also finds debt owed
- *      stages one job that serves both.
+ *   2  an event verification is staged (`stage`); 2b in a visit where the periodic due test also
+ *      fires, the periodic check takes the visit: nothing is staged for the debt, which stays owed
+ *      with its `due_at` unchanged and is staged at a later Idle visit.
  *   3  debt is due but the verification lane has no room: `due_at = now + sweep cadence`.
  *   4  an event verification is launched (`launched`): the floor anchor moves.
  *   5  a launch is refused or never launched (the snapshot stays valid); 5b the target fired
@@ -47,12 +48,18 @@
  *   10 a verification the target's fire turned into the re-arm (10b, 10c or 10e by what the result
  *      was; a converted result is never committed, #9604): the snapshot is void whatever the
  *      resolution.
+ *   6h an event verification answered on the held handles (#9604) with `HeldAnswer::Same`: the
+ *      debt settles (`settle_decided`), a Target watch owes the resync, the chain wait is armed
+ *      again and the watch is Idle. Nothing is installed and no strike state is touched.
+ *   7h any other held answer: nothing settles; the SAME event verification is staged again at
+ *      once by path (the snapshot is kept), and no further held check runs on that chain.
  *   11 a plain commit (`commit_locked`) or a KEEP (an install of a result that attempted no
  *      chain): no debt scalar is written; the stale tripwire (`kept_chain_stale`, counted in
  *      `chain_kept_stale`) lives in the KEEP.
  * Where the rows sit in spark_registry.cpp: rows 6 and 7 are one tail, `finish_verify_locked`,
  * from the install guard to the one allocating push (a DECIDED gate is row 6, a strike or an excuse
- * is row 7, and the third consecutive strike takes row 9 before the tail); row 10 is
+ * is row 7, and the third consecutive strike takes row 9 before the tail); rows 6h and 7h are
+ * `resolve_held_locked`; row 10 is
  * `resolve_probe_locked`'s fire-converted branches, from the exchange of the purpose flag (10b,
  * 10c and 10e follow it).
  *
@@ -322,6 +329,60 @@ static_assert(kChainCauseCount == 14);
 /// (#9604), so no chain is kept across a move.
 [[nodiscard]] constexpr bool periodic_wants_chain(ChainCause installed) noexcept {
     return is_partial(installed);
+}
+
+// -- The held check (#9604) --------------------------------------------------------------------
+//
+// An event verification can be answered on the handles the watch already holds: re-register the
+// chain nodes whose notification completed, then read the held target's name once. The mechanism
+// (spark_registry.cpp: HeldVerifyJob, resolve_held_locked) does the OS calls; these are its three
+// decisions, as functions of values only.
+
+/// Whether a due event verification may be answered on the held handles. Only a Target watch
+/// (`target_mode`) whose installed chain is `complete` (a partial chain has levels nothing
+/// signals, and is repaired by the by-path path) and whose commit recorded a name to compare the
+/// held name with (`named`). `set_intact` is false once a held check has run on the installed
+/// chain and not answered Same: its per-node registrations are then in an unknown state, and no
+/// further held check runs until a new chain is installed.
+[[nodiscard]] constexpr bool held_check_eligible(bool target_mode, ChainCause installed, bool named,
+                                                 bool set_intact) noexcept {
+    return target_mode && installed == ChainCause::complete && named && set_intact;
+}
+
+/// The nodes a held check re-registers, from the mask of the nodes whose own event was signalled
+/// (bit i = the i-th node of the chain set): exactly those, bounded by the node count. A node
+/// whose registration is still pending is NOT re-registered (a second call would add a wait that
+/// is released only when the handle closes).
+[[nodiscard]] constexpr std::uint64_t held_reregister_mask(std::uint64_t fired,
+                                                           std::size_t node_count) noexcept {
+    return node_count >= 64 ? fired : fired & ((std::uint64_t{1} << node_count) - 1);
+}
+
+/// What a held check answered. Only `Same` settles; every other value falls through to the
+/// by-path event verification.
+enum class HeldAnswer : std::uint8_t {
+    Same,
+    NoResult,       ///< the job produced no result
+    NoFiredNode,    ///< no node's own event was signalled: the wake is not explained
+    RegisterFailed, ///< a fired node could not be registered again
+    NameUnreadable, ///< the held target's name could not be read
+    NameDiffers,    ///< the held target's name is not the commit-time name
+};
+
+/// The held check's verdict. `fired` is the re-register mask, `registered` the nodes that were
+/// registered again; `name_equal` is read only when `name_read`.
+[[nodiscard]] constexpr HeldAnswer held_answer(bool has_result, std::uint64_t fired,
+                                               std::uint64_t registered, bool name_read,
+                                               bool name_equal) noexcept {
+    if (!has_result)
+        return HeldAnswer::NoResult;
+    if (fired == 0)
+        return HeldAnswer::NoFiredNode;
+    if (registered != fired)
+        return HeldAnswer::RegisterFailed;
+    if (!name_read)
+        return HeldAnswer::NameUnreadable;
+    return name_equal ? HeldAnswer::Same : HeldAnswer::NameDiffers;
 }
 
 // -- Observability -----------------------------------------------------------------------------

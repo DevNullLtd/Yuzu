@@ -1986,3 +1986,66 @@ TEST_CASE("Registry chain L1: every row from every reachable state keeps the inv
     }
     CHECK(applied_acts > kWalks * 10);
 }
+
+// ── The held check's pure decisions (#9604) ─────────────────────────────────────────────────
+// Tagged WITHOUT [7877] and [r3chain] on purpose: shards D and F were over their split trigger
+// when these were added, so they run through [mechanism].
+
+// Eligibility is the one table: Target mode, a complete installed chain, a recorded name, and no
+// unanswered held check on that chain. Mutations pinned: any one condition dropped.
+TEST_CASE("Registry held check: eligible only for a named Target watch on a complete, intact chain "
+          "(#9604)",
+          "[spark][mechanism][9604]") {
+    for (std::size_t c = 0; c < kChainCauseCount; ++c) {
+        const auto cause = static_cast<ChainCause>(c);
+        for (const bool target : {false, true})
+            for (const bool named : {false, true})
+                for (const bool intact : {false, true}) {
+                    INFO("cause " << c << " target " << target << " named " << named << " intact "
+                                  << intact);
+                    CHECK(held_check_eligible(target, cause, named, intact) ==
+                          (target && cause == ChainCause::complete && named && intact));
+                }
+    }
+}
+
+// Only nodes that exist are registered again. Mutation pinned: the mask returned unbounded.
+TEST_CASE("Registry held check: the re-register mask keeps the fired nodes that exist (#9604)",
+          "[spark][mechanism][9604]") {
+    CHECK(held_reregister_mask(0, 4) == 0);
+    CHECK(held_reregister_mask(0b0101, 4) == 0b0101);
+    CHECK(held_reregister_mask(0b1111, 4) == 0b1111);
+    CHECK(held_reregister_mask(0b11'0000, 4) == 0); // past the chain
+    CHECK(held_reregister_mask(~std::uint64_t{0}, 0) == 0);
+    CHECK(held_reregister_mask(~std::uint64_t{0}, 3) == 0b111);
+    CHECK(held_reregister_mask(~std::uint64_t{0}, 63) == ~std::uint64_t{0} >> 1);
+    CHECK(held_reregister_mask(std::uint64_t{1} << 63, 64) == std::uint64_t{1} << 63);
+}
+
+// Same needs every step; each other row names why it is not. Mutations pinned: "no fired node"
+// read as Same, a partly refused re-registration read as Same, an unread name read as Same.
+TEST_CASE("Registry held check: only a complete re-registration and the same name is Same (#9604)",
+          "[spark][mechanism][9604]") {
+    struct Row {
+        bool has_result;
+        std::uint64_t fired, registered;
+        bool name_read, name_equal;
+        HeldAnswer want;
+    };
+    static constexpr Row rows[] = {
+        {true, 0b10, 0b10, true, true, HeldAnswer::Same},
+        {true, 0b11, 0b11, true, true, HeldAnswer::Same},
+        {false, 0b10, 0b10, true, true, HeldAnswer::NoResult},
+        {true, 0, 0, true, true, HeldAnswer::NoFiredNode},
+        {true, 0, 0, false, false, HeldAnswer::NoFiredNode},
+        {true, 0b11, 0b01, true, true, HeldAnswer::RegisterFailed},
+        {true, 0b10, 0, false, false, HeldAnswer::RegisterFailed},
+        {true, 0b10, 0b10, false, true, HeldAnswer::NameUnreadable},
+        {true, 0b10, 0b10, true, false, HeldAnswer::NameDiffers},
+    };
+    for (const Row& r : rows) {
+        INFO("fired " << r.fired << " registered " << r.registered << " read " << r.name_read
+                      << " equal " << r.name_equal);
+        CHECK(held_answer(r.has_result, r.fired, r.registered, r.name_read, r.name_equal) == r.want);
+    }
+}
