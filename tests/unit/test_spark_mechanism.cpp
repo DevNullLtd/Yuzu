@@ -20716,6 +20716,9 @@ std::size_t stuck_gauge(ISparkMechanism& mech) {
     return d->stuck_reads;
 }
 
+/// The #7875 cases' waits, scaled for the sanitizer legs like the stash cases' bound.
+constexpr auto kStuckBound = kDeafBound * yuzu::test::kSpinScale;
+
 FileMechanismTestControls stuck_controls(std::shared_ptr<CancelBlockState> st,
                                          std::chrono::milliseconds deadline) {
     auto ctl = identity_controls(50ms);
@@ -20746,33 +20749,37 @@ TEST_CASE("File spark (real mechanism): a lost path whose cancelled read never d
     REQUIRE(sub.has_value());
     engine.start();
     REQUIRE(eventually(
-        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kStuckBound));
 
     std::error_code ec;
     std::filesystem::rename(tree.parent, renamed, ec);
     REQUIRE_FALSE(ec);
     REQUIRE(eventually([&] { return count_kind(got, key, SparkEventKind::Faulted) >= 1; },
-                       kDeafBound));
+                       kStuckBound));
     REQUIRE(eventually(
         [&] { return stuck_counter(*raw, &FileMechanismDebugCounters::path_lost_escalated) == 1; },
-        kDeafBound));
+        kStuckBound));
     CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::path_lost_stuck) == 1);
     CHECK(stuck_gauge(*raw) == 1);
     // The fresh object re-establishes (the path is gone, so it shelters on the root) and the
     // fault clears, while the old read is still outstanding in the kernel.
     REQUIRE(eventually([&] { return count_kind(got, key, SparkEventKind::Recovered) >= 1; },
-                       kDeafBound));
+                       kStuckBound));
     CHECK(stuck_gauge(*raw) == 1);
     CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_drained) == 0);
     CHECK(raw->stats().retiring == 0); // the parked read holds no retiring slot
 
-    // The late completion: a change inside the renamed directory completes the old read WITH
-    // data. It lands on the parked object and is discarded unread; the object is freed.
-    { std::ofstream(renamed / "late.txt") << "late"; }
+    // The late completion: a change to the watched leaf's own name inside the renamed
+    // directory completes the old read WITH data that would match the watch's key. It lands on
+    // the parked object and is discarded unread (no Fired); the object is freed.
+    const auto fired_before = count_kind(got, key, SparkEventKind::Fired);
+    { std::ofstream(renamed / tree.file.filename(), std::ios::app) << "late"; }
     REQUIRE(eventually(
         [&] { return stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_drained) == 1; },
-        kDeafBound));
+        kStuckBound));
     CHECK(stuck_gauge(*raw) == 0);
+    std::this_thread::sleep_for(200ms);
+    CHECK(count_kind(got, key, SparkEventKind::Fired) == fired_before);
     CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::path_lost_escalated) == 1);
 
     std::filesystem::create_directories(tree.parent, ec);
@@ -20817,7 +20824,7 @@ TEST_CASE("File spark (real mechanism): escalation of a stuck read is bounded, o
             return deaf_coverage(engine, *sub_a) == SparkCoverage::Notification &&
                    deaf_coverage(engine, *sub_b) == SparkCoverage::Notification;
         },
-        kDeafBound));
+        kStuckBound));
 
     // Same directory, second episode: A is lost and set aside, re-established on a recreated
     // directory, then lost again while its first read is still parked. The second escalation
@@ -20827,7 +20834,7 @@ TEST_CASE("File spark (real mechanism): escalation of a stuck read is bounded, o
     REQUIRE_FALSE(ec);
     REQUIRE(eventually(
         [&] { return stuck_counter(*raw, &FileMechanismDebugCounters::path_lost_escalated) == 1; },
-        kDeafBound));
+        kStuckBound));
     std::filesystem::create_directories(a.parent, ec);
     { std::ofstream(a.file) << "recreated"; }
     REQUIRE(eventually(
@@ -20835,12 +20842,12 @@ TEST_CASE("File spark (real mechanism): escalation of a stuck read is bounded, o
             return deaf_coverage(engine, *sub_a) == SparkCoverage::Notification &&
                    engine.stats().armed_faulted == 0;
         },
-        kDeafBound));
+        kStuckBound));
     std::filesystem::rename(a.parent, a.root / "renamed2", ec);
     REQUIRE_FALSE(ec);
     REQUIRE(eventually(
         [&] { return stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_refused) == 1; },
-        kDeafBound));
+        kStuckBound));
     std::this_thread::sleep_for(600ms); // two more deadlines: refused once per episode
     CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_refused) == 1);
     CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::path_lost_escalated) == 1);
@@ -20852,7 +20859,7 @@ TEST_CASE("File spark (real mechanism): escalation of a stuck read is bounded, o
     REQUIRE_FALSE(ec);
     REQUIRE(eventually(
         [&] { return stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_refused) == 2; },
-        kDeafBound));
+        kStuckBound));
     CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::path_lost_escalated) == 1);
     CHECK(stuck_gauge(*raw) == 1);
 
@@ -20866,8 +20873,8 @@ TEST_CASE("File spark (real mechanism): escalation of a stuck read is bounded, o
             return stuck_gauge(*raw) == 0 &&
                    stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_drained) >= 1;
         },
-        kDeafBound));
-    REQUIRE(eventually([&] { return engine.stats().armed_faulted == 0; }, kDeafBound));
+        kStuckBound));
+    REQUIRE(eventually([&] { return engine.stats().armed_faulted == 0; }, kStuckBound));
     engine.disarm(*sub_a);
     engine.disarm(*sub_b);
     engine.stop();
@@ -20905,17 +20912,17 @@ TEST_CASE("File spark (real mechanism): a retired watch whose cancelled read nev
     REQUIRE(sub.has_value());
     engine.start();
     REQUIRE(eventually(
-        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kStuckBound));
     std::this_thread::sleep_for(300ms); // let the worker settle into its idle wait
     // Disarm while the read is held: the unwatch's own cancel is blocked, so the watch goes to
     // retiring_ with its read still outstanding.
     engine.disarm(*sub);
-    REQUIRE(eventually([&] { return raw->stats().retiring == 1; }, kDeafBound));
+    REQUIRE(eventually([&] { return raw->stats().retiring == 1; }, kStuckBound));
     REQUIRE(eventually(
         [&] {
             return stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_from_retiring) == 1;
         },
-        kDeafBound));
+        kStuckBound));
     CHECK(raw->stats().retiring == 0);
     CHECK(stuck_gauge(*raw) == 1);
     // Nothing else is watched, so no pass runs to re-cancel it: a real change in the directory
@@ -20927,7 +20934,7 @@ TEST_CASE("File spark (real mechanism): a retired watch whose cancelled read nev
             return stuck_gauge(*raw) == 0 &&
                    stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_drained) == 1;
         },
-        kDeafBound));
+        kStuckBound));
     engine.stop();
     CHECK(raw->stats().quarantined_total == 0);
 }
@@ -20949,11 +20956,11 @@ TEST_CASE("File spark (real mechanism): stop() with a parked stuck read outstand
     REQUIRE(sub.has_value());
     engine.start();
     REQUIRE(eventually(
-        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kStuckBound));
     std::error_code ec;
     std::filesystem::rename(tree.parent, tree.root / "renamed", ec);
     REQUIRE_FALSE(ec);
-    REQUIRE(eventually([&] { return stuck_gauge(*raw) == 1; }, kDeafBound));
+    REQUIRE(eventually([&] { return stuck_gauge(*raw) == 1; }, kStuckBound));
     const auto t0 = std::chrono::steady_clock::now();
     engine.stop(); // stop()'s own cancel is not blocked here
     const auto took = std::chrono::steady_clock::now() - t0;
@@ -20961,6 +20968,10 @@ TEST_CASE("File spark (real mechanism): stop() with a parked stuck read outstand
                         << " ms");
     CHECK(took < 1500ms * yuzu::test::kSpinScale);
     CHECK(raw->stats().quarantined_total == 0);
+    // The parked read was cancelled and counted in stop()'s reap (an uncounted one would let
+    // the reap end early and free it with its read outstanding), and was not quarantined.
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_reaped_in_stop) == 1);
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_quarantined) == 0);
 }
 
 TEST_CASE("File spark (real mechanism): stop() with a parked stuck read whose cancel never "
@@ -20984,17 +20995,89 @@ TEST_CASE("File spark (real mechanism): stop() with a parked stuck read whose ca
     REQUIRE(sub.has_value());
     engine.start();
     REQUIRE(eventually(
-        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kStuckBound));
     std::error_code ec;
     std::filesystem::rename(tree.parent, tree.root / "renamed", ec);
     REQUIRE_FALSE(ec);
-    REQUIRE(eventually([&] { return stuck_gauge(*raw) == 1; }, kDeafBound));
+    REQUIRE(eventually([&] { return stuck_gauge(*raw) == 1; }, kStuckBound));
     engine.stop(); // the parked read is counted, never drains, and stop() takes its 2 s route
     // The parked object is quarantined to process lifetime, never freed with its read
     // outstanding (a free would be a use-after-free on the windows-asan leg). The fresh watch's
     // read (in shelter mode, on the root) is cancelled normally, so it may or may not be among
     // the quarantined: at least one.
     CHECK(raw->stats().quarantined_total >= 1);
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_reaped_in_stop) == 1);
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_quarantined) == 1);
+}
+
+TEST_CASE("File spark (real mechanism): a retired watch that cannot be parked stays in "
+          "retiring_ and does not spin the worker (#7875)",
+          "[spark][mechanism][windows][7875]") {
+    // Parked-set cap 1 and an idle worker (no verification, no parent watch). Tree a's retired
+    // read is parked; tree b's then cannot be (cap), so it stays in retiring_, and the wait
+    // excludes it (a wake for an entry the sweep refuses would be a zero-timeout loop).
+    DeafWatchTree a("stuck_capret_a");
+    DeafWatchTree b("stuck_capret_b");
+    auto blk_a = block_for(a);
+    auto blk_b = block_for(b);
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    {
+        FileMechanismTestControls ctl;
+        ctl.health_grace = 100ms;
+        ctl.backend_retry_base = 1500ms;
+        ctl.sweep_cadence = 20ms;
+        ctl.parent_sentinel_off = true;
+        ctl.path_lost_stuck_deadline = 500ms;
+        ctl.stuck_read_cap = 1;
+        ctl.cancel_block_hook = [ha = cancel_block_hook(blk_a),
+                                 hb = cancel_block_hook(blk_b)](std::wstring_view d) {
+            return ha(d) || hb(d);
+        };
+        REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+    }
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    auto sub_a = engine.arm(*c, file_spec(a.file.string()));
+    auto sub_b = engine.arm(*c, file_spec(b.file.string()));
+    REQUIRE(sub_a.has_value());
+    REQUIRE(sub_b.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] {
+            return deaf_coverage(engine, *sub_a) == SparkCoverage::Notification &&
+                   deaf_coverage(engine, *sub_b) == SparkCoverage::Notification;
+        },
+        kStuckBound));
+    engine.disarm(*sub_a);
+    REQUIRE(eventually(
+        [&] {
+            return stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_from_retiring) == 1;
+        },
+        kStuckBound));
+    engine.disarm(*sub_b);
+    REQUIRE(eventually([&] { return raw->stats().retiring == 1; }, kStuckBound));
+    std::this_thread::sleep_for(800ms); // b's read is now past its deadline
+    const auto passes0 = verify_counter(*raw, &FileMechanismDebugCounters::sweep_passes);
+    std::this_thread::sleep_for(1000ms);
+    const auto passes = verify_counter(*raw, &FileMechanismDebugCounters::sweep_passes) - passes0;
+    INFO("sweep passes in 1 s with an unparkable retired read: " << passes);
+    CHECK(passes < 20);
+    CHECK(raw->stats().retiring == 1);
+    CHECK(stuck_gauge(*raw) == 1);
+    CHECK(stuck_counter(*raw, &FileMechanismDebugCounters::stuck_read_from_retiring) == 1);
+    // Release both: real changes complete the parked read and the retired one.
+    blk_a->block.store(false, std::memory_order_release);
+    blk_b->block.store(false, std::memory_order_release);
+    { std::ofstream(a.parent / "late.txt") << "late"; }
+    { std::ofstream(b.parent / "late.txt") << "late"; }
+    REQUIRE(eventually(
+        [&] { return stuck_gauge(*raw) == 0 && raw->stats().retiring == 0; }, kStuckBound));
+    engine.stop();
+    CHECK(raw->stats().quarantined_total == 0);
 }
 
 // ── #5719 item 5: the test-control completion stash cannot outlive its watch ──────────────
@@ -21942,7 +22025,7 @@ std::wstring lower_ws(std::wstring_view v) {
 } // namespace
 
 TEST_CASE("File spark (real mechanism): a saturated verification lane serves watches "
-          "least-recently-verified first, never refuses, and signals starvation (#5719 item 5)",
+          "least-recently-attempted first, never refuses, and signals starvation (#5719 item 5)",
           "[spark][mechanism][windows][5719]") {
     constexpr std::size_t kDirs = 10;
     constexpr std::size_t kLane = 4; // kVerifyLaneCap
@@ -22003,7 +22086,7 @@ TEST_CASE("File spark (real mechanism): a saturated verification lane serves wat
         std::set<int> first;
         for (const auto& d : st->order)
             first.insert(index_of(d));
-        // The first four ARE the four least recently verified (their order within the four is a
+        // The first four ARE the four least recently attempted (their order within the four is a
         // thread race, so a set).
         CHECK(first == std::set<int>{0, 1, 2, 3});
     }
