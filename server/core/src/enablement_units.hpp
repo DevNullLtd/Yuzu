@@ -193,9 +193,9 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"diagnostics", "connection_info", kWin | kLin | kMac},
     {"discovery", "scan_subnet", kWin | kLin | kMac},
     {"disk_actions", "smart", kWin | kMac},
-    {"disk_actions", "volumes", kWin | kMac},
-    // partitions: Windows and macOS read it, Linux is planned. topology: macOS reads it, Linux and
-    // Windows are planned. Both are applicable on every OS.
+    {"disk_actions", "volumes", kWin | kLin | kMac},
+    // partitions: Windows, macOS and Linux read it. topology: macOS and Linux read it, Windows is
+    // planned. Both are applicable on every OS.
     {"disk_actions", "partitions", kWin | kLin | kMac},
     {"disk_actions", "topology", kWin | kLin | kMac},
     {"disk_space", "free", kWin | kLin | kMac},
@@ -242,7 +242,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"hardware", "drivers", kWin | kLin},
     {"hardware", "drivers_inventory", kWin | kLin},
     {"hardware", "system", kWin | kLin | kMac},
-    // swap: applicable on every leg. chassis/baseboard/machine_id: unsupported on macOS.
+    // swap: applicable on every leg. chassis/baseboard/machine_id: read on Windows and Linux, unsupported on macOS.
     {"hardware", "chassis", kWin | kLin},
     {"hardware", "baseboard", kWin | kLin},
     {"hardware", "swap", kWin | kLin | kMac},
