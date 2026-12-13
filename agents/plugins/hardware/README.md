@@ -35,33 +35,31 @@ flowchart LR
 <!-- BEGIN GENERATED: plugin-doc-gen capability -->
 | Action | Windows | macOS | Linux |
 |---|---|---|---|
-| `baseboard` | ✅ supported · rung 1 · GetSystemFirmwareTable('RSMB') SMBIOS type 2 via the shared SMBIOS walker | ⛔ unsupported | 🟡 planned · rung 1 · /sys/class/dmi/id/board_{vendor,name,serial} + SMBIOS type 2 |
+| `baseboard` | ✅ supported · rung 1 · GetSystemFirmwareTable('RSMB') SMBIOS type 2 via the shared SMBIOS walker | ⛔ unsupported | 🟡 constrained · rung 1 · /sys/class/dmi/id/board_{vendor,name,serial}; SMBIOS type 2 from the DMI table or the start-up snapshot when the serial is refused |
 | `bios` | ✅ supported · rung 1 · WMI Win32_BIOS | ✅ supported · rung 2 · run_bounded_subprocess(system_profiler SPHardwareDataType) + native parser (hardware_macos_bios.hpp) | ✅ supported · rung 1 · /sys/class/dmi/id/bios_vendor + bios_version + bios_date |
-| `chassis` | ✅ supported · rung 1 · GetSystemFirmwareTable('RSMB') SMBIOS type 3 via the shared SMBIOS walker | ⛔ unsupported | 🟡 planned · rung 1 · /sys/class/dmi/id/chassis_{type,serial,asset_tag} + SMBIOS type 3 |
+| `chassis` | ✅ supported · rung 1 · GetSystemFirmwareTable('RSMB') SMBIOS type 3 via the shared SMBIOS walker | ⛔ unsupported | 🟡 constrained · rung 1 · /sys/class/dmi/id/chassis_{type,serial,asset_tag}; SMBIOS type 3 from the DMI table or the start-up snapshot when the serial is refused |
 | `disks` | ✅ supported · rung 1 · WMI Win32_DiskDrive; bus and media from IOCTL_STORAGE_QUERY_PROPERTY on a zero-access drive handle | ✅ supported · rung 2 · run_bounded_subprocess(system_profiler SPStorageDataType SPNVMeDataType SPSerialATADataType -json) + native parser (hardware_disks_macos.hpp) | ✅ supported · rung 1 · /sys/block/*/{size,device/model} native walk |
 | `drivers` | ✅ supported · rung 1 · WMI Win32_PnPSignedDriver | ⛔ unsupported | ✅ supported · rung 1 · /proc/modules |
 | `drivers_inventory` | ✅ supported · rung 1 · WMI Win32_PnPSignedDriver (DeviceName, DriverVersion, DriverDate, DriverProviderName, DeviceClass, Signer, IsSigned, InfName, HardWareID), bounded | ⛔ unsupported | ✅ supported · rung 1 · /proc/modules + /sys/module/<m>/{version,taint} bounded no-follow reads |
-| `machine_id` | ✅ supported · rung 1 · HMAC-SHA256 (fixed public label) of the registry MachineGuid | ⛔ unsupported | 🟡 planned · rung 1 · keyed hash of /etc/machine-id |
+| `machine_id` | ✅ supported · rung 1 · HMAC-SHA256 (fixed public label) of the registry MachineGuid | ⛔ unsupported | ✅ supported · rung 1 · HMAC-SHA256 (fixed public label) of /etc/machine-id |
 | `manufacturer` | ✅ supported · rung 1 · WMI Win32_ComputerSystem.Manufacturer | ✅ supported · rung 1 · sysctlbyname(hw.manufacturer) | ✅ supported · rung 1 · /sys/class/dmi/id/sys_vendor |
-| `memory` | ✅ supported · rung 1 · WMI Win32_PhysicalMemory | 🟡 constrained · rung 2 · sysctlbyname(hw.memsize) + run_bounded_subprocess(system_profiler SPMemoryDataType -json) | 🟡 constrained · rung 2 · run_bounded_subprocess(dmidecode -t memory) |
+| `memory` | ✅ supported · rung 1 · WMI Win32_PhysicalMemory | 🟡 constrained · rung 2 · sysctlbyname(hw.memsize) + run_bounded_subprocess(system_profiler SPMemoryDataType -json) | 🟡 constrained · rung 2 · SMBIOS type 17 from /sys/firmware/dmi/tables/DMI or the start-up snapshot; else run_bounded_subprocess(dmidecode -t memory) |
 | `model` | ✅ supported · rung 1 · WMI Win32_ComputerSystem.Model | ✅ supported · rung 1 · sysctlbyname(hw.model) | ✅ supported · rung 1 · /sys/class/dmi/id/product_name |
-| `processors` | ✅ supported · rung 1 · WMI Win32_Processor | ✅ supported · rung 1 · sysctlbyname(machdep.cpu.*, hw.*cpu*, hw.packages) | ✅ supported · rung 1 · /proc/cpuinfo |
-| `swap` | ✅ supported · rung 1 · WMI Win32_PageFileUsage + Win32_PageFileSetting | ✅ supported · rung 1 · sysctlbyname(vm.swapusage) | 🟡 planned · rung 1 · /proc/swaps |
+| `processors` | ✅ supported · rung 1 · WMI Win32_Processor | ✅ supported · rung 1 · sysctlbyname(machdep.cpu.*, hw.*cpu*, hw.packages) | ✅ supported · rung 1 · /proc/cpuinfo + cpufreq base_frequency/cpuinfo_max_freq (nominal clock) + SMBIOS type 4 (socket designation) |
+| `swap` | ✅ supported · rung 1 · WMI Win32_PageFileUsage + Win32_PageFileSetting | ✅ supported · rung 1 · sysctlbyname(vm.swapusage) | ✅ supported · rung 1 · /proc/swaps |
 | `system` | ✅ supported · rung 1 · WMI Win32_BIOS.SerialNumber + Win32_ComputerSystemProduct.UUID | ✅ supported · rung 1 · IOServiceGetMatchingService(IOPlatformExpertDevice) + IORegistryEntryCreateCFProperty(kIOPlatformSerialNumberKey/kIOPlatformUUIDKey) | ✅ supported · rung 1 · /sys/class/dmi/id/product_serial + product_uuid |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
 
 - **`baseboard` / macOS** — no public SMBIOS API on macOS: one unsupported status row, macos:public_smbios_api:absent
-- **`baseboard` / Linux** — not read yet: one unsupported status row, linux:planned
+- **`baseboard` / Linux** — the serial is root-only: without CAP_DAC_READ_SEARCH and a snapshot it reads '-' and the section is constrained (linux:dmi:serial_denied)
 - **`chassis` / macOS** — no public SMBIOS API on macOS: one unsupported status row, macos:public_smbios_api:absent
-- **`chassis` / Linux** — not read yet: one unsupported status row, linux:planned
+- **`chassis` / Linux** — the serial is root-only: without CAP_DAC_READ_SEARCH and a snapshot it reads '-' and the section is constrained (linux:dmi:serial_denied)
 - **`drivers_inventory` / macOS** — no public kext/dext enumeration API
 - **`drivers_inventory` / Linux** — signed state is derived from the per-module taint flag E only; signer, INF, hardware id and date have no Linux source
 - **`machine_id` / macOS** — no OS machine identifier beyond the hardware UUID `system` already reports: one unsupported status row, macos:os_machine_id:absent
-- **`machine_id` / Linux** — not read yet: one unsupported status row, linux:planned
 - **`memory` / macOS** — one aggregate row, no per-DIMM breakdown (macOS has no public per-DIMM API); type and manufacturer are read where system_profiler reports its two top-level fields (measured on one Apple Silicon host), else unknown and - with macos:system_profiler_memory:aggregate_fields_absent
-- **`memory` / Linux** — falls back to the aggregate MemTotal from /proc/meminfo (no per-DIMM detail) when dmidecode is unavailable or unprivileged
-- **`swap` / Linux** — not read yet: one unsupported status row, linux:planned
+- **`memory` / Linux** — falls back to the aggregate MemTotal from /proc/meminfo (no per-DIMM detail) when the table is unreadable or incomplete and dmidecode is unavailable or unprivileged
 <!-- END GENERATED -->
 
 ## Privileges and prerequisites
@@ -248,7 +246,7 @@ The provenance of a constrained `drivers_inventory` result is the same token lis
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-03 · NT SERVICE virtual service account (not an administrator); serial numbers, UUID and machine-id hash replaced with synthetic values; the drivers_inventory block was captured 2026-11-04 as an interactive user (elevated) with the computer-device GUID and peripheral BLE addresses redacted; the disks block was captured 2026-11-27 under the same virtual service account, on a host with a different drive · leg-hash 84d76679f289
+**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-03 · NT SERVICE virtual service account (not an administrator); serial numbers, UUID and machine-id hash replaced with synthetic values; the drivers_inventory block was captured 2026-11-04 as an interactive user (elevated) with the computer-device GUID and peripheral BLE addresses redacted; the disks block was captured 2026-11-27 under the same virtual service account, on a host with a different drive · leg-hash 675dea358c90
 
 ```
 == action=manufacturer
@@ -335,7 +333,7 @@ machine_id|40ac51d528153ea3962cfd69f25d3a9d8c918da8e824fc223d5c96a1c1a2b51c|hmac
 [result_status] OK / FULL
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-10 · euid 501; serial and UUID replaced with synthetic values · leg-hash 84d76679f289
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-10 · euid 501; serial and UUID replaced with synthetic values · leg-hash 675dea358c90
 
 ```
 == action=manufacturer
@@ -395,7 +393,7 @@ status|drivers_inventory|unsupported|macos:no_enumeration_api
 [result_status] UNAVAILABLE / PARTIAL / macos:no_enumeration_api
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-12 · euid 65534 with CAP_DAC_READ_SEARCH (ambient); the system, chassis, baseboard, swap, machine_id, processors and memory blocks were captured on this VM, which exposes no DMI (so chassis and baseboard read linux:dmi:absent and the serial and table paths were not exercised); the manufacturer, model, bios, disks and drivers blocks were captured 2026-11-03 on bare metal as euid 1000; the drivers_inventory block was captured 2026-11-04 on a vm as euid 0; the machine-id hash and the swap device name are synthetic values · leg-hash 84d76679f289
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-12 · euid 65534 with CAP_DAC_READ_SEARCH (ambient); the system, chassis, baseboard, swap, machine_id, processors and memory blocks were captured on this VM, which exposes no DMI (so chassis and baseboard read linux:dmi:absent and the serial and table paths were not exercised); the manufacturer, model, bios, disks and drivers blocks were captured 2026-11-03 on bare metal as euid 1000; the drivers_inventory block was captured 2026-11-04 on a vm as euid 0; the machine-id hash and the swap device name are synthetic values · leg-hash 675dea358c90
 
 ```
 == action=manufacturer

@@ -7,10 +7,10 @@
       ],
       "legs": {
         "linux": {
-          "fallback": "not read yet: one unsupported status row, linux:planned",
-          "mechanism": "/sys/class/dmi/id/board_{vendor,name,serial} + SMBIOS type 2",
+          "fallback": "the serial is root-only: without CAP_DAC_READ_SEARCH and a snapshot it reads '-' and the section is constrained (linux:dmi:serial_denied)",
+          "mechanism": "/sys/class/dmi/id/board_{vendor,name,serial}; SMBIOS type 2 from the DMI table or the start-up snapshot when the serial is refused",
           "rung": "1",
-          "support": "planned"
+          "support": "constrained"
         },
         "macos": {
           "fallback": "no public SMBIOS API on macOS: one unsupported status row, macos:public_smbios_api:absent",
@@ -59,10 +59,10 @@
       ],
       "legs": {
         "linux": {
-          "fallback": "not read yet: one unsupported status row, linux:planned",
-          "mechanism": "/sys/class/dmi/id/chassis_{type,serial,asset_tag} + SMBIOS type 3",
+          "fallback": "the serial is root-only: without CAP_DAC_READ_SEARCH and a snapshot it reads '-' and the section is constrained (linux:dmi:serial_denied)",
+          "mechanism": "/sys/class/dmi/id/chassis_{type,serial,asset_tag}; SMBIOS type 3 from the DMI table or the start-up snapshot when the serial is refused",
           "rung": "1",
-          "support": "planned"
+          "support": "constrained"
         },
         "macos": {
           "fallback": "no public SMBIOS API on macOS: one unsupported status row, macos:public_smbios_api:absent",
@@ -163,10 +163,10 @@
       ],
       "legs": {
         "linux": {
-          "fallback": "not read yet: one unsupported status row, linux:planned",
-          "mechanism": "keyed hash of /etc/machine-id",
+          "fallback": "",
+          "mechanism": "HMAC-SHA256 (fixed public label) of /etc/machine-id",
           "rung": "1",
-          "support": "planned"
+          "support": "supported"
         },
         "macos": {
           "fallback": "no OS machine identifier beyond the hardware UUID `system` already reports: one unsupported status row, macos:os_machine_id:absent",
@@ -215,8 +215,8 @@
       ],
       "legs": {
         "linux": {
-          "fallback": "falls back to the aggregate MemTotal from /proc/meminfo (no per-DIMM detail) when dmidecode is unavailable or unprivileged",
-          "mechanism": "run_bounded_subprocess(dmidecode -t memory)",
+          "fallback": "falls back to the aggregate MemTotal from /proc/meminfo (no per-DIMM detail) when the table is unreadable or incomplete and dmidecode is unavailable or unprivileged",
+          "mechanism": "SMBIOS type 17 from /sys/firmware/dmi/tables/DMI or the start-up snapshot; else run_bounded_subprocess(dmidecode -t memory)",
           "rung": "2",
           "support": "constrained"
         },
@@ -268,7 +268,7 @@
       "legs": {
         "linux": {
           "fallback": "",
-          "mechanism": "/proc/cpuinfo",
+          "mechanism": "/proc/cpuinfo + cpufreq base_frequency/cpuinfo_max_freq (nominal clock) + SMBIOS type 4 (socket designation)",
           "rung": "1",
           "support": "supported"
         },
@@ -293,10 +293,10 @@
       ],
       "legs": {
         "linux": {
-          "fallback": "not read yet: one unsupported status row, linux:planned",
+          "fallback": "",
           "mechanism": "/proc/swaps",
           "rung": "1",
-          "support": "planned"
+          "support": "supported"
         },
         "macos": {
           "fallback": "",
@@ -617,7 +617,7 @@
     "gathered": true,
     "mutating": false
   },
-  "leg_hash": "84d76679f289",
+  "leg_hash": "675dea358c90",
   "manifest_version": 1,
   "name": "hardware",
   "outputs": [
@@ -1721,7 +1721,7 @@
       "stamp": {
         "date": "2026-12-12",
         "host_class": "vm",
-        "leg_hash": "84d76679f289",
+        "leg_hash": "675dea358c90",
         "os": "linux",
         "os_version": "Ubuntu 26.04.1 LTS x86_64",
         "privilege": "euid 65534 with CAP_DAC_READ_SEARCH (ambient); the system, chassis, baseboard, swap, machine_id, processors and memory blocks were captured on this VM, which exposes no DMI (so chassis and baseboard read linux:dmi:absent and the serial and table paths were not exercised); the manufacturer, model, bios, disks and drivers blocks were captured 2026-11-03 on bare metal as euid 1000; the drivers_inventory block was captured 2026-11-04 on a vm as euid 0; the machine-id hash and the swap device name are synthetic values"
@@ -1945,7 +1945,7 @@
       "stamp": {
         "date": "2026-12-10",
         "host_class": "bare-metal",
-        "leg_hash": "84d76679f289",
+        "leg_hash": "675dea358c90",
         "os": "macos",
         "os_version": "macOS 27.2.1 arm64",
         "privilege": "euid 501; serial and UUID replaced with synthetic values"
@@ -2180,7 +2180,7 @@
       "stamp": {
         "date": "2026-11-03",
         "host_class": "bare-metal",
-        "leg_hash": "84d76679f289",
+        "leg_hash": "675dea358c90",
         "os": "windows",
         "os_version": "Windows 10.0.26200 x86_64",
         "privilege": "NT SERVICE virtual service account (not an administrator); serial numbers, UUID and machine-id hash replaced with synthetic values; the drivers_inventory block was captured 2026-11-04 as an interactive user (elevated) with the computer-device GUID and peripheral BLE addresses redacted; the disks block was captured 2026-11-27 under the same virtual service account, on a host with a different drive"
