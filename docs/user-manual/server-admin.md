@@ -7087,11 +7087,12 @@ The same file can carry `YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL` (second
 the boot-time opt-in for the Windows Registry spark mechanism's rename check. A malformed or out-of-range value (negative, above
 86400, non-numeric, or with a trailing `#` comment, which `EnvironmentFile=` does not strip) stops the agent at start on every OS,
 including where the setting is ignored, and `--spark-disable` does not bypass that validation. Enabling it re-opens every watched
-registry key every interval, duplicates the held handle and reads canonical names (a watch whose target key does not exist yet
+registry key every interval and reads canonical names (a watch whose target key does not exist yet
 holds its nearest existing ancestor and re-walks the path instead, one open per level; the Security-log cost of that walk is not
 measured). A check registers no change notification on the key it opens, so on a key with an auditing SACL a check of a watch
 whose ancestor chain is complete is derived (from a per-operation measurement, not measured on this code) to write no event
-under Registry auditing alone; with Handle Manipulation also on it still writes events, and a partial chain or a chain signal
+under Registry auditing alone; with Handle Manipulation also on it still writes events, and a partial chain, or a chain signal
+that the held check does not answer (see the Registry paragraph linked below),
 still writes them under either (leave it at `0` where SACLs audit object access). With it on, three checks in a row that cannot decide fault the watch
 (reason `registry watch unverifiable`), and every establishment, re-arm and retry of a non-root Target
 watch whose first name read succeeds also opens the key a second time to confirm its name (derived from the
