@@ -1601,7 +1601,12 @@ namespace {
 /// paged walk is measured against). A value that is not a positive number is the default.
 [[nodiscard]] std::size_t bigdir_entries() {
     constexpr std::size_t kDefault = 50001;
-    const char* raw = std::getenv("YUZU_TEST_BIGDIR_ENTRIES");
+    char* owned = nullptr;
+    std::size_t owned_size = 0;
+    if (_dupenv_s(&owned, &owned_size, "YUZU_TEST_BIGDIR_ENTRIES") != 0)
+        return kDefault;
+    const std::unique_ptr<char, decltype(&std::free)> holder(owned, &std::free);
+    const char* raw = holder.get();
     if (raw == nullptr || *raw == '\0')
         return kDefault;
     char* end = nullptr;
