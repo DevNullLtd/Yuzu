@@ -12,8 +12,7 @@
 #include "certificates_firmware.hpp"
 #include "certificates_ssh_openpgp.hpp"
 
-#include <network_fstype.hpp>
-#include <posix_secure_read.hpp>
+#include <mount_table_read.hpp>
 
 #include <yuzu/agent/efi_variable_read.hpp>
 
@@ -58,13 +57,11 @@ namespace fw = ::yuzu::certificates_firmware;
 std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
     std::vector<Source> plan;
 
-    // The mount table is read once; one that cannot be had in full refuses every root rather than read as "no
-    // network mounts".
-    const auto table = yuzu::shared::read_file_no_follow("/proc/self/mountinfo", kMountTableCap);
-    std::vector<std::string> mounts;
-    const bool table_ok = table.ok();
-    if (table_ok)
-        mounts = yuzu::shared::network_mount_points(table.data, /*strict=*/true);
+    // The strict network mounts are read once; a mount table that cannot be had in full, or has a row the parser cannot
+    // take, refuses every root rather than read as "no network mounts".
+    const auto read_mounts = yuzu::shared::fs_walk::read_strict_network_mounts(kMountTableCap);
+    const bool table_ok = read_mounts.has_value();
+    const std::vector<std::string> mounts = read_mounts.value_or(std::vector<std::string>{});
 
     const FileLeg leg = paced(make_posix_file_leg(mounts, ctx.stop), ctx.pace);
 
