@@ -733,12 +733,14 @@ Whether a reader sees the whole approval request (the frozen request, the scope,
 
 | Reader | Other people's tickets |
 |---|---|
-| `Administrator`, `Operator`, `ITServiceOwner` (each holds `Approval:Approve`) | Full |
+| `Administrator`, `Operator` (each holds `Approval:Approve`) | Full |
 | `Viewer`, `PlatformEngineer` (`Approval:Read` only) | Reduced |
 | `Reviewer`, `ApiTokenManager`, `ForensicsAnalyst`, or no role (no `Approval:Read`) | No queue access: the list and count routes and the MCP tools answer with only their own tickets (owner admission), and the Approvals page and tab refuse them |
 | Any reader, on a ticket they submitted | Full |
 | RBAC off (the default): an administrator | Full |
 | RBAC off: any other signed-in user | Reduced |
+
+`ITServiceOwner` also holds `Approval:Approve`, but it cannot be assigned to a person, and a service-scoped token is refused on approval reads, so no ordinary credential reads in full through it.
 
 A user-scoped API token follows its owner's role. An MCP token is also limited by its tier: a `readonly` or `operator` token is denied `Approval:Approve` by the tier, so it reads other people's tickets reduced even when its owner is an approver; a `supervised` token passes the tier and then follows the owner's role. To read approval requests in full from an agent, use a supervised-tier token owned by a user who holds `Approval:Approve`, or use the dashboard Approvals page. The full tier follows holding `Approval:Approve`, not being able to decide: a SAML session, or a local account with no enrolled MFA factor, with `Operator` reads full rows but cannot approve or reject.
 

@@ -21,7 +21,7 @@ by the owner and are not in the repository.
 
 | Caller | What the approval reads returned |
 |---|---|
-| RBAC on, a holder of a GLOBAL `Approval:Read` (seeded `Viewer`, `Operator`, `PlatformEngineer`, `ITServiceOwner`, `Administrator`) | Every ticket, every field, on all six representations (legacy list, v1 list, v1 detail, MCP list, the Approvals page, the Instructions tab fragment), including a ticket scoped to a group the caller is not assigned to |
+| RBAC on, a holder of a GLOBAL `Approval:Read` (seeded `Viewer`, `Operator`, `PlatformEngineer`, `Administrator`; `ITServiceOwner` holds the grant but is not assignable to a person (re-checked against #7858 on 2026-12-13), and a service-scoped token is refused) | Every ticket, every field, on all six representations (legacy list, v1 list, v1 detail, MCP list, the Approvals page, the Instructions tab fragment), including a ticket scoped to a group the caller is not assigned to |
 | RBAC on, a management-group-only user | Refused: 403 `permission denied: Approval:Read` on the JSON surfaces, a 200 "no permission" note on the fragment |
 | RBAC on, a user with no role | Refused the same way |
 | RBAC off (the shipped default), any signed-in non-admin | Every ticket, every field, on every surface, MCP included |
