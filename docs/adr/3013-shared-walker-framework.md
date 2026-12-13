@@ -219,12 +219,13 @@ step as done before the devices have answered.
 ### D13. Consumers move to the framework wholesale
 
 Every plugin that walks a disk does so on the framework alone. The `filesystem` plugin's disk-search actions
-and the `component_inventory` plugin are rewritten onto it and carry no walk of their own, and the
-certificate plugin's `scan` and `walk` already list directories through the shared ordered walk, plan volumes
-(`walk`) through the shared plan and pace on the shared slice governor and load checks. What is its own, its
-cursor and stages, its user-directory rule and having no operator-chosen root, is listed under Migration
-debt. Where a consumer's behaviour
-differs from D3, D7 or D9 it changes to meet them; there is no mode that keeps a plugin's own rules.
+and the `component_inventory` plugin are rewritten onto it and carry no walk of their own. The certificate
+plugin's `scan` and `walk` list directories through the shared ordered walk, and `walk` plans volumes through
+the shared plan and is paced by the shared slice governor and load checks. What is its own (its cursor and
+stages, its user-directory rule and having no operator-chosen root) and what `scan` does not take from the
+framework (the governor and the load checks during the slice) are listed under Migration debt. Where a
+consumer's behaviour differs from D3, D7 or D9 it changes to meet them; there is no mode that keeps a plugin's
+own rules.
 
 The plugins converge on three names. `files` carries every action of `file_search` and `filesystem`,
 `components` replaces `component_inventory`, and `certificates` keeps its name. No alias is kept for a name
@@ -282,8 +283,9 @@ gains a caller of a walk listed here.
 | D7 | `search_dir` has no dispatch gate, and the stored rows of `search_dir` and `find_by_hash` are not in the restricted read tier (`find_by_hash` already needs an administrator or an approval). | `server/core/src/capability_decls/plugin_action_catalogue_a.hpp` |
 | D8 | The content hasher of `find_by_hash` opens the file it hashes by its path, refusing a link in the path where the operating system offers that as one call and otherwise only in the final component. It does not hold a directory. | `agents/plugins/filesystem/src/filesystem_find_by_hash.hpp` (the no-follow open) |
 | D1, D2, D13, invariant 8 | `component_inventory` walks breadth first with its own `walk_shared`. The roots come from the operating-system leg and nothing a request supplies, and its status words are its own. | `agents/plugins/component_inventory/src/component_walk.hpp` (`walk_shared`) |
-| D6, D9, D13 | `certificates` `scan` and `walk` list directories through the shared ordered walk, plan volumes (`walk`) through the shared plan and pace on the shared slice governor. Their cursor and stages are their own, they take no operator root, and a link seen on Linux or macOS is not counted. | `agents/plugins/certificates/src/certificates_discover.hpp`, `certificates_walk.hpp` |
+| D6, D9, D13 | `certificates` `scan` and `walk` list directories through the shared ordered walk, and `walk` plans volumes through the shared plan and paces on the shared slice governor. Their cursor and stages are their own, they take no operator root, and a link seen on Linux or macOS is not counted. | `agents/plugins/certificates/src/certificates_discover.hpp`, `certificates_walk.hpp` |
 | D6 | `file_search` searches one root per search and has no all-volumes root. A filesystem of type `overlay` is refused as `fstype_not_allowed`, so the root filesystem of a container reads `not_searched`. | `agents/plugins/file_search/README.md`, "What is searched, and what is not" |
+| D5, invariant 4 | `certificates` `scan` takes one device-load reading, with no baseline, before its first stage. It is not paced by the shared slice governor, and load is not judged again during the slice. | `agents/plugins/certificates/src/certificates_plugin.cpp` (`run_slice_action`, `discover_device_busy`), `certificates_discover.hpp` (`SliceEnv::device_busy`) |
 | D5 | Each plugin that walks keeps its own per-device slot; no bound on walk slices running at once spans plugins. | `agents/plugins/certificates/src/certificates_plugin.cpp` (`with_walk_slot`), `agents/plugins/file_search/src/file_search_execute.hpp` |
 | D10 | A job takes explicit `agent_ids` only: it has no group, scope or all-devices form. | `docs/user-manual/rest-api.md`, "File Search Jobs" |
 | D10 | A device ends `capped` when a match does not fit the job's retained bound, and its search is not continued past that point. | `server/core/src/file_search_job_store.hpp` (`record_answer`, `kMaxMatchRows`) |
