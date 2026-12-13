@@ -15,7 +15,10 @@
 ///  - `Ambiguous`: request bytes may have left; the effect is unknown.
 ///  - `EffectAssumed`: a 2xx status line was read after the whole request body was written, but the
 ///    response did not complete (§0 C6 / Q1), or its body was not identity-encoded.
-///  - `Definite`: a complete response (status, headers, identity body within the cap) was received.
+///  - `Definite`: a complete response was received: a final status (200 or above; a 1xx is never
+///    final), the headers, and a body within the cap that was read whole. A 2xx must also have an
+///    identity body (else `EffectAssumed`); a non-2xx with an encoded body is still `Definite`,
+///    its bytes dropped.
 ///
 /// The reason goes to logs; only the outcome is a metric label (`kSendOutcomeLabels`, the seed of
 /// `yuzu_server_outbound_send_outcomes_total{outcome}`).
