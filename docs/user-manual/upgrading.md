@@ -42,7 +42,7 @@ SELECT group_id, principal_type, principal_id
 - **A non-administrator who needs group-scoped actions or data:** `Operator` or `Viewer` on the group gives that, and a fleet-wide role gives it across the fleet. It does not give them the device list or device pages (`403`, `Infrastructure:Read`).
 - **A non-administrator who needs the device list:** the options are to make them `Administrator` (broader than the row ever was), to give them a custom role that carries `Infrastructure:Read` (no route or tool creates or assigns one today; see "Custom Roles" in [RBAC](rbac.md)), or to accept that they lose it.
 
-Then remove the leftover row with `DELETE /api/v1/management-groups/{id}/roles` (body `principal_type`, `principal_id`, `role_name`) as a holder of global `ManagementGroup:Write`; deleting its group removes it too. No MCP tool removes a role assignment. Run any automation that mints service-scoped tokens as a caller with global `ManagementGroup:Write`. See [Management Groups](management-groups.md#a-leftover-itserviceowner-row).
+Then remove the leftover row with `DELETE /api/v1/management-groups/{id}/roles` (body `principal_type`, `principal_id`, `role_name`) as a holder of global `ManagementGroup:Write`; deleting its group removes it too. No MCP tool removes a group role assignment (`unassign_rbac_role` removes fleet-wide grants only). Run any automation that mints service-scoped tokens as a caller with global `ManagementGroup:Write`. See [Management Groups](management-groups.md#a-leftover-itserviceowner-row).
 
 **Rolling back.** An earlier build honours the row again.
 

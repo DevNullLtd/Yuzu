@@ -1385,10 +1385,11 @@ Remove an agent from a management group.
 
 List role assignments scoped to this management group.
 
-**Permission:** `ManagementGroup:Read`. This response is authorization
-topology (who holds what role), so the fleet-wide arm actually authorizing
-it is the floored `UserManagement:Read` (#2376), not `ManagementGroup:Read`
-itself — see [the authorization topology floor](../security-reviews/authz-topology-floor-2026-08-05.md).
+**Permission:** `ManagementGroup:Read` and `UserManagement:Read`, both
+required. This response is authorization topology (who holds what role), so
+`ManagementGroup:Read` alone is not enough: the caller also needs the floored
+`UserManagement:Read` (#2376, see
+[the authorization topology floor](../security-reviews/authz-topology-floor-2026-08-05.md)).
 A role held on this group does not admit the caller, and a service-scoped
 API token is denied outright (guardian-confinement-2298 PR 3). The list shows
 every stored row, a leftover `ITServiceOwner` row included (see
@@ -1470,7 +1471,7 @@ Assign a role to a principal within this management group. Only the `Operator` a
 
 Remove a role assignment from this management group.
 
-**Permission:** Global `ManagementGroup:Write`. Same service-scoped-token denial as `POST` above; a role held on this group does not admit the caller. A holder can remove a row of any role name, a leftover `ITServiceOwner` row included (see [management-groups.md](management-groups.md#a-leftover-itserviceowner-row)); `POST` accepts only `Operator` and `Viewer`, so this API assigns no other role. There is no MCP tool for removing a role assignment.
+**Permission:** Global `ManagementGroup:Write`. Same service-scoped-token denial as `POST` above; a role held on this group does not admit the caller. A holder can remove a row of any role name, a leftover `ITServiceOwner` row included (see [management-groups.md](management-groups.md#a-leftover-itserviceowner-row)); `POST` accepts only `Operator` and `Viewer`, so this API assigns no other role. No MCP tool removes a group role assignment (`unassign_rbac_role` removes fleet-wide grants only).
 
 **Request body:**
 
@@ -5224,7 +5225,10 @@ and on a management group has two rows, each with its own `roles` and
 distinct allow permissions of **that row's** roles. A group row's permissions
 apply to that group's devices and to the devices of its descendant groups, and
 only while RBAC enforcement is on: with it off, device visibility falls back to
-every enrolled agent and group roles do not narrow it. The
+every enrolled agent and group roles do not narrow it. One
+exception: a leftover `ITServiceOwner` role on a group row is listed, and its
+permissions are counted in `effective_permission_count`, but none of them
+applies (see [management-groups.md](management-groups.md#a-leftover-itserviceowner-row)). The
 export is assignment evidence at the moment it is pulled, not a historical
 record of which devices a grant reached: it does not freeze the group
 hierarchy or membership. An IdP or RBAC group that holds a grant appears as
