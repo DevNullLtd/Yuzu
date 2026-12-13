@@ -4,6 +4,7 @@
 
 #include <network_fstype.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -199,4 +200,94 @@ TEST_CASE("touches_network_mount: a name prefix is not a path prefix, and no mou
     const std::vector<std::string> sibling{"/Users/tester"};
     CHECK_FALSE(touches_network_mount("/Users/test", sibling));
     CHECK_FALSE(touches_network_mount("/", {}));
+}
+
+// ---- the strict reading as a rule over parsed mounts (StrictNetworkMounts) ----
+
+namespace {
+
+/// The strict reading of `text` the way a stream reader makes it: every parsed entry handed to the rule in table
+/// order, and the answer asked for once the whole table has been seen.
+std::vector<std::string> strict_of(std::string_view text) {
+    const auto t = mount_entries(text);
+    StrictNetworkMounts rule;
+    for (const auto& e : t.entries)
+        rule.add(e);
+    return rule.finish();
+}
+
+} // namespace
+
+TEST_CASE("mount_entries: the super-options are the text after the source, as written", "[network_fstype]") {
+    const auto t = mount_entries("22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw,errors=remount-ro\n"
+                                 "50 22 0:50 / /mnt/t rw - tmpfs  rw,size=1k\n");
+    REQUIRE(t.entries.size() == 2);
+    CHECK(t.entries[0].super_options == "rw,errors=remount-ro");
+    CHECK(t.entries[1].super_options == "rw,size=1k"); // an empty source is a field
+}
+
+TEST_CASE("StrictNetworkMounts: an overlay is decided after the whole table, whichever mount is listed first",
+          "[network_fstype][strict]") {
+    const std::string overlay =
+        "35 22 0:30 / /var/lib/ctr rw - overlay overlay rw,lowerdir=/mnt/nfs/lower:/ro,upperdir=/var/up,workdir=/var/w\n";
+    const std::string nfs = "30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw\n";
+    // the overlay listed before its backing mount, and after it: the same answer, the overlay last
+    const std::vector<std::string> want{"/mnt/nfs", "/var/lib/ctr"};
+    CHECK(strict_of(overlay + nfs) == want);
+    CHECK(strict_of(nfs + overlay) == want);
+    CHECK(strict_of(overlay).empty()); // with no backing mount in the table it is a local overlay
+}
+
+TEST_CASE("StrictNetworkMounts: the upperdir and the workdir count, and so does a directory of a list",
+          "[network_fstype][strict]") {
+    const std::string nfs = "30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw\n";
+    const auto overlay = [](const std::string& point, const std::string& options) {
+        return "40 22 0:31 / " + point + " rw - overlay overlay " + options + "\n";
+    };
+    const auto reported = [&](const std::string& options) {
+        const auto r = strict_of(nfs + overlay("/o", options));
+        return std::ranges::find(r, "/o") != r.end();
+    };
+    CHECK(reported("rw,lowerdir=/ro,upperdir=/mnt/nfs/up,workdir=/var/w"));
+    CHECK(reported("rw,lowerdir=/ro,upperdir=/var/up,workdir=/mnt/nfs/w"));
+    CHECK(reported("rw,lowerdir=/a:/b:/mnt/nfs/c,upperdir=/var/up,workdir=/var/w")); // the last of a list
+    CHECK(reported("rw,lowerdir=/mnt/nfs,upperdir=/var/up,workdir=/var/w"));           // the mount point itself
+    CHECK_FALSE(reported("rw,lowerdir=/mnt/nfsx,upperdir=/var/up,workdir=/var/w"));    // a name prefix is not a path
+    CHECK_FALSE(reported("rw,lowerdir=/usr/share/lower,upperdir=/var/up2,workdir=/var/w2"));
+    CHECK_FALSE(reported("rw"));                                                       // no directories at all
+}
+
+TEST_CASE("StrictNetworkMounts: an escaped directory is decoded before it is compared", "[network_fstype][strict]") {
+    const std::string nfs = "30 22 0:25 / /mnt/my\\040share rw - nfs4 srv:/e rw\n";
+    const std::string overlay =
+        "40 22 0:31 / /o rw - overlay overlay rw,lowerdir=/mnt/my\\040share/lower,upperdir=/var/up,workdir=/var/w\n";
+    const auto r = strict_of(nfs + overlay);
+    REQUIRE(r.size() == 2);
+    CHECK(r[0] == "/mnt/my share");
+    CHECK(r[1] == "/o");
+}
+
+TEST_CASE("StrictNetworkMounts: a bare fuse and an unlisted fuse client are reported, a known-local one is not",
+          "[network_fstype][strict]") {
+    const std::string text = "30 22 0:26 / /mnt/plain rw - fuse plain rw\n"
+                             "31 22 0:27 / /mnt/ssh rw - fuse.sshfs u@h:/ rw\n"
+                             "32 22 0:28 / /mnt/chaos rw - fuse.chaosfs chaos rw\n"
+                             "33 22 0:29 / /run/portal rw - fuse.portal portal rw\n"
+                             "34 22 8:1 / /boot rw - ext4 /dev/sda1 rw\n";
+    CHECK(strict_of(text) == std::vector<std::string>{"/mnt/plain", "/mnt/ssh", "/mnt/chaos"});
+}
+
+TEST_CASE("StrictNetworkMounts: the text function is the rule over the same table", "[network_fstype][strict]") {
+    const std::string text =
+        "30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw\n"
+        "31 22 0:26 / /mnt/gcs rw - fuse.gcsfuse bucket rw\n"
+        "32 22 0:27 / /mnt/unknown rw - fuse.chaosfs chaos rw\n"
+        "33 22 0:28 / /mnt/plain rw - fuse plain rw\n"
+        "34 22 0:29 / /run/portal rw - fuse.portal portal rw\n"
+        "35 22 0:30 / /var/lib/ctr rw - overlay overlay rw,lowerdir=/mnt/nfs/lower:/ro,upperdir=/var/up,workdir=/var/w\n"
+        "36 22 0:31 / /var/lib/ok rw - overlay overlay rw,lowerdir=/usr/share/lower,upperdir=/var/up2,workdir=/var/w2\n"
+        "37 22 0:32 / /srv/uponfs rw - overlay overlay rw,lowerdir=/ro,upperdir=/mnt/nfs/up,workdir=/mnt/nfs/w\n";
+    CHECK(network_mount_points(text, /*strict=*/true) == strict_of(text));
+    CHECK(strict_of(text) == std::vector<std::string>{"/mnt/nfs", "/mnt/gcs", "/mnt/unknown", "/mnt/plain",
+                                                      "/var/lib/ctr", "/srv/uponfs"});
 }

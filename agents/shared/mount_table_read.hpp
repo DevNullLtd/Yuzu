@@ -120,6 +120,7 @@ struct KeptMounts {
     for (auto& e : batch.entries) {
         if (keep && !keep(e))
             continue;
+        std::string().swap(e.super_options); // no kept table holds the options: only the strict rule reads them
         if (const auto it = kept.at.find(e.mount_point); it != kept.at.end()) {
             kept.table.entries[it->second] = std::move(e);
             continue;

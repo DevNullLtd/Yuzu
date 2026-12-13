@@ -183,25 +183,98 @@ namespace detail {
 
 } // namespace detail
 
+/// One mount from /proc/self/mountinfo. `dev_major:dev_minor` labels the mount; it is not the
+/// fstat device identity.
+struct MountEntry {
+    std::string mount_point;
+    std::string root;
+    std::string fstype;
+    std::string source;
+    std::uint32_t dev_major{0};
+    std::uint32_t dev_minor{0};
+    /// The options after the source, as written (`ro,relatime,lowerdir=...`): mount_entries fills them for the one
+    /// rule that reads them (StrictNetworkMounts). A reader that keeps a table drops them (keep_mounts).
+    std::string super_options;
+};
+
+struct MountTable {
+    std::vector<MountEntry> entries;
+    std::size_t malformed{0}; ///< non-blank lines that yielded no entry
+};
+
+/// The strict reading of a mount table (the path guard's), as a rule over parsed mounts. It reports (1) every mount of
+/// a listed network type (is_network_fstype), (2) every `fuse` / `fuse.<suffix>` mount whose suffix is not a
+/// known-local one (an unlisted FUSE client can be network-backed and a stopped daemon wedges a reader in D state) and
+/// (3) an `overlay` mount whose lowerdir, upperdir or workdir lies on or under a network mount point (the common
+/// container case: an overlay over NFS reports its own local type). The third needs the WHOLE table: the overlay may be
+/// listed before its backing mount, so it is decided in finish(). Only an overlay's options are kept, and no more than
+/// the table it is fed holds (the reader's own byte bound is its bound).
+class StrictNetworkMounts {
+public:
+    /// One parsed mount, in table order. `m.mount_point` is decoded; `m.super_options` is read only for an overlay.
+    void add(const MountEntry& m) {
+        bool network = is_network_fstype(m.fstype);
+        if (!network) {
+            if (m.fstype == "fuse")
+                network = true;
+            else if (m.fstype.starts_with("fuse."))
+                network = !is_known_local_fuse_suffix(std::string_view{m.fstype}.substr(5));
+            else if (m.fstype == "overlay")
+                overlays_.push_back({m.mount_point, m.super_options});
+        }
+        if (network)
+            out_.push_back(m.mount_point);
+    }
+
+    /// The mount points in table order, then the overlays over a network mount. Ends the rule: call it once.
+    [[nodiscard]] std::vector<std::string> finish() {
+        for (const auto& ov : overlays_) {
+            bool over_network = false;
+            for (const std::string_view key : {"lowerdir", "upperdir", "workdir"}) {
+                const auto value = detail::option_value(ov.options, key);
+                std::size_t p = 0;
+                while (!value.empty() && p <= value.size() && !over_network) {
+                    const auto colon = value.find(':', p);
+                    const auto dir = unescape_mountinfo(
+                        value.substr(p, colon == std::string_view::npos ? std::string_view::npos : colon - p));
+                    for (const auto& m : out_)
+                        if (detail::path_on_or_under(dir, m)) {
+                            over_network = true;
+                            break;
+                        }
+                    if (colon == std::string_view::npos)
+                        break;
+                    p = colon + 1;
+                }
+            }
+            if (over_network)
+                out_.push_back(ov.mount_point);
+        }
+        overlays_.clear();
+        return std::move(out_);
+    }
+
+private:
+    struct Overlay {
+        std::string mount_point;
+        std::string options;
+    };
+    std::vector<std::string> out_;
+    std::vector<Overlay> overlays_;
+};
+
 /// The mount points of network-backed filesystems in /proc/self/mountinfo text. A line is
 /// `id parent maj:min root mount_point options [optional...] - fstype source super_options`;
 /// the mount point is field 5 and the filesystem type follows the ` - ` separator. A malformed
 /// line is skipped (it names no mount we can avoid); a well-formed line of a local type is not
 /// reported.
 ///
-/// `strict` (the path guard's reading; the default keeps every other consumer unchanged) also
-/// reports (1) every `fuse` / `fuse.<suffix>` mount whose suffix is not a known-local one (an
-/// unlisted FUSE client can be network-backed and a stopped daemon wedges a reader in D state) and
-/// (2) an `overlay` mount whose lowerdir/upperdir/workdir lies on or under a network mount point
-/// (the common container case: an overlay over NFS reports its own local type).
+/// `strict` (the path guard's reading; the default keeps every other consumer unchanged) is
+/// StrictNetworkMounts over every line.
 [[nodiscard]] inline std::vector<std::string> network_mount_points(std::string_view mountinfo,
                                                                    bool strict = false) {
     std::vector<std::string> out;
-    struct Overlay {
-        std::string mount_point;
-        std::string options;
-    };
-    std::vector<Overlay> overlays;
+    StrictNetworkMounts strict_mounts;
     std::size_t pos = 0;
     while (pos < mountinfo.size()) {
         const auto nl = mountinfo.find('\n', pos);
@@ -223,64 +296,25 @@ namespace detail {
         const auto after = line.substr(sep + 3);
         const auto fstype_end = after.find(' ');
         const auto fstype = after.substr(0, fstype_end);
-        bool network = is_network_fstype(fstype);
-        if (!network && strict) {
-            if (fstype == "fuse")
-                network = true;
-            else if (fstype.substr(0, 5) == "fuse.")
-                network = !is_known_local_fuse_suffix(fstype.substr(5));
-            else if (fstype == "overlay" && fstype_end != std::string_view::npos) {
-                // <source> <super_options>
-                const auto rest = after.substr(fstype_end + 1);
-                const auto src_end = rest.find(' ');
-                if (src_end != std::string_view::npos)
-                    overlays.push_back({unescape_mountinfo(mount_point),
-                                        std::string(rest.substr(src_end + 1))});
-            }
+        if (!strict) {
+            if (is_network_fstype(fstype))
+                out.push_back(unescape_mountinfo(mount_point));
+            continue;
         }
-        if (!network) continue;
-        out.push_back(unescape_mountinfo(mount_point));
-    }
-    for (const auto& ov : overlays) {
-        bool over_network = false;
-        for (const std::string_view key : {"lowerdir", "upperdir", "workdir"}) {
-            const auto value = detail::option_value(ov.options, key);
-            std::size_t p = 0;
-            while (!value.empty() && p <= value.size() && !over_network) {
-                const auto colon = value.find(':', p);
-                const auto dir = unescape_mountinfo(
-                    value.substr(p, colon == std::string_view::npos ? std::string_view::npos : colon - p));
-                for (const auto& m : out)
-                    if (detail::path_on_or_under(dir, m)) {
-                        over_network = true;
-                        break;
-                    }
-                if (colon == std::string_view::npos)
-                    break;
-                p = colon + 1;
-            }
+        MountEntry e;
+        e.mount_point = unescape_mountinfo(mount_point);
+        e.fstype = std::string(fstype);
+        if (fstype == "overlay" && fstype_end != std::string_view::npos) {
+            // <source> <super_options>
+            const auto rest = after.substr(fstype_end + 1);
+            const auto src_end = rest.find(' ');
+            if (src_end != std::string_view::npos)
+                e.super_options = std::string(rest.substr(src_end + 1));
         }
-        if (over_network)
-            out.push_back(ov.mount_point);
+        strict_mounts.add(e);
     }
-    return out;
+    return strict ? strict_mounts.finish() : out;
 }
-
-/// One mount from /proc/self/mountinfo. `dev_major:dev_minor` labels the mount; it is not the
-/// fstat device identity.
-struct MountEntry {
-    std::string mount_point;
-    std::string root;
-    std::string fstype;
-    std::string source;
-    std::uint32_t dev_major{0};
-    std::uint32_t dev_minor{0};
-};
-
-struct MountTable {
-    std::vector<MountEntry> entries;
-    std::size_t malformed{0}; ///< non-blank lines that yielded no entry
-};
 
 namespace detail {
 [[nodiscard]] inline bool parse_dev_number(std::string_view s, std::uint32_t& out) noexcept {
@@ -343,6 +377,7 @@ namespace detail {
         e.mount_point = unescape_mountinfo(f[4]);
         e.fstype = std::string(fstype);
         e.source = unescape_mountinfo(after.substr(fs_end + 1, src_end - fs_end - 1));
+        e.super_options = std::string(after.substr(src_end + 1));
         table.entries.push_back(std::move(e));
     }
     return table;

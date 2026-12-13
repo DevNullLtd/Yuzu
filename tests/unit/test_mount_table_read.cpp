@@ -85,4 +85,21 @@ TEST_CASE("keep_mounts: an entry the predicate refuses is never counted, and mal
     CHECK(kept.table.malformed == 5);
 }
 
+TEST_CASE("keep_mounts: a kept entry holds no super-options, whether it is new or replaces an earlier one",
+          "[mount_table_read]") {
+    KeptMounts kept;
+    MountTable first;
+    first.entries = {mount("/a", "overlay")};
+    first.entries[0].super_options = std::string(100'000, 'x');
+    REQUIRE(keep_mounts(kept, std::move(first), {}, 4));
+    CHECK(kept.table.entries[0].super_options.empty());
+    CHECK(kept.table.entries[0].super_options.capacity() < 100'000); // released, not just emptied
+
+    MountTable again;
+    again.entries = {mount("/a", "overlay")};
+    again.entries[0].super_options = "rw,lowerdir=/x";
+    REQUIRE(keep_mounts(kept, std::move(again), {}, 4));
+    CHECK(kept.table.entries[0].super_options.empty());
+}
+
 #endif // !defined(_WIN32)
