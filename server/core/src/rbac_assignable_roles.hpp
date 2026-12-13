@@ -94,7 +94,7 @@ inline constexpr std::string_view kRbacAssignableRoles[] = {
 [[nodiscard]] inline std::string rbac_role_rejection_reason(std::string_view role_name,
                                                              std::string_view role_name_for_audit) {
     if (role_name == "ITServiceOwner")
-        return "ITServiceOwner: requires group-scoped confinement, not supported fleet-wide";
+        return "ITServiceOwner: service-scoped token ceiling, not assignable to a person";
     return std::string(role_name_for_audit) + ": not one of the 7 fleet-wide-assignable roles";
 }
 
