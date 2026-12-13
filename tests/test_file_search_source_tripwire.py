@@ -967,7 +967,7 @@ def selftest() -> int:
                   SHELL_CPP: "auto r = run_search_call(req, key, ledger, run);"}
     for path, pattern, what in BINDING_WIRING:
         text = binding.get(path, "")
-        expect(pattern.search(text) is not None, f"binding-wiring: {path} no longer holds {what} (stale gate)")
+        expect(pattern.search(text) is not None, f"binding-wiring: {path} has no {what} to pin (stale gate)")
         expect("binding-wiring" in binding_ids(dict(binding, **{path: pattern.sub("x", text, count=1)})),
                f"binding-wiring: removing {what} was NOT detected")
         expect("binding-wiring" in binding_ids(dict(binding, **{path: text + canonical(duplicates[path])})),
