@@ -87,8 +87,8 @@ json registry_value_equals_params() {
           {"description", "Registry value type; the comparison is type-aware (a type mismatch is drift)."}}},
         {"expected",
          {{"type", "string"},
-          {"description", "Desired value, string-encoded per value_type: DWORD/QWORD decimal "
-                          "(0x… accepted, canonical decimal); SZ/EXPAND_SZ literal."}}},
+          {"description", "Desired value, string-encoded per value_type: DWORD/QWORD plain "
+                          "decimal (no 0x prefix, no sign, no leading zeros); SZ/EXPAND_SZ literal."}}},
     };
     // Discriminated subschemas keyed on value_type (decision 3). Built explicitly
     // (not via nested brace-init) so the object/array shape is unambiguous.
@@ -106,7 +106,7 @@ json registry_value_equals_params() {
     {
         json enum_match = json::object();
         enum_match["enum"] = json::array({"REG_DWORD", "REG_QWORD"});
-        discriminators.push_back(discriminator(std::move(enum_match), "^(0x[0-9a-fA-F]+|[0-9]+)$"));
+        discriminators.push_back(discriminator(std::move(enum_match), "^(0|[1-9][0-9]*)$"));
     }
     return json{
         {"type", "object"},

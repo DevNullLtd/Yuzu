@@ -478,7 +478,9 @@ inline bool finish_openssl_cnf(const FileCtx& f, const OpensslState& st, Emitter
 // ---------------------------------------------------------------------------
 
 /// `/etc/crypto-policies/config` and `state/current`: one line naming the policy and its
-/// sub-policies (`DEFAULT`, `FIPS:OSPP`). `key` is `policy` or `policy_current`.
+/// sub-policies (`DEFAULT`, `FIPS:OSPP`). `key` is `policy` or `policy_current`. An exception to the allow-list rule
+/// (protocols_model.hpp): the first meaningful line is the administrator's chosen name, emitted as a Setting's value
+/// and bounded by kMaxProtoValueBytes; no other line of the file reaches a row.
 inline bool parse_crypto_policy_name(std::string_view text, const FileCtx& f, std::string_view key, Emitter& out) {
     bool ok = true;
     for_each_line(text, [&](std::size_t no, std::string_view line) {
@@ -514,7 +516,9 @@ inline constexpr std::array<std::string_view, 12> kGnutlsOverrideKeys = {
     "enabled-version", "disabled-version",   "tls-disabled-cipher", "tls-disabled-mac",
     "tls-disabled-group", "tls-disabled-sig", "min-verification-profile", "tls-disabled-kx"};
 
-/// `[priorities]` keeps every named priority string; `[overrides]` only the allow-listed keys.
+/// `[priorities]` keeps every named priority string; `[overrides]` only the allow-listed keys. The `[priorities]` keys
+/// are the second exception to the allow-list rule (protocols_model.hpp): administrator-chosen names, emitted as a
+/// Setting's key and value and bounded by kMaxProtoValueBytes; no other section reaches a row.
 inline bool parse_gnutls_config(std::string_view text, const FileCtx& f, std::string_view scope_prefix,
                                 Emitter& out) {
     std::string section;

@@ -147,6 +147,9 @@ elif host_machine.system() == 'windows'
   # component_fs_win.cpp is compiled into this exe (SAM-49): SHGetKnownFolderPath is shell32's; its
   # CoTaskMemFree comes from ole32, above.
   agent_test_native_deps += cxx.find_library('shell32')
+  # test_win_cert_store_read.cpp's salted-store case opens and removes a real LocalMachine store
+  # directly: CertOpenStore, CertAddEncodedCertificateToStore, CertUnregisterSystemStore, CertCloseStore.
+  agent_test_native_deps += cxx.find_library('crypt32')
 endif
 
 # ── Test fixture: FROZEN ABI3-layout plugin (PLAN-03 — real backward-compat) ──
@@ -649,6 +652,7 @@ agent_test_exe = executable(
                                                 # shape as test_users_posix_actions.cpp
     'unit/test_hardware_macos_bios.cpp',      # Wave 3 PR3.2: pure Boot ROM / System Firmware Version parser
     'unit/test_hardware_linux_parsers.cpp',   # Wave 3 PR3.2: pure dmidecode memory parser + injected /sys/block disk-row builder
+    'unit/test_hardware_linux_estate.cpp',    # H.11: pure Linux chassis/baseboard/swap/machine_id builders, SMBIOS table ladder, type 17/4 joins, read_dmi_snapshot refusals
     'unit/test_device_identity_macos.cpp',    # Wave 3 PR3.2: pure dsconfigad -show parser (device_identity's first tests)
     'unit/test_hardware_device_identity_posix_actions.cpp', # Wave 3 PR3.2 gate-1 remediation: real
                                                 # hardware.dylib/device_identity.dylib driven end to end

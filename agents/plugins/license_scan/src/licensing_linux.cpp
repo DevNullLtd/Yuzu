@@ -1,6 +1,6 @@
 /**
  * licensing_linux.cpp — Linux detection surfaces for the license_scan plugin
- * (SLE roadmap §5 PR1 detection-surface table; ADR-0024 Decision 2).
+ * (SLE roadmap §5 PR1 detection-surface table; ADR-3018 Decision 2).
  *
  * Surfaces (probe_status tokens):
  *   pkg_metadata      — rpm `%{LICENSE}` (probable) or dpkg DEP-5 copyright
@@ -19,7 +19,7 @@
  *                       ProbeSpec table rows (pure INCREMENT parser;
  *                       authoritative expiry).
  *
- * Primary-surface honesty (ADR-0024 D3): "success" is structural — the
+ * Primary-surface honesty (ADR-3018 D3): "success" is structural — the
  * enumeration completed (a query returning zero rows is success;
  * a failed subprocess is error).
  */
@@ -255,7 +255,7 @@ void run_entitlement_certs_surface(ProbeHost& host, std::vector<LicRecord>& reco
     const auto dir = host.list_dir(kEntitlementDir, kMaxDirEntries);
     if (dir.err == ENOENT || dir.err == ENOTDIR) {
         // Not a RHEL-family host (or no subscription): a probe that ran and
-        // found nothing is a structural success (ADR-0024 D3).
+        // found nothing is a structural success (ADR-3018 D3).
         outcomes.push_back({"entitlement_certs", true, 0, {}});
         return;
     }
