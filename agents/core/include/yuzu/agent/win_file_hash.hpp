@@ -1,0 +1,145 @@
+#pragma once
+
+/**
+ * win_file_hash.hpp -- bounded, cancellable SHA-256 of the content of a file the caller already holds
+ * open (ADR-3008).
+ *
+ * WHY THIS LIVES IN AGENT-CORE
+ * ----------------------------
+ * A read of a file's content has no deadline of its own: a stalled volume, a hung filter driver or a
+ * dead mount holds the read for ever. Bounding the wait needs a detached worker, whose code must not
+ * live in a plugin the agent can unload (see bounded_single_flight.hpp). A plugin calls the exported
+ * function and never the driver.
+ *
+ * WHAT ONE CALL DOES (Windows)
+ * ----------------------------
+ * The caller passes a file HANDLE it holds, as `void*` (this header names no Windows type). The call
+ * duplicates that handle and does everything else on a worker thread, which owns the duplicate. Neither
+ * the caller's handle nor the caller's position in the file is ever used for a read: the data comes
+ * from ONE separate file object opened with ReOpenFile on the duplicate (read data, read attributes,
+ * synchronize; every share mode; no backup semantics), which has a file position of its own, so the
+ * caller's position and the file's bytes are not moved by this call. The file is read in sequential
+ * 64 KiB chunks, up to `max_bytes`.
+ *
+ * WHAT IT REFUSES, BEFORE ANY DATA-RIGHT OPEN
+ * -------------------------------------------
+ * The attributes of the held handle are judged first (content_read_refusal, fs_walk_win.hpp): a
+ * directory, a device or a handle that is not a disk file is `not_regular`; a file with the offline,
+ * recall-on-open or recall-on-data-access attribute is `placeholder`; any other reparse point is
+ * `link`. No data-right open is made for any of them. A file larger than `max_bytes` is `oversize`
+ * before any read. The same attributes are judged again on the data handle before its first read.
+ *
+ * WHAT `changed` MEANS
+ * --------------------
+ * The data handle's volume serial and file id must equal the held handle's before the first read. The
+ * file's stamp (size, last-write time, change time, volume and file id: fs_read::FileStamp) is taken on
+ * the data handle before the first read and again after the last: any difference, a read past the
+ * stamped size, or an end of file short of it is `changed`, and no digest is returned. The stamp that
+ * comes back with `ok` is the one taken before and after.
+ *
+ * RESIDUALS
+ * ---------
+ *   - A file can gain a recall attribute between the attribute judgment and the data-right open; the
+ *     judgment on the data handle, before its first read, is the bound, and the stamp taken after the
+ *     last read shows a change made during the read.
+ *   - The digest is of the content as read between the two stamps. What the caller does with it later
+ *     is outside them: a file rewritten after the last stamp is not seen by this call.
+ *   - Change detection is by stamp (fs_read.hpp lists what a stamp cannot see: a same-size rewrite
+ *     inside one timestamp tick, a volume that keeps no change time, a writer that resets it).
+ *
+ * ONE CALL IN FLIGHT, ABANDONED WORKERS
+ * -------------------------------------
+ * One call per process is in flight: a second concurrent call answers `Busy` at once and starts no
+ * worker. A call past its deadline answers `TimedOut`; its worker stops at the next chunk boundary
+ * (its own deadline has passed too), or, when it is blocked inside one ReadFile, stays blocked until the
+ * OS returns and then closes the duplicate and the data handle on its own thread. Callers are answered
+ * `Abandoned` until it has. A refusal by the outstanding-call ceiling is `Rejected`, and the owners are
+ * then closed on the calling thread.
+ *
+ * `cancel` is read before every chunk (and before the first open): once it is set the call ends with
+ * `cancelled` at the next chunk boundary, with no digest. A null `cancel` is never cancelled.
+ *
+ * THE RESULT. `status` says whether the call completed (BoundedStatus); every other field is empty
+ * unless it is Completed. For a Completed call `outcome` is the typed cause and is never collapsed:
+ * `hex` is a digest only when `outcome` is `ok`, and an OS error that is not mapped keeps its code in
+ * `os_error`. A timed-out, cancelled or refused hash is never an empty or zero digest.
+ *
+ * NO PRIVILEGE, NO LOGGING. The call enables no privilege and opens without backup intent, so the
+ * rights of the account the agent runs as decide every open, with whatever its token holds already.
+ * It logs nothing per failure: the typed result is the report.
+ *
+ * NON-WINDOWS builds answer Completed with `unsupported` before any worker starts.
+ */
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include <fs_read.hpp> // fs_read::FileStamp (agents/shared)
+
+#include <yuzu/agent/bounded_status.hpp>
+#include <yuzu/plugin.h> // YUZU_EXPORT
+
+namespace yuzu::agent::win {
+
+/// The caller's I/O policy for the whole call. `background` runs the worker's I/O at background
+/// priority (Windows THREAD_MODE_BACKGROUND_BEGIN for the worker thread only).
+enum class HashIoMode { normal, background };
+
+/// Why a Completed call ended. Never collapsed: each cause keeps its own value.
+enum class HandleHashOutcome {
+    ok,                ///< `hex` holds the digest of the whole file
+    cancelled,         ///< `cancel` was set
+    timeout,           ///< the call's own deadline passed between two chunks
+    oversize,          ///< the file is larger than `max_bytes`
+    not_regular,       ///< a directory, a device or not a disk file
+    link,              ///< a reparse point that is not a placeholder
+    placeholder,       ///< an offline or recall-on-open or recall-on-data-access file
+    changed,           ///< the stamp moved, the file ended short of it or ran past it, or the data handle is another file
+    sharing_violation, ///< an open was refused because another handle holds the file (ERROR_SHARING_VIOLATION or ERROR_LOCK_VIOLATION)
+    access_denied,     ///< an open was refused for the account's rights (ERROR_ACCESS_DENIED)
+    read_failed,       ///< a ReadFile failed; `os_error` is its code
+    reopen_failed,     ///< the one data-right open failed for another cause; `os_error` is its code
+    unsupported,       ///< this build has no handle to hash
+    unknown,           ///< a failure no other value names (an invalid handle, a failed attribute query); `os_error` is its code
+};
+
+struct HandleHashResult {
+    BoundedStatus status = BoundedStatus::Rejected;
+    HandleHashOutcome outcome = HandleHashOutcome::unknown; ///< meaningful only when status is Completed
+    std::uint32_t os_error = 0;                             ///< the OS code of a failure, else 0
+    std::string hex;                                        ///< lowercase hex SHA-256, only when outcome is ok
+    std::uint64_t bytes_hashed = 0;                         ///< bytes read before the call ended
+    yuzu::shared::fs_read::FileStamp stamp;                 ///< the file's stamp, only when outcome is ok
+};
+
+/// The call's deadline for a file of `size_bytes`: a base for the opens and the two stamps, plus the
+/// size over the slowest healthy rate a read may fall to, never more than the ceiling. Never zero, and
+/// never smaller for a larger file. The constants are ADR-3008 D6's: at least 4x the worst healthy time
+/// measured on a real host.
+inline constexpr std::chrono::milliseconds kHandleHashBaseDeadline{2000};
+inline constexpr std::uint64_t kHandleHashFloorBytesPerSecond = 4ull * 1024 * 1024;
+inline constexpr std::chrono::milliseconds kHandleHashDeadlineCeiling{30 * 60 * 1000};
+
+[[nodiscard]] constexpr std::chrono::milliseconds handle_hash_deadline(std::uint64_t size_bytes) noexcept {
+    constexpr std::uint64_t rate = kHandleHashFloorBytesPerSecond;
+    // The whole seconds, then the remainder rounded up to a whole millisecond: no product here can
+    // overflow (the remainder is below 2^22, the seconds below 2^42).
+    const std::uint64_t ms = (size_bytes / rate) * 1000 + ((size_bytes % rate) * 1000 + rate - 1) / rate;
+    const auto base = static_cast<std::uint64_t>(kHandleHashBaseDeadline.count());
+    const auto ceiling = static_cast<std::uint64_t>(kHandleHashDeadlineCeiling.count());
+    return std::chrono::milliseconds{static_cast<std::chrono::milliseconds::rep>(
+        ms >= ceiling - base ? ceiling : base + ms)};
+}
+
+/// SHA-256 of the file behind `file_handle` (a HANDLE the caller holds open and keeps open for the call;
+/// null or INVALID_HANDLE_VALUE is `unknown`), at most `max_bytes` of it, waiting at most `deadline`
+/// (clamped to kHandleHashDeadlineCeiling; a budget that is not positive is `TimedOut`). No default
+/// argument and no std::function: see ADR-3008 D5. Out-of-line (agent-core only).
+[[nodiscard]] YUZU_EXPORT HandleHashResult hash_file_handle_bounded(
+    void* file_handle, std::uint64_t max_bytes, std::chrono::milliseconds deadline,
+    std::shared_ptr<const std::atomic<bool>> cancel, HashIoMode io_mode);
+
+} // namespace yuzu::agent::win
