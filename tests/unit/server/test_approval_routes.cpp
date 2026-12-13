@@ -339,10 +339,12 @@ TEST_CASE("approval_routes: a null approval_manager 503s both GET routes and bot
     auto r2 = h.sink.Post("/api/approvals/abc123/approve", "{}");
     REQUIRE(r2);
     CHECK(r2->status == 503);
+    check_unwired_manager_envelope(r2->body);
 
     auto r3 = h.sink.Post("/api/approvals/abc123/reject", "{}");
     REQUIRE(r3);
     CHECK(r3->status == 503);
+    check_unwired_manager_envelope(r3->body);
 
     CHECK(h.audits.empty()); // the 503 degrade returns before deps.audit_fn
 }

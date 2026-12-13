@@ -53,7 +53,8 @@ void write_store_read_503(httplib::Response& res, const ApprovalManager& mgr,
                  "retry shortly; if this persists, escalate to an operator", 5000);
 }
 
-/// The 503 for a legacy approval READ route registered with no approval manager (a wiring or
+/// The 503 for a legacy approval route (read, approve or reject) registered with no approval
+/// manager (a wiring or
 /// configuration fault, not a transient one): the standard A4 envelope, `retry_after_ms` null
 /// because retrying will not clear it, never an empty list or a zero count.
 void write_manager_unwired_503(httplib::Response& res) {
@@ -207,10 +208,7 @@ void handle_review(const Deps& deps, const httplib::Request& req, httplib::Respo
     }
 
     if (!deps.approval_manager) {
-        res.status = 503;
-        res.set_content(
-            R"({"error":{"code":503,"message":"service unavailable"},"meta":{"api_version":"v1"}})",
-            "application/json");
+        write_manager_unwired_503(res);
         return;
     }
 
