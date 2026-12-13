@@ -11,7 +11,7 @@ builds-on: docs/adr/0003-telemetry-capture-model.md (federated edge warehouse),
   docs/dex-signal-catalog.md, docs/user-manual/network.md (measurement-first)
 ---
 
-# 3014 — Prediction Engine: probabilistic reliability forecasting from the edge warehouse
+# 3015 — Prediction Engine: probabilistic reliability forecasting from the edge warehouse
 
 > **Implementation status:** greenfield proposal. The *inputs* ship today (the DEX signal
 > catalogue, the cross-platform state polls, the `dex_perf_breach` latches, the Echo `$Perf_Hourly`
