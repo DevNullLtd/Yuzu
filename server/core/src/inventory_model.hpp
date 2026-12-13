@@ -45,8 +45,8 @@
 /// non-empty, valid UTF-8 without a NUL (a control byte is allowed, the request filters are
 /// stricter) and `agent_id` at most `auth::kMaxAgentIdLength` bytes; the ids reach the store only
 /// as bind parameters and the cursor text is never logged. The token is bounded by
-/// `kMaxCursorChars`: a key written since the ingest bound (`kMaxPluginBytes`) always fits it; a
-/// row stored by an earlier build with a longer plugin name may not, and one with an `agent_id`
+/// `kMaxCursorChars`: a key within the ingest bound (`kMaxPluginBytes`) always fits it; a
+/// longer plugin name may not, and one with an `agent_id`
 /// over `auth::kMaxAgentIdLength` is never named.
 ///
 /// The stored blob. `data` is the STORED TEXT, spliced into the record untouched: no tree is built
@@ -84,7 +84,7 @@ inline constexpr int kMaxGetAgentLimit = 1000;
 /// The longest cursor accepted, in characters (the shared cursor bound, `keyset::kCursorMaxBytes`,
 /// asserted equal in inventory_model.cpp). A token for a key within the ingest bounds
 /// (`agent_id` at most 256 bytes, `plugin` at most `kMaxPluginBytes`) is under 600 characters; only
-/// a plugin name stored before that bound existed can need more.
+/// a plugin name over that bound can need more.
 inline constexpr std::size_t kMaxCursorChars = 2048;
 /// Rows an evaluation (`POST /api/v1/inventory/evaluate`) or a materialisation
 /// (`from-inventory-query`, REST and MCP) reads from the generic store. The read asks for one row
@@ -137,7 +137,7 @@ enum class CursorError {
 /// Mint the cursor naming `key` for a request whose filters fingerprint to `fp`. `std::nullopt`
 /// when the key could not be read back by `decode_cursor`: an empty id, an `agent_id` over
 /// `auth::kMaxAgentIdLength`, an id that is not valid UTF-8 or holds a NUL, or a token over
-/// `kMaxCursorChars` (a plugin name stored before the ingest bound). A control byte in an id and a
+/// `kMaxCursorChars` (a plugin name over the ingest bound). A control byte in an id and a
 /// negative `collected_at` ARE named. The caller then has no resume position to name.
 [[nodiscard]] std::optional<std::string> encode_cursor(const InventoryRowKey& key,
                                                        std::string_view fp);
@@ -194,8 +194,8 @@ struct Page {
     bool truncated{false};
     /// The cursor of the next page: set when `truncated` and a resume position can be named.
     /// Absent with `truncated` false means this page ended the permitted rows. Absent with
-    /// `truncated` true is only the case of a row whose key `encode_cursor` cannot name, stored
-    /// before the ingest bounds: a plugin name over `kMaxPluginBytes` that is too long for a token,
+    /// `truncated` true is only the case of a row whose key `encode_cursor` cannot name, which
+    /// ingest refuses to store: a plugin name over `kMaxPluginBytes` that is too long for a token,
     /// or an `agent_id` over `auth::kMaxAgentIdLength` (or an empty or non-UTF-8 id, which the
     /// store cannot hold). The walk cannot continue past it and a client must narrow the query (a
     /// `since`/`until` window, a plugin or an agent).

@@ -213,7 +213,7 @@ std::optional<std::string> encode_cursor(const InventoryRowKey& key, std::string
     out += ':';
     out += keyset::b64url_encode(model_detail::length_prefixed({&key.agent_id, &key.plugin}));
     // Reachable only for a stored plugin name longer than the ingest bound (`kMaxPluginBytes`,
-    // inventory_store.hpp), which an earlier build could store: a row no token can name.
+    // inventory_store.hpp), which ingest refuses: a row no token can name.
     if (out.size() > kMaxCursorChars)
         return std::nullopt;
     return out;

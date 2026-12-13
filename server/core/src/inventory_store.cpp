@@ -236,8 +236,7 @@ void InventoryStore::upsert(const std::string& agent_id, const std::string& plug
     // token, so an `agent_id` over the registry bound or a `plugin` over `kMaxPluginBytes` is
     // refused here, the ONE write path of this store (ProxyInventory is its only caller). Only
     // this entry is dropped: the caller's loop goes on with the report's other sources. The refusal
-    // is permanent for that key (every report is refused, and a row stored under it by an earlier
-    // build is never refreshed again). The WARN is sampled: an agent can repeat it on every report.
+    // is permanent for that key (every report is refused). The WARN is sampled: an agent can repeat it on every report.
     if (agent_id.size() > auth::kMaxAgentIdLength || plugin.size() > kMaxPluginBytes) {
         spdlog::debug("InventoryStore: upsert refused (key over the bound) agent={} plugin={}",
                       token(agent_id), token(plugin));

@@ -698,7 +698,7 @@ std::string tool_result_split(std::string_view content_text, std::string_view st
 // ONE object, identical in content[0].text and structuredContent, built from the shared model's
 // page (inventory_model.hpp) so every surface reports the same facts. `next_cursor` is the opaque
 // cursor of the next page, server-computed, or null when the page ended the permitted rows (or,
-// with `result_truncated_by_cap` true, the page ended on a row stored before the ingest bounds that
+// with `result_truncated_by_cap` true, the page ended on a row that
 // no cursor can name: a plugin name too long for a token, or an agent id over 256 bytes).
 // `confined` marks a read narrowed to the caller's authority: a status, never a count of hidden
 // rows.
@@ -1003,8 +1003,8 @@ static const ToolDef kTools[] = {
 
     {"query_inventory",
      "Query GENERIC per-source inventory blobs across agents, ordered by `agent_id` then `plugin` "
-     "in byte order, not newest first (filter by `agent_id`, "
-     "`plugin` and an inclusive `since`/`until` window of epoch seconds on the collection time). "
+     "in byte order, not newest first (filter by `agent_id` from list_agents, "
+     "`plugin` from list_inventory_tables, and an inclusive `since`/`until` window of epoch seconds on the collection time). "
      "For the typed installed-software inventory (name/version/publisher per device, "
      "fleet-queryable), use query_installed_software instead. The typed daily-sync sources "
      "(installed_software, app_perf, device_ci, software_licensing, app_usage, "
@@ -1017,8 +1017,7 @@ static const ToolDef kTools[] = {
      "JSON), `next_cursor` (null means this page ended the permitted rows; otherwise call again "
      "with it, and do not stop on an empty page, which can still carry one; a page of exactly "
      "`limit` rows can be followed by an empty last page; null while `result_truncated_by_cap` is "
-     "true means the page ended on a row, stored by an earlier build, that no cursor can name "
-     "(its plugin name is too long for one, or its agent id is over 256 bytes), so narrow the "
+     "true means the listing is cut short and no cursor can resume it, so narrow the "
      "query with `since`/`until`, "
      "`plugin` or `agent_id`), `result_truncated_by_cap` (this page reached the row limit or the "
      "8 MiB response budget: more rows may exist), `results_excluded_by_poison` (rows left out "
@@ -1042,7 +1041,8 @@ static const ToolDef kTools[] = {
 
     {"list_inventory_tables",
      "List the available generic inventory data types (one per reporting plugin) with the number of "
-     "agents that reported each and the latest collection time. The typed daily-sync sources are "
+     "agents that reported each and the latest collection time. Each `plugin` value is a filter "
+     "for query_inventory and get_agent_inventory. The typed daily-sync sources are "
      "not listed; use their typed tools. Requires Inventory:Read; a management-group-confined caller "
      "sees the counts and times over its own devices only (`scope_basis` is `authority_scoped`). A "
      "service-scoped token is refused. A degraded read is a retryable error (`retry_after_ms`); a "
@@ -1053,7 +1053,8 @@ static const ToolDef kTools[] = {
 
     {"get_agent_inventory",
      "Get the generic inventory data of one agent, ordered by plugin name in byte order (all its "
-     "plugins, or one with `plugin`). The typed daily-sync sources are not returned; use their typed tools. `limit` is "
+     "plugins, or one with `plugin`, a name from list_inventory_tables; `agent_id` comes from "
+     "list_agents). The typed daily-sync sources are not returned; use their typed tools. `limit` is "
      "1..1000 (default 1000: a device holds few plugins), above 1000 is clamped, below 1 or not "
      "an integer is an error; pass the previous page's `next_cursor` back unchanged as `cursor` "
      "until it is null (valid only with the same `agent_id` and `plugin`). The result has the "
@@ -1061,8 +1062,8 @@ static const ToolDef kTools[] = {
      "the stored text as a string when it is not JSON), `next_cursor`, `result_truncated_by_cap`, "
      "`results_excluded_by_poison` and, when set, `results_excluded_by_size`; an empty page can "
      "still carry a `next_cursor`, so do not stop on one. A null `next_cursor` with "
-     "`result_truncated_by_cap` true means the page ended on a row, stored by an earlier build, "
-     "whose plugin name is too long for a cursor (narrow the read with `plugin`). A walk is not "
+     "`result_truncated_by_cap` true means the listing is cut short and no cursor can resume it "
+     "(narrow the read with `plugin`). A walk is not "
      "a snapshot: no key is returned twice, a row that stays for the whole walk is met once however "
      "it is re-reported, and a row added behind the cursor is not seen; call again from the first "
      "page to pick up changes. A "
