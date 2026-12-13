@@ -25,7 +25,9 @@
 //                        choice, not a gate (its header says so); the route's own gate still
 //                        decides, so a caller with the permission behaves exactly as before.
 //        kUnavailable -> `write_unavailable` answers 503 and the answer is `kRefused`. An RBAC
-//                        read that could not be completed NEVER becomes an owner admission.
+//                        read that could not be completed, or a probe whose own session lookup
+//                        found no session (the caller already authenticated: a 401 here is
+//                        "could not confirm"), NEVER becomes an owner admission.
 //        kDenied      -> step 3.
 //   3. A caller the probe definitively refused: a non-empty username is `kOwner`; an empty one
 //      cannot own anything, so `perm_fn` runs (the standard 403 and `auth.permission_required`
@@ -55,7 +57,8 @@
 
 namespace yuzu::server {
 
-/// The answer of the `Approval:Read` probe. Mirrors `AuthRoutes::TierProbe`; wired in server.cpp.
+/// The answer of the `Approval:Read` probe. Mirrors `AuthRoutes::TierProbe`; wired in server.cpp
+/// through `read_probe_from_probe` (`approval_probe_mapping.hpp`).
 enum class ApprovalReadProbe { kAllowed, kDenied, kUnavailable };
 
 /// How a surface learns the non-auditing `Approval:Read` answer for THIS request. Wired in

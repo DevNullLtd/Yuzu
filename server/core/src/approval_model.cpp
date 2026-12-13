@@ -23,7 +23,7 @@ ReducedBoundFacts reduced_bound_facts(const Approval& a) {
 }
 
 nlohmann::json approval_row_json(const Approval& a, ApprovalReadTier tier) {
-    const bool reduced = tier == ApprovalReadTier::kReduced;
+    const bool reduced = is_reduced(tier);
     nlohmann::json row{
         {"id", a.id},
         {"definition_id", a.definition_id},

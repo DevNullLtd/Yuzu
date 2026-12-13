@@ -922,7 +922,14 @@ AuthRoutes::TierProbe AuthRoutes::probe_permission_for_read_tier(const httplib::
     if (require_permission_impl(req, discarded, securable_type, operation,
                                 RbacDegradeMapping::UnavailableAs503))
         return TierProbe::kAllowed;
-    return discarded.status == 503 ? TierProbe::kUnavailable : TierProbe::kDenied;
+    // 503: the RBAC read failed. 401: the probe's OWN session lookup (`require_auth`, a second
+    // lookup after the route's) found no session: a SessionStore degrade or a session or token
+    // that expired between the two. Every caller of this probe has ALREADY authenticated, so a 401
+    // here means "could not confirm", not "lacks the permission"; reading it as kDenied would send
+    // an `Approval:Read` holder to owner mode or an approver to reduced rows (#4654 adb-1).
+    // 403 (including the MCP tier belt and service-scope default-deny) is the definitive refusal.
+    return (discarded.status == 503 || discarded.status == 401) ? TierProbe::kUnavailable
+                                                                 : TierProbe::kDenied;
 }
 
 void AuthRoutes::respond_rbac_unavailable(const httplib::Request& req, httplib::Response& res,

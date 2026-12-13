@@ -15763,7 +15763,7 @@ void RestApiV1::register_routes(
             // path only; not fail-closed — no new PII beyond the legacy route).
             (void)audit_fn(req, "approval.read", "success", "Approval", id,
                            "status=" + a.status +
-                               (tier == ApprovalReadTier::kFull ? " tier=full" : " tier=reduced") +
+                               std::string(tier_audit_label(tier)) +
                                (owner_mode ? std::string(kOwnerAdmissionDetail) : std::string{}));
             // Shared builder (approval_model.hpp, #2146 A2-R4 Rule 1) — same
             // JSON shape as GET /api/v1/approvals and MCP list_pending_approvals,

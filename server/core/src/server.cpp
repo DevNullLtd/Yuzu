@@ -52,6 +52,7 @@
 #include "rotation_warn_dedup.hpp"
 #include "approval_denial_audit.hpp"
 #include "approval_manager.hpp"
+#include "approval_probe_mapping.hpp" // #4654: TierProbe -> TierAuthority / ApprovalReadProbe
 #include "audit_store.hpp"
 #include "credential_change_owner.hpp" // #5342 — one-transaction local credential change
 #include "mfa_disable_owner.hpp"        // #6079 PR 2c: one-transaction local MFA factor clear
@@ -20003,38 +20004,26 @@ private:
         // #4654: the approval READ TIER's request-level `Approval:Approve` answer, shared by the
         // legacy list, the v1 list and detail, and MCP list_pending_approvals. It judges the
         // CALLER'S CURRENT CREDENTIAL (a readonly or operator MCP token is denied the pair even
-        // when its owner holds it) and writes no audit row. An RBAC read that failed is
-        // nullopt (each surface answers 503), never collapsed into "denied".
+        // when its owner holds it) and writes no audit row. An RBAC read that failed, or a probe
+        // whose own session lookup found no session (a 401), is nullopt (each surface answers
+        // 503), never collapsed into "denied". The mapping is `tier_authority_from_probe`.
         yuzu::server::ApprovalTierFn approval_tier_fn =
             [this](const httplib::Request& req) -> std::optional<yuzu::server::TierAuthority> {
-            switch (auth_routes_->probe_permission_for_read_tier(req, "Approval", "Approve")) {
-            case AuthRoutes::TierProbe::kAllowed:
-                return yuzu::server::TierAuthority::kApproveAllowed;
-            case AuthRoutes::TierProbe::kDenied:
-                return yuzu::server::TierAuthority::kApproveDenied;
-            case AuthRoutes::TierProbe::kUnavailable:
-                break;
-            }
-            return std::nullopt;
+            return yuzu::server::tier_authority_from_probe(
+                auth_routes_->probe_permission_for_read_tier(req, "Approval", "Approve"));
         };
 
         // #4654 R8/R8a: the non-auditing Approval:Read answer behind OWNER ADMISSION (a submitter
         // without the permission reads only their own tickets), shared by the legacy list and
         // count, the v1 list, count and detail, and the two MCP tools. The SAME probe as
         // approval_tier_fn (probe_permission_for_read_tier), asked for a different pair; the
-        // decision lives in approval_read_admission.hpp, not here. An RBAC read that failed is
-        // kUnavailable (each surface answers 503), never collapsed into "denied".
+        // decision lives in approval_read_admission.hpp, not here. An RBAC read that failed, or a
+        // probe whose own session lookup found no session (a 401), is kUnavailable (each surface
+        // answers 503), never collapsed into "denied". The mapping is `read_probe_from_probe`.
         yuzu::server::ApprovalReadProbeFn approval_read_probe_fn =
             [this](const httplib::Request& req) -> yuzu::server::ApprovalReadProbe {
-            switch (auth_routes_->probe_permission_for_read_tier(req, "Approval", "Read")) {
-            case AuthRoutes::TierProbe::kAllowed:
-                return yuzu::server::ApprovalReadProbe::kAllowed;
-            case AuthRoutes::TierProbe::kDenied:
-                return yuzu::server::ApprovalReadProbe::kDenied;
-            case AuthRoutes::TierProbe::kUnavailable:
-                break;
-            }
-            return yuzu::server::ApprovalReadProbe::kUnavailable;
+            return yuzu::server::read_probe_from_probe(
+                auth_routes_->probe_permission_for_read_tier(req, "Approval", "Read"));
         };
 
         // #2542 PR-9: the 4-route Approval API (/api/approvals,

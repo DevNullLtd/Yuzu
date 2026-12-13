@@ -185,7 +185,7 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
                 view.rows.reserve(listed->approvals.size());
                 for (const auto& a : listed->approvals) {
                     operate_pages::ApprovalRowView row;
-                    const bool reduced = tier_of(a) == ApprovalReadTier::kReduced;
+                    const bool reduced = is_reduced(tier_of(a));
                     row.id = a.id;
                     row.definition_id = a.definition_id;
                     row.name = operate_pages::approval_display_name(a.definition_id, names);
@@ -230,7 +230,7 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
                        "<div class=\"tw\"><table><thead><tr><th>ID</th><th>Status</th>"
                        "<th>Submitted By</th><th>Scope</th><th></th></tr></thead><tbody>";
                 for (const auto& a : approvals) {
-                    const bool reduced = tier_of(a) == ApprovalReadTier::kReduced;
+                    const bool reduced = is_reduced(tier_of(a));
                     auto status_cls = "status-" + a.status;
                     html += std::string("<tr") + (reduced ? " data-redacted=\"1\"" : "") +
                             "><td><code>" + html_escape(a.id.substr(0, 12)) +

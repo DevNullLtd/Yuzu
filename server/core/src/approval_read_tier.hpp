@@ -35,9 +35,37 @@ namespace yuzu::server {
 
 enum class ApprovalReadTier { kFull, kReduced };
 
+/// Whether a row at `tier` hides its content. An EXHAUSTIVE switch with no `default`, on purpose:
+/// a new `ApprovalReadTier` enumerator must be a compile warning here, not a silent fall-through
+/// to the full shape at a `tier == kReduced` comparison (#4654 cppx-4). Every site that decides
+/// full-versus-reduced from the tier calls this.
+[[nodiscard]] constexpr bool is_reduced(ApprovalReadTier tier) noexcept {
+    switch (tier) {
+    case ApprovalReadTier::kFull:
+        return false;
+    case ApprovalReadTier::kReduced:
+        return true;
+    }
+    return true; // unreachable; an out-of-range value withholds content, never discloses it
+}
+
+/// The ` tier=` audit label for `tier` (leading space included). Exhaustive for the same reason.
+[[nodiscard]] constexpr std::string_view tier_audit_label(ApprovalReadTier tier) noexcept {
+    switch (tier) {
+    case ApprovalReadTier::kFull:
+        return " tier=full";
+    case ApprovalReadTier::kReduced:
+        return " tier=reduced";
+    }
+    return " tier=reduced";
+}
+
 /// The request-level answer of the `Approval:Approve` check. An RBAC read that could not be
-/// completed is NOT a value here: callers answer 503 before they reach this rule, so an outage is
-/// never collapsed into `kApproveDenied` (and so never silently reduces a row).
+/// completed, or a probe whose own session lookup found no session (a 401: the caller already
+/// authenticated, so this is "could not confirm"), is NOT a value here: callers answer 503 before
+/// they reach this rule, so an outage is never collapsed into `kApproveDenied` (and so never
+/// silently reduces a row). The mapping from the probe is `tier_authority_from_probe`
+/// (`approval_probe_mapping.hpp`).
 enum class TierAuthority { kApproveAllowed, kApproveDenied };
 
 /// FULL iff the caller may approve, or the caller is the submitter. `viewer` must be non-empty to
@@ -74,10 +102,10 @@ struct TierTally {
     std::size_t full{0};
     std::size_t reduced{0};
     void add(ApprovalReadTier t) noexcept {
-        if (t == ApprovalReadTier::kFull)
-            ++full;
-        else
+        if (is_reduced(t))
             ++reduced;
+        else
+            ++full;
     }
     /// ` full=F reduced=R`, appended to a list row's `surface=... count=N`.
     [[nodiscard]] std::string detail() const {

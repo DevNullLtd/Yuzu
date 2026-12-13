@@ -21,6 +21,7 @@
 
 #include "api_token_store.hpp"
 #include "approval_model.hpp"
+#include "approval_probe_mapping.hpp"
 #include "approval_routes.hpp"
 #include "audit_store.hpp"
 #include "dashboard_api_routes.hpp"
@@ -2378,11 +2379,53 @@ TEST_CASE("AuthRoutes: probe_permission_for_read_tier answers allowed, denied or
         CHECK(rows() == 0);
     }
 
-    SECTION("no credential at all is denied, with no row") {
+    SECTION("no credential at all cannot be confirmed: unavailable, not denied, with no row") {
+        // The probe's own session lookup found no session (401). Every real caller has already
+        // authenticated, so this is "could not confirm", never "lacks the permission" (adb-1).
         DegradedReplica d(rig, &audit);
         httplib::Request anonymous;
         CHECK(d.ar.probe_permission_for_read_tier(anonymous, "Approval", "Approve") ==
+              AuthRoutes::TierProbe::kUnavailable);
+        CHECK(rows() == 0);
+    }
+
+    SECTION("a cookie session that ends after the route resolved it is unavailable, not denied") {
+        DegradedReplica d(rig, &audit);
+        auto ends = rig.cookie_request("opr", auth::Role::user);
+        REQUIRE(d.ar.resolve_session(ends).has_value()); // the route's own lookup succeeds
+        CHECK(d.ar.probe_permission_for_read_tier(ends, "Approval", "Approve") ==
+              AuthRoutes::TierProbe::kAllowed);
+        const std::string cookie = ends.get_header_value("Cookie");
+        const std::string prefix = "yuzu_session=";
+        REQUIRE(cookie.rfind(prefix, 0) == 0);
+        REQUIRE(rig.auth_mgr.invalidate_session(cookie.substr(prefix.size())));
+        CHECK_FALSE(d.ar.resolve_session(ends).has_value()); // premise: the credential is dead
+        CHECK(d.ar.probe_permission_for_read_tier(ends, "Approval", "Approve") ==
+              AuthRoutes::TierProbe::kUnavailable);
+        CHECK(d.ar.probe_permission_for_read_tier(ends, "Approval", "Read") ==
+              AuthRoutes::TierProbe::kUnavailable);
+        CHECK(rows() == 0);
+        // A live credential for a principal without the grant is still a definitive refusal.
+        CHECK(d.ar.probe_permission_for_read_tier(vic, "Approval", "Approve") ==
               AuthRoutes::TierProbe::kDenied);
+    }
+
+    SECTION("an API token that is revoked after the route resolved it is unavailable, not denied") {
+        DegradedReplica d(rig, &audit);
+        auto raw = rig.api_tokens->create_token("t-gone", "opr", now);
+        REQUIRE(raw.has_value());
+        auto bearer = rig.bearer_request(*raw);
+        REQUIRE(d.ar.resolve_session(bearer).has_value());
+        auto listed = rig.api_tokens->list_tokens("opr");
+        REQUIRE(listed.has_value());
+        const auto it = std::find_if(listed->begin(), listed->end(), [](const auto& t) {
+            return t.name == "t-gone";
+        });
+        REQUIRE(it != listed->end());
+        REQUIRE(rig.api_tokens->revoke_token(it->token_id).value_or(false));
+        CHECK_FALSE(d.ar.resolve_session(bearer).has_value()); // premise: the credential is dead
+        CHECK(d.ar.probe_permission_for_read_tier(bearer, "Approval", "Approve") ==
+              AuthRoutes::TierProbe::kUnavailable);
         CHECK(rows() == 0);
     }
 }
@@ -2492,32 +2535,32 @@ struct ApprovalTierSurfaces {
             mcp_read_only, mcp_disabled);
     }
 
+    /// Runs, once per probe and BEFORE the real probe, when set: the route has already resolved the
+    /// caller's session by then, so ending the credential here is "route session valid, probe
+    /// lookup refused" (#4654 adb-4, CH-1).
+    std::function<void(const httplib::Request&)> before_probe;
+    int probe_calls{0};
+
+    /// The production wiring of server.cpp's `approval_tier_fn`: the real probe, through the same
+    /// `tier_authority_from_probe` mapping server.cpp calls.
     ApprovalTierFn tier_fn() {
         return [this](const httplib::Request& req) -> std::optional<TierAuthority> {
-            switch (d.ar.probe_permission_for_read_tier(req, "Approval", "Approve")) {
-            case AuthRoutes::TierProbe::kAllowed:
-                return TierAuthority::kApproveAllowed;
-            case AuthRoutes::TierProbe::kDenied:
-                return TierAuthority::kApproveDenied;
-            case AuthRoutes::TierProbe::kUnavailable:
-                break;
-            }
-            return std::nullopt;
+            ++probe_calls;
+            if (before_probe)
+                before_probe(req);
+            return tier_authority_from_probe(
+                d.ar.probe_permission_for_read_tier(req, "Approval", "Approve"));
         };
     }
 
-    /// The production owner-admission probe shape (server.cpp's `approval_read_probe_fn`).
+    /// The production owner-admission probe (server.cpp's `approval_read_probe_fn`), same mapping.
     ApprovalReadProbeFn read_probe_fn() {
         return [this](const httplib::Request& req) -> ApprovalReadProbe {
-            switch (d.ar.probe_permission_for_read_tier(req, "Approval", "Read")) {
-            case AuthRoutes::TierProbe::kAllowed:
-                return ApprovalReadProbe::kAllowed;
-            case AuthRoutes::TierProbe::kDenied:
-                return ApprovalReadProbe::kDenied;
-            case AuthRoutes::TierProbe::kUnavailable:
-                break;
-            }
-            return ApprovalReadProbe::kUnavailable;
+            ++probe_calls;
+            if (before_probe)
+                before_probe(req);
+            return read_probe_from_probe(
+                d.ar.probe_permission_for_read_tier(req, "Approval", "Read"));
         };
     }
 
@@ -2910,6 +2953,78 @@ TEST_CASE("owner admission: a service-scoped token or an engine principal is ref
             CHECK((res.status == 403 || nlohmann::json::parse(res.body).contains("error")));
             CHECK_FALSE(nlohmann::json::parse(res.body).contains("result"));
             CHECK(res.body.find(mine) == std::string::npos);
+        }
+        CHECK_FALSE(s.audited("admission=owner"));
+        CHECK_FALSE(s.audited("approval.read|success"));
+    }
+}
+
+// #4654 adb-1, adb-4, CH-1: the route authenticates the caller, then the probe looks the session up
+// AGAIN. When that second lookup finds nothing (a session or token that ended in between, or a
+// degraded SessionStore) the answer is "could not confirm": 503 on every surface, never an
+// owner-mode 200 for a holder of Approval:Read, never reduced rows for an approver. The hook ends
+// the caller's credential through the production path (`invalidate_session`) after the route's own
+// lookup and before the real probe, so the real `probe_permission_for_read_tier` is what answers.
+TEST_CASE("read tier and owner admission: a session the probe cannot confirm is a 503 on every "
+          "surface, never an owner-mode or reduced answer",
+          "[pg][auth_routes][authz_topology_floor][approval][owner_admission][read_tier]") {
+    ForensicsVisRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    REQUIRE(rig.rbac.assign_role({"user", "olga", "Operator"}).has_value()); // Read + Approve
+    // "nora" has no role at all: without the fix she would be served as the owner.
+    for (const std::string who : {"olga", "nora"}) {
+        INFO("caller " << who);
+        ApprovalTierSurfaces s(rig, nullptr, /*owner_admission=*/true);
+        const auto mine = ApprovalTierSurfaces::mint(*s.approvals, who);
+        int ended = 0;
+        auto end_session = [&](const httplib::Request& req) {
+            const std::string cookie = req.get_header_value("Cookie");
+            const std::string prefix = "yuzu_session=";
+            REQUIRE(cookie.rfind(prefix, 0) == 0);
+            if (rig.auth_mgr.invalidate_session(cookie.substr(prefix.size())))
+                ++ended;
+        };
+        // A fresh, valid session per request: the hook kills the one it is handed.
+        auto fresh = [&]() {
+            return ApprovalTierSurfaces::creds(rig.cookie_request(who, auth::Role::user));
+        };
+
+        // Premise: with no fault the same caller is served.
+        {
+            auto ok = s.sink.Get("/api/approvals", fresh());
+            REQUIRE(ok);
+            REQUIRE(ok->status == 200);
+        }
+        s.all_audit.clear(); // the premise request audited its own success; only the faults follow
+        s.before_probe = end_session;
+
+        for (const std::string path : {"/api/approvals", "/api/approvals/pending/count"}) {
+            INFO("legacy " << path);
+            const int before = ended;
+            auto res = s.sink.Get(path, fresh());
+            REQUIRE(res);
+            CHECK(res->status == 503);
+            CHECK(res->body.find(mine) == std::string::npos);
+            CHECK(ended > before); // positive control: the fault fired
+        }
+        for (const std::string& path : std::vector<std::string>{
+                 "/api/v1/approvals", "/api/v1/approvals/pending/count",
+                 "/api/v1/approvals/" + mine}) {
+            INFO("v1 " << path);
+            const int before = ended;
+            auto res = s.v1_sink.Get(path, fresh());
+            REQUIRE(res);
+            CHECK(res->status == 503);
+            CHECK(res->body.find(mine) == std::string::npos);
+            CHECK(ended > before);
+        }
+        for (const char* tool : {"list_pending_approvals", "get_pending_approval_count"}) {
+            INFO("mcp " << tool);
+            const int before = ended;
+            auto res = s.mcp_call(rig.cookie_request(who, auth::Role::user), tool);
+            CHECK(res.body.find(mine) == std::string::npos);
+            CHECK(nlohmann::json::parse(res.body).contains("error"));
+            CHECK(ended > before);
         }
         CHECK_FALSE(s.audited("admission=owner"));
         CHECK_FALSE(s.audited("approval.read|success"));

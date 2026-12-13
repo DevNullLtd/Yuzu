@@ -483,7 +483,8 @@ public:
                                                           const std::string& operation);
 
     /// The answer of `probe_permission_for_read_tier`: the credential holds the pair, is refused
-    /// it, or the decision could not be made (an RBAC read that failed; the caller answers 503).
+    /// it, or the decision could not be made (an RBAC read that failed, or the probe's own session
+    /// lookup found no session; the caller answers 503).
     enum class TierProbe : std::uint8_t { kAllowed, kDenied, kUnavailable };
 
     /// Whether the CALLER'S CURRENT CREDENTIAL passes `securable_type:operation`, for choosing the
@@ -491,7 +492,11 @@ public:
     /// reads fall to OWNER ADMISSION (`approval_read_admission.hpp`, R8) and for nothing else. It is
     /// `probe_permission_unavailable_aware`'s decision path (`require_permission_impl` with
     /// `RbacDegradeMapping::UnavailableAs503`) with the response discarded: a 503 is `kUnavailable`,
-    /// any other refusal (401, 403, the MCP tier belt, service-scope default-deny) is `kDenied`.
+    /// and so is a 401 (the probe's own session lookup, a second one after the route's, found no
+    /// session: a SessionStore degrade, or a session or token that expired mid-request; every
+    /// caller has already authenticated, so this is "could not confirm", never "lacks the
+    /// permission", #4654 adb-1). A 403 (the MCP tier belt, service-scope default-deny, a
+    /// definitive RBAC refusal) is `kDenied`.
     /// Because it runs the evaluator, a readonly or operator MCP token is `kDenied` for
     /// `Approval:Approve` even when its owner holds the grant.
     ///
