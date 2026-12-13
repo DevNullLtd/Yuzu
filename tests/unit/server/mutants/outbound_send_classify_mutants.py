@@ -26,7 +26,7 @@ only ever read: their SHA-256 is checked before and after the run, and the scrip
   * Compilers run with LC_ALL=C and no colour; "|" in a table cell is escaped; the report records the
     git commit.
 
-Not a meson test: it builds about twenty-eight binaries (the baseline, one per mutant, and a
+Not a meson test: it builds about thirty-two binaries (the baseline, one per mutant, and a
 tests-alone rebuild for each mutant the header's static_asserts refuse), so it is run by hand, one
 C++ build at a time, at nice 19:
   nice -n 19 python3 <this file> --vcpkg DIR --report FILE
@@ -64,7 +64,8 @@ STATIC_BLOCK_END = "} // namespace yuzu::server::outbound"
 # ---- shared anchors: the nine steps of classify, exactly as in the header -------------------------
 STEP1_HEAD = ("    if (!f.send_ok && !f.header_writer_fired && f.status == 0 && "
               "!f.upload_progress_fired &&\n"
-              "        !f.reconnect_refused && pre_write_allow_listed(f.error))\n")
+              "        !f.reconnect_refused && !f.body_handed && !f.ack_sampled && "
+              "pre_write_allow_listed(f.error))\n")
 STEP3 = ("    if (two_xx && !f.request_body_empty && f.body_handed && !f.ack_sampled)\n"
          "        return R::FinalAckUnsampled;\n")
 STEP4 = ("    if (two_xx && !f.request_body_empty && f.ack_sampled && !f.unacked_zero_at_final)\n"
@@ -97,7 +98,7 @@ STEP8 = ("    if (!complete)\n"
          "R::ErrorNotAllowListed;\n")
 
 COMPLETE_SENDOK = "    return f.send_ok && f.error == httplib::Error::Success &&\n"
-COMPLETE_CLOSE_DELIM = "!(f.watchdog_cut && f.body_close_delimited) && f.status >= 100 &&"
+COMPLETE_CLOSE_DELIM = "!(f.watchdog_cut && f.body_close_delimited) && f.status >= 200 &&"
 
 
 def swap(a, b, token):
@@ -128,7 +129,7 @@ MUTANTS = [
          "        if (cut)\n"
          "            return R::SuccessDeadline;\n")]),
     ("07-complete-drop-A-NB1", "A row 7", "compile", [
-        (COMPLETE_CLOSE_DELIM, "f.status >= 100 &&")]),
+        (COMPLETE_CLOSE_DELIM, "f.status >= 200 &&")]),
     ("08-step5-drop-body_not_identity", "A row 8", "run", [
         (STEP5_COND, "    if (two_xx && !complete) {\n")]),
     ("09-step2-drop-error-Write", "A row 9", "run", [
@@ -140,9 +141,9 @@ MUTANTS = [
     ("13-move-step6-before-5", "A row 13", "run", [(STEP6, ""), (STEP5, STEP6 + STEP5)]),
     # ---- spec amendment A-S4 (response_complete fails closed on inconsistent facts)
     ("14-complete-drop-status", "A-S4", "compile", [
-        ("f.status >= 100 && !f.body_over_cap &&", "!f.body_over_cap &&")]),
+        ("f.status >= 200 && !f.body_over_cap &&", "!f.body_over_cap &&")]),
     ("15-complete-drop-over_cap", "A-S4", "compile", [
-        ("f.status >= 100 && !f.body_over_cap &&", "f.status >= 100 &&")]),
+        ("f.status >= 200 && !f.body_over_cap &&", "f.status >= 200 &&")]),
     ("16-complete-drop-truncated", "A-S4", "run", [
         ("!f.body_truncated && !f.body_read_failed;", "!f.body_read_failed;")]),
     ("17-complete-drop-read_failed", "A-S4", "run", [
@@ -158,10 +159,19 @@ MUTANTS = [
         (COMPLETE_SENDOK, "    return f.send_ok &&\n")]),
     # ---- spec amendment A-S4 rev 2 (a status below 100 is "no status": httplib's default is -1)
     ("22-complete-status-nonzero-only", "A-S4 rev 2", "run", [
-        ("f.status >= 100 && !f.body_over_cap &&", "f.status != 0 && !f.body_over_cap &&")]),
-    # ---- the boundary itself: status 100 is the smallest status that is not "no status"
-    ("23-complete-status-above-100", "A-S4 rev 2", "run", [
-        ("f.status >= 100 && !f.body_over_cap &&", "f.status > 100 && !f.body_over_cap &&")]),
+        ("f.status >= 200 && !f.body_over_cap &&", "f.status != 0 && !f.body_over_cap &&")]),
+    # ---- spec amendment A-S4 rev 3 (a final 1xx is never complete: status >= 200)
+    ("23-complete-status-above-200", "A-S4 rev 3", "run", [
+        ("f.status >= 200 && !f.body_over_cap &&", "f.status > 200 && !f.body_over_cap &&")]),
+    ("24-complete-status-1xx-ok", "A-S4 rev 3", "run", [
+        ("f.status >= 200 && !f.body_over_cap &&", "f.status >= 100 && !f.body_over_cap &&")]),
+    ("25-complete-status-from-199", "A-S4 rev 3", "run", [
+        ("f.status >= 200 && !f.body_over_cap &&", "f.status >= 199 && !f.body_over_cap &&")]),
+    # ---- spec amendment A-S5 (step 1 also needs no handed body and no ack sample)
+    ("26-step1-drop-body_handed", "A-S5", "run", [
+        (STEP1_HEAD, STEP1_HEAD.replace("!f.body_handed && ", "", 1))]),
+    ("27-step1-drop-ack_sampled", "A-S5", "run", [
+        (STEP1_HEAD, STEP1_HEAD.replace("!f.ack_sampled && ", "", 1))]),
 ]
 
 
