@@ -478,7 +478,10 @@ void register_approval_routes(HttpRouteSink& sink, Deps deps) {
                             "surface=legacy_list count=" + std::to_string(arr.size()) +
                                 tally.detail() +
                                 (owner_mode ? std::string(kOwnerAdmissionDetail) : std::string{}));
-        res.set_content(nlohmann::json({{"approvals", arr}}).dump(), "application/json");
+        nlohmann::json out = {{"approvals", arr}};
+        if (owner_mode)
+            out[std::string(kAdmissionField)] = std::string(kAdmissionOwner);
+        res.set_content(out.dump(), "application/json");
     });
 
     sink.Get("/api/approvals/pending/count",
@@ -507,7 +510,10 @@ void register_approval_routes(HttpRouteSink& sink, Deps deps) {
                      write_store_read_503(res, *deps.approval_manager, count.error().sqlstate);
                      return;
                  }
-                 res.set_content(nlohmann::json({{"count", *count}}).dump(), "application/json");
+                 nlohmann::json out = {{"count", *count}};
+                 if (admission == ApprovalReadAdmission::kOwner)
+                     out[std::string(kAdmissionField)] = std::string(kAdmissionOwner);
+                 res.set_content(out.dump(), "application/json");
              });
 
     sink.Post(R"(/api/approvals/([^/]+)/approve)",

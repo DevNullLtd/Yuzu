@@ -2362,7 +2362,23 @@ TEST_CASE("MCP 2g: list_pending_approvals and get_pending_approval_count descrip
         INFO(name);
         CHECK(desc.find("Approval:Read admits") != std::string::npos);
         CHECK(desc.find("owner admission") != std::string::npos);
-        CHECK(desc.find("service-scoped or engine credential") != std::string::npos);
+        // #4654 sec-8: the admitted credentials are named exactly, and the old "ordinary
+        // signed-in session" wording (which left out the user API and MCP tokens) is gone.
+        CHECK(desc.find("a signed-in session or an ordinary user API or MCP token; a "
+                        "service-scoped or engine token is refused") != std::string::npos);
+        CHECK(desc.find("ordinary signed-in session") == std::string::npos);
+        // The owner marker and what an empty owner answer means (A5).
+        CHECK(desc.find("admission:\"owner\"") != std::string::npos);
+        CHECK(desc.find(name == "list_pending_approvals" ? "NOT that the queue is empty"
+                                                         : "not that the queue is empty") !=
+              std::string::npos);
+        // The typed output declares the optional marker (A5).
+        REQUIRE(t.contains("outputSchema"));
+        const auto& adm = t["outputSchema"]["properties"]["admission"];
+        CHECK(adm["type"] == "string");
+        CHECK(adm["enum"] == nlohmann::json::array({"owner"}));
+        const auto& req = t["outputSchema"]["required"];
+        CHECK(std::find(req.begin(), req.end(), "admission") == req.end()); // optional
         CHECK(desc.find("Same gate (Approval:Read)") == std::string::npos);
         if (name == "list_pending_approvals") {
             CHECK(desc.find("target_count") != std::string::npos);

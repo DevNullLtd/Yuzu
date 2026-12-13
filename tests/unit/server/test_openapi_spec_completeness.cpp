@@ -2802,8 +2802,22 @@ TEST_CASE("openapi documents: the Approvals guide describes the read tier and ow
     CHECK(whole.find("reduced row") != std::string::npos);
     CHECK(whole.find("request_digest and target_count") != std::string::npos);
     CHECK(whole.find("owner admission") != std::string::npos);
-    CHECK(whole.find("service-scoped token or an engine principal") != std::string::npos);
+    CHECK(whole.find("a signed-in session or an ordinary user API or MCP token; a service-scoped "
+                     "or engine token is refused") != std::string::npos);
+    CHECK(whole.find("ordinary signed-in sessions only") == std::string::npos);
+    CHECK(whole.find("top-level admission field with the value owner") != std::string::npos);
     CHECK(whole.find("status=<status> tier=<full|reduced>") != std::string::npos);
+    // The three routes declare the optional owner marker (#4654 arch-1).
+    const auto declares_marker = [](const json& schema) {
+        return schema.contains("properties") && schema["properties"].contains("admission") &&
+               schema["properties"]["admission"]["enum"] == json::array({"owner"});
+    };
+    const auto& paths = full["paths"];
+    CHECK(declares_marker(paths["/approvals"]["get"]["responses"]["200"]["content"]
+                               ["application/json"]["schema"]));
+    CHECK(declares_marker(paths["/approvals/{id}"]["get"]["responses"]["200"]["content"]
+                               ["application/json"]["schema"]));
+    CHECK(declares_marker(full["components"]["schemas"]["ApprovalPendingCountResponse"]));
     // The stale claims.
     CHECK(whole.find("gates all three routes") == std::string::npos);
     CHECK(whole.find("anyone holding it sees the whole") == std::string::npos);

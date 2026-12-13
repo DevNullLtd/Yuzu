@@ -84,6 +84,14 @@ enum class ApprovalReadAdmission {
 /// detail, when the read was admitted as the owner.
 inline constexpr std::string_view kOwnerAdmissionDetail = " admission=owner";
 
+/// The top-level field an OWNER-admitted answer carries in its body, on every surface that has an
+/// object body (legacy list and count, v1 list, count and detail, the MCP structuredContent of both
+/// tools and the MCP count text): `"admission": "owner"`. A caller who holds Approval:Read gets no
+/// such field, so a client can tell "your own tickets" from "the queue" (#4654 arch-1). A surface
+/// whose body is a bare array has nowhere to put it and never changes shape for it.
+inline constexpr std::string_view kAdmissionField = "admission";
+inline constexpr std::string_view kAdmissionOwner = "owner";
+
 /// Decides how `session` may read approval tickets. See the file header for the order.
 [[nodiscard]] inline ApprovalReadAdmission
 admit_approval_read(const httplib::Request& req, httplib::Response& res,

@@ -2800,18 +2800,27 @@ TEST_CASE("owner admission: a user with no Approval:Read reads only their own ti
         auto legacy = s.sink.Get("/api/approvals", creds);
         REQUIRE(legacy);
         REQUIRE(legacy->status == 200);
-        const auto lrows = nlohmann::json::parse(legacy->body)["approvals"];
+        const auto lbody = nlohmann::json::parse(legacy->body);
+        const auto lrows = lbody["approvals"];
         CHECK(ApprovalTierSurfaces::ids_of(lrows) == own);
         CHECK(s.full_ids(lrows) == own); // every one in full
+        CHECK(lbody["admission"] == "owner"); // #4654 arch-1: the owner marker, top level
         auto v1 = s.v1_sink.Get("/api/v1/approvals", creds);
         REQUIRE(v1);
         REQUIRE(v1->status == 200);
-        CHECK(ApprovalTierSurfaces::ids_of(nlohmann::json::parse(v1->body)["data"]) == own);
+        const auto v1body = nlohmann::json::parse(v1->body);
+        CHECK(ApprovalTierSurfaces::ids_of(v1body["data"]) == own);
+        CHECK(v1body["admission"] == "owner");
         auto mcp = s.mcp_call(nora, "list_pending_approvals", R"({"status":"pending"})");
         REQUIRE(mcp.status == 200);
         const auto mbody = nlohmann::json::parse(mcp.body);
         REQUIRE(mbody.contains("result"));
         CHECK(ApprovalTierSurfaces::ids_of(mbody["result"]["structuredContent"]["approvals"]) == own);
+        CHECK(mbody["result"]["structuredContent"]["admission"] == "owner");
+        // content[].text stays the bare approvals array, so the marker is not there (it has no
+        // object to live in); structuredContent is the channel that carries it.
+        CHECK(nlohmann::json::parse(mbody["result"]["content"][0]["text"].get<std::string>())
+                  .is_array());
         CHECK(s.audited("approval.read|success|surface=legacy_list count=2 full=2 reduced=0 admission=owner"));
         CHECK(s.audited("approval.read|success|surface=list count=2 full=2 reduced=0 admission=owner"));
         CHECK(s.audited("mcp.list_pending_approvals|success|surface=list count=2 full=2 reduced=0 admission=owner"));
@@ -2821,14 +2830,23 @@ TEST_CASE("owner admission: a user with no Approval:Read reads only their own ti
         auto legacy = s.sink.Get("/api/approvals/pending/count", creds);
         REQUIRE(legacy);
         REQUIRE(legacy->status == 200);
-        CHECK(nlohmann::json::parse(legacy->body)["count"] == 2); // the fleet has 4
+        const auto lbody = nlohmann::json::parse(legacy->body);
+        CHECK(lbody["count"] == 2); // the fleet has 4
+        CHECK(lbody["admission"] == "owner");
         auto v1 = s.v1_sink.Get("/api/v1/approvals/pending/count", creds);
         REQUIRE(v1);
         REQUIRE(v1->status == 200);
-        CHECK(nlohmann::json::parse(v1->body)["data"]["count"] == 2);
+        const auto v1body = nlohmann::json::parse(v1->body);
+        CHECK(v1body["data"]["count"] == 2);
+        CHECK(v1body["admission"] == "owner");
         auto mcp = s.mcp_call(nora, "get_pending_approval_count");
         REQUIRE(mcp.status == 200);
-        CHECK(nlohmann::json::parse(mcp.body)["result"]["structuredContent"]["count"] == 2);
+        const auto mbody = nlohmann::json::parse(mcp.body);
+        CHECK(mbody["result"]["structuredContent"]["count"] == 2);
+        CHECK(mbody["result"]["structuredContent"]["admission"] == "owner");
+        // The text channel of the count is the same object, so it carries the marker too.
+        const auto text = nlohmann::json::parse(mbody["result"]["content"][0]["text"].get<std::string>());
+        CHECK(text["admission"] == "owner");
         CHECK(s.audited("approval.read|success|surface=count count=2 admission=owner"));
         CHECK(s.audited("mcp.get_pending_approval_count|success|surface=count count=2 admission=owner"));
         CHECK(denials() == 0);
@@ -2840,6 +2858,7 @@ TEST_CASE("owner admission: a user with no Approval:Read reads only their own ti
         const auto row = nlohmann::json::parse(own_res->body)["data"];
         CHECK(row["id"] == mine);
         CHECK(row.contains("request")); // full
+        CHECK(nlohmann::json::parse(own_res->body)["admission"] == "owner");
         CHECK(s.audited("approval.read|success|status=pending tier=full admission=owner"));
         CHECK(denials() == 0);
 
@@ -2885,6 +2904,29 @@ TEST_CASE("owner admission: a grant removed after submitting drops the caller to
         const auto rows = nlohmann::json::parse(res->body)["approvals"];
         CHECK(ApprovalTierSurfaces::ids_of(rows) == std::set<std::string>{s.own_id, s.other_id, mine});
         CHECK_FALSE(s.audited("admission=owner"));
+        // An Approval:Read holder's answer never carries the owner marker, on any surface
+        // (#4654 arch-1), so a client can tell the queue from its own tickets.
+        const auto creds = ApprovalTierSurfaces::creds(olga);
+        CHECK_FALSE(nlohmann::json::parse(res->body).contains("admission"));
+        for (const std::string path : {"/api/approvals/pending/count"}) {
+            auto r = s.sink.Get(path, creds);
+            REQUIRE(r);
+            REQUIRE(r->status == 200);
+            CHECK_FALSE(nlohmann::json::parse(r->body).contains("admission"));
+        }
+        for (const std::string& path : std::vector<std::string>{
+                 "/api/v1/approvals", "/api/v1/approvals/pending/count", "/api/v1/approvals/" + mine}) {
+            auto r = s.v1_sink.Get(path, creds);
+            REQUIRE(r);
+            REQUIRE(r->status == 200);
+            CHECK_FALSE(nlohmann::json::parse(r->body).contains("admission"));
+        }
+        for (const char* tool : {"list_pending_approvals", "get_pending_approval_count"}) {
+            auto r = s.mcp_call(olga, tool);
+            REQUIRE(r.status == 200);
+            const auto b = nlohmann::json::parse(r.body);
+            CHECK_FALSE(b["result"]["structuredContent"].contains("admission"));
+        }
     }
     REQUIRE(rig.rbac.unassign_role("user", "olga", "Operator").has_value());
     {
@@ -2897,6 +2939,7 @@ TEST_CASE("owner admission: a grant removed after submitting drops the caller to
         REQUIRE(res->status == 200);
         CHECK(ApprovalTierSurfaces::ids_of(nlohmann::json::parse(res->body)["approvals"]) ==
               std::set<std::string>{mine});
+        CHECK(nlohmann::json::parse(res->body)["admission"] == "owner");
         CHECK(s.audited("admission=owner"));
     }
 }

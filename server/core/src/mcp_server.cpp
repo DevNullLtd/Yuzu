@@ -1903,8 +1903,13 @@ static const ToolDef kTools[] = {
      "ticket carries none of the three, so on a full row their ABSENCE means 'binds no request', never "
      "'an empty request was reviewed'. Approval:Read admits the list, and the tier changes what a "
      "row shows, never which rows are listed. A caller without Approval:Read is listed only the "
-     "tickets they submitted, in full (owner admission: an ordinary signed-in session, never a "
-     "service-scoped or engine credential; a submitted_by naming anyone else is refused). If the "
+     "tickets they submitted, in full (owner admission: a signed-in session or an ordinary user API "
+     "or MCP token; a service-scoped or engine token is refused; a submitted_by naming anyone else "
+     "is refused). An owner-admitted answer carries admission:\"owner\" in structuredContent, "
+     "and an EMPTY approvals list for such a caller means they have submitted no ticket matching "
+     "the filter, NOT that the queue is empty: it is never the whole queue. A caller holding "
+     "Approval:Read gets no admission field. content[].text stays the bare approvals array, so "
+     "read admission from structuredContent. If the "
      "tier or the owner admission cannot be decided (the permission store cannot be read) the "
      "call fails with a retryable internal error (retry_after_ms 5000) and lists no rows. "
      "Gated on query_checked: a store/pool failure never "
@@ -1914,19 +1919,22 @@ static const ToolDef kTools[] = {
      "sets result_truncated_by_cap:true rather than presenting a partial list as complete -- "
      "exactly 100 matching rows is a complete, non-truncated result.",
      R"({"type":"object","properties":{"status":{"type":"string","enum":["pending","approved","rejected","expired"],"default":"pending","description":"Omitting this defaults to \"pending\" here -- unlike the REST v1/legacy twins, which default to ALL statuses when omitted"},"submitted_by":{"type":"string","maxLength":256,"description":"Exact-match filter on the submitting principal"}}})",
-     R"j({"type":"object","properties":{"approvals":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"definition_id":{"type":"string"},"status":{"type":"string"},"submitted_by":{"type":"string"},"submitted_at":{"type":"integer"},"reviewed_by":{"type":"string"},"reviewed_at":{"type":"integer"},"review_comment":{"type":"string","description":"Absent on a reduced row."},"scope_expression":{"type":"string","description":"Absent on a reduced row."},"redacted":{"type":"boolean","description":"Present (true) only on a reduced row."},"target_count":{"type":["integer","null"],"description":"Reduced bound tickets only: size of the frozen request's targets array, null when it has no readable one."},"request":{"type":["object","null"],"description":"Bound tickets only (absent on a reduced row): the frozen request the reviewer approves, parsed. null when there is no readable request (request_unreadable is true when one is stored but cannot be read; absent when none is stored at all)."},"request_digest":{"type":"string","description":"Bound tickets only: lowercase hex SHA-256 of the exact stored request bytes."},"excluded_roots":{"type":"array","items":{"type":"string"},"description":"Bound tickets only (absent on a reduced row): principals barred from approving this request."},"request_unreadable":{"type":"boolean","description":"Present (true) only when the stored request could not be read: request is null, or absent on a reduced row, which keeps this flag because it names no content."},"excluded_roots_unreadable":{"type":"boolean","description":"Present (true) only when the stored excluded roots could not be read; such a ticket cannot be approved. Kept on a reduced row, which names no content."}},"required":["id","definition_id","status","submitted_by","submitted_at","reviewed_by","reviewed_at"]}},"result_truncated_by_cap":{"type":"boolean","description":"Present (true) only when the 100-row cap dropped rows; absent otherwise."}},"required":["approvals"]})j"},
+     R"j({"type":"object","properties":{"approvals":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"definition_id":{"type":"string"},"status":{"type":"string"},"submitted_by":{"type":"string"},"submitted_at":{"type":"integer"},"reviewed_by":{"type":"string"},"reviewed_at":{"type":"integer"},"review_comment":{"type":"string","description":"Absent on a reduced row."},"scope_expression":{"type":"string","description":"Absent on a reduced row."},"redacted":{"type":"boolean","description":"Present (true) only on a reduced row."},"target_count":{"type":["integer","null"],"description":"Reduced bound tickets only: size of the frozen request's targets array, null when it has no readable one."},"request":{"type":["object","null"],"description":"Bound tickets only (absent on a reduced row): the frozen request the reviewer approves, parsed. null when there is no readable request (request_unreadable is true when one is stored but cannot be read; absent when none is stored at all)."},"request_digest":{"type":"string","description":"Bound tickets only: lowercase hex SHA-256 of the exact stored request bytes."},"excluded_roots":{"type":"array","items":{"type":"string"},"description":"Bound tickets only (absent on a reduced row): principals barred from approving this request."},"request_unreadable":{"type":"boolean","description":"Present (true) only when the stored request could not be read: request is null, or absent on a reduced row, which keeps this flag because it names no content."},"excluded_roots_unreadable":{"type":"boolean","description":"Present (true) only when the stored excluded roots could not be read; such a ticket cannot be approved. Kept on a reduced row, which names no content."}},"required":["id","definition_id","status","submitted_by","submitted_at","reviewed_by","reviewed_at"]}},"result_truncated_by_cap":{"type":"boolean","description":"Present (true) only when the 100-row cap dropped rows; absent otherwise."},"admission":{"type":"string","enum":["owner"],"description":"Present (owner) only when the caller lacks Approval:Read and was listed only their own tickets; absent for an Approval:Read holder."}},"required":["approvals"]})j"},
 
     {"get_pending_approval_count", "Count pending approval requests (REST v1 twin: GET "
      "/api/v1/approvals/pending/count; also matches the legacy GET "
      "/api/approvals/pending/count, #2146 A2-R4). Approval:Read admits the fleet count "
      "(pending_count_checked); a caller without it who has submitted tickets is answered their "
-     "own pending count, counted the same way (owner admission: an ordinary signed-in session, "
-     "never a service-scoped or engine credential). A store/pool failure, or a tier or "
+     "own pending count, counted the same way (owner admission: a signed-in session or an ordinary "
+     "user API or MCP token; a service-scoped or engine token is refused). An owner-admitted "
+     "count carries admission:\"owner\", and a count of 0 for such a caller means THEY have no "
+     "pending ticket, not that the queue is empty; a caller holding Approval:Read gets no "
+     "admission field. A store/pool failure, or a tier or "
      "owner-admission check that cannot be decided, never presents as a false zero count -- "
      "retry_after_ms is a concrete hint on a transient failure, null on a permanent one that "
      "will NOT clear on retry.",
      R"({"type":"object","properties":{}})",
-     R"j({"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]})j"},
+     R"j({"type":"object","properties":{"count":{"type":"integer"},"admission":{"type":"string","enum":["owner"],"description":"Present (owner) only when the caller lacks Approval:Read and count is their own pending count; absent for an Approval:Read holder."}},"required":["count"]})j"},
 
     // ── #4031: AD/Entra directory-sync read twins — parity with GET
     // /api/v1/directory/users and /directory/status. NOT the OIDC SSO config
@@ -21132,6 +21140,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 structured.raw("approvals", arr.str());
                 if (list_result->truncated)
                     structured.add("result_truncated_by_cap", true);
+                // Owner admission marker (#4654 arch-1): in structuredContent only, because the
+                // content[].text channel is the bare `approvals` array and keeps that shape.
+                if (owner_mode)
+                    structured.add(kAdmissionField, kAdmissionOwner);
                 res.set_content(
                     success_response(
                         id, tool_result_split(arr.str(), structured.str(), kObjectOutputSchema)),
@@ -21192,10 +21204,12 @@ McpServer::HandlerFn McpServer::build_handler(
                 mcp_audit("success", "surface=count count=" + std::to_string(*count_result) +
                                          (owner_mode ? std::string(kOwnerAdmissionDetail)
                                                      : std::string{}));
+                JObj count_body;
+                count_body.add("count", *count_result);
+                if (owner_mode) // #4654 arch-1: in both the text and the structuredContent
+                    count_body.add(kAdmissionField, kAdmissionOwner);
                 res.set_content(
-                    success_response(
-                        id, tool_result(JObj().add("count", *count_result).str(),
-                                        kObjectOutputSchema)),
+                    success_response(id, tool_result(count_body.str(), kObjectOutputSchema)),
                     "application/json");
                 return;
             }
