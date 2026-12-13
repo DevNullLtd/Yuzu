@@ -1421,6 +1421,58 @@ groups:
             Caveat: an occurrence in the ~10m window right after this process
             started may be missed (increase() startup-window gap).
 
+      # Gate 6 (scale/release): a SendCommand call that failed with a gRPC
+      # status other than OK, UNAVAILABLE or UNAUTHENTICATED after the
+      # command was handed to gRPC (GatewayBatchEnd::kOtherSent,
+      # reason_code gateway_forward_failed, status="other"). The command may
+      # have run; it is not re-sent. No hold: each count is a command whose
+      # outcome is unknown.
+      - alert: YuzuGatewayForwardFailed
+        expr: |
+          increase(yuzu_server_gateway_forward_total{status="other"}[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gateway forwarding failed after send ({{ $value }} in 10m, cluster {{ $labels.cluster_id }}, server {{ $labels.instance }})"
+          description: >-
+            The gateway's SendCommand RPC ended with an unexpected gRPC status
+            after the command was sent (the execution row ends
+            gateway_forward_failed, undetermined: the command may have run on
+            the agent and its result did not arrive). It is not re-sent by the
+            outbox. Read the server log line for the batch (it names the gRPC
+            status and the transport detail) and the gateway's log for the
+            same time; a version mismatch between server and gateway is a
+            common cause (upgrade every gateway with the server, see
+            upgrading.md). Re-dispatch the affected commands once the cause is
+            fixed. Counted per agent.
+            Caveat: an occurrence in the ~10m window right after this process
+            started may be missed (increase() startup-window gap).
+
+      # Gate 6 (scale/release): the forwarding queue never emptied for 15
+      # minutes. A queued batch waits for a free worker (64 by default) or for
+      # its connection's single probe (invariant 8), so a queue that is never
+      # empty means a fan-out larger than the pool can drain, or workers held
+      # by slow gateways.
+      - alert: YuzuGatewayForwardBacklog
+        expr: |
+          min_over_time(yuzu_server_gateway_forward_queued_batches[10m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gateway command batches have been queued for 15 minutes (server {{ $labels.instance }}, at least {{ $value }} queued)"
+          description: >-
+            yuzu_server_gateway_forward_queued_batches has not reached zero
+            for 15 minutes: commands to gateway-connected agents are waiting
+            to be forwarded, and they are delivered late or expire before they
+            are sent (status="expired"). Compare
+            yuzu_server_gateway_forward_inflight_batches (all workers busy
+            means slow or silent gateways are holding them: check
+            yuzu_server_gateway_forward_total by status and the gateways'
+            management address) and look for a fan-out of many per-agent
+            commands. Batches for an unreachable gateway cluster are resolved
+            without waiting and do not hold this queue for long.
+
       # HA WS-4 #4555 — gateway multi-node cluster FORMATION (ADR-2002 §7b).
       # Fail-open boot semantics (a node that resolves zero peers still boots
       # and serves its own agents fine) mean a misconfigured seed name fails
@@ -4677,6 +4729,38 @@ groups:
             The executions ladder still tracks the commands, but drawer/Echo
             result history is lossy — check PostgreSQL pool saturation / health.
 
+      # Gate 6 (scale/release): YuzuResponseIngestDrops needs 10 m of a non-zero
+      # 5 m rate, so a short burst (a fan-out that saturates the database for a
+      # minute, or a shutdown that spends its apply budget) never fires it, and
+      # each such drop is an answer the server reports as not fully stored. This
+      # rule pages on ANY increase of the two reasons that are a drop of an
+      # answer the server chose to shed, with no hold. stop_budget moves during
+      # shutdown: the increase is seen only if Prometheus scrapes the process
+      # before its /metrics listener stops (the server log line is the evidence
+      # otherwise).
+      - alert: YuzuResponseIngestDropBurst
+        expr: |
+          sum(increase(yuzu_server_response_ingest_dropped_total{reason=~"ingest_gate_timeout|stop_budget"}[15m])) by (reason) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Agent answers were dropped at ingest ({{ $value }} in 15m, reason {{ $labels.reason }})"
+          description: >-
+            ingest_gate_timeout: an answer frame waited past the response
+            ingest gate's 10 s budget (the database was saturated) and was
+            dropped before any database work; its result set reads partial
+            and the execution can stay running or show a missing result.
+            stop_budget: at shutdown, a gateway forwarding outcome made up
+            for an undelivered command was not recorded because the shared
+            20 s shutdown apply budget was spent; its execution can stay
+            running. Fires on any increase in 15 minutes, with no hold,
+            because a burst of either is lost evidence that
+            YuzuResponseIngestDrops (10 m hold) does not see. For
+            ingest_gate_timeout check yuzu_pg_acquire_wait_seconds and
+            yuzu_pg_pool_in_use and size the pool per server-admin.md
+            "Connection-pool sizing"; for stop_budget read the shutdown log
+            and re-dispatch the commands whose executions are still running.
+
       # Companion, informational: a NUL-byte-guard rejection is the security
       # control doing its job -- worth knowing about (a hostile/misbehaving
       # agent is actively sending malformed identity fields), but not a
@@ -6398,6 +6482,38 @@ groups:
             request that has more "attempted" rows than outcome rows (compare counts per
             target_id; the example query is in the runbook).
           runbook_url: "docs/ops-runbooks/audit-store-clock-guard.md"
+
+      # Gate 6 (scale/release, C6-1): registry.write rows that the server
+      # deliberately did not write because the response ingest gate shed the
+      # frame (ingest_gate_timeout) or the agent's frame budget dropped it past
+      # its audited allowance (frame_cap). Neither moves
+      # yuzu_server_audit_emit_failed_total (the store did not fail; the row
+      # was never attempted), so YuzuAuditPersistFailures cannot see them. A
+      # lost registry.write row is lost SOC 2 change evidence: page on any
+      # increase, with no hold.
+      - alert: YuzuRegistryAuditEvidenceDropped
+        expr: |
+          sum(increase(yuzu_server_registry_audit_dropped_total{reason=~"ingest_gate_timeout|frame_cap"}[15m])) by (instance, reason) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "registry.write audit rows were not recorded ({{ $value }} rows in 15m, reason {{ $labels.reason }}, server {{ $labels.instance }})"
+          description: >-
+            Registry changes made on endpoints have no registry.write audit
+            row. ingest_gate_timeout: the database was saturated, the answer
+            frame was shed by the response ingest gate, and no audit slot was
+            free within 1 second (or its dispatch record could not be read);
+            frame_cap: the agent sent more frames for one command than its
+            frame budget allows and the 8 dropped frames per command and
+            device that are still audited were spent. The count is rows and an
+            upper bound. The change itself happened. Recover the evidence from
+            the stored responses (Response:Read, joined on the command_id) and
+            from executions.parameter_values; find the agent and command in
+            the server's error log line ("[audit] registry.write: ... not
+            recorded", throttled per agent). For ingest_gate_timeout size the
+            pool (server-admin.md "Connection-pool sizing"); for frame_cap
+            investigate the agent. See audit-log.md "registry.write" and
+            metrics.md.
 
       # #2360 retention clock guard. The guard declines a cleanup pass that would
       # expire every datable audit row, so the evidence table survives a forward

@@ -743,6 +743,14 @@ ends the stream for the others:
   most 8 live waiters. A request past that limit gets a `duplicate_command_id`
   failure, which the server records as undetermined (the command may have run)
   and replaces with the agent's answer when that arrives.
+- **A server crash loses the commands it had not yet forwarded.** The server
+  queues forwarding calls in memory. If its process is killed rather than
+  stopped (SIGKILL, an out-of-memory kill, a host failure), the commands still
+  queued were never sent to the gateway and are not sent after the restart:
+  their executions stay running with no answer. After an unplanned server
+  restart, dispatch those commands again. This is an accepted limit of this
+  release (upgrading.md, "commands to gateway-connected agents are forwarded
+  in batches").
 
 ### Inventory Proxy
 
