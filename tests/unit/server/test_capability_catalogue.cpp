@@ -1514,7 +1514,7 @@ TEST_CASE("capability catalogue: san_inventory.fc_hba and san_inventory.iscsi pi
 /// Exact-row pin for `imprint.configure`: it writes the plugin's own store, so it is
 /// Mutating/Reversible on `Infrastructure:Write` at Medium risk, behind the same
 /// `AdminOrApproval` gate as `echo.configure`. The generic invariants accept any seeded securable
-/// and any gate, so only this pin catches a silent downgrade to an ungated row.
+/// and any gate, so only this pin catches the gate being dropped.
 TEST_CASE("capability catalogue: imprint.configure pins its exact classification and gate",
           "[server][dispatch][capability]") {
     const auto rows = capdecls::plugin_action_catalogue_imprint();
