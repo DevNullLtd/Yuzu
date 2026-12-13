@@ -552,6 +552,43 @@ TEST_CASE("fs_walk_win: content_read_refusal decides in a fixed precedence (P3)"
     CHECK(content_read_refusal(0x420) == S::link); // a reparse point that is none of those
 }
 
+TEST_CASE("fs_walk_win: content_open_reason answers each NTSTATUS row of the table, and any other status is refused",
+          "[fs_walk][fs_win]") {
+    using S = fs_read::ReadStatus;
+    struct Row {
+        std::uint32_t nt;
+        S want;
+    };
+    // Written out here, not read back from kContentOpenRows: dropping or changing a row fails its case.
+    const Row rows[] = {
+        {0xC0000034u, S::not_found},         // STATUS_OBJECT_NAME_NOT_FOUND
+        {0xC000003Au, S::not_found},         // STATUS_OBJECT_PATH_NOT_FOUND
+        {0xC0000022u, S::permission_denied}, // STATUS_ACCESS_DENIED
+        {0xC0000043u, S::busy},              // STATUS_SHARING_VIOLATION
+        {0xC0000056u, S::busy},              // STATUS_DELETE_PENDING
+        {0xC00000A3u, S::busy},              // STATUS_DEVICE_NOT_READY
+        {0xC000050Bu, S::refused},           // STATUS_REPARSE_POINT_ENCOUNTERED: a link at an ancestor
+        {0xC00000BAu, S::refused},           // STATUS_FILE_IS_A_DIRECTORY: a directory leaf
+        {0xC000000Du, S::refused},           // STATUS_INVALID_PARAMETER
+        {0u, S::refused},                    // no NtCreateFile call was made
+    };
+    for (const auto& row : rows) {
+        INFO("NTSTATUS " << std::hex << row.nt);
+        CHECK(content_open_reason(row.nt) == row.want);
+    }
+    static_assert(content_open_reason(0xC0000043u) == S::busy); // a constant expression, as the tables are
+}
+
+TEST_CASE("fs_walk_win: content_read_failure is busy for a lock violation and io for every other error",
+          "[fs_walk][fs_win]") {
+    using S = fs_read::ReadStatus;
+    CHECK(content_read_failure(33) == S::busy);  // ERROR_LOCK_VIOLATION
+    CHECK(content_read_failure(5) == S::io);     // ERROR_ACCESS_DENIED on a handle that was already opened
+    CHECK(content_read_failure(21) == S::io);    // ERROR_NOT_READY
+    CHECK(content_read_failure(1117) == S::io);  // ERROR_IO_DEVICE
+    CHECK(content_read_failure(0) == S::io);
+}
+
 TEST_CASE("fs_walk_win: list_page_from_batches selects a sorted page above a floor from records across batches",
           "[fs_walk][fs_win]") {
     const auto source = [] {

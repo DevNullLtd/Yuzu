@@ -54,8 +54,13 @@ std::atomic<bool> g_dataless_guard_failure{false};
     if (!opened)
         return refusal(opened.error());
     const HANDLE h = opened->get();
-    return fr::stamped_chunk([h] { return fsw::content_stamp(h); },
-                             [&] { return fsw::read_range(offset, asked, fsw::read_file_once(h)); }, asked);
+    fr::ReadStatus why = fr::ReadStatus::io; // what a failed ReadFile says (fs_walk_win.hpp content_read_failure)
+    fr::Chunk c = fr::stamped_chunk([h] { return fsw::content_stamp(h); },
+                                    [&] { return fsw::read_range(offset, asked, fsw::read_file_once(h, &why)); },
+                                    asked);
+    if (c.status == fr::ReadStatus::io) // a failed stamp leaves `why` at io too
+        c.status = why;
+    return c;
 #else
 #if defined(__APPLE__)
     if (dataless_guard_failed) // nothing is opened: a dataless file could be downloaded inside a read the deadline cannot interrupt

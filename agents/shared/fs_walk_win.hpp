@@ -85,17 +85,28 @@
  * placeholder between the data-handle check and the ReadFile is read; and in the default view a hydrated
  * cloud file reads as a plain file.
  *
- * WHY A CONTENT OPEN WAS REFUSED, in a fixed precedence (content_read_refusal), over the attributes:
- *   not_regular   a directory (0x10) or a device (0x40), whatever else is set
- *   placeholder   RECALL_ON_OPEN (0x40000), RECALL_ON_DATA_ACCESS (0x400000) or OFFLINE (0x1000), even when the
- *                 reparse bit is also set (the measured unhydrated cloud files carry both)
- *   link          a reparse point (0x400) that is none of those
- * The opener folds its causes together (win_no_reparse_open.hpp), so the open itself answers only not_found
- * (absent) or `refused` (refused and unsupported). On Windows an access denial, a reparse point at an
- * ANCESTOR, a directory leaf (refused by the kernel under FILE_NON_DIRECTORY_FILE before a handle exists)
- * and a name the NT open cannot spell are therefore all `refused`; `permission_denied` is never produced
- * here, and `link` means a leaf reparse point that is not a directory only. A directory-junction leaf is a
- * directory to the kernel and is `refused`.
+ * WHY A CONTENT OPEN OR READ WAS REFUSED. Three tables, all pure and tested on every OS (the Windows shell below
+ * only feeds them): kContentAttrRows over the attributes of an opened handle, in a FIXED precedence
+ * (content_read_refusal); kContentOpenRows over the NTSTATUS the no-reparse open answered (content_open_reason);
+ * and the one Win32 error a ReadFile can fail with that is not `io` (content_read_failure).
+ *   ATTRIBUTES (first row that matches wins)
+ *     not_regular   a directory (0x10) or a device (0x40), whatever else is set
+ *     placeholder   RECALL_ON_OPEN (0x40000), RECALL_ON_DATA_ACCESS (0x400000) or OFFLINE (0x1000), even when the
+ *                   reparse bit is also set (the measured unhydrated cloud files carry both)
+ *     link          a reparse point (0x400) that is none of those
+ *   OPEN (the NTSTATUS of the NtCreateFile that failed)
+ *     not_found          STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND
+ *     permission_denied  STATUS_ACCESS_DENIED
+ *     busy               STATUS_SHARING_VIOLATION, STATUS_DELETE_PENDING, STATUS_DEVICE_NOT_READY
+ *     refused            every other status: a reparse point at an ANCESTOR (STATUS_REPARSE_POINT_ENCOUNTERED), a
+ *                        directory leaf (STATUS_FILE_IS_A_DIRECTORY, refused by the kernel under
+ *                        FILE_NON_DIRECTORY_FILE before a handle exists), a name the NT open cannot spell or one
+ *                        it was never asked about (no NtCreateFile call: status 0), STATUS_INVALID_PARAMETER
+ *   READ (the Win32 error of the ReadFile that failed)
+ *     busy               ERROR_LOCK_VIOLATION (another process holds a byte-range lock over the range)
+ *     io                 every other failure
+ * `link` means a leaf reparse point that is not a directory only: a directory-junction leaf is a directory to the
+ * kernel and is `refused`.
  */
 #pragma once
 
@@ -363,18 +374,69 @@ inline constexpr std::uint32_t kAttrOffline = 0x00001000;
 inline constexpr std::uint32_t kAttrRecallOnOpen = 0x00040000;
 inline constexpr std::uint32_t kAttrRecallOnDataAccess = 0x00400000;
 
-/// Pure. Whether a file with these attributes may be read for content, and why not: `ok` or the reason, in a
-/// FIXED precedence. (1) a directory or a device is not_regular, whatever else is set; (2) a recall-on-open,
-/// recall-on-data-access or offline bit is `placeholder`, even when the reparse bit is set too; (3) a reparse
-/// point that is none of those is a `link`; (4) anything else is ok.
+/// One row of the attribute table: any bit of `mask` set refuses the file with `status`.
+struct ContentAttrRow {
+    std::uint32_t mask;
+    fs_read::ReadStatus status;
+};
+
+/// The attribute rows in their FIXED precedence: the first row whose mask meets the attributes decides. (1) a
+/// directory or a device is not_regular, whatever else is set; (2) a recall-on-open, recall-on-data-access or
+/// offline bit is `placeholder`, even when the reparse bit is set too; (3) a reparse point that is none of those
+/// is a `link`.
+inline constexpr ContentAttrRow kContentAttrRows[] = {
+    {kAttrDirectory | kAttrDevice, fs_read::ReadStatus::not_regular},
+    {kAttrRecallOnOpen | kAttrRecallOnDataAccess | kAttrOffline, fs_read::ReadStatus::placeholder},
+    {kAttrReparsePoint, fs_read::ReadStatus::link},
+};
+
+/// Pure. Whether a file with these attributes may be read for content, and why not: `ok` (no row matches) or the
+/// reason of the first row that does.
 [[nodiscard]] constexpr fs_read::ReadStatus content_read_refusal(std::uint32_t attributes) noexcept {
-    if ((attributes & (kAttrDirectory | kAttrDevice)) != 0)
-        return fs_read::ReadStatus::not_regular;
-    if ((attributes & (kAttrRecallOnOpen | kAttrRecallOnDataAccess | kAttrOffline)) != 0)
-        return fs_read::ReadStatus::placeholder;
-    if ((attributes & kAttrReparsePoint) != 0)
-        return fs_read::ReadStatus::link;
+    for (const auto& row : kContentAttrRows)
+        if ((attributes & row.mask) != 0)
+            return row.status;
     return fs_read::ReadStatus::ok;
+}
+
+/// The NTSTATUS values a failed content open is judged by (stable values, MS-ERREF; <ntstatus.h> collides with
+/// <winnt.h>'s macros, so the SDK has no spelling of them to assert against: the two the opener also names are
+/// asserted against its constants by the Windows shell below).
+inline constexpr std::uint32_t kNtObjectNameNotFound = 0xC0000034;
+inline constexpr std::uint32_t kNtObjectPathNotFound = 0xC000003A;
+inline constexpr std::uint32_t kNtAccessDenied = 0xC0000022;
+inline constexpr std::uint32_t kNtSharingViolation = 0xC0000043;
+inline constexpr std::uint32_t kNtDeletePending = 0xC0000056;
+inline constexpr std::uint32_t kNtDeviceNotReady = 0xC00000A3;
+/// ERROR_LOCK_VIOLATION: ReadFile over a range another process holds a byte-range lock on.
+inline constexpr std::uint32_t kWin32LockViolation = 33;
+
+struct ContentOpenRow {
+    std::uint32_t nt_status;
+    fs_read::ReadStatus status;
+};
+
+inline constexpr ContentOpenRow kContentOpenRows[] = {
+    {kNtObjectNameNotFound, fs_read::ReadStatus::not_found},
+    {kNtObjectPathNotFound, fs_read::ReadStatus::not_found},
+    {kNtAccessDenied, fs_read::ReadStatus::permission_denied},
+    {kNtSharingViolation, fs_read::ReadStatus::busy},
+    {kNtDeletePending, fs_read::ReadStatus::busy},
+    {kNtDeviceNotReady, fs_read::ReadStatus::busy},
+};
+
+/// Pure. Why a content open that did not produce a handle answered `nt_status` (the NtCreateFile return value the
+/// opener carries; 0 when the call was never made): the row's reason, else `refused`.
+[[nodiscard]] constexpr fs_read::ReadStatus content_open_reason(std::uint32_t nt_status) noexcept {
+    for (const auto& row : kContentOpenRows)
+        if (row.nt_status == nt_status)
+            return row.status;
+    return fs_read::ReadStatus::refused;
+}
+
+/// Pure. Why a ReadFile on an opened data handle failed, given GetLastError(): `busy` for a lock violation, else `io`.
+[[nodiscard]] constexpr fs_read::ReadStatus content_read_failure(std::uint32_t win32_error) noexcept {
+    return win32_error == kWin32LockViolation ? fs_read::ReadStatus::busy : fs_read::ReadStatus::io;
 }
 
 /// Layout of one FILE_ID_BOTH_DIR_INFO record, the batch GetFileInformationByHandleEx returns for
@@ -607,6 +669,9 @@ static_assert(kAttrDevice == FILE_ATTRIBUTE_DEVICE);
 static_assert(kAttrReparsePoint == FILE_ATTRIBUTE_REPARSE_POINT);
 static_assert(kAttrOffline == FILE_ATTRIBUTE_OFFLINE);
 static_assert(kAttrRecallOnOpen == FILE_ATTRIBUTE_RECALL_ON_OPEN);
+static_assert(kWin32LockViolation == ERROR_LOCK_VIOLATION);
+static_assert(static_cast<std::uint32_t>(yuzu::win::no_reparse_detail::kStatusObjectNameNotFound) == kNtObjectNameNotFound);
+static_assert(static_cast<std::uint32_t>(yuzu::win::no_reparse_detail::kStatusObjectPathNotFound) == kNtObjectPathNotFound);
 static_assert(kAttrRecallOnDataAccess == FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS);
 static_assert(kDriveRemovable == DRIVE_REMOVABLE);
 static_assert(kDriveFixed == DRIVE_FIXED);
@@ -730,17 +795,21 @@ namespace win_detail {
 }
 
 /// One positioned ReadFile on `h` as read_range's ReadOnce: the count read (0 at end of file), nullopt when the
-/// OS failed. `h` must stay open for as long as the result is used.
-[[nodiscard]] inline ReadOnce read_file_once(HANDLE h) {
-    return [h](std::uint64_t at, char* buf, std::size_t n) -> std::optional<std::size_t> {
+/// OS failed; a failure stores content_read_failure of its error through `why` when one is given. `h` must stay
+/// open, and `why` alive, for as long as the result is used.
+[[nodiscard]] inline ReadOnce read_file_once(HANDLE h, fs_read::ReadStatus* why = nullptr) {
+    return [h, why](std::uint64_t at, char* buf, std::size_t n) -> std::optional<std::size_t> {
         OVERLAPPED where{};
         where.Offset = static_cast<DWORD>(at & 0xFFFFFFFFu);
         where.OffsetHigh = static_cast<DWORD>(at >> 32);
         DWORD got = 0;
         if (ReadFile(h, buf, static_cast<DWORD>(n), &got, &where))
             return static_cast<std::size_t>(got);
-        if (GetLastError() == ERROR_HANDLE_EOF)
+        const DWORD error = GetLastError();
+        if (error == ERROR_HANDLE_EOF)
             return std::size_t{0};
+        if (why != nullptr)
+            *why = content_read_failure(error);
         return std::nullopt;
     };
 }
@@ -814,8 +883,8 @@ open_for_content(const std::string& walk_path, const DriveClassTest& drive_class
         return std::unexpected(ReadStatus::mount_refused);
     const std::wstring path = win_detail::to_wstring(*wide);
 
-    const auto opener_reason = [](yuzu::win::NoReparseOpen s) {
-        return s == yuzu::win::NoReparseOpen::absent ? ReadStatus::not_found : ReadStatus::refused;
+    const auto opener_reason = [](const yuzu::win::NoReparseOpenResult& r) {
+        return content_open_reason(static_cast<std::uint32_t>(r.nt_status));
     };
     // What one handle says: its attributes (content_read_refusal) and that it is a disk file.
     const auto refusal_of = [](HANDLE h) {
@@ -831,13 +900,13 @@ open_for_content(const std::string& walk_path, const DriveClassTest& drive_class
         const auto probe = yuzu::win::open_file_no_reparse(
             path, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_READ_ATTRIBUTES | SYNCHRONIZE);
         if (probe.status != yuzu::win::NoReparseOpen::ok)
-            return std::unexpected(opener_reason(probe.status));
+            return std::unexpected(opener_reason(probe));
         if (const ReadStatus r = refusal_of(probe.file.get()); r != ReadStatus::ok)
             return std::unexpected(r); // no data-capable open has been made
     } // the probe closes before the data handle is asked for
     auto data = yuzu::win::open_file_no_reparse(path);
     if (data.status != yuzu::win::NoReparseOpen::ok)
-        return std::unexpected(opener_reason(data.status));
+        return std::unexpected(opener_reason(data));
     if (const ReadStatus r = refusal_of(data.file.get()); r != ReadStatus::ok)
         return std::unexpected(r); // swapped between the two opens: refused before any ReadFile
     return std::move(data.file);
