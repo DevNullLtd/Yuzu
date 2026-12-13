@@ -146,6 +146,7 @@ FRAGMENT_FILES = [
     "server/core/src/capability_decls/plugin_action_catalogue_windows_optional_features.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_peripherals.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_san_inventory.hpp",
+    "server/core/src/capability_decls/plugin_action_catalogue_imprint.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_printing.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_browser_policy.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_update_source_trust.hpp",
@@ -276,7 +277,9 @@ FRAGMENT_FILES = [
 # certificates.walk: +1 (ReadOnly/None, Security:Read, High, gate AdminOrApproval, ForensicsRead, continuation_param cursor) and interaction.survey_result and interaction.survey_cancel: +2 (survey_result ReadOnly/None, Infrastructure:Read, gate None; survey_cancel Mutating/Irreversible, Infrastructure:Write, gate None; both StoredRowTier::ForensicsRead) on top of 265 (ADR-3011 example.secret_check) = 268, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES). The other five interaction rows sit in the same fragment and are counted in the 265.
 # san_inventory fc_hba and iscsi (ReadOnly/None, Inventory:Read, Low, gate None): the total is 270,
 # re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
-EXPECTED_TOTAL_ROWS = 270
+# imprint.configure (Mutating/Reversible, Infrastructure:Write, Medium, gate AdminOrApproval): +1 on top of 270 = 271,
+# re-derived by running this test. Ships enabled: no kill-switch seed.
+EXPECTED_TOTAL_ROWS = 271
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair
 # with no catalogue row may carry — server-side handlers with no
