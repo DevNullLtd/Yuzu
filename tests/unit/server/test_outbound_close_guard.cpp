@@ -189,11 +189,16 @@ long fill_durable(int c, int sndbuf = 4096) {
 
 /// A peer thread that reads (and discards) after `delay`, every `period`, `chunk` bytes at a time,
 /// until destroyed. Joined in the destructor, so a failing REQUIRE cannot leave it running.
+/// `gated`: the delay starts when the test calls `go()`, not when the thread starts, so a test can
+/// start it on the line before the call it times, however long thread start-up or the main thread
+/// were descheduled before that.
 class PeerReader {
 public:
     PeerReader(int s, std::chrono::milliseconds delay, std::chrono::milliseconds period = 1ms,
-               std::size_t chunk = 65536)
-        : th_([this, s, delay, period, chunk] {
+               std::size_t chunk = 65536, bool gated = false)
+        : go_(!gated), th_([this, s, delay, period, chunk] {
+              while (!stop_ && !go_)
+                  std::this_thread::sleep_for(1ms);
               const auto start = Clock::now() + delay;
               while (!stop_ && Clock::now() < start)
                   std::this_thread::sleep_for(1ms);
@@ -205,6 +210,7 @@ public:
           }) {}
     PeerReader(const PeerReader&) = delete;
     PeerReader& operator=(const PeerReader&) = delete;
+    void go() { go_ = true; }
     void stop() {
         stop_ = true;
         if (th_.joinable())
@@ -214,6 +220,7 @@ public:
 
 private:
     std::atomic<bool> stop_{false};
+    std::atomic<bool> go_;
     std::thread th_;
 };
 
@@ -449,23 +456,17 @@ TEST_CASE("close guard J.3: before our FIN every queued byte is payload (no FIN 
 }
 
 TEST_CASE("close guard J.3: in FIN_WAIT1 only the FIN is subtracted", "[outbound_close_guard]") {
+    // Payload the peer never acknowledges (window shut, past its delayed ACK), then our FIN. One
+    // settled reading is checked against itself, so no earlier sample can be moved by a late ACK.
     Conn p(2048);
-    const int fl = ::fcntl(p.c, F_GETFL);
-    ::fcntl(p.c, F_SETFL, fl | O_NONBLOCK);
-    char blk[4096];
-    std::memset(blk, 'x', sizeof blk);
-    while (::send(p.c, blk, sizeof blk, MSG_NOSIGNAL) > 0) {}
-    ::fcntl(p.c, F_SETFL, fl);
-    std::this_thread::sleep_for(5ms);
-    const long before = outq(p.c);
+    REQUIRE(fill_durable(p.c) > 0);
     ::shutdown(p.c, SHUT_WR);
-    std::this_thread::sleep_for(5ms);
     const UnackedReading u = read_unacked_payload(p.c);
-    INFO("before FIN " << before << " state " << u.state << " outq " << u.outq);
-    REQUIRE(before > 0);
+    INFO("state " << u.state << " outq " << u.outq << " unacked " << u.value);
+    CHECK(u.settled);
     CHECK(u.state == TCP_FIN_WAIT1);
-    CHECK(u.outq == before + 1);
-    CHECK(u.value == before);
+    CHECK(u.outq > 1);            // payload is still queued behind the FIN
+    CHECK(u.value == u.outq - 1); // exactly the FIN is subtracted
 }
 
 TEST_CASE("close guard J.3: FIN acknowledged and nothing queued reads 0",
@@ -611,11 +612,15 @@ TEST_CASE("close guard J.2-A1: bytes acked during the wait give CLEAN_AFTER_WAIT
     ReleaseRecord r;
     CleanDecision d;
     {
-        PeerReader rd(p.s, 15ms);
+        // The reader's 100 ms start from the line before mark_clean (go()), not from its own thread
+        // start: only a stall of the main thread past 100 ms between go() and the first poll can
+        // make the first poll read 0. The budget is 1000 ms.
+        PeerReader rd(p.s, 100ms, 1ms, 65536, /*gated=*/true);
         {
             CloseGuard g(r);
             REQUIRE(g.adopt(p.c));
             p.close_client();
+            rd.go();
             d = g.mark_clean(ok_params(kLongDrain));
         }
         rd.stop();
@@ -625,7 +630,7 @@ TEST_CASE("close guard J.2-A1: bytes acked during the wait give CLEAN_AFTER_WAIT
                  << " ms, end " << drain_end_name(r.drain_end) << ", peer " << e);
     CHECK(d.reason == CleanReason::CleanAfterWait);
     CHECK(clean_reason_name(d.reason) == "CLEAN_AFTER_WAIT");
-    CHECK(d.wait >= 10ms); // lower bound: the peer cannot read before 15 ms
+    CHECK(d.wait_polls > 1); // a value, not a duration: the first poll found payload unacked
     CHECK_FALSE(r.abortive);
     // One shared deadline, checked on the values the guard used, not on a wall-clock window.
     CHECK(d.deadline == d.marked_at + d.budget);
@@ -798,11 +803,12 @@ TEST_CASE("close guard J.2-A1: the wait and the drain share one D_drain deadline
     ReleaseRecord r;
     CleanDecision d;
     {
-        PeerReader rd(p.s, 120ms);
+        PeerReader rd(p.s, 120ms, 1ms, 65536, /*gated=*/true); // 120 ms from go(), as above
         {
             CloseGuard g(r);
             REQUIRE(g.adopt(p.c));
             p.close_client();
+            rd.go();
             d = g.mark_clean(ok_params(kLongDrain));
         }
         rd.stop();
@@ -810,7 +816,8 @@ TEST_CASE("close guard J.2-A1: the wait and the drain share one D_drain deadline
     INFO("wait " << ms(d.wait) << " ms, drain " << ms(r.drain_time) << " ms, end "
                  << drain_end_name(r.drain_end));
     CHECK(d.clean());
-    CHECK(d.wait >= 100ms); // lower bound: the peer cannot read before 120 ms
+    CHECK(d.reason == CleanReason::CleanAfterWait);
+    CHECK(d.wait_polls > 1); // the wait used part of the budget: a value, not a duration
     CHECK(d.deadline == d.marked_at + d.budget);
     CHECK(r.drain_deadline == d.deadline);
     CHECK(r.drain_end == DrainEnd::Deadline);
