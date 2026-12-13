@@ -29754,7 +29754,8 @@ TEST_CASE("Registry spark (real mechanism): a deeper intermediate appearing whil
 // the re-arm), and the park is released. The verification's result holds no notification, so it
 // is retried as an ordinary re-arm and that re-arm commits; creating the target then fires.
 // Mutation pinned: the converted-verification branch of resolve_probe_locked removed -> the result
-// reaches commit_locked, which refuses it and faults, and no commit is recorded.
+// reaches commit_locked, which refuses it and faults (`registry probe result holds no
+// notification`); the retry then commits, so the case fails on the fault count.
 TEST_CASE("Registry spark (real mechanism): an Ancestor verification a shelter change converted "
           "into the re-arm is never committed (#9604)",
           "[spark][mechanism][windows][5719][9604]") {
@@ -30205,7 +30206,7 @@ TEST_CASE("Registry spark (real mechanism): a moved shelter whose fresh walk rea
 // unfaulted, and creating its target still fires it.
 // Mutation pinned: the converted-verification branch of resolve_probe_locked deleted -> the
 // result reaches commit_locked, which refuses it (it holds no notification, #9604) and faults the
-// watch with the backend reason.
+// watch with `registry probe result holds no notification`.
 TEST_CASE("Registry spark (real mechanism): a verification converted by a root change while it "
           "runs is re-armed, never committed with no key (#7877 item 33, D4)",
           "[spark][mechanism][windows][5719][7877]") {
@@ -34134,7 +34135,7 @@ TEST_CASE("Registry chain (real mechanism): a re-arm that arms no node disarms t
 //   leg 3: a root-sheltered Ancestor watch arms ZERO nodes with cause `root`: no worker stage
 //          runs at establishment or at a periodic verification.
 // Mutations pinned: M39, held_components off by one (legs 1 to 3: the node counts); M44,
-// periodic_wants_chain true for a complete Ancestor chain (leg 2: nodes armed per interval); M54,
+// periodic_wants_chain true for a complete chain (legs 1 and 2: nodes armed per interval); M54,
 // arm_chain reserving held - 1 before the zero guard (leg 3: the cause is `exhausted`, not `root`).
 TEST_CASE("Registry chain (real mechanism): held components decide how many nodes arm, and a "
           "periodic verification of a complete chain arms none (#7877 R3 A-5, W35, #9604)",
