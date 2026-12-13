@@ -477,6 +477,8 @@ struct PosixFsOptions {
     bool descriptor_stack{false}; // keep the directories of the current path open (the search leg)
     AroundLookup around;          // wraps a path acquisition, one enumeration, one leaf open
     ReadDirFn read_dir;           // test seam; empty = readdir(3)
+    // The byte budget of the names one paged pass keeps for the later pages of that directory (PageSet).
+    std::size_t page_set_bytes{kPageSetBytes};
 };
 
 /// The creation time of an open descriptor in whole seconds, where the OS reports one: macOS always does;
@@ -567,30 +569,51 @@ public:
         return out;
     }
 
-    /// One page of `dir` (FsOps::list_page): the `cap` entries that sort first above `floor`, by streaming the
-    /// whole directory through a PageSelector, so memory is bounded by `cap` and only the names that can still
-    /// enter the page are typed (a name that cannot is never stat'ed). Acquisition, the directory's identity
-    /// (device and inode of the OPENED directory, which is never 0) and the error rules are list()'s.
+    /// One page of `dir` (FsOps::list_page): the `cap` entries that sort first above `floor`. The directory is
+    /// acquired every time (hops, then the identity of the OPENED directory, which is never 0), and its names are
+    /// streamed through a PageSet that keeps the smallest ones above `floor` within options.page_set_bytes, so
+    /// memory is bounded by that budget and only the names that can still enter the set are typed (a name that
+    /// cannot is never stat'ed). The set is kept: the next page of the same directory, of the same identity, whose
+    /// floor the set covers and whose entries it still holds is served from it with no second pass (a pass
+    /// is one readdir stream of the whole directory). A set cut for want of room, or a floor below the set's, takes a
+    /// new pass, which replaces the set. A set is a snapshot of one pass: a name made after it is not in the later
+    /// pages it serves, and the types are the pass's. The error rules are list()'s.
     ///
-    /// `stop` (may be empty) is asked on the first name and then every kStopPollNames names of the enumeration, wanted
+    /// `stop` (may be empty) is asked on the first name and then every kStopPollNames names of a pass, wanted
     /// or not (a name that is not wanted costs no stat, so the poll is what bounds a long run of them). A true answer
-    /// abandons the page: the result is interrupted_page() (an error with the cause `interrupted`), nothing else. A non-empty directory of fewer names is asked
-    /// once; an empty one is never asked.
+    /// abandons the page: the result is interrupted_page() (an error with the cause `interrupted`), nothing else, and
+    /// no set is kept. A non-empty directory of fewer names is asked once; an empty one is never asked; a page
+    /// served from the set asks nothing.
     [[nodiscard]] ListResult list_page(const std::string& dir, const ListFloor& floor, std::size_t cap,
                                        const std::function<bool()>& stop) const {
-        PageSelector page(floor, cap);
         ListResult out;
+        const Acquired a = open_listing(dir, out);
+        if (out.error) {
+            pages_.reset();
+            return out;
+        }
+        if (pages_ && pages_->dir == dir && pages_->dev == out.dev && pages_->file_id == out.file_id &&
+            pages_->set.can_answer(floor, cap)) {
+            ListResult served = pages_->set.page(floor, cap);
+            out.entries = std::move(served.entries);
+            out.truncated = served.truncated;
+            return out;
+        }
+        pages_.reset(); // a pass replaces the set; one that fails or is stopped leaves none
+        PageSet set(floor, opts_.page_set_bytes);
         bool interrupted = false;
-        enumerate(dir, (std::numeric_limits<std::size_t>::max)(), out,
-                  [&page](std::string_view name) { return page.wants(name); },
-                  [&page](DirEntry&& de) { page.add(std::move(de)); }, &stop, &interrupted);
+        read_pass(a, dir, (std::numeric_limits<std::size_t>::max)(), out,
+                  [&set](std::string_view name) { return set.offer(name); },
+                  [&set](DirEntry&& de) { set.add(std::move(de)); }, &stop, &interrupted);
         if (interrupted)
             return interrupted_page();
         if (out.error)
             return out;
-        ListResult selected = page.finish();
-        out.entries = std::move(selected.entries);
-        out.truncated = selected.truncated;
+        set.seal();
+        ListResult served = set.page(floor, cap);
+        out.entries = std::move(served.entries);
+        out.truncated = served.truncated;
+        pages_.emplace(HeldPages{dir, out.dev, out.file_id, std::move(set)});
         return out;
     }
 
@@ -733,31 +756,35 @@ public:
     }
 
 private:
-    // The listing both list() and list_page() are: acquire `dir` hop by hop, read the identity of the opened
-    // directory (a listing without a device is not one), then type every entry `wanted` names and hand it to
-    // `take`. A failure leaves `out.error` set (and `out.cause` for an open that failed) and no entries.
-    // `stop` and `interrupted` come together (list() passes neither): see list_page.
-    template <class Wanted, class Take>
-    void enumerate(const std::string& dir, std::size_t cap, ListResult& out, Wanted&& wanted, Take&& take,
-                   const std::function<bool()>* stop = nullptr, bool* interrupted = nullptr) const {
-        const Acquired a = acquire(dir);
+    // The listing both list() and list_page() are, in two parts. open_listing acquires `dir` hop by hop and reads
+    // the identity of the opened directory (a listing without a device is not one) into `out`; a failure leaves
+    // `out.error` set (and `out.cause` for an open that failed). read_pass types every entry `wanted` names and
+    // hands it to `take`; a failure leaves `out.error` set and no entries. `stop` and `interrupted` come together
+    // (list() passes neither): see list_page.
+    [[nodiscard]] Acquired open_listing(const std::string& dir, ListResult& out) const {
+        Acquired a = acquire(dir);
         if (!a.opened()) {
             out.error = true;
             out.cause = posix_detail::list_cause_of(a.err);
-            return;
+            return a;
         }
-        if (a.held != nullptr)
-            ::rewinddir(a.held); // a cached stream was read before; this listing starts from the top
         struct stat st {};
         const std::uint64_t dev = ::fstat(a.fd(), &st) == 0 ? posix_detail::device_of(st) : 0;
         if (dev == 0) { // identity is part of the answer: a listing without a device is not one
             out.error = true;
-            return;
+            return a;
         }
         out.dev = dev;
         out.file_id = static_cast<std::uint64_t>(st.st_ino);
         out.owner = static_cast<std::uint64_t>(st.st_uid);
+        return a;
+    }
 
+    template <class Wanted, class Take>
+    void read_pass(const Acquired& a, const std::string& dir, std::size_t cap, ListResult& out, Wanted&& wanted,
+                   Take&& take, const std::function<bool()>* stop = nullptr, bool* interrupted = nullptr) const {
+        if (a.held != nullptr)
+            ::rewinddir(a.held); // a cached stream was read before; this listing starts from the top
         const int fd = a.fd();
         bool untyped = false;
         std::size_t names = 0;
@@ -785,6 +812,13 @@ private:
             out.error = true;
             out.entries.clear();
         }
+    }
+
+    template <class Wanted, class Take>
+    void enumerate(const std::string& dir, std::size_t cap, ListResult& out, Wanted&& wanted, Take&& take) const {
+        const Acquired a = open_listing(dir, out);
+        if (!out.error)
+            read_pass(a, dir, cap, out, std::forward<Wanted>(wanted), std::forward<Take>(take));
     }
 
     [[nodiscard]] static Acquired fail(int err) {
@@ -980,6 +1014,14 @@ private:
     PosixFsOptions opts_;
     mutable std::vector<Held> stack_;
     mutable shared::DirOpen spare_;
+    // The names of the last paged pass (list_page): the directory it read, that directory's identity and the set.
+    struct HeldPages {
+        std::string dir;
+        std::uint64_t dev;
+        std::uint64_t file_id;
+        PageSet set;
+    };
+    mutable std::optional<HeldPages> pages_;
 };
 
 /// Streams a /proc/<pid>/mountinfo-format table through `read_chunk` and returns the mount points of

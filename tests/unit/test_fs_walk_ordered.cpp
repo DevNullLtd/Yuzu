@@ -1924,6 +1924,17 @@ TEST_CASE("PageSet: fill and serve, the floor, an exhausted set, the byte budget
         set.seal();
         CHECK(set.size() == 2);
     }
+    SECTION("a budget below one entry still holds the smallest entry, so a pass makes progress") {
+        PageSet set({}, 1);
+        for (const char* n : {"c", "a", "b"})
+            if (set.offer(n))
+                set.add(F(n));
+        set.seal();
+        CHECK(set.cut());
+        CHECK(names(set.page({}, 9)) == Strs{"a"});
+        CHECK(set.page({}, 9).truncated);
+        CHECK_FALSE(set.can_answer({"a", false}, 9)); // nothing left above "a": the leg makes a new pass for "b"
+    }
     SECTION("a name that fits in the room a drop left is still refused when it sorts above a name left out") {
         // "b" is left out for want of room; a shorter "c" would fit the room, but accepting it would leave a hole
         // between the held names and "c": what is held is always a prefix of the directory above the floor.

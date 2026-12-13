@@ -305,7 +305,8 @@ static_assert(kPageSetBytes >= yuzu::shared::file_search::kMaxNameBytes + sizeof
 /// left is a SHORT page that still says more follows, so every pass makes progress).
 ///
 /// What is held is always a PREFIX of the entries above the floor: once the budget forces a name out, `limit_` is the
-/// smallest name left out and nothing above it is accepted, so no entry between two held names is ever missing.
+/// smallest name left out and nothing above it is accepted, so no entry between two held names is ever missing. The
+/// smallest entry is always held, whatever the budget, so every pass makes progress.
 class PageSet {
 public:
     PageSet(ListFloor floor, std::size_t byte_budget = kPageSetBytes)
@@ -317,7 +318,7 @@ public:
     [[nodiscard]] bool offer(std::string_view name) {
         if (!eligible(name))
             return false;
-        if (bytes_ + cost(name) <= budget_ || (!held_.empty() && name <= held_.front().name))
+        if (held_.empty() || bytes_ + cost(name) <= budget_ || name <= held_.front().name)
             return true;
         left_out(name); // it would not displace anything held
         return false;
@@ -329,7 +330,7 @@ public:
         bytes_ += cost(entry.name);
         held_.push_back(std::move(entry));
         std::push_heap(held_.begin(), held_.end(), walk_detail::sorts_before);
-        while (bytes_ > budget_ && !held_.empty()) { // the largest entries go first: what stays is a prefix
+        while (bytes_ > budget_ && held_.size() > 1) { // the largest entries go first: what stays is a prefix
             std::pop_heap(held_.begin(), held_.end(), walk_detail::sorts_before);
             bytes_ -= cost(held_.back().name);
             left_out(held_.back().name);

@@ -1626,6 +1626,9 @@ TEST_CASE("fs_walk_posix: list_page asks the stop hook on the first name and eve
     make_files(t.root / "small", 30);
     make_files(t.root / "big", 2 * kStopPollNames + 1); // names 0, 1024 and 2048 are asked
     const auto ops = make_fs_ops(std::vector<std::string>{});
+    // A page served from the set the leg kept makes no pass and so asks nothing: a call that needs a pass of the
+    // directory just read goes through a leg that has kept nothing.
+    const auto fresh = [] { return make_fs_ops(std::vector<std::string>{}); };
     const std::string small = (t.root / "small").string();
     const std::string big = (t.root / "big").string();
 
@@ -1646,7 +1649,7 @@ TEST_CASE("fs_walk_posix: list_page asks the stop hook on the first name and eve
     CHECK(ops.list_page(small, {}, 100, {}).entries.size() == 30); // an empty hook is never asked
     CHECK(ops.list_page(small, {}, 100, {}).cause == ListError::none); // so a page it reads is never interrupted
 
-    const ListResult cut = ops.list_page(small, {}, 100, [] { return true; });
+    const ListResult cut = fresh().list_page(small, {}, 100, [] { return true; });
     CHECK(cut.cause == ListError::interrupted);
     CHECK(cut.error); // a caller that reads no cause sees a failed listing, never an empty finished one
     CHECK_FALSE(cut.truncated);
@@ -1678,20 +1681,24 @@ TEST_CASE("fs_walk_posix: a page whose floor refuses a name builds no entry for 
         return e;
     };
     std::vector<std::string> log;
-    const PosixFs fs{std::vector<std::string>{}, [&log](const std::string& p) { log.push_back(p); }, opts};
+    // one leg per page: a page served from the set a leg kept looks nothing up, and these checks need the pass
+    const auto page = [&](const ListFloor& floor) {
+        const PosixFs fs{std::vector<std::string>{}, [&log](const std::string& p) { log.push_back(p); }, opts};
+        return fs.list_page(dir, floor, 100, {});
+    };
     const auto name_lookups = [&] { // the lookups of the page's own names (the directory's hops are logged too)
         return static_cast<std::size_t>(std::ranges::count_if(log, [&](const std::string& p) { return p.starts_with(dir + "/"); }));
     };
 
     // the control: with no floor every name is taken, and each is looked up once
-    const ListResult all = fs.list_page(dir, {}, 100, {});
+    const ListResult all = page({});
     REQUIRE_FALSE(all.error);
     CHECK(all.entries.size() == 30);
     CHECK(name_lookups() == 30);
 
     // a floor at the 20th name: the 20 names at or below it are refused and never looked up, the 10 above it are
     log.clear();
-    const ListResult above = fs.list_page(dir, {"n000019", false}, 100, {});
+    const ListResult above = page({"n000019", false});
     CHECK(names_of(above).front() == "n000020");
     CHECK(above.entries.size() == 10);
     CHECK(name_lookups() == 10);
@@ -1701,7 +1708,7 @@ TEST_CASE("fs_walk_posix: a page whose floor refuses a name builds no entry for 
 
     // a floor above every name refuses all of them: the directory is read and nothing is looked up
     log.clear();
-    CHECK(fs.list_page(dir, {"zzz", false}, 100, {}).entries.empty());
+    CHECK(page({"zzz", false}).entries.empty());
     CHECK(name_lookups() == 0);
 }
 
@@ -1728,11 +1735,178 @@ TEST_CASE("fs_walk_posix: a directory of exactly kStopPollNames names is asked o
     CHECK(ops.list_page(dir, {}, 10, never).entries.size() == 10);
     CHECK(asked == 1);
 
-    // Name 1,024 is the next one asked: one more file, one more ask.
+    // Name 1,024 is the next one asked: one more file, one more ask (a leg that has kept no set makes the pass).
     write_file(t.root / "d" / "zzz", "");
     asked = 0;
-    CHECK(ops.list_page(dir, {}, 10, never).entries.size() == 10);
+    CHECK(make_fs_ops(std::vector<std::string>{}).list_page(dir, {}, 10, never).entries.size() == 10);
     CHECK(asked == 2);
+}
+
+namespace {
+
+/// The entries of a directory that is not on disk, served through the read_dir seam, with a count of the passes made
+/// over them: a pass is a run of reads that starts at the first name, and the test rewinds `at` before every call
+/// (a call that is served from the set a leg kept never reads, so it counts nothing). The real directory the leg
+/// opens stays empty.
+struct SyntheticDir {
+    std::vector<std::string> names;
+    std::size_t at{0};
+    std::size_t passes{0};
+    struct dirent entry {};
+
+    explicit SyntheticDir(std::size_t n) {
+        for (std::size_t i = 1; i <= n; ++i) {
+            char name[16];
+            std::snprintf(name, sizeof name, "n%05zu", i);
+            names.emplace_back(name);
+        }
+    }
+
+    [[nodiscard]] ReadDirFn reader() {
+        return [this](DIR*) -> struct dirent* {
+            if (at >= names.size())
+                return nullptr;
+            if (at == 0)
+                ++passes;
+            std::memset(&entry, 0, sizeof entry);
+            std::strncpy(entry.d_name, names[at].c_str(), sizeof entry.d_name - 1);
+            entry.d_type = DT_REG;
+            entry.d_ino = static_cast<decltype(entry.d_ino)>(at + 1);
+            ++at;
+            return &entry;
+        };
+    }
+};
+
+/// Pages `dir` to its end with `cap` entries a page, the way the walker does, rewinding the synthetic stream before
+/// every call. Returns the names in the order the pages gave them, and counts the pages.
+[[nodiscard]] std::vector<std::string> page_all(const PosixFs& fs, SyntheticDir& syn, const std::string& dir,
+                                                std::size_t cap, std::size_t& pages) {
+    std::vector<std::string> joined;
+    ListFloor floor;
+    for (pages = 0;; ) {
+        REQUIRE(pages < 1000);
+        ++pages;
+        syn.at = 0;
+        const ListResult page = fs.list_page(dir, floor, cap, {});
+        REQUIRE_FALSE(page.error);
+        const auto names = names_of(page);
+        joined.insert(joined.end(), names.begin(), names.end());
+        if (!page.truncated)
+            return joined;
+        REQUIRE_FALSE(names.empty());
+        floor = {names.back(), false};
+    }
+}
+
+} // namespace
+
+TEST_CASE("fs_walk_posix: the pages of one directory are one pass over it, and a set too small for it takes one "
+          "more pass per refill",
+          "[fs_walk][fs_posix][pageset]") {
+    Tree t;
+    make_files(t.root / "d", 0);
+    const std::string dir = (t.root / "d").string();
+
+    // 50,001 synthetic names, 51 pages of 1,000: one pass in all (no disk holds the names).
+    {
+        SyntheticDir syn(50'001);
+        PosixFsOptions opts;
+        opts.read_dir = syn.reader();
+        const PosixFs fs{std::vector<std::string>{}, {}, opts};
+        std::size_t pages = 0;
+        const auto joined = page_all(fs, syn, dir, 1000, pages);
+        CHECK(pages == 51);
+        CHECK(joined == syn.names);
+        CHECK(syn.passes == 1);
+    }
+
+    // A set that holds 12 of 100 names and pages of 5: a pass yields two pages and ten names (the third page finds 2
+    // names left in the set, fewer than a page, and the leg reads again from its floor), so ten passes in all and no
+    // name lost or repeated.
+    {
+        SyntheticDir syn(100);
+        PosixFsOptions opts;
+        opts.read_dir = syn.reader();
+        opts.page_set_bytes = 12 * (syn.names.front().size() + sizeof(DirEntry));
+        const PosixFs fs{std::vector<std::string>{}, {}, opts};
+        std::size_t pages = 0;
+        const auto joined = page_all(fs, syn, dir, 5, pages);
+        CHECK(joined == syn.names);
+        CHECK(syn.passes == 10);
+        CHECK(pages == 20);
+    }
+
+    // A budget below one entry still holds the smallest: each page costs a pass, and every name still comes once.
+    {
+        SyntheticDir syn(7);
+        PosixFsOptions opts;
+        opts.read_dir = syn.reader();
+        opts.page_set_bytes = 1;
+        const PosixFs fs{std::vector<std::string>{}, {}, opts};
+        std::size_t pages = 0;
+        const auto joined = page_all(fs, syn, dir, 5, pages);
+        CHECK(joined == syn.names);
+        CHECK(syn.passes == pages);
+    }
+}
+
+TEST_CASE("fs_walk_posix: the kept set is dropped for another path, for a stopped pass and for a replaced directory",
+          "[fs_walk][fs_posix][pageset]") {
+    Tree t;
+    make_files(t.root / "a", 0);
+    make_files(t.root / "b", 0);
+    const std::string a = (t.root / "a").string();
+    const std::string b = (t.root / "b").string();
+    SyntheticDir syn(30);
+    PosixFsOptions opts;
+    opts.read_dir = syn.reader();
+    const PosixFs fs{std::vector<std::string>{}, {}, opts};
+    const auto page = [&](const std::string& dir, const ListFloor& floor, const std::function<bool()>& stop = {}) {
+        syn.at = 0;
+        return fs.list_page(dir, floor, 10, stop);
+    };
+
+    CHECK(page(a, {}).entries.size() == 10);
+    CHECK(syn.passes == 1);
+    CHECK(page(a, {"n00010", false}).entries.size() == 10); // served from the set
+    CHECK(syn.passes == 1);
+    CHECK(page(b, {}).entries.size() == 10); // another path
+    CHECK(syn.passes == 2);
+    CHECK(page(a, {"n00010", false}).entries.size() == 10); // b's pass replaced a's set
+    CHECK(syn.passes == 3);
+
+    // A pass the stop hook cuts keeps nothing: the page after it is a whole new pass, not the part that was read.
+    const ListResult cut = page(b, {"n00010", false}, [] { return true; }); // a's set is for another path: a pass
+    CHECK(cut.cause == ListError::interrupted);
+    CHECK(syn.passes == 4);
+    CHECK(page(b, {"n00010", false}).entries.size() == 10);
+    CHECK(syn.passes == 5);
+}
+
+TEST_CASE("fs_walk_posix: a directory replaced by another of the same path is read again, not served from the set",
+          "[fs_walk][fs_posix][pageset]") {
+    Tree t;
+    make_files(t.root / "d", 20);
+    const std::string dir = (t.root / "d").string();
+    const PosixFs fs{std::vector<std::string>{}};
+
+    const ListResult first = fs.list_page(dir, {}, 8, {});
+    REQUIRE_FALSE(first.error);
+    REQUIRE(first.truncated);
+    const auto last = names_of(first).back();
+    const ListResult served = fs.list_page(dir, {last, false}, 8, {}); // the same directory: the set answers
+    CHECK(names_of(served).front() == "n000008");
+    CHECK(served.file_id == first.file_id);
+
+    fs::rename(t.root / "d", t.root / "d.old");
+    make_files(t.root / "d", 20, "o"); // sorts above the floor the next page asks for
+    const ListResult replaced = fs.list_page(dir, {last, false}, 8, {});
+    REQUIRE_FALSE(replaced.error);
+    CHECK(replaced.file_id != first.file_id);
+    for (const auto& name : names_of(replaced)) // every name is the new directory's, none the old one's
+        CHECK(name.starts_with("o"));
+    CHECK_FALSE(replaced.entries.empty());
 }
 
 TEST_CASE("fs_walk_posix: the search leg pages nothing: its ops carry no list_page, the generic ops do",
