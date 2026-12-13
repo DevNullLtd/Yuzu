@@ -379,10 +379,15 @@ struct ReleaseRecord {
     ReleaseAnnotation annotation = ReleaseAnnotation::None;
 };
 
-/// The guard is the RAII owner of its reserved descriptor, and that descriptor is a raw int and not
-/// a `ScopedFd` on purpose: `dup3` re-targets this one number onto each library socket, and its
-/// close must follow the library's fd (J.5, `release(close_library)`), an order a generic owner
-/// cannot express.
+/// The guard is the RAII owner of its reserved descriptor (the destructor releases it; copy and
+/// move are deleted), and the descriptor is a raw int and not a `ScopedFd` for two reasons:
+///  1. The agent-side `ScopedFd` (agents/core/include/yuzu/agent/scoped_fd.hpp) is not reachable
+///     from the server tree: server code keeps file-local owners instead (see the comments at
+///     gateway_peer_pinset.cpp and legacy_sqlite_probe.hpp), and `common/include/` takes no I/O
+///     type.
+///  2. `dup3` re-targets this one number onto each library socket, and `release(close_library)`
+///     must close the LIBRARY's fd first and this dup second (J.5): an order a generic owner that
+///     closes on destruction cannot express.
 class CloseGuard {
 public:
     /// `record` must outlive the guard; it is reset here.
