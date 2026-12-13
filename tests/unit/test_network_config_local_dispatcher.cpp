@@ -17,9 +17,12 @@
  * ARP table and a container with no non-loopback interface are both
  * legitimate host states, not migration failures.
  *
- * POSIX-only (macOS + Linux) -- Windows already reads every leg through
- * native Win32 APIs untouched by this package, so there is nothing new to
- * verify there.
+ * The declaration case at the top loads the real library on every OS,
+ * Windows included: the session table (`proxy` and `mapped_drives` run in the
+ * signed-in user's session on Windows) is the one thing here that targets
+ * Windows, and it is read from the built `.dll`, never from the source.
+ * The live-read cases below it are POSIX-only (macOS + Linux): the Windows
+ * legs read the host's own network state and are covered by the real-host runs.
  *
  * `adapters` and `arp` are exercised because both run real native syscalls
  * on the build host on every leg this package touches (rtnetlink/getifaddrs
@@ -29,8 +32,6 @@
  * macOS) are an intentional permanent unsupported sentinel.
  */
 #include <catch2/catch_test_macros.hpp>
-
-#ifndef _WIN32
 
 #include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/plugin.h>
@@ -46,27 +47,12 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace fs = std::filesystem;
 
 namespace {
-
-// Captured plugin output is newline-separated `field|field|...` rows. These
-// two helpers let the tests assert on SHAPE rather than only on rc, which
-// do_adapters()/do_arp() return as 0 on every path including failure.
-std::vector<std::string> rows_with_prefix(const std::string& captured, const std::string& prefix) {
-    std::vector<std::string> out;
-    std::istringstream ss(captured);
-    std::string line;
-    while (std::getline(ss, line)) {
-        if (!line.empty() && line.back() == '\r')
-            line.pop_back();
-        if (line.rfind(prefix, 0) == 0)
-            out.push_back(line);
-    }
-    return out;
-}
 
 // The plugin is resolved by a path relative to the build root, so running the
 // test binary from another cwd finds nothing. That is a legitimate skip for a
@@ -82,16 +68,9 @@ void require_plugin_or_skip() {
          "(run from the build root, or via `meson test`, to exercise it)");
 }
 
-std::vector<std::string> split_fields(const std::string& row) {
-    std::vector<std::string> out;
-    std::string cur;
-    std::istringstream ss(row);
-    while (std::getline(ss, cur, '|'))
-        out.push_back(cur);
-    return out;
-}
-
-#if defined(__APPLE__)
+#if defined(_WIN32)
+constexpr const char* kPluginExt = ".dll";
+#elif defined(__APPLE__)
 constexpr const char* kPluginExt = ".dylib";
 #else
 constexpr const char* kPluginExt = ".so";
@@ -114,6 +93,8 @@ fs::path find_network_config_plugin() {
     candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "network_config" / lib_name);
     candidates.emplace_back(fs::path{"build-macos"} / "agents" / "plugins" / "network_config" /
                             lib_name);
+    candidates.emplace_back(fs::path{"build-windows"} / "agents" / "plugins" / "network_config" /
+                            lib_name);
     candidates.emplace_back(fs::path{"build-linux"} / "agents" / "plugins" / "network_config" /
                             lib_name);
 
@@ -129,6 +110,121 @@ struct LoadedPlugin {
     yuzu::agent::PluginHandle handle;
     const YuzuPluginDescriptor* descriptor;
 };
+
+std::optional<LoadedPlugin> load_network_config_plugin() {
+    auto plugin_path = find_network_config_plugin();
+    if (plugin_path.empty())
+        return std::nullopt;
+    auto handle = yuzu::agent::PluginHandle::load(plugin_path);
+    if (!handle.has_value())
+        return std::nullopt;
+    const auto* descriptor = handle->descriptor();
+    if (!descriptor)
+        return std::nullopt;
+    return LoadedPlugin{std::move(*handle), descriptor};
+}
+
+
+const YuzuOsLeg* leg_of(const YuzuPluginDescriptor& d, std::string_view action, std::string_view os) {
+    for (std::size_t i = 0; i < d.action_descriptor_count; ++i) {
+        const auto& a = d.action_descriptors[i];
+        if (a.action != nullptr && action == a.action)
+            return os == "linux" ? &a.linux_leg : os == "macos" ? &a.macos_leg : &a.windows_leg;
+    }
+    return nullptr;
+}
+
+} // namespace
+
+// Outside the POSIX guard below, with the `.dll` lookup above, so it runs on the Windows leg too.
+// A library missing under `meson test` fails through require_plugin_or_skip, it never passes.
+TEST_CASE("network_config plugin: proxy and mapped_drives are Windows session actions, with a "
+          "descriptor for all three OS legs",
+          "[network_config][descriptors][session]") {
+    auto plugin = load_network_config_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto& d = *plugin->descriptor;
+
+    REQUIRE(d.abi_version >= 5);
+    REQUIRE(d.session_actions != nullptr);
+    REQUIRE(d.session_action_count == 2);
+    std::set<std::string> session_names;
+    for (std::size_t i = 0; i < d.session_action_count; ++i) {
+        const auto& s = d.session_actions[i];
+        REQUIRE(s.action != nullptr);
+        INFO("session action: " << s.action);
+        session_names.insert(s.action);
+        CHECK(s.os_mask == YUZU_SESSION_OS_WINDOWS);
+        CHECK(s.deadline_seconds == 30);
+        CHECK(s.deferred_collector == nullptr);
+    }
+    CHECK(session_names == std::set<std::string>{"proxy", "mapped_drives"});
+
+    std::set<std::string> actions;
+    for (const char* const* a = d.actions; a != nullptr && *a != nullptr; ++a)
+        actions.insert(*a);
+    CHECK(actions.count("mapped_drives") == 1);
+    CHECK(actions.count("proxy") == 1);
+
+    const YuzuOsLeg* proxy_win = leg_of(d, "proxy", "windows");
+    REQUIRE(proxy_win != nullptr);
+    CHECK(proxy_win->support == YUZU_SUPPORT_SUPPORTED);
+    CHECK(proxy_win->rung == 1);
+    CHECK(std::string_view{proxy_win->mechanism} == "user_session_bridge+winhttp_ie_proxy_config");
+    REQUIRE(proxy_win->fallback != nullptr);
+    CHECK(std::string_view{proxy_win->fallback}.find("not_reachable") != std::string_view::npos);
+
+    const YuzuOsLeg* drives_win = leg_of(d, "mapped_drives", "windows");
+    REQUIRE(drives_win != nullptr);
+    CHECK(drives_win->support == YUZU_SUPPORT_SUPPORTED);
+    CHECK(drives_win->rung == 1);
+    CHECK(std::string_view{drives_win->mechanism} == "user_session_bridge+wnet_enum");
+    REQUIRE(drives_win->fallback != nullptr);
+    CHECK(std::string_view{drives_win->fallback}.find("not_reachable") != std::string_view::npos);
+
+    for (const char* os : {"linux", "macos"}) {
+        INFO("os: " << os);
+        const YuzuOsLeg* leg = leg_of(d, "mapped_drives", os);
+        REQUIRE(leg != nullptr);
+        CHECK(leg->support == YUZU_SUPPORT_UNSUPPORTED);
+        // proxy is declared on these OSes too (untouched: it is not UNDECLARED).
+        const YuzuOsLeg* proxy = leg_of(d, "proxy", os);
+        REQUIRE(proxy != nullptr);
+        CHECK(proxy->support != YUZU_SUPPORT_UNDECLARED);
+    }
+}
+
+#ifndef _WIN32
+
+namespace {
+
+// Captured plugin output is newline-separated `field|field|...` rows. These
+// two helpers let the tests assert on SHAPE rather than only on rc, which
+// do_adapters()/do_arp() return as 0 on every path including failure.
+std::vector<std::string> rows_with_prefix(const std::string& captured, const std::string& prefix) {
+    std::vector<std::string> out;
+    std::istringstream ss(captured);
+    std::string line;
+    while (std::getline(ss, line)) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (line.rfind(prefix, 0) == 0)
+            out.push_back(line);
+    }
+    return out;
+}
+
+std::vector<std::string> split_fields(const std::string& row) {
+    std::vector<std::string> out;
+    std::string cur;
+    std::istringstream ss(row);
+    while (std::getline(ss, cur, '|'))
+        out.push_back(cur);
+    return out;
+}
 
 #if defined(__linux__)
 // do_adapters() unconditionally filters `lo` on Linux (network_config_plugin.cpp),
@@ -163,20 +259,25 @@ bool linux_has_non_loopback_interface() {
 }
 #endif
 
-std::optional<LoadedPlugin> load_network_config_plugin() {
-    auto plugin_path = find_network_config_plugin();
-    if (plugin_path.empty())
-        return std::nullopt;
-    auto handle = yuzu::agent::PluginHandle::load(plugin_path);
-    if (!handle.has_value())
-        return std::nullopt;
-    const auto* descriptor = handle->descriptor();
-    if (!descriptor)
-        return std::nullopt;
-    return LoadedPlugin{std::move(*handle), descriptor};
-}
-
 } // namespace
+
+TEST_CASE("network_config plugin: mapped_drives answers the unsupported row on this OS",
+          "[network_config][posix_actions]") {
+    auto plugin = load_network_config_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    yuzu::agent::LocalDispatcher dispatcher;
+    auto result = dispatcher.run(plugin->descriptor, "mapped_drives");
+    CHECK(result.rc == 0);
+    const auto rows = rows_with_prefix(result.captured, "drive|");
+    REQUIRE(rows.size() == 1);
+    const auto f = split_fields(rows[0]);
+    REQUIRE(f.size() == 3);
+    CHECK(f[1] == "unsupported");
+    CHECK_FALSE(f[2].empty());
+}
 
 TEST_CASE("network_config plugin: adapters lists at least one real interface via the native leg",
          "[network_config][posix_actions]") {
