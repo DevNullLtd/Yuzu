@@ -334,6 +334,40 @@ TEST_CASE("AuthManager+SessionStore: SessionTouch verdicts are identical in both
     }
 }
 
+TEST_CASE("AuthManager+SessionStore: a failed idle re-read is unreadable, not a revocation (#7815)",
+          "[auth][session_store][pg][touch][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, authsess_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    SessionStore store{pool};
+    REQUIRE(store.is_open());
+    auto mgr = make_mgr(store);
+    mgr->set_session_inactivity(std::chrono::seconds(4));
+    const auto token = mgr->create_local_session_for_test("alice", Role::user, false);
+
+    // A healthy validation confirms the generation view and caches the row, so the next call
+    // is a cache hit (not the cold-miss read, which already reports `unreadable`).
+    REQUIRE(mgr->validate_session(token, yuzu::server::auth::SessionTouch::kNone).has_value());
+    mgr->idle_session_for_test(token, std::chrono::milliseconds(5000)); // the cached anchor is old
+
+    // Break the row read only: the generation read still answers, so the view stays fresh.
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto r = yuzu::server::pg::exec_params(
+            lease.get(),
+            "ALTER TABLE session_store.sessions RENAME COLUMN display_name TO display_name_gone",
+            std::vector<std::string>{});
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    }
+    REQUIRE(store.read_generation().has_value());
+    REQUIRE_FALSE(store.find(AuthManager::sha256_hex(token)).has_value());
+
+    bool unreadable = false;
+    CHECK_FALSE(mgr->validate_session(token, yuzu::server::auth::SessionTouch::kNone, &unreadable)
+                    .has_value()); // still refused: no false keep-alive
+    CHECK(unreadable);             // but not read as a definitive "no"
+}
+
 TEST_CASE("AuthManager+SessionStore: a session survives on a fresh replica",
           "[auth][session_store][pg]") {
     YUZU_REQUIRE_PG_DB_TPL(db, authsess_tpl);

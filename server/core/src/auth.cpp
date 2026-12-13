@@ -2287,8 +2287,16 @@ std::optional<Session> AuthManager::validate_session_durable(const std::string& 
         // it). Re-check the authoritative row before evicting, so an
         // active-elsewhere session is not falsely idled out. On a degraded
         // re-check keep the cache-derived verdict (fail-safe: a spurious 401 →
-        // re-auth, never a false keep-alive).
-        if (auto found = session_store_->find(key); found && found->has_value()) {
+        // re-auth, never a false keep-alive) and report it as `unreadable`: the
+        // row was not read, so this is not evidence the session ended (#7815: a
+        // stream recheck must ride its grace, not close as revoked).
+        auto found = session_store_->find(key);
+        if (!found) {
+            spdlog::warn("validate_session: idle re-read degraded ({})", found.error().message);
+            note_session_store_degrade("validate");
+            if (unreadable)
+                *unreadable = true;
+        } else if (found->has_value()) {
             session_copy = session_from_row(found->value().row, found->value().db_now_ms);
             from_store = true;
             if (expired_now(*session_copy))
