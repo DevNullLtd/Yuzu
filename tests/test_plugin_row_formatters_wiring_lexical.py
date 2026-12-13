@@ -21,6 +21,9 @@ The unit tests drive the pure formatters directly, so a plugin leg reverted to a
     which passes the path through row_field, and the walk emits only through it; the plugin calls
     that walk once and writes each row it is handed unchanged (#6478).
 
+  * vuln_scan_plugin.cpp: one yuzu::vuln::finding_row and one yuzu::vuln::inventory_row site (the
+    registry-sourced name, version and finding text), and no escape_pipes helper or raw `"{}|{}"` row.
+
 A tripwire, not proof: it counts spellings in comment-stripped source. Self-checks run in
 memory against deliberately broken copies.
 """
@@ -93,6 +96,12 @@ def check(files: dict) -> list:
     passthrough = r"sd::walk_search_dir\([^;]*\[&\]\(const std::string& row\)\s*\{\s*ctx\.write_output\(row\);\s*\}\);"
     if fsx.count("sd::walk_search_dir(") != 1 or not re.search(passthrough, fsx):
         errs.append("filesystem_plugin.cpp: expected one sd::walk_search_dir call that writes each row unchanged")
+    vs = files["vuln_scan"]
+    for name in ("finding_row(", "inventory_row("):
+        if vs.count("yuzu::vuln::" + name) != 1:
+            errs.append(f"vuln_scan_plugin.cpp: expected 1 x yuzu::vuln::{name}, got {vs.count('yuzu::vuln::' + name)}")
+    if "escape_pipes" in vs or re.search(r'(?:std|fmt)::format\(\s*"\{\}\|\{\}', vs):
+        errs.append("vuln_scan_plugin.cpp: raw or escape_pipes-only row format")
     return errs
 
 
@@ -107,6 +116,7 @@ def load() -> dict:
         "wmi": strip_comments((p / "wmi/src/wmi_plugin.cpp").read_text(encoding="utf-8")),
         "filesystem": strip_comments((p / "filesystem/src/filesystem_plugin.cpp").read_text(encoding="utf-8")),
         "filesystem_search_dir": strip_comments((p / "filesystem/src/filesystem_search_dir.hpp").read_text(encoding="utf-8")),
+        "vuln_scan": strip_comments((p / "vuln_scan/src/vuln_scan_plugin.cpp").read_text(encoding="utf-8")),
     }
 
 
@@ -147,6 +157,12 @@ def main() -> int:
     bad = dict(files)
     bad["filesystem"] = files["filesystem"].replace("sd::walk_search_dir(", "walk_by_hand(", 1)
     assert check(bad), "self-check: search_dir bypassing the walk not caught"
+    bad = dict(files)
+    bad["vuln_scan"] = files["vuln_scan"].replace("yuzu::vuln::finding_row(", "std::format(\"{}|{}\", ", 1)
+    assert check(bad), "self-check: reverted vuln_scan finding site not caught"
+    bad = dict(files)
+    bad["vuln_scan"] = files["vuln_scan"].replace("yuzu::vuln::inventory_row(", "escape_pipes(", 1)
+    assert check(bad), "self-check: reverted vuln_scan inventory site not caught"
     # dead code and the fmt:: spelling: a call site in `#if 0` does not count, and a raw
     # fmt::format("proxy_address|...") is as bad as the std:: one
     dead = strip_comments("#if 0\nyuzu::network_config::format_proxy_address_row(x);\n#endif\nint y;")
