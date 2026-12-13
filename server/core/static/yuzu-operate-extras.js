@@ -949,18 +949,26 @@
     }
 
     /* An inventory query leaves devices over the per-device limit unjudged and names them
-       (excluded_agents, at most 100; excluded_agent_count is exact). The set is then partial.
-       Ids are agent-supplied, so they reach the page as text only. */
-    function excludedNote(d) {
-      var n = d ? Number(d.excluded_agent_count) : 0;
-      if (!(n > 0)) return;
-      var ids = Array.isArray(d.excluded_agents) ? d.excluded_agents : [];
-      var names = ids.length ? ': ' + ids.join(', ') : '';
-      if (ids.length && n > ids.length) names += ' and ' + (n - ids.length) + ' more';
-      out.appendChild(el('div', 'ox-note warn',
-        n + (n === 1 ? ' device was' : ' devices were') +
-        ' left out as over the per-device inventory limit and not judged' + names +
-        '. The set is marked partial.'));
+       (excluded_agents, at most 100; excluded_agent_count is exact). Whether the new set is
+       partial is the response's own answer (`partial`): with a parent scope a device outside it
+       does not count, and a parent's counts are inherited. The list and detail pages show no
+       marker, so it is said here. Ids are agent-supplied, so they reach the page as text only. */
+    function outcomeNote(d) {
+      if (!d) return;
+      var said = [];
+      var n = Number(d.excluded_agent_count);
+      if (n > 0) {
+        var ids = Array.isArray(d.excluded_agents) ? d.excluded_agents : [];
+        var names = ids.length ? ': ' + ids.join(', ') : '';
+        if (ids.length && n > ids.length) names += ' and ' + (n - ids.length) + ' more';
+        said.push(n + (n === 1 ? ' device was' : ' devices were') +
+          ' left out as over the per-device inventory limit and not judged' + names + '.');
+      }
+      if (d.partial === true) {
+        said.push('The set is marked partial: devices may be missing from it, and a scope that ' +
+          'uses NOT, LEN or STARTSWITH on it will not run.');
+      }
+      if (said.length) out.appendChild(el('div', 'ox-note warn', said.join(' ')));
     }
 
     /* Run one producer call: dialogs finished, show the outcome, reload the list. */
@@ -975,7 +983,7 @@
           say('ok', what + ' ' + (r.status === 202 ? 'started' : 'created') +
               (d && d.name ? ': ' + d.name : '') + '.' +
               (r.status === 202 ? ' It stays Pending until devices respond.' : ''));
-          excludedNote(d);
+          outcomeNote(d);
           refresh();
         } else {
           say('bad', failText(r));

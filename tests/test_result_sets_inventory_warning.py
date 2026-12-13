@@ -4,8 +4,9 @@
 The real file is loaded under node against a minimal fake DOM and a fake YuzuDialog. The
 "From inventory" button is clicked, the dialog answers, and the request answers with a create
 response. Asserted: when the response names devices left out of the read
-(excluded_agent_count > 0) the page shows a warning with the count and the ids, as text only,
-and shows none when the count is 0 or absent.
+(excluded_agent_count > 0) the page shows a warning with the count and the ids, as text only;
+it says the set is partial, and what that blocks, only when the response says `partial`; and it
+shows nothing extra when neither holds.
 
 Skips (77) when `node` is not on PATH. Stdlib only.
 """
@@ -52,24 +53,31 @@ const run = async created => {
 };
 
 (async () => {
-  let notes = await run({ excluded_agents: [], excluded_agent_count: 0 });
+  let notes = await run({ excluded_agents: [], excluded_agent_count: 0, partial: false });
   ok(posted[0] === '/api/v1/result-sets/from-inventory-query', 'precondition: the inventory route was called');
   ok(notes.length === 1 && notes[0].cls === 'ox-note ok', 'count 0: only the success note, got ' + JSON.stringify(notes));
   notes = await run({});
   ok(notes.length === 1, 'fields absent: only the success note, got ' + JSON.stringify(notes));
-  notes = await run({ excluded_agents: ['<img src=x>', 'agent-b'], excluded_agent_count: 2 });
+  notes = await run({ excluded_agents: ['<img src=x>', 'agent-b'], excluded_agent_count: 2, partial: true });
   ok(notes.length === 2 && notes[0].cls === 'ox-note ok' && notes[1].cls === 'ox-note warn',
      'two left out: success then warning, got ' + JSON.stringify(notes));
   if (notes[1]) {
     ok(notes[1].text.startsWith('2 devices were left out'), 'count is stated: ' + notes[1].text);
     ok(notes[1].text.includes(': <img src=x>, agent-b.'), 'ids are listed as text: ' + notes[1].text);
-    ok(notes[1].text.includes('partial'), 'says the set is partial: ' + notes[1].text);
+    ok(notes[1].text.includes('marked partial'), 'says the set is partial: ' + notes[1].text);
+    ok(notes[1].text.includes('NOT, LEN or STARTSWITH on it will not run'), 'says what partial means: ' + notes[1].text);
   }
-  notes = await run({ excluded_agents: ['agent-a'], excluded_agent_count: 103 });
+  // Left out, but outside the parent scope: the response says the set is not partial.
+  notes = await run({ excluded_agents: ['agent-a'], excluded_agent_count: 1, partial: false });
+  ok(notes[1] && notes[1].text.startsWith('1 device was left out'), 'singular: ' + JSON.stringify(notes));
+  ok(notes[1] && !notes[1].text.includes('partial'), 'not partial: must not say so: ' + JSON.stringify(notes));
+  // Partial from the parent alone, with nothing left out of this read.
+  notes = await run({ excluded_agents: [], excluded_agent_count: 0, partial: true });
+  ok(notes.length === 2 && notes[1].text.startsWith('The set is marked partial'),
+     'inherited partial is still said: ' + JSON.stringify(notes));
+  notes = await run({ excluded_agents: ['agent-a'], excluded_agent_count: 103, partial: true });
   ok(notes.length === 2 && notes[1].text.includes(': agent-a and 102 more.'),
      'a cut list says how many more: ' + JSON.stringify(notes));
-  notes = await run({ excluded_agents: ['agent-a'], excluded_agent_count: 1 });
-  ok(notes[1] && notes[1].text.startsWith('1 device was left out'), 'singular: ' + JSON.stringify(notes));
   for (const f of fails) console.error('FAIL ' + f);
   process.exit(fails.length ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(1); });
