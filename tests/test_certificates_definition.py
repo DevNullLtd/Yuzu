@@ -587,6 +587,26 @@ class CertificatesScanDefinition(unittest.TestCase):
             with self.subTest(parameter=name):
                 self.assertNotRegex(name, re.compile(r"(^|_)(path|file|dir|host|url|uri|address|destination)(_|$)", re.I))
 
+    def test_the_approval_card_names_the_roots_the_formats_and_the_password_trial(self):
+        # 9572: an approver agrees to what the action does, so the one line the card shows says where it reads,
+        # what it reads and that a keystore password is tried.
+        card = _words(_scan_definition()["spec"]["readablePayload"])
+        for phrase in ("machine and per-user roots", "pem, der, pkcs#7, pkcs#12, jks, jceks", "ssh and openpgp",
+                       "keystore passwords tried", "${keystore_secret_ref}", "the java default",
+                       "${source_kinds}", "${where}"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, card)
+
+    def test_the_reference_description_says_why_a_secret_is_not_delivered_and_what_the_server_checks(self):
+        # 9745: secret_not_delivered gives no cause by itself, and the server checks only that the value is a
+        # well-formed key: a password is never to be typed into the field.
+        text = _words(_scan_definition()["spec"]["parameters"]["properties"][SECRET_PARAM]["description"])
+        for phrase in ("secret_not_delivered", "three usual causes", "is mistyped", "no secret is configured",
+                       "not directly connected", "before anything is stored", "recorded as the reference",
+                       "never type a password here"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+
     def test_the_source_kind_is_the_one_the_agent_has_and_the_others_are_refused(self):
         kinds = _constant_list(SCAN.parent / "certificates_discover.hpp", "kScanSourceKinds")
         self.assertEqual(kinds, ["file"])
@@ -957,6 +977,23 @@ def seeds_result_set_from_certificates(doc: dict) -> bool:
     if not any(RESULT_SET_KEY.search(key) for _, key in _walk_keys(doc)):
         return False
     return any(s == "certificates" or s.startswith("security.certificates.") for s in _walk_strings(doc))
+
+
+class CertificatesChartNeedsForensicsRead(unittest.TestCase):
+    """9410: the issuer chart reads stored certificates results, which are served only with a global
+    Forensics:Read. The list definition owns the chart and the demo pack ships it, so both say so."""
+
+    def test_the_list_definition_and_the_demo_pack_state_the_requirement(self):
+        listing = _definitions()[0]
+        self.assertEqual(listing["metadata"]["id"], "security.certificates.list")
+        self.assertIn("pie", listing["spec"]["visualization"]["type"], "the list definition carries the chart")
+        pack = next(d for d in yaml.safe_load_all(_text(CONTENT / "packs" / "visualization-demo-pack.yaml")) if d)
+        for label, text in (("list definition", listing["metadata"]["description"]),
+                            ("demo pack", pack["metadata"]["description"])):
+            with self.subTest(source=label):
+                words = _words(text)
+                self.assertIn("global forensics:read", words)
+                self.assertIn("sees that chart empty", words)
 
 
 class CertificatesNeverSeedsAResultSet(unittest.TestCase):

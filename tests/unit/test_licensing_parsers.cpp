@@ -659,3 +659,19 @@ TEST_CASE("render_probe_status_line of a refused per_user_hives surface",
     CHECK(render_probe_status_line({"per_user_hives", false, 2, "hive_file_refused"}) ==
           "probe_status|per_user_hives|error|hive_file_refused");
 }
+
+TEST_CASE("is_valid_dpkg_package_name accepts what dpkg accepts",
+          "[licensing][dpkg_name]") {
+    for (const char* n : {"bash", "libstdc++6", "g++-13", "python3.12", "a", "0ad", "Foo",
+                          "foo_bar"})
+        CHECK(is_valid_dpkg_package_name(n));
+}
+
+TEST_CASE("is_valid_dpkg_package_name rejects path-shaped and malformed names",
+          "[licensing][dpkg_name]") {
+    for (const char* n : {"", ".", "..", "../x", "a/b", "a\\b", "/etc", ".x", "-x", "+x",
+                          "a b", "a\tb", "a\nb"})
+        CHECK_FALSE(is_valid_dpkg_package_name(n));
+    CHECK_FALSE(is_valid_dpkg_package_name(std::string_view("a\0b", 3)));
+    CHECK_FALSE(is_valid_dpkg_package_name(std::string_view("\0", 1)));
+}

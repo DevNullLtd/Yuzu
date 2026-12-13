@@ -1,4 +1,4 @@
-captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith) · leg-hash c95c61957b6f
+captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith) · leg-hash d43b5c76faa2
 == action=list_upgradable
 upgradable|none|System is up to date|-
 [result_status] UNDECLARED / UNKNOWN / 
