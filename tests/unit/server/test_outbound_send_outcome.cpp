@@ -444,6 +444,27 @@ TEST_CASE("outcome: A-S4 a send that returned true with no status is not definit
     expect(refused, "ambiguous", R::ReconnectRefused);
 }
 
+TEST_CASE("outcome: A-S4 rev 2 a send that returned true with status below 100 is not definite",
+          "[outbound_send_outcome]") {
+    // httplib's Response::status defaults to -1 ("no status line read"); a transport that copied
+    // it would hand classify -1. Any value below 100 is "no status", exactly as 0 is.
+    for (const int status : {-1, 99}) {
+        INFO("status=" << status);
+        expect(done(status), "ambiguous", R::ErrorNotAllowListed);
+        SendFacts late = done(status);
+        late.deadline_fired = true;
+        expect(late, "ambiguous", R::DeadlineExceeded);
+        SendFacts refused = done(status);
+        refused.reconnect_refused = true;
+        expect(refused, "ambiguous", R::ReconnectRefused);
+    }
+    // Step 1 reads `status == 0` only: -1 is not "nothing was read" there, so no NotSent.
+    SendFacts failed;
+    failed.error = httplib::Error::Connection;
+    failed.status = -1;
+    CHECK(classify(failed) != R::PreWriteError);
+}
+
 TEST_CASE("outcome: A-S4 a 2xx that returned true with a body flag set is effect_assumed",
           "[outbound_send_outcome]") {
     // The body flags say the body was not delivered whole; send() returning true does not undo
@@ -518,10 +539,11 @@ namespace {
 
 constexpr int kFactBits = 15;
 
-/// Facts that agree with a "complete response" (spec A-S4): a status was read and no body flag
-/// says the body was not delivered whole.
+/// Facts that agree with a "complete response" (spec A-S4 rev 2): a status was read (httplib's
+/// "none" is -1, the transport's is 0, so anything below 100 is none) and no body flag says the
+/// body was not delivered whole.
 bool consistent_facts(const SendFacts& f) {
-    return f.status != 0 && !f.body_over_cap && !f.body_truncated && !f.body_read_failed;
+    return f.status >= 100 && !f.body_over_cap && !f.body_truncated && !f.body_read_failed;
 }
 
 SendFacts facts_from(unsigned bits, E error, int status) {
@@ -558,7 +580,7 @@ std::string describe(unsigned bits, E error, int status, R got) {
 
 TEST_CASE("outcome: exhaustive walk keeps the C5, C6 and K safety properties",
           "[outbound_send_outcome]") {
-    constexpr std::array kStatuses{0, 199, 200, 299, 301, 413, 503};
+    constexpr std::array kStatuses{-1, 0, 99, 199, 200, 299, 301, 413, 503};
     std::size_t combos = 0;
     std::size_t violations = 0;
     std::string first;
