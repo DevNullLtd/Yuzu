@@ -796,7 +796,7 @@ listed; the gate, flag != revoke, append-only history with no prune, and reviewe
   privilege and every completed build is attributable), and the Access and Settings pages share the budget with the export.
 - **Row semantics.** `effective_permission_count` is per row (the distinct allow permissions of that row's
   roles). A group row's permissions apply to that group's devices and its descendant groups' devices (update 2026-12-13,
-  #7858: not for a built-in role other than `Operator` or `Viewer`, which confers nothing on a group); the
+  #7858: not for a built-in role other than `Operator` or `Viewer`, which confers nothing on a group and is not counted); the
   export is assignment evidence, not a historical device-reach record, because it freezes neither the hierarchy
   nor the membership. A group's id is not a permanent group incarnation (an id can be reused after delete and
   create), so a frozen group grant is identified by its id AND the name frozen in `grant_snapshot` at open AND
@@ -809,7 +809,8 @@ listed; the gate, flag != revoke, append-only history with no prune, and reviewe
 
 - **A role with no permission entry.** `management_group_roles.role_name` has no foreign key, so a group role
   row can name a role that was deleted. The model's permission memo has no entry for it, so a row whose only
-  roles are such roles freezes `effective_permission_count` 0.
+  roles are such roles freezes `effective_permission_count` 0. A group row whose only roles are refused
+  built-in roles (#7858) freezes 0 as well.
 - **A group name is operator-chosen text.** A group named like the orphan rendering ("name unavailable (X)")
   reads the same as an orphan in the Scope column. The group id is in the cell's tooltip and in the CSV
   `scope_group_id` column.

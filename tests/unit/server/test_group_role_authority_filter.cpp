@@ -8,7 +8,7 @@
  * D8 is the other half: a deny on a refused role still applies through such a row.
  *
  * D1b to D4 use `ITServiceOwner` at group scope, which `ManagementGroupStore::assign_role` refuses
- * and which an earlier build (or a direct SQL write) can leave behind. It is stood up through
+ * and which a direct SQL write can leave behind. It is stood up through
  * `plant_group_role_row_confirmed` only, which proves the row is stored and listed first, so a case
  * cannot pass because the row was never there. The role holds every pair asserted below, so the
  * "before" answer of each case is admitted; the control in each case (an accepted role on the same

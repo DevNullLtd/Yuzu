@@ -4513,7 +4513,7 @@ static const ToolDef kTools[] = {
      "the Reviewer role, NOT AuditLog:Read), not a management-group-confined read — a scoped "
      "slice would be useless as fleet-wide CC6.2 evidence; a group-scoped grant is listed "
      "with its group, not filtered by it (a group row of a built-in role other than Operator "
-     "or Viewer is counted but confers nothing). For fleet-wide grants only use "
+     "or Viewer is listed but confers nothing and is not counted). For fleet-wide grants only use "
      "list_rbac_role_assignments. An empty rows array means the grant tables hold no grants; "
      "a failed read is an internal error with a retry hint, never a partial list. The "
      "same retryable error (about 5 seconds) is returned when three access-review builds are "

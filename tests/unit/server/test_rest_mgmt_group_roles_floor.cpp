@@ -755,8 +755,8 @@ TEST_CASE("DELETE /management-groups/{id}/roles: a service-scoped token is denie
 }
 
 // ---------------------------------------------------------------------------
-// A leftover group-scoped ITServiceOwner row (the store refuses to author one; an earlier build
-// or direct SQL leaves it behind) confers no authority at any role route or at the
+// A leftover group-scoped ITServiceOwner row (the store refuses to author one; only a direct database
+// write leaves it behind) confers no authority at any role route or at the
 // service-token mint. Authority is the fleet-wide permission alone: GET roles needs
 // ManagementGroup:Read and UserManagement:Read, POST and DELETE roles and the mint need
 // ManagementGroup:Write. Every case plants the row through the SQL seam and confirms the
