@@ -99,6 +99,10 @@ covers the wait for the slot and the call together.
   page bound is `Completed` with `truncated` or `no_progress` set, and it is partial: reporting
   actions write the rows and mark them `CONSTRAINED` + `PARTIAL`, and Echo skips the tick and keeps
   its baseline.
+- A multi-chunk content read (`yuzu::shared::fs_read::read_bounded`) that ends at its byte budget, its
+  deadline or its stop hook before end of file answers `partial`, keeping its bytes and its resume offset;
+  only a read that reached end of file answers `ok`. A consumer that needs the whole file takes `ok`, never
+  the absence of a failure.
 - `local_admins` and `group_members` write no member rows when a NetAPI call failed.
 - `shares.list` pages inside the plugin (`read_share_page` answers one page and carries neither
   flag). Its paging rule predates this decision and is unchanged: the row cap keeps the rows; a
