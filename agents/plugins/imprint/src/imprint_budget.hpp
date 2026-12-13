@@ -89,7 +89,7 @@ enum class IndexingState {
     disabled_budget_too_small, ///< the budget is under kMinBudgetBytes
     measurement_failed,        ///< the store's size could not be read; nothing is admitted
     budget_reduction_pending,  ///< the file is larger than the budget allows; trimming
-    capped,                    ///< used pages are at the admission target
+    capped,                    ///< used pages are at the admission target, or file plus log exceed the budget
     paused_low_disk,           ///< free disk is under the floor, or could not be read
     active,
 };
@@ -132,6 +132,9 @@ struct BudgetInputs {
 
 /// The one decision both admission and the answer to `imprint.configure` read. Only `active`
 /// admits; the free-disk floor pauses admission and nothing else (eviction and trim never ask it).
+/// The budget covers the database and its log (ADR-3019 D8 item 2), so a store whose file and log
+/// together exceed it never reads `active`: a log inside its allowance cannot cause that, a log that
+/// has outgrown it (a checkpoint held back) can. Eviction cannot shrink a log; a checkpoint does.
 [[nodiscard]] constexpr IndexingState indexing_state(const BudgetInputs& in) noexcept {
     if (!in.enabled)
         return IndexingState::off;
@@ -141,7 +144,8 @@ struct BudgetInputs {
         return IndexingState::measurement_failed;
     if (reduction_pending(in.budget_bytes, in.bytes))
         return IndexingState::budget_reduction_pending;
-    if (in.bytes.used_pages() >= admission_target_pages(in.budget_bytes, in.bytes.page_size))
+    if (in.bytes.used_pages() >= admission_target_pages(in.budget_bytes, in.bytes.page_size) ||
+        in.bytes.physical_bytes() > in.budget_bytes)
         return IndexingState::capped;
     if (!in.free_disk_bytes || *in.free_disk_bytes < in.free_disk_floor_bytes)
         return IndexingState::paused_low_disk;

@@ -74,9 +74,32 @@ TEST_CASE("imprint budget: indexing is admitted only below the admission target"
     // Free pages are reusable: a file at the ceiling that is mostly free pages still admits.
     CHECK(indexing_state(inputs_for(budget, bytes_of(hard_ceiling_pages(budget, kPage), 16384))) ==
           IndexingState::active);
-    // The log is not part of the page count: it never moves the admission target.
-    CHECK(indexing_state(inputs_for(budget, bytes_of(target - 1, 0, 50 * kMiB))) ==
+    // The log is not part of the page count, so it never moves the admission target, and a log inside
+    // its allowance can never trip the budget: 16 MiB of log under a file at the target is within it.
+    CHECK(indexing_state(inputs_for(budget, bytes_of(target - 1, 0, kWalAllowanceBytes))) ==
           IndexingState::active);
+}
+
+TEST_CASE("imprint budget: file and log together over the budget never read active",
+          "[imprint][budget]") {
+    // ADR-3019 D8 item 2: the budget covers the database, its log and its temporary space. A log
+    // that has outgrown its allowance (a checkpoint held back) pushes the store over it, and no
+    // eviction can shrink a log, so admission stops and the state reads capped.
+    const int64_t budget = 128 * kMiB;
+    const int64_t target = admission_target_pages(budget, kPage);
+    CHECK(indexing_state(inputs_for(budget, bytes_of(target - 1, 0, 50 * kMiB))) ==
+          IndexingState::capped);
+    // The boundary: file plus log equal to the budget is within it, one byte over is not.
+    const auto at_budget = bytes_of(target - 1, 0, budget - (target - 1) * kPage);
+    REQUIRE(at_budget.physical_bytes() == budget);
+    CHECK(indexing_state(inputs_for(budget, at_budget)) == IndexingState::active);
+    auto over = at_budget;
+    over.wal_bytes += 1;
+    CHECK(indexing_state(inputs_for(budget, over)) == IndexingState::capped);
+    // The reduction and the switch still outrank it.
+    auto off = inputs_for(budget, over);
+    off.enabled = false;
+    CHECK(indexing_state(off) == IndexingState::off);
 }
 
 TEST_CASE("imprint budget: the free-disk floor pauses admission and nothing else",
