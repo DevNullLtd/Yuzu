@@ -39,7 +39,6 @@
 #include <linux_thread_caps.hpp>
 #include <macos_dataless_off.hpp>
 #include <macos_name_fold.hpp>
-#include <macos_network_mounts.hpp>
 #include <posix_secure_read.hpp>
 
 #include <algorithm>
@@ -63,7 +62,6 @@
 #include <yuzu/agent/scoped_cfref.hpp>
 
 #include <CoreFoundation/CoreFoundation.h>
-#include <sys/mount.h>
 #include <sys/param.h>
 #include <sys/resource.h>
 #elif defined(__linux__)
@@ -95,50 +93,11 @@ namespace {
 
 } // namespace
 
-#if defined(__linux__)
-
-/// /proc/<pid>/mountinfo, reached hop by hop from "/" with no link followed (/proc/self is itself a link),
-/// streamed through the keep rule: the table is never held whole. nullopt when it cannot be had in full.
+/// The host's mount table (fsw::read_mount_table: /proc/<pid>/mountinfo on Linux, getmntinfo_r_np on macOS), streamed
+/// through the keep rule: the table is never held whole. nullopt when it cannot be had in full.
 std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root) {
-    namespace sh = yuzu::shared;
-    const sh::DirOpen top = sh::open_dir_no_follow("/");
-    if (!top.opened())
-        return std::nullopt;
-    const sh::DirOpen proc = sh::open_dir_no_follow_at(top.dir.fd(), "proc");
-    if (!proc.opened())
-        return std::nullopt;
-    const std::string pid = std::to_string(::getpid());
-    const sh::DirOpen mine = sh::open_dir_no_follow_at(proc.dir.fd(), pid.c_str());
-    if (!mine.opened())
-        return std::nullopt;
-    const sh::FileOpen table = sh::open_file_no_follow_at(mine.dir.fd(), "mountinfo");
-    if (!table.opened())
-        return std::nullopt;
-    return fsw::read_mount_entries_stream([fd = table.file.fd()](char* buf, std::size_t len) { return ::read(fd, buf, len); },
-                                         keep_for(root));
+    return fsw::read_mount_table(keep_for(root));
 }
-
-#else // __APPLE__
-
-/// getmntinfo_r_np(MNT_NOWAIT): the kernel's cache, answered without a call into any server. The same keep
-/// rule as the Linux read; the plan itself lets a later entry for a mount point cover an earlier one. A
-/// table of zero entries is a failed read (the root mount is always listed), as is one with more kept
-/// mounts than fsw::kMaxKeptMounts.
-std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root) {
-    struct statfs* raw = nullptr;
-    const int n = ::getmntinfo_r_np(&raw, MNT_NOWAIT);
-    const std::unique_ptr<struct statfs, decltype(&::free)> listed{raw, &::free};
-    if (n <= 0 || raw == nullptr)
-        return std::nullopt;
-    yuzu::shared::MountTable table = yuzu::shared::macos_mount_entries(raw, n);
-    const fsw::MountKeep keep = keep_for(root);
-    std::erase_if(table.entries, [&keep](const yuzu::shared::MountEntry& e) { return !keep(e); });
-    if (table.entries.size() > fsw::kMaxKeptMounts)
-        return std::nullopt;
-    return table;
-}
-
-#endif
 
 // ---- the leg of one unit ----
 
