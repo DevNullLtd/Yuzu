@@ -1,0 +1,1732 @@
+/**
+ * fake_vendor.cpp: the fake vendor base fixture (see fake_vendor.hpp for the contract).
+ *
+ * Ported from the PR 0.2 spike's fake servers (pr-0.2/run-0.59.0/harness/src/harness_s1.cpp,
+ * harness_s2.cpp, harness_s3.cpp: Server::accept_loop, handle_inner and its helpers). What changed
+ * against the spike, and why, is listed in the PR 0.2 fixture report; the main points:
+ *  - one Script per connection (the spike had one mode per server, with "connection 1 differs"
+ *    hard-coded for T8): the Nth accepted connection gets the Nth script;
+ *  - the head is read exactly (MSG_PEEK / SSL_peek up to the blank line), so "the body was never
+ *    read" is a fact the record can state; the spike read the head with 4 KiB reads and counted
+ *    the over-read as body;
+ *  - every read and write is bounded by a 20 ms slice, the stop flag and a per-connection cap, and
+ *    stop() shuts live sockets down and detaches a thread it cannot join in time (the spike's
+ *    finish() joined unbounded).
+ */
+
+#include "fake_vendor.hpp"
+
+#include "../../test_helpers.hpp"
+#include "../gateway_peer_test_pki.hpp"
+
+#include <openssl/bio.h>
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cerrno>
+#include <climits>
+#include <csignal>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <random>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+
+namespace yuzu::test::fake_vendor {
+
+namespace pki = yuzu::server::pki;
+
+// ── PKI ──────────────────────────────────────────────────────────────────────
+
+namespace detail {
+
+/// Removes the CA temp file when the last TestPki copy referring to it goes away.
+struct TempFileGuard {
+    std::filesystem::path path;
+    explicit TempFileGuard(std::filesystem::path p) : path(std::move(p)) {}
+    ~TempFileGuard() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+    TempFileGuard(const TempFileGuard&) = delete;
+    TempFileGuard& operator=(const TempFileGuard&) = delete;
+};
+
+} // namespace detail
+
+void ignore_sigpipe_process_wide() { std::signal(SIGPIPE, SIG_IGN); }
+
+namespace {
+
+pki::KeyAndCert issue_server_leaf(const gwpeer::TestCa& ca, const std::string& cn,
+                                  std::vector<std::string> dns, std::vector<std::string> ips) {
+    pki::LeafParams lp;
+    lp.subject.common_name = cn;
+    lp.subject.organization = "YuzuTest";
+    lp.san.dns = std::move(dns);
+    lp.san.ips = std::move(ips);
+    lp.validity = pki::validity_days_from_now(1);
+    lp.usage.server_auth = true;
+    auto kc = pki::issue_leaf(ca.cert_pem, ca.key_pem, pki::KeyAlgo::EcP256, lp);
+    if (!kc)
+        throw std::runtime_error("fake_vendor: issue_leaf failed for " + cn);
+    return *kc;
+}
+
+} // namespace
+
+TestPki make_test_pki() {
+    const auto ca = gwpeer::make_ca("Yuzu Fake Vendor Test CA");
+    const auto other = gwpeer::make_ca("Yuzu Fake Vendor Untrusted CA");
+    TestPki p;
+    p.ca_pem = ca.cert_pem;
+    auto leaf = issue_server_leaf(ca, kTestHostname, {kTestHostname, "localhost"}, {"127.0.0.1"});
+    p.leaf_cert_pem = leaf.cert_pem;
+    p.leaf_key_pem = leaf.private_key_pem;
+    auto mismatch = issue_server_leaf(ca, kMismatchHostname, {kMismatchHostname}, {});
+    p.mismatch_cert_pem = mismatch.cert_pem;
+    p.mismatch_key_pem = mismatch.private_key_pem;
+    p.untrusted_ca_pem = other.cert_pem;
+    auto untrusted =
+        issue_server_leaf(other, kTestHostname, {kTestHostname, "localhost"}, {"127.0.0.1"});
+    p.untrusted_cert_pem = untrusted.cert_pem;
+    p.untrusted_key_pem = untrusted.private_key_pem;
+    // `yuzu_test_` prefix: the shared-runner temp naming rule (docs/testing/unit-test-conventions.md).
+    auto path = yuzu::test::unique_temp_path("yuzu_test_fake_vendor_ca_");
+    path += ".pem";
+    {
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        f << p.ca_pem;
+        if (!f)
+            throw std::runtime_error("fake_vendor: cannot write the CA file " + path.string());
+    }
+    p.ca_file_guard = std::make_shared<const detail::TempFileGuard>(path);
+    p.ca_path = path.string();
+    return p;
+}
+
+const TestPki& shared_test_pki() {
+    static const TestPki pki_once = make_test_pki();
+    return pki_once;
+}
+
+// ── Script builders ──────────────────────────────────────────────────────────
+
+Script Script::ok(std::string body) {
+    Script s;
+    s.response.body = std::move(body);
+    return s;
+}
+
+Script Script::respond(Response r) {
+    Script s;
+    s.response = std::move(r);
+    return s;
+}
+
+Script Script::early_final(int status) {
+    Script s;
+    s.read = Read::Head;
+    s.response.status = status;
+    if (status == 200)
+        s.response.body = "ok";
+    else if (status == 204)
+        s.response.framing = Framing::NoBody;
+    s.after = After::Hold;
+    return s;
+}
+
+Script Script::redirect(int status, std::string location) {
+    Script s;
+    s.response.status = status;
+    s.response.headers.emplace_back("Location", std::move(location));
+    return s;
+}
+
+Script Script::reset_after(Read r) {
+    Script s;
+    s.read = r;
+    s.action = Action::Reset;
+    return s;
+}
+
+Script Script::fin_after(Read r) {
+    Script s;
+    s.read = r;
+    s.action = Action::Fin;
+    return s;
+}
+
+Script Script::close_notify_after(Read r) {
+    Script s;
+    s.read = r;
+    s.action = Action::CloseGracefully;
+    return s;
+}
+
+Script Script::hold_after(Read r) {
+    Script s;
+    s.read = r;
+    s.action = Action::Hold;
+    return s;
+}
+
+Script Script::drip_status_line(Ms interval) {
+    Script s;
+    s.response.raw = true;
+    s.response.raw_repeat = "HTTP/1.1 200 " + std::string(80, 'O');
+    s.response.drip_interval = interval;
+    return s;
+}
+
+Script Script::drip_headers(Ms interval) {
+    Script s;
+    s.response.raw = true;
+    s.response.raw_prefix = "HTTP/1.1 200 OK\r\n";
+    s.response.raw_repeat = "X-Drip: " + std::string(99, 'a');
+    s.response.drip_interval = interval;
+    return s;
+}
+
+Script Script::drip_body(Framing framing, Ms interval) {
+    Script s;
+    s.response.raw = true;
+    s.response.drip_interval = interval;
+    switch (framing) {
+    case Framing::Chunked:
+        s.response.raw_prefix =
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        s.response.raw_repeat = "1\r\nb\r\n";
+        break;
+    case Framing::CloseDelimited:
+    case Framing::NoBody:
+        s.response.raw_prefix = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+        s.response.raw_repeat = "b";
+        break;
+    case Framing::Length:
+        s.response.raw_prefix =
+            "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n";
+        s.response.raw_repeat = "b";
+        break;
+    }
+    return s;
+}
+
+Script Script::flood_100_continue() {
+    Script s;
+    s.response.raw = true;
+    s.response.raw_repeat = "HTTP/1.1 100 Continue\r\n\r\n";
+    return s;
+}
+
+Script Script::flood_bare_lf_headers() {
+    Script s;
+    s.response.raw = true;
+    s.response.raw_prefix = "HTTP/1.1 200 OK\r\n";
+    s.response.raw_repeat = "X-F: y\n";
+    return s;
+}
+
+Script Script::stop_reading_after(std::uint64_t body_bytes) {
+    Script s;
+    s.read = Read::Request;
+    s.max_body = body_bytes;
+    s.action = Action::Hold;
+    return s;
+}
+
+Script Script::digest_challenge(int status) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::random_device rd;
+    std::string nonce;
+    for (int i = 0; i < 16; ++i)
+        nonce += kHex[rd() % 16];
+    Script s;
+    s.response.status = status;
+    s.response.headers.emplace_back(status == 407 ? "Proxy-Authenticate" : "WWW-Authenticate",
+                                    "Digest realm=\"spike\", nonce=\"" + nonce + "\", qop=\"auth\"");
+    return s;
+}
+
+Script Script::conflicting_content_length(int status) {
+    Script s;
+    s.response.status = status;
+    s.response.headers.emplace_back("Content-Length", "2");
+    s.response.body = "okok"; // the framing adds "Content-Length: 4"
+    return s;
+}
+
+Script Script::drip_server_hello(Ms interval) {
+    Script s;
+    s.handshake = Handshake::DripServerHello;
+    s.response.drip_interval = interval;
+    return s;
+}
+
+Script Script::slow_read_client_hello(Ms interval) {
+    Script s;
+    s.handshake = Handshake::SlowReadClientHello;
+    s.handshake_read_interval = interval;
+    return s;
+}
+
+// ── Shared listener state ────────────────────────────────────────────────────
+
+namespace detail {
+
+struct SslCtxDel {
+    void operator()(SSL_CTX* c) const noexcept { SSL_CTX_free(c); }
+};
+
+struct ConnThread {
+    std::thread th;
+    std::shared_ptr<std::atomic<bool>> done;
+};
+
+/// Everything the accept thread and the connection threads touch. Held by shared_ptr from every
+/// thread, so a thread stop() had to detach never outlives what it uses.
+struct ListenerCore {
+    ListenerOptions opts;
+    std::unique_ptr<SSL_CTX, SslCtxDel> ctx;
+    int lfd = -1;
+    int port = 0;
+    int rcvbuf_actual = -1;
+    std::atomic<bool> stop{false};
+    std::atomic<bool> close_listener_req{false};
+
+    mutable std::mutex mu;
+    mutable std::condition_variable cv;
+    std::vector<Script> scripts;             // guarded by mu
+    std::vector<ConnectionRecord> records;   // guarded by mu; records[i] is connection i + 1
+    std::set<int> live_fds;                  // guarded by mu
+    std::vector<ConnThread> threads;         // guarded by mu
+    std::size_t running = 0;                 // guarded by mu
+    std::size_t rejected = 0;                // guarded by mu
+    bool listener_closed = false;            // guarded by mu
+
+    ~ListenerCore() {
+        if (lfd >= 0)
+            ::close(lfd);
+    }
+};
+
+} // namespace detail
+
+namespace {
+
+using detail::ListenerCore;
+
+constexpr int kSliceMs = 20;
+constexpr std::size_t kMaxHead = 64 * 1024;
+constexpr std::size_t kPiece = 64 * 1024;
+
+/// tcp_info of `fd`: bytes received (TCP payload) and state.
+bool kernel_sample(int fd, std::uint64_t& rx, int& state) {
+    tcp_info ti{};
+    socklen_t l = sizeof(ti);
+    if (::getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &l) != 0)
+        return false;
+    rx = ti.tcpi_bytes_received;
+    state = ti.tcpi_state;
+    return true;
+}
+
+/// Stage 2 T5a's canned TLS 1.2 ServerHello record (harness_s3.cpp), dripped byte by byte.
+constexpr unsigned char kServerHello[] = {
+    0x16, 0x03, 0x03, 0x00, 0x51, 0x02, 0x00, 0x00, 0x4d, 0x03, 0x03, 0x5a, 0x5a, 0x5a, 0x5a,
+    0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a,
+    0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x20, 0x11,
+    0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+    0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+    0x11, 0xc0, 0x2f, 0x00, 0x00, 0x05, 0xff, 0x01, 0x00, 0x01, 0x00};
+
+void block_sigpipe_on_this_thread() {
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &s, nullptr);
+}
+
+int slice_ms(Clock::time_point until) {
+    auto left = std::chrono::duration_cast<Ms>(until - Clock::now()).count();
+    return static_cast<int>(std::clamp<long long>(left, 0, kSliceMs));
+}
+
+const char* reason_phrase(int c) {
+    switch (c) {
+    case 100: return "Continue";
+    case 200: return "OK";
+    case 201: return "Created";
+    case 202: return "Accepted";
+    case 204: return "No Content";
+    case 301: return "Moved Permanently";
+    case 302: return "Found";
+    case 303: return "See Other";
+    case 304: return "Not Modified";
+    case 307: return "Temporary Redirect";
+    case 308: return "Permanent Redirect";
+    case 400: return "Bad Request";
+    case 401: return "Unauthorized";
+    case 403: return "Forbidden";
+    case 404: return "Not Found";
+    case 413: return "Content Too Large";
+    case 417: return "Expectation Failed";
+    case 429: return "Too Many Requests";
+    case 500: return "Internal Server Error";
+    case 502: return "Bad Gateway";
+    case 503: return "Service Unavailable";
+    default: return "Status";
+    }
+}
+
+/// RFC 9110 §10.1.1: 100-continue as one element of a comma-separated list, case-insensitive,
+/// across every Expect field line. Ported verbatim in behaviour from harness_s1.cpp:222-234.
+bool expects_100(const std::string& head) {
+    std::istringstream is(head);
+    std::string line;
+    while (std::getline(is, line)) {
+        if (line.size() < 7 || strncasecmp(line.c_str(), "Expect:", 7) != 0)
+            continue;
+        std::istringstream ts(line.substr(7));
+        std::string tok;
+        while (std::getline(ts, tok, ',')) {
+            auto a = tok.find_first_not_of(" \t\r");
+            auto b = tok.find_last_not_of(" \t\r");
+            if (a != std::string::npos &&
+                strcasecmp(tok.substr(a, b - a + 1).c_str(), "100-continue") == 0)
+                return true;
+        }
+    }
+    return false;
+}
+
+/// First field value for `name` (case-insensitive), trimmed; nullopt when absent.
+std::optional<std::string> header_value(const std::string& head, const char* name) {
+    std::istringstream is(head);
+    std::string line;
+    const std::size_t nl = std::strlen(name);
+    while (std::getline(is, line)) {
+        if (line.size() > nl && strncasecmp(line.c_str(), name, nl) == 0 && line[nl] == ':') {
+            std::string v = line.substr(nl + 1);
+            auto a = v.find_first_not_of(" \t");
+            auto b = v.find_last_not_of(" \t\r");
+            if (a == std::string::npos)
+                return std::string{};
+            return v.substr(a, b - a + 1);
+        }
+    }
+    return std::nullopt;
+}
+
+bool contains_token_ci(const std::string& v, const char* tok) {
+    std::string lv = v;
+    for (auto& ch : lv)
+        ch = static_cast<char>(::tolower(static_cast<unsigned char>(ch)));
+    return lv.find(tok) != std::string::npos;
+}
+
+/// SSL info callback: records the first non-close_notify alert in each direction.
+struct Alerts {
+    int read_alert = -1;
+    int write_alert = -1;
+    bool read_close_notify = false;
+};
+
+void alert_cb(const SSL* ssl, int where, int ret) {
+    if ((where & SSL_CB_ALERT) == 0)
+        return;
+    auto* a = static_cast<Alerts*>(SSL_get_app_data(ssl));
+    if (a == nullptr)
+        return;
+    const int desc = ret & 0xff;
+    if ((where & SSL_CB_READ) != 0) {
+        if (desc == SSL_AD_CLOSE_NOTIFY)
+            a->read_close_notify = true;
+        else if (a->read_alert < 0)
+            a->read_alert = desc;
+    } else if ((where & SSL_CB_WRITE) != 0) {
+        if (desc != SSL_AD_CLOSE_NOTIFY && a->write_alert < 0)
+            a->write_alert = desc;
+    }
+}
+
+std::string last_ssl_error(const char* fallback) {
+    unsigned long e = ERR_peek_last_error();
+    std::string out = fallback;
+    if (e != 0) {
+        char buf[256];
+        ERR_error_string_n(e, buf, sizeof(buf));
+        out = buf;
+    }
+    ERR_clear_error();
+    return out;
+}
+
+bool use_pem_pair(SSL_CTX* ctx, const std::string& cert_pem, const std::string& key_pem) {
+    BIO* cb = BIO_new_mem_buf(cert_pem.data(), static_cast<int>(cert_pem.size()));
+    X509* x = cb ? PEM_read_bio_X509(cb, nullptr, nullptr, nullptr) : nullptr;
+    BIO_free(cb);
+    BIO* kb = BIO_new_mem_buf(key_pem.data(), static_cast<int>(key_pem.size()));
+    EVP_PKEY* k = kb ? PEM_read_bio_PrivateKey(kb, nullptr, nullptr, nullptr) : nullptr;
+    BIO_free(kb);
+    const bool ok = x != nullptr && k != nullptr && SSL_CTX_use_certificate(ctx, x) == 1 &&
+                    SSL_CTX_use_PrivateKey(ctx, k) == 1 && SSL_CTX_check_private_key(ctx) == 1;
+    X509_free(x);
+    EVP_PKEY_free(k);
+    return ok;
+}
+
+/// The server SSL_CTX for a profile. Empty pointer and `err` set on failure.
+std::unique_ptr<SSL_CTX, detail::SslCtxDel> make_server_ctx(const ListenerOptions& o,
+                                                            const TestPki& p, std::string& err) {
+    std::unique_ptr<SSL_CTX, detail::SslCtxDel> ctx(SSL_CTX_new(TLS_server_method()));
+    if (!ctx) {
+        err = last_ssl_error("SSL_CTX_new failed");
+        return ctx;
+    }
+    const std::string* cert = &p.leaf_cert_pem;
+    const std::string* key = &p.leaf_key_pem;
+    if (o.tls_profile == TlsProfile::Untrusted) {
+        cert = &p.untrusted_cert_pem;
+        key = &p.untrusted_key_pem;
+    } else if (o.tls_profile == TlsProfile::HostnameMismatch) {
+        cert = &p.mismatch_cert_pem;
+        key = &p.mismatch_key_pem;
+    }
+    if (!use_pem_pair(ctx.get(), *cert, *key)) {
+        err = last_ssl_error("loading the fixture certificate failed");
+        ctx.reset();
+        return ctx;
+    }
+    // A bare TCP FIN reads as EOF (ZERO_RETURN) instead of a hard error; whether the client sent
+    // close_notify first is recorded from the alert callback (client_close_notify).
+    SSL_CTX_set_options(ctx.get(), SSL_OP_IGNORE_UNEXPECTED_EOF);
+    SSL_CTX_set_session_cache_mode(ctx.get(), SSL_SESS_CACHE_OFF);
+    SSL_CTX_set_num_tickets(ctx.get(), 0); // no post-handshake NewSessionTicket writes
+    if (o.tls_profile == TlsProfile::Tls10Only || o.tls_profile == TlsProfile::Tls11Only) {
+        const int v = o.tls_profile == TlsProfile::Tls10Only ? TLS1_VERSION : TLS1_1_VERSION;
+        // TLS 1.0 / 1.1 need security level 0 in OpenSSL 3 (SHA-1 handshake signatures).
+        SSL_CTX_set_security_level(ctx.get(), 0);
+        if (SSL_CTX_set_cipher_list(ctx.get(), "DEFAULT:@SECLEVEL=0") != 1 ||
+            SSL_CTX_set_min_proto_version(ctx.get(), v) != 1 ||
+            SSL_CTX_set_max_proto_version(ctx.get(), v) != 1) {
+            err = last_ssl_error("legacy TLS profile setup failed");
+            ctx.reset();
+            return ctx;
+        }
+    } else {
+        if (SSL_CTX_set_min_proto_version(ctx.get(), TLS1_2_VERSION) != 1 ||
+            SSL_CTX_set_max_proto_version(ctx.get(), o.tls_max_version) != 1) {
+            err = last_ssl_error("TLS version setup failed");
+            ctx.reset();
+            return ctx;
+        }
+    }
+    return ctx;
+}
+
+// ── One connection ───────────────────────────────────────────────────────────
+
+enum class Rd { Data, Eof, Reset, Error, Timeout, Stopped };
+
+class Session {
+public:
+    Session(std::shared_ptr<ListenerCore> core, int fd, std::size_t index, int script_index,
+            Script script, std::shared_ptr<std::atomic<bool>> done)
+        : core_(std::move(core)), fd_(fd), script_(std::move(script)), done_(std::move(done)) {
+        rec_.index = index;
+        rec_.script_index = script_index;
+        rec_.accepted_at = Clock::now();
+        rec_.tls = core_->ctx != nullptr;
+        cap_ = rec_.accepted_at + core_->opts.connection_cap;
+    }
+
+    void run() {
+        block_sigpipe_on_this_thread();
+        try {
+            body();
+        } catch (...) {
+            rec_.end_reason = "exception";
+        }
+        finish();
+    }
+
+private:
+    // ── publication ──
+    void publish() {
+        rec_.client_alert = alerts_.read_alert;
+        rec_.server_alert = alerts_.write_alert;
+        rec_.client_close_notify = alerts_.read_close_notify;
+        {
+            std::lock_guard lk(core_->mu);
+            core_->records[rec_.index - 1] = rec_;
+        }
+        core_->cv.notify_all();
+    }
+
+    void end(const char* reason) {
+        if (rec_.end_reason.empty())
+            rec_.end_reason = reason;
+    }
+
+    void end_from(Rd r) {
+        switch (r) {
+        case Rd::Eof: rec_.peer_closed = true; end("peer-closed"); break;
+        case Rd::Reset: rec_.peer_reset = true; end("peer-reset"); break;
+        case Rd::Error: end("read-error"); break;
+        case Rd::Timeout: end("cap"); break;
+        case Rd::Stopped: end("stop"); break;
+        case Rd::Data: break;
+        }
+    }
+
+    void finish() {
+        rec_.finished = true;
+        rec_.finished_at = Clock::now();
+        end("done");
+        {
+            std::lock_guard lk(core_->mu);
+            core_->live_fds.erase(fd_); // before close(): stop() must never shut a reused number
+        }
+        if (ssl_ != nullptr)
+            SSL_free(ssl_); // never writes: a TLS shutdown is only ever an explicit step
+        ssl_ = nullptr;
+        {
+            std::uint64_t rx = 0;
+            int st = -1;
+            if (kernel_sample(fd_, rx, st)) {
+                rec_.kernel_bytes_received = rx;
+                rec_.kernel_tcp_state = st;
+            }
+        }
+        ::close(fd_);
+        rec_.client_alert = alerts_.read_alert;
+        rec_.server_alert = alerts_.write_alert;
+        rec_.client_close_notify = alerts_.read_close_notify;
+        {
+            std::lock_guard lk(core_->mu);
+            core_->records[rec_.index - 1] = rec_;
+            done_->store(true);
+            --core_->running;
+        }
+        core_->cv.notify_all();
+    }
+
+    [[nodiscard]] bool stopping() const { return core_->stop.load(); }
+
+    // ── accounting of every application byte read ──
+    void account_body(const char* d, std::size_t n) {
+        rec_.body_bytes_received += n;
+        if (rec_.request_chunked) {
+            tail_.append(d, n);
+            if (tail_.find("\r\n0\r\n\r\n") != std::string::npos)
+                rec_.body_complete = true;
+            if (tail_.size() > 16)
+                tail_.erase(0, tail_.size() - 16);
+        } else if (rec_.declared_content_length) {
+            rec_.body_complete = rec_.body_bytes_received >= *rec_.declared_content_length;
+        }
+    }
+
+    void on_head_complete() {
+        rec_.head_complete = true;
+        rec_.request_head = head_buf_;
+        rec_.expect_100 = expects_100(head_buf_);
+        if (auto te = header_value(head_buf_, "Transfer-Encoding");
+            te && contains_token_ci(*te, "chunked")) {
+            rec_.request_chunked = true;
+            tail_ = "\r\n"; // so a body that is only "0\r\n\r\n" matches
+        } else if (auto cl = header_value(head_buf_, "Content-Length")) {
+            rec_.declared_content_length = std::strtoull(cl->c_str(), nullptr, 10);
+            rec_.body_complete = *rec_.declared_content_length == 0;
+        } else {
+            rec_.body_complete = true; // no body declared
+        }
+    }
+
+    void account_in(const char* d, std::size_t n) {
+        rec_.app_bytes_received += n;
+        if (rec_.head_complete || rec_.head_too_large) {
+            if (rec_.head_complete)
+                account_body(d, n);
+            return;
+        }
+        const std::size_t before = head_buf_.size();
+        head_buf_.append(d, n);
+        const std::size_t from = before >= 3 ? before - 3 : 0;
+        const auto p = head_buf_.find("\r\n\r\n", from);
+        if (p != std::string::npos) {
+            std::string rest = head_buf_.substr(p + 4);
+            head_buf_.resize(p + 4);
+            on_head_complete();
+            if (!rest.empty())
+                account_body(rest.data(), rest.size());
+        } else if (head_buf_.size() > kMaxHead) {
+            rec_.head_too_large = true;
+            rec_.request_head = head_buf_.substr(0, kMaxHead);
+        }
+    }
+
+    // ── bounded I/O ──
+    /// One read (or peek) of up to `cap_n` bytes. Data is accounted only when not peeking.
+    Rd read_some(char* buf, std::size_t cap_n, Clock::time_point until, std::size_t& n,
+                 bool peek = false) {
+        const Rd r = read_some_raw(buf, cap_n, until, n, peek);
+        // stop() shuts the socket down, which reads as EOF / reset: that is "stop", not the client.
+        return (r != Rd::Data && stopping()) ? Rd::Stopped : r;
+    }
+
+    Rd read_some_raw(char* buf, std::size_t cap_n, Clock::time_point until, std::size_t& n,
+                     bool peek) {
+        n = 0;
+        until = std::min(until, cap_);
+        const int want = static_cast<int>(std::min<std::size_t>(cap_n, INT_MAX));
+        for (;;) {
+            if (stopping())
+                return Rd::Stopped;
+            if (Clock::now() >= until)
+                return Rd::Timeout;
+            if (ssl_ == nullptr || SSL_pending(ssl_) == 0) {
+                pollfd p{fd_, POLLIN, 0};
+                if (::poll(&p, 1, slice_ms(until)) <= 0)
+                    continue;
+            }
+            if (ssl_ != nullptr) {
+                ERR_clear_error();
+                const int r = peek ? SSL_peek(ssl_, buf, want) : SSL_read(ssl_, buf, want);
+                if (r > 0) {
+                    n = static_cast<std::size_t>(r);
+                    if (!peek)
+                        account_in(buf, n);
+                    return Rd::Data;
+                }
+                const int e = SSL_get_error(ssl_, r);
+                if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE)
+                    continue;
+                if (e == SSL_ERROR_ZERO_RETURN) {
+                    ERR_clear_error();
+                    return Rd::Eof;
+                }
+                if (e == SSL_ERROR_SYSCALL && (errno == ECONNRESET || errno == EPIPE)) {
+                    ERR_clear_error();
+                    return Rd::Reset;
+                }
+                if (e == SSL_ERROR_SYSCALL && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+                    continue;
+                {
+                    std::string why = last_ssl_error("SSL read failed");
+                    if (rec_.tls_error.empty())
+                        rec_.tls_error = std::move(why);
+                }
+                return Rd::Error;
+            }
+            const ssize_t r = ::recv(fd_, buf, static_cast<std::size_t>(want), peek ? MSG_PEEK : 0);
+            if (r > 0) {
+                n = static_cast<std::size_t>(r);
+                if (!peek)
+                    account_in(buf, n);
+                return Rd::Data;
+            }
+            if (r == 0)
+                return Rd::Eof;
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+                continue;
+            if (errno == ECONNRESET || errno == EPIPE)
+                return Rd::Reset;
+            return Rd::Error;
+        }
+    }
+
+    bool write_all(const char* d, std::size_t n) {
+        std::size_t off = 0;
+        while (off < n) {
+            if (stopping()) {
+                end("stop");
+                return false;
+            }
+            if (Clock::now() >= cap_) {
+                end("cap");
+                return false;
+            }
+            const std::size_t len = std::min<std::size_t>(n - off, 1u << 20);
+            if (ssl_ != nullptr) {
+                ERR_clear_error();
+                const int r = SSL_write(ssl_, d + off, static_cast<int>(len));
+                if (r > 0) {
+                    off += static_cast<std::size_t>(r);
+                    rec_.app_bytes_sent += static_cast<std::uint64_t>(r);
+                    continue;
+                }
+                const int e = SSL_get_error(ssl_, r);
+                if (e == SSL_ERROR_WANT_WRITE || e == SSL_ERROR_WANT_READ ||
+                    (e == SSL_ERROR_SYSCALL && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))) {
+                    pollfd p{fd_, POLLOUT, 0};
+                    ::poll(&p, 1, kSliceMs);
+                    continue;
+                }
+                ERR_clear_error();
+                if (stopping()) {
+                    end("stop");
+                    return false;
+                }
+                if (e == SSL_ERROR_SYSCALL && (errno == EPIPE || errno == ECONNRESET))
+                    rec_.peer_reset = true;
+                end("write-failed");
+                return false;
+            }
+            const ssize_t r = ::send(fd_, d + off, len, MSG_NOSIGNAL);
+            if (r > 0) {
+                off += static_cast<std::size_t>(r);
+                rec_.app_bytes_sent += static_cast<std::uint64_t>(r);
+                continue;
+            }
+            if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                pollfd p{fd_, POLLOUT, 0};
+                ::poll(&p, 1, kSliceMs);
+                continue;
+            }
+            if (stopping()) {
+                end("stop");
+                return false;
+            }
+            if (r < 0 && (errno == EPIPE || errno == ECONNRESET))
+                rec_.peer_reset = true;
+            end("write-failed");
+            return false;
+        }
+        return true;
+    }
+
+    /// The client is gone (FIN, RST or error seen on the raw socket), without reading anything.
+    [[nodiscard]] bool peer_gone() const {
+        if (stopping())
+            return false; // our own SHUT_RDWR from stop(); the caller's stop check handles it
+        pollfd p{fd_, POLLRDHUP, 0};
+        if (::poll(&p, 1, 0) <= 0)
+            return false;
+        return (p.revents & (POLLRDHUP | POLLHUP | POLLERR)) != 0;
+    }
+
+    /// Sleeps `d` (bounded by the cap), reading nothing. False when stopped.
+    bool pause(Ms d) {
+        const auto until = std::min(Clock::now() + d, cap_);
+        while (Clock::now() < until) {
+            if (stopping()) {
+                end("stop");
+                return false;
+            }
+            std::this_thread::sleep_for(Ms(slice_ms(until)));
+        }
+        return true;
+    }
+
+    /// Reads nothing and writes nothing until the client closes, the cap or stop.
+    void hold() {
+        for (;;) {
+            if (stopping()) {
+                end("stop");
+                return;
+            }
+            if (Clock::now() >= cap_) {
+                end("cap");
+                return;
+            }
+            pollfd p{fd_, POLLRDHUP, 0};
+            if (::poll(&p, 1, slice_ms(cap_)) > 0 &&
+                (p.revents & (POLLRDHUP | POLLHUP | POLLERR)) != 0) {
+                if (stopping())
+                    continue; // our own SHUT_RDWR; the loop head records "stop"
+                rec_.peer_closed = true;
+                end("peer-closed");
+                return;
+            }
+        }
+    }
+
+    // ── phases ──
+    bool tls_accept() {
+        ssl_ = SSL_new(core_->ctx.get());
+        if (ssl_ == nullptr) {
+            rec_.tls_error = last_ssl_error("SSL_new failed");
+            end("handshake-failed");
+            return false;
+        }
+        SSL_set_fd(ssl_, fd_);
+        SSL_set_app_data(ssl_, &alerts_);
+        SSL_set_info_callback(ssl_, alert_cb);
+        SSL_set_mode(ssl_, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+        const auto until = std::min(Clock::now() + core_->opts.handshake_timeout, cap_);
+        for (;;) {
+            ERR_clear_error();
+            const int r = SSL_accept(ssl_);
+            if (r == 1)
+                break;
+            const int e = SSL_get_error(ssl_, r);
+            const bool retry = e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE ||
+                               (e == SSL_ERROR_SYSCALL &&
+                                (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR));
+            if (retry && !stopping() && Clock::now() < until) {
+                pollfd p{fd_, POLLIN, 0};
+                ::poll(&p, 1, slice_ms(until));
+                continue;
+            }
+            if (retry) {
+                rec_.tls_error = stopping() ? "stop" : "timeout";
+                ERR_clear_error();
+            } else {
+                rec_.tls_error = last_ssl_error(e == SSL_ERROR_SYSCALL ? "connection closed during the handshake"
+                                                                       : "handshake failed");
+            }
+            end(stopping() ? "stop" : "handshake-failed");
+            publish();
+            return false;
+        }
+        rec_.tls_handshake_done = true;
+        rec_.tls_version = SSL_get_version(ssl_);
+        const SSL_CIPHER* c = SSL_get_current_cipher(ssl_);
+        rec_.tls_cipher = c != nullptr ? SSL_CIPHER_get_name(c) : "";
+        publish();
+        return true;
+    }
+
+    /// Read exactly up to the head's blank line: peek, then consume no further than it.
+    Rd read_head(Clock::time_point until) {
+        char b[4096];
+        while (!rec_.head_complete && !rec_.head_too_large) {
+            std::size_t n = 0;
+            Rd r = read_some(b, sizeof(b), until, n, /*peek=*/true);
+            if (r != Rd::Data)
+                return r;
+            const std::size_t keep = std::min<std::size_t>(head_buf_.size(), 3);
+            std::string probe = head_buf_.substr(head_buf_.size() - keep);
+            probe.append(b, n);
+            const auto p = probe.find("\r\n\r\n");
+            const std::size_t take = p == std::string::npos ? n : p + 4 - keep;
+            std::size_t got = 0;
+            r = read_some(b, take, until, got);
+            if (r != Rd::Data)
+                return r;
+        }
+        publish();
+        return Rd::Data;
+    }
+
+    Rd read_bytes(std::uint64_t want, Clock::time_point until) {
+        char b[16384];
+        while (rec_.app_bytes_received < want) {
+            std::size_t n = 0;
+            const auto left = want - rec_.app_bytes_received;
+            const Rd r = read_some(b, std::min<std::uint64_t>(sizeof(b), left), until, n);
+            if (r != Rd::Data)
+                return r;
+        }
+        publish();
+        return Rd::Data;
+    }
+
+    Rd read_body(Clock::time_point until) {
+        char b[16384];
+        while (!rec_.body_complete && rec_.body_bytes_received < script_.max_body) {
+            std::uint64_t lim = script_.max_body - rec_.body_bytes_received;
+            if (!rec_.request_chunked && rec_.declared_content_length)
+                lim = std::min(lim, *rec_.declared_content_length - rec_.body_bytes_received);
+            if (script_.body_read_chunk > 0)
+                lim = std::min(lim, script_.body_read_chunk);
+            std::size_t n = 0;
+            const Rd r = read_some(b, std::min<std::uint64_t>(sizeof(b), lim), until, n);
+            if (r != Rd::Data)
+                return r;
+            if (script_.body_read_interval.count() > 0) {
+                // T5b slow drain: one chunk per interval (a chunk over 16 KiB takes several reads)
+                chunk_got_ += n;
+                if (chunk_got_ >= script_.body_read_chunk || script_.body_read_chunk == 0) {
+                    chunk_got_ = 0;
+                    publish();
+                    const auto wake = std::min(Clock::now() + script_.body_read_interval, until);
+                    while (Clock::now() < wake) {
+                        if (stopping())
+                            return Rd::Stopped;
+                        std::this_thread::sleep_for(Ms(slice_ms(wake)));
+                    }
+                    if (Clock::now() >= until)
+                        return Rd::Timeout;
+                }
+            }
+        }
+        publish();
+        return Rd::Data;
+    }
+
+    bool maybe_send_100() {
+        const bool send = script_.continue_100 == Continue100::Always ||
+                          (script_.continue_100 == Continue100::IfExpected && rec_.expect_100);
+        if (!send)
+            return true;
+        if (script_.continue_delay.count() > 0 && !pause(script_.continue_delay))
+            return false;
+        static constexpr char k100[] = "HTTP/1.1 100 Continue\r\n\r\n";
+        if (!write_all(k100, sizeof(k100) - 1))
+            return false;
+        rec_.sent_100 = true;
+        publish();
+        return true;
+    }
+
+    /// False: the connection is over (EOF / reset / error / stop); a timeout returns true.
+    bool read_phase() {
+        const auto until = Clock::now() + script_.read_timeout;
+        Rd r = Rd::Data;
+        switch (script_.read) {
+        case Read::Nothing: return true;
+        case Read::Bytes: r = read_bytes(script_.read_bytes, until); break;
+        case Read::Head:
+            r = read_head(until);
+            if (r == Rd::Data && !maybe_send_100())
+                return false;
+            break;
+        case Read::Request:
+            r = read_head(until);
+            if (r == Rd::Data && !maybe_send_100())
+                return false;
+            if (r == Rd::Data && rec_.head_complete)
+                r = read_body(until);
+            break;
+        }
+        if (r == Rd::Data)
+            return true;
+        if (r == Rd::Timeout && Clock::now() < cap_) {
+            rec_.read_timed_out = true;
+            publish();
+            return true;
+        }
+        end_from(r);
+        return false;
+    }
+
+    void request_listener_close() {
+        rec_.listener_close_requested = true;
+        core_->close_listener_req.store(true);
+        std::unique_lock lk(core_->mu);
+        core_->cv.wait_for(lk, Ms(1000),
+                           [this] { return core_->listener_closed || core_->stop.load(); });
+    }
+
+    // ── response ──
+    std::string build_head(const Response& r) const {
+        std::string h = "HTTP/1.1 " + std::to_string(r.status) + " " +
+                        (r.reason.empty() ? std::string(reason_phrase(r.status)) : r.reason) + "\r\n";
+        for (const auto& [k, v] : r.headers)
+            h += k + ": " + v + "\r\n";
+        switch (r.framing) {
+        case Framing::Length:
+            h += "Content-Length: " +
+                 std::to_string(r.declared_length ? *r.declared_length
+                                                  : r.body.size() + r.filler_bytes) +
+                 "\r\n";
+            break;
+        case Framing::Chunked: h += "Transfer-Encoding: chunked\r\n"; break;
+        case Framing::CloseDelimited:
+        case Framing::NoBody: break;
+        }
+        if (r.connection_close)
+            h += "Connection: close\r\n";
+        h += "\r\n";
+        return h;
+    }
+
+    /// Writes `n` bytes, dripped when `drip`; between drip steps the client's close is watched.
+    bool emit(const char* d, std::size_t n, const Response& r, bool drip) {
+        if (!drip || n == 0)
+            return write_all(d, n);
+        const std::size_t step = std::max<std::size_t>(r.drip_chunk, 1);
+        for (std::size_t i = 0; i < n; i += step) {
+            if (!write_all(d + i, std::min(step, n - i)))
+                return false;
+            const auto until = std::min(Clock::now() + r.drip_interval, cap_);
+            while (Clock::now() < until) {
+                if (stopping()) {
+                    end("stop");
+                    return false;
+                }
+                if (peer_gone()) {
+                    rec_.peer_closed = true;
+                    end("peer-closed");
+                    return false;
+                }
+                std::this_thread::sleep_for(Ms(std::min(slice_ms(until), 10)));
+            }
+            if (Clock::now() >= cap_) {
+                end("cap");
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool piece(const char* d, std::size_t n, const Response& r, bool drip) {
+        if (r.framing != Framing::Chunked)
+            return emit(d, n, r, drip);
+        char sz[32];
+        const int k = std::snprintf(sz, sizeof(sz), "%zx\r\n", n);
+        return emit(sz, static_cast<std::size_t>(k), r, drip) && emit(d, n, r, drip) &&
+               emit("\r\n", 2, r, drip);
+    }
+
+    /// Raw mode: the prefix at once, then the repeat unit until the client goes, a write fails,
+    /// the cap or stop. Undripped, units are batched into 64 KiB writes (the spike's flood()).
+    bool send_raw(const Response& r) {
+        if (!write_all(r.raw_prefix.data(), r.raw_prefix.size()))
+            return false;
+        publish();
+        if (r.raw_repeat.empty()) {
+            rec_.response_complete = true;
+            return true;
+        }
+        const bool drip = r.drip_interval.count() > 0;
+        std::string unit = r.raw_repeat;
+        if (!drip)
+            while (unit.size() < kPiece)
+                unit += r.raw_repeat;
+        for (;;) {
+            if (peer_gone()) {
+                rec_.peer_closed = true;
+                end("peer-closed");
+                return false;
+            }
+            if (!emit(unit.data(), unit.size(), r, drip))
+                return false;
+        }
+    }
+
+    bool send_response(const Response& r) {
+        if (r.raw)
+            return send_raw(r);
+        const bool drip = r.drip_interval.count() > 0;
+        const std::string head = build_head(r);
+        if (!emit(head.data(), head.size(), r, drip && r.drip_head))
+            return false;
+        rec_.status_sent = r.status;
+        publish();
+        if (r.framing == Framing::NoBody) {
+            rec_.response_complete = true;
+            return true;
+        }
+        if (!r.body.empty() && !piece(r.body.data(), r.body.size(), r, drip))
+            return false;
+        const std::string filler(kPiece, 'x');
+        for (std::uint64_t left = r.filler_bytes; left > 0;) {
+            const std::size_t k = static_cast<std::size_t>(std::min<std::uint64_t>(left, kPiece));
+            if (!piece(filler.data(), k, r, drip))
+                return false;
+            left -= k;
+        }
+        if (r.endless) {
+            for (;;) {
+                if (peer_gone()) {
+                    rec_.peer_closed = true;
+                    end("peer-closed");
+                    return false;
+                }
+                if (!piece(filler.data(), filler.size(), r, drip))
+                    return false;
+            }
+        }
+        if (r.framing == Framing::Chunked && !emit("0\r\n\r\n", 5, r, drip))
+            return false;
+        rec_.response_complete = true;
+        publish();
+        return true;
+    }
+
+    // ── closes ──
+    void send_close_notify() {
+        if (ssl_ == nullptr) {
+            ::shutdown(fd_, SHUT_WR);
+            rec_.fin_sent = true;
+            return;
+        }
+        for (int i = 0; i < 50; ++i) {
+            ERR_clear_error();
+            const int r = SSL_shutdown(ssl_);
+            if (r >= 0)
+                break;
+            const int e = SSL_get_error(ssl_, r);
+            if (e != SSL_ERROR_WANT_WRITE && e != SSL_ERROR_WANT_READ)
+                break;
+            pollfd p{fd_, POLLOUT, 0};
+            ::poll(&p, 1, kSliceMs);
+        }
+        ERR_clear_error();
+        rec_.close_notify_sent = true;
+    }
+
+    void send_fin() {
+        ::shutdown(fd_, SHUT_WR);
+        rec_.fin_sent = true;
+    }
+
+    void send_rst() {
+        linger l{1, 0};
+        ::setsockopt(fd_, SOL_SOCKET, SO_LINGER, &l, sizeof(l));
+        rec_.rst_sent = true; // the RST leaves at close(), in finish()
+        end("rst-sent");
+    }
+
+    /// Reads (and counts) until the client closes, `drain_for`, the cap or stop.
+    void drain() {
+        publish();
+        const auto until = Clock::now() + script_.drain_for;
+        char b[16384];
+        for (;;) {
+            std::size_t n = 0;
+            const Rd r = read_some(b, sizeof(b), until, n);
+            if (r == Rd::Data)
+                continue;
+            if (r == Rd::Timeout) {
+                end(Clock::now() >= cap_ ? "cap" : "drain-timeout");
+                return;
+            }
+            if (r == Rd::Error && ssl_ != nullptr) {
+                raw_drain(until);
+                return;
+            }
+            end_from(r);
+            return;
+        }
+    }
+
+    /// TLS read failed mid-drain: count the remaining raw bytes until EOF.
+    void raw_drain(Clock::time_point until) {
+        until = std::min(until, cap_);
+        char b[16384];
+        while (Clock::now() < until) {
+            if (stopping()) {
+                end("stop");
+                return;
+            }
+            pollfd p{fd_, POLLIN, 0};
+            if (::poll(&p, 1, slice_ms(until)) <= 0)
+                continue;
+            const ssize_t r = ::recv(fd_, b, sizeof(b), 0);
+            if (r > 0) {
+                rec_.raw_bytes_after_tls_error += static_cast<std::uint64_t>(r);
+                continue;
+            }
+            if (stopping())
+                continue; // the loop head records "stop"
+            if (r == 0) {
+                rec_.peer_closed = true;
+                end("peer-closed");
+                return;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+                continue;
+            rec_.peer_reset = errno == ECONNRESET;
+            end(rec_.peer_reset ? "peer-reset" : "read-error");
+            return;
+        }
+        end("drain-timeout");
+    }
+
+    /// Handshake fault modes, on the raw socket (no OpenSSL on this side).
+    void handshake_fault() {
+        char b[4096];
+        if (script_.handshake == Handshake::DripServerHello) {
+            // Read (and discard) the ClientHello first, so the drip starts after it (harness_s3).
+            pollfd p{fd_, POLLIN, 0};
+            if (::poll(&p, 1, 2000) > 0) {
+                const ssize_t r = ::recv(fd_, b, sizeof(b), 0);
+                if (r > 0)
+                    rec_.handshake_raw_bytes_received += static_cast<std::uint64_t>(r);
+            }
+            Response r;
+            r.drip_interval = script_.response.drip_interval.count() > 0 ? script_.response.drip_interval
+                                                                         : Ms(200);
+            r.drip_chunk = 1;
+            rec_.action_at = Clock::now();
+            publish();
+            const auto* hello = reinterpret_cast<const char*>(kServerHello);
+            for (;;) {
+                if (peer_gone()) {
+                    rec_.peer_closed = true;
+                    end("peer-closed");
+                    return;
+                }
+                if (!emit(hello, sizeof(kServerHello), r, true))
+                    return;
+            }
+        }
+        // SlowReadClientHello: one byte per interval, never an answer.
+        rec_.action_at = Clock::now();
+        publish();
+        for (;;) {
+            if (script_.handshake_read_interval.count() == 0) {
+                hold();
+                return;
+            }
+            if (!pause(script_.handshake_read_interval))
+                return;
+            if (stopping()) {
+                end("stop");
+                return;
+            }
+            if (Clock::now() >= cap_) {
+                end("cap");
+                return;
+            }
+            const ssize_t r = ::recv(fd_, b, 1, MSG_DONTWAIT);
+            if (r > 0) {
+                rec_.handshake_raw_bytes_received += 1;
+                publish();
+                continue;
+            }
+            if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+                continue;
+            if (stopping()) {
+                end("stop"); // our own SHUT_RDWR, not the client
+                return;
+            }
+            if (r == 0) {
+                rec_.peer_closed = true;
+                end("peer-closed");
+                return;
+            }
+            rec_.peer_reset = errno == ECONNRESET;
+            end(rec_.peer_reset ? "peer-reset" : "read-error");
+            return;
+        }
+    }
+
+    void body() {
+        // Short socket timeouts: a blocking OpenSSL call returns WANT_READ / WANT_WRITE within one
+        // slice, so every loop above re-checks the stop flag and its deadline.
+        timeval tv{0, 50 * 1000};
+        ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        ::setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        publish();
+        if (script_.handshake != Handshake::Normal) {
+            handshake_fault();
+            return;
+        }
+        if (rec_.tls && !tls_accept())
+            return;
+        if (!read_phase())
+            return;
+        if (script_.close_listener_after_read)
+            request_listener_close();
+        if (script_.pause.count() > 0 && !pause(script_.pause))
+            return;
+        rec_.action_at = Clock::now();
+        rec_.app_bytes_at_action = rec_.app_bytes_received;
+        rec_.body_bytes_at_action = rec_.body_bytes_received;
+        {
+            std::uint64_t rx = 0;
+            int st = -1;
+            if (kernel_sample(fd_, rx, st))
+                rec_.kernel_bytes_received_at_action = rx;
+        }
+        publish();
+        switch (script_.action) {
+        case Action::Respond: break;
+        case Action::CloseGracefully: send_close_notify(); drain(); return;
+        case Action::Fin: send_fin(); drain(); return;
+        case Action::Reset: send_rst(); return;
+        case Action::Hold: hold(); return;
+        }
+        if (!send_response(script_.response))
+            return;
+        switch (script_.after) {
+        case After::CloseGracefully: send_close_notify(); drain(); return;
+        case After::Fin: send_fin(); drain(); return;
+        case After::LateCloseNotify:
+            if (!pause(script_.late_close_delay))
+                return;
+            send_close_notify();
+            drain();
+            return;
+        case After::Hold: hold(); return;
+        case After::Reset: send_rst(); return;
+        }
+    }
+
+    std::shared_ptr<ListenerCore> core_;
+    int fd_;
+    SSL* ssl_ = nullptr;
+    Script script_;
+    std::shared_ptr<std::atomic<bool>> done_;
+    Clock::time_point cap_{};
+    ConnectionRecord rec_;
+    Alerts alerts_;
+    std::string head_buf_;
+    std::string tail_;
+    std::uint64_t chunk_got_ = 0;
+};
+
+// ── Accept loop ──────────────────────────────────────────────────────────────
+
+void close_listening_socket(ListenerCore& core) {
+    std::lock_guard lk(core.mu);
+    if (core.lfd >= 0) {
+        ::close(core.lfd);
+        core.lfd = -1;
+    }
+    core.listener_closed = true;
+}
+
+void spawn_connection(const std::shared_ptr<ListenerCore>& core, int fd) {
+    std::unique_lock lk(core->mu);
+    if (core->records.size() >= core->opts.max_connections) {
+        ++core->rejected;
+        lk.unlock();
+        ::close(fd);
+        return;
+    }
+    const std::size_t idx = core->records.size() + 1;
+    const int sidx = idx - 1 < core->scripts.size() ? static_cast<int>(idx - 1) : -1;
+    Script sc = sidx >= 0 ? core->scripts[static_cast<std::size_t>(sidx)] : core->opts.fallback;
+    ConnectionRecord rec;
+    rec.index = idx;
+    rec.script_index = sidx;
+    rec.accepted_at = Clock::now();
+    rec.tls = core->ctx != nullptr;
+    core->records.push_back(rec);
+    core->live_fds.insert(fd);
+    ++core->running;
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    try {
+        std::thread th([core, fd, idx, sidx, sc = std::move(sc), done]() mutable {
+            Session s(core, fd, idx, sidx, std::move(sc), done);
+            s.run();
+        });
+        core->threads.push_back(detail::ConnThread{std::move(th), done});
+    } catch (...) {
+        core->live_fds.erase(fd);
+        --core->running;
+        core->records.back().finished = true;
+        core->records.back().end_reason = "exception";
+        lk.unlock();
+        ::close(fd);
+        core->cv.notify_all();
+        return;
+    }
+    lk.unlock();
+    core->cv.notify_all();
+}
+
+void accept_loop(std::shared_ptr<ListenerCore> core) {
+    block_sigpipe_on_this_thread();
+    while (!core->stop.load()) {
+        if (core->close_listener_req.load()) {
+            bool open = false;
+            {
+                std::lock_guard lk(core->mu);
+                open = core->lfd >= 0;
+            }
+            if (open) {
+                close_listening_socket(*core);
+                core->cv.notify_all();
+            }
+            std::this_thread::sleep_for(Ms(kSliceMs));
+            continue;
+        }
+        pollfd p{core->lfd, POLLIN, 0};
+        if (::poll(&p, 1, kSliceMs) <= 0)
+            continue;
+        const int fd = ::accept4(core->lfd, nullptr, nullptr, SOCK_CLOEXEC);
+        if (fd < 0)
+            continue;
+        spawn_connection(core, fd);
+    }
+    close_listening_socket(*core);
+    core->cv.notify_all();
+}
+
+} // namespace
+
+// ── Listener ─────────────────────────────────────────────────────────────────
+
+Listener::Listener(ListenerOptions opts) : core_(std::make_shared<detail::ListenerCore>()) {
+    ignore_sigpipe_process_wide();
+    core_->opts = std::move(opts);
+    core_->scripts = core_->opts.scripts;
+    auto fail = [this](std::string what) {
+        error_ = std::move(what);
+        if (core_->lfd >= 0) {
+            ::close(core_->lfd);
+            core_->lfd = -1;
+        }
+    };
+    if (core_->opts.tls) {
+        const TestPki& p = core_->opts.pki != nullptr ? *core_->opts.pki : shared_test_pki();
+        std::string err;
+        core_->ctx = make_server_ctx(core_->opts, p, err);
+        if (!core_->ctx) {
+            fail("TLS context: " + err);
+            return;
+        }
+    }
+    core_->lfd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (core_->lfd < 0) {
+        fail(std::string("socket: ") + std::strerror(errno));
+        return;
+    }
+    if (core_->opts.rcvbuf > 0) {
+        int v = core_->opts.rcvbuf;
+        ::setsockopt(core_->lfd, SOL_SOCKET, SO_RCVBUF, &v, sizeof(v));
+    }
+    {
+        int v = 0;
+        socklen_t vl = sizeof(v);
+        if (::getsockopt(core_->lfd, SOL_SOCKET, SO_RCVBUF, &v, &vl) == 0)
+            core_->rcvbuf_actual = v;
+    }
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = 0;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::bind(core_->lfd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+        fail(std::string("bind: ") + std::strerror(errno));
+        return;
+    }
+    if (::listen(core_->lfd, core_->opts.backlog) != 0) {
+        fail(std::string("listen: ") + std::strerror(errno));
+        return;
+    }
+    socklen_t al = sizeof(a);
+    if (::getsockname(core_->lfd, reinterpret_cast<sockaddr*>(&a), &al) != 0) {
+        fail(std::string("getsockname: ") + std::strerror(errno));
+        return;
+    }
+    core_->port = ntohs(a.sin_port);
+    try {
+        acceptor_ = std::thread(accept_loop, core_);
+    } catch (const std::exception& e) {
+        fail(std::string("accept thread: ") + e.what());
+        return;
+    }
+    ok_ = true;
+}
+
+Listener::~Listener() { stop(); }
+
+bool Listener::ok() const { return ok_; }
+const std::string& Listener::error() const { return error_; }
+int Listener::port() const { return core_->port; }
+bool Listener::tls() const { return core_->opts.tls; }
+int Listener::rcvbuf_actual() const { return core_->rcvbuf_actual; }
+
+std::string Listener::url(const std::string& path) const {
+    return std::string(tls() ? "https" : "http") + "://127.0.0.1:" + std::to_string(port()) + path;
+}
+
+std::string Listener::host_url(const std::string& path) const {
+    return std::string(tls() ? "https" : "http") + "://" + kTestHostname + ":" +
+           std::to_string(port()) + path;
+}
+
+void Listener::set_scripts(std::vector<Script> scripts) {
+    std::lock_guard lk(core_->mu);
+    core_->scripts = std::move(scripts);
+}
+
+std::size_t Listener::accepted() const {
+    std::lock_guard lk(core_->mu);
+    return core_->records.size();
+}
+
+std::size_t Listener::rejected_over_limit() const {
+    std::lock_guard lk(core_->mu);
+    return core_->rejected;
+}
+
+bool Listener::listener_closed() const {
+    std::lock_guard lk(core_->mu);
+    return core_->listener_closed;
+}
+
+std::vector<ConnectionRecord> Listener::connections() const {
+    std::lock_guard lk(core_->mu);
+    return core_->records;
+}
+
+std::optional<ConnectionRecord> Listener::connection(std::size_t index) const {
+    std::lock_guard lk(core_->mu);
+    if (index == 0 || index > core_->records.size())
+        return std::nullopt;
+    return core_->records[index - 1];
+}
+
+bool Listener::wait_until(const std::function<bool(const std::vector<ConnectionRecord>&)>& pred,
+                          Ms timeout) const {
+    std::unique_lock lk(core_->mu);
+    return core_->cv.wait_for(lk, timeout, [&] { return pred(core_->records); });
+}
+
+bool Listener::wait_for_accepted(std::size_t n, Ms timeout) const {
+    return wait_until([n](const std::vector<ConnectionRecord>& r) { return r.size() >= n; },
+                      timeout);
+}
+
+bool Listener::wait_for_finished(std::size_t n, Ms timeout) const {
+    return wait_until(
+        [n](const std::vector<ConnectionRecord>& r) {
+            if (r.size() < n)
+                return false;
+            return std::all_of(r.begin(), r.begin() + static_cast<std::ptrdiff_t>(n),
+                               [](const ConnectionRecord& c) { return c.finished; });
+        },
+        timeout);
+}
+
+bool Listener::stop() {
+    if (stopped_)
+        return stop_result_;
+    stopped_ = true;
+    core_->stop.store(true);
+    if (acceptor_.joinable())
+        acceptor_.join(); // never blocks: the accept loop polls in 20 ms slices on a non-blocking fd
+    std::vector<detail::ConnThread> threads;
+    {
+        std::unique_lock lk(core_->mu);
+        for (int fd : core_->live_fds)
+            ::shutdown(fd, SHUT_RDWR);
+        core_->cv.notify_all();
+        core_->cv.wait_for(lk, core_->opts.stop_join_timeout, [this] { return core_->running == 0; });
+        threads = std::move(core_->threads);
+        core_->threads.clear();
+    }
+    std::size_t stuck = 0;
+    for (auto& t : threads) {
+        if (!t.th.joinable())
+            continue;
+        if (t.done->load()) {
+            t.th.join();
+        } else {
+            t.th.detach(); // it holds the shared core, so detaching is memory-safe
+            ++stuck;
+        }
+    }
+    if (stuck != 0)
+        std::fprintf(stderr, "fake_vendor: %zu connection thread(s) did not finish within %lld ms; detached\n",
+                     stuck, static_cast<long long>(core_->opts.stop_join_timeout.count()));
+    stop_result_ = stuck == 0;
+    return stop_result_;
+}
+
+// ── RefusedPort / BlackHole ──────────────────────────────────────────────────
+
+namespace {
+
+int bind_loopback_ephemeral(int fd) {
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = 0;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0)
+        return 0;
+    socklen_t al = sizeof(a);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &al) != 0)
+        return 0;
+    return ntohs(a.sin_port);
+}
+
+} // namespace
+
+RefusedPort::RefusedPort() {
+    fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd_ >= 0)
+        port_ = bind_loopback_ephemeral(fd_); // bound, never listen()ed: a SYN gets an RST
+}
+
+RefusedPort::~RefusedPort() {
+    if (fd_ >= 0)
+        ::close(fd_);
+}
+
+BlackHole::BlackHole() {
+    lfd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (lfd_ < 0)
+        return;
+    port_ = bind_loopback_ephemeral(lfd_);
+    if (port_ == 0 || ::listen(lfd_, 0) != 0) {
+        ::close(lfd_);
+        lfd_ = -1;
+        port_ = 0;
+        return;
+    }
+    filler_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (filler_ < 0)
+        return;
+    timeval tv{2, 0}; // the filler's connect completes at once (backlog 0 admits one); bound it anyway
+    ::setsockopt(filler_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(static_cast<std::uint16_t>(port_));
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::connect(filler_, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+        ::close(filler_);
+        filler_ = -1;
+        return;
+    }
+    sockaddr_in l{};
+    socklen_t ll = sizeof(l);
+    if (::getsockname(filler_, reinterpret_cast<sockaddr*>(&l), &ll) == 0)
+        filler_port_ = ntohs(l.sin_port);
+}
+
+BlackHole::~BlackHole() {
+    if (filler_ >= 0)
+        ::close(filler_);
+    if (lfd_ >= 0)
+        ::close(lfd_);
+}
+
+// ── ScopedSigpipeBlock ───────────────────────────────────────────────────────
+
+ScopedSigpipeBlock::ScopedSigpipeBlock() {
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &s, &old_);
+    was_blocked_ = sigismember(&old_, SIGPIPE) == 1;
+}
+
+ScopedSigpipeBlock::~ScopedSigpipeBlock() {
+    if (!was_blocked_) {
+        sigset_t pend;
+        sigemptyset(&pend);
+        if (sigpending(&pend) == 0 && sigismember(&pend, SIGPIPE) == 1) {
+            sigset_t s;
+            sigemptyset(&s);
+            sigaddset(&s, SIGPIPE);
+            const timespec zero{0, 0};
+            (void)sigtimedwait(&s, nullptr, &zero);
+        }
+    }
+    pthread_sigmask(SIG_SETMASK, &old_, nullptr);
+}
+
+} // namespace yuzu::test::fake_vendor
