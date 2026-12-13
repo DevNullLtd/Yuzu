@@ -17,7 +17,17 @@ GatewayForwardExecutor::GatewayForwardExecutor(std::size_t max_workers, GatewayF
                                                GatewayForwardTiming timing,
                                                GatewayForwardPolicy policy)
     : max_workers_(std::max<std::size_t>(1, max_workers)), io_(std::move(io)), timing_(timing),
-      policy_(policy) {}
+      policy_(policy),
+      reserved_protective_(gateway_forward_reserved_protective(max_workers_,
+                                                               policy.reserved_protective)) {}
+
+bool GatewayForwardExecutor::ordinary_may_start_locked() const noexcept {
+    return ordinary_in_flight_ < max_workers_ - reserved_protective_;
+}
+
+bool GatewayForwardExecutor::work_ready_locked() const noexcept {
+    return !protective_.empty() || (!queue_.empty() && ordinary_may_start_locked());
+}
 
 GatewayForwardExecutor::~GatewayForwardExecutor() {
     stop();
@@ -26,12 +36,14 @@ GatewayForwardExecutor::~GatewayForwardExecutor() {
 bool GatewayForwardExecutor::submit(GatewayForwardBatch batch) {
     if (batch.agent_ids.empty() || batch.route.stub == nullptr)
         return false; // an empty agent_ids is a broadcast to the whole gateway: never sent
+    const bool protective = is_protective_forward(batch.cmd);
     std::unique_lock lock(mu_);
     if (stopping_)
         return false;
     // Start a worker when none is idle and the bound allows one. Workers are started lazily so a
-    // server that never forwards holds none.
-    if (idle_workers_ <= queue_.size() && threads_.size() < max_workers_) {
+    // server that never forwards holds none. Both queues count: an idle worker held back by the
+    // ordinary bound still takes a protective batch.
+    if (idle_workers_ <= queue_.size() + protective_.size() && threads_.size() < max_workers_) {
         try {
             threads_.emplace_back([this] { worker_loop(); });
         } catch (const std::exception& e) {
@@ -47,10 +59,12 @@ bool GatewayForwardExecutor::submit(GatewayForwardBatch batch) {
                          e.what(), threads_.size());
         }
     }
-    queue_.push_back(std::move(batch));
+    (protective ? protective_ : queue_).push_back(std::move(batch));
     publish_depth_locked();
     lock.unlock();
-    cv_.notify_one();
+    // notify_all: cv_ is shared with wait_idle and the pre-send backoff sleep, so a single
+    // notification could wake one of those instead of an idle worker.
+    cv_.notify_all();
     return true;
 }
 
@@ -58,13 +72,19 @@ void GatewayForwardExecutor::worker_loop() {
     std::unique_lock lock(mu_);
     for (;;) {
         ++idle_workers_;
-        cv_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+        cv_.wait(lock, [this] { return stopping_ || work_ready_locked(); });
         --idle_workers_;
         if (stopping_)
             return; // stop() resolves what is still queued
-        GatewayForwardBatch batch = std::move(queue_.front());
-        queue_.pop_front();
+        // Invariant 6: a protective batch first, on any worker; an ordinary one only under the
+        // ordinary bound (work_ready_locked held, so one of the two is available).
+        const bool protective = !protective_.empty();
+        auto& from = protective ? protective_ : queue_;
+        GatewayForwardBatch batch = std::move(from.front());
+        from.pop_front();
         ++in_flight_;
+        if (!protective)
+            ++ordinary_in_flight_;
         publish_depth_locked();
         lock.unlock();
         try {
@@ -82,6 +102,8 @@ void GatewayForwardExecutor::worker_loop() {
         }
         lock.lock();
         --in_flight_;
+        if (!protective)
+            --ordinary_in_flight_;
         publish_depth_locked();
         cv_.notify_all(); // wait_idle
     }
@@ -91,7 +113,7 @@ void GatewayForwardExecutor::publish_depth_locked() {
     if (!io_.depth)
         return;
     try {
-        io_.depth(queue_.size(), in_flight_);
+        io_.depth(queue_.size() + protective_.size(), in_flight_);
     } catch (...) { // NOLINT(bugprone-empty-catch): a lost gauge update only
     }
 }
@@ -355,15 +377,17 @@ void GatewayForwardExecutor::run_batch(const GatewayForwardBatch& batch) {
 }
 
 void GatewayForwardExecutor::stop() noexcept {
+    std::deque<GatewayForwardBatch> leftover_protective; // swapped out, never copied: no allocation
     std::deque<GatewayForwardBatch> leftover;
     std::vector<std::thread> threads;
     {
         std::lock_guard lock(mu_);
-        if (stopping_ && threads_.empty() && queue_.empty())
+        if (stopping_ && threads_.empty() && queue_.empty() && protective_.empty())
             return;
         stopping_ = true;
         for (auto* ctx : live_contexts_)
             ctx->TryCancel();
+        leftover_protective.swap(protective_);
         leftover.swap(queue_);
         threads.swap(threads_);
         publish_depth_locked();
@@ -373,18 +397,22 @@ void GatewayForwardExecutor::stop() noexcept {
         if (t.joinable())
             t.join();
     }
+    for (const auto& batch : leftover_protective)
+        resolve_all(batch, GatewayBatchEnd::kShutdownNotSent);
     for (const auto& batch : leftover)
         resolve_all(batch, GatewayBatchEnd::kShutdownNotSent);
 }
 
 bool GatewayForwardExecutor::wait_idle(std::chrono::milliseconds timeout) {
     std::unique_lock lock(mu_);
-    return cv_.wait_for(lock, timeout, [this] { return queue_.empty() && in_flight_ == 0; });
+    return cv_.wait_for(lock, timeout, [this] {
+        return queue_.empty() && protective_.empty() && in_flight_ == 0;
+    });
 }
 
 std::size_t GatewayForwardExecutor::queued() const {
     std::lock_guard lock(mu_);
-    return queue_.size();
+    return queue_.size() + protective_.size();
 }
 
 std::size_t GatewayForwardExecutor::in_flight() const {

@@ -31,6 +31,14 @@
 ///      to `apply`, so it costs no ingest-gate wait and no database work; it goes to `capped`
 ///      instead. One flooding agent therefore cannot hold the batch's single reading thread, and
 ///      so its batch-mates, behind its own frames.
+///   6. Protective lane (ADR-2005's agent-side pattern, applied here). A batch whose command is
+///      protective (`is_protective_forward`: the ONE predicate `is_protective_action`, never a
+///      second list) waits in its own queue, which every worker takes first, and may run on any
+///      worker. An ordinary batch starts only while fewer than `max_workers - reserved` ordinary
+///      batches are in flight (`ordinary_may_start_locked`, the one admission rule), so
+///      `reserved` workers are always free of fleet questions that can hold a worker for up to
+///      `timeout_seconds + deadline_slack` (360 s by default). The lane guarantees a worker, not
+///      completion: the gateway, the agent's link and the response ingest gate are shared.
 ///
 /// The I/O is injected (`GatewayForwardIo`), so the unit tests drive a real in-process gRPC
 /// ManagementService and record what is applied and counted.
@@ -48,6 +56,8 @@
 #include <vector>
 
 #include <grpcpp/grpcpp.h>
+
+#include <yuzu/protective_actions.hpp>
 
 #include "gateway_forward_batch.hpp"
 
@@ -90,10 +100,32 @@ struct GatewayForwardTiming {
     std::chrono::milliseconds backoff_base{1000};
 };
 
+/// Workers held back for protective batches (invariant 6) at the default pool size: 8 of 64.
+/// A protective batch is usually one device (a quarantine, a release, a containment re-apply, a
+/// Guardian rule push), and the containment reconciler can re-apply drift on several devices at
+/// once, so the reserve is several workers, not ADR-2005's one; ordinary batches keep 56.
+inline constexpr std::size_t kGatewayForwardReservedProtectiveWorkers = 8;
+
+/// The reserve actually held for a pool of `max_workers`: `requested`, clamped so at least one
+/// worker is left for ordinary batches (as ADR-2005's agent pool does). Pure.
+[[nodiscard]] inline std::size_t gateway_forward_reserved_protective(std::size_t max_workers,
+                                                                     std::size_t requested) {
+    const std::size_t workers = max_workers == 0 ? 1 : max_workers;
+    return requested < workers ? requested : workers - 1;
+}
+
+/// True iff the batch's command is protective: ONE predicate, `is_protective_action`
+/// (common/include/yuzu/protective_actions.hpp), never a second list.
+[[nodiscard]] inline bool is_protective_forward(const ::yuzu::agent::v1::CommandRequest& cmd) {
+    return ::yuzu::protective::is_protective_action(cmd.plugin(), cmd.action());
+}
+
 /// What the executor admits. `frame_cap`'s output budget is the response store's
 /// `--response-max-rows-per-agent` in production (response_frame_budget.hpp).
+/// `reserved_protective` is clamped by `gateway_forward_reserved_protective`.
 struct GatewayForwardPolicy {
     FrameCapLimits frame_cap{};
+    std::size_t reserved_protective = kGatewayForwardReservedProtectiveWorkers;
 };
 
 class GatewayForwardExecutor {
@@ -104,7 +136,7 @@ public:
     GatewayForwardExecutor(const GatewayForwardExecutor&) = delete;
     GatewayForwardExecutor& operator=(const GatewayForwardExecutor&) = delete;
 
-    /// Queues one batch. False when the executor is stopped, the batch is empty (an empty
+    /// Queues one batch (in the protective queue when `is_protective_forward(batch.cmd)`). False when the executor is stopped, the batch is empty (an empty
     /// `agent_ids` is a gateway-wide broadcast, never sent), or no worker could be started: the
     /// caller then resolves the batch's agents itself. Does not throw on a refused batch; it may
     /// throw `bad_alloc` while queueing, in which case nothing was queued.
@@ -116,8 +148,11 @@ public:
     /// True once nothing is queued or in flight (tests).
     bool wait_idle(std::chrono::milliseconds timeout);
 
+    /// Batches waiting, both queues.
     [[nodiscard]] std::size_t queued() const;
     [[nodiscard]] std::size_t in_flight() const;
+    /// Workers held back for protective batches (after the clamp).
+    [[nodiscard]] std::size_t reserved_protective() const noexcept { return reserved_protective_; }
     [[nodiscard]] std::size_t workers() const;
     /// True once `stop()` has begun.
     [[nodiscard]] bool stopped() const;
@@ -133,6 +168,9 @@ public:
 private:
     void worker_loop();
     void publish_depth_locked();
+    /// Invariant 6's one admission rule for an ordinary batch.
+    [[nodiscard]] bool ordinary_may_start_locked() const noexcept;
+    [[nodiscard]] bool work_ready_locked() const noexcept;
     bool sleep_unless_stopping(std::chrono::milliseconds d);
     void apply_guarded(const std::string& agent_id, const ::yuzu::agent::v1::CommandResponse& r,
                        const std::string& command_id);
@@ -145,13 +183,16 @@ private:
     GatewayForwardIo io_;
     GatewayForwardTiming timing_;
     GatewayForwardPolicy policy_;
+    const std::size_t reserved_protective_;
 
     mutable std::mutex mu_;
     std::condition_variable cv_; // queue / stop / idle
-    std::deque<GatewayForwardBatch> queue_;
+    std::deque<GatewayForwardBatch> queue_;      // ordinary batches
+    std::deque<GatewayForwardBatch> protective_; // protective batches, taken first
     std::vector<std::thread> threads_;
     std::size_t idle_workers_ = 0;
-    std::size_t in_flight_ = 0;
+    std::size_t in_flight_ = 0;          // every batch being sent
+    std::size_t ordinary_in_flight_ = 0; // the ordinary ones among them
     bool stopping_ = false;
     std::unordered_set<grpc::ClientContext*> live_contexts_;
 };

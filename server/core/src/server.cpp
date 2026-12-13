@@ -10559,7 +10559,11 @@ public:
                             }},
                     yuzu::server::GatewayForwardTiming{},
                     yuzu::server::GatewayForwardPolicy{
-                        .frame_cap = agent_service_.response_frame_cap()});
+                        .frame_cap = agent_service_.response_frame_cap(),
+                        // Invariant 6: workers no fleet question can hold, so a quarantine,
+                        // release or Guardian rule push is never queued behind one.
+                        .reserved_protective =
+                            yuzu::server::kGatewayForwardReservedProtectiveWorkers});
                 if (gw_mgmt_pool_->multi_cluster_mode()) {
                     spdlog::info(
                         "Gateway command forwarding enabled: multi-cluster mode, {} cluster(s) "

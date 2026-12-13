@@ -661,3 +661,138 @@ TEST_CASE("GatewayForwardExecutor: a flooding agent's frames past its budget are
     CHECK(h.capped.size() == 1);
     CHECK(h.counted["ok"] == 10);
 }
+
+// ── Protective lane (ADR-2005's pattern, on the server's gateway forwarder) ──────────────────
+
+TEST_CASE("GatewayForwardExecutor: a protective batch dispatches at once while every ordinary "
+          "worker is held by a long batch",
+          "[gateway_forward_batch][grpc][protective_lane]") {
+    Harness h;
+    std::atomic<bool> release{false};
+    std::atomic<int> protective_seen{0};
+    h.gw.script = [&](grpc::ServerContext* ctx, const mgmt::SendCommandRequest& req,
+                      grpc::ServerWriter<mgmt::SendCommandResponse>* w) {
+        if (req.command().plugin() == "firewall") {
+            ++protective_seen;
+            return answer_all(ctx, req, w);
+        }
+        while (!release && !ctx->IsCancelled())
+            std::this_thread::sleep_for(5ms);
+        return answer_all(ctx, req, w);
+    };
+    GatewayForwardPolicy policy;
+    policy.reserved_protective = 1;
+    GatewayForwardExecutor ex(4, h.io(), fast_timing(), policy);
+    // Six long fleet batches: three run (4 workers - 1 reserved), three queue.
+    for (int i = 0; i < 6; ++i)
+        REQUIRE(ex.submit(h.batch("fleet" + std::to_string(i), 1, "f" + std::to_string(i) + "-")));
+    for (int i = 0; i < 400 && h.gw.concurrent < 3; ++i)
+        std::this_thread::sleep_for(5ms);
+    REQUIRE(h.gw.concurrent == 3);
+    std::this_thread::sleep_for(50ms);
+    CHECK(h.gw.concurrent == 3); // the reserved worker never took an ordinary batch
+
+    auto q = h.batch("quarantine-1", 1, "q");
+    q.cmd.set_plugin("firewall");
+    q.cmd.set_action("quarantine");
+    REQUIRE(ex.submit(std::move(q)));
+    for (int i = 0; i < 400 && protective_seen == 0; ++i)
+        std::this_thread::sleep_for(5ms);
+    CHECK(protective_seen == 1); // dispatched while every fleet batch still runs or waits
+    {
+        std::lock_guard lock(h.mu);
+        CHECK(h.applied.contains("q0"));
+    }
+    release = true;
+    REQUIRE(ex.wait_idle(20s));
+    CHECK(h.gw.calls == 7);
+    CHECK(h.gw.max_concurrent <= 4);
+}
+
+TEST_CASE("GatewayForwardExecutor: protective batches are taken before queued ordinary ones and "
+          "may use every worker",
+          "[gateway_forward_batch][grpc][protective_lane]") {
+    Harness h;
+    std::mutex order_mu;
+    std::vector<std::string> order;
+    std::atomic<bool> release{false};
+    h.gw.script = [&](grpc::ServerContext* ctx, const mgmt::SendCommandRequest& req,
+                      grpc::ServerWriter<mgmt::SendCommandResponse>* w) {
+        {
+            std::lock_guard lock(order_mu);
+            order.push_back(req.command().command_id());
+        }
+        while (req.command().command_id() == "hold" && !release && !ctx->IsCancelled())
+            std::this_thread::sleep_for(5ms);
+        return answer_all(ctx, req, w);
+    };
+    GatewayForwardPolicy policy;
+    policy.reserved_protective = 1;
+    GatewayForwardExecutor ex(2, h.io(), fast_timing(), policy);
+    REQUIRE(ex.submit(h.batch("hold", 1, "h")));
+    for (int i = 0; i < 400 && h.gw.calls == 0; ++i)
+        std::this_thread::sleep_for(5ms);
+    REQUIRE(ex.submit(h.batch("ordinary", 1, "o"))); // waits: the one ordinary worker is busy
+    auto g = h.batch("guard", 1, "g");
+    g.cmd.set_plugin("__guard__");
+    g.cmd.set_action("push_rules");
+    REQUIRE(ex.submit(std::move(g)));
+    REQUIRE(ex.wait_idle(200ms) == false);
+    {
+        std::lock_guard lock(order_mu);
+        REQUIRE(order.size() == 2);
+        CHECK(order[1] == "guard");
+    }
+    release = true;
+    REQUIRE(ex.wait_idle(20s));
+    std::lock_guard lock(order_mu);
+    CHECK(order == std::vector<std::string>{"hold", "guard", "ordinary"});
+}
+
+TEST_CASE("GatewayForwardExecutor: the reserve never takes the last worker, and ordinary "
+          "plugins with protective-sounding names are not protective",
+          "[gateway_forward_batch][protective_lane]") {
+    CHECK(gateway_forward_reserved_protective(1, 8) == 0);
+    CHECK(gateway_forward_reserved_protective(2, 8) == 1);
+    CHECK(gateway_forward_reserved_protective(64, 8) == 8);
+    CHECK(gateway_forward_reserved_protective(64, 0) == 0);
+    apb::CommandRequest c = make_cmd("x");
+    c.set_plugin("firewall");
+    c.set_action("rules");
+    CHECK_FALSE(is_protective_forward(c));
+    c.set_action("Quarantine");
+    CHECK(is_protective_forward(c));
+    c.set_plugin("__guard__");
+    c.set_action("push_rules");
+    CHECK(is_protective_forward(c));
+}
+
+TEST_CASE("GatewayForwardExecutor: stop() resolves queued protective and ordinary batches alike",
+          "[gateway_forward_batch][grpc][protective_lane]") {
+    Harness h;
+    h.gw.script = [](grpc::ServerContext* ctx, const mgmt::SendCommandRequest&,
+                     grpc::ServerWriter<mgmt::SendCommandResponse>*) {
+        while (!ctx->IsCancelled())
+            std::this_thread::sleep_for(5ms);
+        return grpc::Status::OK;
+    };
+    GatewayForwardExecutor ex(1, h.io(), fast_timing()); // one worker: the reserve clamps to 0
+    CHECK(ex.reserved_protective() == 0);
+    REQUIRE(ex.submit(h.batch("hold", 1, "h")));
+    for (int i = 0; i < 400 && h.gw.calls == 0; ++i)
+        std::this_thread::sleep_for(5ms);
+    REQUIRE(ex.submit(h.batch("ordinary", 2, "o")));
+    auto q = h.batch("release", 2, "q");
+    q.cmd.set_plugin("firewall");
+    q.cmd.set_action("release");
+    REQUIRE(ex.submit(std::move(q)));
+    CHECK(ex.queued() == 2);
+    ex.stop();
+    CHECK(ex.queued() == 0);
+    CHECK(h.gw.calls == 1); // neither queued batch was sent
+    for (const auto& [a, r] : h.one_terminal_each(2, "o"))
+        CHECK(r.error().code() == "gateway_forward_shutdown");
+    for (const auto& [a, r] : h.one_terminal_each(2, "q"))
+        CHECK(r.error().code() == "gateway_forward_shutdown");
+    CHECK(h.counted["shutdown"] == 4);
+}

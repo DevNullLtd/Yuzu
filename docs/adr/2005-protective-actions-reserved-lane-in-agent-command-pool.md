@@ -85,6 +85,17 @@ not owner-accepted: it is tracked in #8288.
 - A wedge is still visible only as commands that never finish; the tag above makes the pool state
   readable from the server, nothing more.
 
+## Update (2026-12-13): the same lane on the server's gateway forwarder
+
+The server's gateway forwarding pool (`server/core/src/gateway_forward_executor.hpp`, invariant
+6) applies this pattern to whole forwarding calls: a protective call waits in its own queue,
+taken first, and an ordinary call starts only under `ordinary_may_start_locked` (fewer than
+`workers - reserved` ordinary calls in flight). Membership is the same `is_protective_action`,
+through `is_protective_forward`. The reserve is 8 of 64, not 1, because a protective call there
+is usually one device and the containment reconciler can re-apply several at once, while an
+ordinary call can hold its worker for up to 360 s. The invariants below hold for it too, with
+`GatewayForwardExecutor::ordinary_may_start_locked` as its one admission rule.
+
 ## Invariants (catastrophic-if-violated)
 
 - The admission rule exists only in `ThreadPool::ordinary_may_start_locked`; a second copy at a call
