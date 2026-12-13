@@ -17,6 +17,9 @@
 #include "guardian_rule_eval.hpp" // RuleAssertion, EvalReason, ComplianceVerdict
 
 #include <cstdint>
+#include <functional>
+#include <map>
+#include <optional>
 #include <string>
 
 namespace yuzu::agent {
@@ -43,15 +46,40 @@ struct FixOutcome {
     std::string action;            ///< e.g. "registry-write", "service-start"
     std::uint64_t latency_us{0};
     bool target_absent{false}; ///< a start found no such service: try again on a timer
+    /// What the pre-write read saw, when it could tell.
+    std::optional<ReadResult<RegistrySnapshot>> registry_seen;
+    std::optional<ReadResult<ServiceRunState>> service_seen;
 };
+
+/// The pre-write reads of one fix pass. The evaluation that follows uses them in place
+/// of reading again, so it judges and reports what was there before the write.
+struct FixPreRead {
+    std::map<std::string, ReadResult<RegistrySnapshot>> registry; ///< by value name
+    std::optional<ReadResult<ServiceRunState>> service;
+};
+
+/// What the pre-write read found.
+struct FixObservation {
+    ComplianceVerdict verdict{ComplianceVerdict::Unknown};
+    std::string detected; ///< the live value or state, as a drift record spells it
+};
+
+/// Asked between the read and the write. False = do not write.
+using FixGate = std::function<bool(const FixObservation&)>;
 
 /// Changes endpoint state toward a rule's desired state. Takes only a target and
 /// a desired state, so an implementation needs no Guardian rule or event types.
 class IFixActions {
 public:
     virtual ~IFixActions() = default;
-    [[nodiscard]] virtual FixOutcome apply(const SparkSpec& target,
-                                           const RuleAssertion& desired) noexcept = 0;
+    /// Read, ask `may_write` unless the target is already compliant, then write. An
+    /// empty gate writes.
+    [[nodiscard]] virtual FixOutcome apply(const SparkSpec& target, const RuleAssertion& desired,
+                                           const FixGate& may_write) noexcept = 0;
+    [[nodiscard]] FixOutcome apply(const SparkSpec& target,
+                                   const RuleAssertion& desired) noexcept {
+        return apply(target, desired, FixGate{});
+    }
 };
 
 /// What the fix component needs from the runtime that produced the signals.

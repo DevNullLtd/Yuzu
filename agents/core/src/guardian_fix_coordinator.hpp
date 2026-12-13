@@ -9,14 +9,17 @@
  * state itself, and nothing arms or disarms a rule.
  *
  * THREADS. Each watched key has a detached fixer thread. dispatcher() hands it the
- * key's event evaluation; the signals that evaluation raises are decided on that
- * same thread and the write follows with no hand-off. Signals from any other thread
- * go to an inbox read by one owned policy thread, which queues writes to the fixer.
- * Per-rule state is guarded by a state mutex. The policy thread makes every
- * IFixPort::report call. A second owned thread makes every IFixPort::request_recheck
- * call, because a recheck performs a blocking read. No mutex here is held across a
- * report, a recheck or an action call. A read or write that never returns holds its
- * own key's thread only; after 5 s that key's events are no longer dispatched to it.
+ * key's events: it reads, asks the policy and writes FIRST, then runs the runtime's
+ * evaluation with what it read before the write, which raises the signals that
+ * report it. So a report lags its write, and nothing is written under the
+ * evaluation's lock. Signals from any other thread go to an inbox read by one owned
+ * policy thread, which queues writes to the same fixer. Per-rule state is guarded by
+ * a state mutex. The policy thread makes every IFixPort::report call except for a
+ * signal it failed to handle. A second owned thread makes every
+ * IFixPort::request_recheck call, because a recheck performs a blocking read. No
+ * mutex here is held across a report, a recheck, a read or a write. One that never
+ * returns holds its own key's thread only; after 5 s that key's events are no longer
+ * dispatched to it.
  *
  * WHEN IT ACTS. A Drifted signal is acted on when its reason is Event, when the
  * previous verdict for that generation was not Drifted, or when the coordinator
@@ -59,6 +62,7 @@ public:
         std::chrono::milliseconds absent_retry{30000};
         /// A key's fixer busy this long is not given that key's next event.
         std::chrono::milliseconds fixer_stall{5000};
+        std::size_t max_fixers{64}; ///< keys beyond it share one overflow thread
         std::size_t max_pending_records{256}; ///< refused records kept; oldest dropped beyond it
     };
     using Clock = std::function<std::chrono::steady_clock::time_point()>;
@@ -77,10 +81,11 @@ public:
     /// after destruction is safe and does nothing.
     [[nodiscard]] std::function<void(const std::vector<FixSignal>&)> observer();
 
-    /// For GuardianSparkRuntime::set_fix_dispatcher: run an event evaluation on the
-    /// key's fixer thread. False = not taken, the caller evaluates it itself. Same
-    /// lifetime safety as observer().
-    [[nodiscard]] std::function<bool(const std::string&, std::function<void()>)> dispatcher();
+    /// For GuardianSparkRuntime::set_fix_dispatcher: fix the event's key on its fixer
+    /// thread, then call `report` there. False = not taken, the caller evaluates the
+    /// event itself. Same lifetime safety as observer().
+    [[nodiscard]] std::function<bool(const std::string&, std::function<void(const FixPreRead&)>)>
+    dispatcher();
 
     /// The off switch. While false nothing is written; drifts are still reported.
     void set_enabled(bool enabled) noexcept;

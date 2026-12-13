@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -31,7 +32,10 @@ struct Actions : IFixActions {
     std::vector<std::string> wrote; ///< value_name of every apply
     std::thread::id wrote_on;       ///< thread of the latest apply
 
-    FixOutcome apply(const SparkSpec&, const RuleAssertion& a) noexcept override {
+    FixOutcome apply(const SparkSpec&, const RuleAssertion& a,
+                     const FixGate& may_write) noexcept override {
+        if (may_write && !may_write({ComplianceVerdict::Drifted, "seen"}))
+            return FixOutcome{};
         std::unique_lock<std::mutex> lk{mu};
         wrote.push_back(a.value_name);
         wrote_on = std::this_thread::get_id();
@@ -62,10 +66,15 @@ struct Port : IFixPort {
     std::vector<GuardDrift> records;
     std::vector<std::int64_t> detected;
     bool refuse{false};
+    mutable bool throw_once{false}; ///< still_current throws the next time it is asked
     mutable int stale_after{-1}; ///< still_current answers true this many more times
 
     bool still_current(const std::string& id, std::uint64_t gen) const override {
         std::lock_guard<std::mutex> lk{mu};
+        if (throw_once) {
+            throw_once = false;
+            throw std::runtime_error{"test"};
+        }
         if (stale_after == 0)
             return false;
         if (stale_after > 0)
@@ -490,24 +499,107 @@ TEST_CASE("fix coordinator: stop returns with a write hung, and drops what comes
     rig.feed({drift(rig, "c")}); // the observer outlives the coordinator
 }
 
-TEST_CASE("fix coordinator: a dispatched evaluation is fixed on the thread that ran it",
+TEST_CASE("fix coordinator: an event is written first and reported by the evaluation after",
           "[guardian][fix]") {
     Rig rig;
     const auto dispatch = rig.co->dispatcher();
-    CHECK_FALSE(dispatch("key", [] {})); // no rule seen for the key yet
+    CHECK_FALSE(dispatch("key", [](const FixPreRead&) {})); // no rule seen for the key yet
     rig.send(drift(rig, "a"));
     rig.expect(1, 1);
     rig.advance(6s); // past the write spacing
-    std::thread::id evaluated_on;
-    REQUIRE(dispatch("key", [&] {
-        evaluated_on = std::this_thread::get_id();
+    std::thread::id reported_on;
+    std::size_t written_at_report = 0;
+    REQUIRE(dispatch("key", [&](const FixPreRead&) {
+        reported_on = std::this_thread::get_id();
+        written_at_report = rig.actions->count();
         rig.feed({drift(rig, "a")});
     }));
     rig.expect(2, 2);
-    CHECK(evaluated_on != std::this_thread::get_id());
-    CHECK(rig.actions->wrote_on == evaluated_on);
+    CHECK(written_at_report == 2); // the write did not wait for the evaluation
+    CHECK(reported_on != std::this_thread::get_id());
+    CHECK(rig.actions->wrote_on == reported_on);
+    CHECK(rig.port->record(1).remediation_attempted);
+    CHECK(rig.port->record(1).detected_value == "bad"); // the evaluation's drift
     rig.co->set_enabled(false);
-    CHECK_FALSE(dispatch("key", [] {}));
+    CHECK_FALSE(dispatch("key", [](const FixPreRead&) {}));
+}
+
+TEST_CASE("fix coordinator: a write with no evaluation signal is still recorded",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    rig.advance(6s);
+    REQUIRE(rig.co->dispatcher()("key", [](const FixPreRead&) {}));
+    rig.expect(2, 2);
+    CHECK(rig.port->record(1).remediation_attempted);
+    CHECK(rig.port->record(1).detected_value == "seen"); // what the fix pass read
+}
+
+TEST_CASE("fix coordinator: a write refused by spacing is reported once and not written",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    REQUIRE(rig.co->dispatcher()("key", [&](const FixPreRead&) { rig.feed({drift(rig, "a")}); }));
+    rig.expect(1, 2);
+    CHECK_FALSE(rig.port->record(1).remediation_attempted);
+}
+
+TEST_CASE("fix coordinator: one event writes every drifted rule of its key", "[guardian][fix]") {
+    Rig rig;
+    rig.send(drift(rig, "a"));
+    rig.send(drift(rig, "b"));
+    rig.expect(2, 2);
+    rig.advance(6s);
+    REQUIRE(rig.co->dispatcher()("key", [](const FixPreRead&) {}));
+    rig.expect(4, 4);
+}
+
+TEST_CASE("fix coordinator: a write that hangs after an event still alerts", "[guardian][fix]") {
+    Rig rig;
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    rig.advance(6s);
+    rig.actions->set_hold(true);
+    REQUIRE(rig.co->dispatcher()("key", [](const FixPreRead&) {}));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 2; }));
+    rig.ms->fetch_add(11'000); // past the deadline; the fix pass is still running
+    rig.co->wake_for_test();
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->record_count() == 2; }));
+    CHECK_FALSE(rig.port->record(1).remediation_attempted);
+    rig.actions->set_hold(false);
+    rig.expect(2, 3);
+    CHECK(rig.port->record(2).remediation_attempted);
+}
+
+TEST_CASE("fix coordinator: a signal the policy fails on still reports its drift",
+          "[guardian][fix]") {
+    Rig rig;
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->current["a"] = 1;
+    }
+    const auto signal = drift(rig, "a");
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->throw_once = true;
+    }
+    rig.send(signal);
+    rig.expect(0, 1);
+    CHECK_FALSE(rig.port->record(0).remediation_attempted);
+}
+
+TEST_CASE("fix coordinator: keys past the thread cap still write, without dispatch",
+          "[guardian][fix]") {
+    Rig rig{GuardianFixCoordinator::Config{.max_fixers = 1}};
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    auto other = drift(rig, "b");
+    other.key = "key2";
+    rig.send(other);
+    rig.expect(2, 2);
+    CHECK_FALSE(rig.co->dispatcher()("key2", [](const FixPreRead&) {}));
 }
 
 TEST_CASE("fix coordinator: a stalled fixer is not given more events and does not hold up stop",
@@ -518,13 +610,14 @@ TEST_CASE("fix coordinator: a stalled fixer is not given more events and does no
     rig.expect(1, 1);
     auto release = std::make_shared<std::atomic<bool>>(false);
     auto entered = std::make_shared<std::atomic<bool>>(false);
-    REQUIRE(dispatch("key", [release, entered] {
+    REQUIRE(dispatch("key", [release, entered](const FixPreRead&) {
         entered->store(true);
         while (!release->load())
             std::this_thread::sleep_for(1ms);
     }));
     REQUIRE(yuzu::test::spin_until([&] { return entered->load(); }));
-    REQUIRE(yuzu::test::spin_until([&] { return !dispatch("key", [] {}); }));
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return !dispatch("key", [](const FixPreRead&) {}); }));
     rig.co->stop();
     CHECK(rig.co->active_workers() == 1);
     release->store(true);

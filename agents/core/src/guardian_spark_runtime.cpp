@@ -1,7 +1,5 @@
 #include "guardian_spark_runtime.hpp"
 
-#include "guardian_state_reader.hpp" // ScopedInlineReads
-
 #include "guardian_scope_guard.hpp" // GuardianRollback (terminate-safe rollback)
 #include "spark_key_rule_index.hpp"
 
@@ -4486,9 +4484,9 @@ bool GuardianSparkRuntime::dispatch_event(const std::string& key,
                 return false;
             dispatch = fix_dispatch_;
         }
-        return dispatch && dispatch(key, [self = shared_from_this(), key, trigger] {
-                   const ScopedInlineReads inline_reads;
-                   self->evaluate_key_on(key, EvalReason::Event, trigger, true);
+        return dispatch && dispatch(key, [self = shared_from_this(), key,
+                                          trigger](const FixPreRead& pre) {
+                   self->evaluate_key(key, EvalReason::Event, trigger, &pre);
                });
     } catch (...) {
         return false;
@@ -4497,18 +4495,12 @@ bool GuardianSparkRuntime::dispatch_event(const std::string& key,
 
 void GuardianSparkRuntime::set_fix_dispatcher(FixDispatch dispatcher) {
     std::lock_guard<std::mutex> lk{registry_mu_};
-    if (dispatcher)
-        dispatching_.store(true); // never cleared: a dispatched read may still be running
     fix_dispatch_ = std::move(dispatcher);
 }
 
 void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reason,
-                                        std::optional<EvalTrigger> trigger) {
-    evaluate_key_on(key, reason, std::move(trigger), false);
-}
-
-void GuardianSparkRuntime::evaluate_key_on(const std::string& key, EvalReason reason,
-                                           std::optional<EvalTrigger> trigger, bool dispatched) {
+                                        std::optional<EvalTrigger> trigger,
+                                        const FixPreRead* pre) {
     std::shared_ptr<PerKey> pk;
     SparkSpec spec;
     {
@@ -4527,38 +4519,7 @@ void GuardianSparkRuntime::evaluate_key_on(const std::string& key, EvalReason re
     // compliance). Per-key, so sibling keys run concurrently. unique_lock (not
     // lock_guard) so #4606 criterion-10's deferred log emission below can explicitly
     // release it before doing any I/O.
-    const auto steady_ns = [] {
-        return std::chrono::duration_cast<std::chrono::nanoseconds>(
-                   std::chrono::steady_clock::now().time_since_epoch())
-            .count();
-    };
-    // Cleared after eval_lk is released (declared first, so destroyed last).
-    struct DispatchedMark {
-        std::atomic<std::int64_t>* since{nullptr};
-        ~DispatchedMark() {
-            if (since)
-                since->store(0);
-        }
-    } mark;
-    std::unique_lock<std::mutex> eval_lk{pk->eval_mu, std::defer_lock};
-    bool stalled = false; // no lock and no read: this pass commits Unknown
-    if (dispatched) {
-        eval_lk.lock();
-        pk->dispatched_since_ns.store(steady_ns());
-        mark.since = &pk->dispatched_since_ns;
-    } else if (!dispatching_.load()) {
-        eval_lk.lock();
-    } else {
-        constexpr std::int64_t kStallNs = 5'000'000'000;
-        while (!eval_lk.try_lock()) {
-            const std::int64_t since = pk->dispatched_since_ns.load();
-            if (since != 0 && steady_ns() - since > kStallNs) {
-                stalled = true; // that key's thread is stuck: report it rather than wait
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds{1});
-        }
-    }
+    std::unique_lock<std::mutex> eval_lk{pk->eval_mu};
 
     const bool is_file = spec.type == SparkType::File;
     const bool is_reg = spec.type == SparkType::Registry;
@@ -4622,18 +4583,27 @@ void GuardianSparkRuntime::evaluate_key_on(const std::string& key, EvalReason re
     ReadResult<FileSnapshot> file_read;
     RegistryRead reg_read;
     ReadResult<ServiceRunState> svc_read;
-    if (stalled) { // only Registry and Service keys are ever dispatched
-        const std::string why = "read stalled on the fix thread";
-        for (const std::string& name : rplan.value_names)
-            reg_read.values.emplace(name, read_unknown<RegistrySnapshot>(why));
-        if (is_svc)
-            svc_read = read_unknown<ServiceRunState>(why);
-    } else if (is_file)
+    if (is_file)
         file_read = reader_->read_file(std::get<FileSparkParams>(spec.params), fplan);
-    else if (is_reg)
-        reg_read = reader_->read_registry(std::get<RegistrySparkParams>(spec.params), rplan);
-    else if (is_svc)
-        svc_read = reader_->read_service(std::get<ServiceSparkParams>(spec.params));
+    else if (is_reg) {
+        const bool covered = pre && std::all_of(rplan.value_names.begin(), rplan.value_names.end(),
+                                                [pre](const std::string& name) {
+                                                    return pre->registry.contains(name);
+                                                });
+        if (covered) {
+            for (const std::string& name : rplan.value_names)
+                reg_read.values.emplace(name, pre->registry.at(name));
+        } else {
+            reg_read = reader_->read_registry(std::get<RegistrySparkParams>(spec.params), rplan);
+            if (pre) // what was there before the write wins over what is there now
+                for (const auto& [name, seen] : pre->registry)
+                    if (const auto it = reg_read.values.find(name); it != reg_read.values.end())
+                        it->second = seen;
+        }
+    } else if (is_svc)
+        svc_read = pre && pre->service
+                       ? *pre->service
+                       : reader_->read_service(std::get<ServiceSparkParams>(spec.params));
     else
         return; // non-event-driven type is never armed here
 
@@ -4960,8 +4930,7 @@ void GuardianSparkRuntime::evaluate_key_on(const std::string& key, EvalReason re
     // thread (see guardian_spark_timing.hpp). The waker also means a T_wire line can
     // reach the log before its own T_detect line - correlate by event_id and the
     // embedded *_wall_ns fields, never file order.
-    if (eval_lk.owns_lock())
-        eval_lk.unlock();
+    eval_lk.unlock();
     if (!staged.empty()) {
         try {
             for (const EvalTimingRecord& r : staged)

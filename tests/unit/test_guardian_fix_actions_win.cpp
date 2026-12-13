@@ -87,6 +87,29 @@ TEST_CASE("fix actions: a missing registry key is created, then left alone, then
     CHECK(key.value() == L"other");
 }
 
+TEST_CASE("fix actions: the gate is asked only for a drifted value, and can refuse the write",
+          "[guardian][fix]") {
+    ScratchKey key;
+    const auto actions = make_platform_fix_actions();
+    const auto rule = reg_rule("REG_SZ", "good");
+    REQUIRE(actions->apply(key.spec(), rule).success);
+    int asked = 0;
+    const FixGate refuse = [&asked](const FixObservation& seen) {
+        ++asked;
+        CHECK(seen.verdict == ComplianceVerdict::Drifted);
+        CHECK(seen.detected == "good");
+        return false;
+    };
+    const FixOutcome same = actions->apply(key.spec(), rule, refuse);
+    CHECK(same.already_compliant);
+    CHECK(asked == 0);
+    REQUIRE(same.registry_seen.has_value());
+    const FixOutcome refused = actions->apply(key.spec(), reg_rule("REG_SZ", "other"), refuse);
+    CHECK(asked == 1);
+    CHECK_FALSE(refused.attempted);
+    CHECK(actions->apply(key.spec(), rule).already_compliant); // nothing was written
+}
+
 TEST_CASE("fix actions: a value that cannot be written creates no key", "[guardian][fix]") {
     const auto actions = make_platform_fix_actions();
     ScratchKey key;

@@ -131,17 +131,28 @@ struct ScCloser {
     }
 };
 
-FixOutcome apply_registry(const RegistrySparkParams& p, const RuleAssertion& a) {
-    // Re-read first, judged by the same evaluation as detection.
+FixOutcome apply_registry(const RegistrySparkParams& p, const RuleAssertion& a,
+                          const FixGate& may_write) {
+    // Read first, judged by the same evaluation as detection.
     const RegistryRead read = read_registry_unbounded(p, RegistryReadPlan{{a.value_name}});
+    FixOutcome out;
+    FixObservation seen;
     if (const auto it = read.values.find(a.value_name); it != read.values.end()) {
         RuleEvalState scratch;
         const EvalOutcome now =
             eval_registry(a, it->second, scratch, 0, std::chrono::steady_clock::now(), true);
-        if (now.verdict == ComplianceVerdict::Compliant)
-            return FixOutcome{.already_compliant = true};
+        if (it->second.known)
+            out.registry_seen = it->second;
+        seen = {now.verdict, now.drift.detected_value};
     }
-    FixOutcome out{.attempted = true, .action = "registry-write"};
+    if (seen.verdict == ComplianceVerdict::Compliant) {
+        out.already_compliant = true;
+        return out;
+    }
+    if (may_write && !may_write(seen))
+        return out;
+    out.attempted = true;
+    out.action = "registry-write";
     const HKEY root = hive_from_name(p.hive);
     if (!root)
         return out;
@@ -166,67 +177,95 @@ FixOutcome apply_registry(const RegistrySparkParams& p, const RuleAssertion& a) 
     return out;
 }
 
-FixOutcome apply_service(const ServiceSparkParams& p, const RuleAssertion& a) {
+FixOutcome apply_service(const ServiceSparkParams& p, const RuleAssertion& a,
+                         const FixGate& may_write) {
     const ServiceGuard::Desired desired = (a.kind == AssertionKind::ServiceRunning)
                                               ? ServiceGuard::Desired::Running
                                               : ServiceGuard::Desired::Stopped;
     const bool start = desired == ServiceGuard::Desired::Running;
-    FixOutcome failed{.attempted = true, .action = start ? "service-start" : "service-stop"};
+    FixOutcome out;
+    const auto failed = [&out, start] {
+        out.attempted = true;
+        out.action = start ? "service-start" : "service-stop";
+        return out;
+    };
+    // Nothing is known about the service: a gate refuses, an ungated write fails.
+    const auto unreadable = [&] {
+        return may_write && !may_write({ComplianceVerdict::Unknown, {}}) ? out : failed();
+    };
     ScCloser scm{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)};
     if (!scm.h)
-        return failed;
+        return unreadable();
     ScCloser svc{OpenServiceW(
         scm.h, to_wide(p.service_name).c_str(),
         SERVICE_QUERY_STATUS | (start ? (SERVICE_START | SERVICE_PAUSE_CONTINUE) : SERVICE_STOP))};
     if (!svc.h) {
-        // An absent service is stopped; it cannot be started.
-        if (GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST) {
-            if (!start)
-                return FixOutcome{.already_compliant = true};
-            failed.target_absent = true;
+        if (GetLastError() != ERROR_SERVICE_DOES_NOT_EXIST)
+            return unreadable();
+        // An absent service is stopped (the reader says the same); it cannot be started.
+        out.service_seen = read_known(ServiceRunState::Stopped);
+        if (!start) {
+            out.already_compliant = true;
+            return out;
         }
-        return failed;
+        if (may_write && !may_write({ComplianceVerdict::Drifted,
+                                     std::string{service_state_token(ServiceState::Stopped)}}))
+            return out;
+        out.target_absent = true;
+        return failed();
     }
     SERVICE_STATUS_PROCESS ssp{};
     DWORD needed = 0;
     if (!QueryServiceStatusEx(svc.h, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp),
                               sizeof(ssp), &needed))
-        return failed;
+        return unreadable();
     ServiceState observed{};
+    ServiceRunState run{};
     switch (ssp.dwCurrentState) {
     case SERVICE_RUNNING:
         observed = ServiceState::Running;
+        run = ServiceRunState::Running;
         break;
     case SERVICE_STOPPED:
         observed = ServiceState::Stopped;
+        run = ServiceRunState::Stopped;
         break;
     case SERVICE_PAUSED:
         observed = ServiceState::Paused;
+        run = ServiceRunState::Paused;
         break;
     default:
-        return FixOutcome{}; // between states: nothing to do now, the next change re-signals
+        return out; // between states: nothing to do now, the next change re-signals
     }
-    if (service_is_compliant(desired, observed))
-        return FixOutcome{.already_compliant = true};
+    out.service_seen = read_known(run);
+    if (service_is_compliant(desired, observed)) {
+        out.already_compliant = true;
+        return out;
+    }
+    if (may_write && !may_write({ComplianceVerdict::Drifted,
+                                 std::string{service_state_token(observed)}}))
+        return out;
     const auto t0 = std::chrono::steady_clock::now();
     const auto r = fix_actions::control_service(svc.h, desired, observed);
-    return FixOutcome{.attempted = true,
-                      .success = r.success,
-                      .action = r.action,
-                      .latency_us = micros_since(t0)};
+    out.attempted = true;
+    out.success = r.success;
+    out.action = r.action;
+    out.latency_us = micros_since(t0);
+    return out;
 }
 
 class PlatformFixActions final : public IFixActions {
 public:
-    FixOutcome apply(const SparkSpec& spec, const RuleAssertion& a) noexcept override {
+    FixOutcome apply(const SparkSpec& spec, const RuleAssertion& a,
+                     const FixGate& may_write) noexcept override {
         try {
             if (const auto* reg = std::get_if<RegistrySparkParams>(&spec.params);
                 reg && a.kind == AssertionKind::RegistryEquals)
-                return apply_registry(*reg, a);
+                return apply_registry(*reg, a, may_write);
             if (const auto* svc = std::get_if<ServiceSparkParams>(&spec.params);
                 svc && (a.kind == AssertionKind::ServiceRunning ||
                         a.kind == AssertionKind::ServiceStopped))
-                return apply_service(*svc, a);
+                return apply_service(*svc, a, may_write);
             return FixOutcome{}; // nothing else is ever written
         } catch (...) {
             return FixOutcome{.attempted = true, .success = false};

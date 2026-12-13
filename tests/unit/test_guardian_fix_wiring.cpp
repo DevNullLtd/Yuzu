@@ -37,7 +37,8 @@ struct World {
     ReadResult<ServiceRunState> svc{read_known(ServiceRunState::Stopped)};
     std::atomic<int> writes{0};
     std::atomic<bool> hold_read{false};
-    std::atomic<bool> read_held{false};
+    std::atomic<bool> hold_write{false};
+    std::atomic<bool> write_held{false};
 };
 
 struct Reader : IStateReader {
@@ -48,7 +49,6 @@ struct Reader : IStateReader {
     }
     RegistryRead read_registry(const RegistrySparkParams&, const RegistryReadPlan& plan) override {
         for (int i = 0; w->hold_read.load() && i < 20000; ++i) { // bounded: fail, not hang
-            w->read_held.store(true);
             std::this_thread::sleep_for(1ms);
         }
         std::lock_guard<std::mutex> lk{w->mu};
@@ -76,11 +76,34 @@ struct Backend : ISparkBackend {
 struct Actions : IFixActions {
     std::shared_ptr<World> w;
     explicit Actions(std::shared_ptr<World> world) : w(std::move(world)) {}
-    FixOutcome apply(const SparkSpec&, const RuleAssertion& a) noexcept override {
-        std::lock_guard<std::mutex> lk{w->mu};
-        w->value = a.expected_value;
+    FixOutcome apply(const SparkSpec&, const RuleAssertion& a,
+                     const FixGate& may_write) noexcept override {
+        std::string seen;
+        {
+            std::lock_guard<std::mutex> lk{w->mu};
+            seen = w->value;
+        }
+        FixOutcome out;
+        out.registry_seen = read_known(RegistrySnapshot{.present = true, .value = seen});
+        if (seen == a.expected_value) {
+            out.already_compliant = true;
+            return out;
+        }
+        if (may_write && !may_write({ComplianceVerdict::Drifted, seen}))
+            return out;
+        for (int i = 0; w->hold_write.load() && i < 20000; ++i) {
+            w->write_held.store(true);
+            std::this_thread::sleep_for(1ms);
+        }
+        {
+            std::lock_guard<std::mutex> lk{w->mu};
+            w->value = a.expected_value;
+        }
         w->writes.fetch_add(1);
-        return FixOutcome{.attempted = true, .success = true, .action = "registry-write"};
+        out.attempted = true;
+        out.success = true;
+        out.action = "registry-write";
+        return out;
     }
 };
 
@@ -167,16 +190,10 @@ SparkEvent fired(const std::string& key) {
 }
 } // namespace
 
-TEST_CASE("fix wiring: an event for an enforce rule is evaluated and fixed on the key's thread",
+TEST_CASE("fix wiring: an event is fixed without waiting for the runtime's read, then reported",
           "[guardian][fix]") {
     Joined j;
-    auto taken = std::make_shared<std::atomic<int>>(0);
-    j.rt->set_fix_dispatcher([taken, d = j.co.dispatcher()](const std::string& key,
-                                                            std::function<void()> job) {
-        const bool ok = d(key, std::move(job));
-        *taken += ok ? 1 : 0;
-        return ok;
-    });
+    j.rt->set_fix_dispatcher(j.co.dispatcher());
     j.co.set_enabled(false);
     j.rt->evaluate_key(j.key, EvalReason::Initial); // the key gets its thread
     j.settle();
@@ -186,44 +203,39 @@ TEST_CASE("fix wiring: an event for an enforce rule is evaluated and fixed on th
         std::lock_guard<std::mutex> lk{j.world->mu};
         j.world->value = "worse";
     }
-    const auto handler = GuardianSparkRuntime::make_handler(j.rt);
-    handler(fired(j.key));
-    CHECK(taken->load() == 1);
+    j.world->hold_read.store(true); // the runtime cannot read: the report must not need to
+    GuardianSparkRuntime::make_handler(j.rt)(fired(j.key));
     std::vector<OutboxEntry> sent;
     REQUIRE(yuzu::test::spin_until([&] {
         for (auto& e : drain_all(*j.rt))
             sent.push_back(std::move(e));
         return !sent.empty();
     }));
-    j.settle();
     CHECK(j.world->writes.load() == 1);
     REQUIRE(sent.size() == 1);
     CHECK(sent[0].drift.remediation_success);
-    CHECK(sent[0].drift.detected_value == "worse");
+    CHECK(sent[0].drift.detected_value == "worse"); // what was there before the write
+    j.world->hold_read.store(false);
+    j.settle();
     j.rt->set_fix_dispatcher({});
 }
 
-TEST_CASE("fix wiring: a stuck dispatched read is reported and does not block other callers",
+TEST_CASE("fix wiring: a write that hangs after an event does not block evaluation of the key",
           "[guardian][fix]") {
     Joined j;
     j.rt->set_fix_dispatcher(j.co.dispatcher());
+    j.co.set_enabled(false);
     j.rt->evaluate_key(j.key, EvalReason::Initial);
     j.settle();
-    REQUIRE(yuzu::test::spin_until([&] { return !drain_all(*j.rt).empty(); }));
-    j.settle();
-    drain_all(*j.rt);
-    j.world->hold_read.store(true);
+    j.co.set_enabled(true);
+    j.world->hold_write.store(true);
     GuardianSparkRuntime::make_handler(j.rt)(fired(j.key));
-    REQUIRE(yuzu::test::spin_until([&] { return j.world->read_held.load(); }));
+    REQUIRE(yuzu::test::spin_until([&] { return j.world->write_held.load(); }));
     const auto t0 = std::chrono::steady_clock::now();
-    j.rt->evaluate_key(j.key, EvalReason::Convergence); // gives up once the read has stalled
-    const auto waited = std::chrono::steady_clock::now() - t0;
-    const auto sent = drain_all(*j.rt);
-    REQUIRE(sent.size() == 1);
-    CHECK_FALSE(sent[0].healthy); // the stall is reported, as a timed-out read is
-    j.world->hold_read.store(false);
-    CHECK(waited >= 4s);
-    CHECK(waited < 20s);
+    j.rt->evaluate_key(j.key, EvalReason::Convergence);
+    CHECK(std::chrono::steady_clock::now() - t0 < 2s);
+    j.world->hold_write.store(false);
+    REQUIRE(yuzu::test::spin_until([&] { return j.world->writes.load() == 1; }));
     j.settle();
     j.rt->set_fix_dispatcher({});
 }

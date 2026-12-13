@@ -709,18 +709,6 @@ std::string io_failure_detail(const char* kind, IoFailure f) {
 
 } // namespace
 
-namespace {
-thread_local bool t_inline_reads = false;
-} // namespace
-
-ScopedInlineReads::ScopedInlineReads() noexcept {
-    t_inline_reads = true;
-}
-
-ScopedInlineReads::~ScopedInlineReads() {
-    t_inline_reads = false;
-}
-
 RegistryRead read_registry_unbounded(const RegistrySparkParams& p, const RegistryReadPlan& plan) {
     return read_registry_blocking(p, plan);
 }
@@ -741,8 +729,6 @@ ReadResult<FileSnapshot> GuardianStateReader::read_file(const FileSparkParams& p
 
 RegistryRead GuardianStateReader::read_registry(const RegistrySparkParams& p,
                                                 const RegistryReadPlan& plan) {
-    if (t_inline_reads)
-        return read_registry_blocking(p, plan);
     auto r =
         executor_.run(IoClass::Registry, spark_key(SparkSpec{.type = SparkType::Registry, .params = p}),
                       kRegistryDeadline, [p, plan] { return read_registry_blocking(p, plan); });
@@ -756,8 +742,6 @@ RegistryRead GuardianStateReader::read_registry(const RegistrySparkParams& p,
 }
 
 ReadResult<ServiceRunState> GuardianStateReader::read_service(const ServiceSparkParams& p) {
-    if (t_inline_reads)
-        return read_service_blocking(p);
     auto r =
         executor_.run(IoClass::Service, spark_key(SparkSpec{.type = SparkType::Service, .params = p}),
                       kServiceDeadline, [p] { return read_service_blocking(p); });
