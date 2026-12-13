@@ -1674,8 +1674,10 @@ public:
         // decrements `pending` for any non-control completion without identifying it, so an
         // uncounted stuck read that drains here would end the loop one completion early, and
         // the clears after it would free a watch whose read is still outstanding.
-        for (auto& w : stuck_reads_)
+        for (auto& w : stuck_reads_) {
             cancel(w);
+            stuck_read_reaped_in_stop_.fetch_add(1, std::memory_order_relaxed);
+        }
         // The parent watches (#7877 F2) drain in the SAME loop: cancel every outstanding read
         // in both sentinel containers, count it, and let the reap below clear each slot's
         // io_pending by id. A slot is then destroyed only with no read outstanding.
@@ -1738,6 +1740,7 @@ public:
                 if (w && w->io_pending) {
                     s_quarantine.push_back(std::move(w));
                     ++leaked;
+                    stuck_read_quarantined_.fetch_add(1, std::memory_order_relaxed);
                 }
             // Sentinel slots whose completion never came: same rule, process lifetime.
             static std::vector<std::unique_ptr<ParentSentinel>> s_sentinel_quarantine;
@@ -1981,6 +1984,8 @@ public:
         d.stuck_read_refused = stuck_read_refused_.load(std::memory_order_relaxed);
         d.stuck_read_from_retiring = stuck_read_from_retiring_.load(std::memory_order_relaxed);
         d.stuck_read_drained = stuck_read_drained_.load(std::memory_order_relaxed);
+        d.stuck_read_reaped_in_stop = stuck_read_reaped_in_stop_.load(std::memory_order_relaxed);
+        d.stuck_read_quarantined = stuck_read_quarantined_.load(std::memory_order_relaxed);
         d.stuck_reads = stuck_reads_gauge_.load(std::memory_order_relaxed);
         d.path_lost_drained_ok = path_lost_drained_ok_.load(std::memory_order_relaxed);
         d.path_lost_flaps = path_lost_flaps_.load(std::memory_order_relaxed);
@@ -4717,7 +4722,8 @@ private:
                             } catch (...) {
                             }
                         }
-                        if (w.handle && w.io_pending && escalate_stuck_read_locked(slot, work, now))
+                        if (!w.removing && w.handle && w.io_pending &&
+                            escalate_stuck_read_locked(slot, work, now))
                             break; // `w` is the parked old object now: never touch it again
                     }
                     break;
@@ -6093,7 +6099,9 @@ private:
                     if (auto dead = take_stuck_read_locked(w)) {
                         // #7875: a parked stuck read has finally drained. Its handle may be on a
                         // redirector whose close blocks, so it is destroyed with mu_ released
-                        // (#4278). Nothing else refers to it any more.
+                        // (#4278). Nothing else refers to it any more. The close still runs on
+                        // this, the only worker thread: a close that blocks stalls the worker
+                        // (outside mu_; the stall detector reports it).
                         lk.unlock();
                         dead.reset();
                         lk.lock();
@@ -6242,8 +6250,9 @@ private:
     /// #7875: reads whose cancel outlasted the stuck deadline: a lost path's old object after
     /// escalate_stuck_read_locked handed its state to a fresh watch, or a retired watch moved
     /// out of retiring_ (sweep_stuck_reads_locked). Each is `removing`, keeps its handle,
-    /// OVERLAPPED and buffer, is re-cancelled every sweep, and is freed only when its own
-    /// completion is dequeued (off the lock, in run()), or quarantined by stop(). Never
+    /// OVERLAPPED and buffer, is re-cancelled every sweep, and is freed only once its own
+    /// completion is dequeued: off the lock in run(), or at stop() after the reap saw it
+    /// (under mu_, like retiring_); stop() quarantines one whose completion never came. Never
     /// counted against kRetiringCap; bounded by stuck_read_cap() and one per map_key.
     std::vector<std::unique_ptr<DirWatch>> stuck_reads_;
     std::unordered_map<std::string, KeyBinding> key_index_; ///< key→(dir,fname,gen,incarnation)
@@ -6358,6 +6367,8 @@ private:
     std::atomic<std::uint64_t> stuck_read_refused_{0};
     std::atomic<std::uint64_t> stuck_read_from_retiring_{0};
     std::atomic<std::uint64_t> stuck_read_drained_{0};
+    std::atomic<std::uint64_t> stuck_read_reaped_in_stop_{0}; ///< parked reads stop() cancelled and counted
+    std::atomic<std::uint64_t> stuck_read_quarantined_{0};    ///< parked reads stop() quarantined
     std::atomic<std::size_t> stuck_reads_gauge_{0};
     std::atomic<std::size_t> stuck_read_cap_override_{0}; ///< 0 = use kStuckReadCap
     std::atomic<std::uint64_t> path_lost_drained_ok_{0}; ///< drains whose completion carried `ok`

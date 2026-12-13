@@ -1063,6 +1063,8 @@ struct FileMechanismDebugCounters {
     std::uint64_t stuck_read_from_retiring{0}; ///< retired watches whose cancelled read outlasted the stuck
                                                ///< deadline, moved out of retiring_ into the parked set
     std::uint64_t stuck_read_drained{0};   ///< parked stuck reads whose completion finally arrived
+    std::uint64_t stuck_read_reaped_in_stop{0}; ///< parked stuck reads stop() cancelled and counted in its reap
+    std::uint64_t stuck_read_quarantined{0};    ///< parked stuck reads stop() quarantined (completion never seen)
     std::size_t stuck_reads{0};            ///< gauge: reads parked as stuck (counted apart from retiring)
     std::uint64_t path_lost_drained_ok{0}; ///< lost-path drains whose completion carried `ok`
     std::uint64_t path_lost_flaps{0};      ///< path losses with no decided verify since the re-establishment
