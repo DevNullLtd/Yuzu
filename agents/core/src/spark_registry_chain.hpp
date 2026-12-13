@@ -39,7 +39,9 @@
  *      EVENT verification of an unnamed non-root watch (no recorded key name) is converted into
  *      this row, counted by `unnamed_strike_count`, until the watch's `unnamed_strike_spent` is
  *      set.
- *   8  an ancestor re-commit: the snapshot is void before the commit, the commit installs.
+ *   8  an ancestor re-commit verdict: the snapshot is void and nothing of the verification's
+ *      result is installed (it holds no notification, #9604); an ordinary re-arm is staged, and
+ *      its commit installs (row 11).
  *   9  a fault row or an appearance: the result is disposed, the snapshot void, the debt owed,
  *      the re-establishing commit installs a chain.
  *   10 a verification the target's fire turned into the re-arm (10a to 10e by what the result
@@ -153,12 +155,6 @@ enum class ChainCause : std::uint8_t {
 /// The number of ChainCause values (a count, not a value).
 inline constexpr std::size_t kChainCauseCount = static_cast<std::size_t>(ChainCause::stale) + 1;
 static_assert(kChainCauseCount == 14);
-
-/// The mode a watch is in, as far as the periodic rule needs it. Mirrors the mechanism's own
-/// two-value enum (a Target watch holds its configured key; an Ancestor watch holds the nearest
-/// existing ancestor of an absent key); spark_registry.cpp maps its enum onto this one at the one
-/// call site, so this header does not name an enum that only exists in a Windows translation unit.
-enum class ChainWatchMode : std::uint8_t { Target, Ancestor };
 
 /// A chain is PARTIAL when it cannot be relied on to see every rename above the watched key: every
 /// cause except `off` (no chain by design), `complete` and `root`. Derived, never stored.
@@ -317,13 +313,14 @@ enum class ChainWatchMode : std::uint8_t { Target, Ancestor };
     return held != 0 || watch_root_held;
 }
 
-/// Whether a PERIODIC verification (no event debt in its snapshot) must carry `want_chain`. An
-/// Ancestor-mode verdict can MOVE the shelter, and a chain kept across that move would miss every
-/// node between the old and the new shelter with nothing marking it partial, so it always does;
-/// a Target-mode watch re-arms only a partial chain (a complete one is right while the held key is
-/// unchanged, and re-arming it would cost K-1 opens on an audited subtree every interval).
-[[nodiscard]] constexpr bool periodic_wants_chain(ChainWatchMode mode, ChainCause installed) noexcept {
-    return mode == ChainWatchMode::Ancestor || is_partial(installed);
+/// Whether a PERIODIC verification (no event debt in its snapshot) must carry `want_chain`: only
+/// for a partial chain (the repair path), in either watch mode. A complete chain is right while the
+/// held key is unchanged, and re-arming it would cost K-1 opens and registrations on an audited
+/// subtree every interval. An Ancestor-mode verdict that MOVES the shelter installs nothing from
+/// the verification: it stages an ordinary re-arm, which builds the chain for the new shelter
+/// (#9604), so no chain is kept across a move.
+[[nodiscard]] constexpr bool periodic_wants_chain(ChainCause installed) noexcept {
+    return is_partial(installed);
 }
 
 // -- Observability -----------------------------------------------------------------------------

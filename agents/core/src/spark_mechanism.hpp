@@ -1369,11 +1369,12 @@ struct RegistryMechanismDebugCounters {
     /// nothing committable, a shallower or unrelated fresh shelter, and a walk that reaches the
     /// hive root while the held shelter is still readable (the path no longer reaches the held
     /// key at all: the table's Held::Readable x FAr cell, FaultRepointed). It never counts an
-    /// Ancestor re-commit (`verify_ancestor_recommitted` does). `verify_name_undecided` counts a verification where a name query (or the
-    /// duplicate it needs) was attempted and could not yield a comparable pair; equal names,
-    /// a root-key (empty subkey) watch, and a held name that reads fine against an EMPTY
-    /// committed name (the held-versus-commit-time compare is disabled for that watch, and
-    /// `commit_name_missing` is its discriminator) increment nothing.
+    /// Ancestor re-arm staged for a moved shelter (`verify_ancestor_recommitted` does).
+    /// `verify_name_undecided` counts a verification where a name query (or the duplicate it needs)
+    /// was attempted and could not yield a comparable pair; equal names, a root-key (empty subkey)
+    /// watch, and a held name that reads fine against an EMPTY committed name (the
+    /// held-versus-commit-time compare is disabled for that watch, and `commit_name_missing` is its
+    /// discriminator) increment nothing.
     std::uint64_t verify_name_lost{0};
     std::uint64_t verify_name_undecided{0};
     /// Commits that recorded a non-empty canonical name on the watch, and commits of a non-root
@@ -1422,8 +1423,10 @@ struct RegistryMechanismDebugCounters {
     /// Verification results excused because the held key answered "deleted" and that was the only
     /// indecision, once per installed handle (a second such answer on the same handle is a strike).
     std::uint64_t verify_deleted_excused{0};
-    /// Ancestor-mode verifications that found a better shelter (the held one moved, or a deeper
-    /// intermediate appeared) and re-committed it through the ordinary commit path.
+    /// Ancestor-mode verifications that found the watch must re-arm on the shelter it then finds
+    /// (the held one moved or was lost, or a deeper intermediate appeared) and STAGED an ordinary
+    /// re-arm. Counted at staging: the verification installs nothing (#9604), and the re-arm's own
+    /// commit follows and can still fail.
     std::uint64_t verify_ancestor_recommitted{0};
     /// Ancestor-mode verifications that found the target itself present and staged an ordinary
     /// confirmed re-arm to pick it up. A staging-time milestone, not a resolution; it never

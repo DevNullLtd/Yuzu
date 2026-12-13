@@ -254,6 +254,8 @@ enum class FreshClass : std::uint8_t {
 /// What the mechanism does with a verification of an Ancestor-mode watch. This header is the
 /// record of the row labels (the tests and spark_registry.cpp cite them):
 ///   A1  a proven held loss with a clean readable walk (FA): Recommit.
+/// "Recommit" names the outcome, not the step: a verification's own result holds no notification
+/// (#9604), so the mechanism stages an ordinary re-arm and that re-arm's commit installs.
 ///   A2  a proven held loss with nothing committable (any other fresh class): FaultHeldLost.
 ///   A3  the target itself opened (FT), beating every held answer: Appeared.
 ///   A4  Readable held key, the walk now shelters deeper (FA or FAc, FreshDeeper): RecommitDeeper.
@@ -269,8 +271,8 @@ enum class FreshClass : std::uint8_t {
 /// Recommit; FAc and FAr are ExcusedDeleted the first time per handle, then Strike).
 enum class AncestorAction : std::uint8_t {
     Appeared,         ///< A3: the target exists now; stage an ordinary confirmed re-arm, never commit
-    Recommit,         ///< A1: a proven loss with a clean readable walk; commit the fresh shelter
-    RecommitDeeper,   ///< A4: the walk reaches a deeper shelter than the held one; commit it
+    Recommit,         ///< A1: a proven loss with a clean readable walk; re-arm on the fresh shelter
+    RecommitDeeper,   ///< A4: the walk reaches a deeper shelter than the held one; re-arm on it
     FaultHeldLost,    ///< A2: a proven loss with nothing committable; fault with the held reason
     FaultRepointed,   ///< A5f: the fresh result is shallower or unrelated with no refusal, or the
                       ///< walk reached the hive root (FAr) while the held shelter is readable; fault

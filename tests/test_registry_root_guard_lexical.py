@@ -3,7 +3,7 @@
 (#7877 Registry R2, D17; measured cause in docs/spark-flip-gate.md and the R2 rig record), the verification
 lane's order, and the ancestor event chain's source-text pins (#7877 R3 PR-A).
 
-Numbering. The numbered paragraphs below (1 to 10) are this docstring's own. The chain's pins carry
+Numbering. The numbered paragraphs below (1 to 11) are this docstring's own. The chain's pins carry
 this gate's own pin numbers and are named in the failure text as "chain pin N": paragraph 3 holds
 pin 7 (the lane order), paragraph 4 holds pins 1 to 5, 8, 9 and 12 (the arm's body, its two OS
 calls, the loop start, the result fields it never writes, the notify flags, the native view, the
@@ -11,7 +11,8 @@ ProbeJob initialiser count and the empty-prefix guard), paragraph 5 holds pin 10
 order), paragraph 6 holds pins 6a and 6b (the consumer's helpers and where they are called),
 paragraph 7 holds pin 11 (the ProbeLaunch initialiser count), paragraph 8 holds pin 13 (the
 harvest's install guard), paragraph 9 holds pin 14 (the order of rows 6 and 7) and paragraph 10
-holds pin 15 (the clear sites of the starvation episode).
+holds pin 15 (the clear sites of the starvation episode) and paragraph 11 holds pin 16 (a
+verification never arms, #9604).
 
 On Windows a predefined root (HKEY_CURRENT_USER and its siblings) is ONE shared pseudo-handle for
 the whole process. Opening it with a null subkey signals every notification pending on it, and
@@ -173,6 +174,20 @@ agents/core/src/spark_registry.cpp:
      the set (for instance not clearing while a launch is refused) is a design change that
      updates this pin deliberately.
 
+ 11. A verification never arms, and an unarmed result is never installed (#9604; lexical pin 16).
+     A verification opens, reads the name and closes; installing its handle would leave the watch
+     deaf, and no unit test on Linux or macOS executes any of this. In `probe_once`, exactly two
+     `RegNotifyChangeKeyValue(` calls, each inside an `if (!is_verification) {` block, and exactly
+     two `r.armed =` writes, each in such a block after its notify; the file holds no other write of
+     `armed` on a probe result (`r` or `res`). `commit_locked` is DEFINED ONCE and refuses first:
+     an `if (!res.armed) {` block that returns precedes the two target installs
+     (`w.event = std::move(` and `w.open_key = std::move(`), each of which occurs exactly once in
+     the file, inside `commit_locked`. `resolve_ancestor_verify_locked` (the verdict on an
+     Ancestor-mode verification) calls no `commit_locked(`, and in `resolve_probe_locked` a
+     converted verification leaves through `if (was_verification) {` ... `return;` before the one
+     `commit_locked(` call. Stated limit: a second name for the result or the watch evades the
+     write and install counts; the runtime refusal in `commit_locked` is the net for the first.
+
 Robustness: `//` and `/* */` comments are blanked (the text of a string or character literal is
 blanked too, so a log or stage string that names an API cannot count as a call) and whitespace is
 collapsed, so a commented-out guard cannot satisfy a pin. Lexical only. Stated limits: an aliased
@@ -296,6 +311,15 @@ ROW6_BEFORE_PUSH = (
     "w.needs_resync = true;",
     "w.resync_epoch = ++resync_epoch_;",
 )
+VERIFY_GUARD = "if (!is_verification) {"
+ARMED_WRITE = re.compile(r"(?<![A-Za-z0-9_])(?:r|res)(?:\.|->)armed\s*=(?!=)")
+COMMIT_HEADER = "void commit_locked(RegWatch& w, ProbeResult res, SweepWork& work)"
+COMMIT_REFUSAL = "if (!res.armed) {"
+COMMIT_CALL = "commit_locked("
+TARGET_INSTALLS = ("w.event = std::move(", "w.open_key = std::move(")
+ANCESTOR_VERIFY_HEADER = "void resolve_ancestor_verify_locked("
+RESOLVE_PROBE_HEADER = "void resolve_probe_locked("
+CONVERTED = "if (was_verification) {"
 HINT = (" (this gate pins the hive pseudo-handle guards of the Registry mechanism; if the code"
         " was legitimately restructured, update tests/test_registry_root_guard_lexical.py)")
 
@@ -552,6 +576,7 @@ def problems(src):
     out.extend(consumer_problems(t))
     out.extend(finish_problems(t))
     out.extend(starvation_problems(t))
+    out.extend(arm_problems(t))
     return out
 
 
@@ -844,6 +869,74 @@ def _defined_once(t, header, pin):
     return out
 
 
+def arm_problems(t):
+    """Pin 16 (#9604), over normalised text `t`: a verification never arms, and only an armed
+    result reaches a target install."""
+    out = []
+    pin = "chain pin 16"
+    probe = body_of(t, PROBE_HEADER)
+    if probe is not None:  # its absence is already reported
+        spans = []
+        for m in re.finditer(re.escape(VERIFY_GUARD), probe):
+            brace = m.end() - 1
+            end = matching(probe, brace, "{", "}")
+            if end >= 0:
+                spans.append((brace, end))
+        notifies = [m.start() for m in re.finditer(re.escape(CHAIN_NOTIFY), probe)]
+        if len(notifies) != 2:
+            out.append(f"{SOURCE}: probe_once must make exactly 2 {CHAIN_NOTIFY} calls, found"
+                       f" {len(notifies)} ({pin})")
+        for i, at in enumerate(notifies, 1):
+            if not any(a < at < b for a, b in spans):
+                out.append(f"{SOURCE}: probe_once notify {i} must sit inside `{VERIFY_GUARD}`: a"
+                           f" verification registers nothing ({pin})")
+        writes = [m.start() for m in ARMED_WRITE.finditer(probe)]
+        if len(writes) != 2 or not all(
+                any(a < w < b and any(a < n < w for n in notifies) for a, b in spans)
+                for w in writes):
+            out.append(f"{SOURCE}: probe_once must set `r.armed` exactly twice, each inside"
+                       f" `{VERIFY_GUARD}` after that block's notify ({pin})")
+    total = len(ARMED_WRITE.findall(t))
+    if total != 2:
+        out.append(f"{SOURCE}: expected exactly 2 writes of `armed` on a probe result (both in"
+                   f" probe_once), found {total} ({pin})")
+
+    found = _defined_once(t, COMMIT_HEADER, pin)
+    out.extend(found)
+    commit = None if found else body_of(t, COMMIT_HEADER)
+    if commit is not None:
+        at = commit.find(COMMIT_REFUSAL)
+        end = -1 if at < 0 else matching(commit, at + len(COMMIT_REFUSAL) - 1, "{", "}")
+        if end < 0 or "return;" not in commit[at:end]:
+            out.append(f"{SOURCE}: commit_locked must refuse an unarmed result with"
+                       f" `{COMMIT_REFUSAL} ... return; }}` ({pin})")
+        for install in TARGET_INSTALLS:
+            where = commit.find(install)
+            if where < 0 or end < 0 or where < end or t.count(install) != 1:
+                out.append(f"{SOURCE}: `{install}...)` must occur exactly once in the file, in"
+                           f" commit_locked, after the refusal of an unarmed result ({pin})")
+
+    found = _defined_once(t, ANCESTOR_VERIFY_HEADER, pin)
+    out.extend(found)
+    ancestor = None if found else body_of(t, ANCESTOR_VERIFY_HEADER)
+    if ancestor is not None and COMMIT_CALL in ancestor:
+        out.append(f"{SOURCE}: resolve_ancestor_verify_locked must not call {COMMIT_CALL}: a"
+                   f" verification's result holds no notification ({pin})")
+
+    found = _defined_once(t, RESOLVE_PROBE_HEADER, pin)
+    out.extend(found)
+    resolve = None if found else body_of(t, RESOLVE_PROBE_HEADER)
+    if resolve is not None:
+        at = resolve.find(CONVERTED)
+        end = -1 if at < 0 else matching(resolve, at + len(CONVERTED) - 1, "{", "}")
+        commits = [m.start() for m in re.finditer(re.escape(COMMIT_CALL), resolve)]
+        if end < 0 or "return;" not in resolve[at:end] or COMMIT_CALL in resolve[at:end] \
+                or len(commits) != 1 or commits[0] < end:
+            out.append(f"{SOURCE}: in resolve_probe_locked a converted verification must return"
+                       f" from `{CONVERTED}` before the one {COMMIT_CALL} call ({pin})")
+    return out
+
+
 def consumer_problems(t):
     """Chain pins 6a (the two helper bodies name no interval and no enablement test) and 6b (each
     helper's call precedes the periodic guard in its Idle case), over normalised text `t`."""
@@ -943,6 +1036,15 @@ struct ProbeJob {
     void probe_once(ProbeResult& r) {
         r.stage = "RegOpenKeyExW(target, KEY_NOTIFY)"; // not a call: a literal
         const LONG trc = ::RegOpenKeyExW(root, subkey_w.c_str(), 0, KEY_NOTIFY, &h);
+        if (trc == ERROR_SUCCESS) {
+            r.key.reset(h);
+            if (!is_verification) {
+                if (::RegNotifyChangeKeyValue(r.key.get(), FALSE, kNotifyFilter, r.event.get(), TRUE))
+                    return;
+                r.armed = true;
+            }
+            return;
+        }
         for (;;) {
             HKEY a = nullptr;
             LONG rc = ERROR_SUCCESS;
@@ -950,6 +1052,15 @@ struct ProbeJob {
                 a = root; // never open the pseudo-handle
             else
                 rc = ::RegOpenKeyExW(root, wp.c_str(), 0, KEY_NOTIFY, &a);
+            if (rc == ERROR_SUCCESS) {
+                r.key.reset(a);
+                if (!is_verification) {
+                    if (::RegNotifyChangeKeyValue(r.key.get(), FALSE, kNameOnly, r.event.get(), TRUE))
+                        return;
+                    r.armed = true;
+                }
+                return;
+            }
         }
     }
     bool confirm(HKEY k) { return ::RegOpenKeyExW(root, subkey_w.c_str(), 0, KEY_NOTIFY, &k) == 0; }
@@ -1021,6 +1132,33 @@ public:
                       /*create_chain_wait=*/chain_wanted && w.chain_wait == nullptr, chain_traversal_budget(), chain_hook_},
              DetachedLaunch::LaunchFailed, std::nullopt, /*verify=*/w.verify_probe,
              /*event=*/w.verify_probe && w.chain.snap != 0});
+    }
+    // A verification never arms (chain pin 16): only an armed result reaches a target install, and
+    // neither verdict path commits a verification's result.
+    void commit_locked(RegWatch& w, ProbeResult res, SweepWork& work) {
+        if (!res.armed) {
+            work.dead_results.push_back(std::move(res));
+            return;
+        }
+        w.event = std::move(res.event);
+        w.open_key = std::move(res.key);
+        w.armed = true;
+    }
+    void resolve_ancestor_verify_locked(RegWatch& w, DetachedResult<ProbeResult>& r) {
+        stage_ancestor_rearm_locked(w);
+    }
+    void resolve_probe_locked(RegWatch& w, SweepWork& work) {
+        if (was_verification && w.armed) {
+            resolve_verify_locked(w, std::move(r), work);
+            return;
+        }
+        if (r.has_value() && r->ok) {
+            if (was_verification) {
+                retry_rearm_now_locked(w);
+                return;
+            }
+            commit_locked(w, std::move(*r), work);
+        }
     }
     // The harvest tail (chain pins 13 and 14): the install sits under the root-outcome rule, and the
     // Idle write, the settle and the resync flag precede the one allocating push.
@@ -1343,7 +1481,7 @@ class RegistryRootGuardPin(unittest.TestCase):
                 mutate(GOOD, "r.chain_err = static_cast<DWORD>(nrc);",
                        "::RegNotifyChangeKeyValue(node.get(), FALSE, " + filt + ", e, TRUE);"),
             "the notify removed":
-                mutate(GOOD, "::RegNotifyChangeKeyValue(", "::RegNotifyChangeKeyValue2("),
+                mutate(GOOD, "::RegNotifyChangeKeyValue(", "::RegNotifyChangeKeyValue2(", which="last"),
             # pin 5, M23: non-recursive and NAME-only
             "LAST_SET added to the filter (M23)":
                 mutate(GOOD, filt, "REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET"
@@ -2253,6 +2391,41 @@ class RegistryRootGuardPin(unittest.TestCase):
                     found = problems(mutated)
                     self.assertNotEqual(found, [], f"mutation not caught: {name}")
                     self.assertIn("chain pin 15", " ".join(found), f"caught by the wrong pin: {name}")
+
+    def test_arm_mutations_are_caught(self):
+        # Pin 16 (#9604), in the stand-in and in the real file.
+        real = (ROOT / SOURCE).read_text(encoding="utf-8")
+        for label, src in (("stand-in", GOOD), ("real", real)):
+            guard = VERIFY_GUARD
+            refusal = COMMIT_REFUSAL
+            cases = {
+                "the target notify not gated on a verification":
+                    mutate(src, guard, "if (true) {"),
+                "the ancestor notify not gated on a verification":
+                    mutate(src, guard, "if (true) {", which="last"),
+                "an armed write outside the guarded block":
+                    mutate(src, guard, "r.armed = true;\n            " + guard),
+                "a result marked armed outside probe_once":
+                    mutate(src, refusal, "res.armed = true;\n        " + refusal),
+                "commit_locked's refusal removed":
+                    mutate(src, refusal, "if (false) {"),
+                "the key installed before the refusal":
+                    mutate(src, refusal, "w.open_key = std::move(res.key);\n        " + refusal),
+                "a second target install":
+                    mutate(src, "stage_ancestor_rearm_locked(w);",
+                           "w.event = std::move(r->event); stage_ancestor_rearm_locked(w);",
+                           which="last"),
+                "the Ancestor verdict commits its own result":
+                    mutate(src, "stage_ancestor_rearm_locked(w);",
+                           "commit_locked(w, std::move(*r), work);", which="last"),
+                "a converted verification no longer leaves before the commit":
+                    mutate(src, CONVERTED, "if (was_verification && false) {"),
+            }
+            for name, mutated in cases.items():
+                with self.subTest(source=label, mutation=name):
+                    found = problems(mutated)
+                    self.assertNotEqual(found, [], f"mutation not caught: {name}")
+                    self.assertIn("chain pin 16", " ".join(found), f"caught by the wrong pin: {name}")
 
     def test_literals_and_comments_do_not_count(self):
         noisy = GOOD + '\nconst char* s = "RegCloseKey( RegOpenKeyExW(root, nullptr";\n// RegCloseKey(\n'

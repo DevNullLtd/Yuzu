@@ -617,26 +617,19 @@ TEST_CASE("Registry chain L8: install_cause by precedence, never the count first
 }
 
 TEST_CASE("Registry chain L8: periodic_wants_chain", "[spark][mechanism][7877][r3chain]") {
-    SECTION("an Ancestor-mode verification always wants a chain, whatever the cause") {
-        // Mutation M44: answering false for Ancestor mode leaves a chain at the old shelter's
-        // depth after a RecommitDeeper, with nothing marking it partial.
-        for (const auto c : all_causes()) {
-            INFO("cause " << static_cast<int>(c));
-            CHECK(periodic_wants_chain(ChainWatchMode::Ancestor, c));
-        }
+    // Either watch mode: a periodic verification arms a chain only to repair a partial one (#9604).
+    // Mutation M44: answering false for a partial cause leaves it partial for ever.
+    for (const auto c : all_causes()) {
+        INFO("cause " << static_cast<int>(c));
+        CHECK(periodic_wants_chain(c) == is_partial(c));
     }
-    SECTION("a Target-mode verification wants a chain exactly when the installed one is partial") {
-        for (const auto c : all_causes()) {
-            INFO("cause " << static_cast<int>(c));
-            CHECK(periodic_wants_chain(ChainWatchMode::Target, c) == is_partial(c));
-        }
-        CHECK_FALSE(periodic_wants_chain(ChainWatchMode::Target, ChainCause::complete));
-        CHECK_FALSE(periodic_wants_chain(ChainWatchMode::Target, ChainCause::off));
-        CHECK_FALSE(periodic_wants_chain(ChainWatchMode::Target, ChainCause::root));
-        CHECK(periodic_wants_chain(ChainWatchMode::Target, ChainCause::no_wait));
-        CHECK(periodic_wants_chain(ChainWatchMode::Target, ChainCause::install_failed));
-        CHECK(periodic_wants_chain(ChainWatchMode::Target, ChainCause::stale));
-    }
+    CHECK_FALSE(periodic_wants_chain(ChainCause::complete));
+    CHECK_FALSE(periodic_wants_chain(ChainCause::off));
+    CHECK_FALSE(periodic_wants_chain(ChainCause::root));
+    CHECK(periodic_wants_chain(ChainCause::denied));
+    CHECK(periodic_wants_chain(ChainCause::no_wait));
+    CHECK(periodic_wants_chain(ChainCause::install_failed));
+    CHECK(periodic_wants_chain(ChainCause::stale));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -974,13 +967,18 @@ void row7_strike(Watch& w, ChainTime now, bool excused = false) {
     w.grace_counted = false;
 }
 
-/// Row 8: an Ancestor Recommit or RecommitDeeper, through `commit_locked`.
-void row8_recommit(Watch& w, ChainTime now, bool want_chain, std::uint8_t new_held) {
+/// Row 8: an Ancestor Recommit or RecommitDeeper verdict. Nothing of the verification's result is
+/// installed (it holds no notification): the snapshot is void and an ordinary re-arm is staged, at
+/// once. The held notify stays armed; the re-arm's commit (row 11, through `harvest_plain`)
+/// installs.
+void row8_recommit(Watch& w, ChainTime now) {
     REQUIRE((w.probe == Probe::Pending && w.called && w.verify_probe && w.armed));
     (void)begin_harvest(w);
     if (w.d.snap != 0)
-        void_snapshot(w.d, now, kFloor); // BEFORE the commit
-    row11_commit(w, want_chain, new_held);
+        void_snapshot(w.d, now, kFloor);
+    w.probe = Probe::Deferred; // stage_ancestor_rearm_locked
+    w.next_retry_at = now;
+    w.grace_counted = false;
 }
 
 /// Row 9: a fault row or Appeared; the re-establishing commit follows through the retry.
@@ -1025,10 +1023,10 @@ void row10_fire_converted(Watch& w, ChainTime now, Sub sub) {
 }
 
 /// A plain (non-verification) job's commit.
-void harvest_plain(Watch& w) {
+void harvest_plain(Watch& w, std::uint8_t held = 4) {
     REQUIRE((w.probe == Probe::Pending && w.called && !w.verify_probe));
     (void)begin_harvest(w);
-    row11_commit(w, true, 4);
+    row11_commit(w, true, held);
 }
 
 // -- Fixtures ----------------------------------------------------------------------------------
@@ -1347,10 +1345,19 @@ TEST_CASE("Registry chain L1 scenario 8: an Ancestor recommit",
     stage_build_launch(w, w.d.due_at);
     const std::uint64_t settled_before = w.d.settled;
     const ChainTime at = w.d.due_at + milliseconds{500};
-    row8_recommit(w, at, /*want_chain=*/true, /*new_held=*/5);
-    CHECK(w.d.snap == 0);                // voided BEFORE the commit
+    row8_recommit(w, at);
+    CHECK(w.d.snap == 0); // voided at the verdict
+    CHECK(w.armed);       // the old shelter stays armed until the re-arm commits
+    CHECK(w.probe == Probe::Deferred);
+    CHECK_FALSE(w.verify_probe); // the re-arm is not a verification
+    check_invariants(w);
+
+    build(w, at);
+    CHECK_FALSE(w.pl_event);
+    row4_launch(w, at + milliseconds{5});
+    harvest_plain(w, /*held=*/5);
     CHECK(w.d.settled == settled_before); // no settle at a commit
-    CHECK(w.d.owed());                   // still owed after the re-commit
+    CHECK(w.d.owed());                    // still owed after the re-arm
     CHECK(w.armed);
     CHECK(w.probe == Probe::Idle);
     CHECK(w.chain_nodes == 4);
@@ -1556,9 +1563,9 @@ TEST_CASE("Registry chain L1 scenario 13: 10e, then a second signal during the b
 
 TEST_CASE("Registry chain L1 scenario 14: Ancestor RecommitDeeper from a periodic verification",
           "[spark][mechanism][7877][r3chain]") {
-    // The carried chain is Attempted for an Ancestor-mode periodic job (periodic_wants_chain), so
-    // the install REPLACES. Under M44 (periodic_wants_chain false for Ancestor) the job is built
-    // without a chain, the install KEEPs and the row-11 tripwire fires.
+    // A complete chain is not re-armed by a periodic verification (#9604): the job carries no
+    // chain, installs nothing, and the staged re-arm's commit REPLACES the chain at the new depth,
+    // so the row-11 tripwire never fires.
     Watch w = after_one_cycle();
     w.chain_cause = ChainCause::complete; // a chain installed at the old shelter, depth 3
     w.chain_nodes = 2;
@@ -1571,8 +1578,13 @@ TEST_CASE("Registry chain L1 scenario 14: Ancestor RecommitDeeper from a periodi
     CHECK(w.verify_launched == 1);
     CHECK(w.chain_verify_launched == 1); // the earlier event cycle's only: not incremented again
 
-    const bool want_chain = periodic_wants_chain(ChainWatchMode::Ancestor, w.chain_cause);
-    row8_recommit(w, t(1100), want_chain, /*new_held=*/5);
+    CHECK_FALSE(periodic_wants_chain(w.chain_cause));
+    row8_recommit(w, t(1100));
+    CHECK(w.chain_nodes == 2); // nothing of the verification's result is installed
+    CHECK(w.d == owed_debt);
+    build(w, t(1100));
+    row4_launch(w, t(1105));
+    harvest_plain(w, /*held=*/5);
     CHECK(w.d == owed_debt); // gen, settled, snap and due_at untouched
     CHECK(w.chain_kept_stale == 0);
     CHECK(w.chain_cause == ChainCause::complete);
@@ -1917,7 +1929,7 @@ TEST_CASE("Registry chain L1: every row from every reachable state keeps the inv
                         row7_strike(w, now, next(2) == 0);
                         break;
                     case 14:
-                        row8_recommit(w, now, next(2) == 0, static_cast<std::uint8_t>(next(7)));
+                        row8_recommit(w, now);
                         break;
                     default:
                         row9_fault(w, now);
