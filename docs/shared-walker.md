@@ -189,7 +189,7 @@ outcome from the typed result.
 
 ## 9. Windows paths in rows
 
-On Windows a row names a path in the volume-label form, not as Windows opens it: `/C:/Users/x` for a
+On Windows a row names a path in the volume-label form, not as Windows opens it: `/C:/Program Files/x` for a
 drive and `/Volume{guid}/dir` for a volume GUID path. The drive letter is upper-cased and the GUID
 lower-cased. To open the file a row names, convert the label in four ordered steps. The conversion is the
 one the plugin itself applies to a label
@@ -227,8 +227,6 @@ The decision behind this is [ADR-3013 D7](adr/3013-shared-walker-framework.md): 
 stored tier for every action that searches across a tree from a caller-chosen root. A one-level listing, the
 component and certificate actions and fixed sweeps are outside it, each for the reason the ADR gives. Today
 `search_dir` has no gate and its stored rows are in the ordinary tier; that is Migration debt in the ADR.
-
-Examples in this page use `/opt`, `/srv` and `C:\Program Files`; no real host, account or home path appears.
 
 # Part B. Architecture
 
