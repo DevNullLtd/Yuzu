@@ -9,29 +9,16 @@
 
 #include "certificates_file_leg.hpp"
 
-#include <fs_walk_posix.hpp>
-#include <macos_network_mounts.hpp>
-
-#include <cstdlib>
-#include <memory>
-
-#include <sys/mount.h>
-#include <sys/param.h>
+#include <mount_table_read.hpp>
 
 namespace yuzu::certificates_walk {
 
 WalkVolumes read_walk_volumes() {
-    // getmntinfo_r_np(MNT_NOWAIT) is the kernel's cache, answered without a call into any server. The block it returns
-    // is ours to free: the guard is built at the acquire. No entry, or more than the walker keeps, is no table.
-    struct statfs* raw = nullptr;
-    const int n = ::getmntinfo_r_np(&raw, MNT_NOWAIT);
-    const std::unique_ptr<struct statfs, decltype(&::free)> listed{raw, &::free};
+    // getmntinfo_r_np(MNT_NOWAIT) is the kernel's cache, answered without a call into any server (the shared reader).
+    // No entry, or more mount points than the reader keeps, is no table.
     std::optional<fsr::VolumePlan> plan;
-    if (n > 0 && raw != nullptr) {
-        const yuzu::shared::MountTable table = yuzu::shared::macos_mount_entries(raw, n);
-        if (table.entries.size() <= fsw::kMaxKeptMounts)
-            plan = fsr::build_plan(table, "/", fsr::Os::macos);
-    }
+    if (const auto table = fsw::read_mount_table({}))
+        plan = fsr::build_plan(*table, "/", fsr::Os::macos);
     return volumes_of(plan, fsr::Os::macos);
 }
 
