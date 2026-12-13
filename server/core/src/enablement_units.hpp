@@ -242,7 +242,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"hardware", "drivers", kWin | kLin},
     {"hardware", "drivers_inventory", kWin | kLin},
     {"hardware", "system", kWin | kLin | kMac},
-    // swap: applicable on every leg. chassis/baseboard/machine_id: unsupported on macOS.
+    // swap: applicable on every leg. chassis/baseboard/machine_id: read on Windows and Linux, unsupported on macOS.
     {"hardware", "chassis", kWin | kLin},
     {"hardware", "baseboard", kWin | kLin},
     {"hardware", "swap", kWin | kLin | kMac},
@@ -288,6 +288,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"network_config", "dns_cache", kWin | kLin},
     {"network_config", "arp", kWin | kLin | kMac},
     {"network_config", "routes", kWin | kLin | kMac},
+    {"network_config", "mapped_drives", kWin},
     {"network_diag", "listening", kWin | kLin | kMac},
     {"network_diag", "connections", kWin | kLin | kMac},
     {"os_info", "os_name", kWin | kLin | kMac},
@@ -311,6 +312,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"printing", "printers", kWin | kLin | kMac},
     {"printing", "jobs", kWin | kLin | kMac},
     {"printing", "clear_queue", kWin | kLin | kMac},
+    {"printing", "printer_connections", kWin},
     {"privacy_permissions", "permissions", kWin | kLin | kMac},
     {"processes", "list", kWin | kLin | kMac},
     {"processes", "list_hashed", kWin | kLin | kMac},

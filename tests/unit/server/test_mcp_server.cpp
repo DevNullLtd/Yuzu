@@ -909,7 +909,7 @@ TEST_CASE("MCP AuditStore: query with mcp_tool field", "[pg][mcp][audit]") {
 #include "pg/pg_raii.hpp"               // PgResult
 #include "dex_app_perf_model.hpp"      // the app-perf read types
 #include "software_inventory_store.hpp"  // typed daily-sync store (ADR-0016)
-#include "software_licensing_store.hpp"  // SLE discovery store (query_software_licenses, ADR-0024)
+#include "software_licensing_store.hpp"  // SLE discovery store (query_software_licenses, ADR-3018)
 #include "app_usage_store.hpp"           // app-usage projection (get_agent_app_usage, wave 7 PR7.2)
 
 #include "guardian_schema_registry.hpp" // guardian_schema_catalog (REST↔MCP parity)
@@ -1477,7 +1477,7 @@ struct McpTestServer {
     /// Empty (the default) means no agent has reported one, so every row reads null.
     std::map<std::string, std::string> guardian_backend_for_test;
 
-    /// ADR-0024 (SLE discovery): optionally wire a typed SoftwareLicensingStore so
+    /// ADR-3018 (SLE discovery): optionally wire a typed SoftwareLicensingStore so
     /// query_software_licenses (the MCP twin of the GET /sle/agents/{id} drill) is
     /// exercised end-to-end — success shape, the deliberate user_scope/user_ref PII
     /// omission (Decision 11), and the store-degrade A4 path. Default nullptr keeps
@@ -5848,8 +5848,8 @@ yuzu::test::PgTestTemplate mcp_token_scope_service_tpl{
     }};
 } // namespace
 
-TEST_CASE("MCP create_api_token: a scope_service token requires ITServiceOwner authority "
-          "on the 'Service: <name>' management group (multi-store check)",
+TEST_CASE("MCP create_api_token: a scope_service token requires the fleet-wide "
+          "ManagementGroup:Write permission; a role row on the 'Service: <name>' group admits nothing",
           "[mcp][pg][token]") {
     YUZU_REQUIRE_PG_DB_TPL(db, mcp_token_scope_service_tpl);
     yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -5864,55 +5864,70 @@ TEST_CASE("MCP create_api_token: a scope_service token requires ITServiceOwner a
 
     const int64_t now = static_cast<int64_t>(std::time(nullptr));
     const std::string expires_at_arg = std::to_string(now + 3600);
+    constexpr const char* kDeniedText =
+        "minting a service-scoped token requires the ManagementGroup:Write permission";
 
-    yuzu::test::ApprovalManagerPg denied_appr_bundle;
-    yuzu::server::ApprovalManager& denied_appr = *denied_appr_bundle;
-
-    McpTestServer ts_denied;
-    ts_denied.engine_credential_store_for_test = &tokens;
-    ts_denied.mgmt_store_for_test = &mgmt;
-    ts_denied.rbac_store_for_test = &rbac;
-    ts_denied.approval_manager_for_test = &denied_appr;
-    // No ITServiceOwner grant yet, and the mock perm_fn's default-allow would
-    // mask the multi-store check entirely — deny the fleet-wide
-    // ManagementGroup:Write arm so only the ITServiceOwner-of-service-group
-    // fallback could admit this call.
-    ts_denied.perm_override_for_test = [](const std::string& securable, const std::string& op) {
+    // A tiered session, matching a real MCP caller: ApiToken:Write is approval-gated at
+    // supervised tier, so the ManagementGroup:Write check only runs on RECALL, after the ticket
+    // is consumed - the first call always answers with an approval id.
+    const auto mint_with_ticket = [&](McpTestServer& ts, yuzu::server::ApprovalManager& appr,
+                                      int call_id) {
+        auto first = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":)" +
+                             std::to_string(call_id) +
+                             R"(,"params":{"name":"create_api_token",)"
+                             R"("arguments":{"name":"svc-key","scope_service":"billing",)"
+                             R"("expires_at":)" +
+                             expires_at_arg + R"(}}})");
+        REQUIRE(first);
+        auto first_body = nlohmann::json::parse(first->body);
+        REQUIRE(first_body.contains("error"));
+        const std::string approval_id =
+            first_body["error"]["data"]["approval_id"].get<std::string>();
+        REQUIRE(appr.approve(approval_id, "reviewer-bob", ""));
+        auto recalled = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":)" +
+                                std::to_string(call_id) +
+                                R"(,"params":{"name":"create_api_token",)"
+                                R"("arguments":{"name":"svc-key","scope_service":"billing",)"
+                                R"("expires_at":)" +
+                                expires_at_arg + R"(,"approval_id":")" + approval_id +
+                                R"("}}})");
+        REQUIRE(recalled);
+        REQUIRE(recalled->status == 200);
+        return nlohmann::json::parse(recalled->body);
+    };
+    // The Write permission denied, everything else allowed: the mock perm_fn's default-allow
+    // would otherwise mask the check entirely.
+    const auto deny_write = [](const std::string& securable, const std::string& op) {
         return !(securable == "ManagementGroup" && op == "Write");
     };
-    // Gate 6 fix (#2146 Batch B4 review): a tiered session, matching a real
-    // MCP caller - ApiToken:Write is approval-gated at supervised tier, so
-    // the ITServiceOwner-authority business check only runs on RECALL, after
-    // the ticket is consumed - the mint itself always succeeds regardless of
-    // the eventual business decision.
-    ts_denied.start("supervised");
-    auto denied_mint = ts_denied.call(
-        R"({"jsonrpc":"2.0","method":"tools/call","id":1004,)"
-        R"("params":{"name":"create_api_token",)"
-        R"("arguments":{"name":"svc-key","scope_service":"billing","expires_at":)" +
-        expires_at_arg + R"(}}})");
-    REQUIRE(denied_mint);
-    auto denied_mint_body = nlohmann::json::parse(denied_mint->body);
-    REQUIRE(denied_mint_body.contains("error"));
-    const std::string denied_approval_id =
-        denied_mint_body["error"]["data"]["approval_id"].get<std::string>();
-    REQUIRE(denied_appr.approve(denied_approval_id, "reviewer-bob", ""));
+    const auto expect_denied = [&](McpTestServer& ts, const nlohmann::json& body) {
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["message"].get<std::string>() == kDeniedText);
+        CHECK(body["error"]["message"].get<std::string>().find("ITServiceOwner") ==
+              std::string::npos);
+        CHECK(body["error"]["message"].get<std::string>().find("billing") == std::string::npos);
+        bool audited = false;
+        for (std::size_t i = 0; i < ts.audit_log.size() && i < ts.audit_details.size(); ++i)
+            audited = audited || (ts.audit_log[i] == "mcp.create_api_token|denied" &&
+                                  ts.audit_details[i] == "ManagementGroup:Write required");
+        CHECK(audited);
+        CHECK_FALSE(tokens.list_tokens("test-user")->size() > 0);
+    };
 
-    std::string denied_recall =
-        R"({"jsonrpc":"2.0","method":"tools/call","id":1004,)"
-        R"("params":{"name":"create_api_token",)"
-        R"("arguments":{"name":"svc-key","scope_service":"billing","expires_at":)" +
-        expires_at_arg + R"(,"approval_id":")" + denied_approval_id + R"("}}})";
-    auto denied = ts_denied.call(denied_recall);
-    REQUIRE(denied->status == 200);
-    auto denied_body = nlohmann::json::parse(denied->body);
-    REQUIRE(denied_body.contains("error"));
-    CHECK(denied_body["error"]["message"].get<std::string>().find("ITServiceOwner authority") !=
-          std::string::npos);
-    CHECK_FALSE(tokens.list_tokens("test-user")->size() > 0);
+    {
+        yuzu::test::ApprovalManagerPg appr_bundle;
+        McpTestServer ts;
+        ts.engine_credential_store_for_test = &tokens;
+        ts.mgmt_store_for_test = &mgmt;
+        ts.rbac_store_for_test = &rbac;
+        ts.approval_manager_for_test = &*appr_bundle;
+        ts.perm_override_for_test = deny_write;
+        ts.start("supervised");
+        expect_denied(ts, mint_with_ticket(ts, *appr_bundle, 1004));
+    }
 
-    // Grant test-user ITServiceOwner on "Service: billing" — the fallback
-    // arm should now admit the same call.
+    // A role row on the service's group, planted by SQL (the store refuses a group-scoped
+    // ITServiceOwner): the caller holding it is refused all the same, with the same text.
     yuzu::server::ManagementGroup svc_group;
     svc_group.name = "Service: billing";
     svc_group.membership_type = "static";
@@ -5924,45 +5939,31 @@ TEST_CASE("MCP create_api_token: a scope_service token requires ITServiceOwner a
     grant.principal_type = "user";
     grant.principal_id = "test-user";
     grant.role_name = "ITServiceOwner";
-    // Planted by SQL: the store refuses a group-scoped ITServiceOwner. PR-1b deletes this mint arm.
-    yuzu::test::plant_group_role_row(db.dsn(), grant);
+    yuzu::test::plant_group_role_row_confirmed(db.dsn(), mgmt, grant);
+    {
+        yuzu::test::ApprovalManagerPg appr_bundle;
+        McpTestServer ts;
+        ts.engine_credential_store_for_test = &tokens;
+        ts.mgmt_store_for_test = &mgmt;
+        ts.rbac_store_for_test = &rbac;
+        ts.approval_manager_for_test = &*appr_bundle;
+        ts.perm_override_for_test = deny_write;
+        ts.start("supervised");
+        expect_denied(ts, mint_with_ticket(ts, *appr_bundle, 1005));
+    }
 
-    yuzu::test::ApprovalManagerPg allowed_appr_bundle;
-    yuzu::server::ApprovalManager& allowed_appr = *allowed_appr_bundle;
-
-    McpTestServer ts_allowed;
-    ts_allowed.engine_credential_store_for_test = &tokens;
-    ts_allowed.mgmt_store_for_test = &mgmt;
-    ts_allowed.rbac_store_for_test = &rbac;
-    ts_allowed.approval_manager_for_test = &allowed_appr;
-    ts_allowed.perm_override_for_test = [](const std::string& securable, const std::string& op) {
-        return !(securable == "ManagementGroup" && op == "Write");
-    };
-    // Gate 6 fix (#2146 Batch B4 review): a tiered session, matching a real
-    // MCP caller - see the "denied" half above for why mint always succeeds
-    // and the business decision is only visible on recall.
-    ts_allowed.start("supervised");
-    auto allowed_mint = ts_allowed.call(
-        R"({"jsonrpc":"2.0","method":"tools/call","id":1005,)"
-        R"("params":{"name":"create_api_token",)"
-        R"("arguments":{"name":"svc-key","scope_service":"billing","expires_at":)" +
-        expires_at_arg + R"(}}})");
-    REQUIRE(allowed_mint);
-    auto allowed_mint_body = nlohmann::json::parse(allowed_mint->body);
-    REQUIRE(allowed_mint_body.contains("error"));
-    const std::string allowed_approval_id =
-        allowed_mint_body["error"]["data"]["approval_id"].get<std::string>();
-    REQUIRE(allowed_appr.approve(allowed_approval_id, "reviewer-bob", ""));
-
-    std::string allowed_recall =
-        R"({"jsonrpc":"2.0","method":"tools/call","id":1005,)"
-        R"("params":{"name":"create_api_token",)"
-        R"("arguments":{"name":"svc-key","scope_service":"billing","expires_at":)" +
-        expires_at_arg + R"(,"approval_id":")" + allowed_approval_id + R"("}}})";
-    auto allowed = ts_allowed.call(allowed_recall);
-    REQUIRE(allowed->status == 200);
-    auto allowed_body = nlohmann::json::parse(allowed->body);
-    REQUIRE(allowed_body.contains("result"));
+    // The fleet-wide permission mints (the row is still there and is not consulted).
+    {
+        yuzu::test::ApprovalManagerPg appr_bundle;
+        McpTestServer ts;
+        ts.engine_credential_store_for_test = &tokens;
+        ts.mgmt_store_for_test = &mgmt;
+        ts.rbac_store_for_test = &rbac;
+        ts.approval_manager_for_test = &*appr_bundle;
+        ts.start("supervised");
+        auto body = mint_with_ticket(ts, *appr_bundle, 1006);
+        REQUIRE(body.contains("result"));
+    }
     auto listing = tokens.list_tokens("test-user");
     REQUIRE(listing.has_value());
     REQUIRE(listing->size() == 1);
@@ -24515,6 +24516,7 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
     struct Seen {
         std::string root;
         std::string cursor;
+        std::string binding;
         yuzu::server::ApprovalProvenance provenance{yuzu::server::ApprovalProvenance::None};
     };
     std::vector<Seen> dispatched;
@@ -24548,6 +24550,7 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
             if (auto it = params.find("cursor"); it != params.end())
                 seen.cursor = it->second;
             seen.provenance = caller.approval_provenance;
+            seen.binding = caller.continuation_binding;
             dispatched.push_back(std::move(seen));
             return {.sent = 1, .command_id = "cmd-search"};
         },
@@ -24608,6 +24611,11 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
     REQUIRE(dispatched.size() == 1);
     CHECK(dispatched[0].provenance == yuzu::server::ApprovalProvenance::Ticket);
     CHECK(dispatched[0].cursor.empty());
+    // The binding is the server's digest of the spent approval and its submitter, on every slice.
+    const auto expected_binding =
+        yuzu::server::approval_continuation::approval_binding(approval_id, "alice");
+    REQUIRE(expected_binding.has_value());
+    CHECK(dispatched[0].binding == *expected_binding);
     int64_t first_use = 0;
     {
         const auto row = appr.get(approval_id);
@@ -24618,8 +24626,9 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
     }
 
     // 3. Two continuation slices ride the spent ticket: stamped as ticketed, the cursor still reaches
-    // the agent, and the ticket is not consumed again.
-    for (const std::string cursor : {"tok-1", "tok-2"}) {
+    // the agent, and the ticket is not consumed again. A start-token-shaped cursor is an ordinary
+    // token to the server, which never reads it.
+    for (const std::string cursor : {"tok-1", "fss1.start-token-shaped.mac"}) {
         const auto slice = call(arguments("/data", cursor, approval_id));
         INFO("slice " << cursor << ": " << slice.dump());
         REQUIRE_FALSE(slice.contains("error"));
@@ -24627,6 +24636,7 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
         CHECK(dispatched.back().provenance == yuzu::server::ApprovalProvenance::Ticket);
         CHECK(dispatched.back().cursor == cursor);
         CHECK(dispatched.back().root == "/data");
+        CHECK(dispatched.back().binding == *expected_binding);
     }
     REQUIRE(dispatched.size() == 3);
     {
@@ -24769,6 +24779,177 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
     CHECK(refused_with(call(walk_arguments("", walk_approval)), yuzu::server::mcp::kPermissionDenied));
     CHECK(refused_with(call(walk_arguments("tok-w2", walk_approval, "dev-2")), yuzu::server::mcp::kPermissionDenied));
     CHECK(dispatched.size() == before_walk + 2); // nothing else was dispatched
+}
+
+// #8891: a covered read whose stored rows are Forensics-tier is refused up front, before any ticket
+// exists, when the caller cannot read those rows (the approval would be spent on results they
+// cannot see). Keyed on the catalogue row, so it covers file_search.search and certificates.walk.
+TEST_CASE("MCP C8 continuation: a covered Forensics-tier read is refused before any ticket for a "
+          "caller without Forensics:Read",
+          "[mcp][pg][integration][execute][security][approval][continuation]") {
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+
+    static const yuzu::server::CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
+    const auto has_permission = [](std::string_view, std::string_view,
+                                   yuzu::server::authz::Operation) { return true; };
+    std::size_t dispatched = 0;
+
+    McpTestServer ts;
+    ts.mock_username = "alice";
+    ts.mock_role = yuzu::server::auth::Role::user;
+    ts.classify_fn_for_test = [](std::string_view p, std::string_view a) {
+        return registry.classify(p, a);
+    };
+    ts.authorize_dispatch_fn_for_test = [&](const yuzu::server::DispatchCaller& c, std::string_view p,
+                                            std::string_view a) {
+        return yuzu::server::detail::classify_and_authorize_dispatch(registry, c, p, a,
+                                                                      has_permission);
+    };
+    ts.caller_fn_for_test = [](const yuzu::server::auth::Session& sess) {
+        return yuzu::server::DispatchCaller{.principal = sess.username,
+                                            .principal_role = "user",
+                                            .exec_visible = std::nullopt,
+                                            .principal_is_admin = false};
+    };
+    ts.approval_manager_for_test = &appr;
+    ts.start_with_dispatch(
+        [&](const std::string&, const std::string&, const std::vector<std::string>&,
+            const std::string&, const std::unordered_map<std::string, std::string>&,
+            const std::string&, const yuzu::server::DispatchCaller&)
+            -> yuzu::server::ConfinedDispatchOutcome {
+            ++dispatched;
+            return {.sent = 1, .command_id = "cmd-forensics-launch"};
+        },
+        "supervised");
+
+    int next_id = 1;
+    const auto call = [&](const std::string& plugin, const std::string& action,
+                          const std::string& approval_id = {}) {
+        nlohmann::json a = {{"plugin", plugin},
+                            {"action", action},
+                            {"agent_ids", nlohmann::json::array({"dev-1"})},
+                            {"params", {{"root", "/data"}}}};
+        if (!approval_id.empty())
+            a["approval_id"] = approval_id;
+        auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":)" +
+                           std::to_string(next_id++) +
+                           R"(,"params":{"name":"execute_instruction","arguments":)" + a.dump() +
+                           "}}");
+        REQUIRE(res);
+        return nlohmann::json::parse(res->body);
+    };
+    const auto refused_with = [](const nlohmann::json& body, int code, const char* reason) {
+        return body.contains("error") && body["error"]["code"] == code &&
+               body["error"]["data"].value("reason", "") == reason;
+    };
+    const std::pair<const char*, const char*> kCovered[] = {{"file_search", "search"},
+                                                            {"certificates", "walk"}};
+
+    SECTION("a caller the Forensics resolver denies mints nothing, for every covered row") {
+        ts.forensics_for_test.viewer();
+        for (const auto& [plugin, action] : kCovered) {
+            const auto body = call(plugin, action);
+            INFO(plugin << "." << action << ": " << body.dump());
+            CHECK(refused_with(body, yuzu::server::mcp::kPermissionDenied, "forensics_read_required"));
+        }
+        CHECK(appr.pending_count() == 0);
+        CHECK(dispatched == 0);
+    }
+    SECTION("an approved, unspent ticket recalled after the grant is gone is refused and not consumed") {
+        ts.forensics_for_test.admin();
+        const auto minted = call("file_search", "search");
+        REQUIRE(minted.contains("error"));
+        const std::string approval_id = minted["error"]["data"]["approval_id"].get<std::string>();
+        REQUIRE(appr.approve(approval_id, "reviewer-bob", "").has_value());
+
+        ts.forensics_for_test.viewer();
+        CHECK(refused_with(call("file_search", "search", approval_id),
+                           yuzu::server::mcp::kPermissionDenied, "forensics_read_required"));
+        const auto row = appr.get(approval_id);
+        REQUIRE(row.has_value());
+        CHECK(row->consumed_at == 0);
+        CHECK(dispatched == 0);
+    }
+    SECTION("an Unknown resolver answer is a retryable internal error and mints nothing") {
+        ts.forensics_for_test.unknown();
+        const auto body = call("file_search", "search");
+        INFO(body.dump());
+        CHECK(refused_with(body, yuzu::server::mcp::kInternalError, "forensics_tier_unresolved"));
+        CHECK(body["error"]["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+        CHECK(appr.pending_count() == 0);
+    }
+    SECTION("a row with no continuation still mints for the same caller, and a reader mints for both") {
+        ts.forensics_for_test.viewer();
+        CHECK(call("file_search", "package_files")["error"]["code"] ==
+              yuzu::server::mcp::kApprovalRequired);
+        CHECK(appr.pending_count() == 1);
+
+        ts.forensics_for_test.admin();
+        for (const auto& [plugin, action] : kCovered)
+            CHECK(call(plugin, action)["error"]["code"] == yuzu::server::mcp::kApprovalRequired);
+        CHECK(appr.pending_count() == 3);
+    }
+}
+
+// #8891: with no Forensics plugin set or resolver wired, the up-front check fails closed: the covered
+// read is refused as retryable, and no ticket is created. The flag is read when the server is built,
+// so this cannot be a section of the case above.
+TEST_CASE("MCP C8 continuation: a covered read is refused before any ticket when the Forensics tier is "
+          "unwired",
+          "[mcp][pg][integration][execute][security][approval][continuation]") {
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+
+    static const yuzu::server::CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
+    const auto has_permission = [](std::string_view, std::string_view,
+                                   yuzu::server::authz::Operation) { return true; };
+    std::size_t dispatched = 0;
+
+    McpTestServer ts;
+    ts.forensics_unwired_for_test = true;
+    ts.mock_username = "alice";
+    ts.mock_role = yuzu::server::auth::Role::user;
+    ts.classify_fn_for_test = [](std::string_view p, std::string_view a) {
+        return registry.classify(p, a);
+    };
+    ts.authorize_dispatch_fn_for_test = [&](const yuzu::server::DispatchCaller& c, std::string_view p,
+                                            std::string_view a) {
+        return yuzu::server::detail::classify_and_authorize_dispatch(registry, c, p, a,
+                                                                      has_permission);
+    };
+    ts.caller_fn_for_test = [](const yuzu::server::auth::Session& sess) {
+        return yuzu::server::DispatchCaller{.principal = sess.username,
+                                            .principal_role = "user",
+                                            .exec_visible = std::nullopt,
+                                            .principal_is_admin = false};
+    };
+    ts.approval_manager_for_test = &appr;
+    ts.start_with_dispatch(
+        [&](const std::string&, const std::string&, const std::vector<std::string>&,
+            const std::string&, const std::unordered_map<std::string, std::string>&,
+            const std::string&, const yuzu::server::DispatchCaller&)
+            -> yuzu::server::ConfinedDispatchOutcome {
+            ++dispatched;
+            return {.sent = 1, .command_id = "cmd-forensics-unwired"};
+        },
+        "supervised");
+
+    const nlohmann::json args = {{"plugin", "file_search"},
+                                 {"action", "search"},
+                                 {"agent_ids", nlohmann::json::array({"dev-1"})},
+                                 {"params", {{"root", "/data"}}}};
+    auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":1,)"
+                       R"("params":{"name":"execute_instruction","arguments":)" +
+                       args.dump() + "}}");
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    INFO(body.dump());
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+    CHECK(body["error"]["data"].value("reason", "") == "forensics_tier_unresolved");
+    CHECK(appr.pending_count() == 0);
+    CHECK(dispatched == 0);
 }
 
 // ── 25. Missing plugin ───────────────────────────────────────────────────
@@ -38247,8 +38428,8 @@ TEST_CASE("MCP add_management_group_member: the group read failure log line hold
     CHECK(mg_add_rows(ts).empty()); // refused before any management_group row
 }
 
-TEST_CASE("MCP list_management_group_roles: ITServiceOwner-of-this-group fallback admits "
-          "without UserManagement:Read (compound gate)",
+TEST_CASE("MCP list_management_group_roles: a leftover ITServiceOwner row on this group does NOT "
+          "admit without UserManagement:Read (the one fleet-wide gate)",
           "[mcp][pg][management_group]") {
     YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
     yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -38266,13 +38447,13 @@ TEST_CASE("MCP list_management_group_roles: ITServiceOwner-of-this-group fallbac
     owner_grant.principal_type = "user";
     owner_grant.principal_id = "test-user"; // matches McpTestServer's default mock_username
     owner_grant.role_name = "ITServiceOwner";
-    // Planted by SQL: the store refuses a group-scoped ITServiceOwner. PR-1b deletes this arm.
-    yuzu::test::plant_group_role_row(db.dsn(), owner_grant);
+    // Planted by SQL: the store refuses a group-scoped ITServiceOwner.
+    yuzu::test::plant_group_role_row_confirmed(db.dsn(), store, owner_grant);
 
     McpTestServer ts;
     ts.mgmt_store_for_test = &store;
-    // The fleet-wide UserManagement:Read arm is denied — only the
-    // ITServiceOwner-of-this-group fallback can admit this call.
+    // The fleet-wide UserManagement:Read permission is denied: the leftover row is the only
+    // thing the caller holds, and it admits nothing.
     ts.perm_override_for_test = [](const std::string& securable, const std::string& op) {
         return !(securable == "UserManagement" && op == "Read");
     };
@@ -38283,24 +38464,24 @@ TEST_CASE("MCP list_management_group_roles: ITServiceOwner-of-this-group fallbac
         *created + R"("}}})");
     REQUIRE(res->status == 200);
     auto body = nlohmann::json::parse(res->body);
-    REQUIRE(body.contains("result"));
-    // tool_result_split puts the bare array in content[0].text (byte-identical
-    // to the pre-split wire shape) and the {"roles":[...]} wrapper in
-    // structuredContent — read the latter, matching the established pattern
-    // for every other tool built on tool_result_split in this file.
-    auto payload = body["result"]["structuredContent"];
-    REQUIRE(payload["roles"].is_array());
-    REQUIRE(payload["roles"].size() == 1);
-    CHECK(payload["roles"][0]["role_name"] == "ITServiceOwner");
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
+    CHECK(body["error"]["message"] == "forbidden");
+    CHECK_FALSE(body.contains("result"));
+    bool denied_row = false;
+    for (std::size_t i = 0; i < ts.audit_log.size() && i < ts.audit_details.size(); ++i)
+        denied_row = denied_row || (ts.audit_log[i] == "mcp.list_management_group_roles|denied" &&
+                                    ts.audit_details[i] == "forbidden");
+    CHECK(denied_row);
 }
 
 // gov security-guardian finding (B4 fix round): REST's leading ManagementGroup:Read
 // gate (#2376 -- "the caller must be allowed to see the group AND allowed to see role
 // assignments") was missing from this MCP twin. This test pins that even a caller
-// admitted by the compound gate's ITServiceOwner-of-group arm is still denied
-// outright when it lacks ManagementGroup:Read, matching REST exactly.
+// holding a leftover ITServiceOwner row is denied outright when it lacks
+// ManagementGroup:Read, matching REST exactly.
 TEST_CASE("MCP list_management_group_roles: ManagementGroup:Read leading gate denies "
-          "even a caller admitted by ITServiceOwner-of-group (gov security-guardian)",
+          "even a caller holding a leftover ITServiceOwner row (gov security-guardian)",
           "[mcp][pg][management_group]") {
     YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
     yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -38318,14 +38499,13 @@ TEST_CASE("MCP list_management_group_roles: ManagementGroup:Read leading gate de
     owner_grant.principal_type = "user";
     owner_grant.principal_id = "test-user";
     owner_grant.role_name = "ITServiceOwner";
-    // Planted by SQL: the store refuses a group-scoped ITServiceOwner. PR-1b deletes this arm.
-    yuzu::test::plant_group_role_row(db.dsn(), owner_grant);
+    // Planted by SQL: the store refuses a group-scoped ITServiceOwner.
+    yuzu::test::plant_group_role_row_confirmed(db.dsn(), store, owner_grant);
 
     McpTestServer ts;
     ts.mgmt_store_for_test = &store;
-    // Deny BOTH ManagementGroup:Read (the new leading gate) and UserManagement:Read
-    // (the compound gate's fleet-wide arm) -- only the ITServiceOwner-of-group
-    // fallback would admit this call if the leading gate didn't exist.
+    // Deny BOTH ManagementGroup:Read (the leading gate) and UserManagement:Read
+    // (the second gate): the leading gate is what refuses here.
     ts.perm_override_for_test = [](const std::string& securable, const std::string& op) {
         return !((securable == "ManagementGroup" && op == "Read") ||
                  (securable == "UserManagement" && op == "Read"));
@@ -38339,8 +38519,8 @@ TEST_CASE("MCP list_management_group_roles: ManagementGroup:Read leading gate de
     CHECK(res->status == 403);
 }
 
-TEST_CASE("MCP list_management_group_roles: neither UserManagement:Read nor "
-          "ITServiceOwner-of-group admits — 403 (compound gate, both arms denied)",
+TEST_CASE("MCP list_management_group_roles: without UserManagement:Read the call is refused "
+          "with a permission error and no role row is needed to say so",
           "[mcp][pg][management_group]") {
     YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
     yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -38353,7 +38533,7 @@ TEST_CASE("MCP list_management_group_roles: neither UserManagement:Read nor "
     g.created_by = "admin";
     auto created = store.create_group(g);
     REQUIRE(created.has_value());
-    // No ITServiceOwner grant for "test-user" on this group.
+    // No role row for "test-user" on this group.
 
     McpTestServer ts;
     ts.mgmt_store_for_test = &store;
@@ -38371,20 +38551,148 @@ TEST_CASE("MCP list_management_group_roles: neither UserManagement:Read nor "
     CHECK(body["error"]["message"] == "forbidden");
 }
 
-// One owner-arm predicate (mgmt_group_owner_gate.hpp), MCP surface: the tier is left to the tool
-// ladder (every /mcp/v1/ session has one), a service-scoped or engine-classed session never
-// reaches the ITServiceOwner-of-this-group arm. The engine cases are harness-only: a real engine
-// token is also stopped by the tier ladder and the engine belt before it gets here.
-TEST_CASE("MCP management-group roles tools: the owner arm refuses an engine-classed session "
-          "and still admits a human session at the same tier",
-          "[mcp][pg][management_group]") {
+// #7858: the roles listing is the remediation read for a leftover row, so a degraded store is a
+// retryable internal error, never a successful empty list that reads as "this group has no roles".
+// A genuinely empty group still answers with an empty list, and a populated one is unchanged.
+TEST_CASE("MCP list_management_group_roles: a degraded store is a retryable internal error, never "
+          "an empty list",
+          "[mcp][management_group][degrade]") {
+    // No database: a construct-invalid pool leaves the store closed, so every read degrades.
+    yuzu::server::pg::PgPool pool{{.conninfo = "yuzu_invalid_keyword=1", .size = 1}};
+    yuzu::server::ManagementGroupStore closed_store{pool};
+    REQUIRE_FALSE(closed_store.is_open());
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &closed_store;
+    ts.start();
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":21,)"
+        R"("params":{"name":"list_management_group_roles","arguments":{"group_id":"deadbeef0000"}}})");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK_FALSE(body.contains("result"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+    CHECK(body["error"]["message"] == "management group store read degraded");
+    CHECK(body["error"]["data"]["retry_after_ms"] ==
+          yuzu::server::mcp::kMcpStoreFaultShortRetryMs);
+    // The store's own text is never echoed.
+    CHECK(res->body.find("yuzu_invalid_keyword") == std::string::npos);
+    REQUIRE(ts.audit_log.size() == ts.audit_details.size());
+    int failure_rows = 0;
+    int success_rows = 0;
+    for (std::size_t i = 0; i < ts.audit_log.size(); ++i) {
+        if (ts.audit_log[i] == "mcp.list_management_group_roles|success")
+            ++success_rows;
+        if (ts.audit_log[i] != "mcp.list_management_group_roles|failure")
+            continue;
+        ++failure_rows;
+        CHECK(ts.audit_details[i] ==
+              "management group store read degraded; group=deadbeef0000");
+    }
+    CHECK(failure_rows == 1);
+    CHECK(success_rows == 0);
+
+    // A hostile id cannot forge a second k=v field or split the audit line.
+    ts.audit_log.clear();
+    ts.audit_details.clear();
+    auto hostile = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":22,)"
+        R"("params":{"name":"list_management_group_roles","arguments":{"group_id":"a b=c,d\r\ne"}}})");
+    REQUIRE(hostile);
+    REQUIRE(ts.audit_details.size() == 1);
+    const std::string prefix = "management group store read degraded; group=";
+    const std::string detail = ts.audit_details[0];
+    REQUIRE(detail.starts_with(prefix));
+    CHECK(detail.substr(prefix.size()).find_first_of(" =,\r\n") == std::string::npos);
+
+    // The sibling tool's degraded row takes the same neutralisation.
+    ts.audit_log.clear();
+    ts.audit_details.clear();
+    auto sibling = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":23,)"
+        R"("params":{"name":"get_management_group","arguments":{"group_id":"a b=c,d\r\ne"}}})");
+    REQUIRE(sibling);
+    REQUIRE(ts.audit_details.size() == 1);
+    const std::string sibling_detail = ts.audit_details[0];
+    REQUIRE(sibling_detail.starts_with(prefix));
+    CHECK(sibling_detail.substr(prefix.size()).find_first_of(" =,\r\n") == std::string::npos);
+}
+
+TEST_CASE("MCP list_management_group_roles: an empty group lists [], a populated one lists every "
+          "row including a leftover ITServiceOwner row",
+          "[mcp][pg][management_group][degrade]") {
     YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
     yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     REQUIRE(pool.valid());
     yuzu::server::ManagementGroupStore store{pool};
     REQUIRE(store.is_open());
     yuzu::server::ManagementGroup g;
-    g.name = "Owner Arm Engine Group";
+    g.name = "Roles Listing Group";
+    g.membership_type = "static";
+    g.created_by = "admin";
+    auto created = store.create_group(g);
+    REQUIRE(created.has_value());
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+    ts.start();
+    const std::string call =
+        R"({"jsonrpc":"2.0","method":"tools/call","id":22,)"
+        R"("params":{"name":"list_management_group_roles","arguments":{"group_id":")" +
+        *created + R"("}}})";
+
+    auto empty = ts.call(call);
+    REQUIRE(empty);
+    REQUIRE(empty->status == 200);
+    auto empty_body = nlohmann::json::parse(empty->body);
+    REQUIRE(empty_body.contains("result"));
+    REQUIRE(empty_body["result"]["structuredContent"].contains("roles"));
+    CHECK(empty_body["result"]["structuredContent"]["roles"].is_array());
+    CHECK(empty_body["result"]["structuredContent"]["roles"].empty());
+
+    // The success row neutralises a hostile id and caps it at 128 bytes.
+    ts.audit_log.clear();
+    ts.audit_details.clear();
+    auto hostile = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":24,)"
+        R"("params":{"name":"list_management_group_roles","arguments":{"group_id":"a b=c)" +
+        std::string(200, 'x') + R"("}}})");
+    REQUIRE(hostile);
+    REQUIRE(ts.audit_details.size() == 1);
+    CHECK(ts.audit_details[0].size() == 128);
+    CHECK(ts.audit_details[0].find_first_of(" =") == std::string::npos);
+
+    REQUIRE(store.assign_role(yuzu::server::GroupRoleAssignment{*created, "user", "alice", "Viewer"})
+                .has_value());
+    // Planted by SQL: the store refuses a group-scoped ITServiceOwner.
+    yuzu::test::plant_group_role_row_confirmed(
+        db.dsn(), store, yuzu::server::GroupRoleAssignment{*created, "user", "bob", "ITServiceOwner"});
+
+    auto full = ts.call(call);
+    REQUIRE(full);
+    REQUIRE(full->status == 200);
+    auto roles = nlohmann::json::parse(full->body)["result"]["structuredContent"]["roles"];
+    REQUIRE(roles.size() == 2);
+    CHECK(roles[0]["role_name"] == "ITServiceOwner");
+    CHECK(roles[1]["role_name"] == "Viewer");
+}
+
+// MCP surface: the tier is left to the tool ladder (every /mcp/v1/ session has one). A leftover
+// group-scoped ITServiceOwner row admits no session at all, an engine-classed one included: the
+// only authority on both tools is the fleet-wide permission. The engine cases are harness-only:
+// a real engine token is also stopped by the tier ladder and the engine belt before it gets here.
+TEST_CASE("MCP management-group roles tools: a leftover owner row admits neither an engine-classed "
+          "nor a human session, and the fleet-wide permission still does",
+          "[mcp][pg][management_group][owner_gate]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    yuzu::server::ManagementGroup g;
+    g.name = "Stale Owner Row Group";
     g.membership_type = "static";
     g.created_by = "admin";
     auto created = store.create_group(g);
@@ -38394,8 +38702,8 @@ TEST_CASE("MCP management-group roles tools: the owner arm refuses an engine-cla
     owner_grant.principal_type = "user";
     owner_grant.principal_id = "test-user";
     owner_grant.role_name = "ITServiceOwner";
-    // Planted by SQL: the store refuses a group-scoped ITServiceOwner. PR-1b deletes this arm.
-    yuzu::test::plant_group_role_row(db.dsn(), owner_grant);
+    // Planted by SQL: the store refuses a group-scoped ITServiceOwner.
+    yuzu::test::plant_group_role_row_confirmed(db.dsn(), store, owner_grant);
     // assign_management_group_role needs a non-null rbac_store and never dereferences it on this
     // path (see the happy-path case below).
     yuzu::server::pg::PgPool bad_pool{
@@ -38411,64 +38719,69 @@ TEST_CASE("MCP management-group roles tools: the owner arm refuses an engine-cla
         R"("params":{"name":"assign_management_group_role",)"
         R"("arguments":{"group_id":")" +
         *created + R"(","principal_id":"alice","role_name":"Operator"}}})";
+    const auto deny_fleet_wide = [](const std::string& securable, const std::string& op) {
+        return !((securable == "UserManagement" && op == "Read") ||
+                 (securable == "ManagementGroup" && op == "Write"));
+    };
+    const auto expect_permission_error = [](const std::unique_ptr<httplib::Response>& res) {
+        REQUIRE(res);
+        // A JSON-RPC permission error in a 200 response.
+        REQUIRE(res->status == 200);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
+        CHECK(body["error"]["message"] == "forbidden");
+    };
 
-    SECTION("list: readonly-tier engine session holding ITServiceOwner is refused") {
+    SECTION("list: readonly-tier engine session holding the row is refused") {
         McpTestServer ts;
         ts.mgmt_store_for_test = &store;
         ts.mock_principal_kind = "engine";
-        ts.perm_override_for_test = [](const std::string& securable, const std::string& op) {
-            return !(securable == "UserManagement" && op == "Read");
-        };
+        ts.perm_override_for_test = deny_fleet_wide;
         ts.start("readonly");
-        auto res = ts.call(list_call);
-        REQUIRE(res);
-        // The owner arm's own refusal: a JSON-RPC permission error in a 200 response.
-        REQUIRE(res->status == 200);
-        auto body = nlohmann::json::parse(res->body);
-        REQUIRE(body.contains("error"));
-        CHECK(body["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
-        CHECK(body["error"]["message"] == "forbidden");
+        expect_permission_error(ts.call(list_call));
     }
 
-    SECTION("assign: engine session holding ITServiceOwner is refused, nothing written") {
+    SECTION("assign: engine session holding the row is refused, nothing written") {
         McpTestServer ts;
         ts.mgmt_store_for_test = &store;
         ts.rbac_store_for_test = &closed_rbac;
         ts.mock_principal_kind = "engine";
-        ts.perm_override_for_test = [](const std::string& securable, const std::string& op) {
-            return !(securable == "ManagementGroup" && op == "Write");
-        };
+        ts.perm_override_for_test = deny_fleet_wide;
         ts.start();
-        auto res = ts.call(assign_call);
-        REQUIRE(res);
-        // The owner arm's own refusal: a JSON-RPC permission error in a 200 response.
-        REQUIRE(res->status == 200);
-        auto body = nlohmann::json::parse(res->body);
-        REQUIRE(body.contains("error"));
-        CHECK(body["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
-        CHECK(body["error"]["message"] == "forbidden");
-        CHECK(store.get_group_roles(*created).size() == 1); // only the owner row
+        expect_permission_error(ts.call(assign_call));
+        CHECK(store.get_group_roles(*created).size() == 1); // only the leftover row
     }
 
-    SECTION("a human owner is still admitted on both tools") {
+    SECTION("a human holding the row is refused on both tools, nothing written") {
         McpTestServer ts;
         ts.mgmt_store_for_test = &store;
         ts.rbac_store_for_test = &closed_rbac;
-        ts.perm_override_for_test = [](const std::string& securable, const std::string& op) {
-            return !((securable == "UserManagement" && op == "Read") ||
-                     (securable == "ManagementGroup" && op == "Write"));
-        };
+        ts.perm_override_for_test = deny_fleet_wide;
         ts.start();
+        expect_permission_error(ts.call(list_call));
+        ts.audit_log.clear();
+        ts.audit_details.clear();
+        expect_permission_error(ts.call(assign_call));
+        // The refusal is the first gate: a `denied` row for the tool, no management_group.* row.
+        for (const auto& row : ts.audit_log)
+            CHECK(row.rfind("management_group.", 0) != 0);
+        CHECK(store.get_group_roles(*created).size() == 1);
+    }
+
+    SECTION("the fleet-wide permission admits both tools, row or no row") {
+        McpTestServer ts;
+        ts.mgmt_store_for_test = &store;
+        ts.rbac_store_for_test = &closed_rbac;
+        ts.start(); // perm_override unset: every permission allowed
         auto listed = ts.call(list_call);
         REQUIRE(listed);
         REQUIRE(listed->status == 200);
-        auto listed_body = nlohmann::json::parse(listed->body);
-        CHECK(listed_body.contains("result"));
+        CHECK(nlohmann::json::parse(listed->body).contains("result"));
         auto assigned = ts.call(assign_call);
         REQUIRE(assigned);
         REQUIRE(assigned->status == 200);
-        auto assigned_body = nlohmann::json::parse(assigned->body);
-        CHECK(assigned_body.contains("result"));
+        CHECK(nlohmann::json::parse(assigned->body).contains("result"));
         CHECK(store.get_group_roles(*created).size() == 2);
     }
 }
@@ -38650,8 +38963,8 @@ TEST_CASE("MCP assign_management_group_role: the group-scope allow-list is exact
     CHECK(store.get_group_roles(*created).size() == 2);
 }
 
-TEST_CASE("MCP assign_management_group_role: RBAC denial (ManagementGroup:Write, no "
-          "ITServiceOwner fallback) blocks the call",
+TEST_CASE("MCP assign_management_group_role: RBAC denial (ManagementGroup:Write, the one "
+          "fleet-wide gate) blocks the call",
           "[mcp][pg][management_group]") {
     YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
     yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -38687,7 +39000,7 @@ TEST_CASE("MCP assign_management_group_role: RBAC denial (ManagementGroup:Write,
     CHECK(store.get_group_roles(*created).empty());
 }
 
-// ── query_software_licenses (ADR-0024 SLE discovery — the MCP twin of the ──────
+// ── query_software_licenses (ADR-3018 SLE discovery — the MCP twin of the ──────
 //    GET /api/v1/sle/agents/{id} drill). Same per-device SCOPED SoftwareLicensing:
 //    Read gate (ADR-0017 confinement) as the REST drill, the same #1717 fail-closed
 //    guard, and — crucially — MACHINE-SCOPE FACTS ONLY: the per-user user_ref /
@@ -63093,7 +63406,7 @@ TEST_CASE("MCP assign_management_group_role: a permission withdrawn while the at
     McpTestServer ts;
     ts.mgmt_store_for_test = &f.store;
     ts.rbac_store_for_test = &f.closed_rbac;
-    // The caller holds no ITServiceOwner row on the group, so the owner arm denies as well.
+    // The fleet-wide permission is the only authority: once it is withdrawn the re-check refuses.
     ts.perm_override_for_test = [&ts](const std::string& securable, const std::string& op) {
         return !(securable == "ManagementGroup" && op == "Write" &&
                  mg_attempted_stored(ts, "management_group.assign_role|attempted"));
@@ -63107,6 +63420,39 @@ TEST_CASE("MCP assign_management_group_role: a permission withdrawn while the at
     CHECK(f.store.get_group_roles(f.gid).empty());
     CHECK(mg_role_rows(ts) == kMgRoleAttemptedThenFailure);
     CHECK(mg_role_row_field(ts, ts.audit_details, 0) == "alice:Operator");
+    CHECK(mg_role_row_field(ts, ts.audit_details, 1) == "permission_revoked alice:Operator");
+}
+
+// The re-check tripwire: a caller who also holds a leftover ITServiceOwner row on the group (planted
+// by SQL; the store refuses one) and who loses ManagementGroup:Write after the `attempted` row is
+// refused all the same. The row is not a second route to finish the write.
+TEST_CASE("MCP assign_management_group_role: a permission withdrawn after the attempted row is "
+          "refused even for a holder of a leftover owner row (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969][owner_gate]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+    yuzu::server::GroupRoleAssignment owner_grant;
+    owner_grant.group_id = f.gid;
+    owner_grant.principal_type = "user";
+    owner_grant.principal_id = "test-user"; // McpTestServer's default mock_username
+    owner_grant.role_name = "ITServiceOwner";
+    yuzu::test::plant_group_role_row_confirmed(db.dsn(), f.store, owner_grant);
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+    ts.perm_override_for_test = [&ts](const std::string& securable, const std::string& op) {
+        return !(securable == "ManagementGroup" && op == "Write" &&
+                 mg_attempted_stored(ts, "management_group.assign_role|attempted"));
+    };
+    ts.start();
+    auto res = ts.call(mg_role_body(f.gid, "alice"));
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kPermissionDenied);
+    CHECK(f.store.get_group_roles(f.gid).size() == 1); // only the leftover row: nothing assigned
+    CHECK(mg_role_rows(ts) == kMgRoleAttemptedThenFailure);
     CHECK(mg_role_row_field(ts, ts.audit_details, 1) == "permission_revoked alice:Operator");
 }
 

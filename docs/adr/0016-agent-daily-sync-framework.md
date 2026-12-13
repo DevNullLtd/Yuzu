@@ -532,7 +532,7 @@ else the `PACKAGER` tag.
 > `None`) and with the home directory's name in clear as the row's owner. That is
 > deliberate, under the owner's rulings of 2026-11-18 (the owner name, inside `packages`)
 > and 2026-11-20 (no receipt field is read or carried on a user row: its install time, tap
-> and requested flag are `-`). The sync still never collects a user row. ADR-0024 D11's
+> and requested flag are `-`). The sync still never collects a user row. ADR-3018 D11's
 > pseudonymous `user_ref` is not reused: that ADR confines it to its own source and
 > requires any other use to be its own decision.
 

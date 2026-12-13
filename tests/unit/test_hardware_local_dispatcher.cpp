@@ -34,7 +34,6 @@ constexpr const char* kPluginExt = ".dll";
 constexpr const char* kPluginExt = ".dylib";
 #else
 constexpr const char* kPluginExt = ".so";
-constexpr const char* kPlanned = "linux:planned";
 #endif
 
 constexpr const char* kEstateActions[] = {"chassis", "baseboard", "swap", "machine_id"};
@@ -120,11 +119,13 @@ TEST_CASE("hardware plugin: the estate action descriptors on each OS", "[hardwar
         INFO("action: " << name);
         const auto* d = find_descriptor(plugin->descriptor, name);
         REQUIRE(d != nullptr);
-        // The Linux leg (H.11) has not landed: still the planned answer.
-        CHECK(d->linux_leg.support == YUZU_SUPPORT_PLANNED);
+        // Linux (H.11) reads them in-process (rung 1). The two DMI serials are root-only, so chassis and
+        // baseboard declare a fallback; swap and machine_id read world-readable files and declare none.
+        const bool dmi = std::string_view{name} == "chassis" || std::string_view{name} == "baseboard";
+        CHECK(d->linux_leg.support == (dmi ? YUZU_SUPPORT_CONSTRAINED : YUZU_SUPPORT_SUPPORTED));
         CHECK(d->linux_leg.rung == 1);
         CHECK(d->linux_leg.mechanism != nullptr);
-        CHECK(d->linux_leg.fallback != nullptr);
+        CHECK((d->linux_leg.fallback != nullptr) == dmi);
         // macOS reads swap; the other three name the absent source.
         const bool read_on_macos = std::string_view{name} == "swap";
         CHECK(d->macos_leg.support ==
@@ -162,28 +163,6 @@ TEST_CASE("hardware plugin: the actions list names exactly the thirteen actions"
                                      "machine_id"};
     CHECK(got == want);
 }
-
-#if defined(__linux__)
-TEST_CASE("hardware plugin: each estate action answers one typed planned status row",
-          "[hardware][actions]") {
-    auto plugin = load_plugin();
-    if (!plugin) return require_plugin_or_skip();
-
-    yuzu::agent::LocalDispatcher dispatcher;
-    for (const char* name : kEstateActions) {
-        INFO("action: " << name);
-        auto result = dispatcher.run(plugin->descriptor, name);
-        CHECK(result.rc == 0);
-        const auto rows = captured_rows(result.captured);
-        REQUIRE(rows.size() == 1);
-        CHECK(rows[0] == std::string{"status|"} + name + "|unsupported|" + kPlanned);
-        CHECK(rows[0].find("unknown") == std::string::npos);
-        CHECK(result.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
-        CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
-        CHECK(result.result_provenance == kPlanned);
-    }
-}
-#endif // __linux__
 
 #if defined(__APPLE__)
 TEST_CASE("hardware plugin (macos): chassis baseboard and machine_id name their absent source",
@@ -234,7 +213,7 @@ TEST_CASE("hardware plugin (macos): swap is read from the sysctl", "[hardware][a
 #endif // __APPLE__
 
 #if !defined(_WIN32)
-TEST_CASE("hardware plugin: cpu and dimm rows carry the appended columns as '-'",
+TEST_CASE("hardware plugin: cpu and dimm rows carry the appended columns (macOS '-', Linux a value or '-')",
           "[hardware][actions]") {
     auto plugin = load_plugin();
     if (!plugin) return require_plugin_or_skip();
@@ -250,8 +229,17 @@ TEST_CASE("hardware plugin: cpu and dimm rows carry the appended columns as '-'"
         const auto f = split_pipes(r);
         REQUIRE(f.size() == 8);
         CHECK(f[0] == "cpu");
+#if defined(__APPLE__)
         CHECK(f[6] == "-");
         CHECK(f[7] == "-");
+#else
+        // Linux: the socket designation and stepping are a value or "-" (a VM without type 4 data is
+        // legitimate); a host value is never asserted. The stepping is decimal when it is a value.
+        CHECK_FALSE(f[6].empty());
+        CHECK_FALSE(f[7].empty());
+        if (f[7] != "-")
+            CHECK(std::all_of(f[7].begin(), f[7].end(), [](char c) { return c >= '0' && c <= '9'; }));
+#endif
     }
 
     auto mem = dispatcher.run(plugin->descriptor, "memory");
@@ -263,11 +251,14 @@ TEST_CASE("hardware plugin: cpu and dimm rows carry the appended columns as '-'"
         const auto f = split_pipes(r);
         REQUIRE(f.size() == 8);
         CHECK(f[0] == "dimm");
-#if !defined(__APPLE__)
-        CHECK(f[5] == "-"); // macOS fills the manufacturer from system_profiler
+        // the module identity columns: Linux a value or "-", macOS "-" for the serial and part number
+        // (its manufacturer comes from system_profiler) and wherever the host gives no per-module data
+        for (std::size_t i : {5u, 6u, 7u}) {
+            CHECK_FALSE(f[i].empty());
+#if defined(__APPLE__)
+            if (i != 5u) CHECK(f[i] == "-");
 #endif
-        CHECK(f[6] == "-");
-        CHECK(f[7] == "-");
+        }
     }
 #if defined(__APPLE__)
     // Structure only: what system_profiler answered is asserted once, in
@@ -278,10 +269,10 @@ TEST_CASE("hardware plugin: cpu and dimm rows carry the appended columns as '-'"
 }
 #endif // !_WIN32
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__linux__)
 namespace {
 
-// What ANY Windows host must satisfy for an estate action (a CI VM without DMI is legitimate):
+// What ANY Windows or Linux host must satisfy for an estate action (a CI VM without DMI is legitimate):
 // rc 0, exactly one leading typed status row, and every data row the documented width. Host values
 // are never asserted.
 struct EstateRun {
@@ -323,7 +314,7 @@ bool is_lower_hex64(const std::string& s) {
 
 } // namespace
 
-TEST_CASE("hardware plugin (windows): estate actions answer a real typed section, never the planned row",
+TEST_CASE("hardware plugin: estate actions answer a real typed section, never the planned row",
           "[hardware][actions]") {
     auto plugin = load_plugin();
     if (!plugin) return require_plugin_or_skip();
@@ -335,7 +326,7 @@ TEST_CASE("hardware plugin (windows): estate actions answer a real typed section
         const auto r = run_estate(plugin->descriptor, c.name, c.fields);
         CHECK(r.rc == 0);
         for (const auto& row : r.rows)
-            CHECK(row.find("windows:planned") == std::string::npos);
+            CHECK(row.find(":planned") == std::string::npos);
         // a typed status was declared (never the UNDECLARED default) ...
         CHECK(r.result_status != YUZU_RESULT_STATUS_UNDECLARED);
         // ... and it AGREES with the status row's level: a swapped mapping in emit_report must not
@@ -355,6 +346,7 @@ TEST_CASE("hardware plugin (windows): estate actions answer a real typed section
     }
 }
 
+#if defined(_WIN32)
 TEST_CASE("hardware plugin (windows): machine_id ships a keyed hash, never the raw id",
           "[hardware][actions]") {
     auto plugin = load_plugin();
@@ -414,6 +406,29 @@ TEST_CASE("hardware plugin (windows): cpu and dimm rows carry the appended colum
     }
 }
 #endif // _WIN32
+
+#if defined(__linux__)
+TEST_CASE("hardware plugin (linux): machine_id ships a keyed hash or an unavailable token, never the raw id",
+          "[hardware][actions]") {
+    auto plugin = load_plugin();
+    if (!plugin) return require_plugin_or_skip();
+
+    // A container without /etc/machine-id is legitimate, so either answer is accepted; what is never
+    // acceptable is a row that is not the keyed hash with its fixed algorithm and source.
+    const auto r = run_estate(plugin->descriptor, "machine_id", 4);
+    CHECK(r.rc == 0);
+    if (r.status_level == "supported") {
+        REQUIRE(r.data.size() == 1);
+        const auto f = split_pipes(r.data[0]);
+        CHECK(is_lower_hex64(f[1]));
+        CHECK(f[2] == "hmac-sha256-app-v1");
+        CHECK(f[3] == "/etc/machine-id");
+    } else {
+        CHECK(r.data.empty());
+    }
+}
+#endif // __linux__
+#endif // _WIN32 || __linux__
 
 TEST_CASE("hardware plugin: an unknown action is refused with rc 1 and no status row",
           "[hardware][actions]") {

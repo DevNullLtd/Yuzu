@@ -1,14 +1,20 @@
 ---
-status: proposed
+status: accepted
+status-note: >-
+  Ratified by the non-author approval of the pull request that added this ADR, as the `deciders` clause
+  provides. Implementation is partial: the `file_search` plugin and the server job meet most of the
+  decisions, and the places where shipped code does not meet one are listed under Migration debt.
 date: 2026-12-13
 owner: "@Doomgoose (Alex Young)"
 deciders: >-
   @Doomgoose (author and product owner for this decision). Ratified by PR approval from the engineering
   colleagues under the dev-branch protection rule (at least one non-author approval).
 effective: >-
-  Binding on merge for every agent plugin that walks a disk to answer a question, and for the server
-  surfaces that start, continue and read those walks. Fixed-location readers (package databases, registry
-  hives, OS configuration stores) are outside this ADR.
+  Binding on merge as the direction for every change to an agent plugin that walks a disk to answer a
+  question, and to the server surfaces that start, continue and read those walks. Nothing in the product
+  changes on merge: the plugins and routes stay as they are until the work that moves them lands, and
+  the shipped behaviour that does not meet this ADR is listed under Migration debt. Fixed-location
+  readers (package databases, registry hives, OS configuration stores) are outside this ADR.
 scope: >-
   agent, server: why one shared framework walks a disk for every plugin that needs to, what that framework
   owns and what a plugin may add, how it bounds itself and protects the device, how it reports what it did
@@ -18,7 +24,7 @@ builds-on: >-
   ADR-3009 (capabilities of the packaged Linux agent), ADR-3010 (on-demand certificate discovery),
   ADR-0033 (access-control spine)
 related: ["3010-on-demand-certificate-discovery", "3012-open-descriptors-of-a-process"]
-context-refs: ["agents/plugins/file_search/README.md", "agents/plugins/certificates/README.md", "agents/plugins/filesystem/README.md", "agents/plugins/component_inventory/README.md", "agents/shared/fs_walk.hpp", "docs/agent-privilege-model.md"]
+context-refs: ["agents/plugins/file_search/README.md", "agents/plugins/certificates/README.md", "agents/plugins/filesystem/README.md", "agents/plugins/component_inventory/README.md", "agents/shared/fs_walk.hpp", "docs/agent-privilege-model.md", "docs/shared-walker.md"]
 ---
 
 # ADR-3013: The shared walker: one framework for walking a disk
@@ -31,9 +37,11 @@ around, which file has this content. Four agent plugins answer them today, and t
 way.
 
 - `file_search` walks in a fixed, sorted, resumable order, spends a bounded budget per call, resumes from a
-  cursor, protects the device from its own load, names every directory it could not search, and states
+  cursor, protects the device from its own load, accounts for every directory it could not search, and states
   whether the answer is complete.
-- `certificates` runs on the same walker for its on-demand discovery, with its own governor and paging.
+- `certificates` lists directories for `scan` and `walk` through the same ordered walk. `walk` plans volumes
+  through the same plan and is paced by the same slice governor and load checks; its cursor and stages, its
+  user-directory rule and the absence of an operator-chosen root are its own.
 - `filesystem` has a walk of its own for directory search and for finding a file by content hash. It folds
   no case and has no resumable position. It reports some bounds and failures, but has no shared coverage
   statement, and a file beyond its depth limit is absent from the answer without a word.
@@ -88,9 +96,11 @@ coverage statement.
 
 ### D3. Every answer states what it covered
 
-Nothing that hides rows may read as complete. The framework names every part of a search it did not do:
-a directory it could not read, a bound that ended the call, a mount it does not search, a volume it
-declined and why. An answer is complete only when nothing was left out. "Not found" is said only inside
+Nothing that hides rows may read as complete. The framework accounts for every part of a search it did not
+do: a directory it could not read, a bound that ended the call, a mount it does not search, a volume it
+declined and why. Each omission is named, up to a bound, and counted beyond it; an omission with no
+recoverable path is counted. An answer that named or counted any omission is partial, and it is complete
+only when nothing was left out. "Not found" is said only inside
 complete coverage; otherwise the answer is partial or unknown, and says why. A search that searched
 nothing says so, and is never presented as a clean negative. Completeness is relative to what the walk
 observed: a search that continues across slices is not a snapshot, and an entry created behind its position
@@ -102,7 +112,11 @@ surface, including the answer an automated colleague reads.
 
 A call does a bounded amount of work and stops at a budget of entries or time. It returns a position that
 continues the same search. The position is tied to the plan it came from, so it cannot be replayed against a
-different question, root or volume set. Whoever drives the search, an operator by hand or the server on a
+different question, root or volume set. A position is authenticated under a key that only the issuing agent
+process holds, and its body is sealed, so a copy of a request that carries it discloses no name the search
+found. It is bound to the plan and the source that issued it, is refused before any work is done, and does
+not outlive the agent process that issued it. The server never keeps a position in an execution record or
+in the arguments of an approval. Whoever drives the search, an operator by hand or the server on a
 timer, continues it with the position until a slice returns none. A slice that stops early for any reason
 says so; it does not look finished.
 
@@ -112,27 +126,42 @@ Before and during a slice the framework judges the device's load (processor, dis
 pressure, battery). A busy device slows the walk, then ends the slice early with the position intact and a
 reason that says the device was busy; a busy answer is an answer, and the search resumes later. There is no
 override: a device that stays busy is not searched until it is not. Plugins inherit this and cannot opt
-out.
+out. Admission across consumers belongs to the framework too: one bound on walk slices running at once on a
+device, shared by every plugin that walks, and a caller it refuses gets the busy answer. The value is an
+engineering choice.
 
 ### D6. A search starts from a root the caller names, or from every local volume
 
 A search covers either one root the caller names, or every eligible local volume on the device. Both are
-spelled the same way on every operating system. The framework decides which volumes are eligible: local
-filesystems on an allow-list; never a network mount, a pseudo-filesystem or a cloud placeholder it would
+spelled the same way on every operating system. The framework decides which volumes are eligible: fixed
+local disks whose filesystem is on an allow-list; never a network mount, a pseudo-filesystem or a cloud placeholder it would
 have to recall. A volume it cannot search is reported as not searched, with its cause, so a device whose
 only volume is unsupported is visibly different from one with nothing to find. Where an operating system
 presents one disk under several names (snapshots, firmlinked data volumes, bind mounts), the framework
 searches each distinct searchable tree once. Equivalent views of the same tree are searched once; separate
-volumes or subvolumes on one disk stay separate, and any snapshot it declines is reported as not searched.
+volumes or subvolumes on one disk stay separate, and any snapshot it declines is reported as not searched. On macOS the volumes of one disk container are one
+unit. The overlay root filesystem of a container is searched as that device's root, so a search of a
+container never reports an empty answer for a root it did not look at.
 
-### D7. Choosing where to look is a privileged act
+### D7. Choosing where to look across a tree is a privileged act
 
-A walk that returns names reveals the contents of a directory tree to whoever reads the answer. The
-authority to pick the root, or to ask for every volume, is therefore decided at the point the caller
-chooses it, and it is the same for every plugin that accepts a root: the same dispatch gate, and stored
-results in the same restricted read tier. A plugin that runs a fixed sweep with no caller-chosen root may
-keep a lighter gate for that sweep alone; adding a root parameter to it re-decides the gate. Every search is
-audited under the access-control spine (ADR-0033).
+A search across a directory tree discloses the names in it to whoever reads the answer. D7 governs the
+actions that search across a tree from a caller-chosen root, or across every volume, and return names:
+search by name and search by content hash. For every such action, wherever it is offered, the authority to
+choose the root is decided at the point the caller chooses it, and it is the same: one dispatch gate (an
+administrator or an approval, `AdminOrApproval`) and stored results in the restricted read tier. Every such
+search is audited under the access-control spine (ADR-0033).
+
+Outside D7, each for its own reason:
+
+- **A one-level listing of one named directory.** One call returns the names of one directory the caller
+  already named, capped, as its own audited dispatch under `FileRetrieval:Read`. Reading a tree this way
+  takes one audited call per directory, where a cross-tree search discloses a whole tree in one act.
+- **The component and certificate actions with an operator-chosen root.** They return only what the plugin
+  recognises (component identities, certificate objects), not the names in the tree. D7 adds no gate to
+  them: `scan` and `walk` keep their own approval gate, and every certificates row stays in the restricted
+  read tier.
+- **A fixed sweep with no caller-chosen root.**
 
 ### D8. The walk lists; reading a file is a separate, bounded act
 
@@ -148,7 +177,11 @@ declared by the plugin, and its failures are reported as gaps in the answer.
 
 Every consumer reports the same kinds of fact in the same way: a match, the volume it was found on, a gap,
 a coverage statement, the position to continue from, and a closing status that says whether the slice ran.
-Names follow the volume's own rule for case. Links are not followed, and are counted. A new consumer adds
+Names follow one rule per operating system: on Linux, byte for byte; on macOS, normalised to Unicode form C
+and case-folded whatever the volume's own rule; on Windows, upper-cased. A name that is not well-formed
+UTF-8 compares as its bytes, and the answer names the rule that ran. Links are not followed, and are
+counted; where a volume's file records are the source, a link whose own name matches is reported as itself
+and is never followed. A new consumer adds
 its own match rows; it does not add its own words for coverage.
 
 ### D10. A walk across the estate is run by the server
@@ -159,8 +192,14 @@ device's outcome, including a device that stayed busy, was unreachable or ended 
 complete only when every device has reached an outcome, and it does not read a stored answer without a
 closing status as a success. What the server keeps of the matches is bounded, and the answer keeps two
 things apart: how far the search got (coverage), and how much of the result was retained (completeness of
-the stored matches). Starting a job takes the same authority as D7 and an additional confirmation above a
-set device count.
+the stored matches). The job stores each device's position as the sealed token the device issued, unread and
+unaltered, and restarts a device's search once when the device refuses it. The target set comes from named
+devices, or from a scope, a group or all devices, and is fixed when the job is created; an empty set is
+refused. A device's search continues past the retained bound and the job keeps a bounded page of matches.
+Starting a job takes the same authority as D7. Above 100 devices the sender also confirms on the create
+request, once: that confirmation is the sender's own, not an approval, and neither it nor the approval is
+asked for again per slice. The approval a non-administrator needs is bound when the job is created, through
+the one core-owned approval primitive (ADR-1005), and no new gate is added.
 
 ### D11. Every surface reaches the same walk
 
@@ -180,9 +219,17 @@ step as done before the devices have answered.
 ### D13. Consumers move to the framework wholesale
 
 Every plugin that walks a disk does so on the framework alone. The `filesystem` plugin's disk-search actions
-and the `component_inventory` plugin are rewritten onto it and carry no walk of their own, and the
-certificate discovery's remaining differences from the framework are removed. Where a consumer's behaviour
-differs from D3, D7 or D9 it changes to meet them; there is no mode that keeps a plugin's own rules.
+and the `component_inventory` plugin are rewritten onto it and carry no walk of their own. The certificate
+plugin's `scan` and `walk` list directories through the shared ordered walk, and `walk` plans volumes through
+the shared plan and is paced by the shared slice governor and load checks. What is its own (its cursor and
+stages, its user-directory rule and having no operator-chosen root) and what `scan` does not take from the
+framework (the governor and the load checks during the slice) are listed under Migration debt. Where a
+consumer's behaviour differs from D3, D7 or D9 it changes to meet them; there is no mode that keeps a plugin's
+own rules.
+
+The plugins converge on three names. `files` carries every action of `file_search` and `filesystem`,
+`components` replaces `component_inventory`, and `certificates` keeps its name. No alias is kept for a name
+that goes.
 
 ## Initial shape
 
@@ -208,27 +255,52 @@ The framework is layered, so that most of it can be tested without a disk.
 - **A plugin is a thin consumer.** Its code is a matcher, an optional reader and the shape of its rows.
 - **The server job is the only place a search spans devices.** An agent never talks to another agent.
 
+The guide and architecture overview, with the file map of each layer, is `docs/shared-walker.md`.
+
 ## Standing invariants
 
-Breaking any of these makes a walk's answer untrustworthy.
+Breaking any of these makes a walk's answer untrustworthy. They bind every change from merge. Shipped
+code that does not meet one is listed under Migration debt, and that list only shrinks.
 
-1. Nothing that hides rows reads as complete; every unsearched part is named.
+1. Nothing that hides rows reads as complete; every omission is accounted for, named up to a bound and counted beyond it.
 2. "Not found" is said only within complete coverage; a search that searched nothing says so.
-3. A call is bounded and ends with a position or none; a position is never usable for a different plan.
+3. A call is bounded and ends with a position or none. A position is authenticated, sealed, bound to its plan and its source, refused before any work, valid only in the agent process that issued it, and never kept by the server in an execution record or an approval's arguments.
 4. The device's load is judged before and during a slice; there is no override.
 5. The walk never opens a file; a reader cannot be redirected by a link swapped in during the walk.
 6. Links and network mounts are never followed or entered.
-7. Choosing the root is an authorised act, gated and audited the same way for every plugin.
-8. No plugin carries a walk of its own.
+7. Choosing the root of a cross-tree search is an authorised act, gated and audited the same way for every plugin.
+8. No plugin carries a walk of its own. The two that do are Migration debt and gain no caller.
+
+## Migration debt
+
+Shipped behaviour that does not meet a decision above. Each row is a fact about this build, with the place
+it lives. A change that removes a row deletes it; a row is never added for new code, and a plugin never
+gains a caller of a walk listed here.
+
+| Decision | Shipped behaviour that does not meet it | Where |
+|---|---|---|
+| D1, D2, D3, D4, D9, D13, invariants 1, 2, 3, 8 | `filesystem` walks with its own `walk_bounded` for `search_dir` and `find_by_hash`. Names compare as bytes, there is no resumable position and no shared coverage statement, and in `find_by_hash` a file beyond the depth limit has no row. | `agents/plugins/filesystem/src/filesystem_find_by_hash.hpp` (`walk_bounded`) |
+| D7 | `search_dir` has no dispatch gate, and the stored rows of `search_dir` and `find_by_hash` are not in the restricted read tier (`find_by_hash` already needs an administrator or an approval). | `server/core/src/capability_decls/plugin_action_catalogue_a.hpp` |
+| D8 | The content hasher of `find_by_hash` opens the file it hashes by its path, refusing a link in the path where the operating system offers that as one call and otherwise only in the final component. It does not hold a directory. | `agents/plugins/filesystem/src/filesystem_find_by_hash.hpp` (the no-follow open) |
+| D1, D2, D3, D4, D6, D9, D13, invariants 3, 8 | `component_inventory` walks breadth first with its own `walk_shared`. The roots come from the operating-system leg and nothing a request supplies, its status words are its own, and a walk that a bound ends is not continued from a position. | `agents/plugins/component_inventory/src/component_walk.hpp` (`walk_shared`) |
+| D3, D6, D9, D13 | `certificates` `scan` and `walk` list directories through the shared ordered walk, and `walk` plans volumes through the shared plan and paces on the shared slice governor. Their cursor and stages are their own, they take no operator root, their coverage rows use words of their own (`inaccessible`, `not_attempted`), a directory they cannot list is a reason on its source's row and not a named path, and a link seen on Linux or macOS is not counted. | `agents/plugins/certificates/src/certificates_discover.hpp`, `certificates_walk.hpp` |
+| D6 | `file_search` searches one root per search and has no all-volumes root. A filesystem of type `overlay` is refused as `fstype_not_allowed`, so the root filesystem of a container reads `not_searched`. On macOS each retained mount is its own unit, not one unit per disk container; the data volume under a root of `/` reads `firmlinks_only`. | `agents/plugins/file_search/README.md`, "What is searched, and what is not" |
+| D5, invariant 4 | `filesystem` and `component_inventory` judge no device load before or during a walk. `certificates` `scan` takes one device-load reading, with no baseline, before its first stage; it is not paced by the shared slice governor, and load is not judged again during the slice. | `agents/plugins/filesystem/src/filesystem_find_by_hash.hpp` (`walk_bounded`), `agents/plugins/component_inventory/src/component_walk.hpp` (`walk_shared`), `agents/plugins/certificates/src/certificates_plugin.cpp` (`run_slice_action`, `discover_device_busy`) |
+| D5 | `file_search` and `certificates` `walk` each keep a slot of their own that admits one walk at a time on a device, and a second call is answered busy. `filesystem` and `component_inventory` have no such slot. No bound on walk slices running at once spans plugins. | `agents/plugins/file_search/src/file_search_driver.hpp` (the atomic slot), `agents/plugins/certificates/src/certificates_plugin.cpp` (`with_walk_slot`) |
+| D10 | A job takes explicit `agent_ids` only: it has no group, scope or all-devices form. | `docs/user-manual/rest-api.md`, "File Search Jobs" |
+| D10 | A device ends `capped` when a match does not fit the job's retained bound, and its search is not continued past that point. | `server/core/src/file_search_job_store.hpp` (`record_answer`, `kMaxMatchRows`) |
+| D11 | A workflow step carries no parameters, so a step cannot supply the search's mandatory root and pattern. The one wired step dispatch returns a fixed-shape acknowledgment and does not correlate the agent's response, so a step is recorded as done from the dispatch and not from the answers of the devices. | `server/core/src/workflow_engine.cpp` (step parsing and step dispatch) |
+| D11 | No page of the operator console starts or reads an estate job; the job is reached through the REST routes and the MCP tools. | `server/core/src/file_search_job_routes.cpp`, `server/core/src/mcp_file_search_job.cpp` |
 
 ## Alternatives considered
 
 - **Each plugin keeps its own walk (today's `filesystem` and `component_inventory`).** Rejected: it is the
   source of the differing answers. The rules for case, depth, coverage and device protection are written
   more than once, and every fix has to be made more than once.
-- **Merge the plugins into one.** Rejected as the means. Plugins differ in what they ask and what they
-  read, and in authority; the shared part is the walk. The framework is the unification; which plugin owns
-  which action is a separate, smaller decision.
+- **Merge the plugins into one as the means of unifying the walk.** Rejected. Plugins differ in what they
+  ask, what they read and in authority; the shared part is the walk, and the framework is the unification.
+  Separately, `file_search` and `filesystem` become one plugin (D13), because both answer questions about
+  files; that is a decision about names and ownership, not the means.
 - **A retained index only.** A retained identity index answers exact-content questions in seconds and is
   complementary (D12); it cannot answer name, pattern, component or version questions, so the walk remains.
 - **The operating system's own search indexer.** It indexes names and words for users, skips system
@@ -243,15 +315,18 @@ Breaking any of these makes a walk's answer untrustworthy.
 
 - The same question gets the same answer from every plugin. Where two plugins differ (case, depth gaps,
   coverage, the default kind of match), one of them changes.
-- `filesystem`'s disk-search actions and `component_inventory` are rewritten onto the framework; the work
-  lands in separate changes, each one area.
-- A plugin that gains a caller-chosen root gains a gate and a restricted stored-result tier at the same
-  time (D7). The component and certificate plugins' fixed sweeps keep theirs. Because the stored tier is
-  decided per plugin today, this also tightens `filesystem`'s existing root-taking actions: callers that run
-  `search_dir` ungated now need approval, and its stored results leave live output and result sets, unless
-  action ownership is separated by a later decision.
-- The bounded content readers move to a held-directory model where the walk can offer one; this changes the
-  accepted path-based reading model of ADR-3008 and ADR-3010 and is carried out under them.
+- `filesystem`'s disk-search actions and `component_inventory` are rewritten onto the framework, and the
+  actions of `file_search` and `filesystem` are offered by one plugin, `files` (D13); the work lands in
+  separate changes, each one area.
+- A cross-tree search action gains the dispatch gate and the restricted stored-result tier together (D7),
+  wherever it is offered. Through `files`, a caller who is not an administrator needs an approval to run
+  `search_dir`, which runs ungated in this build, and its stored results leave live output and result sets.
+  A one-level listing keeps its gate, and the component and certificate plugins keep their own. The stored
+  tier is derived per plugin in this build, so how `files`, which also holds actions that are not cross-tree
+  searches, carries that tier is an engineering decision of the merge that creates it, not of this ADR.
+- A reader meets the property of D8: a directory swapped for a link during the walk cannot redirect it. This
+  ADR amends neither ADR-3008 nor ADR-3010. A change that moves a reader to a held-directory model amends
+  ADR-3008 D3, D5 and D6 and ADR-3010 D10f, in its own pull request with its own `amends` field.
 - The agent's daily inventory sync is a consumer of the component sweep. Its migration keeps one useful
   inventory per cycle, so the sync drives continuation and applies the shared coverage words instead of
   keeping its own completeness rules.
@@ -272,13 +347,17 @@ The framework is not called complete until, on a real device of each operating s
    dot-directory, under a name with spaces and non-ASCII characters, and as a directory named like a file,
    give identical answers from every plugin that walks, and the file past the limit is named as a gap.
 2. A search of a device whose root is never searched (an unsupported filesystem) reports no coverage, never
-   an empty complete answer.
+   an empty complete answer, and a search of a container searches its overlay root filesystem as the
+   device's root.
 3. A busy device ends a slice early with its position intact, and the search resumes to the same answer.
 4. A position cannot be replayed against a different question or root.
 5. A directory replaced by a link during a walk does not redirect a read of a match.
 6. A search of every volume from the server ends at an outcome for every device, including one that was
-   busy, and says whether the stored matches were cut.
-7. A caller without the authority to choose a root is refused by every plugin that accepts one.
+   busy, and says whether the stored matches were cut; a device with more matches than the retained page still ends
+   at a coverage outcome.
+7. A caller without the authority to choose the root of a cross-tree search is refused by every plugin that
+   offers one.
+8. The stored results of a migrated cross-tree search action are readable only in the restricted read tier.
 
 ## Review record
 
@@ -296,3 +375,17 @@ meet, not a fixed mechanism (D8); the filesystem plugin's actual baseline (Conte
 (plugin-wide stored tier, the content-reader model, the daily inventory sync). One reviewer rated the D7 and
 D8 points as blocking and the other as non-blocking; they were resolved by wording, because neither
 mandated an implementation choice the ADR does not make.
+
+The merging review of the pull request that added this ADR approved it with six medium and three low
+findings, and each is adopted: every omission is accounted for, not named without bound (D3, invariant 1);
+whether a one-level listing is in scope (D7); the per-operating-system name rule (D9); the shipped position
+requirements (D4, invariant 3, D10); the status and the listed shipped exceptions (front matter, invariants,
+Migration debt); the reader consequence, stated so that it amends neither ADR-3008 nor ADR-3010 (D8,
+Consequences); admission across plugins (D5); the confirmation above a set device count as the sender's own
+step beside the core-owned approval (D10); and a confirmation item for the restricted stored tier.
+
+The owner then ruled on the open points on 2026-12-13: D7 governs cross-tree search only, with the reasons above; the
+plugin names `files`, `components` and `certificates` (D13); the volume rule, with a macOS disk container as
+one unit and the overlay root filesystem of a container searched (D6); the target set and the confirmation
+above 100 devices (D10); and the retained page of matches, with coverage and retained-result completeness
+reported apart (D10).

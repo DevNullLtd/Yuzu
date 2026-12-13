@@ -621,7 +621,7 @@ why the answer cannot matter.
 A tenth query owner: `CollectionSettingsOrphanOwner` (`collection_settings_orphan_owner.{hpp,cpp}`, #7274),
 the pass that removes the collection settings (`settings`) and the settings history (`settings_history`)
 of a management group that no longer exists. The settings store has no foreign key to the group (a
-cross-schema key is banned, ADR-0024 D4), so a deleted group left its document and up to 200 history rows,
+cross-schema key is banned, ADR-3018 D4), so a deleted group left its document and up to 200 history rows,
 which carry the writing user's name. The owner READS
 `management_group_store.management_groups` and DELETES from `software_collection_settings_store`, in one
 transaction with one deleting statement (the first boot pass adds a read-only count before it) on one

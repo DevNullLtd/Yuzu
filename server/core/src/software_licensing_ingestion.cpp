@@ -90,7 +90,7 @@ std::int64_t parse_i64(std::string_view s) {
 
 // ── closed-vocabulary whitelists (§3.2, C-7) ─────────────────────────────────
 // Applied at store projection, AFTER the raw-byte hash by construction (the
-// hash never sees parsed rows) — pinned in ADR-0024 Decision 5. Unrecognised
+// hash never sees parsed rows) — pinned in ADR-3018 Decision 5. Unrecognised
 // values map to "unknown"; the agent-emit side promises the same closed sets.
 template <std::size_t N>
 std::string whitelist(std::string value, const std::array<std::string_view, N>& allowed) {
@@ -118,7 +118,7 @@ std::string software_licensing_raw_hash(const std::string& blob) {
     // SHA-256 hex of the RAW received bytes (OpenSSL EVP one-shot) — the same
     // local pattern as the sibling stores' sha256_hex (software_inventory_store
     // .cpp), kept local so the seam has no AuthManager dependency. This is the
-    // ONE hash this source ever stores (ADR-0024 Decision 3 / roadmap D-2).
+    // ONE hash this source ever stores (ADR-3018 Decision 3 / roadmap D-2).
     unsigned char md[EVP_MAX_MD_SIZE];
     unsigned int len = 0;
     if (EVP_Digest(blob.data(), blob.size(), md, &len, EVP_sha256(), nullptr) != 1)
@@ -207,7 +207,7 @@ SoftwareLicensingParse parse_software_licensing_blob(const std::string& blob) {
                     r.detector = whitelist(std::move(f[7]), kSources);
                     // confidence: closed §3.2 set (authoritative|probable|
                     // heuristic), anything else → "unknown". Stored from
-                    // migration v1 (ADR-0024 Decisions 1/2/7) — operators
+                    // migration v1 (ADR-3018 Decisions 1/2/7) — operators
                     // weight heuristic rows via it, and hash-skip would
                     // freeze a later-added column empty on stable estates.
                     r.confidence = whitelist(std::move(f[8]), kConfidences);
@@ -241,7 +241,7 @@ SoftwareLicensingParse parse_software_licensing_blob(const std::string& blob) {
                 }
             }
             // else: unknown record kind (`ent|` until PR2, the live-only
-            // `probe_status|`, anything newer) — SKIP without error (ADR-0024
+            // `probe_status|`, anything newer) — SKIP without error (ADR-3018
             // Decision 3 forward-compat; the raw-byte hash already covered the
             // bytes, so skipping cannot desynchronise hash-skip).
         }
@@ -373,7 +373,7 @@ void ingest_software_licensing_report(SoftwareLicensingStore& store, const std::
         r.collected_at = collected_at;
 
     // An empty rows vector is a legitimate full replace-to-empty (zero
-    // detected licences is a valid state — ADR-0024 Decision 3's empty-vs-
+    // detected licences is a valid state — ADR-3018 Decision 3's empty-vs-
     // error guard lives agent-side; the server accepts).
     const auto t0 = std::chrono::steady_clock::now();
     const bool ok = store.replace_agent_licenses(agent_id, parsed.rows, raw_hash,

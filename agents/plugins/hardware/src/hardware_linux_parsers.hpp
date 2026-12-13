@@ -1,7 +1,13 @@
 #pragma once
 
 // hardware_linux_parsers.hpp — pure parsers for the Linux legs of the
-// "memory" and "disks" actions in hardware_plugin.cpp.
+// "processors", "memory" and "disks" actions in hardware_plugin.cpp.
+//
+//   * parse_cpuinfo() / nominal_clock_mhz() / build_cpu_rows() — the `processors` rows from
+//     /proc/cpuinfo text plus two cpufreq attributes. The clock column is the NOMINAL clock
+//     (the model-name "@ 2.60GHz" token, else cpufreq base_frequency, else cpuinfo_max_freq,
+//     else 0): the live "cpu MHz" line is never read, because it moves with every sample and
+//     would make the device record's hash change on an unchanged host (#6863).
 //
 //   * parse_dmidecode_memory() — extracts per-DIMM rows from `dmidecode -t
 //     memory` text output (do_memory()'s dmidecode branch, unchanged logic,
@@ -22,9 +28,15 @@
 // is a predefined macro under non-strict-ISO GNU extension modes on some
 // toolchains, and this header must compile cleanly wherever it's included.
 
+#include "hardware_estate_parsers.hpp" // format_cpu_row, stepping_field
+
 #include <yuzu/string_utils.hpp> // yuzu::util::safe_output_field
 
+#include <charconv>
+#include <cstdint>
 #include <functional>
+#include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -39,6 +51,16 @@ namespace yuzu::hardware::linuxutil {
 // back to /proc/meminfo) and when it parses to zero installed-module rows;
 // callers distinguish those the same way the original code did (an empty
 // result triggers the /proc/meminfo fallback).
+// The text after the first ':' of a "Label: value" line, leading blanks dropped; empty when
+// nothing follows the colon (a bare "Locator:" line must read as no value, never throw: #7958).
+inline std::string value_after_colon(const std::string& line) {
+    const auto colon = line.find(':');
+    if (colon == std::string::npos)
+        return {};
+    const auto start = line.find_first_not_of(" \t", colon + 1);
+    return start == std::string::npos ? std::string{} : line.substr(start);
+}
+
 inline std::vector<std::string> parse_dmidecode_memory(const std::string& dmi) {
     std::vector<std::string> rows;
     if (dmi.empty() || dmi.find("Size:") == std::string::npos)
@@ -101,13 +123,13 @@ inline std::vector<std::string> parse_dmidecode_memory(const std::string& dmi) {
             in_device = true;
         } else if (in_device) {
             if (line.starts_with("Locator:")) {
-                slot = line.substr(line.find(':') + 2);
+                slot = value_after_colon(line);
             } else if (line.starts_with("Size:")) {
-                size = line.substr(line.find(':') + 2);
+                size = value_after_colon(line);
             } else if (line.starts_with("Type:") && !line.starts_with("Type Detail")) {
-                type = line.substr(line.find(':') + 2);
+                type = value_after_colon(line);
             } else if (line.starts_with("Speed:")) {
-                speed = line.substr(line.find(':') + 2);
+                speed = value_after_colon(line);
             }
         }
     }
@@ -225,6 +247,199 @@ inline std::vector<std::string> build_linux_disk_rows(
 
         rows.push_back("disk|" + std::to_string(idx++) + "|" + (model.empty() ? name : model) +
                         "|" + std::to_string(gb) + "|" + media + "|" + tran);
+    }
+    return rows;
+}
+
+// ── processors: /proc/cpuinfo ────────────────────────────────────────────────
+
+/// One physical package as /proc/cpuinfo describes it.
+struct CpuPackage {
+    int physical_id = 0;
+    std::string model;
+    unsigned cores = 0;
+    unsigned threads = 0;
+    std::string stepping;  ///< the x86 "stepping" line text; "" when absent
+    int first_cpu = 0;     ///< logical cpu of the package's first block (names its cpufreq directory)
+};
+
+namespace detail {
+
+[[nodiscard]] inline std::string_view trim_blanks(std::string_view v) {
+    while (!v.empty() && (v.front() == ' ' || v.front() == '\t' || v.front() == '\r' || v.front() == '\n'))
+        v.remove_prefix(1);
+    while (!v.empty() && (v.back() == ' ' || v.back() == '\t' || v.back() == '\r' || v.back() == '\n'))
+        v.remove_suffix(1);
+    return v;
+}
+
+/// A plain unsigned decimal, nothing else; nullopt for empty, signed, trailing text or overflow.
+[[nodiscard]] inline std::optional<std::uint64_t> parse_uint(std::string_view v) {
+    v = trim_blanks(v);
+    if (v.empty())
+        return std::nullopt;
+    std::uint64_t out = 0;
+    const auto [ptr, ec] = std::from_chars(v.data(), v.data() + v.size(), out);
+    if (ec != std::errc{} || ptr != v.data() + v.size())
+        return std::nullopt;
+    return out;
+}
+
+} // namespace detail
+
+/// Groups /proc/cpuinfo blocks (blank-line separated) by "physical id" and returns one package per id,
+/// ascending. Never throws: a numeric field that does not parse reads as absent (0). A block with no
+/// "physical id" belongs to package 0 (non-x86 kernels print none). A block that
+/// carries none of model name, cpu cores, siblings or stepping makes no package, so a kernel whose
+/// cpuinfo has none of them yields {} and the caller writes the sentinel row. The live "cpu MHz" line
+/// is deliberately not read (#6863).
+[[nodiscard]] inline std::vector<CpuPackage> parse_cpuinfo(std::string_view text) {
+    struct Block {
+        std::optional<std::uint64_t> physical_id, cores, threads, processor;
+        std::string model, stepping;
+        bool has_data = false;
+    };
+    std::map<int, CpuPackage> packages;
+    auto flush = [&](Block& b) {
+        if (b.has_data) {
+            const int id = b.physical_id ? static_cast<int>(*b.physical_id) : 0;
+            auto [it, fresh] = packages.try_emplace(id);
+            CpuPackage& p = it->second;
+            if (fresh) {
+                p.physical_id = id;
+                p.first_cpu = b.processor ? static_cast<int>(*b.processor) : 0;
+            }
+            if (p.model.empty())
+                p.model = b.model;
+            if (p.cores == 0 && b.cores)
+                p.cores = static_cast<unsigned>(*b.cores);
+            if (p.threads == 0 && b.threads)
+                p.threads = static_cast<unsigned>(*b.threads);
+            if (p.stepping.empty())
+                p.stepping = b.stepping;
+        }
+        b = Block{};
+    };
+    Block block;
+    std::size_t pos = 0;
+    while (pos <= text.size()) {
+        auto eol = text.find('\n', pos);
+        if (eol == std::string_view::npos)
+            eol = text.size();
+        const std::string_view line = text.substr(pos, eol - pos);
+        pos = eol + 1;
+        if (detail::trim_blanks(line).empty()) {
+            flush(block);
+            continue;
+        }
+        const auto colon = line.find(':');
+        if (colon == std::string_view::npos)
+            continue;
+        const std::string_view key = detail::trim_blanks(line.substr(0, colon));
+        const std::string_view val = detail::trim_blanks(line.substr(colon + 1));
+        if (key == "processor") {
+            block.processor = detail::parse_uint(val);
+        } else if (key == "physical id") {
+            block.physical_id = detail::parse_uint(val);
+        } else if (key == "model name") {
+            block.model = std::string{val};
+            block.has_data = true;
+        } else if (key == "cpu cores") {
+            block.cores = detail::parse_uint(val);
+            block.has_data = true;
+        } else if (key == "siblings") {
+            block.threads = detail::parse_uint(val);
+            block.has_data = true;
+        } else if (key == "stepping") {
+            block.stepping = std::string{val};
+            block.has_data = true;
+        }
+    }
+    flush(block);
+    std::vector<CpuPackage> out;
+    out.reserve(packages.size());
+    for (auto& [id, p] : packages)
+        out.push_back(std::move(p));
+    return out;
+}
+
+/// The package's nominal clock in MHz, by this order: (1) the "@ 2.60GHz" / "@ 2600MHz" token in the
+/// model name, (2) cpufreq `base_frequency` (kHz), (3) cpufreq `cpuinfo_max_freq` (kHz), (4) 0. The
+/// token is static and the same on metal and in a VM; the two sysfs values are hardware limits, not
+/// samples, so none of the four moves between cycles. kHz rounds to the nearest MHz. The two sysfs
+/// arguments are the files' text ("" when unreadable); anything that is not a plain number is skipped.
+[[nodiscard]] inline std::uint32_t nominal_clock_mhz(std::string_view model_name,
+                                                     std::string_view base_frequency_khz,
+                                                     std::string_view cpuinfo_max_freq_khz) {
+    constexpr std::uint64_t kSaneMaxMhz = 100'000; // refuses a corrupt value; no CPU is near this
+    if (const auto at = model_name.rfind('@'); at != std::string_view::npos) {
+        std::string_view v = detail::trim_blanks(model_name.substr(at + 1));
+        std::uint64_t whole = 0;
+        const auto [wp, wec] = std::from_chars(v.data(), v.data() + v.size(), whole);
+        if (wec == std::errc{}) {
+            v.remove_prefix(static_cast<std::size_t>(wp - v.data()));
+            const std::uint64_t whole_ghz_mhz = whole * 1000;
+            std::uint64_t frac_mhz = 0;
+            bool dotted = false;
+            if (!v.empty() && v.front() == '.') {
+                dotted = true;
+                v.remove_prefix(1);
+                std::uint64_t scale = 100; // first fractional digit = 100 MHz
+                while (!v.empty() && v.front() >= '0' && v.front() <= '9') {
+                    frac_mhz += static_cast<std::uint64_t>(v.front() - '0') * scale;
+                    scale /= 10;
+                    v.remove_prefix(1);
+                }
+            }
+            v = detail::trim_blanks(v);
+            auto ieq = [](std::string_view a, std::string_view lower) {
+                if (a.size() < lower.size())
+                    return false;
+                for (std::size_t i = 0; i < lower.size(); ++i)
+                    if ((a[i] | 0x20) != lower[i])
+                        return false;
+                return true;
+            };
+            std::uint64_t mhz = 0;
+            if (ieq(v, "ghz"))
+                mhz = whole_ghz_mhz + frac_mhz;
+            else if (ieq(v, "mhz") && !dotted)
+                mhz = whole;
+            if (mhz > 0 && mhz <= kSaneMaxMhz)
+                return static_cast<std::uint32_t>(mhz);
+        }
+    }
+    for (const auto khz_text : {base_frequency_khz, cpuinfo_max_freq_khz}) {
+        const auto khz = detail::parse_uint(khz_text);
+        if (khz && *khz > 0 && (*khz + 500) / 1000 <= kSaneMaxMhz)
+            return static_cast<std::uint32_t>((*khz + 500) / 1000);
+    }
+    return 0;
+}
+
+/// The `cpu|idx|name|cores|threads|clock_mhz|socket|stepping` rows for the packages in `cpuinfo`.
+/// `sockets` is one designation per package in package order, or empty (every socket column "-"): the
+/// type-4 join that fills it is in hardware_linux_estate.hpp. `read_file` is the injected cpufreq
+/// reader ("" when absent). Empty when the text has no usable block; the caller writes the sentinel.
+[[nodiscard]] inline std::vector<std::string> build_cpu_rows(std::string_view cpuinfo,
+                                                             const ReadFileFn& read_file,
+                                                             const std::vector<std::string>& sockets) {
+    namespace est = yuzu::hardware::estate;
+    const auto packages = parse_cpuinfo(cpuinfo);
+    std::vector<std::string> rows;
+    for (std::size_t i = 0; i < packages.size(); ++i) {
+        const auto& p = packages[i];
+        const std::string dir = "/sys/devices/system/cpu/cpu" + std::to_string(p.first_cpu) + "/cpufreq/";
+        // Two statements, not two arguments of one call: argument evaluation order is unspecified, and the
+        // reads must happen base_frequency first on every compiler.
+        const std::string base_khz = read_file(dir + "base_frequency");
+        const std::string max_khz = read_file(dir + "cpuinfo_max_freq");
+        const auto clock = nominal_clock_mhz(p.model, base_khz, max_khz);
+        const std::string socket = sockets.size() == packages.size()
+                                       ? est::socket_designation_field(sockets[i])
+                                       : std::string{"-"};
+        rows.push_back(est::format_cpu_row(p.physical_id, p.model, p.cores, p.threads, clock, socket,
+                                           est::stepping_field({}, std::nullopt, p.stepping)));
     }
     return rows;
 }

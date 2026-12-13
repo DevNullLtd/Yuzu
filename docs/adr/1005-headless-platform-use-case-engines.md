@@ -174,7 +174,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        across the five registered per-agent stores, erasing the device's
        inventory, installed-software, device-CI, app-perf and
        detected-licence rows, including the
-       ADR-0024 Decision-11 pseudonymous `user_ref` personal data (this is
+       ADR-3018 Decision-11 pseudonymous `user_ref` personal data (this is
        the wired GDPR Art. 17 whole-device erasure path). Publishing a
        fleet-data destructor as an MCP tool hands an autonomous worker a
        one-call, unrecoverable data-loss primitive. The twin is withheld
@@ -187,7 +187,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        ledgered as `exception:#2102 revisit:2027-01-13`.
      - **Scoped to the destructive verb only — the capability's read half
        has its twin from day one.** `GET /api/v1/sle/agents/{id}` ships
-       alongside the MCP twin `query_software_licenses` (ADR-0024
+       alongside the MCP twin `query_software_licenses` (ADR-3018
        Decision 9), so SLE *discovery* is fully reachable on both surfaces.
        Only the erasure verb is REST-only; this is not a capability-wide
        twin gap.
@@ -200,7 +200,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        erasure would destroy its own evidence), and truthful per-store
        committed-delete status (a rolled-back store reports `Failed` → 500,
        never a false `decommissioned:true`).
-     - Design record: `docs/adr/0024-software-licensing-entitlements.md`
+     - Design record: `docs/adr/3018-software-licensing-entitlements.md`
        (Decisions 9 and 11); operator-facing behavior:
        `docs/user-manual/software-licensing.md`; wire reference: the
        OpenAPI document (`/sle/agents/{agent_id}`).
@@ -2824,6 +2824,39 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      - **MCP page budget.** An MCP results page is cut at 1 MiB of stored row
        bytes (the route: 4 MiB), always holds its first entry, and one answer is
        at most 4 MiB, not counting the caller's request id.
+     - Recorded by the change author; ADR-owner acceptance pending.
+
+   - **2026-12-13 - the file search start-token retry (#8890) is answered only
+     for a first step that MCP `execute_instruction` dispatched under an
+     approval; it has no REST twin, and the REST route to an approved search is
+     the file search job.** A first step of `file_search.search` that is `busy`
+     or `failed` answers one start token, which the approved caller sends back
+     with the same `approval_id` and arguments to run the search again under
+     the spent approval. The routed invariant is "REST and MCP, or a recorded
+     ledger exception", so the absent REST path is recorded here.
+     - **What the code shows.** The device answers a start token only for a
+       call that carries the reserved `approval_binding` parameter. The server
+       sets it from `DispatchCaller::continuation_binding`, and the MCP
+       `execute_instruction` handler is the one place that sets that field, only
+       beside its `Ticket` stamp (`mcp_server.cpp`; the `binding-wiring` rule of
+       `tests/test_file_search_source_tripwire.py` pins the single stamp, its one
+       argument to the dispatch chokepoint and the plugin's one read). REST's
+       execute routes redeem no ticket for a raw plugin action
+       (`dispatch_caller.hpp`, site 2: "REST has no ticket flow"), so they have
+       no spent approval to retry under.
+     - **The REST route to an approved search is the file search job.** Its
+       tick sets no binding (`dispatch_caller.hpp`, site 4), so the device
+       answers it no start token, and the runner retries a first slice itself
+       (`file_search_job_rules.hpp`, `next_device_step`): a `busy` answer is not
+       a stall and ends a device only after 120 in a row (`busy_limit`); a
+       `failed` answer is one stall and the third ends the device `failed`.
+     - **The exception relaxes no control.** The start token rides the same
+       cover as any cursor: the same principal, the same arguments and the
+       cover window, with no new call of `ApprovalManager::covers_continuation`.
+       It opens only for the binding of the approval and the approved caller.
+       Design: `docs/security-reviews/1398-dispatch-approval-gate-design.md`
+       (the `continuation_binding` paragraph); wire reference:
+       `docs/user-manual/mcp.md` ("Retrying a first step").
      - Recorded by the change author; ADR-owner acceptance pending.
 
 ## Interim rules (until the named follow-ups ship)

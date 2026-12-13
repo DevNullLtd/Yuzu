@@ -871,7 +871,7 @@ TEST_CASE("authz_model decommission memberships: a group-scoped Decommission:Del
     CHECK_FALSE(r.rbac.check_scoped_permission("erin", "Decommission", "Delete", "a_c1", &r.mgmt));
 }
 
-// Governance S1 pin (ADR-0024 Decision 9, owner ruling 2026-11-17). `Decommission:Delete` is the
+// Governance S1 pin (ADR-3018 Decision 9, owner ruling 2026-11-17). `Decommission:Delete` is the
 // authority to remove the device's membership rows in EVERY group, including groups the caller
 // could not otherwise write. This pins the INGREDIENTS of that asymmetry: the grant is split from
 // `ManagementGroup:Write` (check_permission), the seeded ITServiceOwner ceiling admits the
