@@ -749,7 +749,10 @@ using ReadOnce = std::function<std::optional<std::size_t>(std::uint64_t offset, 
 
 #include <chrono>
 #include <expected>
+#include <filesystem>
+#include <map>
 #include <memory>
+#include <mutex>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -760,10 +763,6 @@ using ReadOnce = std::function<std::optional<std::size_t>(std::uint64_t offset, 
 #include <windows.h>
 
 #include <yuzu/agent/confined_fs.hpp> // after windows.h: the one handle-relative opener the leg binds
-
-#include <filesystem>
-#include <map>
-#include <mutex>
 
 namespace yuzu::shared::fs_walk {
 
