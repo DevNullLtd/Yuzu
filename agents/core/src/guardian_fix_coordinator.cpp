@@ -232,7 +232,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
     // ── the fix pass ────────────────────────────────────────────────────────
 
     /// On the key's thread, for an event: write what needs writing, then let the runtime
-    /// evaluate with what was read before the write, which reports it.
+    /// evaluate it, using for a written value what was read before the write.
     void fix_then_report(const std::string& key,
                          const std::function<void(const FixPreRead&)>& report) {
         struct Target {
@@ -257,13 +257,22 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                     job = admit_write(t.rule_id, t.generation, seen, pass);
                     return job != 0;
                 });
-            // The first read of a value is the one from before any write.
+            if (job == 0) {
+                // Another rule of this key already wrote what this one wanted: report its
+                // drift from before that write, and do not spend an attempt on it.
+                if (out.already_compliant && (t.assertion.kind == AssertionKind::RegistryEquals
+                                                  ? pre.registry.contains(t.assertion.value_name)
+                                                  : pre.service.has_value()))
+                    pass.judged.insert(t.rule_id);
+                continue;
+            }
+            // Only a written value is handed on: anything else is read again, under the
+            // evaluation's lock. The first read is the one from before any write.
             if (out.registry_seen)
                 pre.registry.try_emplace(t.assertion.value_name, *out.registry_seen);
             if (out.service_seen && !pre.service)
                 pre.service = out.service_seen;
-            if (job != 0)
-                pass.done.push_back({job, t.rule_id, out});
+            pass.done.push_back({job, t.rule_id, out});
         }
         t_pass = &pass;
         try {

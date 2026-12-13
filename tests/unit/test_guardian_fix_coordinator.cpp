@@ -549,6 +549,7 @@ TEST_CASE("fix coordinator: a write refused by spacing is reported once and not 
 TEST_CASE("fix coordinator: one event writes every drifted rule of its key", "[guardian][fix]") {
     Rig rig;
     rig.send(drift(rig, "a"));
+    rig.expect(1, 1); // settle() does not wait for a write still running
     rig.send(drift(rig, "b"));
     rig.expect(2, 2);
     rig.advance(6s);

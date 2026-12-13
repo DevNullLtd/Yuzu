@@ -10,8 +10,8 @@
  *
  * THREADS. Each watched key has a detached fixer thread. dispatcher() hands it the
  * key's events: it reads, asks the policy and writes FIRST, then runs the runtime's
- * evaluation with what it read before the write, which raises the signals that
- * report it. So a report lags its write, and nothing is written under the
+ * evaluation (for a written value, with what it read before the write), which
+ * raises the signals that report it. So a report lags its write, and nothing is written under the
  * evaluation's lock. Signals from any other thread go to an inbox read by one owned
  * policy thread, which queues writes to the same fixer. Per-rule state is guarded by
  * a state mutex. The policy thread makes every IFixPort::report call except for a
