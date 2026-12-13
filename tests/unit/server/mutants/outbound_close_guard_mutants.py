@@ -212,8 +212,10 @@ MUTANTS = [
     ("body-not-handed-unchecked", "R-c-0.2a S5 (J.2)", "run", [
         ("        if (!p.body_handed) {\n            d.reason = CleanReason::AbortBodyNotHanded;\n"
          "            return latch(d);\n        }\n", "")]),
-    ("unsettled-clean", "R-c-0.2a S5 (J.3)", "run", [
-        (UNACKED_OK, "        const bool unacked_ok = d.at_mark.value <= 0;\n")]),
+    # "unsettled-clean" (unacked_ok = value <= 0) was removed with A-G1: its only killer was the
+    # never-adopted unreserved child, which now stops at ABORT_NOT_ADOPTED before any reading. For an
+    # adopted socket an unsettled reading comes with a failing SIOCINQ (recvq_ok false), which gives
+    # the same ABORT_UNSETTLED, so the mutant is equivalent on inputs a test can reach.
     ("unsettled-reads-zero", "R-c-0.2a S5 (J.3)", "run", [
         ("    u.value = -1;\n    u.settled = false;\n    return u;",
          "    u.value = 0;\n    u.settled = true;\n    return u;")]),
@@ -223,9 +225,11 @@ MUTANTS = [
     ("mark-after-release", "R-c-0.2a S5 (B2)", "run", [
         ("        if (marked_ || released_)\n            return decision_;\n        marked_ = true;",
          "        if (marked_)\n            return decision_;\n        marked_ = true;")]),
-    ("unreserved-waits", "R-c-0.2a N2", "run", [
-        ("            if (fd_ < 0)\n                break; // nothing reserved or adopted: no reading can ever settle, do not wait\n",
-         "")]),
+    # ---- Justin's rulings A-G1..A-G3 (spec amendments, 2026-12-13)
+    ("not-adopted-clean", "A-G1", "run", [
+        ("        if (!adopted_) {\n            // A-G1: nothing was adopted (the library's socket never reached `adopt`), so no reading\n"
+         "            // of ours describes the connection. A release reason like the others, never a CLEAN.\n"
+         "            d.reason = CleanReason::AbortNotAdopted;\n            return latch(d);\n        }\n", "")]),
 ]
 
 

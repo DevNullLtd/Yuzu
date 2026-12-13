@@ -132,6 +132,7 @@ enum class CleanReason : std::uint8_t {
     AbortSendFailed,     ///< send() did not return true
     AbortBodyNotHanded,  ///< the whole body was not handed to the library
     AbortAdoptFailed,    ///< a socket of this request could not be guarded (adopt failed)
+    AbortNotAdopted, ///< no socket was ever adopted: the guard cannot vouch for a connection (A-G1)
     kCount
 };
 
@@ -155,6 +156,8 @@ enum class CleanReason : std::uint8_t {
         return "ABORT_BODY_NOT_HANDED";
     case CleanReason::AbortAdoptFailed:
         return "ABORT_ADOPT_FAILED";
+    case CleanReason::AbortNotAdopted:
+        return "ABORT_NOT_ADOPTED";
     case CleanReason::kCount:
         break;
     }
@@ -472,6 +475,12 @@ public:
             d.reason = CleanReason::AbortAdoptFailed;
             return latch(d);
         }
+        if (!adopted_) {
+            // A-G1: nothing was adopted (the library's socket never reached `adopt`), so no reading
+            // of ours describes the connection. A release reason like the others, never a CLEAN.
+            d.reason = CleanReason::AbortNotAdopted;
+            return latch(d);
+        }
         bool waited = false;
         for (;;) {
             const UnackedReading u = read_unacked_payload(fd_);
@@ -480,8 +489,6 @@ public:
                 break;
             if (Clock::now() >= deadline_)
                 break;
-            if (fd_ < 0)
-                break; // nothing reserved or adopted: no reading can ever settle, do not wait
             waited = true;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
