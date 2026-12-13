@@ -63,10 +63,11 @@ Recommended order for a fresh install:
 > every device) to everyone who needs group-scoped access, and to themselves. These
 > two roles carry group-scoped reach only, so a non-administrator who holds only one
 > of them gets `403` (`Infrastructure:Read`) on the device list and device pages. For
-> an administrator the group role matters because the
-> surfaces that read group roles directly (a named-device dispatch of a Destructive
-> action and the Echo fleet scan) count group roles only, so an administrator with
-> no group role of their own reaches no devices there. The management-group roles
+> an administrator the group role matters because some
+> surfaces read group roles only (for example the Echo fleet scan, and a Destructive
+> action that names devices through `/api/command`, `POST /api/v1/commands` or the
+> dashboard execute console), so an administrator with no group role of their own
+> reaches no devices there. The management-group roles
 > that can be delegated are `Operator` and `Viewer`; no route assigns
 > `ITServiceOwner` and none is needed. See [`management-groups.md`](management-groups.md)
 > for the delegation API.

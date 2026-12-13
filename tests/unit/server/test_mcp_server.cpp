@@ -38410,6 +38410,19 @@ TEST_CASE("MCP list_management_group_roles: a degraded store is a retryable inte
     }
     CHECK(failure_rows == 1);
     CHECK(success_rows == 0);
+
+    // A hostile id cannot forge a second k=v field or split the audit line.
+    ts.audit_log.clear();
+    ts.audit_details.clear();
+    auto hostile = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":22,)"
+        R"("params":{"name":"list_management_group_roles","arguments":{"group_id":"a b=c,d\r\ne"}}})");
+    REQUIRE(hostile);
+    REQUIRE(ts.audit_details.size() == 1);
+    const std::string prefix = "management group store read degraded; group=";
+    const std::string detail = ts.audit_details[0];
+    REQUIRE(detail.starts_with(prefix));
+    CHECK(detail.substr(prefix.size()).find_first_of(" =,\r\n") == std::string::npos);
 }
 
 TEST_CASE("MCP list_management_group_roles: an empty group lists [], a populated one lists every "
