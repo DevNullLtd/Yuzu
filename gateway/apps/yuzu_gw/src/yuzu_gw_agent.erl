@@ -119,6 +119,7 @@
 %% OWNER-RESTART (#5695). The restart budget of one owner: a restarted owner
 %% that finds this many restarts already inside the window gives up.
 -define(MAX_RESTARTS, 3).
+-type waiter() :: {pid(), reference()}.
 -define(RESTART_WINDOW_MS, 60000).
 %% How long a restarted owner waits for its stream to answer the re-attach (the
 %% stream waits 5 s for one, see yuzu_gw_agent_service), for the predecessor's
@@ -126,6 +127,13 @@
 -define(REATTACH_WAIT_MS, 2000).
 -define(SETTLE_WAIT_MS, 10000).
 -define(REREGISTER_MS, 10000).
+%% Waiters one pending command id may hold (see streaming/3's dispatch
+%% clause). The server's command outbox re-drives a stable command id, for
+%% example after a failover; each re-drive arrives as a new fan-out and joins
+%% the waiters of the command already running. Past this many live waiters a
+%% further dispatch of the id is refused (`duplicate_command_id'), which the
+%% server stores as undetermined, never as the device's answer.
+-define(MAX_WAITERS_PER_COMMAND, 8).
 
 -record(data, {
     agent_id    :: binary(),
@@ -146,11 +154,14 @@
     hostname    :: binary(),
     register_req :: map(),                %% verbatim RegisterRequest (for upstream-reconnect replay)
     plugins     :: [binary()],
-    %% command_id => {reply_to, fanout_ref, dispatched_at, plugin}. The plugin
-    %% is the one the command was dispatched for: a CommandResponse carries
-    %% `plugin' only on the Guardian side channel, so a reply cannot label the
-    %% duration histogram itself (it decodes as <<>>).
-    pending     :: #{binary() => {pid(), reference(), integer(), term()}},
+    %% command_id => {waiters, dispatched_at, plugin}. Waiters are the
+    %% {reply_to, fanout_ref} of every fan-out waiting for this command, the
+    %% first dispatch first: each gets every answer frame from the moment it
+    %% joined and one fanout_terminal (see streaming/3's dispatch clause). The
+    %% plugin is the one the command was dispatched for: a CommandResponse
+    %% carries `plugin' only on the Guardian side channel, so a reply cannot
+    %% label the duration histogram itself (it decodes as <<>>).
+    pending     :: #{binary() => {[waiter()], integer(), term()}},
     connected_at :: integer() | undefined,
     peer_addr   :: binary(),
     %% Opaque random id minted ONCE per session placement (HA WS-4, #4324) by
@@ -797,24 +808,37 @@ streaming(enter, _OldState, _Data) ->
     keep_state_and_data;
 
 streaming(cast, {dispatch, CommandReq, Waiter}, #data{pending = Pending} = Data) ->
-    case is_map_key(command_id_of(CommandReq), Pending) of
-        true ->
-            %% A command id that is already pending on this agent. The
-            %% agent's answers are correlated by command id alone, so one id
-            %% can have ONE waiter: replacing the pending entry (as this
-            %% process used to) left the FIRST waiter without a terminal, its
-            %% fan-out waiting out the router's timeout (300 s by default)
-            %% with the server's forwarding worker held. The FIRST dispatch is
-            %% kept (the agent is already running it and its answer goes to
-            %% that waiter); the duplicate is not sent to the agent and its
-            %% waiter gets an immediate FAILURE (`duplicate_command_id')
-            %% counted as this agent's terminal for ITS fan-out. The router
-            %% de-duplicates the agent ids of one request, so a duplicate here
-            %% comes from a second request reusing the command id while the
-            %% first is still pending.
-            refuse_dispatch(duplicate_command_id, Waiter, Data#data.agent_id),
-            keep_state_and_data;
-        false ->
+    CmdId = command_id_of(CommandReq),
+    case maps:find(CmdId, Pending) of
+        {ok, {Waiters, DispatchedAt, Plugin}} ->
+            %% A command id already pending on this agent: a legitimate
+            %% re-drive of the same command (the server's outbox re-sends a
+            %% stable command id, for example after a failover, and the
+            %% fan-out that first sent it may be gone). The agent is already
+            %% running the command, so it is NOT sent again; the new fan-out
+            %% JOINS the waiters and gets every later answer frame and its
+            %% own fanout_terminal. Frames sent before it joined (RUNNING
+            %% output) are not replayed. Refusing it (as this process did)
+            %% made the server store a FAILURE as the answer and lost the
+            %% real one when the first fan-out was gone; replacing the
+            %% waiter (as it did before that) left the first fan-out
+            %% without a terminal.
+            Live = live_waiters(Waiters),
+            case lists:member(Waiter, Live) of
+                true ->
+                    %% The same fan-out twice: it already waits, and it
+                    %% must get exactly one terminal.
+                    {keep_state, Data#data{pending = Pending#{CmdId := {Live, DispatchedAt, Plugin}}}};
+                false when length(Live) >= ?MAX_WAITERS_PER_COMMAND ->
+                    %% Bounded: the server classifies this refusal as
+                    %% undetermined (gateway_delivery_failure.hpp).
+                    refuse_dispatch(duplicate_command_id, Waiter, Data#data.agent_id),
+                    {keep_state, Data#data{pending = Pending#{CmdId := {Live, DispatchedAt, Plugin}}}};
+                false ->
+                    {keep_state, Data#data{pending = Pending#{CmdId := {Live ++ [Waiter],
+                                                                        DispatchedAt, Plugin}}}}
+            end;
+        error ->
             dispatch_to_stream(CommandReq, Waiter, Data)
     end;
 
@@ -989,8 +1013,14 @@ code_change(_OldVsn, State, Data0, Extra) when is_tuple(Data0), element(1, Data0
 code_change(_OldVsn, State, #data{pending = Pending} = Data, _Extra) ->
     %% A pending entry from a version that did not keep the dispatched plugin
     %% is a 3-tuple; it completes with the plugin unknown.
-    Pending2 = maps:map(fun(_CmdId, {ReplyTo, FanoutRef, DispatchedAt}) ->
-                                {ReplyTo, FanoutRef, DispatchedAt, <<"unknown">>};
+    %% One waiter per entry before waiter lists: a 4-tuple, which becomes a
+    %% list of one.
+    Pending2 = maps:map(fun(_CmdId, {ReplyTo, FanoutRef, DispatchedAt})
+                              when is_pid(ReplyTo) ->
+                                {[{ReplyTo, FanoutRef}], DispatchedAt, <<"unknown">>};
+                           (_CmdId, {ReplyTo, FanoutRef, DispatchedAt, Plugin})
+                              when is_pid(ReplyTo) ->
+                                {[{ReplyTo, FanoutRef}], DispatchedAt, Plugin};
                            (_CmdId, Entry) ->
                                 Entry
                         end, Pending),
@@ -1056,13 +1086,17 @@ handle_stream_response(ResponseFrame, #data{agent_id = AgentId, pending = Pendin
                       maps:get(status, ResponseFrame, undefined)),
 
     case maps:find(CmdId, Pending) of
-        {ok, {ReplyTo, FanoutRef, DispatchedAt, Plugin}} ->
-            ReplyTo ! {command_response, FanoutRef, AgentId, ResponseFrame},
+        {ok, {Waiters0, DispatchedAt, Plugin}} ->
+            %% Every live waiter gets the frame; a dead one is dropped.
+            Waiters = live_waiters(Waiters0),
+            [ReplyTo ! {command_response, FanoutRef, AgentId, ResponseFrame}
+             || {ReplyTo, FanoutRef} <- Waiters],
 
+            Running = Pending#{CmdId := {Waiters, DispatchedAt, Plugin}},
             Pending2 = case Status of
-                'RUNNING'          -> Pending;
-                <<"RUNNING">>      -> Pending;
-                0                  -> Pending;  %% proto enum value
+                'RUNNING'          -> Running;
+                <<"RUNNING">>      -> Running;
+                0                  -> Running;  %% proto enum value
                 _FinalStatus       ->
                     Duration = erlang:monotonic_time(millisecond) - DispatchedAt,
                     %% The dispatched plugin, the label commands_dispatched_total
@@ -1090,7 +1124,9 @@ handle_stream_response(ResponseFrame, #data{agent_id = AgentId, pending = Pendin
                     %% unreachable node or unregistered name is silently
                     %% dropped, matching the previous local `undefined -> ok`
                     %% no-op semantics exactly.
-                    {yuzu_gw_router, node(ReplyTo)} ! {fanout_terminal, FanoutRef, AgentId},
+                    %% One terminal per waiter, each for its own fan-out.
+                    [{yuzu_gw_router, node(ReplyTo)} ! {fanout_terminal, FanoutRef, AgentId}
+                     || {ReplyTo, FanoutRef} <- Waiters],
                     maps:remove(CmdId, Pending)
             end,
             {keep_state, Data#data{pending = Pending2}};
@@ -1143,8 +1179,8 @@ dispatch_to_stream(CommandReq, {ReplyTo, FanoutRef}, Data) ->
                       #{agent_id => AgentId, plugin => Plugin,
                         command_id => CmdId}),
 
-    Pending2 = Pending#{CmdId => {ReplyTo, FanoutRef, erlang:monotonic_time(millisecond),
-                                  Plugin}},
+    Pending2 = Pending#{CmdId => {[{ReplyTo, FanoutRef}],
+                                  erlang:monotonic_time(millisecond), Plugin}},
     {keep_state, Data#data{pending = Pending2}}.
 
 %% The command id of a CommandRequest (decoded maps use atom keys, the
@@ -1180,12 +1216,23 @@ refuse_queued_dispatches(AgentId) ->
 %% Notify pending command waiters that the agent disconnected, and notify the
 %% router so it can complete fanout tracking.
 fail_pending(#data{agent_id = AgentId, pending = Pending}) ->
-    maps:foreach(fun(_CmdId, {ReplyTo, FanoutRef, _DispatchedAt, _Plugin}) ->
-        ReplyTo ! {command_error, FanoutRef, AgentId, agent_disconnected},
-        %% HA WS-4 4.3a fix: route to the DISPATCHING node's router, same
-        %% reasoning as handle_stream_response/2 above.
-        {yuzu_gw_router, node(ReplyTo)} ! {fanout_terminal, FanoutRef, AgentId}
+    %% Every waiter of every pending command, each answered once.
+    maps:foreach(fun(_CmdId, {Waiters, _DispatchedAt, _Plugin}) ->
+        [begin
+             ReplyTo ! {command_error, FanoutRef, AgentId, agent_disconnected},
+             %% HA WS-4 4.3a fix: route to the DISPATCHING node's router, same
+             %% reasoning as handle_stream_response/2 above.
+             {yuzu_gw_router, node(ReplyTo)} ! {fanout_terminal, FanoutRef, AgentId}
+         end || {ReplyTo, FanoutRef} <- Waiters]
     end, Pending).
+
+%% The waiters still worth answering: a waiter on this node whose process has
+%% ended is dropped (it frees its place under ?MAX_WAITERS_PER_COMMAND). A
+%% waiter on another node is kept: is_process_alive/1 answers only for local
+%% processes, and a message to a dead remote pid is dropped harmlessly.
+live_waiters(Waiters) ->
+    [W || {ReplyTo, _} = W <- Waiters,
+          node(ReplyTo) =/= node() orelse is_process_alive(ReplyTo)].
 
 %% Tell telemetry, the server and watchers that the session ended. Reason:
 %% normal (this owner ended it) or owner_crashed (a restarted owner ends its

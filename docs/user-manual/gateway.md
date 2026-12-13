@@ -730,12 +730,19 @@ ends the stream for the others:
   `SendCommand` with the counts.
 - **Every dispatch is answered.** An agent that is still connecting answers
   `not_connected`, and one whose process is stopping answers
-  `agent_disconnected`; a second request for a command id that is already
-  running on the agent is refused with `duplicate_command_id` (the first
-  request keeps the agent's answer). Each of these counts as the agent's
-  terminal, so the stream ends when every other agent has answered rather than
-  at the request's timeout. An agent id listed twice in one request is sent
-  the command once.
+  `agent_disconnected`. Each of these counts as the agent's terminal, so the
+  stream ends when every other agent has answered rather than at the request's
+  timeout. An agent id listed twice in one request is sent the command once.
+- **A re-sent command joins the one already running.** The server re-sends a
+  command with the same command id when it cannot be sure the first send
+  arrived, for example after a failover. If that command is still running on
+  the agent, the gateway does not send it to the agent again. It adds the new
+  request as another waiter: every waiter gets each answer frame from the
+  moment it joined, and its own end of stream. This holds when the request
+  that first sent the command has already gone. One command id can have at
+  most 8 live waiters. A request past that limit gets a `duplicate_command_id`
+  failure, which the server records as undetermined (the command may have run)
+  and replaces with the agent's answer when that arrives.
 
 ### Inventory Proxy
 

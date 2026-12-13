@@ -1,12 +1,13 @@
 #pragma once
 
 // gateway_delivery_failure.hpp -- #2673: recognise a terminal FAILURE frame that the SERVER or
-// the GATEWAY made up because a command could not be delivered, as opposed to a device's answer.
+// the GATEWAY made up because a command could not be delivered or awaited, as opposed to a
+// device's answer.
 // Pure: no I/O.
 //
 // The two sources: `build_gateway_forward_terminal_failure` (gateway_mgmt_stub_pool.hpp), whose
 // error codes are the closed lists below, and the gateway's own `not_connected` /
-// `agent_disconnected` frame (`yuzu_gw_mgmt_service.erl`). Both carry exit code -1.
+// `agent_disconnected` / `duplicate_command_id` frame (`yuzu_gw_mgmt_service.erl`). Both carry exit code -1.
 //
 // Two outcomes. `not_delivered`: the command certainly never reached the device. `undetermined`
 // (shown as `unknown`): it may have, for example a forward that ran past its time limit or an
@@ -51,7 +52,10 @@ gateway_delivery_outcome(const ::yuzu::agent::v1::CommandResponse& resp) {
         return {};
     if (resp.output() == "not_connected")
         return "not_delivered";
-    if (resp.output() == "agent_disconnected")
+    // `duplicate_command_id`: the gateway already had this command running for the agent and its
+    // waiter list was full (`yuzu_gw_agent`'s MAX_WAITERS_PER_COMMAND), so this re-drive is not
+    // waiting for the answer. The command may well have run: never the device's answer.
+    if (resp.output() == "agent_disconnected" || resp.output() == "duplicate_command_id")
         return "undetermined";
     if (!resp.has_error())
         return {};

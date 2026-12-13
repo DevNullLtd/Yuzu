@@ -15,9 +15,13 @@
 %%%     counted;
 %%%   - a dispatch still queued when the agent process stops (its stream closed
 %%%     first) is answered agent_disconnected AND counted;
-%%%   - a second dispatch of a command id already pending on the agent is
-%%%     refused (duplicate_command_id) and counted, is not sent to the agent,
-%%%     and the FIRST dispatch keeps its waiter and gets the agent's answer;
+%%%   - a re-sent command id already pending on the agent (the server's
+%%%     outbox re-drives a stable id) is not sent to the agent again: its
+%%%     fan-out joins the waiters, and every waiter gets the later frames and
+%%%     its own terminal, including when the first fan-out's caller is dead;
+%%%   - an agent that stops answers every waiter of every pending command;
+%%%   - past 8 live waiters a re-send is refused (duplicate_command_id) and
+%%%     counted; a dead waiter does not hold a place;
 %%%   - an agent listed twice in one request is dispatched once.
 %%% @end
 %%%-------------------------------------------------------------------
@@ -39,8 +43,14 @@ terminal_test_() ->
               fun connecting_dispatch_is_counted/0},
              {"a dispatch queued behind the stream's close is answered and counted",
               fun queued_dispatch_at_stop_is_counted/0},
-             {"a duplicate command id is refused and counted; the first keeps its waiter",
-              fun duplicate_command_id_is_refused/0},
+             {"a re-sent command id joins the waiters; each gets the answer and a terminal",
+              fun redrive_joins_waiters/0},
+             {"a re-send whose first caller is dead still gets the answer",
+              fun redrive_with_first_caller_dead/0},
+             {"a stopping agent answers every waiter",
+              fun stop_answers_every_waiter/0},
+             {"past 8 live waiters a re-send is refused and counted",
+              fun waiters_are_bounded/0},
              {"an agent listed twice in one request is dispatched once",
               fun repeated_agent_id_is_dispatched_once/0}]]
      end}.
@@ -110,25 +120,78 @@ queued_dispatch_at_stop_is_counted() ->
     after 0 -> ok
     end.
 
-duplicate_command_id_is_refused() ->
+redrive_joins_waiters() ->
     {Pid, AgentId} = start_agent(<<"term-dup-1">>, self()),
     try
         First = send([AgentId], <<"c-dup">>),
-        receive {send_command, #{command_id := <<"c-dup">>}} -> ok
-        after ?WAIT_MS -> error(first_dispatch_not_sent)
-        end,
+        sent(<<"c-dup">>),
         Second = send([AgentId], <<"c-dup">>),
-        ?assertEqual({error, duplicate_command_id}, answer(Second, AgentId)),
-        ?assertMatch(#{targets := 1, received := 1, timed_out := 0}, complete(Second)),
-        %% the duplicate never reached the agent
+        %% the re-send never reached the agent
         _ = sys:get_state(Pid),
-        receive {send_command, _} -> error(duplicate_sent_to_agent)
-        after 0 -> ok
-        end,
-        %% the first waiter still gets the agent's answer, and its terminal
+        not_sent(),
+        ?assertEqual(1, gen_statem:call(Pid, pending_count)),
+        Pid ! {stream_data, #{command_id => <<"c-dup">>, status => 'RUNNING'}},
         Pid ! {stream_data, #{command_id => <<"c-dup">>, status => 'SUCCESS'}},
-        ?assertMatch({response, #{status := 'SUCCESS'}}, answer(First, AgentId)),
-        ?assertMatch(#{targets := 1, received := 1, timed_out := 0}, complete(First))
+        [begin
+             ?assertMatch({response, #{status := 'RUNNING'}}, answer(Ref, AgentId)),
+             ?assertMatch({response, #{status := 'SUCCESS'}}, answer(Ref, AgentId)),
+             ?assertMatch(#{targets := 1, received := 1, timed_out := 0}, complete(Ref))
+         end || Ref <- [First, Second]],
+        no_more(First), no_more(Second)
+    after
+        stop_agent(Pid)
+    end.
+
+redrive_with_first_caller_dead() ->
+    {Pid, AgentId} = start_agent(<<"term-dup-2">>, self()),
+    try
+        _Dead = send_from_dead_caller([AgentId], <<"c-dead">>),
+        sent(<<"c-dead">>),
+        Second = send([AgentId], <<"c-dead">>),
+        _ = sys:get_state(Pid),
+        not_sent(),
+        Pid ! {stream_data, #{command_id => <<"c-dead">>, status => 'SUCCESS'}},
+        ?assertMatch({response, #{status := 'SUCCESS'}}, answer(Second, AgentId)),
+        ?assertMatch(#{targets := 1, received := 1, timed_out := 0}, complete(Second)),
+        no_more(Second)
+    after
+        stop_agent(Pid)
+    end.
+
+stop_answers_every_waiter() ->
+    {Pid, AgentId} = start_agent(<<"term-dup-3">>, self()),
+    Mon = monitor(process, Pid),
+    First = send([AgentId], <<"c-stop2">>),
+    sent(<<"c-stop2">>),
+    Second = send([AgentId], <<"c-stop2">>),
+    _ = sys:get_state(Pid),
+    Pid ! stream_closed,
+    receive {'DOWN', Mon, process, Pid, _} -> ok
+    after ?WAIT_MS -> error(agent_did_not_stop)
+    end,
+    [begin
+         ?assertEqual({error, agent_disconnected}, answer(Ref, AgentId)),
+         ?assertMatch(#{targets := 1, received := 1, timed_out := 0}, complete(Ref))
+     end || Ref <- [First, Second]].
+
+waiters_are_bounded() ->
+    {Pid, AgentId} = start_agent(<<"term-dup-4">>, self()),
+    try
+        %% The first caller is dead: its place is freed when the next waiter
+        %% joins, so eight LIVE re-sends all join.
+        _Dead = send_from_dead_caller([AgentId], <<"c-cap">>),
+        sent(<<"c-cap">>),
+        Joined = [send([AgentId], <<"c-cap">>) || _ <- lists:seq(1, 8)],
+        Refused = send([AgentId], <<"c-cap">>),
+        ?assertEqual({error, duplicate_command_id}, answer(Refused, AgentId)),
+        ?assertMatch(#{targets := 1, received := 1, timed_out := 0}, complete(Refused)),
+        _ = sys:get_state(Pid),
+        not_sent(),
+        Pid ! {stream_data, #{command_id => <<"c-cap">>, status => 'SUCCESS'}},
+        [begin
+             ?assertMatch({response, #{status := 'SUCCESS'}}, answer(Ref, AgentId)),
+             ?assertMatch(#{targets := 1, received := 1, timed_out := 0}, complete(Ref))
+         end || Ref <- Joined]
     after
         stop_agent(Pid)
     end.
@@ -160,6 +223,32 @@ send(AgentIds, CmdId) ->
     {ok, Ref} = yuzu_gw_router:send_command(AgentIds, #{command_id => CmdId, plugin => <<"svc">>},
                                             #{timeout_seconds => 30}),
     Ref.
+
+%% A fan-out started by a process that has exited by the time this returns.
+send_from_dead_caller(AgentIds, CmdId) ->
+    Self = self(),
+    {Caller, Mon} = spawn_monitor(fun() -> Self ! {sent_ref, self(), send(AgentIds, CmdId)} end),
+    Ref = receive {sent_ref, Caller, R} -> R after ?WAIT_MS -> error(no_ref) end,
+    receive {'DOWN', Mon, process, Caller, _} -> ok after ?WAIT_MS -> error(caller_alive) end,
+    Ref.
+
+sent(CmdId) ->
+    receive {send_command, #{command_id := CmdId}} -> ok
+    after ?WAIT_MS -> error({not_sent, CmdId})
+    end.
+
+not_sent() ->
+    receive {send_command, C} -> error({sent_again, C})
+    after 0 -> ok
+    end.
+
+no_more(Ref) ->
+    receive
+        {command_response, Ref, _, R} -> error({extra_response, R});
+        {command_error, Ref, _, E} -> error({extra_error, E});
+        {fanout_complete, Ref, S} -> error({extra_complete, S})
+    after 0 -> ok
+    end.
 
 answer(Ref, AgentId) ->
     receive

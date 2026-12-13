@@ -87,10 +87,9 @@ init([]) ->
 handle_call({send_command, AgentIds, CommandReq, Opts}, {CallerPid, _Tag}, State) ->
     TimeoutS = command_timeout_s(Opts),
 
-    %% An agent listed twice is dispatched once: the agent process keeps ONE
-    %% waiter per command id and refuses a second dispatch of a pending one
-    %% (yuzu_gw_agent's duplicate_command_id), so a repeat in one request
-    %% would stream a FAILURE for an agent whose real answer follows.
+    %% An agent listed twice is dispatched once: the agent process keeps one
+    %% waiter per fan-out for a command id, so a repeat in one request would
+    %% be expected to end twice while the agent answers once.
     Targets = case AgentIds of
         []    -> yuzu_gw_registry:all_agents();
         List  -> unique(List)
