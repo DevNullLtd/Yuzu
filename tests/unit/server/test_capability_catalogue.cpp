@@ -592,6 +592,39 @@ TEST_CASE("capability catalogue: shares.list pins its exact classification",
     CHECK(row.execute_gate == ExecuteGate::None);
 }
 
+/// Exact-row pins for the two signed-in-user Windows reads. `printing.printer_connections` is
+/// `Inventory`:Read and `network_config.mapped_drives` is `Infrastructure`:Read, both ReadOnly,
+/// Low risk, no execute gate and the Ordinary stored-row tier. The generic invariants accept any valid
+/// seeded securable, so without this pin a swap to another one would go unnoticed.
+TEST_CASE("capability catalogue: printing.printer_connections and network_config.mapped_drives pin "
+          "their exact classification",
+          "[server][dispatch][capability]") {
+    struct Expected {
+        std::string_view plugin;
+        std::string_view action;
+        std::string_view securable;
+    };
+    constexpr Expected kExpected[] = {
+        {"printing", "printer_connections", "Inventory"},
+        {"network_config", "mapped_drives", "Infrastructure"},
+    };
+    const auto registry = build_registry(all_labeled_sources());
+    for (const auto& e : kExpected) {
+        const auto row = registry.classify(e.plugin, e.action);
+        REQUIRE(row.has_value());
+        CHECK(row->plugin == e.plugin);
+        CHECK(row->action == e.action);
+        CHECK(row->dispatch_class == DispatchClass::ReadOnly);
+        CHECK(row->mutability == Mutability::None);
+        CHECK(row->securable == e.securable);
+        CHECK(row->operation == authz::Operation::Read);
+        CHECK(row->risk_tier == authz::RiskTier::Low);
+        CHECK_FALSE(row->system_reserved);
+        CHECK(row->execute_gate == ExecuteGate::None);
+        CHECK(row->stored_rows == StoredRowTier::Ordinary);
+    }
+}
+
 /// Exact-row pin for `virtualization.host`. A read-only device-facts read (VM or not, which
 /// hypervisor, container membership) under `Inventory`:Read with no execute gate, checked on the
 /// fragment AND as the composed registry classifies it, so neither a fragment edit nor a

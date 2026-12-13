@@ -3437,9 +3437,9 @@ capability; each will start receiving `403` the moment this release is live, wit
 warning from the caller's own side.
 
 **What to do.** Of the 7 fleet-wide-assignable built-in roles, only `Administrator` holds
-`Infrastructure:Read` — `ITServiceOwner` (the 8th, management-group-scoped-only) also holds it. A
-principal who needs to keep creating result sets with `device_ids` after this release needs one of
-those two roles; per `rbac.md`'s own current state, there is **no REST API or Settings UI yet for
+`Infrastructure:Read` — `ITServiceOwner` (the 8th) also holds it, but it cannot be assigned to a
+person, so it is no remedy. A principal who needs to keep creating result sets with `device_ids`
+after this release needs `Administrator`; per `rbac.md`'s own current state, there is **no REST API or Settings UI yet for
 creating a custom role or editing an existing role's permission set** (tracked as planned, not
 implemented) — the only way to grant `Infrastructure:Read` to a role that doesn't already hold it
 is a direct `RbacStore::set_permission()` call against the shared Postgres `rbac_store` schema (see

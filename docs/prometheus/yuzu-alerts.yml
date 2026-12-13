@@ -7389,6 +7389,8 @@ groups:
         # list, the MCP list and update, the Settings page, the dashboard scope
         # picker and the DEX, Pre-flight and VERIFY pickers read through the
         # checked twins and report the degrade instead.
+        # The group-ROLE listing (REST and MCP) counts here too, through
+        # get_group_roles_checked, and answers 503 / a retryable error.
         # reason = store_not_open | pool_acquire_timeout | query_error.
         expr: |
           sum(rate(yuzu_server_mgmt_group_read_degrade_total[5m])) by (reason) > 0
@@ -7405,7 +7407,9 @@ groups:
             caller (e.g. the DEX app-perf group trend, /auto VERIFY compare,
             or GET /api/v1/management-groups/{id} and its MCP twin — both now
             on get_group_checked for the group row as well as
-            get_members_checked for the member list), or — for the legacy
+            get_members_checked for the member list, and the group-role
+            listing GET /api/v1/management-groups/{id}/roles and MCP
+            list_management_group_roles, on get_group_roles_checked), or — for the legacy
             get_group()/get_members() wrappers' remaining callers (#4907) —
             received a flat not-found / an empty member list rather than the
             real row/membership, which for the dashboard scope picker is a
