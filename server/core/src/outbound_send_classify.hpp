@@ -71,7 +71,8 @@ struct SendFacts {
                     ///< 0 = none: the transport must store 0, never httplib's -1, for "none";
                     ///< 0 is the only "none" that step 1 turns into NotSent. Any other value below
                     ///< 100 (-1, 99) is no status for `response_complete` (A-S4 rev 2) but is
-                    ///< treated as unknown by step 1: with a connect error it stays Ambiguous
+                    ///< treated as unknown by step 1: with a connect error it stays Ambiguous.
+                    ///< A final 1xx (100..199) is no final status either (A-S4 rev 3)
     bool request_body_empty = false;    ///< the request had no body (counts as handed and acked)
     bool body_handed = false;           ///< upload_progress reached the body size
     bool ack_sampled = false;           ///< an unacked-payload sample was taken at the final
@@ -88,12 +89,13 @@ struct SendFacts {
 
 /// A complete response. A-NB1: a close-delimited body ended by our own watchdog's shutdown reads as
 /// a clean EOF, so a `true` from `send()` is not a complete response then. A-S4 (fail closed): the
-/// facts must also agree with it (A-S4 rev 2). A `true` with no valid status (below 100: httplib's
-/// "none" is -1, ours is 0), or with a body flag saying the body was over the cap, cut short or
-/// unreadable, is inconsistent and never complete, whatever the status class.
+/// facts must also agree with it (A-S4 rev 2). A `true` with no final status (below 200: httplib's
+/// "none" is -1, ours is 0, and a 1xx, 101..199, is interim and never final: A-S4 rev 3), or with a
+/// body flag saying the body was over the cap, cut short or unreadable, is inconsistent and never
+/// complete, whatever the status class.
 [[nodiscard]] constexpr bool response_complete(const SendFacts& f) noexcept {
     return f.send_ok && f.error == httplib::Error::Success &&
-           !(f.watchdog_cut && f.body_close_delimited) && f.status >= 100 && !f.body_over_cap &&
+           !(f.watchdog_cut && f.body_close_delimited) && f.status >= 200 && !f.body_over_cap &&
            !f.body_truncated && !f.body_read_failed;
 }
 
@@ -104,9 +106,10 @@ struct SendFacts {
     const bool two_xx = is_2xx(f.status);
     const bool cut = f.deadline_fired || f.watchdog_cut;
 
-    // 1. C5, tightened (A-NS7): nothing can have left. Extra conditions only shrink NotSent.
+    // 1. C5, tightened (A-NS7, A-S5): nothing can have left. Extra conditions only shrink NotSent;
+    //    a handed body or an ack sample contradicts "nothing left" and falls through (fail closed).
     if (!f.send_ok && !f.header_writer_fired && f.status == 0 && !f.upload_progress_fired &&
-        !f.reconnect_refused && pre_write_allow_listed(f.error))
+        !f.reconnect_refused && !f.body_handed && !f.ack_sampled && pre_write_allow_listed(f.error))
         return R::PreWriteError;
     // 2. K.1 / K.4: 2xx before the body was handed. Before-body only if no byte can have left.
     if (two_xx && !f.request_body_empty && !f.body_handed)
