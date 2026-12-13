@@ -283,7 +283,7 @@ def selftest() -> int:
         "defined exactly once",
     )
 
-    # A second spelling of a refused role name: the first one on the list, and a later one.
+    # A second spelling of a refused role name, tried with two names on the list.
     for name in ("ITServiceOwner", "ForensicsAnalyst"):
         expect_caught(
             f"role name copy ({name})",

@@ -4618,7 +4618,8 @@ topology floor" above); `AccessReview:Attest` is admin-only through the legacy r
 by principal and then scope with the fleet-wide row first. A role granted on a management group is a grant at
 that group's scope, so a principal whose only grant is a group role appears. `effective_permission_count` is per
 row: the distinct allow permissions of THAT row's roles. A group row's permissions apply to that group's devices
-and to its descendant groups' devices; the export is assignment evidence, not a historical device-reach record
+and to its descendant groups' devices, except for a built-in role other than `Operator` or `Viewer`, which confers nothing on a group (#7858);
+the export is assignment evidence, not a historical device-reach record
 (it freezes neither the hierarchy nor the membership). An IdP or RBAC group that holds a grant appears as ONE
 row; its members are not listed, so access reached through membership of such a group is not on the member's
 own row. A group's id is not a permanent group incarnation: an id can be reused after the group is deleted and

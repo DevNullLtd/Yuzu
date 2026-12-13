@@ -795,7 +795,8 @@ listed; the gate, flag != revoke, append-only history with no prune, and reviewe
   process keeps after a burst, are outside it. One principal can hold all three slots (the work stays within its own
   privilege and every completed build is attributable), and the Access and Settings pages share the budget with the export.
 - **Row semantics.** `effective_permission_count` is per row (the distinct allow permissions of that row's
-  roles). A group row's permissions apply to that group's devices and its descendant groups' devices; the
+  roles). A group row's permissions apply to that group's devices and its descendant groups' devices (update 2026-12-13,
+  #7858: not for a built-in role other than `Operator` or `Viewer`, which confers nothing on a group); the
   export is assignment evidence, not a historical device-reach record, because it freezes neither the hierarchy
   nor the membership. A group's id is not a permanent group incarnation (an id can be reused after delete and
   create), so a frozen group grant is identified by its id AND the name frozen in `grant_snapshot` at open AND

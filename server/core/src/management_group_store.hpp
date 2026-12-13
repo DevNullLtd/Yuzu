@@ -544,7 +544,7 @@ public:
     /// role other than `Operator` and `Viewer`, matched byte for byte) is NOT returned: it confers
     /// no authority, on the user arm and on the group arm alike. It is the one input of the scoped
     /// resolver, so such a row grants no permission and carries no deny; it is still returned by
-    /// `get_group_roles`. Fail-closed (ADR-0017 INV-1/INV-5): `unexpected(msg)` on a closed store,
+    /// `get_group_roles_checked`. Fail-closed (ADR-0017 INV-1/INV-5): `unexpected(msg)` on a closed store,
     /// pool-acquire timeout, or a query error, so a read failure denies rather
     /// than silently narrowing to nothing — which, for a principal carrying a
     /// DENY assignment, would fail OPEN (an unseen deny → an un-suppressed

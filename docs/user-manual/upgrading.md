@@ -28,7 +28,7 @@ SELECT token_id, principal_id, name, scope_service, expires_at
 
 **Who is affected.** An install where a principal's device visibility or scoped permissions under RBAC rest on a group row of one of these roles (the RBAC guide used to describe an `ITServiceOwner` row for giving an administrator visibility); and anyone who listed, assigned or removed group roles, or minted service-scoped tokens, through an `ITServiceOwner` row.
 
-**How to find the rows.** In the access review export (`GET /api/v1/access-reviews/export`) they are the group-scoped rows whose role is one of those listed above. Such a row is still exported with its role's `effective_permission_count`, although none of those permissions applies. Or query the database directly:
+**How to find the rows.** In the access review export (`GET /api/v1/access-reviews/export`) they are the group-scoped rows whose roles include one of those listed above. Such a row's `effective_permission_count` still counts that role's permissions, although none of them applies; an `Operator` or `Viewer` role on the same row stays in force. Or query the database directly:
 
 ```sql
 SELECT group_id, principal_type, principal_id, role_name
@@ -37,7 +37,7 @@ SELECT group_id, principal_type, principal_id, role_name
                      'ITServiceOwner', 'Reviewer', 'ForensicsAnalyst');
 ```
 
-**What to do.** Before upgrading, decide for each holder what they still need, because `Operator` and `Viewer` on a group give group-scoped reach only (for example dispatching to that group's devices and the scoped data reads those roles carry), not device lists. The device list, the dashboard and the device pages need the fleet-wide `Infrastructure:Read`, which of the roles you can assign only `Administrator` holds; `ITServiceOwner` also holds it but cannot be assigned to a person. The other roles in the list can be assigned fleet-wide (`POST /api/v1/rbac/roles/{name}/assignments`, or the Users and roles page), which reaches every device and so is broader than the group row was.
+**What to do.** Before upgrading, decide for each holder what they still need, because `Operator` and `Viewer` on a group give group-scoped reach only (for example dispatching to that group's devices and the scoped data reads those roles carry), not device lists. The device list, the dashboard and the device pages need the fleet-wide `Infrastructure:Read`, which of the roles you can assign only `Administrator` holds; `ITServiceOwner` also holds it but cannot be assigned to a person. The other roles in the list can be assigned fleet-wide to a user (not to an RBAC group) (`POST /api/v1/rbac/roles/{name}/assignments`, or the Users and roles page), which reaches every device and so is broader than the group row was.
 
 - **A holder who is already a global `Administrator`:** assign `Operator` or `Viewer` on the same group (`POST /api/v1/management-groups/{id}/roles`). The administrator already sees the device lists; a group role assigned to the user restores the surfaces that read group roles only (for example the Echo fleet scan, and a Destructive action that names devices through `/api/command`, `POST /api/v1/commands` or the dashboard execute console).
 - **A non-administrator who needs group-scoped actions or data:** `Operator` or `Viewer` on the group gives that, and a fleet-wide role gives it across the fleet. It does not give them the device list or device pages (`403`, `Infrastructure:Read`).
