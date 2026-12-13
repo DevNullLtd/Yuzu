@@ -322,12 +322,17 @@ struct ConnectionRecord {
 
     /// Kernel view (spike plan §0 J4: the server-side tcp_info snapshot). `tcpi_bytes_received`
     /// from getsockopt(TCP_INFO) on the server socket: TCP payload bytes, so TLS record bytes on a
-    /// TLS listener (compare with app_bytes_received only on plain listeners). Taken when the
-    /// action starts and when the connection ends (just before close); unset when the sample
-    /// failed. kernel_tcp_state is tcpi_state at the end sample (7 = CLOSE after an RST from the
-    /// client, 8 = CLOSE_WAIT after its FIN).
+    /// TLS listener (compare with app_bytes_received only on plain listeners). The client's FIN is
+    /// NOT included: Linux counts it as one byte of sequence space (the raw value reads payload + 1
+    /// once the FIN has arrived), so it is subtracted and reported in `kernel_fin_counted`.
+    /// Taken when the action starts and when the connection ends (just before close); unset when
+    /// the sample failed. kernel_tcp_state is tcpi_state at the end sample (7 = CLOSE after an RST
+    /// from the client, 8 = CLOSE_WAIT after its FIN).
     std::optional<std::uint64_t> kernel_bytes_received_at_action;
     std::optional<std::uint64_t> kernel_bytes_received;
+    /// The end sample as the kernel reported it (payload plus the FIN when `kernel_fin_counted`).
+    std::optional<std::uint64_t> kernel_bytes_received_raw;
+    bool kernel_fin_counted = false; ///< the client's FIN was in the end sample's raw count
     int kernel_tcp_state = -1;
 
     // How it ended
@@ -347,8 +352,10 @@ struct ConnectionSnapshot {
     std::size_t index = 0;
     Clock::time_point taken_at{};
     bool live = false; ///< false: the connection had already finished (end sample reported)
-    /// tcpi_bytes_received now (live), or the end sample (finished); unset if the sample failed.
+    /// tcpi_bytes_received now (live), or the end sample (finished), without the client's FIN
+    /// (see ConnectionRecord::kernel_bytes_received); unset if the sample failed.
     std::optional<std::uint64_t> kernel_bytes_received;
+    bool kernel_fin_counted = false; ///< the client's FIN had arrived (and was subtracted)
     int kernel_tcp_state = -1;
     std::uint64_t app_bytes_received = 0; ///< application bytes read by the server so far
 };

@@ -496,6 +496,12 @@ TEST_CASE("fake_vendor: records whether a full body arrived", "[fake_vendor]") {
     CHECK(*c[0].kernel_bytes_received == c[0].app_bytes_received);
     REQUIRE(c[1].kernel_bytes_received.has_value());
     CHECK(*c[1].kernel_bytes_received == c[1].app_bytes_received);
+    // Both clients closed before the end sample: the kernel counted each FIN as one more byte.
+    for (const auto& r : c) {
+        CHECK(r.kernel_fin_counted);
+        REQUIRE(r.kernel_bytes_received_raw.has_value());
+        CHECK(*r.kernel_bytes_received_raw == r.app_bytes_received + 1);
+    }
     CHECK(c[1].head_complete);
     CHECK(c[1].body_bytes_received == 4);
     CHECK_FALSE(c[1].body_complete);
@@ -1478,6 +1484,9 @@ TEST_CASE("fake_vendor: snapshot_now detects bytes that arrive after the snapsho
     CHECK(*fin[0].kernel_bytes_received == *snap[0].kernel_bytes_received + 100); // detected
     CHECK(fin[0].app_bytes_received == snap[0].app_bytes_received);               // never read
     CHECK(*fin[1].kernel_bytes_received == *snap[1].kernel_bytes_received);       // control
+    CHECK(fin[0].kernel_fin_counted); // both clients closed: the raw count is one above the payload
+    CHECK(fin[1].kernel_fin_counted);
+    CHECK(fin[0].kernel_bytes_received_raw == *fin[0].kernel_bytes_received + 1);
     const auto after = l.snapshot_now(); // finished connections report their end sample
     CHECK_FALSE(after[0].live);
     CHECK(after[0].kernel_bytes_received == fin[0].kernel_bytes_received);
