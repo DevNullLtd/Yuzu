@@ -29,8 +29,7 @@ namespace yuzu::agent::fix_actions {
 /// failed write. registry_support::expected_is_writable() is the matching
 /// pre-check for type and text.
 [[nodiscard]] bool write_registry_value(HKEY key, const std::string& value_name,
-                                        const std::string& value_type,
-                                        const std::string& expected);
+                                        const std::string& value_type, const std::string& expected);
 
 /// Create every missing key on `root\key` and open the leaf for notify, read and
 /// value writes. True = `out` holds a handle the caller closes; false leaves
@@ -45,8 +44,7 @@ struct ServiceControlResult {
 /// Drive `service` from `observed` toward `desired` with StartServiceW or
 /// ControlService. "Already running" (start) and "not active" (stop) count as
 /// success. An absent service cannot be started.
-[[nodiscard]] ServiceControlResult control_service(SC_HANDLE service,
-                                                   ServiceGuard::Desired desired,
+[[nodiscard]] ServiceControlResult control_service(SC_HANDLE service, ServiceGuard::Desired desired,
                                                    ServiceState observed);
 
 } // namespace yuzu::agent::fix_actions

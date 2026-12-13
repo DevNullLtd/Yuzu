@@ -23,15 +23,15 @@ namespace yuzu::agent {
 
 /// One evaluation pass of one enforce rule.
 struct FixSignal {
-    std::string key;             ///< spark_key of the armed spark
+    std::string key; ///< spark_key of the armed spark
     std::string rule_id;
     std::uint64_t generation{0}; ///< the armed rule generation that was evaluated
     EvalReason reason{EvalReason::Convergence};
     ComplianceVerdict verdict{ComplianceVerdict::Unknown};
-    bool would_report{false};    ///< the evaluation emits drift.detected on this pass
-    GuardDrift drift;            ///< identity and detected/expected values of this pass
-    SparkSpec spec;              ///< the watch target: hive and key, or service name
-    RuleAssertion assertion;     ///< the desired state and the retry policy
+    bool would_report{false}; ///< the evaluation emits drift.detected on this pass
+    GuardDrift drift;         ///< identity and detected/expected values of this pass
+    SparkSpec spec;           ///< the watch target: hive and key, or service name
+    RuleAssertion assertion;  ///< the desired state and the retry policy
 };
 
 /// What one fix attempt did.

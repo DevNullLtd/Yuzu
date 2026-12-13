@@ -57,7 +57,8 @@ EvalOutcome pack(const RuleAssertion& a, const char* guard_type, bool compliant,
     d.expected_value = std::move(expected);
     d.detection_latency_us = detection_latency_us;
     d.compliant = compliant;
-    const EmitResult r = decide_emit(compliant, state.emit, a.debounce_ms, now, emit_compliant_edge);
+    const EmitResult r =
+        decide_emit(compliant, state.emit, a.debounce_ms, now, emit_compliant_edge);
     EvalOutcome out{EvalStatus::Silent, std::move(d), {}, recovered};
     out.verdict = verdict;
     if (r.kind == EmitKind::Silent)

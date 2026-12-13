@@ -342,7 +342,8 @@ TEST_CASE("kMaxFileHashBytes: generous relative to the default, bounded well und
     CHECK(kMaxFileHashBytes < 4ull * 1024 * 1024 * 1024); // headroom under the 32-bit size_t boundary
 }
 
-TEST_CASE("eval verdict: a steady compliant pass is Compliant though Silent", "[spark][eval][fix]") {
+TEST_CASE("eval verdict: a steady compliant pass is Compliant though Silent",
+          "[spark][eval][fix]") {
     const auto a = registry_eq("good");
     RuleEvalState s;
     const auto read = read_known(RegistrySnapshot{.present = true, .value = "good"});

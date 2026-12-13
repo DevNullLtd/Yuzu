@@ -289,7 +289,8 @@ void RegistryGuard::run() try {
     // remediation.failed; NO self-elevation.
     auto create_target = [&]() -> bool {
         HKEY h = nullptr;
-        if (!fix_actions::create_registry_key(root, cfg_.key, h)) return false;
+        if (!fix_actions::create_registry_key(root, cfg_.key, h))
+            return false;
         target.reset(h);
         return true;
     };
@@ -344,12 +345,12 @@ void RegistryGuard::run() try {
                     // must not create the key chain first and leave it empty.
                     ok = registry_support::expected_is_writable(cfg_.value_type, cfg_.expected) &&
                          create_target() &&
-                         fix_actions::write_registry_value(
-                             target.get(), cfg_.value_name, cfg_.value_type, cfg_.expected);
+                         fix_actions::write_registry_value(target.get(), cfg_.value_name,
+                                                           cfg_.value_type, cfg_.expected);
                 } else {
                     d.remediation_action = "registry-write";
-                    ok = fix_actions::write_registry_value(
-                             target.get(), cfg_.value_name, cfg_.value_type, cfg_.expected);
+                    ok = fix_actions::write_registry_value(target.get(), cfg_.value_name,
+                                                           cfg_.value_type, cfg_.expected);
                 }
                 d.remediation_latency_us = static_cast<std::uint64_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(

@@ -31,14 +31,16 @@ bool write_registry_value(HKEY key, const std::string& value_name, const std::st
     const wchar_t* name = value_name.empty() ? nullptr : wname.c_str();
     if (value_type == "REG_DWORD") {
         const auto parsed = registry_support::parse_registry_dword(expected);
-        if (!parsed) return false;
+        if (!parsed)
+            return false;
         const DWORD v = *parsed;
         return RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&v),
                               sizeof(v)) == ERROR_SUCCESS;
     }
     if (value_type == "REG_QWORD") {
         const auto parsed = registry_support::parse_registry_qword(expected);
-        if (!parsed) return false;
+        if (!parsed)
+            return false;
         const unsigned long long v = *parsed;
         return RegSetValueExW(key, name, 0, REG_QWORD, reinterpret_cast<const BYTE*>(&v),
                               sizeof(v)) == ERROR_SUCCESS;

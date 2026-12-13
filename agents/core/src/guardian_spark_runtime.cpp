@@ -4582,7 +4582,7 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
             return; // key withdrawn or re-armed under a new PerKey during the read
         try {
             fix_observer = fix_observer_; // copy; call after releasing registry_mu_
-        } catch (...) { // no signals this pass; the events below are unaffected
+        } catch (...) {                   // no signals this pass; the events below are unaffected
         }
 
         for (const std::shared_ptr<RuleGeneration>& rg : planned) {
@@ -4640,8 +4640,7 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
                     sig.spec = spec;
                     sig.assertion = rg->assertion;
                     fix_signals.push_back(std::move(sig));
-                } catch (...) {
-                }
+                } catch (...) {}
             }
 
             // M1 item (a): a committed repeat Unknown (edge already fired earlier in this

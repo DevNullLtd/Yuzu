@@ -1038,11 +1038,13 @@ TEST_CASE("#4415 PR-A content identity: a change to any single RuleAssertion fie
         CHECK(field_change_rebuilds(fspec, fbase, m, true, true));
     }
     {
-        auto m = fbase; m.enforce = !fbase.enforce;
+        auto m = fbase;
+        m.enforce = !fbase.enforce;
         CHECK(field_change_rebuilds(fspec, fbase, m, true, true));
     }
     {
-        auto m = fbase; m.value_type = "REG_DWORD";
+        auto m = fbase;
+        m.value_type = "REG_DWORD";
         CHECK(field_change_rebuilds(fspec, fbase, m, true, true));
     }
     const auto resilience_field_rebuilds = [&](auto mutate) {

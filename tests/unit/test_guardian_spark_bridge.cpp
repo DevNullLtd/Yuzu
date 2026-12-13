@@ -353,9 +353,9 @@ TEST_CASE("rule_assertion_from_rule: an unrecognized assertion type per spark ty
 
 TEST_CASE("rule_assertion_from_rule: carries mode, value type and retry policy",
           "[spark][bridge][fix]") {
-    Rule r = make_rule("r1", "registry-change", "registry-value-equals",
-                       {{"hive", "HKLM"}, {"value_name", "v"}, {"value_type", "REG_DWORD"},
-                        {"expected", "1"}});
+    Rule r = make_rule(
+        "r1", "registry-change", "registry-value-equals",
+        {{"hive", "HKLM"}, {"value_name", "v"}, {"value_type", "REG_DWORD"}, {"expected", "1"}});
     r.set_enforcement_mode("enforce");
     set_remediation_param(r, "mode", "bounded");
     set_remediation_param(r, "max_attempts", "3");

@@ -82,8 +82,12 @@ struct Rig {
 SparkSpec reg_spec(const std::string& key = "Software\\Yuzu") {
     return SparkSpec{SparkType::Registry, RegistrySparkParams{"HKLM", key}};
 }
-SparkSpec svc_spec() { return SparkSpec{SparkType::Service, ServiceSparkParams{"spooler"}}; }
-SparkSpec file_spec() { return SparkSpec{SparkType::File, FileSparkParams{"/a"}}; }
+SparkSpec svc_spec() {
+    return SparkSpec{SparkType::Service, ServiceSparkParams{"spooler"}};
+}
+SparkSpec file_spec() {
+    return SparkSpec{SparkType::File, FileSparkParams{"/a"}};
+}
 
 RuleAssertion reg_rule(const std::string& id, bool enforce = true) {
     RuleAssertion a;
@@ -176,8 +180,9 @@ TEST_CASE("fix signal: a drift the outbox rejects still signals", "[spark][runti
     Collector c;
     c.install(*rig.rt);
     for (const char* k : {"a", "b", "c"}) {
-        REQUIRE(rig.rt->attach_rule(std::string("r-") + k, reg_spec(k),
-                                    reg_rule(std::string("r-") + k), true)
+        REQUIRE(rig.rt
+                    ->attach_rule(std::string("r-") + k, reg_spec(k),
+                                  reg_rule(std::string("r-") + k), true)
                     .has_value());
         rig.rt->evaluate_key(spark_key(reg_spec(k)), EvalReason::Initial);
     }
