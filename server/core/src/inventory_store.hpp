@@ -33,7 +33,7 @@
 ///    ingest thread. The next changed/full report re-sends the same blob
 ///    (bounded by the weekly full floor), so a write dropped by such a failure
 ///    self-heals (mirrors `SoftwareInventoryStore`'s ingest posture). A REFUSED
-///    write (an over-bound or blank key; see `upsert`)
+///    write (an over-bound or blank key, or a new source past `kMaxSourcesPerAgent`; see `upsert`)
 ///    is not of that kind: it is refused again while the entry is unchanged.
 ///  - **Reads (`list_tables`, `get`, `query`, `get_agent_inventory`,
 ///    `count`)**: AUTHORITATIVE. A store/pool/query failure is reported as a
@@ -88,10 +88,16 @@ inline constexpr std::size_t kMaxPluginBytes = 128;
 /// rows matched by that read are more than `kBulkReadMaxRowsPerAgent`, or more than
 /// `kBulkReadMaxBytesPerAgent` bytes (a row counting as the read byte budget counts it: the data,
 /// both ids and 8), is left out of the read WHOLE and named in `InventoryPageInfo`. They limit the
-/// READ only: ingest stores any number of sources and bytes per agent, and several devices each
-/// under a bound can together still reach the row or byte cap of one read.
+/// READ only (ingest has its own bound on sources, `kMaxSourcesPerAgent`, and none on bytes per
+/// agent), and several devices each under a bound can together still reach the row or byte cap of
+/// one read.
 inline constexpr std::int64_t kBulkReadMaxBytesPerAgent = 1024 * 1024;
 inline constexpr std::int64_t kBulkReadMaxRowsPerAgent = 32;
+/// The most distinct generic source names one agent can hold (owner ruling 2026-12-13), enforced
+/// at ingest: a name the agent does not already hold is refused once it holds this many; a name it
+/// holds is always written. Decided in the write statement itself, with no lock, so concurrent
+/// writers for one agent can pass it by the number in flight.
+inline constexpr std::int64_t kMaxSourcesPerAgent = 1000;
 /// The most excluded ids one read names; `InventoryPageInfo::excluded_agent_count` is exact.
 inline constexpr std::int64_t kMaxExcludedAgentsListed = 100;
 
@@ -227,8 +233,11 @@ public:
     /// persisted as an un-erasable orphan the decommission cascade's empty-id guard could never
     /// reach (GDPR). An `agent_id` over `auth::kMaxAgentIdLength` or a `plugin` over
     /// `kMaxPluginBytes` is likewise rejected (logged sampled, counted `invalid_key`, no write):
-    /// the key must fit a page cursor token. A `collected_at` of zero or below (not supplied, or
-    /// nonsense) is replaced by the server receipt time, and a future one is clamped to it. If data
+    /// the key must fit a page cursor token. A `plugin` the agent does not already hold, when it
+    /// holds `kMaxSourcesPerAgent` generic rows or more, is rejected too (logged sampled, counted
+    /// `source_limit`, no write); a held one is always written. A `collected_at` of zero or below
+    /// (not supplied, or nonsense) is replaced by the server receipt time, and a future one is
+    /// clamped to it. If data
     /// already exists for (agent_id,
     /// plugin), it is replaced ONLY when `collected_at` is not older than the
     /// stored row's — a reordered/duplicate older report can never clobber

@@ -47,6 +47,7 @@ constexpr const char* kReasonStoreNotOpen = "store_not_open";
 constexpr const char* kReasonPoolTimeout = "pool_acquire_timeout";
 constexpr const char* kReasonQueryError = "query_error";
 constexpr const char* kReasonInvalidKey = "invalid_key";
+constexpr const char* kReasonSourceLimit = "source_limit";
 constexpr const char* kReasonStale = "stale"; // conflict-predicate suppression (H2)
 constexpr const char* kDegradeSource = "generic";
 // Sample the per-site degrade WARN (leading edge of an episode, then every Nth)
@@ -278,6 +279,9 @@ void InventoryStore::upsert(const std::string& agent_id, const std::string& plug
         note_ingest_dropped(metrics_, kReasonPoolTimeout);
         return;
     }
+    // ONE statement decides the source cap and writes the row, with no lock or transaction. A key
+    // the agent holds is always written; a new one only while the agent holds fewer generic rows
+    // than the cap (concurrent writers can pass it by the number in flight).
     // Stale-overwrite guard (IS6/UP-8): a reordered/duplicate OLDER report
     // must never clobber a newer row — the WHERE clause on the conflict
     // action only fires the UPDATE when the incoming row is at least as
@@ -285,26 +289,45 @@ void InventoryStore::upsert(const std::string& agent_id, const std::string& plug
     // pre-existing same-instant re-report behaviour).
     pg::PgResult res = pg::exec_params(
         lease.get(),
+        "WITH gate AS (SELECT EXISTS (SELECT 1 FROM inventory_store.inventory_data "
+        "WHERE agent_id = $1::text AND plugin = $2::text) "
+        "OR (SELECT COUNT(*) FROM inventory_store.inventory_data "
+        "WHERE agent_id = $1::text AND plugin <> ALL($6::text[])) < $5::bigint AS admit), "
+        "written AS ("
         "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, collected_at) "
-        "VALUES ($1, $2, $3, $4::bigint) "
+        "SELECT $1::text, $2::text, $3::text, $4::bigint FROM gate WHERE admit "
         "ON CONFLICT (agent_id, plugin) DO UPDATE SET "
         "data_json = EXCLUDED.data_json, collected_at = EXCLUDED.collected_at "
-        "WHERE EXCLUDED.collected_at >= inventory_store.inventory_data.collected_at",
-        std::vector<std::string>{agent_id, plugin, data_json, std::to_string(collected_at)});
-    if (res.status() != PGRES_COMMAND_OK) {
+        "WHERE EXCLUDED.collected_at >= inventory_store.inventory_data.collected_at "
+        "RETURNING 1) "
+        "SELECT admit, (SELECT COUNT(*) FROM written) FROM gate",
+        std::vector<std::string>{agent_id, plugin, data_json, std::to_string(collected_at),
+                                 std::to_string(kMaxSourcesPerAgent), typed_sources_param()});
+    if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) != 1) {
         spdlog::warn("InventoryStore: upsert failed for agent={} plugin={}: {}", token(agent_id),
                      token(plugin), PQerrorMessage(lease.get()));
         note_ingest_dropped(metrics_, kReasonQueryError);
         return;
     }
+    if (PQgetvalue(res.get(), 0, 0)[0] != 't') {
+        spdlog::debug("InventoryStore: upsert refused (source limit) agent={} plugin={}",
+                      token(agent_id), token(plugin));
+        static DegradeSampler sampler;
+        if (const auto d = sample_log(sampler); d.should_log)
+            spdlog::warn("InventoryStore: upsert rejected: the agent already holds {} or more "
+                         "sources agent={} plugin={} (occurrence {})",
+                         kMaxSourcesPerAgent, token(agent_id), token(plugin), d.occurrence);
+        note_ingest_dropped(metrics_, kReasonSourceLimit);
+        return;
+    }
     // Governance H2, observability half: a conflict-predicate suppression
-    // (stored row is newer) updates ZERO rows but still returns
-    // PGRES_COMMAND_OK — without this check a suppressed write is invisible
+    // (stored row is newer) writes ZERO rows while the statement still succeeds
+    // — without this check a suppressed write is invisible
     // (no log, no metric), which is exactly how the pre-clamp freeze hid.
     // With the clamp above this now only fires for genuinely-reordered older
     // reports (and any row pinned ahead by a PRE-clamp deployment — those
     // drain as their stored collected_at ages past now).
-    if (affected_rows(res) == 0) {
+    if (result_i64(res, 0, 1) == 0) {
         note_ingest_dropped(metrics_, kReasonStale);
         spdlog::debug("InventoryStore: upsert suppressed stale report for agent={} plugin={} "
                       "(incoming collected_at={} older than stored)",

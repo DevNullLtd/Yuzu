@@ -3605,6 +3605,19 @@ tests:
           - labels: 'ALERTS{alertname="YuzuInventoryReportEntriesRefused", alertstate="firing", severity="warning", reason="invalid_key"}'
             value: 1
 
+  # CASE - ONE source_limit refusal fires too. RED if the reason drops from the matcher.
+  - interval: 1m
+    name: generic inventory refusal - a single source limit refusal fires
+    input_series:
+      - series: 'yuzu_inventory_ingest_dropped_total{job="yuzu",instance="s1",reason="source_limit"}'
+        values: "0x10 1x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuInventoryReportEntriesRefused", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuInventoryReportEntriesRefused", alertstate="firing", severity="warning", reason="source_limit"}'
+            value: 1
+
   # CASE - a flat refusal series, and other reasons that do move, stay quiet. RED if the matcher
   # widens to every reason.
   - interval: 1m
@@ -3622,14 +3635,16 @@ tests:
         exp_samples: []
 
   # ── YuzuGenericInventoryPersistenceDropped ───────────────────────────────
-  # CASE - sustained invalid_key and stale increments leave it quiet; sustained query_error fires
-  # it. RED if either excluded reason drops out of the rate matcher.
+  # CASE - sustained invalid_key, source_limit and stale increments leave it quiet; sustained
+  # query_error fires it. RED if any excluded reason drops out of the rate matcher.
   - interval: 1m
     name: generic inventory persistence - refusals and stale stay quiet, query_error fires
     input_series:
       - series: 'yuzu_inventory_ingest_dropped_total{job="yuzu",instance="s1",reason="invalid_key"}'
         values: "0+1x60"
       - series: 'yuzu_inventory_ingest_dropped_total{job="yuzu",instance="s1",reason="stale"}'
+        values: "0+1x60"
+      - series: 'yuzu_inventory_ingest_dropped_total{job="yuzu",instance="s1",reason="source_limit"}'
         values: "0+1x60"
       - series: 'yuzu_inventory_ingest_dropped_total{job="yuzu",instance="s1",reason="query_error"}'
         values: "0+1x60"

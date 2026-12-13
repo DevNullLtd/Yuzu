@@ -1569,6 +1569,73 @@ TEST_CASE("InventoryStore upsert: a key over the cursor bound is refused and cou
     CHECK(keys_of(*rows) == std::vector<std::string>{agent_max + "/" + plugin_max, "agent/ok"});
 }
 
+TEST_CASE("InventoryStore upsert: a new source past the per-agent limit is refused and counted, a "
+          "held one is still written",
+          "[pg][inventory]") {
+    INVENTORY_SHARED(store, pool);
+    static_assert(yuzu::server::kMaxSourcesPerAgent == 1000);
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+    const auto dropped = [&](const char* reason) {
+        return metrics.counter("yuzu_inventory_ingest_dropped_total", {{"reason", reason}}).value();
+    };
+    const auto held = [&](const std::string& agent, const std::string& plugin) {
+        auto row = store.get(agent, plugin, std::nullopt);
+        REQUIRE(row.has_value());
+        return row->has_value() ? (*row)->data_json : std::string{"<none>"};
+    };
+    // 999 generic sources, and one row of a typed source, which the limit does not count.
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto res = pg::exec_params(
+            lease.get(),
+            "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, "
+            "collected_at) SELECT 'full', 'src-' || g, '{}', 100 FROM generate_series(1, 999) AS g "
+            "UNION ALL SELECT 'full', 'app_usage', '{}', 100",
+            std::vector<std::string>{});
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    }
+
+    store.upsert("full", "thousandth", R"({"n":1})", 200);
+    CHECK(held("full", "thousandth") == R"({"n":1})");
+    CHECK(dropped("source_limit") == 0.0);
+
+    store.upsert("full", "one-more", R"({"n":1})", 200);
+    CHECK(held("full", "one-more") == "<none>");
+    CHECK(dropped("source_limit") == 1.0);
+    CHECK(dropped("stale") == 0.0);
+
+    // At the limit a held name is updated, and still obeys the older-report rule.
+    store.upsert("full", "src-1", R"({"n":2})", 300);
+    CHECK(held("full", "src-1") == R"({"n":2})");
+    store.upsert("full", "src-1", R"({"n":3})", 250);
+    CHECK(held("full", "src-1") == R"({"n":2})");
+    CHECK(dropped("stale") == 1.0);
+    CHECK(dropped("source_limit") == 1.0);
+
+    // The limit is per agent.
+    store.upsert("other", "one-more", R"({"n":1})", 200);
+    CHECK(held("other", "one-more") == R"({"n":1})");
+    CHECK(dropped("source_limit") == 1.0);
+    CHECK(dropped("query_error") == 0.0);
+}
+
+TEST_CASE("InventoryStore upsert: a failed write is counted query_error, never stale",
+          "[pg][inventory]") {
+    INVENTORY_SHARED(store, pool);
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+    const auto dropped = [&](const char* reason) {
+        return metrics.counter("yuzu_inventory_ingest_dropped_total", {{"reason", reason}}).value();
+    };
+    // Invalid UTF-8 is refused by Postgres when the statement runs.
+    store.upsert("agent", "src", std::string{"{\"n\":\"\xff\xfe\"}"}, 100);
+    CHECK(dropped("query_error") == 1.0);
+    CHECK(dropped("stale") == 0.0);
+    CHECK(dropped("source_limit") == 0.0);
+}
+
 TEST_CASE("InventoryStore upsert: a negative collected_at takes the server receipt time",
           "[pg][inventory]") {
     INVENTORY_SHARED(store, pool);
