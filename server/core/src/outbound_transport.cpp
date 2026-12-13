@@ -286,12 +286,18 @@ void call_hook(const TransportConfig& cfg, AttemptState& st, TransportHook h) {
 }
 
 /// J.3 sample at the final's arrival (A-NS2: the first sample wins).
+///
+/// A-NS2 rev 1: "all acknowledged" is only a reading of a connected socket. The guard reports 0
+/// for a socket in TCP_CLOSE (a peer reset before the sample) and for one in SYN_SENT, and for
+/// no socket at all, whatever bytes were queued; none of those three is an acknowledgement, so
+/// none counts as settled-zero. `ack_sampled` stays true: classify then takes its
+/// body-not-acknowledged branch (FinalMidBody), the fail-closed outcome.
 void sample_ack(AttemptState& st, const CloseGuard& guard) noexcept {
     if (st.ack_sampled)
         return;
     const UnackedReading u = read_unacked_payload(guard.fd());
     st.ack_sampled = true;
-    st.unacked_zero = u.settled && u.value == 0;
+    st.unacked_zero = u.settled && u.value == 0 && !u.no_socket && !never_connected(u.state);
 }
 
 [[nodiscard]] std::optional<std::uint64_t> content_length(const httplib::Response& r) {
