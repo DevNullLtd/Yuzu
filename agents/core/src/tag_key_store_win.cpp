@@ -15,8 +15,11 @@
 //                 DACL below is the access control.
 //  - write_temp   creates a randomly named file beside the key with CREATE_NEW and the protected DACL of
 //                 win_owner_only_db_dacl.hpp (SYSTEM, Administrators, the agent's account) from its first
-//                 moment, applies the same DACL by handle, writes and flushes. It enables no privilege and
-//                 asks for no backup semantics.
+//                 moment, applies the same DACL by handle, writes and flushes. Nothing in this file enables
+//                 a privilege, adjusts a token or passes the backup-semantics flag: the key file is opened
+//                 without backup intent. The one open that carries that flag is the shared opener's open of
+//                 the drive-root directory (win_no_reparse_open.hpp), which every directory open needs and
+//                 which grants nothing the account lacks.
 //  - publish      MoveFileExW; without MOVEFILE_REPLACE_EXISTING it refuses to replace an existing file.
 //  - check_volume the volume must report FILE_PERSISTENT_ACLS: on one that does not, the DACL is not kept
 //                 and no key is created.

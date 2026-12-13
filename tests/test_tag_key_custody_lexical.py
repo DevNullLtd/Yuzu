@@ -13,7 +13,9 @@ not caught. Checks:
      arguments at all, so no value can reach a log line), and no other output channel (printf family,
      std::cout/cerr/clog, syslog, os_log, NSLog, OutputDebugString) appears in them;
   3. privileges: no backup semantics flag, privilege adjustment, token open or privilege name in any of the
-     key's files, so the documented "enables no privilege" holds;
+     key's files, so the documented "enables no privilege" holds. The gate reads the key's own files only: the
+     shared opener (agents/shared/win_no_reparse_open.hpp) is not one of them, and it passes the backup
+     semantics flag on its drive-root directory open, which every directory open needs;
   4. consumers: no file under agents/, server/, common/ or sdk/ outside the key's own files names the key
      store (tag_key_store, tag_key_format, TagKey and its companion types). CONSUMERS is empty; a later change
      that reads the key adds its file here on purpose, in the same change as its own review;
