@@ -1060,6 +1060,30 @@ TEST_CASE("tag key store (Windows): a key file whose DACL is not the protected o
     CHECK(read_all(file) == stored);
 }
 
+TEST_CASE("tag key store (Windows): a key file owned by another account is refused untouched",
+          "[tag_key][store][windows]") {
+    namespace acl = yuzu::test::win_acl;
+    const yuzu::test::TempDir dir("yuzu_test_tagkey_");
+    std::filesystem::create_directories(dir.path);
+    REQUIRE(ag::TagKey::open_or_create(dir.path).key.has_value());
+    const auto file = key_file_in(dir.path);
+    const std::string stored = read_all(file);
+    const acl::DaclFacts before = acl::dacl_facts(file);
+    // The DACL stays the protected owner-only one, so the owner is the only defect.
+    if (!acl::set_foreign_owner(file, acl::kUsers))
+        SKIP("SeRestorePrivilege unavailable");
+
+    const auto refused = ag::TagKey::open_or_create(dir.path);
+    CHECK(refused.status == ag::TagKeyStatus::unavailable);
+    CHECK(refused.reason == TagKeyReason::foreign_owner);
+    CHECK_FALSE(refused.key.has_value());
+    CHECK(read_all(file) == stored);
+    const acl::DaclFacts after = acl::dacl_facts(file);
+    CHECK(after.dacl_protected == before.dacl_protected);
+    CHECK(after.allowed == before.allowed);
+    CHECK(entries_in(dir.path) == 1);
+}
+
 TEST_CASE("tag key store (Windows): a directory at the key name is not_regular and is left in place",
           "[tag_key][store][windows]") {
     const yuzu::test::TempDir dir("yuzu_test_tagkey_");
