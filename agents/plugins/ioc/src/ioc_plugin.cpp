@@ -82,6 +82,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <fs_walk_posix.hpp> // PosixFs::open_checked_detail: the one POSIX open confinement
 #include <yuzu/agent/scoped_fd.hpp> // yuzu::agent::ScopedFd: the shared fd owner
 #else
 #include <win_no_reparse_open.hpp> // handle-relative OBJ_DONT_REPARSE open
@@ -488,6 +489,22 @@ std::string refusal_cause(yuzu::shared::local_path::Refusal r) {
     return "unreadable";
 }
 
+#ifndef _WIN32
+/// The `cause` of a path PosixFs::open_checked_detail refused: the descriptor or spelling refusal when there is
+/// one, a link swapped in below the judged path or a path that is not an absolute, dot-free spelling as
+/// `unresolvable`, a leaf that is not a regular file as `not_regular`, and anything else as `unreadable`.
+std::string open_cause(const yuzu::shared::fs_walk::OpenFailure& f) {
+    using yuzu::shared::fs_read::ReadStatus;
+    if (f.refusal != yuzu::shared::local_path::Refusal::none)
+        return refusal_cause(f.refusal);
+    if (f.status == ReadStatus::link || f.status == ReadStatus::invalid)
+        return "unresolvable";
+    if (f.status == ReadStatus::not_regular)
+        return "not_regular";
+    return "unreadable";
+}
+#endif
+
 std::string hash_cause(yuzu::shared::HashStatus st) {
     using S = yuzu::shared::HashStatus;
     switch (st) {
@@ -607,40 +624,33 @@ Examined examine_path_impl(const yuzu::shared::local_path::LocalPathGuard& guard
         return ex;
     }
     const std::string resolved = j.resolved.empty() ? path : j.resolved;
-    if (lp::posix_pseudo_fs_path(resolved)) {
-        ex.cause = "pseudo_filesystem";
-        return ex;
-    }
     // Existence and size through a descriptor opened with no symlink followed and no read needed.
-    auto st = lp::posix_open_checked(resolved, lp::kPathFlag);
-    if (st.absent) {
-        ex.absent = true;
-        return ex;
-    }
-    if (!st.opened()) {
-        ex.cause = st.refusal != lp::Refusal::none ? refusal_cause(st.refusal) : "unreadable";
-        return ex;
-    }
-    struct stat sb{};
-    if (::fstat(st.file.fd(), &sb) != 0) {
-        ex.cause = "unreadable";
+    const yuzu::shared::fs_walk::PosixFs fs;
+    using yuzu::shared::fs_read::ReadStatus;
+    const auto st = fs.open_checked_detail(resolved, {.path_only = true, .refuse_pseudo_paths = true});
+    if (!st) {
+        if (st.error().status == ReadStatus::not_found) {
+            ex.absent = true;
+            return ex;
+        }
+        ex.cause = open_cause(st.error());
         return ex;
     }
     ex.exists = true;
-    ex.size = static_cast<std::uint64_t>(sb.st_size);
+    ex.size = st->size;
     if (!want_hash)
         return ex;
-    auto rd = lp::posix_open_checked(resolved, O_RDONLY | O_NONBLOCK | O_NOCTTY, /*require_regular=*/true);
-    if (rd.absent) { // vanished between the two opens: a definitive answer
-        ex.exists = false;
-        ex.absent = true;
+    const auto rd = fs.open_checked_detail(resolved);
+    if (!rd) { // vanished between the two opens is a definitive answer
+        if (rd.error().status == ReadStatus::not_found) {
+            ex.exists = false;
+            ex.absent = true;
+            return ex;
+        }
+        ex.cause = open_cause(rd.error());
         return ex;
     }
-    if (!rd.opened()) {
-        ex.cause = rd.not_regular ? "not_regular" : rd.refusal != lp::Refusal::none ? refusal_cause(rd.refusal) : "unreadable";
-        return ex;
-    }
-    auto r = yuzu::shared::hash_fd_regular(rd.file.fd(), kMaxHashFileBytes, deadline);
+    auto r = yuzu::shared::hash_fd_regular(rd->file.fd(), kMaxHashFileBytes, deadline);
     if (r.status == yuzu::shared::HashStatus::ok) {
         ex.hashed = true;
         ex.hex = std::move(r.hex);
