@@ -2372,7 +2372,9 @@ private:
     // net state (a change made and reverted inside that window is missed).
     //
     // Admission: a due verification is launched only into a free lane slot, the
-    // least-recently-verified (verified_at) first. A watch that stays due and
+    // least-recently-attempted (last_verify_at) first (#8187 item 13: not verified_at, which
+    // moves only at a decided Same or a commit, so a watch whose checks keep ending undecided
+    // would keep the oldest stamp and be re-picked first). A watch that stays due and
     // unlaunched for kVerifyStarvedIntervals is counted (verify_starved) and
     // warned once per episode (the flag clears at a decided Same or a commit; the warn is
     // per watch, the count a debug counter, also surfaced on SparkMechanismStats::file_verify as
@@ -2381,7 +2383,9 @@ private:
     // LRU turns starvation into lag, it does not remove it. A verify that stays in flight is
     // flagged once per episode, after fsn::kSentinelDebtStarvedFloors floors (the parent
     // watch's floor, whether or not the periodic check is on; sentinel_verify_hung_warned),
-    // but it is not ended: it keeps its lane slot until its worker returns.
+    // but it is not ended: it keeps its lane slot until its worker returns. The attempt
+    // ordering does not change that: four verifications that never return still hold all
+    // four slots.
 
     /// A watch is verifiable only while it holds a live read on a directory whose
     /// identity is known. Under mu_.
@@ -4417,10 +4421,10 @@ private:
         }
         sweep_passes_.fetch_add(1, std::memory_order_relaxed);
         // Fair admission of verifications: only as many launches as the lane has free slots,
-        // chosen least-recently-verified first; nothing in this pass erases dirs_ entries,
+        // chosen least-recently-attempted first; nothing in this pass erases dirs_ entries,
         // so the pointers stay valid under mu_. Offered below, staged after the loop.
         // Two classes share the lane (#7877 F2): watches with sentinel debt due, earliest due
-        // first, and periodic candidates, least recently verified first. Each keeps its `room`
+        // first, and periodic candidates, least recently attempted first. Each keeps its `room`
         // best; fsn::pick_quota then splits the room so neither class starves the other.
         std::array<DirWatch*, kVerifyLaneCap> picks{};  // periodic
         std::array<DirWatch*, kVerifyLaneCap> spicks{}; // sentinel debt
@@ -4631,12 +4635,19 @@ private:
                         } catch (...) {
                         }
                     }
-                    // Keep the `room` least-recently-verified due watches, ordered ascending.
+                    // Keep the `room` least-recently-ATTEMPTED due watches, ordered ascending
+                    // (#8187 item 13: keyed on last_verify_at, the retry clock, not on
+                    // verified_at, so a watch whose checks keep ending undecided goes to the
+                    // back instead of being re-picked ahead of every healthy watch).
+                    const auto pbefore = [](const DirWatch* a, const DirWatch* b) {
+                        return fsn::pick_before({false, {}, a->last_verify_at},
+                                                {false, {}, b->last_verify_at});
+                    };
                     if (npick < room)
                         picks[npick++] = &w;
-                    else if (npick != 0 && w.verified_at < picks[npick - 1]->verified_at)
+                    else if (npick != 0 && pbefore(&w, picks[npick - 1]))
                         picks[npick - 1] = &w;
-                    for (auto i = npick; i-- > 1 && picks[i]->verified_at < picks[i - 1]->verified_at;)
+                    for (auto i = npick; i-- > 1 && pbefore(picks[i], picks[i - 1]);)
                         std::swap(picks[i], picks[i - 1]);
                 }
                 break;

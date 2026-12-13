@@ -21729,14 +21729,118 @@ TEST_CASE("File spark (real mechanism): a saturated verification lane serves wat
     engine.stop();
 }
 
+namespace {
+/// #8187 item 13. Directories whose leaf contains `healthy` verify at once; every other one
+/// fails slowly: the hook holds it for `slow` (or until release_all) and returns a network
+/// error, which reads as undecidable. By value in the hook, never by reference (VerifyHookState).
+struct SlowFailHookState {
+    std::wstring healthy; ///< lower-case leaf fragment of the one healthy directory
+    std::chrono::milliseconds slow{0};
+    std::atomic<bool> release_all{false};
+    std::atomic<int> inside{0};
+    std::atomic<int> arrived{0};
+    std::atomic<int> healthy_first_arrival{-1}; ///< 0-based arrival index, -1 = not yet
+};
+
+std::function<unsigned long(std::wstring_view)> slow_fail_hook(std::shared_ptr<SlowFailHookState> st) {
+    return [st = std::move(st)](std::wstring_view dir) -> unsigned long {
+        st->inside.fetch_add(1, std::memory_order_acq_rel);
+        const int idx = st->arrived.fetch_add(1, std::memory_order_acq_rel);
+        std::wstring d(dir);
+        for (auto& ch : d)
+            ch = static_cast<wchar_t>(::towlower(ch));
+        unsigned long rc = 0;
+        if (d.find(st->healthy) != std::wstring::npos) {
+            int none = -1;
+            st->healthy_first_arrival.compare_exchange_strong(none, idx, std::memory_order_acq_rel);
+        } else {
+            const auto until = std::chrono::steady_clock::now() + st->slow;
+            while (!st->release_all.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < until)
+                std::this_thread::sleep_for(1ms);
+            rc = ERROR_NETWORK_UNREACHABLE; // undecidable, never lost
+        }
+        st->inside.fetch_sub(1, std::memory_order_acq_rel);
+        return rc;
+    };
+}
+
+struct SlowFailParkGuard {
+    std::shared_ptr<SlowFailHookState> st;
+    ~SlowFailParkGuard() {
+        st->release_all.store(true, std::memory_order_release);
+        const auto until = std::chrono::steady_clock::now() + 5s;
+        while (st->inside.load(std::memory_order_acquire) != 0 &&
+               std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(1ms);
+    }
+};
+} // namespace
+
+TEST_CASE("File spark (real mechanism): watches whose checks keep failing slowly do not hold the "
+          "verification lane ahead of a healthy watch (#8187 item 13)",
+          "[spark][mechanism][windows][8187]") {
+    // Eight failing watches (twice the lane) armed first, the healthy one last, so on arm time
+    // alone the healthy watch is the youngest. Each failing check takes 300 ms, three times the
+    // 100 ms interval, so whenever a slot frees some failing watch is due again. Keyed on the
+    // last DECIDED check (verified_at), the failing watches keep their arm-time stamps and win
+    // every pick until each has failed kVerifyUnverifiableFaultStreak (3) times and faulted:
+    // about 8 x 3 = 24 failing arrivals before the healthy one. Keyed on the last ATTEMPT, a
+    // watch that just failed goes behind the healthy one: it is admitted in the third round
+    // (arrival 8 to 11) at the latest.
+    constexpr std::size_t kFailing = 8;
+    constexpr std::size_t kLane = 4; // kVerifyLaneCap
+    constexpr int kHealthyBy = static_cast<int>(3 * kLane); // arrival index bound, 0-based, exclusive
+    std::vector<std::unique_ptr<DeafWatchTree>> trees; // outlive the engine
+    for (std::size_t i = 0; i < kFailing; ++i)
+        trees.push_back(std::make_unique<DeafWatchTree>(("slowfail" + std::to_string(i)).c_str()));
+    trees.push_back(std::make_unique<DeafWatchTree>("healthy8187"));
+    auto st = std::make_shared<SlowFailHookState>();
+    st->healthy = L"healthy8187";
+    st->slow = 300ms;
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism();
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    auto make_ctl = [&](std::chrono::milliseconds interval, bool hook) {
+        auto ctl = identity_controls(interval);
+        ctl.parent_sentinel_off = true; // the periodic order only, as in the lane case above
+        if (hook)
+            ctl.verify_hook = slow_fail_hook(st);
+        return ctl;
+    };
+    REQUIRE(set_file_test_controls_for_test(*raw, make_ctl(3'600'000ms, false)));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    SlowFailParkGuard park_guard{st}; // after the state; runs before the engine unwinds
+    engine.start();
+    for (auto& t : trees) {
+        auto sub = engine.arm(*c, file_spec(t->file.string()));
+        REQUIRE(sub.has_value());
+        REQUIRE(eventually(
+            [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
+    }
+    std::this_thread::sleep_for(150ms); // every watch is older than the interval set next
+    REQUIRE(set_file_test_controls_for_test(*raw, make_ctl(100ms, true)));
+
+    REQUIRE(eventually([&] { return st->healthy_first_arrival.load() >= 0; }, 20'000ms));
+    const int first = st->healthy_first_arrival.load();
+    INFO("healthy watch first admitted at arrival " << first << " (0-based)");
+    CHECK(first >= static_cast<int>(kLane)); // it was the youngest: never in the first round
+    CHECK(first < kHealthyBy);
+    st->release_all.store(true, std::memory_order_release);
+    engine.stop();
+}
+
 // What the round-4 File cases above (network error, damping A and B, saturated lane) do NOT pin.
 // None is a defect; each is a stated residual, and a later change that depends on one of them
 // must add its own case.
 //  - Flaps whose verdict is Unverifiable rather than Lost (damping is verdict-agnostic, but only
 //    the Lost route is driven here).
 //  - The kMaxLostFlaps ceiling and the 300 s retry cap: reaching them takes minutes of real time.
-//  - verified_at versus last_verify_at ordering: the lane case arms watches serially, so the
-//    two stamps are equal there and cannot tell the admission key apart from the retry clock.
+//  - verified_at versus last_verify_at ordering is pinned by the #8187 item 13 case (failing
+//    watches go behind a healthy one); the lane case alone could not tell them apart.
 //  - verify_wait_since being reset at launch, and verify_starved being cleared at a decided Same
 //    (the lane case counts one warn per watch and never revisits the same watch afterwards).
 //  - The more-due-than-slots zero-timeout branch of wait_timeout_locked beyond the sweep_passes
