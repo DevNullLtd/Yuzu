@@ -350,6 +350,14 @@ The Linux leg of the bridge is built on the seam the 2026-11-28 Update describes
 
 **Not covered.** A real X11 or Wayland desktop (whether the user's manager holds the display variables), the shipped daemon on any host and the shipped helper under a user manager older than systemd 259, a kernel below 6.5, a cgroup v1 or hybrid host, SELinux enforcing, `/proc` with `hidepid` and no `CAP_SYS_PTRACE`, and the helper's memory and wake-ups were not run; `docs/user-session-bridge.md` sections 14 and 15 say what was.
 
+## Update (2026-12-11) -- the user-session bridge: three Windows per-user reads
+
+`network_config.proxy`, `printing.printer_connections` and `network_config.mapped_drives` are on the bridge as Windows calls: each is an action its plugin flags in a Windows-only session-action table, it runs in the helper as the signed-in user, and it asks the WinHTTP, winspool and WNet APIs for what is set for that user. Their rows name the user (`user|`), and on a device where nobody is signed in they answer `status|not_reachable`. They keep the normal read permission of their plugins. A dispatch of the three reads is audited as `command.dispatch`, the plugin-enablement switch of each action stops new calls, and the stored rows are read with `Response:Read`: there is no stored-row tier for them, so no `response.forensics.read` row is written.
+
+**The consumer table.** The 2026-11-28 Update's rule stands: per-user file and registry reads stay in the daemon. These three are Windows API calls, not file or registry reads, so they are the bridge's consumers alongside `interaction`. `vuln_scan`'s per-user installs are a registry read, so they stay a daemon read of the user hives through `agents/shared/win_profiles.hpp`; the helper is not involved.
+
+`docs/user-session-bridge.md` sections 15 and 16 and `docs/user-session-overview.md` name the same three actions.
+
 ## Update (2026-11-28) -- a version or product filter reads a bounded header of a name-matched file from the system context
 
 The `file_search` plugin gains two optional filters, `version` and `product`. With either set, the system-context agent reads the head of each file whose name matched, to learn the version and product the file's own executable header declares, and reports only files that satisfy the filter. This amends the two Updates above, which said no file content is read.

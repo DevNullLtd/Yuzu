@@ -24515,6 +24515,7 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
     struct Seen {
         std::string root;
         std::string cursor;
+        std::string binding;
         yuzu::server::ApprovalProvenance provenance{yuzu::server::ApprovalProvenance::None};
     };
     std::vector<Seen> dispatched;
@@ -24548,6 +24549,7 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
             if (auto it = params.find("cursor"); it != params.end())
                 seen.cursor = it->second;
             seen.provenance = caller.approval_provenance;
+            seen.binding = caller.continuation_binding;
             dispatched.push_back(std::move(seen));
             return {.sent = 1, .command_id = "cmd-search"};
         },
@@ -24608,6 +24610,11 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
     REQUIRE(dispatched.size() == 1);
     CHECK(dispatched[0].provenance == yuzu::server::ApprovalProvenance::Ticket);
     CHECK(dispatched[0].cursor.empty());
+    // The binding is the server's digest of the spent approval and its submitter, on every slice.
+    const auto expected_binding =
+        yuzu::server::approval_continuation::approval_binding(approval_id, "alice");
+    REQUIRE(expected_binding.has_value());
+    CHECK(dispatched[0].binding == *expected_binding);
     int64_t first_use = 0;
     {
         const auto row = appr.get(approval_id);
@@ -24618,8 +24625,9 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
     }
 
     // 3. Two continuation slices ride the spent ticket: stamped as ticketed, the cursor still reaches
-    // the agent, and the ticket is not consumed again.
-    for (const std::string cursor : {"tok-1", "tok-2"}) {
+    // the agent, and the ticket is not consumed again. A start-token-shaped cursor is an ordinary
+    // token to the server, which never reads it.
+    for (const std::string cursor : {"tok-1", "fss1.start-token-shaped.mac"}) {
         const auto slice = call(arguments("/data", cursor, approval_id));
         INFO("slice " << cursor << ": " << slice.dump());
         REQUIRE_FALSE(slice.contains("error"));
@@ -24627,6 +24635,7 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
         CHECK(dispatched.back().provenance == yuzu::server::ApprovalProvenance::Ticket);
         CHECK(dispatched.back().cursor == cursor);
         CHECK(dispatched.back().root == "/data");
+        CHECK(dispatched.back().binding == *expected_binding);
     }
     REQUIRE(dispatched.size() == 3);
     {
@@ -24769,6 +24778,177 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
     CHECK(refused_with(call(walk_arguments("", walk_approval)), yuzu::server::mcp::kPermissionDenied));
     CHECK(refused_with(call(walk_arguments("tok-w2", walk_approval, "dev-2")), yuzu::server::mcp::kPermissionDenied));
     CHECK(dispatched.size() == before_walk + 2); // nothing else was dispatched
+}
+
+// #8891: a covered read whose stored rows are Forensics-tier is refused up front, before any ticket
+// exists, when the caller cannot read those rows (the approval would be spent on results they
+// cannot see). Keyed on the catalogue row, so it covers file_search.search and certificates.walk.
+TEST_CASE("MCP C8 continuation: a covered Forensics-tier read is refused before any ticket for a "
+          "caller without Forensics:Read",
+          "[mcp][pg][integration][execute][security][approval][continuation]") {
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+
+    static const yuzu::server::CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
+    const auto has_permission = [](std::string_view, std::string_view,
+                                   yuzu::server::authz::Operation) { return true; };
+    std::size_t dispatched = 0;
+
+    McpTestServer ts;
+    ts.mock_username = "alice";
+    ts.mock_role = yuzu::server::auth::Role::user;
+    ts.classify_fn_for_test = [](std::string_view p, std::string_view a) {
+        return registry.classify(p, a);
+    };
+    ts.authorize_dispatch_fn_for_test = [&](const yuzu::server::DispatchCaller& c, std::string_view p,
+                                            std::string_view a) {
+        return yuzu::server::detail::classify_and_authorize_dispatch(registry, c, p, a,
+                                                                      has_permission);
+    };
+    ts.caller_fn_for_test = [](const yuzu::server::auth::Session& sess) {
+        return yuzu::server::DispatchCaller{.principal = sess.username,
+                                            .principal_role = "user",
+                                            .exec_visible = std::nullopt,
+                                            .principal_is_admin = false};
+    };
+    ts.approval_manager_for_test = &appr;
+    ts.start_with_dispatch(
+        [&](const std::string&, const std::string&, const std::vector<std::string>&,
+            const std::string&, const std::unordered_map<std::string, std::string>&,
+            const std::string&, const yuzu::server::DispatchCaller&)
+            -> yuzu::server::ConfinedDispatchOutcome {
+            ++dispatched;
+            return {.sent = 1, .command_id = "cmd-forensics-launch"};
+        },
+        "supervised");
+
+    int next_id = 1;
+    const auto call = [&](const std::string& plugin, const std::string& action,
+                          const std::string& approval_id = {}) {
+        nlohmann::json a = {{"plugin", plugin},
+                            {"action", action},
+                            {"agent_ids", nlohmann::json::array({"dev-1"})},
+                            {"params", {{"root", "/data"}}}};
+        if (!approval_id.empty())
+            a["approval_id"] = approval_id;
+        auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":)" +
+                           std::to_string(next_id++) +
+                           R"(,"params":{"name":"execute_instruction","arguments":)" + a.dump() +
+                           "}}");
+        REQUIRE(res);
+        return nlohmann::json::parse(res->body);
+    };
+    const auto refused_with = [](const nlohmann::json& body, int code, const char* reason) {
+        return body.contains("error") && body["error"]["code"] == code &&
+               body["error"]["data"].value("reason", "") == reason;
+    };
+    const std::pair<const char*, const char*> kCovered[] = {{"file_search", "search"},
+                                                            {"certificates", "walk"}};
+
+    SECTION("a caller the Forensics resolver denies mints nothing, for every covered row") {
+        ts.forensics_for_test.viewer();
+        for (const auto& [plugin, action] : kCovered) {
+            const auto body = call(plugin, action);
+            INFO(plugin << "." << action << ": " << body.dump());
+            CHECK(refused_with(body, yuzu::server::mcp::kPermissionDenied, "forensics_read_required"));
+        }
+        CHECK(appr.pending_count() == 0);
+        CHECK(dispatched == 0);
+    }
+    SECTION("an approved, unspent ticket recalled after the grant is gone is refused and not consumed") {
+        ts.forensics_for_test.admin();
+        const auto minted = call("file_search", "search");
+        REQUIRE(minted.contains("error"));
+        const std::string approval_id = minted["error"]["data"]["approval_id"].get<std::string>();
+        REQUIRE(appr.approve(approval_id, "reviewer-bob", "").has_value());
+
+        ts.forensics_for_test.viewer();
+        CHECK(refused_with(call("file_search", "search", approval_id),
+                           yuzu::server::mcp::kPermissionDenied, "forensics_read_required"));
+        const auto row = appr.get(approval_id);
+        REQUIRE(row.has_value());
+        CHECK(row->consumed_at == 0);
+        CHECK(dispatched == 0);
+    }
+    SECTION("an Unknown resolver answer is a retryable internal error and mints nothing") {
+        ts.forensics_for_test.unknown();
+        const auto body = call("file_search", "search");
+        INFO(body.dump());
+        CHECK(refused_with(body, yuzu::server::mcp::kInternalError, "forensics_tier_unresolved"));
+        CHECK(body["error"]["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+        CHECK(appr.pending_count() == 0);
+    }
+    SECTION("a row with no continuation still mints for the same caller, and a reader mints for both") {
+        ts.forensics_for_test.viewer();
+        CHECK(call("file_search", "package_files")["error"]["code"] ==
+              yuzu::server::mcp::kApprovalRequired);
+        CHECK(appr.pending_count() == 1);
+
+        ts.forensics_for_test.admin();
+        for (const auto& [plugin, action] : kCovered)
+            CHECK(call(plugin, action)["error"]["code"] == yuzu::server::mcp::kApprovalRequired);
+        CHECK(appr.pending_count() == 3);
+    }
+}
+
+// #8891: with no Forensics plugin set or resolver wired, the up-front check fails closed: the covered
+// read is refused as retryable, and no ticket is created. The flag is read when the server is built,
+// so this cannot be a section of the case above.
+TEST_CASE("MCP C8 continuation: a covered read is refused before any ticket when the Forensics tier is "
+          "unwired",
+          "[mcp][pg][integration][execute][security][approval][continuation]") {
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+
+    static const yuzu::server::CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
+    const auto has_permission = [](std::string_view, std::string_view,
+                                   yuzu::server::authz::Operation) { return true; };
+    std::size_t dispatched = 0;
+
+    McpTestServer ts;
+    ts.forensics_unwired_for_test = true;
+    ts.mock_username = "alice";
+    ts.mock_role = yuzu::server::auth::Role::user;
+    ts.classify_fn_for_test = [](std::string_view p, std::string_view a) {
+        return registry.classify(p, a);
+    };
+    ts.authorize_dispatch_fn_for_test = [&](const yuzu::server::DispatchCaller& c, std::string_view p,
+                                            std::string_view a) {
+        return yuzu::server::detail::classify_and_authorize_dispatch(registry, c, p, a,
+                                                                      has_permission);
+    };
+    ts.caller_fn_for_test = [](const yuzu::server::auth::Session& sess) {
+        return yuzu::server::DispatchCaller{.principal = sess.username,
+                                            .principal_role = "user",
+                                            .exec_visible = std::nullopt,
+                                            .principal_is_admin = false};
+    };
+    ts.approval_manager_for_test = &appr;
+    ts.start_with_dispatch(
+        [&](const std::string&, const std::string&, const std::vector<std::string>&,
+            const std::string&, const std::unordered_map<std::string, std::string>&,
+            const std::string&, const yuzu::server::DispatchCaller&)
+            -> yuzu::server::ConfinedDispatchOutcome {
+            ++dispatched;
+            return {.sent = 1, .command_id = "cmd-forensics-unwired"};
+        },
+        "supervised");
+
+    const nlohmann::json args = {{"plugin", "file_search"},
+                                 {"action", "search"},
+                                 {"agent_ids", nlohmann::json::array({"dev-1"})},
+                                 {"params", {{"root", "/data"}}}};
+    auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":1,)"
+                       R"("params":{"name":"execute_instruction","arguments":)" +
+                       args.dump() + "}}");
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    INFO(body.dump());
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+    CHECK(body["error"]["data"].value("reason", "") == "forensics_tier_unresolved");
+    CHECK(appr.pending_count() == 0);
+    CHECK(dispatched == 0);
 }
 
 // ── 25. Missing plugin ───────────────────────────────────────────────────
