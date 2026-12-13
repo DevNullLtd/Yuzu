@@ -267,6 +267,14 @@ TEST_CASE("stream_authority: a cookie served from an unrefreshed session cache r
         CHECK(closed.action == Act::kClose);
         CHECK(closed.reason == sr::StreamCloseReason::kAuthUnavailable);
     }
+    SECTION("only the generation read fails: a session read from the store is confirmed") {
+        REQUIRE(recheck(r, cookie, user).credential == auth::CredentialCheck::kValid);
+        no_generation.arm();
+        elapse(31s); // past the 30 s cache bound, so the session is read from the store
+        const auto read = recheck(r, cookie, user);
+        CHECK(read.credential == auth::CredentialCheck::kValid);
+        CHECK(read.confirmation_age == 0ms);
+    }
     SECTION("attached on an already unrefreshed cache") {
         // What the attach itself does: one validation, the last one the database answers.
         REQUIRE(recheck(r, cookie, user).credential == auth::CredentialCheck::kValid);
