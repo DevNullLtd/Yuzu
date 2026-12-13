@@ -2718,6 +2718,7 @@
       "agents/plugins/certificates/src/certificates_container_layers.hpp",
       "agents/plugins/certificates/src/certificates_discover.hpp",
       "agents/plugins/certificates/src/certificates_discover_linux.cpp",
+      "agents/plugins/certificates/src/certificates_discover_linux_plan.hpp",
       "agents/plugins/certificates/src/certificates_discover_macos.cpp",
       "agents/plugins/certificates/src/certificates_discover_win.cpp",
       "agents/plugins/certificates/src/certificates_file_leg.hpp",
