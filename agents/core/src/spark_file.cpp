@@ -1032,8 +1032,8 @@ static_assert(std::is_nothrow_move_assignable_v<DirWatchState>);
 /// filename inside it. Heap-owned and kept alive until its outstanding I/O drains —
 /// the IOCP teardown contract. Every field is guarded by the mechanism's mu_
 /// EXCEPT that a retired watch (removing=true, moved into retiring_ or stuck_reads_) is owned
-/// by whichever code eventually reaps it (run(), which frees it with mu_ released once its
-/// completion is dequeued, or stop()'s reap loop) — touched only for its OS handles from that point on.
+/// by whichever code eventually reaps it (run(): drop_watch() under mu_ for a retiring_
+/// watch, off-lock for a parked read once its completion is dequeued; or stop()'s reap loop) — touched only for its OS handles from that point on.
 struct DirWatch : DirWatchState {
     const std::uint64_t id{next_watch_id()}; ///< stash identity only (see next_watch_id)
     DirHandle handle;               ///< CreateFileW(FILE_LIST_DIRECTORY, OVERLAPPED), IOCP-associated
