@@ -527,15 +527,25 @@ public:
     /// deadline (also re-taken if a store retry lost it). Once `abandon` is set (shutdown) the
     /// permit held is kept for the rest and a new wait is bounded by one wait budget; outcomes
     /// left unadmitted then take the counted drop path. Each outcome is applied under its own
-    /// guard.
+    /// guard. On the protective route these server-made outcomes hold at most
+    /// `kProtectiveSyntheticPermits` and never borrow shared permits (Gate 5 D2). `mode` is
+    /// `SyntheticApply` below; the bounded mode takes one permit for the whole set instead.
     static constexpr std::size_t kSyntheticOutcomesPerPermit = 32;
     /// Gate 4 UP-4: once `abandon` is first seen, all calls together apply outcomes for at most
     /// this long; the rest are counted (`reason="stop_budget"`) and not recorded.
     static constexpr std::chrono::seconds kStopApplyBudget{20};
     /// Tests: as if the shutdown apply budget had already run out.
     void spend_stop_budget_for_test() noexcept { stop_apply_deadline_.store(1); }
+    /// How `process_gateway_synthetic_outcomes` waits for its ingest permit. `kUntilAdmitted`
+    /// (the forwarding executor's batch ends): waits until admitted, never dropped before
+    /// shutdown. `kBounded` (Gate 5 M2: `forward_gateway_pending`, which runs on the dispatching
+    /// request thread): ONE permit for the whole set, waited for at most one ingest wait budget
+    /// (10 s); if it is not admitted, every outcome is dropped on the counted path
+    /// (`reason="ingest_gate_timeout"`, reported as not fully stored) and logged.
+    enum class SyntheticApply { kUntilAdmitted, kBounded };
     void process_gateway_synthetic_outcomes(const std::vector<GatewaySyntheticOutcome>& outcomes,
-                                            bool protective, const std::atomic<bool>& abandon);
+                                            bool protective, const std::atomic<bool>& abandon,
+                                            SyntheticApply mode = SyntheticApply::kUntilAdmitted);
 
     // -- Server-rendered SSE row helpers ----------------------------------------
     // Parsing utilities (columns_for_plugin, split_fields, etc.) are in

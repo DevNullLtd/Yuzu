@@ -2396,8 +2396,9 @@ void AgentServiceImpl::record_command_dispatch(const std::string& command_id,
 
 void AgentServiceImpl::process_gateway_synthetic_outcomes(
     const std::vector<GatewaySyntheticOutcome>& outcomes, bool protective,
-    const std::atomic<bool>& abandon) {
+    const std::atomic<bool>& abandon, SyntheticApply mode) {
     const IngestPath path = protective ? IngestPath::kProtective : IngestPath::kGateway;
+    const bool bounded = mode == SyntheticApply::kBounded;
     std::optional<ResponseIngestGate::Permit> permit;
     for (std::size_t i = 0; i < outcomes.size(); ++i) {
         const auto& o = outcomes[i];
@@ -2429,15 +2430,32 @@ void AgentServiceImpl::process_gateway_synthetic_outcomes(
         // holds a permit (on the protective route, one of its few) for the whole set. Still
         // undroppable: every re-entry waits until admitted. Not once `abandon` is set: shutdown
         // keeps the permit it holds, so stop() waits for at most one more admission per call.
-        if (permit && i % kSyntheticOutcomesPerPermit == 0 && !abandon.load())
+        // Bounded mode keeps its one permit for the whole set: its caller waits for at most one
+        // admission (Gate 5 M2), and a server-made outcome holds at most
+        // kProtectiveSyntheticPermits of the protective route, so device answers are not crowded
+        // out (Gate 5 D2).
+        if (permit && !bounded && i % kSyntheticOutcomesPerPermit == 0 && !abandon.load())
             permit.reset();
         if (!permit || ingest_gate_.this_thread_lost_slot()) {
             permit.reset(); // a lost slot holds nothing; releasing resets this thread's state
-            permit.emplace(ingest_gate_.enter_until_admitted(path, abandon));
+            permit.emplace(bounded ? ingest_gate_.enter_server_made(path)
+                                   : ingest_gate_.enter_until_admitted(path, abandon));
         }
         if (!permit->admitted()) {
-            // Only at shutdown (`abandon` set and a further wait budget passed): the rest are
-            // dropped on the counted path, never left to wait one budget each.
+            // Unbounded mode: only at shutdown (`abandon` set and a further wait budget passed).
+            // Bounded mode: the one wait budget passed. The rest are dropped on the counted path,
+            // never left to wait one budget each.
+            if (bounded) {
+                try {
+                    spdlog::error("Gateway forwarding: {} synthetic outcome(s) not recorded: no "
+                                  "response ingest permit within the wait budget (the database "
+                                  "is saturated); counted on "
+                                  "yuzu_server_response_ingest_dropped_total{{reason="
+                                  "\"ingest_gate_timeout\"}}, their executions can stay running",
+                                  outcomes.size() - i);
+                } catch (...) { // NOLINT(bugprone-empty-catch): last resort
+                }
+            }
             for (std::size_t j = i; j < outcomes.size(); ++j) {
                 try {
                     note_ingest_gate_timeout(outcomes[j].response.command_id(),

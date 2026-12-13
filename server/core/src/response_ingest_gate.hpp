@@ -55,6 +55,17 @@
 /// answer (`AgentRegistry::take_protective_answer`). An agent can therefore put at most one frame
 /// on this route per protective command the server sent it.
 ///
+/// PROTECTIVE BORROWING (Gate 5 D2). Two permits serve about 100 answers a second at 20 ms of
+/// database work each, so a quarantine of 1,000 devices answering at once would drop the later
+/// answers at the 10 s budget. When both protective permits are held, a protective DEVICE answer
+/// takes a free shared permit instead, as long as `reserve` shared permits stay free for the
+/// direct and gateway paths (`in_use + reserve < capacity`). It is still served first. A
+/// server-made outcome on the protective route holds at most `kProtectiveSyntheticPermits` and
+/// never borrows; a device answer may be admitted ahead of a queued server-made outcome that
+/// cannot go (FIFO holds within each kind), so the undroppable outcomes never crowd the device
+/// answers out. Protective frames are bounded by the protective commands the server sends, so
+/// borrowing cannot be driven by an agent beyond that.
+///
 /// UNDROPPABLE ENTRY (governance F3). `enter_until_admitted` is for SERVER-made frames (the
 /// gateway forwarder's synthetic terminal outcomes): no agent stream is being read, so there is
 /// no send-stall to beat, and dropping one would leave an execution with no terminal outcome. It
@@ -93,9 +104,15 @@ namespace yuzu::server {
 inline constexpr std::chrono::milliseconds kResponseIngestWaitBudget{10'000};
 
 /// Permits of the protective route, beyond `capacity` (PROTECTIVE ROUTE above). Two: protective
-/// terminal answers are rare (one per protective command sent), and two keeps the gate's total
-/// at most half the default pool plus two.
+/// terminal answers are one per protective command sent, and two keeps the gate's own total at
+/// most half the default pool plus two. A burst larger than they can serve (a mass quarantine)
+/// BORROWS free shared permits (below).
 inline constexpr std::size_t kProtectiveIngestPermits = 2;
+
+/// Of the protective permits, how many SERVER-MADE outcomes (`enter_until_admitted`) may hold at
+/// once. They never borrow a shared permit, so at least `kProtectiveIngestPermits - 1` own
+/// permits, and every borrowable shared one, are left to the devices' real answers (Gate 5 D2).
+inline constexpr std::size_t kProtectiveSyntheticPermits = 1;
 
 /// How often a waiter of `enter_until_admitted` re-checks its abandon flag.
 inline constexpr std::chrono::milliseconds kAbandonPoll{100};
@@ -117,13 +134,18 @@ enum class IngestPath : std::size_t { kDirect = 0, kGateway = 1, kProtective = 2
 namespace detail {
 // Per-thread gate state (outside the class: GCC refuses a nested aggregate with default member
 // initializers as an in-class static's initializer).
+// How a held permit was granted: one of the path's own, or (protective only) a borrowed shared one.
+enum class IngestGrant : unsigned char { kOwn = 0, kBorrowed = 1 };
+
 struct IngestGateThreadState {
     const void* gate = nullptr;
+    IngestGrant grant = IngestGrant::kOwn;
     std::size_t nesting = 0; // nested entries on top of the first
     IngestPath path = IngestPath::kDirect;
     std::chrono::steady_clock::time_point deadline{};
     bool lost = false; // the slot was given back for a retry and not regained
     const std::atomic<bool>* abandon = nullptr; // set: an enter_until_admitted thread
+    bool synthetic = false; // a server-made outcome (enter_until_admitted, enter_server_made)
 };
 } // namespace detail
 
@@ -212,9 +234,33 @@ public:
             std::lock_guard lock(mu_);
             deadline = Clock::now() + wait_budget_;
         }
-        if (!acquire_slot(path, deadline, nullptr))
+        detail::IngestGrant grant{};
+        if (!acquire_slot(path, deadline, nullptr, false, grant))
             return Permit{};
-        tls_ = Tls{this, 0, path, deadline, false, nullptr};
+        tls_ = Tls{this, grant, 0, path, deadline, false, nullptr, false};
+        return Permit{this, true};
+    }
+
+    /// A SERVER-MADE outcome that must not hold its caller unbounded (Gate 5 M2: the synthetic
+    /// outcomes `forward_gateway_pending` resolves on the dispatching request thread): waits like
+    /// `enter`, at most one wait budget, and is then not admitted (the caller counts the drop),
+    /// but on the protective route it counts as server-made (PROTECTIVE BORROWING above).
+    [[nodiscard]] Permit enter_server_made(IngestPath path) {
+        if (tls_.gate == this) {
+            ++tls_.nesting;
+            return Permit{this, !tls_.lost};
+        }
+        if (tls_.gate != nullptr)
+            return Permit{nullptr, true};
+        Clock::time_point deadline;
+        {
+            std::lock_guard lock(mu_);
+            deadline = Clock::now() + wait_budget_;
+        }
+        detail::IngestGrant grant{};
+        if (!acquire_slot(path, deadline, nullptr, true, grant))
+            return Permit{};
+        tls_ = Tls{this, grant, 0, path, deadline, false, nullptr, true};
         return Permit{this, true};
     }
 
@@ -228,9 +274,10 @@ public:
         }
         if (tls_.gate != nullptr)
             return Permit{nullptr, true};
-        if (!acquire_slot(path, Clock::time_point::max(), &abandon))
+        detail::IngestGrant grant{};
+        if (!acquire_slot(path, Clock::time_point::max(), &abandon, true, grant))
             return Permit{};
-        tls_ = Tls{this, 0, path, Clock::time_point::max(), false, &abandon};
+        tls_ = Tls{this, grant, 0, path, Clock::time_point::max(), false, &abandon, true};
         return Permit{this, true};
     }
 
@@ -244,8 +291,8 @@ public:
             return true;
         if (tls_.lost)
             return false;
-        release_slot(tls_.path);
-        if (acquire_slot(tls_.path, tls_.deadline, tls_.abandon))
+        release_slot(tls_.path, tls_.grant, tls_.synthetic);
+        if (acquire_slot(tls_.path, tls_.deadline, tls_.abandon, tls_.synthetic, tls_.grant))
             return true;
         tls_.lost = true;
         return false;
@@ -274,9 +321,19 @@ public:
         std::lock_guard lock(mu_);
         return in_use_;
     }
+    /// For `kProtective`: its own permits only (a borrowed one counts in `in_use()` and in
+    /// `protective_borrowed()`).
     [[nodiscard]] std::size_t in_use(IngestPath p) const {
         std::lock_guard lock(mu_);
         return in_use_path_[idx(p)];
+    }
+    [[nodiscard]] std::size_t protective_borrowed() const {
+        std::lock_guard lock(mu_);
+        return borrowed_;
+    }
+    [[nodiscard]] std::size_t protective_synthetic_in_use() const {
+        std::lock_guard lock(mu_);
+        return synthetic_in_use_;
     }
     [[nodiscard]] std::size_t waiting() const {
         std::lock_guard lock(mu_);
@@ -291,6 +348,8 @@ private:
     struct Waiter {
         std::condition_variable cv;
         bool admitted = false;
+        bool synthetic = false; // a server-made outcome
+        detail::IngestGrant grant = detail::IngestGrant::kOwn;
     };
     using Tls = detail::IngestGateThreadState;
 
@@ -300,28 +359,65 @@ private:
         return queue_[0].size() + queue_[1].size() + queue_[2].size();
     }
 
-    // `in_use_` counts the direct and gateway permits only; the protective route has its own.
+    // `in_use_` counts the shared permits: the direct and gateway ones and the protective route's
+    // borrowed ones. Direct and gateway only.
     [[nodiscard]] bool can_admit_locked(IngestPath p) const noexcept {
         if (capacity_ == 0)
             return true;
-        if (p == IngestPath::kProtective)
-            return in_use_path_[idx(p)] < kProtectiveIngestPermits;
         return in_use_ < capacity_ && in_use_path_[idx(p)] < capacity_ - reserve_;
     }
+    // The protective route (PROTECTIVE BORROWING above): an own permit, else (a device answer
+    // only) a free shared one that leaves `reserve_` free. False: not now.
+    [[nodiscard]] bool protective_grant_locked(bool synthetic,
+                                               detail::IngestGrant& grant) const noexcept {
+        constexpr auto p = idx(IngestPath::kProtective);
+        if (capacity_ == 0) {
+            grant = detail::IngestGrant::kOwn;
+            return true;
+        }
+        if (synthetic) {
+            grant = detail::IngestGrant::kOwn;
+            return synthetic_in_use_ < kProtectiveSyntheticPermits &&
+                   in_use_path_[p] < kProtectiveIngestPermits;
+        }
+        if (in_use_path_[p] < kProtectiveIngestPermits) {
+            grant = detail::IngestGrant::kOwn;
+            return true;
+        }
+        grant = detail::IngestGrant::kBorrowed;
+        return in_use_ + reserve_ < capacity_;
+    }
     void admit_locked(IngestPath p) noexcept {
-        if (p != IngestPath::kProtective)
-            ++in_use_;
+        ++in_use_;
         ++in_use_path_[idx(p)];
+    }
+    void admit_protective_locked(detail::IngestGrant grant, bool synthetic) noexcept {
+        if (grant == detail::IngestGrant::kBorrowed) {
+            ++in_use_;
+            ++borrowed_;
+        } else {
+            ++in_use_path_[idx(IngestPath::kProtective)];
+        }
+        if (synthetic)
+            ++synthetic_in_use_;
     }
 
     // Hand free permits to the head waiters: the protective route first, then alternating
     // between the other two paths when both can go.
     void dispatch_locked() {
+        // In order, skipping a waiter that cannot go now (a server-made outcome past its share,
+        // or a device answer with nothing to borrow): FIFO holds within each kind.
         auto& pq = queue_[idx(IngestPath::kProtective)];
-        while (!pq.empty() && can_admit_locked(IngestPath::kProtective)) {
-            Waiter* w = pq.front();
-            pq.pop_front();
-            admit_locked(IngestPath::kProtective);
+        for (auto it = pq.begin(); it != pq.end();) {
+            Waiter* w = *it;
+            detail::IngestGrant grant{};
+            if (!protective_grant_locked(w->synthetic, grant)) {
+                ++it;
+                continue;
+            }
+            it = pq.erase(it);
+            admit_protective_locked(grant, w->synthetic);
+            w->grant = grant;
             w->admitted = true;
             w->cv.notify_one();
         }
@@ -346,16 +442,27 @@ private:
     // `abandon` null: wait until `deadline`. Set (enter_until_admitted): wait without a deadline,
     // polling `abandon`, until one wait budget after it is first seen set. The waiter keeps its
     // queue place throughout.
-    bool acquire_slot(IngestPath path, Clock::time_point deadline,
-                      const std::atomic<bool>* abandon) {
+    bool acquire_slot(IngestPath path, Clock::time_point deadline, const std::atomic<bool>* abandon,
+                      bool synthetic, detail::IngestGrant& grant) {
         WaitObserver obs;
         bool admitted = false;
         Clock::duration waited{};
         std::size_t waiting_after = 0;
+        const bool protective = path == IngestPath::kProtective;
         {
             std::unique_lock lock(mu_);
             auto& q = queue_[idx(path)];
-            if (q.empty() && can_admit_locked(path)) {
+            if (protective) {
+                // No earlier waiter of the same kind: go at once if a permit can be granted (a
+                // device answer may pass a queued server-made outcome that cannot go).
+                const bool kind_queued = std::ranges::any_of(
+                    q, [synthetic](const Waiter* w) { return w->synthetic == synthetic; });
+                if (!kind_queued && protective_grant_locked(synthetic, grant)) {
+                    admit_protective_locked(grant, synthetic);
+                    return true;
+                }
+            } else if (q.empty() && can_admit_locked(path)) {
+                grant = detail::IngestGrant::kOwn;
                 admit_locked(path);
                 return true;
             }
@@ -365,6 +472,7 @@ private:
             obs = observer_;
             const auto start = Clock::now();
             Waiter w;
+            w.synthetic = synthetic;
             const auto it = q.insert(q.end(), &w);
             if (abandon == nullptr) {
                 w.cv.wait_until(lock, deadline, [&w] { return w.admitted; });
@@ -384,6 +492,7 @@ private:
                 }
             }
             admitted = w.admitted;
+            grant = w.grant;
             if (!admitted)
                 q.erase(it); // dispatch removes an admitted waiter; a timed-out one removes itself
             waited = Clock::now() - start;
@@ -398,11 +507,21 @@ private:
         return admitted;
     }
 
-    void release_slot(IngestPath path) {
+    void release_slot(IngestPath path, detail::IngestGrant grant, bool synthetic) {
         std::lock_guard lock(mu_);
-        if (path != IngestPath::kProtective)
+        if (path != IngestPath::kProtective) {
             --in_use_;
-        --in_use_path_[idx(path)];
+            --in_use_path_[idx(path)];
+        } else {
+            if (grant == detail::IngestGrant::kBorrowed) {
+                --in_use_;
+                --borrowed_;
+            } else {
+                --in_use_path_[idx(path)];
+            }
+            if (synthetic)
+                --synthetic_in_use_;
+        }
         dispatch_locked();
     }
 
@@ -415,10 +534,12 @@ private:
         }
         const bool held = !tls_.lost;
         const IngestPath path = tls_.path;
+        const auto grant = tls_.grant;
+        const bool synthetic = tls_.synthetic;
         tls_ = Tls{};
         if (held) {
             try {
-                release_slot(path);
+                release_slot(path, grant, synthetic);
             } catch (
                 ...) { // NOLINT(bugprone-empty-catch): std::mutex::lock failing is fatal anyway
             }
@@ -431,6 +552,8 @@ private:
     std::chrono::milliseconds wait_budget_;
     std::size_t in_use_ = 0;
     std::array<std::size_t, 3> in_use_path_{};
+    std::size_t borrowed_ = 0;         // shared permits held by the protective route
+    std::size_t synthetic_in_use_ = 0; // protective permits held by server-made outcomes
     std::array<std::list<Waiter*>, 3> queue_;
     std::size_t next_path_ = 0;
     WaitObserver observer_;

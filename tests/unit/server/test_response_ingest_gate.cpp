@@ -500,3 +500,110 @@ TEST_CASE("ResponseIngestGate: a retry yield on an undroppable entry re-queues w
     CHECK(yielded_ok);
     CHECK(gate.in_use() == 0);
 }
+
+// ── Gate 5 D2: protective borrowing and the server-made share ─────────────────────────────────
+
+TEST_CASE("ResponseIngestGate: a mass quarantine's answers with slow writes are all admitted by "
+          "borrowing free shared permits, and the reserve stays free (Gate 5 D2)",
+          "[ingest_gate][protective_route][g5]") {
+    // Capacity 8 (the default pool of 16), reserve 2: protective may borrow up to 6 on top of its
+    // own 2. 400 answers of 20 ms each: 8 at once take about 1 s; the own 2 alone would need 4 s,
+    // past the 2.5 s budget, and drop about a third of them.
+    ResponseIngestGate gate(8, 2500ms);
+    constexpr int kAnswers = 400;
+    std::atomic<int> admitted{0};
+    std::atomic<int> dropped{0};
+    std::atomic<std::size_t> max_borrowed{0};
+    std::vector<std::thread> answers;
+    answers.reserve(kAnswers);
+    for (int i = 0; i < kAnswers; ++i)
+        answers.emplace_back([&] {
+            auto p = gate.enter(IngestPath::kProtective);
+            if (!p.admitted()) {
+                ++dropped;
+                return;
+            }
+            ++admitted;
+            const auto borrowed = gate.protective_borrowed();
+            for (auto cur = max_borrowed.load();
+                 borrowed > cur && !max_borrowed.compare_exchange_weak(cur, borrowed);) {}
+            std::this_thread::sleep_for(20ms); // the answer's database work
+        });
+    // While the flood runs, a direct frame is still admitted at once from the reserve.
+    REQUIRE(eventually([&] { return gate.protective_borrowed() > 0; }));
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto d = gate.enter(IngestPath::kDirect);
+        CHECK(d.admitted());
+        CHECK(std::chrono::steady_clock::now() - t0 < 500ms);
+    }
+    for (auto& t : answers)
+        t.join();
+    CHECK(dropped.load() == 0);
+    CHECK(admitted.load() == kAnswers);
+    CHECK(max_borrowed.load() >= 1);
+    CHECK(max_borrowed.load() <= 6); // capacity - reserve
+    CHECK(gate.in_use() == 0);
+    CHECK(gate.protective_borrowed() == 0);
+    CHECK(gate.in_use(IngestPath::kProtective) == 0);
+}
+
+TEST_CASE("ResponseIngestGate: server-made outcomes hold at most one protective permit and never "
+          "borrow; a device answer goes ahead of a queued one (Gate 5 D2)",
+          "[ingest_gate][protective_route][undroppable][g5]") {
+    ResponseIngestGate gate(8, 500ms);
+    std::atomic<bool> abandon{false};
+    std::atomic<bool> release_first{false};
+    std::atomic<bool> first_in{false};
+    // One server-made outcome set holds the synthetic share.
+    std::thread first([&] {
+        auto p = gate.enter_until_admitted(IngestPath::kProtective, abandon);
+        first_in = p.admitted();
+        while (!release_first)
+            std::this_thread::sleep_for(1ms);
+    });
+    REQUIRE(eventually([&] { return first_in.load(); }));
+    CHECK(gate.protective_synthetic_in_use() == 1);
+    // A second one waits although an own permit and six shared ones are free.
+    std::atomic<bool> second_in{false};
+    std::thread second([&] {
+        auto p = gate.enter_until_admitted(IngestPath::kProtective, abandon);
+        second_in = p.admitted();
+    });
+    REQUIRE(eventually([&] { return gate.waiting(IngestPath::kProtective) == 1; }));
+    // A bounded server-made entry also waits, and gives up after its budget.
+    {
+        auto p = gate.enter_server_made(IngestPath::kProtective);
+        CHECK_FALSE(p.admitted());
+    }
+    // Device answers pass the queued server-made outcome: the free own permit, then borrowed ones.
+    {
+        auto a = gate.enter(IngestPath::kProtective);
+        CHECK(a.admitted());
+    }
+    std::vector<std::thread> devices;
+    std::atomic<int> device_in{0};
+    std::atomic<bool> release_devices{false};
+    for (int i = 0; i < 3; ++i)
+        devices.emplace_back([&] {
+            auto p = gate.enter(IngestPath::kProtective);
+            if (p.admitted())
+                ++device_in;
+            while (!release_devices)
+                std::this_thread::sleep_for(1ms);
+        });
+    REQUIRE(eventually([&] { return device_in.load() == 3; }));
+    CHECK(gate.in_use(IngestPath::kProtective) == 2); // first (synthetic) + one device
+    CHECK(gate.protective_borrowed() == 2);
+    CHECK_FALSE(second_in.load());
+    release_devices = true;
+    for (auto& t : devices)
+        t.join();
+    CHECK_FALSE(second_in.load()); // still behind the synthetic share, not behind the devices
+    release_first = true;
+    first.join();
+    second.join();
+    CHECK(second_in.load());
+    CHECK(gate.in_use() == 0);
+    CHECK(gate.protective_synthetic_in_use() == 0);
+}

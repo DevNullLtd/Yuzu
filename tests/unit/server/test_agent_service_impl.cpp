@@ -592,6 +592,56 @@ TEST_CASE("process_gateway_synthetic_outcomes: at shutdown past the shared apply
     CHECK_FALSE(h.svc.response_recorded_unverified("cmd-stop", "agent-0"));
 }
 
+TEST_CASE("process_gateway_synthetic_outcomes: the bounded mode waits one budget for one "
+          "permit, then counts every outcome as dropped (Gate 5 M2)",
+          "[pg][agent_service][ingest_gate][g5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    TrackerScope ts{h.svc, pool};
+    h.svc.record_command_dispatch("cmd-bounded", "echo", "", "exec-bounded");
+    std::vector<yuzu::server::GatewaySyntheticOutcome> outcomes;
+    for (int i = 0; i < 100; ++i)
+        outcomes.push_back({"agent-" + std::to_string(i),
+                            yuzu::server::build_gateway_forward_terminal_failure(
+                                "cmd-bounded", "gateway_unknown_cluster", "no cluster")});
+    h.svc.set_response_ingest_capacity(1);
+    h.svc.set_response_ingest_wait_budget(std::chrono::milliseconds{300});
+    auto& gate = h.svc.response_ingest_gate();
+    std::atomic<bool> abandon{false};
+    // Admitted: ONE permit for the whole set (one admission, not one per 32), all written.
+    h.svc.process_gateway_synthetic_outcomes(
+        {outcomes.begin(), outcomes.begin() + 50}, false, abandon,
+        AgentServiceImpl::SyntheticApply::kBounded);
+    // The only shared permit is held: the bounded call gives up after one budget, all counted.
+    std::atomic<bool> release{false};
+    std::atomic<bool> holding{false};
+    std::thread holder([&] {
+        auto p = gate.enter(yuzu::server::IngestPath::kDirect);
+        holding = p.admitted();
+        for (int i = 0; i < 6000 && !release; ++i) // bounded: 30 s
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    });
+    for (int i = 0; i < 2000 && !holding; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    REQUIRE(holding.load());
+    const auto t0 = std::chrono::steady_clock::now();
+    h.svc.process_gateway_synthetic_outcomes(
+        {outcomes.begin() + 50, outcomes.end()}, false, abandon,
+        AgentServiceImpl::SyntheticApply::kBounded);
+    const auto took = std::chrono::steady_clock::now() - t0;
+    release = true;
+    holder.join();
+    CHECK(took >= std::chrono::milliseconds{250});
+    CHECK(took < std::chrono::seconds{3});
+    auto rows = h.responses.query_by_execution("exec-bounded", kAllRows);
+    REQUIRE(rows.has_value());
+    CHECK(rows->size() == 50);
+    CHECK(h.svc.response_recorded_unverified("cmd-bounded", "agent-50"));
+    CHECK(h.svc.response_recorded_unverified("cmd-bounded", "agent-99"));
+    CHECK_FALSE(h.svc.response_recorded_unverified("cmd-bounded", "agent-0"));
+}
+
 // ── #4672 — gateway-forward terminal-failure synthesis resolves the
 //    command_id exactly like a real gateway response would ────────────────
 //

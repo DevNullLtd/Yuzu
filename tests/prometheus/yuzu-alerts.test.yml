@@ -1709,6 +1709,28 @@ tests:
           - labels: 'ALERTS{alertname="YuzuResponseIngestDropBurst", alertstate="firing", reason="stop_budget", severity="warning"}'
             value: 1
 
+  # CASE 24g (Gate 5 D2) -- one protective answer dropped at the ingest gate pages
+  # critical with no hold; a timeout on the gateway path, or a protective wait that was
+  # admitted, does not.
+  - interval: 1m
+    name: protective answer dropped - one timeout pages at once
+    input_series:
+      - series: 'yuzu_server_response_ingest_waited_total{job="yuzu",instance="s1",path="protective",result="timeout"}'
+        values: "0x5 1x30"
+      - series: 'yuzu_server_response_ingest_waited_total{job="yuzu",instance="s2",path="gateway",result="timeout"}'
+        values: "0+3x30"
+      - series: 'yuzu_server_response_ingest_waited_total{job="yuzu",instance="s2",path="protective",result="admitted"}'
+        values: "0+3x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuProtectiveAnswerDropped", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuProtectiveAnswerDropped", alertstate="firing", instance="s1", severity="critical"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuProtectiveAnswerDropped"}'
+        eval_time: 28m
+        exp_samples: []
+
   # CASE 24d -- a store-health reason does not fire the unverified-frame alert.
   - interval: 1m
     name: response ingest drops - a store-health reason does not fire the unverified-frame alert

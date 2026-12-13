@@ -1409,8 +1409,8 @@ peer that wants to hold connections, and this is what it does on each listener:
   Recv-Q of `ss -ltn '( sport = :50063 )'` (connections the kernel accepted that the
   listener has not); on the server, `yuzu_server_gateway_forward_total{status="unavailable"}`
   rising, which counts commands to gateway-connected agents that could not be
-  forwarded (the connection never became ready, failed under 15 s before so the batch
-  was not made to wait, or failed after the send), whatever the cause, so it says the
+  forwarded (the connection never became ready, was still not ready and had failed
+  under 15 s before so the batch was not made to wait, or failed after the send), whatever the cause, so it says the
   forward path is failing, not why. The shipped alert `YuzuGatewayForwardUnavailable` fires on
   `increase(yuzu_server_gateway_forward_total{status="unavailable"}[10m]) > 0`. *Recovery*: find the source address in the `ss` output and
   block it at the firewall. A process restart does not clear it (the peer reconnects), and

@@ -16905,12 +16905,13 @@ private:
         auto gw_pending = registry_.drain_gateway_pending();
         if (gw_pending.empty())
             return;
-        // Gate 4 UP-6: the entries this function resolves itself (an unusable pool, a planning
-        // failure, an unconfigured cluster) are collected and applied through the SAME path as
-        // the executor's batch ends: `process_gateway_synthetic_outcomes`, one ingest permit
-        // per 32 outcomes, waited for until admitted, so none is dropped by the per-frame
-        // deadline and the caller waits for one admission per 32 outcomes, not up to a 10 s
-        // budget per outcome. Protective commands take the protective route.
+        // Gate 4 UP-6 / Gate 5 M2: the entries this function resolves itself (an unusable pool,
+        // a planning failure, an unconfigured cluster) are collected and applied through
+        // `process_gateway_synthetic_outcomes` in its BOUNDED mode: one ingest permit for the
+        // set, waited for at most one wait budget (10 s) because this runs on the dispatching
+        // request thread; if none is admitted they are dropped on the counted path
+        // (`ingest_gate_timeout`), not left to hold the request. Protective commands take the
+        // protective route.
         std::vector<yuzu::server::GatewaySyntheticOutcome> resolved_protective;
         std::vector<yuzu::server::GatewaySyntheticOutcome> resolved_ordinary;
         const auto resolve_later = [&](const auto& gp, const std::string& code,
@@ -16941,7 +16942,11 @@ private:
                     if (v->empty())
                         continue;
                     try {
-                        svc->process_gateway_synthetic_outcomes(*v, v == &protective, abandon);
+                        // Gate 5 M2: this runs on the dispatching request thread, so its wait
+                        // is bounded (one wait budget for the set, then a counted drop).
+                        svc->process_gateway_synthetic_outcomes(
+                            *v, v == &protective, abandon,
+                            detail::AgentServiceImpl::SyntheticApply::kBounded);
                     } catch (...) {
                         try {
                             spdlog::error("Gateway forwarding: applying {} terminal outcome(s) "
