@@ -51,7 +51,7 @@
 #include <fstream>
 #include <mutex>
 #include <random>
-#include <set>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 
@@ -77,7 +77,9 @@ struct TempFileGuard {
 
 } // namespace detail
 
-void ignore_sigpipe_process_wide() { std::signal(SIGPIPE, SIG_IGN); }
+void ignore_sigpipe_process_wide() {
+    std::signal(SIGPIPE, SIG_IGN);
+}
 
 namespace {
 
@@ -114,7 +116,8 @@ TestPki make_test_pki() {
         issue_server_leaf(other, kTestHostname, {kTestHostname, "localhost"}, {"127.0.0.1"});
     p.untrusted_cert_pem = untrusted.cert_pem;
     p.untrusted_key_pem = untrusted.private_key_pem;
-    // `yuzu_test_` prefix: the shared-runner temp naming rule (docs/testing/unit-test-conventions.md).
+    // `yuzu_test_` prefix: the shared-runner temp naming rule
+    // (docs/testing/unit-test-conventions.md).
     auto path = yuzu::test::unique_temp_path("yuzu_test_fake_vendor_ca_");
     path += ".pem";
     {
@@ -267,7 +270,8 @@ Script Script::digest_challenge(int status) {
     Script s;
     s.response.status = status;
     s.response.headers.emplace_back(status == 407 ? "Proxy-Authenticate" : "WWW-Authenticate",
-                                    "Digest realm=\"spike\", nonce=\"" + nonce + "\", qop=\"auth\"");
+                                    "Digest realm=\"spike\", nonce=\"" + nonce +
+                                        "\", qop=\"auth\"");
     return s;
 }
 
@@ -319,13 +323,16 @@ struct ListenerCore {
 
     mutable std::mutex mu;
     mutable std::condition_variable cv;
-    std::vector<Script> scripts;             // guarded by mu
-    std::vector<ConnectionRecord> records;   // guarded by mu; records[i] is connection i + 1
-    std::set<int> live_fds;                  // guarded by mu
-    std::vector<ConnThread> threads;         // guarded by mu
-    std::size_t running = 0;                 // guarded by mu
-    std::size_t rejected = 0;                // guarded by mu
-    bool listener_closed = false;            // guarded by mu
+    std::vector<Script> scripts;           // guarded by mu
+    std::vector<ConnectionRecord> records; // guarded by mu; records[i] is connection i + 1
+    std::map<int, std::size_t> live_fds;   // guarded by mu; fd -> 1-based connection index
+    /// Per connection (index - 1): application bytes read so far, updated on every read, so
+    /// snapshot_now() sees the instant value rather than the last published record.
+    std::vector<std::shared_ptr<std::atomic<std::uint64_t>>> app_rx; // guarded by mu
+    std::vector<ConnThread> threads;                                 // guarded by mu
+    std::size_t running = 0;                                         // guarded by mu
+    std::size_t rejected = 0;                                        // guarded by mu
+    bool listener_closed = false;                                    // guarded by mu
 
     ~ListenerCore() {
         if (lfd >= 0)
@@ -377,28 +384,50 @@ int slice_ms(Clock::time_point until) {
 
 const char* reason_phrase(int c) {
     switch (c) {
-    case 100: return "Continue";
-    case 200: return "OK";
-    case 201: return "Created";
-    case 202: return "Accepted";
-    case 204: return "No Content";
-    case 301: return "Moved Permanently";
-    case 302: return "Found";
-    case 303: return "See Other";
-    case 304: return "Not Modified";
-    case 307: return "Temporary Redirect";
-    case 308: return "Permanent Redirect";
-    case 400: return "Bad Request";
-    case 401: return "Unauthorized";
-    case 403: return "Forbidden";
-    case 404: return "Not Found";
-    case 413: return "Content Too Large";
-    case 417: return "Expectation Failed";
-    case 429: return "Too Many Requests";
-    case 500: return "Internal Server Error";
-    case 502: return "Bad Gateway";
-    case 503: return "Service Unavailable";
-    default: return "Status";
+    case 100:
+        return "Continue";
+    case 200:
+        return "OK";
+    case 201:
+        return "Created";
+    case 202:
+        return "Accepted";
+    case 204:
+        return "No Content";
+    case 301:
+        return "Moved Permanently";
+    case 302:
+        return "Found";
+    case 303:
+        return "See Other";
+    case 304:
+        return "Not Modified";
+    case 307:
+        return "Temporary Redirect";
+    case 308:
+        return "Permanent Redirect";
+    case 400:
+        return "Bad Request";
+    case 401:
+        return "Unauthorized";
+    case 403:
+        return "Forbidden";
+    case 404:
+        return "Not Found";
+    case 413:
+        return "Content Too Large";
+    case 417:
+        return "Expectation Failed";
+    case 429:
+        return "Too Many Requests";
+    case 500:
+        return "Internal Server Error";
+    case 502:
+        return "Bad Gateway";
+    case 503:
+        return "Service Unavailable";
+    default:
+        return "Status";
     }
 }
 
@@ -555,8 +584,10 @@ enum class Rd { Data, Eof, Reset, Error, Timeout, Stopped };
 class Session {
 public:
     Session(std::shared_ptr<ListenerCore> core, int fd, std::size_t index, int script_index,
-            Script script, std::shared_ptr<std::atomic<bool>> done)
-        : core_(std::move(core)), fd_(fd), script_(std::move(script)), done_(std::move(done)) {
+            Script script, std::shared_ptr<std::atomic<bool>> done,
+            std::shared_ptr<std::atomic<std::uint64_t>> app_rx)
+        : core_(std::move(core)), fd_(fd), script_(std::move(script)), done_(std::move(done)),
+          app_rx_(std::move(app_rx)) {
         rec_.index = index;
         rec_.script_index = script_index;
         rec_.accepted_at = Clock::now();
@@ -594,12 +625,25 @@ private:
 
     void end_from(Rd r) {
         switch (r) {
-        case Rd::Eof: rec_.peer_closed = true; end("peer-closed"); break;
-        case Rd::Reset: rec_.peer_reset = true; end("peer-reset"); break;
-        case Rd::Error: end("read-error"); break;
-        case Rd::Timeout: end("cap"); break;
-        case Rd::Stopped: end("stop"); break;
-        case Rd::Data: break;
+        case Rd::Eof:
+            rec_.peer_closed = true;
+            end("peer-closed");
+            break;
+        case Rd::Reset:
+            rec_.peer_reset = true;
+            end("peer-reset");
+            break;
+        case Rd::Error:
+            end("read-error");
+            break;
+        case Rd::Timeout:
+            end("cap");
+            break;
+        case Rd::Stopped:
+            end("stop");
+            break;
+        case Rd::Data:
+            break;
         }
     }
 
@@ -669,6 +713,7 @@ private:
 
     void account_in(const char* d, std::size_t n) {
         rec_.app_bytes_received += n;
+        app_rx_->store(rec_.app_bytes_received);
         if (rec_.head_complete || rec_.head_too_large) {
             if (rec_.head_complete)
                 account_body(d, n);
@@ -734,7 +779,8 @@ private:
                     ERR_clear_error();
                     return Rd::Reset;
                 }
-                if (e == SSL_ERROR_SYSCALL && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+                if (e == SSL_ERROR_SYSCALL &&
+                    (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
                     continue;
                 {
                     std::string why = last_ssl_error("SSL read failed");
@@ -782,7 +828,8 @@ private:
                 }
                 const int e = SSL_get_error(ssl_, r);
                 if (e == SSL_ERROR_WANT_WRITE || e == SSL_ERROR_WANT_READ ||
-                    (e == SSL_ERROR_SYSCALL && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))) {
+                    (e == SSL_ERROR_SYSCALL &&
+                     (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))) {
                     pollfd p{fd_, POLLOUT, 0};
                     ::poll(&p, 1, kSliceMs);
                     continue;
@@ -897,8 +944,9 @@ private:
                 rec_.tls_error = stopping() ? "stop" : "timeout";
                 ERR_clear_error();
             } else {
-                rec_.tls_error = last_ssl_error(e == SSL_ERROR_SYSCALL ? "connection closed during the handshake"
-                                                                       : "handshake failed");
+                rec_.tls_error =
+                    last_ssl_error(e == SSL_ERROR_SYSCALL ? "connection closed during the handshake"
+                                                          : "handshake failed");
             }
             end(stopping() ? "stop" : "handshake-failed");
             publish();
@@ -1000,8 +1048,11 @@ private:
         const auto until = Clock::now() + script_.read_timeout;
         Rd r = Rd::Data;
         switch (script_.read) {
-        case Read::Nothing: return true;
-        case Read::Bytes: r = read_bytes(script_.read_bytes, until); break;
+        case Read::Nothing:
+            return true;
+        case Read::Bytes:
+            r = read_bytes(script_.read_bytes, until);
+            break;
         case Read::Head:
             r = read_head(until);
             if (r == Rd::Data && !maybe_send_100())
@@ -1037,7 +1088,8 @@ private:
     // ── response ──
     std::string build_head(const Response& r) const {
         std::string h = "HTTP/1.1 " + std::to_string(r.status) + " " +
-                        (r.reason.empty() ? std::string(reason_phrase(r.status)) : r.reason) + "\r\n";
+                        (r.reason.empty() ? std::string(reason_phrase(r.status)) : r.reason) +
+                        "\r\n";
         for (const auto& [k, v] : r.headers)
             h += k + ": " + v + "\r\n";
         switch (r.framing) {
@@ -1047,9 +1099,12 @@ private:
                                                   : r.body.size() + r.filler_bytes) +
                  "\r\n";
             break;
-        case Framing::Chunked: h += "Transfer-Encoding: chunked\r\n"; break;
+        case Framing::Chunked:
+            h += "Transfer-Encoding: chunked\r\n";
+            break;
         case Framing::CloseDelimited:
-        case Framing::NoBody: break;
+        case Framing::NoBody:
+            break;
         }
         if (r.connection_close)
             h += "Connection: close\r\n";
@@ -1263,8 +1318,9 @@ private:
                     rec_.handshake_raw_bytes_received += static_cast<std::uint64_t>(r);
             }
             Response r;
-            r.drip_interval = script_.response.drip_interval.count() > 0 ? script_.response.drip_interval
-                                                                         : Ms(200);
+            r.drip_interval = script_.response.drip_interval.count() > 0
+                                  ? script_.response.drip_interval
+                                  : Ms(200);
             r.drip_chunk = 1;
             rec_.action_at = Clock::now();
             publish();
@@ -1350,25 +1406,46 @@ private:
         }
         publish();
         switch (script_.action) {
-        case Action::Respond: break;
-        case Action::CloseGracefully: send_close_notify(); drain(); return;
-        case Action::Fin: send_fin(); drain(); return;
-        case Action::Reset: send_rst(); return;
-        case Action::Hold: hold(); return;
+        case Action::Respond:
+            break;
+        case Action::CloseGracefully:
+            send_close_notify();
+            drain();
+            return;
+        case Action::Fin:
+            send_fin();
+            drain();
+            return;
+        case Action::Reset:
+            send_rst();
+            return;
+        case Action::Hold:
+            hold();
+            return;
         }
         if (!send_response(script_.response))
             return;
         switch (script_.after) {
-        case After::CloseGracefully: send_close_notify(); drain(); return;
-        case After::Fin: send_fin(); drain(); return;
+        case After::CloseGracefully:
+            send_close_notify();
+            drain();
+            return;
+        case After::Fin:
+            send_fin();
+            drain();
+            return;
         case After::LateCloseNotify:
             if (!pause(script_.late_close_delay))
                 return;
             send_close_notify();
             drain();
             return;
-        case After::Hold: hold(); return;
-        case After::Reset: send_rst(); return;
+        case After::Hold:
+            hold();
+            return;
+        case After::Reset:
+            send_rst();
+            return;
         }
     }
 
@@ -1377,6 +1454,7 @@ private:
     SSL* ssl_ = nullptr;
     Script script_;
     std::shared_ptr<std::atomic<bool>> done_;
+    std::shared_ptr<std::atomic<std::uint64_t>> app_rx_;
     Clock::time_point cap_{};
     ConnectionRecord rec_;
     Alerts alerts_;
@@ -1413,12 +1491,14 @@ void spawn_connection(const std::shared_ptr<ListenerCore>& core, int fd) {
     rec.accepted_at = Clock::now();
     rec.tls = core->ctx != nullptr;
     core->records.push_back(rec);
-    core->live_fds.insert(fd);
+    core->live_fds.emplace(fd, idx);
+    auto app_rx = std::make_shared<std::atomic<std::uint64_t>>(0);
+    core->app_rx.push_back(app_rx);
     ++core->running;
     auto done = std::make_shared<std::atomic<bool>>(false);
     try {
-        std::thread th([core, fd, idx, sidx, sc = std::move(sc), done]() mutable {
-            Session s(core, fd, idx, sidx, std::move(sc), done);
+        std::thread th([core, fd, idx, sidx, sc = std::move(sc), done, app_rx]() mutable {
+            Session s(core, fd, idx, sidx, std::move(sc), done, app_rx);
             s.run();
         });
         core->threads.push_back(detail::ConnThread{std::move(th), done});
@@ -1530,13 +1610,25 @@ Listener::Listener(ListenerOptions opts) : core_(std::make_shared<detail::Listen
     ok_ = true;
 }
 
-Listener::~Listener() { stop(); }
+Listener::~Listener() {
+    stop();
+}
 
-bool Listener::ok() const { return ok_; }
-const std::string& Listener::error() const { return error_; }
-int Listener::port() const { return core_->port; }
-bool Listener::tls() const { return core_->opts.tls; }
-int Listener::rcvbuf_actual() const { return core_->rcvbuf_actual; }
+bool Listener::ok() const {
+    return ok_;
+}
+const std::string& Listener::error() const {
+    return error_;
+}
+int Listener::port() const {
+    return core_->port;
+}
+bool Listener::tls() const {
+    return core_->opts.tls;
+}
+int Listener::rcvbuf_actual() const {
+    return core_->rcvbuf_actual;
+}
 
 std::string Listener::url(const std::string& path) const {
     return std::string(tls() ? "https" : "http") + "://127.0.0.1:" + std::to_string(port()) + path;
@@ -1565,6 +1657,44 @@ std::size_t Listener::rejected_over_limit() const {
 bool Listener::listener_closed() const {
     std::lock_guard lk(core_->mu);
     return core_->listener_closed;
+}
+
+std::vector<ConnectionSnapshot> Listener::snapshot_now() const {
+    std::vector<ConnectionSnapshot> out;
+    std::lock_guard lk(core_->mu);
+    out.reserve(core_->records.size());
+    for (const auto& r : core_->records) {
+        ConnectionSnapshot s;
+        s.index = r.index;
+        s.taken_at = Clock::now();
+        s.app_bytes_received = r.app_bytes_received;
+        if (r.index >= 1 && r.index <= core_->app_rx.size())
+            s.app_bytes_received = core_->app_rx[r.index - 1]->load();
+        if (r.finished) {
+            s.kernel_bytes_received = r.kernel_bytes_received; // the end sample, taken before close
+            s.kernel_tcp_state = r.kernel_tcp_state;
+        } else {
+            s.live = true;
+        }
+        out.push_back(s);
+    }
+    // Live sockets: sample the kernel now. Safe under mu: a connection removes its fd from
+    // live_fds (under mu) before it closes it, so no fd here can have been reused.
+    for (const auto& [fd, idx] : core_->live_fds) {
+        if (idx == 0 || idx > out.size())
+            continue;
+        std::uint64_t rx = 0;
+        int st = -1;
+        if (kernel_sample(fd, rx, st)) {
+            out[idx - 1].kernel_bytes_received = rx;
+            out[idx - 1].kernel_tcp_state = st;
+        }
+    }
+    return out;
+}
+
+std::vector<ConnectionRecord> Listener::records() const {
+    return connections();
 }
 
 std::vector<ConnectionRecord> Listener::connections() const {
@@ -1607,14 +1737,16 @@ bool Listener::stop() {
     stopped_ = true;
     core_->stop.store(true);
     if (acceptor_.joinable())
-        acceptor_.join(); // never blocks: the accept loop polls in 20 ms slices on a non-blocking fd
+        acceptor_
+            .join(); // never blocks: the accept loop polls in 20 ms slices on a non-blocking fd
     std::vector<detail::ConnThread> threads;
     {
         std::unique_lock lk(core_->mu);
-        for (int fd : core_->live_fds)
+        for (const auto& [fd, idx] : core_->live_fds)
             ::shutdown(fd, SHUT_RDWR);
         core_->cv.notify_all();
-        core_->cv.wait_for(lk, core_->opts.stop_join_timeout, [this] { return core_->running == 0; });
+        core_->cv.wait_for(lk, core_->opts.stop_join_timeout,
+                           [this] { return core_->running == 0; });
         threads = std::move(core_->threads);
         core_->threads.clear();
     }
@@ -1630,8 +1762,10 @@ bool Listener::stop() {
         }
     }
     if (stuck != 0)
-        std::fprintf(stderr, "fake_vendor: %zu connection thread(s) did not finish within %lld ms; detached\n",
-                     stuck, static_cast<long long>(core_->opts.stop_join_timeout.count()));
+        std::fprintf(
+            stderr,
+            "fake_vendor: %zu connection thread(s) did not finish within %lld ms; detached\n",
+            stuck, static_cast<long long>(core_->opts.stop_join_timeout.count()));
     stop_result_ = stuck == 0;
     return stop_result_;
 }
@@ -1680,7 +1814,8 @@ BlackHole::BlackHole() {
     filler_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (filler_ < 0)
         return;
-    timeval tv{2, 0}; // the filler's connect completes at once (backlog 0 admits one); bound it anyway
+    timeval tv{2,
+               0}; // the filler's connect completes at once (backlog 0 admits one); bound it anyway
     ::setsockopt(filler_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     sockaddr_in a{};
     a.sin_family = AF_INET;

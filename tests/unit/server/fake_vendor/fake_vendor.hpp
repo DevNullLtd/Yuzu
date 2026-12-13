@@ -126,10 +126,10 @@ enum class Continue100 {
 /// How a connection's TLS handshake goes. The two fault modes work on the raw socket (no OpenSSL
 /// on the server side) and run on a plain listener as well; after them the connection ends.
 enum class Handshake {
-    Normal,              ///< TLS listeners: SSL_accept; plain listeners: nothing
-    DripServerHello,     ///< read the ClientHello (one read), then drip a canned TLS 1.2 ServerHello,
-                         ///< `Script::response.drip_interval` per byte (200 ms if unset), endlessly
-                         ///< (Stage 2 T5a)
+    Normal,          ///< TLS listeners: SSL_accept; plain listeners: nothing
+    DripServerHello, ///< read the ClientHello (one read), then drip a canned TLS 1.2 ServerHello,
+                     ///< `Script::response.drip_interval` per byte (200 ms if unset), endlessly
+                     ///< (Stage 2 T5a)
     SlowReadClientHello, ///< read the ClientHello one byte per `Script::handshake_read_interval`
                          ///< (never, when zero) and never answer
 };
@@ -285,8 +285,9 @@ struct ConnectionRecord {
     /// OpenSSL's reason for the first TLS failure: the handshake ("timeout" / "stop" when it never
     /// finished), or a later read that failed.
     std::string tls_error;
-    int client_alert = -1;     ///< first alert the client sent, close_notify excluded (70 = protocol_version)
-    int server_alert = -1;     ///< first alert this server sent, close_notify excluded
+    /// first alert the client sent, close_notify excluded (70 = protocol_version)
+    int client_alert = -1;
+    int server_alert = -1; ///< first alert this server sent, close_notify excluded
     bool client_close_notify = false;
 
     // What arrived
@@ -337,6 +338,21 @@ struct ConnectionRecord {
     std::string end_reason;
 };
 
+/// The state of one connection at the instant of `Listener::snapshot_now()`: the spike's
+/// "snapshot at the client's return" (Stage 2 J4, the T5b / no-go 8 rule "no payload arrived after
+/// return"). Compare it with the final `ConnectionRecord` of the same index: a final
+/// `kernel_bytes_received` (or `app_bytes_received`) above the snapshot's means bytes reached the
+/// server after the snapshot.
+struct ConnectionSnapshot {
+    std::size_t index = 0;
+    Clock::time_point taken_at{};
+    bool live = false; ///< false: the connection had already finished (end sample reported)
+    /// tcpi_bytes_received now (live), or the end sample (finished); unset if the sample failed.
+    std::optional<std::uint64_t> kernel_bytes_received;
+    int kernel_tcp_state = -1;
+    std::uint64_t app_bytes_received = 0; ///< application bytes read by the server so far
+};
+
 // ── Listeners ────────────────────────────────────────────────────────────────
 
 struct ListenerOptions {
@@ -346,7 +362,7 @@ struct ListenerOptions {
     int tls_max_version = 0;      ///< 0: library maximum (Valid / Untrusted / HostnameMismatch)
     int rcvbuf = 0;               ///< SO_RCVBUF on the listening socket (inherited); 0: default
     int backlog = 64;
-    Ms connection_cap{10000};     ///< hard bound on one connection's life, from accept
+    Ms connection_cap{10000}; ///< hard bound on one connection's life, from accept
     Ms handshake_timeout{5000};
     Ms stop_join_timeout{5000};
     std::size_t max_connections = 64; ///< later connections are accepted and closed at once
@@ -363,7 +379,7 @@ public:
     Listener(const Listener&) = delete;
     Listener& operator=(const Listener&) = delete;
 
-    [[nodiscard]] bool ok() const;           ///< bound, listening and the accept thread running
+    [[nodiscard]] bool ok() const; ///< bound, listening and the accept thread running
     [[nodiscard]] const std::string& error() const;
     [[nodiscard]] int port() const;
     [[nodiscard]] bool tls() const;
@@ -381,11 +397,18 @@ public:
     [[nodiscard]] std::size_t rejected_over_limit() const;
     [[nodiscard]] bool listener_closed() const;
     [[nodiscard]] std::vector<ConnectionRecord> connections() const;
+    /// Same as connections(); the name the Part B tests use next to snapshot_now().
+    [[nodiscard]] std::vector<ConnectionRecord> records() const;
+    /// Call right after the transport's send() returns: per accepted connection (index order),
+    /// the kernel's tcpi_bytes_received sampled now on the server socket (end sample for a
+    /// connection already closed) and the application bytes read at this instant.
+    [[nodiscard]] std::vector<ConnectionSnapshot> snapshot_now() const;
     [[nodiscard]] std::optional<ConnectionRecord> connection(std::size_t index) const; ///< 1-based
 
     /// Waits until `pred(connections)` holds (re-checked on every server-side update) or timeout.
-    [[nodiscard]] bool wait_until(const std::function<bool(const std::vector<ConnectionRecord>&)>& pred,
-                                  Ms timeout) const;
+    [[nodiscard]] bool
+    wait_until(const std::function<bool(const std::vector<ConnectionRecord>&)>& pred,
+               Ms timeout) const;
     [[nodiscard]] bool wait_for_accepted(std::size_t n, Ms timeout) const;
     /// At least `n` connections accepted and the first `n` all finished.
     [[nodiscard]] bool wait_for_finished(std::size_t n, Ms timeout) const;

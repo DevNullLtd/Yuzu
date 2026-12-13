@@ -45,6 +45,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -128,7 +129,8 @@ struct Got {
 };
 
 int poll_slice(SteadyClock::time_point until) {
-    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - SteadyClock::now()).count();
+    const auto left =
+        std::chrono::duration_cast<std::chrono::milliseconds>(until - SteadyClock::now()).count();
     return static_cast<int>(std::clamp<long long>(left, 0, 100));
 }
 
@@ -288,8 +290,8 @@ public:
             BIO* b = BIO_new_mem_buf(o.ca_pem.data(), static_cast<int>(o.ca_pem.size()));
             X509* ca = b ? PEM_read_bio_X509(b, nullptr, nullptr, nullptr) : nullptr;
             BIO_free(b);
-            const bool added = ca != nullptr &&
-                               X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx_.get()), ca) == 1;
+            const bool added =
+                ca != nullptr && X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx_.get()), ca) == 1;
             X509_free(ca);
             if (!added) {
                 error = "loading the CA failed";
@@ -317,7 +319,8 @@ public:
                 break;
             }
             const int e = SSL_get_error(ssl_.get(), r);
-            if ((e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) && SteadyClock::now() < until)
+            if ((e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) &&
+                SteadyClock::now() < until)
                 continue;
             char buf[256] = "handshake failed";
             if (const unsigned long ec = ERR_peek_last_error(); ec != 0)
@@ -427,7 +430,8 @@ std::unique_ptr<httplib::Client> plain_client(int port) {
 
 // Control for every case below; T7h (within the cap, complete). Ground truth: one connection,
 // the head verbatim, no body, application byte count equal to the head.
-TEST_CASE("fake_vendor: the default script answers 200 and records the request head", "[fake_vendor]") {
+TEST_CASE("fake_vendor: the default script answers 200 and records the request head",
+          "[fake_vendor]") {
     fv::Listener l;
     REQUIRE(l.ok());
     CHECK(l.port() > 0);
@@ -486,7 +490,8 @@ TEST_CASE("fake_vendor: records whether a full body arrived", "[fake_vendor]") {
     CHECK(c[0].declared_content_length == std::optional<std::uint64_t>{10});
     CHECK(c[0].body_bytes_received == 10);
     CHECK(c[0].body_complete);
-    // R-a2 item 1: on a plain listener that read everything, the kernel and application counts agree.
+    // R-a2 item 1: on a plain listener that read everything, the kernel and application counts
+    // agree.
     REQUIRE(c[0].kernel_bytes_received.has_value());
     CHECK(*c[0].kernel_bytes_received == c[0].app_bytes_received);
     REQUIRE(c[1].kernel_bytes_received.has_value());
@@ -500,7 +505,8 @@ TEST_CASE("fake_vendor: records whether a full body arrived", "[fake_vendor]") {
 }
 
 // T3a (RST after a partial read), T1e(iii) (the request was written, then the connection fails).
-TEST_CASE("fake_vendor: Read::Bytes reads exactly N bytes, then Reset sends an RST", "[fake_vendor]") {
+TEST_CASE("fake_vendor: Read::Bytes reads exactly N bytes, then Reset sends an RST",
+          "[fake_vendor]") {
     fv::Script sc;
     sc.read = fv::Read::Bytes;
     sc.read_bytes = 5;
@@ -550,7 +556,8 @@ TEST_CASE("fake_vendor: RST after the request head, with no body byte read", "[f
 }
 
 // T3b (never read, act after a delay), T9e / EF timing: "read nothing (hold) for a duration".
-TEST_CASE("fake_vendor: Read::Nothing plus a pause answers late without reading first", "[fake_vendor]") {
+TEST_CASE("fake_vendor: Read::Nothing plus a pause answers late without reading first",
+          "[fake_vendor]") {
     fv::Script sc = fv::Script::ok();
     sc.read = fv::Read::Nothing;
     sc.pause = 300ms;
@@ -598,7 +605,8 @@ TEST_CASE("fake_vendor: Fin after the request closes with no response byte", "[f
 }
 
 // T8a-d / T1e: connection 1 and connection 2 must behave differently (the resend tests).
-TEST_CASE("fake_vendor: the Nth accepted connection gets the Nth script, then the fallback", "[fake_vendor]") {
+TEST_CASE("fake_vendor: the Nth accepted connection gets the Nth script, then the fallback",
+          "[fake_vendor]") {
     fv::ListenerOptions o;
     o.scripts = {fv::Script::reset_after(fv::Read::Head), fv::Script::ok("second")};
     o.fallback = fv::Script::ok("third");
@@ -681,7 +689,8 @@ TEST_CASE("fake_vendor: early final response before the body is read", "[fake_ve
 }
 
 // T9a / T9f (the Expect path the Stage 3 harness modelled): 100 only when expected.
-TEST_CASE("fake_vendor: Continue100::IfExpected sends 100 Continue before reading the body", "[fake_vendor]") {
+TEST_CASE("fake_vendor: Continue100::IfExpected sends 100 Continue before reading the body",
+          "[fake_vendor]") {
     fv::Script sc = fv::Script::ok();
     sc.continue_100 = fv::Continue100::IfExpected;
     fv::Listener l{scripted({sc, sc})};
@@ -780,7 +789,8 @@ TEST_CASE("fake_vendor: lying and truncated Content-Length", "[fake_vendor]") {
 
 // T7b (endless chunked), T7c (lying length, endless), T7d (no length, endless until close).
 TEST_CASE("fake_vendor: an endless body runs until the client closes", "[fake_vendor]") {
-    const auto framing = GENERATE(fv::Framing::Chunked, fv::Framing::Length, fv::Framing::CloseDelimited);
+    const auto framing =
+        GENERATE(fv::Framing::Chunked, fv::Framing::Length, fv::Framing::CloseDelimited);
     CAPTURE(static_cast<int>(framing));
     fv::Response r;
     r.framing = framing;
@@ -841,7 +851,8 @@ TEST_CASE("fake_vendor: Content-Encoding br and gzip bodies are sent verbatim", 
     rg.body = kGzipBytes;
     fv::Listener l{scripted({fv::Script::respond(rb), fv::Script::respond(rg)})};
     REQUIRE(l.ok());
-    for (const auto& [enc, bytes] : {std::pair<std::string, std::string>{"br", br}, {"gzip", kGzipBytes}}) {
+    for (const auto& [enc, bytes] :
+         {std::pair<std::string, std::string>{"br", br}, {"gzip", kGzipBytes}}) {
         CAPTURE(enc);
         Sock s = connect_to(l.port());
         REQUIRE(s.fd >= 0);
@@ -857,9 +868,9 @@ TEST_CASE("fake_vendor: redirects to a second listener and to the metadata URL",
     fv::Listener l2;
     REQUIRE(l2.ok());
     const std::string to_l2 = l2.url("/landing");
-    fv::Listener l1{scripted({fv::Script::redirect(302, to_l2),
-                                                    fv::Script::redirect(301, fv::kMetadataUrl),
-                                                    fv::Script::redirect(307, to_l2)})};
+    fv::Listener l1{
+        scripted({fv::Script::redirect(302, to_l2), fv::Script::redirect(301, fv::kMetadataUrl),
+                  fv::Script::redirect(307, to_l2)})};
     REQUIRE(l1.ok());
     CHECK(l1.port() != l2.port());
     {
@@ -1026,11 +1037,13 @@ TEST_CASE("fake_vendor: TLS 1.0-only and 1.1-only profiles", "[fake_vendor]") {
                          << ", tls error: " << c[1].tls_error);
     CHECK_FALSE(c[1].tls_handshake_done);
     CHECK(c[1].app_bytes_received == 0);
-    CHECK((c[1].client_alert == SSL_AD_PROTOCOL_VERSION || c[1].server_alert == SSL_AD_PROTOCOL_VERSION));
+    CHECK((c[1].client_alert == SSL_AD_PROTOCOL_VERSION ||
+           c[1].server_alert == SSL_AD_PROTOCOL_VERSION));
 }
 
 // T8a (close_notify after the request is read), T8d (close_notify right after the handshake).
-TEST_CASE("fake_vendor: TLS close_notify after the request and after the handshake", "[fake_vendor]") {
+TEST_CASE("fake_vendor: TLS close_notify after the request and after the handshake",
+          "[fake_vendor]") {
     fv::ListenerOptions o;
     o.tls = true;
     o.scripts = {fv::Script::close_notify_after(fv::Read::Request),
@@ -1113,7 +1126,8 @@ TEST_CASE("fake_vendor: stop() is bounded with live connections", "[fake_vendor]
     REQUIRE(send_all(b.fd, kGet)); // b never reads, so the server's writes block
     REQUIRE(l.wait_until(
         [](const std::vector<fv::ConnectionRecord>& r) {
-            return r.size() >= 2 && r[0].action_at != fv::Clock::time_point{} && r[1].status_sent == 200;
+            return r.size() >= 2 && r[0].action_at != fv::Clock::time_point{} &&
+                   r[1].status_sent == 200;
         },
         kWait));
     const auto t0 = SteadyClock::now();
@@ -1129,7 +1143,8 @@ TEST_CASE("fake_vendor: stop() is bounded with live connections", "[fake_vendor]
 }
 
 // Listener options the EF / T3c / T9f shapes need (receive buffer pinned on the listener).
-TEST_CASE("fake_vendor: listener options pin SO_RCVBUF and cap the connection count", "[fake_vendor]") {
+TEST_CASE("fake_vendor: listener options pin SO_RCVBUF and cap the connection count",
+          "[fake_vendor]") {
     fv::ListenerOptions o;
     o.rcvbuf = 16384;
     o.max_connections = 1;
@@ -1233,8 +1248,8 @@ TEST_CASE("fake_vendor: drips in the status line, a header and the body", "[fake
 TEST_CASE("fake_vendor: floods of 100 Continue and of bare-LF header lines", "[fake_vendor]") {
     const bool hundred = GENERATE(true, false);
     CAPTURE(hundred);
-    fv::Listener l{scripted({hundred ? fv::Script::flood_100_continue()
-                                     : fv::Script::flood_bare_lf_headers()})};
+    fv::Listener l{scripted(
+        {hundred ? fv::Script::flood_100_continue() : fv::Script::flood_bare_lf_headers()})};
     REQUIRE(l.ok());
     {
         Sock s = connect_to(l.port());
@@ -1324,7 +1339,8 @@ TEST_CASE("fake_vendor: 301/302/303/307/308 to L2 and to the metadata URL", "[fa
     fv::Listener l2;
     REQUIRE(l2.ok());
     const std::string to_l2 = l2.url("/landing");
-    fv::Listener l1{scripted({fv::Script::redirect(code, to_l2), fv::Script::redirect(code, fv::kMetadataUrl)})};
+    fv::Listener l1{scripted(
+        {fv::Script::redirect(code, to_l2), fv::Script::redirect(code, fv::kMetadataUrl)})};
     REQUIRE(l1.ok());
     {
         auto cli = plain_client(l1.port());
@@ -1386,7 +1402,8 @@ TEST_CASE("fake_vendor: the test CA is loadable from a file path", "[fake_vendor
     REQUIRE_FALSE(pki.ca_path.empty());
     {
         std::ifstream f(pki.ca_path, std::ios::binary);
-        const std::string onfile((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const std::string onfile((std::istreambuf_iterator<char>(f)),
+                                 std::istreambuf_iterator<char>());
         CHECK(onfile == pki.ca_pem);
     }
     fv::ListenerOptions o;
@@ -1408,7 +1425,60 @@ TEST_CASE("fake_vendor: the test CA is loadable from a file path", "[fake_vendor
 TEST_CASE("fake_vendor: a listener leaves SIGPIPE ignored", "[fake_vendor]") {
     fv::Listener l;
     REQUIRE(l.ok());
-    struct sigaction sa{};
+    struct sigaction sa {};
     REQUIRE(sigaction(SIGPIPE, nullptr, &sa) == 0);
     CHECK(sa.sa_handler == SIG_IGN);
+}
+
+// Stage 2 J4 / T5b / no-go 8 ("no payload arrived after return"): snapshot_now() at the client's
+// return, then the final records. Connection 1 sends 100 more bytes after the snapshot (detected:
+// the final kernel count is above the snapshot's); connection 2 sends nothing more (control:
+// equal). The server holds without reading, so only the kernel sees the late bytes.
+TEST_CASE("fake_vendor: snapshot_now detects bytes that arrive after the snapshot",
+          "[fake_vendor]") {
+    fv::Listener l{
+        scripted({fv::Script::hold_after(fv::Read::Head), fv::Script::hold_after(fv::Read::Head)})};
+    REQUIRE(l.ok());
+    Sock late = connect_to(l.port());
+    Sock quiet = connect_to(l.port());
+    REQUIRE(late.fd >= 0);
+    REQUIRE(quiet.fd >= 0);
+    REQUIRE(send_all(late.fd, kGet));
+    REQUIRE(send_all(quiet.fd, kGet));
+    REQUIRE(l.wait_until(
+        [](const std::vector<fv::ConnectionRecord>& r) {
+            return r.size() >= 2 && r[0].action_at != fv::Clock::time_point{} &&
+                   r[1].action_at != fv::Clock::time_point{};
+        },
+        kWait));
+    const auto snap = l.snapshot_now();
+    REQUIRE(snap.size() == 2);
+    for (const auto& s : snap) {
+        CHECK(s.live);
+        REQUIRE(s.kernel_bytes_received.has_value());
+        CHECK(*s.kernel_bytes_received == kGet.size());
+        CHECK(s.app_bytes_received == kGet.size());
+    }
+    REQUIRE(send_all(late.fd, std::string(100, 'z'))); // after the "return"
+    // Let the late bytes land before the client closes (bounded poll; never call snapshot_now()
+    // from a wait_until predicate: both take the listener's lock).
+    for (const auto until = SteadyClock::now() + kWait; SteadyClock::now() < until;) {
+        const auto now = l.snapshot_now();
+        if (now.size() == 2 && now[0].kernel_bytes_received.value_or(0) >= kGet.size() + 100)
+            break;
+        std::this_thread::sleep_for(10ms);
+    }
+    late.reset();
+    quiet.reset();
+    REQUIRE(l.wait_for_finished(2, kWait));
+    const auto fin = l.records();
+    REQUIRE(fin.size() == 2);
+    REQUIRE(fin[0].kernel_bytes_received.has_value());
+    REQUIRE(fin[1].kernel_bytes_received.has_value());
+    CHECK(*fin[0].kernel_bytes_received == *snap[0].kernel_bytes_received + 100); // detected
+    CHECK(fin[0].app_bytes_received == snap[0].app_bytes_received);               // never read
+    CHECK(*fin[1].kernel_bytes_received == *snap[1].kernel_bytes_received);       // control
+    const auto after = l.snapshot_now(); // finished connections report their end sample
+    CHECK_FALSE(after[0].live);
+    CHECK(after[0].kernel_bytes_received == fin[0].kernel_bytes_received);
 }
