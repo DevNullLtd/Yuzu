@@ -2680,9 +2680,9 @@ pending full status ingest, tracked separately.
   (this is a SEPARATE outcome from the narrower-count case above — a
   confined grant that resolves to at least a scope, even an empty one,
   never gets a `403` from the confinement decision itself; a `403` from
-  this route means either a service-scoped token, no usable grant, or,
-  rarer, a fail-closed authorization-store fault, which denies even a
-  caller who otherwise holds a resolvable confined grant — see
+  this route means either a service-scoped token or no usable grant; an
+  authorization store that cannot be read is a retryable `503` instead,
+  even for a caller who holds a confined grant — see
   `rest-api.md` for the full 4xx taxonomy). A caller whose grant is confined to specific management groups now sees
   `errored_rules` scoped to their **visible agents only**, not the whole
   fleet — including `0` if their groups contain no agents at all, which is

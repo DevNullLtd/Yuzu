@@ -48,10 +48,10 @@ class GuaranteedStateStore;
 class BaselineStore;
 
 /// `agent_scope`: nullopt = whole fleet; engaged (including empty, ADR-0017
-/// INV-2) = confine `errored_rules` to exactly these agents, applied in SQL
+/// INV-2) = confine both errored figures to these agents, applied in SQL
 /// by `errored_rule_count` (INV-3) — never a C++ post-filter. `total_rules`
 /// is the global rule-catalogue size and is NEVER confined (a rule has no
-/// agent/management-group dimension of its own). Returns `nullopt` on a
+/// agent/management-group dimension of its own). 
 /// `online_agent_ids` (#7553) splits the errored census: `errored_rules` counts rules errored on an
 /// agent that is both in scope and online, `offline_errored_rules` the rules errored in scope on no
 /// online agent. The two come from two reads, not one snapshot. `uncertain_rules` and

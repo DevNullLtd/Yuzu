@@ -4154,6 +4154,7 @@ TEST_CASE("REST gs.status: AdmitScoped with zero visible agents contributes noth
     // no agents.
     REQUIRE(h.mgmt_.assign_role({*gid, "user", "dana", "GsReader"}).has_value());
     h.session_user = "dana";
+    h.online_agents = {"WS-1"}; // online, so only confinement can give 0
 
     REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", RestGsHarness::make_rule_body("r1", "rule-1"))
                 ->status == 201);
@@ -4166,6 +4167,7 @@ TEST_CASE("REST gs.status: AdmitScoped with zero visible agents contributes noth
     CHECK(res->status == 200);
     auto j = nlohmann::json::parse(res->body);
     CHECK(j["data"]["errored_rules"].get<int>() == 0);
+    CHECK(j["data"]["offline_errored_rules"].get<int>() == 0);
     CHECK(j["data"]["total_rules"].get<int>() == 1); // unaffected - global catalogue size
 }
 
@@ -14571,6 +14573,9 @@ TEST_CASE("REST gs.status: an offline agent's errored rule moves to offline_erro
         REQUIRE(res);
         CHECK(res->status == 503);
         CHECK(res->body.find("errored_rules") == std::string::npos);
+        const auto error = nlohmann::json::parse(res->body)["error"];
+        CHECK(error["message"] == "guaranteed-state or agent presence read degraded");
+        CHECK(error["retry_after_ms"] == 5000);
     }
 }
 

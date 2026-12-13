@@ -71564,6 +71564,10 @@ TEST_CASE("MCP Guardian: status tools split online from offline errored rules an
     mcp_seed_status(store, "e1", "WS-1", "r1", "guard.unhealthy", "2026-06-20T10:00:00Z");
     McpTestServer ts;
     ts.guaranteed_state_store_for_test = &store;
+    // The per-device tool refuses without a scope gate, which would read as a degraded presence.
+    ts.scoped_perm_fn_for_test = [](const httplib::Request&, httplib::Response&,
+                                    const std::string&, const std::string&,
+                                    const std::string&) { return true; };
     ts.start("readonly");
 
     const auto call = [&](const char* request) {
@@ -71588,11 +71592,15 @@ TEST_CASE("MCP Guardian: status tools split online from offline errored rules an
     fleet = payload(call(kFleet));
     CHECK(fleet["errored_rules"].get<int>() == 1);
     CHECK(fleet["offline_errored_rules"].get<int>() == 0);
+    CHECK(payload(call(kDevice))["agent_online"].get<bool>());
 
     ts.guardian_online_agents_for_test = std::nullopt;
     for (const char* request : {kFleet, kDevice}) {
         const auto body = call(request);
-        CHECK(body.contains("error"));
+        REQUIRE(body.contains("error"));
         CHECK_FALSE(body.contains("result"));
+        CHECK(body["error"]["message"] == "guaranteed-state or agent presence read degraded");
+        INFO(body.dump());
+        CHECK(body["error"]["data"]["retry_after_ms"] == 5000);
     }
 }

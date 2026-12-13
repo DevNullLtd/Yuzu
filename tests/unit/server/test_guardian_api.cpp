@@ -51,7 +51,7 @@ using yuzu::server::pg::PgPool;
 
 namespace {
 
-// #7553: these cases assert no status rollup, so the online-agent list is empty.
+// #7553: for cases that do not care who is online: nobody is, so `errored_rules` reads 0.
 std::optional<std::vector<std::string>> no_online_agents() {
     return std::vector<std::string>{};
 }
@@ -1399,6 +1399,11 @@ TEST_CASE("GuardianApi::status: a retained errored row follows the agent's liven
     online = std::nullopt;
     CHECK_FALSE(api->status(std::nullopt).has_value());
     CHECK_FALSE(api->agent_status("WS-1").has_value());
+
+    // No provider wired at all is unreadable too, not an empty online list.
+    auto unwired = make_local_guardian_api(&store, nullptr, {});
+    CHECK_FALSE(unwired->status(std::nullopt).has_value());
+    CHECK_FALSE(unwired->agent_status("WS-1").has_value());
 }
 
 TEST_CASE("GuardianApi::status: a rule errored on one online and one offline agent counts once, "

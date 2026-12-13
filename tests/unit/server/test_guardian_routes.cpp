@@ -2845,6 +2845,8 @@ TEST_CASE("dashboard and GuardianApi::status agree on errored rules when an agen
     h.seed_rule(make_rule_with_spark("r2", "GuardTwo", "service-status-change"));
     h.seed_status("a1", "WS-1", "r1", "guard.errored");
     h.seed_status("a2", "WS-2", "r2", "guard.errored");
+    // r1 errored on both: an online errored agent keeps it out of the offline-only figure.
+    h.seed_status("a3", "WS-2", "r1", "guard.errored");
     h.agents_json = R"([{"agent_id":"WS-1","hostname":"ws1","os":"linux"}])"; // WS-2 offline
 
     auto api = yuzu::server::make_local_guardian_api(h.store.get(), nullptr, [] {
@@ -2861,4 +2863,11 @@ TEST_CASE("dashboard and GuardianApi::status agree on errored rules when an agen
     CHECK(has(res->body, "<div class=\"stat-num bad\">1</div><div class=\"stat-label\">"
                          "Unhealthy Guards</div>"));
     CHECK(has(res->body, "1 more on offline agents only"));
+
+    // Everyone online: no offline line at all.
+    h.agents_json = R"([{"agent_id":"WS-1","hostname":"ws1","os":"linux"},)"
+                    R"({"agent_id":"WS-2","hostname":"ws2","os":"linux"}])";
+    auto all_online = h.sink.Get("/fragments/guardian/status?view=fleet");
+    REQUIRE(all_online != nullptr);
+    CHECK_FALSE(has(all_online->body, "offline agents only"));
 }

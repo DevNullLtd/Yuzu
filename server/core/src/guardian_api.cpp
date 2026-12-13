@@ -357,7 +357,9 @@ private:
     [[nodiscard]] std::optional<std::vector<std::string>> online_agents() const {
         auto online = online_agents_fn_ ? online_agents_fn_() : std::nullopt;
         if (!online)
-            spdlog::warn("GuardianApi: online-agent list unavailable");
+            spdlog::warn("GuardianApi: online-agent list unavailable (agent presence read degraded or "
+                         "unwired); see yuzu_server_agent_presence_store_failed_total"
+                         "{{op=\"query_live_ids\"}}");
         return online;
     }
 
