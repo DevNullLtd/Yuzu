@@ -20,9 +20,6 @@
 //  - publish      MoveFileExW; without MOVEFILE_REPLACE_EXISTING it refuses to replace an existing file.
 //  - check_volume the volume must report FILE_PERSISTENT_ACLS: on one that does not, the DACL is not kept
 //                 and no key is created.
-//
-// Not run on the machine that wrote it; the Windows real-host runs are the proof (docs/agent-privilege-model.md,
-// "Device tag key custody").
 
 #ifdef _WIN32
 
