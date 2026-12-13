@@ -70,12 +70,14 @@
  * NETWORK MOUNTS ARE NOT WALKED. An open/getdents on a hard NFS/CIFS/FUSE mount
  * whose server is down blocks in the kernel with no deadline and pins one of the
  * agent's shared command workers. The production leg reads /proc/self/mountinfo
- * once, at dispatch start (scan_mounts, streamed: a container host's table runs to
- * tens of megabytes); a candidate root that is on, under or contains a network
- * mount (yuzu::shared::is_network_fstype) is skipped BEFORE any syscall touches it
- * and records `network_fs_skipped`. A healthy network-mounted JDK is skipped too,
- * and a network-typed `/` skips every candidate. When the table cannot be read in
- * full the walk runs guarded only by the mounts read (`mountinfo_unreadable`).
+ * once, at dispatch start, through the shared bounded reader
+ * (yuzu::shared::fs_walk::read_network_mounts, agents/shared/mount_table_read.hpp,
+ * streamed: a container host's table runs to tens of megabytes); a candidate root
+ * that is on, under or contains a network mount (yuzu::shared::is_network_fstype) is
+ * skipped BEFORE any syscall touches it and records `network_fs_skipped`. A healthy
+ * network-mounted JDK is skipped too, and a network-typed `/` skips every candidate.
+ * When the table cannot be read in full, or one of its lines cannot be parsed, the
+ * walk runs guarded only by the mounts read (`mountinfo_unreadable`).
  * Residuals a plugin cannot close: a mount that appears after the snapshot, a
  * STACKED filesystem (an overlay, ecryptfs or loop device over a dead network mount
  * reports its own local type), a network or FUSE type the deny-list does not name
@@ -87,6 +89,7 @@
 #include "runtimes_parsers.hpp"
 #include "runtimes_python_parsers.hpp"
 
+#include <mount_table_read.hpp> // yuzu::shared::fs_walk::read_network_mounts (agents/shared)
 #include <network_fstype.hpp> // yuzu::shared::is_network_fstype (agents/shared)
 
 #include <algorithm>
@@ -141,16 +144,6 @@ inline constexpr std::string_view kTokMountinfoUnreadable = "linux:runtimes:moun
 inline constexpr std::size_t kMaxDirEntries = 16384;
 /// `release` read bound.
 inline constexpr std::size_t kMaxReleaseBytes = 64 * 1024;
-/// `/proc/self/mountinfo` is STREAMED, not slurped: procfs reports st_size 0 and a container host's
-/// table runs to tens of megabytes (16k mounts measured at 24.7 MB), so a whole-file cap fails the
-/// guard OPEN on exactly the busiest hosts and a larger one multiplies memory by the command pool.
-/// Bounds: kMountinfoChunk bytes per read; an unfinished line longer than kMaxMountinfoLine (a real
-/// line is a few KiB, an overlay with hundreds of layers ~100 KiB) is dropped, not kept, and
-/// scanning resumes at its newline (a line over 2 x the chunk is always dropped); and a runaway
-/// bound on the whole read.
-inline constexpr std::size_t kMountinfoChunk = 64 * 1024;
-inline constexpr std::size_t kMaxMountinfoLine = 64 * 1024;
-inline constexpr std::size_t kMaxMountinfoBytes = 256 * 1024 * 1024;
 
 /// Aggregate bounds for ONE action's walk, shared by every root and nesting level. A real host
 /// holds tens of runtimes; these leave two orders of magnitude of headroom while capping what a
@@ -170,8 +163,8 @@ struct WalkLimits {
 
 /// Everything a walk needs besides the root: its bounds and the absolute mount points of the
 /// network filesystems to keep away from (empty: no guard, the unit-suite default).
-/// `mountinfo_unreadable`: the mount table could not be read in full (the walk still runs, guarded
-/// by the mounts read).
+/// `mountinfo_unreadable`: the mount table could not be read in full, or one of its lines could not be
+/// parsed (the walk still runs, guarded by the mounts read).
 struct WalkConfig {
     WalkLimits limits{};
     std::vector<std::string> network_mounts{};
@@ -705,63 +698,6 @@ inline bool home_has_java_binary(DIR* home, ConstraintAccumulator& acc) {
                                                            : JvmFlavour::unmodelled;
 }
 
-/// The mount table at `path` (production: /proc/self/mountinfo) reduced to its network mount
-/// points, streamed line-wise (see kMountinfoChunk). `ok` is false when it cannot be read in full
-/// (absent, refused, not a regular file, an I/O error, more than `max_total` bytes, or a line too
-/// long to keep, which is skipped and the scan goes on): the caller then records
-/// `mountinfo_unreadable`, and the walk runs guarded only by the mounts read.
-struct MountScan {
-    std::vector<std::string> network_mounts;
-    bool ok = false;
-};
-
-inline MountScan scan_mounts(const char* path, std::size_t max_total = kMaxMountinfoBytes) {
-    MountScan s;
-    const int fd = ::open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    if (fd < 0) return s;
-    const yuzu::agent::ScopedFd guard{fd};
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return s;
-    const auto take = [&s](std::string_view lines) {
-        for (auto& m : network_mount_points(lines)) s.network_mounts.push_back(std::move(m));
-    };
-    std::string chunk(kMountinfoChunk, '\0');
-    std::string pending; // the unfinished last line of what has been read so far
-    std::size_t total = 0;
-    bool whole = true;     // false once a line was too long to keep
-    bool skipping = false; // inside such a line: drop bytes up to its newline
-    for (;;) {
-        const ssize_t n = ::read(fd, chunk.data(), chunk.size());
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return s;
-        }
-        if (n == 0) break;
-        total += static_cast<std::size_t>(n);
-        if (total > max_total) return s;
-        std::string_view in{chunk.data(), static_cast<std::size_t>(n)};
-        if (skipping) {
-            const auto nl = in.find('\n');
-            if (nl == std::string_view::npos) continue; // still inside the long line
-            in.remove_prefix(nl + 1);
-            skipping = false;
-        }
-        pending.append(in);
-        if (const auto nl = pending.rfind('\n'); nl != std::string::npos) {
-            take(std::string_view{pending}.substr(0, nl + 1));
-            pending.erase(0, nl + 1);
-        }
-        if (pending.size() > kMaxMountinfoLine) {
-            pending.clear();
-            skipping = true;
-            whole = false;
-        }
-    }
-    if (!skipping) take(pending);
-    s.ok = whole;
-    return s;
-}
-
 } // namespace walk
 
 // -- the three action walks ----------------------------------------------------------
@@ -922,15 +858,16 @@ inline MountScan scan_mounts(const char* path, std::size_t max_total = kMaxMount
     return {};
 }
 
-/// Production's WalkConfig: the default bounds plus the network mount points read from
-/// /proc/self/mountinfo (`mountinfo_unreadable` when it cannot be read in full). The path is a
-/// parameter so the unit suite can point it at a fixture.
+/// Production's WalkConfig: the default bounds plus the network mount points the shared reader found
+/// (`mountinfo_unreadable` when the table could not be read in full or a line of it could not be parsed; the
+/// mounts that were parsed still guard the walk). The reader is a parameter (the live read by default) so a test
+/// can feed a failed, a partial or a clean one.
 [[nodiscard]] inline WalkConfig production_config(
-    const char* mountinfo_path = "/proc/self/mountinfo") {
-    auto scan = walk::scan_mounts(mountinfo_path);
+    yuzu::shared::fs_walk::NetworkMounts (*read_mounts)() = &yuzu::shared::fs_walk::read_network_mounts) {
+    auto read = read_mounts();
     WalkConfig cfg;
-    cfg.network_mounts = std::move(scan.network_mounts);
-    cfg.mountinfo_unreadable = !scan.ok;
+    cfg.network_mounts = std::move(read.mounts);
+    cfg.mountinfo_unreadable = !read.complete;
     return cfg;
 }
 
