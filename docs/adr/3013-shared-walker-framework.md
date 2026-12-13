@@ -1,14 +1,20 @@
 ---
-status: proposed
+status: accepted
+status-note: >-
+  Ratified by the non-author approval of the pull request that added this ADR, as the `deciders` clause
+  provides. Implementation is partial: the `file_search` plugin and the server job meet most of the
+  decisions, and the places where shipped code does not meet one are listed under Migration debt.
 date: 2026-12-13
 owner: "@Doomgoose (Alex Young)"
 deciders: >-
   @Doomgoose (author and product owner for this decision). Ratified by PR approval from the engineering
   colleagues under the dev-branch protection rule (at least one non-author approval).
 effective: >-
-  Binding on merge for every agent plugin that walks a disk to answer a question, and for the server
-  surfaces that start, continue and read those walks. Fixed-location readers (package databases, registry
-  hives, OS configuration stores) are outside this ADR.
+  Binding on merge as the direction for every change to an agent plugin that walks a disk to answer a
+  question, and to the server surfaces that start, continue and read those walks. Nothing in the product
+  changes on merge: the plugins and routes stay as they are until the work that moves them lands, and
+  the shipped behaviour that does not meet this ADR is listed under Migration debt. Fixed-location
+  readers (package databases, registry hives, OS configuration stores) are outside this ADR.
 scope: >-
   agent, server: why one shared framework walks a disk for every plugin that needs to, what that framework
   owns and what a plugin may add, how it bounds itself and protects the device, how it reports what it did
@@ -210,7 +216,8 @@ The framework is layered, so that most of it can be tested without a disk.
 
 ## Standing invariants
 
-Breaking any of these makes a walk's answer untrustworthy.
+Breaking any of these makes a walk's answer untrustworthy. They bind every change from merge. Shipped
+code that does not meet one is listed under Migration debt, and that list only shrinks.
 
 1. Nothing that hides rows reads as complete; every unsearched part is named.
 2. "Not found" is said only within complete coverage; a search that searched nothing says so.
@@ -219,7 +226,26 @@ Breaking any of these makes a walk's answer untrustworthy.
 5. The walk never opens a file; a reader cannot be redirected by a link swapped in during the walk.
 6. Links and network mounts are never followed or entered.
 7. Choosing the root is an authorised act, gated and audited the same way for every plugin.
-8. No plugin carries a walk of its own.
+8. No plugin carries a walk of its own. The two that do are Migration debt and gain no caller.
+
+## Migration debt
+
+Shipped behaviour that does not meet a decision above. Each row is a fact about this build, with the place
+it lives. A change that removes a row deletes it; a row is never added for new code, and a plugin never
+gains a caller of a walk listed here.
+
+| Decision | Shipped behaviour that does not meet it | Where |
+|---|---|---|
+| D1, D2, D9, D13, invariant 8 | `filesystem` walks with its own `walk_bounded` for `search_dir` and `find_by_hash`. Names compare as bytes, there is no resumable position and no shared coverage statement, and in `find_by_hash` a file beyond the depth limit has no row. | `agents/plugins/filesystem/src/filesystem_find_by_hash.hpp` (`walk_bounded`) |
+| D7 | `search_dir` has no dispatch gate, and the stored rows of `search_dir` and `find_by_hash` are not in the restricted read tier (`find_by_hash` already needs an administrator or an approval). | `server/core/src/capability_decls/plugin_action_catalogue_a.hpp` |
+| D8 | The content hasher of `find_by_hash` opens the file it hashes by its path, refusing a link in the path where the operating system offers that as one call and otherwise only in the final component. It does not hold a directory. | `agents/plugins/filesystem/src/filesystem_find_by_hash.hpp` (the no-follow open) |
+| D1, D2, D13, invariant 8 | `component_inventory` walks breadth first with its own `walk_shared`. The roots come from the operating-system leg and nothing a request supplies, and its status words are its own. | `agents/plugins/component_inventory/src/component_walk.hpp` (`walk_shared`) |
+| D6, D9, D13 | `certificates` `scan` and `walk` list directories through the shared ordered walk, plan volumes (`walk`) through the shared plan and pace on the shared slice governor. Their cursor and stages are their own, they take no operator root, and a link seen on Linux or macOS is not counted. | `agents/plugins/certificates/src/certificates_discover.hpp`, `certificates_walk.hpp` |
+| D6 | `file_search` searches one root per search and has no all-volumes root. A filesystem of type `overlay` is refused as `fstype_not_allowed`, so the root filesystem of a container reads `not_searched`. | `agents/plugins/file_search/README.md`, "What is searched, and what is not" |
+| D5 | Each plugin that walks keeps its own per-device slot; no bound on walk slices running at once spans plugins. | `agents/plugins/certificates/src/certificates_plugin.cpp` (`with_walk_slot`), `agents/plugins/file_search/src/file_search_execute.hpp` |
+| D10 | A job takes explicit `agent_ids` only: it has no group, scope or all-devices form. | `docs/user-manual/rest-api.md`, "File Search Jobs" |
+| D10 | A device ends `capped` when a match does not fit the job's retained bound, and its search is not continued past that point. | `server/core/src/file_search_job_store.hpp` (`record_answer`, `kMaxMatchRows`) |
+| D11 | A workflow step carries no parameters, so a step cannot supply the search's mandatory root and pattern. | `server/core/src/workflow_engine.cpp` (step parsing) |
 
 ## Alternatives considered
 
