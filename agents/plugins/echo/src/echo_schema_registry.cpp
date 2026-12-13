@@ -480,10 +480,14 @@ const std::vector<CaptureSourceDef>& build_sources() {
             .name = "mapdrive",
             .dollar_name = "MapDrive",
             .os_support = {
-                {"windows", OsSupportStatus::kSupported,            "wnet",
+                {"windows", OsSupportStatus::kSupportedConstrained, "wnet",
                  "Outbound live: WNetOpenEnumW/WNetEnumResourceW + WNetGetUserW "
-                 "(unprivileged). Outbound history: HKCU\\Network + Map Network "
-                 "Drive MRU + MountPoints2 across offline profiles, ts = subkey "
+                 "(unprivileged) in the agent service's own logon session, so a "
+                 "signed-in user's live connections are not seen (that user's "
+                 "on-demand answer is network_config.mapped_drives). Outbound "
+                 "history: each profile's Network key + Map Network Drive MRU + "
+                 "MountPoints2 under that user's hive (HKU\\<SID>), across "
+                 "offline profiles, ts = subkey "
                  "last-write. Inbound live: NetSessionEnum L502→L10 — needs "
                  "local-admin / Server-Operator, degrades to empty on "
                  "ERROR_ACCESS_DENIED. Inbound history: Security event log 4624 "

@@ -58,7 +58,7 @@ class RoutesDefinition(unittest.TestCase):
     def test_every_other_action_still_has_its_definition(self):
         docs = [d for d in yaml.safe_load_all(DEFINITIONS.read_text(encoding="utf-8")) if d]
         actions = {d["spec"]["execution"]["action"] for d in docs}
-        self.assertEqual(actions, {"adapters", "ip_addresses", "dns_servers", "proxy", "dns_cache", "arp", "routes"})
+        self.assertEqual(actions, {"adapters", "ip_addresses", "dns_servers", "proxy", "dns_cache", "arp", "routes", "mapped_drives"})
 
 
 if __name__ == "__main__":

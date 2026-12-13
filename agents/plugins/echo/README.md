@@ -76,7 +76,7 @@ no events, so a quiet first tick is not evidence about the past.
 | Which software was installed or removed? | `query type=software` | Windows only (machine-wide Uninstall keys). Empty on Linux and macOS means not collected. |
 | Did a persistence or policy registry value change? | `sql` over `$Registry_Hourly` (`$Registry_Live` answers no rows) | Windows only. The newest data of each changed value (up to 512 bytes as `last_data`, except `[REDACTED by Echo]` under a `DefaultPassword` or `AltDefaultPassword` value name), its type and the image of the writing process when attributed (`last_actor_image`); the old value is not kept. A logged-off user's change is counted in the same tiers and never names a writer. |
 | Did the device sleep, wake, change power source, or have media attached? | `sql` over `$Power_Hourly`, `$Removable_Hourly` | `capture_gap` rows mark any stretch the agent could not see. |
-| Who is on the network segment, what did it resolve, which shares are mapped? | `recent_arp`, `recent_dns`, `recent_mapdrive`, or `query` with type arp, dns or mapdrive | `dns` is Windows only; `mapdrive` outbound live only on macOS. These are device-state sources: they are never part of the default `query` feed. |
+| Who is on the network segment, what did it resolve, which shares are mapped? | `recent_arp`, `recent_dns`, `recent_mapdrive`, or `query` with type arp, dns or mapdrive | `dns` is Windows only; `mapdrive` outbound live only on macOS, and on Windows the live outbound read sees the service account's own logon session (`network_config.mapped_drives` reads a signed-in user's drives). These are device-state sources: they are never part of the default `query` feed. |
 | Anything else in the warehouse | `sql` | A single SELECT against `$`-prefixed tables, validated by `validate_and_translate_sql` and run through the read-only `execute_user_query`, which interrupts a statement after 10 seconds (`query exceeded the 10 s statement deadline`, never a short result). The `usage` tables are not queryable here. |
 | Pull a time range out for another tool | `export` | JSON array of events, same filters as `query`. `limit` defaults to 1000; a value above 10000 (or zero or less) falls back to 1000. |
 
@@ -121,7 +121,7 @@ empty); `n/a` means the source does not apply to that OS. The table is read from
 | `arp` | neighbour-table changes | live: `GetIpNetTable2` | constrained: `entry_type` always `unknown` | live: `/proc/net/arp`, IPv4 |
 | `dns` | resolver-cache changes | live: DNS client cache | planned | planned |
 | `netconn` | connectivity transitions | live: event logs, backfills history | planned | planned |
-| `mapdrive` | mapped network shares, both directions | live: outbound, history and inbound (inbound needs local admin) | constrained: outbound live only | constrained: mounts and fstab, inbound needs Samba |
+| `mapdrive` | mapped network shares, both directions | constrained: outbound live is the service account's own logon session (a signed-in user's connections are not seen), history reads each profile's hive, inbound needs local admin | constrained: outbound live only | constrained: mounts and fstab, inbound needs Samba |
 | `power` | sleep, wake, AC transitions (cursor) | constrained: power broadcast | live: `pmset -g log` replay | constrained: logind, needs the libsystemd build, AC read always |
 | `removable` | media attach and detach, exec from removable (cursor) | live: event-log channels | constrained: DiskArbitration | constrained: udev netlink |
 | `registry` | registry value and key changes (cursor) | live: `RegNotifyChangeKeyValue`; logged-off profiles on the hourly tick (every 12 slow ticks, hourly at the default 300 s) via the guarded hive mount | n/a | n/a |
@@ -178,7 +178,7 @@ empty); `n/a` means the source does not apply to that OS. The table is read from
   read of that kind starts behind it. A session listing that fails (for example Win32 error 259
   under a virtual service account) skips the `user` tick the same way, so it is never recorded as
   nobody logged on; such an agent records no `user` events. The outbound `mapdrive` (WNet)
-  enumeration has no time limit.
+  enumeration has no time limit and runs in the service account's own logon session.
 - **`mapdrive` history backfill.** A one-time historical pass runs at agent init. A profile it could
   not read is retried individually, at most 7 attempts in total and no more than once per 24 hours,
   until it resolves or is abandoned. A hive mount that exceeds its 30 s bound ends that run's
