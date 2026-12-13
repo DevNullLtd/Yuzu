@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Mutation suite for server/core/src/outbound_close_guard.hpp (the outbound transport close guard, spike rule
-S13).
+"""Mutation suite for server/core/src/outbound_close_guard.hpp (the outbound transport close guard,
+spike rule S13).
 
 Adapted from the pre-merge spike's S13 mutation suite. Each mutant is a text patch applied to a
 COPY of the header in a fresh temporary directory, with a copy of

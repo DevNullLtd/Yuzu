@@ -34,7 +34,8 @@
 ///    the call site.
 ///    Every release records whether the library's fd still named the same socket (`LibFdState`).
 ///    The destructor-only path (an exception) cannot call the library; declare the guard BEFORE
-///    the client so the client is destroyed first, and the record shows `library_close_called`.
+///    the client so the client is destroyed first; the record then shows `library_close_called ==
+///    false` and the `lib_fd` state.
 ///  - J.6. A CLEAN release drains the receive queue (at most `kRecvDrainCap`) until the peer's
 ///    FIN, an RST, or the shared deadline, then closes normally.
 ///  - J.7. The decision is taken once. The release-time queue is recorded, never used to re-decide.
@@ -382,12 +383,14 @@ struct ReleaseRecord {
 /// The guard is the RAII owner of its reserved descriptor (the destructor releases it; copy and
 /// move are deleted), and the descriptor is a raw int and not a `ScopedFd` for two reasons:
 ///  1. The agent-side `ScopedFd` (agents/core/include/yuzu/agent/scoped_fd.hpp) is not reachable
-///     from the server tree: server code keeps file-local owners instead (see the comments at
-///     gateway_peer_pinset.cpp and legacy_sqlite_probe.hpp), and `common/include/` takes no I/O
-///     type.
-///  2. `dup3` re-targets this one number onto each library socket, and `release(close_library)`
-///     must close the LIBRARY's fd first and this dup second (J.5): an order a generic owner that
-///     closes on destruction cannot express.
+///     from the server tree (an agent-side header of another build target, as the comments at
+///     gateway_peer_pinset.cpp and legacy_sqlite_probe.hpp say), and `common/include/` takes no
+///     I/O type. Server code in this tree keeps file-local owners instead.
+///  2. The close is the last step of `release_impl()`, after the decision, the linger or drain and
+///     the record, and `fd()` reads -1 after it. `release(close_library)` closes the LIBRARY's fd
+///     first and this dup second (J.5), and `dup3` re-targets this one number onto each library
+///     socket. A raw int keeps that whole sequence in this class; it is a choice, not a claim that
+///     no owner type could be made to do it.
 class CloseGuard {
 public:
     /// `record` must outlive the guard; it is reset here.

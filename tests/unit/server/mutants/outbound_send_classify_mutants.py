@@ -107,7 +107,9 @@ def swap(a, b, token):
 
 # name, origin, expect ("run" | "compile"), [(old, new), ...]
 MUTANTS = [
-    # ---- the classifier's 13-row decision table, rows 1-13, adapted to c6aec872be
+    # ---- the classifier's 13-row decision table, rows 1-13, adapted to c6aec872be.
+    # Origin labels: "A row N" is row N of that 13-row decision table; "A-S4" and the other "A-..."
+    # labels are the interface-spec amendments cited in outbound_send_classify.hpp's header comment.
     ("01-step1-drop-send_ok", "A row 1", "run", [
         (STEP1_HEAD, STEP1_HEAD.replace("!f.send_ok && ", "", 1))]),
     ("02-step1-drop-status0", "A row 2", "run", [
@@ -211,7 +213,8 @@ def kill_group(p):
 
 
 def run_child(cmd, timeout):
-    """Run cmd in its own process group; on timeout kill the whole group. None means timed out."""
+    """Run cmd in its own process group. On timeout, and on any exception (Ctrl-C included), kill
+    and reap the whole group. None means timed out."""
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                          encoding="utf-8", errors="replace", env=CHILD_ENV,
                          start_new_session=True)
