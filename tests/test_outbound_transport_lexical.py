@@ -23,8 +23,14 @@ a commented-out include neither satisfies nor trips a rule):
      outbound_http_client.hpp.
   6. S3 / requirement 9. outbound_http_client.hpp contains no `set_logger(`: httplib has no
      logger getter, so the transport must be the only logger installer on its client.
+  7. A-PE1. outbound_transport.cpp constructs exactly one `httplib::Client <var>(...)`, and the
+     innermost brace scope holding that construction calls `<var>.set_path_encode(false)` after
+     it. The file has no other `set_path_encode(` call. httplib 0.59.0 defaults path_encode_ =
+     true (httplib.h:3000) and would re-encode the already-encoded target (httplib.h:9069-9098).
+     The behavioural proof is the "request target goes on the wire byte for byte" case in
+     test_outbound_transport.cpp.
 
-Red until outbound_transport.cpp exists (rules 4 and 5 report it missing). The self-test mutates
+Red until outbound_transport.cpp exists (rules 4, 5 and 7 report it missing). The self-test mutates
 in-memory copies (of the real tree, plus a synthetic transport .cpp while the real one is absent)
 and requires each rule to fire, and a comment to satisfy nothing. The single-site gate count is
 the coordinator's (tests/test_server_http_no_decompress_lexical.py); this file does not repeat it.
@@ -60,6 +66,50 @@ HARDEN = re.compile(r"\bharden_outbound_client\s*\(\s*\*?\s*\w+\s*,\s*OutboundBo
 HARDEN_ANY = re.compile(r"\bharden_outbound_client\s*\(")
 CAP_INIT = re.compile(r"\bkTransportBodyCap\s*(?:=|\{)\s*OutboundBodyCap\s*::\s*(\w+)")
 CAP_INIT_ANY = re.compile(r"\bkTransportBodyCap\s*(?:=|\{)")
+CLIENT_CTOR = re.compile(r"\bhttplib\s*::\s*Client\s+(\w+)\s*[({]")
+PATH_ENCODE_ANY = re.compile(r"\bset_path_encode\s*\(")
+
+
+def enclosing_scope(b, pos):
+    """(start, end) of the innermost {...} of blanked text `b` that contains offset `pos`;
+    (0, len(b)) at file scope."""
+    depth, i = 0, pos
+    while i > 0:
+        i -= 1
+        if b[i] == "}":
+            depth += 1
+        elif b[i] == "{":
+            if depth == 0:
+                break
+            depth -= 1
+    else:
+        return 0, len(b)
+    start, depth, j = i, 0, i
+    while j < len(b):
+        if b[j] == "{":
+            depth += 1
+        elif b[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return start, j + 1
+        j += 1
+    return start, len(b)
+
+
+def path_encode_problems(b):
+    """Rule 7 over the blanked transport .cpp."""
+    found = []
+    ctors = list(CLIENT_CTOR.finditer(b))
+    if len(ctors) != 1:
+        return [f"{CPP}: expected exactly one httplib::Client construction, found {len(ctors)} (A-NB3)"]
+    var = ctors[0].group(1)
+    _, end = enclosing_scope(b, ctors[0].start())
+    after = b[ctors[0].end():end]
+    if not re.search(r"\b" + re.escape(var) + r"\s*\.\s*set_path_encode\s*\(\s*false\s*\)", after):
+        found.append(f"{CPP}: the scope constructing `{var}` does not call {var}.set_path_encode(false) (A-PE1)")
+    if len(PATH_ENCODE_ANY.findall(b)) != 1:
+        found.append(f"{CPP}: expected exactly one set_path_encode( call, found {len(PATH_ENCODE_ANY.findall(b))}")
+    return found
 ENUM_BODY = re.compile(r"enum\s+class\s+OutboundBodyCap\b[^{]*\{(.*?)\};", re.S)
 
 
@@ -181,6 +231,8 @@ def problems(srcs):
             members = cap_members(srcs)
             if calls[0] not in members:
                 found.append(f"{CPP}: OutboundBodyCap::{calls[0]} is not a member of the closed set {sorted(members)}")
+        # 7. the target is sent as given
+        found.extend(path_encode_problems(b))
     # 6. the helper installs no logger
     if HELPER not in srcs:
         found.append(f"{HELPER}: missing")
@@ -206,6 +258,8 @@ inline constexpr OutboundBodyCap kTransportBodyCap = OutboundBodyCap::StatusOnly
 void attempt(const std::string& base) {
     httplib::Client cli(base);
     harden_outbound_client(cli, OutboundBodyCap::StatusOnly);
+    cli.set_path_encode(false);
+    configure(cli);
 }
 }
 """
@@ -306,6 +360,26 @@ class SelfTest(unittest.TestCase):
         self.assertNew(self.mutated(HELPER, h.replace("client.set_decompress(false);",
                                                       "client.set_decompress(false);\n    client.set_logger(nullptr);")))
         self.assertEqual(self.mutated(HELPER, "// client.set_logger(x);\n" + h), self.base)
+
+    def test_path_encode_off_at_the_construction_site(self):
+        good = GOOD_CPP
+        self.assertEqual([p for p in self.mutated(CPP, good) if p.startswith(CPP)], [])
+        line = "    cli.set_path_encode(false);\n"
+        # removed
+        self.assertNew(self.mutated(CPP, good.replace(line, "")))
+        # left on
+        self.assertNew(self.mutated(CPP, good.replace(line, "    cli.set_path_encode(true);\n")))
+        # in a comment
+        self.assertNew(self.mutated(CPP, good.replace(line, "    // cli.set_path_encode(false);\n")))
+        # on another variable
+        self.assertNew(self.mutated(CPP, good.replace(line, "    other.set_path_encode(false);\n")))
+        # moved out of the construction scope into another function
+        moved = good.replace(line, "") + "void configure(httplib::Client& cli) { cli.set_path_encode(false); }\n"
+        self.assertNew(self.mutated(CPP, moved))
+        # a second call that switches it back on
+        self.assertNew(self.mutated(CPP, good.replace(line, line + "    cli.set_path_encode(true);\n")))
+        # a second construction site
+        self.assertNew(self.mutated(CPP, good + "void g() { httplib::Client c2(\"x\"); c2.set_path_encode(false); }\n"))
 
     def test_missing_cpp_is_reported(self):
         m = dict(self.srcs)

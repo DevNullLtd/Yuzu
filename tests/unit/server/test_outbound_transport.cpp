@@ -675,6 +675,39 @@ TEST_CASE("outbound_transport: no Expect on the wire, identity, one connection (
     CHECK(*cs[0].kernel_bytes_received >= cs[0].request_head.size() + body.size());
 }
 
+TEST_CASE("outbound_transport: the request target goes on the wire byte for byte (A-PE1)",
+          "[outbound_transport]") {
+    // The transport sends targets that are already encoded and checked, so httplib must not
+    // re-encode them. httplib 0.59.0 defaults path_encode_ = true (httplib.h:3000), and
+    // encode_request_target (httplib.h:9069-9098) then changes the bytes:
+    //  - encode_path turns the literal '+' in the PATH into "%2B" (httplib.h:5845);
+    //  - normalize_query_string decodes then re-encodes the QUERY (httplib.h:9043-9064), so
+    //    "%20" can leave as "+", and the literal '+' (decoded as a space) changes too.
+    // So without cli.set_path_encode(false) at the construction site, the request line the
+    // server reads differs from PreparedRequest's target, and this case fails on the first CHECK
+    // below. The path holds a literal '+', so the case fails even if the query normalisation were
+    // to round-trip.
+    const std::string target = "/p%20a%2Bb+c%25d%C3%A9/x?q=%20x%2By+z%25w%C3%A9&k=v+w";
+    const std::string method = GENERATE(std::string("GET"), std::string("POST"));
+    const bool by_name = GENERATE(false, true);
+    CAPTURE(method, by_name);
+    fv::Listener l;
+    REQUIRE(l.ok());
+    ob::HttplibOutboundTransport t(test_config(), fixed_lookup({"127.0.0.1"}),
+                                   std::make_shared<net::ResolverPool>());
+    const auto url = by_name ? l.host_url(target) : l.url(target);
+    const auto tr =
+        timed_send(t, request(url, method, method == "POST" ? "{}" : ""), deadline_in(3s));
+    YUZU_CHECK_SEND(tr.r, O::Definite, R::Complete);
+    const auto cs = settled(l, 1);
+    INFO(describe(cs));
+    REQUIRE(cs.size() == 1);
+    const auto& head = cs[0].request_head;
+    const auto eol = head.find("\r\n");
+    REQUIRE(eol != std::string::npos);
+    CHECK(head.substr(0, eol) == method + " " + target + " HTTP/1.1");
+}
+
 TEST_CASE("outbound_transport: tcp_nodelay on and off, latency recorded (R11)",
           "[outbound_transport]") {
     // TIMING: recorded only (WARN); asserted only that every call is Definite.
