@@ -9598,14 +9598,26 @@ A device whose generic records visible to this read are more than 32, or more th
 left out whole and is not judged (see "Generic inventory per-device read limit" in the server
 administration guide). The `201` body's `data` always carries `excluded_agents` (agent ids in
 byte order, at most 100, only devices the caller may read) and `excluded_agent_count` (exact),
-and the audit detail of the success row is `inventory_query excluded_agent_count=N`. These are
-the figures of the read: it is made before `conditions` and `parent_id` apply, so the list can
+and the audit detail of the success row is `inventory_query excluded_agent_count=N`.
+`excluded_agents` and `excluded_agent_count`, and the count in the audit row, are those of the
+read: it is made before `conditions` and `parent_id` apply, so the list can
 name devices outside the parent set and devices that would not have matched. Left-out devices also
 count in the new set's `agents_unanswered`, so it reads `partial` and a scope that needs it to be
 complete (`NOT`, `LEN`, `STARTSWITH`) aborts with `result_set_unusable`: with no `parent_id` every
 one counts, with a `parent_id` only those that are members of the parent (every one when more than
 100 were left out, because the ids are then not all known), on top of the parent's own counts.
 Running the query again does not clear this while the device stays over the limit.
+
+To get a set that reads complete meanwhile, create a set from explicit device ids that leaves out
+the over-limit devices (`POST /api/v1/result-sets` with `device_ids`) and pass it as `parent_id`
+to this route. None of the left-out devices is a member of that parent, so the new set does not
+count them, as long as at most 100 devices are left out (above that the full count is kept). The
+new set omits them all the same, so `NOT` over it matches them. Creating the explicit set needs no
+RBAC write permission: the route requires a signed-in caller, `Infrastructure:Read` over every
+listed device when `device_ids` is not empty, and for an MCP token the tier check for
+`Infrastructure:Write`; a service-scoped token is refused. Every listed id must be a connected
+agent at that moment, or the whole request is refused, so a device that is offline then is in
+neither set and `NOT` over the new set matches it too.
 
 One behavior worth calling out here: when the underlying inventory read hits
 the server row cap or 8 MiB aggregate payload cap, the route returns **503**
@@ -15694,7 +15706,7 @@ let a service token probe or own-check a result set it never minted.
 | 400 | `expression` missing/empty, or fails to parse/validate |
 | 403 | Service-scoped API token — denied outright, before the fleet-read gate or evaluation ladder ever run (#4980-class cross-service-reach fix). No `.permission` field in the error body: a service-scoped caller holding `Infrastructure:Read` is still denied, so naming it would be a false self-remediation claim |
 | 404 | A `from_result_set:<id>` atom references a result set that is absent, expired, or not owned by the caller (`RESULT_SET_NOT_FOUND`) — existence-oracle-safe, same body shape as the result-set routes' own `load_owned` 404; a server-side audit row is still written |
-| 503 | Scope evaluation aborted — never silently under-reports the match set. A store preload (tag/props/result-set) failed or the cross-replica presence read failed is TRANSIENT (`db_degraded`/`presence_degraded`, `retry_after_ms: 5000`); a referenced result set that is still pending is `result_set_unusable` (`retry_after_ms: 5000`, with the remediation to wait until the set is materialized, then retry); one that has failed, or is incomplete (an agent failed or never answered) and referenced under `NOT`, `LEN` or `STARTSWITH`, is `result_set_unusable` with `retry_after_ms: null` and the remediation to re-run the producer that created the set (the message names the set and the cause: `pending`, `failed` or `incomplete`; a set that is partial because an inventory query left a device out over the per-device limit stays partial until that device is within the limit); no dispatching principal was available or a required store isn't wired is PERMANENT (`principal_unresolved`/`unresolvable`, `retry_after_ms: null` — a retry cannot fix either); the evaluator itself being unwired (misconfiguration) also carries `retry_after_ms: null` |
+| 503 | Scope evaluation aborted — never silently under-reports the match set. A store preload (tag/props/result-set) failed or the cross-replica presence read failed is TRANSIENT (`db_degraded`/`presence_degraded`, `retry_after_ms: 5000`); a referenced result set that is still pending is `result_set_unusable` (`retry_after_ms: 5000`, with the remediation to wait until the set is materialized, then retry); one that has failed, or is incomplete (an agent failed or never answered) and referenced under `NOT`, `LEN` or `STARTSWITH`, is `result_set_unusable` with `retry_after_ms: null` and the remediation to re-run the producer that created the set (the message names the set and the cause: `pending`, `failed` or `incomplete`; a set that is partial because an inventory query left a device out over the per-device limit is partial again on a re-run until that device is within the limit; rebuild a partial parent set first, because a set narrowed by a parent inherits the parent's stored counts); no dispatching principal was available or a required store isn't wired is PERMANENT (`principal_unresolved`/`unresolvable`, `retry_after_ms: null` — a retry cannot fix either); the evaluator itself being unwired (misconfiguration) also carries `retry_after_ms: null` |
 
 #### `POST /api/scope/estimate`
 

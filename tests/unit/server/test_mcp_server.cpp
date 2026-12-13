@@ -23987,8 +23987,10 @@ TEST_CASE("MCP preview_scope_targets: result_set_unusable carries an honest retr
         CHECK(body["error"]["data"]["retry_after_ms"].is_null());
         CHECK(body["error"]["data"].value("remediation", "") ==
               "re-run the producer that created the set, then use the new set; a set that is "
-              "partial because an inventory query left a device out over the per-device limit "
-              "stays partial until that device is within the limit");
+              "partial because an inventory query left a device out over the per-device limit is "
+              "partial again on a re-run until that device is within the limit; rebuild a "
+              "partial parent set first, because a set narrowed by a parent inherits the "
+              "parent's stored counts");
     }
 }
 

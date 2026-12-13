@@ -7261,9 +7261,11 @@ groups:
             earlier build stays as it was). source_limit is a new source name from a
             device that already holds 1000: find what is producing new source names
             there and stop it; stored rows go only with a device decommission, which
-            is irreversible. Find the agent in the server log (InventoryStore: upsert
-            rejected); that WARN is sampled, so only debug logging names every refused
-            entry. The alert clearing does not mean the cause is fixed: an entry
+            is irreversible. Find the agent in the server log, in the InventoryStore:
+            upsert rejected WARN. A blank key is logged every time. The other two
+            WARNs are sampled; only debug logging names every such refusal
+            (InventoryStore: upsert refused (key over the bound), upsert refused
+            (source limit)). The alert clearing does not mean the cause is fixed: an entry
             re-sent only with the weekly full report is still refused.
           runbook_url: "https://docs.yuzu.io/runbooks/inventory-ingest"
       - alert: YuzuInventoryReadDegraded

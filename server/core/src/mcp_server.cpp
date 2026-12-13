@@ -1729,8 +1729,9 @@ static const ToolDef kTools[] = {
      "kInternalError result_set_unusable and retry_after_ms 5000; one that has failed, or is "
      "incomplete (partial) and referenced under NOT, LEN or STARTSWITH, aborts as "
      "result_set_unusable with retry_after_ms null (re-run the producer that created the set; a set that is partial "
-     "because an inventory query left a device out over the per-device limit stays partial until "
-     "that device is within the limit). "
+     "because an inventory query left a device out over the per-device limit is partial again on "
+     "a re-run until that device is within the limit, and a partial parent set has to be rebuilt "
+     "first because a set narrowed by a parent inherits its stored counts). "
      "REST v1 twin: POST /api/v1/scope/preview.",
      R"({"type":"object","properties":{"expression":{"type":"string","minLength":1,"description":"Scope expression"}},"required":["expression"]})",
      R"j({"type":"object","properties":{"expression":{"type":"string"},"matched_count":{"type":"integer"},"matched_agents":{"type":"array","items":{"type":"string"}},"warning":{"type":"string","description":"Present only when the match count exceeds the display threshold"}},"required":["expression","matched_count","matched_agents"]})j"},
@@ -1795,9 +1796,9 @@ static const ToolDef kTools[] = {
      "judged: the result always carries `excluded_agents` (at most 100, only devices the caller "
      "may read) and `excluded_agent_count` (exact). The new set counts them in "
      "agents_unanswered and is partial: with no `parent_id` every one, with a `parent_id` only "
-     "members of the parent (every one when more than 100 were left out). The result's counts and "
-     "names are those of the read, made before `conditions` and `parent_id` apply, so they can "
-     "name a device outside the parent set. A parent_id that is "
+     "members of the parent (every one when more than 100 were left out). `excluded_agents` and "
+     "`excluded_agent_count` in the result are those of the read, made before `conditions` and "
+     "`parent_id` apply, so they can include a device outside the parent set. A parent_id that is "
      "pending or failed is refused -32602 RESULT_SET_NOT_READY; the new set inherits the "
      "parent's agents_failed and agents_unanswered. REST v1 twin: "
      "POST /api/v1/result-sets/from-inventory-query.",
