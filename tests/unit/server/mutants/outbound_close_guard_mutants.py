@@ -13,7 +13,7 @@ only ever read: its SHA-256 is checked before and after the run, and the script 
     build fails; any other build failure of a "run" mutant is an ERROR, not a kill.
   * A patch whose anchor text is not found exactly once is an ERROR (the header drifted).
 
-Not a meson test: it builds about 30 binaries (roughly a minute each), so it is run by hand, one C++
+Not a meson test: it builds about 40 binaries (roughly a minute each), so it is run by hand, one C++
 build at a time, at nice 19.
 
 usage: outbound_close_guard_mutants.py [--vcpkg DIR] [--cxx CXX] [--only SUBSTR] [--keep]
@@ -56,12 +56,12 @@ LOOP_TRACK = """        long rv_first = -2, rv_last = -2;
                 break;"""
 TIMEOUT_BREAK = """            if (Clock::now() >= deadline_)
                 break;
-            waited = true;"""
+            if (fd_ < 0)"""
 TIMEOUT_FLAG = """            if (Clock::now() >= deadline_) {
                 timed_out = true;
                 break;
             }
-            waited = true;"""
+            if (fd_ < 0)"""
 WAITED = "        bool waited = false;\n"
 WAITED_FLAG = "        bool waited = false;\n        bool timed_out = false;\n"
 UNACKED_OK = "        const bool unacked_ok = d.at_mark.settled && d.at_mark.value == 0;\n"
@@ -92,8 +92,8 @@ MUTANTS = [
          "        const bool recvq_ok = true;")]),
     # ---- the spike's review-3 six
     ("rv-adopt-no-linger", "spike review 3", "run", [
-        ("        if (adopted_ && fd_ >= 0) {\n            close_guard_detail::set_linger_abort(fd_);\n",
-         "        if (adopted_ && fd_ >= 0) {\n")]),
+        ("        if (replacing)\n            close_guard_detail::set_linger_abort(fd_);\n",
+         "        (void)replacing;\n")]),
     ("rv-rearm-on-progress", "spike review 3", "run", [
         (LOOP, LOOP_TRACK % "if (rv_last != -2 && u.settled && u.value < rv_last)\n"
                             "                deadline_ = Clock::now() + d.budget;")]),
@@ -179,10 +179,52 @@ MUTANTS = [
         ('        : record_(record), fd_(::open("/dev/null", O_RDONLY | O_CLOEXEC)) {',
          "        : record_(record), fd_(-1) {")]),
     ("adopt-fail-open", "PR 0.2 R-a 1", "run", [
-        ("            close_guard_detail::refuse_connect(library_socket);\n", "")]),
+        ("            record_.adopt_failed = true;\n            refuse(library_socket);\n",
+         "            record_.adopt_failed = true;\n")]),
     ("adopt-fail-judged", "PR 0.2 R-a 1", "run", [
         ("        if (adopt_failed_) {\n            d.reason = CleanReason::AbortAdoptFailed;\n"
          "            return latch(d);\n        }\n", "")]),
+    # ---- review R-c-0.2a: sticky adopt failure (S2), refusal and CLOEXEC (S3, S8), counts (N4)
+    ("adopt-after-fail-ok", "R-c-0.2a S2 (spec A-S2)", "run", [
+        ("        if (adopt_failed_) {\n            refuse(library_socket);\n            return false;\n        }\n",
+         "")]),
+    ("dup-inheritable", "R-c-0.2a S8", "run", [
+        ("                rc = ::dup3(library_socket, fd_, O_CLOEXEC);",
+         "                rc = ::dup3(library_socket, fd_, 0);")]),
+    ("refusal-inheritable", "R-c-0.2a S8", "run", [
+        ("            rc = ::dup3(u, library_socket, O_CLOEXEC);",
+         "            rc = ::dup3(u, library_socket, 0);")]),
+    ("replaced-counted-early", "R-c-0.2a N4", "run", [
+        ("        if (replacing)\n            close_guard_detail::set_linger_abort(fd_);\n",
+         "        if (replacing) {\n            close_guard_detail::set_linger_abort(fd_);\n"
+         "            ++record_.replaced_abortive;\n        }\n"),
+        ("        if (replacing)\n            ++record_.replaced_abortive;\n", "")]),
+    ("fallback-no-shutdown", "R-c-0.2a S3", "run", [
+        ("        (void)::shutdown(library_socket, SHUT_RDWR);\n        return true;",
+         "        return true;")]),
+    ("fallback-not-recorded", "R-c-0.2a S3", "run", [
+        ("            record_.refused_by_shutdown = true;", "            (void)0;")]),
+    # ---- review R-c-0.2a S5: decisions the spec names that had no mutant
+    ("send-failed-unchecked", "R-c-0.2a S5 (J.2)", "run", [
+        ("        if (!p.send_ok) {\n            d.reason = CleanReason::AbortSendFailed;\n"
+         "            return latch(d);\n        }\n", "")]),
+    ("body-not-handed-unchecked", "R-c-0.2a S5 (J.2)", "run", [
+        ("        if (!p.body_handed) {\n            d.reason = CleanReason::AbortBodyNotHanded;\n"
+         "            return latch(d);\n        }\n", "")]),
+    ("unsettled-clean", "R-c-0.2a S5 (J.3)", "run", [
+        (UNACKED_OK, "        const bool unacked_ok = d.at_mark.value <= 0;\n")]),
+    ("unsettled-reads-zero", "R-c-0.2a S5 (J.3)", "run", [
+        ("    u.value = -1;\n    u.settled = false;\n    return u;",
+         "    u.value = 0;\n    u.settled = true;\n    return u;")]),
+    ("recvq-failure-reads-zero", "R-c-0.2a S5 (J.3)", "run", [
+        ("    return ::ioctl(fd, SIOCINQ, &v) == 0 ? v : -1;",
+         "    return ::ioctl(fd, SIOCINQ, &v) == 0 ? v : 0;")]),
+    ("mark-after-release", "R-c-0.2a S5 (B2)", "run", [
+        ("        if (marked_ || released_)\n            return decision_;\n        marked_ = true;",
+         "        if (marked_)\n            return decision_;\n        marked_ = true;")]),
+    ("unreserved-waits", "R-c-0.2a N2", "run", [
+        ("            if (fd_ < 0)\n                break; // nothing reserved or adopted: no reading can ever settle, do not wait\n",
+         "")]),
 ]
 
 
@@ -203,8 +245,8 @@ def build_and_run(work, name, header_text, test_text, args):
     d = work / name
     (d / HEADER_REL.parent).mkdir(parents=True)
     (d / TEST_REL.parent).mkdir(parents=True)
-    (d / HEADER_REL).write_text(header_text)
-    (d / TEST_REL).write_text(test_text)
+    (d / HEADER_REL).write_text(header_text, encoding="utf-8")
+    (d / TEST_REL).write_text(test_text, encoding="utf-8")
     exe = d / "t"
     v = Path(args.vcpkg)
     src_dir = (d / HEADER_REL.parent).as_posix()
@@ -212,12 +254,13 @@ def build_and_run(work, name, header_text, test_text, args):
            "-isystem", str(v / "include"), f'-DYUZU_SERVER_SRC_DIR="{src_dir}"',
            str(d / TEST_REL), "-o", str(exe),
            str(v / "lib" / "manual-link" / "libCatch2Main.a"), str(v / "lib" / "libCatch2.a")]
-    b = subprocess.run(cmd, capture_output=True, text=True)
+    b = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if b.returncode != 0:
         return "build_failed", [], b.stderr[-1500:]
     try:
         p = subprocess.run(["nice", "-n", "19", str(exe), TAG, "--reporter", "xml"],
-                           capture_output=True, text=True, timeout=600)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=600)
     except subprocess.TimeoutExpired:
         return "timeout", [], ""
     failing = []
@@ -244,8 +287,8 @@ def main():
     header_path = REPO / HEADER_REL
     test_path = REPO / TEST_REL
     before = sha256(header_path)
-    header = header_path.read_text()
-    test = test_path.read_text()
+    header = header_path.read_text(encoding="utf-8")
+    test = test_path.read_text(encoding="utf-8")
     work = Path(tempfile.mkdtemp(prefix="yuzu_test_close_guard_mutants_"))
     lines = ["| Mutant | Origin | Expect | Result | Failing cases / note |", "|---|---|---|---|---|"]
     ok = True
@@ -274,7 +317,12 @@ def main():
                 if st == "build_failed":
                     note = "BUILD FAILED (not a kill): " + " ".join(err.split())[-300:]
             ok = ok and killed
-            lines.append(f"| {name} | {origin} | {expect} | {'killed' if killed else '**SURVIVED**'} | {note} |")
+            if killed and st == "timeout":
+                verdict = "killed (TIMEOUT)"
+                note = "the run did not end in 600 s: a hang counts as a kill, but look at it"
+            else:
+                verdict = "killed" if killed else "**SURVIVED**"
+            lines.append(f"| {name} | {origin} | {expect} | {verdict} | {note} |")
             print(lines[-1], flush=True)
     finally:
         after = sha256(header_path)
@@ -289,7 +337,7 @@ def main():
         print("kept", work)
     if args.report:
         Path(args.report).write_text(f"# close guard mutation run {time.strftime('%Y-%m-%dT%H:%M:%S')}\n\n"
-                                     f"header sha256 {before}\n\n" + txt)
+                                     f"header sha256 {before}\n\n" + txt, encoding="utf-8")
     sys.exit(0 if ok else 1)
 
 
