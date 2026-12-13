@@ -126,18 +126,22 @@ Before and during a slice the framework judges the device's load (processor, dis
 pressure, battery). A busy device slows the walk, then ends the slice early with the position intact and a
 reason that says the device was busy; a busy answer is an answer, and the search resumes later. There is no
 override: a device that stays busy is not searched until it is not. Plugins inherit this and cannot opt
-out.
+out. Admission across consumers belongs to the framework too: one bound on walk slices running at once on a
+device, shared by every plugin that walks, and a caller it refuses gets the busy answer. The value is an
+engineering choice.
 
 ### D6. A search starts from a root the caller names, or from every local volume
 
 A search covers either one root the caller names, or every eligible local volume on the device. Both are
-spelled the same way on every operating system. The framework decides which volumes are eligible: local
-filesystems on an allow-list; never a network mount, a pseudo-filesystem or a cloud placeholder it would
+spelled the same way on every operating system. The framework decides which volumes are eligible: fixed
+local disks whose filesystem is on an allow-list; never a network mount, a pseudo-filesystem or a cloud placeholder it would
 have to recall. A volume it cannot search is reported as not searched, with its cause, so a device whose
 only volume is unsupported is visibly different from one with nothing to find. Where an operating system
 presents one disk under several names (snapshots, firmlinked data volumes, bind mounts), the framework
 searches each distinct searchable tree once. Equivalent views of the same tree are searched once; separate
-volumes or subvolumes on one disk stay separate, and any snapshot it declines is reported as not searched.
+volumes or subvolumes on one disk stay separate, and any snapshot it declines is reported as not searched. On macOS the volumes of one disk container are one
+unit. The overlay root filesystem of a container is searched as that device's root, so a search of a
+container never reports an empty answer for a root it did not look at.
 
 ### D7. Choosing where to look across a tree is a privileged act
 
@@ -189,8 +193,13 @@ complete only when every device has reached an outcome, and it does not read a s
 closing status as a success. What the server keeps of the matches is bounded, and the answer keeps two
 things apart: how far the search got (coverage), and how much of the result was retained (completeness of
 the stored matches). The job stores each device's position as the sealed token the device issued, unread and
-unaltered, and restarts a device's search once when the device refuses it. Starting a job takes the same
-authority as D7 and an additional confirmation above a set device count.
+unaltered, and restarts a device's search once when the device refuses it. The target set comes from named
+devices, or from a scope, a group or all devices, and is fixed when the job is created; an empty set is
+refused. A device's search continues past the retained bound and the job keeps a bounded page of matches.
+Starting a job takes the same authority as D7. Above 100 devices the sender also confirms on the create
+request, once: that confirmation is the sender's own, not an approval, and neither it nor the approval is
+asked for again per slice. The approval a non-administrator needs is bound when the job is created, through
+the one core-owned approval primitive (ADR-1005), and no new gate is added.
 
 ### D11. Every surface reaches the same walk
 
@@ -310,8 +319,9 @@ gains a caller of a walk listed here.
   A one-level listing keeps its gate, and the component and certificate plugins keep their own. The stored
   tier is derived per plugin in this build, so how `files`, which also holds actions that are not cross-tree
   searches, carries that tier is an engineering decision of the merge that creates it, not of this ADR.
-- The bounded content readers move to a held-directory model where the walk can offer one; this changes the
-  accepted path-based reading model of ADR-3008 and ADR-3010 and is carried out under them.
+- A reader meets the property of D8: a directory swapped for a link during the walk cannot redirect it. This
+  ADR amends neither ADR-3008 nor ADR-3010. A change that moves a reader to a held-directory model amends
+  ADR-3008 D3, D5 and D6 and ADR-3010 D10f, in its own pull request with its own `amends` field.
 - The agent's daily inventory sync is a consumer of the component sweep. Its migration keeps one useful
   inventory per cycle, so the sync drives continuation and applies the shared coverage words instead of
   keeping its own completeness rules.
@@ -332,12 +342,14 @@ The framework is not called complete until, on a real device of each operating s
    dot-directory, under a name with spaces and non-ASCII characters, and as a directory named like a file,
    give identical answers from every plugin that walks, and the file past the limit is named as a gap.
 2. A search of a device whose root is never searched (an unsupported filesystem) reports no coverage, never
-   an empty complete answer.
+   an empty complete answer, and a search of a container searches its overlay root filesystem as the
+   device's root.
 3. A busy device ends a slice early with its position intact, and the search resumes to the same answer.
 4. A position cannot be replayed against a different question or root.
 5. A directory replaced by a link during a walk does not redirect a read of a match.
 6. A search of every volume from the server ends at an outcome for every device, including one that was
-   busy, and says whether the stored matches were cut.
+   busy, and says whether the stored matches were cut; a device with more matches than the retained page still ends
+   at a coverage outcome.
 7. A caller without the authority to choose the root of a cross-tree search is refused by every plugin that
    offers one.
 8. The stored results of a migrated cross-tree search action are readable only in the restricted read tier.
@@ -358,3 +370,17 @@ meet, not a fixed mechanism (D8); the filesystem plugin's actual baseline (Conte
 (plugin-wide stored tier, the content-reader model, the daily inventory sync). One reviewer rated the D7 and
 D8 points as blocking and the other as non-blocking; they were resolved by wording, because neither
 mandated an implementation choice the ADR does not make.
+
+The merging review of the pull request that added this ADR approved it with six medium and three low
+findings, and each is adopted: every omission is accounted for, not named without bound (D3, invariant 1);
+whether a one-level listing is in scope (D7); the per-operating-system name rule (D9); the shipped position
+requirements (D4, invariant 3, D10); the status and the listed shipped exceptions (front matter, invariants,
+Migration debt); the reader consequence, stated so that it amends neither ADR-3008 nor ADR-3010 (D8,
+Consequences); admission across plugins (D5); the confirmation above a set device count as the sender's own
+step beside the core-owned approval (D10); and a confirmation item for the restricted stored tier.
+
+The owner then ruled on the open points: D7 governs cross-tree search only, with the reasons above; the
+plugin names `files`, `components` and `certificates` (D13); the volume rule, with a macOS disk container as
+one unit and the overlay root filesystem of a container searched (D6); the target set and the confirmation
+above 100 devices (D10); and the retained page of matches, with coverage and retained-result completeness
+reported apart (D10).
