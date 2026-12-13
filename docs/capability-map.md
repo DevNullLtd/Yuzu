@@ -256,7 +256,7 @@ Multi-step workflows (`WorkflowEngine`) can be started over REST v1 (`POST /api/
 
 ### 3.4 Disk Information :white_check_mark: `T1`
 
-Covered by the `hardware` plugin (`disks`), plus `disk_space` (`free`, all three OSes) and `disk_actions` (`smart`, `volumes`, `partitions`, `topology`; Windows supported, macOS constrained, Linux planned).
+Covered by the `hardware` plugin (`disks`), plus `disk_space` (`free`, all three OSes) and `disk_actions` (`smart`, `volumes`, `partitions`, `topology`; Windows supported, macOS constrained; Linux reads `volumes`, `partitions` and `topology`, with `topology` constrained, and `smart` is not implemented).
 
 ### 3.5 Processor Details :white_check_mark: `T1`
 

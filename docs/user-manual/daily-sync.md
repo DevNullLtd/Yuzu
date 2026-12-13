@@ -632,8 +632,8 @@ on a few at-limit devices to see which walk is largest.
   machine root is dropped, and the agent logs how many. `anchor_app` is one folder name, never a
   path. Every text field of a component row comes from the host's files and is attacker-plantable:
   it is clamped to the field limit on the wire and must stay escaped wherever it is shown.
-- **Mount points.** `device_ci` replaces a volume or partition mount point under a user profile or
-  under `/Volumes` with `[redacted]`.
+- **Mount points.** `device_ci` replaces a volume or partition mount point under a user profile,
+  under `/Volumes`, or under `/media` or `/run/media` with `[redacted]`.
 - **Licences.** `software_licensing` replaces the per-user reference with a keyed hash by default;
   the key never leaves the agent.
 
@@ -657,8 +657,8 @@ sync, defeating the hash-skip protocol.
   node WWNs and iSCSI initiator, target and portal values, identifiers of the same kind; no OS is
   read for them in this build. The same **`--inventory-disable`** flag suppresses
   `device_ci` along with the other sources (it gates the whole daily-sync thread). A volume
-  or partition mount point under a user profile or under `/Volumes` is replaced with
-  `[redacted]` before it is sent. That removes one route to a personal name and is not a
+  or partition mount point under a user profile, under `/Volumes`, or under `/media` or
+  `/run/media` is replaced with `[redacted]` before it is sent. That removes one route to a personal name and is not a
   consent mechanism; other folder mounts, free text in the other columns, and the device
   name, domain and OU are sent as the machine reports them.
 - **Pipes in firmware text.** The `hardware` plugin writes a literal `|` in a CPU model or a
@@ -677,8 +677,8 @@ sync, defeating the hash-skip protocol.
   `<os>:planned` means the collector for that OS is not shipped yet; `agent:action_absent`
   means the loaded plugin does not have the action; `agent:plugin_not_loaded` means the plugin
   that serves the section (`disk_actions` or `san_inventory`) is not loaded on that host;
-  `agent:mount_points_redacted` means at least one mount point under a user profile or under
-  `/Volumes` was replaced with `[redacted]` and the rest of the row is unchanged. A Windows volume
+  `agent:mount_points_redacted` means at least one mount point under a user profile, under
+  `/Volumes`, or under `/media` or `/run/media` was replaced with `[redacted]` and the rest of the row is unchanged. A Windows volume
   read that does not complete is not a section state: the agent skips that day's collection and the
   stored record stands. To see how many devices report each state, query
   `SELECT kind, level, reason, count(*) FROM device_inventory_store.device_ci_section GROUP BY kind, level, reason ORDER BY kind, count(*) DESC;`.
