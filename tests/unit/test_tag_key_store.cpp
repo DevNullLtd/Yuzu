@@ -19,6 +19,8 @@
  *  - macOS: a read that accepts a mode other than exactly 0600, follows a link, accepts a directory or
  *    reads past the format's length, or a create that leaves a temporary file behind, fails the macOS
  *    case (each refusal compares the file byte for byte and its mode afterwards: nothing is repaired).
+ *  - windows (real files): a load that skips the DACL read, accepts an unprotected, NULL or foreign-trustee
+ *    DACL, or repairs one, fails the Windows DACL case (it compares the file's bytes and DACL before and after).
  *  - rotation (real files): a rotate that does not replace the file, or that does not step the
  *    generation, fails the rotation case.
  *  - linux: an open_or_create or rotate that answers anything but unsupported, or that creates a file,
@@ -67,6 +69,8 @@
 #include <vector>
 
 #ifdef _WIN32
+#include "win_acl_test_helpers.hpp"
+
 #include <windows.h>
 
 #include <aclapi.h>
@@ -890,15 +894,8 @@ TEST_CASE("tag key store (real files): the key is created under the platform pro
         ++magics;
     CHECK(magics == 1);
 
-    // The DACL is protected: it does not inherit the directory's entries.
-    PSECURITY_DESCRIPTOR descriptor = nullptr;
-    REQUIRE(::GetNamedSecurityInfoW(file.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
-                                    nullptr, nullptr, nullptr, &descriptor) == ERROR_SUCCESS);
-    const std::unique_ptr<void, decltype(&::LocalFree)> descriptor_guard{descriptor, ::LocalFree};
-    SECURITY_DESCRIPTOR_CONTROL control = 0;
-    DWORD revision = 0;
-    REQUIRE(::GetSecurityDescriptorControl(descriptor, &control, &revision));
-    CHECK((control & SE_DACL_PROTECTED) != 0);
+    // The DACL is the protected owner-only one: SYSTEM, Administrators and this account, nobody else.
+    yuzu::test::win_acl::assert_owner_only(file);
 #else
     // The file is the payload itself, on one link, owned by this user, mode exactly 0600.
     CHECK(stored.size() == tk::kPayloadBytes);
@@ -990,6 +987,57 @@ TEST_CASE("tag key store (real files): rotation replaces the file with the next 
 }
 
 #endif // _WIN32 || __APPLE__
+
+#ifdef _WIN32
+
+TEST_CASE("tag key store (Windows): a key file whose DACL is not the protected owner-only one is refused untouched",
+          "[tag_key][store][windows]") {
+    namespace acl = yuzu::test::win_acl;
+    const yuzu::test::TempDir dir("yuzu_test_tagkey_");
+    std::filesystem::create_directories(dir.path);
+    REQUIRE(ag::TagKey::open_or_create(dir.path).key.has_value());
+    const auto file = key_file_in(dir.path);
+    const std::string stored = read_all(file);
+    const std::vector<std::string> owner_only{acl::kSystem, acl::kAdministrators, acl::token_user_sid()};
+
+    // Each damage changes the DACL and nothing else; the load refuses it and repairs nothing.
+    const auto refused_untouched = [&](const char* damage) {
+        INFO(damage);
+        const acl::DaclFacts before = acl::dacl_facts(file);
+        const auto refused = ag::TagKey::open_or_create(dir.path);
+        CHECK(refused.status == ag::TagKeyStatus::unavailable);
+        CHECK(refused.reason == TagKeyReason::insecure_mode);
+        CHECK_FALSE(refused.key.has_value());
+        CHECK(read_all(file) == stored);
+        const acl::DaclFacts after = acl::dacl_facts(file);
+        CHECK(after.dacl_protected == before.dacl_protected);
+        CHECK(after.allowed == before.allowed);
+    };
+
+    // An entry for Users on a DACL that is not protected: the shape a file has when it arrives without its
+    // own descriptor and inherits the data directory's.
+    acl::seed_users_ace(file, false);
+    refused_untouched("a Users entry on an unprotected DACL");
+
+    // The same entry on a protected DACL.
+    acl::set_only_dacl(file, FILE_ALL_ACCESS, {acl::kSystem, acl::token_user_sid(), acl::kUsers});
+    refused_untouched("a protected DACL with a trustee outside the three");
+
+    // A NULL DACL grants everyone; it is kept protected so it is the one defect.
+    std::wstring name = file.wstring();
+    REQUIRE(::SetNamedSecurityInfoW(name.data(), SE_FILE_OBJECT,
+                                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                    nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS);
+    refused_untouched("a NULL DACL");
+
+    // A protected DACL of exactly the three loads: the refusals above are about the DACL and nothing else.
+    acl::set_only_dacl(file, FILE_ALL_ACCESS, owner_only);
+    const auto loaded = ag::TagKey::open_or_create(dir.path);
+    CHECK(loaded.status == ag::TagKeyStatus::ready);
+    CHECK(read_all(file) == stored);
+}
+
+#endif // _WIN32
 
 #ifdef __APPLE__
 
