@@ -89,7 +89,9 @@ class GitCase(unittest.TestCase):
     def put(self, repo, rel, text):
         p = Path(repo) / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text, encoding="utf-8", newline="")
+        # open() rather than Path.write_text(newline=...), which needs Python 3.10; the script supports 3.9.
+        with open(p, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
 
     def commit(self, repo, msg, date=None):
         self.clock += 1
@@ -845,9 +847,22 @@ class Extractors(GitCase):
         self.assertIn("  + gateway package cowboy: 2.19.0  (new)", lines)
 
     def test_a_pathologically_nested_manifest_is_reported_not_a_traceback(self):
-        repo = FakeRepo(files={("n", "vcpkg.json"): "[" * 100000, ("o", "vcpkg.json"): "{}"})
+        text = "[" * 100000
+        repo = FakeRepo(files={("n", "vcpkg.json"): text, ("o", "vcpkg.json"): "{}"})
         lines = WN.version_changes(repo, "o", "n")
-        self.assertIn("  ! vcpkg.json not compared: nested too deeply", lines)
+        # Which error the decoder raises depends on the interpreter: the CPython 3.9 decoder recurses and
+        # raises RecursionError on this input, while the 3.15 decoder parses the nesting without recursing
+        # and only fail at the missing value at the end. Either way the script must report the manifest
+        # as not compared instead of tracebacking, so the expected reason is read from the decoder itself.
+        try:
+            json.loads(text)
+        except RecursionError:
+            expected = "nested too deeply"
+        except json.JSONDecodeError as exc:
+            expected = f"vcpkg.json is not valid JSON ({exc.msg})"
+        else:  # pragma: no cover - the input is unterminated, so no decoder can accept it
+            self.fail("an unterminated array was accepted as JSON")
+        self.assertIn(f"  ! vcpkg.json not compared: {expected}", lines)
 
     def test_image_file_variants(self):
         for path, image in (("deploy/docker/Dockerfile", True), ("deploy/docker/Dockerfile.runner", True),
