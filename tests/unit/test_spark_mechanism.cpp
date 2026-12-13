@@ -35378,7 +35378,7 @@ TEST_CASE("Registry chain (real mechanism): an Ancestor watch's event verificati
     }
 }
 
-// W36: the fifth fire-converted resolution (10e). The event verification's worker is parked; the
+// W36: the failed fire-converted resolution (10e). The event verification's worker is parked; the
 // target fires during the park (the watch is no longer armed); released, the worker THROWS (no
 // result). The watch ends on the backend ladder (one backend failure, the fault reason of a probe
 // that threw, coverage lost) and the debt is KEPT; after the retry commits and the chain is

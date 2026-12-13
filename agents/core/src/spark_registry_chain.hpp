@@ -44,16 +44,17 @@
  *      its commit installs (row 11).
  *   9  a fault row or an appearance: the result is disposed, the snapshot void, the debt owed,
  *      the re-establishing commit installs a chain.
- *   10 a verification the target's fire turned into the re-arm (10a to 10e by what the result
- *      was): the snapshot is void whatever the resolution.
+ *   10 a verification the target's fire turned into the re-arm (10b, 10c or 10e by what the result
+ *      was; a converted result is never committed, #9604): the snapshot is void whatever the
+ *      resolution.
  *   11 a plain commit (`commit_locked`) or a KEEP (an install of a result that attempted no
  *      chain): no debt scalar is written; the stale tripwire (`kept_chain_stale`, counted in
  *      `chain_kept_stale`) lives in the KEEP.
  * Where the rows sit in spark_registry.cpp: rows 6 and 7 are one tail, `finish_verify_locked`,
  * from the install guard to the one allocating push (a DECIDED gate is row 6, a strike or an excuse
  * is row 7, and the third consecutive strike takes row 9 before the tail); row 10 is
- * `resolve_probe_locked`'s fire-converted branches, from the exchange of the purpose flag (10a to
- * 10e follow it).
+ * `resolve_probe_locked`'s fire-converted branches, from the exchange of the purpose flag (10b,
+ * 10c and 10e follow it).
  *
  * WHAT IT IS NOT. Nothing here decides a verdict, arms a handle, takes a lock or touches a
  * RegWatch: spark_registry.cpp does that under its lock and calls these functions for the
@@ -566,7 +567,7 @@ constexpr void settle_decided(ChainDebt& d, ChainTime now, std::chrono::millisec
 ///
 /// Called by the three snapshot-consuming sites, so the guard is one copy that Linux tests and each
 /// site can be pinned to call: row 10 (`resolve_probe_locked`, right after the purpose flag is
-/// exchanged, for all of 10a to 10e), row 5b (the `!armed && verify_probe` conversion in
+/// exchanged, for all of 10b, 10c and 10e), row 5b (the `!armed && verify_probe` conversion in
 /// `reconcile_probe_launches_locked`, through the shared refusal helper) and row 5c (`on_fire`'s
 /// Deferred arm). All three sites call it (spark_registry.cpp: resolve_probe_locked, the refusal
 /// helper of reconcile_probe_launches_locked, and on_fire's Deferred arm).

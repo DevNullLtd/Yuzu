@@ -2903,7 +2903,7 @@ private:
     }
 
     /// The harvest of an EVENT verification (`snap != 0`: nothing else sets it) ended WITHOUT a
-    /// decided, installed answer: a strike, an excused delete, a fault, an Ancestor re-commit, an
+    /// decided, installed answer: a strike, an excused delete, a fault, an Ancestor re-arm verdict, an
     /// appearance, or a decided answer whose install degraded. The snapshot is void and the floor
     /// holds (`snap = 0; due_at = max(now, last_launch_at + floor)`,
     /// registry_chain::void_snapshot);
@@ -4184,7 +4184,7 @@ private:
             resolve_verify_locked(w, std::move(r), work);
             return;
         }
-        // Row 10, common to all five fire-converted resolutions below (10a to 10e): this job was an
+        // Row 10, common to the fire-converted resolutions below (10b, 10c, 10e): this job was an
         // event verification the target's fire turned into the watch's re-arm, so no decided
         // harvest will ever consume its snapshot. Void it here, once, before any branch, so the
         // snapshot invariant holds on every path (`snap != 0` implies an event verification is

@@ -16,8 +16,7 @@
 // spark_registry.cpp, which the real-mechanism Windows cases prove. It also ABSTRACTS retry timing:
 // its row 5 retries at now plus a fixed seed where production doubles the admission backoff, its
 // fault restamp (row 9) uses the seed where production's fail_backend_locked uses the 30 s doubling
-// ladder, and its row 10d assumes the converted job attempted a chain; the real timings are the
-// Windows cases' to prove.
+// ladder; the real timings are the Windows cases' to prove.
 //
 // Each case names the mutation that would break it.
 
@@ -992,26 +991,22 @@ void row9_fault(Watch& w, ChainTime now) {
     w.next_retry_at = now + kSeed;
 }
 
-enum class Sub { a, b, c, d, e };
+/// The three fire-converted resolutions: an at-once re-arm (b), an at-once re-arm counted as a
+/// confirmation retry (c) and a failed result on the backend ladder (e). A converted verification
+/// is never committed (#9604), so there is no commit row (the former 10a and 10d).
+enum class Sub { b, c, e };
 
-/// Row 10: a fire-converted resolution, sub-rows 10a to 10e. ONE common line first.
+/// Row 10: a fire-converted resolution. ONE common line first.
 void row10_fire_converted(Watch& w, ChainTime now, Sub sub) {
     REQUIRE((w.probe == Probe::Pending && w.called && w.verify_probe && !w.armed));
     const bool was_verification = begin_harvest(w);
     if (was_verification && !w.armed)
         fire_converted_void(w.d, now, kFloor); // the shared guarded helper
     switch (sub) {
-    case Sub::a:
-        w.probe = Probe::Deferred; // defer_commit_unconfirmed_locked
-        w.next_retry_at = now + kSeed;
-        break;
     case Sub::b:
     case Sub::c:
         w.probe = Probe::Deferred; // retry_rearm_now_locked / retry_fire_converted_locked
         w.next_retry_at = now;
-        break;
-    case Sub::d:
-        row11_commit(w, true, 4);
         break;
     case Sub::e:
         w.probe = Probe::Deferred; // fail_backend_locked: the backend ladder
@@ -1374,7 +1369,7 @@ TEST_CASE("Registry chain L1 scenario 8: an Ancestor recommit",
     check_invariants(w);
 }
 
-TEST_CASE("Registry chain L1 scenario 9: fire-converted, all five",
+TEST_CASE("Registry chain L1 scenario 9: fire-converted, all three",
           "[spark][mechanism][7877][r3chain]") {
     // Mutation M43 (fire_converted_void does nothing: snap survives), M50 (no restamp), M52 (the
     // guard on snap removed: a fire-converted PERIODIC job restamps due_at).
@@ -1389,10 +1384,12 @@ TEST_CASE("Registry chain L1 scenario 9: fire-converted, all five",
     const ChainTime at = t(300);
     const ChainTime anchor_due = t(100) + kFloor; // the row-4 anchor plus the floor
 
-    for (const Sub sub : {Sub::a, Sub::b, Sub::c, Sub::d, Sub::e}) {
+    for (const Sub sub : {Sub::b, Sub::c, Sub::e}) {
         INFO("sub-row " << static_cast<int>(sub));
         Watch w = base; // each from a copy of the state
         row10_fire_converted(w, at, sub);
+        CHECK(w.probe == Probe::Deferred); // retried or backed off, never committed
+        CHECK_FALSE(w.armed);
         CHECK(w.d.snap == 0);
         CHECK(w.d.owed());
         CHECK(w.d.gen == 1);
@@ -1425,7 +1422,7 @@ TEST_CASE("Registry chain L1 scenario 9: fire-converted, all five",
         CHECK(w.chain_verify_launched == 1); // the earlier event cycle's only
         CHECK(w.d == owed_debt);             // the anchor did not move
         on_fire(w, t(5000));
-        row10_fire_converted(w, t(6000), Sub::d);
+        row10_fire_converted(w, t(6000), Sub::c);
         CHECK(w.d == owed_debt);
         CHECK(w.d.due_at == t(10) + kFloor);
         check_invariants(w);
@@ -1937,7 +1934,7 @@ TEST_CASE("Registry chain L1: every row from every reachable state keeps the inv
                     }
                     ++applied_acts;
                 } else if (pending_called && w.verify_probe && !w.armed) {
-                    row10_fire_converted(w, now, static_cast<Sub>(next(5)));
+                    row10_fire_converted(w, now, static_cast<Sub>(next(3)));
                     ++applied_acts;
                 }
                 break;
@@ -1971,7 +1968,7 @@ TEST_CASE("Registry chain L1: every row from every reachable state keeps the inv
                 else if (w.armed)
                     row6_decided(w, now, true, true);
                 else
-                    row10_fire_converted(w, now, Sub::d);
+                    row10_fire_converted(w, now, Sub::c);
                 break;
             case Probe::Idle:
                 if (!w.d.owed())
