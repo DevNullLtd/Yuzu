@@ -53,7 +53,7 @@ TEST_CASE("registry_support: strict REG_QWORD parse", "[guard][registry][parse]"
     CHECK_FALSE(parse_registry_qword("18446744073709551616").has_value());
 }
 
-TEST_CASE("registry_support: expected_is_writable matches what write_value accepts",
+TEST_CASE("registry_support: expected_is_writable matches what write_registry_value accepts",
           "[guard][registry][parse]") {
     using registry_support::expected_is_writable;
     CHECK(expected_is_writable("REG_DWORD", "4"));
@@ -64,7 +64,7 @@ TEST_CASE("registry_support: expected_is_writable matches what write_value accep
     CHECK(expected_is_writable("REG_QWORD", "18446744073709551615"));
     CHECK_FALSE(expected_is_writable("REG_QWORD", "0x10"));
     CHECK_FALSE(expected_is_writable("REG_QWORD", "18446744073709551616"));
-    // Text types take any text; every other type string is refused by write_value().
+    // Text types take any text; every other type string is refused by write_registry_value().
     CHECK(expected_is_writable("REG_SZ", "0x10"));
     CHECK(expected_is_writable("REG_EXPAND_SZ", ""));
     CHECK_FALSE(expected_is_writable("REG_MULTI_SZ", "anything"));
@@ -538,7 +538,7 @@ TEST_CASE("RegistryGuard enforce: unwritable DWORD expected does NOT create the 
     cfg.key = key.key_a;
     cfg.value_name = "Flag";
     cfg.value_type = "REG_DWORD";
-    cfg.expected = "0x10"; // not a plain decimal: write_value refuses it
+    cfg.expected = "0x10"; // not a plain decimal: write_registry_value refuses it
     cfg.enforce = true;
 
     DriftCollector col;

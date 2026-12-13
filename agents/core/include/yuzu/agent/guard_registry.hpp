@@ -32,8 +32,8 @@
 namespace yuzu::agent {
 
 /// The registry hives and value types the RegistryGuard actually decodes —
-/// `parse_hive()` maps these hives, and `read_value()`/`write_value()` encode
-/// these value types (guard_registry.cpp). THIS is the agent-side source of
+/// `parse_hive()` maps these hives, `read_value()` (guard_registry.cpp) decodes and
+/// `fix_actions::write_registry_value()` encodes these value types. THIS is the agent-side source of
 /// truth: the C3b server JSON-Schema enums and the dashboard form MUST publish
 /// exactly these sets, and the `derive_rule_spec` validator MUST reject anything
 /// outside them — otherwise a guard authored against an unhandled hive/type reads
@@ -72,11 +72,11 @@ inline std::optional<std::uint64_t> parse_registry_qword(std::string_view s) {
     return parse_registry_uint<std::uint64_t>(s);
 }
 
-/// True when write_value() can encode `expected` for `value_type`: a numeric type needs a
-/// plain unsigned decimal in range (the strict parse above), REG_SZ and REG_EXPAND_SZ take
-/// any text, and any other type string is not writable. This is the exact predicate of
-/// write_value(), so the remediation path calls it BEFORE creating an absent key and an
-/// unwritable value never leaves an empty key behind.
+/// True when write_registry_value() can encode `expected` for `value_type`: a numeric
+/// type needs a plain unsigned decimal in range (the strict parse above), REG_SZ and
+/// REG_EXPAND_SZ take any text, and any other type string is not writable. This is the
+/// exact predicate of write_registry_value(), so the remediation path calls it BEFORE
+/// creating an absent key and an unwritable value never leaves an empty key behind.
 inline bool expected_is_writable(std::string_view value_type, std::string_view expected) {
     if (value_type == "REG_DWORD")
         return parse_registry_dword(expected).has_value();
