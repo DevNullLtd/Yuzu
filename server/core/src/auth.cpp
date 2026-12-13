@@ -2005,8 +2005,8 @@ void AuthManager::drop_local_sessions_of_user(const std::string& username) noexc
     }
 }
 
-std::optional<Session> AuthManager::validate_session(const std::string& token,
-                                                     SessionTouch touch, bool* unreadable) const {
+std::optional<Session> AuthManager::validate_session(const std::string& token, SessionTouch touch,
+                                                     bool* unreadable) const {
     if (unreadable)
         *unreadable = false;
     // Reject overly-long tokens early to prevent DoS via map key exhaustion (#630).
@@ -2196,8 +2196,7 @@ bool AuthManager::stored_binding_read_confirmed(const DurableMfaProof& proof) co
 }
 
 std::optional<Session> AuthManager::validate_session_durable(const std::string& token,
-                                                             bool idle_enabled,
-                                                             SessionTouch touch,
+                                                             bool idle_enabled, SessionTouch touch,
                                                              bool* unreadable) const {
     // Refresh cross-replica cache coherence BEFORE consulting the cache: a
     // create/invalidate/elevate/mfa mutation on any replica advances the durable

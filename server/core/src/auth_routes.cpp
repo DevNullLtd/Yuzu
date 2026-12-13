@@ -1026,10 +1026,9 @@ StreamAuthority AuthRoutes::stream_authority(const httplib::Request& req,
     StreamAuthority out; // defaults: indeterminate credential, Degraded scope
     try {
         std::optional<auth::Session> session;
-        out.credential = stream_credential_core(req, expected_principal,
-                                                auth::CredentialReadMode::kAuthoritative,
-                                                auth::SessionTouch::kNone,
-                                                UnreadableCookie::kIndeterminate, &session);
+        out.credential = stream_credential_core(
+            req, expected_principal, auth::CredentialReadMode::kAuthoritative,
+            auth::SessionTouch::kNone, UnreadableCookie::kIndeterminate, &session);
         if (out.credential == auth::CredentialCheck::kRevoked) {
             out.scope = std::unexpected(authz::GateFailure::Unauthenticated);
             return out;

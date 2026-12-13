@@ -1219,11 +1219,12 @@ private:
     /// `resolve_session`'s precedence). `revalidate_stream` calls it with `kSlide` and no out
     /// parameter, which is its behaviour from before #7815; `stream_authority` calls it with
     /// `kNone`, `UnreadableCookie::kIndeterminate` (so a store outage rides the stream's grace
-    /// instead of reading as a revocation) and `resolved`. When `resolved` is non-null and the verdict is `kValid` or
-    /// `kValidStale`, `*resolved` is the session the credential authenticates as. If a valid
-    /// API token cannot be turned into a session (an engine principal that went away between the
-    /// two reads), the verdict is `kIndeterminate`: a fresh request would be refused, but the
-    /// refusal is not evidence from a definitive read, so it rides the stream's bounded grace.
+    /// instead of reading as a revocation) and `resolved`. When `resolved` is non-null and the
+    /// verdict is `kValid` or `kValidStale`, `*resolved` is the session the credential
+    /// authenticates as. If a valid API token cannot be turned into a session (an engine principal
+    /// that went away between the two reads), the verdict is `kIndeterminate`: a fresh request
+    /// would be refused, but the refusal is not evidence from a definitive read, so it rides the
+    /// stream's bounded grace.
     [[nodiscard]] auth::CredentialCheck
     stream_credential_core(const httplib::Request& req, const std::string& expected_principal,
                            auth::CredentialReadMode mode, auth::SessionTouch touch,
