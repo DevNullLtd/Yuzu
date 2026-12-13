@@ -126,10 +126,18 @@ struct Joined {
 TEST_CASE("fix wiring: a drift is fixed and reported once, as a result", "[guardian][fix]") {
     Joined j;
     j.rt->evaluate_key(j.key, EvalReason::Initial);
-    REQUIRE(yuzu::test::spin_until([&] { return j.world->writes.load() == 1; }));
+    // idle_for_test() does not cover a write still on its worker, so wait for the record.
+    std::vector<OutboxEntry> sent;
+    const auto collect = [&] {
+        for (auto& e : drain_all(*j.rt))
+            sent.push_back(std::move(e));
+        return !sent.empty();
+    };
+    REQUIRE(yuzu::test::spin_until(collect));
     j.settle();
-    auto sent = drain_all(*j.rt);
+    collect();
     REQUIRE(sent.size() == 1); // no drift.detected beside the result
+    CHECK(j.world->writes.load() == 1);
     CHECK(sent[0].domain == OutboxDomain::Compliance);
     CHECK(sent[0].drift.remediation_attempted);
     CHECK(sent[0].drift.remediation_success);
