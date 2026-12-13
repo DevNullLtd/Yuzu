@@ -208,6 +208,9 @@ only when a second consumer needs the same reader.
   support one (an ordinary extended attribute on NTFS, not an alternate data stream, so the change journal
   records an attribute change rather than a data change). It is on by default; an operator can switch it
   off, and Imprint then works from the device index alone.
+- The tag is a cache of the index's knowledge that travels with the file, not a source of truth. Copying to
+  a filesystem or service that drops attributes loses it, and the cost is only a rehash. This is why the
+  carrier is the lightest one each platform offers and why nothing depends on the tag surviving.
 - The tag changes a file's metadata, never its content or its SHA-256. File-integrity monitoring will see
   that metadata change; that is an accepted consequence.
 - The tag is authenticated with a key held only by the agent on that device, in the agent's protected
@@ -380,8 +383,19 @@ Breaking any of these makes Imprint's answers untrustworthy.
 - **A compact per-device summary on the server** (a probabilistic filter) to route searches and answer
   for offline devices. It needs every insert and delete streamed centrally, cannot prove presence, and
   risks stale negatives; revisit only with measured fan-out pressure.
-- **An alternate data stream as the NTFS tag.** Its writes are journalled as data changes and are more
-  visible to tools; an extended attribute is not.
+- **An alternate data stream as the NTFS tag.** Its writes are journalled as data changes, so every tag
+  write would look like a content change to the change journal Imprint reads; streams are shown, scanned
+  and treated with suspicion by more tools, and are commonly dropped by copies to filesystems and services
+  that do not support them; and a stream is a separate allocation where about 50 bytes fits in the file's
+  own record. An extended attribute is journalled as an attribute change, which Imprint can tell from a
+  content change. Both carriers can be lost in a copy, which the tag's role as a cache absorbs (D10).
+- **Filesystem-native integrity features** (a verified-file feature on Linux, integrity streams on a
+  Windows resilient filesystem, checksumming filesystems). Rejected as the identity: they hold block-level
+  checksums or a tree root, not a plain SHA-256 of the file's content that a hash lookup can use; each exists
+  on one filesystem, where the fleet runs several and enabling one can mean reformatting, which Yuzu cannot
+  do to an endpoint; one makes the file read-only once enabled, so it cannot cover files that change; and
+  none can answer "which files have this hash" without visiting every file, so the index is still needed.
+  Imprint does not depend on them and does not disturb them.
 - **Inside Echo.** Rejected under D9.
 - **The operating system's own search indexer.** It indexes names and words, not digests; it skips
   system locations by default and a user can reconfigure or disable it.
