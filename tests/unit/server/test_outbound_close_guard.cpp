@@ -90,10 +90,37 @@ void ignore_sigpipe() {
     (void)once;
 }
 
+/// The socket calls take a `sockaddr*`. `sockaddr_in` is the IPv4 member of that family of layouts,
+/// the caller passes `sizeof` the object it points at, and the pointer is only handed to the
+/// syscall, never read through as another type: the POSIX idiom, so the cast is isolated here.
+sockaddr* as_sockaddr(sockaddr_in& a) noexcept {
+    return reinterpret_cast<sockaddr*>(&a);
+}
+const sockaddr* as_sockaddr(const sockaddr_in& a) noexcept {
+    return reinterpret_cast<const sockaddr*>(&a);
+}
+
+/// Closes the descriptor it owns on scope exit, also when a REQUIRE unwinds; `reset()` closes it
+/// early (idempotent). File-local: the agent-side `ScopedFd` is not reachable from the server
+/// tree, and this file is built standalone by the mutation script (only the header and this file
+/// are copied), so it cannot include tests/unit/test_helpers.hpp's `ScopeExit`.
+struct OwnedFd {
+    int fd = -1;
+    explicit OwnedFd(int f) noexcept : fd(f) {}
+    OwnedFd(const OwnedFd&) = delete;
+    OwnedFd& operator=(const OwnedFd&) = delete;
+    void reset() noexcept {
+        if (fd >= 0)
+            ::close(fd);
+        fd = -1;
+    }
+    ~OwnedFd() { reset(); }
+};
+
 int bound_port(int fd) {
     sockaddr_in a{};
     socklen_t len = sizeof a;
-    REQUIRE(::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len) == 0);
+    REQUIRE(::getsockname(fd, as_sockaddr(a), &len) == 0);
     return ntohs(a.sin_port);
 }
 
@@ -118,7 +145,7 @@ Listener make_listener(int rcvbuf) {
     if (rcvbuf > 0)
         ::setsockopt(l, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
     const sockaddr_in a = loopback(0);
-    REQUIRE(::bind(l, reinterpret_cast<const sockaddr*>(&a), sizeof a) == 0);
+    REQUIRE(::bind(l, as_sockaddr(a), sizeof a) == 0);
     REQUIRE(::listen(l, 4) == 0);
     return Listener{l, bound_port(l)};
 }
@@ -129,7 +156,7 @@ int connect_to(int port) {
     const int one = 1;
     ::setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     const sockaddr_in a = loopback(port);
-    REQUIRE(::connect(c, reinterpret_cast<const sockaddr*>(&a), sizeof a) == 0);
+    REQUIRE(::connect(c, as_sockaddr(a), sizeof a) == 0);
     return c;
 }
 
@@ -280,6 +307,26 @@ struct ChildArgs {
 };
 using ChildFn = void (*)(const ChildArgs&);
 
+/// First call in every forked child. The child is a copy of the multi-threaded test process, so it
+/// inherits Catch2's fatal-signal handlers: a crash in it would run them (a bogus failure block and
+/// the listeners' run-end teardown, which test_oidc_provider.cpp:3205-3210 records as having
+/// dropped the parent's Postgres templates). Restoring the default action makes a crash a plain
+/// signal that run_child reports as -2. sigaction and sigemptyset are async-signal-safe.
+///
+/// fork, not posix_spawn (as test_oidc_provider.cpp uses): the children need the socket and
+/// listener made before the fork and run the header under test in-process with only syscalls and
+/// the guard (no allocation, no Catch2); a spawned copy of the test binary would rebuild all of
+/// that through a hidden Catch case and an environment variable. The server is Linux only
+/// (ADR-0035), so there is no fork-safety divergence to avoid.
+void reset_fatal_signals_in_child() noexcept {
+    for (const int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTERM, SIGINT}) {
+        struct sigaction sa {};
+        sa.sa_handler = SIG_DFL;
+        ::sigemptyset(&sa.sa_mask);
+        ::sigaction(sig, &sa, nullptr);
+    }
+}
+
 /// Lowers RLIMIT_NOFILE so no descriptor is free: the lowest free number becomes the limit.
 /// Returns the saved limits; _exits on failure. Syscalls only.
 rlimit lower_nofile_to_none_free() {
@@ -302,6 +349,7 @@ rlimit lower_nofile_to_none_free() {
 /// Only syscalls and the guard (no allocation, no Catch2) run in a child, since the parent may
 /// have other threads; a child ends with _exit.
 [[noreturn]] void no_reserve_child(const ChildArgs& a) {
+    reset_fatal_signals_in_child();
     const rlimit saved = lower_nofile_to_none_free();
     ReleaseRecord r;
     CloseGuard g(r);
@@ -321,7 +369,7 @@ rlimit lower_nofile_to_none_free() {
     if (!is_cloexec(a.sock))
         ::_exit(kChildCloexec);
     const sockaddr_in to = loopback(a.port);
-    if (::connect(a.sock, reinterpret_cast<const sockaddr*>(&to), sizeof to) == 0)
+    if (::connect(a.sock, as_sockaddr(to), sizeof to) == 0)
         ::_exit(kChildConnected);
     const CleanDecision d = g.mark_clean(DrainParams{true, true, kDrainFloor, far_end()});
     if (d.reason != CleanReason::AbortAdoptFailed)
@@ -334,6 +382,7 @@ rlimit lower_nofile_to_none_free() {
 /// AF_UNIX replacement, so `shutdown(SHUT_RDWR)` is all that is left. After it the connect may
 /// succeed on this kernel, but no application byte may reach the peer.
 [[noreturn]] void refusal_fallback_child(const ChildArgs& a) {
+    reset_fatal_signals_in_child();
     rlimit saved{};
     if (::getrlimit(RLIMIT_NOFILE, &saved) != 0)
         ::_exit(kChildRlimit);
@@ -352,8 +401,7 @@ rlimit lower_nofile_to_none_free() {
     if (!r.refused_by_shutdown)
         ::_exit(kChildNoFallback);
     const sockaddr_in to = loopback(a.port);
-    const bool connected =
-        ::connect(a.sock, reinterpret_cast<const sockaddr*>(&to), sizeof to) == 0;
+    const bool connected = ::connect(a.sock, as_sockaddr(to), sizeof to) == 0;
     // The request's first byte: refused by the kernel (EPIPE), whether or not connect succeeded.
     if (::send(a.sock, "x", 1, MSG_NOSIGNAL) >= 0)
         ::_exit(kChildSent);
@@ -382,6 +430,7 @@ rlimit lower_nofile_to_none_free() {
 /// A guard that could not reserve a descriptor and never adopted: its reading cannot settle
 /// (EBADF) and never can, so mark_clean gives ABORT_UNSETTLED at once, with one poll.
 [[noreturn]] void unreserved_unsettled_child(const ChildArgs&) {
+    reset_fatal_signals_in_child();
     const rlimit saved = lower_nofile_to_none_free();
     ReleaseRecord r;
     CloseGuard g(r);
@@ -528,10 +577,10 @@ TEST_CASE("close guard J.3: never connected (not a socket, refused) reads 0",
     // Bound, not listening: the connect is refused and the socket reads CLOSE.
     const int holder = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     const sockaddr_in any = loopback(0);
-    REQUIRE(::bind(holder, reinterpret_cast<const sockaddr*>(&any), sizeof any) == 0);
+    REQUIRE(::bind(holder, as_sockaddr(any), sizeof any) == 0);
     const sockaddr_in a = loopback(bound_port(holder));
     const int c = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    CHECK(::connect(c, reinterpret_cast<const sockaddr*>(&a), sizeof a) != 0);
+    CHECK(::connect(c, as_sockaddr(a), sizeof a) != 0);
     const UnackedReading u2 = read_unacked_payload(c);
     ::close(c);
     ::close(holder);
@@ -1232,7 +1281,7 @@ TEST_CASE("close guard S2: a failed adopt is sticky: a later socket is refused t
     // Spec A-S2: once adopt has failed, no later adopt on the guard may succeed, or a connection
     // could carry the request while adopt_failed (-> not_sent) is set.
     const Listener lst = make_listener(0);
-    const int l = lst.fd;
+    OwnedFd l{lst.fd};
     const int port = lst.port;
     ReleaseRecord r;
     CleanDecision d;
@@ -1243,15 +1292,15 @@ TEST_CASE("close guard S2: a failed adopt is sticky: a later socket is refused t
         REQUIRE(g.reserved());
         CHECK_FALSE(g.adopt(-1)); // not a descriptor: the dup fails
         CHECK(r.adopt_failed);
-        const int later = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        REQUIRE(later >= 0);
-        later_adopt = g.adopt(later); // a good socket, after the failure
+        OwnedFd later{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+        REQUIRE(later.fd >= 0);
+        later_adopt = g.adopt(later.fd); // a good socket, after the failure
         const sockaddr_in to = loopback(port);
-        later_connect = ::connect(later, reinterpret_cast<const sockaddr*>(&to), sizeof to);
-        ::close(later);
+        later_connect = ::connect(later.fd, as_sockaddr(to), sizeof to);
+        later.reset();
         d = g.mark_clean(ok_params(kDrainFloor));
     }
-    ::close(l);
+    l.reset();
     CHECK_FALSE(later_adopt);
     CHECK(later_connect != 0); // refused: its connect fails
     CHECK_FALSE(r.adopted);
@@ -1373,6 +1422,23 @@ TEST_CASE("close guard: reason codes keep the spike's names", "[outbound_close_g
 
 namespace {
 
+/// Joins the fake server's thread and then closes the connection it accepted, on every exit of
+/// the scope that owns them (a joinable std::thread destructed without join calls terminate).
+struct ServerThreadGuard {
+    std::thread& th;
+    std::atomic<int>& fd;
+    ServerThreadGuard(std::thread& t, std::atomic<int>& f) noexcept : th(t), fd(f) {}
+    ServerThreadGuard(const ServerThreadGuard&) = delete;
+    ServerThreadGuard& operator=(const ServerThreadGuard&) = delete;
+    ~ServerThreadGuard() {
+        if (th.joinable())
+            th.join();
+        const int s = fd.exchange(-1);
+        if (s >= 0)
+            ::close(s);
+    }
+};
+
 struct HttpOutcome {
     bool ret = false;
     bool handler_called = false;
@@ -1388,6 +1454,7 @@ struct HttpOutcome {
 HttpOutcome http_case(const char* method, std::size_t body, bool early) {
     ignore_sigpipe();
     const Listener lst = make_listener(early ? 4096 : 0);
+    const OwnedFd lsn{lst.fd};
     const int l = lst.fd;
     const int port = lst.port;
     std::atomic<int> srv_fd{-1};
@@ -1428,6 +1495,11 @@ HttpOutcome http_case(const char* method, std::size_t body, bool early) {
         if (!early)
             ::shutdown(s, SHUT_WR);
     });
+    // Declared right after the thread, so it destructs first on any exit (also a throw from the
+    // client or a REQUIRE): joins the server thread, then closes the connection it accepted. The
+    // thread ends on its own: its accept is bounded by kAcceptWaitMs and its recv returns 0 or an
+    // error once the client side is closed.
+    const ServerThreadGuard server_guard{st, srv_fd};
     HttpOutcome out;
     {
         CloseGuard g(out.rec);
@@ -1467,10 +1539,7 @@ HttpOutcome http_case(const char* method, std::size_t body, bool early) {
     }
     st.join();
     out.peer = srv_fd >= 0 ? peer_end(srv_fd, kPeerWait) : "none";
-    if (srv_fd >= 0)
-        ::close(srv_fd);
-    ::close(l);
-    return out;
+    return out; // server_guard closes the accepted connection, then `lsn` the listener
 }
 
 } // namespace
