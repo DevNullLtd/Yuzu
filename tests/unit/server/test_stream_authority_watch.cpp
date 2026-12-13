@@ -380,6 +380,37 @@ TEST_CASE("a healthy stream is rechecked until its lifetime and then ends", "[st
     CHECK(f.calls == 180);  // the lifetime pass still runs its due recheck first
 }
 
+TEST_CASE("due and authority_due: what a provider asks between the frames of a batch",
+          "[stream][watch][7815]") {
+    Fixture f;
+    CHECK_FALSE(f.watch->due());
+    f.advance(f.cfg.tick);
+    CHECK(f.watch->authority_due()); // a recheck is due
+    CHECK(f.watch->due());
+    (void)f.watch->on_pass();
+    CHECK_FALSE(f.watch->due());
+
+    Fixture g;
+    g.cfg.tick = 1h;
+    g.make({set_of({"a1", "a2"})});
+    g.advance(g.cfg.lifetime);
+    CHECK_FALSE(g.watch->authority_due()); // the lifetime is no finding about authority
+    CHECK(g.watch->due());
+
+    // An unreadable spell's deadline counts too, even with the next recheck far off.
+    Fixture h;
+    h.cfg.tick = 1h;
+    h.cfg.grace = 90min;
+    h.cfg.lifetime = 24h;
+    h.make({set_of({"a1", "a2"})});
+    h.answer.credential = CredentialCheck::kIndeterminate;
+    h.advance(1h);
+    CHECK(h.watch->on_pass().action == Act::kContinue); // armed, deadline at 90 min
+    CHECK_FALSE(h.watch->authority_due());
+    h.advance(30min + 1ms);
+    CHECK(h.watch->authority_due());
+}
+
 TEST_CASE("wait_hint: the provider wakes for the next recheck or the lifetime", "[stream][watch][7815]") {
     Fixture f;
     const auto cap = 3000ms;

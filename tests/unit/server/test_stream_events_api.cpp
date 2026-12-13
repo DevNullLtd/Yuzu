@@ -762,7 +762,12 @@ TEST_CASE("events stream: the lifetime cap closes with no audit row and a reconn
 
     R.clock.advance(31min);
     const auto out = drive(*res);
-    CHECK(out.body == EventsRig::close_frame(*res, exec, "lifetime_expired"));
+    // Nothing is wrong with the caller, so what was taken for this pass is written first: a
+    // reconnect to an execution that finished meanwhile would get 410 and never see it.
+    CHECK(agents_of(out.body) == std::vector<std::string>{"a1", "b1"});
+    const auto renew = EventsRig::close_frame(*res, exec, "lifetime_expired");
+    REQUIRE(out.body.size() > renew.size());
+    CHECK(out.body.compare(out.body.size() - renew.size(), renew.size(), renew) == 0);
     CHECK(out.returned);
     CHECK(out.done_called);
     CHECK(R.closes("lifetime_expired") == 1.0);
@@ -772,11 +777,46 @@ TEST_CASE("events stream: the lifetime cap closes with no audit row and a reconn
     res.reset();
     R.expect_released(exec);
 
-    // Reconnect with the last id the client saw (none): both dropped frames replay from the ring.
+    // A reconnect from the start replays both from the ring.
     auto back = R.attach(exec, ExecutionOwnerRig::bearer(r.creds.mina), {{"Last-Event-ID", "0"}});
     const auto replay = drive(*back);
     CHECK(agents_of(replay.body) == std::vector<std::string>{"a1", "b1"});
     CHECK_FALSE(replay.done_called);
+}
+
+TEST_CASE("events stream: a revocation that falls due between two frames stops the batch",
+          "[pg][stream][events_api][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    EventsRig R{db.dsn()};
+    const auto exec = R.r.ids.run;
+    std::atomic<bool> gone{false};
+    R.recheck_override = [&gone](const httplib::Request&, const std::string&,
+                                 const std::vector<sr::ScopeTarget>&) {
+        return gone.load() ? revoked() : admitted_unfiltered();
+    };
+    auto res = R.attach(exec, ExecutionOwnerRig::bearer(R.r.creds.mina));
+    R.transition(exec, "a1");
+    R.transition(exec, "a2");
+
+    std::string first;
+    httplib::DataSink sink;
+    sink.write = [&](const char* d, size_t n) {
+        first.append(d, n);
+        if (!gone.exchange(true))
+            R.clock.advance(10s); // a slow socket: the recheck falls due mid-batch
+        return true;
+    };
+    sink.is_writable = [] {
+        return true;
+    };
+    sink.done = [] {
+    };
+    CHECK(res->content_provider_(0, 0, sink));
+    CHECK(agents_of(first) == std::vector<std::string>{"a1"});
+
+    const auto out = drive(*res);
+    CHECK(out.body == EventsRig::close_frame(*res, exec, "credential_revoked"));
+    CHECK(out.done_called);
 }
 
 // ── audit and client-gone paths ──────────────────────────────────────────────

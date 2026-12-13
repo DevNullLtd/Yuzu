@@ -26,6 +26,9 @@ comments and string literals blanked:
      (the marker itself is pinned to one function by test_stream_authority_injection_lexical.py).
   E. the close frame has no `id:` line: no string literal in stream_authority_api.cpp begins a line
      with `id:`.
+  F. each route block holds an `UnwindGuard` between the bus subscription and
+     `set_chunked_content_provider`, and dismisses it only after that call: the releaser that
+     undoes the subscription exists only once the provider is installed.
 
 WHAT THIS DOES NOT PROVE (a lexical gate is not a C++ parser): a call kept in a block but made
 unreachable, a seam passed as a null pointer expression, or a guard whose body is wrong in a way
@@ -140,6 +143,18 @@ def check_route(key, files, watch_checked):
                 fails.append("%s: the seam check must come BEFORE %s" % (key, what))
     if captured and "stream_authority_api" not in header:
         fails.append("%s: the route lambda does not capture stream_authority_api" % key)
+
+    # F. nothing can throw between the subscription and the releaser and leave the listener behind.
+    sub = re.search(r"(?:\.|->)subscribe\w*\s*\(", body)
+    provider = re.search(r"set_chunked_content_provider\s*\(", body)
+    guard = re.search(r"UnwindGuard\s+(\w+)", body)
+    if not (sub and provider and guard and sub.start() < guard.start() < provider.start()):
+        fails.append("%s: F: no UnwindGuard between the subscribe and set_chunked_content_provider"
+                     % key)
+    else:
+        dismiss = re.search(r"\b%s\s*\.\s*dismiss\s*\(" % guard.group(1), body)
+        if not dismiss or dismiss.start() < provider.start():
+            fails.append("%s: F: the guard must be dismissed after set_chunked_content_provider" % key)
 
     # B. the watch call, for the surfaces whose recheck has landed.
     if key in watch_checked:
@@ -318,10 +333,14 @@ def selftest():
         files[rel] = base[rel].replace(".on_pass(", ".on_pass_removed(")
         if not check(files):
             failures.append("check B is vacuous: %s without its .on_pass( call did not fail" % key)
+    # check F: per route, the guard removed, and the guard dismissed before the provider exists.
+    for key, (rel, _anchor, _seam, _captured) in ROUTES.items():
+        mutate("%s: unwind guard removed" % key, rel, "UnwindGuard undo_subscribe", "NoGuard undo_subscribe")
+        mutate("%s: guard never dismissed" % key, rel, "undo_subscribe.dismiss();", "")
     if failures:
         print("\n".join(failures))
         return 1
-    print("OK: 13 mutations caught, check B is not vacuous")
+    print("OK: 19 mutations caught, check B is not vacuous")
     return 0
 
 

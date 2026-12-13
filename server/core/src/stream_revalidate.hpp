@@ -269,6 +269,16 @@ public:
     /// the same lock the wait uses.
     [[nodiscard]] std::chrono::milliseconds wait_hint(std::chrono::milliseconds cap) const;
 
+    /// Asked between the frames of one batch: true when a recheck or the grace deadline is due, so
+    /// the provider should stop writing and come back to `on_pass()` (a slow reader must not
+    /// postpone the close). Same thread as `on_pass()`.
+    [[nodiscard]] bool authority_due() const {
+        const auto t = now();
+        return t >= next_check_ || grace_expired(t);
+    }
+    /// `authority_due()`, or the lifetime has been reached.
+    [[nodiscard]] bool due() const { return authority_due() || now() >= lifetime_deadline_; }
+
     [[nodiscard]] bool closed() const noexcept { return closed_.has_value(); }
     [[nodiscard]] const std::string& principal() const noexcept { return principal_; }
 

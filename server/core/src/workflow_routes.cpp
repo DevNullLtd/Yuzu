@@ -1703,15 +1703,22 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                              detail::SseEvent sse;
                              sse.event_type = served->event_type;
                              sse.data = std::to_string(served->id) + "\n" + served->data;
-                             {
-                                 std::lock_guard<std::mutex> lk(sink_state->mu);
-                                 sink_state->queue.push_back(std::move(sse));
-                             }
+                             // Capped at the ring's own size, so a replay at subscribe
+                             // never drops; a reader that stalls past that loses the oldest.
+                             detail::enqueue_capped(sink_state, std::move(sse),
+                                                    ExecutionEventBus::kBufferCap);
                              sink_state->cv.notify_one();
                          } catch (...) {
                              // A projection failure drops the event for this stream.
                          }
                      });
+                 // Until the releaser below is installed, a throw must not leave the listener
+                 // on the bus.
+                 detail::UnwindGuard undo_subscribe{[&]() noexcept {
+                     try {
+                         bus->unsubscribe(exec_id, sink_state->sub_id);
+                     } catch (...) {}
+                 }};
                  std::string captured_exec_id = exec_id;
 
                  // UP-1: adopt any pending engine QuotaSlot into this
@@ -1721,8 +1728,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  // adopt_quota_slot_into_stream in principal_quota_gate.hpp).
                  res.set_chunked_content_provider(
                      "text/event-stream",
-                     [sink_state, stream_budget, watch, stream_authority_api, close_info](
-                         size_t offset, httplib::DataSink& s) -> bool {
+                     [sink_state, stream_budget, watch, stream_authority_api, close_info,
+                      captured_exec_id](size_t offset, httplib::DataSink& s) -> bool {
                          // Re-implement the existing sse_content_provider in-line
                          // with id-aware framing. We can't reuse `format_sse`
                          // verbatim because it doesn't emit `id:`; the prefixed
@@ -1735,6 +1742,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                          // never blocks a publisher (publishers take the bus mutex, then this
                          // one). The wait is shortened to the watch's next check.
                          std::deque<detail::SseEvent> batch;
+                         std::uint64_t dropped_now = 0;
                          {
                              std::unique_lock<std::mutex> lk(sink_state->mu);
                              // #2703 Gate 7 item 2: shutdown close-signal, same
@@ -1750,6 +1758,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                  (stream_budget && stream_budget->closing()))
                                  return false;
                              batch.swap(sink_state->queue);
+                             dropped_now = sink_state->dropped_total.exchange(0);
                          }
 
                          // A close is final. httplib does not call a provider again after it
@@ -1758,44 +1767,45 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                          if (watch->closed())
                              return false;
 
-                         // The recheck, only when due, with NO mutex held. A close decision
-                         // discards the swapped frames unwritten: they were projected under the
-                         // authority that has just been lost or changed. They stay in the bus
-                         // ring, so a reconnect that is still authorised replays them under its
-                         // own scope.
+                         // The recheck, only when due, with NO mutex held. A close for lost or
+                         // unconfirmed authority discards the swapped frames unwritten: they
+                         // were projected under the authority that has just been lost or
+                         // changed. They stay in the bus ring, so a reconnect that is still
+                         // authorised replays them under its own scope. A lifetime close found
+                         // nothing wrong, and a reconnect after the execution finished gets 410,
+                         // so it writes them first, for as long as no recheck falls due.
+                         const auto write_pending =
+                             [&](const std::function<bool()>& stop) -> detail::SseBatchWrite {
+                             if (dropped_now > 0 &&
+                                 !detail::write_sse_slices(s, detail::format_dropped_marker(
+                                                                  dropped_now, captured_exec_id)))
+                                 return {false, 0};
+                             return detail::write_sse_batch(s, batch,
+                                                            detail::format_id_prefixed_sse, stop);
+                         };
                          auto& authority = *watch;
                          const auto decision = authority.on_pass();
                          if (decision.action ==
                              stream_revalidate::StreamAuthorityWatch::Action::kClose) {
-                             batch.clear();
+                             // By REASON: auth_unavailable is also a stream-renew.
+                             if (decision.reason ==
+                                 stream_revalidate::StreamCloseReason::kLifetimeExpired)
+                                 (void)write_pending([&] { return authority.authority_due(); });
                              return stream_revalidate::close_stream(s, *stream_authority_api,
                                                                     close_info, decision);
                          }
 
-                         for (auto& ev : batch) {
-                             // Split <id>\n<data>
-                             std::string id_part, data_part;
-                             if (auto nl = ev.data.find('\n'); nl != std::string::npos) {
-                                 id_part = ev.data.substr(0, nl);
-                                 data_part = ev.data.substr(nl + 1);
-                             } else {
-                                 data_part = std::move(ev.data);
-                             }
-                             std::string out = "id: " + id_part + "\n" + "event: " + ev.event_type +
-                                               "\n" + "data: " + data_part + "\n\n";
-                             const char* p = out.data();
-                             std::size_t rem = out.size();
-                             constexpr std::size_t kMaxSlice = 8192;
-                             while (rem > 0) {
-                                 auto n = std::min(rem, kMaxSlice);
-                                 if (!s.write(p, n)) {
-                                     stream_revalidate::note_client_disconnect(
-                                         *stream_authority_api, detail::SseSurface::kDashboardExec);
-                                     return false;
-                                 }
-                                 p += n;
-                                 rem -= n;
-                             }
+                         const auto done = write_pending([&] { return authority.due(); });
+                         if (!done.ok) {
+                             stream_revalidate::note_client_disconnect(
+                                 *stream_authority_api, detail::SseSurface::kDashboardExec);
+                             return false;
+                         }
+                         if (done.next < batch.size()) {
+                             // The watch is due: go straight back to it.
+                             detail::requeue_unwritten(sink_state, batch, done.next,
+                                                       ExecutionEventBus::kBufferCap);
+                             return true;
                          }
                          static const char* keepalive = "event: heartbeat\ndata: \n\n";
                          if (!s.write(keepalive, std::strlen(keepalive))) {
@@ -1807,39 +1817,39 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                          return true;
                      },
                      detail::adopt_quota_slot_into_stream(
-                         [sink_state, bus, captured_exec_id,
-                          lease](bool /*success*/) noexcept {
+                         [sink_state, bus, captured_exec_id, lease](bool /*success*/) noexcept {
                              // noexcept + catch-all: runs from ~Response, a DESTRUCTOR,
                              // so an escaping exception is std::terminate whatever
                              // httplib does (#2037's class). The lock_guard below is
                              // the throw site that made the guard necessary. Matches
                              // the MCP sibling.
                              try {
-                             {
-                                 // Under the sink mutex — `closed` is the provider's wait
-                                 // predicate, and a store between its check and its atomic
-                                 // release-and-block is a lost wakeup. Matches the shared
-                                 // sse_resource_release in event_bus.hpp.
-                                 std::lock_guard<std::mutex> lk(sink_state->mu);
-                                 sink_state->closed.store(true);
-                             }
-                             sink_state->cv.notify_all();
-                             // unsubscribe stays OUTSIDE the sink lock (publishers take the bus mutex
-                             // then the sink mutex, so unsubscribing under `mu` inverts that order) and
-                             // in its OWN try so that unsubscribe's OWN throw cannot skip the steps
-                             // after it (the metrics decrement / lease return). A leaked subscription
-                             // pins the sink for the life of the process; contain it, do not propagate
-                             // it out of this ~Response-invoked releaser.
-                             try {
-                                 bus->unsubscribe(captured_exec_id, sink_state->sub_id);
-                             } catch (...) {
-                             }
-                             // The lease dies with this lambda, returning the worker to the
-                             // one budget every streaming surface shares (ADR-0034).
+                                 {
+                                     // Under the sink mutex — `closed` is the provider's wait
+                                     // predicate, and a store between its check and its atomic
+                                     // release-and-block is a lost wakeup. Matches the shared
+                                     // sse_resource_release in event_bus.hpp.
+                                     std::lock_guard<std::mutex> lk(sink_state->mu);
+                                     sink_state->closed.store(true);
+                                 }
+                                 sink_state->cv.notify_all();
+                                 // unsubscribe stays OUTSIDE the sink lock (publishers take the bus
+                                 // mutex then the sink mutex, so unsubscribing under `mu` inverts
+                                 // that order) and in its OWN try so that unsubscribe's OWN throw
+                                 // cannot skip the steps after it (the metrics decrement / lease
+                                 // return). A leaked subscription pins the sink for the life of the
+                                 // process; contain it, do not propagate it out of this
+                                 // ~Response-invoked releaser.
+                                 try {
+                                     bus->unsubscribe(captured_exec_id, sink_state->sub_id);
+                                 } catch (...) {}
+                                 // The lease dies with this lambda, returning the worker to the
+                                 // one budget every streaming surface shares (ADR-0034).
                              } catch (...) {
                                  // Contained — see the note above.
                              }
                          }));
+                 undo_subscribe.dismiss();
              });
 
     // guardian-confinement-2298: fleet-wide schedule list has no single

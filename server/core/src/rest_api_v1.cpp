@@ -26094,6 +26094,17 @@ void RestApiV1::register_routes(
                 }
             });
 
+        // Until the releaser below is installed, a throw must not leave the listener on the bus
+        // or the active gauge one too high.
+        detail::UnwindGuard undo_subscribe{[&]() noexcept {
+            try {
+                bus->unsubscribe(exec_id, sink_state->sub_id);
+                if (metrics_registry)
+                    metrics_registry->gauge("yuzu_server_sse_api_active", {{"route", "events"}})
+                        .decrement();
+            } catch (...) {}
+        }};
+
         // #7815: a server-initiated close ends the body cleanly (sink.done() then true), and
         // `Connection: close` makes httplib close the socket with it; without it the socket
         // would sit in keep-alive holding a worker no lease counts (the close helper's header
@@ -26159,18 +26170,37 @@ void RestApiV1::register_routes(
                 }
 
                 // #7815: the authority watch runs the recheck only when it is due (once per
-                // tick, not once per wake) and judges the lifetime cap. A close decision DROPS
-                // what this pass swapped out (the pre-emit synthetic, the dropped-frames report
-                // and the queued frames) unwritten: they were admitted under authority the
-                // caller may no longer hold. The frames stay in the bus ring, so an authorised
-                // reconnect replays them under its own scope. close_stream writes the audit row,
-                // the one stream-closed frame and ends the body; the lease and the bus
-                // subscription go back through the releaser below, as on every other end.
-                // close_stream already counts a close whose frame could not be written (the peer
-                // left), so no client-disconnect count is added on this path.
+                // tick, not once per wake) and judges the grace and lifetime deadlines. A close
+                // for lost or unconfirmed authority DROPS what this pass swapped out (the
+                // pre-emit synthetic, the dropped-frames report and the queued frames)
+                // unwritten: they were admitted under authority the caller may no longer hold.
+                // The frames stay in the bus ring, so an authorised reconnect replays them under
+                // its own scope. A lifetime close found nothing wrong, and a reconnect to an
+                // execution that has finished meanwhile gets 410, so it writes them first, for
+                // as long as no recheck falls due. close_stream writes the audit row, the one
+                // final frame and ends the body; the lease and the bus subscription go back
+                // through the releaser below, as on every other end. close_stream already counts
+                // a close whose frame could not be written (the peer left), so no
+                // client-disconnect count is added on that path.
+                const auto write_pending =
+                    [&](const std::function<bool()>& stop) -> detail::SseBatchWrite {
+                    // The replay-gap synthetic first, then the dropped report (once per batch of
+                    // drops), then the queue.
+                    if (pre_emit.has_value() &&
+                        !detail::write_sse_slices(s, detail::format_id_prefixed_sse(*pre_emit)))
+                        return {false, 0};
+                    if (dropped_now > 0 &&
+                        !detail::write_sse_slices(
+                            s, detail::format_dropped_marker(dropped_now, exec_id_for_capture)))
+                        return {false, 0};
+                    return detail::write_sse_batch(s, batch, detail::format_id_prefixed_sse, stop);
+                };
                 auto& authority = *watch;
                 const auto decision = authority.on_pass();
                 if (decision.action == stream_revalidate::StreamAuthorityWatch::Action::kClose) {
+                    // By REASON: auth_unavailable is also a stream-renew and writes nothing.
+                    if (decision.reason == stream_revalidate::StreamCloseReason::kLifetimeExpired)
+                        (void)write_pending([&] { return authority.authority_due(); });
                     return stream_revalidate::close_stream(s, *api, close_info, decision);
                 }
 
@@ -26180,61 +26210,14 @@ void RestApiV1::register_routes(
                     return false;
                 };
 
-                if (pre_emit.has_value()) {
-                    std::string id_part;
-                    std::string data_part;
-                    if (auto nl = pre_emit->data.find('\n'); nl != std::string::npos) {
-                        id_part = pre_emit->data.substr(0, nl);
-                        data_part = pre_emit->data.substr(nl + 1);
-                    } else {
-                        data_part = std::move(pre_emit->data);
-                    }
-                    std::string out = "id: " + id_part + "\n" + "event: " + pre_emit->event_type +
-                                      "\n" + "data: " + data_part + "\n\n";
-                    if (!s.write(out.data(), out.size()))
-                        return client_gone();
-                }
-
-                // Dropped-events synthetic envelope: emitted ONCE per batch of drops.
-                if (dropped_now > 0) {
-                    auto dropped_payload =
-                        JObj()
-                            .add("execution_id", exec_id_for_capture)
-                            .add("type", "events-dropped")
-                            .add("dropped_count", static_cast<int64_t>(dropped_now))
-                            .add("reason", "per-connection queue cap exceeded")
-                            .str();
-                    std::string out = "event: events-dropped\ndata: " + dropped_payload + "\n\n";
-                    if (!s.write(out.data(), out.size()))
-                        return client_gone();
-                }
-
-                for (auto& ev : batch) {
-                    // Split <id>\n<envelope_json>. The listener
-                    // queued in that shape; peel back here to
-                    // emit the SSE `id:` line the spec requires
-                    // (browsers and curl --no-buffer rely on it
-                    // to populate Last-Event-ID on reconnect).
-                    std::string id_part;
-                    std::string data_part;
-                    if (auto nl = ev.data.find('\n'); nl != std::string::npos) {
-                        id_part = ev.data.substr(0, nl);
-                        data_part = ev.data.substr(nl + 1);
-                    } else {
-                        data_part = std::move(ev.data);
-                    }
-                    std::string out = "id: " + id_part + "\n" + "event: " + ev.event_type + "\n" +
-                                      "data: " + data_part + "\n\n";
-                    const char* p = out.data();
-                    std::size_t rem = out.size();
-                    constexpr std::size_t kMaxSlice = 8192;
-                    while (rem > 0) {
-                        auto n = std::min(rem, kMaxSlice);
-                        if (!s.write(p, n))
-                            return client_gone();
-                        p += n;
-                        rem -= n;
-                    }
+                const auto done = write_pending([&] { return authority.due(); });
+                if (!done.ok)
+                    return client_gone();
+                if (done.next < batch.size()) {
+                    // The watch is due: go straight back to it, ahead of the rest of the batch.
+                    detail::requeue_unwritten(sink_state, batch, done.next,
+                                              detail::kPerConnectionQueueCapDefault);
+                    return true;
                 }
                 // Heartbeat keeps the connection above httplib's
                 // 5s Keep-Alive timeout and confirms liveness to
@@ -26287,6 +26270,7 @@ void RestApiV1::register_routes(
                         // Contained — see the note above.
                     }
                 }));
+        undo_subscribe.dismiss();
     });
 
     // GET /api/v1/events holds an httplib worker for the life of its subscription, so an

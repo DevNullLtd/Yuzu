@@ -38,6 +38,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -730,4 +731,167 @@ TEST_CASE("publish racing a close never puts a frame after the close frame; the 
         CHECK(r.budget.active() == 0);
         CHECK(r.bus.listener_count() == 0);
     }
+}
+
+// -- the queue cap, the between-frame check and the lifetime batch --------------------------
+
+namespace {
+
+/// Like `drive_chunked_provider_once`, with `after_write(n)` run after the n-th sink write: what a
+/// slow socket looks like from the watch's side.
+test::ChunkedProviderRun drive_with_hook(httplib::Response& res,
+                                         const std::function<void(int)>& after_write) {
+    test::ChunkedProviderRun run;
+    int writes = 0;
+    httplib::DataSink sink;
+    sink.write = [&](const char* d, size_t n) {
+        run.body.append(d, n);
+        after_write(++writes);
+        return true;
+    };
+    sink.is_writable = [] {
+        return true;
+    };
+    sink.done = [&run] {
+        run.done_called = true;
+    };
+    run.returned = res.content_provider_(0, 0, sink);
+    return run;
+}
+
+std::size_t occurrences(const std::string& hay, const std::string& needle) {
+    std::size_t n = 0;
+    for (auto at = hay.find(needle); at != std::string::npos; at = hay.find(needle, at + 1))
+        ++n;
+    return n;
+}
+
+sr::StreamAuthorityWatch::Config slow_tick_config() {
+    auto cfg = LegacyRoute::zero_tick_config();
+    cfg.tick = 10s;
+    cfg.lifetime = 30min;
+    return cfg;
+}
+
+} // namespace
+
+TEST_CASE("a reader that stalls loses the oldest legacy frames and is told how many",
+          "[stream][legacy_events][7815]") {
+    LegacyRoute r{slow_tick_config()};
+    r.session = make_session("mina", auth::Role::admin);
+    const auto res = r.attach();
+    REQUIRE(res);
+    for (int i = 0; i < 600; ++i)
+        r.bus.publish("command-output", "n" + std::to_string(i));
+
+    const auto run = test::drive_chunked_provider_once(*res);
+    CHECK(run.body.rfind("event: events-dropped\ndata: {\"type\":\"events-dropped\","
+                         "\"dropped_count\":100,",
+                         0) == 0);
+    CHECK(occurrences(run.body, "event: command-output\n") == 500);
+    CHECK(run.body.find("data: n99\n") == std::string::npos);
+    CHECK(run.body.find("data: n100\n") != std::string::npos);
+    CHECK(run.body.find("data: n599\n") != std::string::npos);
+}
+
+TEST_CASE("a recheck that falls due between two frames stops the batch and can end the stream",
+          "[stream][legacy_events][7815]") {
+    LegacyRoute r{slow_tick_config()};
+    r.session = make_session("mina", auth::Role::admin);
+    const auto res = r.attach();
+    REQUIRE(res);
+    for (const char* d : {"one", "two", "three"})
+        r.bus.publish("command-output", d);
+
+    // The first write takes longer than the tick, and the credential is revoked meanwhile.
+    auto run = drive_with_hook(*res, [&](int n) {
+        if (n == 1) {
+            r.script(revoked());
+            r.advance(11s);
+        }
+    });
+    CHECK(run.body == "event: command-output\ndata: one\n\n");
+    CHECK(run.returned);
+    CHECK_FALSE(run.done_called);
+
+    run = test::drive_chunked_provider_once(*res);
+    CHECK(run.body == close_frame(cid_of(*res), "credential_revoked"));
+    CHECK(run.done_called);
+}
+
+TEST_CASE("a batch cut short by a recheck that passes is finished, in order, on the next pass",
+          "[stream][legacy_events][7815]") {
+    LegacyRoute r{slow_tick_config()};
+    r.session = make_session("mina", auth::Role::admin);
+    const auto res = r.attach();
+    REQUIRE(res);
+    for (const char* d : {"one", "two", "three"})
+        r.bus.publish("command-output", d);
+
+    auto run = drive_with_hook(*res, [&](int n) {
+        if (n == 1) {
+            r.advance(11s);
+            r.bus.publish("command-output", "four");
+        }
+    });
+    CHECK(run.body == "event: command-output\ndata: one\n\n");
+
+    run = test::drive_chunked_provider_once(*res);
+    CHECK(run.body == "event: command-output\ndata: two\n\n"
+                      "event: command-output\ndata: three\n\n"
+                      "event: command-output\ndata: four\n\n" +
+                          kHeartbeat);
+}
+
+TEST_CASE("a lifetime close writes the frames it had taken before the renew frame",
+          "[stream][legacy_events][7815]") {
+    LegacyRoute r{slow_tick_config()};
+    r.session = make_session("mina", auth::Role::admin);
+    const auto res = r.attach();
+    REQUIRE(res);
+    r.advance(31min);
+    r.bus.publish("command-output", "one");
+    r.bus.publish("command-output", "two");
+
+    const auto run = test::drive_chunked_provider_once(*res);
+    CHECK(run.body == "event: command-output\ndata: one\n\n"
+                      "event: command-output\ndata: two\n\n" +
+                          close_frame(cid_of(*res), "lifetime_expired"));
+    CHECK(run.done_called);
+}
+
+TEST_CASE("what a lifetime close cannot write before a recheck is due is reported as dropped",
+          "[stream][legacy_events][7815]") {
+    LegacyRoute r{slow_tick_config()};
+    r.session = make_session("mina", auth::Role::admin);
+    const auto res = r.attach();
+    REQUIRE(res);
+    r.advance(31min);
+    for (const char* d : {"one", "two", "three"})
+        r.bus.publish("command-output", d);
+
+    const auto run = drive_with_hook(*res, [&](int n) {
+        if (n == 1)
+            r.advance(11s);
+    });
+    CHECK(run.body == "event: command-output\ndata: one\n\n"
+                      "event: events-dropped\ndata: {\"type\":\"events-dropped\","
+                      "\"dropped_count\":2,"
+                      "\"reason\":\"stream renewed before these events were written\"}\n\n" +
+                          close_frame(cid_of(*res), "lifetime_expired"));
+    CHECK(run.done_called);
+}
+
+TEST_CASE("UnwindGuard runs on unwind and not after dismiss", "[stream][legacy_events][7815]") {
+    int ran = 0;
+    try {
+        detail::UnwindGuard guard{[&ran]() noexcept { ++ran; }};
+        throw std::runtime_error("releaser installation failed");
+    } catch (const std::runtime_error&) {}
+    CHECK(ran == 1);
+    {
+        detail::UnwindGuard guard{[&ran]() noexcept { ++ran; }};
+        guard.dismiss();
+    }
+    CHECK(ran == 1);
 }

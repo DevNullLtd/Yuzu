@@ -655,16 +655,24 @@ TEST_CASE("the lifetime cap closes with lifetime_expired, writes no audit row, a
           std::vector<std::string>{"a1", "a2"});
 
     L.advance(31min);
-    L.publish_agent(exec, "b1"); // ring id 3, queued before the close, dropped unwritten
+    L.publish_agent(exec, "b1"); // ring id 3, queued before the close
     const auto run = test::drive_chunked_provider_once(*res);
-    ClosePass pass{run.returned, run.done_called, run.body, parse_frames(run.body)};
+    // Nothing is wrong with the caller, so the queued frame is written before the renewal: a
+    // reconnect after the execution finished would get 410 and never see it.
+    auto frames_at_close = parse_frames(run.body);
+    REQUIRE(frames_at_close.size() == 2);
+    CHECK(frames_at_close[0].id == "3");
+    CHECK(agents_of(frames_at_close) == std::vector<std::string>{"b1"});
+    ClosePass pass{run.returned,
+                   run.done_called,
+                   run.body.substr(run.body.find("event: stream-")),
+                   {frames_at_close[1]}};
     expect_one_close_frame(pass, *res, "lifetime_expired");
     CHECK(L.closes("lifetime_expired") == 1);
     CHECK(close_rows(r).empty()); // counted, never audited
     expect_released(L, exec, res);
 
-    // The frame dropped at the close is still in the ring: an authorised reconnect with the last
-    // id it saw gets it back.
+    // The frames stay in the ring: an authorised reconnect from id 2 gets the third again.
     auto again = L.sink.dispatch("GET", "/sse/executions/" + exec, {}, "application/json",
                                  [&] {
                                      auto h = ExecutionOwnerRig::bearer(r.creds.mina);
@@ -677,6 +685,24 @@ TEST_CASE("the lifetime cap closes with lifetime_expired, writes no audit row, a
     REQUIRE(without_heartbeats(frames).size() == 1);
     CHECK(frames[0].id == "3");
     CHECK(agents_of(frames) == std::vector<std::string>{"b1"});
+}
+
+TEST_CASE("a dashboard reader that stalls loses the oldest frames and is told how many",
+          "[pg][stream][executions_sse][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    ExecutionOwnerRig r{db.dsn()};
+    Live L{r};
+    const auto exec = r.ids.run;
+    auto res = L.attach(exec, ExecutionOwnerRig::bearer(r.creds.mina));
+    REQUIRE(res);
+    const int cap = static_cast<int>(ExecutionEventBus::kBufferCap);
+    for (int i = 0; i < cap + 5; ++i)
+        L.publish_agent(exec, "a1");
+
+    const auto run = test::drive_chunked_provider_once(*res);
+    CHECK(has(run.body, "event: events-dropped\ndata: {\"execution_id\":\"" + exec +
+                            "\",\"type\":\"events-dropped\",\"dropped_count\":5,"));
+    CHECK(agents_of(parse_frames(run.body)).size() == static_cast<std::size_t>(cap));
 }
 
 // ── cadence and lock discipline (plan 5.1 case 12, 10) ──────────────────────

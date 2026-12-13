@@ -55,10 +55,10 @@ void register_legacy_events_routes(HttpRouteSink& sink, Deps deps) {
         // AUTHENTICATED thread-pinning path, not a pre-auth one.
         // The anonymous branch below is unreachable today and kept only as
         // defence-in-depth against a future change to the exempt list — it must not
-        // be read as evidence that this surface is open. The residual defect on this
-        // route is the missing per-connection queue cap (`/api/v1/events` opts into
-        // `kPerConnectionQueueCapDefault`; this one does not), which the lease does
-        // NOT address — see ADR-0034 Decision 1.
+        // be read as evidence that this surface is open. The per-connection queue is
+        // capped (`kPerConnectionQueueCapDefault`, drop-oldest with an
+        // `events-dropped` frame), so a slow reader loses frames instead of growing
+        // the server's memory without bound.
         // guardian-confinement-2298 PR3 §3e: this legacy stream has NO
         // in-handler auth at all beyond the pre-routing 401 (see the
         // block comment above) — `event_bus_.subscribe` below fans out
@@ -182,14 +182,32 @@ void register_legacy_events_routes(HttpRouteSink& sink, Deps deps) {
         provider_watch.wait_cap = [watch_state](std::chrono::milliseconds cap) {
             return watch_state->watch.wait_hint(cap);
         };
+        provider_watch.frames_due = [watch_state] {
+            return watch_state->watch.due();
+        };
         provider_watch.end_if_due = [watch_state, api = deps.stream_authority_api](
-                                        httplib::DataSink& out) -> std::optional<bool> {
+                                        httplib::DataSink& out,
+                                        const detail::SseProviderWatch::Flush& flush,
+                                        std::size_t batch_size) -> std::optional<bool> {
             if (watch_state->ended)
                 return false;
             const auto decision = watch_state->watch.on_pass();
             if (decision.action != stream_revalidate::StreamAuthorityWatch::Action::kClose)
                 return std::nullopt;
             watch_state->ended = true;
+            // Branch on the REASON, not the event name: an auth_unavailable close is also a
+            // stream-renew, and like the authority closes it writes none of the batch. A
+            // lifetime close found nothing wrong with the caller and this bus has no replay,
+            // so what was swapped out goes first, for as long as no recheck falls due; what
+            // does not fit is reported as dropped. A failed write is close_stream's to see.
+            if (decision.reason == stream_revalidate::StreamCloseReason::kLifetimeExpired) {
+                const auto done = flush([&] { return watch_state->watch.authority_due(); });
+                if (done.ok && done.next < batch_size)
+                    (void)detail::write_sse_slices(
+                        out, detail::format_dropped_marker(
+                                 batch_size - done.next, {},
+                                 "stream renewed before these events were written"));
+            }
             return stream_revalidate::close_stream(out, *api, watch_state->close_info, decision);
         };
         provider_watch.on_client_gone = [api = deps.stream_authority_api] {
@@ -197,15 +215,17 @@ void register_legacy_events_routes(HttpRouteSink& sink, Deps deps) {
         };
 
         auto sink_state = std::make_shared<detail::SseSinkState>();
-        sink_state->sub_id = deps.event_bus->subscribe([sink_state](const detail::SseEvent& ev) {
-            {
-                std::lock_guard<std::mutex> lk(sink_state->mu);
-                sink_state->queue.push_back(ev);
-            }
+        detail::EventBus* bus = deps.event_bus;
+        sink_state->sub_id = bus->subscribe([sink_state](const detail::SseEvent& ev) {
+            detail::enqueue_capped(sink_state, ev);
             sink_state->cv.notify_one();
         });
-
-        detail::EventBus* bus = deps.event_bus;
+        // Until the releaser below is installed, a throw must not leave the listener on the bus.
+        detail::UnwindGuard undo_subscribe{[bus, &sink_state]() noexcept {
+            try {
+                bus->unsubscribe(sink_state->sub_id);
+            } catch (...) {}
+        }};
         // Use chunked content provider so httplib sends each sink.write()
         // as a complete HTTP chunk in a single send() call.  The browser
         // processes each chunk eagerly (no buffering of raw streams).
@@ -232,6 +252,7 @@ void register_legacy_events_routes(HttpRouteSink& sink, Deps deps) {
                     detail::sse_resource_release(sink_state, *bus, success);
                     // `lease` dies here — the worker returns to the one shared budget.
                 }));
+        undo_subscribe.dismiss();
     });
 }
 

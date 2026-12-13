@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -205,6 +206,100 @@ inline std::string format_sse(const SseEvent& ev) {
     return out;
 }
 
+// -- Batch writing, shared by the three rechecked providers (#7815) ----------
+
+/// The gap marker: `dropped` frames meant for THIS connection are not coming on it. An
+/// `execution_id` is added where the stream names one (ids are `[A-Za-z0-9_-]`, never escaped).
+inline std::string
+format_dropped_marker(std::uint64_t dropped, std::string_view execution_id = {},
+                      std::string_view reason = "per-connection queue cap exceeded") {
+    std::string out = "event: events-dropped\ndata: {";
+    if (!execution_id.empty())
+        out.append("\"execution_id\":\"").append(execution_id).append("\",");
+    out += "\"type\":\"events-dropped\",\"dropped_count\":" + std::to_string(dropped);
+    out.append(",\"reason\":\"").append(reason).append("\"}\n\n");
+    return out;
+}
+
+/// A queued event of the two execution routes, whose `data` is `<id>\n<payload>`, as its wire
+/// frame (the `id:` line is what a browser resumes from).
+inline std::string format_id_prefixed_sse(const SseEvent& ev) {
+    std::string_view data{ev.data};
+    std::string_view id;
+    if (const auto nl = data.find('\n'); nl != std::string_view::npos) {
+        id = data.substr(0, nl);
+        data.remove_prefix(nl + 1);
+    }
+    std::string out = "id: ";
+    out.append(id).append("\nevent: ").append(ev.event_type).append("\ndata: ").append(data);
+    out += "\n\n";
+    return out;
+}
+
+/// Write `frame` in <= 8 KiB slices (typical TCP send buffers). False: the client left.
+inline bool write_sse_slices(httplib::DataSink& sink, std::string_view frame) {
+    constexpr std::size_t kMaxSlice = 8192;
+    while (!frame.empty()) {
+        const auto n = std::min(frame.size(), kMaxSlice);
+        if (!sink.write(frame.data(), n))
+            return false;
+        frame.remove_prefix(n);
+    }
+    return true;
+}
+
+struct SseBatchWrite {
+    bool ok = true;       ///< false: a write failed, the client left
+    std::size_t next = 0; ///< how many frames of the batch were written
+};
+
+/// Write `batch` in order. `stop` (empty = never) is asked before every frame but the FIRST, so a
+/// pass always makes progress however often the check is due.
+template <class Format>
+SseBatchWrite write_sse_batch(httplib::DataSink& sink, const std::deque<SseEvent>& batch,
+                              const Format& format, const std::function<bool()>& stop) {
+    for (std::size_t i = 0; i < batch.size(); ++i) {
+        if (i > 0 && stop && stop())
+            return {true, i};
+        if (!write_sse_slices(sink, format(batch[i])))
+            return {false, i};
+    }
+    return {true, batch.size()};
+}
+
+/// Put the frames a pass did not write back at the FRONT of the queue (they are older than anything
+/// published since), under the same cap: the oldest are discarded and counted.
+inline void requeue_unwritten(const std::shared_ptr<SseSinkState>& state,
+                              std::deque<SseEvent>& batch, std::size_t from, std::size_t cap) {
+    std::lock_guard<std::mutex> lk(state->mu);
+    state->queue.insert(state->queue.begin(),
+                        std::make_move_iterator(batch.begin() + static_cast<std::ptrdiff_t>(from)),
+                        std::make_move_iterator(batch.end()));
+    while (state->queue.size() > cap) {
+        state->queue.pop_front();
+        state->dropped_total.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+/// Runs `fn` on scope exit unless `dismiss()`ed: what a route holds between a bus subscription and
+/// the installation of the releaser that undoes it (that installation allocates, and a throw there
+/// would otherwise leave the listener on the bus for the life of the process). `fn` must not throw.
+template <class Fn> class UnwindGuard {
+public:
+    explicit UnwindGuard(Fn fn) : fn_(std::move(fn)) {}
+    UnwindGuard(const UnwindGuard&) = delete;
+    UnwindGuard& operator=(const UnwindGuard&) = delete;
+    ~UnwindGuard() {
+        if (armed_)
+            fn_();
+    }
+    void dismiss() noexcept { armed_ = false; }
+
+private:
+    Fn fn_;
+    bool armed_ = true;
+};
+
 // -- SSE content provider callback --------------------------------------------
 
 /// The per-pass authority hooks of `sse_content_provider` (#7815). All three are optional; an
@@ -215,11 +310,19 @@ struct SseProviderWatch {
     /// The longest the provider may wait this pass, given the provider's own cap. Called with
     /// the sink mutex HELD, so it must only read state the provider thread owns.
     std::function<std::chrono::milliseconds(std::chrono::milliseconds cap)> wait_cap;
+    /// Writes what this pass swapped out (the gap marker first, if anything was dropped), asking
+    /// `stop` before every frame but the first.
+    using Flush = std::function<SseBatchWrite(const std::function<bool()>& stop)>;
     /// Called once per pass with NO mutex held, after the queue was swapped out and before any
     /// frame is written. `std::nullopt` continues. A value ends the stream: the hook has already
     /// written the closing frame and ended the body, and the value is what the provider returns.
-    /// The frames swapped out for this pass are dropped unwritten.
-    std::function<std::optional<bool>(httplib::DataSink&)> end_if_due;
+    /// The frames swapped out for this pass are written only if the hook calls `flush`.
+    std::function<std::optional<bool>(httplib::DataSink&, const Flush& flush,
+                                      std::size_t batch_size)>
+        end_if_due;
+    /// Asked between frames: true stops this pass's writing, and the unwritten frames go back to
+    /// the queue for the next one.
+    std::function<bool()> frames_due;
     /// A sink write failed: the client left. Called once, with no mutex held, just before the
     /// provider returns false. NOT called on a close the hook itself ended.
     std::function<void()> on_client_gone;
@@ -241,6 +344,7 @@ inline bool sse_content_provider(const std::shared_ptr<SseSinkState>& state, siz
                                  httplib::DataSink& sink, const StreamBudget* budget = nullptr,
                                  const SseProviderWatch* watch = nullptr) {
     std::deque<SseEvent> batch;
+    std::uint64_t dropped = 0;
     {
         std::unique_lock<std::mutex> lk(state->mu);
         // Keep the interval well under httplib's Keep-Alive timeout (5s)
@@ -258,10 +362,20 @@ inline bool sse_content_provider(const std::shared_ptr<SseSinkState>& state, siz
             return false;
         }
         batch.swap(state->queue);
+        dropped = state->dropped_total.exchange(0);
     }
 
+    // httplib's chunked provider assembles each sink.write() into a single HTTP chunk frame
+    // (hex-size + CRLF + data + CRLF) and flushes it in one send() call, so the browser
+    // processes each chunk eagerly.
+    const SseProviderWatch::Flush flush = [&](const std::function<bool()>& stop) -> SseBatchWrite {
+        if (dropped > 0 && !write_sse_slices(sink, format_dropped_marker(dropped)))
+            return {false, 0};
+        return write_sse_batch(sink, batch, format_sse, stop);
+    };
+
     if (watch && watch->end_if_due) {
-        if (const auto ended = watch->end_if_due(sink))
+        if (const auto ended = watch->end_if_due(sink, flush, batch.size()))
             return *ended;
     }
 
@@ -271,23 +385,13 @@ inline bool sse_content_provider(const std::shared_ptr<SseSinkState>& state, siz
         return false;
     };
 
-    for (const auto& ev : batch) {
-        const std::string sse = format_sse(ev);
-        // httplib's chunked provider assembles each sink.write() into a
-        // single HTTP chunk frame (hex-size + CRLF + data + CRLF) and
-        // flushes it in one send() call — the browser processes each chunk
-        // eagerly.  Write in <=8 KB slices to stay within typical TCP send
-        // buffer limits and avoid partial-write failures.
-        const char* p = sse.data();
-        size_t rem = sse.size();
-        constexpr size_t kMaxSlice = 8192;
-        while (rem > 0) {
-            auto n = std::min(rem, kMaxSlice);
-            if (!sink.write(p, n))
-                return client_gone();
-            p += n;
-            rem -= n;
-        }
+    const auto done = flush(watch ? watch->frames_due : std::function<bool()>{});
+    if (!done.ok)
+        return client_gone();
+    if (done.next < batch.size()) {
+        // The watch is due: go straight back to it, ahead of the rest of the batch.
+        requeue_unwritten(state, batch, done.next, kPerConnectionQueueCapDefault);
+        return true;
     }
 
     const char* keepalive = "event: heartbeat\ndata: \n\n";
