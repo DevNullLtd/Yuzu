@@ -461,7 +461,9 @@ TEST_CASE("account gate: an unreadable account store refuses, counts, and recove
         yuzu::test::SqlFault users_gone{f.db.pool(), "ALTER TABLE auth.users RENAME TO users_gone",
                                         "ALTER TABLE auth.users_gone RENAME TO users"};
         users_gone.arm();
-        CHECK_FALSE(b.validate_session(token, SessionTouch::kSlide).has_value());
+        bool unreadable = false;
+        CHECK_FALSE(b.validate_session(token, SessionTouch::kSlide, &unreadable).has_value());
+        CHECK(unreadable); // the refusal says it could not read, not that the session is gone
         CHECK(f.degrade("account_state") == degrade0 + 1.0);
         CHECK(f.counter(kInactiveCounter) == inactive0); // unreadable is not "inactive"
         CHECK(f.durable_sessions_of("alice") == 1);
@@ -469,7 +471,9 @@ TEST_CASE("account gate: an unreadable account store refuses, counts, and recove
     }
     // Nothing was cached by the refusal and the generation did not move, so the same cookie
     // validates again as soon as the store is readable: no unrelated mutation is needed.
-    CHECK(b.validate_session(token, SessionTouch::kSlide).has_value());
+    bool unreadable = true;
+    CHECK(b.validate_session(token, SessionTouch::kSlide, &unreadable).has_value());
+    CHECK_FALSE(unreadable); // the flag is reset on a readable store
     CHECK(f.counter(kInactiveCounter) == inactive0);
 }
 

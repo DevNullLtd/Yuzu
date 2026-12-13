@@ -10,6 +10,9 @@
  */
 
 #include "test_execution_owner_scope_rig.hpp"
+#include "test_principal_lock_gate.hpp"
+
+#include "session_store.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -139,6 +142,49 @@ TEST_CASE("stream_authority: a revoked, rebound or unknown credential is kRevoke
     REQUIRE(recheck(r, cookie, "mina").credential == auth::CredentialCheck::kValid);
     r.sign_out(cookie_token);
     CHECK(recheck(r, cookie, "mina").credential == auth::CredentialCheck::kRevoked);
+}
+
+TEST_CASE("stream_authority: an unreadable session store is kIndeterminate, never a revocation",
+          "[pg][stream_authority][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    ExecutionOwnerRig r{db.dsn()};
+    SessionStore sessions{r.pool};
+    REQUIRE(sessions.is_open());
+    r.auth_mgr.set_session_store(&sessions);
+
+    const auto cookie_token = r.cookie_session("mina");
+    const auto cookie = ExecutionOwnerRig::cookie(cookie_token);
+    REQUIRE(recheck(r, cookie, "mina").credential == auth::CredentialCheck::kValid);
+
+    {
+        yuzu::test::SqlFault store_gone{
+            r.pool, "ALTER TABLE session_store.sessions RENAME TO sessions_gone_7815",
+            "ALTER TABLE session_store.sessions_gone_7815 RENAME TO sessions"};
+        store_gone.arm();
+        // Past the stale-serve bound the cached entry is no longer trusted, so the recheck has
+        // to ask the store, which cannot answer.
+        r.auth_mgr.suppress_session_generation_poll_for_test();
+        r.auth_mgr.age_session_generation_refresh_for_test(std::chrono::minutes(5));
+
+        const auto got = recheck(r, cookie, "mina");
+        CHECK(got.credential == auth::CredentialCheck::kIndeterminate);
+        REQUIRE_FALSE(got.scope.has_value());
+        CHECK(got.scope.error() == authz::GateFailure::Degraded);
+        // The MCP pump's and workflow boundary's verdict is unchanged: fail closed.
+        CHECK(r.auth->revalidate_stream(request_with(cookie), "mina",
+                                        auth::CredentialReadMode::kAuthoritative) ==
+              auth::CredentialCheck::kRevoked);
+        // A live token beside the unreadable cookie still answers for itself.
+        auto both = ExecutionOwnerRig::bearer(r.creds.mina);
+        both["Cookie"] = cookie.at("Cookie");
+        CHECK(recheck(r, both, "mina").credential == auth::CredentialCheck::kValid);
+    }
+    r.auth_mgr.expire_session_generation_poll_for_test();
+    CHECK(recheck(r, cookie, "mina").credential == auth::CredentialCheck::kValid);
+    // With the store readable again, a sign-out is still a definitive revocation.
+    r.sign_out(cookie_token);
+    CHECK(recheck(r, cookie, "mina").credential == auth::CredentialCheck::kRevoked);
+    r.auth_mgr.set_session_store(nullptr);
 }
 
 TEST_CASE("stream_authority: a grant that no longer exists is a Forbidden scope on a valid credential",

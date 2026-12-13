@@ -1212,10 +1212,14 @@ public:
     static std::string extract_form_value(const std::string& body, const std::string& key);
 
 private:
+    /// What a session cookie counts for when its store read could not be completed.
+    enum class UnreadableCookie { kRevokes, kIndeterminate };
+
     /// The ONE copy of the stream credential walk (cookie, Bearer, X-Yuzu-Token, in
     /// `resolve_session`'s precedence). `revalidate_stream` calls it with `kSlide` and no out
     /// parameter, which is its behaviour from before #7815; `stream_authority` calls it with
-    /// `kNone` and `resolved`. When `resolved` is non-null and the verdict is `kValid` or
+    /// `kNone`, `UnreadableCookie::kIndeterminate` (so a store outage rides the stream's grace
+    /// instead of reading as a revocation) and `resolved`. When `resolved` is non-null and the verdict is `kValid` or
     /// `kValidStale`, `*resolved` is the session the credential authenticates as. If a valid
     /// API token cannot be turned into a session (an engine principal that went away between the
     /// two reads), the verdict is `kIndeterminate`: a fresh request would be refused, but the
@@ -1223,6 +1227,7 @@ private:
     [[nodiscard]] auth::CredentialCheck
     stream_credential_core(const httplib::Request& req, const std::string& expected_principal,
                            auth::CredentialReadMode mode, auth::SessionTouch touch,
+                           UnreadableCookie unreadable_cookie,
                            std::optional<auth::Session>* resolved);
 
     /// `require_fleet_read` for a stream recheck: the gate runs unchanged against `session`,

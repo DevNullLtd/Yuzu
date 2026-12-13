@@ -19,7 +19,7 @@ comment-stripped text, not a proof.
         The ternary is the one allowed shape; it needs no helper.
   (iv)  every session built from a store row passes ONE gate: in `validate_session_durable` each
         `session_from_row(` is followed by `from_store = true;`, and the single
-        `if (from_store && !session_account_admits(key, *session_copy)) return std::nullopt;`
+        `if (from_store && !session_account_admits(key, *session_copy, unreadable)) return std::nullopt;`
         comes after the last of them, after the idle re-read's expiry test, and before the cache
         insert. The account read (`auth_db_->user_exists(`) lives only in
         `session_account_admits`, which counts a degrade, closes on `auth_source` (three
@@ -213,7 +213,7 @@ def check_auth(auth_src: str):
     # (iv)
     gates = [m.start() for m in re.finditer(r"session_account_admits\(", body)]
     rows = [m.start() for m in re.finditer(r"session_from_row\(", body)]
-    call = re.search(r"if \(from_store && !session_account_admits\(key, \*session_copy\)\) "
+    call = re.search(r"if \(from_store && !session_account_admits\(key, \*session_copy, unreadable\)\) "
                      r"\{? ?return std::nullopt;", body)
     last_expiry = body.rfind("if (expired_now(*session_copy))")
     insert = body.find("sessions_[key] = *session_copy;")
@@ -222,7 +222,7 @@ def check_auth(auth_src: str):
             or body.count("from_store = true;") != len(rows)
             or not (rows[-1] < last_expiry < gates[0] < insert)):
         fails.append("(iv) validate_session_durable must pass every store-built session through "
-                     "exactly one `if (from_store && !session_account_admits(key, *session_copy)) "
+                     "exactly one `if (from_store && !session_account_admits(key, *session_copy, unreadable)) "
                      "return std::nullopt;`, after the last session_from_row and its expiry test, "
                      "before the cache insert, with `from_store = true;` after each "
                      "session_from_row and no user_exists call of its own")
@@ -367,7 +367,7 @@ def _selfcheck() -> None:
             " auto f = session_store_->find(key);\n"
             " auto s = session_from_row(row, now); from_store = true;\n"
             " if (expired_now(*session_copy)) { return std::nullopt; }\n"
-            " if (from_store && !session_account_admits(key, *session_copy))\n"
+            " if (from_store && !session_account_admits(key, *session_copy, unreadable))\n"
             "  return std::nullopt;\n"
             " { std::unique_lock w(mu_); if (session_cache_epoch_ == cache_epoch)\n"
             "   sessions_[key] = *session_copy; }\n return session_copy; }\n")
@@ -377,13 +377,13 @@ def _selfcheck() -> None:
         "(iii) bare literal": auth.replace(TERNARY, "SessionGenerationMode::kNoSessionStore"),
         "(iii) second mention": auth + "x(SessionGenerationMode::kNoSessionStore);\n",
         "(iv) gate call removed": auth.replace(
-            "if (from_store && !session_account_admits(key, *session_copy))\n  return std::nullopt;",
+            "if (from_store && !session_account_admits(key, *session_copy, unreadable))\n  return std::nullopt;",
             ""),
         "(iv) gate before the expiry test": auth.replace(
-            "if (from_store && !session_account_admits(key, *session_copy))\n  return std::nullopt;\n",
+            "if (from_store && !session_account_admits(key, *session_copy, unreadable))\n  return std::nullopt;\n",
             "").replace(
             " if (expired_now(*session_copy)) { return std::nullopt; }\n",
-            " if (from_store && !session_account_admits(key, *session_copy))\n"
+            " if (from_store && !session_account_admits(key, *session_copy, unreadable))\n"
             "  return std::nullopt;\n if (expired_now(*session_copy)) { return std::nullopt; }\n"),
         "(iv) a store row not marked from_store": auth.replace(" from_store = true;\n", "\n"),
         "(iv) account read outside the helper": auth.replace(

@@ -1201,7 +1201,12 @@ public:
     /// Look up a session by cookie token. An empty token (no cookie) and an over-long one
     /// never match; both return nullopt before any cache or store access. `touch` says whether
     /// a valid answer counts as activity (`SessionTouch`); the verdict is the same either way.
-    std::optional<Session> validate_session(const std::string& token, SessionTouch touch) const;
+    ///
+    /// `unreadable`, when non-null, is set to true if the nullopt came from a session or account
+    /// store read that could not be completed, and to false otherwise. The return value does not
+    /// change: an unreadable store never yields a session.
+    std::optional<Session> validate_session(const std::string& token, SessionTouch touch,
+                                            bool* unreadable = nullptr) const;
 
     /// Authoritative read of `token`'s durable MFA proof for the approver freshness gate
     /// (#6079). Always goes to `SessionStore::find` (never the validate cache), so a cached
@@ -1234,7 +1239,7 @@ private:
     /// authoritative read for an uncached token fails the request (401), never a
     /// silent grant.
     std::optional<Session> validate_session_durable(const std::string& token, bool idle_enabled,
-                                                    SessionTouch touch) const;
+                                                    SessionTouch touch, bool* unreadable) const;
 
     /// Account gate for a session built from a store row (the only way a session reaches the
     /// `validate_session_durable` cache). Closed three-way on `auth_source`: `local` is
@@ -1243,7 +1248,8 @@ private:
     /// account); ANY other value, empty included, is refused. On every refusal the cache entry
     /// for `key` is also erased, so a copy cached before a stale-distrust window cannot flip
     /// a refusal back to a grant when trust returns. Called with no lock held.
-    [[nodiscard]] bool session_account_admits(const std::string& key, const Session& session) const;
+    [[nodiscard]] bool session_account_admits(const std::string& key, const Session& session,
+                                              bool* unreadable) const;
 
 public:
 

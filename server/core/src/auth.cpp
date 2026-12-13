@@ -2006,7 +2006,9 @@ void AuthManager::drop_local_sessions_of_user(const std::string& username) noexc
 }
 
 std::optional<Session> AuthManager::validate_session(const std::string& token,
-                                                     SessionTouch touch) const {
+                                                     SessionTouch touch, bool* unreadable) const {
+    if (unreadable)
+        *unreadable = false;
     // Reject overly-long tokens early to prevent DoS via map key exhaustion (#630).
     // This check intentionally fires BEFORE the mutex acquire below — rejecting
     // obviously invalid tokens without contention reduces lock contention under
@@ -2026,7 +2028,7 @@ std::optional<Session> AuthManager::validate_session(const std::string& token,
     // A store-less deployment (config-file-only, most unit tests) keeps the
     // legacy in-memory body below, byte-for-byte.
     if (session_store_)
-        return validate_session_durable(token, idle_enabled, touch);
+        return validate_session_durable(token, idle_enabled, touch, unreadable);
 
     std::shared_lock lock(mu_);
 
@@ -2195,7 +2197,8 @@ bool AuthManager::stored_binding_read_confirmed(const DurableMfaProof& proof) co
 
 std::optional<Session> AuthManager::validate_session_durable(const std::string& token,
                                                              bool idle_enabled,
-                                                             SessionTouch touch) const {
+                                                             SessionTouch touch,
+                                                             bool* unreadable) const {
     // Refresh cross-replica cache coherence BEFORE consulting the cache: a
     // create/invalidate/elevate/mfa mutation on any replica advances the durable
     // generation (a restore or failover can also lower it); either change clears
@@ -2240,6 +2243,8 @@ std::optional<Session> AuthManager::validate_session_durable(const std::string& 
             spdlog::warn("validate_session: durable session lookup degraded ({})",
                          found.error().message);
             note_session_store_degrade("validate");
+            if (unreadable)
+                *unreadable = true;
             return std::nullopt;
         }
         if (!found->has_value())
@@ -2310,7 +2315,7 @@ std::optional<Session> AuthManager::validate_session_durable(const std::string& 
     // rejected on every replica, whether or not the deactivation's own session wipe
     // persisted. It runs after the expiry and idle verdicts above so an expired or idled-out
     // row never costs an account read, and before step 5 so nothing refused is cached.
-    if (from_store && !session_account_admits(key, *session_copy))
+    if (from_store && !session_account_admits(key, *session_copy, unreadable))
         return std::nullopt;
 
     // 5. Slide the activity window (throttled, kSlide only), mirror it durably, and (re)cache.
@@ -2394,7 +2399,8 @@ std::size_t AuthManager::drop_cached_user_sessions_locked(const std::string& use
     return before - sessions_.size();
 }
 
-bool AuthManager::session_account_admits(const std::string& key, const Session& session) const {
+bool AuthManager::session_account_admits(const std::string& key, const Session& session,
+                                         bool* unreadable) const {
     // Closed three-way on the stored auth source. `local` sessions are keyed on an `auth.users`
     // account; federated (oidc, saml) principals need not be one (a ':' is not a valid account
     // name), so they pass; anything else, empty included, has no production writer and is
@@ -2413,6 +2419,8 @@ bool AuthManager::session_account_admits(const std::string& key, const Session& 
                              ::yuzu::log_key_token(session.username),
                              static_cast<int>(active.error()));
                 note_session_store_degrade("account_state");
+                if (unreadable)
+                    *unreadable = true;
             } else if (!*active) {
                 // Debug, not warn: a replayed cookie would log once per request; the counter
                 // is the signal.

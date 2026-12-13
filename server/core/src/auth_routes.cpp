@@ -738,13 +738,14 @@ auth::CredentialCheck AuthRoutes::revalidate_stream(const httplib::Request& req,
     // The MCP stream pump and the workflow run's step boundary: a cookie read counts as activity
     // (the documented caveat in the header), and nobody wants the resolved session.
     return stream_credential_core(req, expected_principal, mode, auth::SessionTouch::kSlide,
-                                  nullptr);
+                                  UnreadableCookie::kRevokes, nullptr);
 }
 
 auth::CredentialCheck AuthRoutes::stream_credential_core(const httplib::Request& req,
                                                          const std::string& expected_principal,
                                                          auth::CredentialReadMode mode,
                                                          auth::SessionTouch touch,
+                                                         UnreadableCookie unreadable_cookie,
                                                          std::optional<auth::Session>* resolved) {
     using R = auth::CredentialCheck;
 
@@ -758,9 +759,11 @@ auth::CredentialCheck AuthRoutes::stream_credential_core(const httplib::Request&
 
     // 1. Session cookie. `validate_session` answers from the cache of the durable session
     //    store, whose generation it polls at most once per second (and distrusts past 30 s of
-    //    failed polls, going to the store). A "no" here is treated as DEFINITIVE even when it
-    //    came from a degraded store read: that fails closed (kRevoked), it never grants. The
-    //    mode does not change this arm: there is no per-credential cache to bypass.
+    //    failed polls, going to the store). A "no" that came from a store read that could not be
+    //    completed never grants. What it means is the caller's choice (`UnreadableCookie`):
+    //    `kRevokes` treats it as definitive; `kIndeterminate` lets the token headers answer and,
+    //    if none does, reports that we do not know. The mode does not change this arm: there is
+    //    no per-credential cache to bypass.
     const auto cookie = extract_session_cookie(req);
     if (cookie.size() > auth::kMaxSessionTokenLength) {
         // resolve_session hard-rejects an oversized cookie rather than falling through,
@@ -769,8 +772,9 @@ auth::CredentialCheck AuthRoutes::stream_credential_core(const httplib::Request&
         // fiction.
         return R::kRevoked;
     }
+    bool cookie_unreadable = false;
     if (!cookie.empty()) {
-        if (auto session = auth_mgr_.validate_session(cookie, touch)) {
+        if (auto session = auth_mgr_.validate_session(cookie, touch, &cookie_unreadable)) {
             // A credential that now resolves to a DIFFERENT principal is a rebind, and
             // a rebind revokes the stream's authority: the stream carries the original
             // principal's messages and must not survive the change.
@@ -848,7 +852,9 @@ auth::CredentialCheck AuthRoutes::stream_credential_core(const httplib::Request&
     // unreachable while we looked, we genuinely do not KNOW — say so, and let the pump
     // ride out its bounded grace window rather than cutting every stream on the fleet
     // at the same instant (Decision 15(i), CH-4).
-    return store_unavailable ? R::kIndeterminate : R::kRevoked;
+    const bool cookie_unknown =
+        cookie_unreadable && unreadable_cookie == UnreadableCookie::kIndeterminate;
+    return (store_unavailable || cookie_unknown) ? R::kIndeterminate : R::kRevoked;
 }
 
 std::optional<auth::Session> AuthRoutes::require_auth(const httplib::Request& req,
@@ -1022,7 +1028,8 @@ StreamAuthority AuthRoutes::stream_authority(const httplib::Request& req,
         std::optional<auth::Session> session;
         out.credential = stream_credential_core(req, expected_principal,
                                                 auth::CredentialReadMode::kAuthoritative,
-                                                auth::SessionTouch::kNone, &session);
+                                                auth::SessionTouch::kNone,
+                                                UnreadableCookie::kIndeterminate, &session);
         if (out.credential == auth::CredentialCheck::kRevoked) {
             out.scope = std::unexpected(authz::GateFailure::Unauthenticated);
             return out;
