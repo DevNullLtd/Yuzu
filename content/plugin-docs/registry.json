@@ -1287,7 +1287,7 @@
     {
       "columns": [
         {
-          "description": "The resolved profile display name the value was read from — falls back to the caller's own username/sid input, then the resolved sid, but is never fabricated and never empty (ADR-0024 D11). Values: free text.",
+          "description": "The resolved profile display name the value was read from — falls back to the caller's own username/sid input, then the resolved sid, but is never fabricated and never empty (ADR-3018 D11). Values: free text.",
           "example": "jsmith",
           "name": "username",
           "platforms": [
@@ -1372,7 +1372,7 @@
           "values": null
         },
         {
-          "description": "The resolved profile folder name (the last path component of ProfileImagePath); rendered \"-\" when it cannot be resolved — never falls back to the sid (ADR-0024 D11). Values: free text or \"-\".",
+          "description": "The resolved profile folder name (the last path component of ProfileImagePath); rendered \"-\" when it cannot be resolved — never falls back to the sid (ADR-3018 D11). Values: free text or \"-\".",
           "example": "jsmith",
           "name": "profile_name",
           "platforms": [

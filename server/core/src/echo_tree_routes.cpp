@@ -271,7 +271,7 @@ std::string render_frame(const std::vector<DeviceRow>& devices) {
          "Select a process name to see what the hourly record kept for it.</div></div></aside>";
     h += "</div>";
 
-    // Device-level DNS cache + ARP table panels (ADR-0015) for the hour the tree shows.
+    // Device-level DNS cache + ARP table panels (ADR-3016) for the hour the tree shows.
     // The tree result swaps this placeholder out-of-band with one that loads the panels
     // for the selected hour (no hx-on: CSP-safe). Device view, NOT per-process.
     h += "<div id=\"echo-devnet\"></div>";
@@ -298,7 +298,7 @@ std::string tree_pending(const std::string& device, const std::string& preset,
            kDevnetReset;
 }
 
-// Self-re-issuing poll for the device-net (DNS cache + ARP table) panels (ADR-0015).
+// Self-re-issuing poll for the device-net (DNS cache + ARP table) panels (ADR-3016).
 // Carries both dispatched command_ids; ready when DNS + ARP queries both complete.
 std::string devnet_pending(const std::string& device, const std::string& dcmd,
                            const std::string& acmd, const std::string& hour, int attempt) {
@@ -310,7 +310,7 @@ std::string devnet_pending(const std::string& device, const std::string& dcmd,
 }
 
 // Capture-sources frame body: device picker (operator-scoped) + a target the table
-// loads into on host change. Mirrors render_frame's picker (ADR-0015).
+// loads into on host change. Mirrors render_frame's picker (ADR-3016).
 std::string render_cap_frame(const std::vector<DeviceRow>& devices) {
     std::string h = "<div class=\"picker-row\"><label for=\"cap-host\">Device</label>";
     h += "<select id=\"cap-host\" name=\"device\" class=\"scope-chip-select\" "
@@ -1074,7 +1074,7 @@ void EchoTreeRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn
     });
 
     // -- Device-net panels: DNS cache + ARP table activity for the selected host and hour
-    // (ADR-0015). Dispatches two canned read-only echo.sql ($DNS_Hourly, $ARP_Hourly),
+    // (ADR-3016). Dispatches two canned read-only echo.sql ($DNS_Hourly, $ARP_Hourly),
     // polls, renders DEVICE-level panels (never per-process — the DNS cache has no
     // process). Same scoped Read + Execute-probe tier as the tree run; audits
     // echo.dns.read / echo.arp.read as DISTINCT verbs (DNS is usage-class PII, kept
@@ -1240,7 +1240,7 @@ void EchoTreeRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn
         res.set_content(body, "text/html; charset=utf-8");
     });
 
-    // ── Capture-sources frame (ADR-0015): the /echo enable/disable surface. The
+    // ── Capture-sources frame (ADR-3016): the /echo enable/disable surface. The
     // frame route renders an operator-scoped device picker; /load dispatches
     // `echo status` + `echo compatibility` and renders the table; /push dispatches
     // `echo configure <src>_enabled=<bool>` per staged change. Same scoped Read +
@@ -1660,7 +1660,7 @@ void EchoTreeRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn
                             audit_token(outcome.command_id)));
             // Only count a change the operator can observe as applied: when the dispatch
             // reached no agents (sent==0) the audit records `no_agents`, so the toast must
-            // not claim it was pushed (ADR-0015 review LOW-D).
+            // not claim it was pushed (ADR-3016 review LOW-D).
             if (sent > 0)
                 ++applied;
         }

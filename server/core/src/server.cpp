@@ -9615,7 +9615,7 @@ public:
             }
         }
 
-        // Typed detected-licence projection — born-on-Postgres (ADR-0024 Decision
+        // Typed detected-licence projection — born-on-Postgres (ADR-3018 Decision
         // 4, SLE `software_licensing` source). Independent of the stores above
         // (its own schema, its own fail-closed). Wires BOTH server entry points
         // (direct ReportInventory + gateway ProxyInventory) to the licensing
@@ -9689,7 +9689,7 @@ public:
         }
 
         // ProductRegistryStore — SLE canonical product identities + match links
-        // (ADR-0024 Decision 4). Sibling of the licensing store: its own schema, its
+        // (ADR-3018 Decision 4). Sibling of the licensing store: its own schema, its
         // own fail-closed open. The UCE module's compliance evaluator (ADR-1005) is
         // what writes it via the matcher pass; the server constructs it so the store
         // ladder + /readyz probe are complete (roadmap G-10) and the SLE routes can
@@ -12553,7 +12553,7 @@ public:
 
     /// Decommission an agent for good: fan `delete_agent(agent_id)` across every
     /// per-agent store this server owns, durably erasing the rows each store deletes
-    /// for the machine (ADR-0024 Decision 11, the GDPR-erasure path; the per-store
+    /// for the machine (ADR-3018 Decision 11, the GDPR-erasure path; the per-store
     /// `delete_agent` methods had no production caller before this). The Guardian store keeps
     /// its event log and DEX observations until retention expiry (see agent_decommission.hpp).
     /// Best-effort in execution, ACCOUNTABLE in result, and null-tolerant: a store that is not
@@ -12571,7 +12571,7 @@ public:
     ///
     /// PRODUCTION TRIGGER — LIVE: the operator decommission surface that calls this
     /// is `DELETE /api/v1/sle/agents/{id}` (sle_routes.cpp), gated on ONE scoped
-    /// securable, `Decommission:Delete` (ADR-0024 Decision 9, amended Wave 7
+    /// securable, `Decommission:Delete` (ADR-3018 Decision 9, amended Wave 7
     /// PR7.2) — a device-level erasure grant covering the cascade's whole blast
     /// radius — plus audit-before-erase fail-closed (Decision 11). ADDING A STORE
     /// BELOW? Add it to `AgentDecommissionStores`, `agent_decommission.cpp`'s
@@ -24204,7 +24204,7 @@ private:
                              });
         }
 
-        // SleRoutes — /api/v1/sle/* SLE read surface (ADR-0024, PR1a). Gated on the
+        // SleRoutes — /api/v1/sle/* SLE read surface (ADR-3018, PR1a). Gated on the
         // NEW SoftwareLicensing securable via the FAIL-CLOSED enforcement primitive
         // (roadmap G-1 / Decision 10). The shared require_permission /
         // require_scoped_permission use the is_rbac_enabled() shape, which on a
@@ -24250,7 +24250,7 @@ private:
             return require_scoped_permission(req, res, type, op, agent_id);
         };
         sle_routes_ = std::make_unique<SleRoutes>();
-        // Per ADR-0024 "Placement under ADR-1005", only the discovery mechanism is
+        // Per ADR-3018 "Placement under ADR-1005", only the discovery mechanism is
         // in-server: the raw per-agent drill (GET) and the audited durable-erasure
         // trigger (DELETE). The posture/compliance reads and the fan-out list are the
         // SAM UCE module's interpretation surface, not built here. The discovery
@@ -27417,7 +27417,7 @@ private:
                 // pointer into cfg_), and the Origin allowlist.
                 mcp_sessions_.get(), &cfg_.mcp_streaming_disable, &cfg_.mcp_streamed_post_enable,
                 cfg_.mcp_allowed_origins,
-                // ADR-0024: the SLE discovery store backs the query_software_licenses
+                // ADR-3018: the SLE discovery store backs the query_software_licenses
                 // MCP twin of GET /api/v1/sle/agents/{id} (machine-scope facts; the
                 // per-user user_ref PII stays on the audited REST drill).
                 software_licensing_store_.get(),
@@ -28664,14 +28664,14 @@ private:
     // app-perf-over-time B1). Declared after pg_pool_ so it destructs before the pool.
     std::unique_ptr<AppPerfDailyStore> app_perf_daily_store_;
     std::unique_ptr<DeviceInventoryStore> device_inventory_store_;
-    // SLE detected-licence store (ADR-0024 Decision 4). Declared after pg_pool_
+    // SLE detected-licence store (ADR-3018 Decision 4). Declared after pg_pool_
     // so it destructs before the pool.
     std::unique_ptr<SoftwareLicensingStore> software_licensing_store_;
     // Per-agent last-used app-usage store (Wave 7 PR7.2, ADR-0016 §5). Declared
     // after pg_pool_ so it destructs before the pool.
     std::unique_ptr<AppUsageStore> app_usage_store_;
     std::unique_ptr<CertificateInventoryStore> certificate_inventory_store_;
-    // SLE canonical product registry (ADR-0024 Decision 4). Declared after pg_pool_
+    // SLE canonical product registry (ADR-3018 Decision 4). Declared after pg_pool_
     // so it destructs before the pool; the /api/v1/sle/* routes read it (the UCE
     // module's evaluator writes it, out-of-server).
     std::unique_ptr<ProductRegistryStore> product_registry_store_;
