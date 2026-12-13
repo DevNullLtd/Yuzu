@@ -112,6 +112,7 @@
 
 #include <fs_read.hpp>
 #include <fs_walk.hpp>
+#include <win_no_reparse_open.hpp> // yuzu::win::is_drive_letter: the one letter rule (the Windows body is guarded)
 
 #include <algorithm>
 #include <array>
@@ -227,14 +228,10 @@ namespace win_detail {
     return c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c;
 }
 
-[[nodiscard]] constexpr bool is_drive_letter(char c) noexcept {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-}
-
 /// `X:/` followed by at least one more character: a path below a drive root, not the root itself
 /// (is_drive_root_walk_path names that).
 [[nodiscard]] constexpr bool is_drive_relative_walk_path(std::string_view p) noexcept {
-    return p.size() > 3 && is_drive_letter(p[0]) && p[1] == ':' && p[2] == '/' && p.find('\0') == std::string_view::npos;
+    return p.size() > 3 && yuzu::win::is_drive_letter(p[0]) && p[1] == ':' && p[2] == '/' && p.find('\0') == std::string_view::npos;
 }
 
 } // namespace win_detail
@@ -242,7 +239,7 @@ namespace win_detail {
 /// Pure. A bare drive root: exactly `X:/`, three bytes. `C:`, `C:/x`, `/`, the backslash form and a
 /// path with an embedded NUL are none.
 [[nodiscard]] constexpr bool is_drive_root_walk_path(std::string_view p) noexcept {
-    return p.size() == 3 && win_detail::is_drive_letter(p[0]) && p[1] == ':' && p[2] == '/';
+    return p.size() == 3 && yuzu::win::is_drive_letter(p[0]) && p[1] == ':' && p[2] == '/';
 }
 
 /// The walk's form of a native path (already WTF-8): every `\` becomes `/` (neither is legal inside a
@@ -655,8 +652,6 @@ using ReadOnce = std::function<std::optional<std::size_t>(std::uint64_t offset, 
 #define NOMINMAX
 #endif
 #include <windows.h>
-
-#include <win_no_reparse_open.hpp>
 
 namespace yuzu::shared::fs_walk {
 

@@ -705,6 +705,14 @@ TEST_CASE("fs_walk_win: the no-reparse opener's drive letter is an ASCII letter"
     }
 }
 
+TEST_CASE("fs_walk_win: the walk's drive paths take the one drive-letter rule", "[fs_walk][fs_win]") {
+    CHECK(is_drive_root_walk_path("c:/"));
+    CHECK_FALSE(is_drive_root_walk_path("1:/"));
+    CHECK_FALSE(is_drive_root_walk_path("\xC3:/")); // a high byte is no letter
+    CHECK(win_detail::is_drive_relative_walk_path("Z:/x"));
+    CHECK_FALSE(win_detail::is_drive_relative_walk_path("@:/x"));
+}
+
 TEST_CASE("fs_walk_win: a volume root's own handle is accepted only as a directory that is not a reparse point",
           "[fs_walk][fs_win]") {
     using yuzu::win::root_attributes_accepted;
