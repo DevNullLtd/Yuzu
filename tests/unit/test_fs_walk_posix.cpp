@@ -1636,7 +1636,7 @@ TEST_CASE("fs_walk_posix: list_page asks the stop hook on the first name and eve
     };
     // Positive control: a hook that never fires leaves the page whole, and a small directory is asked once.
     const ListResult whole = ops.list_page(small, {}, 100, never);
-    CHECK_FALSE(whole.interrupted);
+    CHECK(whole.cause == ListError::none);
     CHECK_FALSE(whole.error);
     CHECK(whole.entries.size() == 30);
     CHECK(asked == 1);
@@ -1644,10 +1644,11 @@ TEST_CASE("fs_walk_posix: list_page asks the stop hook on the first name and eve
     CHECK(ops.list_page(big, {}, 10, never).entries.size() == 10);
     CHECK(asked == 3);
     CHECK(ops.list_page(small, {}, 100, {}).entries.size() == 30); // an empty hook is never asked
+    CHECK(ops.list_page(small, {}, 100, {}).cause == ListError::none); // so a page it reads is never interrupted
 
     const ListResult cut = ops.list_page(small, {}, 100, [] { return true; });
-    CHECK(cut.interrupted);
-    CHECK_FALSE(cut.error);
+    CHECK(cut.cause == ListError::interrupted);
+    CHECK(cut.error); // a caller that reads no cause sees a failed listing, never an empty finished one
     CHECK_FALSE(cut.truncated);
     CHECK(cut.entries.empty());
 
@@ -1658,7 +1659,7 @@ TEST_CASE("fs_walk_posix: list_page asks the stop hook on the first name and eve
     CHECK(above.entries.empty());
     CHECK(asked == 3);
     asked = 0;
-    CHECK(ops.list_page(big, {}, 10, [&asked] { return ++asked == 2; }).interrupted);
+    CHECK(ops.list_page(big, {}, 10, [&asked] { return ++asked == 2; }).cause == ListError::interrupted);
     CHECK(asked == 2);
 }
 

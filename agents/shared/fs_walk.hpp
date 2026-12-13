@@ -58,17 +58,16 @@ struct DirEntry {
 };
 
 /// Why a directory could not be listed. `error` stays the plain flag the breadth-first walk() reads;
-/// the ordered walk reads the cause to report a refused directory as such.
-enum class ListError { none, unreadable, permission_denied, dataless };
+/// the ordered walk reads the cause to report a refused directory as such. `interrupted` is a paged read the stop
+/// hook cut (interrupted_page): it is an `error` too, so a caller that does not read the cause sees a listing that
+/// failed, never an empty one that finished.
+enum class ListError { none, unreadable, permission_denied, dataless, interrupted };
 
 struct ListResult {
     std::vector<DirEntry> entries;
     bool error{false};                // the directory could not be listed
     ListError cause{ListError::none}; // meaningful only when `error`; none reads as unreadable
     bool truncated{false};            // the listing was cut at the cap the caller passed
-    // A paged read (FsOps::list_page) stopped part-way because its stop hook said so: no entries, no error, no
-    // identity. Never set by list().
-    bool interrupted{false};
     // Identity of the LISTED directory (0 = unknown): the device and the inode or file reference number.
     std::uint64_t dev{0};
     std::uint64_t file_id{0};
@@ -78,11 +77,13 @@ struct ListResult {
     std::optional<std::uint64_t> owner{};
 };
 
-// The page a stop hook cut: no entries, no error, no identity, `interrupted` set. Built field by field so the
-// aggregate needs no designated initialiser (-Wmissing-field-initializers, warning_level=3).
+// The page a stop hook cut (FsOps::list_page, never list()): no entries, no identity, `error` with the cause
+// `interrupted`. Built field by field so the aggregate needs no designated initialiser
+// (-Wmissing-field-initializers, warning_level=3).
 inline ListResult interrupted_page() {
     ListResult r;
-    r.interrupted = true;
+    r.error = true;
+    r.cause = ListError::interrupted;
     return r;
 }
 
@@ -529,8 +530,15 @@ private:
             listed = true;
             ListResult lr = fs_.list_page(path, floor, limits_.max_dir_entries,
                                           [this] { return time_up() || rows_capped(); });
-            if (lr.interrupted) // cut by the deadline or the row cap part-way through the page: nothing of it was used
-                return stop(time_up() ? Stop::budget_time : Stop::section_rows);
+            if (lr.cause == ListError::interrupted) { // read before `error`: a cut page is both
+                // Cut by the deadline or the row cap part-way through the page: nothing of it was used. A caller's
+                // hook (a yield) can turn true and back, so only a walk with no hook can tell a cut nobody asked for:
+                // its deadline and its row cap only ever turn true. That leg broke the contract: the page is
+                // rejected as an unreadable directory, never taken as a stop.
+                if (time_up() || rows_capped() || rows_full_)
+                    return stop(time_up() ? Stop::budget_time : Stop::section_rows);
+                return skip_dir(path, Cause::dir_unreadable);
+            }
             if (lr.error)
                 return skip_dir(path, lr.cause == ListError::permission_denied ? Cause::permission_denied
                                       : lr.cause == ListError::dataless        ? Cause::dataless
@@ -827,11 +835,15 @@ private:
  * the position of the last completed entry; the next slice resumes above it. It may also end inside the read of
  * a page: the leg asks the stop hook while it enumerates (POSIX: on the first name and every 1,024 names, wanted
  * or not; Windows: before each 64 KiB directory batch, so at most one batch, about 600 records at the smallest
- * record size, is read after it turns true) and answers `interrupted` with no entries. The walk then drops the
+ * record size, is read after it turns true) and answers interrupted_page(): no entries, an error whose cause is
+ * ListError::interrupted, so a caller that reads no cause sees a failed listing, never an empty finished one. The
+ * walk reads that cause before anything else, then drops the
  * page, visits none of it, records no gap and ends the slice at the last completed entry: Stop::budget_time when
  * the deadline is up at that moment, else Stop::section_rows (the row cap). The next slice re-reads that page. A
  * single call already in flight (one readdir or stat, one batch read) is never interrupted, and a leg given an
- * empty hook is never cut part-way. A page that does not fit
+ * empty hook is never cut part-way. A walk given no row hook whose deadline and row cap are both still short
+ * (so nothing asked for the cut) rejects a cut page as a leg that broke the contract: one dir_unreadable gap. A
+ * page that does not fit
  * max_retained_bytes is a memory_cap gap, a page fault is one gap with the leg's cause (the directory counts as
  * completed), and a run of entries with equal names longer than a page is a dir_truncated gap, never a silent cut.
  * IDENTITY: a replaced directory is told by the (device, file id) its pages report, which is the identity the

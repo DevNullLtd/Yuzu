@@ -787,7 +787,7 @@ namespace win_detail {
     bool restart = true;
     ListResult page =
         list_page_from_batches(win_detail::batch_source(opened.file.get(), buffer, restart), floor, cap, stop);
-    if (page.error || page.interrupted)
+    if (page.error) // an interrupted page is an error with the cause `interrupted`: it is returned as it is
         return page;
     page.dev = info.dwVolumeSerialNumber;
     page.file_id = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;

@@ -778,14 +778,14 @@ TEST_CASE("walk prune: the stop the walker hands to list_page reaches the inner 
     const auto cut = wrapped.fs.list_page("/r", {}, 10, [] { return true; });
     CHECK(asked);
     CHECK(answer);
-    CHECK(cut.interrupted);
+    CHECK(cut.cause == fsw::ListError::interrupted);
     CHECK(paces == 1);
     // the control: a stop that is not true is seen as not true, and the page is whole
     asked = false;
     const auto whole = wrapped.fs.list_page("/r", {}, 10, [] { return false; });
     CHECK(asked);
     CHECK_FALSE(answer);
-    CHECK_FALSE(whole.interrupted);
+    CHECK(whole.cause == fsw::ListError::none);
     CHECK(paces == 2);
 }
 

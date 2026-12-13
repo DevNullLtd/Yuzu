@@ -666,19 +666,21 @@ TEST_CASE("fs_walk_win: list_page_from_batches asks the stop hook before every b
         ++asked;
         return false;
     });
-    CHECK_FALSE(whole.interrupted);
+    CHECK(whole.cause == ListError::none);
     CHECK(names_of(whole) == std::vector<std::string>{"a", "b", "c"});
     CHECK(asked == 4);
 
-    // Firing on the third ask abandons the page after two batches: no entries, no error, no truncation.
+    // Firing on the third ask abandons the page after two batches: no entries, no truncation, an error whose cause
+    // is `interrupted`.
     asked = 0;
     const ListResult cut = list_page_from_batches(source(), {}, 9, [&asked] { return ++asked == 3; });
-    CHECK(cut.interrupted);
-    CHECK_FALSE(cut.error);
+    CHECK(cut.cause == ListError::interrupted);
+    CHECK(cut.error);
     CHECK_FALSE(cut.truncated);
     CHECK(cut.entries.empty());
     CHECK(asked == 3);
     CHECK(list_page_from_batches(source(), {}, 9, {}).entries.size() == 3); // an empty hook is never asked
+    CHECK(list_page_from_batches(source(), {}, 9, {}).cause == ListError::none); // so its page is never interrupted
 }
 
 TEST_CASE("fs_walk_win: a malformed batch or a failed source is a page error with no entries", "[fs_walk][fs_win]") {

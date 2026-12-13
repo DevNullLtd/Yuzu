@@ -1830,9 +1830,7 @@ struct StopAsking {
             r.fs.clock += cost;
             if (stop && stop()) {
                 ++interrupted;
-                ListResult cut;
-                cut.interrupted = true;
-                return cut;
+                return interrupted_page();
             }
             return inner(d, floor, cap, stop);
         };
@@ -1901,6 +1899,60 @@ TEST_CASE("walk_ordered paged: a page cut by the row cap is a section_rows stop;
     CHECK(res.stop == Stop::complete);
     CHECK(whole.fs.page_calls.size() == 3);
     CHECK(whole.visits == paths_of("/r", whole.fs.dirs["/r"]));
+}
+
+TEST_CASE("walk_ordered paged: a page cut in a walk with no hook, before its deadline or row cap, is rejected as an "
+          "unreadable directory, never read as a stop or as an empty directory",
+          "[fs_walk][paged][interrupted]") {
+    Rig r;
+    paged_root(r, 25);
+    auto ops = r.ops();
+    int calls = 0;
+    ops.list_page = [&calls](const std::string&, const ListFloor&, std::size_t, const std::function<bool()>&) {
+        ++calls;
+        return interrupted_page(); // the stop hook is never asked: neither the clock nor the row hook is up
+    };
+    const auto res = walk_ordered("/r", {}, paged(10), ops, r.fs.clock + 1h, r.visitor());
+    CHECK(res.stop == Stop::complete); // the directory is skipped as a gap and the walk finishes
+    CHECK(calls == 1);
+    CHECK(tokens(res) == Strs{"dir_unreadable /r"});
+    CHECK(r.visits.empty());
+}
+
+TEST_CASE("walk_ordered paged: a page cut under a stop that was asked for still ends the slice, and a cut page "
+          "is an error to a caller that reads no cause",
+          "[fs_walk][paged][interrupted]") {
+    const ListResult cut = interrupted_page();
+    CHECK(cut.error);
+    CHECK(cut.cause == ListError::interrupted);
+    CHECK(cut.entries.empty());
+    CHECK_FALSE(cut.truncated);
+    Rig r;
+    paged_root(r, 25);
+    auto ops = r.ops();
+    bool full = false;
+    int calls = 0;
+    ops.list_page = [&](const std::string&, const ListFloor&, std::size_t, const std::function<bool()>&) {
+        ++calls;
+        full = true; // the caller's row hook turns true while the page is read
+        return interrupted_page();
+    };
+    const auto res = walk_ordered("/r", {}, paged(10), ops, r.fs.clock + 1h, r.visitor(), kMaxOrderedRetainedBytes,
+                                  [&full] { return full; });
+    CHECK(calls == 1);
+    CHECK(res.stop == Stop::section_rows);
+    CHECK(res.gaps.empty());
+
+    // A caller's hook (a yield) can turn true while the page is read and be false again when the walk looks: the cut
+    // still ends the slice, since only a walk with no hook can tell a cut nobody asked for.
+    Rig flipped;
+    paged_root(flipped, 25);
+    auto flipped_ops = flipped.ops();
+    flipped_ops.list_page = ops.list_page;
+    const auto yielded = walk_ordered("/r", {}, paged(10), flipped_ops, flipped.fs.clock + 1h, flipped.visitor(),
+                                      kMaxOrderedRetainedBytes, [] { return false; });
+    CHECK(yielded.stop == Stop::section_rows);
+    CHECK(yielded.gaps.empty());
 }
 
 // ---- the entry budget is checked before every page, the deadline and the row cap before every page after the
@@ -2167,9 +2219,7 @@ TEST_CASE("walk_ordered paged: a page cut right after a restart is a stop with r
         if (calls == 3)
             full = true; // the caller's hook fires while the restart's first page is read
         if (stop && stop()) {
-            ListResult cut;
-            cut.interrupted = true;
-            return cut;
+            return interrupted_page();
         }
         return inner(d, floor, cap, stop);
     };
