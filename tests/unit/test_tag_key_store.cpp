@@ -16,6 +16,11 @@
  *    exclusive create and no-replace publish, a second writer that does not read the winner's key back,
  *    or a refusal path that writes, fails the real-filesystem cases (a two-thread first-boot race, a
  *    corrupt file compared byte for byte afterwards).
+ *  - macOS: a read that accepts a mode other than exactly 0600, follows a link, accepts a directory or
+ *    reads past the format's length, or a create that leaves a temporary file behind, fails the macOS
+ *    case (each refusal compares the file byte for byte and its mode afterwards: nothing is repaired).
+ *  - rotation (real files): a rotate that does not replace the file, or that does not step the
+ *    generation, fails the rotation case.
  *  - linux: an open_or_create or rotate that answers anything but unsupported, or that creates a file,
  *    fails the Linux case.
  *  - load: a refusal that does not reach the caller with its own reason, a load that answers ready for a
@@ -889,4 +894,89 @@ TEST_CASE("tag key store (real files): two first-boot writers end with one key",
     CHECK(entries_in(dir.path) == 1); // the loser's temporary file is gone
 }
 
+TEST_CASE("tag key store (real files): rotation replaces the file with the next generation",
+          "[tag_key][store][real]") {
+    const yuzu::test::TempDir dir("yuzu_test_tagkey_");
+    std::filesystem::create_directories(dir.path);
+    const auto first = ag::TagKey::open_or_create(dir.path);
+    REQUIRE(first.key.has_value());
+    const auto rotated = ag::TagKey::rotate(dir.path);
+    REQUIRE(rotated.status == ag::TagKeyStatus::ready);
+    REQUIRE(rotated.key.has_value());
+    CHECK(rotated.created);
+    CHECK(rotated.key->generation() == 1);
+    CHECK_FALSE(rotated.key->mac(bytes_of("m")) == first.key->mac(bytes_of("m")));
+    CHECK(entries_in(dir.path) == 1);
+
+    const auto reloaded = ag::TagKey::open_or_create(dir.path);
+    REQUIRE(reloaded.key.has_value());
+    CHECK_FALSE(reloaded.created);
+    CHECK(reloaded.key->generation() == 1);
+    CHECK(reloaded.key->mac(bytes_of("m")) == rotated.key->mac(bytes_of("m")));
+}
+
 #endif // _WIN32 || __APPLE__
+
+#ifdef __APPLE__
+
+TEST_CASE("tag key store (macOS): a key file that is not owner-only, a link or a directory is refused untouched",
+          "[tag_key][store][macos]") {
+    const yuzu::test::TempDir dir("yuzu_test_tagkey_");
+    std::filesystem::create_directories(dir.path);
+    REQUIRE(ag::TagKey::open_or_create(dir.path).key.has_value());
+    const auto file = key_file_in(dir.path);
+    const std::string stored = read_all(file);
+
+    // Any mode but exactly 0600 refuses, and the store does not repair it.
+    for (const mode_t mode : {mode_t{0644}, mode_t{0640}, mode_t{0400}, mode_t{0700}}) {
+        REQUIRE(::chmod(file.c_str(), mode) == 0);
+        const auto refused = ag::TagKey::open_or_create(dir.path);
+        CAPTURE(mode);
+        CHECK(refused.status == ag::TagKeyStatus::unavailable);
+        CHECK(refused.reason == TagKeyReason::insecure_mode);
+        CHECK_FALSE(refused.key.has_value());
+        const auto facts = open_facts(file);
+        REQUIRE(facts.has_value());
+        CHECK(facts->mode == mode);
+        CHECK(read_all(file) == stored);
+    }
+    REQUIRE(::chmod(file.c_str(), 0600) == 0);
+    REQUIRE(ag::TagKey::open_or_create(dir.path).key.has_value());
+
+    // A symlink at the name is refused as itself; its target is never read as a key or written.
+    const auto outside = dir.path / "yuzu_test_outside";
+    write_all(outside, stored);
+    REQUIRE(::chmod(outside.c_str(), 0600) == 0);
+    std::filesystem::remove(file);
+    std::filesystem::create_symlink(outside, file);
+    const auto linked = ag::TagKey::open_or_create(dir.path);
+    CHECK(linked.status == ag::TagKeyStatus::unavailable);
+    CHECK(linked.reason == TagKeyReason::not_regular);
+    CHECK(std::filesystem::is_symlink(file));
+    CHECK(read_all(outside) == stored);
+
+    // A directory at the name is not a key file either.
+    std::filesystem::remove(file);
+    std::filesystem::create_directory(file);
+    const auto directory = ag::TagKey::open_or_create(dir.path);
+    CHECK(directory.status == ag::TagKeyStatus::unavailable);
+    CHECK(directory.reason == TagKeyReason::not_regular);
+    CHECK(std::filesystem::is_directory(file));
+}
+
+TEST_CASE("tag key store (macOS): a file longer than the format is refused without being read further",
+          "[tag_key][store][macos]") {
+    const yuzu::test::TempDir dir("yuzu_test_tagkey_");
+    std::filesystem::create_directories(dir.path);
+    const auto file = key_file_in(dir.path);
+    const std::string big(tk::kMaxFileBytes + 1, 'x');
+    write_all(file, big);
+    REQUIRE(::chmod(file.c_str(), 0600) == 0);
+    const auto refused = ag::TagKey::open_or_create(dir.path);
+    CHECK(refused.status == ag::TagKeyStatus::unavailable);
+    CHECK(refused.reason == TagKeyReason::oversize);
+    CHECK(read_all(file) == big);
+    CHECK(entries_in(dir.path) == 1);
+}
+
+#endif // __APPLE__
