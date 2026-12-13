@@ -373,7 +373,7 @@ TEST_CASE("Echo schema: usage tables are excluded from the echo.sql allowlist (#
     CHECK(is_queryable_table("echo_cursor"));
 }
 
-TEST_CASE("Echo schema: netqual Windows is kSupportedConstrained via estats (ADR-0020)",
+TEST_CASE("Echo schema: netqual Windows is kSupportedConstrained via estats (ADR-3017)",
           "[echo][schema][netqual]") {
     const auto& sources = capture_sources();
     auto it = std::find_if(sources.begin(), sources.end(),

@@ -22,7 +22,7 @@
  * "current loss" signal from their ratio (it is diluted by historical clean
  * segments, which is exactly why the device-aggregate signal was disproven).
  *
- * Windows (ESTATS — ADR-0020) diverges in three documented ways:
+ * Windows (ESTATS — ADR-3017) diverges in three documented ways:
  *   - `lost` is the per-tick DELTA of Path.PktsRetrans (wrap-clamped >= 0);
  *     Windows exposes no instantaneous lost-segment gauge, and the delta is
  *     the closest moves-with-current-conditions analogue.

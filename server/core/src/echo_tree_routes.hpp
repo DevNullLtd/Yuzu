@@ -157,8 +157,8 @@ std::string echo_retention_paused_json(const EchoRetentionPausedScan& scan);
 /// now owns THREE operator surfaces, all sharing the same scoped-Read + Execute-probe
 /// + dispatch/poll seam and the eight providers below:
 ///   1. Process-tree viewer   — `/fragments/echo/process-tree[/run|/result|/detail]`
-///   2. Device DNS/ARP panels — `/fragments/echo/process-tree/device-net` (ADR-0015), hourly
-///   3. Capture-sources frame — `/fragments/echo/capture-sources[/load|/push]` (ADR-0015)
+///   2. Device DNS/ARP panels — `/fragments/echo/process-tree/device-net` (ADR-3016), hourly
+///   3. Capture-sources frame — `/fragments/echo/capture-sources[/load|/push]` (ADR-3016)
 /// (A rename to `EchoFrameRoutes` + a split of the capture-sources surface is tracked
 /// as a deferred follow-up; folding them here avoids a second server.cpp registration.)
 ///
