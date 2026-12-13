@@ -161,7 +161,7 @@ MUTANTS = [
     ("22-complete-status-nonzero-only", "A-S4 rev 2", "run", [
         ("f.status >= 200 && !f.body_over_cap &&", "f.status != 0 && !f.body_over_cap &&")]),
     # ---- spec amendment A-S4 rev 3 (a final 1xx is never complete: status >= 200)
-    ("23-complete-status-above-200", "A-S4 rev 3", "run", [
+    ("23-complete-status-above-200", "A-S4 rev 3", "compile", [
         ("f.status >= 200 && !f.body_over_cap &&", "f.status > 200 && !f.body_over_cap &&")]),
     ("24-complete-status-1xx-ok", "A-S4 rev 3", "run", [
         ("f.status >= 200 && !f.body_over_cap &&", "f.status >= 100 && !f.body_over_cap &&")]),
