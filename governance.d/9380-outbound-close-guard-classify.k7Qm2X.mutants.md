@@ -6,10 +6,10 @@ Code under evidence: the close guard (`server/core/src/outbound_close_guard.hpp`
 
 ## Which commit each result was run on
 
-- Close guard suite (`tests/unit/server/mutants/outbound_close_guard_mutants.py`, Table 1): run on `d89f426a76`; header SHA-256 `8fc4d38a3e5e927013df5f69ad2ca6d0731a25cab985909b0b6a0f8dee2b78de`. Baseline passes; 40 mutants, 40 killed, 0 survived.
-- Send classifier suite (`tests/unit/server/mutants/outbound_send_classify_mutants.py`, Table 2): run on `9d1158afcb`; SHA-256 of `outbound_send_classify.hpp` `d1a07b4a80161e15c8ff6782e8d1b94e9effdbb465b53f738b1d137917736a88`, of `outbound_send_outcome.hpp` `5e93b8b4cf29391d68660d9bc7c8dfd06bc8e759df795bc68ad29f6630077f52`, of `test_outbound_send_outcome.cpp` `4fe16b46bcc09cc4d5abcdde5c524dd12065fe5331d55ce8b95cd4533873857e`. Baseline passes with 27 test cases; 22 mutants, 22 killed (18 by a failing case, 4 by a header static_assert), 0 survived, 0 errors.
+- Close guard suite (`tests/unit/server/mutants/outbound_close_guard_mutants.py`, Table 1): run on `d89f426a76`; header SHA-256 at that run commit `8fc4d38a3e5e927013df5f69ad2ca6d0731a25cab985909b0b6a0f8dee2b78de` (the header has changed since: `tcp_state` now returns `std::expected` and comments were edited, so this is the run-commit value, not the current file's). Baseline passes; 40 mutants, 40 killed, 0 survived.
+- Send classifier suite (`tests/unit/server/mutants/outbound_send_classify_mutants.py`, Table 2): run on `9d1158afcb`; SHA-256 at that run commit of `outbound_send_classify.hpp` `d1a07b4a80161e15c8ff6782e8d1b94e9effdbb465b53f738b1d137917736a88`, of `outbound_send_outcome.hpp` `5e93b8b4cf29391d68660d9bc7c8dfd06bc8e759df795bc68ad29f6630077f52`, of `test_outbound_send_outcome.cpp` `4fe16b46bcc09cc4d5abcdde5c524dd12065fe5331d55ce8b95cd4533873857e`. Baseline passes with 27 test cases; 22 mutants, 22 killed (18 by a failing case, 4 by a header static_assert), 0 survived, 0 errors.
 
-**Both suites will be rerun on the final commit of the branch and this file updated.** The tree changed after those runs: the headers and tests gained comment-only edits (local references removed, the outbound transport PR named by #9380, a sentence on why the close guard keeps a raw descriptor, two comment fixes); the classify test gained the status-100 boundary (100 added to the exhaustive walk's statuses, the status -1 pin made exact); the classify suite gained mutant 23 (`f.status > 100`, expected to be killed by the new walk status, not yet run) and a harness fix (the child process group is killed on any abort); the close guard suite's origin labels were renamed. No mutant patch of either suite was edited except that addition, and every anchor was checked to match exactly once in the current headers.
+**Both suites will be rerun on the final commit of the branch and this file updated.** The tree changed after those runs: the headers and tests gained comment-only edits (local references removed, the outbound transport PR named by #9380, a sentence on why the close guard keeps a raw descriptor, two comment fixes); the classify test gained the status-100 boundary (100 added to the exhaustive walk's statuses, the status -1 pin made exact); the classify suite gained mutant 23 (`f.status > 100`, expected to be killed by the new walk status, not yet run) and a harness fix (the child process group is killed on any abort); the close guard suite's origin labels were renamed; later, the close guard header's `tcp_state` became `std::expected`-returning (anchors re-checked by script: 40 of 40 match once each, no build) and the close guard test gained signal resets and RAII (no assertion changed). No mutant patch of either suite was edited except that addition, and every anchor was checked to match exactly once in the current headers.
 
 ## Method and limits
 
@@ -68,7 +68,7 @@ Code under evidence: the close guard (`server/core/src/outbound_close_guard.hpp`
 
 Survivors: none. Close guard result: ALL MUTANTS KILLED, baseline passes.
 
-## Table 2 - send classifier, 22 mutants (baseline: 27 test cases pass)
+## Table 2 - send classifier: the 22 mutants run on `9d1158afcb` (the suite now has 23; mutant 23 was added after this run and is not in the table; baseline: 27 test cases pass)
 
 | Mutant | Origin | Expect | Result | Killing cases / note |
 |---|---|---|---|---|
@@ -95,7 +95,7 @@ Survivors: none. Close guard result: ALL MUTANTS KILLED, baseline passes.
 | 21-complete-drop-error-Success | unmutated (complete) | run | killed (run) | exhaustive walk keeps the C5, C6 and K safety properties |
 | 22-complete-status-nonzero-only | A-S4 rev 2 | run | killed (run) | A-S4 rev 2 a send that returned true with status below 100 is not definite; exhaustive walk keeps the C5, C6 and K safety properties |
 
-Survivors: none. Mutants 01-13 are the rows of the classifier's 13-row decision table, 14-17 are the A-S4 completeness terms, 18-21 are terms the table did not name, 22 is the A-S4 rev 2 status-below-100 term. Classifier result: ALL MUTANTS KILLED, baseline passes (27 test cases).
+Survivors: none. Mutants 01-13 are the rows of the classifier's 13-row decision table, 14-17 are the A-S4 completeness terms, 18-21 are terms the table did not name, 22 is the A-S4 rev 2 status-below-100 term. Classifier result for these 22: ALL MUTANTS KILLED, baseline passes (27 test cases). Mutant 23 is not run (see "Not run").
 
 ## Not run
 
