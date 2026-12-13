@@ -881,7 +881,7 @@ if the stream continues; a single write blocked on a stalled reader can still de
 | Credential | Staleness of the read | Typical total |
 |---|---|---|
 | API token or engine token | none: one authoritative read, which sees a revoke committed on any replica | about 10 to 15 s |
-| Cookie session | the durable session generation is polled at most once per second, and is trusted for up to 30 s more while that poll is failing | about 10 to 15 s, up to about 30 s longer while the poll fails |
+| Cookie session | the durable session generation is polled at most once per second; a session served from the cache more than 5 s after the last successful poll is not counted as confirmed | about 10 to 15 s; while the poll fails, the outage bound below |
 | A change to a grant, group or tag | the RBAC and management-group stores' own generation refresh, on top of the tick | about 10 to 15 s plus that refresh |
 
 A stream lives on the replica that accepted it and rechecks against the shared store, so a change
@@ -894,11 +894,11 @@ and the workflow step boundary share the credential walk and still treat it as r
 only on a recheck, so the close (`auth_unavailable`) lands about 30 to 35 s after the last authoritative
 confirmation. Two things move that figure:
 
-- A cookie session read from the session cache counts as a confirmation for up to 30 s after the
-  generation poll starts failing, provided the gate's other reads still answer (an elevated session
-  needs no store read for its scope, and the session reads can fail alone, so for an elevated cookie
-  session the cache residency adds up to 30 s). From that point the close can then take up to about
-  65 s. This is derived from the constants, not measured.
+- A cookie session, elevated or not, answered from the session cache after more than 5 s without a
+  successful generation poll is not a confirmation. A definitive refusal or a changed scope still
+  closes the stream at once; otherwise it rides the grace, measured from that last poll, so the cached
+  session does not add to the bound. This costs no database read and does not change ordinary
+  requests, which the cache may still serve for up to 30 s, or the MCP and workflow rechecks.
 - The grace runs from the last confirmation, not from the first failed read. If a pass or a recheck was
   itself held up for longer than the grace, the first unreadable answer closes the stream at once, with
   no further grace.

@@ -97,6 +97,7 @@ ignored. The scope is RAII and restores the previous scope on every exit includi
 | Unit tests on the real gate for `/api/v1/events` and `/sse/executions/{id}` (revoked token, ended session, grant removed, retag, RBAC toggled, elevation lapsed, scope grown) | a gate branch that stops closing the stream |
 | `GET /events`: close cases against a scripted recheck, and one token-revoke case on the production recheck. It has no elevation-lapse, grant-removal or retag case of its own | the legacy route not acting on a verdict, or not being wired to the gate |
 | Unit test: N rechecks of a cookie stream do not move `last_activity_at` or call `touch_activity`; control: a normal request does | a regression that makes a recheck count as activity |
+| Unit tests on the real gate with only the session store failing (plain and elevated cookie), and with it healthy | a cached session resetting the outage grace, or a healthy store read as unconfirmed |
 | Unit test: the close row names the attach-time principal after the credential is gone, and a failing audit sink still closes and counts | the compensating evidence being lost |
 | Unit test: an unwired recheck seam answers `503` at attach on all three routes | a stream with no recheck |
 | The existing route-block tripwires and CHECK 8, unedited | the gate or the per-event classifier being bypassed |
@@ -112,6 +113,12 @@ their headers.
 - A recheck re-runs the gate's reads on every tick. The 10 s interval is chosen for the revocation
   bound; a measurement on a proxy route put 128 streams at about 1 % of one core. The real recheck path
   and cookie and service-scoped credentials were not measured when this was written.
+- The session cache serves ordinary requests for up to 30 s after its generation poll starts failing.
+  A recheck does not count that as confirmation: a cookie answered from the cache more than 5 s after
+  the last successful poll (`kSessionConfirmationFreshness`) is `kValidStale`, which the watch rides
+  like an unreadable store, measured from that poll (#7815 UP-7, fixed in this change on the owner's ruling of
+  2026-12-13). Before this, the two windows added to about 65 s. The MCP stream pump and the workflow
+  step boundary still take a cached session as `kValid`.
 - MFA proof age is not an input to `require_fleet_read`, so a stream does not close when a proof ages out.
   This is the same answer a fresh request gets.
 - One case where a recheck does not take the gate's answer as a fresh request would (the sec-8
