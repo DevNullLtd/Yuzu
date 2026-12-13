@@ -8819,7 +8819,9 @@ used after clamping. A later page can differ if the run is still being recorded.
 `population` says how the list was made: `listed` (the devices were named) or `connected_only` (a
 scope or broadcast, which lists only devices connected when it was resolved, so a device absent from
 the list may still exist: compare with the device list, or dispatch by ids or group when absent
-devices must be seen). It is `null` for a confined caller and for a run with no saved list.
+devices must be seen). It is `null` for a confined caller and for a run with no saved list; a
+confined caller treats the list as possibly `connected_only` and never reads a device's absence from
+it as "not targeted".
 `targets_state` is empty when the run's target list was not recorded, `expected` while it is still
 being saved, and `recorded` once saved; `targets_incomplete: true` means the saved list may be
 partial or a send's list is not saved yet. Empty `targets` with state `recorded` means no row matched the filters; empty `targets`
