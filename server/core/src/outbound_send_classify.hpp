@@ -69,7 +69,9 @@ struct SendFacts {
     bool body_close_delimited = false;  ///< final response had no Content-Length and no chunking
     int status = 0; ///< response_handler status, else res.status (204 / HEAD / failed write);
                     ///< 0 = none: the transport must store 0, never httplib's -1, for "none";
-                    ///< any value below 100 reads as "no status" (A-S4 rev 2)
+                    ///< 0 is the only "none" that step 1 turns into NotSent. Any other value below
+                    ///< 100 (-1, 99) is no status for `response_complete` (A-S4 rev 2) but is
+                    ///< treated as unknown by step 1: with a connect error it stays Ambiguous
     bool request_body_empty = false;    ///< the request had no body (counts as handed and acked)
     bool body_handed = false;           ///< upload_progress reached the body size
     bool ack_sampled = false;           ///< an unacked-payload sample was taken at the final

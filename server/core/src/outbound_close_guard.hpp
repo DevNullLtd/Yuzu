@@ -384,11 +384,11 @@ struct ReleaseRecord {
 ///     from the server tree (an agent-side header of another build target, as the comments at
 ///     gateway_peer_pinset.cpp and legacy_sqlite_probe.hpp say), and `common/include/` takes no
 ///     I/O type. Server code in this tree keeps file-local owners instead.
-///  2. The close is the last step of `release_impl()`, after the decision, the linger or drain and
-///     the record, and `fd()` reads -1 after it. `release(close_library)` closes the LIBRARY's fd
-///     first and this dup second (J.5), and `dup3` re-targets this one number onto each library
-///     socket. A raw int keeps that whole sequence in this class; it is a choice, not a claim that
-///     no owner type could be made to do it.
+///  2. The close comes at the end of `release_impl()`, after the at-release reading and the linger
+///     or drain; only `fd_ = -1` and `record_.released` follow it, and `fd()` reads -1 after it.
+///     `release(close_library)` closes the LIBRARY's fd first and this dup second (J.5), and `dup3`
+///     re-targets this one number onto each library socket. A raw int keeps that whole sequence in
+///     this class; it is a choice, not a claim that no owner type could be made to do it.
 class CloseGuard {
 public:
     /// `record` must outlive the guard; it is reset here.

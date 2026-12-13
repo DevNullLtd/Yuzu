@@ -5,10 +5,13 @@
 /// caller about the request's effect at the destination: the four-valued `SendOutcome` and the
 /// closed set of `OutcomeReason`s, each of which implies exactly one outcome (`outcome_of`).
 ///
-///  - `NotSent`: no byte of the request can have reached the peer. Only reasons set before any
-///    client exists, plus `PreWriteError` (an allow-listed connect-class error while the header
-///    writer never fired, spike-plan §0 C5) and `DeadlineDuringConnect` (that same state at the end
-///    of the address loop, with the watchdog's cut). A caller may retry a `NotSent` freely.
+///  - `NotSent`: no byte of the request can have reached the peer. Reasons set before any client
+///    exists, `LocalResourceUnavailable` (set outside classify: a guard that is not ready before
+///    any client exists, or a failed adopt, which happens inside the client's connect loop after
+///    the socket exists but is refused, so no byte leaves), `PreWriteError` (an allow-listed
+///    connect-class error while the header writer never fired, spike-plan §0 C5) and
+///    `DeadlineDuringConnect` (that same state at the end of the address loop, with the
+///    watchdog's cut). A caller may retry a `NotSent` freely.
 ///  - `Ambiguous`: request bytes may have left; the effect is unknown.
 ///  - `EffectAssumed`: a 2xx status line was read after the whole request body was written, but the
 ///    response did not complete (§0 C6 / Q1), or its body was not identity-encoded.
@@ -47,7 +50,7 @@ enum class OutcomeReason : std::uint8_t {
     DestinationUnresolved,    ///< the name did not resolve
     DestinationResolverBusy,  ///< the shared resolver pool had no slot
     DeadlineBeforeConnect,    ///< D reached before any client was constructed
-    LocalResourceUnavailable, ///< guard reserve, watchdog thread or adopt failed; no request byte
+    LocalResourceUnavailable, ///< guard not ready, watchdog thread or adopt failed; no request byte
     PreWriteError,            ///< allow-listed error AND the header writer never fired (C5)
     DeadlineDuringConnect,    ///< the loop ended on a PreWriteError attempt the watchdog cut
     // Ambiguous
