@@ -15361,6 +15361,183 @@ void RestApiV1::register_routes(
             res.set_content(ok_json(result_obj.str()), "application/json");
         });
 
+    // ── GET /api/v1/executions/{id}/targets ─────────────────────────────
+    //
+    // The per-target list of one run, INCLUDING devices dispatch never reached (offline,
+    // not_sent, withheld, quarantined): they have a target row and no agent_exec_status row, so
+    // this reads `execution_target` through ExecutionTracker::get_targets_checked, which no other
+    // route does. Same gate and gate order as the children route above (fleet_read_fn,
+    // Execution:Read; the owner key and the confined scope come from confined_list_scope), with
+    // two deliberate differences: admission is execution_targets_visible (a visible target row
+    // admits a confined caller whose only visible devices were never reached), and a served page
+    // is audited (execution.targets.fetch, fail closed) because it names devices.
+    //
+    // 404: a run that does not exist and a run the caller cannot see answer the SAME body.
+    // Dispositions are served as stored; a contained device reads `quarantined`. `population`
+    // describes the whole run, so a confined caller gets null, as in the coverage block.
+    sink.Get(
+        R"(/api/v1/executions/([A-Za-z0-9_-]{1,128})/targets)",
+        [fleet_read_fn, auth_fn, audit_fn, execution_tracker](const httplib::Request& req,
+                                                              httplib::Response& res) {
+            const auto cid = detail::ensure_correlation_id(res);
+            if (!fleet_read_fn) {
+                spdlog::error("GET /api/v1/executions/{{id}}/targets: fleet_read_fn unwired; "
+                              "cid={}",
+                              cid);
+                res.status = 503;
+                res.set_content(detail::a4_error(res, "service unavailable"), "application/json");
+                return;
+            }
+            auto gate = fleet_read_fn(req, res, "Execution", "Read");
+            if (!gate.admitted)
+                return; // gate already wrote the response.
+            if (!execution_tracker) {
+                res.status = 503;
+                res.set_content(detail::a4_error(res, "execution tracker unavailable",
+                                                 {.retry_after_ms = 5000}),
+                                "application/json");
+                return;
+            }
+
+            const auto exec_id = req.matches[1].str();
+            yuzu::server::ExecutionOwnerKey owner; // empty unless a confined, resolved session
+            yuzu::server::ExecutionScope scope_arg; // nullopt = unrestricted
+            if (gate.scope) {
+                auto session = auth_fn(req, res);
+                if (!session)
+                    return;
+                // An empty username under an engaged scope means session resolution failed
+                // after the fleet gate admitted the request: fail closed rather than fall
+                // through to agent-only visibility (the children route's identical guard).
+                if (session->username.empty()) {
+                    res.status = 503;
+                    res.set_content(
+                        detail::a4_error(res,
+                                         "unable to resolve caller identity for a confined read",
+                                         {.retry_after_ms = 5000}),
+                        "application/json");
+                    return;
+                }
+                owner = execution_owner_key(*session);
+                scope_arg = confined_list_scope(owner, gate.scope);
+            }
+
+            // Query parameters: closed filter vocabularies, a clamped limit, a bounded cursor.
+            ExecutionTargetQuery query;
+            for (const auto& bad :
+                 {parse_target_filter(req, "disposition", kTargetDispositionTokens, false,
+                                      query.dispositions),
+                  parse_target_filter(req, "outcome", kTargetOutcomeTokens, true,
+                                      query.outcomes)}) {
+                if (!bad.empty()) {
+                    res.status = 400;
+                    res.set_content(detail::a4_error(res, bad), "application/json");
+                    return;
+                }
+            }
+            if (req.has_param("limit")) {
+                try {
+                    query.limit = strict_stoi(req.get_param_value("limit"));
+                } catch (const std::exception&) {
+                    res.status = 400;
+                    res.set_content(detail::a4_error(res, "invalid numeric query parameter"),
+                                    "application/json");
+                    return;
+                }
+            }
+            query.limit = std::clamp(query.limit, 1, kExecutionTargetPageMax);
+            if (req.has_param("cursor")) {
+                // The cursor is the agent_id of the last row of the previous page, so it is held
+                // to the same bounds a stored id has: clean text (no control byte, well-formed
+                // UTF-8, which PostgreSQL would otherwise refuse as a 503) and at most
+                // kMaxTargetIdBytes.
+                query.after_agent_id = req.get_param_value("cursor");
+                if (query.after_agent_id.size() > kMaxTargetIdBytes ||
+                    !mgmt_group_text_is_clean(query.after_agent_id)) {
+                    res.status = 400;
+                    res.set_content(detail::a4_error(res, "invalid cursor; restart from the "
+                                                          "first page"),
+                                    "application/json");
+                    return;
+                }
+            }
+
+            auto exec_r = execution_tracker->get_execution_checked(exec_id);
+            if (!exec_r) {
+                res.status = 503;
+                res.set_content(
+                    detail::a4_error(res, "execution tracker degraded", {.retry_after_ms = 5000}),
+                    "application/json");
+                return;
+            }
+            const auto& exec_opt = *exec_r;
+
+            // The status rows decide the `execution_visible` term, and only the caller's own
+            // agents' rows can change that answer, so the read is bounded to them.
+            std::vector<AgentExecStatus> statuses;
+            if (gate.scope) {
+                auto statuses_opt = execution_tracker->get_agent_statuses_checked(
+                    exec_id, std::optional(scope_arg->visible_agents));
+                if (!statuses_opt) {
+                    res.status = 503;
+                    res.set_content(detail::a4_error(res, "execution tracker degraded",
+                                                     {.retry_after_ms = 5000}),
+                                    "application/json");
+                    return;
+                }
+                statuses = std::move(*statuses_opt);
+            }
+
+            std::optional<ExecutionTargetPage> page;
+            if (exec_opt) {
+                page = execution_tracker->get_targets_checked(exec_id, query, scope_arg);
+                if (!page) {
+                    res.status = 503;
+                    res.set_content(detail::a4_error(res, "execution tracker degraded",
+                                                     {.retry_after_ms = 5000}),
+                                    "application/json");
+                    return;
+                }
+            }
+
+            if (!exec_opt || !execution_targets_visible(*exec_opt, statuses, page->visible_any,
+                                                        gate.scope, owner)) {
+                // Audited only under an engaged scope, as the children route does: an
+                // unrestricted caller's unknown id is an ordinary 404, not a confinement decision.
+                if (gate.scope) {
+                    (void)audit_fn(req, "execution.targets.fetch", "denied", "Execution", exec_id,
+                                   "not found or outside caller's fleet-read scope cid=" + cid);
+                }
+                res.status = 404;
+                res.set_content(detail::error_json_a4(404, "execution not found", cid),
+                                "application/json");
+                return;
+            }
+
+            nlohmann::json rows = nlohmann::json::array();
+            for (const auto& r : page->rows)
+                rows.push_back({{"agent_id", r.agent_id},
+                                {"disposition", r.disposition},
+                                {"outcome", r.outcome},
+                                {"resolved_at", r.resolved_at},
+                                {"last_signal_at", r.last_signal_at}});
+            const nlohmann::json data{
+                {"execution_id", exec_id},
+                // The whole run's population: not served to a caller confined to part of it.
+                {"population", gate.scope || page->population.empty()
+                                   ? nlohmann::json(nullptr)
+                                   : nlohmann::json(page->population)},
+                {"targets_state", page->targets_state},
+                {"targets_incomplete", page->targets_incomplete},
+                {"targets", rows},
+                {"page_size", query.limit},
+                {"has_more", page->has_more},
+                {"next_cursor", page->has_more ? page->rows.back().agent_id : std::string{}}};
+            res.set_content(ok_json(data.dump(-1, ' ', false,
+                                              nlohmann::json::error_handler_t::replace)),
+                            "application/json");
+        });
+
     // ── POST /api/v1/executions/{id}/cancel and /rerun (#2146 batch B) ───
     //
     // REST v1 twins of the legacy POST /api/executions/{id}/{cancel,rerun}
