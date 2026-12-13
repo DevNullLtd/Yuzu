@@ -41,7 +41,7 @@ Take the next free number in your block. Filename is `<number>-<kebab-slug>.md`.
 
 It was adopted **after** most `0xxx` ADRs were written, so the low block is mixed: roughly 20 ADRs sit in `0xxx` whose owner or Authors line names a namespaced author (10 @lesault, 7 Dave Rae, 2 Liam Somerville, 1 Fraser Jarvis; recounted 2026-12-12). The Postgres store-migration ADRs (0030, 0036–0065) are counted as platform records whatever their committer. Two of the 20 (0070, 0071) were numbered after this convention was adopted.
 
-**Those are not errors, and are renumbered only when their author chooses to move them.** They predate the rule, and renumbering them would churn thousands of inbound references across `CLAUDE.md`, `AGENTS.md`, `CONTEXT.md`, `docs/`, and code comments — several through routed-concern rows carrying catastrophic-if-violated invariants. Otherwise leave them where they are.
+**Those are not errors, and are renumbered only when their author chooses to move them.** They predate the rule, and renumbering them would churn thousands of inbound references across `CLAUDE.md`, `AGENTS.md`, `CONTEXT.md`, `docs/`, and code comments — several through routed-concern rows carrying catastrophic-if-violated invariants. Otherwise leave them where they are. <!-- cutover-ok: ADRs written before the numbering rule; not a build -->
 
 New ADRs follow the table above.
 

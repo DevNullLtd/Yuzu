@@ -274,7 +274,7 @@ Each connector is a self-contained class implementing the Connector interface:
 
 *Normalized software identification for license management and compliance.*
 
-> **Superseded by ADR-3017 (2026-07-06):** the design of record for this phase is now
+> **Superseded by ADR-3017 (2026-07-06):** the design of record for this phase is now <!-- cutover-ok: the doc's own supersession note, not a build -->
 > `docs/adr/3017-software-licensing-entitlements.md` ("Software Licensing &
 > Entitlements", capability §27 — renamed by the same ADR). The sketch below is stale
 > where it conflicts (SQLite `CatalogStore` → born-on-Postgres `ProductRegistryStore`;

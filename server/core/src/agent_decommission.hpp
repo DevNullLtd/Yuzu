@@ -53,7 +53,7 @@
 /// result the caller can audit (which stores were deleted / skipped / failed).
 /// A store that returns false (a delete that is not confirmed committed) is
 /// recorded `Failed`, never `Deleted`, so a `DecommissionResult` can never claim
-/// erasure that a silently-rolled-back DELETE did not achieve (the ADR-3017
+/// erasure that a silently-rolled-back DELETE did not achieve (the ADR-3017  // cutover-ok: a database transaction rollback, not a build
 /// Decision 11 Art.17 evidence must be truthful). `Failed` is "not confirmed",
 /// not "nothing happened": the cascade is idempotent, so re-issuing it is the
 /// retry.

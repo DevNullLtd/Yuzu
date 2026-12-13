@@ -356,7 +356,7 @@ Breaking any of these makes Imprint's answers untrustworthy.
 1. "Not present" is said only within stated complete coverage. Every eviction, exclusion, gap and failure
    is reported; coverage is never cut silently.
 2. SHA-256 is the only digest computed, stored, tagged or accepted.
-3. A tag is never trusted alone, and never used to report a file absent.
+3. A tag is never trusted alone, and never the basis for reporting a file absent.
 4. Imprint writes file metadata only: never content, never permissions.
 5. Imprint's index and tags have one writer.
 6. A cloud placeholder is never recalled, and a network mount never read.
