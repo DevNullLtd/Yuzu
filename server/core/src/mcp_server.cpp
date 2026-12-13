@@ -16522,7 +16522,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 // hint.
                 auto g = mgmt_store->get_group_checked(group_id);
                 if (!g) {
-                    mcp_audit("failure", "management group store read degraded; group=" + group_id);
+                    mcp_audit("failure", "management group store read degraded; group=" +
+                                             audit_caller_id(group_id));
                     res.set_content(
                         a4_error(kInternalError, "management group store read degraded",
                                  "retry shortly",
@@ -16542,7 +16543,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 // matching the REST twin's 503.
                 auto members = mgmt_store->get_members_checked(group_id);
                 if (!members) {
-                    mcp_audit("failure", "management group store read degraded; group=" + group_id);
+                    mcp_audit("failure", "management group store read degraded; group=" +
+                                             audit_caller_id(group_id));
                     res.set_content(
                         a4_error(kInternalError, "management group store read degraded",
                                  "retry shortly",
@@ -16550,7 +16552,7 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                mcp_audit("success", group_id);
+                mcp_audit("success", audit_caller_id(group_id));
                 // Shared builder (management_group_model.hpp) - the REST twin
                 // GET /api/v1/management-groups/{id} calls the SAME function,
                 // so the two JSON shapes cannot drift (docs/api-twin-recipe.md
@@ -17100,7 +17102,7 @@ McpServer::HandlerFn McpServer::build_handler(
                                 .add("principal_id", r.principal_id)
                                 .add("role_name", r.role_name));
                 }
-                mcp_audit("success", group_id);
+                mcp_audit("success", audit_caller_id(group_id));
                 res.set_content(
                     success_response(id,
                                       tool_result_split(arr.str(),

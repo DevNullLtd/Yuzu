@@ -38423,6 +38423,18 @@ TEST_CASE("MCP list_management_group_roles: a degraded store is a retryable inte
     const std::string detail = ts.audit_details[0];
     REQUIRE(detail.starts_with(prefix));
     CHECK(detail.substr(prefix.size()).find_first_of(" =,\r\n") == std::string::npos);
+
+    // The sibling tool's degraded row takes the same neutralisation.
+    ts.audit_log.clear();
+    ts.audit_details.clear();
+    auto sibling = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":23,)"
+        R"("params":{"name":"get_management_group","arguments":{"group_id":"a b=c,d\r\ne"}}})");
+    REQUIRE(sibling);
+    REQUIRE(ts.audit_details.size() == 1);
+    const std::string sibling_detail = ts.audit_details[0];
+    REQUIRE(sibling_detail.starts_with(prefix));
+    CHECK(sibling_detail.substr(prefix.size()).find_first_of(" =,\r\n") == std::string::npos);
 }
 
 TEST_CASE("MCP list_management_group_roles: an empty group lists [], a populated one lists every "
@@ -38456,6 +38468,18 @@ TEST_CASE("MCP list_management_group_roles: an empty group lists [], a populated
     REQUIRE(empty_body["result"]["structuredContent"].contains("roles"));
     CHECK(empty_body["result"]["structuredContent"]["roles"].is_array());
     CHECK(empty_body["result"]["structuredContent"]["roles"].empty());
+
+    // The success row neutralises a hostile id and caps it at 128 bytes.
+    ts.audit_log.clear();
+    ts.audit_details.clear();
+    auto hostile = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":24,)"
+        R"("params":{"name":"list_management_group_roles","arguments":{"group_id":"a b=c)" +
+        std::string(200, 'x') + R"("}}})");
+    REQUIRE(hostile);
+    REQUIRE(ts.audit_details.size() == 1);
+    CHECK(ts.audit_details[0].size() == 128);
+    CHECK(ts.audit_details[0].find_first_of(" =") == std::string::npos);
 
     REQUIRE(store.assign_role(yuzu::server::GroupRoleAssignment{*created, "user", "alice", "Viewer"})
                 .has_value());
