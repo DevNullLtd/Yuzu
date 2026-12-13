@@ -1222,10 +1222,11 @@ flip, with a red-first test each:
     Reapply writes one KV row, the policy generation). Each rebuilt rule cost 1 watch, 1
     unwatch, 2 journal records and 3 events. KV rows did not scale that way: about 3, 3 and 5
     per all-rebuilt Reapply at R = 10, 100 and 500, which supersedes the "R kv puts" estimate
-    above. The engine lock's hold time was not measured;
+    above; the 3 events per rebuilt rule supersede its "R compliant-edge events". The engine lock's hold time was not measured;
     as a proxy, a second thread's longest wait for it during one push was at most about 4.3 ms
     for a suppressed push, 32 ms for a Reapply that skips every rule and 135 ms for a
-    Reapply that rebuilds every rule (all at R = 500). Lifecycle backpressure drops were 0
+    Reapply that rebuilds every rule (all at R = 500). Those are the wedge-hold cells, not upper
+    bounds: the ordinary-failure comparator at R = 500 waited up to 673 ms. Lifecycle backpressure drops were 0
     with delivery on; with delivery off and every rule rebuilt in a fast loop, one run's total over
     thousands of pushes was 5,111 to 163,895 (R = 10 to 500, not a per-push figure). Outbox backpressure drops were not recorded separately. A
     compensation hold was measured only in process on these fakes (same cadence and
@@ -1238,11 +1239,12 @@ flip, with a red-first test each:
     cycles, 7 of 167 paced, and one run of 26 consecutive). On a Windows rig with the real Registry
     mechanism and 12 busy-loop processes, arms failed in 6 of 90 all-rebuilt pushes at N = 250 and
     23 of 90 at N = 500 (one box, one load level). Some runs ended with rules unarmed; after the load stopped, 60 s
-    with no push did not clear it and the next push did. The path-verify chain was off throughout. Without the load none failed. Accepted risk, not a
+    with no push did not clear it and the next push did. The path-verify chain was off throughout. Without the load none failed on the fixed build (`f557ffe3f6`). Accepted risk, not a
     flip precondition (owner ruling 2026-12-12): see the §5 entry.
 
     **Measured (#5504): server and Postgres** (real server and one agent, private Postgres,
-    no gateway, R = 10 and 100, one box, author-reported, 3 held and 3 baseline runs per R, 33 pushes
+    no gateway, R = 10 and 100, one box, author-reported, 3 held and 3 baseline runs per R, a debug `-O0` build, rules with an empty scope (so no
+    per-scope Postgres read is counted), 33 pushes
     per held window; two validity checks were changed and one run re-scored; the
     hold was one hung Service arm, an injected stall in `watch()`, NOT a compensation
     hold). Pushes arrived every 30.0 s (30.02 to 30.55) as 10 suppressed then one Reapply,
@@ -1250,8 +1252,8 @@ flip, with a red-first test each:
     the raw counts read as 1.0 per push plus about 3 rows from setting up the hold; the action name
     was not captured), 1.0
     `command_execution` row and about 6 transactions, with no per-rule status or event
-    rows. Admission-to-exit reconcile time averaged 14 to 24 ms at R = 10 and 32 to 37 ms
-    at R = 100; that includes the send, which the admission budget does not charge, so it
+    rows. The estimates above count only the audit row, not the `command_execution` row. Admission-to-exit reconcile time averaged 14 to 24 ms at R = 10 and 32 to 37 ms
+    at R = 100; that includes the send and the rule-set load wait, which the admission budget does not charge, so it
     does not confirm or replace the 3 to 8 ms estimate above. Postgres reads per push,
     R = 500 on the server, a scale run, the audit reaper under this load and a compressed
     cadence were not measured.
@@ -1259,7 +1261,7 @@ flip, with a red-first test each:
     **Measured (#5504): endpoint journal eviction during a held period.** With every rule
     skip-eligible (fakes), 3,300 pushes evicted nothing. Eviction DID occur on the fakes
     when every rule was rebuilt on each Reapply: at R = 500, one push every 4.5 s (one run), the
-    first eviction came after 2 h 07 m 48 s (byte cap; all 163 batches evicted by the end of the run were
+    first eviction came after 2 h 07 m 48 s (183 Reapplies, 31 of them extra; byte cap; all 163 batches evicted by the end of the run were
     `evicted_sent_unacked`, which means a send label existed, not that receipt was
     proven). In fast loops with delivery off, or with replay labelling behind, batches were
     evicted with no send evidence (283 of 301 in one R = 100 run with delivery on). Fast loops also
