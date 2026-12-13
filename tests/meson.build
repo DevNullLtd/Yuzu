@@ -1994,6 +1994,8 @@ if build_server
       'unit/server/test_step_up_wiring.cpp', # step-up chokepoint wired as the post-read stage (registry + HttplibRouteSink wrapper), over a real httplib::Server (no PG)
       'unit/server/test_post_read_stage.cpp', # PostReadStageRegistry + HttplibRouteSink handler wrapper: order, short-circuit, install guards, unwrapped servers (no PG)
       'unit/server/test_outbound_http_client.cpp', # #8209: harden_outbound_client policy over a loopback httplib::Server (no PG)
+      'unit/server/test_outbound_close_guard.cpp', # #9380: outbound close guard (SO_LINGER release decided at return) over loopback TCP; reads YUZU_SERVER_SRC_DIR (no PG)
+      'unit/server/test_outbound_send_outcome.cpp', # #9380: outbound send outcome taxonomy + classify, exhaustive fact walk (pure, no socket, no PG)
       'unit/server/test_http_response_policy.cpp', # HEAD refusal + measured-quality brotli composed into HttplibRouteSink (pure, no socket, no PG)
       'unit/server/test_model_param_to_params.cpp', # model_detail::to_params: key-sorted copy of httplib params for the pure parsers (no PG)
       'unit/server/test_step_up_null_store.cpp', # the two unwired-auth-store 503 sites (server.cpp step_up_fn, auth_routes elevation_step_up); [stepup][null_store] pure + [pg] route cases
