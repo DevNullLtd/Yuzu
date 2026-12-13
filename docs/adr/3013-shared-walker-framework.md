@@ -35,8 +35,8 @@ way.
   whether the answer is complete.
 - `certificates` runs on the same walker for its on-demand discovery, with its own governor and paging.
 - `filesystem` has a walk of its own for directory search and for finding a file by content hash. It folds
-  no case, has no resumable position and states no coverage; a file beyond its depth limit is absent from
-  the answer without a word.
+  no case and has no resumable position. It reports some bounds and failures, but has no shared coverage
+  statement, and a file beyond its depth limit is absent from the answer without a word.
 - `component_inventory` has a walk of its own, breadth-first, shaped for archives.
 
 A real-host incident-response drill across a Windows, macOS and Linux fleet showed what the difference
@@ -92,7 +92,10 @@ Nothing that hides rows may read as complete. The framework names every part of 
 a directory it could not read, a bound that ended the call, a mount it does not search, a volume it
 declined and why. An answer is complete only when nothing was left out. "Not found" is said only inside
 complete coverage; otherwise the answer is partial or unknown, and says why. A search that searched
-nothing says so, and is never presented as a clean negative. This rule holds for every plugin and every
+nothing says so, and is never presented as a clean negative. Completeness is relative to what the walk
+observed: a search that continues across slices is not a snapshot, and an entry created behind its position
+between slices can be missed without a gap, so a complete negative says the traversal found nothing, not
+that the file did not exist at one instant. This rule holds for every plugin and every
 surface, including the answer an automated colleague reads.
 
 ### D4. A call is one bounded slice; a search is a sequence of slices
@@ -119,7 +122,8 @@ filesystems on an allow-list; never a network mount, a pseudo-filesystem or a cl
 have to recall. A volume it cannot search is reported as not searched, with its cause, so a device whose
 only volume is unsupported is visibly different from one with nothing to find. Where an operating system
 presents one disk under several names (snapshots, firmlinked data volumes, bind mounts), the framework
-searches each underlying disk once.
+searches each distinct searchable tree once. Equivalent views of the same tree are searched once; separate
+volumes or subvolumes on one disk stay separate, and any snapshot it declines is reported as not searched.
 
 ### D7. Choosing where to look is a privileged act
 
@@ -134,8 +138,10 @@ audited under the access-control spine (ADR-0033).
 
 The framework lists directories and never opens a file. A plugin that reads a match (a header for a
 version, bytes for a digest, an archive for its members) does so through bounded operating-system calls
-(ADR-3008) and opens each file relative to the directory the walk is holding, not by rebuilding its path,
-so that a directory swapped for a link during the walk cannot redirect the read. Reading is optional, is
+(ADR-3008) and opens each file in a way that a directory swapped for a link during the walk cannot redirect:
+relative to the directory the walk is holding, or by an equally link-refusing acquisition owned by the
+bounded call. Holding the directory is the preferred model; how the bounded calls adopt it is an
+engineering decision under ADR-3008. Reading is optional, is
 declared by the plugin, and its failures are reported as gaps in the answer.
 
 ### D9. One vocabulary for answers
@@ -210,7 +216,7 @@ Breaking any of these makes a walk's answer untrustworthy.
 2. "Not found" is said only within complete coverage; a search that searched nothing says so.
 3. A call is bounded and ends with a position or none; a position is never usable for a different plan.
 4. The device's load is judged before and during a slice; there is no override.
-5. The walk never opens a file; a reader never rebuilds a path to open one.
+5. The walk never opens a file; a reader cannot be redirected by a link swapped in during the walk.
 6. Links and network mounts are never followed or entered.
 7. Choosing the root is an authorised act, gated and audited the same way for every plugin.
 8. No plugin carries a walk of its own.
@@ -240,7 +246,15 @@ Breaking any of these makes a walk's answer untrustworthy.
 - `filesystem`'s disk-search actions and `component_inventory` are rewritten onto the framework; the work
   lands in separate changes, each one area.
 - A plugin that gains a caller-chosen root gains a gate and a restricted stored-result tier at the same
-  time (D7). The component and certificate plugins' fixed sweeps keep theirs.
+  time (D7). The component and certificate plugins' fixed sweeps keep theirs. Because the stored tier is
+  decided per plugin today, this also tightens `filesystem`'s existing root-taking actions: callers that run
+  `search_dir` ungated now need approval, and its stored results leave live output and result sets, unless
+  action ownership is separated by a later decision.
+- The bounded content readers move to a held-directory model where the walk can offer one; this changes the
+  accepted path-based reading model of ADR-3008 and ADR-3010 and is carried out under them.
+- The agent's daily inventory sync is a consumer of the component sweep. Its migration keeps one useful
+  inventory per cycle, so the sync drives continuation and applies the shared coverage words instead of
+  keeping its own completeness rules.
 - An estate-wide search becomes one server job; its results are bounded, and the answer says whether it was
   cut for coverage or for retention (D10).
 - A search of a device whose volumes are all unsupported is visibly empty of coverage, not of matches.
