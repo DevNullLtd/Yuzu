@@ -578,6 +578,33 @@ struct ModeGuard {
     ~ModeGuard() { ::chmod(p.c_str(), 0700); }
 };
 
+/// The account a refusal is staged against. A suite that runs as root reads a mode 000 entry anyway, so for the
+/// guard's life the effective uid is an unprivileged one (seteuid; no child process) and the destructor restores
+/// root. A suite that runs as any other user is that user already and changes nothing. `ok()` is false when the
+/// drop was refused. Declare it AFTER the ModeGuard and the Tree of the case: they are undone as root.
+class UnprivilegedAccount {
+public:
+    UnprivilegedAccount() {
+        if (::geteuid() != 0) {
+            ok_ = true;
+            return;
+        }
+        dropped_ = ok_ = ::seteuid(kUnprivilegedUid) == 0;
+    }
+    ~UnprivilegedAccount() {
+        if (dropped_)
+            (void)::seteuid(0);
+    }
+    UnprivilegedAccount(const UnprivilegedAccount&) = delete;
+    UnprivilegedAccount& operator=(const UnprivilegedAccount&) = delete;
+    [[nodiscard]] bool ok() const noexcept { return ok_; }
+
+private:
+    static constexpr uid_t kUnprivilegedUid = 65534; // needs no passwd entry: root may take any uid
+    bool ok_{false};
+    bool dropped_{false};
+};
+
 [[nodiscard]] bool equal_entry(const shared_mount& a, const shared_mount& b) {
     return a.mount_point == b.mount_point && a.root == b.root && a.fstype == b.fstype && a.source == b.source &&
            a.dev_major == b.dev_major && a.dev_minor == b.dev_minor;
@@ -640,15 +667,17 @@ TEST_CASE("fs_walk_posix: a listing reports the owner of the listed directory, w
 
 TEST_CASE("fs_walk_posix leg: a directory the account may not open is a permission_denied listing",
           "[runtime][fs_walk][fs_posix]") {
-    if (::geteuid() == 0) {
-        WARN("running as root: a mode 000 directory is still readable, the refusal cannot be staged here");
-        return;
-    }
     Tree t;
     REQUIRE(fs::create_directories(t.root / "locked"));
     REQUIRE(fs::create_directories(t.root / "open"));
     const ModeGuard guard{t.root / "locked"};
     REQUIRE(::chmod((t.root / "locked").c_str(), 0000) == 0);
+    const UnprivilegedAccount account;
+    if (!account.ok())
+        SKIP("the effective uid could not be dropped to an unprivileged account");
+    // The control: the account must still reach the tree, or the refusal below proves nothing about the mode.
+    if (plain_ops().list((t.root / "open").string(), 100).error)
+        SKIP("the temp tree cannot be reached by an unprivileged account");
 
     const auto denied = plain_ops().list((t.root / "locked").string(), 100);
     CHECK(denied.error);
@@ -1482,12 +1511,17 @@ TEST_CASE("fs_walk_posix: a refused mount is judged on one spelling before anyth
 
 TEST_CASE("fs_walk_posix: open_checked says permission_denied for a file the account may not read",
           "[fs_walk][fs_posix]") {
-    if (::geteuid() == 0)
-        SKIP("running as root: a mode 000 file is still readable, the refusal cannot be staged here");
     Tree t;
     write_file(t.root / "locked.txt", "secret");
+    write_file(t.root / "open.txt", "plain");
     REQUIRE(::chmod((t.root / "locked.txt").c_str(), 0000) == 0);
     const ModeGuard guard{t.root / "locked.txt"};
+    const UnprivilegedAccount account;
+    if (!account.ok())
+        SKIP("the effective uid could not be dropped to an unprivileged account");
+    // The control: the account must still read a plain file of the tree, or the refusal proves nothing about the mode.
+    if (!PosixFs{}.open_checked((t.root / "open.txt").string()).has_value())
+        SKIP("the temp tree cannot be reached by an unprivileged account");
     const auto opened = PosixFs{}.open_checked((t.root / "locked.txt").string());
     REQUIRE_FALSE(opened.has_value());
     CHECK(opened.error() == fs_read::ReadStatus::permission_denied);
