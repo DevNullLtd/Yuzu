@@ -22,6 +22,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <optional>
@@ -114,6 +116,8 @@ struct OwnedFd {
             ::close(fd);
         fd = -1;
     }
+    /// Gives the descriptor up (no close): hands ownership to the caller.
+    [[nodiscard]] int release() noexcept { return std::exchange(fd, -1); }
     ~OwnedFd() { reset(); }
 };
 
@@ -140,24 +144,25 @@ struct Listener {
 
 /// A listener on 127.0.0.1, ephemeral port. `rcvbuf` > 0 shrinks the accepted socket's buffer.
 Listener make_listener(int rcvbuf) {
-    const int l = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    REQUIRE(l >= 0);
+    OwnedFd l{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)}; // closed if a REQUIRE throws
+    REQUIRE(l.fd >= 0);
     if (rcvbuf > 0)
-        ::setsockopt(l, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
+        ::setsockopt(l.fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
     const sockaddr_in a = loopback(0);
-    REQUIRE(::bind(l, as_sockaddr(a), sizeof a) == 0);
-    REQUIRE(::listen(l, 4) == 0);
-    return Listener{l, bound_port(l)};
+    REQUIRE(::bind(l.fd, as_sockaddr(a), sizeof a) == 0);
+    REQUIRE(::listen(l.fd, 4) == 0);
+    const int port = bound_port(l.fd);
+    return Listener{l.release(), port};
 }
 
 int connect_to(int port) {
-    const int c = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    REQUIRE(c >= 0);
+    OwnedFd c{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)}; // closed if a REQUIRE throws
+    REQUIRE(c.fd >= 0);
     const int one = 1;
-    ::setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    ::setsockopt(c.fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     const sockaddr_in a = loopback(port);
-    REQUIRE(::connect(c, as_sockaddr(a), sizeof a) == 0);
-    return c;
+    REQUIRE(::connect(c.fd, as_sockaddr(a), sizeof a) == 0);
+    return c.release();
 }
 
 /// One connection: `c` is "the library's" client fd, `s` the server's end.
@@ -167,11 +172,16 @@ struct Conn {
     int s = -1;
     explicit Conn(int rcvbuf = 0) {
         ignore_sigpipe();
+        // A throwing constructor does not run ~Conn: the locals own each descriptor until all
+        // three exist, so a failing REQUIRE leaks none of them.
         const Listener lst = make_listener(rcvbuf);
-        l = lst.fd;
-        c = connect_to(lst.port);
-        s = ::accept(l, nullptr, nullptr);
-        REQUIRE(s >= 0);
+        OwnedFd lo{lst.fd};
+        OwnedFd co{connect_to(lst.port)};
+        OwnedFd so{::accept(lo.fd, nullptr, nullptr)};
+        REQUIRE(so.fd >= 0);
+        l = lo.release();
+        c = co.release();
+        s = so.release();
     }
     Conn(const Conn&) = delete;
     Conn& operator=(const Conn&) = delete;
@@ -464,11 +474,20 @@ int run_child(ChildFn fn) {
     pid_t got = 0;
     if (pid > 0) {
         const auto dl = Clock::now() + 10s;
-        while ((got = ::waitpid(pid, &status, WNOHANG)) == 0 && Clock::now() < dl)
+        for (;;) {
+            got = ::waitpid(pid, &status, WNOHANG);
+            if (got == pid)
+                break;
+            if (got < 0 && errno != EINTR)
+                break; // ECHILD (SIGCHLD ignored) or another failure: the child is not ours to wait
+                       // on
+            if (got == 0 && Clock::now() >= dl)
+                break;
             std::this_thread::sleep_for(5ms);
-        if (got == 0) {
+        }
+        if (got != pid) { // timed out or waitpid failed: kill, reap (retrying EINTR), report -1
             ::kill(pid, SIGKILL);
-            ::waitpid(pid, &status, 0);
+            while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
         }
     }
     if (a.sock >= 0)
@@ -562,24 +581,26 @@ TEST_CASE("close guard J.3: FIN acknowledged and nothing queued reads 0",
 
 TEST_CASE("close guard J.3: never connected (not a socket, refused) reads 0",
           "[outbound_close_guard]") {
-    const int dn = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
-    REQUIRE(dn >= 0);
-    const UnackedReading u1 = read_unacked_payload(dn);
-    ::close(dn);
+    OwnedFd dn{::open("/dev/null", O_RDONLY | O_CLOEXEC)};
+    REQUIRE(dn.fd >= 0);
+    const UnackedReading u1 = read_unacked_payload(dn.fd);
+    dn.reset();
     CHECK(u1.settled);
     CHECK(u1.no_socket);
     CHECK(u1.value == 0);
 
     // Bound, not listening: the connect is refused and the socket reads CLOSE.
-    const int holder = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    OwnedFd holder{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+    REQUIRE(holder.fd >= 0);
     const sockaddr_in any = loopback(0);
-    REQUIRE(::bind(holder, as_sockaddr(any), sizeof any) == 0);
-    const sockaddr_in a = loopback(bound_port(holder));
-    const int c = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    CHECK(::connect(c, as_sockaddr(a), sizeof a) != 0);
-    const UnackedReading u2 = read_unacked_payload(c);
-    ::close(c);
-    ::close(holder);
+    REQUIRE(::bind(holder.fd, as_sockaddr(any), sizeof any) == 0);
+    const sockaddr_in a = loopback(bound_port(holder.fd));
+    OwnedFd c{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+    REQUIRE(c.fd >= 0);
+    CHECK(::connect(c.fd, as_sockaddr(a), sizeof a) != 0);
+    const UnackedReading u2 = read_unacked_payload(c.fd);
+    c.reset();
+    holder.reset();
     CHECK(u2.settled);
     CHECK(u2.state == TCP_CLOSE);
     CHECK(u2.value == 0);
@@ -604,10 +625,10 @@ TEST_CASE("close guard S5: a reading that did not settle is never zero", "[outbo
 
 TEST_CASE("close guard S5: a failed SIOCINQ read is -1, never a quiet queue",
           "[outbound_close_guard]") {
-    const int dn = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
-    REQUIRE(dn >= 0);
-    CHECK(recv_queue_bytes(dn) == -1); // not a socket: the ioctl fails
-    ::close(dn);
+    OwnedFd dn{::open("/dev/null", O_RDONLY | O_CLOEXEC)};
+    REQUIRE(dn.fd >= 0);
+    CHECK(recv_queue_bytes(dn.fd) == -1); // not a socket: the ioctl fails
+    dn.reset();
     CHECK(recv_queue_bytes(-1) == 0); // nothing reserved or adopted: documented, unsettled first
     Conn p;
     CHECK(recv_queue_bytes(p.c) == 0);
