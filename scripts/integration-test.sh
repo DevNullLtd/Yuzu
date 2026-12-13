@@ -1045,7 +1045,8 @@ poll_metric_at_least() {
 KS_SEEDED_FILES=()
 KS_CREATED_DIRS=()
 # Files, directories and one account that only root can create (a machine directory under /opt, a service account whose
-# home is below /srv): made by ks_priv, removed by it, newest first.
+# home is below /srv): made by ks_priv, removed by it, newest first. A directory is made without `-p`, so a missing
+# /opt or /srv is never created here and left behind.
 KS_PRIV_FILES=()
 KS_PRIV_DIRS=()
 KS_PRIV_ACCOUNTS=()
@@ -2994,7 +2995,7 @@ SECRETPY
             KS_P12_SRC="$WORK_DIR/ks_machine_seed.p12"
             if KS_SEED_PW="$KS_PW" openssl pkcs12 -export -nokeys -in "$KS_PEM" -out "$KS_P12_SRC" \
                    -passout env:KS_SEED_PW > /dev/null 2>&1; then
-                if ks_priv mkdir -p "$KS_MACHINE_DIR" 2> /dev/null; then
+                if ks_priv mkdir "$KS_MACHINE_DIR" 2> /dev/null; then
                     KS_PRIV_DIRS+=("$KS_MACHINE_DIR")
                     if ks_priv install -m 0644 "$KS_P12_SRC" "$KS_MACHINE_DIR/$KS_P12_MACHINE_NAME" 2> /dev/null; then
                         KS_PRIV_FILES+=("$KS_MACHINE_DIR/$KS_P12_MACHINE_NAME")
@@ -3006,7 +3007,7 @@ SECRETPY
                    && ks_priv useradd --system --no-create-home --home-dir "$KS_SRV_HOME" --shell /usr/sbin/nologin \
                           "$KS_SRV_ACCOUNT" > /dev/null 2>&1; then
                     KS_PRIV_ACCOUNTS+=("$KS_SRV_ACCOUNT")
-                    if ks_priv mkdir -p "$KS_SRV_HOME" 2> /dev/null; then
+                    if ks_priv mkdir "$KS_SRV_HOME" 2> /dev/null; then
                         KS_PRIV_DIRS+=("$KS_SRV_HOME")
                         # the throwaway certificate in the clear beside the sealed one (the certificate only, as in the
                         # work directory): its occurrence shows the directory was read, so a missing PKCS#12 occurrence
@@ -3030,7 +3031,7 @@ SECRETPY
                 fail "the machine-directory PKCS#12 could not be seeded on a CI run account (root or a passwordless sudo is required)"
             fi
         fi
-        [[ "$KS_SRV_SEEDED" -eq 1 ]] || log "  No home-below-/srv PKCS#12 seeded (it needs root or a passwordless sudo and useradd): the user-directory rule is asserted on the run account's home only"
+        [[ "$KS_SRV_SEEDED" -eq 1 ]] || log "  No home-below-/srv PKCS#12 seeded (it needs root or a passwordless sudo, useradd and an existing /srv): the user-directory rule is asserted on the run account's home only"
         if [[ "$KS_SEEDED" -ne 1 ]]; then
             log "  certificates operator password: the seeded PKCS#12 could not be written under $KS_DIR: not asserted"
             remove_ks_seed
