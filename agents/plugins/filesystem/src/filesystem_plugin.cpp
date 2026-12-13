@@ -954,8 +954,8 @@ yuzu::filesystem::find_by_hash::MountList find_by_hash_network_mounts(const std:
             out.emplace_back(table.get()[i].f_mntonname);
     }
     // A mount the system creates is listed as /System/Volumes/Data/<path> (autofs /home): refuse
-    // the plain spelling too.
-    yuzu::filesystem::find_by_hash::add_data_volume_aliases(out);
+    // both spellings.
+    yuzu::shared::add_macos_data_volume_aliases(out);
     return yuzu::filesystem::find_by_hash::mount_list_from(n > 0 && raw != nullptr, std::move(out));
 }
 

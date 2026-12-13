@@ -917,7 +917,7 @@ TEST_CASE("find_by_hash mounts: a mount point under the walk is skipped before a
     CHECK(w.out.matches == 2);
     CHECK(w.out.c.visited == 4); // nfs, local, local/ok.txt, other.txt
     const auto under_nfs = [&](const fs::path& p) {
-        return fbh::is_under_mount(p.string(), env.network_mounts);
+        return yuzu::shared::under_network_mount(p.string(), env.network_mounts);
     };
     CHECK(std::none_of(probe.hashed.begin(), probe.hashed.end(), under_nfs));
     CHECK(std::none_of(probe.entered.begin(), probe.entered.end(), under_nfs));
@@ -1016,40 +1016,6 @@ TEST_CASE("find_by_hash format_outcome_rows: the guard-off row precedes the trai
     CHECK(rows[0] == "network_mount_guard|unavailable");
     CHECK(rows[1] == fbh::format_trailer(o));
     CHECK(rows[2] == "matches_found|2");
-}
-
-TEST_CASE("find_by_hash is_under_mount: path-boundary matching", "[find_by_hash]") {
-    const std::vector<std::string> nfs{"/mnt/nfs"};
-    CHECK(fbh::is_under_mount("/mnt/nfs", nfs));
-    CHECK(fbh::is_under_mount("/mnt/nfs/x/y", nfs));
-    CHECK_FALSE(fbh::is_under_mount("/mnt/nfsx", nfs));
-    CHECK_FALSE(fbh::is_under_mount("/mnt", nfs));
-    CHECK_FALSE(fbh::is_under_mount("/mnt/nf", nfs));
-    CHECK(fbh::is_under_mount("/anything/at/all", {"/"}));
-    CHECK(fbh::is_under_mount("/mnt/nfs/x", {"/mnt/nfs/"})); // a trailing slash on the mount
-    CHECK_FALSE(fbh::is_under_mount("/mnt/nfs", {""}));      // an empty entry names nothing
-    CHECK_FALSE(fbh::is_under_mount("/mnt/nfs", {}));
-}
-
-TEST_CASE("find_by_hash add_data_volume_aliases: both macOS spellings of a mount are refused",
-          "[find_by_hash]") {
-    // getmntinfo lists a mount the system creates as /System/Volumes/Data/<path>; the operator
-    // types /<path>, and a firmlink is not a symlink, so only a second spelling catches it.
-    std::vector<std::string> home{"/System/Volumes/Data/home"};
-    fbh::add_data_volume_aliases(home);
-    CHECK(fbh::is_under_mount("/home/x", home));
-    CHECK(fbh::is_under_mount("/System/Volumes/Data/home/x", home));
-    CHECK_FALSE(fbh::is_under_mount("/homes", home));
-
-    std::vector<std::string> users{"/Users/shared"};
-    fbh::add_data_volume_aliases(users);
-    CHECK(fbh::is_under_mount("/System/Volumes/Data/Users/shared/x", users));
-    CHECK(fbh::is_under_mount("/Users/shared", users));
-
-    // "/" and the Data volume's own root gain no alias (an alias of "/" would cover the volume).
-    std::vector<std::string> roots{"/", "/System/Volumes/Data"};
-    fbh::add_data_volume_aliases(roots);
-    CHECK(roots.size() == 2);
 }
 
 #ifndef _WIN32
