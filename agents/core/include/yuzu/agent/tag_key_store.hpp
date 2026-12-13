@@ -167,6 +167,10 @@ public:
     [[nodiscard]] static TagKeyOpen open_or_create_for_test(const std::filesystem::path& data_dir,
                                                             const TagKeyOps& ops);
 
+    /// rotate over the operations in `ops` (the unit tests' seam; production calls the form above).
+    [[nodiscard]] static TagKeyOpen rotate_for_test(const std::filesystem::path& data_dir,
+                                                    const TagKeyOps& ops);
+
     /// The first 16 bytes of HMAC-SHA-256 of `message` under the key.
     [[nodiscard]] std::array<unsigned char, 16> mac(std::span<const std::byte> message) const;
 
@@ -178,6 +182,7 @@ public:
     [[nodiscard]] std::uint8_t generation() const noexcept { return generation_; }
 
 private:
+    friend struct TagKeyOpener; // builds a TagKey from a key read back from its file
     TagKey(std::uint8_t generation, const std::array<unsigned char, 32>& key) noexcept;
 
     std::array<unsigned char, 32> key_;

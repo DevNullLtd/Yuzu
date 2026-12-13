@@ -93,16 +93,17 @@ private:
     bool armed_ = true;
 };
 
-/// Draws a key, writes it to a temporary file and publishes it at `file` without replacing anything.
-/// `published` is false when another writer's file was there first: that file is the key to use.
+/// Draws a key, writes it to a temporary file at `generation` and publishes it at `file`; with `replace`
+/// false nothing is replaced, and `published` is false when another writer's file was there first: that
+/// file is the key to use.
 TagKeyReason create(const TagKeyOps& ops, const std::filesystem::path& data_dir,
-                    const std::filesystem::path& file, bool& published) {
+                    const std::filesystem::path& file, std::uint8_t generation, bool replace, bool& published) {
     published = false;
     tk::Key key{};
     const tk::WipeOnExit wipe_key{key};
     if (!ops.random(key.data(), key.size()))
         return TagKeyReason::io_error;
-    std::string payload = tk::encode_payload(0, key);
+    std::string payload = tk::encode_payload(generation, key);
     const tk::WipeOnExit wipe_payload{payload};
     std::string envelope;
     const tk::WipeOnExit wipe_envelope{envelope};
@@ -118,7 +119,7 @@ TagKeyReason create(const TagKeyOps& ops, const std::filesystem::path& data_dir,
     if (temp.reason != TagKeyReason::none)
         return temp.reason;
     TempRemover remove_temp{ops, temp.temp};
-    switch (ops.publish(temp.temp, file, false)) {
+    switch (ops.publish(temp.temp, file, replace)) {
     case TagKeyPublish::published:
         remove_temp.dismiss();
         published = true;
@@ -169,30 +170,73 @@ TagKeyOpen TagKey::open_or_create(const std::filesystem::path&) {
     return TagKeyOpen{TagKeyStatus::unsupported, TagKeyReason::none, false, std::nullopt};
 }
 
-TagKeyOpen TagKey::open_or_create_for_test(const std::filesystem::path& data_dir, const TagKeyOps& ops) {
-    if (ops.check_volume) {
-        if (const TagKeyReason reason = ops.check_volume(data_dir); reason != TagKeyReason::none)
-            return unavailable(reason);
-    }
-    const std::filesystem::path file = data_dir / std::filesystem::path(kTagKeyFileName);
-    Loaded loaded = load(ops, file);
-    const tk::WipeOnExit wipe_key{loaded.payload.key};
-    bool created = false;
-    if (loaded.absent) {
-        // Only an absent file is created. Whoever publishes, the key used is the one read back.
-        if (const TagKeyReason reason = create(ops, data_dir, file, created); reason != TagKeyReason::none)
-            return unavailable(reason);
-        if (created)
-            spdlog::warn("tag key created");
-        loaded = load(ops, file);
+struct TagKeyOpener {
+    /// The ready answer for a key read from the file, or why it is unavailable.
+    static TagKeyOpen build(Loaded& loaded, bool created) {
+        const tk::WipeOnExit wipe_key{loaded.payload.key};
         if (loaded.absent)
             return unavailable(TagKeyReason::io_error);
+        if (loaded.reason != TagKeyReason::none)
+            return unavailable(loaded.reason);
+        TagKeyOpen out{TagKeyStatus::ready, TagKeyReason::none, created, std::nullopt};
+        out.key.emplace(TagKey(loaded.payload.generation, loaded.payload.key));
+        return out;
     }
-    if (loaded.reason != TagKeyReason::none)
-        return unavailable(loaded.reason);
-    TagKeyOpen out{TagKeyStatus::ready, TagKeyReason::none, created, std::nullopt};
-    out.key.emplace(TagKey(loaded.payload.generation, loaded.payload.key));
-    return out;
+
+    static TagKeyOpen open_or_create(const std::filesystem::path& data_dir, const TagKeyOps& ops) {
+        if (const TagKeyReason reason = volume_reason(ops, data_dir); reason != TagKeyReason::none)
+            return unavailable(reason);
+        const std::filesystem::path file = data_dir / std::filesystem::path(kTagKeyFileName);
+        Loaded loaded = load(ops, file);
+        bool created = false;
+        if (loaded.absent) {
+            // Only an absent file is created. Whoever publishes, the key used is the one read back.
+            if (const TagKeyReason reason = create(ops, data_dir, file, 0, false, created);
+                reason != TagKeyReason::none)
+                return unavailable(reason);
+            if (created)
+                spdlog::warn("tag key created");
+            loaded = load(ops, file);
+        }
+        return build(loaded, created);
+    }
+
+    static TagKeyOpen rotate(const std::filesystem::path& data_dir, const TagKeyOps& ops) {
+        if (const TagKeyReason reason = volume_reason(ops, data_dir); reason != TagKeyReason::none)
+            return unavailable(reason);
+        const std::filesystem::path file = data_dir / std::filesystem::path(kTagKeyFileName);
+        // The step follows the old file when it decodes; any other state restarts at generation 0.
+        std::optional<std::uint8_t> old_generation;
+        {
+            Loaded old = load(ops, file);
+            const tk::WipeOnExit wipe_old{old.payload.key};
+            if (!old.absent && old.reason == TagKeyReason::none)
+                old_generation = old.payload.generation;
+        }
+        bool published = false;
+        if (const TagKeyReason reason =
+                create(ops, data_dir, file, tk::next_generation(old_generation), true, published);
+            reason != TagKeyReason::none)
+            return unavailable(reason);
+        if (!published)
+            return unavailable(TagKeyReason::io_error);
+        spdlog::warn("tag key created");
+        Loaded loaded = load(ops, file);
+        return build(loaded, true);
+    }
+
+private:
+    static TagKeyReason volume_reason(const TagKeyOps& ops, const std::filesystem::path& data_dir) {
+        return ops.check_volume ? ops.check_volume(data_dir) : TagKeyReason::none;
+    }
+};
+
+TagKeyOpen TagKey::open_or_create_for_test(const std::filesystem::path& data_dir, const TagKeyOps& ops) {
+    return TagKeyOpener::open_or_create(data_dir, ops);
+}
+
+TagKeyOpen TagKey::rotate_for_test(const std::filesystem::path& data_dir, const TagKeyOps& ops) {
+    return TagKeyOpener::rotate(data_dir, ops);
 }
 
 TagKeyOpen TagKey::rotate(const std::filesystem::path&) {

@@ -648,3 +648,70 @@ TEST_CASE("tag key store: a lost key is created visibly and tags made under the 
     CHECK(after.created);
     CHECK(after.key->verify(bytes_of("m"), old_mac) == ag::TagMacCheck::mismatch);
 }
+
+TEST_CASE("tag key store: rotation steps the generation 0, 1, 2, 3, 0 and the old mac answers mismatch",
+          "[tag_key][store]") {
+    FakeFiles fs;
+    fs.next_key = key_of(0xA0);
+    auto current = ag::TagKey::open_or_create_for_test(kDir, fs.ops());
+    REQUIRE(current.key.has_value());
+    CHECK(current.key->generation() == 0);
+    for (const std::uint8_t expected : {1, 2, 3, 0, 1}) {
+        const auto old_mac = current.key->mac(bytes_of("m"));
+        fs.next_key = key_of(static_cast<unsigned char>(0xB0 + expected));
+        auto rotated = ag::TagKey::rotate_for_test(kDir, fs.ops());
+        REQUIRE(rotated.status == ag::TagKeyStatus::ready);
+        REQUIRE(rotated.key.has_value());
+        CAPTURE(int{expected});
+        CHECK(rotated.created);
+        CHECK(rotated.key->generation() == expected);
+        // The tag made before the rotation fails; one made under the new key verifies, needing continuity.
+        CHECK(rotated.key->verify(bytes_of("m"), old_mac) == ag::TagMacCheck::mismatch);
+        const auto new_mac = rotated.key->mac(bytes_of("m"));
+        CHECK(rotated.key->verify(bytes_of("m"), new_mac) == ag::TagMacCheck::authentic_needs_continuity);
+        CHECK_FALSE(fs.has_temp());
+        CHECK(fs.files.size() == 1);
+        // The file on disk is the new key: a fresh open reads it.
+        const auto reopened = ag::TagKey::open_or_create_for_test(kDir, fs.ops());
+        REQUIRE(reopened.key.has_value());
+        CHECK_FALSE(reopened.created);
+        CHECK(reopened.key->generation() == expected);
+        CHECK(reopened.key->mac(bytes_of("m")) == new_mac);
+        current = std::move(rotated);
+    }
+}
+
+TEST_CASE("tag key store: rotating a file that does not decode, or none, restarts at generation 0",
+          "[tag_key][store]") {
+    for (const bool have_file : {false, true}) {
+        FakeFiles fs;
+        if (have_file)
+            fs.put("not a key file");
+        fs.next_key = key_of(0xC0);
+        const auto rotated = ag::TagKey::rotate_for_test(kDir, fs.ops());
+        CAPTURE(have_file);
+        REQUIRE(rotated.status == ag::TagKeyStatus::ready);
+        CHECK(rotated.key->generation() == 0);
+        CHECK(rotated.created);
+        CHECK(fs.files.size() == 1);
+        CHECK(fs.snapshot().begin()->second == tk::encode_payload(0, key_of(0xC0)));
+    }
+}
+
+TEST_CASE("tag key store: rotation is the only call that replaces an existing file", "[tag_key][store]") {
+    FakeFiles fs;
+    fs.put(tk::encode_payload(1, key_of(0xD0)));
+    // open_or_create leaves a decodable file alone.
+    const auto opened = ag::TagKey::open_or_create_for_test(kDir, fs.ops());
+    REQUIRE(opened.key.has_value());
+    CHECK(fs.writes == 0);
+    CHECK(fs.publishes == 0);
+    // rotate asks the publish to replace, and a publish that refuses is an unavailable answer, never
+    // the old key handed back as a rotated one.
+    fs.publish_answers_failed = ag::TagKeyPublish::failed;
+    const auto failed = ag::TagKey::rotate_for_test(kDir, fs.ops());
+    CHECK(failed.status == ag::TagKeyStatus::unavailable);
+    CHECK_FALSE(failed.key.has_value());
+    CHECK(fs.files.at(std::string(ag::kTagKeyFileName)).bytes == tk::encode_payload(1, key_of(0xD0)));
+    CHECK_FALSE(fs.has_temp());
+}
