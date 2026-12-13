@@ -1504,6 +1504,12 @@ ExecutionTracker::get_targets_checked(const std::string& execution_id,
     }
     std::optional<ExecutionTargetPage> out;
     const bool committed = pool_.with_txn_on(std::move(lease), [&](PGconn* c) -> bool {
+        // Must be the first statement of the transaction: the page and the run's list fields
+        // below then read ONE snapshot, so a record that commits between them cannot show as
+        // "recorded, complete, no rows".
+        pg::PgResult iso{PQexec(c, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")};
+        if (iso.status() != PGRES_COMMAND_OK)
+            return false;
         pg::PgResult t = pg::exec_params(
             c, (std::string("SET LOCAL statement_timeout = '") + kChildrenStatementTimeout + "'")
                   .c_str(),
