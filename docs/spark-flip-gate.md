@@ -1080,8 +1080,8 @@ flip, with a red-first test each:
   `governance.d/4221-spark-9c-pr5e-kbound-closeout.JdLKyl.jsonl`, unchanged.)
 - **ACCEPTED COSTS of the #4472 fix and of #5459 option D (design consequences, not
   defects; non-blocking today because `prefer_spark_=false`).** Every figure below is
-  an estimate from reading the code, not a measurement (the rate measurement is the
-  first follow-up listed after this bullet).
+  an estimate from reading the code, not a measurement, unless it is marked **Measured
+  (#5504)**.
   - (AC-1) **A wedge, or a compensating teardown, that never returns holds the whole
     generation, UNBOUNDED, and the server keeps re-pushing.** Before #5459 a K-waiver
     ended the re-push churn after three identical re-applies for a hung arm (roughly 75
@@ -1209,7 +1209,44 @@ flip, with a red-first test each:
     heartbeat) applies the push. Before #4415 it paid the full
     teardown and re-arm of every rule, which at R=100 rules is R kv puts, about 2R lifecycle journal
     records and R compliant-edge events (unmeasured at the time; baseline counts are in flip precondition (c)); since #4415 a healthy, unchanged rule
-    pays none of that (AC-18), and those figures describe only the rules that are rebuilt. If the
+    pays none of that (AC-18), and those figures describe only the rules that are rebuilt.
+    **Measured (#5504): agent cost per push at the tested R** (Linux, fake mechanisms, `-O0`
+    build, one box, author-reported, R = 10, 100, 500). A suppressed push and a Reapply that
+    skips every rule wrote 0 lifecycle journal records and sent 0 events (the skipping
+    Reapply writes one KV row, the policy generation). Each rebuilt rule cost 1 watch, 1
+    unwatch, 2 journal records and 3 events. The engine lock's hold time was not measured;
+    as a proxy, a second thread's longest wait for it during one push was at most about 4.3 ms
+    for a suppressed push, 32 ms for a Reapply that skips every rule and 135 ms for a
+    Reapply that rebuilds every rule (all at R = 500). Lifecycle backpressure drops were 0
+    with delivery on; with delivery off and every rule rebuilt in a fast loop they were
+    5,111 to 163,895. Outbox backpressure drops were not recorded separately. A
+    compensation hold was measured only in process on these fakes (same cadence and
+    per-push counts as a wedge hold, records and events identical, journal batch grouping
+    varying run to run); a real-bus compensation hold is not producible on
+    Linux Service.
+    **Measured (#5504): server and Postgres** (real server and one agent, private Postgres,
+    no gateway, R = 10 and 100, one box, author-reported, 33 pushes per held window; the
+    hold was one hung Service arm, an injected stall in `watch()`, NOT a compensation
+    hold). Pushes arrived every 30.0 s (30.02 to 30.55) as 10 suppressed then one Reapply,
+    none shed. Per push over the no-hold baseline: about 1.1 audit rows (result `success`;
+    1.0 plus hold setup on reading the raw counts; the action name was not captured), 1.0
+    `command_execution` row and about 6 transactions, with no per-rule status or event
+    rows. Admission-to-exit reconcile time averaged 14 to 24 ms at R = 10 and 32 to 37 ms
+    at R = 100; that includes the send, which the admission budget does not charge, so it
+    does not confirm or replace the 3 to 8 ms estimate above. Postgres reads per push,
+    R = 500 on the server, a scale run, the audit reaper under this load and a compressed
+    cadence were not measured.
+    **Measured (#5504): endpoint journal eviction during a held period.** With every rule
+    skip-eligible (fakes), 3,300 pushes evicted nothing. Eviction DID occur on the fakes
+    when every rule was rebuilt on each Reapply: at R = 500, one push every 4.5 s, the
+    first eviction came after 2 h 07 m 48 s (byte cap; all 163 evicted batches were
+    `evicted_sent_unacked`, which means a send label existed, not that receipt was
+    proven). In fast loops with delivery off, or with replay labelling behind, batches were
+    evicted with no send evidence. On the real server and agent the journal held 2 to 3
+    batches after 33 held pushes at R = 10 and 100. On a Windows Registry rig
+    (R up to 500, short runs) eviction was not measured. The 7-day age cap was not
+    exercised. Extrapolated, not measured: about 14 hours to the first eviction at a 30 s
+    heartbeat for R = 500 with every rule rebuilt. If the
     push also holds a healthy rule of the hung call's mechanism type, the forced Reapply used to
     withdraw it and every later push was a Reapply (AC-16, AC-12); since #4415 it is skipped
     like any healthy rule (`[5459fu10]`, on a fake mechanism). The lifecycle journal on the
@@ -1219,7 +1256,10 @@ flip, with a red-first test each:
     `yuzu.guardian_journal_evicted_no_send_evidence` and
     `yuzu.guardian_journal_evicted_unclassified`), so sustained forced-Reapply churn
     could evict earlier `guard.armed` / `guard.disarmed` records before delivery: **a
-    measurement of journal eviction during a held period (FU-1) is a flip precondition.** Trip
+    measurement of journal eviction during a held period (FU-1) is a flip precondition,
+    ruled MET with stated limits (owner ruling 2026-12-13; see the Measured (#5504) journal
+    paragraph above):** eviction did occur on fake mechanisms with every rule rebuilt on each
+    Reapply; a long hold on a real agent and the 7-day age cap were not measured. Trip
     signal: `yuzu.guardian_generation` lag (necessary for a held wedge since a wedge is never
     acknowledged, but not wedge-specific: an ordinary refusal, a congestion expiry or a
     latched apply failure also holds the generation, so corroborate with
@@ -1559,7 +1599,8 @@ flip, with a red-first test each:
     Reapply at the valve. Its severity depends on `prefer_spark_` staying off in production (it
     defaults to `false` and no production code passes `true`; a code-read condition, not an
     executed one). **Flip
-    precondition:** the journal-eviction measurement (FU-1) executed, with the two tests
+    precondition:** the journal-eviction measurement (FU-1) executed (ruled MET with stated
+    limits, owner ruling 2026-12-13, see AC-1), with the two tests
     below passing; the same-type sibling test (FU-10) and the late-subscription test (FU-11)
     now exist, in `tests/unit/test_guardian_engine_spark_reconcile.cpp`, on a fake
     mechanism with a synthetic clock. `[5459fu10]` ("#5459 FU-10 (AC-16): ...") was rewritten
@@ -3015,7 +3056,7 @@ flip, with a red-first test each:
     **Registry verification, final batch (boot log, `path_verify_ms`, default-chain tripwire, stall fence), rig bytes and runs.** Rig bytes (author-reported, weecolin Windows rig, not a CI run, logs not committed): the commits `0f98b85990` (production and header; whole-repo tree `c5f1fc3b42864715975f4c0f9c039448b9376c61`), `81b458717e` (tests; tree `2a77fd740a0f1af11d5d13a9261c15f29bc4dff6`) and `c2e1751015` (test fix; tree `606f3fbb3f8a079b7309394ddf8ff277baadf504`); md5 `0a07e58cae3693a033d5e0fa0c918a3d` for `test_spark_mechanism.cpp`, `6d46ad00f87c955406619bfeb3458f5a` for `spark_registry.cpp`, `cf2a85f1cc0f998de47740aed90c8f0f` for `spark_mechanism.hpp`, `6970b75feaf01df01a8dc3f3a61274f7` for `agent.cpp`, `37136dc381f338541931c867f601fdd2` for `main.cpp` and `c9c95d473e9e5fdeb8db143195721176` for `agent.hpp`, identical in the normal and the AddressSanitizer trees. The first run of the default-off case with a sweeper-pass fence that waited for two passes after one nudge FAILED on the rig (with the verification off the sweeper has no deadline to wake for, so one nudge is one pass); `c2e1751015` nudges twice instead. Normal build: `[mechanism]` 202 cases (5919 assertions), `[5719]` 77 (2339) and `[4415prA]` 105 (3544) green (before 201, 76, 105); `[known-gap-5719]` matches no case; the `Registry spark (real mechanism): *` pattern 32 cases (800 assertions) and the `File spark (real mechanism): *` pattern 54 cases (1689) green once; each of the eight Registry cases 20 of 20 green, and 50 of 50 green with one busy-loop process per logical core (16). MSVC AddressSanitizer build of the same bytes (same flags as above): the Registry pattern 3 times (32 cases each), `[5719]` 77, `[mechanism]` 202 and the File pattern (54) green, no AddressSanitizer report in any run. Linux debug: `[mechanism]` 64 cases (3543 assertions), `[5719]` 45 (1278) and `[4415prA]` 105 (3544) green. **Mutations** (each built from the restored source, 3 runs per case, restored md5 equal to the committed one): putting the compiled default back to 5 s in the constructor turned the default-off case red 3 of 3 (the other cases stayed green); removing the `count() > 0` guard at the sweeper's stage step turned it red 3 of 3; changing the `Config` field default to 5 turned the new cross-platform `Config` case red (Linux build); changing `main.cpp`'s `->default_val(0)` to 5 turned the lexical tripwire red. Not observed or asserted: Security-log behaviour; not run: a Windows service restart with the value set, any TSan run, any macOS build. The Registry cases add about 15 s of serial time to agent shard B on Windows (unmeasured in CI).
 - **Follow-ups (filed after #5497 merged: FU-1 is #5504; FU-2 to FU-5 are #5505; FU-6 and FU-7 are #5506; FU-8 and FU-9 are #5507).** (1) FU-1: measure the held-hold
   push rate and the endpoint journal eviction during a held period (a flip
-  precondition, see AC-1). (2) FU-2: hang a full class quota of compensations, then
+  precondition, ruled MET with stated limits, owner ruling 2026-12-13, see AC-1). (2) FU-2: hang a full class quota of compensations, then
   re-push, and confirm releasing one slot restores admission in one pass. (3) FU-3: a
   pre-lock hook seam so the AC-4 window can be tested. **Not wanted as stated now that AC-4 is
   obsolete**: the window only mattered to the deleted waiver and a misread across it changes
@@ -3043,7 +3084,8 @@ flip, with a red-first test each:
   does to a healthy same-type sibling and of the outcome AC-16 states (a flip
   precondition). Covered by `[5459fu10]`, rewritten for #4415 (the sibling is now left alone
   instead of withdrawn); what it asserts is listed under AC-16, and the
-  journal-eviction measurement (FU-1), which no test covers, still gates the flip. FU-11: a
+  journal-eviction measurement (FU-1), which no test covers, was ruled MET with stated
+  limits (owner ruling 2026-12-13, see AC-1). FU-11: a
   test that a subscription armed late (a wedged arm whose late
   success is adopted) stays live across the next identical push and the following
   acknowledgment (a flip precondition). Now covered by `[5459fu11]`, on a fake mechanism: with
