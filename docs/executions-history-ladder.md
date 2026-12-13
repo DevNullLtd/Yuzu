@@ -720,7 +720,9 @@ than letting them go silent.
   content provider emits one `events-dropped` envelope per batch on the
   next wake, then resets the counter. The dashboard sibling caps its
   queue at the ring's size (1000) with the same envelope, and the legacy
-  `/events` at 500; neither has a counter of its own (#7815).
+  `/events` at 500. All three count the discarded frames on
+  `yuzu_server_sse_stream_frames_dropped_total{surface}` (#7815); `/api/v1/events`
+  also keeps its older `yuzu_server_sse_api_queue_overflow_total{route="events"}`.
 - **Restart loss.** The bus is in-process and in-memory. On server
   restart the buffer is empty; clients that reconnect with
   `Last-Event-ID` after a restart will not receive events that occurred
@@ -837,24 +839,22 @@ not checked, because a fresh request with that token is not checked against it e
 **One exception to "any difference closes it".** With RBAC enforcement off, a replica whose cached view
 of that setting is older than its 5 s refresh bound has the gate skip its legacy-open arm, so a caller
 with no grant would read as refused or narrowed although nothing changed. A recheck therefore samples
-the view before and after the gate, and if either sample is stale it treats a narrowed admit or a
-`Forbidden` as unreadable, which rides the outage grace below with the attach-time scope. An unfiltered
-admit is taken as it is, and an invariant violation still closes at once. The cost: neither a real
-narrowed admit nor a real `Forbidden` given in that state is acted on until the view recovers or the
-grace runs out, about 40 s from the last good RBAC refresh.
+the view before and after the gate. If either sample is stale, a `Forbidden` is treated as unreadable, a
+narrowed admit equal to the attach-time scope confirms the stream, and a narrowed admit that differs is
+not acted on and rides the outage grace below. The stream keeps its attach-time scope and never widens.
+An unfiltered admit is taken as it is, and an invariant violation still closes at once. The cost: neither
+a real `Forbidden` nor a real change of scope given in that state is acted on until the view recovers or
+the grace runs out, about 40 s from the last good RBAC refresh.
 
-**Known limits.** A view that goes stale and recovers again inside one gate call is not seen. A
-group-scoped caller that attached while the view was stale has every recheck downgraded for as long as
-the view stays stale, so its stream closes as `auth_unavailable` after 30 to 35 s, reconnects and repeats,
-writing one close row per cycle (sec-10, open, LOW).
+**Known limit.** A view that goes stale and recovers again inside one gate call is not seen.
 
 **Fixed constants, no server flag.**
 
 | Constant | Value | Meaning |
 |---|---|---|
 | Recheck tick | 10 s, plus a per-tick jitter of up to 2 s | How long after one recheck returns the next one is due. The first check is jittered too. |
-| Outage grace | 30 s, plus a per-stream jitter of up to 5 s | How long a stream survives when a recheck cannot be completed (the auth, RBAC, management-group or tag store cannot answer), measured from the last authoritative confirmation. |
-| Maximum lifetime | 30 min | Every stream ends at this age, whether or not anything changed. |
+| Outage grace | 30 s, plus a per-stream jitter of up to 5 s | How long a stream survives when a recheck cannot be completed (the auth, RBAC, management-group or tag store cannot answer), measured from the last authoritative confirmation, which is dated no later than when that recheck was asked. |
+| Maximum lifetime | 30 min, less a per-stream jitter of up to 3 min | Every stream ends between 27 and 30 minutes of age, whether or not anything changed. |
 
 **What closes a stream, and the reason it reports.** The reason is a closed set and is the same on the
 wire, in the audit row and on the counter. The event name of the final frame follows from the reason
@@ -900,7 +900,8 @@ confirmation. Two things move that figure:
   closes the stream at once; otherwise it rides the grace, measured from that last poll, so the cached
   session does not add to the bound. This costs no database read and does not change ordinary
   requests, which the cache may still serve for up to 30 s, or the MCP and workflow rechecks.
-- The grace runs from the last confirmation, not from the first failed read. If a pass or a recheck was
+- The grace runs from the last confirmation, dated from when that recheck was asked (not when it
+  returned), and not from the first failed read. If a pass or a recheck was
   itself held up for longer than the grace, the first unreadable answer closes the stream at once, with
   no further grace.
 
@@ -908,7 +909,8 @@ confirmation. Two things move that figure:
 stream's own worker, so nothing judges the grace while it is parked. A query already sent to a frozen
 database has no client-side deadline that this feature controls, so the recheck, and with it the stream,
 can stay open and silent well past the grace. A live run against a paused Postgres saw streams do so for
-about 150 seconds and then resume. No metric or alert reports a parked recheck. A server shutdown does not interrupt a parked recheck or a parked
+about 150 seconds and then resume. No metric or alert reports a parked recheck (queue drops during one
+are counted only when the stream's next pass runs). A server shutdown does not interrupt a parked recheck or a parked
 close-row write either: if one outlasts the 15 s listener bound, the process force-exits and skips the
 rest of its teardown. A recheck that asks two permissions (the legacy `/events`) does not start the
 second one once the server is stopping; it reads as unknown. A definitive answer already read, such as a
@@ -917,10 +919,10 @@ row.
 
 A recheck of a cookie session does **not** slide its idle window: the session read used for rechecks
 adjudicates expiry exactly as a request does and skips only the activity update. A reconnect is a
-request, and does slide it. With `--session-inactivity-secs` at 30 minutes or less, an open stream alone
-no longer keeps a session alive (the recheck that finds it idle closes the stream as
-`credential_revoked`). With a longer idle timeout, each renewal reconnect slides the window, so an
-unattended page can stay signed in up to the 8 hour session lifetime. Requests a page makes on its own,
+request, and does slide it. With `--session-inactivity-secs` shorter than a stream's lifetime (27 to 30
+minutes), one open stream alone no longer keeps a session alive (the recheck that finds it idle closes the
+stream as `credential_revoked`). With a longer idle timeout, each renewal reconnect slides the window, so
+an unattended page can stay signed in up to the 8 hour session lifetime. Requests a page makes on its own,
 such as a detail refresh after an event, count as activity too.
 
 **Why a lifetime at all.** The server does not end these streams when the execution completes: the
@@ -980,13 +982,14 @@ the response routes.
 - **The dashboard's own clients.** The executions drawer and the Executions page (`yuzu-operate.js`) act
   on the `reason` of a `stream-closed` frame. For `credential_revoked`, and for a reason they cannot
   read, they stop and re-read the run once. For `authority_changed` they read the run detail and reattach
-  if it is still admitted and unfinished: the first time after 1 s, doubling to 60 s while streams keep
-  being closed within a minute of opening. If a reconnect is refused and the stream had been open, they
-  retry on the same 1 to 60 s backoff. On either path a finished run, a `403` or a `404` stops them; a
-  sign-in redirect, a `401`, a server error or no answer retries. A session that has really expired can
-  therefore show "Reconnecting" rather than "session expired" on the Executions page, because it looks
-  the same as an outage. Each read that reaches the server writes an `execution.detail.view` row and
-  counts as session activity. A stream that never opened is not retried.
+  if it is still admitted and unfinished: the first time after about 1 s, doubling up to 5 minutes while
+  streams keep being closed within a minute of opening. If a reconnect is refused and the stream had been
+  open, they retry from 1 s doubling to 60 s. Each wait is shortened by up to a quarter. On either path a
+  finished run, a `403` or a `404` stops them; a sign-in redirect, a `401`, a server error or no answer
+  retries. After 30 tries with no successful open a watch ends: the Executions page shows "Live updates
+  unavailable." and the drawer stops silently. A session that has really expired looks the same as an
+  outage, so the Executions page shows "Reconnecting" until then. Each read that reaches the server writes
+  an `execution.detail.view` row and counts as session activity. A stream that never opened is not retried.
 - The legacy `/events` markup carries `sse-close="stream-closed"` (the dashboard console, the groups page
   and the Settings pending-agents section), so it stops on that frame, whatever its reason, and otherwise
   reconnects, with the htmx extension's own backoff if refused. On the dashboard console's element
@@ -997,9 +1000,11 @@ the response routes.
   while the session stayed valid (each refused attach writes a denial row); after a session revoke the
   page left for the sign-in page.
 - **Dropped frames on those pages.** On `events-dropped` the dashboard console shows "Live updates were
-  missed" and, about a second after the last such frame, re-reads the current results page and the agent
-  list. Command status and timing are not re-read, so the notice stays until the next Send or Clear. The
-  groups page and the Settings section re-read the pending-agent queue.
+  missed" and re-reads the agent list about a second later. It re-reads the current results page once
+  output has been quiet for 2 s, or after 15 s if output never pauses and then again when it does; that
+  forced read may duplicate or miss rows. Rows are re-read only while the tab's own Send is within the
+  last 5 minutes, and not after Clear. Command status and timing are not re-read, so the notice stays
+  until the next Send or Clear. The groups page and the Settings section re-read the pending-agent queue.
 - The client behaviour above was checked with node tests and, against a stub server, in headless Chrome
   (per the commits that made it), not against a real server.
 

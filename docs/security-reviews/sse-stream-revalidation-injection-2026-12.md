@@ -11,8 +11,8 @@ design decision inside it and the controls that pin it.
 - Written from the delivery plan and the rulings recorded against it (decision "Q9: option 1"), before
   the governance run on the change. It is an author record, not an independent review. The
   `security-guardian` sign-off the ruling requires is a governance deliverable, not a fact stated here.
-- The function and type names below were checked against the code on the branch (`AuthRoutes::stream_authority`,
-  `AuthRoutes::fleet_read_for_stream_recheck`, `AuditProbeScope::stream_recheck` and `injected_session`,
+- The function and type names below were checked against the code on the branch (`AuthRoutes::stream_authorities`,
+  `AuthRoutes::read_stream_scope`, `AuthRoutes::fleet_read_for_stream_recheck`, `AuditProbeScope::stream_recheck` and `injected_session`,
   `AuthRoutes::audit_log`); recheck them at governance time, because a rename changes the names and not
   the argument.
 
@@ -36,12 +36,13 @@ to `auth_routes.cpp`:
 2. a **stream-recheck marker**, which makes `audit_log` withhold every row (denied or failure, for every
    caller class) while it is set.
 
-A new entry point, `AuthRoutes::stream_authority`, validates the credential first (always through the
-authoritative read; a cookie session through the non-touching session mode), builds the session it
-resolved, hands it to a private helper, `AuthRoutes::fleet_read_for_stream_recheck`, which opens the
-scope with that session and the marker set and calls the unchanged `require_fleet_read`, and returns
-the credential verdict together with the visible set or the gate failure. The scope restores the outer
-one on exit.
+A new entry point, `AuthRoutes::stream_authorities`, validates the credential once per recheck (always
+through the authoritative read; a cookie session through the non-touching session mode) and builds the
+session it resolved. For each permission pair it then calls a private helper,
+`AuthRoutes::read_stream_scope`, which calls `AuthRoutes::fleet_read_for_stream_recheck`; that opens the
+scope with that session and the marker set and calls the unchanged `require_fleet_read`. Each answer
+carries the credential verdict together with the visible set or the gate failure. The scope restores the
+outer one on exit. `AuthRoutes::stream_authority` is the single-pair wrapper over the same entry point.
 
 ## Why the gate is not edited instead
 
@@ -81,7 +82,7 @@ open writes no row: nothing was denied.
 ## Who may set the marker
 
 The marker and the injected session are set in exactly one function, `fleet_read_for_stream_recheck`
-(whose only caller is `stream_authority`), and the scope
+(whose only caller is `read_stream_scope`), and the scope
 type stays file-local to `auth_routes.cpp`, so no request handler, route file or test seam can construct
 it. A request never reaches the mechanism: the session it carries is built by the function from a
 credential it has just validated, never read from the request, a header or a cookie value. The marker is
@@ -122,16 +123,14 @@ their headers.
 - MFA proof age is not an input to `require_fleet_read`, so a stream does not close when a proof ages out.
   This is the same answer a fresh request gets.
 - One case where a recheck does not take the gate's answer as a fresh request would (the sec-8
-  exception to the RBAC enforcement-label rule). `stream_authority` samples the label before and after
-  the gate; if either sample is stale, a scoped admit or a `Forbidden` becomes `Degraded`. It adds no
-  admit at attach. Neither a narrowed admit nor a `Forbidden` the gate gave is acted on, and it
-  can continue an open stream, with its attach-time scope, for up to the outage grace: about 40 s from the last good RBAC
-  refresh (the 5 s stale bound, the 30 s grace and up to 5 s of jitter). A view that goes stale and
-  recovers inside one gate call is still missed. The owner was told of this exception on 2026-12-13 and
-  had raised no objection when this was written; no approval is recorded.
-- Open, LOW (sec-10): a group-scoped caller that attached while the view was stale is downgraded on
-  every recheck for as long as the view stays stale. Its stream closes as `auth_unavailable` after 30 to
-  35 s, renews and repeats, with one audit row per cycle.
+  exception to the RBAC enforcement-label rule). `read_stream_scope` samples the label before and after
+  the gate. If either sample is stale, a `Forbidden` becomes `Degraded` and a narrowed admit is marked:
+  equal to the attach-time scope it confirms the stream, different it is not acted on. It adds no admit
+  at attach and never widens an open stream. It can continue a stream, with its attach-time scope, for up
+  to the outage grace: about 40 s from the last good RBAC refresh (the 5 s stale bound, the 30 s grace
+  and up to 5 s of jitter). A view that goes stale and recovers inside one gate call is still missed. The
+  owner was told of this exception on 2026-12-13 and had raised no objection when this was written; no
+  approval is recorded.
 - Role changes reach a stream today only where they change the gate's answer; a change to the role the
   session derives from the account is picked up when the session lifecycle fixes (#7879) land, through the
   same session read.
