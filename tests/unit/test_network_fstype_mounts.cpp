@@ -54,6 +54,33 @@ TEST_CASE("mount_entries: real-shape table parses exactly, in order", "[network_
     CHECK(t.entries[6].source == "/dev/nvme0n1p3");
 }
 
+TEST_CASE("mount_entries: the super-options start with ro or rw, alone or before a comma", "[network_fstype]") {
+    const auto t = mount_entries("1 0 8:1 / /a rw - ext4 /dev/a rw\n"
+                                 "2 0 8:2 / /b rw - ext4 /dev/b ro\n"
+                                 "3 0 8:3 / /c rw - ext4 /dev/c ro,sync,errors=remount-ro\n"
+                                 "4 0 8:4 / /d rw - tmpfs tmpfs rw,size=1k\n");
+    CHECK(t.malformed == 0);
+    CHECK(t.entries.size() == 4);
+}
+
+TEST_CASE("mount_entries: an unterminated last line is a table cut short, counted once and adding no entry",
+          "[network_fstype]") {
+    const std::string whole = "1 0 8:1 / /a rw - ext4 /dev/a rw\n2 0 8:2 / /b rw - xfs /dev/b rw\n";
+    // the same two lines with the last newline lost
+    const auto cut = mount_entries(whole.substr(0, whole.size() - 1));
+    CHECK(cut.malformed == 1);
+    REQUIRE(cut.entries.size() == 1);
+    CHECK(cut.entries[0].mount_point == "/a");
+    // a lone unterminated line, and an unterminated line with no separator at all
+    const auto lone = mount_entries("1 0 8:1 / /a rw - ext4 /dev/a rw");
+    CHECK(lone.malformed == 1);
+    CHECK(lone.entries.empty());
+    CHECK(mount_entries("not a mount").malformed == 1);
+    // a table that ends in a newline, and a blank line at its end, are whole
+    CHECK(mount_entries(whole + "\n").malformed == 0);
+    CHECK(mount_entries(whole).malformed == 0);
+}
+
 TEST_CASE("mount_entries: root is octal-decoded like the mount point and source",
           "[network_fstype]") {
     // The root is the path inside the filesystem that a bind mount exposes; an escaped one must
@@ -90,6 +117,11 @@ TEST_CASE("mount_entries: each malformed shape counts once and adds no entry", "
              "22 1 8:2 / / rw - ext4 ",                            // cut before the source
              "22 1 8:2 / / rw - ext4 /dev/sd",                     // cut inside the source
              "22 1 8:2 / / rw - ext4 /dev/sda2 ",                  // cut before the super-options
+             "22 1 8:2 / / rw - ext4 /dev/sda2 relatime",          // super-options without the read-only flag
+             "22 1 8:2 / / rw - ext4 /dev/sda2 noatime,rw",        // the flag is not first
+             "22 1 8:2 / / rw - ext4 /dev/sda2 rwx",               // a word that only starts like the flag
+             "22 1 8:2 / / rw - ext4 /dev/sda2 r",                 // a cut flag
+             "22 1 8:2 / / rw - ext4 /dev/sda2 RW",                // the case is the kernel's
          }) {
         INFO("line: " << line);
         const auto t = mount_entries(std::string(line) + "\n");

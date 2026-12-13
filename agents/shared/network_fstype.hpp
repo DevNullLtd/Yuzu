@@ -349,13 +349,21 @@ namespace detail {
     const auto r = std::from_chars(s.data(), end, out);
     return r.ec == std::errc{} && r.ptr == end;
 }
+
+/// The kernel writes the read-only flag first in the super-options, `ro` or `rw`, alone or before a comma.
+[[nodiscard]] inline bool starts_with_ro_or_rw(std::string_view options) noexcept {
+    return options.size() >= 2 && (options.starts_with("ro") || options.starts_with("rw")) &&
+           (options.size() == 2 || options[2] == ',');
+}
 } // namespace detail
 
 /// Parses /proc/self/mountinfo text into entries, in table order. A blank line is ignored; a line
 /// with no ` - `, fewer than six non-empty head fields (a doubled space leaves an empty one), a
-/// `maj:min` that is not digits:digits, no fstype, or a tail that ends before the super-options is
+/// `maj:min` that is not digits:digits, no fstype, a tail that ends before the super-options, super-options
+/// that do not start with `ro` or `rw` (the kernel writes one of them first), or no newline at its end
+/// (the kernel ends every line with one, so an unterminated last line is a table cut short) is
 /// counted in `malformed` and yields no entry. The source may be empty (the kernel writes it as it
-/// was given to mount: ` - tmpfs  rw`); the super-options always start with ro or rw.
+/// was given to mount: ` - tmpfs  rw`).
 [[nodiscard]] inline MountTable mount_entries(std::string_view mountinfo) {
     MountTable table;
     std::size_t pos = 0;
@@ -366,7 +374,7 @@ namespace detail {
         pos = nl == std::string_view::npos ? mountinfo.size() : nl + 1;
         if (line.empty()) continue;
         const auto sep = line.find(" - ");
-        if (sep == std::string_view::npos) {
+        if (sep == std::string_view::npos || nl == std::string_view::npos) {
             ++table.malformed;
             continue;
         }
@@ -394,6 +402,7 @@ namespace detail {
             fs_end == std::string_view::npos ? fs_end : after.find(' ', fs_end + 1);
         const bool tail_complete = src_end != std::string_view::npos && src_end + 1 < after.size();
         if (!head_complete || !tail_complete || fstype.empty() || colon == std::string_view::npos ||
+            !detail::starts_with_ro_or_rw(after.substr(src_end + 1)) ||
             !detail::parse_dev_number(f[2].substr(0, colon), e.dev_major) ||
             !detail::parse_dev_number(f[2].substr(colon + 1), e.dev_minor)) {
             ++table.malformed;

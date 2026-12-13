@@ -1011,10 +1011,11 @@ TEST_CASE("fs_walk_posix mounts: read_mount_entries_stream equals mount_entries 
             CHECK(equal_entry(got->entries[i], whole.entries[i]));
         CHECK(got->malformed == 0);
     }
-    // no trailing newline on the last line
+    // no trailing newline on the last line: the table was cut short, so that line is malformed and not an entry
     const auto cut = read_mount_entries_stream(serve(text.substr(0, text.size() - 1), 5), {});
     REQUIRE(cut.has_value());
-    CHECK(cut->entries.size() == whole.entries.size());
+    CHECK(cut->entries.size() == whole.entries.size() - 1);
+    CHECK(cut->malformed == 1);
 }
 
 TEST_CASE("fs_walk_posix mounts: read_mount_entries_stream keeps what the filter keeps, a later entry covers an earlier, malformed lines add up",
