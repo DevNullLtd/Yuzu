@@ -1929,4 +1929,68 @@ TEST_CASE("fs_walk_win leg: the drive rule is asked once, and a refusal is kept 
     CHECK(asked == 1);
 }
 
+TEST_CASE("fs_walk_win leg: a directory renamed away and replaced after the first page goes on being listed from the "
+          "held handle",
+          "[fs_walk][fs_win][leg]") {
+    WinTree t;
+    REQUIRE(fs::create_directory(t.root / "d"));
+    std::vector<std::string> original;
+    for (int i = 0; i < 12; ++i) {
+        char name[16];
+        std::snprintf(name, sizeof name, "o%06d", i);
+        write_file(t.root / "d" / name, "");
+        original.emplace_back(name);
+    }
+    const std::string dir = walk_of(t.root / "d");
+    WinDirLegOptions options;
+    options.page_set_bytes = 2 * (sizeof(DirEntry) + 8); // a page set of about one page: every refill is a pass
+    const auto leg = leg_over(t.root, std::move(options));
+
+    std::vector<std::string> joined;
+    ListFloor floor;
+    const ListResult first = leg->list_page(dir, floor, 4, {});
+    REQUIRE_FALSE(first.error);
+    REQUIRE(first.truncated);
+    const std::uint64_t dev = first.dev, id = first.file_id, birth = first.birth;
+    for (const DirEntry& e : first.entries)
+        joined.push_back(e.name);
+    floor = {first.entries.back().name, false};
+
+    // The planter's step: the directory is renamed away and another one takes its name. The leg holds a handle
+    // opened with FILE_SHARE_DELETE, so the rename is expected to succeed under it; what the host shows is asserted.
+    std::error_code ec;
+    fs::rename(t.root / "d", t.root / "d_old", ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(fs::create_directory(t.root / "d"));
+    for (int i = 0; i < 12; ++i) {
+        char name[16];
+        std::snprintf(name, sizeof name, "z%06d", i);
+        write_file(t.root / "d" / name, "");
+    }
+
+    for (std::size_t pages = 0;; ++pages) {
+        REQUIRE(pages < 20);
+        const ListResult page = leg->list_page(dir, floor, 4, {});
+        REQUIRE_FALSE(page.error);
+        CHECK(page.dev == dev); // the held handle's identity, on every page: no restart
+        CHECK(page.file_id == id);
+        CHECK(page.birth == birth);
+        for (const DirEntry& e : page.entries)
+            joined.push_back(e.name);
+        if (!page.truncated)
+            break;
+        REQUIRE_FALSE(page.entries.empty());
+        floor = {page.entries.back().name, false};
+    }
+    CHECK(joined == original); // every original entry once, none of the newcomer's
+
+    // The next leg meets the newcomer: another directory, another identity.
+    const auto next = leg_over(t.root);
+    const ListResult met = next->list_page(dir, {}, 4, {});
+    REQUIRE_FALSE(met.error);
+    CHECK(met.entries.front().name == "z000000");
+    if (volume_says(t.root / "d").stable)
+        CHECK(met.file_id != id);
+}
+
 #endif // _WIN32
