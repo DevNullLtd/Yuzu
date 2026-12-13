@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mutation suite for server/core/src/outbound_send_classify.hpp (PR 0.2 send classifier).
+"""Mutation suite for server/core/src/outbound_send_classify.hpp (outbound transport send classifier).
 
 Modelled on outbound_close_guard_mutants.py. Each mutant is a text patch applied to a COPY of the
 classify header in a fresh temporary directory, with copies of outbound_send_outcome.hpp (unpatched)

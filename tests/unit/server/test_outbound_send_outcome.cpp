@@ -1,6 +1,6 @@
 /**
- * test_outbound_send_outcome.cpp: the PR 0.2 outcome taxonomy (outbound_send_outcome.hpp) and the
- * classification rule (outbound_send_classify.hpp).
+ * test_outbound_send_outcome.cpp: the outbound send outcome taxonomy (outbound_send_outcome.hpp)
+ * and the classification rule (outbound_send_classify.hpp).
  *
  * One named case per row of the spec review R-a2 §2 walk table (spike rows T1-T10, Stage 3 rows
  * EF-*), each asserting the reason AND the outcome label; then an exhaustive walk over every

@@ -1,9 +1,9 @@
 #pragma once
 
 /// @file outbound_send_outcome.hpp
-/// What one outbound send (the PR 0.2 transport, which arrives in PR 0.2b) tells its caller about
-/// the request's effect at the destination: the four-valued `SendOutcome` and the closed set of
-/// `OutcomeReason`s, each of which implies exactly one outcome (`outcome_of`).
+/// What one outbound send (made by the outbound transport, which arrives in the next PR) tells its
+/// caller about the request's effect at the destination: the four-valued `SendOutcome` and the
+/// closed set of `OutcomeReason`s, each of which implies exactly one outcome (`outcome_of`).
 ///
 ///  - `NotSent`: no byte of the request can have reached the peer. Only reasons set before any
 ///    client exists, plus `PreWriteError` (an allow-listed connect-class error while the header
@@ -17,9 +17,9 @@
 /// The reason goes to logs; only the outcome is a metric label (`kSendOutcomeLabels`, the seed of
 /// `yuzu_server_outbound_send_outcomes_total{outcome}`).
 ///
-/// No httplib here: the transport's header (PR 0.2b) will include this one for its result types.
+/// No httplib here: the transport's header (next PR) will include this one for its result types.
 /// The facts and `classify` that pick a reason after an httplib send are in
-/// `outbound_send_classify.hpp`, which only the transport's .cpp (PR 0.2b) and the unit test are to
+/// `outbound_send_classify.hpp`, which only the transport's .cpp (next PR) and the unit test are to
 /// include.
 ///
 /// Pure: no I/O.
@@ -163,7 +163,7 @@ inline constexpr std::size_t kOutcomeReasonCount = static_cast<std::size_t>(Outc
     return "unknown";
 }
 
-/// Reasons the transport (PR 0.2b) will set itself, never `classify` (spec d2.1 A-NN11): the
+/// Reasons the transport (next PR) will set itself, never `classify` (spec d2.1 A-NN11): the
 /// pre-client reasons, `ExceptionDuringSend` (no facts exist after a throw) and
 /// `DeadlineDuringConnect` (a relabel of the last attempt's `PreWriteError` when the loop ends,
 /// A-NN1). `classify` returns every other reason, `PreWriteError` included; the unit test's

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Mutation suite for server/core/src/outbound_close_guard.hpp (PR 0.2 close guard, spike rule S13).
+"""Mutation suite for server/core/src/outbound_close_guard.hpp (the outbound transport close guard, spike rule
+S13).
 
 Adapted from the pre-merge spike's S13 mutation suite. Each mutant is a text patch applied to a
 COPY of the header in a fresh temporary directory, with a copy of
@@ -117,40 +118,40 @@ MUTANTS = [
     ("rv-drain-fresh", "spike review 3", "run", [
         ("        const auto dl = deadline_; // J.2-A1: the one deadline mark_clean armed",
          "        const auto dl = t0 + decision_.budget;")]),
-    # ---- PR 0.2: behaviour 1 (starts not-CLEAN)
-    ("starts-clean", "PR 0.2 B1", "run", [
+    # ---- transport PR: behaviour 1 (starts not-CLEAN)
+    ("starts-clean", "transport B1", "run", [
         ("    CleanReason reason = CleanReason::NotMarked;",
          "    CleanReason reason = CleanReason::CleanImmediate;")]),
-    # ---- PR 0.2: behaviour 2 (latch)
-    ("no-latch", "PR 0.2 B2 (review 3 S2)", "run", [
+    # ---- transport PR: behaviour 2 (latch)
+    ("no-latch", "transport B2 (review 3 S2)", "run", [
         ("        if (marked_ || released_)\n            return decision_;\n        marked_ = true;",
          "        marked_ = true;")]),
-    ("latch-rearm", "PR 0.2 B2 (review 3 S2)", "run", [
+    ("latch-rearm", "transport B2 (review 3 S2)", "run", [
         ("        if (marked_ || released_)\n            return decision_;\n",
          "        if (marked_ || released_) {\n"
          "            const auto now = std::chrono::steady_clock::now();\n"
          "            deadline_ = now + bounded_drain(p.d_drain, now, p.hard_end);\n"
          "            return decision_;\n        }\n")]),
-    # ---- PR 0.2: behaviour 3 (bounds, RST_AFTER_CLEAN)
-    ("no-floor", "PR 0.2 B3", "run", [
+    # ---- transport PR: behaviour 3 (bounds, RST_AFTER_CLEAN)
+    ("no-floor", "transport B3", "run", [
         ("    return std::clamp(requested, kDrainFloor, kDrainCeiling);",
          "    return std::min(requested, kDrainCeiling);")]),
-    ("no-ceiling", "PR 0.2 B3", "run", [
+    ("no-ceiling", "transport B3", "run", [
         ("    return std::clamp(requested, kDrainFloor, kDrainCeiling);",
          "    return std::max(requested, kDrainFloor);")]),
-    ("no-hard-end", "PR 0.2 R-a 4", "run", [
+    ("no-hard-end", "transport R-a 4", "run", [
         ("    return std::max(std::chrono::milliseconds{0}, std::min(clamp_drain(requested), left));",
          "    (void)left;\n    return clamp_drain(requested);")]),
-    ("negative-budget", "PR 0.2 R-a 4", "run", [
+    ("negative-budget", "transport R-a 4", "run", [
         ("    return std::max(std::chrono::milliseconds{0}, std::min(clamp_drain(requested), left));",
          "    return std::min(clamp_drain(requested), left);")]),
-    ("rst-not-annotated", "PR 0.2 B3 (review 3 N1)", "run", [
+    ("rst-not-annotated", "transport B3 (review 3 N1)", "run", [
         ("                if (n < 0 && (errno == ECONNRESET || errno == EPIPE))\n                    rst = true;\n",
          ""),
         ("                end = (rst || close_guard_detail::pending_reset(fd_)) ? DrainEnd::RstObserved\n"
          "                                                                      : DrainEnd::PeerClosed;",
          "                end = DrainEnd::PeerClosed;")]),
-    ("rst-redecides", "PR 0.2 B3 (review 3 N1)", "run", [
+    ("rst-redecides", "transport B3 (review 3 N1)", "run", [
         ("        if (end == DrainEnd::RstObserved)\n"
          "            record_.annotation = ReleaseAnnotation::RstAfterClean; // the decision stays CLEAN",
          "        if (end == DrainEnd::RstObserved) {\n"
@@ -158,30 +159,30 @@ MUTANTS = [
          "            decision_.reason = CleanReason::AbortUnsettled;\n"
          "            record_.decision = decision_;\n"
          "            record_.abortive = true;\n        }")]),
-    # ---- PR 0.2: behaviour 4 (J.5 order)
-    ("lib-close-after-dup", "PR 0.2 B4 (J.5)", "run", [
+    # ---- transport PR: behaviour 4 (J.5 order)
+    ("lib-close-after-dup", "transport B4 (J.5)", "run", [
         ("        record_.library_close_called = true;\n        close_library();\n        release_impl();",
          "        record_.library_close_called = true;\n        release_impl();\n        close_library();")]),
-    ("lib-close-skipped", "PR 0.2 B4 (J.5)", "run", [
+    ("lib-close-skipped", "transport B4 (J.5)", "run", [
         ("        record_.library_close_called = true;\n        close_library();\n        release_impl();",
          "        record_.library_close_called = true;\n        (void)close_library;\n        release_impl();")]),
-    # ---- PR 0.2: behaviour 5 (no access to the outcome)
-    ("outcome-access", "PR 0.2 B5", "run", [
+    # ---- transport PR: behaviour 5 (no access to the outcome)
+    ("outcome-access", "transport B5", "run", [
         ("\nclass CloseGuard {\n",
          "\nstruct SendFacts;\ninline void observe_outcome(const SendFacts*) noexcept {}\n\nclass CloseGuard {\n")]),
-    ("mark-clean-overload", "PR 0.2 B5", "compile", [
+    ("mark-clean-overload", "transport B5", "compile", [
         ("    /// J.2 / J.2-A1, success path only.",
          "    CleanDecision mark_clean(const DrainParams& p, int& status) noexcept {\n"
          "        status = 0;\n        return mark_clean(p);\n    }\n"
          "    /// J.2 / J.2-A1, success path only.")]),
     # ---- R-a additions: reserved descriptor, fail-closed adopt
-    ("no-reservation", "PR 0.2 R-a 1", "run", [
+    ("no-reservation", "transport R-a 1", "run", [
         ('        : record_(record), fd_(::open("/dev/null", O_RDONLY | O_CLOEXEC)) {',
          "        : record_(record), fd_(-1) {")]),
-    ("adopt-fail-open", "PR 0.2 R-a 1", "run", [
+    ("adopt-fail-open", "transport R-a 1", "run", [
         ("            record_.adopt_failed = true;\n            refuse(library_socket);\n",
          "            record_.adopt_failed = true;\n")]),
-    ("adopt-fail-judged", "PR 0.2 R-a 1", "run", [
+    ("adopt-fail-judged", "transport R-a 1", "run", [
         ("        if (adopt_failed_) {\n            d.reason = CleanReason::AbortAdoptFailed;\n"
          "            return latch(d);\n        }\n", "")]),
     # ---- review R-c-0.2a: sticky adopt failure (S2), refusal and CLOEXEC (S3, S8), counts (N4)

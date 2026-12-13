@@ -1,10 +1,11 @@
 /**
  * test_outbound_close_guard.cpp: the outbound transport's close guard
- * (server/core/src/outbound_close_guard.hpp, PR 0.2, spike rule S13).
+ * (server/core/src/outbound_close_guard.hpp, spike rule S13).
  *
  * Ported from the pre-merge spike's S13 guard test (rules J.8, J.2-A1,
- * review 3), plus the PR 0.2 requirements: the mark_clean latch, the bounded wait, the J.5 release
- * order, RST_AFTER_CLEAN, the reserved descriptor and the structural "no access to the outcome".
+ * review 3), plus the outbound transport PR's requirements: the mark_clean latch, the bounded wait,
+ * the J.5 release order, RST_AFTER_CLEAN, the reserved descriptor and the structural "no access to
+ * the outcome".
  *
  * Real loopback TCP sockets on ephemeral ports (no fixed port), plain HTTP only: the guard does not
  * depend on TLS. "The library" is played by the test, which closes its own fd the way httplib does,
@@ -1373,7 +1374,7 @@ struct HttpOutcome {
 };
 
 /// One request through httplib with the guard adopted in set_socket_options and released with
-/// `release([&] { client.reset(); })`, the shape the transport (PR 0.2b) is to use. The fake server
+/// `release([&] { client.reset(); })`, the shape the transport (next PR) is to use. The fake server
 /// answers 204 (POST) or 200 with Content-Length 5 (HEAD); `early` answers before reading the body
 /// and keeps the connection open.
 HttpOutcome http_case(const char* method, std::size_t body, bool early) {
@@ -1437,7 +1438,7 @@ HttpOutcome http_case(const char* method, std::size_t body, bool early) {
         req.method = method;
         req.path = "/close-guard";
         req.body.assign(body, 'x');
-        req.set_header("Expect", ""); // S8 (E2): Expect off, as PR 0.2 sends
+        req.set_header("Expect", ""); // S8 (E2): Expect off, as the outbound transport sends
         std::size_t up_max = 0;
         req.upload_progress = [&](std::size_t w, std::size_t) {
             up_max = w;

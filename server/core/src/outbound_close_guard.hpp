@@ -1,8 +1,8 @@
 #pragma once
 
 /// @file outbound_close_guard.hpp
-/// The close guard of PR 0.2's outbound transport (spike rule S13; spike-plan §0 J.S and §7), added
-/// before the transport itself (PR 0.2b). Port of the pre-merge spike's S13 close guard.
+/// The close guard of the outbound transport (spike rule S13; spike-plan §0 J.S and §7), added
+/// before the transport itself. Port of the pre-merge spike's S13 close guard.
 /// Linux only (the server is, ADR-0035).
 ///
 /// WHAT IT DECIDES. Only how the connection's socket is released: a normal close (FIN) or an
@@ -27,7 +27,7 @@
 ///    the state moved; unsettled is never CLEAN. Never connected (not a TCP socket, SYN_SENT,
 ///    CLOSE) reads 0. TLS records count as payload.
 ///  - J.5 ORDER. SO_LINGER belongs to the socket and acts at its LAST close, so the library's fd
-///    must be closed before the guard's dup is. The order the transport (PR 0.2b) is to follow:
+///    must be closed before the guard's dup is. The order the transport is to follow:
 ///    join the watchdog (it must never cut during the wait), record the outcome, `mark_clean`
 ///    (success only), then `release(close_library)`, where `close_library` destroys the client.
 ///    `release` runs it first and only then releases the dup, so the order cannot be inverted at

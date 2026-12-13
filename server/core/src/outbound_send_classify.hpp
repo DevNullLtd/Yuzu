@@ -2,10 +2,10 @@
 
 /// @file outbound_send_classify.hpp
 /// The facts one httplib send leaves behind (`SendFacts`) and the ONE rule that turns them into an
-/// `OutcomeReason` (`classify`), for the PR 0.2 outbound transport. This PR adds no transport and
+/// `OutcomeReason` (`classify`), for the outbound transport. This PR adds no transport and
 /// no include check: its only includer is its unit test. The transport (outbound_transport.cpp,
-/// PR 0.2b) will be the only production includer, and PR 0.2b will add the lexical check that
-/// enforces it; everything else will use the httplib-free `outbound_send_outcome.hpp`.
+/// in the next PR) will be the only production includer, and that PR will add the lexical check
+/// that enforces it; everything else will use the httplib-free `outbound_send_outcome.hpp`.
 ///
 /// SOURCES. spike-plan §0 C5 (header-writer rule), C6 (Q1: failure after a
 /// 2xx status line with the body written is `effect_assumed`), K.1-K.4 (an early 2xx final is
@@ -56,7 +56,7 @@ static_assert(pre_write_allow_listed(httplib::Error::InvalidHeaders) &&
                   pre_write_allow_listed(httplib::Error::BindIPAddress),
               "a local failure is a pre-write error that ends the loop");
 
-/// Everything `classify` reads. Defaults describe "nothing happened"; the transport (PR 0.2b) will
+/// Everything `classify` reads. Defaults describe "nothing happened"; the transport (next PR) will
 /// set each field from its hooks after the watchdog is joined.
 struct SendFacts {
     bool send_ok = false;                           ///< `send()` returned true
