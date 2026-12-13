@@ -12,6 +12,7 @@
 #include <sqlite3.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <charconv>
 #include <format>
 #include <memory>
@@ -438,8 +439,20 @@ ImprintDb::open(const std::filesystem::path& path, const OpenSeams& seams) {
     sqlite3* raw_db = guard.get();
     if (auto r = exec(raw_db, "PRAGMA foreign_keys=ON"); !r)
         return std::unexpected(std::format("failed to enable foreign keys: {}", r.error()));
+    // Incremental auto_vacuum, BEFORE journal_mode=WAL: SQLite fixes the mode when the first table
+    // is created, and the WAL switch writes page 1 of an empty file. Trim (incremental_vacuum) needs
+    // it, and the byte budget is meaningless without a trim, so a failure refuses the open.
+    if (auto r = exec(raw_db, "PRAGMA auto_vacuum=INCREMENTAL"); !r)
+        return std::unexpected(std::format("failed to set incremental auto_vacuum: {}", r.error()));
     if (auto r = exec(raw_db, "PRAGMA journal_mode=WAL"); !r)
         return std::unexpected(std::format("failed to enable WAL mode: {}", r.error()));
+    // Cap the log file left behind after a checkpoint resets it (the budget keeps this much out of
+    // the page ceiling), and keep every temporary structure in memory: the maintenance statements
+    // are written to need none (tests pin it), so temporary disk space is zero by construction.
+    if (auto r = exec(raw_db, std::format("PRAGMA journal_size_limit={}", kWalAllowanceBytes).c_str()); !r)
+        return std::unexpected(std::format("failed to set the log size limit: {}", r.error()));
+    if (auto r = exec(raw_db, "PRAGMA temp_store=MEMORY"); !r)
+        return std::unexpected(std::format("failed to keep temporary storage in memory: {}", r.error()));
     sqlite3_db_config(raw_db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0, nullptr);
 
     {
@@ -455,6 +468,7 @@ ImprintDb::open(const std::filesystem::path& path, const OpenSeams& seams) {
     }
 
     std::unique_ptr<ImprintDb> db{new ImprintDb(std::move(guard), path)};
+    db->wal_bytes_ = seams.wal_bytes;
     {
         // A file that carries another schema version is refused, not migrated.
         auto stmt = prepare(raw_db, "SELECT value FROM config WHERE key = 'schema_version'");
@@ -830,6 +844,81 @@ std::expected<void, std::string> ImprintDb::remove_path(int64_t path_row) {
         return std::unexpected(std::format("remove path: {}", sqlite3_errmsg(db_.get())));
     }
     return txn->commit();
+}
+
+namespace {
+
+std::expected<int64_t, std::string> pragma_int(sqlite3* db, const std::string& sql) {
+    auto stmt = prepare(db, sql.c_str());
+    if (!stmt)
+        return std::unexpected(std::move(stmt.error()));
+    if (sqlite3_step(stmt->get()) != SQLITE_ROW)
+        return std::unexpected(std::format("{}: {}", sql, sqlite3_errmsg(db)));
+    return sqlite3_column_int64(stmt->get(), 0);
+}
+
+/// Size of `<main>-wal`: 0 when that file does not exist (a checkpointed database has none),
+/// nullopt when it cannot be read. A failed measurement must not read as "no log".
+std::optional<int64_t> wal_file_bytes(const std::filesystem::path& main_file) {
+    namespace fs = std::filesystem;
+    fs::path wal = main_file;
+    wal += "-wal";
+    std::error_code ec;
+    const auto st = fs::status(wal, ec);
+    if (st.type() == fs::file_type::not_found)
+        return 0;
+    if (ec || !fs::is_regular_file(st))
+        return std::nullopt;
+    const auto size = fs::file_size(wal, ec);
+    if (ec)
+        return std::nullopt;
+    return static_cast<int64_t>(size);
+}
+
+} // namespace
+
+StorageBytes ImprintDb::storage_bytes() {
+    std::lock_guard lock(mu_);
+    return storage_bytes_locked();
+}
+
+StorageBytes ImprintDb::storage_bytes_locked() {
+    StorageBytes b;
+    const auto pages = pragma_int(db_.get(), "PRAGMA page_count");
+    const auto free_pages = pragma_int(db_.get(), "PRAGMA freelist_count");
+    const auto page_size = pragma_int(db_.get(), "PRAGMA page_size");
+    const auto wal = wal_bytes_ ? wal_bytes_(path_) : wal_file_bytes(path_);
+    if (!pages || !free_pages || !page_size || !wal)
+        return b; // ok stays false: the figures are incomplete, never "an empty store"
+    b.page_count = *pages;
+    b.freelist_count = *free_pages;
+    b.page_size = *page_size;
+    b.wal_bytes = *wal;
+    b.ok = true;
+    return b;
+}
+
+std::expected<int64_t, std::string> ImprintDb::apply_budget(int64_t budget_bytes) {
+    std::lock_guard lock(mu_);
+    const auto page_size = pragma_int(db_.get(), "PRAGMA page_size");
+    const auto pages = pragma_int(db_.get(), "PRAGMA page_count");
+    if (!page_size || !pages)
+        return std::unexpected(std::format("apply budget: {}", (!page_size ? page_size : pages).error()));
+    // The limit never goes below the current page count: SQLite clamps a lower one, and reads 0 as
+    // "report only". A lowered budget takes full effect once trim has brought the file under it
+    // (trim applies this again).
+    return pragma_int(db_.get(),
+                      std::format("PRAGMA max_page_count={}",
+                                  std::max(hard_ceiling_pages(budget_bytes, *page_size), *pages)));
+}
+
+std::expected<int64_t, std::string> ImprintDb::pragma_value(std::string_view name) {
+    for (const char c : name) {
+        if (!(c >= 'a' && c <= 'z') && c != '_')
+            return std::unexpected("not a pragma name");
+    }
+    std::lock_guard lock(mu_);
+    return pragma_int(db_.get(), std::format("PRAGMA {}", name));
 }
 
 } // namespace yuzu::imprint

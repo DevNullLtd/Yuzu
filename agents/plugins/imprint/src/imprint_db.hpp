@@ -77,6 +77,8 @@ struct OpenSeams {
     yuzu::shared::sqlite_quarantine::FsOps quarantine_ops;
     /// Busy timeout of the connection. 0 means kBusyTimeoutMs.
     int busy_timeout_ms{0};
+    /// Size of the log file beside the store, nullopt when it cannot be read. Empty = stat it.
+    std::function<std::optional<int64_t>(const std::filesystem::path&)> wal_bytes;
 };
 
 /// A volume's state (ADR-3019 D6). `partial` is an answer verdict and is never a volume state.
@@ -182,6 +184,16 @@ public:
     /// Replaces all four settings in one transaction.
     [[nodiscard]] std::expected<void, std::string> save_settings(const Settings& s);
 
+
+    /// The store's page and log figures in one pass. `ok` is false when any could not be read.
+    [[nodiscard]] StorageBytes storage_bytes();
+    /// Sets the hard page ceiling for `budget_bytes` (`PRAGMA max_page_count`) and answers the limit
+    /// SQLite holds: it never goes below the current page count.
+    [[nodiscard]] std::expected<int64_t, std::string> apply_budget(int64_t budget_bytes);
+    /// A lower-case pragma of the store's own connection (per-connection pragmas cannot be read
+    /// from another one), for the status answer and the tests.
+    [[nodiscard]] std::expected<int64_t, std::string> pragma_value(std::string_view name);
+
     /// Adds a volume (state `building`) or refreshes what the operating system reports about a
     /// known one, and answers its id. `now` is epoch seconds.
     [[nodiscard]] std::expected<int64_t, std::string>
@@ -214,9 +226,12 @@ public:
 private:
     ImprintDb(std::unique_ptr<sqlite3, DbCloser> db, std::filesystem::path path);
 
+    StorageBytes storage_bytes_locked();
+
     std::mutex mu_;
     std::unique_ptr<sqlite3, DbCloser> db_;
     std::filesystem::path path_;
+    std::function<std::optional<int64_t>(const std::filesystem::path&)> wal_bytes_;
 };
 
 } // namespace yuzu::imprint

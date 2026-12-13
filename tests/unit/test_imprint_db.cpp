@@ -472,3 +472,60 @@ TEST_CASE("imprint db: a named stream is its own row beside the default stream o
     CHECK(count_of(s, "SELECT stream FROM files WHERE file_row = " + std::to_string(*named)) ==
           "Zone.Identifier");
 }
+
+TEST_CASE("imprint db: the store is opened with incremental auto_vacuum, a capped log and memory "
+          "temp storage",
+          "[imprint][db][budget]") {
+    Store s{"yuzu_test_imprint_pragmas_"};
+    CHECK(*s.db->pragma_value("auto_vacuum") == 2); // INCREMENTAL
+    CHECK(*s.db->pragma_value("journal_size_limit") == kWalAllowanceBytes);
+    CHECK(*s.db->pragma_value("temp_store") == 2); // MEMORY
+    CHECK(*s.db->pragma_value("foreign_keys") == 1);
+    CHECK_FALSE(s.db->pragma_value("page_count; DROP TABLE config").has_value());
+}
+
+TEST_CASE("imprint db: the page ceiling follows the budget and never drops below the file",
+          "[imprint][db][budget]") {
+    Store s{"yuzu_test_imprint_ceiling_"};
+    const int64_t page_size = *s.db->pragma_value("page_size");
+    const auto limit = s.db->apply_budget(128 * kMiB);
+    REQUIRE(limit.has_value());
+    CHECK(*limit == hard_ceiling_pages(128 * kMiB, page_size));
+    CHECK(*s.db->pragma_value("max_page_count") == *limit);
+
+    // A budget that cannot hold what the file already holds is clamped to the file: the reduction
+    // is pending until trim brings the file down.
+    const auto tiny = s.db->apply_budget(kMiB);
+    REQUIRE(tiny.has_value());
+    CHECK(*tiny == s.db->storage_bytes().page_count);
+}
+
+TEST_CASE("imprint db: byte accounting reads used pages plus the log, and a failed read is not zero",
+          "[imprint][db][budget]") {
+    Store s{"yuzu_test_imprint_bytes_"};
+    const auto b = s.db->storage_bytes();
+    REQUIRE(b.ok);
+    CHECK(b.page_size == *s.db->pragma_value("page_size"));
+    CHECK(b.page_count == *s.db->pragma_value("page_count"));
+    CHECK(b.used_pages() == b.page_count - b.freelist_count);
+    CHECK(b.physical_bytes() == b.page_count * b.page_size + b.wal_bytes);
+
+    // The log is counted: a store that has written has a -wal file beside it.
+    FileInfo f;
+    f.volume_id = s.volume;
+    REQUIRE(s.db->put_file(f).has_value());
+    const auto written = s.db->storage_bytes();
+    REQUIRE(written.ok);
+    CHECK(written.wal_bytes > 0);
+
+    // A log size that cannot be read leaves the measurement failed: ok=false, never an empty store.
+    ScratchDir dir{"yuzu_test_imprint_bytes_fail_"};
+    OpenSeams seams;
+    seams.wal_bytes = [](const fs::path&) { return std::optional<int64_t>{}; };
+    auto db = ImprintDb::open(dir.path / "imprint.db", seams);
+    REQUIRE(db.has_value());
+    const auto failed = (*db)->storage_bytes();
+    CHECK_FALSE(failed.ok);
+    CHECK(failed.physical_bytes() == 0);
+    CHECK(indexing_state({.enabled = true, .bytes = failed}) == IndexingState::measurement_failed);
+}
