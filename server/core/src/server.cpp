@@ -16072,7 +16072,8 @@ private:
                                   ? yuzu::server::detail::SecretOpenError::NotConfigured
                                   : yuzu::server::detail::SecretOpenError::Unavailable);
                       })
-                : yuzu::server::detail::SecretOpenFn{});
+                : yuzu::server::detail::SecretOpenFn{},
+            caller.continuation_binding);
 
         if (!finalized) {
             // `finalize_classified_command` refuses for the kill switch (#1398 hardening: the

@@ -1401,7 +1401,25 @@ other tool or action nothing below applies: one approval, one call.
   and arguments") and writes no `continuation_not_covered` row. A store fault answers like any
   other approval lookup fault (`-32603`, retry) and never says the ticket is spent. A call without a token, or with a
   value that is not a token (empty, a space or control byte, not a string), always needs an
-  unspent ticket, so a first slice that fails before it returns a cursor needs a new approval.
+  unspent ticket. A first slice that is refused as busy or fails answers a start token instead
+  (next item).
+- **Retrying a first step.** For a covered row the server adds the reserved parameter
+  `approval_binding`, a digest of the approval id and the approved caller, to the call it
+  dispatches under an approval, and erases any value a caller types for it. The device answers a
+  `file_search.search` first step that was busy or failed with one `cursor` row before the
+  `search` row: a start token. Sent back with the same `approval_id` and the same arguments, it
+  rides the spent ticket like any token and runs the same search again as a first step. A start
+  token works once, only for the approved caller, and only for that search. An approval is given
+  three failed first steps per device, the first included; a busy answer is not counted and
+  answers a new start token. The limits are held in the agent's memory, so an agent restart ends
+  every start token, and the agent remembers the newest 256 approvals: the start token of an older
+  one answers `bad_cursor` and needs a new approval. A first command the agent is handed again while
+  it remembers its approval is not run a second time and answers `bad_cursor` with no token (the
+  first run's token still works); after a restart or that displacement it runs and starts a new
+  count. A first step the device never answers, or whose rows are lost on the way
+  back, and a first step that fails so badly the agent cannot build the token (`internal_error`
+  with no token), need a new approval, and so does a first step that answers `invalid`: it issues no
+  token and the same command sent again is refused. `certificates.walk` issues no start token.
 - **The agent decides whether a token is real.** The server only sees that a non-empty token is
   present; it never reads it. The agent refuses (`bad_cursor`), before it reads anything, a token
   it did not issue for the same arguments, so a made-up token starts nothing. A caller who holds
@@ -1414,9 +1432,11 @@ other tool or action nothing below applies: one approval, one call.
   same ticket cover slices again. Withdrawal is tracked in #8501.
 - **The next token reaches only a reader of the Forensics tier.** The agent's next token comes
   back to a caller only as the stored `cursor` row, which is in the Forensics read tier, and the
-  live output publishes nothing for a Forensics-tier plugin. A non-administrator who holds the
-  approval but not a global `Forensics:Read` can therefore start a search and cannot continue it.
-  This follows from the tier rule.
+  live output publishes nothing for a Forensics-tier plugin. A caller without a global
+  `Forensics:Read` is therefore refused when `execute_instruction` launches such a read (`file_search.search`,
+  `certificates.walk`): `-32003`, reason `forensics_read_required`, before any approval ticket is
+  created or consumed. A resolver that cannot answer gives a retryable `-32603`, reason
+  `forensics_tier_unresolved`, and no ticket either.
 - **Audit.** The first use writes `mcp.execute_instruction` `approved` with `consumed
   approval_id=<id>`; each later slice writes `approved` with `continuation approval_id=<id>`.
   The handler's own rows for every slice (success, no agents reached, stream failure) end with
@@ -1425,7 +1445,10 @@ other tool or action nothing below applies: one approval, one call.
   non-administrator's REST route to a fleet file search is a file search job
   (`POST /api/v1/file-search/jobs` or the MCP tool `create_file_search_job`, see
   [rest-api.md](rest-api.md#file-search-jobs)), which has its own approval: that approval is spent
-  only by a job create on either surface, and an `execute_instruction` approval covers no job. A bundle step, a workflow step and a
+  only by a job create on either surface, and an `execute_instruction` approval covers no job. A file
+  search job sets no approval binding, so the start token above is answered only for a first step
+  that `execute_instruction` dispatched; the job runner retries a busy or failed first slice itself.
+  ADR-1005's exception ledger records that (2026-12-13). A bundle step, a workflow step and a
   schedule need one approval per call or occurrence. A search sent to a group or the fleet
   continues by repeating the same targets, one call per device; a device that did not issue the
   token answers `bad_cursor` and reads nothing.
