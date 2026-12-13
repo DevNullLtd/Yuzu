@@ -6,7 +6,7 @@ deciders: >-
   @Doomgoose (author and product owner for this decision). Ratified by PR approval from the engineering
   colleagues under the dev-branch protection rule (at least one non-author approval).
 effective: >-
-  Binding on merge for the Imprint capability: a new agent plugin, its local index, the identity tag it
+  Binding once accepted, for the Imprint capability: a new agent plugin, its local index, the identity tag it
   writes to files, and the server search that queries it. The disk walk is outside this ADR.
 scope: >-
   agent, server: why each device keeps a retained index of the identity of every file it holds, what that
@@ -14,7 +14,7 @@ scope: >-
   across the estate, and how it relates to the on-demand disk walk and to Echo.
 builds-on: >-
   ADR-0006 (the agent's stores are SQLite), ADR-3002 (acquisition ladder), ADR-3005 (plugin kill switch),
-  ADR-3008 (bounded OS calls in agent core), ADR-3009 (capabilities of the packaged Linux agent),
+  ADR-3006 (plugin enablement defaults), ADR-3008 (bounded OS calls in agent core), ADR-3009 (capabilities of the packaged Linux agent),
   ADR-0033 (access-control spine)
 related: ["3007-os-activated-read-helpers", "3010-on-demand-certificate-discovery", "0016-agent-daily-sync-framework"]
 context-refs: ["agents/plugins/file_search/README.md", "agents/plugins/echo/README.md", "docs/agent-privilege-model.md"]
@@ -154,7 +154,7 @@ to read it.
 An Imprint answer is matches **plus** an explicit verdict: `complete` or `partial`, relative to the
 observation times and coverage generation it states, never to the instantaneous state of the disk. A
 partial answer gives its reasons, with counts where known: hashes pending, files unreadable or unstable,
-directories excluded, volumes unsupported, reconciling, capped or detached, work timed out or failed. "Not present" is only ever said within stated complete coverage. A partial answer
+directories excluded, cloud placeholder files not covered, volumes unsupported, reconciling, capped or detached, work timed out or failed. "Not present" is only ever said within stated complete coverage. A partial answer
 also states its **remainder** (D13).
 
 Size, where the requester supplies it, is untrusted and only orders the work, never a filter: files of
@@ -162,7 +162,7 @@ that size not yet hashed are hashed first within a budget, an answer that has no
 partial, and a digest match is never discarded for its size.
 A query may carry many digests (an advisory or SBOM carries thousands); the digests per query and the
 paths returned per device are bounded, and truncation is reported as partial. Results are retained for a
-bounded time, and a submitted digest list is treated as sensitive.
+bounded time, and a submitted digest list is treated as sensitive: it is held only in the request, and is not retained in execution or approval records.
 
 ### D8. The index is bounded by operator exclusions and a hard byte budget
 
@@ -178,7 +178,7 @@ Like Echo, Imprint's storage is operator-configurable. The lever is **directorie
 3. **While the budget binds**, a new or changed file is admitted by evicting the entry whose file has been
    unchanged longest, ties broken in a stable order, so the index is never blinded to newly dropped files.
    If eviction cannot keep pace with churn, admission stops and the volume reports `capped`. Evicted and
-   unadmitted scope is always reported, so every answer is partial while the cap binds. This eviction
+   unadmitted scope is always reported, so every answer is partial while the cap binds. Because the remainder widens to the enclosing subtree or volume where a precise gap cannot be represented (D13), a binding cap can leave most of a disk in the remainder; that is reported, not hidden. This eviction
    order is an operator-visible default, not a judgement of which files matter.
 4. **Lowering the budget** trims in the same order in bounded background batches until physical usage
    complies, and reports the reduction as pending until it does. A budget below the smallest workable
@@ -224,8 +224,9 @@ only when a second consumer needs the same reader.
   from rehashing.
 - **No history survives a copy of the device.** A restore from backup, a cloned image, a snapshot revert
   or a volume reattached elsewhere never inherits a continuity record: the affected volume is rebuilt by
-  rehashing. The tag's key is generated on the device and is never part of an image; a device that finds
-  its key missing or not its own treats every tag as a lead.
+  rehashing. No guarantee is made that the tag's key stays out of an image: a copied key proves nothing, so a
+  tag is relied on only with a continuity record, and a device that cannot show its continuity records are
+  its own, or finds its key missing, treats every tag as a lead.
 - Where the platform has an attribute namespace that only privileged processes can read or write, the
   tag lives there, so a standard user can neither strip it nor copy it.
 - A failure to write a tag never stops a file being indexed; it is reported.
@@ -253,7 +254,7 @@ Imprint's side of the combined search is a contract on what its answers say; how
 decided with the walk.
 
 - **The remainder is everything without verified coverage**, stated as concrete scopes: excluded
-  directories; evicted or unadmitted subtrees; unsupported volumes; volumes or subtrees being reconciled,
+  directories; cloud placeholder files (D3); evicted or unadmitted subtrees; unsupported volumes; volumes or subtrees being reconciled,
   or whose records reconciliation invalidated; scopes whose work timed out or failed; and files Imprint
   knew but had not finished hashing when its query budget ran out. Imprint first hashes the pending files
   it can within its budget (D7), so the remainder is only what is left. Where a precise gap cannot be
@@ -269,11 +270,17 @@ decided with the walk.
 
 ### D14. On by default; what switching off does
 
-- Imprint ships on, behind its plugin kill switch (ADR-3005). Tagging has its own switch (D10).
+- Imprint ships on only as ADR-3006 D2 allows: no release ships it on ahead of endpoint enforcement, the
+  deployment-time choice and carry-over (ADR-3006 D6 to D9), and until all three are delivered today's
+  defaults govern Imprint as they do every unit added in the interim. Once shipped on, it is behind its plugin
+  kill switch (ADR-3005), which stops the server sending Imprint commands; stopping Imprint's own indexing
+  is the Imprint switch below. Tagging has its own switch (D10).
 - Switching tagging off stops Imprint writing tags and relying on them. Tags already written are inert;
   a separate operator action removes them.
-- Switching Imprint off stops indexing and deletes the index. The index is derived state: switching it on
-  again rebuilds it.
+- Switching Imprint off stops indexing and keeps the index, which is inert while off. Deleting the stored
+  index is a separate purge with its own permission, targeting, confirmation and audit record (ADR-3006
+  D11); deleting stored data is not an enablement change. A purged index is derived state: switching Imprint
+  on again rebuilds it.
 
 ### D15. Personal data
 
@@ -296,7 +303,10 @@ on files the agent does not own, and to receive filesystem-wide change notificat
   security review. This build therefore runs on Linux without tags and keeps current by reconciliation.
   Adding either is a separate decision record and security review, which prefers a narrow OS-activated
   helper (ADR-3007) to a wider agent.
-- **Windows and macOS.** The agent's service account already holds what Imprint needs. A folder the
+- **Windows and macOS.** Today the agent's service account holds what Imprint needs, because the Windows
+  service runs as LocalSystem (#1442) and the macOS agent as root (#1455); both are known privilege defects,
+  and the accounts they are meant to move to are not shown to read every file or write attributes on files
+  they do not own. Imprint's readiness on these systems is measured under the intended accounts. A folder the
   operating system's privacy controls refuse to the agent is reported as unreadable (D7), never as empty.
 - Imprint uses only native operating-system interfaces (ADR-3002, rung 1): it starts no process.
 
@@ -434,7 +444,9 @@ Imprint is not called ready on any operating system until, on a real device of t
 3. The first build and the steady state are measured for disk read, CPU, battery and elapsed time on
    representative devices, against stated budgets, and the index size against the default budget.
 4. A forged tag, a copied tag and a tag on a file changed with its timestamps restored are each refused.
-5. The effect of tag writes on backup, sync, file-integrity and signature-verification tools is recorded.
+5. After a restore from backup, a cloned image and a snapshot revert, every tag is a lead and the affected
+   volume is rebuilt by rehashing; none is trusted.
+6. The effect of tag writes on backup, sync, file-integrity and signature-verification tools is recorded.
 
 ## Review record
 
