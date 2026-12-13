@@ -47,7 +47,7 @@
  * that names no walkable directory; a UNC path is counted like a network drive. The drive type is asked when a
  * volume's leg opens its root (anything but DriveClass::fixed refuses every call of that leg) and again before
  * every file open (volume_is_fixed; the content open asks it once, for its two opens), because a drive letter
- * can be re-pointed inside the scan window: a drive that is no longer fixed is a refused open, which the walk
+ * can be re-pointed inside the scan window: a drive that has stopped being fixed is a refused open, which the walk
  * reports as dir_unreadable or a changed archive, never as an empty directory. A directory is listed from the
  * root the leg holds, so a re-pointed letter cannot move a listing already open.
  * Nothing below a root can leave its volume, because a volume mount point is a reparse point.
