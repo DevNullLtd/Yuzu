@@ -8763,6 +8763,75 @@ When the 100-row (scoped) cap drops rows, `data.result_truncated_by_cap` is adde
 }
 ```
 
+#### `GET /api/v1/executions/{id}/targets`
+
+Lists the targets of one execution, **including devices the dispatch never reached** (`offline`,
+`not_sent`, `withheld`, `quarantined`). Those devices have no per-device status row, so they never
+appear in `GET /api/v1/executions/{id}?include=agents`; this route is how to check that a device
+the dispatch meant to reach is accounted for. A device held back by containment is listed as
+`quarantined`, or `withheld` when the gate names no cause, and is never missing.
+
+**Permission:** `Execution:Read`, gated on the fleet-read check. A caller confined to management
+groups or a service scope sees only the rows of the devices it can see, and the filter is applied
+before the page limit, so a page is never empty while visible rows remain. Such a caller is admitted
+to a run when it can see any device of it, including one that was never reached. A service-scoped
+token is never admitted to a run because its minting account dispatched it.
+
+**Query parameters:**
+
+| Parameter | Meaning |
+|---|---|
+| `disposition` | Comma-separated tokens to keep: `contacted`, `offline`, `not_sent`, `quarantined`, `plugin_absent`, `os_kill_switched`, `concurrency_skipped`, `withheld`. |
+| `outcome` | Comma-separated tokens to keep: `success`, `failure`, `timeout`, `rejected`, `timed_out`, `unknown`, `not_delivered`, `undetermined`, and `none` for a device with no decided outcome. |
+| `limit` | Rows per page, 1 to 1000, default 100. A number outside the range is clamped. |
+| `cursor` | The `next_cursor` of the previous page. |
+
+An unknown or empty filter token, a `limit` that is not an integer, and a `cursor` that is too long
+or not valid text each answer `400` (the filter message names the valid tokens).
+
+**Response:**
+
+```json
+{
+  "data": {
+    "execution_id": "exec-1",
+    "population": "listed",
+    "targets_state": "recorded",
+    "targets_incomplete": false,
+    "targets": [
+      { "agent_id": "a-001", "disposition": "contacted", "outcome": "success", "resolved_at": 1735689800, "last_signal_at": 1735689790 },
+      { "agent_id": "a-002", "disposition": "offline", "outcome": "", "resolved_at": 0, "last_signal_at": 0 }
+    ],
+    "page_size": 100,
+    "has_more": false,
+    "next_cursor": ""
+  },
+  "meta": { "api_version": "v1" }
+}
+```
+
+Rows are ordered by `agent_id` and paged by keyset: pass `next_cursor` back as `cursor` until
+`has_more` is false. `next_cursor` is empty when no more rows exist, and `page_size` is the limit
+used after clamping. A later page can differ if the run is still being recorded. An empty
+`outcome` means undecided (no answer yet, or the device was never contacted).
+
+`population` says how the list was made: `listed` (the devices were named) or `connected_only` (a
+scope or broadcast, which lists only devices connected when it was resolved, so a device absent from
+the list may still exist: compare with the device list, or dispatch by ids or group when absent
+devices must be seen). It is `null` for a confined caller and for a run with no saved list.
+`targets_state` is empty when the run's target list was not recorded, `expected` while it is still
+being saved, and `recorded` once saved; `targets_incomplete: true` means the saved list may be
+partial. Empty `targets` with state `recorded` means no row matched the filters; empty `targets`
+with an empty state means no list was recorded for the run. The body never carries
+`scope_expression` or `parameter_values`.
+
+An unknown run and a run the caller cannot see answer the same `404` body. A confined caller's
+refusal is audited as `execution.targets.fetch` with `result=denied`. Every served page is audited
+as `execution.targets.fetch`; if that row cannot be saved the call answers `503` with
+`Sec-Audit-Failed: true` and no rows. A read that cannot be served (a degraded tracker, or a
+confined caller whose identity cannot be resolved) is a `503` with `retry_after_ms` 5000, never an
+empty page.
+
 #### `POST /api/v1/executions/{id}/cancel` and `POST /api/v1/executions/{id}/rerun` (#2146 batch B)
 
 REST v1 twins of the legacy `POST /api/executions/{id}/cancel` and `.../rerun` documented above;
