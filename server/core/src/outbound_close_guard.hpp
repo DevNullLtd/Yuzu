@@ -72,9 +72,9 @@
 /// the refusal fail; there is no shutdown fallback. A failed adopt is sticky: every later adopt
 /// on the guard is refused too (spec A-S2). The refusal works only on a ready guard (`reserved()`
 /// true); on a guard that is not ready nothing is refused, so the caller must have built no
-/// client. Residual: with two valid descriptors `dup3` can fail only on the kernel's EBUSY race in
-/// dup3(2) (EINTR is retried); its result is not checked, so then the library's socket is left
-/// as it was and could connect.
+/// client. Residual: `dup3` can still fail, e.g. with EBADF if RLIMIT_NOFILE is lowered to or
+/// below the library's descriptor number, or on the kernel's EBUSY race (EINTR is retried); its
+/// result is not checked, so then the library's socket is left as it was and could connect.
 ///
 /// THREADS (A-G2, A-G5). The request thread calls every member except `cut()`. The watchdog calls
 /// `cut()` from its own thread and never `fd()`: the descriptor number is not lent to other
@@ -388,13 +388,13 @@ struct CleanDecision {
     [[nodiscard]] constexpr bool clean() const noexcept { return is_clean(reason); }
 };
 
-/// What a release did, for logs. Written by the guard, which reads back only `drained` and
-/// `replaced_abortive`, as its own counters.
+/// What a release did, for logs. Written by the guard, which reads back `drained`,
+/// `drain_ended` and `replaced_abortive` as its own state.
 struct ReleaseRecord {
     CleanDecision decision{}; ///< copy of the latched decision
     bool reserved = false;    ///< both descriptors were reserved at construction (ready)
     bool adopted = false;
-    bool adopt_failed = false; ///< an adopt failed closed (ready guard: connect refused)
+    bool adopt_failed = false; ///< an adopt failed closed (ready guard: refusal attempted)
     bool resend_refused =
         false; ///< a replacement socket was refused: the request may have left (A-G4)
     int replaced_abortive = 0; ///< earlier dups given linger {1, 0} before the replacement (J.1)
@@ -479,9 +479,9 @@ public:
     /// fails with ENOTCONN (A-G4) and the request was not marked written; a connection the peer
     /// reset also reads ENOTCONN, so `mark_request_written()` before any byte is what closes the
     /// resend case. A taken replacement first gives the earlier dup linger {1, 0} (J.1); that
-    /// socket never connected, so no RST reaches a peer. Otherwise the new socket is refused as a
-    /// resend (`ReleaseRecord::resend_refused`, STICKY, every later decision ABORT). On a failed
-    /// dup the library's socket is refused (see RESERVED DESCRIPTORS above) and every later
+    /// socket has no live connection, so no RST reaches a peer. Otherwise the new socket is refused
+    /// as a resend (`ReleaseRecord::resend_refused`, STICKY, every later decision ABORT). On a
+    /// failed dup the library's socket is refused (see RESERVED DESCRIPTORS above) and every later
     /// decision is ABORT. A failed adopt is STICKY (spec A-S2): every later adopt on this guard is
     /// refused too. A refusal is a `dup3` of the refusal socket over the library's socket
     /// (retried on EINTR). It works only on a ready guard (`reserved()` true): on a guard that is

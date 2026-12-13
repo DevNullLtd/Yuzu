@@ -8,8 +8,9 @@
 ///  - `NotSent`: no byte of the request can have reached the peer. Reasons set before any client
 ///    exists, `LocalResourceUnavailable` (set outside classify: a guard that is not ready, before
 ///    any client exists, or a failed adopt on a ready guard, which happens inside the client's
-///    connect loop after the socket exists and is refused, so no byte leaves; the refusal works
-///    only on a ready guard, its `dup3` result is not checked, and the caller must build no client
+///    connect loop after the socket exists and is refused, so no byte leaves if the refusal's
+///    `dup3` succeeds (its result is not checked); the refusal works only on a ready guard, and
+///    the caller must build no client
 ///    on a guard that is not ready), `PreWriteError` (an allow-listed connect-class error while
 ///    the header writer never fired, spike-plan §0 C5) and `DeadlineDuringConnect` (that same
 ///    state at the end of the address loop, with the watchdog's cut). A caller may retry a
