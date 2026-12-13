@@ -29,6 +29,7 @@
 ///   - kWireKeyCharset / kMaxWireKeyLen / is_wire_key: the charset and the length bound (64 bytes)
 ///     a wire key is drawn from. Both are defined here once; the registry, the definitions and
 ///     the wire-key derivation include them and never restate them.
+///   - is_token: an RFC 9110 token (tchar), the shape of a header name; 1 to 256 bytes.
 ///
 /// C0 and DEL detection is url_has_control_bytes (outbound_url_policy.hpp); UTF-8
 /// well-formedness is yuzu::utf8_sequence_length (log_token.hpp, PostgreSQL's UTF8 set: no
@@ -168,6 +169,29 @@ inline constexpr std::size_t kMaxWireKeyLen = 64;
         return false;
     for (const char ch : s) {
         if (!is_wire_key_byte(static_cast<unsigned char>(ch)))
+            return false;
+    }
+    return true;
+}
+
+/// RFC 9110 §5.6.2 tchar: "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" / "." / "^" / "_" /
+/// "`" / "|" / "~" / DIGIT / ALPHA.
+[[nodiscard]] constexpr bool is_tchar(unsigned char c) noexcept {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '!' ||
+           c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' ||
+           c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~';
+}
+
+/// Longest token is_token accepts, in bytes.
+inline constexpr std::size_t kMaxTokenLen = 256;
+
+/// True for a string of 1 to kMaxTokenLen bytes that is all tchar: the shape of a header name.
+/// Says nothing about reserved names; that is the caller's list.
+[[nodiscard]] constexpr bool is_token(std::string_view s) noexcept {
+    if (s.empty() || s.size() > kMaxTokenLen)
+        return false;
+    for (const char ch : s) {
+        if (!is_tchar(static_cast<unsigned char>(ch)))
             return false;
     }
     return true;
