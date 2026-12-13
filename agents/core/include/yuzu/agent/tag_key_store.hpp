@@ -11,9 +11,10 @@
  *    verifies every tag it made (ADR-3019 D10: a tag is relied on only with a continuity record,
  *    which a later change checks).
  *  - LOAD never creates, repairs, moves or deletes a file. A file that is short, corrupt, foreign,
- *    linked, in the wrong mode or that does not unwrap answers `unavailable` with a typed reason,
- *    and the caller treats every tag as a lead (a hash is recomputed). The bytes on disk are the same
- *    afterwards.
+ *    linked, in the wrong mode, under protection other than the one the key relies on (Windows: a
+ *    DACL that is not the protected one) or that does not unwrap answers `unavailable` with a typed
+ *    reason, and the caller treats every tag as a lead (a hash is recomputed). An owner or DACL that
+ *    cannot be read answers `io_error`. The bytes on disk are the same afterwards.
  *  - CREATE happens only when `tag.key` does not exist. The key is written to a randomly named
  *    temporary file in the same directory, created exclusively with owner-only protection, flushed,
  *    then published by a rename that refuses to replace. A writer that loses the publish removes its
@@ -30,9 +31,10 @@
  *  - Windows: a file under a protected DACL (SYSTEM, Administrators and the agent's account, full
  *    access, no inheritance) holding the payload wrapped by DPAPI with the machine scope. The wrap binds
  *    the file to this machine; it does not hide it from other processes on it, so the DACL is the access
- *    control and the wrap only stops the file working elsewhere. A volume without persistent ACLs
- *    answers `acl_unsupported_volume`: no key and no tags, rather than a key on protection the volume
- *    cannot hold.
+ *    control and the wrap only stops the file working elsewhere. A load checks the open file's DACL
+ *    against that protected set and refuses any other, never repairing it. A volume without
+ *    persistent ACLs answers `acl_unsupported_volume`: no key and no tags, rather than a key on
+ *    protection the volume cannot hold.
  *  - macOS: a file owned by the effective user at mode 0600. That is the whole protection: owner and
  *    mode, checked on the open descriptor.
  *  - Linux: no key; every tag is a lead.
