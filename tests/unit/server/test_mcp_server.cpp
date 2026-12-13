@@ -24891,6 +24891,66 @@ TEST_CASE("MCP C8 continuation: a covered Forensics-tier read is refused before 
     }
 }
 
+// #8891: with no Forensics plugin set or resolver wired, the up-front check fails closed: the covered
+// read is refused as retryable, and no ticket is created. The flag is read when the server is built,
+// so this cannot be a section of the case above.
+TEST_CASE("MCP C8 continuation: a covered read is refused before any ticket when the Forensics tier is "
+          "unwired",
+          "[mcp][pg][integration][execute][security][approval][continuation]") {
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+
+    static const yuzu::server::CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
+    const auto has_permission = [](std::string_view, std::string_view,
+                                   yuzu::server::authz::Operation) { return true; };
+    std::size_t dispatched = 0;
+
+    McpTestServer ts;
+    ts.forensics_unwired_for_test = true;
+    ts.mock_username = "alice";
+    ts.mock_role = yuzu::server::auth::Role::user;
+    ts.classify_fn_for_test = [](std::string_view p, std::string_view a) {
+        return registry.classify(p, a);
+    };
+    ts.authorize_dispatch_fn_for_test = [&](const yuzu::server::DispatchCaller& c, std::string_view p,
+                                            std::string_view a) {
+        return yuzu::server::detail::classify_and_authorize_dispatch(registry, c, p, a,
+                                                                      has_permission);
+    };
+    ts.caller_fn_for_test = [](const yuzu::server::auth::Session& sess) {
+        return yuzu::server::DispatchCaller{.principal = sess.username,
+                                            .principal_role = "user",
+                                            .exec_visible = std::nullopt,
+                                            .principal_is_admin = false};
+    };
+    ts.approval_manager_for_test = &appr;
+    ts.start_with_dispatch(
+        [&](const std::string&, const std::string&, const std::vector<std::string>&,
+            const std::string&, const std::unordered_map<std::string, std::string>&,
+            const std::string&, const yuzu::server::DispatchCaller&)
+            -> yuzu::server::ConfinedDispatchOutcome {
+            ++dispatched;
+            return {.sent = 1, .command_id = "cmd-forensics-unwired"};
+        },
+        "supervised");
+
+    const nlohmann::json args = {{"plugin", "file_search"},
+                                 {"action", "search"},
+                                 {"agent_ids", nlohmann::json::array({"dev-1"})},
+                                 {"params", {{"root", "/data"}}}};
+    auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":1,)"
+                       R"("params":{"name":"execute_instruction","arguments":)" +
+                       args.dump() + "}}");
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    INFO(body.dump());
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+    CHECK(body["error"]["data"].value("reason", "") == "forensics_tier_unresolved");
+    CHECK(appr.pending_count() == 0);
+    CHECK(dispatched == 0);
+}
+
 // ── 25. Missing plugin ───────────────────────────────────────────────────
 
 TEST_CASE("MCP Integration: execute_instruction missing plugin", "[mcp][integration][execute]") {
