@@ -150,8 +150,9 @@ struct FsOps {
     /// walker tells a replaced directory from its identity, and refuses to page a directory it cannot tell
     /// (see PAGED DIRECTORIES on walk_ordered). `truncated` means at least one further entry exists. A page never
     /// ends inside a run of entries with equal names (the run is left whole for the next page), and a run
-    /// longer than `cap` is an EMPTY truncated page. Every page is a fresh listing: nothing is held between
-    /// pages, so memory is bounded by `cap` whatever the directory holds (PageSelector). The names rules of
+    /// longer than `cap` is an EMPTY truncated page. A leg keeps the names of ONE pass over the directory for its
+    /// later pages (PageSet, bounded in bytes whatever the directory holds) and serves a page from them only while
+    /// the directory still reports the identity the pass read. The names rules of
     /// `list` apply unchanged. `stop` (may be empty) is asked while the page is read; true abandons it as an
     /// `interrupted` page (see PAGED DIRECTORIES on walk_ordered, and each leg for how often it asks).
     std::function<ListResult(const std::string& dir, const ListFloor& floor, std::size_t cap,
@@ -989,10 +990,11 @@ private:
  * PAGED DIRECTORIES (opt-in: WalkLimits::paged_dirs AND FsOps::list_page; off for every consumer that does not
  * ask, and then a directory over max_dir_entries is the dir_truncated gap above, exactly as before). A directory
  * is listed in sorted pages of max_dir_entries names: each page is the names above a floor (the resume position's
- * frame name or `after` for the first page of a resumed directory, then the last name of the page before). The
- * POSIX leg answers a page from the names of ONE pass over the directory that it kept (PageSet: the smallest names
- * above the floor, within PosixFsOptions::page_set_bytes, 8 MiB by default); a page the set cannot give is the next
- * pass, which refills it. The Windows leg makes a pass per page. What the paged mode guarantees, and what it does not:
+ * frame name or `after` for the first page of a resumed directory, then the last name of the page before). Each
+ * leg (PosixFs, WinDirLeg) answers a page from the names of ONE pass over the directory that it kept (PageSet: the
+ * smallest names above the floor, within the leg's page_set_bytes, 8 MiB by default), while the directory reports
+ * the identity the pass read; a page the set cannot give is the next pass, which refills it. What the paged mode
+ * guarantees, and what it does not:
  *   - a directory that keeps its identity and takes no rename across the floor omits no entry that exists throughout
  *     the walk, and visits each once; an entry CREATED below the floor between two pages is never visited and
  *     nothing reports a gap, and an entry created after the pass that filled the set is not in the pages it serves;
