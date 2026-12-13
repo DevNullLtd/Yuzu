@@ -353,6 +353,11 @@ TEST_CASE("start wrapper: three failed first steps in all, the third answers no 
     CHECK(r.rows.size() == 1);
     CHECK(r.status == Status::failed);
     CHECK(slice.seen.size() == 3);
+    // the first command handed again after the third failure is refused before the slice runs
+    const auto replay = run_search_call(request_of(kBindingA), key_of(), ledger, slice.fn());
+    CHECK(replay.status == Status::invalid);
+    CHECK(replay.reason == "bad_cursor");
+    CHECK(slice.seen.size() == 3);
 }
 
 TEST_CASE("start wrapper: a busy answer keeps the count however often it repeats",
