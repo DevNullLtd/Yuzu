@@ -476,7 +476,7 @@ TEST_CASE("join_and_canonicalise: every encoder output joins and stays inside th
 }
 
 // ---------------------------------------------------------------------------------------------
-// T33 (charset half): the wire-key charset the A1 filter dialect will restrict literals to
+// T33: the wire-key charset and its length cap
 // ---------------------------------------------------------------------------------------------
 
 TEST_CASE("wire key: kWireKeyCharset is exactly A-Za-z0-9-_", "[outbound_encoders]") {
@@ -505,4 +505,26 @@ TEST_CASE("wire key: is_wire_key refuses every byte outside the charset", "[outb
         CHECK(!is_wire_key(k));
     // A wire key is fixed by its charset: the query encoder leaves it unchanged.
     CHECK(encode_query_value("0f8c2d1e-4b3a-g1").value() == "0f8c2d1e-4b3a-g1");
+}
+
+TEST_CASE("wire key: length cap kMaxWireKeyLen", "[outbound_encoders]") {
+    STATIC_REQUIRE(kMaxWireKeyLen == 64);
+    constexpr std::string_view k64 =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    constexpr std::string_view k65 =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0";
+    STATIC_REQUIRE(k64.size() == 64);
+    STATIC_REQUIRE(k65.size() == 65);
+    STATIC_REQUIRE(is_wire_key(k64));
+    STATIC_REQUIRE(!is_wire_key(k65));
+    // Run time: the cap counts bytes, applies at every charset byte, and the charset still holds
+    // at the last permitted position.
+    CHECK(is_wire_key(std::string(kMaxWireKeyLen, 'a')));
+    CHECK(is_wire_key(std::string(kMaxWireKeyLen, '-')));
+    CHECK(is_wire_key(std::string(kMaxWireKeyLen - 1, 'a') + "_"));
+    CHECK(!is_wire_key(std::string(kMaxWireKeyLen + 1, 'a')));
+    CHECK(!is_wire_key(std::string(kMaxWireKeyLen + 1, '_')));
+    CHECK(!is_wire_key(std::string(kMaxWireKeyLen - 1, 'a') + "."));
+    CHECK(!is_wire_key(std::string(10000, 'a')));
+    CHECK(is_wire_key("a"));
 }
