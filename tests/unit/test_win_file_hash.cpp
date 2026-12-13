@@ -874,10 +874,10 @@ TEST_CASE("a null or invalid handle is unknown with ERROR_INVALID_HANDLE, never 
     }
 }
 
-// Real-host measurement for ADR-3008 D6: run by hand on a Windows host (`yuzu_agent_tests "[.win_file_hash_measure]"`),
+// Real-host measurement for ADR-3008 D6: run by hand on a Windows host (`yuzu_agent_tests "[win_file_hash_measure]"`),
 // once idle and once under a saturating load, on a path outside antivirus exclusions. It prints one line per size,
 // mode and pass; the deadline constants are set from the slowest healthy rate with at least 4x margin.
-TEST_CASE("hash rate of a held handle by size and I/O mode", "[.][.win_file_hash_measure]") {
+TEST_CASE("hash rate of a held handle by size and I/O mode", "[.][win_file_hash_measure]") {
     const yuzu::test::TempDir dir{"yuzu_test_file_hash_rate_"};
     std::filesystem::create_directories(dir.path);
     const std::string block(static_cast<std::size_t>(kMiB), 'm');
