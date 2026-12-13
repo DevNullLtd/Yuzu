@@ -26,8 +26,9 @@
 ///     control byte, a percent-encoded unreserved byte or lowercase hex (not canonical), a
 ///     malformed triplet, and any raw byte that is not unreserved. Constants from a pack go
 ///     through the same checks as encoder output.
-///   - kWireKeyCharset / is_wire_key: the charset a wire key is drawn from, which the A1 equality
-///     filter dialect (stage-p registry §2b) restricts its literal to.
+///   - kWireKeyCharset / kMaxWireKeyLen / is_wire_key: the charset and the length bound (64 bytes)
+///     a wire key is drawn from. Both are defined here once; the registry, the definitions and
+///     the wire-key derivation include them and never restate them.
 ///
 /// C0 and DEL detection is url_has_control_bytes (outbound_url_policy.hpp); UTF-8
 /// well-formedness is yuzu::utf8_sequence_length (log_token.hpp, PostgreSQL's UTF8 set: no
@@ -158,10 +159,12 @@ inline constexpr std::string_view kWireKeyCharset = "A-Za-z0-9-_";
            c == '_';
 }
 
-/// True for a non-empty string drawn only from kWireKeyCharset. No length cap here (PR 1.5 owns
-/// the wire key's shape).
+/// The longest wire key, in bytes. Not a cap on any variable value (those belong to the renderer).
+inline constexpr std::size_t kMaxWireKeyLen = 64;
+
+/// True for a string of 1 to kMaxWireKeyLen bytes drawn only from kWireKeyCharset.
 [[nodiscard]] constexpr bool is_wire_key(std::string_view s) noexcept {
-    if (s.empty())
+    if (s.empty() || s.size() > kMaxWireKeyLen)
         return false;
     for (const char ch : s) {
         if (!is_wire_key_byte(static_cast<unsigned char>(ch)))
