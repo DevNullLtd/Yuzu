@@ -16,11 +16,15 @@
 
 #include <network_fstype.hpp>
 #include <sha256.hpp>
+#if !defined(_WIN32)
+#include <mount_table_read.hpp>
+#endif
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -952,6 +956,38 @@ TEST_CASE("find_by_hash mount list: a failed table read is an empty, incomplete 
     CHECK(none.mounts.empty());
     CHECK(none.complete);
 }
+
+#if !defined(_WIN32)
+TEST_CASE("find_by_hash mount list: a table with a row that does not parse is an empty, incomplete list, the rest of it the same mounts",
+          "[find_by_hash][mount_table]") {
+    // The production composition of filesystem_plugin.cpp's find_by_hash_network_mounts over a table text served in one read:
+    // the shared reader kept to the listed network types, reduced to its network mounts, then mount_list_from.
+    const auto list_of = [](std::string table) {
+        namespace fsw = yuzu::shared::fs_walk;
+        auto read = fsw::network_mounts_of(fsw::read_mount_entries_stream(
+            [table = std::move(table), pos = std::size_t{0}](char* buf, std::size_t len) mutable -> ssize_t {
+                const std::size_t n = std::min(len, table.size() - pos);
+                std::memcpy(buf, table.data() + pos, n);
+                pos += n;
+                return static_cast<ssize_t>(n);
+            },
+            fsw::keeps_network_mount));
+        return fbh::mount_list_from(read.complete, std::move(read.mounts));
+    };
+    const std::string table =
+        "36 25 0:32 / /mnt/nfs rw,relatime shared:1 - nfs4 server:/export rw,vers=4.2\n"
+        "37 25 8:1 / /mnt/local rw,relatime shared:2 - ext4 /dev/sda1 rw\n"
+        "38 25 0:40 / /mnt/with\\040space rw - cifs //srv/share rw\n";
+    const auto clean = list_of(table);
+    CHECK(clean.mounts == std::vector<std::string>{"/mnt/nfs", "/mnt/with space"});
+    CHECK(clean.complete);
+    for (const std::string& broken : {table + "no separator here\n", "no separator here\n" + table}) {
+        const auto refused = list_of(broken);
+        CHECK(refused.mounts.empty()); // the mounts of the rows that did parse are discarded: the table is not trusted
+        CHECK_FALSE(refused.complete);
+    }
+}
+#endif
 
 TEST_CASE("find_by_hash WalkEnv::set_mounts adopts both the list and the completeness",
           "[find_by_hash]") {

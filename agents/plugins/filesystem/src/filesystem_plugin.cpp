@@ -110,7 +110,7 @@
 #include <grp.h>
 #include <pwd.h>
 #include <unistd.h>
-#include <posix_secure_read.hpp>
+#include <mount_table_read.hpp>
 #ifdef __APPLE__
 #include <sys/mount.h> // getmntinfo_r_np
 #include <sys/param.h>
@@ -910,26 +910,19 @@ yuzu::filesystem::find_by_hash::MountList find_by_hash_network_mounts(const std:
 #elif defined(__linux__)
 
 yuzu::filesystem::find_by_hash::MountList find_by_hash_network_mounts(const std::string&) {
-    // /proc/self/mountinfo reports st_size 0, so the reader streams to the cap. The 16 MiB cap is
-    // a bound (the remote_access_audit / runtimes precedent), not a claim to cover every possible
-    // table: fs.mount-max can allow far more mounts than that. When the table cannot be read in
-    // full the walk runs unguarded: the list is marked incomplete, so the result is reported
-    // constrained, and the reason is logged once.
-    constexpr std::size_t kMountinfoCap = 16 * 1024 * 1024;
-    const auto table = yuzu::shared::read_file_no_follow("/proc/self/mountinfo", kMountinfoCap);
-    if (!table.ok()) {
+    // The shared reader (agents/shared/mount_table_read.hpp) streams /proc/<pid>/mountinfo to its own bounds and keeps the
+    // listed network types. A table it cannot have in full, or with a row the parser cannot take, is an incomplete answer:
+    // mount_list_from discards what was parsed, the walk runs unguarded, the result is reported constrained, and the reason
+    // is logged once.
+    auto read = yuzu::shared::fs_walk::read_network_mounts();
+    if (!read.complete) {
         static std::once_flag warned;
-        std::call_once(warned, [&] {
-            spdlog::warn("filesystem walk: /proc/self/mountinfo unreadable ({}); the "
-                         "network-mount guard is off",
-                         table.error == yuzu::shared::ReadError::oversized
-                             ? std::string{"larger than the 16 MiB read bound"}
-                             : std::format("errno {}", table.err));
+        std::call_once(warned, [] {
+            spdlog::warn("filesystem walk: /proc/self/mountinfo is unreadable or has a row that does not parse; the "
+                         "network-mount guard is off");
         });
     }
-    return yuzu::filesystem::find_by_hash::mount_list_from(
-        table.ok(), table.ok() ? yuzu::shared::network_mount_points(table.data)
-                               : std::vector<std::string>{});
+    return yuzu::filesystem::find_by_hash::mount_list_from(read.complete, std::move(read.mounts));
 }
 
 #elif defined(__APPLE__)
