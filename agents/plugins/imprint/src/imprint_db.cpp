@@ -957,4 +957,116 @@ ImprintDb::admit(int64_t volume_id, const Settings& settings, std::optional<int6
     return decision;
 }
 
+std::expected<EvictResult, std::string> ImprintDb::evict_coldest(int64_t volume_id,
+                                                                 int64_t batch_rows, int64_t now) {
+    std::lock_guard lock(mu_);
+    auto volume = volume_locked(volume_id);
+    if (!volume)
+        return std::unexpected(std::move(volume.error()));
+    auto txn = Txn::begin(db_.get());
+    if (!txn)
+        return std::unexpected(std::move(txn.error()));
+
+    EvictResult result;
+    auto coldest = prepare(db_.get(), kColdestDirSql);
+    if (!coldest)
+        return std::unexpected(std::move(coldest.error()));
+    if (!bind_all(coldest->get(), volume_id))
+        return std::unexpected(std::format("evict: bind: {}", sqlite3_errmsg(db_.get())));
+    int rc = sqlite3_step(coldest->get());
+    if (rc == SQLITE_DONE)
+        return result; // nothing indexed on this volume
+    if (rc != SQLITE_ROW)
+        return std::unexpected(std::format("evict: {}", sqlite3_errmsg(db_.get())));
+    const int64_t dir_row = sqlite3_column_int64(coldest->get(), 0);
+
+    auto scope = dir_scope_locked(dir_row, volume->mount_path);
+    if (!scope)
+        return std::unexpected(std::move(scope.error()));
+
+    // The batch is selected first and deleted by row id: no sort, no temporary structure.
+    std::vector<int64_t> batch;
+    {
+        auto sel = prepare(db_.get(), kEvictBatchSql);
+        if (!sel)
+            return std::unexpected(std::move(sel.error()));
+        if (!bind_all(sel->get(), dir_row, std::max<int64_t>(batch_rows, 1)))
+            return std::unexpected(std::format("evict: bind: {}", sqlite3_errmsg(db_.get())));
+        while ((rc = sqlite3_step(sel->get())) == SQLITE_ROW)
+            batch.push_back(sqlite3_column_int64(sel->get(), 0));
+        if (rc != SQLITE_DONE)
+            return std::unexpected(std::format("evict: {}", sqlite3_errmsg(db_.get())));
+    }
+    // RETURNING answers each delete; sqlite3_changes() is not read (it is shared by every thread
+    // that uses this FULLMUTEX connection).
+    auto del = prepare(db_.get(), "DELETE FROM paths WHERE path_row = ?1 RETURNING file_row");
+    auto orphan = prepare(db_.get(), "DELETE FROM files WHERE file_row = ?1 AND NOT EXISTS "
+                                     "(SELECT 1 FROM paths WHERE file_row = ?1) RETURNING file_row");
+    if (!del || !orphan)
+        return std::unexpected(std::move(!del ? del.error() : orphan.error()));
+    for (const int64_t path_row : batch) {
+        sqlite3_reset(del->get());
+        if (!bind_all(del->get(), path_row))
+            return std::unexpected(std::format("evict: bind: {}", sqlite3_errmsg(db_.get())));
+        while ((rc = sqlite3_step(del->get())) == SQLITE_ROW) {
+            const int64_t file_row = sqlite3_column_int64(del->get(), 0);
+            ++result.entries;
+            sqlite3_reset(orphan->get());
+            if (!bind_all(orphan->get(), file_row))
+                return std::unexpected(std::format("evict: bind: {}", sqlite3_errmsg(db_.get())));
+            while ((rc = sqlite3_step(orphan->get())) == SQLITE_ROW) {
+            }
+            if (rc != SQLITE_DONE)
+                return std::unexpected(std::format("evict: {}", sqlite3_errmsg(db_.get())));
+        }
+        if (rc != SQLITE_DONE)
+            return std::unexpected(std::format("evict: {}", sqlite3_errmsg(db_.get())));
+    }
+
+    auto cov = prepare(
+        db_.get(),
+        "INSERT INTO coverage(volume_id, scope_path, kind, entries, recorded_at) "
+        "VALUES (?1, ?2, 'evicted', ?3, ?4) ON CONFLICT(volume_id, scope_path, kind) DO UPDATE SET "
+        "entries = entries + excluded.entries, recorded_at = excluded.recorded_at");
+    if (!cov)
+        return std::unexpected(std::move(cov.error()));
+    if (!bind_all(cov->get(), volume_id, std::string_view{*scope}, result.entries, now) ||
+        sqlite3_step(cov->get()) != SQLITE_DONE)
+        return std::unexpected(std::format("evict: coverage: {}", sqlite3_errmsg(db_.get())));
+    if (auto c = txn->commit(); !c)
+        return std::unexpected(std::move(c.error()));
+    result.evicted = true;
+    result.scope = std::move(*scope);
+    return result;
+}
+
+std::expected<std::string, std::string> ImprintDb::dir_scope_locked(int64_t dir_row,
+                                                                    const std::string& mount_path) {
+    // Names from the directory up to the root, then joined below the mount path. Depth is bounded
+    // by the walk that wrote the rows; the bound here only stops a corrupt parent cycle.
+    auto up = prepare(db_.get(), "SELECT parent_dir_row, name FROM dirs WHERE dir_row = ?1");
+    if (!up)
+        return std::unexpected(std::move(up.error()));
+    std::vector<std::string> names;
+    std::optional<int64_t> at = dir_row;
+    constexpr std::size_t kMaxDepth = 4096;
+    while (at && names.size() <= kMaxDepth) {
+        sqlite3_reset(up->get());
+        if (!bind_all(up->get(), *at) || sqlite3_step(up->get()) != SQLITE_ROW)
+            return std::unexpected(std::format("directory {} is missing: {}", *at, sqlite3_errmsg(db_.get())));
+        names.push_back(column_text(up->get(), 1).value_or(""));
+        at = sqlite3_column_type(up->get(), 0) == SQLITE_NULL
+                 ? std::nullopt
+                 : std::optional<int64_t>{sqlite3_column_int64(up->get(), 0)};
+    }
+    if (at)
+        return std::unexpected(std::format("directory {} is nested past {} levels", dir_row, kMaxDepth));
+    std::filesystem::path scope{mount_path};
+    for (auto it = names.rbegin(); it != names.rend(); ++it) {
+        if (!it->empty()) // the root row carries an empty name
+            scope /= *it;
+    }
+    return scope.string();
+}
+
 } // namespace yuzu::imprint

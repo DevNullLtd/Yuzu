@@ -623,3 +623,118 @@ TEST_CASE("imprint db: the free-disk floor pauses admission and sets no volume s
     CHECK(*s.db->admit(s.volume, settings, 100 * kGiB, 10) == IndexingState::disabled_budget_too_small);
     CHECK_FALSE(s.db->admit(12345, settings, 100 * kGiB, 10).has_value()); // no such volume
 }
+
+namespace {
+
+std::string scope_of(const char* name) { return (fs::path("/vol/a") / name).string(); }
+
+std::string explain(const Store& s, const char* sql) {
+    auto raw = raw_open(s.db_path());
+    sqlite3_stmt* stmt = nullptr;
+    const std::string text = std::string{"EXPLAIN QUERY PLAN "} + sql;
+    REQUIRE(sqlite3_prepare_v2(raw.get(), text.c_str(), -1, &stmt, nullptr) == SQLITE_OK);
+    std::string plan;
+    while (sqlite3_step(stmt) == SQLITE_ROW)
+        plan += reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3)) + std::string{"\n"};
+    sqlite3_finalize(stmt);
+    return plan;
+}
+
+} // namespace
+
+TEST_CASE("imprint db: eviction removes the coldest directory first and writes one evicted row",
+          "[imprint][db][eviction]") {
+    Store s{"yuzu_test_imprint_evict_"};
+    fill(s, 4, 3, 20, 1000); // d0 is the coldest (newest_change_at 1000), d3 the warmest
+    const auto first = s.db->evict_coldest(s.volume, 100, 50);
+    REQUIRE(first.has_value());
+    CHECK(first->evicted);
+    CHECK(first->scope == scope_of("d0"));
+    CHECK(first->entries == 3);
+    CHECK(count_of(s, "SELECT count(*) FROM paths WHERE dir_row = (SELECT dir_row FROM dirs WHERE name='d0')") == "0");
+    CHECK(count_of(s, "SELECT count(*) FROM paths") == "9"); // d1..d3 untouched
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "9"); // d0's files went with their last name
+
+    const auto cov = s.db->coverage(s.volume);
+    REQUIRE(cov.has_value());
+    REQUIRE(cov->size() == 1);
+    CHECK((*cov)[0].scope_path == scope_of("d0"));
+    CHECK((*cov)[0].kind == "evicted");
+    CHECK((*cov)[0].entries == 3);
+
+    // The next batch takes the next directory: d0 holds nothing now.
+    const auto second = s.db->evict_coldest(s.volume, 100, 51);
+    CHECK(second->scope == scope_of("d1"));
+    CHECK(second->entries == 3);
+}
+
+TEST_CASE("imprint db: eviction ties are broken by directory row, and a batch is bounded",
+          "[imprint][db][eviction]") {
+    Store s{"yuzu_test_imprint_evict_ties_"};
+    fill(s, 3, 5, 20, 1000);
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "UPDATE dirs SET newest_change_at = 7 WHERE name IN ('d1', 'd2')");
+        raw_exec(raw.get(), "UPDATE dirs SET newest_change_at = 99 WHERE name = 'd0'");
+    }
+    // d1 and d2 tie on time; d1 has the lower row.
+    const auto a = s.db->evict_coldest(s.volume, 2, 50);
+    CHECK(a->scope == scope_of("d1"));
+    CHECK(a->entries == 2); // bounded: five names, two per batch
+    const auto b = s.db->evict_coldest(s.volume, 2, 51);
+    CHECK(b->scope == scope_of("d1")); // the remainder of the same directory first
+    const auto c = s.db->evict_coldest(s.volume, 2, 52);
+    CHECK(c->scope == scope_of("d1"));
+    CHECK(c->entries == 1);
+    CHECK(s.db->evict_coldest(s.volume, 2, 53)->scope == scope_of("d2"));
+
+    // One coverage row per directory; its entries count grows with each batch.
+    const auto cov = s.db->coverage(s.volume);
+    REQUIRE(cov->size() == 2);
+    CHECK((*cov)[0].scope_path == scope_of("d1"));
+    CHECK((*cov)[0].entries == 5);
+    CHECK((*cov)[0].recorded_at == 52);
+}
+
+TEST_CASE("imprint db: evicting one directory keeps a hard-linked file named elsewhere",
+          "[imprint][db][eviction]") {
+    Store s{"yuzu_test_imprint_evict_links_"};
+    const auto cold = *s.db->ensure_dir(s.volume, s.root, "cold", 1, 10);
+    const auto warm = *s.db->ensure_dir(s.volume, s.root, "warm", 1, 20);
+    FileInfo f;
+    f.volume_id = s.volume;
+    f.file_id[0] = 5;
+    f.incarnation_known = true;
+    const auto file = *s.db->put_file(f);
+    REQUIRE(s.db->add_path(file, cold, "a").has_value());
+    REQUIRE(s.db->add_path(file, warm, "b").has_value());
+
+    const auto r = s.db->evict_coldest(s.volume, 10, 1);
+    CHECK(r->scope == scope_of("cold"));
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "1");
+    CHECK(count_of(s, "SELECT name FROM paths") == "b");
+    CHECK_FALSE(s.db->evict_coldest(s.volume, 10, 2)->scope.empty()); // warm now
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "0");
+    const auto none = s.db->evict_coldest(s.volume, 10, 3);
+    REQUIRE(none.has_value());
+    CHECK_FALSE(none->evicted);
+}
+
+TEST_CASE("imprint db: the eviction selections use no temporary b-tree", "[imprint][db][eviction]") {
+    // temp_store=MEMORY keeps a temp structure off the disk; the statements are also written to
+    // need none, so temporary space is zero by construction. The plan is the proof.
+    Store s{"yuzu_test_imprint_plan_"};
+    fill(s, 3, 2, 20);
+    for (const char* sql : {kColdestDirSql, kEvictBatchSql}) {
+        std::string text = sql;
+        for (const char* param : {"?1", "?2"}) {
+            const auto at = text.find(param);
+            if (at != std::string::npos)
+                text.replace(at, 2, "1");
+        }
+        const auto plan = explain(s, text.c_str());
+        INFO(sql << "\n" << plan);
+        CHECK(plan.find("TEMP B-TREE") == std::string::npos);
+        CHECK(plan.find("SEARCH") != std::string::npos);
+    }
+}

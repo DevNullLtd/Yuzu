@@ -162,6 +162,23 @@ struct FileInfo {
     int64_t changed_at{0};
 };
 
+/// Result of one eviction batch.
+struct EvictResult {
+    bool evicted{false}; ///< false when no directory holds an indexed entry
+    std::string scope;   ///< the directory whose entries were removed
+    int64_t entries{0};  ///< names removed in this batch
+};
+
+/// The selections eviction runs. Both are index scans in order, so they need no temporary b-tree
+/// (the unit suite pins that with EXPLAIN QUERY PLAN): the coldest directory that still holds an
+/// entry, and a bounded batch of one directory's entries.
+inline constexpr const char* kColdestDirSql =
+    "SELECT d.dir_row FROM dirs d WHERE d.volume_id = ?1 AND EXISTS "
+    "(SELECT 1 FROM paths p WHERE p.dir_row = d.dir_row) "
+    "ORDER BY d.newest_change_at, d.dir_row LIMIT 1";
+inline constexpr const char* kEvictBatchSql =
+    "SELECT path_row FROM paths WHERE dir_row = ?1 LIMIT ?2";
+
 struct DbCloser {
     void operator()(sqlite3* db) const;
 };
@@ -202,6 +219,13 @@ public:
     admit(int64_t volume_id, const Settings& settings, std::optional<int64_t> free_disk_bytes,
           int64_t now);
 
+    /// Removes up to `batch_rows` names of the coldest directory of `volume_id` (the smallest
+    /// newest_change_at, ties by directory row), drops a file with its last name, and writes or grows
+    /// that directory's `evicted` coverage row in the same transaction. Call it again for the
+    /// remainder of a directory larger than one batch.
+    [[nodiscard]] std::expected<EvictResult, std::string>
+    evict_coldest(int64_t volume_id, int64_t batch_rows, int64_t now);
+
     /// Adds a volume (state `building`) or refreshes what the operating system reports about a
     /// known one, and answers its id. `now` is epoch seconds.
     [[nodiscard]] std::expected<int64_t, std::string>
@@ -238,6 +262,8 @@ private:
     std::expected<void, std::string> set_volume_state_locked(int64_t volume_id, VolumeState state,
                                                              int64_t now);
     std::expected<VolumeRecord, std::string> volume_locked(int64_t volume_id);
+    std::expected<std::string, std::string> dir_scope_locked(int64_t dir_row,
+                                                             const std::string& mount_path);
 
     std::mutex mu_;
     std::unique_ptr<sqlite3, DbCloser> db_;
