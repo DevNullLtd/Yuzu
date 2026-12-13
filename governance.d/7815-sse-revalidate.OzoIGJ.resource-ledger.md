@@ -1,0 +1,21 @@
+# Resource ledger: #7815 (SSE stream revalidation)
+
+Base: Gate 1 table at 485b02f0e7, updated for the fix commits up to c016d2433f.
+cpp-safety judged the ledger complete at 485b02f0e7 and reported no new raw resources in its later passes (a472aae6c3, 2c31dbfe01).
+
+| Resource | Owner | Acquire | Release |
+|---|---|---|---|
+| `shared_ptr<const StreamAuthorityApi>` | ServerImpl wiring and each provider closure | `make_stream_authority_api` in `server.cpp` | refcount; callables hold `AuthRoutes&` and `MetricsRegistry*` borrows that must outlive the HTTP workers |
+| `shared_ptr<const httplib::Request>` attach request copy (holds credential headers) | watch recheck closure and provider state | after gate and lease, before bus subscribe | with the provider closure |
+| `StreamCloseInfo::request` raw borrow | borrows the copy above (dashboard route keeps it alive through the watch closure only: saf-5, open) | per stream | none |
+| `StreamAuthorityWatch` state | provider closure (`shared_ptr`) | attach | with the provider |
+| StreamBudget lease, bus subscription | existing RAII and `noexcept` releaser | unchanged | releaser; before it is installed, `UnwindGuard` on all three routes (f1e8ac29bd, separate try blocks 5b4bbe56e2) |
+| `SseSinkState` queue batch | provider pass (swap under mutex); remainder requeued when a check falls due | per pass | scope exit; queues capped at 500 (legacy) and 1000 (dashboard) frames, not bytes |
+| `AuditProbeScope` injected session | thread_local scope object | `fleet_read_for_stream_recheck` | scope destructor restores the outer value |
+| thread_local closing predicate | RAII scope in `stream_authority_api.cpp` | per recheck | restored on return and throw |
+| `set_recheck_gate_hooks_for_test` hooks (`std::function`, test only) | the seam object | tests, before streams run | with the object; unsynchronised |
+| Browser retry timers and `EventSource` objects (`instruction_ui.cpp`, `static/yuzu-operate.js`) | page script | on a close or renew | teardown in the page script (`clearTimeout` seen in `yuzu-operate.js`; drawer teardown not re-checked for this ledger), or page unload |
+
+No new thread, file descriptor, handle, SQLite or OpenSSL object, or subprocess.
+
+Sanitizers: cpp-safety asked for ASan/UBSan and TSan on the stream suites at head. Neither was run on the fix tip.
