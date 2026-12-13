@@ -927,7 +927,8 @@ private:
  * causes are gaps.
  *
  * POSITION. position is the last completed point: dirs = the directories currently entered, each Frame
- * carrying that directory's name and the dev/file_id its listing reported, after = the last completed
+ * carrying that directory's name and the dev, file_id and creation time (microseconds, 0 unknown) its listing
+ * reported, as the root does, after = the last completed
  * entry name in the innermost one. A file, a link, a skipped entry and a directory recorded as a gap are
  * completed by their own step; an entered directory is completed only when its whole subtree is. So a
  * slice that ends after a directory's own visit and before its entries are consumed (the row cap on the
@@ -944,11 +945,14 @@ private:
  * is missing or no longer a directory the remaining frames are dropped and the walk continues with the first
  * entry >= the name, treated as new. A cursor name is never joined into a path that is listed unless that exact
  * name appeared as a Type::dir entry of the parent's real listing in this call. When a frame's recorded
- * identity half (device or file id) is known and the listing reads it as another value OR as unknown (0) (the
- * directory was replaced), or the same holds for resume.root_dev/root_file_id against the root listing,
+ * identity half (device or file id) is known and the listing reads it as another value OR as unknown (0), or its
+ * recorded creation time is known and the listing reads another known one (the directory was replaced), or the
+ * same holds for resume.root_dev, root_file_id and root_birth against the root listing,
  * `restarted` is set and that subtree (or the root) starts from its first entry: duplicates are possible, a
  * silent skip is not. The RAW reading is compared, so a half that was known never survives an unknown reading;
- * a half that was unknown and is now known is refinement, never a restart. A name a Position cannot hold
+ * a half that was unknown and is now known is refinement, never a restart. The creation time is the one half
+ * compared only when both readings know it: a filesystem that keeps none, or a read that fails once, is the ids'
+ * decision, and the recorded time is kept. A name a Position cannot hold
  * (valid_component false) is reported as a name_too_long gap, and an entry that carries DirEntry::gap as a gap
  * with the leg's cause; neither costs entry budget, is visited or entered, or is placed in the position, and
  * neither is ever matched against a resume frame: a gap-bearing entry that carries the frame's name leaves the
@@ -963,20 +967,32 @@ private:
  * change between slices that moves neither is not seen and leaves no gap: an entry added at or before
  * the resume point of a directory that kept its identity, a completed directory swapped for another of
  * the same name, and a replacement that reports the same identity as the directory it replaced (a
- * filesystem may reuse one), or differs from it only in halves (device, file id) that the RECORD left
- * unreported. Entries missed that way are not visited. (The rule is per half: a half the record knows
- * that the replacement does not report IS a change, and is detected.) A walk of more than one slice is
- * not a snapshot.
+ * filesystem may reuse one) and, where the volume keeps a creation time, was made in the same microsecond (or
+ * the volume keeps none, so the ids alone decide), or differs from it only in halves (device, file id, creation
+ * time) that the RECORD left unreported. Entries missed that way are not visited. (The rule is per half: a half
+ * the record knows that the replacement does not report IS a change, and is detected, except the creation
+ * time, which is compared only when both readings know it.) A walk of more than one slice is not a snapshot.
  *
  * PAGED DIRECTORIES (opt-in: WalkLimits::paged_dirs AND FsOps::list_page; off for every consumer that does not
  * ask, and then a directory over max_dir_entries is the dir_truncated gap above, exactly as before). A directory
- * is listed in sorted pages of max_dir_entries names: each page is a FRESH listing of the names above a floor (the
- * resume position's frame name or `after` for the first page of a resumed directory, then the last name of the
- * page before), so nothing is held between pages. In a directory that keeps its identity an entry that exists
- * throughout is visited once, but an entry CREATED below the floor between two pages is never visited and nothing
- * reports a gap (the restart test compares only (device, file id); the NOT DETECTED paragraph above says the same
- * of resumed slices). The Position is unchanged: its `after` and frame names are the floor, so there is no cursor
- * or wire change. A slice may end between two pages, at
+ * is listed in sorted pages of max_dir_entries names: each page is the names above a floor (the resume position's
+ * frame name or `after` for the first page of a resumed directory, then the last name of the page before). The
+ * POSIX leg answers a page from the names of ONE pass over the directory that it kept (PageSet: the smallest names
+ * above the floor, within PosixFsOptions::page_set_bytes, 8 MiB by default); a page the set cannot give is the next
+ * pass, which refills it. The Windows leg makes a pass per page. What the paged mode guarantees, and what it does not:
+ *   - a directory that keeps its identity and takes no rename across the floor omits no entry that exists throughout
+ *     the walk, and visits each once; an entry CREATED below the floor between two pages is never visited and
+ *     nothing reports a gap, and an entry created after the pass that filled the set is not in the pages it serves;
+ *   - a directory whose identity changes between two pages is restarted from its first entry: duplicates are
+ *     possible, an omission is not;
+ *   - the entries visited before a fault on page k stay visited, and the fault is one gap with the leg's cause;
+ *   - the names and types of a page are those of the pass that read them, not of the moment the page is used;
+ *   - the identity is (device, file id, creation time in microseconds): two directories made in the same microsecond
+ *     under one device and file id are not told apart, and a filesystem that reports no creation time (every read
+ *     answers 0) compares on the ids only;
+ *   - a directory whose one pass outlasts the slice budget makes no progress in that slice (the next slice makes the
+ *     same pass), which the caller's stall governor counts.
+ * The Position is unchanged in kind: its `after` and frame names are the floor. A slice may end between two pages, at
  * the position of the last completed entry; the next slice resumes above it. It may also end inside the read of
  * a page: the leg asks the stop hook while it enumerates (POSIX: on the first name and every 1,024 names, wanted
  * or not; Windows: before each 64 KiB directory batch, so at most one batch, about 600 records at the smallest
@@ -991,17 +1007,18 @@ private:
  * page that does not fit
  * max_retained_bytes is a memory_cap gap, a page fault is one gap with the leg's cause (the directory counts as
  * completed), and a run of entries with equal names longer than a page is a dir_truncated gap, never a silent cut.
- * IDENTITY: a replaced directory is told by the (device, file id) its pages report, which is the identity the
- * NOT DETECTED paragraph above limits: a replacement that reports the identity of the directory it replaced
- * (an inode a filesystem reuses, a file index a volume does not keep unique) is not seen, and entries it holds
- * below the floor are then missed. A directory whose page says
+ * IDENTITY: a replaced directory is told by the (device, file id, creation time) its pages report, which is the
+ * identity the NOT DETECTED paragraph above limits: a replacement that reports the identity of the directory it
+ * replaced is not seen, and entries it holds below the floor are then missed. A directory whose page says
  * more follows but reports NO file id is never paged: it is the dir_truncated gap above, none of its entries
  * visited and no further page fetched (a replacement could not be told, and the resume would silently skip or
  * repeat). When a later page reports another identity than the first, `restarted` is set and the directory
- * starts again from its first entry (duplicates are possible; a replacement omits nothing, though an entry created below the floor can be missed: see above); the same holds when the
- * first page was cut from a stale resume position of a directory that turns out to be replaced, which is
- * discarded and listed from the start. Paging costs one full enumeration of the directory per page (a
- * million-entry directory is twenty passes): bounded, never silent. A slice cut inside a page it
+ * starts again from its first entry (duplicates are possible; a replacement omits nothing, though an entry created
+ * below the floor can be missed: see above); the same holds when the first page was cut from a stale resume
+ * position of a directory that turns out to be replaced, which is
+ * discarded and listed from the start. A pass is one full enumeration of the directory: a directory whose names
+ * fit the set takes one pass for all its pages, a larger one takes a pass per refill (a million names of 12 bytes
+ * take about ten with the default set and a 56-byte DirEntry): bounded, never silent. A slice cut inside a page it
  * reads, before it has entered a directory, completed an entry or restarted, returns `resume`
  * itself with advanced false and restarted false, which the caller's stall governor counts: a
  * deadline or row cap that falls inside one pass over that page does this, and so does a run of
