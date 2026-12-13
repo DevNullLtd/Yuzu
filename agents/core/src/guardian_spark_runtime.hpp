@@ -119,11 +119,6 @@ namespace yuzu::agent {
 
 class SparkKeyRuleIndex; // spark_key_rule_index.hpp (fwd - kept out of this header's include set)
 
-/// Why an evaluation is running. Initial and Convergence come from the runtime /
-/// scheduler; Event comes from a SparkEvent hint. The verdict path is identical
-/// (always a live re-read); the reason only tunes pending-initial bookkeeping.
-enum class EvalReason { Initial, Event, Convergence };
-
 /// What the file reader must resolve for a key. One watcher serves rules with
 /// different caps, so the reader hashes ONCE at the largest admitting cap and the
 /// evaluator projects oversize per-rule. hash_cap == 0 means no rule on the key

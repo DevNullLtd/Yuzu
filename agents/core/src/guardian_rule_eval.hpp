@@ -36,6 +36,7 @@
 #include <yuzu/guardian_file_hash_limits.hpp> // kMaxFileHashBytes, clamp_max_hash_bytes (#2233 item 6)
 #include <yuzu/plugin.h>        // YUZU_EXPORT
 #include <yuzu/agent/guard.hpp> // GuardDrift
+#include <yuzu/agent/resilience_strategy.hpp> // ResilienceConfig
 #include <yuzu/agent/spark.hpp> // ServiceRunState
 
 #include "guardian_emit_decider.hpp"
@@ -56,6 +57,15 @@ enum class AssertionKind {
     ServiceRunning, ///< service-running: desired Running
     ServiceStopped, ///< service-stopped: desired Stopped
 };
+
+/// Why an evaluation is running. Initial and Convergence come from the runtime /
+/// scheduler; Event comes from a SparkEvent hint. The verdict path is identical
+/// (always a live re-read).
+enum class EvalReason { Initial, Event, Convergence };
+
+/// Whether the live state matched the rule on one pass, independent of whether
+/// that pass emits anything. Unknown = the read could not determine live state.
+enum class ComplianceVerdict { Unknown, Compliant, Drifted };
 
 /// The guard_type wire token ("file" | "registry" | "service") for an assertion kind.
 /// Health and Lifecycle events derive guard_type from the assertion this way; the
@@ -95,6 +105,10 @@ struct RuleAssertion {
     std::string expected_value;
     std::string value_name;  ///< the registry value the reader reads + memoises per key across rules that
                              ///< watch the same value_name; NOT part of the compliance verdict here.
+    // Fix-rule inputs. The evaluators do not read these three.
+    bool enforce{false};           ///< the rule's enforcement_mode is "enforce"
+    std::string value_type;        ///< registry-value-equals: the authored value type, for a write
+    ResilienceConfig resilience{}; ///< the authored retry policy
 };
 
 /// #2233 item 6: hard ceiling on an AUTHORED max_bytes, applied (after the existing
