@@ -49,17 +49,20 @@
 /// finished `kReturnMargin` before `hard_end` (the caller passes D + 500 ms), and never negative.
 /// The wait and the drain together never pass that deadline.
 ///
-/// RESERVED DESCRIPTOR. The constructor reserves a descriptor (`/dev/null`), so taking the dup
-/// with `dup3` onto it cannot fail with EMFILE. Check `reserved()` BEFORE constructing any client
-/// and treat false as not sent. If `adopt` still fails it fails closed and `adopt` returns false:
-///  - normally the library's socket is replaced by an AF_UNIX socket, so its connect fails (the
-///    spike's M4 refusal);
-///  - when even that socket cannot be made (descriptors exhausted, the likely partner of a failed
-///    adopt) the fallback is `shutdown(SHUT_RDWR)` on the unconnected socket. The kernel then
-///    still lets the connect succeed, but the first send fails with EPIPE: no application byte
-///    reaches the peer, the connection is made and is not guarded. `ReleaseRecord::
-///    refused_by_shutdown` records that this refusal ran.
-/// A failed adopt is sticky: every later adopt on the guard is refused too (spec A-S2).
+/// RESERVED DESCRIPTORS (A-G3). The constructor reserves two descriptors: `/dev/null`, so taking
+/// the dup with `dup3` onto it cannot fail with EMFILE, and an AF_UNIX socket for the refusal. If
+/// either cannot be made the guard is NOT READY: `reserved()` is false (and `ReleaseRecord::
+/// reserved`), nothing is held, and no exception is thrown. Check `reserved()` BEFORE constructing
+/// any client and treat false as not sent (NotSent / LocalResourceUnavailable): no client, no
+/// connection, no byte. `adopt` on a guard that is not ready returns false and is sticky, but it
+/// has nothing to put under the library's socket, so it cannot stop a connect: the check above is
+/// the contract.
+/// A ready guard whose `adopt` fails (the dup onto the reservation) fails closed and `adopt`
+/// returns false: the library's socket is replaced by a `dup3` of the refusal socket, so its
+/// connect fails (the spike's M4 refusal). That needs no new descriptor, so exhaustion cannot make
+/// the refusal fail; there is no shutdown fallback. A failed adopt is sticky: every later adopt
+/// on the guard is refused too (spec A-S2). Residual: `dup3` itself can fail only on an invalid
+/// library socket (it could not connect either) or the kernel's EBUSY race in dup3(2).
 ///
 /// THREADS (A-G2). The request thread calls every member except `cut()`. The watchdog calls
 /// `cut()` from its own thread and never `fd()`: the descriptor number is not lent to other
@@ -263,27 +266,17 @@ inline void set_linger_abort(int fd) noexcept {
     return e == ECONNRESET || e == EPIPE;
 }
 
-/// The spike's M4 refusal: put an AF_UNIX socket under the library's number so its connect fails.
-/// When no socket can be made (descriptors exhausted) the fallback is `shutdown(SHUT_RDWR)` on the
-/// not-yet-connected socket. That does NOT make the connect fail: on Linux the shutdown returns
-/// ENOTCONN, the connect then succeeds and the first send fails with EPIPE, so no application byte
-/// leaves but the connection can be made and is not guarded. The test pins only that the send fails
-/// and no byte reaches the peer, not the connect result. Returns true when the fallback ran, so the
-/// release record can say which refusal was used.
-inline bool refuse_connect(int library_socket) noexcept {
-    const int u = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+/// The spike's M4 refusal: put a copy of the guard's AF_UNIX refusal socket (made in the
+/// constructor, A-G3) under the library's number so its connect fails. No descriptor is needed.
+/// With no refusal socket (the guard is not ready) there is nothing to do.
+inline void refuse_connect(int refusal_socket, int library_socket) noexcept {
+    if (refusal_socket < 0)
+        return;
     int rc = -1;
-    if (u >= 0) {
-        do {
-            rc = ::dup3(u, library_socket, O_CLOEXEC); // not dup2 + fcntl: no inheritable window
-        } while (rc < 0 && errno == EINTR);
-        ::close(u);
-    }
-    if (rc < 0) {
-        (void)::shutdown(library_socket, SHUT_RDWR);
-        return true;
-    }
-    return false;
+    do {
+        // dup3, not dup2 + fcntl: no inheritable window
+        rc = ::dup3(refusal_socket, library_socket, O_CLOEXEC);
+    } while (rc < 0 && errno == EINTR);
 }
 
 } // namespace close_guard_detail
@@ -368,13 +361,9 @@ struct CleanDecision {
 /// What a release did, for logs. Written by the guard; never read back by it.
 struct ReleaseRecord {
     CleanDecision decision{}; ///< copy of the latched decision
-    bool reserved = false;    ///< the descriptor was reserved at construction
+    bool reserved = false;    ///< both descriptors were reserved at construction (ready)
     bool adopted = false;
     bool adopt_failed = false; ///< an adopt failed closed (the connect was refused)
-    /// A refusal used the shutdown fallback, not the AF_UNIX replacement: the connect may have
-    /// succeeded (no request byte can leave, but the connection exists). A caller that must keep
-    /// "no connection was made" reads this.
-    bool refused_by_shutdown = false;
     int replaced_abortive = 0; ///< earlier attempts' dups released with RST (J.1)
     bool released = false;
     bool abortive = false;
@@ -406,6 +395,13 @@ public:
     explicit CloseGuard(ReleaseRecord& record) noexcept
         : record_(record), fd_(::open("/dev/null", O_RDONLY | O_CLOEXEC)) {
         record_ = ReleaseRecord{};
+        if (fd_ >= 0) {
+            refusal_fd_ = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+            if (refusal_fd_ < 0) { // not ready: hold nothing (A-G3)
+                ::close(fd_);
+                fd_ = -1;
+            }
+        }
         record_.reserved = fd_ >= 0;
     }
     ~CloseGuard() { release_impl(); }
@@ -415,7 +411,8 @@ public:
     CloseGuard(CloseGuard&&) = delete;
     CloseGuard& operator=(CloseGuard&&) = delete;
 
-    /// False when no descriptor could be reserved: construct no client, the call is not sent.
+    /// False when the guard could not reserve its descriptors (A-G3): construct no client, the
+    /// call is not sent (NotSent / LocalResourceUnavailable). Nothing is held then.
     [[nodiscard]] bool reserved() const noexcept { return fd_ >= 0; }
 
     /// The dup's number, for the request thread only (tests, logs). -1 after the release. Other
@@ -544,8 +541,7 @@ public:
 
 private:
     void refuse(int library_socket) noexcept {
-        if (close_guard_detail::refuse_connect(library_socket))
-            record_.refused_by_shutdown = true;
+        close_guard_detail::refuse_connect(refusal_fd_, library_socket);
     }
 
     CleanDecision latch(CleanDecision d) noexcept {
@@ -559,6 +555,10 @@ private:
         if (released_)
             return;
         released_ = true;
+        if (refusal_fd_ >= 0) {
+            ::close(refusal_fd_);
+            refusal_fd_ = -1;
+        }
         if (fd_ >= 0) {
             if (adopted_) {
                 record_.at_release = read_unacked_payload(fd_); // J.7: recorded only
@@ -641,6 +641,7 @@ private:
 
     ReleaseRecord& record_;
     int fd_ = -1;
+    int refusal_fd_ = -1; ///< AF_UNIX socket for the refusal, made in the constructor (A-G3)
     int lib_fd_ = -1;
     bool adopted_ = false;
     bool adopt_failed_ = false;
