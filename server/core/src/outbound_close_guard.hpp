@@ -16,7 +16,8 @@
 ///    `release`) and is abortive on every path that did not call `mark_clean` with a CLEAN result,
 ///    exceptions and early returns included.
 ///  - J.2 / J.2-A1. `mark_clean` is the success path's only call. It refuses at once when `send()`
-///    did not return true or the whole body was not handed to the library. Otherwise it WAITS for
+///    did not return true, the response is not complete (A-G6) or the whole body was not handed to
+///    the library. Otherwise it WAITS for
 ///    the FIN-aware unacknowledged payload (J.3) to reach 0, on one deadline that the J.6 drain
 ///    then shares; settles; and judges every condition ONCE, the receive queue (SIOCINQ, at most
 ///    `kRecvDrainCap`) included.
@@ -73,6 +74,15 @@
 /// `mark_clean`'s reading meaningless. THE RULE: the caller stops and JOINS the watchdog before
 /// `mark_clean` and before the guard is destroyed (and so before `release`). A `cut()` that is
 /// still running, or starts, during or after the guard's destruction is undefined behaviour.
+///
+/// NO RESEND (A-G4). A guard must refuse any socket once the request may have left. `adopt` takes a
+/// REPLACEMENT only when the earlier adopted socket never connected (`getpeername` on the guard's
+/// dup fails with ENOTCONN); a connected socket, or any other `getpeername` failure, makes it
+/// refuse the new socket and latch (fail closed). The request thread also calls
+/// `mark_request_written()` when the request's first byte may be on the wire; after it every adopt
+/// is refused. A refusal sets `ReleaseRecord::resend_refused` (distinct from `adopt_failed`) and
+/// every later decision is ABORT. The refusal never yields "not sent": the request facts already
+/// say the request was sent, and the classifier is unchanged for this.
 
 #include <algorithm>
 #include <cerrno>
@@ -442,19 +452,36 @@ public:
         return true;
     }
 
+    /// The request thread's note that the request's first byte may now be on the wire (A-G4): from
+    /// here on every `adopt` is refused. Call it before the first write, or when the header writer
+    /// fires; it cannot be undone.
+    void mark_request_written() noexcept {
+        const std::lock_guard<std::mutex> lock(mu_); // against adopt() and cut()
+        request_written_ = true;
+    }
+
     /// httplib's `set_socket_options` callback: after socket(), before connect(). A second adopt
-    /// (another address) releases the earlier attempt's dup abortively first (J.1). On failure the
-    /// library's socket is refused (see RESERVED DESCRIPTOR above) and every later decision is
-    /// ABORT. A failed adopt is STICKY (spec A-S2): every later adopt on this guard is refused too,
-    /// so no connection can carry the request while `adopt_failed` is set.
+    /// (another address) is taken only when the earlier socket never connected (A-G4: `getpeername`
+    /// on the guard's dup fails with ENOTCONN) and the request was not marked written; it releases
+    /// the earlier attempt's dup abortively first (J.1). Otherwise the new socket is refused as a
+    /// resend (`ReleaseRecord::resend_refused`, STICKY, every later decision ABORT). On a failed
+    /// dup the library's socket is refused (see RESERVED DESCRIPTOR above) and every later decision
+    /// is ABORT. A failed adopt is STICKY (spec A-S2): every later adopt on this guard is refused
+    /// too, so no connection can carry the request while `adopt_failed` is set.
     [[nodiscard]] bool adopt(int library_socket) noexcept {
         const std::lock_guard<std::mutex> lock(mu_); // against cut(): adopted_ and the dup target
-        if (adopt_failed_) {
+        if (adopt_failed_ || resend_refused_) {
+            refuse(library_socket);
+            return false;
+        }
+        const bool replacing = adopted_ && fd_ >= 0;
+        if (request_written_ || (replacing && !earlier_never_connected())) {
+            resend_refused_ = true; // fail closed: the request may have left on the earlier socket
+            record_.resend_refused = true;
             refuse(library_socket);
             return false;
         }
         // The earlier dup must carry the linger BEFORE the replacement closes it.
-        const bool replacing = adopted_ && fd_ >= 0;
         if (replacing)
             close_guard_detail::set_linger_abort(fd_);
         int rc = -1;
@@ -478,8 +505,6 @@ public:
         return true;
     }
 
-    void mark_request_written() noexcept {}
-
     /// J.2 / J.2-A1, success path only. LATCHED: the first call decides; a later call (or a call
     /// after the release) returns the decision already taken and re-arms nothing.
     CleanDecision mark_clean(const DrainParams& p) noexcept {
@@ -497,11 +522,15 @@ public:
             d.reason = CleanReason::AbortSendFailed;
             return latch(d);
         }
+        if (!p.response_complete) { // A-G6: a CLEAN close needs a complete response
+            d.reason = CleanReason::AbortResponseIncomplete;
+            return latch(d);
+        }
         if (!p.body_handed) {
             d.reason = CleanReason::AbortBodyNotHanded;
             return latch(d);
         }
-        if (adopt_failed_) {
+        if (adopt_failed_ || resend_refused_) {
             d.reason = CleanReason::AbortAdoptFailed;
             return latch(d);
         }
@@ -552,6 +581,16 @@ public:
     }
 
 private:
+    /// A-G4: the earlier adopted socket never connected (`getpeername` fails with ENOTCONN). Any
+    /// other answer, success included, is "may have connected". Called with `mu_` held.
+    [[nodiscard]] bool earlier_never_connected() const noexcept {
+        sockaddr_storage peer{};
+        socklen_t len = sizeof peer;
+        // sockaddr_storage is the family-independent buffer the call is specified for.
+        const int rc = ::getpeername(fd_, reinterpret_cast<sockaddr*>(&peer), &len);
+        return rc != 0 && errno == ENOTCONN;
+    }
+
     void refuse(int library_socket) noexcept {
         close_guard_detail::refuse_connect(refusal_fd_, library_socket);
     }
@@ -657,6 +696,8 @@ private:
     int lib_fd_ = -1;
     bool adopted_ = false;
     bool adopt_failed_ = false;
+    bool resend_refused_ = false;  ///< A-G4, sticky
+    bool request_written_ = false; ///< A-G4: mark_request_written() was called
     bool marked_ = false;
     bool released_ = false;
     std::mutex mu_; ///< cut() against adopt() and the close (A-G2)
