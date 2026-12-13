@@ -150,6 +150,10 @@ inline constexpr std::chrono::milliseconds kStreamRecheckGraceJitterMax{5000};
 /// Maximum lifetime of one stream. These streams never end on their own when the execution
 /// completes, so this bounds the worker and the lease a connected client can hold.
 inline constexpr std::chrono::minutes kStreamMaxLifetime{30};
+/// Each stream's lifetime is shortened by a uniform amount up to this (never more than a tenth of
+/// the lifetime), so streams attached together do not all renew together. It only shortens: no
+/// stream outlives `kStreamMaxLifetime`.
+inline constexpr std::chrono::minutes kStreamLifetimeJitterMax{3};
 
 /// A fleet-read scope. The same type as `authz::VisibleSet` (pinned by a test): `nullopt` is
 /// unfiltered, a present set is a filter, and a present EMPTY set is deny-all. Declared here
@@ -168,6 +172,18 @@ struct ScopeRead {
     /// Defaults to the answer that rides a bounded grace and never widens.
     ScopeAnswer answer = ScopeAnswer::kDegraded;
     ScopeSet scope;  ///< meaningful only for kAdmitted
+    /// kAdmitted only: a narrowed admit composed while the RBAC enforcement view was stale. Equal
+    /// to the attach-time scope it confirms the stream; different, it is not acted on and rides the
+    /// grace like `kDegraded` (it may only be narrow because the view is stale).
+    bool stale_view = false;
+};
+
+/// One fleet-read pair a stream is admitted on. `StreamRecheck::scopes[i]` answers `targets[i]`.
+/// The two execution routes use one (`Execution:Read`); the legacy `/events` stream uses two
+/// (`Response:Read`, then `Execution:Read`).
+struct ScopeTarget {
+    std::string securable;
+    std::string operation;
 };
 
 /// One recheck's whole answer: the credential verdict and one `ScopeRead` per attach-time
@@ -253,6 +269,7 @@ public:
         std::chrono::milliseconds grace = kStreamRecheckGrace;
         std::chrono::milliseconds grace_jitter_max = kStreamRecheckGraceJitterMax;
         std::chrono::milliseconds lifetime = kStreamMaxLifetime;
+        std::chrono::milliseconds lifetime_jitter_max = kStreamLifetimeJitterMax;
     };
 
     enum class Action : std::uint8_t { kContinue, kClose };
@@ -304,7 +321,7 @@ private:
     }
     [[nodiscard]] TimePoint next_interval_after(TimePoint t) const;
     /// Judge one recheck answer. kContinue, or the close it demands.
-    [[nodiscard]] Decision judge(const StreamRecheck& answer);
+    [[nodiscard]] Decision judge(const StreamRecheck& answer, TimePoint asked_at);
     Decision close(StreamCloseReason reason, StreamCloseCause cause);
 
     std::string principal_;

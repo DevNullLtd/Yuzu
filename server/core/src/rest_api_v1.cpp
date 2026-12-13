@@ -25986,7 +25986,7 @@ void RestApiV1::register_routes(
             stream_revalidate::make_stream_watch(
                 stream_authority_api, attach_request, session->username,
                 std::vector<stream_revalidate::ScopeTarget>{{"Execution", "Read"}},
-                std::vector<stream_revalidate::ScopeSet>{gate.scope}));
+                std::vector<stream_revalidate::ScopeSet>{gate.scope}, {}));
         // The actor a close row names, captured now while the credential is still good (the
         // row is written at teardown, by when a revoked credential no longer resolves). Role
         // and class are derived as the MCP stream's close row derives them. This route is per
@@ -25994,7 +25994,7 @@ void RestApiV1::register_routes(
         // audit row's target are both `exec_id`, the same raw id the subscribe row names.
         stream_revalidate::StreamCloseInfo close_info;
         close_info.surface = detail::SseSurface::kApiEvents;
-        close_info.request = attach_request.get();
+        close_info.request = attach_request;
         close_info.principal = {session->username,
                                 auth::role_to_string(auth::effective_role(*session)),
                                 session->is_engine() ? std::string("engine") : std::string{}};
@@ -26003,15 +26003,11 @@ void RestApiV1::register_routes(
         close_info.correlation_id = cid;
         close_info.execution_id = exec_id;
 
-        // Endpoint-scoped metric: subscription count.
-        // Incremented BEFORE subscribe to avoid a race where a
-        // listener fires and modifies the gauge before this line
-        // runs.
+        // Endpoint-scoped metric: subscription count. The active gauge is bumped further down,
+        // once the guard that undoes it is in place.
         if (metrics_registry) {
             metrics_registry
                 ->counter("yuzu_server_sse_api_subscriptions_total", {{"route", "events"}})
-                .increment();
-            metrics_registry->gauge("yuzu_server_sse_api_active", {{"route", "events"}})
                 .increment();
         }
 
@@ -26096,17 +26092,23 @@ void RestApiV1::register_routes(
 
         // Until the releaser below is installed, a throw must not leave the listener on the bus
         // or the active gauge one too high.
+        bool counted_active = false;
         detail::UnwindGuard undo_subscribe{[&]() noexcept {
             // Separate tries: a throwing unsubscribe must not skip the gauge.
             try {
                 bus->unsubscribe(exec_id, sink_state->sub_id);
             } catch (...) {}
             try {
-                if (metrics_registry)
+                if (counted_active)
                     metrics_registry->gauge("yuzu_server_sse_api_active", {{"route", "events"}})
                         .decrement();
             } catch (...) {}
         }};
+        if (metrics_registry) {
+            metrics_registry->gauge("yuzu_server_sse_api_active", {{"route", "events"}})
+                .increment();
+            counted_active = true;
+        }
 
         // #7815: a server-initiated close ends the body cleanly (sink.done() then true), and
         // `Connection: close` makes httplib close the socket with it; without it the socket
@@ -26122,7 +26124,7 @@ void RestApiV1::register_routes(
         res.set_chunked_content_provider(
             "text/event-stream",
             [sink_state, exec_id_for_capture, metrics_registry, stream_budget, watch,
-             api = stream_authority_api, attach_request,
+             api = stream_authority_api,
              close_info](size_t /*offset*/, httplib::DataSink& s) -> bool {
                 // One pass: (a) wait and swap everything the pass will act on out of the shared
                 // state under the sink mutex, (b) release it, (c) run the authority watch with NO
@@ -26155,10 +26157,7 @@ void RestApiV1::register_routes(
                     // The pre-emit synthetic (the replay-gap signal set at handler setup) is
                     // taken out-of-band of the bounded queue, so a publisher burst cannot evict
                     // it, and is written FIRST.
-                    if (sink_state->pre_emit.has_value()) {
-                        pre_emit = std::move(sink_state->pre_emit);
-                        sink_state->pre_emit.reset();
-                    }
+                    pre_emit = sink_state->take_pre_emit_locked();
                     batch.swap(sink_state->queue);
                     // Read-and-zero the dropped total atomically with the swap, so the report
                     // is consistent with the queue the pass took and a worker that disconnects
@@ -26171,6 +26170,8 @@ void RestApiV1::register_routes(
                         ->counter("yuzu_server_sse_api_queue_overflow_total", {{"route", "events"}})
                         .increment(static_cast<double>(dropped_now));
                 }
+                stream_revalidate::note_frames_dropped(*api, detail::SseSurface::kApiEvents,
+                                                       dropped_now);
 
                 // #7815: the authority watch runs the recheck only when it is due (once per
                 // tick, not once per wake) and judges the grace and lifetime deadlines. A close
@@ -26187,16 +26188,16 @@ void RestApiV1::register_routes(
                 // client-disconnect count is added on that path.
                 const auto write_pending =
                     [&](const std::function<bool()>& stop) -> detail::SseBatchWrite {
-                    // The replay-gap synthetic first, then the dropped report (once per batch of
-                    // drops), then the queue.
-                    if (pre_emit.has_value() &&
-                        !detail::write_sse_slices(s, detail::format_id_prefixed_sse(*pre_emit)))
-                        return {false, 0};
-                    if (dropped_now > 0 &&
-                        !detail::write_sse_slices(
-                            s, detail::format_dropped_marker(dropped_now, exec_id_for_capture)))
-                        return {false, 0};
-                    return detail::write_sse_batch(s, batch, detail::format_id_prefixed_sse, stop);
+                // The replay-gap synthetic first, then the dropped report (once per batch of
+                // drops), then the queue.
+                if (pre_emit.has_value() &&
+                    !detail::write_sse_slices(s, detail::format_id_prefixed_sse(*pre_emit)))
+                    return {false, 0};
+                if (dropped_now > 0 &&
+                    !detail::write_sse_slices(
+                        s, detail::format_dropped_marker(dropped_now, exec_id_for_capture)))
+                    return {false, 0};
+                return detail::write_sse_batch(s, batch, detail::format_id_prefixed_sse, stop);
                 };
                 auto& authority = *watch;
                 const auto decision = authority.on_pass();
@@ -26209,8 +26210,8 @@ void RestApiV1::register_routes(
 
                 // A write that fails means the client left (the existing end of a stream).
                 const auto client_gone = [&api]() noexcept {
-                    stream_revalidate::note_client_disconnect(*api, detail::SseSurface::kApiEvents);
-                    return false;
+                stream_revalidate::note_client_disconnect(*api, detail::SseSurface::kApiEvents);
+                return false;
                 };
 
                 const auto done = write_pending([&] { return authority.due(); });
@@ -26235,14 +26236,14 @@ void RestApiV1::register_routes(
                     return client_gone();
                 return true;
             },
-            detail::adopt_quota_slot_into_stream(
-                [sink_state, bus, exec_id_for_capture, metrics_registry,
-                 lease](bool /*success*/) noexcept {
-                    // noexcept + catch-all: this runs from ~Response, a DESTRUCTOR, so an
-                    // escaping exception is std::terminate regardless of what httplib does
-                    // (#2037's class). The lock_guard added here is the throw site that made
-                    // the guard necessary. Matches the MCP sibling.
-                    try {
+            detail::adopt_quota_slot_into_stream([sink_state, bus, exec_id_for_capture,
+                                                  metrics_registry,
+                                                  lease](bool /*success*/) noexcept {
+                // noexcept + catch-all: this runs from ~Response, a DESTRUCTOR, so an
+                // escaping exception is std::terminate regardless of what httplib does
+                // (#2037's class). The lock_guard added here is the throw site that made
+                // the guard necessary. Matches the MCP sibling.
+                try {
                     {
                         // Under the sink mutex: `closed` is the provider's wait predicate,
                         // and a store between its predicate check and its atomic
@@ -26269,10 +26270,10 @@ void RestApiV1::register_routes(
                             .decrement();
                     }
                     // `lease` dies here, returning the worker to the one shared budget.
-                    } catch (...) {
-                        // Contained — see the note above.
-                    }
-                }));
+                } catch (...) {
+                    // Contained — see the note above.
+                }
+            }));
         undo_subscribe.dismiss();
     });
 

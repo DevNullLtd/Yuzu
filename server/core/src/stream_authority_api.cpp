@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdint>
 #include <exception>
+#include <format>
 #include <random>
 #include <utility>
 
@@ -44,25 +45,11 @@ std::chrono::milliseconds pick_retry_after(const StreamAuthorityApi& api) {
     return std::chrono::milliseconds{base + static_cast<std::int64_t>(rng()) % (span + 1)};
 }
 
-/// Credential verdict severity for folding several targets into one: the worst wins.
-int credential_rank(auth::CredentialCheck c) {
-    switch (c) {
-    case auth::CredentialCheck::kRevoked:
-        return 3;
-    case auth::CredentialCheck::kIndeterminate:
-        return 2;
-    case auth::CredentialCheck::kValidStale:
-        return 1;
-    case auth::CredentialCheck::kValid:
-        return 0;
-    }
-    return 3;  // an enumerator this switch does not know is never read as valid
-}
-
-ScopeRead to_scope_read(const authz::VisibleSet& admitted) {
+ScopeRead to_scope_read(authz::VisibleSet&& admitted, bool stale_view) {
     ScopeRead r;
     r.answer = ScopeAnswer::kAdmitted;
-    r.scope = admitted;
+    r.scope = std::move(admitted);
+    r.stale_view = stale_view;
     return r;
 }
 
@@ -133,33 +120,21 @@ StreamAuthorityApi::RecheckFn recheck_via_auth_routes(AuthRoutes& auth) {
                    const std::vector<ScopeTarget>& targets) -> StreamRecheck {
         if (targets.empty())
             return StreamRecheck{};  // indeterminate: nothing to ask is never an admit
-        auth::CredentialCheck credential = auth::CredentialCheck::kValid;
+        // One credential read for all the targets, so one verdict covers every scope: a refusal on
+        // one pair cannot be hidden behind a different verdict read for another. Between pairs a
+        // stopping server starts no further reads; an unread pair is Degraded.
+        auto answers =
+            auth.stream_authorities(attach_request, expected_principal, targets, recheck_closing);
+        if (answers.size() != targets.size())
+            return StreamRecheck{};
         std::vector<ScopeRead> scopes;
-        scopes.reserve(targets.size());
-        std::chrono::milliseconds confirmation_age{0};
-        for (const auto& target : targets) {
-            if (credential_rank(credential) >= credential_rank(auth::CredentialCheck::kRevoked)) {
-                // The credential is gone: the later reads cannot matter (the watch consults the
-                // scopes only for a valid credential), so do not spend a store read on them.
-                scopes.emplace_back();
-                continue;
-            }
-            // The server is stopping: do not start another target's store reads. That target
-            // reads as unknown (Degraded); what the earlier ones answered still counts.
-            if (!scopes.empty() && recheck_closing()) {
-                scopes.emplace_back();
-                continue;
-            }
-            const auto answer = auth.stream_authority(attach_request, expected_principal,
-                                                      target.securable, target.operation);
-            if (credential_rank(answer.credential) > credential_rank(credential))
-                credential = answer.credential;
-            confirmation_age = std::max(confirmation_age, answer.confirmation_age);
-            scopes.push_back(answer.scope ? to_scope_read(*answer.scope)
+        scopes.reserve(answers.size());
+        for (auto& answer : answers)
+            scopes.push_back(answer.scope ? to_scope_read(std::move(*answer.scope),
+                                                          answer.narrowed_on_stale_view)
                                           : to_scope_read(answer.scope.error()));
-        }
-        StreamRecheck out{credential, std::move(scopes)};
-        out.confirmation_age = confirmation_age;
+        StreamRecheck out{answers.front().credential, std::move(scopes)};
+        out.confirmation_age = answers.front().confirmation_age;
         return out;
     };
 }
@@ -179,13 +154,17 @@ void describe_and_seed_stream_close_metrics(yuzu::MetricsRegistry& metrics) {
         "Held-open SSE execution streams ended, by surface (api_events, "
         "dashboard_exec, legacy_events) and reason: credential_revoked, "
         "authority_changed, auth_unavailable and lifetime_expired are server "
-        "initiated closes that wrote a final frame (stream-closed, or stream-renew for "
-        "lifetime_expired and auth_unavailable); client_disconnect is a "
-        "stream whose client left",
+        "initiated closes, counted before the final frame (stream-closed, or stream-renew for "
+        "lifetime_expired and auth_unavailable) is written, so delivery is not implied; "
+        "client_disconnect is a stream whose client left",
         "counter");
     metrics.describe(kMetricStreamCloseAuditFailed,
                      "Server-initiated stream closes whose audit row could not be saved, by "
                      "surface. The stream was closed anyway",
+                     "counter");
+    metrics.describe(kMetricStreamFramesDropped,
+                     "Frames discarded at a connection's queue cap before they could be written, "
+                     "by surface",
                      "counter");
     for (const auto surface : kSurfaces) {
         const std::string label = detail::to_string(surface);
@@ -196,6 +175,7 @@ void describe_and_seed_stream_close_metrics(yuzu::MetricsRegistry& metrics) {
         metrics.counter(kMetricStreamCloses,
                         {{"surface", label}, {"reason", kClientDisconnectReason}});
         metrics.counter(kMetricStreamCloseAuditFailed, {{"surface", label}});
+        metrics.counter(kMetricStreamFramesDropped, {{"surface", label}});
     }
 }
 
@@ -252,7 +232,7 @@ std::string build_close_frame(const StreamCloseInfo& info, StreamCloseReason rea
     if (!info.execution_id.empty())
         body["execution_id"] = info.execution_id;
     std::string frame = std::string("event: ") + event_name +
-                        "\nretry: " + std::to_string(retry_after.count()) + "\ndata: " +
+                        std::format("\nretry: {}\ndata: ", retry_after.count()) +
                         body.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) +
                         "\n\n";
     return frame;
@@ -320,6 +300,18 @@ bool close_stream(httplib::DataSink& sink, const StreamAuthorityApi& api,
         spdlog::warn("close_stream: internal failure (non-std exception)");
     }
     return false;
+}
+
+void note_frames_dropped(const StreamAuthorityApi& api, detail::SseSurface surface,
+                         std::uint64_t dropped) noexcept {
+    if (!api.metrics || dropped == 0)
+        return;
+    try {
+        api.metrics->counter(kMetricStreamFramesDropped, {{"surface", detail::to_string(surface)}})
+            .increment(static_cast<double>(dropped));
+    } catch (...) {
+        // A counter that cannot be bumped is not worth a throw out of a provider.
+    }
 }
 
 void note_client_disconnect(const StreamAuthorityApi& api, detail::SseSurface surface) noexcept {

@@ -1658,10 +1658,10 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                      stream_revalidate::make_stream_watch(
                          stream_authority_api, attach_request, session->username,
                          {{"Execution", "Read"}},
-                         std::vector<stream_revalidate::ScopeSet>{gate.scope}));
+                         std::vector<stream_revalidate::ScopeSet>{gate.scope}, {}));
                  stream_revalidate::StreamCloseInfo close_info;
                  close_info.surface = detail::SseSurface::kDashboardExec;
-                 close_info.request = attach_request.get();
+                 close_info.request = attach_request;
                  close_info.principal = {session->username,
                                          auth::role_to_string(auth::effective_role(*session)),
                                          std::string(principal_class_resolved(req))};
@@ -1760,6 +1760,9 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                              batch.swap(sink_state->queue);
                              dropped_now = sink_state->dropped_total.exchange(0);
                          }
+                         stream_revalidate::note_frames_dropped(*stream_authority_api,
+                                                                detail::SseSurface::kDashboardExec,
+                                                                dropped_now);
 
                          // A close is final. httplib does not call a provider again after it
                          // has ended the body, but a second call must still write nothing and

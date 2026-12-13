@@ -24,17 +24,14 @@ namespace yuzu::server::legacy_events {
 
 namespace {
 
-/// Everything one `GET /events` stream's authority recheck owns: the watch, the stream's own copy
-/// of the attach request (the recheck re-reads its credential headers; the close audit row is
-/// handed it) and what the close names. Shared between the provider's hooks and nothing else;
-/// the provider runs one pass at a time on one httplib worker, so no lock is needed.
+/// Everything one `GET /events` stream's authority recheck owns: the watch and what the close
+/// names (which holds the stream's own copy of the attach request). Shared between the provider's
+/// hooks and nothing else; the provider runs one pass at a time on one httplib worker, so no lock
+/// is needed.
 struct StreamWatchState {
-    StreamWatchState(stream_revalidate::StreamAuthorityWatch w,
-                     std::shared_ptr<const httplib::Request> r)
-        : watch(std::move(w)), request(std::move(r)) {}
+    explicit StreamWatchState(stream_revalidate::StreamAuthorityWatch w) : watch(std::move(w)) {}
 
     stream_revalidate::StreamAuthorityWatch watch;
-    std::shared_ptr<const httplib::Request> request;
     stream_revalidate::StreamCloseInfo close_info;
     /// Set once the closing frame has been attempted. A later pass (httplib does not make one
     /// after `done()`, but nothing here relies on that) writes, audits and counts nothing.
@@ -178,14 +175,12 @@ void register_legacy_events_routes(HttpRouteSink& sink, Deps deps) {
         // principal is the string the lease was taken for, so the recheck and the lease name one
         // identity.
         auto attach_request = std::make_shared<const httplib::Request>(req);
-        auto watch_state = std::make_shared<StreamWatchState>(
-            stream_revalidate::make_stream_watch(
-                deps.stream_authority_api, attach_request, principal, std::move(watch_targets),
-                std::move(attach_scopes),
-                [budget = deps.stream_budget] { return budget && budget->closing(); }),
-            attach_request);
+        auto watch_state = std::make_shared<StreamWatchState>(stream_revalidate::make_stream_watch(
+            deps.stream_authority_api, attach_request, principal, std::move(watch_targets),
+            std::move(attach_scopes),
+            [budget = deps.stream_budget] { return budget && budget->closing(); }));
         watch_state->close_info.surface = detail::SseSurface::kLegacyEvents;
-        watch_state->close_info.request = watch_state->request.get();
+        watch_state->close_info.request = std::move(attach_request);
         watch_state->close_info.principal = std::move(close_principal);
         // Both target fields stay empty and there is no execution id: this stream is fleet-wide.
         watch_state->close_info.correlation_id = detail::ensure_correlation_id(res);
@@ -221,6 +216,10 @@ void register_legacy_events_routes(HttpRouteSink& sink, Deps deps) {
                                  "stream renewed before these events were written"));
             }
             return stream_revalidate::close_stream(out, *api, watch_state->close_info, decision);
+        };
+        provider_watch.on_dropped = [api = deps.stream_authority_api](std::uint64_t dropped) {
+            stream_revalidate::note_frames_dropped(*api, detail::SseSurface::kLegacyEvents,
+                                                   dropped);
         };
         provider_watch.on_client_gone = [api = deps.stream_authority_api] {
             stream_revalidate::note_client_disconnect(*api, detail::SseSurface::kLegacyEvents);

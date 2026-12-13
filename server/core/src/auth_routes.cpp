@@ -1034,57 +1034,104 @@ StreamAuthority AuthRoutes::stream_authority(const httplib::Request& req,
                                              const std::string& expected_principal,
                                              const std::string& securable_type,
                                              const std::string& operation) {
-    StreamAuthority out; // defaults: indeterminate credential, Degraded scope
     try {
-        std::optional<auth::Session> session;
-        out.credential = stream_credential_core(
+        const stream_revalidate::ScopeTarget target{securable_type, operation};
+        auto answers = stream_authorities(req, expected_principal, {&target, 1}, {});
+        return std::move(answers.front());
+    } catch (...) {
+        spdlog::warn("stream_authority: recheck could not allocate its answer");
+    }
+    return {}; // indeterminate credential, Degraded scope
+}
+
+std::vector<StreamAuthority>
+AuthRoutes::stream_authorities(const httplib::Request& req, const std::string& expected_principal,
+                               std::span<const stream_revalidate::ScopeTarget> targets,
+                               const std::function<bool()>& stop) {
+    // Defaults: indeterminate credential, Degraded scope.
+    std::vector<StreamAuthority> answers(targets.size());
+    std::optional<auth::Session> session;
+    auth::CredentialCheck credential = auth::CredentialCheck::kIndeterminate;
+    std::chrono::milliseconds confirmation_age{0};
+    try {
+        credential = stream_credential_core(
             req, expected_principal, auth::CredentialReadMode::kAuthoritative,
             auth::SessionTouch::kNone, UnreadableCookie::kIndeterminate, &session,
-            &out.confirmation_age);
-        if (out.credential == auth::CredentialCheck::kRevoked) {
-            out.scope = std::unexpected(authz::GateFailure::Unauthenticated);
-            return out;
-        }
-        const bool valid = out.credential == auth::CredentialCheck::kValid ||
-                           out.credential == auth::CredentialCheck::kValidStale;
-        if (!valid || !session) {
-            // Unreadable, or a verdict this function does not interpret: no session to ask the
-            // gate about, so the scope stays Degraded and the consumer rides its grace.
-            return out;
-        }
-        // With enforcement off, a view this replica cannot refresh within its bound reads as
-        // degraded, and the gate then skips the legacy-open arm: a grant-less caller is
-        // refused, or narrowed, although nothing changed. Such an answer becomes Degraded and
-        // the stream rides its grace (the exception recorded at RbacEnforcementLabel in
-        // rbac_store.hpp). The label is sampled before AND after the gate, so a view that goes
-        // stale or recovers while the gate reads is still seen; one that does both inside
-        // that call is not.
-        const auto view_degraded = [this] {
-            return rbac_store_ && rbac_store_->is_open() &&
-                   rbac_enforcement_label(rbac_store_) == RbacEnforcementLabel::kDegraded;
-        };
-        const bool stale_before = view_degraded();
-        if (before_recheck_gate_for_test_)
-            before_recheck_gate_for_test_();
-        httplib::Response scratch; // the gate's 401/403/503 body goes nowhere
-        auto gate = fleet_read_for_stream_recheck(req, scratch, *session, securable_type, operation);
-        if (after_recheck_gate_for_test_)
-            after_recheck_gate_for_test_();
-        const bool stale_after = view_degraded();
-        if (gate)
-            out.scope = gate->visible_for_query();
-        else
-            out.scope = std::unexpected(gate.error());
-        if ((stale_before || stale_after) && authz::stale_view_unreliable(out.scope))
-            out.scope = std::unexpected(authz::GateFailure::Degraded);
+            &confirmation_age);
+        if (after_stream_credential_read_for_test_)
+            after_stream_credential_read_for_test_();
     } catch (const std::exception& e) {
         spdlog::warn("stream_authority: recheck threw ({})", e.what());
-        out = StreamAuthority{};
+        return answers;
     } catch (...) {
         spdlog::warn("stream_authority: recheck threw (unknown exception)");
-        out = StreamAuthority{};
+        return answers;
     }
-    return out;
+    const bool valid = credential == auth::CredentialCheck::kValid ||
+                       credential == auth::CredentialCheck::kValidStale;
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        auto& out = answers[i];
+        out.credential = credential;
+        out.confirmation_age = confirmation_age;
+        if (credential == auth::CredentialCheck::kRevoked) {
+            out.scope = std::unexpected(authz::GateFailure::Unauthenticated);
+            continue;
+        }
+        // Unreadable, or a verdict this function does not interpret: no session to ask the gate
+        // about, so the scope stays Degraded and the consumer rides its grace.
+        if (!valid || !session)
+            continue;
+        try {
+            if (i == 0 || !stop || !stop())
+                read_stream_scope(req, *session, targets[i], out);
+        } catch (const std::exception& e) {
+            spdlog::warn("stream_authority: scope read threw ({})", e.what());
+            out.scope = std::unexpected(authz::GateFailure::Degraded);
+            out.narrowed_on_stale_view = false;
+        } catch (...) {
+            spdlog::warn("stream_authority: scope read threw (unknown exception)");
+            out.scope = std::unexpected(authz::GateFailure::Degraded);
+            out.narrowed_on_stale_view = false;
+        }
+    }
+    return answers;
+}
+
+void AuthRoutes::read_stream_scope(const httplib::Request& req, const auth::Session& session,
+                                   const stream_revalidate::ScopeTarget& target,
+                                   StreamAuthority& out) {
+    // With enforcement off, a view this replica cannot refresh within its bound reads as
+    // degraded, and the gate then skips the legacy-open arm: a grant-less caller is
+    // refused, or narrowed, although nothing changed. Such an answer becomes Degraded and
+    // the stream rides its grace (the exception recorded at RbacEnforcementLabel in
+    // rbac_store.hpp). The label is sampled before AND after the gate, so a view that goes
+    // stale or recovers while the gate reads is still seen; one that does both inside
+    // that call is not.
+    const auto view_degraded = [this] {
+        return rbac_store_ && rbac_store_->is_open() &&
+               rbac_enforcement_label(rbac_store_) == RbacEnforcementLabel::kDegraded;
+    };
+    const bool stale_before = view_degraded();
+    if (before_recheck_gate_for_test_)
+        before_recheck_gate_for_test_();
+    httplib::Response scratch; // the gate's 401/403/503 body goes nowhere
+    auto gate =
+        fleet_read_for_stream_recheck(req, scratch, session, target.securable, target.operation);
+    if (after_recheck_gate_for_test_)
+        after_recheck_gate_for_test_();
+    const bool stale_after = view_degraded();
+    if (gate)
+        out.scope = std::move(*gate).visible_for_query();
+    else
+        out.scope = std::unexpected(gate.error());
+    if ((stale_before || stale_after) && authz::stale_view_unreliable(out.scope)) {
+        // A refusal is unreadable. A narrowed admit is kept and marked: only the watch knows
+        // whether it is the scope the stream already holds.
+        if (out.scope)
+            out.narrowed_on_stale_view = true;
+        else
+            out.scope = std::unexpected(authz::GateFailure::Degraded);
+    }
 }
 
 bool AuthRoutes::require_permission(const httplib::Request& req, httplib::Response& res,

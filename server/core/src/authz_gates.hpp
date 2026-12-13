@@ -190,7 +190,9 @@ public:
     /// The raw `VisibleSet`, for a caller that must hand the scope to a
     /// store query (e.g. a SQL id-list) rather than filter an
     /// already-resolved list.
-    [[nodiscard]] const VisibleSet& visible_for_query() const { return visible_; }
+    [[nodiscard]] const VisibleSet& visible_for_query() const& { return visible_; }
+    /// The same set, moved out of a witness that is about to die (a per-tick stream recheck).
+    [[nodiscard]] VisibleSet visible_for_query() && { return std::move(visible_); }
 
 private:
     friend class yuzu::server::AuthRoutes;

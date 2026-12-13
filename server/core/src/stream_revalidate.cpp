@@ -179,7 +179,9 @@ StreamAuthorityWatch::StreamAuthorityWatch(std::string principal,
                                      std::chrono::milliseconds{0}},
              clock_) {
     const auto t0 = now();
-    lifetime_deadline_ = t0 + cfg_.lifetime;
+    // Subtracted, never added: the cap is the maximum.
+    lifetime_deadline_ =
+        t0 + cfg_.lifetime - jitter_up_to(std::min(cfg_.lifetime_jitter_max, cfg_.lifetime / 10));
     next_check_ = next_interval_after(t0);
 }
 
@@ -193,7 +195,8 @@ StreamAuthorityWatch::Decision StreamAuthorityWatch::close(StreamCloseReason rea
     return *closed_;
 }
 
-StreamAuthorityWatch::Decision StreamAuthorityWatch::judge(const StreamRecheck& answer) {
+StreamAuthorityWatch::Decision StreamAuthorityWatch::judge(const StreamRecheck& answer,
+                                                           TimePoint asked_at) {
     auto verdict = answer.credential;
     if (credential_is_valid(verdict)) {
         // A scope count that differs from the attach-time count is a wiring fault: the watch
@@ -206,8 +209,11 @@ StreamAuthorityWatch::Decision StreamAuthorityWatch::judge(const StreamRecheck& 
             switch (read.answer) {
             case ScopeAnswer::kAdmitted: {
                 const auto change = classify_scope_change(attach_scopes_[i], read.scope);
-                if (change != StreamCloseCause::kNone)
+                if (change == StreamCloseCause::kNone)
+                    break; // the same scope confirms, from a stale view or not
+                if (!read.stale_view)
                     return close(StreamCloseReason::kAuthorityChanged, change);
+                degraded = true; // a different scope from a stale view is not acted on
                 break;
             }
             case ScopeAnswer::kForbidden:
@@ -228,9 +234,10 @@ StreamAuthorityWatch::Decision StreamAuthorityWatch::judge(const StreamRecheck& 
         if (degraded || verdict == auth::CredentialCheck::kValidStale)
             verdict = auth::CredentialCheck::kIndeterminate;
     }
-    // The grace is measured from when the database confirmed the answer, not from when this
-    // recheck read it. A fresh confirmation sets the mark first and is then moved back by its age.
-    const auto confirmed_at = now() - answer.confirmation_age;
+    // The grace is measured from when the database confirmed the answer: no later than when this
+    // recheck was asked, less the answer's own age. A fresh confirmation sets the mark first and is
+    // then moved back to that.
+    const auto confirmed_at = asked_at - answer.confirmation_age;
     if (verdict != auth::CredentialCheck::kValid)
         grace_.confirmed_no_later_than(confirmed_at);
     const auto outcome = grace_.on_verdict(verdict);
@@ -264,7 +271,7 @@ StreamAuthorityWatch::Decision StreamAuthorityWatch::on_pass() {
         // Scheduled from when the recheck RETURNED, thrown or not: timed from its start, a
         // recheck slower than the tick would be due again between every two frames.
         next_check_ = next_interval_after(now());
-        const auto decision = judge(answer);
+        const auto decision = judge(answer, t);
         if (decision.action == Action::kClose)
             return decision;
     }

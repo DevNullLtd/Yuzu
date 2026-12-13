@@ -22,9 +22,10 @@
 ///   * Audit only the server-initiated closes that change what a caller may see
 ///     (`credential_revoked`, `authority_changed`, `auth_unavailable`; the last is audited even
 ///     though its frame is `stream-renew`). `lifetime_expired` and a
-///     client disconnect are counted, not audited (volume; a reconnect already writes a
-///     subscribe row). The row names the ATTACH-TIME principal, role and class, because the
-///     credential that produced them may no longer resolve.
+///     client disconnect are counted, not audited (volume; on the two execution routes a
+///     reconnect writes a subscribe row, on the legacy stream nothing does). The row names the
+///     ATTACH-TIME principal, role and class, because the credential that produced them may no
+///     longer resolve.
 ///   * `close_stream` never throws, never holds a lock, and releases nothing: the lease and the
 ///     bus subscription go back through the provider's existing `noexcept` releaser.
 ///
@@ -53,14 +54,6 @@ class AuthRoutes;
 
 namespace yuzu::server::stream_revalidate {
 
-/// One fleet-read pair a stream is admitted on. `StreamRecheck::scopes[i]` answers `targets[i]`.
-/// The two execution routes use one (`Execution:Read`); the legacy `/events` stream uses two
-/// (`Response:Read`, then `Execution:Read`).
-struct ScopeTarget {
-    std::string securable;
-    std::string operation;
-};
-
 /// The actor a close row names, captured at attach while the credential was still good.
 struct StreamClosePrincipal {
     std::string id;    ///< the session's username, the stable authorization principal
@@ -80,6 +73,9 @@ inline constexpr char kAuditLegacyEventsClose[] = "events.stream.close";
 inline constexpr char kMetricStreamCloses[] = "yuzu_server_sse_stream_closes_total";
 inline constexpr char kMetricStreamCloseAuditFailed[] =
     "yuzu_server_sse_stream_close_audit_failed_total";
+/// Frames the per-connection queue cap discarded before they could be written, by `surface`. The
+/// client is told the same number in an `events-dropped` frame and has to read what it missed.
+inline constexpr char kMetricStreamFramesDropped[] = "yuzu_server_sse_stream_frames_dropped_total";
 /// The metric-only reason for a stream that ended because its client left (never a wire reason,
 /// never audited).
 inline constexpr char kClientDisconnectReason[] = "client_disconnect";
@@ -129,22 +125,22 @@ make_stream_authority_api(StreamAuthorityApi::RecheckFn recheck,
                           yuzu::MetricsRegistry* metrics, StreamAuthorityWatch::Clock clock = {},
                           StreamAuthorityWatch::Config watch = {});
 
-/// The production recheck: one `AuthRoutes::stream_authority` call per target (stopping at the
-/// first target whose credential no longer holds), folded into one `StreamRecheck`. The worst
-/// credential verdict wins (revoked, then indeterminate, then stale, then valid). The gate's
-/// failure kinds map as: Forbidden and Unauthenticated -> `kForbidden`, Degraded -> `kDegraded`,
-/// InvariantViolated -> `kInvariantViolated`. `auth` must outlive the returned callable.
+/// The production recheck: one `AuthRoutes::stream_authorities` call, so ONE credential read and
+/// one fleet-read gate per target (none when the credential is not valid), packed into one
+/// `StreamRecheck`. The gate's failure kinds map as: Forbidden and Unauthenticated -> `kForbidden`,
+/// Degraded -> `kDegraded`, InvariantViolated -> `kInvariantViolated`. `auth` must outlive the
+/// returned callable.
 [[nodiscard]] StreamAuthorityApi::RecheckFn recheck_via_auth_routes(AuthRoutes& auth);
 
 /// The production audit sink: `AuthRoutes::audit_log_for_principal` with the attach-time
 /// principal, role and class. `auth` must outlive the returned callable.
 [[nodiscard]] StreamAuthorityApi::PrincipalAuditFn principal_audit_via_auth_routes(AuthRoutes& auth);
 
-/// `describe` the two counters and create every (surface, reason) series at zero, so the series
+/// `describe` the three counters and create every (surface, reason) series at zero, so the series
 /// exist before the first close (a rate() over an absent series reads as no data, not zero).
 /// Surfaces: `api_events`, `dashboard_exec`, `legacy_events`. Reasons: the four
-/// `close_reason_text` values and `kClientDisconnectReason`. The audit-failure counter is
-/// seeded per surface.
+/// `close_reason_text` values and `kClientDisconnectReason`. The audit-failure and
+/// dropped-frame counters are seeded per surface.
 void describe_and_seed_stream_close_metrics(yuzu::MetricsRegistry& metrics);
 
 /// The watch a stream's provider owns: its recheck calls `api->recheck(*attach_request,
@@ -155,14 +151,14 @@ void describe_and_seed_stream_close_metrics(yuzu::MetricsRegistry& metrics);
 make_stream_watch(std::shared_ptr<const StreamAuthorityApi> api,
                   std::shared_ptr<const httplib::Request> attach_request, std::string principal,
                   std::vector<ScopeTarget> targets, std::vector<ScopeSet> attach_scopes,
-                  std::function<bool()> closing = {});
+                  std::function<bool()> closing);
 
 /// What a close names. `request` is the stream's own copy of the attach request (the audit sink
-/// is handed it; it must outlive the call, and a provider must set it: null with a wired audit
-/// sink counts as a failed audit row).
+/// is handed it). It is shared, so it lives as long as this value does. A provider must set it:
+/// null with a wired audit sink counts as a failed audit row.
 struct StreamCloseInfo {
     detail::SseSurface surface = detail::SseSurface::kApiEvents;
-    const httplib::Request* request = nullptr;
+    std::shared_ptr<const httplib::Request> request;
     StreamClosePrincipal principal;  ///< attach-time
     /// The audit row's target: `Execution` and the execution id on the two execution routes,
     /// both empty on the legacy stream.
@@ -175,10 +171,11 @@ struct StreamCloseInfo {
     std::string execution_id;
 };
 
-/// The two final-frame event names. `stream-closed` ends the client's stream for good: the htmx
-/// SSE extension's `sse-close="stream-closed"` stops its reconnect on it. It is sent only when
-/// the server KNOWS the caller's authority is gone or different (`credential_revoked`,
-/// `authority_changed`). `stream-renew` is sent for the 30 minute lifetime close and for
+/// The two final-frame event names. `stream-closed` is sent only when the server KNOWS the
+/// caller's authority is gone or different (`credential_revoked`, `authority_changed`). The htmx
+/// SSE extension's `sse-close="stream-closed"` stops its reconnect on it; a client that reads the
+/// reason may attach again after `authority_changed` (the execution drawer does), which is a fresh
+/// request, authorised again. `stream-renew` is sent for the 30 minute lifetime close and for
 /// `auth_unavailable` (authority could not be confirmed, which is not a finding about the
 /// caller): no markup names it and the client reconnects (a fresh request is authenticated and
 /// authorised again, and may be refused while the outage lasts).
@@ -225,6 +222,10 @@ inline constexpr char kRenewEventName[] = "stream-renew";
 [[nodiscard]] bool close_stream(httplib::DataSink& sink, const StreamAuthorityApi& api,
                                 const StreamCloseInfo& info,
                                 const StreamAuthorityWatch::Decision& decision) noexcept;
+
+/// Count `dropped` frames a stream's queue cap discarded. A null `api.metrics` or zero is a no-op.
+void note_frames_dropped(const StreamAuthorityApi& api, detail::SseSurface surface,
+                         std::uint64_t dropped) noexcept;
 
 /// Count a stream that ended because its client left. Metric only: never audited, never a frame.
 /// A null `api.metrics` is a no-op.

@@ -16,6 +16,7 @@
 #include "rbac_store.hpp"
 #include "scoped_gate_outcome.hpp"
 #include "service_scope_policy.hpp" // authz::PermPair — the test-override seam's element type
+#include "stream_revalidate.hpp"    // stream_revalidate::ScopeTarget (#7815)
 #include "tag_store.hpp"
 
 #include <httplib.h>
@@ -33,6 +34,7 @@
 #include <optional>
 #include <random>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -305,6 +307,10 @@ struct StreamAuthority {
     /// How long ago the database confirmed a session-cookie verdict (`validate_session`); zero
     /// for a token. A cookie verdict older than `kSessionConfirmationFreshness` is `kValidStale`.
     std::chrono::milliseconds confirmation_age{0};
+    /// `scope` holds a narrowed admit composed while the RBAC enforcement view was stale, so it may
+    /// be narrower than a fresh answer only because of that. The watch takes it as confirmation
+    /// only when it equals the attach-time scope, and otherwise does not act on it.
+    bool narrowed_on_stale_view = false;
 };
 
 /// Extracted auth helpers and route handlers (Phase 2 of god-object decomposition).
@@ -447,8 +453,9 @@ public:
     /// A held-open SSE execution stream's per-tick authority recheck (#7815): the credential
     /// verdict AND the fleet-read scope a fresh request carrying `req`'s headers would receive on
     /// `securable_type:operation`. Unlike a request it slides no idle window and writes no audit
-    /// row; the gate's own log lines and counters still run. With RBAC enforcement off, a view this
-    /// replica cannot refresh reads as a Degraded scope unless the answer is an unfiltered admit.
+    /// row; the gate's own log lines and counters still run. With RBAC enforcement off and a view
+    /// this replica cannot refresh, a `Forbidden` reads as a Degraded scope and a narrowed admit is
+    /// marked `narrowed_on_stale_view`.
     ///
     /// Always `kAuthoritative` (the token row and an engine token's backing principal are read
     /// from Postgres, never a cache). The credential walk is the one `revalidate_stream` runs
@@ -467,6 +474,16 @@ public:
                                                    const std::string& expected_principal,
                                                    const std::string& securable_type,
                                                    const std::string& operation);
+
+    /// `stream_authority` for several pairs on ONE credential read: one answer per target, in
+    /// order, all carrying the same credential verdict and confirmation age. `stop` (empty =
+    /// never) is asked before every pair but the first; a pair not read keeps a Degraded scope.
+    /// A gate read that throws leaves that pair's scope Degraded and the verdict as read. Never
+    /// throws except on allocating the result vector.
+    [[nodiscard]] std::vector<StreamAuthority>
+    stream_authorities(const httplib::Request& req, const std::string& expected_principal,
+                       std::span<const stream_revalidate::ScopeTarget> targets,
+                       const std::function<bool()>& stop);
 
     /// Calls require_auth, then checks session.role == admin.
     /// Returns true if admin; sets 403 and returns false otherwise.
@@ -1427,6 +1444,12 @@ public:
         after_recheck_gate_for_test_ = std::move(after);
     }
 
+    /// Run `fn` each time a stream recheck has read its credential. Test-only seam; never set in
+    /// production.
+    void set_after_stream_credential_read_for_test(std::function<void()> fn) {
+        after_stream_credential_read_for_test_ = std::move(fn);
+    }
+
     /// Run `fn(route, proof)` on each MFA route between the verifier's return and the session
     /// mint or stamp it feeds (`/login/mfa` for a TOTP and for a recovery code,
     /// `/login/mfa/enroll`, `/login/mfa/stepup`; #6079). `proof` is exactly what the verifier
@@ -1472,6 +1495,11 @@ private:
     std::function<void()> after_first_provider_check_for_test_;
     std::function<void()> before_recheck_gate_for_test_;
     std::function<void()> after_recheck_gate_for_test_;
+    std::function<void()> after_stream_credential_read_for_test_;
+    /// The scope half of `stream_authorities`: the fleet-read gate on one pair, with the
+    /// stale-view samples around it. Writes `out.scope` and `out.narrowed_on_stale_view`.
+    void read_stream_scope(const httplib::Request& req, const auth::Session& session,
+                           const stream_revalidate::ScopeTarget& target, StreamAuthority& out);
     std::function<void(std::string_view, const yuzu::server::LocalMfaProof&)>
         mfa_verify_barrier_for_test_;
 

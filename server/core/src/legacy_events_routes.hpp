@@ -57,12 +57,10 @@
 ///
 /// Route (1) — gate in parens:
 ///   GET /events   (deny_service_scoped_fn "events.stream.access_denied",
-///                  THEN a permissive best-effort `resolve_session_fn` call
-///                  that only affects the per-principal admission-control
-///                  bucket size — never a hard 401; the pre-routing
-///                  chokepoint is the actual authentication gate for this
-///                  route, exactly as documented in the handler's own
-///                  in-body comment, preserved verbatim below)
+///                  THEN `fleet_read_fn` on Response:Read and Execution:Read, unrestricted
+///                  only, THEN `resolve_session_fn`: it names the principal the lease, the
+///                  recheck and the close row use, and no answer there is a 503. The
+///                  pre-routing chokepoint is the authentication gate for this route.)
 
 #include "authz_gates.hpp" // authz::FleetReadGate - FleetReadFn (WP06 F11)
 
