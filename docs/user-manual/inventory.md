@@ -1203,7 +1203,9 @@ Confinement of these reads to a caller's own devices applies only while RBAC enf
 
 Reads of this store are confined to the caller's own devices (the scope is applied inside the query, on every page and before `limit`), the MCP tools are gated on `Inventory:Read`, and a row whose stored text nests deeper than the shared depth bound is left out of a read and counted (see Troubleshooting below).
 
-**Per-device limit on the fleet-wide reads.** In `POST /api/v1/inventory/evaluate` and in a result set created from an inventory query, a device whose generic records visible to that read are more than 32, or more than 1 MiB (each record counting its data, both ids and 8 bytes, the same measure the 8 MiB read budget uses), is left out of the read whole and named in the response (`excluded_agents`, at most 100, and `excluded_agent_count`). The limits are fixed; there is no server flag. Nothing is refused at ingest or deleted, and the paged reads return the device's rows. The limit stops one device from filling the read budget, not several together. See "Generic inventory per-device read limit" in the server administration guide.
+**Per-device limit on the fleet-wide reads.** In `POST /api/v1/inventory/evaluate` and in a result set created from an inventory query, a device whose generic records visible to that read are more than 32, or more than 1 MiB (each record counting its data, both ids and 8 bytes, the same measure the 8 MiB read budget uses), is left out of the read whole and named in the response (`excluded_agents`, at most 100, and `excluded_agent_count`). The limits are fixed; there is no server flag. A result set made from such a read counts the left-out devices in `agents_unanswered`, so it reads `partial`; the exclusion is decided before `conditions` and `parent_id`, so the list can name devices outside the parent set. This read limit refuses and deletes nothing, and the paged reads return the device's rows. The limit stops one device from filling the read budget, not several together. See "Generic inventory per-device read limit" in the server administration guide.
+
+**Sources per device.** Ingest holds at most 1,000 distinct generic source names per device. A new name past that is dropped and counted (`reason="source_limit"`); a name already held is still written.
 
 ### Exporting the installed-software inventory
 
@@ -1967,13 +1969,15 @@ ingest is failing. Four further series sharpen the picture:
   rollout, or in a mixed-version fleet) contributes zero even when its collector is
   skipping, so a zero gauge does not establish that all collectors are healthy.
 - `yuzu_inventory_ingest_dropped_total{reason}` (counter, reason ∈ `store_not_open` /
-  `pool_acquire_timeout` / `query_error` / `invalid_key` / `stale`) — generic-store
+  `pool_acquire_timeout` / `query_error` / `invalid_key` / `source_limit` / `stale`) — generic-store
   (ADR-0037) upsert calls that did not persist. `invalid_key` is a blank key, or a
   plugin name over 128 bytes (or an agent id over 256 bytes), which is dropped with a
   sampled `WARN` while the report's other entries are stored. That refusal is permanent: an
   over-bound key is refused on every report, and a row an earlier build stored under one is
   never refreshed again. An `invalid_key` refusal is not fail-soft: nothing
   repairs it until the entry changes, and `YuzuInventoryReportEntriesRefused` fires on one.
+  `source_limit` is a new source name from a device that already holds 1,000 generic records;
+  it is refused on every report the same way, and the same alert fires on one.
   For the other reasons ingest is fail-soft (the next
   changed/full report re-sends the blob, bounded by the weekly full floor), so alert on a
   **sustained rate**, never on presence;
@@ -1981,9 +1985,12 @@ ingest is failing. Four further series sharpen the picture:
   step-back and self-heals (the stale-overwrite guard compares receipt-clamped
   timestamps).
   `YuzuGenericInventoryPersistenceDropped` warns only after the rate of a reason other
-  than `stale` or `invalid_key` remains non-zero for 15 minutes, avoiding alerts
+  than `stale`, `invalid_key` or `source_limit` remains non-zero for 15 minutes, avoiding alerts
   for a single self-healing report or expected clock-step stale suppression;
-  `invalid_key` refusals are left to `YuzuInventoryReportEntriesRefused`.
+  `invalid_key` and `source_limit` refusals are left to `YuzuInventoryReportEntriesRefused`.
+- `yuzu_inventory_bulk_read_excluded_devices_total` (counter) — devices the fleet-wide reads
+  (evaluate and from-inventory-query) left out for the per-device limit, summed over reads, so
+  one device counts once per read. Present at 0 on every boot.
 - `yuzu_inventory_typed_purge_rows_total` (counter) — stray typed-source rows removed from the
   generic store by the background boot purge. Present at 0 on every boot; it rises only after
   an upgrade or rollback that left such rows. The pass runs once per boot and then stops, so a

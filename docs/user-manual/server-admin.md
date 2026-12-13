@@ -6386,17 +6386,24 @@ Two reads cover the whole fleet in one pass: `POST /api/v1/inventory/evaluate` a
 `POST /api/v1/result-sets/from-inventory-query` (MCP
 `create_result_set_from_inventory_query`). In them, a device whose generic records visible to that read are more than 32, or more than 1 MiB (each record counting its data, both ids and 8 bytes, the same measure the 8 MiB read budget uses), is left out of the read whole, before the 5000-record and
 8 MiB limits of the read are applied. The limits are fixed; there is no server flag. They limit
-these reads only: the server stores any number of sources and bytes per device, nothing is
-refused or deleted, and the paged reads (`/api/v1/inventory/query`, `query_inventory`,
+these reads only: nothing already stored is deleted (what ingest refuses is under "The most
+sources one device can hold" below), and the paged reads (`/api/v1/inventory/query`, `query_inventory`,
 `get_agent_inventory`) still return the device's rows. Several devices that are each under the
 limit can together still reach the 5000-record or 8 MiB limit of a read.
 
 **Which device is left out.** Both answers carry `excluded_agents` (agent ids in byte order, at
 most 100) and `excluded_agent_count` (exact). The list holds only devices the caller may read.
 The successful `result_set.create` audit row carries `excluded_agent_count=N` in its detail, not
-the ids. A result set does not record the exclusion after it is created, so keep the create
-response if you need it later. An excluded device is not judged: it is absent from `evaluate`
-results and from the new set whether or not it would have matched.
+the ids. The new result set adds that count to its `agents_unanswered`, so it reads `partial`
+and a scope that negates it aborts with `result_set_unusable`; the set does not keep the ids, so
+keep the create response if you need them later. An excluded device is not judged: it is absent
+from `evaluate` results and from the new set whether or not it would have matched. The exclusion
+is decided before `conditions` and `parent_id` apply, so the list can name devices outside the
+parent set.
+
+**Noticing it.** `yuzu_inventory_bulk_read_excluded_devices_total` adds the number of devices
+each such read left out, and a sampled `WARN` (`InventoryStore: fleet-wide read left out`) names
+the count and the first id.
 
 **Why.** Page the device's records with `POST /api/v1/inventory/query` and
 `{"agent_id": "<id>"}`, following `next_cursor`: the number of records and their sizes show which
@@ -6416,11 +6423,30 @@ ORDER BY bytes DESC
 LIMIT 100;
 ```
 
+The query lists at most 100 devices, the largest first: run it again after dealing with them.
+
 **Bringing a device back.** It is read again as soon as its stored records are within both
 limits. A source that reports less replaces its row, which can bring a device under 1 MiB. The
-server does not delete the row of a source a device stops reporting, so a device over 32 records
-stays excluded: only a device decommission (`DELETE /api/v1/sle/agents/{agent_id}`, which erases
-the device's rows in the other per-device stores too) removes them.
+server does not delete the row of a source a device stops reporting and has no route that deletes
+one source's row, so a device over 32 records stays excluded. Only a device decommission
+(`DELETE /api/v1/sle/agents/{agent_id}`) removes the rows, and it is not a repair step: it is
+irreversible and only for a device being retired. It also erases the device's data in the other
+per-device stores and removes the device from every management group, which ends its coverage by
+group-targeted compliance policy, Guardian and collection settings (see that route in the REST
+API reference). A device that is enrolled again and still reports more than 32 sources is left out
+again.
+
+**The most sources one device can hold.** At ingest, a device that already holds 1,000 generic
+records cannot add a new source name: that report entry is dropped, with a sampled `WARN`
+(`InventoryStore: upsert rejected: the agent already holds`), counted in
+`yuzu_inventory_ingest_dropped_total{reason="source_limit"}`, and the
+`YuzuInventoryReportEntriesRefused` alert fires. A name the device already holds is still written.
+The limit is fixed and is checked inside the write statement without a lock, so entries for one
+device written at the same moment can pass it by the number in flight. Rows of sources a device
+stops reporting are never removed, so a device whose source names keep changing collects them up
+to the limit. The refused source has no row, so a read filtered to it returns nothing for the
+device; a device at the limit holds more than 32 records, so the two fleet-wide reads leave it
+out and name it.
 
 ## Agent OTA pull bounds
 

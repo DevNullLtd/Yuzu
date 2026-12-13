@@ -268,14 +268,24 @@ store, so none is removed.
 In the evaluate and from-inventory-query reads (REST and MCP), a device whose generic records visible to that read are more than 32, or more than 1 MiB (each record counting its data, both ids and 8 bytes, the same measure the 8 MiB read budget uses), is left out of the read whole (owner ruling; fixed
 constants, no flag). The decision is made in the read's own statement, over the rows its filters
 and the caller's scope match, before the row and byte limits, and the response names the devices
-(`excluded_agents`, at most 100, and `excluded_agent_count`, exact). Ingest is not limited and
-nothing is deleted; the paged reads are unaffected.
+(`excluded_agents`, at most 100, and `excluded_agent_count`, exact). The read limit refuses and
+deletes nothing; the paged reads are unaffected. A result set made from such a read adds the
+count to its `agents_unanswered` (no schema change), so it is `partial`; the count is taken before
+the conditions and the parent set, so it can be higher than the number of devices the set lost.
 
 An earlier ruling of the same day limited ingest instead; it was replaced before release.
 
-Consequences: stored size per device is unlimited, and several devices each under the limit can
-still cut a fleet-wide read. The per-device sums are computed over every record the read matches,
+Owner ruling (2026-12-13): ingest holds at most 1,000 distinct source names per device
+(`kMaxSourcesPerAgent`). A new name past it is dropped and counted `source_limit`; a held name is
+always written. One statement decides and writes, with no lock, so concurrent writers for one
+device can pass the number by those in flight. There is no delete of one source's row.
+
+Consequences: stored bytes per device are not limited, and several devices each under the read
+limit can still cut a fleet-wide read. The per-device sums are computed over every record the read matches,
 so a fleet-wide read costs one extra scan.
 
 Schema v6 adds `inventory_data_walk_idx` on `(agent_id COLLATE "C", plugin COLLATE "C")`, the
 order the paged reads walk in; the primary key is in the database collation and cannot serve it.
+The build is a plain `CREATE INDEX` run at first start with the pool's statement timeout off and a
+30 s bound on the wait for the table lock: the basis is the fresh-database deployment contract
+(the store playbook's recorded exceptions, twelfth entry, with the measured build time), so the table it indexes is empty.

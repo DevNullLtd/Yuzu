@@ -9598,8 +9598,11 @@ A device whose generic records visible to this read are more than 32, or more th
 left out whole and is not judged (see "Generic inventory per-device read limit" in the server
 administration guide). The `201` body's `data` always carries `excluded_agents` (agent ids in
 byte order, at most 100, only devices the caller may read) and `excluded_agent_count` (exact),
-and the audit detail of the success row is `inventory_query excluded_agent_count=N`. The stored
-set does not record the exclusion.
+and the audit detail of the success row is `inventory_query excluded_agent_count=N`. The new
+set adds that count to its `agents_unanswered`, so it reads `partial` and a scope that needs it
+to be complete (`NOT`, `LEN`, `STARTSWITH`) aborts with `result_set_unusable`. The exclusion is
+decided before `conditions` and `parent_id` apply, so the list can name devices outside the
+parent set and devices that would not have matched.
 
 One behavior worth calling out here: when the underlying inventory read hits
 the server row cap or 8 MiB aggregate payload cap, the route returns **503**
@@ -9855,6 +9858,7 @@ Each condition object:
   "truncated_reason": null,
   "excluded_agents": [],
   "excluded_agent_count": 0,
+  "pagination": { "total": 1, "start": 0, "page_size": 50 },
   "meta": { "api_version": "v1" }
 }
 ```
@@ -9863,8 +9867,9 @@ Each condition object:
 records visible to this read are more than 32, or more than 1 MiB (data, both ids and 8 bytes
 per record), is left out whole, before the read's own limits: it has no verdict in `data`, and
 its absence there is not "no match". `excluded_agents` holds at most 100 ids in byte order, only
-devices the caller may read; `excluded_agent_count` is exact. See "Generic inventory per-device
-read limit" in the server administration guide.
+devices the caller may read; `excluded_agent_count` is exact. This is decided before the
+conditions, so the list can name a device that would not have matched. See "Generic inventory
+per-device read limit" in the server administration guide.
 
 `truncated` (bool) and `truncated_reason` (`"row_cap"`, `"byte_cap"` or `null`) are
 emitted at the **top level of the envelope** (alongside `data`) on every response.
@@ -10909,7 +10914,7 @@ The result-set lifecycle routes (list/create/inspect/pin/delete). See [scope-wal
 }
 ```
 
-`agents_unanswered` counts the targeted agents that never answered before the set was filled (a set is filled at the five-minute timeout at the latest) or whose answer was not fully stored. They are absent from the set because no complete answer was seen, not because they do not match; a value of 1 can mean "not known complete" rather than an exact count. `partial` is `true` whenever `agents_failed` or `agents_unanswered` is above zero. Both counters are 0 for a set created from explicit device ids and for a failed set; a set created from a parent's members carries the parent's counters (see below).
+`agents_unanswered` counts the targeted agents that never answered before the set was filled (a set is filled at the five-minute timeout at the latest) or whose answer was not fully stored. They are absent from the set because no complete answer was seen, not because they do not match; a value of 1 can mean "not known complete" rather than an exact count. `partial` is `true` whenever `agents_failed` or `agents_unanswered` is above zero. A set created from an inventory query also counts in `agents_unanswered` the devices left out of that read for the per-device limit. Both counters are 0 for a set created from explicit device ids and for a failed set; a set created from a parent's members carries the parent's counters (see below).
 
 `agents_failed` counts the agents that answered an asynchronous producer's dispatch with a failure (a non-success status, output starting `error|`, or a success answer whose `__schema__` header lacks the column a column matcher names), or with an answer the plugin reported as `CONSTRAINED` (only partly completed) when the instruction definition sets `partialWhenConstrained` (`device.filesystem.search_dir` 0.5.0: a search that was cut short or could not read part of the tree) and the matcher's column is one the definition declares, and never produced a matching row. They are absent from the set because their query failed or was incomplete, not because they do not match, so `partial` is `true` whenever `agents_failed` is above zero and the set may be missing devices. An agent that failed once and later matched is a member and is not counted. An agent that never answered is neither a member nor counted in `agents_failed`; it is counted in `agents_unanswered`, so a set filled at the five-minute fill timeout reflects the answers stored by then and `partial` flags the agents still missing. The execution's `agents_targeted` (`GET /api/v1/executions/{id}`) shows how many were sent the query, but under confinement it counts only agents with a response row, so a confined caller cannot see the non-responders that way. The fill reads every stored answer of the execution, 500 rows at a time, up to 100,000 rows; past that bound the set is marked `failed` rather than filled as partial: it reads `device_count` `0`, `agents_failed` `0` and `partial` `false`, and the reason (`response rows exceed the members read bound`) is in the server log only, not in the set. Both are `0` / `false` for a set created from explicit device ids, and for a parentless set while it is still `pending`. A set created from a parent's members (the inventory and asynchronous producers) is never more complete than that parent: it carries the parent's `agents_failed` and `agents_unanswered` from creation, and an asynchronous producer's fill adds its own counts to them. Along a lineage the counters therefore sum over the chain, so only `partial` is a reliable signal, not the exact values. A `pending` or `failed` parent is refused with `409` `RESULT_SET_NOT_READY`. `parent_id` is `""` when the set has no parent. `source_kind` is one of `manual_curate` (direct `POST /result-sets`), `inventory_query`, `echo_query`, or `instruction_result`. `status` is `pending` until an asynchronous producer's dispatch responses land, then `materialized` (or `failed` if the dispatch could not be materialized).
 
