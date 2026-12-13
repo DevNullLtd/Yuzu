@@ -116,7 +116,7 @@ public:
 
 /// Points inside one attempt where `TransportConfig::fault_hook` is called (test seam).
 enum class TransportHook : std::uint8_t {
-    SocketOptions,   ///< set_socket_options, before the adopt / M4 check
+    SocketOptions,   ///< set_socket_options, before the guard's adopt
     HeaderWriter,    ///< on entry to the header writer, before any byte is written
     UploadProgress,  ///< req.upload_progress
     ResponseHandler, ///< req.response_handler
@@ -144,8 +144,8 @@ struct TransportConfig {
     /// `TransportHook` point of an attempt and may throw. A throw after a client exists ends the
     /// call as Ambiguous `ExceptionDuringSend`, with no further address tried (S12). A throw from
     /// the `SocketOptions` wrapper happens inside httplib's socket creation, before the library
-    /// holds the descriptor. The wrapper must therefore catch it, refuse the connect (the M4
-    /// refusal) and report it after `send()` returns, so the socket is not leaked (G5).
+    /// holds the descriptor. The wrapper must therefore catch it, have the close guard refuse the
+    /// connect and report it after `send()` returns, so the socket is not leaked (G5).
     std::function<void(TransportHook)> fault_hook;
 };
 

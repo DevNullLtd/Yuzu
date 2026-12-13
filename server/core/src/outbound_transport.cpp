@@ -10,8 +10,12 @@
 ///  2. The destination is vetted once (`vet_delivery_destination`, bounded by min(3 s, D - now)),
 ///     before any client exists (R5.8).
 ///  3. One guarded attempt per vetted address (at most `kMaxDeliveryConnectAddresses`), while
-///     now < D. Each attempt: close guard (descriptor reserve), watchdog thread, the client, the
-///     hooks, `send()`, join the watchdog, the facts, `classify`, then the release.
+///     now < D. Each attempt: close guard (an unready guard, `reserved()` false, builds no client:
+///     NotSent `LocalResourceUnavailable`), watchdog thread (it calls `CloseGuard::cut()` only),
+///     the client, the hooks, `send()`, join the watchdog, the facts, `classify`, `mark_clean` (a
+///     `Complete` call only, with the classifier's `response_complete`), then the release. Every
+///     adopt after the header writer fired is refused by the guard itself (A-G4 rev 1): the
+///     transport calls `mark_request_written()` on entry to the writer and has no refusal path.
 ///  4. The loop advances only on `PreWriteError` that is not a local failure (R4, N6).
 ///  5. The result is logged (outcome, reason, guard code) and counted once.
 ///
@@ -28,7 +32,6 @@
 #include <spdlog/spdlog.h>
 #include <yuzu/metrics.hpp>
 
-#include <sys/socket.h>
 #include <sys/types.h>
 
 #include <algorithm>
@@ -176,12 +179,15 @@ struct Target {
 
 // ── The per-attempt watchdog (S13 design, H3:891-936; A-NS8: SHUT_RDWR) ───────
 
-/// Cuts the guarded socket with `shutdown(SHUT_RDWR)` at D and every 50 ms after, until stopped.
-/// It cuts only a socket the guard adopted; `adopt` runs under the same mutex, so the watchdog
-/// never races the guard's dup2. `cut()` is read after `stop()` (the thread is joined).
+/// Cuts the guarded socket at D and every 50 ms after, until stopped. It calls `CloseGuard::cut()`
+/// and nothing else: the guard shuts the adopted socket down under its own mutex (a no-op before
+/// an adopt and after the close), and never lends its descriptor number to this thread (A-G2).
+/// `cut()` is read after `stop()` (the thread is joined). The caller stops it BEFORE `mark_clean`
+/// and before the guard is destroyed (A-G5): a cut during or after the guard's destruction is
+/// undefined behaviour.
 class Watchdog {
 public:
-    Watchdog(Clock::time_point at, int guard_fd) noexcept : at_(at), fd_(guard_fd) {}
+    Watchdog(Clock::time_point at, CloseGuard& guard) noexcept : at_(at), guard_(guard) {}
     ~Watchdog() { stop(); }
     Watchdog(const Watchdog&) = delete;
     Watchdog& operator=(const Watchdog&) = delete;
@@ -203,15 +209,8 @@ public:
             th_.join();
     }
 
-    /// The guard's adopt, serialised with the cut. False when the adopt failed closed.
-    [[nodiscard]] bool adopt(CloseGuard& guard, int library_socket) noexcept {
-        std::lock_guard lk(mu_);
-        const bool ok = guard.adopt(library_socket);
-        adopted_ = adopted_ || ok;
-        return ok;
-    }
-
-    /// A-NB1 `watchdog_cut`: at least one shutdown was issued on an adopted socket.
+    /// A-NB1 `watchdog_cut`: at least one shutdown was issued on an adopted socket. Read only
+    /// after `stop()`.
     [[nodiscard]] bool cut() const noexcept { return cut_; }
 
 private:
@@ -220,20 +219,17 @@ private:
         if (cv_.wait_until(lk, at_, [&] { return done_; }))
             return;
         while (!done_) {
-            if (adopted_) {
-                (void)::shutdown(fd_, SHUT_RDWR);
+            if (guard_.cut())
                 cut_ = true;
-            }
             cv_.wait_for(lk, kWatchdogRepeat, [&] { return done_; });
         }
     }
 
     const Clock::time_point at_;
-    const int fd_;
+    CloseGuard& guard_;
     std::mutex mu_;
     std::condition_variable cv_;
     bool done_ = false;
-    bool adopted_ = false;
     bool cut_ = false;
     std::thread th_;
 };
@@ -254,9 +250,7 @@ struct Call {
 struct AttemptState {
     bool header_writer_fired = false;
     bool upload_progress_fired = false;
-    std::size_t handed = 0; ///< highest upload_progress `current`
-    bool reconnect_refused = false;
-    bool adopt_failed = false;
+    std::size_t handed = 0;  ///< highest upload_progress `current`
     bool hook_threw = false; ///< the test seam threw (SocketOptions: caught, connect refused)
     bool handler_ran = false;
     int handler_status = 0;
@@ -364,7 +358,7 @@ void install_request_hooks(const Call& call, httplib::Request& req, AttemptState
 
 /// Every setter of the tested surface (spec §2.3 step 4b) other than the construction-site three.
 void configure(httplib::Client& cli, const Call& call, const std::string& ip, AttemptState& st,
-               CloseGuard& guard, Watchdog& wd) {
+               CloseGuard& guard) {
     const TransportConfig& cfg = call.cfg;
     cli.set_follow_location(false); // EC1
     cli.set_compress(false);        // S3
@@ -389,49 +383,50 @@ void configure(httplib::Client& cli, const Call& call, const std::string& ip, At
     if (!ip.empty())
         cli.set_hostname_addr_map({{call.target.host, ip}});
 
-    // After socket(), before connect(). M4: once this request's header writer has fired, any
-    // further connect (httplib's own resend after a TLS close_notify) is refused by putting an
-    // AF_UNIX datagram socket under the library's number (H3:1092-1097), never adopted.
-    cli.set_socket_options([&cfg, &st, &guard, &wd](socket_t sock) {
+    // After socket(), before connect(): every socket goes to the guard. The reconnect refusal (M4)
+    // is the guard's alone (A-G4 rev 1): once the header writer below has called
+    // `mark_request_written()`, `adopt` refuses every later socket (an AF_UNIX socket is put under
+    // the library's number, so its connect fails) and records `resend_refused`. A refused adopt
+    // never reads as NotSent: `exchange` takes the record's flags into the facts.
+    cli.set_socket_options([&cfg, &st, &guard](socket_t sock) {
         if (cfg.fault_hook) {
             try {
                 cfg.fault_hook(TransportHook::SocketOptions);
             } catch (...) {
                 // G5: httplib does not hold this descriptor yet, so the throw must not leave
-                // here. The connect is refused (httplib then closes the socket) and the throw is
+                // here. The connect is refused through the guard (test seam only: the call ends
+                // as ExceptionDuringSend, the record's flags are not read) and the throw is
                 // reported after send() returns.
                 st.hook_threw = true;
-                close_guard_detail::refuse_connect(sock);
+                guard.mark_request_written();
+                (void)guard.adopt(sock);
                 return;
             }
         }
-        if (st.header_writer_fired) {
-            st.reconnect_refused = true;
-            close_guard_detail::refuse_connect(sock);
-            return;
-        }
-        if (!wd.adopt(guard, sock))
-            st.adopt_failed = true; // the guard refused the connect itself (fails closed, S4)
+        (void)guard.adopt(sock); // false: refused or failed; the record says which (see exchange)
     });
 
-    // C5: the flag is set on ENTRY, before a byte is written (A-NN8: the writer writes the head).
-    cli.set_header_writer([&cfg, &st](httplib::Stream& s, httplib::Headers& headers) -> ssize_t {
-        st.header_writer_fired = true;
-        call_hook(cfg, st, TransportHook::HeaderWriter);
-        ssize_t n = 0;
-        std::string line;
-        for (const auto& [name, value] : headers) {
-            line.assign(name).append(": ").append(value).append("\r\n");
-            const auto w = s.write(line.data(), line.size());
+    // C5: the flag is set on ENTRY, before a byte is written (A-NN8: the writer writes the head),
+    // and so is the guard's note that the request may now be on the wire (A-G4 rev 1).
+    cli.set_header_writer(
+        [&cfg, &st, &guard](httplib::Stream& s, httplib::Headers& headers) -> ssize_t {
+            guard.mark_request_written();
+            st.header_writer_fired = true;
+            call_hook(cfg, st, TransportHook::HeaderWriter);
+            ssize_t n = 0;
+            std::string line;
+            for (const auto& [name, value] : headers) {
+                line.assign(name).append(": ").append(value).append("\r\n");
+                const auto w = s.write(line.data(), line.size());
+                if (w < 0)
+                    return w;
+                n += w;
+            }
+            const auto w = s.write("\r\n", 2);
             if (w < 0)
                 return w;
-            n += w;
-        }
-        const auto w = s.write("\r\n", 2);
-        if (w < 0)
-            return w;
-        return n + w;
-    });
+            return n + w;
+        });
 
     // S3 / requirement 9: the transport is the only logger installer on a client it just built
     // (harden_outbound_client installs none). httplib logs a completed response, 204 and HEAD
@@ -445,21 +440,32 @@ void configure(httplib::Client& cli, const Call& call, const std::string& ip, At
     });
 }
 
-/// The facts, gathered after the watchdog is joined (B4).
-[[nodiscard]] SendFacts gather_facts(const Call& call, const AttemptState& st, bool send_ok,
-                                     httplib::Error err, const httplib::Response& res,
-                                     bool watchdog_cut) {
+/// A-NS0: the ONE place httplib's status becomes `SendFacts::status`. httplib's "no status" is -1
+/// (`Response::status` default); any value below 100 is no status either. Both are stored as 0,
+/// the only value classify step 1 turns into NotSent, so a pre-write failure stays PreWriteError.
+/// A value of 100 or more is kept as read: whether it is final and complete is classify's rule
+/// (`response_complete` needs 200 or more, A-S4 rev 3), not the transport's.
+[[nodiscard]] constexpr int status_fact(int httplib_status) noexcept {
+    return httplib_status < 100 ? 0 : httplib_status;
+}
+
+/// The facts, gathered after the watchdog is joined (B4). `rec` is the guard's record: the
+/// refusals it made are request-thread events, complete once `send()` has returned.
+[[nodiscard]] SendFacts gather_facts(const Call& call, const AttemptState& st,
+                                     const ReleaseRecord& rec, bool send_ok, httplib::Error err,
+                                     const httplib::Response& res, bool watchdog_cut) {
     SendFacts f;
     f.send_ok = send_ok;
     f.error = err;
     f.header_writer_fired = st.header_writer_fired;
     f.upload_progress_fired = st.upload_progress_fired;
-    f.reconnect_refused = st.reconnect_refused;
+    // A-G4 rev 1: the guard refused a socket because the request may have left. Never NotSent.
+    f.reconnect_refused = rec.resend_refused;
     f.deadline_fired = !send_ok && Clock::now() >= call.deadline;
     f.watchdog_cut = watchdog_cut;
     f.body_close_delimited = st.handler_ran && st.close_delimited;
     // S2: the handler's status, else what httplib read (204 / HEAD / a read after a failed write).
-    f.status = st.handler_ran ? st.handler_status : std::max(res.status, 0);
+    f.status = status_fact(st.handler_ran ? st.handler_status : res.status);
     const std::size_t body_size = call.request.body.size();
     f.request_body_empty = body_size == 0;
     f.body_handed = f.request_body_empty || st.handed >= body_size;
@@ -483,7 +489,7 @@ void configure(httplib::Client& cli, const Call& call, const std::string& ip, At
 /// guard's mark_clean. The client is destroyed when this returns, before the guard is released
 /// (J.5, A-NN10).
 void exchange(const Call& call, const std::string& ip, CloseGuard& guard, Watchdog& wd,
-              AttemptResult& out) {
+              const ReleaseRecord& rec, AttemptResult& out) {
     AttemptState st;
     httplib::Request req;
     httplib::Response res;
@@ -495,7 +501,7 @@ void exchange(const Call& call, const std::string& ip, CloseGuard& guard, Watchd
     httplib::Client cli(call.target.base);
     harden_outbound_client(cli, OutboundBodyCap::StatusOnly);
     cli.set_path_encode(false); // A-PE1: the target is already encoded; send it as given
-    configure(cli, call, ip, st, guard, wd);
+    configure(cli, call, ip, st, guard);
 
     bool send_ok = false;
     bool threw = false;
@@ -512,11 +518,15 @@ void exchange(const Call& call, const std::string& ip, CloseGuard& guard, Watchd
         out.core = core_of(OutcomeReason::ExceptionDuringSend); // S12: no facts after a throw
         return;
     }
-    if (st.adopt_failed) {
-        out.core = core_of(OutcomeReason::LocalResourceUnavailable); // A-NN3
+    // A-NN3 / A-S2b: a socket the guard could not hold (its dup failed) is a local failure, but
+    // only while no request byte can have left. Once the header writer fired, classify's normal
+    // result stands. A refused RESEND (`resend_refused`) is not this: it goes to classify as
+    // `reconnect_refused` and is never NotSent.
+    if (rec.adopt_failed && !st.header_writer_fired) {
+        out.core = core_of(OutcomeReason::LocalResourceUnavailable);
         return;
     }
-    const SendFacts f = gather_facts(call, st, send_ok, err, res, out.watchdog_cut);
+    const SendFacts f = gather_facts(call, st, rec, send_ok, err, res, out.watchdog_cut);
     SendCore core = core_of(classify(f));
     core.status = f.status;
     core.response_headers.reserve(res.headers.size());
@@ -528,7 +538,10 @@ void exchange(const Call& call, const std::string& ip, CloseGuard& guard, Watchd
     out.core = std::move(core); // R7: complete before the guard decides anything
 
     if (out.core.reason == OutcomeReason::Complete) {
+        // The watchdog is joined (above). A-G6: the guard refuses CLEAN unless the classifier's own
+        // `response_complete` holds, so the real value is passed, not a constant.
         (void)guard.mark_clean(DrainParams{.send_ok = send_ok,
+                                           .response_complete = response_complete(f),
                                            .body_handed = f.body_handed,
                                            .d_drain = call.cfg.d_drain,
                                            .hard_end = call.deadline + kHardEndAfterDeadline});
@@ -542,7 +555,7 @@ void exchange(const Call& call, const std::string& ip, CloseGuard& guard, Watchd
     {
         CloseGuard guard(rec); // declared before the client: destroyed after it on every path
         if (guard.reserved()) {
-            Watchdog wd(call.deadline, guard.fd());
+            Watchdog wd(call.deadline, guard);
             bool started = false;
             try {
                 wd.start();
@@ -552,7 +565,7 @@ void exchange(const Call& call, const std::string& ip, CloseGuard& guard, Watchd
             }
             if (started) {
                 try {
-                    exchange(call, ip, guard, wd, out);
+                    exchange(call, ip, guard, wd, rec, out);
                 } catch (...) {
                     // A throw outside send() (an allocation while configuring): the client, if
                     // any, is already destroyed by the unwinding.
