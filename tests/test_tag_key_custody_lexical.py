@@ -18,7 +18,10 @@ not caught. Checks:
      store (tag_key_store, tag_key_format, TagKey and its companion types). CONSUMERS is empty; a later change
      that reads the key adds its file here on purpose, in the same change as its own review;
   5. verify answers: `TagMacCheck` has exactly the two enumerators, so no "trusted" value can appear;
-  6. non-vacuity: every file exists and holds the construct its check is about.
+  6. create-side protection (Windows): every `CreateFileW` that asks for CREATE_NEW passes `dacl.sa()`, so the
+     key file exists with the owner-only descriptor from its first moment, and `dacl.apply(` comes before the
+     first `WriteFile(`, so no key byte is written until the DACL is applied by handle;
+  7. non-vacuity: every file exists and holds the construct its check is about.
 Each check carries planted violations (self_check) and shapes that must stay clean: a banned name inside a
 comment or a string literal is not a site.
 """
@@ -67,6 +70,12 @@ CONSUMER_NAMES = re.compile(
     r"tag_key_store|tag_key_format|yuzu/agent/tag_key|"
     r"\b(TagKey|TagKeyOpen|TagKeyOps|TagKeyStatus|TagKeyReason|TagKeyOpener|TagKeyFileRead|"
     r"TagKeyTempWrite|TagKeyPublish|TagMacCheck|kTagKeyFileName)\b")
+
+CREATE_CALL = re.compile(r"\bCreateFileW\s*\(")
+CREATE_NEW = re.compile(r"\bCREATE_NEW\b")
+DACL_SA = re.compile(r"\bdacl\s*\.\s*sa\s*\(\s*\)")
+DACL_APPLY = re.compile(r"\bdacl\s*\.\s*apply\s*\(")
+WRITE_CALL = re.compile(r"\bWriteFile\s*\(")
 
 CLASS_OPEN = re.compile(r"\bclass\s+(?:YUZU_EXPORT\s+)?TagKey\s*\{")
 ENUM_OPEN = re.compile(r"\benum\s+class\s+TagMacCheck\s*\{([^}]*)\}")
@@ -187,6 +196,43 @@ def check_enum(name: str, src: str):
     return []
 
 
+def call_args(code: str, open_paren: int):
+    """The text between the parentheses that open at `open_paren`, or None when they never close."""
+    depth = 0
+    for i in range(open_paren, len(code)):
+        if code[i] == "(":
+            depth += 1
+        elif code[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return code[open_paren + 1:i]
+    return None
+
+
+def check_create_protection(name: str, src: str):
+    """Check 6, over the Windows translation unit."""
+    code = lexh.code_only(src)
+    errs, creates = [], 0
+    for m in CREATE_CALL.finditer(code):
+        args = call_args(code, m.end() - 1)
+        if args is None:
+            errs.append(f"{name}: a CreateFileW call never closes")
+        elif CREATE_NEW.search(args):
+            creates += 1
+            if not DACL_SA.search(args):
+                errs.append(f"{name}: a CREATE_NEW CreateFileW does not pass dacl.sa(): the key file would "
+                            "exist under the directory's inherited access before any DACL is applied")
+    if creates == 0:
+        errs.append(f"{name}: no CREATE_NEW CreateFileW: the create-side check would pass on nothing")
+    apply_at, write_at = DACL_APPLY.search(code), WRITE_CALL.search(code)
+    if apply_at is None or write_at is None:
+        errs.append(f"{name}: no dacl.apply( or no WriteFile(: the ordering check would pass on nothing")
+    elif apply_at.start() > write_at.start():
+        errs.append(f"{name}: dacl.apply( comes after the first WriteFile(: key bytes would be written "
+                    "before the DACL is applied by handle")
+    return errs
+
+
 def check_consumer(rel: str, raw: str):
     """Check 4, over the raw text: a name in a comment of another file is still a reference."""
     if rel in OWNING or rel in CONSUMERS:
@@ -256,6 +302,31 @@ def self_check():
     expect("a missing enumerator", check_enum("h", "enum class TagMacCheck { mismatch };"), True)
     expect("a renamed enumerator", check_enum("h", "enum class TagMacCheck { mismatch, trusted };"), True)
 
+    create_clean = (
+        "void f() { yuzu::win::OwnerOnlyDbDacl dacl; HANDLE h = ::CreateFileW(temp.c_str(), a, 0, dacl.sa(),\n"
+        "  CREATE_NEW, n, nullptr); dacl.apply(h); ::WriteFile(h, b, len, &w, nullptr); }\n")
+    expect("the clean create", check_create_protection("w", create_clean), False)
+    expect("CREATE_NEW without dacl.sa()",
+           check_create_protection("w", create_clean.replace("dacl.sa()", "nullptr")), True)
+    expect("CREATE_NEW with another descriptor",
+           check_create_protection("w", create_clean.replace("dacl.sa()", "&other_sa")), True)
+    expect("dacl.sa() only in a comment",
+           check_create_protection("w", create_clean.replace("dacl.sa()", "nullptr /* dacl.sa() */")), True)
+    expect("dacl.sa() only in a string",
+           check_create_protection("w", create_clean.replace("dacl.sa()", 'nullptr, "dacl.sa()"')), True)
+    expect("apply after the first write",
+           check_create_protection("w", create_clean.replace(
+               "dacl.apply(h); ::WriteFile(h, b, len, &w, nullptr);",
+               "::WriteFile(h, b, len, &w, nullptr); dacl.apply(h);")), True)
+    expect("no apply", check_create_protection("w", create_clean.replace("dacl.apply(h);", "")), True)
+    expect("apply named in a comment only",
+           check_create_protection("w", create_clean.replace("dacl.apply(h);", "// dacl.apply(h);\n")), True)
+    expect("no write", check_create_protection("w", create_clean.replace("::WriteFile(h, b, len, &w, nullptr);", "")), True)
+    expect("no CREATE_NEW", check_create_protection("w", create_clean.replace("CREATE_NEW", "OPEN_EXISTING")), True)
+    expect("an OPEN_EXISTING call beside the clean create",
+           check_create_protection("w", create_clean + "void g() { ::CreateFileW(p, a, 0, nullptr, OPEN_EXISTING, 0, 0); }"),
+           False)
+
     expect("a plugin including the store", check_consumer("agents/plugins/x/src/a.cpp", '#include <yuzu/agent/tag_key_store.hpp>'), True)
     expect("a plugin naming TagKey", check_consumer("agents/plugins/x/src/a.cpp", "auto k = yuzu::agent::TagKey::open_or_create(d);"), True)
     expect("a server file naming it in a comment", check_consumer("server/core/src/a.cpp", "// reads TagKey"), True)
@@ -285,6 +356,7 @@ def main() -> int:
             errs.append(f"{rel}: does not contain {needed}: the gate would pass vacuously")
     errs += check_accessors(HEADER, read(HEADER))
     errs += check_enum(HEADER, read(HEADER))
+    errs += check_create_protection(WINDOWS_TU, read(WINDOWS_TU))
     for rel in KEY_FILES:
         errs += check_logging(rel, read(rel))
         errs += check_privileges(rel, read(rel))
