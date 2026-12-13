@@ -5,6 +5,7 @@
 #include <yuzu/server/auth.hpp> // auth::Session (service_scope_authority_ok)
 
 #include <cstdint>
+#include <expected>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -131,6 +132,17 @@ template <class Scope>
 [[nodiscard]] inline bool service_scope_authority_ok(const auth::Session& session,
                                                      const Scope& scope) {
     return session.token_scope_service.empty() || scope.has_value();
+}
+
+/// Stream recheck only (#7815, `AuthRoutes::stream_authority`): may a STALE legacy-open view have
+/// produced this gate answer? True for a narrowed admit and for `Forbidden`, the two answers a
+/// fresh disabled view would not give. An unfiltered admit, `Unauthenticated`, `Degraded` and
+/// `InvariantViolated` stand as they are (the last still closes the stream at once).
+[[nodiscard]] inline bool
+stale_view_unreliable(const std::expected<VisibleSet, GateFailure>& answer) {
+    if (answer.has_value())
+        return answer->has_value();
+    return answer.error() == GateFailure::Forbidden;
 }
 
 /// The `gate` and `site` labels of `yuzu_server_authz_service_scope_unrestricted_refused_total`

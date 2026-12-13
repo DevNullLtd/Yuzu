@@ -17,6 +17,7 @@
 #include "stream_authority_api.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -339,6 +340,63 @@ TEST_CASE("stream_authority: a stale legacy-open view is Degraded, never a lost 
         CHECK(bob_stale.scope.error() == authz::GateFailure::Degraded);
 }
 
+TEST_CASE("stream_authority: a stale legacy-open view downgrades only a narrowed admit and a "
+          "refusal",
+          "[stream_authority][7815]") {
+    using authz::GateFailure;
+    using Answer = std::expected<authz::VisibleSet, GateFailure>;
+    const auto refused = [](GateFailure f) {
+        return Answer{std::unexpected(f)};
+    };
+    CHECK_FALSE(authz::stale_view_unreliable(Answer{authz::VisibleSet{}}));
+    CHECK(authz::stale_view_unreliable(
+        Answer{authz::VisibleSet{std::unordered_set<std::string>{"a1"}}}));
+    CHECK(
+        authz::stale_view_unreliable(Answer{authz::VisibleSet{std::unordered_set<std::string>{}}}));
+    CHECK(authz::stale_view_unreliable(refused(GateFailure::Forbidden)));
+    CHECK_FALSE(authz::stale_view_unreliable(refused(GateFailure::Unauthenticated)));
+    CHECK_FALSE(authz::stale_view_unreliable(refused(GateFailure::Degraded)));
+    CHECK_FALSE(authz::stale_view_unreliable(refused(GateFailure::InvariantViolated)));
+}
+
+TEST_CASE("stream_authority: a view that goes stale or recovers while the gate reads is still "
+          "seen",
+          "[pg][stream_authority][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    ExecutionOwnerRig r{db.dsn()};
+    r.rbac.set_rbac_enabled(false);
+    // dan is refused and bob is narrowed by a gate that skips the legacy-open arm.
+    const auto user = GENERATE(as<std::string>{}, "dan", "bob");
+    CAPTURE(user);
+    const auto headers = ExecutionOwnerRig::bearer(user == "dan" ? r.creds.dan : r.creds.bob);
+    const auto go_stale = [&r] {
+        r.exec_sql("ALTER TABLE rbac_store.rbac_meta RENAME TO rbac_meta_gone");
+        r.rbac.age_refresh_state_for_test(std::chrono::seconds(60));
+    };
+    const auto recover = [&r] {
+        r.exec_sql("ALTER TABLE rbac_store.rbac_meta_gone RENAME TO rbac_meta");
+        r.rbac.age_refresh_state_for_test(std::chrono::seconds(60));
+    };
+    StreamAuthority answer;
+    SECTION("goes stale after the first sample") {
+        REQUIRE(rbac_enforcement_label(&r.rbac) == RbacEnforcementLabel::kDisabled);
+        r.auth->set_recheck_gate_hooks_for_test(go_stale, {});
+        answer = recheck(r, headers, user);
+        CHECK(rbac_enforcement_label(&r.rbac) == RbacEnforcementLabel::kDegraded);
+    }
+    SECTION("recovers before the second sample") {
+        go_stale();
+        REQUIRE(rbac_enforcement_label(&r.rbac) == RbacEnforcementLabel::kDegraded);
+        r.auth->set_recheck_gate_hooks_for_test({}, recover);
+        answer = recheck(r, headers, user);
+        CHECK(rbac_enforcement_label(&r.rbac) == RbacEnforcementLabel::kDisabled);
+    }
+    r.auth->set_recheck_gate_hooks_for_test({}, {});
+    CHECK(answer.credential == auth::CredentialCheck::kValid);
+    REQUIRE_FALSE(answer.scope.has_value());
+    CHECK(answer.scope.error() == authz::GateFailure::Degraded);
+}
+
 TEST_CASE("stream_authority: rechecking a service-scoped token does not count another capped "
           "session",
           "[pg][stream_authority][7815]") {
@@ -403,6 +461,16 @@ TEST_CASE("make_stream_watch: a stopping server does not start the next target's
     CHECK(running.on_pass().action == sr::StreamAuthorityWatch::Action::kClose);
     stopping = true;
     CHECK(draining.on_pass().action == sr::StreamAuthorityWatch::Action::kContinue);
+
+    // What the first target already answered still counts: here it differs from the attach-time
+    // scope, so the stream closes although the second target was never read.
+    auto answered = sr::make_stream_watch(api, req, "mina", targets,
+                                          {std::unordered_set<std::string>{}, std::nullopt},
+                                          [&stopping] { return stopping; });
+    now += cfg.tick;
+    const auto closed = answered.on_pass();
+    CHECK(closed.action == sr::StreamAuthorityWatch::Action::kClose);
+    CHECK(closed.reason == sr::StreamCloseReason::kAuthorityChanged);
 }
 
 TEST_CASE("stream_authority: an engine token is valid while its principal is Active and revoked "

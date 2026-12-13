@@ -143,10 +143,12 @@ StreamAuthorityApi::RecheckFn recheck_via_auth_routes(AuthRoutes& auth) {
                 scopes.emplace_back();
                 continue;
             }
-            // The server is stopping: do not start another target's store reads. The answer is
-            // "unknown", and the provider ends the stream on its next pass anyway.
-            if (!scopes.empty() && recheck_closing())
-                return StreamRecheck{};
+            // The server is stopping: do not start another target's store reads. That target
+            // reads as unknown (Degraded); what the earlier ones answered still counts.
+            if (!scopes.empty() && recheck_closing()) {
+                scopes.emplace_back();
+                continue;
+            }
             const auto answer = auth.stream_authority(attach_request, expected_principal,
                                                       target.securable, target.operation);
             if (credential_rank(answer.credential) > credential_rank(credential))

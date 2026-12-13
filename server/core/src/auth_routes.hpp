@@ -1411,6 +1411,16 @@ public:
         after_first_provider_check_for_test_ = std::move(fn);
     }
 
+    /// Run `before` / `after` on either side of the fleet-read gate inside `stream_authority`,
+    /// between its two stale-view samples, so a test can change the view in that span.
+    /// Test-only seam, same shape as `set_after_first_provider_check_for_test`; never set in
+    /// production.
+    void set_recheck_gate_hooks_for_test(std::function<void()> before,
+                                         std::function<void()> after) {
+        before_recheck_gate_for_test_ = std::move(before);
+        after_recheck_gate_for_test_ = std::move(after);
+    }
+
     /// Run `fn(route, proof)` on each MFA route between the verifier's return and the session
     /// mint or stamp it feeds (`/login/mfa` for a TOTP and for a recovery code,
     /// `/login/mfa/enroll`, `/login/mfa/stepup`; #6079). `proof` is exactly what the verifier
@@ -1454,6 +1464,8 @@ private:
                                   const char* who);
 
     std::function<void()> after_first_provider_check_for_test_;
+    std::function<void()> before_recheck_gate_for_test_;
+    std::function<void()> after_recheck_gate_for_test_;
     std::function<void(std::string_view, const yuzu::server::LocalMfaProof&)>
         mfa_verify_barrier_for_test_;
 
