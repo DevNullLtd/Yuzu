@@ -60,9 +60,10 @@
  *  - A file the OS stores behind a reparse point (a cloud placeholder, a file compressed with the
  *    Windows Overlay Filter) is counted as a link and not read: the leg never opens a reparse point to
  *    find out what it is.
- *  - A name a Win32 path cannot spell (a segment ending in '.' or ' ') is refused by the no-reparse
- *    open, so such a directory reads as unreadable and such a file as changed under the scan, never as
- *    absent.
+ *  - A directory or file named with a trailing '.' or ' ' is listed: each hop is opened by its NT name relative to
+ *    the handle of its parent, which no Win32 path layer rewrites. A content read of such a file goes through the
+ *    no-reparse path open, which refuses a segment ending in '.' or ' ' (the Win32 layer would strip it), so
+ *    the read answers `refused`, never `not_found`.
  *  - last-write time is compared at 100 ns resolution on the same handle, but a writer that rewrites
  *    a file and restores its size and time cannot be told from no change (the POSIX leg's residual).
  *  - Every listing and page reports the identity of the held handle (ListResult::dev, file_id and birth): the
@@ -324,8 +325,8 @@ namespace win_detail {
 
 /// The wide, backslash-separated path the no-reparse open takes, from a walk path. nullopt unless the
 /// path is `X:/` plus something and is valid WTF-8: a relative or UNC path, a bare drive root, an
-/// embedded NUL, a data stream. The open itself refuses the rest (an empty, `.` or `..` segment, a segment ending in
-/// '.' or ' '): a refusal is a refusal there, never a quiet repair here.
+/// embedded NUL, a data stream. The open itself refuses the rest (an empty, `.` or `..` segment; the file open also
+/// refuses a segment ending in '.' or ' '): a refusal is a refusal there, never a quiet repair here.
 [[nodiscard]] inline std::optional<std::u16string> native_path_from_walk(std::string_view walk_path) {
     if (!win_detail::is_drive_relative_walk_path(walk_path) || names_data_stream(walk_path))
         return std::nullopt;

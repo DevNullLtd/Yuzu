@@ -1385,8 +1385,8 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
 /// file_reader classifies its own second read (the first read before the second, the second before the compare), and a
 /// difference is `changed`: nothing of the file is delivered. The second read is asked for one byte past the first, and
 /// is made only when both fit in `room`; when they do not, the file is `over`. `read_bytes` is every byte a chunk call
-/// delivered, a read that then failed included, plus the size asked by a chunk call that failed `changed`, `io` or
-/// `unanswered` (it may have read bytes it did not hand back).
+/// delivered, a read that then failed included, plus the size asked by a chunk call that failed `changed`, `io`,
+/// `busy` or `unanswered` (it may have read bytes it did not hand back).
 [[nodiscard]] inline layers::StoreFs layer_store_fs(const cd::FileLeg& leg, std::function<bool()> stop) {
     layers::StoreFs fs;
     fs.stop = stop;

@@ -65,9 +65,10 @@
  *      each; a hop that probes as a link is `link`;
  *   4. the leaf is typed with fstatat(AT_SYMLINK_NOFOLLOW): a link is `link`; in the default mode a leaf that is not
  *      a regular file is `not_regular` and is not opened then (a device node can act on open: /dev/watchdog);
- *   5. the leaf is opened O_NOFOLLOW|O_NONBLOCK (OpenMode::path_only: any type, O_PATH, never read). A FIFO, device
- *      node or directory swapped in between the typing and the open IS opened non-blocking and refused on its
- *      descriptor with no read; a socket's open fails and reads `io`. Each needs write access to the parent and a race;
+ *   5. the leaf is opened O_NOFOLLOW|O_NONBLOCK (OpenMode::path_only: any type, kPathFlag as in step 3, never read).
+ *      A FIFO, device node or directory swapped in between the typing and the open IS opened non-blocking and
+ *      refused on its descriptor with no read; a socket's open fails and reads `io`. Each needs write access to the
+ *      parent and a race;
  *   6. the filesystem of the OPEN file is judged on its descriptor (local_path::posix_fd_refusal): a network, FUSE or
  *      pseudo filesystem is `mount_refused`, an fstatfs that fails is `io`, whatever spelling reached it.
  * The reasons:
@@ -589,8 +590,9 @@ public:
     // in the banner), with the refusal and errno behind it (OpenFailure).
     //
     // The refused mounts are judged BEFORE anything is opened, on the path rebuilt from its components (`//` and
-    // `.` collapse in the judged spelling), by component boundary, with a "/" entry matching every path, and
-    // ASCII-case-insensitively on macOS: one judgement for the leaf and every hop, however the caller spelled it.
+    // `.` collapse in the judged spelling), by component boundary, with a "/" entry matching every path, and on
+    // macOS in the NFC and case-folded spelling (judged_spelling) with the Data volume's other spelling of each
+    // entry: one judgement for the leaf and every hop, however the caller spelled it.
     // The leaf is then typed with fstatat(AT_SYMLINK_NOFOLLOW) and a link or a non-regular leaf (a device node,
     // FIFO or socket) is refused without being opened; a FIFO, device node or directory swapped in between the typing
     // and the open is opened non-blocking and refused on its descriptor, with no read (a socket's open fails: `io`).
@@ -846,7 +848,8 @@ private:
     }
 
     // The leaf opened for its existence and size only: no link followed, never waited on, no read right needed
-    // where the OS has O_PATH. Size and modification time come from the opened descriptor.
+    // where the OS has O_PATH (macOS opens it for reading, as it opens a hop). Size and modification time come from
+    // the opened descriptor.
     [[nodiscard]] static shared::FileOpen open_leaf_path_only(int parent_fd, const std::string& leaf) {
         shared::FileOpen out;
         shared::ScopedFile file{::openat(parent_fd, leaf.c_str(),
