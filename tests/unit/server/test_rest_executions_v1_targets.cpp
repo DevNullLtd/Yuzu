@@ -67,7 +67,7 @@ struct TargetsHarness {
 
     RestApiV1 api;
 
-    explicit TargetsHarness(PgPool& pool, bool wire_tracker = true) {
+    explicit TargetsHarness(PgPool& pool, bool wire_tracker = true, bool wire_fleet_read = true) {
         execution_tracker = std::make_unique<ExecutionTracker>(pool);
         REQUIRE(execution_tracker->is_open());
 
@@ -143,7 +143,9 @@ struct TargetsHarness {
                             /*stream_budget=*/nullptr,
                             /*exec_visible_fn=*/{},
                             /*list_read_fn=*/{},
-                            /*fleet_read_fn=*/RestApiV1::FleetReadFn(std::move(fleet_read_fn)));
+                            /*fleet_read_fn=*/wire_fleet_read
+                                ? RestApiV1::FleetReadFn(std::move(fleet_read_fn))
+                                : RestApiV1::FleetReadFn{});
     }
 
     ~TargetsHarness() { execution_tracker.reset(); }
@@ -539,6 +541,21 @@ TEST_CASE("GET /api/v1/executions/:id/targets: an unwired tracker is a 503",
     REQUIRE(res);
     CHECK(res->status == 503);
     CHECK(nlohmann::json::parse(res->body)["error"]["retry_after_ms"] == 5000);
+}
+
+TEST_CASE("GET /api/v1/executions/:id/targets: an unwired fleet-read gate is a 503 and reads and "
+          "audits nothing",
+          "[pg][rest][executions][v1][targets][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::execution_tracker_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    TargetsHarness h(pool, /*wire_tracker=*/true, /*wire_fleet_read=*/false);
+    const auto id = h.make_run("tester", {{"agent-secret", TargetDisposition::Offline}});
+
+    auto res = h.sink.Get("/api/v1/executions/" + id + "/targets");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->body.find("agent-secret") == std::string::npos);
+    CHECK(h.audit_log.empty());
 }
 
 TEST_CASE("GET /api/v1/executions/:id/targets: a served page is audited, and a failed audit "
