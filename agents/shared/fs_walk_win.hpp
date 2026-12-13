@@ -24,29 +24,32 @@
  * and, below an application's own directory, often by non-administrators, and the agent reads them as
  * a privileged account, so a junction or symbolic link planted anywhere on a path would make the agent
  * read what the planter cannot, or (for a junction to a UNC path) connect outbound with its identity.
- * Every directory and every file below a volume root is therefore opened relative to that root in ONE kernel
- * name resolution that refuses a reparse point at any component (yuzu::win::open_dir_no_reparse and
- * open_file_no_reparse, agents/shared/win_no_reparse_open.hpp): there is no path-based fallback and no
- * check-then-open window, and a directory swapped for a junction after it was listed is refused when it
- * is listed itself. An entry whose own attributes carry FILE_ATTRIBUTE_REPARSE_POINT is typed `link`
- * (counted by the walk) and never opened, whatever kind of reparse point it is. A file is read through
- * the handle that was opened and checked, never by path again.
+ * Every directory is therefore opened by WinDirLeg relative to a handle it already holds: the volume root
+ * by confined_fs::open_root, each hop below it by confined_fs::open_dir_at under the consumer's ReparseDirs
+ * policy (`refuse` admits no reparse point at any hop). There is no path-based fallback and no
+ * check-then-open window, and a directory swapped for a junction after it was listed is the held handle's
+ * directory, never the junction's; a leg opened afterwards refuses the junction. Every file below a volume
+ * root is opened relative to that root in ONE kernel name resolution that refuses a reparse point at any
+ * component (yuzu::win::open_file_no_reparse, agents/shared/win_no_reparse_open.hpp). An entry whose own
+ * attributes carry FILE_ATTRIBUTE_REPARSE_POINT is typed `link` (counted by the walk) and never opened under
+ * `refuse`, whatever kind of reparse point it is; a leg that admits populated cloud folders reads the tag
+ * to tell one from a link. A file is read through the handle that was opened and checked, never by path again.
  *
- * A BARE DRIVE ROOT (`X:/`, is_drive_root_walk_path) is listed through the opener's root handle
- * (yuzu::win::open_drive_root_no_reparse): the CreateFileW on `X:\` that every open below a root makes first
- * (no_reparse_detail::open_volume_root), checked to be a directory and not a reparse point. No name below
- * the drive letter is resolved for it. It takes the same per-open fixed-drive check as every other open
- * (dir_open_of). The file opens refuse a root: a root is never a file, and the typing read answers
- * `refused` for it.
+ * ONE LEG PER VOLUME (WinVolumeLegs). A drive letter's leg holds the handles of the current path (at most
+ * kMaxPositionDepth + 1) and answers every listing, page and root check of that drive from them, behind the
+ * volume's lock. A bare drive root (`X:/`, is_drive_root_walk_path) is the root handle the leg opened, frame 0
+ * of its stack, checked to be a directory and not a reparse point by open_root. A file open refuses a root:
+ * a root is never a file, and the typing read answers `refused` for it.
  *
  * VOLUMES. Only DRIVE_FIXED volumes are walked. At planning a root on a mapped network drive, a removable,
  * optical or RAM drive is dropped and counted (roots_network_skipped, informational), a root whose drive type
  * cannot be told is dropped and constrains the answer (mount_table_unreadable), and so does a known-folder path
- * that names no walkable directory; a UNC path is counted like a network drive. The drive type is asked AGAIN
- * before every directory open and every file open (volume_is_fixed; the content open asks it once, for its two
- * opens), because a drive letter can be re-pointed inside the scan window; a drive that is no longer fixed is a
- * refused open, which the walk reports as dir_unreadable or a changed archive, never as an empty directory.
- * A bare root's own drive is asked as well, before the root is listed (dir_open_of).
+ * that names no walkable directory; a UNC path is counted like a network drive. The drive type is asked when a
+ * volume's leg opens its root (anything but DriveClass::fixed refuses every call of that leg) and again before
+ * every file open (volume_is_fixed; the content open asks it once, for its two opens), because a drive letter
+ * can be re-pointed inside the scan window: a drive that is no longer fixed is a refused open, which the walk
+ * reports as dir_unreadable or a changed archive, never as an empty directory. A directory is listed from the
+ * root the leg holds, so a re-pointed letter cannot move a listing already open.
  * Nothing below a root can leave its volume, because a volume mount point is a reparse point.
  *
  * RESIDUALS, stated plainly:
@@ -62,10 +65,11 @@
  *    absent.
  *  - last-write time is compared at 100 ns resolution on the same handle, but a writer that rewrites
  *    a file and restores its size and time cannot be told from no change (the POSIX leg's residual).
- *  - The directory listing (list) reports no directory identity (ListResult::dev and file_id stay 0): the
- *    component walk does not read it. The PAGED listing (list_page, below) does report it, from the opened
- *    handle (volume serial and file index); a volume that keeps no file index reports 0, and the walker then
- *    never pages that directory (PAGED DIRECTORIES on walk_ordered, fs_walk.hpp).
+ *  - Every listing and page reports the identity of the held handle (ListResult::dev, file_id and birth): the
+ *    64-bit volume serial, the file id and the creation stamp. Listing ids are stable on NTFS only, decided by the
+ *    filesystem's name (read from the volume root's handle unless the caller names it); a volume that keeps no
+ *    stable id, or whose name the OS does not answer, reports file_id 0, and the walker then never pages that
+ *    directory (PAGED DIRECTORIES on walk_ordered, fs_walk.hpp).
  *
  * THE CONTENT OPEN (open_for_content), for the bounded content reader (fs_read.hpp). The reader never
  * hands a file a data right until the file has shown it is a plain local file:
@@ -409,14 +413,13 @@ using DriveClassTest = std::function<DriveClass(char drive)>;
 /// Which open a directory listing takes.
 enum class DirOpen {
     refused,     ///< not a walk path, or its drive is not fixed at the time of the call: nothing is opened
-    volume_root, ///< a bare `X:/`: the opener's checked root handle (yuzu::win::open_drive_root_no_reparse)
+    volume_root, ///< a bare `X:/`: the volume root
     below_root,  ///< `X:/` plus something: opened relative to the root, no reparse point followed
 };
 
 /// Pure. The open a listing of `walk_path` takes. The drive type is asked on every call, a root's
 /// included, once and only for a path that names a drive: a spelling that is neither a root nor a
-/// path below one is refused without asking. The shell (win_detail::open_dir_for_listing) switches on this
-/// answer, so the gate and the open cannot disagree about which drive was judged.
+/// path below one is refused without asking.
 [[nodiscard]] inline DirOpen dir_open_of(std::string_view walk_path, const DriveClassTest& drive_class) {
     const bool root = is_drive_root_walk_path(walk_path);
     if (!root && !native_path_from_walk(walk_path))
@@ -650,47 +653,6 @@ using DirBatchSource = std::function<std::optional<std::span<const std::byte>>()
     return out;
 }
 
-/// One page of a directory from a batch source (FsOps::list_page): the same record decoder, every record fed to a
-/// PageSelector (bounded by `cap` whatever the directory holds), so the page is the `cap` entries that sort first
-/// above `floor`, sorted, `truncated` when an entry remained. `error` with no entries when the source failed or a
-/// batch was malformed: a half-read directory is never a page. dev and file_id are the caller's to fill.
-[[nodiscard]] inline ListResult list_page_from_batches(const DirBatchSource& next_batch, const ListFloor& floor,
-                                                       std::size_t cap, const std::function<bool()>& stop = {}) {
-    PageSelector page(floor, cap);
-    ListResult out;
-    for (;;) {
-        // `stop` (may be empty) is asked before every batch, so a page is abandoned after at most one 64 KiB batch
-        // (about 600 records at the 106-byte minimum record) past the moment it turns true: an `interrupted` page.
-        if (stop && stop())
-            return interrupted_page();
-        const auto batch = next_batch();
-        if (!batch) {
-            out.error = true;
-            break;
-        }
-        if (batch->empty())
-            break;
-        if (decode_dir_batch(
-                *batch,
-                [&page](DirEntry&& e) {
-                    page.add(std::move(e));
-                    return true;
-                },
-                [&page](std::string_view name) { return page.wants(name); },
-                [&page](std::u16string_view units) { return utf16_clears_floor(units, page.floor()); }) ==
-            BatchResult::malformed) {
-            out.error = true;
-            break;
-        }
-    }
-    if (out.error)
-        return out;
-    ListResult selected = page.finish();
-    out.entries = std::move(selected.entries);
-    out.truncated = selected.truncated;
-    return out;
-}
-
 /// What one pass over a directory's records ended with.
 enum class PassEnd {
     done,        ///< the end of the directory: every record was offered
@@ -890,65 +852,6 @@ struct Scan {
 [[nodiscard]] inline DriveClass live_drive_class(char drive) {
     const wchar_t root[] = {static_cast<wchar_t>(drive), L':', L'\\', L'\0'};
     return drive_class_from_type(GetDriveTypeW(root));
-}
-
-namespace win_detail {
-
-/// The directory handle a listing of `dir` reads, by dir_open_of: the drive type is re-checked at every open,
-/// not only at planning (volume_is_fixed), and not fixed is a refusal. A root is opened through the opener's
-/// root handle; anything below a root relative to it. The letter opened is the upper-case letter the gate
-/// judged.
-[[nodiscard]] inline yuzu::win::NoReparseOpenResult open_dir_for_listing(const std::string& dir,
-                                                                       const DriveClassTest& drive_class) {
-    switch (dir_open_of(dir, drive_class)) {
-    case DirOpen::volume_root:
-        return yuzu::win::open_drive_root_no_reparse(static_cast<wchar_t>(*drive_of_walk_path(dir)));
-    case DirOpen::below_root:
-        return yuzu::win::open_dir_no_reparse(to_wstring(*native_path_from_walk(dir)));
-    case DirOpen::refused:
-        break;
-    }
-    return {}; // refused, no handle
-}
-
-} // namespace win_detail
-
-[[nodiscard]] inline ListResult list_directory(const std::string& dir, std::size_t cap, const DriveClassTest& drive_class) {
-    const auto opened = win_detail::open_dir_for_listing(dir, drive_class);
-    if (opened.status == yuzu::win::NoReparseOpen::ok) {
-        win_detail::Scan scan;
-        return list_from_batches(win_detail::batch_source(opened.file.get(), scan), cap);
-    }
-    ListResult out;
-    // Not opened: missing, a reparse point on the way, refused, a volume that is not fixed, or a name it
-    // cannot spell.
-    out.error = true;
-    return out;
-}
-
-/// One page of `dir` (FsOps::list_page): the listing of list_directory, selected through a PageSelector, with the
-/// identity of the directory read from the OPENED handle (volume serial and file index), which list() does not
-/// report: a directory replaced between two pages shows as another identity. A failed identity query is an error
-/// with no entries. A volume that keeps no file index reports file_id 0, and the walker then refuses to page
-/// that directory (see PAGED DIRECTORIES on walk_ordered), so it behaves exactly as it does without paging.
-[[nodiscard]] inline ListResult list_directory_page(const std::string& dir, const ListFloor& floor, std::size_t cap,
-                                                    const DriveClassTest& drive_class,
-                                                    const std::function<bool()>& stop) {
-    ListResult failed;
-    failed.error = true;
-    const auto opened = win_detail::open_dir_for_listing(dir, drive_class);
-    if (opened.status != yuzu::win::NoReparseOpen::ok)
-        return failed;
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(opened.file.get(), &info))
-        return failed;
-    win_detail::Scan scan;
-    ListResult page = list_page_from_batches(win_detail::batch_source(opened.file.get(), scan), floor, cap, stop);
-    if (page.error) // an interrupted page is an error with the cause `interrupted`: it is returned as it is
-        return page;
-    page.dev = info.dwVolumeSerialNumber;
-    page.file_id = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
-    return page;
 }
 
 /// The batches of one directory's records, as the leg asks for them: the OS's by default, a fixed source in a unit case
@@ -1266,7 +1169,7 @@ private:
 
 [[nodiscard]] inline std::optional<FileView> open_regular_file(const std::string& path, const DriveClassTest& drive_class) {
     const auto wide = native_path_from_walk(path);
-    if (!wide || !volume_is_fixed(path, drive_class)) // re-checked at every open, as in list_directory
+    if (!wide || !volume_is_fixed(path, drive_class)) // re-checked at every open, as the leg asks it when a volume opens
         return std::nullopt;
     auto opened = yuzu::win::open_file_no_reparse(win_detail::to_wstring(*wide));
     if (opened.status != yuzu::win::NoReparseOpen::ok)
