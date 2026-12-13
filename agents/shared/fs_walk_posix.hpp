@@ -77,7 +77,9 @@
  *   permission_denied  EACCES or EPERM
  *   placeholder        EDEADLK (macOS: a dataless file or directory with materialisation off)
  *   not_regular        step 4 or 5
- *   invalid            step 1, or any EINVAL the kernel answers
+ *   invalid            step 1, or EINVAL or ENAMETOOLONG from the kernel
+ *   busy               EMFILE, ENFILE, ENOMEM, ESTALE, ETIMEDOUT, EBUSY, EAGAIN or EINTR: the OS could not serve the
+ *                      call now (kReadStatusRows is the whole table)
  *   io                 anything else
  * content_stamp(fd) is the stamp of an open descriptor (fs_read::stamped_chunk): device, inode, size, mtime and
  * ctime (the status-change time: a write moves it, and an unprivileged writer cannot restore it). What a stamp
