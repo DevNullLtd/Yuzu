@@ -361,6 +361,40 @@ TEST_CASE("check_header_value: all 256 byte values", "[outbound_encoders]") {
 }
 
 // ---------------------------------------------------------------------------------------------
+// T8b: header-name token (RFC 9110 tchar, 1..256 bytes)
+// ---------------------------------------------------------------------------------------------
+
+TEST_CASE("is_token: exact accept set over all 256 bytes, 256 bytes ok, 257 and empty refused",
+          "[outbound_encoders]") {
+    STATIC_REQUIRE(is_token("X-Request-Id"));
+    STATIC_REQUIRE(!is_token("a b"));
+    STATIC_REQUIRE(!is_token(""));
+    constexpr std::string_view kTchar = "!#$%&'*+-.^_`|~";
+    int count = 0;
+    std::vector<unsigned> wrong;
+    for (unsigned b = 0; b < 256; ++b) {
+        const char c = static_cast<char>(b);
+        const bool expect = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                            (c >= '0' && c <= '9') || kTchar.find(c) != std::string_view::npos;
+        count += expect ? 1 : 0;
+        if (is_token(byte_str(b)) != expect)
+            wrong.push_back(b);
+        // the same byte inside a longer name is judged the same way
+        if (is_token("a" + byte_str(b) + "a") != expect)
+            wrong.push_back(b + 1000);
+    }
+    CHECK(wrong.empty());
+    CHECK(count == 26 + 26 + 10 + 15);
+    CHECK(is_token(std::string(256, 'a')));
+    CHECK(!is_token(std::string(257, 'a')));
+    CHECK(!is_token(std::string(300, 'a')));
+    CHECK(!is_token(std::string(255, 'a') + " "));
+    CHECK(!is_token(""));
+    CHECK(!is_token("X-Request-Id\r\n"));
+    CHECK(!is_token("X-Request-Id:"));
+}
+
+// ---------------------------------------------------------------------------------------------
 // T16: join, canonicalise, prefix check
 // ---------------------------------------------------------------------------------------------
 
