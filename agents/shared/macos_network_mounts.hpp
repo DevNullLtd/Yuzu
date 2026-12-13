@@ -10,7 +10,8 @@
 // the guard.
 //
 // `macos_network_mount_points` is the filter over a table the caller already holds (the unit test
-// fills a `statfs` array by hand); `read_macos_network_mounts` is the one OS call. A table that
+// fills a `statfs` array by hand); `with_macos_mount_table` is the one OS call, and
+// `read_macos_network_mounts` is that call with the filter. A table that
 // reads zero entries is a failed read, not an empty host (the root mount is always listed), so it
 // answers nullopt. Residuals the snapshot cannot close: a mount that appears after it, a stacked
 // filesystem over a dead network mount, a network type the deny-list does not name.
@@ -92,13 +93,23 @@ inline constexpr std::string_view kMacosDataVolume = "/System/Volumes/Data";
     return out;
 }
 
-/// The live snapshot; nullopt when the table could not be read.
-[[nodiscard]] inline std::optional<std::vector<std::string>> read_macos_network_mounts() {
+/// The one OS call: getmntinfo_r_np(MNT_NOWAIT) and `use(table, n)` over the block it returns, which a deleter owns from
+/// the moment it is acquired. nullopt when the table could not be read; a table that reads zero entries is a failed read
+/// (the root mount is always listed). `use` answers an optional, which is what this returns.
+template <typename Use>
+[[nodiscard]] inline auto with_macos_mount_table(Use&& use) -> decltype(use(static_cast<const struct statfs*>(nullptr), 0)) {
     struct statfs* raw = nullptr;
     const int n = ::getmntinfo_r_np(&raw, MNT_NOWAIT);
     const std::unique_ptr<struct statfs, decltype(&::free)> mnt{raw, &::free};
     if (n <= 0 || raw == nullptr) return std::nullopt;
-    return macos_network_mount_points(mnt.get(), n);
+    return use(mnt.get(), n);
+}
+
+/// The live snapshot; nullopt when the table could not be read.
+[[nodiscard]] inline std::optional<std::vector<std::string>> read_macos_network_mounts() {
+    return with_macos_mount_table([](const struct statfs* table, int n) {
+        return std::optional<std::vector<std::string>>{macos_network_mount_points(table, n)};
+    });
 }
 
 } // namespace yuzu::shared
