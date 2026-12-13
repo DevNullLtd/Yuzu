@@ -35,7 +35,7 @@ inline constexpr std::array<std::string_view, 6> kTypedInventorySources = {
     "installed_software",
     "app_perf",
     "device_ci",
-    // software_licensing (ADR-0024 Decision 5): registered in the SAME change
+    // software_licensing (ADR-3018 Decision 5): registered in the SAME change
     // as its seam (software_licensing_ingestion) — omission would double-store
     // detected-licence rows (incl. `user_ref`) into the generic store on the
     // gateway path, readable under Infrastructure:Read, i.e. a leak past the

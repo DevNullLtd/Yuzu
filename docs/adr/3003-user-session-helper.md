@@ -37,11 +37,11 @@ effective: >-
   exists in-tree and which is out of scope here; (d) Tier A's run-as-user grant and its
   sunset onto the helper channel — an interim mechanism this ADR records and scopes but
   does not ratify, and which each consuming plugin's own change must justify; (e) whether
-  per-user session usage is attributed per-user or per-device, which ADR-0024 Decision 15
+  per-user session usage is attributed per-user or per-device, which ADR-3018 Decision 15
   pre-commits to machine scope and which belongs to the measurand's own ADR, not this one.
 scope: agent runtime, per-user session capabilities, agent packaging
 depends-on: ["3002-acquisition-ladder", "0028-agent-component-inventory-collection", "0033-access-control-spine", "0017-management-group-confinement-list-reads", "0032-use-case-admission-protocol"]
-related: ["0021-spark-reflex-architecture", "0031-engine-principal-store", "0024-software-licensing-entitlements"]
+related: ["0021-spark-reflex-architecture", "0031-engine-principal-store", "3018-software-licensing-entitlements"]
 context-refs: ["#1442", "#1455", "docs/spark-rebuild-baselines/stage0-windows-spikes.md"]
 ---
 
@@ -188,7 +188,7 @@ Two plugins are affected on **macOS only** — `wifi` and `geo_presence` — but
 `app_usage` is a special case of a different kind — not a platform gap but a definitional one — and the ADR should not be read as specifying it. The row above is an illustrative Tier B consumer: this ADR establishes that a session-resident process is *available* and how it is reached, not what it measures. Two things need settling before it can be built, and neither belongs here:
 
 - **The measurand, per-OS mechanism, and platform scope.** Foreground time, launch counts, resource consumption, and seat utilisation are different capabilities. Nothing in-tree measures foreground today on any platform. Scope is also a real decision rather than a formality — Linux endpoints in this space are predominantly headless servers where foreground time is meaningless, so a degraded or absent Linux leg may well be the right answer, but it should be a stated scope decision rather than a silent gap.
-- **Per-user versus per-device attribution — the decision that gates everything downstream.** ADR-0024 Decision 15 pre-commits the (unbuilt) usage collector as an opt-in, default-off, **machine-scope** daily-sync source reading the agent's Echo warehouse locally, with the "user dimension dropped on-device". A session-resident sampler is per-user by construction, so the two are in tension. They are reconcilable — the helper can aggregate to device inside the agent before anything leaves the endpoint — but this ADR does not resolve it and does not bind either way (`effective:` item (e)). Useful context for whoever does: the shipped Echo process sources already carry a user dimension — `process_live` is `ts/action/pid/ppid/name/user` (`agents/plugins/echo/src/echo_proc_stream.hpp`) — so per-user attribution would not be new ground, which arguably makes ADR-0024's strict machine-scope rule the side that needs revisiting.
+- **Per-user versus per-device attribution — the decision that gates everything downstream.** ADR-3018 Decision 15 pre-commits the (unbuilt) usage collector as an opt-in, default-off, **machine-scope** daily-sync source reading the agent's Echo warehouse locally, with the "user dimension dropped on-device". A session-resident sampler is per-user by construction, so the two are in tension. They are reconcilable — the helper can aggregate to device inside the agent before anything leaves the endpoint — but this ADR does not resolve it and does not bind either way (`effective:` item (e)). Useful context for whoever does: the shipped Echo process sources already carry a user dimension — `process_live` is `ts/action/pid/ppid/name/user` (`agents/plugins/echo/src/echo_proc_stream.hpp`) — so per-user attribution would not be new ground, which arguably makes ADR-3018's strict machine-scope rule the side that needs revisiting.
 
 One macOS constraint *is* settled here, because it follows from the boundary rather than the measurand: on macOS, **bundle-identifier grain needs no TCC grant, whereas window titles require Screen Recording** — a per-user prompt and an ongoing support burden. This ADR commits the helper to never reading window titles, which keeps the macOS leg TCC-free. Any measurand that needs titles is a different decision with a materially worse deployment story, and must be argued as such.
 
@@ -349,6 +349,14 @@ The Linux leg of the bridge is built on the seam the 2026-11-28 Update describes
 **Decision 5, persisted survey state at rest, on Linux.** The helper keeps nothing on disk and the daemon keeps no survey record for Linux, because answer-later surveys are not built there.
 
 **Not covered.** A real X11 or Wayland desktop (whether the user's manager holds the display variables), the shipped daemon on any host and the shipped helper under a user manager older than systemd 259, a kernel below 6.5, a cgroup v1 or hybrid host, SELinux enforcing, `/proc` with `hidepid` and no `CAP_SYS_PTRACE`, and the helper's memory and wake-ups were not run; `docs/user-session-bridge.md` sections 14 and 15 say what was.
+
+## Update (2026-12-11) -- the user-session bridge: three Windows per-user reads
+
+`network_config.proxy`, `printing.printer_connections` and `network_config.mapped_drives` are on the bridge as Windows calls: each is an action its plugin flags in a Windows-only session-action table, it runs in the helper as the signed-in user, and it asks the WinHTTP, winspool and WNet APIs for what is set for that user. Their rows name the user (`user|`), and on a device where nobody is signed in they answer `status|not_reachable`. They keep the normal read permission of their plugins. A dispatch of the three reads is audited as `command.dispatch`, the plugin-enablement switch of each action stops new calls, and the stored rows are read with `Response:Read`: there is no stored-row tier for them, so no `response.forensics.read` row is written.
+
+**The consumer table.** The 2026-11-28 Update's rule stands: per-user file and registry reads stay in the daemon. These three are Windows API calls, not file or registry reads, so they are the bridge's consumers alongside `interaction`. `vuln_scan`'s per-user installs are a registry read, so they stay a daemon read of the user hives through `agents/shared/win_profiles.hpp`; the helper is not involved.
+
+`docs/user-session-bridge.md` sections 15 and 16 and `docs/user-session-overview.md` name the same three actions.
 
 ## Update (2026-11-28) -- a version or product filter reads a bounded header of a name-matched file from the system context
 
