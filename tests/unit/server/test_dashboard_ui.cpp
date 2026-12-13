@@ -128,15 +128,16 @@ TEST_CASE("dashboard page: the scope bar's reference line is the resolver's cata
 TEST_CASE("dashboard page: the console's controls and their attributes survive the move",
           "[dashboard][ui]") {
     const std::string html = page();
-    for (const char* id : {"instr-form", "instr-input", "ac-list", "scope-input", "btn-send",
-                           "status-badge", "row-count", "stat-network", "stat-agent", "stat-total",
-                           "result-context", "result-summary", "density-toggle", "density-label",
-                           "chart-deck-host", "filter-bar", "results-loading", "results-table",
-                           "results-thead", "results-tbody", "empty-row", "result-pagination",
-                           "group-form-slot", "agent-count", "scope-list", "history-list",
-                           "history-empty", "about-modal", "about-details", "cmd-palette",
-                           "cmd-input", "cmd-results", "help-loader", "help-trigger",
-                           "toast-container"}) {
+    for (const char* id :
+         {"instr-form",    "instr-input",     "ac-list",           "scope-input",
+          "btn-send",      "status-badge",    "row-count",         "stat-network",
+          "stat-agent",    "stat-total",      "result-context",    "result-summary",
+          "live-gap",      "density-toggle",  "density-label",     "chart-deck-host",
+          "filter-bar",    "results-loading", "results-table",     "results-thead",
+          "results-tbody", "empty-row",       "result-pagination", "group-form-slot",
+          "agent-count",   "scope-list",      "history-list",      "history-empty",
+          "about-modal",   "about-details",   "cmd-palette",       "cmd-input",
+          "cmd-results",   "help-loader",     "help-trigger",      "toast-container"}) {
         INFO(id);
         CHECK(count_of(html, std::string("id=\"") + id + "\"") == 1);
     }
@@ -149,7 +150,7 @@ TEST_CASE("dashboard page: the console's controls and their attributes survive t
           1);
     CHECK(count_of(html, "sse-connect=\"") == 1);
     for (const char* ev : {"output", "command-status", "timing", "heartbeat", "agent-online",
-                           "agent-offline"})
+                           "agent-offline", "events-dropped"})
         CHECK(count_of(html, std::string("<div sse-swap=\"") + ev + "\" hx-swap=\"none\"") == 1);
     CHECK(count_of(html, "hx-trigger=\"load, every 5s, agentChanged from:body\"") == 1);
     CHECK(count_of(html, "onclick=\"clearResults()\"") == 1);

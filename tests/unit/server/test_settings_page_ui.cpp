@@ -100,6 +100,8 @@ TEST_CASE("Settings page stops its legacy /events stream client on the stream-cl
     const std::string html = kSettingsHtml;
     CHECK(count_of(html, "sse-connect=\"/events\"") == 1);
     CHECK(count_of(html, "sse-connect=\"/events\"\n         sse-close=\"stream-closed\"") == 1);
+    // A dropped-frames marker may have swallowed a pending-agent event: re-read the queue.
+    CHECK(count_of(html, "sse:events-dropped delay:1s") == 1);
 }
 
 TEST_CASE("Settings page carries the static Settings heading", "[settings][settings_page]") {

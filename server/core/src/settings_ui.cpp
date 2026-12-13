@@ -457,7 +457,7 @@ const char* const kSettingsPageTemplate =
         </p>
         <div id="pending-section"
              hx-get="/fragments/settings/pending"
-             hx-trigger="load, sse:pending-agent, refreshPending from:body"
+             hx-trigger="load, sse:pending-agent, sse:events-dropped delay:1s, refreshPending from:body"
              hx-swap="innerHTML">
           <span class="muted">Loading...</span>
         </div>

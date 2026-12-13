@@ -434,6 +434,8 @@ constexpr char kDashBodyConsole[] = R"HTM(  </section>
     <div id="filter-bar"></div>
     <!-- Loading indicator for HTMX filter/sort requests -->
     <div id="results-loading" class="htmx-indicator">Loading...</div>
+    <div id="live-gap" class="result-degrade-banner" role="status" hidden><b>Live updates were
+      missed.</b> Rows, status or timing shown here may be incomplete or out of date.</div>
     <!-- sse-connect stays last: the watchdog re-adds it, and htmx opens a second stream if the
          attribute order changes. -->
     <div class="table-wrap" hx-ext="sse" sse-close="stream-closed" sse-connect="/events">
@@ -456,6 +458,7 @@ constexpr char kDashBodyConsole[] = R"HTM(  </section>
       <div sse-swap="heartbeat" hx-swap="none" style="display:none"></div>
       <div sse-swap="agent-online" hx-swap="none" style="display:none"></div>
       <div sse-swap="agent-offline" hx-swap="none" style="display:none"></div>
+      <div sse-swap="events-dropped" hx-swap="none" style="display:none"></div>
     </div>
     <!-- Pagination + group creation slot — populated by OOB swaps -->
     <nav id="result-pagination"></nav>
@@ -761,6 +764,8 @@ constexpr char kDashJs3[] = R"HTM(
       document.getElementById('stat-total').innerHTML = '&mdash;';
       document.getElementById('result-context').textContent = '';
       clearChartDeck();
+      var gap = document.getElementById('live-gap');
+      if (gap) gap.hidden = true;
       setBadge('idle');
     }
 
@@ -1424,6 +1429,39 @@ constexpr char kDashJs7[] = R"HTM(    /* ── Global Keyboard Shortcuts ──
       var el = document.querySelector(sel);
       if (el) el.addEventListener('htmx:sseMessage', scheduleResultsRefresh);
     });
+
+    /* The server dropped frames meant for this tab: say so, and once the burst is over re-read
+       the current page of results (the filter bar holds which command) and the agent list.
+       Status and timing have no re-read, so the notice stays until the next Send or Clear. */
+    var gapTimer = null;
+    function rereadAfterGap() {
+      var f = document.getElementById('filter-bar');
+      if (!f || f.tagName !== 'FORM') return;
+      if (rrBusy > 0) { gapTimer = setTimeout(rereadAfterGap, 1000); return; }
+      var nav = document.getElementById('result-pagination');
+      var p = new URLSearchParams(nav && nav.dataset.page ? {sort: nav.dataset.sort,
+          dir: nav.dataset.dir, page: nav.dataset.page, per_page: nav.dataset.perPage} : {});
+      htmx.ajax('GET', '/fragments/results?' + p, {source: f, target: '#results-tbody',
+                                                  swap: 'innerHTML'});
+    }
+    var gapEl = document.querySelector('[sse-swap="events-dropped"]');
+    if (gapEl) {
+      gapEl.addEventListener('htmx:sseMessage', function() {
+        var note = document.getElementById('live-gap');
+        if (note) note.hidden = false;
+        clearTimeout(gapTimer);
+        gapTimer = setTimeout(function() {
+          htmx.trigger(document.body, 'agentChanged');
+          rereadAfterGap();
+        }, 1000);
+      });
+    }
+    if (instrForm) {
+      instrForm.addEventListener('htmx:beforeRequest', function(e) {
+        var note = document.getElementById('live-gap');
+        if (e.target === instrForm && note) note.hidden = true;
+      });
+    }
 
     /* Agent online/offline → trigger agentChanged on body */
     ['[sse-swap="agent-online"]', '[sse-swap="agent-offline"]'].forEach(function(sel) {

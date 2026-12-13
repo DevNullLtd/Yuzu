@@ -506,8 +506,9 @@
     // ---- Live updates (OpsLive) for the selected running|pending execution ----
     // One EventSource per tab. Started only after a FRESH detail response says the
     // execution is running|pending; closed by selecting another row, completion,
-    // `stream-closed` (access ended), a refused first connect, or pagehide. A stream that was
-    // open and is then refused (an outage, a stream limit) is retried with backoff. Counters of the Selected panel are not patched from events (a
+    // `stream-closed` for a revoked credential, a refused first connect, or pagehide. A stream
+    // that was open and is then refused (an outage, a stream limit), or closed because the
+    // caller's authority changed, is retried with backoff. Counters of the Selected panel are not patched from events (a
     // confined caller's stream is sanitised); they arrive with the throttled refresh.
     var MIN_GAP_MS = 3000;     // trailing refresh gap; every refresh is an audited read
     var LARGE_GAP_MS = 15000;  // used when the execution targets more than 2000 devices
@@ -520,6 +521,7 @@
     var RETRY_MIN_MS = 1000, RETRY_MAX_MS = 60000; // doubling; reset only by a successful open
     var retryTimer = 0;
     var retryDelay = 0;
+    var closes = 0, openedAt = 0; // authority closes within a minute of each other back off
     var watchSeq = 0; // bumped by stopLive: a late retry answer belongs to no watch
     var liveChip = doc.createElement('span');
     liveChip.className = 'ops-live';
@@ -559,6 +561,7 @@
       cancelRefresh();
       liveId = '';
       opened = false;
+      closes = 0;
       setChip('');
     }
     // finalRead: the server ended access, so a refusal is shown instead of being retried.
@@ -575,6 +578,12 @@
       if (retryTimer) return;
       retryDelay = Math.min(retryDelay ? retryDelay * 2 : RETRY_MIN_MS, RETRY_MAX_MS);
       retryTimer = setTimeout(retry, retryDelay);
+    }
+    function reattachLater() {
+      if (Date.now() - openedAt >= RETRY_MAX_MS) closes = 0;
+      retryDelay = closes ? Math.min(RETRY_MIN_MS * Math.pow(2, closes - 1), RETRY_MAX_MS) : 0;
+      closes++;
+      retryLater();
     }
     function retry() {
       retryTimer = 0;
@@ -644,6 +653,7 @@
         if (retryDelay) scheduleRefresh(); // a new source has no Last-Event-ID
         retryDelay = 0;
         opened = true;
+        openedAt = Date.now();
         setChip('live');
       });
       mine.addEventListener('agent-transition', function (ev) {
@@ -662,10 +672,14 @@
         refreshNow(); // exactly one final read for the terminal state
       });
       mine.addEventListener('heartbeat', function () {});
-      mine.addEventListener('stream-closed', function () {
+      mine.addEventListener('stream-closed', function (ev) {
         if (mine !== es) return;
-        closeStream(); // no reconnect: the server ended this caller's access (#7815)
-        setChip('unavailable');
+        var reason = '';
+        try { reason = JSON.parse(ev.data).reason; } catch (e) { /* unknown: stop */ }
+        closeStream();
+        // A changed authority may still admit the caller: read the run, reattach if it does.
+        if (reason === 'authority_changed') { reattachLater(); return; }
+        setChip('unavailable'); // no reconnect: the server ended this caller's access (#7815)
         refreshNow(true);
       });
       mine.onerror = function () {

@@ -4380,6 +4380,15 @@ test('executions drawer script behaviour',
   timeout: 60,
 )
 
+# #7815: the Executions console's live-stream retry and stream-closed handling, run under node
+# against the real server/core/static/yuzu-operate.js; skips (77) without node.
+test('operate console live retry behaviour',
+  _python3_test,
+  args: [files('test_operate_live_retry_behaviour.py')],
+  suite: ['server', 'docs'],
+  timeout: 60,
+)
+
 # Tokens page Rotate dialogs: runs the real server/core/static/yuzu-tokens-actions.js under node
 # against a fake DOM and a recording YuzuDialog, and asserts the overlap periods each dialog lists
 # (finite life, never-expires "0", the principal detail's server clock); skips (77) without node.

@@ -7,7 +7,8 @@ executed under node against a fake DOM, fake timers, a fake EventSource and a re
 htmx, then asserts what an operator would see: one final re-read after the run completes
 (also with a refresh already pending), one after a first connect is refused, a backed-off retry
 after a stream that was open is refused (#7815), none while the browser is reconnecting, a stop on
-`stream-closed`, and nothing once the drawer is closed. The re-read is
+`stream-closed` for a revoked credential, a backed-off reattach for `authority_changed`, and
+nothing once the drawer is closed. The re-read is
 issued from the run's row so that htmx orders it after the row's first-load request.
 
 The row's own keydown handler (the attribute in server/core/src/workflow_routes.cpp) is run the
@@ -138,9 +139,23 @@ function openThenRefused() {
   await flush(); await flush();
   ok(sources.length === 1, 'a probe answered after the drawer closed opens nothing');
 
-  es = open(); if (es.onopen) es.onopen(); delays = []; es.emit('stream-closed');
+  es = open(); if (es.onopen) es.onopen(); delays = []; es.emit('stream-closed', { reason: 'credential_revoked' });
   ok(es.closed && !execEventSources.size && !execWatches.size && !delays.length, 'stream-closed stops');
   expect(1, 'stream-closed read once');
+
+  // authority_changed: probe, reattach while admitted, doubling while it keeps closing.
+  es = open(); if (es.onopen) es.onopen(); delays = []; fetches = [];
+  let cur = es;
+  for (let i = 0; i < 3; i++) {
+    cur.emit('stream-closed', { reason: 'authority_changed' });
+    ok(cur.closed, 'the closed stream is dropped');
+    await attempt(page('running'));
+    cur = sources[sources.length - 1];
+    if (cur.onopen) cur.onopen();
+  }
+  ok(sources.length === 4 && delays.join() === '1000,2000,4000', 'reattach backs off: ' + delays);
+  cur.emit('stream-closed', { reason: 'authority_changed' }); await attempt(refused(403));
+  ok(sources.length === 4 && !execWatches.size && !execEventSources.size, 'no longer admitted: stop');
 
   if (fails.length) { console.log(fails.join('\n')); process.exit(1); }
   console.log('executions drawer behaviour ok');

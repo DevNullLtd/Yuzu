@@ -760,7 +760,7 @@ function execScheduleDrawerRefresh(drawerEl, execId) {
 function execStartLiveUpdates(drawerEl, execId) {
   if (!execId || execEventSources.has(execId)) return;
   execStopLiveUpdates(execId);
-  var watch = { drawer: drawerEl, opened: false, delay: 0, timer: 0 };
+  var watch = { drawer: drawerEl, opened: false, openedAt: 0, closes: 0, delay: 0, timer: 0 };
   execWatches.set(execId, watch);
   execOpenStream(execId, watch);
 }
@@ -778,6 +778,7 @@ function execOpenStream(execId, watch) {
     /* After a retry the new source has no Last-Event-ID: re-read the run. */
     if (watch.delay) execScheduleDrawerRefresh(drawerEl, execId);
     watch.opened = true;
+    watch.openedAt = Date.now();
     watch.delay = 0;
   };
   es.addEventListener('agent-transition', function(ev) {
@@ -799,10 +800,23 @@ function execOpenStream(execId, watch) {
     execScheduleDrawerRefresh(drawerEl, execId);
   });
   es.addEventListener('heartbeat', function() {});
-  es.addEventListener('stream-closed', function() {
-    /* The server ended this caller's access (#7815): no reconnect. */
-    execStopLiveUpdates(execId);
-    execScheduleDrawerRefresh(drawerEl, execId);
+  es.addEventListener('stream-closed', function(ev) {
+    var reason = '';
+    try { reason = JSON.parse(ev.data).reason; } catch (err) {}
+    if (reason !== 'authority_changed') {
+      /* The server ended this caller's access (#7815): no reconnect. */
+      execStopLiveUpdates(execId);
+      execScheduleDrawerRefresh(drawerEl, execId);
+      return;
+    }
+    /* What the caller may see changed: probe, and reattach if still admitted.
+       The wait doubles while streams keep being closed within a minute. */
+    es.close();
+    execEventSources.delete(execId);
+    if (Date.now() - watch.openedAt >= 60000) watch.closes = 0;
+    watch.delay = watch.closes ? Math.min(1000 * Math.pow(2, watch.closes - 1), 60000) : 0;
+    watch.closes++;
+    execRetryLater(execId, watch);
   });
   es.onerror = function() {
     /* CONNECTING (0) is the auto-reconnect path, let it work. CLOSED (2) means
