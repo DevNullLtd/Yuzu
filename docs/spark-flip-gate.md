@@ -1211,8 +1211,8 @@ flip, with a red-first test each:
     records and R compliant-edge events (unmeasured at the time; baseline counts are in flip precondition (c)); since #4415 a healthy, unchanged rule
     pays none of that (AC-18), and those figures describe only the rules that are rebuilt.
     **Measured (#5504).** Comment 7668725452 on #5504 summarises the measurement; the eviction
-    result with 1 or 9 rules rebuilt and the storm batch count are from the same run's raw data and
-    are not in that comment. Linux parts ran at
+    result with 1 or 9 rules rebuilt, the storm batch count, the comparator lock wait and the extra
+    Reapplies of the paced run are from the same runs' raw data and are not in that comment. Linux parts ran at
     `59ad385e39`, the Windows rig at `be2eba2017` and `f557ffe3f6`. Raw logs, scratch tests and the
     rig patch are held by the author and are not in the repository.
 
@@ -1222,7 +1222,7 @@ flip, with a red-first test each:
     Reapply writes one KV row, the policy generation). Each rebuilt rule cost 1 watch, 1
     unwatch, 2 journal records and 3 events. KV rows did not scale that way: about 3, 3 and 5
     per all-rebuilt Reapply at R = 10, 100 and 500, which supersedes the "R kv puts" estimate
-    above; the 3 events per rebuilt rule supersede its "R compliant-edge events". The engine lock's hold time was not measured;
+    above; the 3 events per rebuilt rule include lifecycle records. The engine lock's hold time was not measured;
     as a proxy, a second thread's longest wait for it during one push was at most about 4.3 ms
     for a suppressed push, 32 ms for a Reapply that skips every rule and 135 ms for a
     Reapply that rebuilds every rule (all at R = 500). Those are the wedge-hold cells, not upper
