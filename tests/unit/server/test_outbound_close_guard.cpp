@@ -31,6 +31,7 @@
 #include <utility>
 
 #include <arpa/inet.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -44,6 +45,10 @@ namespace {
 /// How long a check waits for the peer to see an RST or a FIN. It returns as soon as either
 /// arrives (both are sent synchronously on loopback), so this only bounds a failing case.
 constexpr auto kPeerWait = 2s;
+
+/// How long the fake server in the httplib cases waits for the client to connect. It returns as
+/// soon as the connection is queued, so this only bounds a case whose client never connects.
+constexpr int kAcceptWaitMs = 5000;
 
 /// A D_drain long enough that a loaded runner cannot run out of it before a CLEAN outcome the
 /// case expects (the floor is only for cases that expect ABORT).
@@ -1070,7 +1075,11 @@ HttpOutcome http_case(const char* method, std::size_t body, bool early) {
     const int l = make_listener(early ? 4096 : 0, port);
     std::atomic<int> srv_fd{-1};
     std::thread st([&] {
-        const int s = ::accept(l, nullptr, nullptr);
+        // Bounded: a client that never connects (the guard refused it) must fail the case by
+        // its checks, not hang here in accept(). A real connect on loopback is ready at once.
+        pollfd pf{l, POLLIN, 0};
+        const int ready = ::poll(&pf, 1, kAcceptWaitMs);
+        const int s = ready > 0 ? ::accept(l, nullptr, nullptr) : -1;
         srv_fd = s;
         if (s < 0)
             return;
