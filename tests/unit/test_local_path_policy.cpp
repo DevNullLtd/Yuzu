@@ -1308,6 +1308,22 @@ TEST_CASE("ioc plugin: an absent file is a definitive answer and does not make a
     CHECK_FALSE(contains(r2.captured, "NOT examined"));
 }
 
+TEST_CASE("ioc plugin: a path through a regular file is not examined as unresolvable, never absent",
+          "[shared][local_path][ioc]") {
+    auto plugin = load_or_fail("ioc");
+    yuzu::test::TempDir tmp{"yuzu_test_iocnotdir_"};
+    REQUIRE(fs::create_directory(tmp.path));
+    const auto regular = tmp.path / "real.txt";
+    { std::ofstream(regular, std::ios::binary) << "hello world"; }
+    const std::string through = (regular / "x").string();
+    std::vector<YuzuParam> params{{"file_paths", through.c_str()}};
+    yuzu::agent::LocalDispatcher dispatcher;
+    const auto r = dispatcher.run(plugin.descriptor, "check", params);
+    CHECK(r.rc == 0);
+    CHECK(contains(r.captured, "coverage|" + through + "|not_examined|unresolvable"));
+    CHECK(contains(r.captured, "coverage|*|partial|0 of 1 file path(s) examined"));
+}
+
 TEST_CASE("ioc plugin: an unreadable path is not examined (EACCES), not a clean absence",
           "[shared][local_path][ioc]") {
     if (::getuid() == 0)
@@ -1765,6 +1781,43 @@ TEST_CASE("ioc: a timeout (which includes a throwing helper) and a refused helpe
     const auto good = yuzu::ioc::examined_from_call("/p", BoundedCallStatus::Completed, ok);
     CHECK(good.cause.empty());
     CHECK(good.exists);
+}
+
+TEST_CASE("ioc: a failed open is absent for ENOENT only, and every other failure has its one cause",
+          "[shared][ioc]") {
+    using yuzu::shared::fs_read::ReadStatus;
+    using R = lp::Refusal;
+    struct Row {
+        ReadStatus status;
+        R refusal;
+        int err;
+        bool absent;
+        const char* cause;
+    };
+    const Row rows[] = {
+        {ReadStatus::not_found, R::none, ENOENT, true, ""},
+        {ReadStatus::not_found, R::none, ENOTDIR, false, "unresolvable"},
+        {ReadStatus::not_found, R::none, 0, false, "unresolvable"},
+        {ReadStatus::mount_refused, R::network_or_device, 0, false, "network_or_device"},
+        {ReadStatus::mount_refused, R::non_fixed_drive, 0, false, "non_fixed_drive"},
+        {ReadStatus::mount_refused, R::mount_table_unreadable, 0, false, "mount_table_unreadable"},
+        {ReadStatus::mount_refused, R::unresolvable, 0, false, "unresolvable"},
+        {ReadStatus::mount_refused, R::pseudo_filesystem, 0, false, "pseudo_filesystem"},
+        {ReadStatus::link, R::none, 0, false, "unresolvable"},
+        {ReadStatus::invalid, R::none, 0, false, "unresolvable"},
+        {ReadStatus::not_regular, R::none, 0, false, "not_regular"},
+        {ReadStatus::mount_refused, R::none, 0, false, "unreadable"},
+        {ReadStatus::permission_denied, R::none, EACCES, false, "unreadable"},
+        {ReadStatus::busy, R::none, EBUSY, false, "unreadable"},
+        {ReadStatus::io, R::none, EIO, false, "unreadable"},
+    };
+    for (const Row& row : rows) {
+        CAPTURE(static_cast<int>(row.status), static_cast<int>(row.refusal), row.err);
+        const auto answer = yuzu::ioc::answer_of_open_failure(row.status, row.refusal, row.err);
+        CHECK(answer.absent == row.absent);
+        CHECK(answer.cause == row.cause);
+    }
+    CHECK(yuzu::ioc::refusal_cause(R::none) == "unreadable");
 }
 
 // The mountinfo-text constructor is a POSIX-only test seam (local_path_policy.hpp).

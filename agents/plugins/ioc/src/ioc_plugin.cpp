@@ -455,7 +455,8 @@ std::optional<std::vector<std::wstring>> read_dns_cache_names() {
 // a clean absence: the `file`/`hash` rows keep their historical shape and every not-examined path
 // also gets a structured `coverage|<path>|not_examined|<cause>` row, with a closing
 // `coverage|*|complete|...` or `coverage|*|partial|...` row. A definitive answer is NOT
-// "not examined": a path that does not exist is `absent` (a clean device reads `complete`).
+// "not examined": a path that does not exist (ENOENT) is `absent` (a clean device reads `complete`); a hop that is
+// not a directory (ENOTDIR, `/etc/passwd/x`) is `unresolvable`.
 // `cause` is a closed set: network_or_device, non_fixed_drive, mount_table_unreadable, unresolvable,
 // pseudo_filesystem, symlink, reparse_or_not_a_file, not_regular, too_large, timeout, unreadable.
 //
@@ -475,35 +476,7 @@ constexpr std::size_t kMaxFilePaths = 64;
 constexpr std::size_t kMaxFileHashes = 256;
 constexpr auto kExamineBudget = std::chrono::seconds(60); // one budget for the whole action
 
-/// The closed `cause` vocabulary of a not-examined path.
-std::string refusal_cause(yuzu::shared::local_path::Refusal r) {
-    using R = yuzu::shared::local_path::Refusal;
-    switch (r) {
-    case R::network_or_device: return "network_or_device";
-    case R::non_fixed_drive: return "non_fixed_drive";
-    case R::mount_table_unreadable: return "mount_table_unreadable";
-    case R::unresolvable: return "unresolvable";
-    case R::pseudo_filesystem: return "pseudo_filesystem";
-    case R::none: break;
-    }
-    return "unreadable";
-}
-
-#ifndef _WIN32
-/// The `cause` of a path PosixFs::open_checked_detail refused: the descriptor or spelling refusal when there is
-/// one, a link swapped in below the judged path or a path that is not an absolute, dot-free spelling as
-/// `unresolvable`, a leaf that is not a regular file as `not_regular`, and anything else as `unreadable`.
-std::string open_cause(const yuzu::shared::fs_walk::OpenFailure& f) {
-    using yuzu::shared::fs_read::ReadStatus;
-    if (f.refusal != yuzu::shared::local_path::Refusal::none)
-        return refusal_cause(f.refusal);
-    if (f.status == ReadStatus::link || f.status == ReadStatus::invalid)
-        return "unresolvable";
-    if (f.status == ReadStatus::not_regular)
-        return "not_regular";
-    return "unreadable";
-}
-#endif
+using yuzu::ioc::refusal_cause;
 
 std::string hash_cause(yuzu::shared::HashStatus st) {
     using S = yuzu::shared::HashStatus;
@@ -626,14 +599,11 @@ Examined examine_path_impl(const yuzu::shared::local_path::LocalPathGuard& guard
     const std::string resolved = j.resolved.empty() ? path : j.resolved;
     // Existence and size through a descriptor opened with no symlink followed and no read needed.
     const yuzu::shared::fs_walk::PosixFs fs;
-    using yuzu::shared::fs_read::ReadStatus;
     const auto st = fs.open_checked_detail(resolved, {.path_only = true, .refuse_pseudo_paths = true});
     if (!st) {
-        if (st.error().status == ReadStatus::not_found) {
-            ex.absent = true;
-            return ex;
-        }
-        ex.cause = open_cause(st.error());
+        const auto why = yuzu::ioc::answer_of_open_failure(st.error().status, st.error().refusal, st.error().err);
+        ex.absent = why.absent;
+        ex.cause = why.cause;
         return ex;
     }
     ex.exists = true;
@@ -642,12 +612,10 @@ Examined examine_path_impl(const yuzu::shared::local_path::LocalPathGuard& guard
         return ex;
     const auto rd = fs.open_checked_detail(resolved);
     if (!rd) { // vanished between the two opens is a definitive answer
-        if (rd.error().status == ReadStatus::not_found) {
-            ex.exists = false;
-            ex.absent = true;
-            return ex;
-        }
-        ex.cause = open_cause(rd.error());
+        const auto why = yuzu::ioc::answer_of_open_failure(rd.error().status, rd.error().refusal, rd.error().err);
+        ex.absent = why.absent;
+        ex.exists = !why.absent;
+        ex.cause = why.cause;
         return ex;
     }
     auto r = yuzu::shared::hash_fd_regular(rd->file.fd(), kMaxHashFileBytes, deadline);
