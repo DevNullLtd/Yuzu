@@ -12,9 +12,9 @@
  *
  * The mount table is driven through the plugin's own composition (network_mounts_in: the shared reader kept to
  * the network types, reduced and answered whole or not at all) and scan_targets(candidates, reader) with
- * scripted reads, so a read that fails part-way (EIO after a chunk of local mounts) or holds a line the parser
- * refuses is exercised through the same code the live /proc reader runs, not just as a boolean handed to
- * plan_targets. The
+ * scripted reads, so a read that fails part-way (EIO after a chunk of local mounts) is exercised through the same code
+ * the live /proc reader runs, not just as a boolean handed to plan_targets. A table with a line the
+ * parser refuses is pinned in test_mount_table_read.cpp. The
  * candidate roots are injected too: the cases open directories of their own temporary tree and never
  * the host's real machine roots (only candidate_roots() itself is read, for its list).
  *

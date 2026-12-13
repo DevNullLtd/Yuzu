@@ -456,7 +456,8 @@ std::optional<std::vector<std::wstring>> read_dns_cache_names() {
 // also gets a structured `coverage|<path>|not_examined|<cause>` row, with a closing
 // `coverage|*|complete|...` or `coverage|*|partial|...` row. A definitive answer is NOT
 // "not examined": a path that does not exist (ENOENT) is `absent` (a clean device reads `complete`); a hop that is
-// not a directory (ENOTDIR, `/etc/passwd/x`) is `unresolvable`.
+// not a directory (ENOTDIR, `/etc/passwd/x`) is `unresolvable` on POSIX; the Windows open answers
+// `absent` for a missing path component of either kind.
 // `cause` is a closed set: network_or_device, non_fixed_drive, mount_table_unreadable, unresolvable,
 // pseudo_filesystem, symlink, reparse_or_not_a_file, not_regular, too_large, timeout, unreadable.
 //
