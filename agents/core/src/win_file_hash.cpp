@@ -219,10 +219,40 @@ HandleHashOps os_ops(std::shared_ptr<OsFile> os) {
 
 #endif // _WIN32
 
+#ifdef _WIN32
+
+/// Background I/O priority for the worker thread (THREAD_MODE_BACKGROUND_BEGIN) for the guard's life, so a
+/// long hash yields the disk to the machine's own work. Best effort: a thread that is already in background
+/// mode, or a refusal, leaves the hash at normal priority.
+class BackgroundIo {
+public:
+    explicit BackgroundIo(HashIoMode mode) noexcept
+        : began_(mode == HashIoMode::background &&
+                 SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0) {}
+    BackgroundIo(const BackgroundIo&) = delete;
+    BackgroundIo& operator=(const BackgroundIo&) = delete;
+    ~BackgroundIo() {
+        if (began_)
+            (void)SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+    }
+
+private:
+    bool began_;
+};
+
+#else
+
+struct BackgroundIo { // no thread mode off Windows
+    explicit BackgroundIo(HashIoMode) noexcept {}
+};
+
+#endif
+
 /// The one flow behind the exported function and the test seam. The driver is instantiated here so every
 /// byte the detached thread runs is agent-core text.
 HandleHashResult run(SingleFlightSlot& slot, HandleHashOps ops, std::uint64_t max_bytes,
-                     std::chrono::milliseconds deadline, std::shared_ptr<const std::atomic<bool>> cancel) {
+                     std::chrono::milliseconds deadline, std::shared_ptr<const std::atomic<bool>> cancel,
+                     HashIoMode io_mode) {
     deadline = (std::min)(deadline, kHandleHashDeadlineCeiling);
     // Taken before the driver's own, so the worker's loop ends no later than the driver gives up.
     const auto stop_at = yuzu::shared::HashClock::now() + deadline;
@@ -230,7 +260,8 @@ HandleHashResult run(SingleFlightSlot& slot, HandleHashOps ops, std::uint64_t ma
     // a second answers Busy at once and starts no worker.
     auto flight = ::yuzu::agent::detail::bounded_single_flight(
         slot, deadline, SlotWait::none,
-        [ops = std::move(ops), max_bytes, stop_at, cancel = std::move(cancel)] {
+        [ops = std::move(ops), max_bytes, stop_at, cancel = std::move(cancel), io_mode] {
+            const BackgroundIo mode{io_mode}; // for the worker thread only, ended when the worker returns
             return hash_open_file(ops, max_bytes, stop_at, cancel.get());
         });
     HandleHashResult out = flight.value ? std::move(*flight.value) : HandleHashResult{};
@@ -243,7 +274,7 @@ HandleHashResult run(SingleFlightSlot& slot, HandleHashOps ops, std::uint64_t ma
 HandleHashResult hash_file_handle_bounded(void* file_handle, std::uint64_t max_bytes,
                                           std::chrono::milliseconds deadline,
                                           std::shared_ptr<const std::atomic<bool>> cancel,
-                                          HashIoMode /*io_mode*/) {
+                                          HashIoMode io_mode) {
     HandleHashResult out;
     out.status = BoundedStatus::Completed;
 #ifdef _WIN32
@@ -265,13 +296,14 @@ HandleHashResult hash_file_handle_bounded(void* file_handle, std::uint64_t max_b
         out.os_error = duplicate_error;
         return out;
     }
-    return run(g_hash_slot, os_ops(os), max_bytes, deadline, std::move(cancel));
+    return run(g_hash_slot, os_ops(os), max_bytes, deadline, std::move(cancel), io_mode);
 #else
     // This build has no handle to hash: answered before any worker starts.
     static_cast<void>(file_handle);
     static_cast<void>(max_bytes);
     static_cast<void>(deadline);
     static_cast<void>(cancel);
+    static_cast<void>(io_mode);
     out.outcome = Outcome::unsupported;
     return out;
 #endif
@@ -280,7 +312,7 @@ HandleHashResult hash_file_handle_bounded(void* file_handle, std::uint64_t max_b
 HandleHashResult hash_file_handle_for_test(SingleFlightSlot& slot, HandleHashOps ops, std::uint64_t max_bytes,
                                            std::chrono::milliseconds deadline,
                                            std::shared_ptr<const std::atomic<bool>> cancel) {
-    return run(slot, std::move(ops), max_bytes, deadline, std::move(cancel));
+    return run(slot, std::move(ops), max_bytes, deadline, std::move(cancel), HashIoMode::normal);
 }
 
 } // namespace yuzu::agent::win
