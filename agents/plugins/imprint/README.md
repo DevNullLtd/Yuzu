@@ -34,7 +34,7 @@ flowchart LR
 | macOS | agent service account | None: it reads and writes only its own store in the agent data directory | 2026-12-13, macOS arm64 build host, standard user (euid 501) | `error\|store_unavailable: <cause>` with status `UNAVAILABLE`; nothing is moved or recreated |
 | Linux | agent service account | None: it reads and writes only its own store in the agent data directory | not measured yet | `error\|store_unavailable: <cause>` with status `UNAVAILABLE`; nothing is moved or recreated |
 
-A link where the store or its directory should be is refused, and so is a store that is not a regular file; on Windows a store owned by another account or carrying more than one name is refused as well. No external binaries, no subprocesses, no network access.
+A link at the store file or at one of its three sidecar names (`-wal`, `-shm`, `-journal`) is refused, and so is a store that is not a regular file. The data directory is resolved once and the store is opened through the resolved path, so a link at the directory itself is followed (a data directory legitimately sits behind a link on macOS). On Windows a store owned by another account or carrying more than one name is refused as well. No external binaries, no subprocesses, no network access.
 
 ## Data contract
 

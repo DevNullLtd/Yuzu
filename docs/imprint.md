@@ -43,9 +43,11 @@ The store is one SQLite file, `imprint.db`, in the agent's data directory (`agen
 | Windows | `C:\ProgramData\yuzu\agent\imprint.db` |
 | Linux and macOS | `/var/lib/yuzu/agent/imprint.db` |
 
-The file is owner-only (POSIX mode 0600; on Windows an owner-only access list). A link where the file or its
-directory should be is refused, and a store that is not a regular file is refused. On Windows a file that
-another account owns, or that has more than one name, is refused as well.
+The file is owner-only (POSIX mode 0600; on Windows an owner-only access list). A link at `imprint.db` or at
+one of its three sidecar names (`-wal`, `-shm`, `-journal`) is refused, and a store that is not a regular
+file is refused. The data directory is resolved once and the store is opened through the resolved path, so a
+link at the directory itself is followed (a data directory legitimately sits behind a link on macOS). On
+Windows a file that another account owns, or that has more than one name, is refused as well.
 A **copied data directory carries the settings and the index with it**: copying `imprint.db` to another
 device brings that device's switch, budget and floor along.
 
