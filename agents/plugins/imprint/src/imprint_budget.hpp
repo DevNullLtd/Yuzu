@@ -37,6 +37,11 @@ inline constexpr int64_t kWalAllowanceBytes = 16 * kMiB;
 inline constexpr int64_t kMaintenanceHeadroomBytes = 32 * kMiB;
 /// Coverage rows kept per volume before sibling rows are coalesced into their parent.
 inline constexpr int kMaxCoverageRows = 4096;
+/// Directories a coalesced subtree may hold: a parent whose subtree is larger is not coalesced, so
+/// one transaction never has to empty an unbounded tree (the volume reads capped instead).
+inline constexpr int kMaxCoalesceDirs = 4096;
+/// Names removed per statement batch while a coalesced subtree is emptied.
+inline constexpr int64_t kCoalesceBatchRows = 1000;
 
 /// Raw storage figures, read in one pass. The shape of echo_db.hpp's StorageBytes, kept local so
 /// this plugin does not edit an Echo file (the shared home is a recorded follow-up).

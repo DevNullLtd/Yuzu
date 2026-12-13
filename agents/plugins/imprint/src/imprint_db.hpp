@@ -79,6 +79,8 @@ struct OpenSeams {
     int busy_timeout_ms{0};
     /// Size of the log file beside the store, nullopt when it cannot be read. Empty = stat it.
     std::function<std::optional<int64_t>(const std::filesystem::path&)> wal_bytes;
+    /// Coverage rows kept per volume before siblings are coalesced. 0 means kMaxCoverageRows.
+    int64_t max_coverage_rows{0};
 };
 
 /// A volume's state (ADR-3019 D6). `partial` is an answer verdict and is never a volume state.
@@ -164,7 +166,10 @@ struct FileInfo {
 
 /// Result of one eviction batch.
 struct EvictResult {
-    bool evicted{false}; ///< false when no directory holds an indexed entry
+    bool evicted{false}; ///< false when no directory holds an indexed entry, or `blocked`
+    /// The coverage ceiling is reached and no sibling group can be merged without a row for the
+    /// whole volume: nothing was evicted, the volume reads capped.
+    bool blocked{false};
     std::string scope;   ///< the directory whose entries were removed
     int64_t entries{0};  ///< names removed in this batch
 };
@@ -264,11 +269,19 @@ private:
     std::expected<VolumeRecord, std::string> volume_locked(int64_t volume_id);
     std::expected<std::string, std::string> dir_scope_locked(int64_t dir_row,
                                                              const std::string& mount_path);
+    std::expected<int64_t, std::string> evict_batch_locked(int64_t dir_row, int64_t batch_rows);
+    std::expected<void, std::string> add_evicted_locked(int64_t volume_id, std::string_view scope,
+                                                        int64_t entries, int64_t now);
+    std::expected<bool, std::string> make_room_locked(const VolumeRecord& volume,
+                                                      const std::string& scope, int64_t now);
+    std::expected<bool, std::string> coalesce_group_locked(const VolumeRecord& volume,
+                                                           const std::string& parent, int64_t now);
 
     std::mutex mu_;
     std::unique_ptr<sqlite3, DbCloser> db_;
     std::filesystem::path path_;
     std::function<std::optional<int64_t>(const std::filesystem::path&)> wal_bytes_;
+    int64_t max_coverage_rows_{kMaxCoverageRows};
 };
 
 } // namespace yuzu::imprint

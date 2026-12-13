@@ -355,8 +355,8 @@ struct Store {
     std::unique_ptr<ImprintDb> db;
     int64_t volume{0};
     int64_t root{0};
-    explicit Store(std::string_view prefix) : dir(prefix) {
-        auto opened = ImprintDb::open(dir.path / "imprint.db");
+    explicit Store(std::string_view prefix, const OpenSeams& seams = {}) : dir(prefix) {
+        auto opened = ImprintDb::open(dir.path / "imprint.db", seams);
         REQUIRE(opened.has_value());
         db = std::move(*opened);
         volume = *db->upsert_volume("vol-a", "/vol/a", "ext4", false, 1);
@@ -737,4 +737,90 @@ TEST_CASE("imprint db: the eviction selections use no temporary b-tree", "[impri
         CHECK(plan.find("TEMP B-TREE") == std::string::npos);
         CHECK(plan.find("SEARCH") != std::string::npos);
     }
+}
+
+namespace {
+
+/// One directory `name` under `parent` holding `files` names; coldest first by `when`.
+int64_t add_dir_with_files(Store& s, std::optional<int64_t> parent, const char* name, int depth,
+                           int64_t when, int files) {
+    const auto dir = *s.db->ensure_dir(s.volume, parent, name, depth, when);
+    for (int i = 0; i < files; ++i) {
+        FileInfo f;
+        f.volume_id = s.volume;
+        f.file_id[0] = static_cast<std::uint8_t>(dir & 0xff);
+        f.file_id[1] = static_cast<std::uint8_t>(i);
+        f.file_id[2] = 0x77;
+        f.incarnation_known = true;
+        REQUIRE(s.db->add_path(*s.db->put_file(f), dir, "n" + std::to_string(i)).has_value());
+    }
+    return dir;
+}
+
+} // namespace
+
+TEST_CASE("imprint db: at the coverage ceiling a sibling group becomes one row for its parent",
+          "[imprint][db][eviction][coalescing]") {
+    OpenSeams seams;
+    seams.max_coverage_rows = 4;
+    Store s{"yuzu_test_imprint_coalesce_", seams};
+    const auto p = add_dir_with_files(s, s.root, "p", 1, 5, 2);
+    add_dir_with_files(s, p, "a", 2, 10, 2);
+    add_dir_with_files(s, p, "b", 2, 11, 2);
+    add_dir_with_files(s, p, "c", 2, 12, 2);
+    add_dir_with_files(s, p, "d", 2, 100, 3); // warm: not evicted yet, below p
+    add_dir_with_files(s, s.root, "q", 1, 13, 1);
+    add_dir_with_files(s, s.root, "r", 1, 14, 1);
+    // p is touched last, so the three children are the coldest directories that hold names.
+    REQUIRE(s.db->ensure_dir(s.volume, s.root, "p", 1, 200).has_value());
+
+    for (const char* expect : {"a", "b", "c"}) {
+        const auto r = s.db->evict_coldest(s.volume, 100, 1);
+        REQUIRE(r.has_value());
+        CHECK(r->scope == (fs::path("/vol/a") / "p" / expect).string());
+    }
+    const auto q = s.db->evict_coldest(s.volume, 100, 2);
+    CHECK(q->scope == scope_of("q"));
+    CHECK(count_of(s, "SELECT count(*) FROM coverage") == "4"); // at the ceiling
+
+    // The next eviction needs a row: p/a, p/b and p/c are folded into one row for p, and p's
+    // remaining entries (its own names and everything under p/d) go in the same transaction.
+    const auto r = s.db->evict_coldest(s.volume, 100, 3);
+    REQUIRE(r.has_value());
+    CHECK(r->scope == scope_of("r"));
+    const auto cov = s.db->coverage(s.volume);
+    REQUIRE(cov.has_value());
+    std::vector<std::string> scopes;
+    for (const auto& row : *cov)
+        scopes.push_back(row.scope_path);
+    CHECK(scopes == std::vector<std::string>{scope_of("p"), scope_of("q"), scope_of("r")});
+    for (const auto& row : *cov) {
+        CHECK(row.kind == "evicted");
+        CHECK(row.scope_path != "/vol/a"); // never a row for the volume root
+    }
+    // 6 evicted by a, b, c + p's 2 own names + p/d's 3 names.
+    CHECK((*cov)[0].entries == 6 + 2 + 3);
+    CHECK(count_of(s, "SELECT count(*) FROM paths WHERE dir_row IN (SELECT dir_row FROM dirs "
+                      "WHERE name IN ('p', 'a', 'b', 'c', 'd'))") == "0");
+}
+
+TEST_CASE("imprint db: only depth-1 rows at the ceiling stops admission and reads capped",
+          "[imprint][db][eviction][coalescing]") {
+    OpenSeams seams;
+    seams.max_coverage_rows = 2;
+    Store s{"yuzu_test_imprint_blocked_", seams};
+    add_dir_with_files(s, s.root, "x", 1, 10, 2);
+    add_dir_with_files(s, s.root, "y", 1, 11, 2);
+    add_dir_with_files(s, s.root, "z", 1, 12, 2);
+    REQUIRE(s.db->evict_coldest(s.volume, 100, 1)->evicted);
+    REQUIRE(s.db->evict_coldest(s.volume, 100, 2)->evicted);
+
+    const auto blocked = s.db->evict_coldest(s.volume, 100, 3);
+    REQUIRE(blocked.has_value());
+    CHECK(blocked->blocked);
+    CHECK_FALSE(blocked->evicted);
+    CHECK(s.db->volume(s.volume)->state == VolumeState::capped);
+    // Nothing was merged into a volume-root row and z keeps its names.
+    CHECK(count_of(s, "SELECT count(*) FROM coverage") == "2");
+    CHECK(count_of(s, "SELECT count(*) FROM paths WHERE dir_row = (SELECT dir_row FROM dirs WHERE name='z')") == "2");
 }
