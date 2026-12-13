@@ -1,0 +1,561 @@
+#pragma once
+
+/// @file outbound_close_guard.hpp
+/// The outbound transport's close guard (PR 0.2, spike rule S13; spike-plan §0 J.S and §7). Port of
+/// the spike's `run-0.59.0/harness/src/s13_guard.hpp`. Linux only (the server is, ADR-0035).
+///
+/// WHAT IT DECIDES. Only how the connection's socket is released: a normal close (FIN) or an
+/// abortive one (`SO_LINGER {1, 0}`: the kernel discards the send queue and sends RST). It never
+/// reads or changes the call's outcome: its inputs are two booleans and two times, its outputs are
+/// its own `CleanDecision` and `ReleaseRecord`, and this header includes no outcome or library type.
+///
+/// RULES (spike-plan §0 J.S).
+///  - J.1 / J.4 RAII. The guard starts not-CLEAN. The release happens in the destructor (or in
+///    `release`) and is abortive on every path that did not call `mark_clean` with a CLEAN result,
+///    exceptions and early returns included.
+///  - J.2 / J.2-A1. `mark_clean` is the success path's only call. It refuses at once when `send()`
+///    did not return true or the whole body was not handed to the library. Otherwise it WAITS for
+///    the FIN-aware unacknowledged payload (J.3) to reach 0, on one deadline that the J.6 drain
+///    then shares; settles; and judges every condition ONCE, the receive queue (SIOCINQ, at most
+///    `kRecvDrainCap`) included.
+///  - LATCH (review 3 S2). The first `mark_clean` decides. A later call returns that decision and
+///    re-arms nothing: no second wait, no new deadline, no change of release.
+///  - J.3. unacked payload = SIOCOUTQ - fin_outstanding, where fin_outstanding is 1 only in
+///    FIN_WAIT1, CLOSING and LAST_ACK. Read TCP_INFO, SIOCOUTQ, TCP_INFO; retried (bounded) when
+///    the state moved; unsettled is never CLEAN. Never connected (not a TCP socket, SYN_SENT,
+///    CLOSE) reads 0. TLS records count as payload.
+///  - J.5 ORDER. SO_LINGER belongs to the socket and acts at its LAST close, so the library's fd
+///    must be closed before the guard's dup is. The transport's order is: join the watchdog (it
+///    must never cut during the wait), record the outcome, `mark_clean` (success only), then
+///    `release(close_library)`, where `close_library` destroys the client. `release` runs it
+///    first and only then releases the dup, so the order cannot be inverted at the call site.
+///    Every release records whether the library's fd still named the same socket (`LibFdState`).
+///    The destructor-only path (an exception) cannot call the library; declare the guard BEFORE
+///    the client so the client is destroyed first, and the record shows `library_close_called`.
+///  - J.6. A CLEAN release drains the receive queue (at most `kRecvDrainCap`) until the peer's
+///    FIN, an RST, or the shared deadline, then closes normally.
+///  - J.7. The decision is taken once. The release-time queue is recorded, never used to re-decide.
+///  - KNOWN LIMIT (review 3 N1). httplib 0.59.0 shuts the socket down with SHUT_RDWR before it
+///    closes it, so peer data arriving after that (typically the server's TLS close_notify) draws
+///    a kernel RST that the drain cannot prevent. Accepted and classified: the release records the
+///    annotation `RST_AFTER_CLEAN`; the decision stays CLEAN and it is never an error.
+///
+/// THE WAIT IS BOUNDED. `mark_clean`'s deadline is now + `bounded_drain(d_drain, now, hard_end)`:
+/// the caller's D_drain clamped to [`kDrainFloor`, `kDrainCeiling`], then cut so the guard is
+/// finished `kReturnMargin` before `hard_end` (the caller passes D + 500 ms), and never negative.
+/// The wait and the drain together never pass that deadline.
+///
+/// RESERVED DESCRIPTOR. The constructor reserves a descriptor (`/dev/null`), so taking the dup
+/// with `dup2` onto it cannot fail with EMFILE. Check `reserved()` BEFORE constructing any client
+/// and treat false as not sent. If `adopt` still fails it fails closed: the library's socket is
+/// replaced by an AF_UNIX socket so its connect fails (the spike's M4 refusal), and `adopt`
+/// returns false.
+///
+/// THREADS. One request thread calls every member. The watchdog may call `::shutdown(fd(), ...)`
+/// from its own thread while `send()` runs and must be joined before `mark_clean`.
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <string_view>
+#include <thread>
+#include <type_traits>
+
+#include <fcntl.h>
+#include <linux/sockios.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace yuzu::server::outbound {
+
+/// Receive-queue bytes a CLEAN release may drain (J.6). More than this at the decision is ABORT:
+/// the close would draw a kernel RST anyway.
+inline constexpr long kRecvDrainCap = 64L * 1024;
+
+/// D_drain bounds. The caller supplies D_drain (expected RTT + 200 ms, J.2-A1; default 250 ms).
+///  - floor 50 ms: the only value the spike validated (loopback, Stage 2); its measured loopback
+///    TLS close_notify acks took 6-8 ms.
+///  - ceiling 1000 ms: an RTT of up to 800 ms; past that a CLEAN release is not worth the wait.
+///  - margin 50 ms: what the guard leaves before the caller's hard end (D + 500 ms, EC2) for the
+///    rest of the return path.
+inline constexpr std::chrono::milliseconds kDrainFloor{50};
+inline constexpr std::chrono::milliseconds kDrainDefault{250};
+inline constexpr std::chrono::milliseconds kDrainCeiling{1000};
+inline constexpr std::chrono::milliseconds kReturnMargin{50};
+
+/// J.3 settle retries.
+inline constexpr int kUnackedSettleTries = 5;
+
+/// D_drain clamped to [kDrainFloor, kDrainCeiling].
+[[nodiscard]] constexpr std::chrono::milliseconds
+clamp_drain(std::chrono::milliseconds requested) noexcept {
+    return std::clamp(requested, kDrainFloor, kDrainCeiling);
+}
+
+/// The budget `mark_clean` arms: min(clamp_drain(requested), hard_end - now - kReturnMargin),
+/// never below 0.
+[[nodiscard]] constexpr std::chrono::milliseconds
+bounded_drain(std::chrono::milliseconds requested, std::chrono::steady_clock::time_point now,
+              std::chrono::steady_clock::time_point hard_end) noexcept {
+    const auto left =
+        std::chrono::duration_cast<std::chrono::milliseconds>(hard_end - now) - kReturnMargin;
+    return std::max(std::chrono::milliseconds{0}, std::min(clamp_drain(requested), left));
+}
+
+/// Why the release is CLEAN or abortive (J.2-A1 (d); the spike's names, plus ABORT_ADOPT_FAILED).
+enum class CleanReason : std::uint8_t {
+    NotMarked,           ///< mark_clean never ran: the default, abortive
+    CleanImmediate,      ///< unacked 0 at the first poll
+    CleanAfterWait,      ///< unacked reached 0 during the wait
+    AbortUnackedTimeout, ///< payload still unacknowledged at the deadline
+    AbortUnsettled,      ///< the J.3 reading did not settle
+    AbortRecvqOverCap,   ///< receive queue over kRecvDrainCap
+    AbortSendFailed,     ///< send() did not return true
+    AbortBodyNotHanded,  ///< the whole body was not handed to the library
+    AbortAdoptFailed,    ///< a socket of this request could not be guarded (adopt failed)
+    kCount
+};
+
+[[nodiscard]] constexpr std::string_view clean_reason_name(CleanReason r) noexcept {
+    switch (r) {
+    case CleanReason::NotMarked:
+        return "ABORT_NOT_MARKED";
+    case CleanReason::CleanImmediate:
+        return "CLEAN_IMMEDIATE";
+    case CleanReason::CleanAfterWait:
+        return "CLEAN_AFTER_WAIT";
+    case CleanReason::AbortUnackedTimeout:
+        return "ABORT_UNACKED_TIMEOUT";
+    case CleanReason::AbortUnsettled:
+        return "ABORT_UNSETTLED";
+    case CleanReason::AbortRecvqOverCap:
+        return "ABORT_RECVQ_OVER_CAP";
+    case CleanReason::AbortSendFailed:
+        return "ABORT_SEND_FAILED";
+    case CleanReason::AbortBodyNotHanded:
+        return "ABORT_BODY_NOT_HANDED";
+    case CleanReason::AbortAdoptFailed:
+        return "ABORT_ADOPT_FAILED";
+    case CleanReason::kCount:
+        break;
+    }
+    return "UNKNOWN";
+}
+
+[[nodiscard]] constexpr bool is_clean(CleanReason r) noexcept {
+    return r == CleanReason::CleanImmediate || r == CleanReason::CleanAfterWait;
+}
+
+/// How a CLEAN drain ended (J.6).
+enum class DrainEnd : std::uint8_t { None, PeerClosed, Deadline, Cap, Error, RstObserved };
+
+[[nodiscard]] constexpr std::string_view drain_end_name(DrainEnd e) noexcept {
+    switch (e) {
+    case DrainEnd::None:
+        return "none";
+    case DrainEnd::PeerClosed:
+        return "peer_closed";
+    case DrainEnd::Deadline:
+        return "deadline";
+    case DrainEnd::Cap:
+        return "cap";
+    case DrainEnd::Error:
+        return "error";
+    case DrainEnd::RstObserved:
+        return "rst_observed";
+    }
+    return "unknown";
+}
+
+/// Annotation on a release; never changes the decision (the SHUT_RDWR known limit).
+enum class ReleaseAnnotation : std::uint8_t { None, RstAfterClean };
+
+[[nodiscard]] constexpr std::string_view annotation_name(ReleaseAnnotation a) noexcept {
+    return a == ReleaseAnnotation::RstAfterClean ? "RST_AFTER_CLEAN" : "NONE";
+}
+
+/// J.5, per release: did the library's fd number still name the guarded socket?
+enum class LibFdState : std::uint8_t {
+    NotAdopted, ///< nothing was adopted
+    Closed,     ///< closed, or the number now names another file: the dup was the last reference
+    StillOpen,  ///< the library still held the socket: contract violation, the RST waits for it
+};
+
+/// J.3: one FIN-aware reading of a socket's send queue.
+[[nodiscard]] constexpr int fin_outstanding(int tcp_state) noexcept {
+    return (tcp_state == TCP_FIN_WAIT1 || tcp_state == TCP_CLOSING || tcp_state == TCP_LAST_ACK)
+               ? 1
+               : 0;
+}
+
+[[nodiscard]] constexpr bool never_connected(int tcp_state) noexcept {
+    return tcp_state == TCP_SYN_SENT || tcp_state == TCP_CLOSE;
+}
+
+struct UnackedReading {
+    long value = -1;        ///< unacked payload bytes; -1 when not settled
+    int state = -1;         ///< tcpi_state of the settled reading
+    long outq = -1;         ///< raw SIOCOUTQ of the settled reading
+    bool settled = false;
+    bool no_socket = false; ///< not a TCP socket (nothing adopted)
+    int tries = 0;
+};
+
+namespace close_guard_detail {
+
+[[nodiscard]] inline int tcp_state(int fd, int& err) noexcept {
+    tcp_info ti{};
+    socklen_t len = sizeof ti;
+    if (::getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &len) != 0) {
+        err = errno;
+        return -1;
+    }
+    err = 0;
+    return ti.tcpi_state;
+}
+
+inline void set_linger_abort(int fd) noexcept {
+    const linger lg{1, 0};
+    (void)::setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+}
+
+/// True when both numbers name the same open file (J.5).
+[[nodiscard]] inline bool same_file(int a, int b) noexcept {
+    struct stat sa {};
+    struct stat sb {};
+    if (a < 0 || b < 0 || ::fstat(a, &sa) != 0 || ::fstat(b, &sb) != 0)
+        return false;
+    return sa.st_ino == sb.st_ino && sa.st_dev == sb.st_dev;
+}
+
+/// A pending RST on the socket (consumes SO_ERROR).
+[[nodiscard]] inline bool pending_reset(int fd) noexcept {
+    int e = 0;
+    socklen_t len = sizeof e;
+    if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &len) != 0)
+        return false;
+    return e == ECONNRESET || e == EPIPE;
+}
+
+/// The spike's M4 refusal: put an AF_UNIX socket under the library's number so its connect fails.
+/// Falls back to shutting the socket down when no socket can be made.
+inline void refuse_connect(int library_socket) noexcept {
+    const int u = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    int rc = -1;
+    if (u >= 0) {
+        do {
+            rc = ::dup2(u, library_socket);
+        } while (rc < 0 && errno == EINTR);
+        ::close(u);
+    }
+    if (rc < 0)
+        (void)::shutdown(library_socket, SHUT_RDWR);
+}
+
+} // namespace close_guard_detail
+
+/// J.3 reading, settled with a bounded retry.
+[[nodiscard]] inline UnackedReading read_unacked_payload(int fd,
+                                                         int max_tries = kUnackedSettleTries) noexcept {
+    UnackedReading u;
+    for (int t = 1; t <= max_tries; ++t) {
+        u.tries = t;
+        int e1 = 0;
+        const int s1 = close_guard_detail::tcp_state(fd, e1);
+        if (s1 < 0) {
+            if (e1 == ENOTSOCK || e1 == EOPNOTSUPP || e1 == ENOPROTOOPT) {
+                u.no_socket = true;
+                u.value = 0;
+                u.settled = true;
+            }
+            return u; // EBADF or anything else: unsettled
+        }
+        int q = 0;
+        if (::ioctl(fd, SIOCOUTQ, &q) != 0)
+            return u;
+        int e2 = 0;
+        const int s2 = close_guard_detail::tcp_state(fd, e2);
+        if (s2 != s1)
+            continue; // the state moved between the reads: retry
+        u.state = s1;
+        u.outq = q;
+        if (never_connected(s1)) {
+            u.value = 0;
+            u.settled = true;
+            return u;
+        }
+        const long v = static_cast<long>(q) - fin_outstanding(s1);
+        if (v < 0)
+            continue; // a FIN state with an empty queue: inconsistent pair, retry
+        u.value = v;
+        u.settled = true;
+        return u;
+    }
+    u.value = -1;
+    u.settled = false;
+    return u;
+}
+
+/// Bytes waiting in the receive queue (SIOCINQ); -1 when the read fails (never CLEAN).
+[[nodiscard]] inline long recv_queue_bytes(int fd) noexcept {
+    if (fd < 0)
+        return 0;
+    int v = 0;
+    return ::ioctl(fd, SIOCINQ, &v) == 0 ? v : -1;
+}
+
+/// `mark_clean`'s inputs: facts `send()` already fixed, and the time budget. Values only.
+struct DrainParams {
+    bool send_ok = false;     ///< send() returned true
+    bool body_handed = false; ///< upload progress reached the body size
+    std::chrono::milliseconds d_drain = kDrainDefault;
+    /// D + 500 ms. A default (epoch) value leaves no budget: nothing is waited for.
+    std::chrono::steady_clock::time_point hard_end{};
+};
+
+/// The latched decision. The guard's own facts only.
+struct CleanDecision {
+    CleanReason reason = CleanReason::NotMarked;
+    std::chrono::milliseconds d_drain_clamped{0}; ///< clamp_drain(requested)
+    std::chrono::milliseconds budget{0};          ///< bounded_drain(...): what was armed
+    std::chrono::microseconds wait{0};            ///< how long the wait took
+    int wait_polls = 0;
+    UnackedReading at_mark{};
+    long recvq_at_mark = -1;
+    [[nodiscard]] constexpr bool clean() const noexcept { return is_clean(reason); }
+};
+
+/// What a release did, for logs. Written by the guard; never read back by it.
+struct ReleaseRecord {
+    CleanDecision decision{};     ///< copy of the latched decision
+    bool reserved = false;        ///< the descriptor was reserved at construction
+    bool adopted = false;
+    bool adopt_failed = false;    ///< an adopt failed closed (the connect was refused)
+    int replaced_abortive = 0;    ///< earlier attempts' dups released with RST (J.1)
+    bool released = false;
+    bool abortive = false;
+    bool library_close_called = false; ///< release(close_library) ran the callback first
+    LibFdState lib_fd = LibFdState::NotAdopted;
+    UnackedReading at_release{};  ///< J.7: recorded only
+    long drained = 0;
+    std::chrono::microseconds drain_time{0};
+    DrainEnd drain_end = DrainEnd::None;
+    ReleaseAnnotation annotation = ReleaseAnnotation::None;
+};
+
+class CloseGuard {
+public:
+    /// `record` must outlive the guard; it is reset here.
+    explicit CloseGuard(ReleaseRecord& record) noexcept
+        : record_(record), fd_(::open("/dev/null", O_RDONLY | O_CLOEXEC)) {
+        record_ = ReleaseRecord{};
+        record_.reserved = fd_ >= 0;
+    }
+    ~CloseGuard() { release_impl(); }
+
+    CloseGuard(const CloseGuard&) = delete;
+    CloseGuard& operator=(const CloseGuard&) = delete;
+    CloseGuard(CloseGuard&&) = delete;
+    CloseGuard& operator=(CloseGuard&&) = delete;
+
+    /// False when no descriptor could be reserved: construct no client, the call is not sent.
+    [[nodiscard]] bool reserved() const noexcept { return fd_ >= 0; }
+
+    /// The dup, for the watchdog's `shutdown(SHUT_RDWR)` only. -1 after the release.
+    [[nodiscard]] int fd() const noexcept { return fd_; }
+
+    /// httplib's `set_socket_options` callback: after socket(), before connect(). A second adopt
+    /// (another address) releases the earlier attempt's dup abortively first (J.1). On failure the
+    /// library's socket is refused (its connect fails) and every later decision is ABORT.
+    [[nodiscard]] bool adopt(int library_socket) noexcept {
+        if (adopted_ && fd_ >= 0) {
+            close_guard_detail::set_linger_abort(fd_);
+            ++record_.replaced_abortive;
+        }
+        int rc = -1;
+        if (fd_ >= 0) {
+            do {
+                rc = ::dup2(library_socket, fd_);
+            } while (rc < 0 && errno == EINTR);
+        }
+        if (rc < 0) {
+            adopt_failed_ = true;
+            record_.adopt_failed = true;
+            close_guard_detail::refuse_connect(library_socket);
+            return false;
+        }
+        (void)::fcntl(fd_, F_SETFD, FD_CLOEXEC);
+        adopted_ = true;
+        record_.adopted = true;
+        lib_fd_ = library_socket;
+        return true;
+    }
+
+    /// J.2 / J.2-A1, success path only. LATCHED: the first call decides; a later call (or a call
+    /// after the release) returns the decision already taken and re-arms nothing.
+    CleanDecision mark_clean(const DrainParams& p) noexcept {
+        if (marked_ || released_)
+            return decision_;
+        marked_ = true;
+        using Clock = std::chrono::steady_clock;
+        const auto t0 = Clock::now();
+        CleanDecision d;
+        d.d_drain_clamped = clamp_drain(p.d_drain);
+        d.budget = bounded_drain(p.d_drain, t0, p.hard_end);
+        deadline_ = t0 + d.budget;
+        if (!p.send_ok) {
+            d.reason = CleanReason::AbortSendFailed;
+            return latch(d);
+        }
+        if (!p.body_handed) {
+            d.reason = CleanReason::AbortBodyNotHanded;
+            return latch(d);
+        }
+        if (adopt_failed_) {
+            d.reason = CleanReason::AbortAdoptFailed;
+            return latch(d);
+        }
+        bool waited = false;
+        for (;;) {
+            const UnackedReading u = read_unacked_payload(fd_);
+            ++d.wait_polls;
+            if (u.settled && u.value == 0)
+                break;
+            if (Clock::now() >= deadline_)
+                break;
+            waited = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        d.wait = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0);
+        d.at_mark = read_unacked_payload(fd_); // settle (J.3 retry), then judge every condition once
+        d.recvq_at_mark = d.at_mark.no_socket ? 0 : recv_queue_bytes(fd_);
+        const bool unacked_ok = d.at_mark.settled && d.at_mark.value == 0;
+        const bool recvq_ok = d.recvq_at_mark >= 0 && d.recvq_at_mark <= kRecvDrainCap;
+        if (unacked_ok && recvq_ok)
+            d.reason = waited ? CleanReason::CleanAfterWait : CleanReason::CleanImmediate;
+        else if (!d.at_mark.settled)
+            d.reason = CleanReason::AbortUnsettled;
+        else if (!unacked_ok)
+            d.reason = CleanReason::AbortUnackedTimeout;
+        else
+            d.reason = CleanReason::AbortRecvqOverCap;
+        return latch(d);
+    }
+
+    /// J.5: runs `close_library` (destroy the client, so the library closes its fd) FIRST, then
+    /// releases the dup as decided. Idempotent; the destructor does the same without the callback.
+    template <typename F>
+        requires std::is_nothrow_invocable_v<F&>
+    void release(F&& close_library) noexcept {
+        if (released_)
+            return;
+        record_.library_close_called = true;
+        close_library();
+        release_impl();
+    }
+
+private:
+    CleanDecision latch(const CleanDecision& d) noexcept {
+        decision_ = d;
+        record_.decision = d;
+        return d;
+    }
+
+    void release_impl() noexcept {
+        if (released_)
+            return;
+        released_ = true;
+        if (fd_ >= 0) {
+            if (adopted_) {
+                record_.at_release = read_unacked_payload(fd_); // J.7: recorded only
+                record_.lib_fd = close_guard_detail::same_file(fd_, lib_fd_) ? LibFdState::StillOpen
+                                                                             : LibFdState::Closed;
+                if (decision_.clean()) {
+                    drain();
+                } else {
+                    close_guard_detail::set_linger_abort(fd_);
+                    record_.abortive = true;
+                }
+            }
+            ::close(fd_);
+            fd_ = -1;
+        }
+        record_.released = true;
+    }
+
+    void drain() noexcept {
+        using Clock = std::chrono::steady_clock;
+        const auto t0 = Clock::now();
+        const auto dl = deadline_; // J.2-A1: the one deadline mark_clean armed
+        char buf[4096];
+        bool rst = false;
+        const auto pass = [&] {
+            while (record_.drained < kRecvDrainCap) {
+                const long want = std::min<long>(sizeof buf, kRecvDrainCap - record_.drained);
+                const ssize_t n = ::recv(fd_, buf, static_cast<std::size_t>(want), MSG_DONTWAIT);
+                if (n > 0) {
+                    record_.drained += n;
+                    continue;
+                }
+                if (n < 0 && (errno == ECONNRESET || errno == EPIPE))
+                    rst = true;
+                break;
+            }
+        };
+        DrainEnd end = DrainEnd::None;
+        for (;;) {
+            pass();
+            if (rst) {
+                end = DrainEnd::RstObserved;
+                break;
+            }
+            if (record_.drained >= kRecvDrainCap) {
+                end = DrainEnd::Cap;
+                break;
+            }
+            int e = 0;
+            const int st = close_guard_detail::tcp_state(fd_, e);
+            if (st < 0) {
+                end = DrainEnd::Error;
+                break;
+            }
+            // Our FIN is already out (the library shut the socket down), so the peer's FIN shows
+            // as CLOSING / TIME_WAIT (the full socket reads CLOSE), or CLOSE_WAIT / LAST_ACK if it
+            // came first. A recv() of 0 is no EOF signal here: after SHUT_RD it returns 0 at once.
+            if (st == TCP_CLOSE_WAIT || st == TCP_LAST_ACK || st == TCP_CLOSING ||
+                st == TCP_CLOSE || st == TCP_TIME_WAIT) {
+                pass();
+                end = (rst || close_guard_detail::pending_reset(fd_)) ? DrainEnd::RstObserved
+                                                                      : DrainEnd::PeerClosed;
+                break;
+            }
+            if (Clock::now() >= dl) {
+                end = DrainEnd::Deadline;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        record_.drain_end = end;
+        if (end == DrainEnd::RstObserved)
+            record_.annotation = ReleaseAnnotation::RstAfterClean; // the decision stays CLEAN
+        record_.drain_time = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0);
+    }
+
+    ReleaseRecord& record_;
+    int fd_ = -1;
+    int lib_fd_ = -1;
+    bool adopted_ = false;
+    bool adopt_failed_ = false;
+    bool marked_ = false;
+    bool released_ = false;
+    CleanDecision decision_{};
+    std::chrono::steady_clock::time_point deadline_{};
+};
+
+} // namespace yuzu::server::outbound
