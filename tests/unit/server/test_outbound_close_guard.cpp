@@ -427,8 +427,8 @@ rlimit lower_nofile_to_none_free() {
     ::_exit(kChildOk);
 }
 
-/// A guard that could not reserve a descriptor and never adopted: its reading cannot settle
-/// (EBADF) and never can, so mark_clean gives ABORT_UNSETTLED at once, with one poll.
+/// A guard that could not reserve a descriptor and never adopted: A-G1, mark_clean gives
+/// ABORT_NOT_ADOPTED at once, before any reading.
 [[noreturn]] void unreserved_unsettled_child(const ChildArgs&) {
     reset_fatal_signals_in_child();
     const rlimit saved = lower_nofile_to_none_free();
@@ -439,11 +439,11 @@ rlimit lower_nofile_to_none_free() {
     if (g.reserved())
         ::_exit(kChildReserved);
     const CleanDecision d = g.mark_clean(DrainParams{true, true, kDrainFloor, far_end()});
-    if (d.reason != CleanReason::AbortUnsettled)
+    if (d.reason != CleanReason::AbortNotAdopted)
         ::_exit(kChildReason);
     if (d.at_mark.settled)
         ::_exit(kChildSettled);
-    if (d.wait_polls != 1)
+    if (d.wait_polls != 0)
         ::_exit(kChildPolls);
     ::_exit(kChildOk);
 }
@@ -1246,9 +1246,10 @@ TEST_CASE("close guard S3: the refusal's shutdown fallback sends no application 
     CHECK(rc == kChildOk);
 }
 
-TEST_CASE("close guard S5: an unreserved guard that never adopted is ABORT_UNSETTLED, never CLEAN",
+TEST_CASE("close guard A-G1: an unreserved guard that never adopted is ABORT_NOT_ADOPTED, never "
+          "CLEAN",
           "[outbound_close_guard]") {
-    // J.3: unsettled is never CLEAN. Nothing can change an EBADF reading, so no wait either.
+    // No socket was ever adopted: refused at once, no reading, no wait.
     const int rc = run_child(unreserved_unsettled_child);
     INFO("child result " << rc << " (" << kChildOk << " = every check held)");
     CHECK(rc == kChildOk);
@@ -1341,7 +1342,8 @@ TEST_CASE("close guard S8: the guard's dup is close-on-exec after every adopt",
     b.close_client();
 }
 
-TEST_CASE("close guard: a guard that never adopted closes only its reserved descriptor",
+TEST_CASE("close guard A-G1: a guard that never adopted is ABORT_NOT_ADOPTED and closes only its "
+          "reserved descriptor",
           "[outbound_close_guard]") {
     ReleaseRecord r;
     int reserved_no = -1;
@@ -1352,9 +1354,11 @@ TEST_CASE("close guard: a guard that never adopted closes only its reserved desc
         REQUIRE(reserved_no >= 0);
         d = g.mark_clean(ok_params(kDrainFloor));
     }
-    CHECK(d.at_mark.no_socket);
-    CHECK(d.recvq_at_mark == 0);
-    CHECK(d.reason == CleanReason::CleanImmediate); // nothing adopted: nothing unacked
+    // A-G1: a guard that never adopted a socket cannot vouch for any connection: never CLEAN.
+    CHECK(d.reason == CleanReason::AbortNotAdopted);
+    CHECK_FALSE(d.clean());
+    CHECK(d.wait_polls == 0); // refused at once, nothing is read
+    CHECK(r.decision.reason == CleanReason::AbortNotAdopted);
     CHECK(r.released);
     CHECK_FALSE(r.adopted);
     CHECK_FALSE(r.abortive);
@@ -1402,6 +1406,7 @@ TEST_CASE("close guard: reason codes keep the spike's names", "[outbound_close_g
     CHECK(clean_reason_name(CleanReason::AbortBodyNotHanded) == "ABORT_BODY_NOT_HANDED");
     CHECK(clean_reason_name(CleanReason::NotMarked) == "ABORT_NOT_MARKED");
     CHECK(clean_reason_name(CleanReason::AbortAdoptFailed) == "ABORT_ADOPT_FAILED");
+    CHECK(clean_reason_name(CleanReason::AbortNotAdopted) == "ABORT_NOT_ADOPTED");
     CHECK(annotation_name(ReleaseAnnotation::None) == "NONE");
     CHECK(is_clean(CleanReason::CleanImmediate));
     CHECK(is_clean(CleanReason::CleanAfterWait));
