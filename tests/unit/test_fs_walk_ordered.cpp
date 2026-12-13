@@ -666,6 +666,63 @@ TEST_CASE("walk_ordered: unknown identities never trigger other_device; a known 
     }
 }
 
+TEST_CASE("walk_ordered: the creation time of the root and of an entered directory is part of its identity",
+          "[fs_walk][walk_ordered][file_search][birth]") {
+    constexpr std::uint64_t kOld = 1'700'000'000'000'000;
+    constexpr std::uint64_t kNew = kOld + 1; // one microsecond later: the same second
+    Rig r;
+    r.dir("/r", {D("a")});
+    r.dir("/r/a", {F("x"), F("y"), F("z")});
+    r.ids["/r"] = {1, 5};
+    r.ids["/r/a"] = {1, 9};
+    WalkLimits one; // the resumed slices stop inside /r/a, so the issued position still carries its frame
+    one.max_entries = 1;
+
+    SECTION("a root made again under the same device and file id restarts the whole root") {
+        r.births["/r"] = kNew;
+        fsr::Position resume{1, 5, {{"a", 1, 9, 0}}, "x"};
+        resume.root_birth = kOld;
+        const auto res = slice(r, resume, one);
+        CHECK(res.restarted);
+        CHECK(r.visits == Strs{"/r/a"}); // the root's first entry: the resume point is dropped
+        CHECK(res.position.root_birth == kNew);
+    }
+    SECTION("a directory made again under the same device and file id restarts from its first entry") {
+        r.births["/r/a"] = kNew;
+        const auto res = slice(r, fsr::Position{1, 5, {{"a", 1, 9, kOld}}, "x"}, one);
+        CHECK(res.restarted);
+        CHECK(r.visits == Strs{"/r/a/x"}); // "x" is not skipped
+        REQUIRE(res.position.dirs.size() == 1);
+        CHECK(res.position.dirs[0].birth == kNew);
+    }
+    SECTION("the same creation time resumes in place") {
+        r.births["/r/a"] = kOld;
+        const auto res = slice(r, fsr::Position{1, 5, {{"a", 1, 9, kOld}}, "x"}, one);
+        CHECK_FALSE(res.restarted);
+        CHECK(r.visits == Strs{"/r/a/y"});
+    }
+    SECTION("a creation time the listing cannot read leaves the record in place: the ids decide") {
+        const auto res = slice(r, fsr::Position{1, 5, {{"a", 1, 9, kOld}}, "x"}, one);
+        CHECK_FALSE(res.restarted);
+        CHECK(r.visits == Strs{"/r/a/y"});
+        REQUIRE(res.position.dirs.size() == 1);
+        CHECK(res.position.dirs[0].birth == kOld); // kept, not blanked by the empty reading
+    }
+    SECTION("a creation time the record never had is learned from the listing") {
+        r.births["/r/a"] = kNew;
+        const auto res = slice(r, fsr::Position{1, 5, {{"a", 1, 9, 0}}, "x"}, one);
+        CHECK_FALSE(res.restarted);
+        CHECK(r.visits == Strs{"/r/a/y"});
+        REQUIRE(res.position.dirs.size() == 1);
+        CHECK(res.position.dirs[0].birth == kNew);
+    }
+    SECTION("a replaced directory under a recycled id is still caught by the ids when no time is known") {
+        r.ids["/r/a"] = {1, 10};
+        const auto res = slice(r, fsr::Position{1, 5, {{"a", 1, 9, 0}}, "x"}, one);
+        CHECK(res.restarted);
+    }
+}
+
 TEST_CASE("walk_ordered: a directory replaced by one whose identity cannot be read is walked from its "
           "start, and the cursor chain stays valid",
           "[fs_walk][walk_ordered][file_search]") {
@@ -1685,7 +1742,7 @@ TEST_CASE("identity_changed: the creation time is compared only when both readin
     CHECK(identity_changed(1, 5, 1, 5, t, t + 1));  // a difference below one second is a difference
     CHECK_FALSE(identity_changed(1, 5, 1, 5, 0, t)); // unknown to known: refinement
     CHECK_FALSE(identity_changed(1, 5, 1, 5, t, 0)); // known to unknown: the reading, not the directory, changed
-    CHECK_FALSE(identity_changed(1, 5, 1, 5));       // the two-half form is the creation time unknown on both
+    CHECK_FALSE(identity_changed(1, 5, 1, 5, 0, 0)); // unknown on both readings: the two halves decide
     CHECK(identity_changed(1, 5, 1, 6, t, t));       // the halves still decide on their own
     CHECK(identity_changed(1, 5, 2, 5, 0, 0));
     CHECK(identity_changed(1, 5, 1, 0, t, t));       // a file id that went back to unknown is still a change

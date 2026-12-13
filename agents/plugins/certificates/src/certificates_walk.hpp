@@ -103,7 +103,7 @@ inline constexpr std::size_t kMaxWalkPathBytes = 240;
 /// thing.
 [[nodiscard]] constexpr std::size_t sealed_bytes_of_deepest_position(std::size_t depth) noexcept {
     const std::size_t walker_token =
-        4 + 4 * ((50 + depth * (2 + fsr::kMaxNameBytes + 16) + 2 + fsr::kMaxNameBytes + 2) / 3);
+        4 + 4 * ((57 + depth * (2 + fsr::kMaxNameBytes + 23) + 2 + fsr::kMaxNameBytes + 2) / 3);
     const std::size_t position = walker_token + 1 + 20 + 1 + (7 * 20 + 6) + 1 + 20 + 1 + 1;
     const std::size_t body = 3 + 16 + 8 + 8 + 4 + 4 + 4 + 2 + position + 16 + 4;
     return 4 + 4 * ((body + 2) / 3) + 1 + 32;

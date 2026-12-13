@@ -486,7 +486,7 @@ public:
             return std::move(out_);
         }
         const bool complete = walk_dir(root_, 0, nullptr);
-        out_.position = moved_ ? fsr::Position{pos_root_dev_, pos_root_id_, stack_, after_} : original_;
+        out_.position = moved_ ? fsr::Position{pos_root_dev_, pos_root_id_, stack_, after_, pos_root_birth_} : original_;
         out_.advanced = complete || std::is_gt(fsr::walk_order(out_.position, original_));
         return std::move(out_);
     }
@@ -512,6 +512,7 @@ private:
     std::uint64_t root_dev_{0};
     std::uint64_t pos_root_dev_{0};
     std::uint64_t pos_root_id_{0};
+    std::uint64_t pos_root_birth_{0};
     std::size_t retained_{0};
 
     [[nodiscard]] bool time_up() const { return fs_.now() >= deadline_; }
@@ -601,24 +602,28 @@ private:
         if (depth == 0) {
             // The RAW reading is compared: a half the record knows that now reads as unknown is a
             // change (a replaced root whose identity cannot be read), not a half to keep.
-            if (identity_changed(resume_.root_dev, resume_.root_file_id, lr.dev, lr.file_id)) {
+            if (identity_changed(resume_.root_dev, resume_.root_file_id, lr.dev, lr.file_id, resume_.root_birth,
+                                 lr.birth)) {
                 restart();
                 resume_ = fsr::Position{}; // the whole root starts again
                 v.replaced = true;
             }
             pos_root_dev_ = known(lr.dev, resume_.root_dev);
             pos_root_id_ = known(lr.file_id, resume_.root_file_id);
+            pos_root_birth_ = known(lr.birth, resume_.root_birth);
         } else {
             fsr::Frame& f = stack_.back();
-            if (recorded != nullptr && identity_changed(f.dev, f.file_id, lr.dev, lr.file_id)) {
+            if (recorded != nullptr && identity_changed(f.dev, f.file_id, lr.dev, lr.file_id, f.birth, lr.birth)) {
                 restart();
                 f.dev = lr.dev;
                 f.file_id = lr.file_id;
+                f.birth = lr.birth;
                 v.on_path = false; // the replaced subtree starts from its first entry
                 v.replaced = true;
             } else {
                 f.dev = known(lr.dev, f.dev);
                 f.file_id = known(lr.file_id, f.file_id);
+                f.birth = known(lr.birth, f.birth);
                 v.on_path = recorded != nullptr;
             }
         }
@@ -697,9 +702,11 @@ private:
                     resume_ = fsr::Position{};
                     pos_root_dev_ = lr.dev;
                     pos_root_id_ = lr.file_id;
+                    pos_root_birth_ = lr.birth;
                 } else {
                     stack_.back().dev = lr.dev;
                     stack_.back().file_id = lr.file_id;
+                    stack_.back().birth = lr.birth;
                 }
                 after_.clear();
                 floor = {};
@@ -840,7 +847,7 @@ private:
                 complete(e.name);
             } else {
                 // Entered: from here the position is INSIDE the directory, at its start.
-                stack_.push_back({e.name, 0, 0});
+                stack_.push_back({e.name, 0, 0, 0});
                 after_.clear();
                 moved_ = true;
                 if (row_cap)

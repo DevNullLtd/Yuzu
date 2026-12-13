@@ -35,7 +35,7 @@ inline constexpr std::size_t kMaxNameBytes = 765;
 // years. A creation time that does not fit is unknown (0), never a clamp.
 inline constexpr std::uint64_t kBirthMicrosMax = (std::uint64_t{1} << 56) - 1;
 // The deepest directory a Position names (a deeper one is a `depth` gap). 61 is the deepest position of
-// kMaxNameBytes names that fits kMaxCursorTokenBytes (62 needs 65,824 against 65,408): file_search_cursor.hpp.
+// kMaxNameBytes names that fits kMaxCursorTokenBytes (61 needs 65,356, 62 needs 66,412 against 65,408): file_search_cursor.hpp.
 inline constexpr std::size_t kMaxPositionDepth = 61;
 
 enum class GapCause {
@@ -100,6 +100,7 @@ struct Frame {
     std::string name;
     std::uint64_t dev{0};
     std::uint64_t file_id{0};
+    std::uint64_t birth{0}; // creation time in microseconds, 0 = unknown, at most kBirthMicrosMax
     bool operator==(const Frame&) const = default;
 };
 
@@ -110,10 +111,12 @@ struct Position {
     std::uint64_t root_file_id{0};
     std::vector<Frame> dirs;
     std::string after;
+    std::uint64_t root_birth{0}; // the root's creation time, as Frame::birth (last, so a position spelled by its first four
+                                 // members names a root of unknown creation time)
     bool operator==(const Position&) const = default;
 };
 
-/// THE identity rule of a Position, for its root and for every Frame: a half (device or file id) that
+/// THE identity rule of a Position, for its root and for every Frame: a half (device, file id or creation time) that
 /// is 0 is unknown. The ordered walker and the cursor validator both use these two functions; there is
 /// no other identity comparison.
 /// known(): what a recorded half becomes after a later reading (an unknown half takes the reading).
@@ -126,8 +129,8 @@ struct Position {
 /// volume that records none answers 0 on every reading and a leg that cannot read it on one reading is not a
 /// replaced directory. A directory made again under the same device and file id (a recycled inode) is told apart by it.
 [[nodiscard]] constexpr bool identity_changed(std::uint64_t dev, std::uint64_t id, std::uint64_t later_dev,
-                                              std::uint64_t later_id, std::uint64_t birth = 0,
-                                              std::uint64_t later_birth = 0) noexcept {
+                                              std::uint64_t later_id, std::uint64_t birth,
+                                              std::uint64_t later_birth) noexcept {
     return (dev != 0 && dev != later_dev) || (id != 0 && id != later_id) ||
            (birth != 0 && later_birth != 0 && birth != later_birth);
 }
@@ -142,12 +145,13 @@ struct Position {
     return true;
 }
 
-/// Depth at most kMaxPositionDepth, every dir name a valid component, `after` empty or valid.
+/// Depth at most kMaxPositionDepth, every dir name a valid component, every creation time within 56 bits, `after` empty
+/// or valid.
 [[nodiscard]] inline bool valid_position(const Position& p) noexcept {
-    if (p.dirs.size() > kMaxPositionDepth)
+    if (p.dirs.size() > kMaxPositionDepth || p.root_birth > kBirthMicrosMax)
         return false;
     for (const auto& f : p.dirs)
-        if (!valid_component(f.name))
+        if (!valid_component(f.name) || f.birth > kBirthMicrosMax)
             return false;
     return p.after.empty() || valid_component(p.after);
 }
