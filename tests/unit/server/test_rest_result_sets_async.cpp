@@ -556,7 +556,7 @@ TEST_CASE("from-echo-query: a row quantifier selects only definite matches",
     service.set_execution_tracker(h.tracker.get());
     service.set_forensics_plugin_set(&yuzu::server::test::forensics_plugin_set());
     const std::string command = "cmd-1";
-    service.record_command_dispatch(command, "echo", exec);
+    service.record_command_dispatch(command, "echo", "sql", exec);
     using Frame = yuzu::agent::v1::CommandResponse;
     auto deliver = [&](const std::string& device, const Frame& frame) {
         Frame received;
