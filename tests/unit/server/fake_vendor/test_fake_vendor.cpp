@@ -79,6 +79,16 @@ struct Sock {
             ::close(fd);
         fd = -1;
     }
+    /// close() with SO_LINGER {1, 0}: an RST at once, whatever is still queued to send. A plain
+    /// close() queues the FIN behind unsent data, so a server that is not reading (zero window)
+    /// never sees it; only an RST reaches it then.
+    void abort() {
+        if (fd >= 0) {
+            const linger l{1, 0};
+            ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &l, sizeof(l));
+        }
+        reset();
+    }
 };
 
 sockaddr_in loopback(int port) {
@@ -1200,6 +1210,10 @@ TEST_CASE("fake_vendor: early final with a small and a large request body", "[fa
         std::string acc;
         REQUIRE(read_until(s.fd, acc, "\r\n\r\n", kWait));
         CHECK(acc.rfind("HTTP/1.1 " + std::to_string(code) + " ", 0) == 0);
+        // Large: unsent body is still queued on the client and the server's window is closed, so
+        // a FIN would sit behind it for good; the client abandons the connection with an RST.
+        if (large)
+            s.abort();
     }
     REQUIRE(l.wait_for_finished(1, kWait));
     const auto c = l.connection(1);
@@ -1297,7 +1311,7 @@ TEST_CASE("fake_vendor: a server that stops reading an 8 MiB upload", "[fake_ven
     REQUIRE(c);
     CHECK(c->body_bytes_received == 64 * 1024);
     CHECK_FALSE(c->body_complete);
-    s.reset();
+    s.abort(); // a plain close would queue its FIN behind the unsent upload (zero window)
     REQUIRE(l.wait_for_finished(1, kWait));
 }
 
