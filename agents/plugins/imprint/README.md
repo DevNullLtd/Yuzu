@@ -79,7 +79,7 @@ Surfaced as `plugin_result_status` on the command response.
 1. **Nothing is indexed in this build.** `indexing|state|active` means the store is open and inside its budget, not that files are being recorded. The walker, the hashing and the change feed are not part of this plugin yet.
 2. **The switch is local to the device.** `enabled=false` stops index writes and maintenance on that device only. The server kill switch (`PUT /api/v1/plugin-config/imprint/kill-switch?action=configure`) stops the server sending `configure`; it does not turn the index off.
 3. **Only proven corruption moves the store.** A store that fails the integrity check or is not a database is set aside beside itself as `imprint.db.corrupt-<time>` and an empty store is built. Any other open failure (busy, I/O, permission, cannot open) fails closed and moves nothing.
-4. **A budget under 64 MiB is stored and stops admission.** The state reads `disabled_budget_too_small` until the budget is raised.
+4. **A budget under 64 MiB is stored, stops admission and still evicts to the budget.** The state reads `disabled_budget_too_small` until the budget is raised, and at 16 MiB or less (0 included) the ceiling is no pages, so every directory below a volume root is evicted. `enabled=false` is how to stop indexing and keep the index.
 5. **Lowering the budget evicts and does not restore.** The coldest directories go first until the store fits, and raising the budget again does not bring them back.
 
 ## Source and tests

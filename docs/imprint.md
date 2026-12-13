@@ -92,18 +92,24 @@ this build, and all four are this build's choices, not ADR text.
 |---|---|---|
 | Byte budget (`budget_bytes`) | 4 GiB (4294967296) | Cap on what the store holds: the database pages plus its write-ahead log and temporary space |
 | Free-disk floor (`free_disk_floor_bytes`) | 1 GiB (1073741824) | Free bytes the volume holding the store must keep |
-| Minimum budget | 64 MiB | A budget below it is stored and indexing is reported disabled |
+| Minimum budget | 64 MiB | A budget below it is stored, stops admission and is reported as `disabled_budget_too_small`; the store is still trimmed to it (below) |
 | Maintenance headroom | 32 MiB | Space under the ceiling reserved for eviction and trimming, never spent on admission |
 
 The hard ceiling is the budget less a 16 MiB write-ahead-log allowance, in whole pages. Admission stops
 32 MiB below that ceiling, so maintenance always has room to work.
+
+**A budget under 64 MiB** stops admission, and the state reads `disabled_budget_too_small` for as long as it
+stands, but eviction still brings the store down to that budget less the 16 MiB allowance. At 16 MiB or
+less (0 included) the ceiling is no pages, so maintenance evicts every directory below a volume root, in
+bounded batches, and names each in coverage. To stop indexing and keep the index, set `enabled=false`; to
+keep indexing, set a budget of 64 MiB or more. Raising the budget again does not restore what was evicted.
 
 **The indexing state** reported by `configure`, in the order it is decided:
 
 | State | Meaning |
 |---|---|
 | `off` | the switch is off |
-| `disabled_budget_too_small` | the budget is under 64 MiB |
+| `disabled_budget_too_small` | the budget is under 64 MiB: nothing is admitted, and the store is still trimmed to the budget |
 | `measurement_failed` | the store's size could not be read, so nothing is admitted |
 | `budget_reduction_pending` | the store holds more than the budget allows and maintenance is evicting |
 | `capped` | the store is at its admission target and admits nothing more |
@@ -151,7 +157,8 @@ With no parameter it changes nothing and answers the settings, the indexing stat
 number of entries it holds (the names of files; `unknown` when a figure could not be read, never 0).
 With parameters it checks every one first: if any is malformed the call fails with an `error|` row and
 **none of the request is stored**. Otherwise all are stored together and the worker is woken. A budget under
-64 MiB is accepted.
+64 MiB is accepted: it stops admission and trims the store to it (section 4), which empties the index at
+16 MiB or less.
 
 The instruction needs `Infrastructure:Write` and is approval-gated for anyone but an administrator
 (`AdminOrApproval`). It is sent like any other instruction, with the REST call `POST /api/v1/commands`
@@ -176,7 +183,8 @@ Worked examples, each answered by the built plugin:
 - `budget_bytes=12x` together with `enabled=true` answers
   `error|budget_bytes must be a whole number of bytes` with return code 1, and `enabled` is unchanged.
 - `budget_bytes=1048576` answers the settings with that budget; the state reads
-  `disabled_budget_too_small` while the switch is on.
+  `disabled_budget_too_small` while the switch is on, and the worker evicts every directory the store holds
+  (a ceiling of no pages). `enabled=false` is the setting that stops indexing and keeps the index.
 
 **The server kill switch** `PUT /api/v1/plugin-config/imprint/kill-switch?action=configure` stops the server
 sending `configure` to devices. It does not turn indexing off on a device; the `enabled` setting does.

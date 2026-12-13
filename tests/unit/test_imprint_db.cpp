@@ -1176,6 +1176,58 @@ TEST_CASE("imprint db: lowering the budget reports a pending reduction until the
     CHECK(idle->freed_pages == 0);
 }
 
+TEST_CASE("imprint db: a budget under the minimum stops admission and still trims to it, so 16 MiB or "
+          "less empties the index",
+          "[imprint][db][budget]") {
+    // The wording operators read (docs/imprint.md section 4): the state reads
+    // disabled_budget_too_small for every budget under 64 MiB, and eviction still brings the store
+    // down to that budget less the 16 MiB log allowance. At 16 MiB or less that ceiling is no
+    // pages, so every directory below a volume root goes. `enabled=false` is how to stop indexing
+    // and keep the index.
+    Store s{"yuzu_test_imprint_undermin_"};
+    add_dir_with_files(s, s.root, "x", 1, 10, 3);
+    add_dir_with_files(s, s.root, "y", 1, 11, 3);
+    const auto names = [&] { return count_of(s, "SELECT count(*) FROM paths"); };
+    Settings settings;
+
+    // 40 MiB: under the minimum, so nothing is admitted; the ceiling (24 MiB) holds this store.
+    settings.budget_bytes = 40 * kMiB;
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
+    CHECK(s.db->indexing_state_now(settings, 100 * kGiB) == IndexingState::disabled_budget_too_small);
+    const auto held = s.db->enforce_budget(300, 500, 1);
+    REQUIRE(held.has_value());
+    CHECK_FALSE(held->pending);
+    CHECK(held->evicted_names == 0);
+    CHECK(names() == "6");
+
+    // 16 MiB with the switch off: the state reads off and a step writes nothing.
+    settings.budget_bytes = 16 * kMiB;
+    settings.enabled = false;
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
+    CHECK(s.db->indexing_state_now(settings, 100 * kGiB) == IndexingState::off);
+    const auto off = s.db->enforce_budget(300, 500, 2);
+    REQUIRE(off.has_value());
+    CHECK_FALSE(off->pending);
+    CHECK(names() == "6");
+
+    // 16 MiB with the switch on: every name is evicted, each directory named in coverage, and the
+    // state reads disabled_budget_too_small throughout.
+    settings.enabled = true;
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
+    CHECK(s.db->indexing_state_now(settings, 100 * kGiB) == IndexingState::disabled_budget_too_small);
+    int steps = 0;
+    for (; steps < 100; ++steps) {
+        const auto step = s.db->enforce_budget(300, 500, 3 + steps);
+        REQUIRE(step.has_value());
+        if (!step->pending || step->stuck)
+            break;
+    }
+    CHECK(steps < 100);
+    CHECK(names() == "0");
+    CHECK(count_of(s, "SELECT sum(entries) FROM coverage WHERE kind = 'evicted'") == "6");
+    CHECK(s.db->indexing_state_now(settings, 100 * kGiB) == IndexingState::disabled_budget_too_small);
+}
+
 namespace {
 
 bool never_stop() { return false; }

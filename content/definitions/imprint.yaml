@@ -30,7 +30,9 @@ metadata:
     passes evict the coldest directories until the store fits; the state reads
     budget_reduction_pending until it does, and evicted entries are not
     restored by raising the budget again. A budget under 67108864 (64 MiB) is
-    accepted and reads disabled_budget_too_small. If the store could not be opened
+    accepted, stops admission and reads disabled_budget_too_small; the store is
+    still trimmed to it, so 16777216 (16 MiB) or less empties the index, and
+    enabled=false is how to stop indexing and keep the index. If the store could not be opened
     the call answers an error| line (store_unavailable) and exit code 1.
   tags: [imprint, file-identity, configuration]
 
@@ -70,7 +72,10 @@ spec:
           Cap on what imprint.db holds (used pages plus the write-ahead log), in
           whole bytes. Default 4294967296 (4 GiB). A value that is not a whole
           number is refused with an error| line and nothing changes. A value
-          under 67108864 (64 MiB) is stored and reads disabled_budget_too_small.
+          under 67108864 (64 MiB) is stored, stops admission and reads
+          disabled_budget_too_small, and the store is still trimmed to it: 16777216
+          (16 MiB) or less empties the index. Use enabled=false to stop indexing
+          and keep the index.
           Lowering it makes maintenance evict the coldest directories until the
           store fits; raising it again does not restore what was evicted.
         validation:
