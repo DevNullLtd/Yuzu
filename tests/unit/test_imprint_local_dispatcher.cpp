@@ -282,3 +282,26 @@ TEST_CASE("imprint execute_contained: a throwing leg writes one typed error row"
     CHECK(result.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
     CHECK(result.result_provenance == "linux:leg:exception");
 }
+
+TEST_CASE("imprint contained: a leg that throws runs the handler once and answers 1, whatever the handler does",
+          "[imprint][seam]") {
+    // `contained` is the one containment init and execute share: nothing a leg or a handler throws
+    // may unwind across the plugin boundary.
+    int handled = 0;
+    CHECK(contained([] { return 0; }, [&] { ++handled; }) == 0);
+    CHECK(handled == 0);
+
+    CHECK(contained([]() -> int { throw std::runtime_error("injected"); }, [&] { ++handled; }) == 1);
+    CHECK(handled == 1);
+
+    CHECK(contained([]() -> int { throw 7; }, [&] { ++handled; }) == 1); // not a std::exception
+    CHECK(handled == 2);
+
+    // A handler that throws too (an allocation failure while reporting) still answers 1.
+    CHECK(contained([]() -> int { throw std::runtime_error("injected"); },
+                    [&] {
+                        ++handled;
+                        throw std::runtime_error("handler");
+                    }) == 1);
+    CHECK(handled == 3);
+}

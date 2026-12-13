@@ -116,31 +116,20 @@ public:
     }
 
     yuzu::Result<void> init(yuzu::PluginContext& ctx) override {
-        std::filesystem::path dir{std::string{ctx.get_config("agent.data_dir")}};
-        if (dir.empty()) {
-#ifdef _WIN32
-            dir = "C:\\ProgramData\\yuzu\\agent";
-#else
-            dir = "/var/lib/yuzu/agent";
-#endif
-        }
-        auto opened = imprint::ImprintDb::open(dir / "imprint.db");
-        std::lock_guard lock(mu_);
-        worker_.reset();
-        db_.reset();
-        open_error_.clear();
-        if (!opened) {
-            // The plugin stays loaded so `configure` can say why: the ABI carries only the code.
-            open_error_ = opened.error();
-            spdlog::error("Imprint: failed to open the store: {}", open_error_);
-            return {};
-        }
-        db_ = std::shared_ptr<imprint::ImprintDb>{std::move(*opened)};
-        worker_ = std::make_unique<imprint::MaintenanceWorker>(
-            [db = db_](const std::function<bool()>& stop) {
-                return imprint::run_tick(*db, stop, epoch_seconds_now());
+        // The whole body is one containment: a failed thread start, an allocation failure or a throwing
+        // filesystem call must not unwind through the C ABI, which carries only a return code. A throw
+        // releases whatever was built and fails the load (the agent records init_failed).
+        const int rc = imprint::contained(
+            [&] {
+                start(ctx);
+                return 0;
             },
-            imprint::kTickInterval);
+            [&] {
+                release();
+                spdlog::error("Imprint: init failed; the plugin is not loaded");
+            });
+        if (rc != 0)
+            return std::unexpected(yuzu::PluginError{rc, {}});
         return {};
     }
 
@@ -171,6 +160,42 @@ public:
     }
 
 private:
+    /// Opens the store and starts the worker. May throw: init contains it.
+    void start(yuzu::PluginContext& ctx) {
+        std::filesystem::path dir{std::string{ctx.get_config("agent.data_dir")}};
+        if (dir.empty()) {
+#ifdef _WIN32
+            dir = "C:\\ProgramData\\yuzu\\agent";
+#else
+            dir = "/var/lib/yuzu/agent";
+#endif
+        }
+        auto opened = imprint::ImprintDb::open(dir / "imprint.db");
+        std::lock_guard lock(mu_);
+        worker_.reset();
+        db_.reset();
+        open_error_.clear();
+        if (!opened) {
+            // The plugin stays loaded so `configure` can say why: the ABI carries only the code.
+            open_error_ = opened.error();
+            spdlog::error("Imprint: failed to open the store: {}", open_error_);
+            return;
+        }
+        db_ = std::shared_ptr<imprint::ImprintDb>{std::move(*opened)};
+        worker_ = std::make_unique<imprint::MaintenanceWorker>(
+            [db = db_](const std::function<bool()>& stop) {
+                return imprint::run_tick(*db, stop, epoch_seconds_now());
+            },
+            imprint::kTickInterval);
+    }
+
+    /// Drops the worker (its destructor joins the thread) and the store.
+    void release() {
+        std::lock_guard lock(mu_);
+        worker_.reset();
+        db_.reset();
+    }
+
     int do_configure(yuzu::CommandContext& ctx, yuzu::Params params) {
         std::shared_ptr<imprint::ImprintDb> db;
         std::string open_error;

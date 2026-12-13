@@ -15,7 +15,9 @@ Over agents/plugins/imprint/src/*.{cpp,hpp}, with comments and string/char liter
   (d) no file-content open in plugin text: no fstream, fopen, freopen, openat, creat, a global
       ::open, CreateFile*, mmap, and no spelling of the agent-core content read. The store is
       opened through sqlite and no other file is read;
-  (e) the worker joins in its destructor: the maintenance header holds a `join` call.
+  (e) the worker joins in its destructor: the maintenance header holds a `join` call;
+  (f) the two entries the agent calls, `init` and `execute`, each run their body inside the shared
+      containment (`contained(` or `execute_contained(`), so no exception crosses the C ABI.
 
 Stated limits: lexical only. A call through a wrapper with another name is not seen; (d) does not
 see sqlite's own opens. The self-tests plant each violation in memory and require it flagged, and
@@ -48,6 +50,12 @@ FILE_OPEN = re.compile(
     r"\b(std::[iow]?fstream|[iow]?fstream|fopen|_wfopen|freopen|openat|creat|CreateFile(?:2|[AW])?|mmap"
     r"|read_file_content_chunk)\b|(?<![\w>)\]])::\s*open\s*\(")
 JOIN = re.compile(r"\bjoin\s*\(")
+PLUGIN_HOME = "imprint_plugin.cpp"
+# The ABI entries and the containment each must call inside its body.
+ENTRIES = (
+    ("init", re.compile(r"\bResult<void>\s+init\s*\("), re.compile(r"\bcontained\s*\(")),
+    ("execute", re.compile(r"\bint\s+execute\s*\("), re.compile(r"\b(?:execute_)?contained\s*\(")),
+)
 TOKEN = re.compile(
     r"//(?:\\\n|[^\n])*"                                                 # line comment
     r"|/\*.*?(?:\*/|\Z)"                                                 # block comment
@@ -62,6 +70,19 @@ TOKEN = re.compile(
 def blank(text):
     """Blank comments and literals in one left-to-right pass; offsets and newlines are kept."""
     return TOKEN.sub(lambda m: m["num"] or re.sub(r"[^\n]", " ", m[0]), text)
+
+
+def body_after(code, start):
+    """The text of the brace block that opens after `start` (code is blanked, so braces are real)."""
+    open_at = code.find("{", start)
+    if open_at < 0:
+        return ""
+    depth = 0
+    for i in range(open_at, len(code)):
+        depth += (code[i] == "{") - (code[i] == "}")
+        if depth == 0:
+            return code[open_at:i + 1]
+    return code[open_at:]
 
 
 def sources():
@@ -89,6 +110,14 @@ def problems(srcs):
             found.append(f"{name}: names std::thread outside {THREAD_HOME}")
         for m in FILE_OPEN.finditer(code):
             found.append(f"{name}: names {(m[1] or '::open')}: Imprint opens no file but its store")
+    plugin = blank(srcs.get(PLUGIN_HOME, ""))
+    for entry, signature, containment in ENTRIES:
+        m = signature.search(plugin)
+        if not m:
+            found.append(f"{PLUGIN_HOME}: no {entry}( entry found: the containment pin cannot see it")
+        elif not containment.search(body_after(plugin, m.end())):
+            found.append(f"{PLUGIN_HOME}: {entry} runs outside the shared containment: an exception "
+                         f"would cross the plugin ABI")
     if threads != 1:
         found.append(f"plugin text names std::thread {threads} times; exactly one, in {THREAD_HOME}")
     if not JOIN.search(blank(srcs.get(THREAD_HOME, ""))):
@@ -152,6 +181,17 @@ class ImprintSourceTripwire(unittest.TestCase):
         self.assertTrue(any("exactly one" in h for h in self.run_gate(edits=without)))
         two = {THREAD_HOME: self.srcs[THREAD_HOME] + "\nstd::thread other_;\n"}
         self.assertTrue(any("exactly one" in h for h in self.run_gate(edits=two)))
+
+    def test_selftest_an_entry_outside_the_containment_is_caught(self):
+        plugin = self.srcs[PLUGIN_HOME]
+        for entry, needle in (("init", "imprint::contained("), ("execute", "imprint::execute_contained(")):
+            with self.subTest(entry=entry):
+                self.assertIn(needle, plugin)
+                bare = plugin.replace(needle, needle.replace("contained(", "contained_x("), 1)
+                hits = self.run_gate(edits={PLUGIN_HOME: bare})
+                self.assertTrue(any(f"{entry} runs outside" in h for h in hits), hits)
+        missing = self.run_gate(edits={PLUGIN_HOME: "// nothing here\n"})
+        self.assertTrue(any("no init(" in h for h in missing))
 
     def test_selftest_a_worker_with_no_join_is_caught(self):
         edit = {THREAD_HOME: re.sub(r"\bjoin\s*\(", "joinx(", self.srcs[THREAD_HOME])}
