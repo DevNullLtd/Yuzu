@@ -175,10 +175,17 @@ Like Echo, Imprint's storage is operator-configurable. The lever is **directorie
    records, 0.8 to 1.3 GiB) and does not scale with disk size. It covers the database, its log and its temporary space, and keeps reserved
    headroom for correctness maintenance (invalidation, deletion, coverage records) that is never spent on
    admission. A free-disk floor pauses admission when the volume is nearly full.
-3. **While the budget binds**, a new or changed file is admitted by evicting the entry whose file has been
-   unchanged longest, ties broken in a stable order, so the index is never blinded to newly dropped files.
-   If eviction cannot keep pace with churn, admission stops and the volume reports `capped`. Evicted and
-   unadmitted scope is always reported, so every answer is partial while the cap binds. Because the remainder widens to the enclosing subtree or volume where a precise gap cannot be represented (D13), a binding cap can leave most of a disk in the remainder; that is reported, not hidden. This eviction
+3. **While the budget binds**, a new or changed file is admitted by evicting the coldest directory: the
+   one whose newest change is oldest, ties broken in a stable order, so the index is never blinded to newly
+   dropped files. The unit of eviction is a directory, so what is dropped is named as a directory and not
+   as a scatter of files. Each eviction writes one coverage row naming the directory. Where a volume's
+   coverage rows reach their ceiling, a group of sibling rows is replaced by one row naming their parent,
+   which also evicts the parent's remaining entries; a volume root is never named by a coverage row, so a
+   binding cap degrades by named subtrees and never collapses to the whole volume. If eviction cannot keep
+   pace with churn, or nothing more can be coalesced, admission stops and the volume reports `capped`.
+   Evicted and unadmitted scope is always reported, so every answer is partial while the cap binds. Because
+   the remainder widens to the enclosing subtree or volume where a precise gap cannot be represented (D13),
+   a binding cap can leave most of a disk in the remainder; that is reported, not hidden. This eviction
    order is an operator-visible default, not a judgement of which files matter.
 4. **Lowering the budget** trims in the same order in bounded background batches until physical usage
    complies, and reports the reduction as pending until it does. A budget below the smallest workable
@@ -470,3 +477,5 @@ the initial shape, the standing invariants and the confirmation criteria.
 2026-12-13: D14 states that Imprint is on by default from the release that ships its plugin, with its own
 switch and no other release condition. D8 sets the default byte budget at 4 GiB, which an operator can set
 to any size. D4 limits what is indexed to a file's default data stream under every name the file has.
+2026-12-13 (D8 item 3): the unit of eviction is the coldest directory, with a bounded coalescing rule and a
+ceiling on coverage rows, so a binding cap degrades by named subtrees.
