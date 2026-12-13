@@ -964,9 +964,9 @@ private:
  * same holds for resume.root_dev, root_file_id and root_birth against the root listing,
  * `restarted` is set and that subtree (or the root) starts from its first entry: duplicates are possible, a
  * silent skip is not. The RAW reading is compared, so a half that was known never survives an unknown reading;
- * a half that was unknown and is now known is refinement, never a restart. The creation time is the one half
- * compared only when both readings know it: a filesystem that keeps none, or a read that fails once, is the ids'
- * decision, and the recorded time is kept. A name a Position cannot hold
+ * a half unknown at the earlier reading and known at the later one is refinement, never a restart. The creation
+ * time is the one half compared only when both readings know it: a filesystem that keeps none, or a read that
+ * fails once, is the ids' decision, and the recorded time is kept. A name a Position cannot hold
  * (valid_component false) is reported as a name_too_long gap, and an entry that carries DirEntry::gap as a gap
  * with the leg's cause; neither costs entry budget, is visited or entered, or is placed in the position, and
  * neither is ever matched against a resume frame: a gap-bearing entry that carries the frame's name leaves the
