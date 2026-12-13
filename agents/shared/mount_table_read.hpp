@@ -163,15 +163,21 @@ read_mount_entries_stream(const ReadChunk& read_chunk, const MountKeep& keep,
 }
 
 /// The mount points of the strict network mounts (shared::StrictNetworkMounts) in a /proc/<pid>/mountinfo-format
-/// table streamed through `read_chunk`: every batch of complete lines goes to the rule, and the answer is asked for
-/// once, after the whole table, so an overlay listed before its backing mount is decided against it. The same reading
-/// as network_mount_points(text, /*strict=*/true), whatever the chunking. nullopt in the same cases as
-/// read_mountinfo_stream (a failed read, a table over `max_total`, a line over 1 MiB), never the part read so far.
+/// table streamed through `read_chunk`: every batch of complete lines is parsed (shared::mount_entries) and its entries
+/// go to the rule, and the answer is asked for once, after the whole table, so an overlay listed before its backing
+/// mount is decided against it. The same reading as network_mount_points(text, /*strict=*/true) for a table whose every
+/// line parses, whatever the chunking. nullopt when the table cannot be had in full (a failed read, a table over
+/// `max_total`, a line over 1 MiB) and when a line yields no entry (mount_entries counts it malformed, an unterminated
+/// last line included): the guard never reads past a row it cannot parse, and never answers with the part read so far.
 [[nodiscard]] inline std::optional<std::vector<std::string>>
 read_strict_network_mounts_stream(const ReadChunk& read_chunk, std::size_t max_total = kMaxMountTable) {
     shared::StrictNetworkMounts rule;
     const bool ok = posix_detail::stream_mount_lines(read_chunk, max_total, [&rule](std::string_view lines) {
-        rule.add_text(lines);
+        const shared::MountTable batch = shared::mount_entries(lines);
+        if (batch.malformed != 0)
+            return false; // a row the parser cannot take abandons the read
+        for (const auto& e : batch.entries)
+            rule.add(e);
         return true;
     });
     if (!ok)
@@ -238,7 +244,8 @@ template <typename Use>
 }
 
 /// The host's strict network mounts (read_strict_network_mounts_stream over its mount table); nullopt when the table
-/// cannot be had in full, which a guard must treat as a refusal, never as "no network mounts".
+/// cannot be had in full or a line of it cannot be parsed, which a guard must treat as a refusal, never as "no network
+/// mounts".
 [[nodiscard]] inline std::optional<std::vector<std::string>>
 read_strict_network_mounts(std::size_t max_total = kMaxMountTable) {
     return posix_detail::with_mountinfo(

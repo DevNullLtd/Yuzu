@@ -1811,15 +1811,18 @@ TEST_CASE("local_path: a guard refuses an unlisted FUSE client and a bare fuse m
     CHECK_FALSE(lp::refused(guard.refusal("/run/portal/doc")));
 }
 
-TEST_CASE("local_path: a guard's table that cannot be had in full is a refusal, and a line it cannot read is skipped",
+TEST_CASE("local_path: a guard's table that cannot be had in full, or holds a row it cannot parse, is a refusal",
           "[shared][local_path]") {
     // a line over 1 MiB fails the stream: the table is unreadable, and every path is refused
     const lp::LocalPathGuard unreadable{std::string(1024 * 1024 + 2, 'x') + "\n"};
     CHECK(unreadable.refusal("/tmp/x") == lp::Refusal::mount_table_unreadable);
-    // a line the entry parser refuses still names its mount: the guard reads the table with the lenient text rule
+    // a row the entry parser refuses leaves no table to judge against: every path is refused, the mount it names or not
     const lp::LocalPathGuard odd{std::string{"40 22 8:x / /mnt/nfs rw - nfs4 srv:/e rw\nno separator here\n"}};
-    CHECK(lp::refused(odd.refusal("/mnt/nfs/f")));
-    CHECK_FALSE(lp::refused(odd.refusal("/tmp/f")));
+    CHECK(odd.refusal("/mnt/nfs/f") == lp::Refusal::mount_table_unreadable);
+    CHECK(odd.refusal("/tmp/f") == lp::Refusal::mount_table_unreadable);
+    // an unterminated last line is a table cut short, and refuses the same way
+    const lp::LocalPathGuard cut{std::string{"22 1 8:1 / / rw - ext4 /dev/sda1 rw\n30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw"}};
+    CHECK(cut.refusal("/tmp/f") == lp::Refusal::mount_table_unreadable);
 }
 #endif
 

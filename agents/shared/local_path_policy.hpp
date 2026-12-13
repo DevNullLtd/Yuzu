@@ -602,15 +602,16 @@ namespace detail {
 // The one place that asks the OS. Not exercised by the unit suite on Windows/macOS.
 
 /// One judge per ACTION: the mount table (Linux /proc/self/mountinfo, macOS getmntinfo) is read
-/// ONCE at construction and every path is judged against that snapshot. Windows has no table; the
+/// ONCE at construction and every path is judged against that snapshot. A table that cannot be had in full, or holds
+/// a row the parser cannot take, refuses every path (mount_table_unreadable). Windows has no table; the
 /// drive type is asked per drive-letter path (GetDriveTypeW is cheap).
 class LocalPathGuard {
 public:
     LocalPathGuard() {
 #if defined(__linux__) || defined(__APPLE__)
         // The shared strict reading of the host's table (mount_table_read.hpp), bounded by the guard's own 16 MiB. An
-        // unreadable or oversized table is a refusal: a guard that cannot see the mounts must not read as "no network
-        // mounts".
+        // unreadable or oversized table, or one with a row the parser cannot take, is a refusal: a guard that cannot
+        // see the mounts must not read as "no network mounts".
         adopt(yuzu::shared::fs_walk::read_strict_network_mounts(kMountinfoCap));
 #endif
     }
@@ -618,7 +619,7 @@ public:
 #if defined(__linux__) || defined(__APPLE__)
     /// Test seam: judge against a GIVEN mountinfo-format table instead of reading the host's, so a
     /// refusal can be asserted deterministically without a real network mount. The text goes through the
-    /// same stream reader and strict rule as the default constructor's table.
+    /// same stream reader and strict rule as the default constructor's table, a row it cannot parse included.
     explicit LocalPathGuard(std::string_view mountinfo_text) {
         std::size_t pos = 0;
         adopt(yuzu::shared::fs_walk::read_strict_network_mounts_stream(
@@ -655,8 +656,8 @@ public:
 
 private:
 #if defined(__linux__) || defined(__APPLE__)
-    // /proc/self/mountinfo reports st_size 0, so the reader streams to this bound (the 16 MiB find_by_hash and the
-    // runtimes walk use).
+    // /proc/self/mountinfo reports st_size 0, so the reader streams to this bound, the guard's own (the walk readers'
+    // is kMaxMountTable, mount_table_read.hpp).
     static constexpr std::size_t kMountinfoCap = 16 * 1024 * 1024;
 
     void adopt(std::optional<std::vector<std::string>> mounts) {

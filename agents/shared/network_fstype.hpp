@@ -303,13 +303,13 @@ struct MountTable {
     std::size_t malformed{0}; ///< non-blank lines that yielded no entry
 };
 
-/// The strict reading of a mount table (the path guard's), as a rule over parsed mounts. It reports (1) every mount of
-/// a listed network type (is_network_fstype), (2) every `fuse` / `fuse.<suffix>` mount whose suffix is not a
-/// known-local one (an unlisted FUSE client can be network-backed and a stopped daemon wedges a reader in D state) and
-/// (3) an `overlay` mount whose lowerdir, upperdir or workdir lies on or under a network mount point (the common
-/// container case: an overlay over NFS reports its own local type). The third needs the WHOLE table: the overlay may be
-/// listed before its backing mount, so it is decided in finish(). Only an overlay's options are kept, and no more than
-/// the table it is fed holds (the reader's own byte bound is its bound).
+/// The strict reading of a mount table (the path guard's and the certificates walk's), as a rule over parsed mounts.
+/// It reports (1) every mount of a listed network type (is_network_fstype), (2) every `fuse` / `fuse.<suffix>` mount
+/// whose suffix is not a known-local one (an unlisted FUSE client can be network-backed and a stopped daemon wedges a
+/// reader in D state) and (3) an `overlay` mount whose lowerdir, upperdir or workdir lies on or under a network mount
+/// point (the common container case: an overlay over NFS reports its own local type). The third needs the WHOLE
+/// table: the overlay may be listed before its backing mount, so it is decided in finish(). Only an overlay's options
+/// are kept, and no more than the table it is fed holds (the reader's own byte bound is its bound).
 class StrictNetworkMounts {
 public:
     /// One parsed mount, in table order. `m.mount_point` is decoded; `m.super_options` is read only for an overlay.
@@ -328,8 +328,9 @@ public:
     }
 
     /// Every line of mountinfo `text` under the lenient reading network_mount_points makes (a line with no ` - ` or
-    /// no mount point names no mount; one whose device number does not parse still does: a guard must not read it
-    /// as "no mount"), in table order. Complete lines only: the caller of a stream hands it whole batches.
+    /// no mount point names no mount; one whose device number does not parse still does), in table order. The
+    /// certificates reads of a text table use it; the path guard's stream reader parses every line instead
+    /// (shared::mount_entries) and refuses the table on one it cannot parse.
     void add_text(std::string_view text) {
         detail::for_each_lenient_mount(text, [this](const detail::LenientMount& l) {
             MountEntry e;
@@ -387,8 +388,8 @@ private:
 /// line is skipped (it names no mount we can avoid); a well-formed line of a local type is not
 /// reported.
 ///
-/// `strict` (the path guard's reading; the default keeps every other consumer unchanged) is
-/// StrictNetworkMounts over every line.
+/// `strict` is StrictNetworkMounts over every line, under the lenient line reading of add_text; the default is the
+/// network-type reading above.
 [[nodiscard]] inline std::vector<std::string> network_mount_points(std::string_view mountinfo,
                                                                    bool strict = false) {
     if (strict) {

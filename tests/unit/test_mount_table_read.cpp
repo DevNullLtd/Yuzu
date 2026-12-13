@@ -68,6 +68,13 @@ const std::string kOverlayOverNfs =
 const std::string kNfs = "30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw\n";
 const std::string kLocal = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n";
 
+// A well-formed network mount line of exactly `n` bytes before its newline: the super-options carry the padding.
+std::string line_of(std::size_t n) {
+    std::string line = "30 22 0:25 / /mnt/big rw - nfs4 srv:/e rw,";
+    line.append(n - line.size(), 'x');
+    return line;
+}
+
 MountTable batch_of(std::size_t first, std::size_t count) {
     MountTable t;
     for (std::size_t i = 0; i < count; ++i)
@@ -188,12 +195,27 @@ TEST_CASE("read_strict_network_mounts_stream: the byte bound and the line bound 
     CHECK(read_strict_network_mounts_stream(serve(table, 7), table.size()).has_value());
     CHECK_FALSE(read_strict_network_mounts_stream(serve(table, 7), table.size() - 1).has_value());
     constexpr std::size_t kMiB = 1024 * 1024;
-    CHECK(read_strict_network_mounts_stream(serve(std::string(kMiB, 'x') + "\n" + kNfs, 64 * 1024)).has_value());
-    CHECK_FALSE(read_strict_network_mounts_stream(serve(std::string(kMiB + 1, 'x') + "\n" + kNfs, 64 * 1024)).has_value());
+    // a well-formed line of exactly 1 MiB is read; one byte more is a refusal
+    const auto exact = read_strict_network_mounts_stream(serve(line_of(kMiB) + "\n" + kNfs, 64 * 1024));
+    CHECK(exact == std::vector<std::string>{"/mnt/big", "/mnt/nfs"});
+    CHECK_FALSE(read_strict_network_mounts_stream(serve(line_of(kMiB + 1) + "\n" + kNfs, 64 * 1024)).has_value());
     CHECK_FALSE(read_strict_network_mounts_stream(serve(kNfs + std::string(kMiB + 1, 'x'), 64 * 1024)).has_value());
 }
 
-TEST_CASE("read_strict_network_mounts_stream: the text function's answer on every mountinfo fixture, however it is read",
+TEST_CASE("read_strict_network_mounts_stream: a row the parser refuses is a refusal of the table, in whatever batch it "
+          "arrives",
+          "[mount_table_read][strict]") {
+    // the network mount was parsed and handed to the rule before the bad row arrived in a later batch
+    CHECK_FALSE(read_strict_network_mounts_stream(one_line_per_call(kLocal + kNfs + "no separator here\n")).has_value());
+    CHECK_FALSE(read_strict_network_mounts_stream(one_line_per_call(kNfs + "40 22 8:x / /mnt/x rw - nfs4 s rw\n" + kLocal)).has_value());
+    // an unterminated last line is a table cut short
+    CHECK_FALSE(read_strict_network_mounts_stream(serve(kLocal + kNfs + "50 22 0:50 / /mnt/last rw - nfs4 srv:/e rw", 4096)).has_value());
+    // a blank line is not a row
+    CHECK(read_strict_network_mounts_stream(serve(kLocal + "\n" + kNfs, 4096)) == std::vector<std::string>{"/mnt/nfs"});
+}
+
+TEST_CASE("read_strict_network_mounts_stream: the text function's answer on every well-formed mountinfo fixture, however "
+          "it is read",
           "[mount_table_read][strict]") {
     const std::vector<std::string> fixtures{
         // the real-shape table of the mount_entries tests
@@ -219,9 +241,6 @@ TEST_CASE("read_strict_network_mounts_stream: the text function's answer on ever
             "37 22 0:32 / /srv/uponfs rw - overlay overlay rw,lowerdir=/ro,upperdir=/mnt/nfs/up,workdir=/mnt/nfs/w\n",
         // the path guard's own table
         "30 1 0:27 / / rw - ext4 /dev/sda1 rw\n41 30 0:38 / /mnt/share rw - nfs4 srv:/export rw\n",
-        // lines the line parser refuses and lines only the lenient reading names, an unterminated last line, blanks
-        "40 22 8:x / /mnt/nfs rw - nfs4 srv:/e rw\n\nno separator here\n41 22 0:9 / rw - ext4 /dev/sda1 rw\n"
-        "50 22 0:50 / /mnt/last rw - nfs4 srv:/e rw",
         kOverlayOverNfs + kNfs,
         "",
         "\n\n",
@@ -234,6 +253,18 @@ TEST_CASE("read_strict_network_mounts_stream: the text function's answer on ever
         CHECK(read_strict_network_mounts_stream(serve(text, 7)) == want);
         CHECK(read_strict_network_mounts_stream(one_line_per_call(text)) == want);
     }
+}
+
+TEST_CASE("read_strict_network_mounts_stream: a table with a row the parser refuses is nullopt under every chunking",
+          "[mount_table_read][strict]") {
+    // lines the line parser refuses and lines only a lenient reading names, an unterminated last line, blanks
+    const std::string text =
+        "40 22 8:x / /mnt/nfs rw - nfs4 srv:/e rw\n\nno separator here\n41 22 0:9 / rw - ext4 /dev/sda1 rw\n"
+        "50 22 0:50 / /mnt/last rw - nfs4 srv:/e rw";
+    CHECK_FALSE(read_strict_network_mounts_stream(serve(text, 4096)).has_value());
+    CHECK_FALSE(read_strict_network_mounts_stream(serve(text, 1)).has_value());
+    CHECK_FALSE(read_strict_network_mounts_stream(serve(text, 7)).has_value());
+    CHECK_FALSE(read_strict_network_mounts_stream(one_line_per_call(text)).has_value());
 }
 
 // ---- the network-mount reduction ----
