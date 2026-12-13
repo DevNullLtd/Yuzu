@@ -2712,11 +2712,15 @@ TEST_CASE("owner admission: GET /api/approvals answers exactly the caller's own 
           "in the query, and audits admission=owner",
           "[server][routes][approval_routes][pg][owner_admission]") {
     yuzu::test::ApprovalManagerPg mgr;
-    // carol's tickets are the OLDEST: a post-filter over the newest 100 rows would lose them.
-    const auto mine1 = submit_for(*mgr, "carol");
-    const auto mine2 = submit_for(*mgr, "carol");
-    for (int i = 0; i < 101; ++i)
-        submit_for(*mgr, "dave");
+    // carol's tickets are DETERMINISTICALLY the oldest: seeded an hour back, against 101 of dave's a
+    // minute back. The list orders newest first and caps at 100 rows, so a post-filter over that
+    // capped list holds only dave's rows and loses both of carol's, always. (Submitting them one
+    // by one gives all 103 rows the same DB-clock second, where the order is by random id and a
+    // post-filter would keep carol's rows about 94% of the time: #4654 qe-2.)
+    yuzu::test::seed_pending_for(mgr.pool(), "mine-", "carol", 2, 3600);
+    yuzu::test::seed_pending_for(mgr.pool(), "theirs-", "dave", 101, 60);
+    const std::string mine1 = "mine-1";
+    const std::string mine2 = "mine-2";
 
     Harness h;
     h.approval_manager = mgr.get();

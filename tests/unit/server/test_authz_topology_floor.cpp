@@ -2886,6 +2886,184 @@ TEST_CASE("owner admission: a user with no Approval:Read reads only their own ti
     }
 }
 
+// #4654 qe-1 (ruling R8a): a caller WITHOUT Approval:Read who has submitted NOTHING is not refused:
+// every surface answers 200 with an empty list or a count of 0, marked admission:"owner", plus a
+// success audit row. Pinned so changing it (a 403, say) is a deliberate decision.
+TEST_CASE("owner admission: a caller with no Approval:Read and no tickets gets an empty or zero "
+          "answer marked admission owner on every surface, never a refusal",
+          "[pg][auth_routes][authz_topology_floor][approval][owner_admission]") {
+    ForensicsVisRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    yuzu::test::PostgresTestDb audit_db{authz_floor_audit_tpl};
+    REQUIRE(audit_db.available());
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore audit(audit_pool);
+    REQUIRE(audit.is_open());
+
+    auto nora = rig.cookie_request("nora", auth::Role::user); // no role: no Approval:Read
+    // The fleet is NOT empty (two tickets by others); nora has submitted none.
+    ApprovalTierSurfaces s(rig, &audit, /*owner_admission=*/true, /*seed_tickets=*/true);
+    REQUIRE(s.d.ar.probe_permission_for_read_tier(nora, "Approval", "Read") ==
+            AuthRoutes::TierProbe::kDenied);
+    const auto creds = ApprovalTierSurfaces::creds(nora);
+
+    auto legacy_list = s.sink.Get("/api/approvals", creds);
+    REQUIRE(legacy_list);
+    REQUIRE(legacy_list->status == 200);
+    const auto ll = nlohmann::json::parse(legacy_list->body);
+    CHECK(ll["approvals"].is_array());
+    CHECK(ll["approvals"].empty());
+    CHECK(ll["admission"] == "owner");
+
+    auto legacy_count = s.sink.Get("/api/approvals/pending/count", creds);
+    REQUIRE(legacy_count);
+    REQUIRE(legacy_count->status == 200);
+    const auto lc = nlohmann::json::parse(legacy_count->body);
+    CHECK(lc["count"] == 0); // the fleet has 2
+    CHECK(lc["admission"] == "owner");
+
+    auto v1_list = s.v1_sink.Get("/api/v1/approvals", creds);
+    REQUIRE(v1_list);
+    REQUIRE(v1_list->status == 200);
+    const auto vl = nlohmann::json::parse(v1_list->body);
+    CHECK(vl["data"].is_array());
+    CHECK(vl["data"].empty());
+    CHECK(vl["pagination"]["total"] == 0);
+    CHECK(vl["admission"] == "owner");
+
+    auto v1_count = s.v1_sink.Get("/api/v1/approvals/pending/count", creds);
+    REQUIRE(v1_count);
+    REQUIRE(v1_count->status == 200);
+    const auto vc = nlohmann::json::parse(v1_count->body);
+    CHECK(vc["data"]["count"] == 0);
+    CHECK(vc["admission"] == "owner");
+
+    auto mcp_list = s.mcp_call(nora, "list_pending_approvals", R"({"status":"pending"})");
+    REQUIRE(mcp_list.status == 200);
+    const auto ml = nlohmann::json::parse(mcp_list.body);
+    REQUIRE(ml.contains("result"));
+    CHECK(ml["result"]["structuredContent"]["approvals"].empty());
+    CHECK(ml["result"]["structuredContent"]["admission"] == "owner");
+
+    auto mcp_count = s.mcp_call(nora, "get_pending_approval_count");
+    REQUIRE(mcp_count.status == 200);
+    const auto mc = nlohmann::json::parse(mcp_count.body);
+    REQUIRE(mc.contains("result"));
+    CHECK(mc["result"]["structuredContent"]["count"] == 0);
+    CHECK(mc["result"]["structuredContent"]["admission"] == "owner");
+
+    // The reads are audited as ordinary owner reads, and nothing was refused.
+    CHECK(s.audited("approval.read|success|surface=legacy_list count=0 full=0 reduced=0 admission=owner"));
+    CHECK(s.audited("approval.read|success|surface=list count=0 full=0 reduced=0 admission=owner"));
+    CHECK(s.audited("approval.read|success|surface=count count=0 admission=owner"));
+    CHECK(s.audited("mcp.list_pending_approvals|success|surface=list count=0 full=0 reduced=0 admission=owner"));
+    CHECK(s.audited("mcp.get_pending_approval_count|success|surface=count count=0 admission=owner"));
+    auto denial = audit.query(AuditQuery{.action = "auth.permission_required", .limit = 50});
+    REQUIRE(denial.has_value());
+    CHECK(denial->empty());
+}
+
+// #4654 qe-3 (ruling 2026-12-12): an ordinary, non-service-scoped user API token or MCP token whose
+// OWNER lacks Approval:Read reads its owner's own tickets, through the real gate and the real
+// probe. This is the access-widening arm of owner admission, so it is pinned with an executing
+// test: the token's session is its owner's, and nothing else is shown.
+TEST_CASE("owner admission: an ordinary API token and an ordinary MCP token whose owner lacks "
+          "Approval:Read read only their owner's tickets, marked admission owner",
+          "[pg][auth_routes][authz_topology_floor][approval][owner_admission]") {
+    const auto now = forensics_vis_now() + 3600;
+    ForensicsVisRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    yuzu::test::PostgresTestDb audit_db{authz_floor_audit_tpl};
+    REQUIRE(audit_db.available());
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore audit(audit_pool);
+    REQUIRE(audit.is_open());
+    (void)rig.cookie_request("nora", auth::Role::user); // the account exists; it holds no role
+
+    ApprovalTierSurfaces s(rig, &audit, /*owner_admission=*/true); // two tickets by others
+    const auto mine = ApprovalTierSurfaces::mint(*s.approvals, "nora");
+    const auto mine2 = ApprovalTierSurfaces::mint(*s.approvals, "nora");
+    const std::set<std::string> own{mine, mine2};
+
+    auto plain = rig.api_tokens->create_token("t-nora", "nora", now);
+    REQUIRE(plain.has_value());
+    auto mcp_ro = rig.api_tokens->create_token("t-nora-mcp", "nora", now, "", "readonly");
+    REQUIRE(mcp_ro.has_value());
+    auto denied_row_count = [&]() {
+        auto r = audit.query(AuditQuery{.action = "auth.permission_required", .limit = 200});
+        REQUIRE(r.has_value());
+        return r->size();
+    };
+
+    SECTION("a plain API token, on the legacy routes, v1 and MCP") {
+        const auto bearer = rig.bearer_request(*plain);
+        // Premise: the credential resolves to nora and is refused Approval:Read, definitively.
+        REQUIRE(s.d.ar.probe_permission_for_read_tier(bearer, "Approval", "Read") ==
+                AuthRoutes::TierProbe::kDenied);
+        const auto creds = ApprovalTierSurfaces::creds(bearer);
+
+        auto legacy = s.sink.Get("/api/approvals", creds);
+        REQUIRE(legacy);
+        REQUIRE(legacy->status == 200);
+        const auto lb = nlohmann::json::parse(legacy->body);
+        CHECK(ApprovalTierSurfaces::ids_of(lb["approvals"]) == own);
+        CHECK(lb["admission"] == "owner");
+        auto legacy_count = s.sink.Get("/api/approvals/pending/count", creds);
+        REQUIRE(legacy_count);
+        REQUIRE(legacy_count->status == 200);
+        CHECK(nlohmann::json::parse(legacy_count->body)["count"] == 2);
+
+        auto v1 = s.v1_sink.Get("/api/v1/approvals", creds);
+        REQUIRE(v1);
+        REQUIRE(v1->status == 200);
+        const auto vb = nlohmann::json::parse(v1->body);
+        CHECK(ApprovalTierSurfaces::ids_of(vb["data"]) == own);
+        CHECK(vb["admission"] == "owner");
+        auto v1_count = s.v1_sink.Get("/api/v1/approvals/pending/count", creds);
+        REQUIRE(v1_count);
+        REQUIRE(v1_count->status == 200);
+        CHECK(nlohmann::json::parse(v1_count->body)["data"]["count"] == 2);
+        auto detail = s.v1_sink.Get("/api/v1/approvals/" + mine, creds);
+        REQUIRE(detail);
+        REQUIRE(detail->status == 200);
+        const auto db = nlohmann::json::parse(detail->body);
+        CHECK(db["data"]["id"] == mine);
+        CHECK(db["data"].contains("request")); // full, by the submitter rule
+        CHECK(db["admission"] == "owner");
+
+        auto mcp = s.mcp_call(bearer, "list_pending_approvals", R"({"status":"pending"})");
+        REQUIRE(mcp.status == 200);
+        const auto mb = nlohmann::json::parse(mcp.body);
+        REQUIRE(mb.contains("result"));
+        CHECK(ApprovalTierSurfaces::ids_of(mb["result"]["structuredContent"]["approvals"]) == own);
+
+        // Another person's ticket stays refused with the standard gate denial.
+        auto theirs = s.v1_sink.Get("/api/v1/approvals/" + s.other_id, creds);
+        REQUIRE(theirs);
+        CHECK(theirs->status == 403);
+        CHECK(theirs->body.find("host-1") == std::string::npos);
+        CHECK(denied_row_count() == 1); // only that one refusal; the owner reads left no row
+    }
+    SECTION("a readonly-tier MCP token reads the same own-only view") {
+        const auto bearer = rig.bearer_request(*mcp_ro);
+        REQUIRE(s.d.ar.probe_permission_for_read_tier(bearer, "Approval", "Read") ==
+                AuthRoutes::TierProbe::kDenied);
+        auto list = s.mcp_call(bearer, "list_pending_approvals", R"({"status":"pending"})");
+        REQUIRE(list.status == 200);
+        const auto lb = nlohmann::json::parse(list.body);
+        REQUIRE(lb.contains("result"));
+        CHECK(ApprovalTierSurfaces::ids_of(lb["result"]["structuredContent"]["approvals"]) == own);
+        CHECK(lb["result"]["structuredContent"]["admission"] == "owner");
+        auto count = s.mcp_call(bearer, "get_pending_approval_count");
+        REQUIRE(count.status == 200);
+        const auto cb = nlohmann::json::parse(count.body);
+        REQUIRE(cb.contains("result"));
+        CHECK(cb["result"]["structuredContent"]["count"] == 2);
+        CHECK(cb["result"]["structuredContent"]["admission"] == "owner");
+        CHECK(denied_row_count() == 0);
+    }
+}
+
 TEST_CASE("owner admission: a grant removed after submitting drops the caller to owner mode; a "
           "caller who holds Approval:Read is served exactly as before",
           "[pg][auth_routes][authz_topology_floor][approval][owner_admission]") {
