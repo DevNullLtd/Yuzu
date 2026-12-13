@@ -518,6 +518,39 @@ TEST_CASE("outbound_transport: early finals, status fallback and the bodyless 2x
     }
 }
 
+TEST_CASE("outbound_transport: a 2xx over a partly handed body is never Definite, even with "
+          "nothing unacked (S2, NS1)",
+          "[outbound_transport]") {
+    // body_handed compares upload_progress's `current` (bytes httplib handed to the kernel, a
+    // count of body bytes only) with the body size: no kernel sequence-space count (a FIN is one
+    // byte of it) is involved, and a body one byte short is not written. Here the server answers
+    // 200 on the head, never reads the 8 MiB body, then resets. The client's write fails part
+    // way. Whatever the socket reads afterwards (a reset socket has nothing unacked, so the J.3
+    // sample alone would pass it), the outcome must not be Definite, and a status that was read
+    // is FinalMidBody (the body was not handed), not FinalAckUnsampled (the body was).
+    fv::Script sc = fv::Script::early_final(200);
+    sc.after = fv::After::Reset;
+    fv::ListenerOptions o = scripted({sc});
+    o.rcvbuf = 16384;
+    fv::Listener l{o};
+    REQUIRE(l.ok());
+    ob::HttplibOutboundTransport t(test_config());
+    const auto d = deadline_in(3000ms);
+    const std::string body = body_of_size(8u << 20);
+    const auto tr = timed_send(t, post(l.url(), body), d);
+    CHECK(tr.r.core.outcome != O::Definite);
+    CHECK(tr.r.core.outcome != O::NotSent);
+    if (tr.r.core.status == 200)
+        CHECK(tr.r.core.reason == R::FinalMidBody);
+    CHECK(within_hard_end(tr, d));
+    const auto cs = settled(l, 1);
+    INFO(describe(cs));
+    REQUIRE(cs.size() == 1);
+    CHECK(cs[0].body_bytes_at_action == 0);
+    REQUIRE(cs[0].kernel_bytes_received.has_value());
+    CHECK(*cs[0].kernel_bytes_received < body.size()); // the kernel never took the whole body
+}
+
 TEST_CASE("outbound_transport: a 2xx after the kernel ACKed an unread body is Definite (R12)",
           "[outbound_transport]") {
     // Known limit, verdict requirement 12: Definite means "reached the server host". The server
