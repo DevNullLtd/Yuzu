@@ -468,11 +468,17 @@ TEST_CASE("estate: the Linux and macOS cpu rows are written through format_cpu_r
     // LEXICAL, not behavioural: /proc/cpuinfo is not injectable, so the Linux call site is pinned
     // by reading hardware_plugin.cpp and the macOS one by reading hardware_macos_estate.hpp
     // (comments dropped). Reverting either leg to an inline std::format drops the escape again with
-    // every other test green on a host that does not compile the Linux block.
+    // every other test green on a host that does not compile that block. The Linux leg's rows come
+    // from the pure build_cpu_rows, whose escape is format_cpu_row's (tested above).
     const auto src = std::filesystem::path(YUZU_PLUGIN_SRC_DIR) / "hardware" / "src";
-    for (const char* file : {"hardware_plugin.cpp", "hardware_macos_estate.hpp"}) {
-        CAPTURE(file);
-        std::ifstream in(src / file);
+    struct Pin {
+        const char* file;
+        const char* call;
+    };
+    for (const Pin pin : {Pin{"hardware_plugin.cpp", "build_cpu_rows("},
+                          Pin{"hardware_macos_estate.hpp", "format_cpu_row_sampled("}}) {
+        CAPTURE(pin.file);
+        std::ifstream in(src / pin.file);
         REQUIRE(in.good());
         std::string code, line;
         while (std::getline(in, line)) {
@@ -487,7 +493,7 @@ TEST_CASE("estate: the Linux and macOS cpu rows are written through format_cpu_r
                 ++n;
             return n;
         };
-        CHECK(count("format_cpu_row_sampled(") == 1); // one leg per file
+        CHECK(count(pin.call) == 1);                  // one leg per file
         CHECK(count("{:.0f}|-|-") == 0);              // no inline cpu row format is left
         CHECK(count("std::format(\"cpu|") == 0);      // nor any other inline `cpu|` format call
     }
@@ -500,6 +506,16 @@ TEST_CASE("estate: dimm row formatter escapes the slot and keeps the column orde
     const std::string r = est::format_dimm_row("DIMM|A", 8192, "DDR4", 3200, "-", "-", "-");
     CHECK(r == "dimm|DIMM\\|A|8192|DDR4|3200|-|-|-");
     CHECK(est::format_dimm_row("A\nB", 1, "DDR4", 1, "-", "-", "-").find('\n') == std::string::npos);
+}
+
+TEST_CASE("estate: dimm_type_name maps the SMBIOS memory type codes", "[hardware_estate]") {
+    CHECK(est::dimm_type_name(20) == "DDR2");
+    CHECK(est::dimm_type_name(24) == "DDR3");
+    CHECK(est::dimm_type_name(26) == "DDR4");
+    CHECK(est::dimm_type_name(34) == "DDR5");
+    CHECK(est::dimm_type_name(0) == "unknown");
+    CHECK(est::dimm_type_name(25) == "unknown");
+    CHECK(est::dimm_type_name(0xFFFF) == "unknown");
 }
 
 // -- swap: the constraint precedence the Windows TU delegates here --------------------------------------
