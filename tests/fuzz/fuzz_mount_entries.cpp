@@ -1,17 +1,24 @@
-// libFuzzer harness for agents/shared/network_fstype.hpp's reading of a mount table: mount_entries (the parser of the
+// libFuzzer harness for the reading of a mount table: agents/shared/network_fstype.hpp's mount_entries (the parser of the
 // host's /proc/<pid>/mountinfo that every mount-table read hands its batches to), the lenient network_mount_points
-// reading and the strict rule (StrictNetworkMounts). The text is a host file, so each must be total on any bytes,
-// and the properties the stream reader (mount_table_read.hpp) relies on must hold: reading a table in two batches cut
-// at a line end answers what reading it whole answers, entry for entry, and counts the same malformed lines.
+// reading and the strict rule (StrictNetworkMounts), and agents/shared/mount_table_read.hpp's strict stream reader. The
+// text is a host file, so each must be total on any bytes, and the properties the stream reader relies on must hold:
+// reading a table in two batches cut at a line end answers what reading it whole answers, entry for entry, and counts the
+// same malformed lines; and the strict stream reader, served the table in two reads cut at any byte, answers what it
+// answers served whole, which is the strict rule over the parsed entries (nothing for a table with a row that does not
+// parse).
 //
 // Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh - keep the two in sync when adding sources.
 
+#include "../../agents/shared/mount_table_read.hpp"
 #include "../../agents/shared/network_fstype.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -22,6 +29,18 @@ namespace {
 void require(bool ok) {
     if (!ok)
         std::abort();
+}
+
+/// The table served to the stream reader in two reads, the first ending at byte `cut`. A `cut` of 0 or of the table's size
+/// serves it in one: an empty read ends a table, so no empty first piece is ever served.
+sh::fs_walk::ReadChunk served_cut_at(std::string_view text, std::size_t cut) {
+    return [text, cut, pos = std::size_t{0}](char* buf, std::size_t len) mutable -> ssize_t {
+        const std::size_t limit = pos < cut ? cut : text.size();
+        const std::size_t n = std::min(len, limit - pos);
+        std::memcpy(buf, text.data() + pos, n);
+        pos += n;
+        return static_cast<ssize_t>(n);
+    };
 }
 
 } // namespace
@@ -70,14 +89,18 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                     e.super_options == w.super_options && e.dev_major == w.dev_major && e.dev_minor == w.dev_minor);
         }
 
-    // the strict rule decides an overlay after the whole table, whichever batch each line came in
-    sh::StrictNetworkMounts batches;
-    for (const auto* part : {&a, &b})
-        for (const auto& e : part->entries)
-            batches.add(e);
-    sh::StrictNetworkMounts one;
+    // the strict stream reader: a table cut at any byte (the cut is taken from the input, so mutations move it, and it may
+    // fall inside a line, which the reader carries to the next read) is the table served whole, and below the reader's line
+    // bound both are the strict rule over the parsed entries, decided after the whole table, or nothing for a table with a
+    // row the parser cannot take
+    sh::StrictNetworkMounts rule;
     for (const auto& e : whole.entries)
-        one.add(e);
-    require(batches.finish() == one.finish());
+        rule.add(e);
+    const auto strict = rule.finish();
+    const std::size_t byte_cut = size == 0 ? 0 : ((std::size_t{data[0]} << 8) | data[size - 1]) % (size + 1);
+    const auto uncut = sh::fs_walk::read_strict_network_mounts_stream(served_cut_at(text, 0));
+    require(sh::fs_walk::read_strict_network_mounts_stream(served_cut_at(text, byte_cut)) == uncut);
+    if (size <= sh::fs_walk::posix_detail::kMaxMountLine)
+        require(uncut == (whole.malformed != 0 ? std::nullopt : std::optional<std::vector<std::string>>(strict)));
     return 0;
 }
