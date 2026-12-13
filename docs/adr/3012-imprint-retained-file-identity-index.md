@@ -108,7 +108,8 @@ to read it.
 - **Identity.** A file's identity is the digest of its content, keyed by file, not by path: one identity
   per file on a volume (including its incarnation, so a reused file id is not mistaken for the old file),
   with every path that names it. Where a filesystem keeps more than one content stream, each is its own
-  identity. Imprint's own tag is never part of content identity.
+  identity, and only the default data stream carries a tag; other streams are indexed without one.
+  Imprint's own tag is never part of content identity.
 - **Digest.** SHA-256 is the only digest Imprint computes, stores, tags or accepts in a query. No weaker
   digest is computed alongside it.
 - **The contract** is SHA-256 equality. Imprint does not infer product, version, vulnerability or
@@ -156,8 +157,9 @@ partial answer gives its reasons, with counts where known: hashes pending, files
 directories excluded, volumes unsupported, reconciling, capped or detached, work timed out or failed. "Not present" is only ever said within stated complete coverage. A partial answer
 also states its **remainder** (D13).
 
-Size, where the requester supplies it, is untrusted narrowing information, never a prerequisite: files of
-that size not yet hashed are hashed within a budget, and an answer that has not finished them is partial.
+Size, where the requester supplies it, is untrusted and only orders the work, never a filter: files of
+that size not yet hashed are hashed first within a budget, an answer that has not finished them is
+partial, and a digest match is never discarded for its size.
 A query may carry many digests (an advisory or SBOM carries thousands); the digests per query and the
 paths returned per device are bounded, and truncation is reported as partial. Results are retained for a
 bounded time, and a submitted digest list is treated as sensitive.
@@ -217,6 +219,10 @@ only when a second consumer needs the same reader.
   tagging, and that record still holds. A tag without one, as after the index is lost, is a lead that
   surfaces a likely match early and is confirmed by rehashing; complete coverage after a rebuild comes
   from rehashing.
+- **No history survives a copy of the device.** A restore from backup, a cloned image, a snapshot revert
+  or a volume reattached elsewhere never inherits a continuity record: the affected volume is rebuilt by
+  rehashing. The tag's key is generated on the device and is never part of an image; a device that finds
+  its key missing or not its own treats every tag as a lead.
 - Where the platform has an attribute namespace that only privileged processes can read or write, the
   tag lives there, so a standard user can neither strip it nor copy it.
 - A failure to write a tag never stops a file being indexed; it is reported.
@@ -270,8 +276,9 @@ decided with the walk.
 
 - The index names every file on the device, including files in people's own folders, and holds the digest
   of each. A digest search can therefore establish that a particular person holds a particular document.
-- The index never leaves the device. Only the matches of an authorised, audited search do, into the
-  restricted read tier (D11).
+- The index never leaves the device. What leaves is the answer to an authorised, audited search, into the
+  restricted read tier (D11): its matches, and the scopes it names as not covered (D13), which can
+  reveal paths.
 - Excluded directories (D8) are the operator's lever to keep Imprint out of places it should not be.
 - Where a works council or similar process must agree to this kind of processing, an operator switches
   Imprint off until it has.
@@ -283,9 +290,9 @@ on files the agent does not own, and to receive filesystem-wide change notificat
 
 - **Linux.** The packaged agent can already read every file. It cannot write that attribute or receive
   filesystem-wide notification, and ADR-3009 forbids adding a capability to the unit without a recorded
-  security review. That review is its own decision record, and prefers a narrow OS-activated helper
-  (ADR-3007) to a wider agent. Until it is accepted, Linux runs without tags and keeps current by
-  reconciliation.
+  security review. This build therefore runs on Linux without tags and keeps current by reconciliation.
+  Adding either is a separate decision record and security review, which prefers a narrow OS-activated
+  helper (ADR-3007) to a wider agent.
 - **Windows and macOS.** The agent's service account already holds what Imprint needs. A folder the
   operating system's privacy controls refuse to the agent is reported as unreadable (D7), never as empty.
 - Imprint uses only native operating-system interfaces (ADR-3002, rung 1): it starts no process.
@@ -390,14 +397,17 @@ Breaking any of these makes Imprint's answers untrustworthy.
   read, plus what reconciliation must rehash.
 - The agent writes metadata to files it does not own. File-integrity monitoring will report it, and the
   agent's own protection must be strong enough to hold that capability.
-- Linux keeps no persistent change journal, so a restart is followed by a reconcile; the best macOS route
-  needs an entitlement the operating system restricts, with a fallback.
+- Linux keeps no persistent change journal, so a restart is followed by a reconcile. On macOS the
+  operating system may restrict change notification, and reconciliation is then the fallback.
 - Reading every file once invites the device's anti-malware scanner to scan what Imprint opens, and a
   tag write can make backup and sync tools treat a file as changed once. Both are measured before Imprint
   is relied on (Confirmation).
-- On Linux, tags and live notification wait on the security review D16 names.
+- On Linux, this build has neither tags nor live notification (D16).
 - The walk keeps every search Imprint cannot answer. Using Imprint's remainder to target a walk is work
   for the disk walk, outside this ADR.
+- Mechanism-level questions raised in review (the per-platform evidence for "unchanged", space accounting
+  inside the byte budget, overlay and mount views, numeric thresholds, fleet latency targets) belong to
+  the engineering plan.
 
 ## Confirmation
 
