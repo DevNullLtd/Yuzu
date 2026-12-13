@@ -172,7 +172,6 @@ TagMacCheck TagKey::verify(std::span<const std::byte> message,
 struct TagKeyOpener {
     /// The ready answer for a key read from the file, or why it is unavailable.
     static TagKeyOpen build(Loaded& loaded, bool created) {
-        const tk::WipeOnExit wipe_key{loaded.payload.key};
         if (loaded.absent)
             return unavailable(TagKeyReason::io_error);
         if (loaded.reason != TagKeyReason::none)
@@ -207,8 +206,7 @@ struct TagKeyOpener {
         // The step follows the old file when it decodes; any other state restarts at generation 0.
         std::optional<std::uint8_t> old_generation;
         {
-            Loaded old = load(ops, file);
-            const tk::WipeOnExit wipe_old{old.payload.key};
+            const Loaded old = load(ops, file);
             if (!old.absent && old.reason == TagKeyReason::none)
                 old_generation = old.payload.generation;
         }

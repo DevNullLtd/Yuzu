@@ -12,7 +12,8 @@
  *   mac_equal  sealed_token::mac_equal over the raw bytes: every byte compared, no early exit.
  *
  * A decode answers a typed FormatError and never reads past the bytes it was given. A buffer holding the
- * key is wiped by WipeOnExit, which the caller builds on the line after the buffer is acquired.
+ * key is wiped by WipeOnExit, which the caller builds on the line after the buffer is acquired; a Payload
+ * wipes its own key when it is destroyed.
  */
 #pragma once
 
@@ -47,17 +48,25 @@ static_assert(kPayloadBytes <= kMaxFileBytes);
 
 enum class FormatError { short_file, oversize, bad_magic, bad_version, bad_generation };
 
-struct Payload {
-    std::uint8_t generation = 0;
-    Key key{};
-};
-
 /// Zeroes `n` bytes at `p` with stores the optimiser cannot drop (the idiom of yuzu::secure_zero).
 inline void wipe(void* p, std::size_t n) noexcept {
     volatile unsigned char* v = static_cast<volatile unsigned char*>(p);
     for (std::size_t i = 0; i < n; ++i)
         v[i] = 0;
 }
+
+/// A decoded payload. The key it holds is wiped when the Payload is destroyed, so every copy (the decoder's
+/// result, the one returned from it, the one a caller assigns) is wiped at the end of its own life. The copy
+/// operations are defaulted on purpose: a copy is a new Payload with its own wipe.
+struct Payload {
+    std::uint8_t generation = 0;
+    Key key{};
+
+    Payload() = default;
+    Payload(const Payload&) = default;
+    Payload& operator=(const Payload&) = default;
+    ~Payload() { wipe(key.data(), key.size()); }
+};
 
 /// Wipes `buffer` (a std::string or a std::array of bytes) when the scope ends, by return or by an
 /// exception. Build it on the line after the buffer is acquired.

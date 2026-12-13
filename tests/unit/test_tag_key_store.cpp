@@ -11,6 +11,8 @@
  *  - mac: not truncating to 16 bytes, or keying the mac with anything but the key, fails the vector; a
  *    compare that ignores any one byte fails the per-byte case.
  *  - wipe: a guard that does not zero its buffer at scope exit fails the wipe case.
+ *  - payload copies: a Payload that does not wipe its key when destroyed fails the Payload wipe case, which
+ *    looks for the key bytes in the storage of a copy that was destroyed.
  *  - types: a copyable TagKey, a throwing move or a third verify answer fails the static_asserts.
  *  - real platform (Windows, macOS): a key file that is not created through the operating system's
  *    exclusive create and no-replace publish, a second writer that does not read the winner's key back,
@@ -558,6 +560,23 @@ TEST_CASE("tag key store: a destroyed or moved-from TagKey holds no key bytes", 
     // Destroyed: the storage that held the key holds none.
     moved.reset();
     CHECK(key_copies_in(moved, key) == 0);
+}
+
+TEST_CASE("tag key format: a decoded Payload holds no key bytes once destroyed, however it was copied",
+          "[tag_key][format]") {
+    const tk::Key key = key_of(0x55);
+    const std::string bytes = tk::encode_payload(2, key);
+    std::optional<tk::Payload> held;
+    held.emplace(*tk::decode_payload(bytes)); // a copy out of the decoder's own result
+    REQUIRE(key_copies_in(held, key) == 1);
+    std::optional<tk::Payload> copied(held); // a second copy
+    REQUIRE(key_copies_in(copied, key) == 1);
+
+    // The storage that held each copy holds none after the copy is destroyed.
+    copied.reset();
+    CHECK(key_copies_in(copied, key) == 0);
+    held.reset();
+    CHECK(key_copies_in(held, key) == 0);
 }
 
 TEST_CASE("tag key store: a missing key is created once, reported, and the same key loads on the next open",
