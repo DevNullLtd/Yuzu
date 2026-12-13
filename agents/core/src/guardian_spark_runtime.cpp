@@ -4497,6 +4497,8 @@ bool GuardianSparkRuntime::dispatch_event(const std::string& key,
 
 void GuardianSparkRuntime::set_fix_dispatcher(FixDispatch dispatcher) {
     std::lock_guard<std::mutex> lk{registry_mu_};
+    if (dispatcher)
+        dispatching_.store(true); // never cleared: a dispatched read may still be running
     fix_dispatch_ = std::move(dispatcher);
 }
 
@@ -4539,19 +4541,21 @@ void GuardianSparkRuntime::evaluate_key_on(const std::string& key, EvalReason re
         }
     } mark;
     std::unique_lock<std::mutex> eval_lk{pk->eval_mu, std::defer_lock};
+    bool stalled = false; // no lock and no read: this pass commits Unknown
     if (dispatched) {
-        pk->has_dispatched.store(true);
         eval_lk.lock();
         pk->dispatched_since_ns.store(steady_ns());
         mark.since = &pk->dispatched_since_ns;
-    } else if (!pk->has_dispatched.load()) {
+    } else if (!dispatching_.load()) {
         eval_lk.lock();
     } else {
         constexpr std::int64_t kStallNs = 5'000'000'000;
         while (!eval_lk.try_lock()) {
             const std::int64_t since = pk->dispatched_since_ns.load();
-            if (since != 0 && steady_ns() - since > kStallNs)
-                return; // that key's thread is stuck; the next sweep tries again
+            if (since != 0 && steady_ns() - since > kStallNs) {
+                stalled = true; // that key's thread is stuck: report it rather than wait
+                break;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds{1});
         }
     }
@@ -4618,7 +4622,13 @@ void GuardianSparkRuntime::evaluate_key_on(const std::string& key, EvalReason re
     ReadResult<FileSnapshot> file_read;
     RegistryRead reg_read;
     ReadResult<ServiceRunState> svc_read;
-    if (is_file)
+    if (stalled) { // only Registry and Service keys are ever dispatched
+        const std::string why = "read stalled on the fix thread";
+        for (const std::string& name : rplan.value_names)
+            reg_read.values.emplace(name, read_unknown<RegistrySnapshot>(why));
+        if (is_svc)
+            svc_read = read_unknown<ServiceRunState>(why);
+    } else if (is_file)
         file_read = reader_->read_file(std::get<FileSparkParams>(spec.params), fplan);
     else if (is_reg)
         reg_read = reader_->read_registry(std::get<RegistrySparkParams>(spec.params), rplan);
@@ -4950,7 +4960,8 @@ void GuardianSparkRuntime::evaluate_key_on(const std::string& key, EvalReason re
     // thread (see guardian_spark_timing.hpp). The waker also means a T_wire line can
     // reach the log before its own T_detect line - correlate by event_id and the
     // embedded *_wall_ns fields, never file order.
-    eval_lk.unlock();
+    if (eval_lk.owns_lock())
+        eval_lk.unlock();
     if (!staged.empty()) {
         try {
             for (const EvalTimingRecord& r : staged)

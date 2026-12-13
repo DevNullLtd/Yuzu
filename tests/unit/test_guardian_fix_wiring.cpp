@@ -203,18 +203,24 @@ TEST_CASE("fix wiring: an event for an enforce rule is evaluated and fixed on th
     j.rt->set_fix_dispatcher({});
 }
 
-TEST_CASE("fix wiring: a stuck dispatched read does not block another evaluation of the key",
+TEST_CASE("fix wiring: a stuck dispatched read is reported and does not block other callers",
           "[guardian][fix]") {
     Joined j;
     j.rt->set_fix_dispatcher(j.co.dispatcher());
     j.rt->evaluate_key(j.key, EvalReason::Initial);
     j.settle();
+    REQUIRE(yuzu::test::spin_until([&] { return !drain_all(*j.rt).empty(); }));
+    j.settle();
+    drain_all(*j.rt);
     j.world->hold_read.store(true);
     GuardianSparkRuntime::make_handler(j.rt)(fired(j.key));
     REQUIRE(yuzu::test::spin_until([&] { return j.world->read_held.load(); }));
     const auto t0 = std::chrono::steady_clock::now();
     j.rt->evaluate_key(j.key, EvalReason::Convergence); // gives up once the read has stalled
     const auto waited = std::chrono::steady_clock::now() - t0;
+    const auto sent = drain_all(*j.rt);
+    REQUIRE(sent.size() == 1);
+    CHECK_FALSE(sent[0].healthy); // the stall is reported, as a timed-out read is
     j.world->hold_read.store(false);
     CHECK(waited >= 4s);
     CHECK(waited < 20s);

@@ -1443,10 +1443,9 @@ private:
         SparkSpec spec;
         std::uint64_t subscription{0};
         std::mutex eval_mu;
-        /// Set once a dispatched evaluation has run for this key, and when the current one
-        /// started (steady ns, 0 = none). Its reads are unbounded, so other callers give
-        /// up on a stalled one instead of waiting on eval_mu.
-        std::atomic<bool> has_dispatched{false};
+        /// When the running dispatched evaluation started (steady ns, 0 = none). Its reads
+        /// are unbounded, so other callers do not wait on a stalled one: they commit an
+        /// Unknown verdict without eval_mu.
         std::atomic<std::int64_t> dispatched_since_ns{0};
         /// rule_ids awaiting a first Known eval (registry_mu_-guarded). A demoted
         /// entry stays a MEMBER (see PendingState::demoted) - reads are per-KEY, so a
@@ -3027,6 +3026,7 @@ private:
     std::function<void()> outbox_enqueue_waker_;
     FixObserver fix_observer_; ///< registry_mu_-guarded, like the wakers above
     FixDispatch fix_dispatch_; ///< registry_mu_-guarded
+    std::atomic<bool> dispatching_{false}; ///< a dispatcher has been set
     bool dispatch_event(const std::string& key, const std::optional<EvalTrigger>& trigger);
     std::atomic<bool> fail_next_fix_signal_for_test_{false};
     std::function<std::string()> agent_id_fn_;    ///< registry_mu_-guarded; wired by GuardianEngine::wire_spark_engine (#2237)
