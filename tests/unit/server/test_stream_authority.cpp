@@ -316,6 +316,12 @@ TEST_CASE("stream_authority: a stale legacy-open view is Degraded, never a lost 
     const auto fresh = recheck(r, dan, "dan");
     REQUIRE(fresh.scope.has_value());
     CHECK_FALSE(fresh.scope->has_value());
+    // bob holds a management-group grant: unfiltered too while enforcement is off, and narrowed
+    // (not refused) by a gate that skips the legacy-open arm.
+    const auto bob = ExecutionOwnerRig::bearer(r.creds.bob);
+    const auto bob_fresh = recheck(r, bob, "bob");
+    REQUIRE(bob_fresh.scope.has_value());
+    CHECK_FALSE(bob_fresh.scope->has_value());
 
     // The generation row turns unreadable, so no refresh lands, and the view ages past its bound.
     r.exec_sql("ALTER TABLE rbac_store.rbac_meta RENAME TO rbac_meta_gone");
@@ -324,8 +330,13 @@ TEST_CASE("stream_authority: a stale legacy-open view is Degraded, never a lost 
 
     const auto stale = recheck(r, dan, "dan");
     CHECK(stale.credential == auth::CredentialCheck::kValid);
-    REQUIRE_FALSE(stale.scope.has_value());
-    CHECK(stale.scope.error() == authz::GateFailure::Degraded);
+    CHECK_FALSE(stale.scope.has_value());
+    if (!stale.scope.has_value())
+        CHECK(stale.scope.error() == authz::GateFailure::Degraded);
+    const auto bob_stale = recheck(r, bob, "bob");
+    CHECK_FALSE(bob_stale.scope.has_value());
+    if (!bob_stale.scope.has_value())
+        CHECK(bob_stale.scope.error() == authz::GateFailure::Degraded);
 }
 
 TEST_CASE("stream_authority: rechecking a service-scoped token does not count another capped "

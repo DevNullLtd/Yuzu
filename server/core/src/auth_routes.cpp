@@ -1045,15 +1045,13 @@ StreamAuthority AuthRoutes::stream_authority(const httplib::Request& req,
         }
         // With enforcement off, a view this replica cannot refresh within its bound reads as
         // degraded, and the gate then skips the legacy-open arm: a grant-less caller is
-        // refused, or narrowed, although nothing changed. Sampled on both sides of the gate
-        // (another thread can refresh in between); only an unfiltered admit is taken as it is,
-        // everything else becomes Degraded and the stream rides its grace. Read-only use of
-        // the label: it can only turn an answer into "unknown", never widen one.
-        const auto view_degraded = [this] {
-            return rbac_store_ && rbac_store_->is_open() &&
-                   rbac_enforcement_label(rbac_store_) == RbacEnforcementLabel::kDegraded;
-        };
-        const bool degraded_before = view_degraded();
+        // refused, or narrowed, although nothing changed. In that state only an unfiltered
+        // admit is taken as it is; anything else becomes Degraded and the stream rides its
+        // grace. One label sample, before the gate (rbac_store.hpp: one snapshot per
+        // decision); a view that crosses the bound between the two is not caught.
+        const bool view_degraded =
+            rbac_store_ && rbac_store_->is_open() &&
+            rbac_enforcement_label(rbac_store_) == RbacEnforcementLabel::kDegraded;
         httplib::Response scratch; // the gate's 401/403/503 body goes nowhere
         auto gate = fleet_read_for_stream_recheck(req, scratch, *session, securable_type, operation);
         if (gate)
@@ -1061,7 +1059,7 @@ StreamAuthority AuthRoutes::stream_authority(const httplib::Request& req,
         else
             out.scope = std::unexpected(gate.error());
         const bool unfiltered = out.scope.has_value() && !out.scope->has_value();
-        if (!unfiltered && (degraded_before || view_degraded()))
+        if (view_degraded && !unfiltered)
             out.scope = std::unexpected(authz::GateFailure::Degraded);
     } catch (const std::exception& e) {
         spdlog::warn("stream_authority: recheck threw ({})", e.what());
