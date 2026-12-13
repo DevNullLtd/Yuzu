@@ -68,6 +68,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <string_view>
 #include <thread>
 #include <type_traits>
@@ -220,15 +221,13 @@ struct UnackedReading {
 
 namespace close_guard_detail {
 
-[[nodiscard]] inline int tcp_state(int fd, int& err) noexcept {
+/// `tcpi_state` of the socket, or the errno of the failed `getsockopt` (EBADF, ENOTSOCK, ...).
+[[nodiscard]] inline std::expected<int, int> tcp_state(int fd) noexcept {
     tcp_info ti{};
     socklen_t len = sizeof ti;
-    if (::getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &len) != 0) {
-        err = errno;
-        return -1;
-    }
-    err = 0;
-    return ti.tcpi_state;
+    if (::getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &len) != 0)
+        return std::unexpected(errno);
+    return static_cast<int>(ti.tcpi_state);
 }
 
 inline void set_linger_abort(int fd) noexcept {
@@ -285,9 +284,9 @@ read_unacked_payload(int fd, int max_tries = kUnackedSettleTries) noexcept {
     UnackedReading u;
     for (int t = 1; t <= max_tries; ++t) {
         u.tries = t;
-        int e1 = 0;
-        const int s1 = close_guard_detail::tcp_state(fd, e1);
-        if (s1 < 0) {
+        const auto r1 = close_guard_detail::tcp_state(fd);
+        if (!r1) {
+            const int e1 = r1.error();
             if (e1 == ENOTSOCK || e1 == EOPNOTSUPP || e1 == ENOPROTOOPT) {
                 u.no_socket = true;
                 u.value = 0;
@@ -295,13 +294,13 @@ read_unacked_payload(int fd, int max_tries = kUnackedSettleTries) noexcept {
             }
             return u; // EBADF or anything else: unsettled
         }
+        const int s1 = *r1;
         int q = 0;
         if (::ioctl(fd, SIOCOUTQ, &q) != 0)
             return u;
-        int e2 = 0;
-        const int s2 = close_guard_detail::tcp_state(fd, e2);
-        if (s2 != s1)
-            continue; // the state moved between the reads: retry
+        const auto r2 = close_guard_detail::tcp_state(fd);
+        if (!r2 || *r2 != s1)
+            continue; // the state moved (or the read failed) between the reads: retry
         u.state = s1;
         u.outq = q;
         if (never_connected(s1)) {
@@ -573,12 +572,12 @@ private:
                 end = DrainEnd::Cap;
                 break;
             }
-            int e = 0;
-            const int st = close_guard_detail::tcp_state(fd_, e);
-            if (st < 0) {
+            const auto sr = close_guard_detail::tcp_state(fd_);
+            if (!sr) {
                 end = DrainEnd::Error;
                 break;
             }
+            const int st = *sr;
             // Our FIN is already out (the library shut the socket down), so the peer's FIN shows
             // as CLOSING / TIME_WAIT (the full socket reads CLOSE), or CLOSE_WAIT / LAST_ACK if it
             // came first. A recv() of 0 is no EOF signal here: after SHUT_RD it returns 0 at once.

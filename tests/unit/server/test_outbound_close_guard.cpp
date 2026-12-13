@@ -105,8 +105,14 @@ sockaddr_in loopback(int port) {
     return a;
 }
 
+/// A bound, listening socket and its ephemeral port.
+struct Listener {
+    int fd = -1;
+    int port = 0;
+};
+
 /// A listener on 127.0.0.1, ephemeral port. `rcvbuf` > 0 shrinks the accepted socket's buffer.
-int make_listener(int rcvbuf, int& port) {
+Listener make_listener(int rcvbuf) {
     const int l = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     REQUIRE(l >= 0);
     if (rcvbuf > 0)
@@ -114,8 +120,7 @@ int make_listener(int rcvbuf, int& port) {
     const sockaddr_in a = loopback(0);
     REQUIRE(::bind(l, reinterpret_cast<const sockaddr*>(&a), sizeof a) == 0);
     REQUIRE(::listen(l, 4) == 0);
-    port = bound_port(l);
-    return l;
+    return Listener{l, bound_port(l)};
 }
 
 int connect_to(int port) {
@@ -135,9 +140,9 @@ struct Conn {
     int s = -1;
     explicit Conn(int rcvbuf = 0) {
         ignore_sigpipe();
-        int port = 0;
-        l = make_listener(rcvbuf, port);
-        c = connect_to(port);
+        const Listener lst = make_listener(rcvbuf);
+        l = lst.fd;
+        c = connect_to(lst.port);
         s = ::accept(l, nullptr, nullptr);
         REQUIRE(s >= 0);
     }
@@ -401,7 +406,9 @@ rlimit lower_nofile_to_none_free() {
 int run_child(ChildFn fn) {
     ignore_sigpipe();
     ChildArgs a;
-    a.listener = make_listener(0, a.port);
+    const Listener lst = make_listener(0);
+    a.listener = lst.fd;
+    a.port = lst.port;
     a.sock = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0); // made before the limit
     const pid_t pid = a.sock >= 0 ? ::fork() : -1;
     if (pid == 0) {
@@ -1224,8 +1231,9 @@ TEST_CASE("close guard S2: a failed adopt is sticky: a later socket is refused t
           "[outbound_close_guard]") {
     // Spec A-S2: once adopt has failed, no later adopt on the guard may succeed, or a connection
     // could carry the request while adopt_failed (-> not_sent) is set.
-    int port = 0;
-    const int l = make_listener(0, port);
+    const Listener lst = make_listener(0);
+    const int l = lst.fd;
+    const int port = lst.port;
     ReleaseRecord r;
     CleanDecision d;
     int later_connect = 0;
@@ -1379,8 +1387,9 @@ struct HttpOutcome {
 /// and keeps the connection open.
 HttpOutcome http_case(const char* method, std::size_t body, bool early) {
     ignore_sigpipe();
-    int port = 0;
-    const int l = make_listener(early ? 4096 : 0, port);
+    const Listener lst = make_listener(early ? 4096 : 0);
+    const int l = lst.fd;
+    const int port = lst.port;
     std::atomic<int> srv_fd{-1};
     std::thread st([&] {
         // Bounded: a client that never connects (the guard refused it) must fail the case by
