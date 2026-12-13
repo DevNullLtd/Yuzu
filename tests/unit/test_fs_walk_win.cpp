@@ -101,6 +101,7 @@ struct Rec {
     std::u16string name;
     std::uint32_t attrs{kAttrArchive};
     std::uint64_t id{0};
+    std::uint32_t tag{0}; // the reparse tag the record keeps in EaSize
 };
 
 void set32(std::string& b, std::size_t at, std::uint32_t v) {
@@ -119,6 +120,7 @@ void set64(std::string& b, std::size_t at, std::uint64_t v) {
     set32(b, kDirInfoNextEntryOffset, last ? 0 : static_cast<std::uint32_t>(padded));
     set32(b, kDirInfoFileAttributes, r.attrs);
     set32(b, kDirInfoFileNameLength, static_cast<std::uint32_t>(name_bytes));
+    set32(b, kDirInfoEaSize, r.tag);
     set64(b, kDirInfoFileId, r.id);
     if (name_bytes != 0)
         std::memcpy(b.data() + kDirInfoFileName, r.name.data(), name_bytes);
@@ -676,6 +678,34 @@ TEST_CASE("fs_walk_win: the decoder skips a name below the floor before it build
     // "a" and "b" never reach the string predicate: the floor refused them on their UTF-16 units alone.
     CHECK(asked == std::vector<std::string>{wtf8_from_utf16(pair), wtf8_from_utf16(lone)});
     CHECK(built == asked);
+}
+
+TEST_CASE("fs_walk_win: the decoder carries the attributes and the reparse tag, and a gap for a name no UTF-8 can spell",
+          "[fs_walk][fs_win]") {
+    constexpr std::uint32_t kReparse = 0x400;
+    constexpr std::uint32_t kJunctionTag = 0xA0000003;
+    const std::u16string lone = units16({u'x', 0xD800});
+    const std::string b = batch({Rec{u"plain", kAttrArchive, 1, 0xDEAD}, // a tag with no reparse attribute is not read
+                                 Rec{u"junction", 0x10 | kReparse, 2, kJunctionTag},
+                                 Rec{u"cloud", 0x20 | kReparse | 0x400000, 3, 0x9000601A},
+                                 Rec{lone, kAttrArchive, 4}, Rec{units16({0xD83D, 0xDE00}), kAttrArchive, 5}});
+    ListResult out;
+    REQUIRE(append_dir_batch(bytes_of(b), 16, out) == BatchResult::more);
+    REQUIRE(out.entries.size() == 5);
+    const auto hint = [](std::uint32_t attrs, std::uint32_t tag) { return (std::uint64_t{attrs} << 32) | tag; };
+    CHECK(out.entries[0].leg_hint == hint(kAttrArchive, 0));
+    CHECK(out.entries[1].leg_hint == hint(0x10 | kReparse, kJunctionTag));
+    CHECK(out.entries[2].leg_hint == hint(0x20 | kReparse | 0x400000, 0x9000601A));
+    CHECK(out.entries[3].leg_hint == hint(kAttrArchive, 0));
+    CHECK(out.entries[3].gap == yuzu::shared::file_search::GapCause::name_too_long);
+    // a valid supplementary pair is a name like any other
+    CHECK_FALSE(out.entries[4].gap);
+    for (std::size_t i : {0u, 1u, 2u})
+        CHECK_FALSE(out.entries[i].gap);
+    CHECK(has_unpaired_surrogate(lone));
+    CHECK_FALSE(has_unpaired_surrogate(units16({0xD83D, 0xDE00})));
+    CHECK(has_unpaired_surrogate(units16({0xDE00, 0xD83D})));
+    CHECK_FALSE(has_unpaired_surrogate(u"plain"));
 }
 
 TEST_CASE("fs_walk_win: a name a page cannot take is not built into an entry; a name it can take is",

@@ -234,6 +234,17 @@ namespace yuzu::shared::fs_walk {
     return out;
 }
 
+/// Pure. Whether `units` holds a surrogate that is not half of a valid pair: a name Windows allows and no UTF-8 string
+/// can spell, so a consumer that matches or places names by their UTF-8 form cannot judge it.
+[[nodiscard]] constexpr bool has_unpaired_surrogate(std::u16string_view units) noexcept {
+    for (std::size_t i = 0; i < units.size();) {
+        const std::uint32_t cp = next_code_point(units, i);
+        if (cp >= 0xD800 && cp <= 0xDFFF)
+            return true;
+    }
+    return false;
+}
+
 /// Pure. The byte order of the WTF-8 spelling of `units` against `bytes`, with no string built: each code point is
 /// encoded into four bytes of stack and compared in place (as unsigned bytes, the order std::string_view uses).
 [[nodiscard]] constexpr std::strong_ordering compare_utf16_to_wtf8(std::u16string_view units,
@@ -496,6 +507,7 @@ inline constexpr ContentOpenRow kContentOpenRows[] = {
 inline constexpr std::size_t kDirInfoNextEntryOffset = 0;
 inline constexpr std::size_t kDirInfoFileAttributes = 56;
 inline constexpr std::size_t kDirInfoFileNameLength = 60;
+inline constexpr std::size_t kDirInfoEaSize = 64; // for an entry with the reparse attribute, the reparse tag
 inline constexpr std::size_t kDirInfoFileId = 96;
 inline constexpr std::size_t kDirInfoFileName = 104;
 
@@ -515,8 +527,9 @@ struct AllUnits {
 /// the attributes, its file reference number); `.` and `..` are skipped. Records are chained by NextEntryOffset
 /// and the chain ends at a record whose offset is 0, so bytes after the last record are never read; every field is
 /// checked against `batch` first (the OS is trusted for the shape, never for the bound). `sink` answers false to
-/// stop: the result is then `truncated`. `wanted` is asked with each record's WTF-8 name before the entry is
-/// built: a name it refuses is skipped (its attributes and file id are not read into an entry, `sink` is not
+/// stop: the result is then `truncated`. An entry carries leg_hint (attributes in the high half, reparse tag in the
+/// low) and, for a name with an unpaired surrogate, a name_too_long gap. `wanted` is asked with each record's
+/// WTF-8 name before the entry is built: a name it refuses is skipped (its attributes and file id are not read into an entry, `sink` is not
 /// called) but the chain is still followed and validated. `units_wanted` is asked first, with the name's UTF-16
 /// units, before any string is built: a name it refuses (one below the page floor) costs no allocation.
 template <class Sink, class Wanted, class UnitsWanted = AllUnits>
@@ -552,6 +565,11 @@ template <class Sink, class Wanted, class UnitsWanted = AllUnits>
                 e.name = std::move(name);
                 e.type = entry_type_from_attributes(attributes);
                 e.file_id = load64(at + kDirInfoFileId); // unique per volume only: dev stays 0 on this leg
+                // What classify() reads: the attributes, and the reparse tag the record keeps in EaSize.
+                e.leg_hint = (static_cast<std::uint64_t>(attributes) << 32) |
+                             ((attributes & kAttrReparsePoint) != 0 ? load32(at + kDirInfoEaSize) : 0u);
+                if (has_unpaired_surrogate(units)) // no UTF-8 spelling: reported, never matched or placed
+                    e.gap = yuzu::shared::file_search::GapCause::name_too_long;
                 if (!sink(std::move(e)))
                     return BatchResult::truncated;
             }
@@ -739,6 +757,7 @@ static_assert(kDriveRamdisk == DRIVE_RAMDISK);
 static_assert(kDirInfoNextEntryOffset == offsetof(FILE_ID_BOTH_DIR_INFO, NextEntryOffset));
 static_assert(kDirInfoFileAttributes == offsetof(FILE_ID_BOTH_DIR_INFO, FileAttributes));
 static_assert(kDirInfoFileNameLength == offsetof(FILE_ID_BOTH_DIR_INFO, FileNameLength));
+static_assert(kDirInfoEaSize == offsetof(FILE_ID_BOTH_DIR_INFO, EaSize));
 static_assert(kDirInfoFileId == offsetof(FILE_ID_BOTH_DIR_INFO, FileId));
 static_assert(kDirInfoFileName == offsetof(FILE_ID_BOTH_DIR_INFO, FileName));
 
