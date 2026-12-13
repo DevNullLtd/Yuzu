@@ -114,10 +114,17 @@ their headers.
   and cookie and service-scoped credentials were not measured when this was written.
 - MFA proof age is not an input to `require_fleet_read`, so a stream does not close when a proof ages out.
   This is the same answer a fresh request gets.
-- One case where a recheck does not take the gate's answer as a fresh request would: with RBAC
-  enforcement off and a replica's cached view of that setting older than its refresh bound, any answer
-  other than an unfiltered admit is treated as unreadable and rides the outage grace, so the stream can
-  be held for that long while a fresh request is refused.
+- One case where a recheck does not take the gate's answer as a fresh request would (the sec-8
+  exception to the RBAC enforcement-label rule). `stream_authority` samples the label before and after
+  the gate; if either sample is stale, a scoped admit or a `Forbidden` becomes `Degraded`. It adds no
+  admit at attach. Neither a narrowed admit nor a `Forbidden` the gate gave is acted on, and it
+  can continue an open stream, with its attach-time scope, for up to the outage grace: about 40 s from the last good RBAC
+  refresh (the 5 s stale bound, the 30 s grace and up to 5 s of jitter). A view that goes stale and
+  recovers inside one gate call is still missed. The owner was told of this exception on 2026-12-13 and
+  had raised no objection when this was written; no approval is recorded.
+- Open, LOW (sec-10): a group-scoped caller that attached while the view was stale is downgraded on
+  every recheck for as long as the view stays stale. Its stream closes as `auth_unavailable` after 30 to
+  35 s, renews and repeats, with one audit row per cycle.
 - Role changes reach a stream today only where they change the gate's answer; a change to the role the
   session derives from the account is picked up when the session lifecycle fixes (#7879) land, through the
   same session read.

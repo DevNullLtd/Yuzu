@@ -836,17 +836,23 @@ not checked, because a fresh request with that token is not checked against it e
 
 **One exception to "any difference closes it".** With RBAC enforcement off, a replica whose cached view
 of that setting is older than its 5 s refresh bound has the gate skip its legacy-open arm, so a caller
-with no grant would read as refused or narrowed although nothing changed. In that state a recheck takes
-only an unfiltered admit as it is; any other answer counts as unreadable and rides the outage grace
-below. A fresh request in that state can therefore be refused while an open stream is still held, for
-no longer than the grace. The view is sampled once, before the gate, so a view that crosses the bound
-between the two is not caught.
+with no grant would read as refused or narrowed although nothing changed. A recheck therefore samples
+the view before and after the gate, and if either sample is stale it treats a narrowed admit or a
+`Forbidden` as unreadable, which rides the outage grace below with the attach-time scope. An unfiltered
+admit is taken as it is, and an invariant violation still closes at once. The cost: neither a real
+narrowed admit nor a real `Forbidden` given in that state is acted on until the view recovers or the
+grace runs out, about 40 s from the last good RBAC refresh.
+
+**Known limits.** A view that goes stale and recovers again inside one gate call is not seen. A
+group-scoped caller that attached while the view was stale has every recheck downgraded for as long as
+the view stays stale, so its stream closes as `auth_unavailable` after 30 to 35 s, reconnects and repeats,
+writing one close row per cycle (sec-10, open, LOW).
 
 **Fixed constants, no server flag.**
 
 | Constant | Value | Meaning |
 |---|---|---|
-| Recheck tick | 10 s, plus a per-tick jitter of up to 2 s | How often an open stream re-asks the question above. The first check is jittered too. |
+| Recheck tick | 10 s, plus a per-tick jitter of up to 2 s | How long after one recheck returns the next one is due. The first check is jittered too. |
 | Outage grace | 30 s, plus a per-stream jitter of up to 5 s | How long a stream survives when a recheck cannot be completed (the auth, RBAC, management-group or tag store cannot answer), measured from the last authoritative confirmation. |
 | Maximum lifetime | 30 min | Every stream ends at this age, whether or not anything changed. |
 
@@ -890,8 +896,9 @@ confirmation. Two things move that figure:
 
 - A cookie session read from the session cache counts as a confirmation for up to 30 s after the
   generation poll starts failing, provided the gate's other reads still answer (an elevated session
-  needs no store read for its scope, and the session reads can fail alone). From that point the close
-  can then take up to about 65 s. This is derived from the constants, not measured.
+  needs no store read for its scope, and the session reads can fail alone, so for an elevated cookie
+  session the cache residency adds up to 30 s). From that point the close can then take up to about
+  65 s. This is derived from the constants, not measured.
 - The grace runs from the last confirmation, not from the first failed read. If a pass or a recheck was
   itself held up for longer than the grace, the first unreadable answer closes the stream at once, with
   no further grace.
@@ -902,7 +909,10 @@ database has no client-side deadline that this feature controls, so the recheck,
 can stay open and silent well past the grace. A live run against a paused Postgres saw streams do so for
 about 150 seconds and then resume. A server shutdown does not interrupt a parked recheck or a parked
 close-row write either: if one outlasts the 15 s listener bound, the process force-exits and skips the
-rest of its teardown.
+rest of its teardown. A recheck that asks two permissions (the legacy `/events`) does not start the
+second one once the server is stopping; it reads as unknown. A definitive answer already read, such as a
+revoked credential, a refusal or a changed scope, can still close the stream with its frame and audit
+row.
 
 A recheck of a cookie session does **not** slide its idle window: the session read used for rechecks
 adjudicates expiry exactly as a request does and skips only the activity update. A reconnect is a
@@ -966,23 +976,31 @@ the response routes.
   `404` or `410` means stop. After `stream-renew`, a refusal, `401` and `403` included, is retryable with
   backoff, because a store outage refuses a valid credential too; `404` or `410` means the execution is
   not visible or has finished.
-- **The dashboard's own clients.** The executions drawer and the Executions page (`yuzu-operate.js`) stop
-  on `stream-closed` and re-read the run once. If a later reconnect is refused and the stream had been
-  open, they retry, 1 s doubling to 60 s, reading the run detail first: a finished run, a `403` or a
-  `404` stops them; a sign-in redirect, a `401`, a server error or no answer retries. A session that has
-  really expired therefore shows "Reconnecting" rather than "session expired" on the Executions page,
-  because it looks the same as an outage. Each read that reaches the server writes an
-  `execution.detail.view` row and counts as session activity. A stream that never opened is not retried.
+- **The dashboard's own clients.** The executions drawer and the Executions page (`yuzu-operate.js`) act
+  on the `reason` of a `stream-closed` frame. For `credential_revoked`, and for a reason they cannot
+  read, they stop and re-read the run once. For `authority_changed` they read the run detail and reattach
+  if it is still admitted and unfinished: the first time after 1 s, doubling to 60 s while streams keep
+  being closed within a minute of opening. If a reconnect is refused and the stream had been open, they
+  retry on the same 1 to 60 s backoff. On either path a finished run, a `403` or a `404` stops them; a
+  sign-in redirect, a `401`, a server error or no answer retries. A session that has really expired can
+  therefore show "Reconnecting" rather than "session expired" on the Executions page, because it looks
+  the same as an outage. Each read that reaches the server writes an `execution.detail.view` row and
+  counts as session activity. A stream that never opened is not retried.
 - The legacy `/events` markup carries `sse-close="stream-closed"` (the dashboard console, the groups page
-  and the Settings pending-agents section), so it stops on that frame and otherwise reconnects, with the
-  htmx extension's own backoff if refused. On the dashboard console's element `sse-connect` must stay the
-  last attribute: its 10 s heartbeat watchdog removes and re-adds it, and any other order makes htmx open
-  a second stream. The console is also the exception to stopping: the watchdog re-attaches, and the
-  refused connection carries no frame to stop on. A live browser run saw it keep retrying, refused with
-  `403` and backing off to about once a minute, after a grant was removed while the session stayed valid
-  (each refused attach writes a denial row); after a session revoke the page left for the sign-in page.
-  The retry behaviour of the drawer and the Executions page, and the dashboard console's second-stream
-  fix, were checked in headless Chrome against a stub server, not a real one.
+  and the Settings pending-agents section), so it stops on that frame, whatever its reason, and otherwise
+  reconnects, with the htmx extension's own backoff if refused. On the dashboard console's element
+  `sse-connect` must stay the last attribute: its 10 s heartbeat watchdog removes and re-adds it, and any
+  other order makes htmx open a second stream. The console is also the exception to stopping: the
+  watchdog re-attaches, and the refused connection carries no frame to stop on. A live browser run saw it
+  keep retrying, refused with `403` and backing off to about once a minute, after a grant was removed
+  while the session stayed valid (each refused attach writes a denial row); after a session revoke the
+  page left for the sign-in page.
+- **Dropped frames on those pages.** On `events-dropped` the dashboard console shows "Live updates were
+  missed" and, about a second after the last such frame, re-reads the current results page and the agent
+  list. Command status and timing are not re-read, so the notice stays until the next Send or Clear. The
+  groups page and the Settings section re-read the pending-agent queue.
+- The client behaviour above was checked with node tests and, against a stub server, in headless Chrome
+  (per the commits that made it), not against a real server.
 
 **Evidence.** Only a server-initiated close for `credential_revoked`, `authority_changed` or
 `auth_unavailable` writes an audit row (the last one too, although its frame is `stream-renew`), one verb
