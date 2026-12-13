@@ -96,6 +96,19 @@ is usually one device and the containment reconciler can re-apply several at onc
 ordinary call can hold its worker for up to 360 s. The invariants below hold for it too, with
 `GatewayForwardExecutor::ordinary_may_start_locked` as its one admission rule.
 
+Governance F1 (same day) found the reserve alone was not enough there: a compromised,
+quarantined agent can accept every protective command and never answer, and the containment
+reconciler sends each such device a status read every 300 s and a re-apply after 60 s, so a few
+such devices could hold every reserved worker for 360 s at a time and queue a new quarantine for
+another device behind them. Invariant 7 of that header adds three measures the agent pool does
+not need (there the agent's own commands are the only callers): a protective call has a 60 s
+gateway time limit (75 s with its deadline margin); at most one protective call is in flight per
+agent, so an unanswering device holds at most one worker and its later protective calls wait
+behind its own first one, a call naming it and other devices sending the others at once; and a
+protective call that finds no idle worker starts one more, up to 64 past the pool. A new
+protective call for a device with nothing in flight then waits only if 72 or more other devices
+each hold an unanswered protective call, and then for at most 75 s.
+
 ## Invariants (catastrophic-if-violated)
 
 - The admission rule exists only in `ThreadPool::ordinary_may_start_locked`; a second copy at a call

@@ -4663,6 +4663,9 @@ groups:
           description: >-
             The response store fail-soft-dropped command results for 10m
             (reason label = store_not_open / pool_acquire_timeout / query_error
+            / ingest_gate_timeout, a frame that waited past the response
+            ingest gate's 10 s budget and was dropped before any database
+            work, its answer reported as not fully stored
             — malformed_identity_field and per_agent_cap excluded, those are
             agent behaviour, not store unhealth; see
             YuzuResponseMalformedIdentityDrops and
