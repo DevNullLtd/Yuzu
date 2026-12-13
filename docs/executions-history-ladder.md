@@ -503,7 +503,7 @@ get no owner disjunct on any execution surface (#5557), because a service-scoped
 username is its minter: every visibility and mutation-admission decision takes its ownership key from
 `execution_owner_key(session)` (`execution_scope_rules.hpp`), which is empty for such a session, so it
 sees an execution only once an agent in its service scope has a status row for it (a row is written
-when an agent's response arrives; the cohort rule above is unchanged). Real dispatch attribution and
+when an agent's response arrives; the cohort rule above is unchanged). The per-target list `GET /api/v1/executions/{id}/targets` also admits it on a target row of an in-scope agent and serves only the rows of in-scope agents. Real dispatch attribution and
 audit identity still use the session's own username. A service scope with no tagged agent is an
 engaged-empty scope and sees nothing. Full account: `docs/auth-architecture.md`'s "Sixth migration".
 
