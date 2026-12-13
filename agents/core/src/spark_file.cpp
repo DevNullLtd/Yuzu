@@ -2627,8 +2627,8 @@ private:
                 n.watch = fresh_ptr;
         enter_loss_retry_locked(*slot);
         try {
-            spdlog::warn("spark_file: '{}' stuck lost-path read set aside ({} of {} parked); the "
-                         "watch is re-established",
+            spdlog::warn("spark_file: '{}' stuck lost-path read set aside ({} of {} parked); "
+                         "re-establishing the watch will be retried",
                          ::yuzu::log_key_token(fs::path(slot->dir).string()), stuck_reads_.size(),
                          stuck_read_cap());
         } catch (...) {
