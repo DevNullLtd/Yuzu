@@ -52,25 +52,32 @@
  * else does; (4) it reports the facts the search needs: a listed directory's device and inode, a match's
  * size and time from the opened descriptor, and what a root path is.
  *
- * WHY A CONTENT OPEN FAILED (PosixFs::open_checked, for the bounded content reader, fs_read.hpp). open_file
- * answers only "not opened"; open_checked answers the reason, from what the leg already records
- * (Acquired::err and Acquired::link, and kMountHopRefused) and from one fstatat of the leaf:
- *   mount_refused      the path, normalised, is a refused mount or lies under one (see REFUSED MOUNTS)
- *   link               a hop or the leaf is a link (the leaf is typed with fstatat(AT_SYMLINK_NOFOLLOW) before
- *                      it is opened; a failed hop that probes as a link; ELOOP on the open)
+ * THE ONE OPEN CONFINEMENT (PosixFs::open_checked and open_checked_detail). Every consumer that opens a judged path
+ * (the bounded content reader, the ioc and procfetch plugins, open_file) goes through it: open_file answers only
+ * "not opened"; open_checked answers the reason as a fs_read::ReadStatus and open_checked_detail adds the descriptor
+ * filesystem refusal and the errno behind it (OpenFailure). In order, and each step before any later one:
+ *   1. the spelling: a path that is not absolute, has no leaf, holds a NUL, or has a "." or ".." component is
+ *      `invalid` and nothing is opened; with OpenMode::refuse_pseudo_paths a path spelled on or under /proc, /sys or
+ *      /dev is `mount_refused` (Refusal::pseudo_filesystem) here too;
+ *   2. the refused mounts (REFUSED MOUNTS below): `mount_refused`;
+ *   3. the hops: each directory from "/" is opened O_NOFOLLOW|O_DIRECTORY with kPathFlag (O_PATH on Linux, so a
+ *      directory that may be searched but not read is passed through; read access on macOS), the access log noting
+ *      each; a hop that probes as a link is `link`;
+ *   4. the leaf is typed with fstatat(AT_SYMLINK_NOFOLLOW): a link is `link`; in the default mode a leaf that is not
+ *      a regular file is `not_regular` and is not opened then (a device node can act on open: /dev/watchdog);
+ *   5. the leaf is opened O_NOFOLLOW|O_NONBLOCK (OpenMode::path_only: any type, O_PATH, never read). A FIFO, device
+ *      node or directory swapped in between the typing and the open IS opened non-blocking and refused on its
+ *      descriptor with no read; a socket's open fails and reads `io`. Each needs write access to the parent and a race;
+ *   6. the filesystem of the OPEN file is judged on its descriptor (local_path::posix_fd_refusal): a network, FUSE or
+ *      pseudo filesystem is `mount_refused`, an fstatfs that fails is `io`, whatever spelling reached it.
+ * The reasons:
+ *   mount_refused      step 2 or step 6
+ *   link               a hop or the leaf is a link (step 3 or 4, or ELOOP on the open)
  *   not_found          ENOENT or ENOTDIR
  *   permission_denied  EACCES or EPERM
  *   placeholder        EDEADLK (macOS: a dataless file or directory with materialisation off)
- *   not_regular        the leaf is not a regular file: a directory, FIFO, device node or socket. It is typed by
- *                      the fstatat above and not opened then (a device node can act on open: /dev/watchdog). A
- *                      FIFO, device node or directory swapped in between the typing and the open IS opened
- *                      (O_NONBLOCK|O_NOFOLLOW), then closed and refused on its descriptor with no read; a
- *                      socket's open fails and reads `io`. Each needs write access to the parent and a race
- *   invalid            a path that is not absolute, has no leaf, has "." or ".." as its leaf, has a ".." in any
- *                      other component (refused before any hop is opened), or holds a NUL; also any EINVAL
- *                      the kernel answers; a "." in the middle is one: the hop opener refuses it with EINVAL, after
- *                      the hops before it are opened (unless the judged path is under a refused mount: then
- *                      it is `mount_refused` and no hop is opened)
+ *   not_regular        step 4 or 5
+ *   invalid            step 1, or any EINVAL the kernel answers
  *   io                 anything else
  * content_stamp(fd) is the stamp of an open descriptor (fs_read::stamped_chunk): device, inode, size, mtime and
  * ctime (the status-change time: a write moves it, and an unprivileged writer cannot restore it). What a stamp
@@ -78,17 +85,16 @@
  *
  * REFUSED MOUNTS (open_checked). The mounts the leg was given are judged BEFORE anything is opened, on the path
  * rebuilt from its components (a doubled slash and "." collapse in the judged spelling), by component boundary,
- * with a "/" entry matching every path, and ASCII-case-insensitively on macOS; the entries are collapsed the
- * same way (a trailing slash goes). A ".." in any component is refused as invalid before that, so the judged
- * spelling and the spelling that is opened cannot differ through a parent step and no hop is opened for such a
- * path (the hop opener refuses a "." or ".." hop on its own, after the hops before it, so this is a second,
- * earlier refusal). That is the one judgement for the leaf and every hop, however the caller spelled the path. It is a test of SPELLING. The filesystem of the OPENED file is not judged here: the bounded
- * content read does that on the descriptor (local_path::posix_fd_refusal), so a network, FUSE or pseudo
- * filesystem is refused whatever spelling reached it. RESIDUAL, stated plainly: a spelling the judgement does not
- * fold (a non-ASCII case or normalisation variant, a reverse firmlink spelling) or a mount nobody listed is
- * opened (its directory hops, and the leaf) before that descriptor check refuses the read: a hang guard only, and
- * a hang there holds the content read's single-flight slot until the OS returns (the ADR-3008 D7 residual, #3925).
- * The walk's own hop and entry tests (acquire_*, list, match_facts, classify_dirent) are exact and unchanged.
+ * with a "/" entry matching every path. The entries are collapsed the same way (a trailing slash goes), and an entry
+ * spelled with ".." is judged as written and as the dots resolve (one that climbs above the root refuses every path).
+ * On macOS both sides are folded by the NFC-plus-case-fold name rule (macos_name_fold.hpp) and an entry is also
+ * judged in its /System/Volumes/Data spelling: a case-sensitive volume is over-refused, never under-refused.
+ * Elsewhere a name is its bytes. This is a test of SPELLING; the descriptor check of step 6 is what refuses a
+ * network, FUSE or pseudo filesystem that no spelling named. RESIDUAL, stated plainly: a mount nobody listed, or a
+ * spelling the fold does not equate, is opened (its directory hops, and the leaf) before step 6 refuses the read:
+ * a hang guard only, and a hang there holds the content read's single-flight slot until the OS returns (the ADR-3008
+ * D7 residual, #3925). The walk's own hop and entry tests (acquire_*, list, match_facts, classify_dirent) are exact and
+ * unchanged.
  *
  * No Windows code: the Windows leg of this seam is fs_walk_win.hpp, and the file search has had a Windows
  * leg of its own since #8738 (file_search_win.cpp).

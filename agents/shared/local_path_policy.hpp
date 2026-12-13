@@ -29,7 +29,7 @@
 //     path is returned so a caller can apply a further policy to it (ioc refuses /proc /sys /dev
 //     for hashing). A caller that OPENS the file uses `PosixFs::open_checked` (fs_walk_posix.hpp),
 //     which has no window between judging and opening: the path is opened component by component
-//     relative to its parent descriptor (O_NOFOLLOW|O_PATH|O_DIRECTORY), and the OPENED file's
+//     relative to its parent descriptor (O_NOFOLLOW|O_DIRECTORY, with O_PATH where the OS has it), and the OPENED file's
 //     filesystem type is checked (network, FUSE and pseudo filesystems are refused whatever the
 //     path text said).
 //   /proc magic links -- the walk above resolves `/proc/<pid>/exe`, `cwd`, `root` and `fd/<n>` to
@@ -572,10 +572,12 @@ namespace detail {
 
 } // namespace detail
 
-/// The refusal for the filesystem an OPEN descriptor lives on, whatever path text reached it: a network, FUSE or
-/// pseudo filesystem is refused (this also catches an unlisted network mount and an overlay the mount table could
-/// not name). `unresolvable` when fstatfs fails, with errno in `err`; `none` where there is nothing to judge. The
-/// tail of PosixFs::open_checked (fs_walk_posix.hpp), so the filesystem rule is stated once.
+/// The refusal for the filesystem an OPEN descriptor lives on, whatever path text reached it. Linux: the f_type of
+/// the descriptor is judged against a fixed table, so a network, FUSE or pseudo filesystem is refused (this also
+/// catches an unlisted network mount and an overlay the mount table could not name) and anything else is not.
+/// macOS: the f_fstypename is judged against the network deny-list (network_fstype.hpp), so only a type that list
+/// names is refused. `unresolvable` when fstatfs fails, with errno in `err`; `none` on any other OS, where there is
+/// nothing to judge. The tail of PosixFs::open_checked (fs_walk_posix.hpp), so the filesystem rule is stated once.
 [[nodiscard]] inline Refusal posix_fd_refusal([[maybe_unused]] int fd, [[maybe_unused]] int& err) noexcept {
 #if defined(__linux__) || defined(__APPLE__)
     struct statfs sfs{};
