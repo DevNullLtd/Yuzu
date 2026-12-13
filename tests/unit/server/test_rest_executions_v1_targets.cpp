@@ -543,4 +543,11 @@ TEST_CASE("GET /api/v1/executions/:id/targets: a run with no recorded list reads
         h.get_json("/api/v1/executions/" + recorded + "/targets?disposition=withheld");
     CHECK(filtered["data"]["targets"].empty());
     CHECK(filtered["data"]["targets_state"] == "recorded"); // a list exists; the filter matched none
+    CHECK(filtered["data"]["targets_incomplete"] == false);
+
+    // A later send that is not saved yet makes the saved list read as possibly partial.
+    REQUIRE(h.execution_tracker->mark_targets_expected(recorded));
+    const auto reopened = h.get_json("/api/v1/executions/" + recorded + "/targets");
+    CHECK(reopened["data"]["targets_state"] == "recorded");
+    CHECK(reopened["data"]["targets_incomplete"] == true);
 }

@@ -1530,9 +1530,12 @@ ExecutionTracker::get_targets_checked(const std::string& execution_id,
                                  to_i64(col(res.get(), i, 4))});
         // The run's list fields and whether the caller can see any target of it, ignoring the
         // filters and the keyset bound. Same transaction as the page: one lease, one snapshot
-        // boundary, one statement timeout.
+        // boundary, one statement timeout. An open attempt (a send whose list is not saved yet,
+        // or one that threw before saving) reads as incomplete, as the coverage block reads it
+        // as unrecorded.
         std::string meta_sql =
-            "SELECT e.target_population, e.targets_state, e.targets_incomplete, EXISTS ("
+            "SELECT e.target_population, e.targets_state, "
+            "e.targets_incomplete OR e.attempt_open, EXISTS ("
             "SELECT 1 FROM execution_tracker.execution_target t WHERE t.execution_id = e.id";
         std::vector<std::string> meta_params{execution_id};
         if (scope) {

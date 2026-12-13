@@ -490,9 +490,10 @@ struct ExecutionTargetPage {
     /// the keyset bound say: what admits a confined caller whose visible devices were never
     /// reached (they have no status row). Always true when the scope is not engaged.
     bool visible_any{false};
-    /// The run's own record of its list, as stored: `target_population` ("listed",
-    /// "connected_only", or "" before a list is saved), `targets_state` ("", "expected" or
-    /// "recorded") and the sticky `targets_incomplete` flag. About the whole run, not the caller.
+    /// The run's own record of its list: `target_population` ("listed", "connected_only", or ""
+    /// before a list is saved), `targets_state` ("", "expected" or "recorded", as stored) and
+    /// `targets_incomplete`, true when the saved list may be partial (the sticky column) or a
+    /// send's list is not saved yet (`attempt_open`). About the whole run, not the caller.
     std::string population;
     std::string targets_state;
     bool targets_incomplete{false};

@@ -8821,7 +8821,7 @@ the list may still exist: compare with the device list, or dispatch by ids or gr
 devices must be seen). It is `null` for a confined caller and for a run with no saved list.
 `targets_state` is empty when the run's target list was not recorded, `expected` while it is still
 being saved, and `recorded` once saved; `targets_incomplete: true` means the saved list may be
-partial. Empty `targets` with state `recorded` means no row matched the filters; empty `targets`
+partial or a send's list is not saved yet. Empty `targets` with state `recorded` means no row matched the filters; empty `targets`
 with an empty state means no list was recorded for the run. The body never carries
 `scope_expression` or `parameter_values`.
 

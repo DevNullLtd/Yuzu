@@ -8146,6 +8146,14 @@ TEST_CASE("ExecutionTracker targets: the page carries the run's own record of it
     CHECK(page->population == "listed");
     CHECK_FALSE(page->targets_incomplete);
 
+    // A later send that has announced itself and not saved its list reads as incomplete over the
+    // saved list, as the coverage block reads it as unrecorded.
+    REQUIRE(t.mark_targets_expected(listed));
+    page = t.get_targets_checked(listed, {}, std::nullopt);
+    REQUIRE(page.has_value());
+    CHECK(page->targets_state == "recorded");
+    CHECK(page->targets_incomplete);
+
     auto broadcast = t.create_execution(make_execution());
     REQUIRE(broadcast.has_value());
     REQUIRE(t.record_dispatch_targets(*broadcast, {{"a", TargetDisposition::Contacted}},
