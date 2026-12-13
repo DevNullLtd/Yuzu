@@ -728,8 +728,9 @@ TEST_CASE("AnalyticsEventStore: stop_drain() latches shutdown -- emit/start_drai
 
 namespace {
 
-// The old approval.rejected emitter's exact shape: attrs {reviewer, comment}, payload {approval_id}.
-AnalyticsEvent old_format_rejected_event() {
+// An approval.rejected event carrying the review fields: attrs {reviewer, comment},
+// payload {approval_id}.
+AnalyticsEvent carrying_rejected_event() {
     AnalyticsEvent e;
     e.event_type = "approval.rejected";
     e.principal = "alice";
@@ -744,7 +745,7 @@ AnalyticsEvent old_format_rejected_event() {
 TEST_CASE("withhold_approval_review_fields: strips only the review comment and approval id of an "
           "approval.* event",
           "[analytics_event][redaction]") {
-    auto e = old_format_rejected_event();
+    auto e = carrying_rejected_event();
     e.attributes["review_comment"] = "also secret";
     withhold_approval_review_fields(e);
     CHECK_FALSE(e.attributes.contains("comment"));
@@ -757,7 +758,7 @@ TEST_CASE("withhold_approval_review_fields: strips only the review comment and a
     CHECK(e.principal == "alice");
     CHECK(e.correlation_id == "keep-corr");
 
-    // The old approved shape too: reviewer only in attributes, the id in payload.
+    // An approved event that carries the id too: reviewer only in attributes, the id in payload.
     AnalyticsEvent a;
     a.event_type = "approval.approved";
     a.attributes = {{"reviewer", "bob"}};
@@ -792,7 +793,7 @@ TEST_CASE("withhold_approval_review_fields: leaves every other event type alone,
     CHECK(odd.attributes.is_array());
 }
 
-TEST_CASE("AnalyticsEventStore: a stored old-format approval event is stripped on query_recent and "
+TEST_CASE("AnalyticsEventStore: a stored approval event carrying review fields is stripped on query_recent and "
           "on the drain to a sink, and the stored row is not rewritten",
           "[pg][analytics_store][redaction]") {
     YUZU_REQUIRE_PG_DB_TPL(db, analytics_tpl);
@@ -803,7 +804,7 @@ TEST_CASE("AnalyticsEventStore: a stored old-format approval event is stripped o
     auto* sink_ptr = sink.get();
     store.add_sink(std::move(sink));
 
-    store.emit(old_format_rejected_event()); // emit() stores it exactly as given
+    store.emit(carrying_rejected_event()); // emit() stores it exactly as given
     AnalyticsEvent other;
     other.event_type = "instruction.executed";
     other.attributes = {{"comment", "kept"}};
@@ -836,7 +837,7 @@ TEST_CASE("AnalyticsEventStore: a stored old-format approval event is stripped o
         }
     }
 
-    // The stored row still holds the original text: nothing was rewritten.
+    // The strip does not modify the stored row.
     PgConn conn{PQconnectdb(db.dsn().c_str())};
     REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
     PgResult raw{PQexec(conn.get(),

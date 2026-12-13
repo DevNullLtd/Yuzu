@@ -952,7 +952,7 @@ TEST_CASE("dashboard_api_routes: /api/analytics/recent reports the emitted event
 // the reviewer's comment (attributes.comment) and the approval id (payload.approval_id). The route
 // withholds both when it reads the event back; the rest of the event is kept.
 TEST_CASE("dashboard_api_routes: /api/analytics/recent withholds the review comment and approval id "
-          "of a stored old-format approval event and keeps its other fields",
+          "of a stored approval event carrying review fields and keeps its other fields",
           "[pg][server][routes][dashboard_api_routes][redaction]") {
     yuzu::test::AnalyticsEventStorePg analytics;
 

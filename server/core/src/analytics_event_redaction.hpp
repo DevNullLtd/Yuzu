@@ -24,8 +24,8 @@
 
 namespace yuzu::server {
 
-/// `comment` is the old `approval.rejected` attribute name; `review_comment` is the field name the
-/// approval row uses everywhere else; `approval_id` is the old payload key.
+/// `comment` is the attribute key and `approval_id` the payload key an approval event would use for
+/// these values; `review_comment` is the field name the approval row uses everywhere else.
 inline constexpr std::array<std::string_view, 3> kWithheldApprovalEventKeys = {
     "review_comment", "approval_id", "comment"};
 
