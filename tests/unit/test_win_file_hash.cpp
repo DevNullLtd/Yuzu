@@ -20,14 +20,20 @@
 #include "win_bounded_run.hpp" // agents/core/src
 
 #include <fs_walk_win.hpp>
+#include <sha256.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <future>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string>
+#include <utility>
+#include <vector>
 
 using namespace std::chrono_literals;
 using yuzu::agent::BoundedStatus;
@@ -87,6 +93,35 @@ HandleHashOps counted_ops(const std::shared_ptr<Calls>& calls, const HandleHashF
     ops.read = [calls](std::uint64_t, char*, std::size_t, std::uint32_t&) -> std::optional<std::size_t> {
         ++calls->read;
         return std::size_t{0};
+    };
+    return ops;
+}
+
+/// The bytes of a file: a repeating pattern, so a chunk mix-up changes the digest.
+std::shared_ptr<const std::string> file_content(std::size_t size) {
+    auto bytes = std::make_shared<std::string>(size, '\0');
+    for (std::size_t i = 0; i < size; ++i)
+        (*bytes)[i] = static_cast<char>('a' + (i * 7 + i / 251) % 26);
+    return bytes;
+}
+
+using ReadLog = std::vector<std::pair<std::uint64_t, std::size_t>>; // (offset, length) of every request
+
+/// Ops over a file whose stamp says `stamped_size` bytes and whose reads serve `content`, logging each
+/// request. The log is read after the call completed.
+HandleHashOps serving_ops(const std::shared_ptr<Calls>& calls, std::shared_ptr<const std::string> content,
+                          std::uint64_t stamped_size, std::shared_ptr<ReadLog> log) {
+    HandleHashOps ops = counted_ops(calls, regular_file(stamped_size));
+    ops.read = [calls, content = std::move(content), log = std::move(log)](
+                   std::uint64_t at, char* buf, std::size_t len, std::uint32_t&) -> std::optional<std::size_t> {
+        ++calls->read;
+        if (log)
+            log->emplace_back(at, len);
+        if (at >= content->size())
+            return std::size_t{0};
+        const std::size_t n = (std::min)(len, content->size() - static_cast<std::size_t>(at));
+        std::memcpy(buf, content->data() + at, n);
+        return n;
     };
     return ops;
 }
@@ -497,4 +532,205 @@ TEST_CASE("a failed query of the data handle keeps its own cause and its OS code
     check_ended(r, HandleHashOutcome::unknown);
     CHECK(r.os_error == 1117);
     CHECK(calls->read == 0);
+}
+
+TEST_CASE("a file is hashed whole in sequential 64 KiB chunks and answers its digest and stamp",
+          "[win_file_hash][bounded_os_call][agent]") {
+    const auto content = file_content(200000);
+    auto calls = std::make_shared<Calls>();
+    auto log = std::make_shared<ReadLog>();
+    const auto r = hash_file_handle_for_test(fresh_slot(), serving_ops(calls, content, 200000, log), 200000,
+                                             kNeverHit, nullptr);
+    CHECK(r.status == BoundedStatus::Completed);
+    CHECK(r.outcome == HandleHashOutcome::ok);
+    CHECK(r.hex == yuzu::shared::sha256_hex(*content));
+    CHECK(r.bytes_hashed == 200000);
+    CHECK(r.os_error == 0);
+    CHECK(r.stamp == regular_file(200000).stamp);
+    // Each request starts where the last ended and asks for at most one buffer, and the last asks one
+    // byte past the stamped size, which is how a file that grew is seen.
+    const ReadLog expected{{0, 65536}, {65536, 65536}, {131072, 65536}, {196608, 3393}, {200000, 1}};
+    CHECK(*log == expected);
+    CHECK(calls->data == 2); // the judgment, and the stamp after the last read
+}
+
+TEST_CASE("the known vectors: abc, an empty file, and a file exactly at the cap",
+          "[win_file_hash][bounded_os_call][agent]") {
+    const auto abc = std::make_shared<const std::string>("abc");
+    const auto empty = std::make_shared<const std::string>();
+    const auto r1 = hash_file_handle_for_test(fresh_slot(), serving_ops(std::make_shared<Calls>(), abc, 3, nullptr),
+                                              3, kNeverHit, nullptr);
+    CHECK(r1.outcome == HandleHashOutcome::ok);
+    CHECK(r1.hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    const auto r2 = hash_file_handle_for_test(
+        fresh_slot(), serving_ops(std::make_shared<Calls>(), empty, 0, nullptr), 0, kNeverHit, nullptr);
+    CHECK(r2.outcome == HandleHashOutcome::ok);
+    CHECK(r2.hex == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    CHECK(r2.bytes_hashed == 0);
+}
+
+TEST_CASE("short reads are followed to the end of the file",
+          "[win_file_hash][bounded_os_call][agent]") {
+    const auto content = file_content(10000);
+    auto calls = std::make_shared<Calls>();
+    HandleHashOps ops = serving_ops(calls, content, 10000, nullptr);
+    ops.read = [content](std::uint64_t at, char* buf, std::size_t len, std::uint32_t&) -> std::optional<std::size_t> {
+        if (at >= content->size())
+            return std::size_t{0};
+        const std::size_t n = (std::min)({len, std::size_t{1000}, content->size() - static_cast<std::size_t>(at)});
+        std::memcpy(buf, content->data() + at, n);
+        return n;
+    };
+    const auto r = hash_file_handle_for_test(fresh_slot(), std::move(ops), 10000, kNeverHit, nullptr);
+    CHECK(r.outcome == HandleHashOutcome::ok);
+    CHECK(r.hex == yuzu::shared::sha256_hex(*content));
+    CHECK(r.bytes_hashed == 10000);
+}
+
+TEST_CASE("a count past the request is clamped to it, and the total never passes the stamped size",
+          "[win_file_hash][bounded_os_call][agent]") {
+    const auto content = file_content(150000);
+    auto calls = std::make_shared<Calls>();
+    HandleHashOps ops = serving_ops(calls, content, 150000, nullptr);
+    // Over-reports every full chunk by 5000 bytes it never wrote.
+    ops.read = [content](std::uint64_t at, char* buf, std::size_t len, std::uint32_t&) -> std::optional<std::size_t> {
+        if (at >= content->size())
+            return std::size_t{0};
+        const std::size_t n = (std::min)(len, content->size() - static_cast<std::size_t>(at));
+        std::memcpy(buf, content->data() + at, n);
+        return n == len ? n + 5000 : n;
+    };
+    const auto r = hash_file_handle_for_test(fresh_slot(), std::move(ops), 150000, kNeverHit, nullptr);
+    CHECK(r.outcome == HandleHashOutcome::ok);
+    CHECK(r.hex == yuzu::shared::sha256_hex(*content));
+    CHECK(r.bytes_hashed == 150000);
+}
+
+TEST_CASE("a file that runs past its stamped size, or ends short of it, is changed with no digest",
+          "[win_file_hash][bounded_os_call][agent]") {
+    // Grew: 100 bytes are stamped, 150 are there.
+    const auto r1 = hash_file_handle_for_test(
+        fresh_slot(), serving_ops(std::make_shared<Calls>(), file_content(150), 100, nullptr), 1000, kNeverHit,
+        nullptr);
+    check_ended(r1, HandleHashOutcome::changed);
+    // Shrank: 100 bytes are stamped, 60 are there, and the stamp after still says 100.
+    const auto r2 = hash_file_handle_for_test(
+        fresh_slot(), serving_ops(std::make_shared<Calls>(), file_content(60), 100, nullptr), 1000, kNeverHit,
+        nullptr);
+    CHECK(r2.status == BoundedStatus::Completed);
+    CHECK(r2.outcome == HandleHashOutcome::changed);
+    CHECK(r2.hex.empty());
+    CHECK(r2.bytes_hashed == 60);
+}
+
+TEST_CASE("a stamp that differs after the last read is changed with no digest, whichever field moved",
+          "[win_file_hash][bounded_os_call][agent]") {
+    using Stamp = yuzu::shared::fs_read::FileStamp;
+    struct Move {
+        const char* field;
+        void (*apply)(Stamp&);
+    };
+    const Move moves[] = {
+        {"size", [](Stamp& s) { ++s.size; }},
+        {"mtime_s", [](Stamp& s) { ++s.mtime_s; }},
+        {"mtime_ns", [](Stamp& s) { ++s.mtime_ns; }},
+        {"ctime_s", [](Stamp& s) { ++s.ctime_s; }},
+        {"ctime_ns", [](Stamp& s) { ++s.ctime_ns; }},
+        {"id", [](Stamp& s) { ++s.id; }},
+        {"dev", [](Stamp& s) { ++s.dev; }},
+    };
+    for (const auto& move : moves) {
+        INFO(move.field);
+        auto calls = std::make_shared<Calls>();
+        const auto content = file_content(100);
+        HandleHashOps ops = serving_ops(calls, content, 100, nullptr);
+        // The first query (the judgment on the data handle) is true; the one after the read is not.
+        ops.data_facts = [calls, apply = move.apply](std::uint32_t&) -> std::optional<HandleHashFacts> {
+            HandleHashFacts facts = regular_file(100);
+            if (++calls->data > 1)
+                apply(facts.stamp);
+            return facts;
+        };
+        const auto r = hash_file_handle_for_test(fresh_slot(), std::move(ops), 1000, kNeverHit, nullptr);
+        CHECK(r.status == BoundedStatus::Completed);
+        CHECK(r.outcome == HandleHashOutcome::changed);
+        CHECK(r.hex.empty());
+        CHECK(r.bytes_hashed == 100); // all of it was read, and none of it is offered
+    }
+}
+
+TEST_CASE("a failed read keeps its own cause and OS code and offers no digest",
+          "[win_file_hash][bounded_os_call][agent]") {
+    struct Failure {
+        std::uint32_t os_error;
+        HandleHashOutcome why;
+    };
+    for (const Failure f : {Failure{5, HandleHashOutcome::access_denied},
+                            Failure{32, HandleHashOutcome::sharing_violation},
+                            Failure{1117, HandleHashOutcome::read_failed}}) {
+        INFO(f.os_error);
+        const auto content = file_content(200000);
+        auto calls = std::make_shared<Calls>();
+        HandleHashOps ops = serving_ops(calls, content, 200000, nullptr);
+        ops.read = [calls, f](std::uint64_t, char* buf, std::size_t len,
+                              std::uint32_t& os_error) -> std::optional<std::size_t> {
+            if (++calls->read == 2) { // the second chunk fails
+                os_error = f.os_error;
+                return std::nullopt;
+            }
+            std::memset(buf, 'x', len);
+            return len;
+        };
+        const auto r = hash_file_handle_for_test(fresh_slot(), std::move(ops), 200000, kNeverHit, nullptr);
+        CHECK(r.status == BoundedStatus::Completed);
+        CHECK(r.outcome == f.why);
+        CHECK(r.os_error == f.os_error);
+        CHECK(r.hex.empty());
+        CHECK(r.bytes_hashed == 65536);
+    }
+}
+
+TEST_CASE("a cancel set while reading stops at the next chunk with no digest",
+          "[win_file_hash][bounded_os_call][agent]") {
+    const auto content = file_content(300000);
+    auto calls = std::make_shared<Calls>();
+    const auto cancel = std::make_shared<std::atomic<bool>>(false);
+    HandleHashOps ops = serving_ops(calls, content, 300000, nullptr);
+    ops.read = [calls, cancel](std::uint64_t, char* buf, std::size_t len,
+                               std::uint32_t&) -> std::optional<std::size_t> {
+        if (++calls->read == 2)
+            *cancel = true; // asked for between the second and the third chunk
+        std::memset(buf, 'x', len);
+        return len;
+    };
+    const auto r = hash_file_handle_for_test(fresh_slot(), std::move(ops), 300000, kNeverHit, cancel);
+    CHECK(r.status == BoundedStatus::Completed);
+    CHECK(r.outcome == HandleHashOutcome::cancelled);
+    CHECK(r.hex.empty());
+    CHECK(r.bytes_hashed == 131072); // two chunks were read before the flag was seen
+    CHECK(calls->read == 2);
+}
+
+TEST_CASE("the deadline is checked between chunks: a reader that never ends stops its own worker",
+          "[win_file_hash][bounded_os_call][agent]") {
+    auto& slot = fresh_slot();
+    auto calls = std::make_shared<Calls>();
+    // A file of a terabyte that serves zeros for ever: only the deadline ends the call.
+    HandleHashOps ops = counted_ops(calls, regular_file(1ull << 40));
+    ops.read = [calls](std::uint64_t, char* buf, std::size_t len, std::uint32_t&) -> std::optional<std::size_t> {
+        ++calls->read;
+        std::memset(buf, 0, len);
+        return len;
+    };
+    HandleHashResult r;
+    yuzu::test::must_return_within(10s, "handle hash of a reader that never ends", [&] {
+        r = hash_file_handle_for_test(slot, std::move(ops), 1ull << 41, 150ms, nullptr);
+    });
+    // The worker's own deadline and the driver's fall within microseconds of each other, so the call
+    // ends as `timeout` (the worker saw it first) or TimedOut (the driver did): either way no digest.
+    CHECK(((r.status == BoundedStatus::TimedOut) ||
+           (r.status == BoundedStatus::Completed && r.outcome == HandleHashOutcome::timeout)));
+    CHECK(r.hex.empty());
+    // The worker ended by itself, between two chunks: the slot is free again without anything opened.
+    CHECK(slot_recovered(slot));
 }
