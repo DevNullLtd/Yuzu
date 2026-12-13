@@ -282,21 +282,20 @@ private:
 /// runtime that cannot start, must not read as a pass.
 constexpr int kChildOk = 42;
 enum ChildFail : int {
-    kChildRlimit = 10,     ///< getrlimit / setrlimit failed
-    kChildProbe = 11,      ///< could not find the lowest free number
-    kChildReserved = 12,   ///< reserved() true with no descriptor free
-    kChildRecord = 13,     ///< ReleaseRecord::reserved true
-    kChildAdoptOk = 14,    ///< adopt returned true
-    kChildNotFailed = 15,  ///< ReleaseRecord::adopt_failed false
-    kChildConnected = 16,  ///< the refused socket still connected
-    kChildReason = 17,     ///< mark_clean gave another reason
-    kChildCloexec = 18,    ///< the refused socket lost FD_CLOEXEC
-    kChildPolls = 19,      ///< an unreserved guard polled more than once
-    kChildSettled = 20,    ///< an unreserved guard's reading settled
-    kChildNoFallback = 21, ///< the shutdown fallback did not run (or was recorded wrongly)
-    kChildSent = 22,       ///< a send on the refused socket succeeded
-    kChildLeaked = 23,     ///< the peer received an application byte
-    kChildAccept = 24,     ///< the peer's accept failed after a successful connect
+    kChildRlimit = 10,    ///< getrlimit / setrlimit failed
+    kChildProbe = 11,     ///< could not find the lowest free number
+    kChildReserved = 12,  ///< reserved() true with no descriptor free
+    kChildRecord = 13,    ///< ReleaseRecord::reserved true
+    kChildAdoptOk = 14,   ///< adopt returned true
+    kChildNotFailed = 15, ///< ReleaseRecord::adopt_failed false
+    kChildConnected = 16, ///< the refused socket still connected
+    kChildReason = 17,    ///< mark_clean gave another reason
+    kChildCloexec = 18,   ///< the refused socket lost FD_CLOEXEC
+    kChildPolls = 19,     ///< an unreserved guard polled more than once
+    kChildSettled = 20,   ///< an unreserved guard's reading settled
+    kChildSent = 22,      ///< a send on the refused socket succeeded
+    kChildLeaked = 23,    ///< the peer received an application byte
+    kChildAccept = 24,    ///< the peer's accept failed after a successful connect
 };
 
 /// What a forked child gets: a socket made before the fork, and a listener with its port.
@@ -327,30 +326,32 @@ void reset_fatal_signals_in_child() noexcept {
     }
 }
 
-/// Lowers RLIMIT_NOFILE so no descriptor is free: the lowest free number becomes the limit.
-/// Returns the saved limits; _exits on failure. Syscalls only.
-rlimit lower_nofile_to_none_free() {
+/// Lowers RLIMIT_NOFILE so exactly `free_after` descriptors can still be opened: the lowest free
+/// number plus `free_after` becomes the limit. Returns the saved limits; _exits on failure.
+/// Syscalls only.
+rlimit lower_nofile_leaving(int free_after) {
     rlimit saved{};
     if (::getrlimit(RLIMIT_NOFILE, &saved) != 0)
         ::_exit(kChildRlimit);
     const int probe = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
     if (probe < 0)
         ::_exit(kChildProbe);
-    ::close(probe); // `probe` is the lowest free number: a limit of it leaves none free
+    ::close(probe); // `probe` is the lowest free number
     rlimit lim = saved;
-    lim.rlim_cur = static_cast<rlim_t>(probe);
+    lim.rlim_cur = static_cast<rlim_t>(probe + free_after);
     if (::setrlimit(RLIMIT_NOFILE, &lim) != 0)
         ::_exit(kChildRlimit);
     return saved;
 }
 
-/// The no-descriptor case. Lowers RLIMIT_NOFILE so the guard's reservation fails with EMFILE,
-/// restores it (so the refusal can make its AF_UNIX socket), then checks adopt.
-/// Only syscalls and the guard (no allocation, no Catch2) run in a child, since the parent may
-/// have other threads; a child ends with _exit.
-[[noreturn]] void no_reserve_child(const ChildArgs& a) {
-    reset_fatal_signals_in_child();
-    const rlimit saved = lower_nofile_to_none_free();
+/// Construction failure (A-G3). The guard is built with `free_after` descriptors left (0: not even
+/// the reservation can be made; 1: the reservation succeeds and the refusal socket cannot). It must
+/// say so (`reserved()` false, record false), and `adopt` must refuse and fail closed. The child
+/// then does what the transport must do and builds no client: it makes no connection, and the
+/// peer's listener has none pending. Only syscalls and the guard run in a child (the parent may
+/// have other threads); a child ends with _exit.
+[[noreturn]] void construction_failure_child(const ChildArgs& a, int free_after) {
+    const rlimit saved = lower_nofile_leaving(free_after);
     ReleaseRecord r;
     CloseGuard g(r);
     if (::setrlimit(RLIMIT_NOFILE, &saved) != 0)
@@ -363,25 +364,30 @@ rlimit lower_nofile_to_none_free() {
         ::_exit(kChildAdoptOk);
     if (!r.adopt_failed)
         ::_exit(kChildNotFailed);
-    if (r.refused_by_shutdown) // descriptors were available: the AF_UNIX replacement ran
-        ::_exit(kChildNoFallback);
-    // The refusal socket is not inheritable (S8): dup3(O_CLOEXEC), not dup2.
-    if (!is_cloexec(a.sock))
-        ::_exit(kChildCloexec);
-    const sockaddr_in to = loopback(a.port);
-    if (::connect(a.sock, as_sockaddr(to), sizeof to) == 0)
-        ::_exit(kChildConnected);
+    if (g.adopt(a.sock)) // sticky
+        ::_exit(kChildAdoptOk);
     const CleanDecision d = g.mark_clean(DrainParams{true, true, kDrainFloor, far_end()});
     if (d.reason != CleanReason::AbortAdoptFailed)
         ::_exit(kChildReason);
+    pollfd lp{a.listener, POLLIN, 0}; // nothing connected, so nothing can have been sent
+    if (::poll(&lp, 1, 0) != 0)
+        ::_exit(kChildLeaked);
     ::_exit(kChildOk);
 }
+[[noreturn]] void no_reserve_child(const ChildArgs& a) {
+    reset_fatal_signals_in_child();
+    construction_failure_child(a, 0);
+}
+[[noreturn]] void no_refusal_socket_child(const ChildArgs& a) {
+    reset_fatal_signals_in_child();
+    construction_failure_child(a, 1);
+}
 
-/// The refusal's fallback (S3). The guard reserves its descriptor, then the limit is lowered to
-/// that number: the dup onto it is out of range (adopt fails) and no number is free for the
-/// AF_UNIX replacement, so `shutdown(SHUT_RDWR)` is all that is left. After it the connect may
-/// succeed on this kernel, but no application byte may reach the peer.
-[[noreturn]] void refusal_fallback_child(const ChildArgs& a) {
+/// The refusal with the descriptors exhausted (A-G3). The guard is built, then the limit is lowered
+/// to the reserved number, so a failed dup onto it (adopt fails) meets no free descriptor. The
+/// refusal socket was made at construction, so the library's connect still fails, and no
+/// application byte reaches the peer.
+[[noreturn]] void refusal_exhausted_child(const ChildArgs& a) {
     reset_fatal_signals_in_child();
     rlimit saved{};
     if (::getrlimit(RLIMIT_NOFILE, &saved) != 0)
@@ -398,29 +404,19 @@ rlimit lower_nofile_to_none_free() {
         ::_exit(kChildAdoptOk);
     if (!r.adopt_failed)
         ::_exit(kChildNotFailed);
-    if (!r.refused_by_shutdown)
-        ::_exit(kChildNoFallback);
+    // The refusal socket is not inheritable (S8): dup3(O_CLOEXEC), not dup2.
+    if (!is_cloexec(a.sock))
+        ::_exit(kChildCloexec);
     const sockaddr_in to = loopback(a.port);
-    const bool connected = ::connect(a.sock, as_sockaddr(to), sizeof to) == 0;
-    // The request's first byte: refused by the kernel (EPIPE), whether or not connect succeeded.
+    if (::connect(a.sock, as_sockaddr(to), sizeof to) == 0)
+        ::_exit(kChildConnected);
     if (::send(a.sock, "x", 1, MSG_NOSIGNAL) >= 0)
         ::_exit(kChildSent);
     if (::setrlimit(RLIMIT_NOFILE, &saved) != 0)
         ::_exit(kChildRlimit);
-    if (connected) { // the peer must see no application byte
-        pollfd lp{a.listener, POLLIN, 0};
-        if (::poll(&lp, 1, 2000) <= 0)
-            ::_exit(kChildAccept);
-        const int peer = ::accept(a.listener, nullptr, nullptr);
-        if (peer < 0)
-            ::_exit(kChildAccept);
-        pollfd pp{peer, POLLIN, 0};
-        (void)::poll(&pp, 1, 200); // a FIN, if any, shows as readable with 0 bytes
-        char b[16];
-        const ssize_t n = ::recv(peer, b, sizeof b, MSG_DONTWAIT);
-        if (n > 0)
-            ::_exit(kChildLeaked);
-    }
+    pollfd lp{a.listener, POLLIN, 0}; // the peer sees no connection at all
+    if (::poll(&lp, 1, 100) != 0)
+        ::_exit(kChildLeaked);
     const CleanDecision d = g.mark_clean(DrainParams{true, true, kDrainFloor, far_end()});
     if (d.reason != CleanReason::AbortAdoptFailed)
         ::_exit(kChildReason);
@@ -431,7 +427,7 @@ rlimit lower_nofile_to_none_free() {
 /// ABORT_NOT_ADOPTED at once, before any reading.
 [[noreturn]] void unreserved_unsettled_child(const ChildArgs&) {
     reset_fatal_signals_in_child();
-    const rlimit saved = lower_nofile_to_none_free();
+    const rlimit saved = lower_nofile_leaving(0);
     ReleaseRecord r;
     CloseGuard g(r);
     if (::setrlimit(RLIMIT_NOFILE, &saved) != 0)
@@ -1286,8 +1282,7 @@ TEST_CASE("close guard R-a: the descriptor is reserved at construction", "[outbo
     CHECK(g.fd() >= 0);
 }
 
-TEST_CASE("close guard R-a: no descriptor to reserve: reserved() is false and adopt refuses the "
-          "connect",
+TEST_CASE("close guard A-G3: no descriptor to reserve: reserved() is false, adopt refuses, no byte",
           "[outbound_close_guard]") {
     const int rc = run_child(no_reserve_child);
     INFO("child result " << rc << " (" << kChildOk << " = every check held)");
@@ -1295,12 +1290,20 @@ TEST_CASE("close guard R-a: no descriptor to reserve: reserved() is false and ad
     CHECK(clean_reason_name(CleanReason::AbortAdoptFailed) == "ABORT_ADOPT_FAILED");
 }
 
-TEST_CASE("close guard S3: the refusal's shutdown fallback sends no application byte",
+TEST_CASE("close guard A-G3: the refusal socket cannot be made: construction failure is reported",
           "[outbound_close_guard]") {
-    // With no descriptor for the AF_UNIX replacement the refusal is shutdown(SHUT_RDWR) on an
-    // unconnected socket. The connect is not refused by it (it may succeed); a send fails and the
-    // peer reads nothing. The record says the fallback ran.
-    const int rc = run_child(refusal_fallback_child);
+    // One descriptor is free: the /dev/null reservation succeeds and the AF_UNIX refusal socket
+    // does not. The guard must say it is not ready, with no exception, before any client exists.
+    const int rc = run_child(no_refusal_socket_child);
+    INFO("child result " << rc << " (" << kChildOk << " = every check held)");
+    CHECK(rc == kChildOk);
+}
+
+TEST_CASE("close guard A-G3: with the descriptors exhausted the refusal still refuses, no byte",
+          "[outbound_close_guard]") {
+    // The refusal socket was made at construction, so a failed adopt needs no new descriptor and
+    // there is no shutdown fallback: the connect fails and the peer sees no connection.
+    const int rc = run_child(refusal_exhausted_child);
     INFO("child result " << rc << " (" << kChildOk << " = every check held)");
     CHECK(rc == kChildOk);
 }
