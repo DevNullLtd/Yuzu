@@ -909,7 +909,7 @@ TEST_CASE("MCP AuditStore: query with mcp_tool field", "[pg][mcp][audit]") {
 #include "pg/pg_raii.hpp"               // PgResult
 #include "dex_app_perf_model.hpp"      // the app-perf read types
 #include "software_inventory_store.hpp"  // typed daily-sync store (ADR-0016)
-#include "software_licensing_store.hpp"  // SLE discovery store (query_software_licenses, ADR-0024)
+#include "software_licensing_store.hpp"  // SLE discovery store (query_software_licenses, ADR-3018)
 #include "app_usage_store.hpp"           // app-usage projection (get_agent_app_usage, wave 7 PR7.2)
 
 #include "guardian_schema_registry.hpp" // guardian_schema_catalog (REST↔MCP parity)
@@ -1477,7 +1477,7 @@ struct McpTestServer {
     /// Empty (the default) means no agent has reported one, so every row reads null.
     std::map<std::string, std::string> guardian_backend_for_test;
 
-    /// ADR-0024 (SLE discovery): optionally wire a typed SoftwareLicensingStore so
+    /// ADR-3018 (SLE discovery): optionally wire a typed SoftwareLicensingStore so
     /// query_software_licenses (the MCP twin of the GET /sle/agents/{id} drill) is
     /// exercised end-to-end — success shape, the deliberate user_scope/user_ref PII
     /// omission (Decision 11), and the store-degrade A4 path. Default nullptr keeps
@@ -38691,7 +38691,7 @@ TEST_CASE("MCP assign_management_group_role: RBAC denial (ManagementGroup:Write,
     CHECK(store.get_group_roles(*created).empty());
 }
 
-// ── query_software_licenses (ADR-0024 SLE discovery — the MCP twin of the ──────
+// ── query_software_licenses (ADR-3018 SLE discovery — the MCP twin of the ──────
 //    GET /api/v1/sle/agents/{id} drill). Same per-device SCOPED SoftwareLicensing:
 //    Read gate (ADR-0017 confinement) as the REST drill, the same #1717 fail-closed
 //    guard, and — crucially — MACHINE-SCOPE FACTS ONLY: the per-user user_ref /

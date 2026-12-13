@@ -8,7 +8,7 @@
 /// shapers. No httplib, no MCP, no libpq, no store types.
 ///
 /// MECHANISM, not interpretation (ADR-1005 Decision 2; ruled identity resolution by ADR-0070
-/// D2, like ADR-0024's `product_normalize`): the table maps a package name to a library family
+/// D2, like ADR-3018's `product_normalize`): the table maps a package name to a library family
 /// by deterministic name matching and the surface reports presence and versions only. It never
 /// labels a library or version good, bad, current or out of date; that is engine territory
 /// behind the ADR-0032 interlock (ADR-0070 D3). Matching happens in SQL from patterns derived
