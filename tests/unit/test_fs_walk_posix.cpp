@@ -1249,7 +1249,7 @@ TEST_CASE("fs_walk_posix: open_checked refuses a dot segment, and a pseudo-files
         accessed.clear();
         return fs.open_checked_detail(path, mode).error();
     };
-    for (const std::string dotted : {(t.root / "." / "plain.txt").string(), (t.root / "dir" / ".." / "plain.txt").string(),
+    for (const std::string& dotted : {(t.root / "." / "plain.txt").string(), (t.root / "dir" / ".." / "plain.txt").string(),
                                      t.root.string() + "/plain.txt/.", t.root.string() + "/plain.txt/.."}) {
         INFO(dotted);
         for (const bool path_only : {false, true}) {
