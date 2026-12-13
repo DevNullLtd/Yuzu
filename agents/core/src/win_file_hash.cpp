@@ -217,10 +217,6 @@ HandleHashOps os_ops(std::shared_ptr<OsFile> os) {
     return ops;
 }
 
-#endif // _WIN32
-
-#ifdef _WIN32
-
 /// Background I/O priority for the worker thread (THREAD_MODE_BACKGROUND_BEGIN) for the guard's life, so a
 /// long hash yields the disk to the machine's own work. Best effort: a thread that is already in background
 /// mode, or a refusal, leaves the hash at normal priority.
@@ -246,7 +242,7 @@ struct BackgroundIo { // no thread mode off Windows
     explicit BackgroundIo(HashIoMode) noexcept {}
 };
 
-#endif
+#endif // _WIN32
 
 /// The one flow behind the exported function and the test seam. The driver is instantiated here so every
 /// byte the detached thread runs is agent-core text.
