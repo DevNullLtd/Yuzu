@@ -70,8 +70,9 @@
  *
  * THE CONTENT OPEN (open_for_content), for the bounded content reader (fs_read.hpp). The reader never
  * hands a file a data right until the file has shown it is a plain local file:
- *   1. a path that is not a walk path is `refused`; a volume that is not a fixed local disk is mount_refused
- *      (asked once, for both opens);
+ *   1. a path that names a data stream (a ':' after the drive designator) is `invalid`; any other path that is
+ *      not a walk path is `refused`; a volume that is not a fixed local disk is mount_refused (asked once, for
+ *      both opens);
  *   2. an ATTRIBUTE-ONLY handle (FILE_READ_ATTRIBUTES | SYNCHRONIZE, no data right) is opened, its attributes
  *      are read and content_read_refusal decides them, and GetFileType must say a disk; any refusal returns
  *      here, and NO data-capable open is made; the probe is closed;
@@ -253,12 +254,23 @@ namespace win_detail {
     return out;
 }
 
+/// Pure. A ':' after the drive designator is NTFS's data-stream syntax (`file:stream`, `dir::$INDEX_ALLOCATION`): a
+/// walk path never names one, so such a path is refused before any open decides anything about it.
+[[nodiscard]] constexpr bool names_data_stream(std::string_view walk_path) noexcept {
+    return walk_path.find(':', 2) != std::string_view::npos;
+}
+
+/// Pure. What a content read of `walk_path` is refused with before any open: `invalid` for a data stream, else ok.
+[[nodiscard]] constexpr fs_read::ReadStatus content_path_status(std::string_view walk_path) noexcept {
+    return names_data_stream(walk_path) ? fs_read::ReadStatus::invalid : fs_read::ReadStatus::ok;
+}
+
 /// The wide, backslash-separated path the no-reparse open takes, from a walk path. nullopt unless the
 /// path is `X:/` plus something and is valid WTF-8: a relative or UNC path, a bare drive root, an
-/// embedded NUL. The open itself refuses the rest (an empty, `.` or `..` segment, a segment ending in
+/// embedded NUL, a data stream. The open itself refuses the rest (an empty, `.` or `..` segment, a segment ending in
 /// '.' or ' '): a refusal is a refusal there, never a quiet repair here.
 [[nodiscard]] inline std::optional<std::u16string> native_path_from_walk(std::string_view walk_path) {
-    if (!win_detail::is_drive_relative_walk_path(walk_path))
+    if (!win_detail::is_drive_relative_walk_path(walk_path) || names_data_stream(walk_path))
         return std::nullopt;
     auto wide = utf16_from_wtf8(walk_path);
     if (!wide)
@@ -871,6 +883,8 @@ namespace win_detail {
 [[nodiscard]] inline std::expected<yuzu::win::NoReparseHandle, fs_read::ReadStatus>
 open_for_content(const std::string& walk_path, const DriveClassTest& drive_class) {
     using fs_read::ReadStatus;
+    if (const ReadStatus bad = content_path_status(walk_path); bad != ReadStatus::ok)
+        return std::unexpected(bad);
     const auto wide = native_path_from_walk(walk_path);
     if (!wide)
         return std::unexpected(ReadStatus::refused);

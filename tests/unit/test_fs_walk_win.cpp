@@ -713,6 +713,25 @@ TEST_CASE("fs_walk_win: the walk's drive paths take the one drive-letter rule", 
     CHECK_FALSE(win_detail::is_drive_relative_walk_path("@:/x"));
 }
 
+TEST_CASE("fs_walk_win: a path that names a data stream is invalid for a content read and refused for a listing",
+          "[fs_walk][fs_win]") {
+    using fs_read::ReadStatus;
+    for (const std::string_view p : {"C:/dir/file.txt:stream", "C:/file:s:$DATA", "C:/dir::$INDEX_ALLOCATION", "C:/a:b/c"}) {
+        INFO(p);
+        CHECK(names_data_stream(p));
+        CHECK(content_path_status(p) == ReadStatus::invalid);
+        CHECK_FALSE(native_path_from_walk(p));
+        int asked = 0;
+        CHECK(dir_open_of(p, [&](char) { ++asked; return DriveClass::fixed; }) == DirOpen::refused);
+        CHECK(asked == 0); // refused before the drive type is asked
+    }
+    for (const std::string_view p : {"C:/", "C:/dir/file.txt", "c:/a b/c"}) {
+        INFO(p);
+        CHECK_FALSE(names_data_stream(p));
+        CHECK(content_path_status(p) == ReadStatus::ok);
+    }
+}
+
 TEST_CASE("fs_walk_win: a volume root's own handle is accepted only as a directory that is not a reparse point",
           "[fs_walk][fs_win]") {
     using yuzu::win::root_attributes_accepted;
