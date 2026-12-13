@@ -54,7 +54,8 @@
  * block (volume, gap, gaps_dropped, volumes_dropped, coverage rows), the cursor row when one is issued, and
  * last the one `search` trailer. An invalid or busy answer is the trailer alone (busy: the slot is taken or two
  * workers blocked in volumes are recorded, or the device is busy, `search|busy|device_busy`, retried with the
- * same cursor). An empty answer is therefore never confusable with a failed or partial one: the trailer says
+ * same cursor; a busy or failed first step of an approved search also carries one start-token `cursor` row,
+ * file_search_start.hpp). An empty answer is therefore never confusable with a failed or partial one: the trailer says
  * which, and the coverage row says whether it is complete. The coverage row also says which load signals read
  * busy and which could not be read: what the slice's worker reported, or none and all where no worker result
  * exists.

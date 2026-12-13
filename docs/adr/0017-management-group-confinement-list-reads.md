@@ -45,6 +45,17 @@ context-refs: #1634 (response-reader ruling), PR #1711 (per-row filter foundatio
 > enumeration below (which still tracks `responses`/device-list/inventory/audit-log/DEX/Echo) —
 > update that list's own status per-surface as each one actually switches, don't infer this
 > route's completion applies to any of them.
+>
+> **Update (2026-12, #7858): a group role row of a role the store refuses at group scope grants
+> nothing, but its denies still apply.** The store's refused list (`kRefusedGroupScopedRoles`: every
+> seeded built-in role except `Operator` and `Viewer`) is applied in two places.
+> `get_visible_agents`, which is allow-only, skips such a `management_group_roles` row in SQL. The
+> INV-7 resolver receives every row from `get_assignments_for_principal` and counts no allow from
+> such a row (`ManagementGroupStore::role_refused_at_group_scope`), while a deny on its role still
+> enters the deny set, so it overrides an allow held through another group role as before. Custom roles
+> are not on the list. The listing reads (`get_group_roles_checked`, the group delete's grant read,
+> the access review export) are unfiltered, so a leftover row stays visible and removable. There is
+> one list, the one `assign_role` refuses from; INV-7 stays one resolver.
 
 ## Context
 

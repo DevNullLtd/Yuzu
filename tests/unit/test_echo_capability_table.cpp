@@ -138,4 +138,5 @@ TEST_CASE("echo_capture_sources.tsv matches capture_sources()", "[echo][capabili
     CHECK(table_rows.count(Row{"arp", "linux", "supported", "procfs"}) == 1);
     CHECK(table_rows.count(Row{"arp", "macos", "constrained", "route_sysctl"}) == 1);
     CHECK(table_rows.count(Row{"mapdrive", "macos", "constrained", "getfsstat"}) == 1);
+    CHECK(table_rows.count(Row{"mapdrive", "windows", "constrained", "wnet"}) == 1);
 }

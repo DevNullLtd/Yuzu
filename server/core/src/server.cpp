@@ -2750,7 +2750,7 @@ public:
                           "get_ancestor_ids / get_descendant_ids / get_member_agents_in_subtrees "
                           "/ get_assignments_for_principal / get_visible_agents / "
                           "get_members_checked, incl. the legacy get_members() wrapper - "
-                          "#1762) that returned a degrade (nullopt/DenyAll) rather than a "
+                          "#1762 / the group-role listing) that returned a degrade (nullopt/DenyAll) rather than a "
                           "result, by reason (store_not_open/pool_acquire_timeout/query_error)",
                           "counter");
         for (const auto reason : {"store_not_open", "pool_acquire_timeout", "query_error"})
@@ -16072,7 +16072,8 @@ private:
                                   ? yuzu::server::detail::SecretOpenError::NotConfigured
                                   : yuzu::server::detail::SecretOpenError::Unavailable);
                       })
-                : yuzu::server::detail::SecretOpenFn{});
+                : yuzu::server::detail::SecretOpenFn{},
+            caller.continuation_binding);
 
         if (!finalized) {
             // `finalize_classified_command` refuses for the kill switch (#1398 hardening: the
