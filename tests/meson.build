@@ -147,6 +147,9 @@ elif host_machine.system() == 'windows'
   # component_fs_win.cpp is compiled into this exe (SAM-49): SHGetKnownFolderPath is shell32's; its
   # CoTaskMemFree comes from ole32, above.
   agent_test_native_deps += cxx.find_library('shell32')
+  # test_win_cert_store_read.cpp's salted-store case opens and removes a real LocalMachine store
+  # directly: CertOpenStore, CertAddEncodedCertificateToStore, CertUnregisterSystemStore, CertCloseStore.
+  agent_test_native_deps += cxx.find_library('crypt32')
 endif
 
 # ── Test fixture: FROZEN ABI3-layout plugin (PLAN-03 — real backward-compat) ──

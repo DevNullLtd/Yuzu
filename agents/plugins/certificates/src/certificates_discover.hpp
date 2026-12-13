@@ -736,14 +736,21 @@ enum class BinaryFormat : std::uint8_t {
 /// returns are relative to the blob: the reader adds the blob's place in the file.
 using SignatureParser = std::function<ParsedFile(const std::string& name, BinaryFormat format, std::string& blob)>;
 
-/// What a root reads in a per-user key directory (`.ssh`, `.gnupg`) that it meets below itself: the file names it opens, how
-/// it parses them, and which file's presence says a key is associated with an object. Such a file is opened by NAME only
-/// (never by the root's own candidate rule and never sniffed) and is parsed only when the stamp of the read that delivered
-/// its bytes says root or the owner of the file's CONTAINING directory, and one hard link (ADR-0070 D8).
-struct KeyDirRule {
-    std::function<Admit(const std::string& name)> admit;
-    FileParser parse;
+/// What a root does in one directory below itself (FileRoot::dir_rule): the verdict of the one classifier, as the file source
+/// consumes it. `skip`: the directory is another source's, or is never entered, so no file in it is opened, sniffed or
+/// read. Otherwise each field that is set replaces the root's own for the files of that directory: the names it admits, how
+/// it parses them, which file's presence says a key is associated with an object, and, with `dir_owner`, the owner a file
+/// may have besides root (below). Nothing set: the root's own rule.
+struct DirRule {
+    bool skip = false;
+    std::function<Admit(const std::string& name)> admit{};
+    FileParser parse{};
     std::function<std::string(const std::string& name)> key_sibling{};
+    /// ADR-0070 D8, for a per-user key directory read by a general root: a file is parsed only when the stamp of the read
+    /// that delivered its bytes says root or the owner of the file's CONTAINING directory, which one listing of that
+    /// directory answers, and one hard link. An unknown directory owner (a failed listing, a leg that reports none) refuses
+    /// the file BEFORE any read.
+    bool dir_owner = false;
 };
 
 struct FileRoot {
@@ -782,18 +789,9 @@ struct FileRoot {
     /// Names the file whose presence beside a file's objects says a key is associated with them (`X.pub` names `X`), or
     /// empty for none. Answered from ONE directory listing: no open, no stat and no read of the named file.
     std::function<std::string(const std::string& name)> key_sibling{};
-    /// OPTIONAL: true for a directory below the root that another root of the plan reads, so this root never opens its
-    /// files (a file is read by ONE source). Asked with the directory's path from the root (`/` separated, empty for the
-    /// root itself) before `admit` judges a file's name, so a skipped directory's files are neither opened, sniffed nor
-    /// read. Empty: none.
-    std::function<bool(std::string_view dir_below_root)> skip_dir{};
-    /// OPTIONAL, for a root with no `admit` rule of its own: the rule of a per-user key directory below it. Asked with a
-    /// file's directory (as for skip_dir) after skip_dir; a non-null answer means the directory is a key directory or sits
-    /// in one, and the file is admitted by that rule's names, parsed by its parser and held to the owner and link rule with
-    /// the owner of its containing directory, which one listing of that directory answers: an unknown owner (a failed
-    /// listing, a leg that reports none) refuses the file BEFORE any read. Null: `admit` decides, and the file is under no
-    /// owner rule of its own. The answer is valid while this root is.
-    std::function<const KeyDirRule*(std::string_view dir_below_root)> key_dir{};
+    /// OPTIONAL: the rule of the directory of a file, asked with the directory's absolute path (as the walker spells it)
+    /// before `admit` judges a file's name. A null answer is the root's own rule; the pointer is valid while this root is.
+    std::function<const DirRule*(std::string_view dir)> dir_rule{};
 };
 
 namespace detail {
@@ -1223,7 +1221,7 @@ struct Located {
         // held when a read failed or threw is not wiped (fs_read.hpp). True: the walk stops at this file (it yields
         // objects, a gap, or a cut that the next slice reads again).
         const auto process = [&](const std::string& name, const std::string& path, Admit admit,
-                                 const KeyDirRule* rule) -> bool {
+                                 const DirRule* rule) -> bool {
             // ONE listing of the file's directory: it answers the directory's owner below and the presence of a key file
             // after the parse, so the directory is listed once for both.
             std::optional<fsw::ListResult> dir_listing;
@@ -1235,9 +1233,10 @@ struct Located {
             // ADR-0070 D8: the owner a file's stamp may say besides root: the dedicated root's account, or for a file of a
             // key directory under a general root the owner of its containing directory. An unknown directory owner refuses
             // BEFORE any read, so a key file in a directory whose owner cannot be told is never opened.
-            const bool owner_rule = rule != nullptr || root.owner.has_value();
+            const bool dir_owner = rule != nullptr && rule->dir_owner;
+            const bool owner_rule = dir_owner || root.owner.has_value();
             std::optional<std::uint64_t> expected_owner = root.owner;
-            if (rule != nullptr) {
+            if (dir_owner) {
                 const fsw::ListResult& dir = listed();
                 expected_owner = dir.error ? std::nullopt : dir.owner;
                 if (!expected_owner)
@@ -1330,7 +1329,7 @@ struct Located {
                     return emit_gap(path, {"partial", "owner_or_link_refused"});
                 if (read.stop != rd::ReadStop::complete) // a file over the window, or out of time: what was read is parsed
                     f.parsed.gaps.push_back({"partial", read.stop == rd::ReadStop::budget_bytes ? "walk_budget" : "deadline_exceeded"});
-                ParsedFile parsed = parse_and_wipe(rule != nullptr ? rule->parse : root.parse, name, read.bytes);
+                ParsedFile parsed = parse_and_wipe(rule != nullptr && rule->parse ? rule->parse : root.parse, name, read.bytes);
                 // a parser answers deadline_exceeded only when the action's stop cut it (a key derivation): the file
                 // is parsed whole by a later slice, not in part now
                 if (tries_remain() &&
@@ -1347,7 +1346,7 @@ struct Located {
             }
             if (f.parsed.objects.empty() && f.parsed.gaps.empty())
                 return false; // not a certificate file: nothing to report
-            const auto& key_sibling = rule != nullptr ? rule->key_sibling : root.key_sibling;
+            const auto& key_sibling = rule != nullptr && rule->key_sibling ? rule->key_sibling : root.key_sibling;
             if (key_sibling && !f.parsed.objects.empty()) {
                 // presence from ONE listing of the directory, never an open of the named file: a listing that failed or
                 // was cut says nothing, and the answer stays `unknown` (it is never `none`)
@@ -1368,11 +1367,11 @@ struct Located {
         const auto visit = [&](const std::string& dir, const fsw::DirEntry& entry, std::uint64_t) {
             if (entry.type != fsw::DirEntry::Type::file)
                 return false;
-            const std::string_view below = std::string_view(dir).substr(std::min(dir.size(), root.root.size()));
-            if (root.skip_dir && root.skip_dir(below))
+            const DirRule* rule = root.dir_rule ? root.dir_rule(dir) : nullptr;
+            if (rule != nullptr && rule->skip)
                 return false;
-            const KeyDirRule* rule = root.key_dir ? root.key_dir(below) : nullptr;
-            const Admit admit = rule != nullptr ? rule->admit(entry.name) : root.admit ? root.admit(entry.name) : Admit::read;
+            const auto& admit_name = rule != nullptr && rule->admit ? rule->admit : root.admit;
+            const Admit admit = admit_name ? admit_name(entry.name) : Admit::read;
             if (admit == Admit::skip)
                 return false;
             const std::string path = fsw::walk_detail::join(dir, entry.name);
