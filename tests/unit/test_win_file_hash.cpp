@@ -987,6 +987,30 @@ TEST_CASE("a null or invalid handle is unknown with ERROR_INVALID_HANDLE, never 
     }
 }
 
+TEST_CASE("a handle value that is not open in the process fails the duplicate: unknown with its code, slot free",
+          "[win_file_hash][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_hash_"};
+    const auto path = make_file(dir, "abc.bin", "abc");
+    HANDLE stale = INVALID_HANDLE_VALUE;
+    {
+        const TestHandle file{CreateFileW(path.c_str(), GENERIC_READ, kAllShares, nullptr, OPEN_EXISTING,
+                                          FILE_ATTRIBUTE_NORMAL, nullptr)};
+        REQUIRE(file.ok());
+        stale = file.h;
+    } // closed here: the value names no handle any more
+    DWORD flags = 0;
+    REQUIRE_FALSE(GetHandleInformation(stale, &flags));
+    const auto r = hash_of(stale);
+    check_ended(r, HandleHashOutcome::unknown);
+    CHECK(r.os_error == ERROR_INVALID_HANDLE);
+
+    // The failed duplicate never reached the driver: the next call on the slot completes.
+    const TestHandle file{CreateFileW(path.c_str(), GENERIC_READ, kAllShares, nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr)};
+    REQUIRE(file.ok());
+    CHECK(hash_of(file.h).outcome == HandleHashOutcome::ok);
+}
+
 // Real-host measurement for ADR-3008 D6: run by hand on a Windows host (`yuzu_agent_tests "[win_file_hash_measure]"`),
 // once idle and once under a saturating load, on a path outside antivirus exclusions. It prints one line per size,
 // mode and pass; the deadline constants are set from the slowest healthy rate with at least 4x margin.
