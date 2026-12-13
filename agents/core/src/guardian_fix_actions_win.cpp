@@ -180,8 +180,11 @@ FixOutcome apply_service(const ServiceSparkParams& p, const RuleAssertion& a) {
         SERVICE_QUERY_STATUS | (start ? (SERVICE_START | SERVICE_PAUSE_CONTINUE) : SERVICE_STOP))};
     if (!svc.h) {
         // An absent service is stopped; it cannot be started.
-        if (!start && GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST)
-            return FixOutcome{.already_compliant = true};
+        if (GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST) {
+            if (!start)
+                return FixOutcome{.already_compliant = true};
+            failed.target_absent = true;
+        }
         return failed;
     }
     SERVICE_STATUS_PROCESS ssp{};

@@ -357,6 +357,8 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                 r.act_on_next_drift = true;
                 recheck = true;
             }
+            if (out.target_absent)
+                r.wake_at = clock() + cfg.absent_retry;
         }
         const std::string key = recheck ? j.key : std::string{};
         if (out.attempted) {

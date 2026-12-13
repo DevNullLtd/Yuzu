@@ -28,7 +28,7 @@ struct FixSignal {
     std::uint64_t generation{0}; ///< the armed rule generation that was evaluated
     EvalReason reason{EvalReason::Convergence};
     ComplianceVerdict verdict{ComplianceVerdict::Unknown};
-    bool would_report{false}; ///< the evaluation emits drift.detected on this pass
+    bool would_report{false}; ///< the observer owes a report of this drift
     GuardDrift drift;         ///< identity and detected/expected values of this pass
     SparkSpec spec;           ///< the watch target: hive and key, or service name
     RuleAssertion assertion;  ///< the desired state and the retry policy
@@ -42,6 +42,7 @@ struct FixOutcome {
     bool already_compliant{false}; ///< the pre-write re-read matched, so nothing was written
     std::string action;            ///< e.g. "registry-write", "service-start"
     std::uint64_t latency_us{0};
+    bool target_absent{false}; ///< a start found no such service: try again on a timer
 };
 
 /// Changes endpoint state toward a rule's desired state. Takes only a target and

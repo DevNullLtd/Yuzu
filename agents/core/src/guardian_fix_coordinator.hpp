@@ -50,6 +50,9 @@ public:
         std::chrono::milliseconds min_write_spacing{5000}; ///< between writes of one rule
         std::chrono::milliseconds write_deadline{10000};   ///< after it, alert without the result
         std::chrono::milliseconds retry_delay{1000};       ///< refused record, failed launch
+        /// Between starts of a service that is not installed. Nothing signals its
+        /// installation, so the rule is re-read on a timer (the legacy guard's cadence).
+        std::chrono::milliseconds absent_retry{30000};
         int registry_quota{3};
         int service_quota{3};
         std::size_t max_pending_records{256}; ///< refused records kept; oldest dropped beyond it

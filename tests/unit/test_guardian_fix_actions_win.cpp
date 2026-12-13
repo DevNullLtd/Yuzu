@@ -104,10 +104,12 @@ TEST_CASE("fix actions: an absent service is stopped and cannot be started", "[g
     CHECK(start.attempted);
     CHECK_FALSE(start.success);
     CHECK(start.action == "service-start");
+    CHECK(start.target_absent);
 
     const FixOutcome stop = actions->apply(spec, svc_rule(AssertionKind::ServiceStopped));
     CHECK_FALSE(stop.attempted);
     CHECK(stop.already_compliant);
+    CHECK_FALSE(stop.target_absent);
 }
 
 TEST_CASE("fix actions: nothing but a registry value or a service is written", "[guardian][fix]") {

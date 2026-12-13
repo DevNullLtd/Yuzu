@@ -381,6 +381,27 @@ TEST_CASE("fix coordinator: a failed write is reported as attempted and not succ
     CHECK(rig.port->record(0).remediation_action == "registry-create");
 }
 
+TEST_CASE("fix coordinator: a start of an absent service is retried on a timer",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.actions->result = {
+        .attempted = true, .success = false, .action = "service-start", .target_absent = true};
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    const std::size_t before = rig.port->recheck_count(); // the re-read after the attempt
+    rig.advance(29s);
+    CHECK(rig.port->recheck_count() == before);
+    rig.advance(1s);
+    CHECK(rig.port->recheck_count() == before + 1);
+    // Installed by now: the recheck's pass reports the same drift, and it is acted on.
+    rig.actions->result = {.attempted = true, .success = true, .action = "service-start"};
+    rig.send(sweep(rig, "a"));
+    rig.expect(2, 2);
+    CHECK(rig.port->record(1).remediation_success);
+    rig.advance(60s);
+    CHECK(rig.port->recheck_count() == before + 2); // only the re-read after that write
+}
+
 TEST_CASE("fix coordinator: a write that finds the value right still alerts the drift",
           "[guardian][fix]") {
     Rig rig;
