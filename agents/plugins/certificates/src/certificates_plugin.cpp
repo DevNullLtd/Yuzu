@@ -2420,10 +2420,14 @@ int run_walk(yuzu::CommandContext& ctx, yuzu::Params params) {
         env.decode = yuzu::certificates_ssh_openpgp::decode_object;
         env.cursor = cw::kWalkCursor;
         env.busy_reason = [&] { return cw::walk_busy(in_progress, [&] { return load.precheck(sleep); }); };
+        // one read of the disks per slice, shared by the scan stage (which judges the same Windows ProfileList) and the volume stage
+        const cw::VolumesFn volumes = cw::read_once([] { return cw::read_walk_volumes(); });
         env.stages = cw::walk_stages(
             walk, [&walk] { return cd::build_platform_plan(walk.platform); },
-            [&walk] { return yuzu::certificates_scan::build_scan_plan(walk.platform, nullptr); }, // the walk names no secret
-            [] { return cw::read_walk_volumes(); },
+            [&walk, volumes] { // the walk names no secret
+                return yuzu::certificates_scan::build_scan_plan(walk.platform, nullptr, [volumes] { return volumes().windows; });
+            },
+            volumes,
             [](const cw::WalkUnit& unit, const std::function<bool()>& unit_stop) { return cw::make_walk_leg(unit, unit_stop); });
         return cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); }).exit_code;
     });
@@ -2611,10 +2615,12 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          ".ssh and .gnupg are read by file name when root or the user's own account owns the file with one link, "
          "and every other root reads a directory with either name by the same file names, under the same rule with "
          "the owner of the file's own directory, so a certificate file there is not opened; "
-         "keystore passwords tried on a machine root: the secret the dispatch names by "
-         "reference (keystore_secret_ref) when one is delivered, then none, empty and the Java default, and on a "
-         "per-user profile root only none, empty and the Java default; the certificates of the code signature of a "
-         "PE or Mach-O image (a .exe, .dll, .sys, .ocx, .cpl, .efi, .mui or .dylib name whose first 64 KiB are an "
+         "keystore passwords tried in a machine directory: the secret the dispatch names by "
+         "reference (keystore_secret_ref) when one is delivered, then none, empty and the Java default, and in a "
+         "user directory (a home wherever it sits, a service account's included) only none, empty and the Java "
+         "default, and an /etc/passwd that is not read in full leaves no machine directory; the certificates of the "
+         "code signature of a PE or Mach-O image (a .exe, .dll, .sys, .ocx, .cpl, .efi, .mui or .dylib name whose "
+         "first 64 KiB are an "
          "image header; only the headers and the signature region are read, each region twice) and of a .cat "
          "catalogue are reported with their role and are never verified; a JWK or JWKS file yields public keys "
          "only and a file with a private member yields nothing; a configuration or provisioning profile yields its "

@@ -227,22 +227,57 @@ struct CertStoreFind {
     bool over_object_bound = false;  ///< found, but the encoding is over kMaxCertObjectBytes: no id
 };
 
-/// True for a name this agent will hand to CertOpenStore as the system store to find in: 1 to 64 bytes of ASCII
-/// letters, digits, space, `_`, `-` and `.`. Nothing else is a store name here: a `\\host\store` (a computer
-/// prefix), a path (a `\` or `/`: dots are admitted, so `..` validates, but with no separator it names no path), a drive or stream colon, a control byte or a NUL would aim a
-/// SYSTEM-context open at something no configuration of a local store names. The name of a binding comes from
-/// host data (the HTTP.sys SslCertStoreName value, an IIS store name), so this is the trust-boundary check for
-/// every caller of read_cert_store_item_by_sha1, made in that function before the worker starts. Pure.
+/// True for a name this agent will hand to CertOpenStore as the system store to find in. A deny rule: any valid UTF-8 name
+/// of 1 to 255 UTF-16 code units (the length of a registry key name, which a system store name is) is a store name, except
+/// one that would aim a SYSTEM-context open at something no configuration of a local store names: a name with a `\`
+/// (the one separator the open honours, so no `\\host\store` computer prefix and no path), a control byte (below 0x20 or
+/// DEL, NUL included), a byte sequence that is not UTF-8 (an overlong form, a surrogate, a value past U+10FFFF, a cut
+/// sequence) and a name made only of dots (`.`, `..`). Letters of any script, spaces, parentheses, `&`, `+`, `#`, `/` and
+/// `:` are admitted: the store API itself refuses a name it has no store for, and a name no real store holds is a store
+/// that is absent. The name of a binding comes from host data (the HTTP.sys SslCertStoreName value, an IIS store name), so
+/// this is the trust-boundary check for every caller of read_cert_store_item_by_sha1, made in that function before the
+/// worker starts. Pure.
 [[nodiscard]] constexpr bool valid_cert_store_name(std::string_view name) noexcept {
-    if (name.empty() || name.size() > 64)
-        return false;
-    for (const char c : name) {
-        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' ||
-                        c == '_' || c == '-' || c == '.';
-        if (!ok)
+    std::size_t units = 0;
+    bool dots = true; // every character so far is a dot
+    for (std::size_t i = 0; i < name.size();) {
+        const auto lead = static_cast<unsigned char>(name[i]);
+        std::size_t len = 1;
+        char32_t cp = lead;
+        if (lead >= 0x80) {
+            if (lead >= 0xC2 && lead <= 0xDF) {
+                len = 2;
+                cp = lead & 0x1Fu;
+            } else if (lead >= 0xE0 && lead <= 0xEF) {
+                len = 3;
+                cp = lead & 0x0Fu;
+            } else if (lead >= 0xF0 && lead <= 0xF4) {
+                len = 4;
+                cp = lead & 0x07u;
+            } else {
+                return false; // a continuation byte alone, 0xC0, 0xC1 or 0xF5 and above
+            }
+            if (name.size() - i < len)
+                return false;
+            for (std::size_t k = 1; k < len; ++k) {
+                const auto next = static_cast<unsigned char>(name[i + k]);
+                if ((next & 0xC0u) != 0x80u)
+                    return false;
+                cp = (cp << 6) | (next & 0x3Fu);
+            }
+            const bool overlong = (len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000);
+            if (overlong || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+                return false;
+        }
+        if (cp < 0x20 || cp == 0x7F || cp == U'\\')
             return false;
+        dots = dots && cp == U'.';
+        units += cp >= 0x10000 ? 2 : 1;
+        if (units > 255)
+            return false;
+        i += len;
     }
-    return true;
+    return units != 0 && !dots;
 }
 
 /// The names of the system stores of `location`, in ONE bounded call. Off Windows: Completed with
