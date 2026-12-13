@@ -299,7 +299,11 @@ TEST_CASE("outbound_transport: a refused or unresolvable destination is NotSent,
 TEST_CASE("outbound_transport: no descriptor to reserve is NotSent LocalResourceUnavailable (S4)",
           "[outbound_transport]") {
     // Lower RLIMIT_NOFILE to the current highest descriptor and fill every gap, so the guard's
-    // reserve (open /dev/null) fails. Restored on every path.
+    // reserve fails. Restored on every path. With no free slot `open(/dev/null)` fails; with one
+    // free slot it succeeds and the AF_UNIX refusal socket fails (A-G3): either way the guard is
+    // not ready, `reserved()` is false and no client is built.
+    const int free_slots = GENERATE(0, 1);
+    CAPTURE(free_slots);
     rlimit old{};
     REQUIRE(::getrlimit(RLIMIT_NOFILE, &old) == 0);
     HookCounter hooks;
@@ -328,6 +332,10 @@ TEST_CASE("outbound_transport: no descriptor to reserve is NotSent LocalResource
     REQUIRE(::setrlimit(RLIMIT_NOFILE, &low) == 0);
     for (int fd; (fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC)) >= 0;)
         restore.fds.push_back(fd);
+    if (free_slots == 1 && !restore.fds.empty()) {
+        ::close(restore.fds.back());
+        restore.fds.pop_back();
+    }
 
     const auto r = t.send(req, deadline_in(2s));
 
@@ -339,6 +347,7 @@ TEST_CASE("outbound_transport: no descriptor to reserve is NotSent LocalResource
     YUZU_CHECK_SEND(r, O::NotSent, R::LocalResourceUnavailable);
     CHECK(r.attempts == 0);
     CHECK(hooks.calls->load() == 0);
+    CHECK_FALSE(r.release.reserved); // the guard was not ready: nothing held, no client
 }
 
 TEST_CASE("outbound_transport: a never-answering or late lookup ends by D + 500 ms (R2, N2)",
@@ -810,6 +819,173 @@ TEST_CASE("outbound_transport: a resend is never made and never reads as NotSent
         CHECK(cs[0].app_bytes_received > 0);
     else
         CHECK(cs[0].app_bytes_received == 0);
+}
+
+// ── A-G4 rev 1: the guard refuses every adopt after the header writer ───────────
+
+TEST_CASE("outbound_transport: a socket after the header writer is refused by the guard, never "
+          "NotSent (A-G4 rev 1)",
+          "[outbound_transport]") {
+    // The transport calls guard.mark_request_written() on entry to its header writer and has no
+    // refusal path of its own, so the refusal is the guard's: ReleaseRecord::resend_refused. Rows
+    // are the T8 shapes in which httplib may open a second socket after the request went out. Where
+    // it does (the SocketOptions hook ran twice), the guard must have refused it; the request
+    // reaches the server once and the call is never NotSent and never CLEAN.
+    struct Case {
+        const char* name;
+        bool tls;
+        fv::Script script;
+        std::size_t body;
+        int rcvbuf;
+    };
+    auto t8b = fv::Script::close_notify_after(fv::Read::Request);
+    t8b.max_body = 64 * 1024;
+    auto t8c = fv::Script::close_notify_after(fv::Read::Request);
+    t8c.close_listener_after_read = true;
+    const auto c = GENERATE_COPY(
+        Case{"T8a close_notify after the request", true,
+             fv::Script::close_notify_after(fv::Read::Request), 512, 0},
+        Case{"T8b close_notify mid-body", true, t8b, 512 * 1024, 16384},
+        Case{"T8c listener closed after the read", true, t8c, 512, 0},
+        Case{"T8f plain FIN after the request", false, fv::Script::fin_after(fv::Read::Request),
+             512, 0});
+    CAPTURE(c.name);
+    fv::ListenerOptions o = scripted({c.script}, c.tls);
+    o.rcvbuf = c.rcvbuf;
+    fv::Listener l{o};
+    REQUIRE(l.ok());
+    auto sockets = std::make_shared<std::atomic<int>>(0);
+    auto cfg = test_config();
+    cfg.fault_hook = [sockets](ob::TransportHook h) {
+        if (h == ob::TransportHook::SocketOptions)
+            sockets->fetch_add(1);
+    };
+    ob::HttplibOutboundTransport t(cfg, fixed_lookup({"127.0.0.1"}),
+                                   std::make_shared<net::ResolverPool>());
+    const auto d = deadline_in(3000ms);
+    const auto tr = timed_send(t, post(l.host_url(), body_of_size(c.body)), d);
+    CHECK(tr.r.core.outcome == O::Ambiguous); // the request may have left: never NotSent
+    CHECK_FALSE(tr.r.release.adopt_failed);   // a refusal is not a failed adopt (A-S2 is separate)
+    CHECK_FALSE(tr.r.release.decision.clean());
+    CHECK(within_hard_end(tr, d));
+    (void)settled(l, 1);
+    CHECK(l.accepted() == 1); // one connection: the request was on the wire at most once
+    if (sockets->load() >= 2) {
+        // httplib asked for a second socket: the guard refused it and said so.
+        CHECK(tr.r.release.resend_refused);
+        CHECK(tr.r.core.reason == R::ReconnectRefused);
+        CHECK(tr.r.release.decision.reason == ob::CleanReason::NotMarked);
+    } else {
+        WARN("httplib opened no second socket in this row: the refusal is not exercised here ("
+             << c.name << ")");
+        CHECK_FALSE(tr.r.release.resend_refused);
+    }
+}
+
+// ── A-G6, A-S4 rev 3: the guard gets the classifier's response_complete ──────────
+
+TEST_CASE("outbound_transport: a complete response of any final status may release CLEAN (A-G6)",
+          "[outbound_transport]") {
+    // mark_clean refuses CLEAN with AbortResponseIncomplete unless DrainParams::response_complete
+    // is true, and the transport passes the classifier's own value, not a constant.
+    const int status = GENERATE(200, 201, 404, 500);
+    CAPTURE(status);
+    fv::Response r;
+    r.status = status;
+    r.body = "ok";
+    fv::Listener l{scripted({fv::Script::respond(r)})};
+    REQUIRE(l.ok());
+    ob::HttplibOutboundTransport t(test_config());
+    const auto tr = timed_send(t, post(l.url(), "{}"), deadline_in(3s));
+    YUZU_CHECK_SEND(tr.r, O::Definite, R::Complete);
+    CHECK(tr.r.core.status == status);
+    CHECK(tr.r.release.decision.reason != ob::CleanReason::AbortResponseIncomplete);
+    CHECK(tr.r.release.decision.reason != ob::CleanReason::NotMarked); // mark_clean ran
+    CHECK(tr.r.release.decision.clean());
+}
+
+TEST_CASE("outbound_transport: a final 1xx is never a complete response (A-S4 rev 3)",
+          "[outbound_transport]") {
+    // A 1xx status is interim: classify's response_complete needs status >= 200, so a final 199
+    // read with send() true is Ambiguous (never Definite) and the guard releases abortively (the
+    // transport does not call mark_clean for it). The status itself is kept as read.
+    fv::Response r;
+    r.status = 199;
+    r.reason = "Interim";
+    r.body = "";
+    fv::Listener l{scripted({fv::Script::respond(r)})};
+    REQUIRE(l.ok());
+    ob::HttplibOutboundTransport t(test_config());
+    const auto tr = timed_send(t, post(l.url(), "{}"), deadline_in(3s));
+    CHECK(tr.r.core.outcome == O::Ambiguous);
+    CHECK(tr.r.core.reason == R::ErrorNotAllowListed);
+    CHECK(tr.r.release.decision.reason == ob::CleanReason::NotMarked);
+    CHECK_FALSE(tr.r.release.decision.clean());
+    const auto cs = settled(l, 1);
+    INFO(describe(cs));
+    CHECK(l.accepted() == 1);
+}
+
+TEST_CASE("outbound_transport: no status is stored as 0, in one place (A-NS0)",
+          "[outbound_transport]") {
+    SECTION("a status below 100 is no status: Ambiguous, status 0, never NotSent") {
+        fv::Response r;
+        r.raw = true;
+        r.raw_prefix = "HTTP/1.1 099 Odd\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        fv::Listener l{scripted({fv::Script::respond(r)})};
+        REQUIRE(l.ok());
+        ob::HttplibOutboundTransport t(test_config());
+        const auto tr = timed_send(t, post(l.url(), "{}"), deadline_in(3s));
+        CHECK(tr.r.core.outcome == O::Ambiguous); // the request went out: not NotSent, not Definite
+        CHECK(tr.r.core.status == 0);
+        CHECK_FALSE(tr.r.release.decision.clean());
+    }
+    SECTION("a pre-write failure keeps status 0 and stays NotSent PreWriteError") {
+        fv::RefusedPort rp;
+        REQUIRE(rp.ok());
+        ob::HttplibOutboundTransport t(test_config());
+        const auto tr =
+            timed_send(t, post("http://127.0.0.1:" + std::to_string(rp.port()) + "/", "{}"),
+                       deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::NotSent, R::PreWriteError);
+        CHECK(tr.r.core.status == 0); // httplib's -1 never leaves the transport
+    }
+}
+
+// ── Follow-up from 0.2a: a socket in TCP_CLOSE after data ────────────────────────
+
+TEST_CASE("outbound_transport: a socket that read data and is already in TCP_CLOSE is not "
+          "labelled CLEAN (0.2a follow-up)",
+          "[outbound_transport]") {
+    // The guard's J.3 reading treats TCP_SYN_SENT and TCP_CLOSE as "never connected" and reads 0
+    // unacked payload, so a socket the peer reset after the response could be released as
+    // CLEAN_IMMEDIATE. The server answers 200 and RSTs at once. Where the response was still read
+    // completely, the release must not be CLEAN if the guard saw the socket in TCP_CLOSE. If it
+    // does, the transport must not call mark_clean for it (a fix in outbound_transport.cpp, never
+    // in the guard); this case is the proof the 0.2a follow-up asked for.
+    const int run = GENERATE(range(0, 5));
+    CAPTURE(run);
+    fv::Response r;
+    r.body = "ok";
+    auto s = fv::Script::respond(r);
+    s.after = fv::After::Reset;
+    fv::Listener l{scripted({s})};
+    REQUIRE(l.ok());
+    ob::HttplibOutboundTransport t(test_config());
+    const auto tr = timed_send(t, post(l.url(), "{}"), deadline_in(3s));
+    const auto& dec = tr.r.release.decision;
+    INFO("outcome " << static_cast<int>(tr.r.core.outcome) << " reason "
+                    << ob::reason_name(tr.r.core.reason) << " guard "
+                    << ob::clean_reason_name(dec.reason) << " state at mark "
+                    << dec.at_mark.state << " outq " << dec.at_mark.outq);
+    if (tr.r.core.reason != R::Complete) {
+        WARN("the reset beat the read: no complete response in this run, nothing to judge");
+        return;
+    }
+    if (ob::never_connected(dec.at_mark.state))
+        CHECK_FALSE(dec.clean()); // TCP_CLOSE (or SYN_SENT) after data is never CLEAN
+    else
+        CHECK(dec.reason != ob::CleanReason::NotMarked);
 }
 
 // ── S8, NB2: encoded bodies ──────────────────────────────────────────────────
