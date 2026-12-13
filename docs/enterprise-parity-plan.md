@@ -274,13 +274,13 @@ Each connector is a self-contained class implementing the Connector interface:
 
 *Normalized software identification for license management and compliance.*
 
-> **Superseded by ADR-3017 (2026-07-06):** the design of record for this phase is now <!-- cutover-ok: the doc's own supersession note, not a build -->
-> `docs/adr/3017-software-licensing-entitlements.md` ("Software Licensing &
+> **Superseded by ADR-3018 (2026-07-06):** the design of record for this phase is now <!-- cutover-ok: the doc's own supersession note, not a build -->
+> `docs/adr/3018-software-licensing-entitlements.md` ("Software Licensing &
 > Entitlements", capability §27 — renamed by the same ADR). The sketch below is stale
 > where it conflicts (SQLite `CatalogStore` → born-on-Postgres `ProductRegistryStore`;
 > manual-only entitlements → five-source entitlement plane; `/api/v1/catalog/*` →
 > `/api/v1/sle/*`; usage **collection** becomes opt-in (`--usage-sync-enable`, default
-> off) and machine-scope, not on-by-default launch tracking). Per ADR-3017's "Placement
+> off) and machine-scope, not on-by-default launch tracking). Per ADR-3018's "Placement
 > under ADR-1005", compliance evaluation, the entitlement plane, and usage **reclamation
 > verdicts/categories** are re-scoped to the SAM use-case-engine module (Decision 15);
 > §27 v1 builds only the in-server discovery mechanism.
