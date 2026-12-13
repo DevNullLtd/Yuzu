@@ -297,6 +297,24 @@ TEST_CASE("network_mounts_of: a table with no malformed line is complete, empty 
     CHECK(none.mounts.empty());
 }
 
+TEST_CASE("whole_mounts: an incomplete read answers nothing, a complete one its mounts", "[mount_table_read][network_mounts]") {
+    NetworkMounts incomplete;
+    incomplete.mounts = {"/mnt/nfs"}; // parsed before a line the parser refused
+    incomplete.complete = false;
+    CHECK_FALSE(whole_mounts(incomplete).has_value());
+    CHECK_FALSE(whole_mounts(NetworkMounts{}).has_value()); // a failed read: no mounts and not complete
+
+    NetworkMounts complete;
+    complete.mounts = {"/mnt/nfs", "/srv/share"};
+    complete.complete = true;
+    CHECK(whole_mounts(complete) == std::vector<std::string>{"/mnt/nfs", "/srv/share"});
+    NetworkMounts none;
+    none.complete = true;
+    const auto empty = whole_mounts(none);
+    REQUIRE(empty.has_value());
+    CHECK(empty->empty());
+}
+
 // ---- the host's own table ----
 
 TEST_CASE("read_mount_table and read_strict_network_mounts: the host's table lists its root mount", "[mount_table_read][host]") {

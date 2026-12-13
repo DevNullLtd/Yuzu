@@ -208,6 +208,14 @@ struct NetworkMounts {
     return out;
 }
 
+/// The mounts of a read that is whole: nullopt unless `read.complete`, so a caller that must not plan with part of a
+/// guard (a read that failed, or a line the parser refused) gets no list at all. Pure: no read, no OS call.
+[[nodiscard]] inline std::optional<std::vector<std::string>> whole_mounts(NetworkMounts read) {
+    if (!read.complete)
+        return std::nullopt;
+    return std::move(read.mounts);
+}
+
 #if defined(__linux__)
 
 namespace posix_detail {

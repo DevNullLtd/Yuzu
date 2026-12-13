@@ -40,10 +40,7 @@ namespace {
 // The shared reader's network mounts. A table it could not read in full, or a line it could not parse, is a mount this
 // plan did not see, so the plan refuses the table instead of walking with part of a guard.
 [[nodiscard]] std::optional<std::vector<std::string>> read_network_mounts() {
-    auto read = shared::fs_walk::read_network_mounts();
-    if (!read.complete)
-        return std::nullopt;
-    return std::move(read.mounts);
+    return shared::fs_walk::whole_mounts(shared::fs_walk::read_network_mounts());
 }
 
 } // namespace
