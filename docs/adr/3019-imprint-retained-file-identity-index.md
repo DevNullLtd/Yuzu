@@ -107,9 +107,9 @@ to read it.
 
 - **Identity.** A file's identity is the digest of its content, keyed by file, not by path: one identity
   per file on a volume (including its incarnation, so a reused file id is not mistaken for the old file),
-  with every path that names it. Where a filesystem keeps more than one content stream, each is its own
-  identity, and only the default data stream carries a tag; other streams are indexed without one.
-  Imprint's own tag is never part of content identity.
+  with every path that names it, so a hard-linked file is one identity under each of its names. Imprint
+  indexes the default data stream of a file. Where a filesystem keeps other content streams, they are not
+  indexed, and an answer's remainder names them (D13). Imprint's own tag is never part of content identity.
 - **Digest.** SHA-256 is the only digest Imprint computes, stores, tags or accepts in a query. No weaker
   digest is computed alongside it.
 - **The contract** is SHA-256 equality. Imprint does not infer product, version, vulnerability or
@@ -170,9 +170,9 @@ Like Echo, Imprint's storage is operator-configurable. The lever is **directorie
 
 1. **Excluded directories.** An operator names directories Imprint must not index, to reduce its size or
    keep it out of places it should not be. They are reported in coverage (D7), so a search can walk them.
-2. **A hard byte budget** on the store, 1 GiB by default, which an operator can raise or lower, reported
-   with the entry count. The default is provisional until measured on representative devices and does not
-   scale with disk size. It covers the database, its log and its temporary space, and keeps reserved
+2. **A hard byte budget** on the store, 4 GiB by default, which an operator can set to any size, reported
+   with the entry count. The default is sized from the one measured Windows host (about 3.8 million file
+   records, 0.8 to 1.3 GiB) and does not scale with disk size. It covers the database, its log and its temporary space, and keeps reserved
    headroom for correctness maintenance (invalidation, deletion, coverage records) that is never spent on
    admission. A free-disk floor pauses admission when the volume is nearly full.
 3. **While the budget binds**, a new or changed file is admitted by evicting the entry whose file has been
@@ -255,7 +255,8 @@ decided with the walk.
 
 - **The remainder is everything without verified coverage**, stated as concrete scopes: excluded
   directories; cloud placeholder files (D3); evicted or unadmitted subtrees; unsupported volumes; volumes or subtrees being reconciled,
-  or whose records reconciliation invalidated; scopes whose work timed out or failed; and files Imprint
+  or whose records reconciliation invalidated; content streams other than the default data stream, which are
+  not indexed; scopes whose work timed out or failed; and files Imprint
   knew but had not finished hashing when its query budget ran out. Imprint first hashes the pending files
   it can within its budget (D7), so the remainder is only what is left. Where a precise gap cannot be
   represented, the remainder names the enclosing subtree or volume, erring wide, never narrow.
@@ -270,11 +271,10 @@ decided with the walk.
 
 ### D14. On by default; what switching off does
 
-- Imprint ships on only as ADR-3006 D2 allows: no release ships it on ahead of endpoint enforcement, the
-  deployment-time choice and carry-over (ADR-3006 D6 to D9), and until all three are delivered today's
-  defaults govern Imprint as they do every unit added in the interim. Once shipped on, it is behind its plugin
-  kill switch (ADR-3005), which stops the server sending Imprint commands; stopping Imprint's own indexing
-  is the Imprint switch below. Tagging has its own switch (D10).
+- Imprint is on by default, from the release that ships its plugin, with its own switch on each device
+  (ADR-3006 D2: no other release condition gates a default). It is behind its plugin kill switch
+  (ADR-3005), which stops the server sending Imprint commands; stopping Imprint's own indexing is the
+  Imprint switch below. Tagging has its own switch (D10).
 - Switching tagging off stops Imprint writing tags and relying on them. Tags already written are inert;
   a separate operator action removes them.
 - Switching Imprint off stops indexing and keeps the index, which is inert while off. Deleting the stored
@@ -415,6 +415,8 @@ Breaking any of these makes Imprint's answers untrustworthy.
 
 - An estate-wide exact-file question becomes an index lookup on each device instead of a disk walk, with
   an explicit verdict on its coverage.
+- The guide and architecture overview, with the configuration of the budget and the switch, is
+  `docs/imprint.md`.
 - Each device holds the index on disk: measured at about 230 bytes per file on a synthetic million-file
   index, so roughly 100 to 300 MB for a typical end-user device, within the default budget.
 - The first build reads every byte on the device once, within a budget; afterwards only changed files are
@@ -464,3 +466,7 @@ work. The owner accepted the recommended default budget, eviction order and remo
 
 A final pass against this repository's other decision records added the decision drivers, D14 to D16,
 the initial shape, the standing invariants and the confirmation criteria.
+
+2026-12-13: D14 states that Imprint is on by default from the release that ships its plugin, with its own
+switch and no other release condition. D8 sets the default byte budget at 4 GiB, which an operator can set
+to any size. D4 limits what is indexed to a file's default data stream under every name the file has.
