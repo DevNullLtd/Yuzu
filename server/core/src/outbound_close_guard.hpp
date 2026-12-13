@@ -251,7 +251,7 @@ inline void refuse_connect(int library_socket) noexcept {
     int rc = -1;
     if (u >= 0) {
         do {
-            rc = ::dup2(u, library_socket);
+            rc = ::dup3(u, library_socket, O_CLOEXEC); // not dup2 + fcntl: no inheritable window
         } while (rc < 0 && errno == EINTR);
         ::close(u);
     }
@@ -303,7 +303,9 @@ read_unacked_payload(int fd, int max_tries = kUnackedSettleTries) noexcept {
     return u;
 }
 
-/// Bytes waiting in the receive queue (SIOCINQ); -1 when the read fails (never CLEAN).
+/// Bytes waiting in the receive queue (SIOCINQ); -1 when the read fails (never CLEAN). A negative
+/// descriptor (nothing reserved or adopted) has nothing queued: 0. That case is unsettled in the
+/// J.3 reading first, so it is never CLEAN either.
 [[nodiscard]] inline long recv_queue_bytes(int fd) noexcept {
     if (fd < 0)
         return 0;
@@ -379,16 +381,23 @@ public:
 
     /// httplib's `set_socket_options` callback: after socket(), before connect(). A second adopt
     /// (another address) releases the earlier attempt's dup abortively first (J.1). On failure the
-    /// library's socket is refused (its connect fails) and every later decision is ABORT.
+    /// library's socket is refused (its connect fails) and every later decision is ABORT. A failed
+    /// adopt is STICKY (spec A-S2): every later adopt on this guard is refused too, so no
+    /// connection can carry the request while `adopt_failed` is set.
     [[nodiscard]] bool adopt(int library_socket) noexcept {
-        if (adopted_ && fd_ >= 0) {
-            close_guard_detail::set_linger_abort(fd_);
-            ++record_.replaced_abortive;
+        if (adopt_failed_) {
+            close_guard_detail::refuse_connect(library_socket);
+            return false;
         }
+        // The earlier dup must carry the linger BEFORE the replacement closes it.
+        const bool replacing = adopted_ && fd_ >= 0;
+        if (replacing)
+            close_guard_detail::set_linger_abort(fd_);
         int rc = -1;
         if (fd_ >= 0) {
             do {
-                rc = ::dup2(library_socket, fd_);
+                // dup3 makes the copy close-on-exec in the same call; the numbers always differ.
+                rc = ::dup3(library_socket, fd_, O_CLOEXEC);
             } while (rc < 0 && errno == EINTR);
         }
         if (rc < 0) {
@@ -397,7 +406,8 @@ public:
             close_guard_detail::refuse_connect(library_socket);
             return false;
         }
-        (void)::fcntl(fd_, F_SETFD, FD_CLOEXEC);
+        if (replacing)
+            ++record_.replaced_abortive;
         adopted_ = true;
         record_.adopted = true;
         lib_fd_ = library_socket;
@@ -437,6 +447,8 @@ public:
                 break;
             if (Clock::now() >= deadline_)
                 break;
+            if (fd_ < 0)
+                break; // nothing reserved or adopted: no reading can ever settle, do not wait
             waited = true;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
