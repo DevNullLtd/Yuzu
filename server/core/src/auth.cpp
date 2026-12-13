@@ -748,41 +748,45 @@ void AuthManager::maybe_refresh_session_generation() const {
         note_session_store_degrade("generation_refresh");
         return;
     }
+    // ANY difference from the cached value is a change, a LOWER one included
+    // (#6079). A point-in-time restore or a failover to a lagging standby
+    // can leave the stored counter below this replica's cached value; a
+    // forward-only `>` test would keep the old value, miss every later
+    // revocation (the counter climbs from the lower base) and keep serving
+    // cached sessions, bounded only by the 8 h absolute lifetime. This
+    // replica never writes `cached_session_gen_` on a local mutation (its
+    // own bump is observed by this same poll like any other), so an
+    // unchanged read is the only no-op and there is no clear loop. The gate
+    // above only stamps a timestamp before the unlocked read, so a read
+    // slower than the interval lets a second poll start; if they finish out
+    // of order the stale one re-adopts the older value and the next poll
+    // adopts the newer one again: up to two extra clears. Over-clearing
+    // only forces durable re-reads, never drops a durable row
+    // (a session held only in this cache, whose write-through failed, is
+    // lost on a clear, which is fail-closed). The generation read MUST come
+    // from the primary: a reader answered by alternating nodes with
+    // different counters clears the cache on every flip (at most once per
+    // replica per poll interval), an availability cost, never a bypass.
+    // KNOWN RESIDUAL: a counter that is EXACTLY equal to the cached value at
+    // the poll (restored to it, or regressed and climbed back to it between
+    // two polls) is indistinguishable from "no change" and is not detected
+    // here; a counter that passed it differs and is. The recovery runbook
+    // keeps "restart every replica" as defence in depth.
+    //
+    // ORDER (#7815): the poll is stamped as successful only AFTER the clear, so no reader can see
+    // a freshly confirmed view over entries the change has not yet dropped.
     bool changed = false;
     {
         std::lock_guard<std::mutex> g(session_gen_mtx_);
-        last_successful_session_gen_refresh_ms_ = steady_now_ms(); // bounded stale-serve anchor
-        // ANY difference from the cached value is a change, a LOWER one included
-        // (#6079). A point-in-time restore or a failover to a lagging standby
-        // can leave the stored counter below this replica's cached value; a
-        // forward-only `>` test would keep the old value, miss every later
-        // revocation (the counter climbs from the lower base) and keep serving
-        // cached sessions, bounded only by the 8 h absolute lifetime. This
-        // replica never writes `cached_session_gen_` on a local mutation (its
-        // own bump is observed by this same poll like any other), so an
-        // unchanged read is the only no-op and there is no clear loop. The gate
-        // above only stamps a timestamp before the unlocked read, so a read
-        // slower than the interval lets a second poll start; if they finish out
-        // of order the stale one re-adopts the older value and the next poll
-        // adopts the newer one again: up to two extra clears. Over-clearing
-        // only forces durable re-reads, never drops a durable row
-        // (a session held only in this cache, whose write-through failed, is
-        // lost on a clear, which is fail-closed). The generation read MUST come
-        // from the primary: a reader answered by alternating nodes with
-        // different counters clears the cache on every flip (at most once per
-        // replica per poll interval), an availability cost, never a bypass.
-        // KNOWN RESIDUAL: a counter that is EXACTLY equal to the cached value at
-        // the poll (restored to it, or regressed and climbed back to it between
-        // two polls) is indistinguishable from "no change" and is not detected
-        // here; a counter that passed it differs and is. The recovery runbook
-        // keeps "restart every replica" as defence in depth.
-        if (!session_gen_valid_ || *gen != cached_session_gen_) {
-            cached_session_gen_ = *gen;
-            session_gen_valid_ = true;
-            changed = true;
-        }
+        changed = !session_gen_valid_ || *gen != cached_session_gen_;
+        if (!changed)
+            last_successful_session_gen_refresh_ms_ = steady_now_ms(); // bounded stale-serve anchor
     }
-    if (changed) {
+    if (!changed)
+        return;
+    if (before_session_cache_clear_for_test_)
+        before_session_cache_clear_for_test_();
+    {
         // The generation moved (a mutation landed, possibly on another replica,
         // or the counter regressed): drop the whole cache so the next lookup
         // re-reads authoritative state. Cleared under mu_, which is never held
@@ -794,6 +798,10 @@ void AuthManager::maybe_refresh_session_generation() const {
         sessions_.clear();
         ++session_cache_epoch_;
     }
+    std::lock_guard<std::mutex> g(session_gen_mtx_);
+    cached_session_gen_ = *gen;
+    session_gen_valid_ = true;
+    last_successful_session_gen_refresh_ms_ = steady_now_ms();
 }
 
 std::optional<std::chrono::milliseconds> AuthManager::session_generation_age() const {

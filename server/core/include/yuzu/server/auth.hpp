@@ -1096,6 +1096,13 @@ public:
     /// call this.
     void age_session_generation_refresh_for_test(std::chrono::milliseconds age);
 
+    /// TEST-ONLY: run `fn` (no lock held) when a generation poll has found a change, before the
+    /// cache is cleared, so a test can read in that span (#7815). Production code MUST NOT call
+    /// this.
+    void set_before_session_cache_clear_for_test(std::function<void()> fn) {
+        before_session_cache_clear_for_test_ = std::move(fn);
+    }
+
     /// TEST-ONLY: installs a callback fired in `validate_session_durable` after the
     /// session to serve has been obtained (from the cache, or from the store on a
     /// miss) and before the tail's cache insert, with NO lock held. It lets a test
@@ -2229,6 +2236,7 @@ private:
     mutable std::mutex session_gen_mtx_;
     mutable std::uint64_t cached_session_gen_ = 0;
     mutable bool session_gen_valid_ = false;
+    std::function<void()> before_session_cache_clear_for_test_;
     mutable std::int64_t last_session_gen_refresh_ms_ = 0;
     // steady-ms of the last SUCCESSFUL generation read (bounded stale-serve, the
     // rbac_store pattern). 0 = never succeeded. Read by
