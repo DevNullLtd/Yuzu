@@ -76,6 +76,7 @@ tus=(
     agents/plugins/process_introspect/src/process_introspect_windows.cpp
     agents/core/src/proc_snapshot_read.cpp # the Windows reader behind the process_introspect leg
     agents/core/src/process_detail_read.cpp # the Windows process listing: snapshot walk and the limited-handle facts
+    agents/core/src/open_descriptor_read.cpp # the Windows answer (unsupported, no worker) and the portable descriptor model it includes
     agents/plugins/file_search/src/file_search_plugin.cpp # the Windows descriptor and pin; checks the portable driver, plan and row headers
     agents/plugins/file_search/src/file_search_shell.cpp # the OS-neutral shell (slot, worker runner, live slice), compiled on every OS
     agents/plugins/certificates/src/protocols_win.cpp # the Windows shell of the protocols report

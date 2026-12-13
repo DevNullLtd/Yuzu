@@ -909,7 +909,7 @@ TEST_CASE("MCP AuditStore: query with mcp_tool field", "[pg][mcp][audit]") {
 #include "pg/pg_raii.hpp"               // PgResult
 #include "dex_app_perf_model.hpp"      // the app-perf read types
 #include "software_inventory_store.hpp"  // typed daily-sync store (ADR-0016)
-#include "software_licensing_store.hpp"  // SLE discovery store (query_software_licenses, ADR-0024)
+#include "software_licensing_store.hpp"  // SLE discovery store (query_software_licenses, ADR-3018)
 #include "app_usage_store.hpp"           // app-usage projection (get_agent_app_usage, wave 7 PR7.2)
 
 #include "guardian_schema_registry.hpp" // guardian_schema_catalog (REST↔MCP parity)
@@ -1477,7 +1477,7 @@ struct McpTestServer {
     /// Empty (the default) means no agent has reported one, so every row reads null.
     std::map<std::string, std::string> guardian_backend_for_test;
 
-    /// ADR-0024 (SLE discovery): optionally wire a typed SoftwareLicensingStore so
+    /// ADR-3018 (SLE discovery): optionally wire a typed SoftwareLicensingStore so
     /// query_software_licenses (the MCP twin of the GET /sle/agents/{id} drill) is
     /// exercised end-to-end — success shape, the deliberate user_scope/user_ref PII
     /// omission (Decision 11), and the store-degrade A4 path. Default nullptr keeps
@@ -38687,7 +38687,7 @@ TEST_CASE("MCP assign_management_group_role: RBAC denial (ManagementGroup:Write,
     CHECK(store.get_group_roles(*created).empty());
 }
 
-// ── query_software_licenses (ADR-0024 SLE discovery — the MCP twin of the ──────
+// ── query_software_licenses (ADR-3018 SLE discovery — the MCP twin of the ──────
 //    GET /api/v1/sle/agents/{id} drill). Same per-device SCOPED SoftwareLicensing:
 //    Read gate (ADR-0017 confinement) as the REST drill, the same #1717 fail-closed
 //    guard, and — crucially — MACHINE-SCOPE FACTS ONLY: the per-user user_ref /
@@ -70778,6 +70778,371 @@ TEST_CASE("MCP get_dex_device_perf_live / procperf_live: the served registration
             CHECK(desc.find(t.verb) != std::string::npos);
         }
     }
+}
+
+// ── A literal typed into a secret-reference field is stored nowhere (ADR-3011) ─────────────────
+//
+// Two MCP sites, one case each so that removing either check fails exactly one of them:
+//   * execute_instruction: refused before the approval ticket (supervised tier), the progress
+//     bridge, the execution row and the dispatch;
+//   * the result-set producer (create_result_set_from_instruction_result): refused before the
+//     execution row, the result-set row and the dispatch.
+namespace {
+constexpr yuzu::server::CommandCapability kMcpSecretRefRow{
+    .plugin = "filehash",
+    .action = "check",
+    .dispatch_class = yuzu::server::DispatchClass::ReadOnly,
+    .mutability = yuzu::server::Mutability::None,
+    .securable = "Infrastructure",
+    .operation = yuzu::server::authz::Operation::Read,
+    .risk_tier = yuzu::server::authz::RiskTier::Medium,
+    .system_reserved = false,
+    .execute_gate = yuzu::server::ExecuteGate::AdminOrApproval,
+    .param_escalation_key = "secret_ref",
+    .param_escalation_securable = "PluginSecret",
+    .secret_param = "secret_ref",
+};
+constexpr const char* kMcpSecretLiteral = "Hunter2 Sentinel-LITERAL";
+
+void wire_secret_ref_row(McpTestServer& ts) {
+    ts.classify_fn_for_test = [](std::string_view, std::string_view)
+        -> std::expected<yuzu::server::CommandCapability, yuzu::server::ClassificationError> {
+        return kMcpSecretRefRow;
+    };
+    ts.authorize_dispatch_fn_for_test =
+        [](const yuzu::server::DispatchCaller&, std::string_view, std::string_view)
+        -> std::expected<yuzu::server::CommandCapability, yuzu::server::detail::DispatchDenial> {
+        return kMcpSecretRefRow;
+    };
+}
+
+bool mcp_audit_holds_literal(const McpTestServer& ts) {
+    for (const auto& d : ts.audit_details)
+        if (d.find("Hunter2") != std::string::npos || d.find("Sentinel-LITERAL") != std::string::npos)
+            return true;
+    return false;
+}
+} // namespace
+
+TEST_CASE("MCP execute_instruction: a malformed secret reference is refused before the approval "
+          "ticket, the execution row and the dispatch, and the literal is stored nowhere",
+          "[mcp][pg][integration][execute][security][dispatch_secrets]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    int dispatched = 0;
+    McpTestServer ts;
+    ts.execution_tracker_for_test = tracker_bundle.get();
+    ts.approval_manager_for_test = &appr;
+    wire_secret_ref_row(ts);
+    const auto dispatch = [&](const std::string&, const std::string&,
+                              const std::vector<std::string>&, const std::string&,
+                              const std::unordered_map<std::string, std::string>&,
+                              const std::string&, const yuzu::server::DispatchCaller&)
+        -> yuzu::server::ConfinedDispatchOutcome {
+        ++dispatched;
+        return {.sent = 1, .command_id = "cmd-1"};
+    };
+    const nlohmann::json call = {
+        {"jsonrpc", "2.0"},
+        {"method", "tools/call"},
+        {"id", 1},
+        {"params",
+         {{"name", "execute_instruction"},
+          {"arguments",
+           {{"plugin", "filehash"},
+            {"action", "check"},
+            {"agent_ids", nlohmann::json::array({"dev-1"})},
+            {"params", {{"secret_ref", kMcpSecretLiteral}}}}}}}};
+
+    SECTION("operator tier: the check at the handler, before the execution row") {
+        ts.start_with_dispatch(dispatch, "operator");
+    }
+    SECTION("supervised tier: the check before the ticket is minted") {
+        ts.start_with_dispatch(dispatch, "supervised");
+    }
+    auto res = ts.call(call.dump());
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInvalidParams);
+    CHECK(body["error"]["data"]["reason"] == "secret_not_configured");
+    CHECK(res->body.find("Hunter2") == std::string::npos);
+    CHECK(res->body.find("Sentinel-LITERAL") == std::string::npos);
+    CHECK(dispatched == 0);
+    CHECK(tracker_bundle.get()->query_executions({}).empty()); // the execution port was never written
+    CHECK(appr.pending_count() == 0); // no approval subject or arguments were stored
+    CHECK_FALSE(mcp_audit_holds_literal(ts));
+}
+
+TEST_CASE("MCP result-set producer: a malformed secret reference is refused before the execution "
+          "row, the result-set row and the dispatch, and the literal is stored nowhere",
+          "[mcp][pg][integration][result-sets][security][dispatch_secrets]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    yuzu::test::ResultSetStorePg rs_bundle;
+    YUZU_REQUIRE_PG_DB_TPL(instr_db, mcp_instr_tpl);
+    pg::PgPool instr_pool{{.conninfo = instr_db.dsn(), .size = 2}};
+    yuzu::server::InstructionStore instr(instr_pool);
+    REQUIRE(instr.is_open());
+    yuzu::server::InstructionDefinition def;
+    def.name = "Hash check";
+    def.version = "1.0";
+    def.plugin = "filehash";
+    def.action = "check";
+    def.type = "action";
+    def.description = "hash check";
+    def.enabled = true;
+    const auto created = instr.create_definition(def);
+    REQUIRE(created.has_value());
+
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    int dispatched = 0;
+    McpTestServer ts;
+    ts.execution_tracker_for_test = tracker_bundle.get();
+    ts.result_set_store_for_test = rs_bundle.get();
+    ts.instruction_store_for_test = &instr;
+    ts.approval_manager_for_test = &appr;
+    wire_secret_ref_row(ts);
+    const auto dispatch = [&](const std::string&, const std::string&,
+                              const std::vector<std::string>&, const std::string&,
+                              const std::unordered_map<std::string, std::string>&,
+                              const std::string&, const yuzu::server::DispatchCaller&)
+        -> yuzu::server::ConfinedDispatchOutcome {
+        ++dispatched;
+        return {.sent = 1, .command_id = "cmd-1"};
+    };
+    SECTION("operator tier: the check at the producer") {
+        ts.start_with_dispatch(dispatch, "operator");
+    }
+    SECTION("supervised tier: the check before the ticket is minted") {
+        ts.start_with_dispatch(dispatch, "supervised");
+    }
+    const nlohmann::json call = {
+        {"jsonrpc", "2.0"},
+        {"method", "tools/call"},
+        {"id", 1},
+        {"params",
+         {{"name", "create_result_set_from_instruction_result"},
+          {"arguments",
+           {{"instruction_id", *created}, {"params", {{"secret_ref", kMcpSecretLiteral}}}}}}}};
+    auto res = ts.call(call.dump());
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInvalidParams);
+    CHECK(body["error"]["data"]["reason"] == "secret_not_configured");
+    CHECK(res->body.find("Hunter2") == std::string::npos);
+    CHECK(res->body.find("Sentinel-LITERAL") == std::string::npos);
+    CHECK(dispatched == 0);
+    CHECK(tracker_bundle.get()->query_executions({}).empty());
+    CHECK(rs_bundle.get()->count_for_owner("test-user") == 0);
+    CHECK(appr.pending_count() == 0); // no approval subject or arguments were stored
+    CHECK_FALSE(mcp_audit_holds_literal(ts));
+}
+
+TEST_CASE("MCP execute_bundle: a malformed secret reference in any step is refused before the "
+          "approval ticket and the dispatch, and the literal is stored nowhere",
+          "[mcp][pg][integration][bundle][security][dispatch_secrets]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    yuzu::server::ResponseStore store(pool);
+    REQUIRE(store.is_open());
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    int dispatched = 0;
+    McpTestServer ts;
+    ts.response_store_for_test = &store;
+    ts.approval_manager_for_test = &appr;
+    wire_secret_ref_row(ts);
+    const auto dispatch = [&](const std::string&, const std::string&,
+                              const std::vector<std::string>&, const std::string&,
+                              const std::unordered_map<std::string, std::string>&,
+                              const std::string&, const yuzu::server::DispatchCaller&)
+        -> yuzu::server::ConfinedDispatchOutcome {
+        ++dispatched;
+        return {.sent = 1, .command_id = "cmd-1"};
+    };
+    SECTION("operator tier: the check at the handler") {
+        ts.start_with_dispatch(dispatch, "operator");
+    }
+    SECTION("supervised tier: the check before the ticket is minted") {
+        ts.start_with_dispatch(dispatch, "supervised");
+    }
+    const nlohmann::json call = {
+        {"jsonrpc", "2.0"},
+        {"method", "tools/call"},
+        {"id", 1},
+        {"params",
+         {{"name", "execute_bundle"},
+          {"arguments",
+           {{"agent_id", "agent-A"},
+            {"steps",
+             nlohmann::json::array(
+                 {{{"plugin", "filehash"},
+                   {"action", "check"},
+                   {"params", {{"secret_ref", kMcpSecretLiteral}}}}})}}}}}};
+    auto res = ts.call(call.dump());
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInvalidParams);
+    CHECK(body["error"]["data"]["reason"] == "secret_not_configured");
+    CHECK(res->body.find("Hunter2") == std::string::npos);
+    CHECK(res->body.find("Sentinel-LITERAL") == std::string::npos);
+    CHECK(dispatched == 0);
+    CHECK(appr.pending_count() == 0); // no approval subject or arguments were stored
+    CHECK_FALSE(mcp_audit_holds_literal(ts));
+}
+
+// A bundle whose steps do not validate is refused before any ticket is minted: the ticket's subject
+// carries every step's parameters, and a step that is not parsed cannot have its reference judged.
+TEST_CASE("MCP execute_bundle: steps that do not validate mint no approval ticket, so a malformed "
+          "reference beside an invalid sibling step is stored nowhere",
+          "[mcp][pg][integration][bundle][security][dispatch_secrets]") {
+    // Both ways the steps fail to validate: a valid step carrying the literal beside a sibling that
+    // names an invalid plugin, and no `steps` at all.
+    const bool steps_absent = GENERATE(false, true);
+    CAPTURE(steps_absent);
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    yuzu::server::ResponseStore store(pool);
+    REQUIRE(store.is_open());
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    int dispatched = 0;
+    McpTestServer ts;
+    ts.response_store_for_test = &store;
+    ts.approval_manager_for_test = &appr;
+    wire_secret_ref_row(ts);
+    const auto dispatch = [&](const std::string&, const std::string&,
+                              const std::vector<std::string>&, const std::string&,
+                              const std::unordered_map<std::string, std::string>&,
+                              const std::string&, const yuzu::server::DispatchCaller&)
+        -> yuzu::server::ConfinedDispatchOutcome {
+        ++dispatched;
+        return {.sent = 1, .command_id = "cmd-1"};
+    };
+    SECTION("operator tier") {
+        ts.start_with_dispatch(dispatch, "operator");
+    }
+    SECTION("supervised tier: refused before the ticket is minted") {
+        ts.start_with_dispatch(dispatch, "supervised");
+    }
+    nlohmann::json arguments = {{"agent_id", "agent-A"}};
+    if (!steps_absent) {
+        arguments["steps"] = nlohmann::json::array(
+            {{{"plugin", "filehash"},
+              {"action", "check"},
+              {"params", {{"secret_ref", kMcpSecretLiteral}}}},
+             {{"plugin", "bad plugin"}, {"action", "check"}}});
+    }
+    const nlohmann::json call = {{"jsonrpc", "2.0"},
+                                 {"method", "tools/call"},
+                                 {"id", 1},
+                                 {"params", {{"name", "execute_bundle"}, {"arguments", arguments}}}};
+    auto res = ts.call(call.dump());
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInvalidParams);
+    // The answer names `steps`: the handler's own text on the operator tier, and on the supervised
+    // tier the same text for an invalid step or the input-schema refusal for an absent one.
+    CHECK(body["error"]["message"].get<std::string>().find("steps") != std::string::npos);
+    CHECK(res->body.find("Hunter2") == std::string::npos);
+    CHECK(res->body.find("Sentinel-LITERAL") == std::string::npos);
+    CHECK(dispatched == 0);
+    CHECK(appr.pending_count() == 0); // no ticket, so no subject or arguments were stored
+    CHECK_FALSE(mcp_audit_holds_literal(ts));
+}
+
+// A call that carries parameters and cannot be judged mints no ticket: the classifier is unwired, or
+// the parameters name no stored definition (schedule create refuses the same case).
+TEST_CASE("MCP supervised tier: parameters that cannot be judged mint no approval ticket",
+          "[mcp][pg][integration][result-sets][bundle][security][dispatch_secrets]") {
+    YUZU_REQUIRE_PG_DB_TPL(instr_db, mcp_instr_tpl);
+    pg::PgPool instr_pool{{.conninfo = instr_db.dsn(), .size = 2}};
+    yuzu::server::InstructionStore instr(instr_pool);
+    REQUIRE(instr.is_open());
+    yuzu::server::InstructionDefinition def;
+    def.name = "Hash check";
+    def.version = "1.0";
+    def.plugin = "filehash";
+    def.action = "check";
+    def.type = "action";
+    def.description = "hash check";
+    def.enabled = true;
+    const auto created = instr.create_definition(def);
+    REQUIRE(created.has_value());
+
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    yuzu::server::ResponseStore store(pool);
+    REQUIRE(store.is_open());
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    yuzu::test::ResultSetStorePg rs_bundle;
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    int dispatched = 0;
+    McpTestServer ts;
+    ts.response_store_for_test = &store;
+    ts.execution_tracker_for_test = tracker_bundle.get();
+    ts.result_set_store_for_test = rs_bundle.get();
+    ts.instruction_store_for_test = &instr;
+    ts.approval_manager_for_test = &appr;
+    wire_secret_ref_row(ts);
+    const auto dispatch = [&](const std::string&, const std::string&,
+                              const std::vector<std::string>&, const std::string&,
+                              const std::unordered_map<std::string, std::string>&,
+                              const std::string&, const yuzu::server::DispatchCaller&)
+        -> yuzu::server::ConfinedDispatchOutcome {
+        ++dispatched;
+        return {.sent = 1, .command_id = "cmd-1"};
+    };
+    std::string tool;
+    nlohmann::json arguments;
+    int expected_code = kInvalidParams;
+    std::string expected_message;
+    const nlohmann::json params = {{"secret_ref", kMcpSecretLiteral}};
+    SECTION("result-set producer: an instruction_id that names no definition") {
+        tool = "create_result_set_from_instruction_result";
+        arguments = {{"instruction_id", "ghost-instruction"}, {"params", params}};
+        expected_message = "the parameters cannot be checked";
+    }
+    SECTION("result-set producer: the classifier is unwired") {
+        ts.classify_fn_for_test = {};
+        tool = "create_result_set_from_instruction_result";
+        arguments = {{"instruction_id", *created}, {"params", params}};
+        expected_code = yuzu::server::mcp::kInternalError;
+        expected_message = "capability classification is unavailable";
+    }
+    SECTION("execute_bundle: the classifier is unwired") {
+        ts.classify_fn_for_test = {};
+        tool = "execute_bundle";
+        arguments = {{"agent_id", "agent-A"},
+                     {"steps", nlohmann::json::array({{{"plugin", "filehash"},
+                                                       {"action", "check"},
+                                                       {"params", params}}})}};
+        expected_code = yuzu::server::mcp::kInternalError;
+        expected_message = "capability classification is unavailable";
+    }
+    ts.start_with_dispatch(dispatch, "supervised");
+    const nlohmann::json call = {{"jsonrpc", "2.0"},
+                                 {"method", "tools/call"},
+                                 {"id", 1},
+                                 {"params", {{"name", tool}, {"arguments", arguments}}}};
+    auto res = ts.call(call.dump());
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == expected_code);
+    CHECK(body["error"]["message"].get<std::string>().find(expected_message) != std::string::npos);
+    CHECK(res->body.find("Hunter2") == std::string::npos);
+    CHECK(res->body.find("Sentinel-LITERAL") == std::string::npos);
+    CHECK(dispatched == 0);
+    CHECK(tracker_bundle.get()->query_executions({}).empty());
+    CHECK(appr.pending_count() == 0); // no ticket, so no subject or arguments were stored
+    CHECK_FALSE(mcp_audit_holds_literal(ts));
 }
 
 // ── File search job tools: the MCP twins of the four REST routes ─────────────

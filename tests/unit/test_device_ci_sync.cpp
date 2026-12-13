@@ -651,6 +651,11 @@ TEST_CASE("redact_mount_points: user-profile and /Volumes entries are replaced a
     CHECK(run("C:/Users/Bob/mnt") == R{"[redacted]", true});
     CHECK(run("c:\\documents and settings\\bob") == R{"[redacted]", true});
     CHECK(run("/Volumes/Backup") == R{"[redacted]", true});
+    CHECK(run("/media/alice/stick") == R{"[redacted]", true});
+    CHECK(run("/run/media/alice/stick") == R{"[redacted]", true});
+    CHECK(run("/media") == R{"[redacted]", true});
+    CHECK(run("D:\\Media\\Photos") == R{"[redacted]", true}); // the same roots on every OS
+    CHECK(run("/data,/run/media/bob/disk") == R{"/data,[redacted]", true});
 
     // macOS can spell the firmlinked user tree under the Data volume; the bare volume stays.
     CHECK(run("/System/Volumes/Data/Users/alice") == R{"[redacted]", true});
@@ -662,6 +667,9 @@ TEST_CASE("redact_mount_points: user-profile and /Volumes entries are replaced a
     // The root match is on a segment boundary.
     CHECK(run("/Usersx/a") == R{"/Usersx/a", false});
     CHECK(run("/Volumes2") == R{"/Volumes2", false});
+    CHECK(run("/mediafoo/a") == R{"/mediafoo/a", false});
+    CHECK(run("/run/mediax") == R{"/run/mediax", false});
+    CHECK(run("/run") == R{"/run", false});
 
     // A list keeps its clean entries and its order.
     CHECK(run("/,/Volumes/Data") == R{"/,[redacted]", true});
@@ -696,6 +704,16 @@ TEST_CASE("device_ci v2: a redacted mount point marks the section constrained an
         CHECK(p.rows.at("partition")[0] == Rec{"0", "2", "1000", "APFS", "[redacted]", "-"});
         CHECK(level_of(p, "partition") == "constrained");
         CHECK(reason_of(p, "partition") == "agent:mount_points_redacted;macos:partial");
+    }
+    SECTION("volume: a /media/<user>/<label> entry, and the plugin's own reason is kept after the token") {
+        in.volumes = cap("volume|sdb1|/media/alice/USB|sdb|vfat|1000|sysfs", YUZU_RESULT_STATUS_CONSTRAINED,
+                         "linux:volumes:enumeration_incomplete");
+        const auto p = parse_blob(device_ci_canonical_blob_v2(sample(), in));
+        REQUIRE(p.rows.at("volume").size() == 1);
+        CHECK(p.rows.at("volume")[0][1] == "[redacted]");
+        CHECK(level_of(p, "volume") == "constrained");
+        CHECK(reason_of(p, "volume") ==
+              "agent:mount_points_redacted;linux:volumes:enumeration_incomplete");
     }
     SECTION("a framing byte inside a root segment cannot hide a personal path") {
         in.volumes = cap(std::string("volume|A|/Us\x1f") + "ers/alice|d1|apfs|1|-\n" +

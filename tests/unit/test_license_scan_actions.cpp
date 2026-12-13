@@ -13,7 +13,7 @@
  * answers "surfaces", nothing more. The Linux assertion below is the part that
  * covers migrated code, and it only runs on Linux (CI).
  *
- * "surfaces" always returns rc 0 by design (ADR-0024 D3: probe_status
+ * "surfaces" always returns rc 0 by design (ADR-3018 D3: probe_status
  * reporting never fails the call), and each platform's run_platform_surfaces
  * appends at least one ProbeOutcome, so one `probe_status|` line is guaranteed
  * on every host.

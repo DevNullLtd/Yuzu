@@ -28,6 +28,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -87,7 +88,41 @@ std::optional<LoadedPlugin> load_software_actions_plugin() {
     return LoadedPlugin{std::move(*handle), descriptor};
 }
 
+bool is_listed_action(const YuzuPluginDescriptor* d, std::string_view name) {
+    for (const char* const* a = d->actions; a && *a; ++a) {
+        if (name == *a)
+            return true;
+    }
+    return false;
+}
+
 } // namespace
+
+// Declaration read from the real plugin library, on every OS (the table is never
+// #ifdef'd on target OS). No action is dispatched: list_upgradable would run
+// softwareupdate/apt/winget, which this file keeps out of the unit suites.
+TEST_CASE("software_actions plugin: list_upgradable is the one session action, Windows only",
+          "[software_actions]") {
+    // Not a skip: the plugin library is in this executable's deps, so a missing
+    // library fails here.
+    auto plugin = load_software_actions_plugin();
+    REQUIRE(plugin.has_value());
+    const auto* d = plugin->descriptor;
+    REQUIRE(d->abi_version >= 5);
+
+    REQUIRE(d->session_action_count == 1);
+    REQUIRE(d->session_actions != nullptr);
+    CHECK(std::string_view{d->session_actions[0].action} == "list_upgradable");
+    // Linux and macOS leave the bit unset: those legs run in the daemon, where an
+    // ordinary `session_user` parameter is ignored by execute().
+    CHECK(d->session_actions[0].os_mask == YUZU_SESSION_OS_WINDOWS);
+    CHECK(d->session_actions[0].deadline_seconds == 120);
+    CHECK(d->session_actions[0].deferred_collector == nullptr);
+    CHECK(d->session_collector_count == 0);
+
+    CHECK(is_listed_action(d, "list_upgradable"));
+    CHECK(is_listed_action(d, "installed_count"));
+}
 
 #ifndef _WIN32
 

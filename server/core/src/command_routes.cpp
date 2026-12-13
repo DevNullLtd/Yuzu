@@ -649,14 +649,15 @@ void register_command_routes(HttpRouteSink& sink, Deps deps) {
             // deny+redirect, no new ticket-mint surface on this route).
             const bool is_approval_required =
                 denial.reason == yuzu::server::detail::DispatchDenialReason::ApprovalRequired;
-            // ADR-3011: the two secret refusals are not authorization verdicts. Every other
+            // ADR-3011: the secret refusals are not authorization verdicts. Every other
             // reason that reaches the generic arm below is worded `permission denied: ...` with
             // 403, which would tell an operator whose secret reference is unknown that they
             // lack a grant. These take class, message and remediation from the one shared
             // wording and carry their machine-readable `reason`.
             const bool is_secret_denial =
                 denial.reason == yuzu::server::detail::DispatchDenialReason::SecretNotConfigured ||
-                denial.reason == yuzu::server::detail::DispatchDenialReason::SecretUnavailable;
+                denial.reason == yuzu::server::detail::DispatchDenialReason::SecretUnavailable ||
+                denial.reason == yuzu::server::detail::DispatchDenialReason::SecretNotUtf8;
             const auto secret_text =
                 is_secret_denial
                     ? yuzu::server::describe_dispatch_denial(denial.reason, plugin, action, denial,

@@ -2377,3 +2377,62 @@ TEST_CASE("registry: n_fields equals the column count of every table-backed kind
         CHECK(n == d.n_fields);
     }
 }
+
+// The typed faults the hardware record page reads. Kills: a fault vector that drifts from the served
+// entries (a skipped section, entries in the order the sections were stored instead of registry
+// order), a JSON that differs from `hardware_ci_sections_json`, and a fault taken from the reason
+// text: a forged `server:` token on rows whose count and digest agree carries no fault.
+TEST_CASE("served_ci_sections: the typed faults run parallel to the served entries",
+          "[hardware][model][sections][digest]") {
+    auto lost = digested_section("cpu", "ok", "", cpu_rows(3));
+    lost.rows.pop_back(); // count and digest both disagree: RowCount
+    auto edited = digested_section("disk", "ok", "", Rows{{"0", "M", "1", "ssd", "sata"}});
+    edited.rows[0][1] = "Edited"; // same count, different content: Content
+    const auto forged = digested_section("dimm", "ok", "server:row_count_mismatch",
+                                         Rows{{"DIMM 0", "8192", "DDR4", "3200", "m", "p", "s"}});
+    const auto forged_status = make_section("chassis", "ok", "server:content_digest_mismatch");
+    const auto intact = digested_section("swap", "ok", "", Rows{{"pagefile", "4096", "registry"}});
+    // Stored order is not registry order: the entries and faults follow the registry.
+    const std::vector<DeviceCiSection> stored = {edited, forged, lost, forged_status, intact};
+    const DeviceCiRecord rec;
+
+    const auto served = served_ci_sections(rec, stored);
+    REQUIRE(served.json.size() == 5);
+    REQUIRE(served.faults.size() == served.json.size());
+    const std::vector<std::pair<std::string, SectionFault>> expect = {{"chassis", SectionFault::None},
+                                                                      {"cpu", SectionFault::RowCount},
+                                                                      {"dimm", SectionFault::None},
+                                                                      {"disk", SectionFault::Content},
+                                                                      {"swap", SectionFault::None}};
+    for (std::size_t i = 0; i < expect.size(); ++i) {
+        INFO(expect[i].first);
+        CHECK(served.json[i]["kind"] == expect[i].first);
+        CHECK(served.faults[i] == expect[i].second);
+    }
+    // Withheld rows follow the fault; a forged token on consistent rows serves its rows.
+    CHECK(served.json[1]["rows"].empty());
+    CHECK(served.json[2]["rows"].size() == 1);
+    CHECK(served.json[2]["reason"] == "server:row_count_mismatch");
+    // The REST and MCP body is this JSON, unchanged.
+    CHECK(hardware_ci_sections_json(rec, stored) == served.json);
+
+    // The injected digest provider reaches every table-backed section; a status-only kind has none.
+    const auto unverified = served_ci_sections(rec, stored, &failing_digest);
+    REQUIRE(unverified.faults.size() == 5);
+    CHECK(unverified.faults[0] == SectionFault::None);
+    CHECK(unverified.faults[2] == SectionFault::Unverifiable);
+    CHECK(unverified.faults[4] == SectionFault::Unverifiable);
+    CHECK(unverified.json[4]["rows"].size() == 1); // Unverifiable keeps its rows
+    CHECK(served_ci_sections(rec, {}).json.empty());
+    CHECK(served_ci_sections(rec, {}).faults.empty());
+}
+
+TEST_CASE("ci_columns: the declared columns of a kind, in registry order", "[hardware][model][sections]") {
+    for (const auto& d : kDeviceCiSections) {
+        INFO(d.section);
+        CHECK(static_cast<int>(ci_columns(d).size()) == d.n_fields);
+    }
+    const auto cpu = ci_columns(def_of("cpu"));
+    CHECK(cpu.front() == "idx");
+    CHECK(cpu.back() == "stepping");
+}

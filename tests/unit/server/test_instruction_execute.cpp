@@ -2938,6 +2938,7 @@ TEST_CASE("execute: a build-time denial is worded by its class on the core, the 
     const Case cases[] = {
         {DispatchDenialReason::SecretNotConfigured, 400, "secret_not_configured", false, true},
         {DispatchDenialReason::SecretUnavailable, 500, "secret_unavailable", true, true},
+        {DispatchDenialReason::SecretNotUtf8, 400, "secret_not_utf8", false, true},
         // The permission class keeps today's answer.
         {DispatchDenialReason::Forbidden, 403, "dispatch_denied", false, false},
     };
@@ -3412,4 +3413,66 @@ TEST_CASE("execute: a params key with a NUL or control byte is refused param_key
                     {{"route", "instruction_execute"}, {"reason", "param_key_invalid"}}) +
               r.counter("yuzu_server_dispatch_target_rejected_total",
                         {{"route", "mcp"}, {"reason", "param_key_invalid"}}) >= 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A literal typed into a secret-reference field is stored nowhere (ADR-3011).
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+constexpr std::array<CommandCapability, 1> kSecretRefRows{CommandCapability{
+    .plugin = "testplug",
+    .action = "secret_scan",
+    .dispatch_class = DispatchClass::ReadOnly,
+    .mutability = Mutability::None,
+    .securable = "Infrastructure",
+    .operation = authz::Operation::Read,
+    .risk_tier = authz::RiskTier::Low,
+    .system_reserved = false,
+    .execute_gate = ExecuteGate::AdminOrApproval,
+    .param_escalation_key = "secret_ref",
+    .param_escalation_securable = "PluginSecret",
+    .secret_param = "secret_ref",
+}};
+} // namespace
+
+TEST_CASE("execute: a malformed secret reference is refused before the approval, the audit row and "
+          "the execution row, and the literal is stored nowhere",
+          "[instruction_execute][security]") {
+    constexpr const char* kLiteral = "Hunter2 Sentinel-LITERAL";
+    Rig r;
+    r.caps = CommandCapabilityRegistry{std::span<const CommandCapability>(kSecretRefRows)};
+    r.defs["d"] = make_def("d", "secret_scan", "always"); // "always": the approval step would run
+    auto out = run(r.request("d", json{{"params", json{{"secret_ref", kLiteral}}}},
+                             make_caller("root", true)),
+                   r.ports(), r.audit());
+    const auto* ref = as_refusal(out);
+    REQUIRE(ref);
+    CHECK(ref->kind == RefusalKind::kDispatchDenied);
+    REQUIRE(ref->denial);
+    CHECK(ref->denial->reason == DispatchDenialReason::SecretNotConfigured);
+    CHECK(r.calls.empty());     // nothing dispatched
+    CHECK(r.approvals.empty()); // no approval ticket
+    CHECK(r.rows.empty());      // create_execution never called
+    CHECK(r.counter("yuzu_server_dispatch_denied_total", {{"reason", "secret_not_configured"}}) == 1);
+    REQUIRE(r.audits.size() == 1);
+    CHECK(r.audits[0].result == "denied"); // no `requested` row
+    CHECK(ref->message.find("Hunter2") == std::string::npos);
+    CHECK(ref->message.find("Sentinel-LITERAL") == std::string::npos);
+    CHECK(ref->remediation.find("Hunter2") == std::string::npos);
+    for (const auto& a : r.audits)
+        CHECK(a.detail.find("Hunter2") == std::string::npos);
+}
+
+TEST_CASE("execute: a well-formed secret reference still creates the row and dispatches",
+          "[instruction_execute]") {
+    Rig r;
+    r.caps = CommandCapabilityRegistry{std::span<const CommandCapability>(kSecretRefRows)};
+    r.defs["d"] = make_def("d", "secret_scan");
+    auto out = run(r.request("d", json{{"params", json{{"secret_ref", "it_ks"}}}},
+                             make_caller("root", true)),
+                   r.ports(), r.audit());
+    REQUIRE(as_dispatched(out));
+    REQUIRE(r.rows.size() == 1);
+    CHECK(r.rows[0].parameter_values.find("it_ks") != std::string::npos);
 }
