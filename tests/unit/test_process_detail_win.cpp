@@ -210,6 +210,31 @@ TEST_CASE("windows list: row cap is truncated, end of list is not, malformed has
     CHECK(bad.rows.empty());
 }
 
+TEST_CASE("snapshot_capacity_for: needed plus headroom up to the ceiling, nothing one byte past it",
+          "[process_detail][agent]") {
+    using namespace yuzu::shared;
+    constexpr std::uint64_t kHeadroom = 64 * 1024;
+    constexpr std::uint64_t kLast = kMaxSystemProcessSnapshotBytes - kHeadroom;
+    REQUIRE(snapshot_capacity_for(0).has_value());
+    CHECK(*snapshot_capacity_for(0) == kHeadroom);
+    CHECK(*snapshot_capacity_for(1 << 20) == (1u << 20) + kHeadroom);
+    REQUIRE(snapshot_capacity_for(kLast).has_value());
+    CHECK(*snapshot_capacity_for(kLast) == kMaxSystemProcessSnapshotBytes);
+    CHECK_FALSE(snapshot_capacity_for(kLast + 1).has_value());
+    CHECK_FALSE(snapshot_capacity_for(UINT64_MAX).has_value());
+}
+
+TEST_CASE("windows list: the empty buffer a refused snapshot leaves is not listed and has no rows",
+          "[process_detail][agent]") {
+    const std::vector<unsigned char> none;
+    const auto list = yuzu::shared::assemble_windows_list(
+        yuzu::shared::parse_system_process_buffer(none, 0, 8),
+        [](std::uint32_t) { return good_facts(); });
+    CHECK_FALSE(list.listed);
+    CHECK(list.list_error == 13);
+    CHECK(list.rows.empty());
+}
+
 TEST_CASE("windows list: pid 0 is skipped and facts are read once per row with a create time",
           "[process_detail][agent]") {
     const auto buf = snapshot({{.pid = 0}, {.pid = 1, .created = 0}, {.pid = 2}});
@@ -297,14 +322,43 @@ TEST_CASE("settle: an IsWow64Process2 error marks only the architecture",
     }
 }
 
-TEST_CASE("settle: the machine table", "[process_detail][agent]") {
+TEST_CASE("windows_arch: an x64 or x86 host never consults the machine info",
+          "[process_detail][agent]") {
     using namespace yuzu::shared;
-    CHECK(windows_arch(kMachineI386, kMachineAmd64) == ProcArch::x86);
-    CHECK(windows_arch(kMachineUnknown, kMachineAmd64) == ProcArch::x64);
-    CHECK(windows_arch(kMachineUnknown, kMachineI386) == ProcArch::x86);
-    CHECK(windows_arch(kMachineUnknown, kMachineArm64) == ProcArch::unknown);
-    CHECK(windows_arch(kMachineArmNt, kMachineArm64) == ProcArch::arm);
-    CHECK(windows_arch(0x1234, kMachineAmd64) == ProcArch::unknown);
+    CHECK(windows_arch(kMachineI386, kMachineAmd64, 0) == ProcArch::x86);
+    CHECK(windows_arch(kMachineUnknown, kMachineAmd64, 0) == ProcArch::x64);
+    CHECK(windows_arch(kMachineUnknown, kMachineI386, 0) == ProcArch::x86);
+    CHECK(windows_arch(kMachineUnknown, kMachineAmd64, kMachineArm64) == ProcArch::x64);
+    CHECK(windows_arch(kMachineUnknown, kMachineI386, kMachineArm64) == ProcArch::x86);
+    CHECK(windows_arch(0x1234, kMachineAmd64, 0) == ProcArch::unknown);
+}
+
+TEST_CASE("windows_arch: on an ARM64 host the machine info names the process",
+          "[process_detail][agent]") {
+    using namespace yuzu::shared;
+    CHECK(windows_arch(kMachineUnknown, kMachineArm64, kMachineArm64) == ProcArch::arm64);
+    CHECK(windows_arch(kMachineUnknown, kMachineArm64, kMachineAmd64) == ProcArch::x64);
+    CHECK(windows_arch(kMachineUnknown, kMachineArm64, 0) == ProcArch::unknown);
+    CHECK(windows_arch(kMachineUnknown, kMachineArm64, 0x1234) == ProcArch::unknown);
+}
+
+TEST_CASE("windows_arch: a WoW64 process keeps its own machine on an ARM64 host",
+          "[process_detail][agent]") {
+    using namespace yuzu::shared;
+    CHECK(windows_arch(kMachineI386, kMachineArm64, kMachineArm64) == ProcArch::x86);
+    CHECK(windows_arch(kMachineArmNt, kMachineArm64, kMachineArm64) == ProcArch::arm);
+    CHECK(windows_arch(kMachineArmNt, kMachineArm64, 0) == ProcArch::arm);
+}
+
+TEST_CASE("settle: the architecture of a native process on an ARM64 host",
+          "[process_detail][agent]") {
+    auto facts = good_facts();
+    facts.native_machine = yuzu::shared::kMachineArm64;
+    CHECK(got(settle(facts).row.arch) == ProcArch::unknown);
+    facts.machine_info = yuzu::shared::kMachineArm64;
+    CHECK(got(settle(facts).row.arch) == ProcArch::arm64);
+    facts.machine_info = yuzu::shared::kMachineAmd64;
+    CHECK(got(settle(facts).row.arch) == ProcArch::x64);
 }
 
 TEST_CASE("settle: integrity RIDs pass through and elevated false is a value",

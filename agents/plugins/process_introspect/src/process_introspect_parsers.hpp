@@ -22,6 +22,7 @@
 #pragma once
 
 #include <yuzu/agent/proc_snapshot_read.hpp> // kWin* constants
+#include <proc_visibility.hpp>
 
 #include <array>
 #include <charconv>
@@ -259,9 +260,9 @@ win_priority_token(std::uint32_t priority_class) noexcept {
 
 namespace detail {
 
-[[nodiscard]] inline bool is_space(char c) noexcept {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
-}
+using yuzu::shared::mount_text::for_each_line;
+using yuzu::shared::mount_text::is_space;
+using yuzu::shared::mount_text::next_token;
 
 [[nodiscard]] inline std::string_view trim(std::string_view s) noexcept {
     while (!s.empty() && is_space(s.front()))
@@ -269,18 +270,6 @@ namespace detail {
     while (!s.empty() && is_space(s.back()))
         s.remove_suffix(1);
     return s;
-}
-
-/// Next whitespace-delimited token; advances `s` past it. Empty when none is left.
-[[nodiscard]] inline std::string_view next_token(std::string_view& s) noexcept {
-    while (!s.empty() && is_space(s.front()))
-        s.remove_prefix(1);
-    std::size_t n = 0;
-    while (n < s.size() && !is_space(s[n]))
-        ++n;
-    const std::string_view t = s.substr(0, n);
-    s.remove_prefix(n);
-    return t;
 }
 
 template <typename T>
@@ -292,17 +281,6 @@ template <typename T>
     if (ec != std::errc{} || p != s.data() + s.size())
         return std::nullopt;
     return v;
-}
-
-/// Calls `fn(line)` for each '\n'-separated line.
-template <typename Fn> inline void for_each_line(std::string_view text, Fn&& fn) {
-    while (!text.empty()) {
-        const std::size_t nl = text.find('\n');
-        fn(text.substr(0, nl));
-        if (nl == std::string_view::npos)
-            break;
-        text.remove_prefix(nl + 1);
-    }
 }
 
 } // namespace detail
@@ -366,60 +344,11 @@ struct StatFields {
 
 // ---------------------------------------------------------------------------
 // /proc/self/mountinfo: is /proc mounted so that other accounts' processes are hidden?
+// The judge, agents/shared/proc_visibility.hpp, is shared with agent core's open-descriptor reader.
 // ---------------------------------------------------------------------------
 
-enum class ProcVisibility { visible, hidden, unknown };
-
-/// A line counts when its mount point (field 5) is exactly `/proc` and the filesystem type
-/// after the ` - ` separator is `proc`. The LAST counting line decides (a later mount covers an
-/// earlier one). In its super-options, `hidepid=<v>`: absent, 0, off, 1 or noaccess -> visible
-/// (under hidepid=1 the open is refused with EPERM, not ENOENT; measured as permission_denied for
-/// uid 65534 on a WSL2 6.18 kernel, README Privileges); any other value
-/// (2, invisible, 4, ptraceable, or one this code does not know) -> hidden. Kernels before 5.8
-/// print the number, later ones the name, so both are accepted. No counting line -> unknown.
-[[nodiscard]] inline ProcVisibility proc_visibility(std::string_view mountinfo) {
-    std::optional<ProcVisibility> verdict;
-    detail::for_each_line(mountinfo, [&](std::string_view line) {
-        const std::size_t sep = line.find(" - ");
-        if (sep == std::string_view::npos)
-            return;
-        std::string_view pre = line.substr(0, sep);
-        std::string_view post = line.substr(sep + 3);
-        // field 5 of the pre-separator part is the mount point.
-        std::string_view point;
-        for (int i = 0; i < 5; ++i) {
-            point = detail::next_token(pre);
-            if (point.empty())
-                return;
-        }
-        if (point != "/proc")
-            return;
-        const std::size_t t1 = post.find(' ');
-        if (post.substr(0, t1) != "proc" || t1 == std::string_view::npos)
-            return;
-        post.remove_prefix(t1 + 1);
-        const std::size_t t2 = post.find(' '); // skip the mount source
-        if (t2 == std::string_view::npos)
-            return;
-        std::string_view opts = post.substr(t2 + 1);
-        opts = opts.substr(0, opts.find(' '));
-        ProcVisibility v = ProcVisibility::visible;
-        while (!opts.empty()) {
-            const std::size_t c = opts.find(',');
-            const std::string_view o = opts.substr(0, c);
-            if (o.starts_with("hidepid=")) {
-                const std::string_view val = o.substr(8);
-                if (!(val == "0" || val == "off" || val == "1" || val == "noaccess"))
-                    v = ProcVisibility::hidden;
-            }
-            if (c == std::string_view::npos)
-                break;
-            opts.remove_prefix(c + 1);
-        }
-        verdict = v;
-    });
-    return verdict.value_or(ProcVisibility::unknown);
-}
+using yuzu::shared::ProcVisibility;
+using yuzu::shared::proc_visibility;
 
 // ---------------------------------------------------------------------------
 // /proc/<pid>/status

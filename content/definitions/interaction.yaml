@@ -23,11 +23,13 @@ metadata:
     bridge (a Shell_NotifyIconW balloon; it needs the installer-registered
     task and helper, and answers status|not_reachable when nobody is signed
     in or either is absent). On macOS it runs in the console user's session
-    through the same bridge (a transient panel in the corner of the screen
-    that takes no click and no key; it needs the session helper and its
-    LaunchAgent that the package installs, and answers status|not_reachable
-    when nobody is signed in on the console or the helper cannot be
-    started). On Linux it runs in each signed-in user's active graphical
+    through the same bridge, or in a named user's session when session_user
+    names a user who is signed in off the console (a transient panel in the
+    corner of the screen that takes no click and no key, seen in a session
+    that is not on the console only when the user switches back to it; it
+    needs the session helper and its LaunchAgent that the package installs,
+    and answers status|not_reachable when nobody is signed in on the console
+    or the named user is not signed in, or the helper cannot be started). On Linux it runs in each signed-in user's active graphical
     session (x11 or wayland, root's excepted) through the same bridge, with
     notify-send; it needs the session helper and its systemd user units
     that the packages install, a kernel of 6.5 or later and notify-send,
@@ -70,8 +72,12 @@ spec:
           Reach only the signed-in account with this name, as the device names it (Windows:
           usually DOMAIN\name; macOS: the short account name; Linux: the login name), compared
           without regard to ASCII case. Omit to reach every active session (macOS: the console
-          user's; Linux: each signed-in user's active graphical session). An account that is
-          not signed in (Linux: to an active graphical session) is answered status|not_reachable.
+          user's alone; Linux: each signed-in user's active graphical session). On macOS a named
+          account is reached in its own signed-in session even when that session is not on the
+          console; a form shown there is not seen until that user switches back to it, and the
+          call ends at its time with the status a form nobody answers gets. An account that is
+          not signed in (macOS: with the login finished; Linux: to an active graphical session)
+          is answered status|not_reachable.
         maxLength: 256
 
   result:
@@ -91,7 +97,7 @@ spec:
       - name: status
         type: string
         description: >-
-          Outcome of the notification attempt: ok (shown, or handed to the OS successfully), suppressed|<reason> (Do Not Disturb was active), error|<reason> (missing/invalid parameter, an unsupported platform, or a notification the system could not show; on Linux that is notify-send not installed or not exiting cleanly, which the typed result names as interaction:notify_send_not_installed or interaction:notify_send_failed), not_reachable (Windows: nobody signed in, or the installer task is absent; macOS: nobody signed in on the console, the session helper is not installed, or this build carries no signing identity for it; Linux: nobody signed in to an active graphical session, a kernel older than 6.5, the session helper units not installed, or the helper did not connect in time), busy (four calls already run on that helper, try again later), or timeout (the call was sent and its time ran out, and the notification may have been seen). Values: ok, suppressed|<reason>, error|<reason>, not_reachable, busy, timeout (reason is free text).
+          Outcome of the notification attempt: ok (shown, or handed to the OS successfully), suppressed|<reason> (Do Not Disturb was active), error|<reason> (missing/invalid parameter, an unsupported platform, or a notification the system could not show; on Linux that is notify-send not installed or not exiting cleanly, which the typed result names as interaction:notify_send_not_installed or interaction:notify_send_failed), not_reachable (Windows: nobody signed in, or the installer task is absent; macOS: nobody signed in on the console (a call that names a user: that user not signed in with the login finished), the session helper is not installed, or this build carries no signing identity for it; Linux: nobody signed in to an active graphical session, a kernel older than 6.5, the session helper units not installed, or the helper did not connect in time), busy (four calls already run on that helper, try again later), or timeout (the call was sent and its time ran out, and the notification may have been seen). Values: ok, suppressed|<reason>, error|<reason>, not_reachable, busy, timeout (reason is free text).
         example: "error|missing required parameter: title"
         platforms: [windows, linux, darwin]
 
@@ -126,8 +132,10 @@ metadata:
     native form shown in each signed-in user's session through the agent's
     user-session bridge (always on top without taking the keyboard; it needs
     the installer-registered task and helper). On macOS it is a native
-    AppKit panel shown in the console user's session through the same bridge
-    (floating, and it takes the keyboard when the user clicks into it; it
+    AppKit panel shown in the console user's session through the same bridge,
+    or in a named user's session when session_user names a user who is signed
+    in off the console, where it is seen only when the user switches back to
+    it (floating, and it takes the keyboard when the user clicks into it; it
     needs the session helper and its LaunchAgent that the package installs).
     On Linux it is a zenity dialog in each signed-in user's active graphical
     session (x11 or wayland, root's excepted) through the same bridge; it
@@ -138,8 +146,8 @@ metadata:
     answers status|unavailable|dialog timed out). Closing a dialog answers
     its close button, and on Linux a closed yes/no dialog answers no, because
     zenity cannot tell a close from No. When nobody is signed in (macOS: on
-    the console; Linux: to an active graphical session) or the helper cannot
-    be started, it reports `status|not_reachable` instead of a fabricated
+    the console, or the named user; Linux: to an active graphical session) or
+    the helper cannot be started, it reports `status|not_reachable` instead of a fabricated
     button.
   tags: [interaction, dialog, user]
 
@@ -177,8 +185,12 @@ spec:
           Reach only the signed-in account with this name, as the device names it (Windows:
           usually DOMAIN\name; macOS: the short account name; Linux: the login name), compared
           without regard to ASCII case. Omit to reach every active session (macOS: the console
-          user's; Linux: each signed-in user's active graphical session). An account that is
-          not signed in (Linux: to an active graphical session) is answered status|not_reachable.
+          user's alone; Linux: each signed-in user's active graphical session). On macOS a named
+          account is reached in its own signed-in session even when that session is not on the
+          console; a form shown there is not seen until that user switches back to it, and the
+          call ends at its time with the status a form nobody answers gets. An account that is
+          not signed in (macOS: with the login finished; Linux: to an active graphical session)
+          is answered status|not_reachable.
         maxLength: 256
 
   result:
@@ -205,7 +217,7 @@ spec:
         type: string # sentinel, or a dialog that could not be shown. Empty on
                      # a normal button-press response.
         description: >-
-          Set when no button could be returned: a validation failure (missing title/message, a title or message over its limit, or a bad buttons value — every platform), the not_reachable sentinel (Windows: nobody signed in, or the installer task is absent; macOS: nobody signed in on the console, the session helper is not installed, or this build carries no signing identity for it; Linux: nobody signed in to an active graphical session, a kernel older than 6.5, the session helper units not installed, or the helper did not connect in time), a dialog that could not be shown or that reached its time (unavailable|dialog could not be shown, or unavailable|dialog timed out; on Linux the cause is zenity not installed, no display to show it on, or zenity failing, which the typed result names as interaction:zenity_not_installed, interaction:no_display or interaction:zenity_failed), busy (four calls already run on that helper, try again later), or timeout (the call was sent and its time ran out, and the form may have been seen). Empty on a normal button-press response. Values: not_reachable, busy, timeout, error|<reason>, unavailable|<reason>.
+          Set when no button could be returned: a validation failure (missing title/message, a title or message over its limit, or a bad buttons value — every platform), the not_reachable sentinel (Windows: nobody signed in, or the installer task is absent; macOS: nobody signed in on the console (a call that names a user: that user not signed in with the login finished), the session helper is not installed, or this build carries no signing identity for it; Linux: nobody signed in to an active graphical session, a kernel older than 6.5, the session helper units not installed, or the helper did not connect in time), a dialog that could not be shown or that reached its time (unavailable|dialog could not be shown, or unavailable|dialog timed out; on Linux the cause is zenity not installed, no display to show it on, or zenity failing, which the typed result names as interaction:zenity_not_installed, interaction:no_display or interaction:zenity_failed), busy (four calls already run on that helper, try again later), or timeout (the call was sent and its time ran out, and the form may have been seen). Empty on a normal button-press response. Values: not_reachable, busy, timeout, error|<reason>, unavailable|<reason>.
         example: "error|missing required parameter: title"
         platforms: [windows, linux, darwin]
 
@@ -241,8 +253,10 @@ metadata:
     user-session bridge (no PowerShell; it needs the installer-registered
     task and helper; an answer is cut at 1,024 characters). On macOS it is a
     native AppKit panel shown in the console user's session through the same
-    bridge (it needs the session helper and its LaunchAgent that the package
-    installs; the answer is cut at the same length). On Linux it is a zenity
+    bridge, or in a named user's session when session_user names a user who is
+    signed in off the console, where it is seen only when the user switches
+    back to it (it needs the session helper and its LaunchAgent that the
+    package installs; the answer is cut at the same length). On Linux it is a zenity
     entry dialog in each signed-in user's active graphical session (x11 or
     wayland, root's excepted) through the same bridge; it needs the session
     helper and its systemd user units that the packages install, a kernel of
@@ -286,8 +300,12 @@ spec:
           Reach only the signed-in account with this name, as the device names it (Windows:
           usually DOMAIN\name; macOS: the short account name; Linux: the login name), compared
           without regard to ASCII case. Omit to reach every active session (macOS: the console
-          user's; Linux: each signed-in user's active graphical session). An account that is
-          not signed in (Linux: to an active graphical session) is answered status|not_reachable.
+          user's alone; Linux: each signed-in user's active graphical session). On macOS a named
+          account is reached in its own signed-in session even when that session is not on the
+          console; a form shown there is not seen until that user switches back to it, and the
+          call ends at its time with the status a form nobody answers gets. An account that is
+          not signed in (macOS: with the login finished; Linux: to an active graphical session)
+          is answered status|not_reachable.
         maxLength: 256
 
   result:
@@ -322,7 +340,7 @@ spec:
       - name: status
         type: string
         description: >-
-          Set instead of response/cancelled when the dialog never ran: a validation failure (every platform), not_reachable (Windows: nobody signed in, or the installer task is absent; macOS: nobody signed in on the console, the session helper is not installed, or this build carries no signing identity for it; Linux: nobody signed in to an active graphical session, a kernel older than 6.5, the session helper units not installed, or the helper did not connect in time), an unavailable dialog (including a form that reached its time; on Linux the cause is zenity not installed or zenity failing, which the typed result names as interaction:zenity_not_installed or interaction:zenity_failed), busy (four calls already run on that helper, try again later), or timeout (the call was sent and its time ran out, and the form may have been seen). Values: not_reachable, busy, timeout, error|<reason>, unavailable|<reason>.
+          Set instead of response/cancelled when the dialog never ran: a validation failure (every platform), not_reachable (Windows: nobody signed in, or the installer task is absent; macOS: nobody signed in on the console (a call that names a user: that user not signed in with the login finished), the session helper is not installed, or this build carries no signing identity for it; Linux: nobody signed in to an active graphical session, a kernel older than 6.5, the session helper units not installed, or the helper did not connect in time), an unavailable dialog (including a form that reached its time; on Linux the cause is zenity not installed or zenity failing, which the typed result names as interaction:zenity_not_installed or interaction:zenity_failed), busy (four calls already run on that helper, try again later), or timeout (the call was sent and its time ran out, and the form may have been seen). Values: not_reachable, busy, timeout, error|<reason>, unavailable|<reason>.
         example: "error|missing required parameter: title"
         platforms: [windows, linux, darwin]
 
@@ -361,7 +379,8 @@ metadata:
     characters). On macOS it is one native AppKit panel shown in the
     console user's session through the same bridge (text fields, check boxes
     and pop-up lists, with the same limits; it needs the session helper and
-    its LaunchAgent that the package installs). On Linux it is one zenity
+    its LaunchAgent that the package installs); a survey reaches only a user
+    on the console, whatever session_user names. On Linux it is one zenity
     dialog per question, in turn, in each signed-in user's active graphical
     session (x11 or wayland, root's excepted) through the same bridge, with
     the same limits; it needs the session helper and its systemd user units
@@ -431,11 +450,13 @@ spec:
           Reach only the signed-in account with this name, as the device names it (Windows:
           usually DOMAIN\name; macOS: the short account name; Linux: the login name), compared
           without regard to ASCII case. Omit to reach every active session (macOS: the console
-          user's; Linux: each signed-in user's active graphical session). Without
+          user's alone; Linux: each signed-in user's active graphical session). On macOS a survey
+          reaches a user only while that user's session is on the console: a named account that
+          is signed in off the console is treated as one that is not signed in. Without
           answer_window_minutes, an account that is not signed in (Linux: to an active graphical
           session) is answered status|not_reachable; with it (Windows and macOS), the named account
           is kept and asked at its next sign-in inside the window (macOS: within five minutes of
-          it), and the call answers status|pending.
+          it, or of its session coming to the console), and the call answers status|pending.
         maxLength: 256
 
   result:

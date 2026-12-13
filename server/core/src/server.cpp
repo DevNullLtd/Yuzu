@@ -107,6 +107,7 @@
 #include "guardian_baseline_fleet_tags.hpp" // Guardian baseline-persistence fleet gauge names + HELP (#5605)
 #include "guardian_health_fleet_tags.hpp" // Guardian M1 health-stream fleet gauge names + HELP (#2298 item 6d)
 #include "spark_file_verify_fleet_tags.hpp" // File verification set names + HELP (#7658)
+#include "spark_registry_verify_fleet_tags.hpp" // Registry verification set names + HELP (#7658)
 #include "guardian_io_ceiling_fleet_tags.hpp" // Guardian io-ceiling fleet gauge names + HELP (rung 9c PR-3)
 #include "guardian_journal_fleet_tags.hpp" // Guardian journal fleet gauge names + HELP (#2298)
 #include "instruction_definition_model.hpp" // #4029: shared row/detail/export builders
@@ -3599,6 +3600,17 @@ public:
                           detail::kSparkFileVerifyReportingHelp, "gauge");
         metrics_.describe(detail::kSparkFileVerifyTagRejectedGauge,
                           detail::kSparkFileVerifyTagRejectedHelp, "gauge");
+        // #7658 PR 3: the Registry mechanism's verification set (seven counts of agents, one fleet
+        // MAX gauge and two `{os}` meta gauges), from the SAME tables AgentHealthStore::
+        // recompute_metrics clears and publishes from.
+        for (const auto& m : detail::kSparkRegistryVerifyRows)
+            metrics_.describe(m.gauge, m.help, "gauge");
+        for (const auto& m : detail::kSparkRegistryVerifyMaxRows)
+            metrics_.describe(m.gauge, m.help, "gauge");
+        metrics_.describe(detail::kSparkRegistryVerifyReportingGauge,
+                          detail::kSparkRegistryVerifyReportingHelp, "gauge");
+        metrics_.describe(detail::kSparkRegistryVerifyTagRejectedGauge,
+                          detail::kSparkRegistryVerifyTagRejectedHelp, "gauge");
         // rung 9c PR-3 arm-ledger fleet rollup (Decision 1). Registered from the
         // SAME table AgentHealthStore::recompute_metrics clears and publishes from
         // (guardian_arm_fleet_tags.hpp). RE-STATABLE gauges, not cumulative
@@ -23352,17 +23364,19 @@ private:
             if (!device_inventory_store_ || device_ci_read_gate::refuses(&collation_gate_)) {
                 detail.ci = std::unexpected(CiReadError::kDegraded);
             } else if (ci_read == CiRead::WithSections) {
-                // The v2 per-section statuses and rows (H.7): ONLY the REST record route and the
-                // MCP tool ask for them (the dashboard fragment, its sync-now poll and the actions
-                // lens do not render them). The record and its sections come from ONE
-                // REPEATABLE READ snapshot, so the scalars and the rows are always the same
-                // replace generation; the pure mapping keeps a failed sections read as the error
-                // (the REST route 503s and the MCP tool answers a retryable error on it).
+                // The v2 per-section statuses and rows (H.7): the REST record route, the MCP tool
+                // and the dashboard's overview lens ask for them (the other lenses and the actions
+                // lens do not render them; a sync-now poll tick asks once, when its record proves
+                // newer and the overview page renders). The record and its sections
+                // come from ONE REPEATABLE READ snapshot, so the scalars and the rows are always the
+                // same replace generation; the pure mapping keeps a failed sections read as the
+                // error (the REST route 503s and the MCP tool answers a retryable error on it; the
+                // overview lens renders a banner).
                 apply_ci_with_sections_read(detail, device_inventory_store_->get_device_ci_with_sections(agent_id));
                 // Count (and sample-log) every integrity fault this read SERVES, once per
                 // section per read. Here, and only here: this closure is the one composition
-                // both the REST record route and the MCP tool share, and the dashboard (which
-                // asks CiRead::RecordOnly) never reaches it.
+                // the REST record route, the MCP tool and the overview lens share, and a read that
+                // asks CiRead::RecordOnly never reaches it.
                 if (detail.ci_sections && *detail.ci_sections)
                     record_section_integrity(**detail.ci_sections, agent_id, &metrics_);
             } else {

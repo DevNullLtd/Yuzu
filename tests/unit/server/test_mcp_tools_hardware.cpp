@@ -1127,7 +1127,7 @@ TEST_CASE("mcp hardware twins: a failed sections read is a retryable error and w
     CHECK(lost["error"]["data"]["audit_persisted"] == false);
 }
 
-// Only the REST record route and this tool ask for the sections.
+// The REST record route, the dashboard's overview lens and this tool ask for the sections.
 TEST_CASE("mcp hardware twins: get_hardware_ci asks for the sections and list_hardware_ci never composes a record",
           "[mcp][hardware][sections]") {
     Twin t;
