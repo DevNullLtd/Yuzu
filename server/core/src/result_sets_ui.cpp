@@ -241,7 +241,7 @@ const char* const kResultSetsPageTemplate = R"HTM(<!DOCTYPE html>
     .rs-subtitle { color: var(--mut); margin: 4px 0 22px 0; max-width: 70ch; }
     .rs-subtitle code { color: var(--ink2); }
     .rs-layout { display: flex; flex-wrap: wrap; gap: 22px; align-items: flex-start; }
-    .rs-rail { flex: 1 1 620px; max-width: 720px; min-width: 0; }
+    .rs-rail { flex: 1 1 580px; max-width: 720px; min-width: 0; }
     .rs-main { flex: 999 1 440px; min-width: 0; }
     .rs-panel { background: var(--surface); border: 1px solid var(--line);
                 border-radius: var(--rad-panel); min-width: 0; }
@@ -320,7 +320,8 @@ const char* const kResultSetsPageTemplate = R"HTM(<!DOCTYPE html>
     .rs-table th { text-align: left; font-weight: 500; color: var(--mut); padding: 8px;
                    border-bottom: 1px solid var(--line); white-space: nowrap; }
     .rs-table td { padding: 8px; border-bottom: 1px solid var(--line); color: var(--ink2); }
-    .rs-table td.rs-name { overflow-wrap: anywhere; color: var(--ink); font-weight: 600; }
+    .rs-table td.rs-name { white-space: normal; overflow-wrap: anywhere; color: var(--ink);
+                           font-weight: 600; }
     .rs-table tr.rs-item { cursor: pointer; }
     .rs-foot { padding: 10px 16px; font-size: 12.5px; color: var(--mut); }
     .rs-note { margin: 0 0 12px; padding: 8px 10px; border: 1px solid var(--line2);
