@@ -468,6 +468,16 @@ struct ExecutionTargetQuery {
 struct ExecutionTargetPage {
     std::vector<ExecutionTargetRow> rows;
     bool has_more{false}; ///< another row matched after the last one in `rows`
+    /// The run has at least one target row the caller's scope can see, whatever the filters and
+    /// the keyset bound say: what admits a confined caller whose visible devices were never
+    /// reached (they have no status row). Always true when the scope is not engaged.
+    bool visible_any{false};
+    /// The run's own record of its list, as stored: `target_population` ("listed",
+    /// "connected_only", or "" before a list is saved), `targets_state` ("", "expected" or
+    /// "recorded") and the sticky `targets_incomplete` flag. About the whole run, not the caller.
+    std::string population;
+    std::string targets_state;
+    bool targets_incomplete{false};
 };
 
 class ExecutionTracker {
@@ -670,7 +680,9 @@ public:
     /// page. `scope` is REQUIRED, with no default and no unchecked twin: engaged, only rows of its
     /// `visible_agents` are read (`agent_id = ANY(...)`, in SQL BEFORE the `LIMIT`, so a confined
     /// page is full of visible rows and `has_more` is about THEM); engaged-empty matches nothing.
-    /// The caller decides admission to the run itself; `scope.owner` is not consulted here.
+    /// The caller decides admission to the run itself (`ExecutionTargetPage::visible_any` is the
+    /// input for that); `scope.owner` is not consulted here. `visible_any` and the run's list
+    /// fields come from a second statement in the same transaction as the page.
     std::optional<ExecutionTargetPage> get_targets_checked(const std::string& execution_id,
                                                            const ExecutionTargetQuery& q,
                                                            const ExecutionScope& scope) const;

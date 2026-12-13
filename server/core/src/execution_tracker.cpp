@@ -1522,6 +1522,30 @@ ExecutionTracker::get_targets_checked(const std::string& execution_id,
             page.rows.push_back({col_str(res.get(), i, 0), col_str(res.get(), i, 1),
                                  col_str(res.get(), i, 2), to_i64(col(res.get(), i, 3)),
                                  to_i64(col(res.get(), i, 4))});
+        // The run's list fields and whether the caller can see any target of it, ignoring the
+        // filters and the keyset bound. Same transaction as the page: one lease, one snapshot
+        // boundary, one statement timeout.
+        std::string meta_sql =
+            "SELECT e.target_population, e.targets_state, e.targets_incomplete, EXISTS ("
+            "SELECT 1 FROM execution_tracker.execution_target t WHERE t.execution_id = e.id";
+        std::vector<std::string> meta_params{execution_id};
+        if (scope) {
+            const std::vector<std::string_view> visible(scope->visible_agents.begin(),
+                                                        scope->visible_agents.end());
+            meta_sql += " AND t.agent_id = ANY($2::text[])";
+            meta_params.push_back(pg::to_text_array(visible));
+        }
+        meta_sql += ") FROM execution_tracker.executions e WHERE e.id = $1";
+        pg::PgResult meta = pg::exec_params(c, meta_sql.c_str(), meta_params);
+        if (meta.status() != PGRES_TUPLES_OK)
+            return false;
+        page.visible_any = !scope;
+        if (PQntuples(meta.get()) == 1) {
+            page.population = col_str(meta.get(), 0, 0);
+            page.targets_state = col_str(meta.get(), 0, 1);
+            page.targets_incomplete = col_str(meta.get(), 0, 2) == "t";
+            page.visible_any = !scope || col_str(meta.get(), 0, 3) == "t";
+        }
         out = std::move(page);
         return true;
     });

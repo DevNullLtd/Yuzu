@@ -8092,3 +8092,66 @@ TEST_CASE("ExecutionTracker targets: the page statement is served by the primary
     CHECK(text.find("execution_target_pkey") != std::string::npos);
     CHECK(text.find("Seq Scan") == std::string::npos);
 }
+
+TEST_CASE("ExecutionTracker targets: visible_any ignores the filters and the keyset bound",
+          "[pg][execution_tracker][targets]") {
+    yuzu::test::ExecutionTrackerPg bundle;
+    auto& t = *bundle;
+    const auto id = run_with_targets(t, {{"a", TargetDisposition::Offline},
+                                         {"b", TargetDisposition::Contacted}});
+
+    ExecutionListScope sees_a;
+    sees_a.visible_agents = {"a", "not-in-this-run"};
+    ExecutionTargetQuery nothing_matches;
+    nothing_matches.dispositions = {"withheld"};
+    nothing_matches.after_agent_id = "zzz";
+    auto page = t.get_targets_checked(id, nothing_matches, ExecutionScope{sees_a});
+    REQUIRE(page.has_value());
+    CHECK(page->rows.empty());
+    CHECK(page->visible_any); // a filter that matched nothing is not "nothing visible"
+
+    ExecutionListScope sees_nothing_here;
+    sees_nothing_here.visible_agents = {"not-in-this-run"};
+    page = t.get_targets_checked(id, {}, ExecutionScope{sees_nothing_here});
+    REQUIRE(page.has_value());
+    CHECK(page->rows.empty());
+    CHECK_FALSE(page->visible_any);
+
+    page = t.get_targets_checked(id, {}, ExecutionScope{ExecutionListScope{}});
+    REQUIRE(page.has_value());
+    CHECK_FALSE(page->visible_any); // engaged empty set: visible to nobody
+
+    page = t.get_targets_checked(id, nothing_matches, std::nullopt);
+    REQUIRE(page.has_value());
+    CHECK(page->visible_any); // not engaged: always true
+}
+
+TEST_CASE("ExecutionTracker targets: the page carries the run's own record of its list",
+          "[pg][execution_tracker][targets]") {
+    yuzu::test::ExecutionTrackerPg bundle;
+    auto& t = *bundle;
+
+    auto untracked = t.create_execution(make_execution());
+    REQUIRE(untracked.has_value());
+    auto page = t.get_targets_checked(*untracked, {}, std::nullopt);
+    REQUIRE(page.has_value());
+    CHECK(page->rows.empty());
+    CHECK(page->targets_state.empty()); // no list was saved: not the same as "nobody targeted"
+    CHECK(page->population.empty());
+
+    const auto listed = run_with_targets(t, {{"a", TargetDisposition::Offline}});
+    page = t.get_targets_checked(listed, {}, std::nullopt);
+    REQUIRE(page.has_value());
+    CHECK(page->targets_state == "recorded");
+    CHECK(page->population == "listed");
+    CHECK_FALSE(page->targets_incomplete);
+
+    auto broadcast = t.create_execution(make_execution());
+    REQUIRE(broadcast.has_value());
+    REQUIRE(t.record_dispatch_targets(*broadcast, {{"a", TargetDisposition::Contacted}},
+                                      /*connected_only=*/true, /*complete=*/false));
+    page = t.get_targets_checked(*broadcast, {}, std::nullopt);
+    REQUIRE(page.has_value());
+    CHECK(page->population == "connected_only");
+    CHECK(page->targets_incomplete);
+}
