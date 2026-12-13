@@ -18,6 +18,7 @@
 #include "inventory_model.hpp" // project_page / decode_cursor (the cursor walk)
 #include "inventory_store.hpp"
 #include "pg/pg_exec.hpp"
+#include "pg/pg_migration_runner.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 #include "typed_inventory_sources.hpp"
@@ -731,6 +732,20 @@ TEST_CASE("InventoryStore query: aggregate blob bytes are bounded before libpq m
     REQUIRE(rows.has_value());
     CHECK(truncated);
     CHECK(rows->size() == 2);
+}
+
+// Kills: a v6 without its transaction-local settings. The migration runner applies a migration in a
+// transaction on a pooled connection that carries the pool's statement_timeout and lock_timeout; a
+// build or a lock wait past those fails the migration and the server refuses to start.
+TEST_CASE("InventoryStore migration v6 lifts the statement timeout and allows a longer lock wait "
+          "for its index build",
+          "[inventory][migration]") {
+    const auto& all = yuzu::server::inventory_store_migrations();
+    REQUIRE(all.size() >= 6);
+    REQUIRE(all[5].version == 6);
+    CHECK(all[5].sql == "SET LOCAL lock_timeout = '30s'; SET LOCAL statement_timeout = 0; "
+                        "CREATE INDEX IF NOT EXISTS inventory_data_walk_idx "
+                        "ON inventory_data (agent_id COLLATE \"C\", plugin COLLATE \"C\");");
 }
 
 TEST_CASE("InventoryStore migration upgrades published v2 and repairs the incomplete v3 state, "
@@ -1546,7 +1561,7 @@ TEST_CASE("InventoryStore keyset: the order and the cursor position are byte ord
             "collected_at) "
             "SELECT a, 'p-' || g, '{}', 100 FROM generate_series(1, 33) AS g, "
             "(SELECT 'm-' || lpad(n::text, 3, '0') AS a FROM generate_series(1, 101) AS n "
-            "UNION ALL SELECT 'B' UNION ALL SELECT '_u') AS agents",
+            "UNION ALL SELECT 'B' UNION ALL SELECT 'Z' UNION ALL SELECT '_u') AS agents",
             std::vector<std::string>{});
         REQUIRE(res.status() == PGRES_COMMAND_OK);
         InventoryQuery q;
@@ -1554,12 +1569,15 @@ TEST_CASE("InventoryStore keyset: the order and the cursor position are byte ord
         InventoryPageInfo info;
         auto rows = store.query(q, std::nullopt, nullptr, &info);
         REQUIRE(rows.has_value());
-        CHECK(info.excluded_agent_count == 103);
+        // 'Z' is before the 'm' ids in byte order and after them in a linguistic collation, so
+        // this pins which 100 are named as well as their order.
+        CHECK(info.excluded_agent_count == 104);
         REQUIRE(info.excluded_agents.size() == 100);
         CHECK(info.excluded_agents[0] == "B");
-        CHECK(info.excluded_agents[1] == "_u");
-        CHECK(info.excluded_agents[2] == "m-001");
-        CHECK(info.excluded_agents.back() == "m-098");
+        CHECK(info.excluded_agents[1] == "Z");
+        CHECK(info.excluded_agents[2] == "_u");
+        CHECK(info.excluded_agents[3] == "m-001");
+        CHECK(info.excluded_agents.back() == "m-097");
     }
     SECTION("a first row over the byte budget") {
         seed_blob(pool, "B", "p", 9 * 1024 * 1024, 1000);
@@ -1651,6 +1669,10 @@ TEST_CASE("InventoryStore upsert: a new source past the per-agent limit is refus
     store.upsert("other", "one-more", R"({"n":1})", 200);
     CHECK(held("other", "one-more") == R"({"n":1})");
     CHECK(dropped("source_limit") == 1.0);
+    // Another agent holding the name does not make it a held one for the full agent.
+    store.upsert("full", "one-more", R"({"n":1})", 200);
+    CHECK(held("full", "one-more") == "<none>");
+    CHECK(dropped("source_limit") == 2.0);
     CHECK(dropped("query_error") == 0.0);
 }
 

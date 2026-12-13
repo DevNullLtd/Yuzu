@@ -71,11 +71,16 @@ class MetricsRegistry;
 
 namespace yuzu::server::pg {
 class PgPool;
+struct PgMigration;
 }
 
 namespace yuzu::server {
 
 // ── Data types ───────────────────────────────────────────────────────────────
+
+/// The store's migration array (schema `inventory_store`), so a test can pin the text a migration
+/// carries (the transaction-local settings of v6) without a second copy of it.
+[[nodiscard]] const std::vector<pg::PgMigration>& inventory_store_migrations();
 
 /// The longest `plugin` (source) name `upsert` stores, in bytes: the bound the MCP schemas already
 /// advertise (`maxLength` 128). With the `agent_id` bound (`auth::kMaxAgentIdLength`, 256) it is

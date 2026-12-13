@@ -126,20 +126,6 @@ std::int64_t result_i64(const pg::PgResult& res, int row, int col) {
     return v;
 }
 
-// Affected-row count for a just-executed command (INSERT/UPDATE/DELETE) via
-// `PQcmdTuples` — safe here because this connection is exclusively ours for
-// the duration of the transaction (unlike the SQLite `sqlite3_changes()`
-// anti-pattern, #1033, whose hazard is a RACE on a connection shared across
-// threads/FULLMUTEX; a single-owner libpq connection has no such race).
-std::int64_t affected_rows(const pg::PgResult& res) {
-    const char* txt = PQcmdTuples(res.get());
-    if (!txt || txt[0] == '\0')
-        return 0;
-    std::int64_t v = 0;
-    std::from_chars(txt, txt + std::string_view(txt).size(), v);
-    return v;
-}
-
 // The typed-source read filter (ADR-0070 D12): every generic read binds this as a
 // `text[]` and excludes `plugin <> ALL(...)`, so a typed source's stray row is never
 // readable here whether or not the boot purge has reached it. Built once from
@@ -200,6 +186,10 @@ void note_ingest_dropped(yuzu::MetricsRegistry* metrics, const char* reason) {
 }
 
 } // namespace
+
+const std::vector<pg::PgMigration>& inventory_store_migrations() {
+    return migrations();
+}
 
 // ── Construction ─────────────────────────────────────────────────────────────
 
