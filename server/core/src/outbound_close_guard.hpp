@@ -47,10 +47,16 @@
 /// The wait and the drain together never pass that deadline.
 ///
 /// RESERVED DESCRIPTOR. The constructor reserves a descriptor (`/dev/null`), so taking the dup
-/// with `dup2` onto it cannot fail with EMFILE. Check `reserved()` BEFORE constructing any client
-/// and treat false as not sent. If `adopt` still fails it fails closed: the library's socket is
-/// replaced by an AF_UNIX socket so its connect fails (the spike's M4 refusal), and `adopt`
-/// returns false.
+/// with `dup3` onto it cannot fail with EMFILE. Check `reserved()` BEFORE constructing any client
+/// and treat false as not sent. If `adopt` still fails it fails closed and `adopt` returns false:
+///  - normally the library's socket is replaced by an AF_UNIX socket, so its connect fails (the
+///    spike's M4 refusal);
+///  - when even that socket cannot be made (descriptors exhausted, the likely partner of a failed
+///    adopt) the fallback is `shutdown(SHUT_RDWR)` on the unconnected socket. The kernel then
+///    still lets the connect succeed, but the first send fails with EPIPE: no application byte
+///    reaches the peer, the connection is made and is not guarded. `ReleaseRecord::
+///    refused_by_shutdown` records that this refusal ran.
+/// A failed adopt is sticky: every later adopt on the guard is refused too (spec A-S2).
 ///
 /// THREADS. One request thread calls every member. The watchdog may call `::shutdown(fd(), ...)`
 /// from its own thread while `send()` runs and must be joined before `mark_clean`.
@@ -245,8 +251,12 @@ inline void set_linger_abort(int fd) noexcept {
 }
 
 /// The spike's M4 refusal: put an AF_UNIX socket under the library's number so its connect fails.
-/// Falls back to shutting the socket down when no socket can be made.
-inline void refuse_connect(int library_socket) noexcept {
+/// When no socket can be made (descriptors exhausted) the fallback is `shutdown(SHUT_RDWR)` on the
+/// not-yet-connected socket. That does NOT make the connect fail: on Linux the shutdown returns
+/// ENOTCONN, the connect then succeeds, and the first send fails with EPIPE, so no application
+/// byte leaves but the connection is made and is not guarded (pinned by a test). Returns true
+/// when the fallback ran, so the release record can say which refusal was used.
+inline bool refuse_connect(int library_socket) noexcept {
     const int u = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     int rc = -1;
     if (u >= 0) {
@@ -255,8 +265,11 @@ inline void refuse_connect(int library_socket) noexcept {
         } while (rc < 0 && errno == EINTR);
         ::close(u);
     }
-    if (rc < 0)
+    if (rc < 0) {
         (void)::shutdown(library_socket, SHUT_RDWR);
+        return true;
+    }
+    return false;
 }
 
 } // namespace close_guard_detail
@@ -344,6 +357,10 @@ struct ReleaseRecord {
     bool reserved = false;    ///< the descriptor was reserved at construction
     bool adopted = false;
     bool adopt_failed = false; ///< an adopt failed closed (the connect was refused)
+    /// A refusal used the shutdown fallback, not the AF_UNIX replacement: the connect may have
+    /// succeeded (no request byte can leave, but the connection exists). A caller that must keep
+    /// "no connection was made" reads this.
+    bool refused_by_shutdown = false;
     int replaced_abortive = 0; ///< earlier attempts' dups released with RST (J.1)
     bool released = false;
     bool abortive = false;
@@ -386,7 +403,7 @@ public:
     /// connection can carry the request while `adopt_failed` is set.
     [[nodiscard]] bool adopt(int library_socket) noexcept {
         if (adopt_failed_) {
-            close_guard_detail::refuse_connect(library_socket);
+            refuse(library_socket);
             return false;
         }
         // The earlier dup must carry the linger BEFORE the replacement closes it.
@@ -403,7 +420,7 @@ public:
         if (rc < 0) {
             adopt_failed_ = true;
             record_.adopt_failed = true;
-            close_guard_detail::refuse_connect(library_socket);
+            refuse(library_socket);
             return false;
         }
         if (replacing)
@@ -482,6 +499,11 @@ public:
     }
 
 private:
+    void refuse(int library_socket) noexcept {
+        if (close_guard_detail::refuse_connect(library_socket))
+            record_.refused_by_shutdown = true;
+    }
+
     CleanDecision latch(CleanDecision d) noexcept {
         d.deadline = deadline_;
         decision_ = d;
