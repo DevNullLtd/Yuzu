@@ -1,0 +1,728 @@
+/// @file outbound_transport.cpp
+/// The httplib 0.59.0 outbound transport (PR 0.2): `HttplibOutboundTransport::send` and its single
+/// client construction site. Interface and contract: outbound_transport.hpp. Sources: the interface
+/// spec draft 2 §2.3 with the draft 2.1 amendments and rulings, and the spike verdict (run
+/// h0.59.0) requirements 1-13: M4 with C5, S11, S12, S13.
+///
+/// ONE CALL, STEP BY STEP.
+///  1. T0. D already reached: NotSent `DeadlineBeforeConnect`. Then the request is validated
+///     (NotSent `InvalidRequest`); nothing below runs for an invalid request.
+///  2. The destination is vetted once (`vet_delivery_destination`, bounded by min(3 s, D - now)),
+///     before any client exists (R5.8).
+///  3. One guarded attempt per vetted address (at most `kMaxDeliveryConnectAddresses`), while
+///     now < D. Each attempt: close guard (descriptor reserve), watchdog thread, the client, the
+///     hooks, `send()`, join the watchdog, the facts, `classify`, then the release.
+///  4. The loop advances only on `PreWriteError` that is not a local failure (R4, N6).
+///  5. The result is logged (outcome, reason, guard code) and counted once.
+///
+/// WHAT IS SENT. The request target is sent exactly as `PreparedRequest::url` carries it
+/// (`set_path_encode(false)`, A-PE1). httplib is given the vetted IP literal for a name
+/// (`set_hostname_addr_map`, S11), so it never resolves; a literal host needs no map (N11).
+
+#include "outbound_transport.hpp"
+
+#include "outbound_http_client.hpp"
+#include "outbound_send_classify.hpp"
+
+#include <httplib.h>
+#include <spdlog/spdlog.h>
+#include <yuzu/metrics.hpp>
+
+#include <sys/socket.h>
+#include <sys/types.h>
+
+#include <algorithm>
+#include <charconv>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace yuzu::server::outbound {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+using std::chrono::milliseconds;
+
+/// The receiver's response cap (owner ruling 2026-12-13: StatusOnly, one site). The ONE
+/// `harden_outbound_client` call below names the same member; the lexical gate
+/// (tests/test_outbound_transport_lexical.py, A-NS5) checks that the two agree.
+inline constexpr OutboundBodyCap kTransportBodyCap = OutboundBodyCap::StatusOnly;
+inline constexpr std::size_t kCapBytes = static_cast<std::size_t>(kTransportBodyCap);
+
+/// EC2: every path returns by D + 500 ms; the close guard's wait is cut to it (S6).
+inline constexpr milliseconds kHardEndAfterDeadline{500};
+/// The lookup bound of the existing delivery sites, cut to what is left of D (spec step 2).
+inline constexpr milliseconds kMaxResolveTimeout{3000};
+/// The watchdog repeats its cut until it is stopped (H3:908-913).
+inline constexpr milliseconds kWatchdogRepeat{50};
+
+// ── Request validation (S9, A-NN4, A-NN6, A-NN7) ─────────────────────────────
+
+[[nodiscard]] bool allowed_method(std::string_view m) noexcept {
+    return m == "GET" || m == "POST" || m == "PUT" || m == "PATCH" || m == "DELETE" || m == "HEAD";
+}
+
+[[nodiscard]] bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size())
+        return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const auto lo = [](char c) {
+            return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+        };
+        if (lo(a[i]) != lo(b[i]))
+            return false;
+    }
+    return true;
+}
+
+/// Request headers the transport owns: Expect (E2-empty), Accept-Encoding (identity), Host (from
+/// the URL), Content-Length / Transfer-Encoding (from the body) and Connection (keep-alive off).
+[[nodiscard]] bool forbidden_header(std::string_view name) noexcept {
+    for (const std::string_view f :
+         {"Expect", "Accept-Encoding", "Host", "Content-Length", "Transfer-Encoding", "Connection"})
+        if (ascii_iequals(name, f))
+            return true;
+    return false;
+}
+
+[[nodiscard]] bool has_cr_lf_nul(std::string_view s) noexcept {
+    return s.find_first_of(std::string_view("\r\n\0", 3)) != std::string_view::npos;
+}
+
+/// A byte the request target or authority may not carry raw: controls, space, DEL and non-ASCII
+/// (the target is sent as given, so it must already be percent-encoded).
+[[nodiscard]] bool has_unsafe_url_byte(std::string_view s) noexcept {
+    for (const char c : s) {
+        const auto u = static_cast<unsigned char>(c);
+        if (u <= 0x20 || u >= 0x7f)
+            return true;
+    }
+    return false;
+}
+
+/// Where the call connects and what it asks for.
+struct Target {
+    std::string scheme; ///< "http" or "https"
+    std::string base;   ///< scheme://host_port: the client's argument
+    std::string host;   ///< bare host: the addr-map key and the vetted name
+    std::string path;   ///< request target, sent byte for byte
+};
+
+/// A-NN4: `http://` or `https://`, a host, an optional port in 1..65535, no userinfo. httplib's
+/// own parser must read the same host from `base`, so the address that is vetted is the one the
+/// client connects to (httplib::Client would otherwise fall back to plain HTTP on port 80, or leave
+/// its implementation unset for a bad port).
+[[nodiscard]] std::optional<Target> parse_target(std::string_view url) {
+    if (!url.starts_with("http://") && !url.starts_with("https://"))
+        return std::nullopt;
+    if (has_unsafe_url_byte(url))
+        return std::nullopt;
+    auto parts = url_delivery_parts(url);
+    if (parts.host_port.empty() || parts.host_port.find('@') != std::string::npos)
+        return std::nullopt;
+    Target t;
+    t.scheme = parts.scheme;
+    t.base = parts.scheme + "://" + parts.host_port;
+    t.host = yuzu::server::detail::bare_host(parts.host_port);
+    t.path = std::move(parts.path);
+    if (t.host.empty() || t.path.empty() || t.path.front() != '/')
+        return std::nullopt;
+    httplib::detail::UrlComponents uc;
+    if (!httplib::detail::parse_url(t.base, uc) || uc.host != t.host || uc.scheme != t.scheme ||
+        !uc.path.empty() || !uc.query.empty())
+        return std::nullopt;
+    int port = 0;
+    if (!uc.port.empty() && !httplib::detail::parse_port(uc.port, port))
+        return std::nullopt;
+    return t;
+}
+
+[[nodiscard]] bool headers_valid(const PreparedRequest& r) {
+    if (has_cr_lf_nul(r.content_type) || !httplib::detail::fields::is_field_value(r.content_type))
+        return false;
+    for (const auto& [name, value] : r.headers) {
+        if (name.empty() || has_cr_lf_nul(name) || has_cr_lf_nul(value) || forbidden_header(name))
+            return false;
+        if (!r.content_type.empty() && ascii_iequals(name, "Content-Type"))
+            return false;
+        // What httplib would refuse at write time (InvalidHeaders) is refused here, before any
+        // client exists.
+        if (!httplib::detail::fields::is_field_valid(name, value))
+            return false;
+    }
+    return true;
+}
+
+// ── Results ──────────────────────────────────────────────────────────────────
+
+[[nodiscard]] SendCore core_of(OutcomeReason r) {
+    SendCore c;
+    c.reason = r;
+    c.outcome = outcome_of(r);
+    return c;
+}
+
+// ── The per-attempt watchdog (S13 design, H3:891-936; A-NS8: SHUT_RDWR) ───────
+
+/// Cuts the guarded socket with `shutdown(SHUT_RDWR)` at D and every 50 ms after, until stopped.
+/// It cuts only a socket the guard adopted; `adopt` runs under the same mutex, so the watchdog
+/// never races the guard's dup2. `cut()` is read after `stop()` (the thread is joined).
+class Watchdog {
+public:
+    Watchdog(Clock::time_point at, int guard_fd) noexcept : at_(at), fd_(guard_fd) {}
+    ~Watchdog() { stop(); }
+    Watchdog(const Watchdog&) = delete;
+    Watchdog& operator=(const Watchdog&) = delete;
+
+    /// Throws std::system_error when no thread can be created (the caller reports
+    /// LocalResourceUnavailable: no client exists yet).
+    void start() {
+        th_ = std::thread([this] { run(); });
+    }
+
+    /// Idempotent. Must run before the facts are read and before the guard's wait (B4).
+    void stop() noexcept {
+        {
+            std::lock_guard lk(mu_);
+            done_ = true;
+        }
+        cv_.notify_all();
+        if (th_.joinable())
+            th_.join();
+    }
+
+    /// The guard's adopt, serialised with the cut. False when the adopt failed closed.
+    [[nodiscard]] bool adopt(CloseGuard& guard, int library_socket) noexcept {
+        std::lock_guard lk(mu_);
+        const bool ok = guard.adopt(library_socket);
+        adopted_ = adopted_ || ok;
+        return ok;
+    }
+
+    /// A-NB1 `watchdog_cut`: at least one shutdown was issued on an adopted socket.
+    [[nodiscard]] bool cut() const noexcept { return cut_; }
+
+private:
+    void run() {
+        std::unique_lock lk(mu_);
+        if (cv_.wait_until(lk, at_, [&] { return done_; }))
+            return;
+        while (!done_) {
+            if (adopted_) {
+                (void)::shutdown(fd_, SHUT_RDWR);
+                cut_ = true;
+            }
+            cv_.wait_for(lk, kWatchdogRepeat, [&] { return done_; });
+        }
+    }
+
+    const Clock::time_point at_;
+    const int fd_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool done_ = false;
+    bool adopted_ = false;
+    bool cut_ = false;
+    std::thread th_;
+};
+
+// ── One attempt ──────────────────────────────────────────────────────────────
+
+/// Read-only inputs of one call, shared by its attempts.
+struct Call {
+    const TransportConfig& cfg;
+    const PreparedRequest& request;
+    const Target& target;
+    Clock::time_point t0;
+    Clock::time_point deadline;
+};
+
+/// What the hooks of one attempt record. Every hook runs on the calling thread (inside `send()`);
+/// only the watchdog runs elsewhere, and it touches none of this.
+struct AttemptState {
+    bool header_writer_fired = false;
+    bool upload_progress_fired = false;
+    std::size_t handed = 0; ///< highest upload_progress `current`
+    bool reconnect_refused = false;
+    bool adopt_failed = false;
+    bool hook_threw = false; ///< the test seam threw (SocketOptions: caught, connect refused)
+    bool handler_ran = false;
+    int handler_status = 0;
+    bool ack_sampled = false;
+    bool unacked_zero = false;
+    bool body_not_identity = false;
+    bool close_delimited = false;
+    std::optional<std::uint64_t> declared_length;
+    std::size_t received = 0; ///< body bytes httplib handed to the receiver
+    std::string body;         ///< at most kCapBytes, identity bodies only
+};
+
+struct AttemptResult {
+    SendCore core = core_of(OutcomeReason::LocalResourceUnavailable);
+    ReleaseRecord release{};
+    httplib::Error error = httplib::Error::Success;
+    bool client_constructed = false;
+    bool watchdog_cut = false;
+};
+
+/// A throw from the test seam is recorded, then propagates out of `send()` to the attempt
+/// boundary (S12). httplib releases its socket on the way out (its scope guard disconnects).
+void call_hook(const TransportConfig& cfg, AttemptState& st, TransportHook h) {
+    if (!cfg.fault_hook)
+        return;
+    try {
+        cfg.fault_hook(h);
+    } catch (...) {
+        st.hook_threw = true;
+        throw;
+    }
+}
+
+/// J.3 sample at the final's arrival (A-NS2: the first sample wins).
+void sample_ack(AttemptState& st, const CloseGuard& guard) noexcept {
+    if (st.ack_sampled)
+        return;
+    const UnackedReading u = read_unacked_payload(guard.fd());
+    st.ack_sampled = true;
+    st.unacked_zero = u.settled && u.value == 0;
+}
+
+[[nodiscard]] std::optional<std::uint64_t> content_length(const httplib::Response& r) {
+    if (!r.has_header("Content-Length"))
+        return std::nullopt;
+    const std::string v = r.get_header_value("Content-Length");
+    std::uint64_t n = 0;
+    const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
+    if (ec != std::errc{} || end != v.data() + v.size())
+        return std::nullopt;
+    return n;
+}
+
+void prepare_request(const Call& call, httplib::Request& req) {
+    const auto& r = call.request;
+    req.method = r.method;
+    req.path = call.target.path;
+    for (const auto& [name, value] : r.headers)
+        req.headers.emplace(name, value);
+    if (!r.content_type.empty())
+        req.set_header("Content-Type", r.content_type);
+    // E2-empty: an empty Expect field line, so httplib never adds `Expect: 100-continue` itself
+    // (>= 1024 B) and never takes the Expect path (M3 is not used).
+    req.set_header("Expect", "");
+    req.body = r.body;
+    // S12 / B3: the max timeout counts from the call's entry, every attempt included. The
+    // send(Request&, ...) path never sets it (verdict requirement 3).
+    req.start_time_ = call.t0;
+}
+
+void install_request_hooks(const Call& call, httplib::Request& req, AttemptState& st,
+                           const CloseGuard& guard) {
+    const TransportConfig& cfg = call.cfg;
+    req.upload_progress = [&cfg, &st](std::size_t current, std::size_t /*total*/) {
+        st.upload_progress_fired = true;
+        call_hook(cfg, st, TransportHook::UploadProgress);
+        st.handed = std::max(st.handed, current);
+        return true;
+    };
+    req.response_handler = [&cfg, &st, &guard](const httplib::Response& r) {
+        call_hook(cfg, st, TransportHook::ResponseHandler);
+        sample_ack(st, guard);
+        st.handler_ran = true;
+        st.handler_status = r.status;
+        st.body_not_identity = !response_is_identity_encoded(r); // S8, on every status
+        st.declared_length = content_length(r);
+        st.close_delimited = !r.has_header("Content-Length") &&
+                             !httplib::detail::is_chunked_transfer_encoding(r.headers);
+        if (st.declared_length && !st.body_not_identity)
+            st.body.reserve(
+                static_cast<std::size_t>(std::min<std::uint64_t>(*st.declared_length, kCapBytes)));
+        return true; // the status is kept whatever the body does
+    };
+    // The cap itself is enforced by httplib (harden_outbound_client); this receiver only keeps
+    // the bytes, and always lets the read finish (A-NB2b: a non-identity body is discarded).
+    req.content_receiver = [&cfg, &st](const char* data, std::size_t len, std::size_t /*off*/,
+                                       std::size_t /*total*/) {
+        call_hook(cfg, st, TransportHook::ContentReceiver);
+        st.received += len;
+        if (!st.body_not_identity && st.body.size() < kCapBytes)
+            st.body.append(data, std::min(len, kCapBytes - st.body.size()));
+        return true;
+    };
+}
+
+/// Every setter of the tested surface (spec §2.3 step 4b) other than the construction-site three.
+void configure(httplib::Client& cli, const Call& call, const std::string& ip, AttemptState& st,
+               CloseGuard& guard, Watchdog& wd) {
+    const TransportConfig& cfg = call.cfg;
+    cli.set_follow_location(false); // EC1
+    cli.set_compress(false);        // S3
+    cli.set_keep_alive(false);      // S5
+    cli.set_tcp_nodelay(cfg.tcp_nodelay);
+    // S6: whole seconds >= 1 (transport_config_error). The deadline is the watchdog's.
+    cli.set_connection_timeout(
+        static_cast<time_t>(
+            std::chrono::duration_cast<std::chrono::seconds>(cfg.connect_timeout).count()),
+        0);
+    cli.set_read_timeout(cfg.read_timeout);
+    cli.set_write_timeout(cfg.write_timeout);
+    // S12: the TOTAL from T0 (B3), rounded up so httplib's own bound never ends before D.
+    cli.set_max_timeout(
+        static_cast<time_t>(std::chrono::ceil<milliseconds>(call.deadline - call.t0).count()));
+    // S9: verification on; the TLS 1.2 floor is 0.59.0's default (N4).
+    cli.enable_server_certificate_verification(true);
+    cli.enable_server_hostname_verification(true);
+    if (!cfg.ca_cert_path.empty())
+        cli.set_ca_cert_path(cfg.ca_cert_path);
+    // S11: a name connects to its vetted address only; a literal needs no map (N11).
+    if (!ip.empty())
+        cli.set_hostname_addr_map({{call.target.host, ip}});
+
+    // After socket(), before connect(). M4: once this request's header writer has fired, any
+    // further connect (httplib's own resend after a TLS close_notify) is refused by putting an
+    // AF_UNIX datagram socket under the library's number (H3:1092-1097), never adopted.
+    cli.set_socket_options([&cfg, &st, &guard, &wd](socket_t sock) {
+        if (cfg.fault_hook) {
+            try {
+                cfg.fault_hook(TransportHook::SocketOptions);
+            } catch (...) {
+                // G5: httplib does not hold this descriptor yet, so the throw must not leave
+                // here. The connect is refused (httplib then closes the socket) and the throw is
+                // reported after send() returns.
+                st.hook_threw = true;
+                close_guard_detail::refuse_connect(sock);
+                return;
+            }
+        }
+        if (st.header_writer_fired) {
+            st.reconnect_refused = true;
+            close_guard_detail::refuse_connect(sock);
+            return;
+        }
+        if (!wd.adopt(guard, sock))
+            st.adopt_failed = true; // the guard refused the connect itself (fails closed, S4)
+    });
+
+    // C5: the flag is set on ENTRY, before a byte is written (A-NN8: the writer writes the head).
+    cli.set_header_writer([&cfg, &st](httplib::Stream& s, httplib::Headers& headers) -> ssize_t {
+        st.header_writer_fired = true;
+        call_hook(cfg, st, TransportHook::HeaderWriter);
+        ssize_t n = 0;
+        std::string line;
+        for (const auto& [name, value] : headers) {
+            line.assign(name).append(": ").append(value).append("\r\n");
+            const auto w = s.write(line.data(), line.size());
+            if (w < 0)
+                return w;
+            n += w;
+        }
+        const auto w = s.write("\r\n", 2);
+        if (w < 0)
+            return w;
+        return n + w;
+    });
+
+    // S3 / requirement 9: the transport is the only logger installer on a client it just built
+    // (harden_outbound_client installs none). httplib logs a completed response, 204 and HEAD
+    // included, where response_handler does not run; the sample is taken only then (A-NS2).
+    cli.set_logger([&cfg, &st, &guard](const httplib::Request&, const httplib::Response& r) {
+        call_hook(cfg, st, TransportHook::Logger);
+        if (st.handler_ran)
+            return;
+        sample_ack(st, guard);
+        st.body_not_identity = !response_is_identity_encoded(r);
+    });
+}
+
+/// The facts, gathered after the watchdog is joined (B4).
+[[nodiscard]] SendFacts gather_facts(const Call& call, const AttemptState& st, bool send_ok,
+                                     httplib::Error err, const httplib::Response& res,
+                                     bool watchdog_cut) {
+    SendFacts f;
+    f.send_ok = send_ok;
+    f.error = err;
+    f.header_writer_fired = st.header_writer_fired;
+    f.upload_progress_fired = st.upload_progress_fired;
+    f.reconnect_refused = st.reconnect_refused;
+    f.deadline_fired = !send_ok && Clock::now() >= call.deadline;
+    f.watchdog_cut = watchdog_cut;
+    f.body_close_delimited = st.handler_ran && st.close_delimited;
+    // S2: the handler's status, else what httplib read (204 / HEAD / a read after a failed write).
+    f.status = st.handler_ran ? st.handler_status : std::max(res.status, 0);
+    const std::size_t body_size = call.request.body.size();
+    f.request_body_empty = body_size == 0;
+    f.body_handed = f.request_body_empty || st.handed >= body_size;
+    f.ack_sampled = st.ack_sampled;
+    f.unacked_zero_at_final = st.unacked_zero;
+    if (!send_ok && st.handler_ran) {
+        // A-NN2: a declared length over the cap, or the read refused within one receive buffer of
+        // the cap (httplib refuses the read that would pass it).
+        const std::size_t got = std::min(st.received, kCapBytes);
+        f.body_over_cap = (st.declared_length && *st.declared_length > kCapBytes) ||
+                          (err == httplib::Error::Read && kCapBytes - got < CPPHTTPLIB_RECV_BUFSIZ);
+        f.body_truncated =
+            !f.body_over_cap && st.declared_length && st.received < *st.declared_length;
+        f.body_read_failed = !f.body_over_cap && !f.body_truncated;
+    }
+    f.body_not_identity = st.body_not_identity;
+    return f;
+}
+
+/// The client scope: construction, configuration, send, facts, core, and (success only) the
+/// guard's mark_clean. The client is destroyed when this returns, before the guard is released
+/// (J.5, A-NN10).
+void exchange(const Call& call, const std::string& ip, CloseGuard& guard, Watchdog& wd,
+              AttemptResult& out) {
+    AttemptState st;
+    httplib::Request req;
+    httplib::Response res;
+    httplib::Error err = httplib::Error::Success;
+    prepare_request(call, req);
+    install_request_hooks(call, req, st, guard);
+
+    out.client_constructed = true;
+    httplib::Client cli(call.target.base);
+    harden_outbound_client(cli, OutboundBodyCap::StatusOnly);
+    cli.set_path_encode(false); // A-PE1: the target is already encoded; send it as given
+    configure(cli, call, ip, st, guard, wd);
+
+    bool send_ok = false;
+    bool threw = false;
+    try {
+        send_ok = cli.send(req, res, err); // S1: send(Request&, Response&, Error&) only
+    } catch (...) {
+        threw = true;
+    }
+    wd.stop(); // B4: no fact may change after this
+    out.error = err;
+    out.watchdog_cut = wd.cut();
+
+    if (threw || st.hook_threw) {
+        out.core = core_of(OutcomeReason::ExceptionDuringSend); // S12: no facts after a throw
+        return;
+    }
+    if (st.adopt_failed) {
+        out.core = core_of(OutcomeReason::LocalResourceUnavailable); // A-NN3
+        return;
+    }
+    const SendFacts f = gather_facts(call, st, send_ok, err, res, out.watchdog_cut);
+    SendCore core = core_of(classify(f));
+    core.status = f.status;
+    core.response_headers.reserve(res.headers.size());
+    for (const auto& [name, value] : res.headers)
+        core.response_headers.emplace_back(name, value);
+    core.body_not_identity = st.body_not_identity;
+    if (!st.body_not_identity)
+        core.response_body = std::move(st.body);
+    out.core = std::move(core); // R7: complete before the guard decides anything
+
+    if (out.core.reason == OutcomeReason::Complete) {
+        (void)guard.mark_clean(DrainParams{.send_ok = send_ok,
+                                           .body_handed = f.body_handed,
+                                           .d_drain = call.cfg.d_drain,
+                                           .hard_end = call.deadline + kHardEndAfterDeadline});
+    }
+}
+
+/// One guarded attempt (spec step 4a-g). The record is complete when this returns.
+[[nodiscard]] AttemptResult run_attempt(const Call& call, const std::string& ip) {
+    AttemptResult out;
+    ReleaseRecord rec;
+    {
+        CloseGuard guard(rec); // declared before the client: destroyed after it on every path
+        if (guard.reserved()) {
+            Watchdog wd(call.deadline, guard.fd());
+            bool started = false;
+            try {
+                wd.start();
+                started = true;
+            } catch (const std::system_error&) {
+                // No watchdog thread: no client is constructed (S4).
+            }
+            if (started) {
+                try {
+                    exchange(call, ip, guard, wd, out);
+                } catch (...) {
+                    // A throw outside send() (an allocation while configuring): the client, if
+                    // any, is already destroyed by the unwinding.
+                    out.core =
+                        core_of(out.client_constructed ? OutcomeReason::ExceptionDuringSend
+                                                       : OutcomeReason::LocalResourceUnavailable);
+                }
+                wd.stop();
+            }
+        }
+        // J.5: the client of this attempt was destroyed when exchange() returned (and with
+        // keep-alive off httplib closed its socket before send() returned), so the library's
+        // descriptor is closed before the guard releases its dup. The guard records the check.
+        guard.release([]() noexcept {});
+    }
+    out.release = rec;
+    return out;
+}
+
+// ── The call ─────────────────────────────────────────────────────────────────
+
+void log_result(const PreparedRequest& request, const SendResult& r) {
+    const auto level =
+        r.core.outcome == SendOutcome::Definite ? spdlog::level::debug : spdlog::level::info;
+    spdlog::log(level,
+                "OutboundTransport: send to {}: outcome {} reason {} status {} attempts {} "
+                "release {} annotation {} drain {}",
+                url_log_host(request.url),
+                kSendOutcomeLabels[static_cast<std::size_t>(r.core.outcome)],
+                reason_name(r.core.reason), r.core.status, static_cast<int>(r.attempts),
+                clean_reason_name(r.release.decision.reason), annotation_name(r.release.annotation),
+                drain_end_name(r.release.drain_end));
+    // TCP_INFO figures: debug only.
+    spdlog::debug("OutboundTransport: release detail: abortive {} unacked_at_mark {} recvq_at_mark "
+                  "{} wait_us {} drained {}",
+                  r.release.abortive, r.release.decision.at_mark.value,
+                  r.release.decision.recvq_at_mark, r.release.decision.wait.count(),
+                  r.release.drained);
+}
+
+void send_call(const TransportConfig& cfg, const net::LookupFn& lookup,
+               const std::shared_ptr<net::ResolverPool>& pool, const PreparedRequest& request,
+               Deadline deadline, SendResult& out) {
+    const auto t0 = Clock::now();
+    if (t0 >= deadline.at) {
+        out.core = core_of(OutcomeReason::DeadlineBeforeConnect);
+        return;
+    }
+    const auto target = parse_target(request.url);
+    if (!target || !allowed_method(request.method) || !headers_valid(request)) {
+        out.core = core_of(OutcomeReason::InvalidRequest);
+        return;
+    }
+
+    // Step 2: vet once, before any client (R5.8). The bound is rounded up, so a lookup cut by
+    // the deadline returns at or after D and reads as DeadlineBeforeConnect (N2).
+    const auto left = std::chrono::ceil<milliseconds>(deadline.at - Clock::now());
+    const auto vetted = vet_delivery_destination(request.url, request.policy,
+                                                 std::min(kMaxResolveTimeout, left), lookup, pool);
+    switch (vetted.verdict) {
+    case DestinationVerdict::Refused:
+        out.core = core_of(OutcomeReason::DestinationRefused);
+        return;
+    case DestinationVerdict::ResolverBusy:
+        out.core = core_of(OutcomeReason::DestinationResolverBusy);
+        return;
+    case DestinationVerdict::Unresolved:
+        out.core = core_of(Clock::now() >= deadline.at ? OutcomeReason::DeadlineBeforeConnect
+                                                       : OutcomeReason::DestinationUnresolved);
+        return;
+    case DestinationVerdict::Allow:
+        break;
+    }
+    if (Clock::now() >= deadline.at) {
+        out.core = core_of(OutcomeReason::DeadlineBeforeConnect);
+        return;
+    }
+
+    // Step 3: a literal host is one target with no map.
+    std::vector<std::string> targets =
+        vetted.pinned_ips.empty() ? std::vector<std::string>{std::string{}} : vetted.pinned_ips;
+    if (targets.size() > kMaxDeliveryConnectAddresses) {
+        spdlog::warn("OutboundTransport: {} vetted addresses for {}, trying the first {} only",
+                     targets.size(), url_log_host(request.url), kMaxDeliveryConnectAddresses);
+        targets.resize(kMaxDeliveryConnectAddresses);
+    }
+
+    const Call call{cfg, request, *target, t0, deadline.at};
+    std::optional<AttemptResult> last;
+    for (const auto& ip : targets) {
+        if (Clock::now() >= deadline.at)
+            break;
+        AttemptResult a = run_attempt(call, ip);
+        if (a.client_constructed)
+            ++out.attempts;
+        const bool advance =
+            a.core.reason == OutcomeReason::PreWriteError && !local_failure(a.error);
+        last = std::move(a);
+        if (!advance)
+            break;
+    }
+    if (!last) {
+        out.core = core_of(OutcomeReason::DeadlineBeforeConnect);
+        return;
+    }
+    // A-NN1 / A-NN1b: the loop ended on a pre-write error the watchdog cut.
+    if (last->core.reason == OutcomeReason::PreWriteError && last->watchdog_cut)
+        last->core = core_of(OutcomeReason::DeadlineDuringConnect);
+    out.core = std::move(last->core);
+    out.release = last->release;
+}
+
+} // namespace
+
+std::string_view transport_config_error(const TransportConfig& cfg) noexcept {
+    using std::chrono::seconds;
+    if (cfg.connect_timeout < seconds(1))
+        return "connect_timeout must be at least 1 s";
+    if (cfg.connect_timeout % seconds(1) != milliseconds(0))
+        return "connect_timeout must be a whole number of seconds";
+    if (cfg.read_timeout <= milliseconds(0))
+        return "read_timeout must be positive";
+    if (cfg.write_timeout <= milliseconds(0))
+        return "write_timeout must be positive";
+    if (cfg.d_drain < milliseconds(0))
+        return "d_drain must not be negative";
+    return {};
+}
+
+void seed_outbound_send_outcome_metrics(yuzu::MetricsRegistry& metrics) {
+    metrics.describe(kSendOutcomesMetric,
+                     "Outbound HTTP transport sends by outcome: not_sent (no request byte can have "
+                     "left), ambiguous, definite (a complete response) or effect_assumed (a 2xx "
+                     "was read but the response did not complete)",
+                     "counter");
+    for (const char* label : kSendOutcomeLabels)
+        (void)metrics.counter(kSendOutcomesMetric, {{kSendOutcomesLabel, label}});
+}
+
+HttplibOutboundTransport::HttplibOutboundTransport(TransportConfig cfg, net::LookupFn lookup,
+                                                   std::shared_ptr<net::ResolverPool> pool,
+                                                   yuzu::MetricsRegistry* metrics)
+    : cfg_(std::move(cfg)), lookup_(std::move(lookup)),
+      pool_(pool ? std::move(pool) : delivery_resolver_pool()), metrics_(metrics) {
+    if (const auto e = transport_config_error(cfg_); !e.empty())
+        throw std::invalid_argument(std::string(e));
+    if (metrics_)
+        seed_outbound_send_outcome_metrics(*metrics_);
+}
+
+HttplibOutboundTransport::~HttplibOutboundTransport() = default;
+
+SendResult HttplibOutboundTransport::send(const PreparedRequest& request, Deadline deadline) {
+    SendResult out;
+    try {
+        send_call(cfg_, lookup_, pool_, request, deadline, out);
+    } catch (...) {
+        // Outside any attempt (an allocation while vetting or planning): every attempt catches
+        // its own throws. A client existed only if an attempt counted one.
+        out.core = core_of(out.attempts > 0 ? OutcomeReason::ExceptionDuringSend
+                                            : OutcomeReason::LocalResourceUnavailable);
+    }
+    log_result(request, out);
+    if (metrics_)
+        metrics_
+            ->counter(kSendOutcomesMetric,
+                      {{kSendOutcomesLabel,
+                        kSendOutcomeLabels[static_cast<std::size_t>(out.core.outcome)]}})
+            .increment();
+    return out;
+}
+
+} // namespace yuzu::server::outbound
