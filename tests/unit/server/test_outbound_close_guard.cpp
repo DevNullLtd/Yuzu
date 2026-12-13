@@ -76,8 +76,13 @@ Clock::time_point far_end() {
     return Clock::now() + 10s;
 }
 
+/// Every fact good: send() returned true, the response is complete, the body was handed (A-G6).
 DrainParams ok_params(std::chrono::milliseconds d) {
-    return DrainParams{true, true, d, far_end()};
+    return DrainParams{.send_ok = true,
+                       .response_complete = true,
+                       .body_handed = true,
+                       .d_drain = d,
+                       .hard_end = far_end()};
 }
 
 long ms(std::chrono::microseconds us) {
@@ -234,6 +239,23 @@ bool is_cloexec(int fd) {
     return fl >= 0 && (fl & FD_CLOEXEC) != 0;
 }
 
+/// A new, unconnected TCP socket: the library's socket as it is in `set_socket_options`, before
+/// connect(). Returns the raw number (-1 on failure, which the caller REQUIREs away).
+int make_tcp_socket() {
+    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    REQUIRE(fd >= 0);
+    return fd;
+}
+
+/// SO_LINGER of the socket `fd` names. The option belongs to the open file, so a descriptor the
+/// test still holds shows what the guard's dup set on it.
+linger linger_of(int fd) {
+    linger lg{-1, -1};
+    socklen_t len = sizeof lg;
+    REQUIRE(::getsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, &len) == 0);
+    return lg;
+}
+
 /// A send queue that stays unacknowledged: small send buffer filled against a receiver that never
 /// reads (window shut), past the peer's delayed ACK, so what remains is durable.
 long fill_durable(int c, int sndbuf = 4096) {
@@ -376,7 +398,7 @@ rlimit lower_nofile_leaving(int free_after) {
         ::_exit(kChildNotFailed);
     if (g.adopt(a.sock)) // sticky
         ::_exit(kChildAdoptOk);
-    const CleanDecision d = g.mark_clean(DrainParams{true, true, kDrainFloor, far_end()});
+    const CleanDecision d = g.mark_clean(ok_params(kDrainFloor));
     if (d.reason != CleanReason::AbortAdoptFailed)
         ::_exit(kChildReason);
     pollfd lp{a.listener, POLLIN, 0}; // nothing connected, so nothing can have been sent
@@ -427,7 +449,7 @@ rlimit lower_nofile_leaving(int free_after) {
     pollfd lp{a.listener, POLLIN, 0}; // the peer sees no connection at all
     if (::poll(&lp, 1, 100) != 0)
         ::_exit(kChildLeaked);
-    const CleanDecision d = g.mark_clean(DrainParams{true, true, kDrainFloor, far_end()});
+    const CleanDecision d = g.mark_clean(ok_params(kDrainFloor));
     if (d.reason != CleanReason::AbortAdoptFailed)
         ::_exit(kChildReason);
     ::_exit(kChildOk);
@@ -444,7 +466,7 @@ rlimit lower_nofile_leaving(int free_after) {
         ::_exit(kChildRlimit);
     if (g.reserved())
         ::_exit(kChildReserved);
-    const CleanDecision d = g.mark_clean(DrainParams{true, true, kDrainFloor, far_end()});
+    const CleanDecision d = g.mark_clean(ok_params(kDrainFloor));
     if (d.reason != CleanReason::AbortNotAdopted)
         ::_exit(kChildReason);
     if (d.at_mark.settled)
@@ -761,30 +783,61 @@ TEST_CASE("close guard J.6: a drain stops at kRecvDrainCap", "[outbound_close_gu
     CHECK(r.decision.clean()); // the decision is unchanged
 }
 
+namespace {
+
+/// What one "payload unacked at the first poll, acknowledged during the wait" run left behind.
+struct WaitRun {
+    CleanDecision d;
+    ReleaseRecord r;
+    std::string peer;
+    int attempts = 0;
+};
+
+/// At most this many fresh connections are tried; it bounds attempts, not time.
+constexpr int kWaitAttempts = 5;
+
+/// The peer reads `reader_delay` after go(), which comes on the line before mark_clean. If the main
+/// thread is descheduled for longer than that between go() and the guard's first poll, the first
+/// poll already finds the queue acknowledged and the decision is CLEAN_IMMEDIATE after one poll:
+/// the event the case needs (the first poll saw unacked payload, `wait_polls > 1`) did not happen,
+/// and nothing is wrong with the guard. The run is then repeated on a fresh connection. The event
+/// is read off the decision's own values; no sleep or wall-clock bound stands in for it.
+WaitRun run_clean_after_wait(std::chrono::milliseconds reader_delay) {
+    WaitRun w;
+    for (int attempt = 1; attempt <= kWaitAttempts; ++attempt) {
+        w.attempts = attempt;
+        w.r = ReleaseRecord{};
+        Conn p(2048);
+        REQUIRE(fill_durable(p.c) > 0);
+        {
+            PeerReader rd(p.s, reader_delay, 1ms, 65536, /*gated=*/true);
+            {
+                CloseGuard g(w.r);
+                REQUIRE(g.adopt(p.c));
+                p.close_client();
+                rd.go();
+                w.d = g.mark_clean(ok_params(kLongDrain));
+            }
+            rd.stop();
+        }
+        w.peer = peer_end(p.s, kPeerWait);
+        if (w.d.wait_polls > 1 || w.d.reason != CleanReason::CleanImmediate)
+            break; // the first poll saw payload (or something else went wrong: the checks say so)
+    }
+    return w;
+}
+
+} // namespace
+
 TEST_CASE("close guard J.2-A1: bytes acked during the wait give CLEAN_AFTER_WAIT and a FIN",
           "[outbound_close_guard]") {
-    Conn p(2048);
-    const long q = fill_durable(p.c);
-    REQUIRE(q > 0);
-    ReleaseRecord r;
-    CleanDecision d;
-    {
-        // The reader's 100 ms start from the line before mark_clean (go()), not from its own thread
-        // start: only a stall of the main thread past 100 ms between go() and the first poll can
-        // make the first poll read 0. The budget is 1000 ms.
-        PeerReader rd(p.s, 100ms, 1ms, 65536, /*gated=*/true);
-        {
-            CloseGuard g(r);
-            REQUIRE(g.adopt(p.c));
-            p.close_client();
-            rd.go();
-            d = g.mark_clean(ok_params(kLongDrain));
-        }
-        rd.stop();
-    }
-    const std::string e = peer_end(p.s, kPeerWait);
-    INFO("wait " << ms(d.wait) << " ms, polls " << d.wait_polls << ", drain " << ms(r.drain_time)
-                 << " ms, end " << drain_end_name(r.drain_end) << ", peer " << e);
+    const WaitRun w = run_clean_after_wait(100ms);
+    const CleanDecision& d = w.d;
+    const ReleaseRecord& r = w.r;
+    const std::string& e = w.peer;
+    INFO("attempts " << w.attempts << ", wait " << ms(d.wait) << " ms, polls " << d.wait_polls
+                     << ", drain " << ms(r.drain_time) << " ms, end " << drain_end_name(r.drain_end)
+                     << ", peer " << e);
     CHECK(d.reason == CleanReason::CleanAfterWait);
     CHECK(clean_reason_name(d.reason) == "CLEAN_AFTER_WAIT");
     CHECK(d.wait_polls > 1); // a value, not a duration: the first poll found payload unacked
@@ -895,7 +948,9 @@ TEST_CASE("close guard J.2: send failed and body not handed are refused at once,
             CloseGuard g(r1);
             REQUIRE(g.adopt(p.c));
             p.close_client();
-            (void)g.mark_clean(DrainParams{false, true, kDrainFloor, far_end()});
+            auto p = ok_params(kDrainFloor);
+            p.send_ok = false;
+            (void)g.mark_clean(p);
         }
         e1 = peer_end(p.s, kPeerWait);
     }
@@ -905,7 +960,9 @@ TEST_CASE("close guard J.2: send failed and body not handed are refused at once,
             CloseGuard g(r2);
             REQUIRE(g.adopt(p.c));
             p.close_client();
-            (void)g.mark_clean(DrainParams{true, false, kDrainFloor, far_end()});
+            auto p = ok_params(kDrainFloor);
+            p.body_handed = false;
+            (void)g.mark_clean(p);
         }
         e2 = peer_end(p.s, kPeerWait);
     }
@@ -954,24 +1011,11 @@ TEST_CASE("close guard J.2-A1: the wait and the drain share one D_drain deadline
           "[outbound_close_guard]") {
     // The peer starts reading late and never closes: the drain must use the deadline the wait
     // armed. Checked on the deadline values the guard recorded, not on durations.
-    Conn p(2048);
-    const long q = fill_durable(p.c);
-    REQUIRE(q > 0);
-    ReleaseRecord r;
-    CleanDecision d;
-    {
-        PeerReader rd(p.s, 120ms, 1ms, 65536, /*gated=*/true); // 120 ms from go(), as above
-        {
-            CloseGuard g(r);
-            REQUIRE(g.adopt(p.c));
-            p.close_client();
-            rd.go();
-            d = g.mark_clean(ok_params(kLongDrain));
-        }
-        rd.stop();
-    }
-    INFO("wait " << ms(d.wait) << " ms, drain " << ms(r.drain_time) << " ms, end "
-                 << drain_end_name(r.drain_end));
+    const WaitRun w = run_clean_after_wait(120ms); // 120 ms from go(), as above
+    const CleanDecision& d = w.d;
+    const ReleaseRecord& r = w.r;
+    INFO("attempts " << w.attempts << ", wait " << ms(d.wait) << " ms, drain " << ms(r.drain_time)
+                     << " ms, end " << drain_end_name(r.drain_end));
     CHECK(d.clean());
     CHECK(d.reason == CleanReason::CleanAfterWait);
     CHECK(d.wait_polls > 1); // the wait used part of the budget: a value, not a duration
@@ -1029,7 +1073,9 @@ TEST_CASE("close guard: a CLEAN request 1 ms before D with an unacked peer retur
         CloseGuard g(r);
         REQUIRE(g.adopt(p.c));
         p.close_client();
-        d = g.mark_clean(DrainParams{true, true, kDrainCeiling, hard_end});
+        auto p = ok_params(kDrainCeiling);
+        p.hard_end = hard_end;
+        d = g.mark_clean(p);
     }
     const auto done = Clock::now();
     // The bound is checked on the deadline the guard armed: it ends its wait and drain by
@@ -1056,7 +1102,9 @@ TEST_CASE("close guard: past the hard end nothing is waited for", "[outbound_clo
         CloseGuard g(r);
         REQUIRE(g.adopt(p.c));
         p.close_client();
-        d = g.mark_clean(DrainParams{true, true, kDrainDefault, t0 - 1ms});
+        auto p = ok_params(kDrainDefault);
+        p.hard_end = t0 - 1ms;
+        d = g.mark_clean(p);
     }
     CHECK(d.budget == 0ms);
     CHECK(d.deadline == d.marked_at);
@@ -1142,7 +1190,11 @@ TEST_CASE("close guard B2: CLEAN first, a second call changes nothing and re-arm
         p.close_client();
         first = g.mark_clean(ok_params(dd));
         std::this_thread::sleep_for(120ms); // any delay works: nothing below is a duration
-        second = g.mark_clean(DrainParams{false, false, dd, far_end()});
+        auto bad = ok_params(dd);
+        bad.send_ok = false;
+        bad.response_complete = false;
+        bad.body_handed = false;
+        second = g.mark_clean(bad);
     } // the peer never closes: the drain runs to the FIRST call's deadline
     const std::string e = peer_end(p.s, kPeerWait);
     CHECK(first.reason == CleanReason::CleanImmediate);
@@ -1267,7 +1319,9 @@ TEST_CASE("close guard A-G2: cut() after the close is a no-op and never touches 
 TEST_CASE("close guard A-G2: a second thread cuts while the main thread adopts, marks and releases",
           "[outbound_close_guard]") {
     // For TSan: cut() reads the guard's descriptor and flags, the main thread writes them. No sleep
-    // orders the two: the cutter announces itself, then cuts in a loop until told to stop.
+    // orders the two: the cutter announces itself, then cuts in a loop until told to stop. The case
+    // does not pass unless the race was exercised: after the adopt the main thread waits (bounded)
+    // for a cut that reached the adopted socket, then releases while the cutter keeps cutting.
     Conn p;
     ReleaseRecord r;
     CloseGuard g(r);
@@ -1283,6 +1337,10 @@ TEST_CASE("close guard A-G2: a second thread cuts while the main thread adopts, 
     while (!started)
         std::this_thread::yield();
     REQUIRE(g.adopt(p.c));
+    const auto give_up = Clock::now() + kPeerWait; // bounds a failing case only
+    while (cuts.load() == 0 && Clock::now() < give_up)
+        std::this_thread::yield();
+    const long landed = cuts.load(); // a cut reached the adopted socket before the release
     g.release([&]() noexcept { p.close_client(); });
     cutter.request_stop();
     cutter.join();
@@ -1290,6 +1348,7 @@ TEST_CASE("close guard A-G2: a second thread cuts while the main thread adopts, 
     CHECK(g.fd() == -1);
     CHECK_FALSE(g.cut()); // after the close
     INFO("cuts that reached the adopted socket: " << cuts.load());
+    CHECK(landed > 0);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1338,26 +1397,208 @@ TEST_CASE("close guard A-G1: an unreserved guard that never adopted is ABORT_NOT
     CHECK(rc == kChildOk);
 }
 
-TEST_CASE("close guard R-a: adopting a second socket releases the earlier attempt's dup with RST",
+TEST_CASE("close guard R-a: a replacement for a socket that never connected is taken, with RST "
+          "linger on the earlier dup",
           "[outbound_close_guard]") {
-    // Review 3: never drained out by the kernel after the return.
-    Conn a(2048);
-    Conn b;
-    REQUIRE(fill_durable(a.c) > 0);
+    // Review 3: the earlier dup is never drained out by the kernel after the return. Since A-G4 a
+    // replacement is taken only when the earlier socket never connected, so no peer can see the
+    // RST; the linger is on the socket, and the test still holds the library's descriptor to read
+    // it.
+    OwnedFd a{make_tcp_socket()};
+    OwnedFd b{make_tcp_socket()};
     ReleaseRecord r;
-    std::string ea;
+    {
+        CloseGuard g(r);
+        REQUIRE(g.adopt(a.fd));
+        CHECK(linger_of(a.fd).l_onoff == 0);
+        REQUIRE(g.adopt(b.fd));
+        const linger lg = linger_of(a.fd);
+        CHECK(lg.l_onoff == 1);
+        CHECK(lg.l_linger == 0);
+        CHECK(linger_of(b.fd).l_onoff ==
+              0); // the new socket is the guard's now, set at its release
+    }
+    CHECK(r.replaced_abortive == 1);
+    CHECK(r.adopted);
+    CHECK_FALSE(r.resend_refused);
+    CHECK_FALSE(r.adopt_failed);
+    CHECK(linger_of(b.fd).l_onoff == 1); // the release of the last dup is abortive
+}
+
+TEST_CASE("close guard A-G4: a first socket whose connect was refused is replaced",
+          "[outbound_close_guard]") {
+    // The first address refused the connection (the socket reads CLOSE and has no peer): the
+    // request did not leave, so the library may try the next address.
+    OwnedFd holder{make_tcp_socket()}; // bound, not listening: connect is refused
+    const sockaddr_in any = loopback(0);
+    REQUIRE(::bind(holder.fd, as_sockaddr(any), sizeof any) == 0);
+    const sockaddr_in to = loopback(bound_port(holder.fd));
+    OwnedFd a{make_tcp_socket()};
+    OwnedFd b{make_tcp_socket()};
+    ReleaseRecord r;
+    bool second = false;
+    {
+        CloseGuard g(r);
+        REQUIRE(g.adopt(a.fd));
+        REQUIRE(::connect(a.fd, as_sockaddr(to), sizeof to) != 0);
+        second = g.adopt(b.fd);
+    }
+    CHECK(second);
+    CHECK(r.replaced_abortive == 1);
+    CHECK_FALSE(r.resend_refused);
+    CHECK_FALSE(r.adopt_failed);
+}
+
+TEST_CASE("close guard A-G4: a replacement for a connected socket is refused, and the library's "
+          "socket cannot connect",
+          "[outbound_close_guard]") {
+    // The first socket reached its peer, so the request may have left: a second connection must
+    // not carry it (a resend). The refusal is not an adopt failure, it is recorded on its own, and
+    // it is sticky.
+    Conn a;
+    const Listener lst = make_listener(0);
+    OwnedFd l{lst.fd};
+    OwnedFd later{make_tcp_socket()};
+    OwnedFd third{make_tcp_socket()};
+    ReleaseRecord r;
+    CleanDecision d;
+    bool second = true;
+    bool third_ok = true;
+    int later_connect = 0;
     {
         CloseGuard g(r);
         REQUIRE(g.adopt(a.c));
-        a.close_client();
-        REQUIRE(g.adopt(b.c));
-        b.close_client();
-        ea = peer_end(a.s, kPeerWait);
+        a.close_client(); // the guard's dup holds the connected socket
+        second = g.adopt(later.fd);
+        const sockaddr_in to = loopback(lst.port);
+        later_connect = ::connect(later.fd, as_sockaddr(to), sizeof to);
+        third_ok = g.adopt(third.fd);
+        d = g.mark_clean(ok_params(kDrainFloor));
     }
-    const std::string eb = peer_end(b.s, kPeerWait);
-    CHECK(r.replaced_abortive == 1);
-    CHECK(ea == "RST");
-    CHECK(eb == "RST");
+    pollfd lp{l.fd, POLLIN, 0}; // nothing connected to the listener
+    const int pending = ::poll(&lp, 1, 0);
+    CHECK_FALSE(second);
+    CHECK(later_connect != 0); // refused: its connect fails
+    CHECK(pending == 0);
+    CHECK_FALSE(third_ok); // sticky
+    CHECK(r.resend_refused);
+    CHECK_FALSE(r.adopt_failed); // distinct from a failed adopt
+    CHECK(r.adopted);
+    CHECK(r.replaced_abortive == 0);
+    CHECK_FALSE(d.clean());
+    CHECK(d.reason == CleanReason::AbortAdoptFailed); // every later decision is ABORT
+    CHECK(r.abortive);
+    CHECK(peer_end(a.s, kPeerWait) == "RST"); // the connected socket is released with RST
+}
+
+TEST_CASE("close guard A-G4: when the earlier socket cannot be asked, the replacement is refused",
+          "[outbound_close_guard]") {
+    // Fail closed: any getpeername failure other than ENOTCONN refuses. A descriptor that is not a
+    // socket (ENOTSOCK) stands in for "the answer is unknown".
+    OwnedFd dn{::open("/dev/null", O_RDONLY | O_CLOEXEC)};
+    REQUIRE(dn.fd >= 0);
+    OwnedFd later{make_tcp_socket()};
+    ReleaseRecord r;
+    bool second = true;
+    {
+        CloseGuard g(r);
+        REQUIRE(g.adopt(dn.fd)); // dup3 of any descriptor works
+        second = g.adopt(later.fd);
+    }
+    CHECK_FALSE(second);
+    CHECK(r.resend_refused);
+    CHECK_FALSE(r.adopt_failed);
+}
+
+TEST_CASE(
+    "close guard A-G4: mark_request_written refuses every later adopt, even a never-connected "
+    "first socket's replacement",
+    "[outbound_close_guard]") {
+    {
+        OwnedFd a{make_tcp_socket()};
+        OwnedFd b{make_tcp_socket()};
+        const Listener lst = make_listener(0);
+        OwnedFd l{lst.fd};
+        ReleaseRecord r;
+        bool second = true;
+        int connect_rc = 0;
+        {
+            CloseGuard g(r);
+            REQUIRE(g.adopt(a.fd));   // never connected: a replacement would be taken...
+            g.mark_request_written(); // ...but the request may have left
+            second = g.adopt(b.fd);
+            const sockaddr_in to = loopback(lst.port);
+            connect_rc = ::connect(b.fd, as_sockaddr(to), sizeof to);
+        }
+        pollfd lp{l.fd, POLLIN, 0};
+        CHECK_FALSE(second);
+        CHECK(connect_rc != 0);
+        CHECK(::poll(&lp, 1, 0) == 0);
+        CHECK(r.resend_refused);
+        CHECK_FALSE(r.adopt_failed);
+        CHECK(r.replaced_abortive == 0);
+    }
+    {
+        // Before any adopt: the first socket is refused too.
+        OwnedFd a{make_tcp_socket()};
+        ReleaseRecord r;
+        bool first = true;
+        CleanDecision d;
+        {
+            CloseGuard g(r);
+            g.mark_request_written();
+            first = g.adopt(a.fd);
+            d = g.mark_clean(ok_params(kDrainFloor));
+        }
+        CHECK_FALSE(first);
+        CHECK(r.resend_refused);
+        CHECK_FALSE(r.adopted);
+        CHECK_FALSE(d.clean());
+        CHECK(d.reason == CleanReason::AbortAdoptFailed);
+    }
+}
+
+TEST_CASE("close guard A-G6: an incomplete response is never CLEAN: refused at once, with RST",
+          "[outbound_close_guard]") {
+    const auto run = [](const DrainParams& p, ReleaseRecord& r) {
+        Conn c;
+        {
+            CloseGuard g(r);
+            REQUIRE(g.adopt(c.c));
+            c.close_client();
+            (void)g.mark_clean(p);
+        }
+        return peer_end(c.s, kPeerWait);
+    };
+    ReleaseRecord r1, r2, r3, r4;
+    auto p1 = ok_params(kDrainFloor);
+    p1.response_complete = false;
+    const std::string e1 = run(p1, r1);
+    // The default claims nothing: a caller that never sets the field is refused.
+    DrainParams p2;
+    p2.send_ok = true;
+    p2.body_handed = true;
+    p2.hard_end = far_end();
+    const std::string e2 = run(p2, r2);
+    // Check order: send_ok, then response_complete, then body_handed.
+    auto p3 = ok_params(kDrainFloor);
+    p3.send_ok = false;
+    p3.response_complete = false;
+    (void)run(p3, r3);
+    auto p4 = ok_params(kDrainFloor);
+    p4.response_complete = false;
+    p4.body_handed = false;
+    (void)run(p4, r4);
+    CHECK(r1.decision.reason == CleanReason::AbortResponseIncomplete);
+    CHECK(clean_reason_name(r1.decision.reason) == "ABORT_RESPONSE_INCOMPLETE");
+    CHECK(r1.decision.wait_polls == 0); // refused at once, nothing is read
+    CHECK_FALSE(r1.decision.clean());
+    CHECK(r1.abortive);
+    CHECK(e1 == "RST");
+    CHECK(r2.decision.reason == CleanReason::AbortResponseIncomplete);
+    CHECK(e2 == "RST");
+    CHECK(r3.decision.reason == CleanReason::AbortSendFailed);
+    CHECK(r4.decision.reason == CleanReason::AbortResponseIncomplete);
 }
 
 TEST_CASE("close guard S2: a failed adopt is sticky: a later socket is refused too",
@@ -1394,35 +1635,34 @@ TEST_CASE("close guard S2: a failed adopt is sticky: a later socket is refused t
 
 TEST_CASE("close guard S2: a failed replacement is not counted as a replaced attempt",
           "[outbound_close_guard]") {
-    // The earlier dup is only replaced when the dup of the new socket succeeds.
-    Conn a;
+    // The earlier dup is only replaced when the dup of the new socket succeeds. The first socket
+    // never connected, so the replacement passes the resend check (A-G4) and fails at the dup.
+    OwnedFd a{make_tcp_socket()};
     ReleaseRecord r;
     {
         CloseGuard g(r);
-        REQUIRE(g.adopt(a.c));
-        a.close_client();
+        REQUIRE(g.adopt(a.fd));
         CHECK_FALSE(g.adopt(-1));
+        CHECK(linger_of(a.fd).l_onoff == 1); // the earlier attempt's dup is released with RST
     }
     CHECK(r.adopted);
     CHECK(r.adopt_failed);
+    CHECK_FALSE(r.resend_refused);
     CHECK(r.replaced_abortive == 0);
-    CHECK(peer_end(a.s, kPeerWait) == "RST"); // the earlier attempt's dup is released with RST
 }
 
 TEST_CASE("close guard S8: the guard's dup is close-on-exec after every adopt",
           "[outbound_close_guard]") {
     // dup3(O_CLOEXEC): a forked child must not inherit the socket and hold the RST back.
-    Conn a;
-    Conn b;
+    OwnedFd a{make_tcp_socket()};
+    OwnedFd b{make_tcp_socket()};
     ReleaseRecord r;
     CloseGuard g(r);
     CHECK(is_cloexec(g.fd())); // the reservation
-    REQUIRE(g.adopt(a.c));
+    REQUIRE(g.adopt(a.fd));
     CHECK(is_cloexec(g.fd()));
-    a.close_client();
-    REQUIRE(g.adopt(b.c));
+    REQUIRE(g.adopt(b.fd)); // a never connected: the replacement is taken (A-G4)
     CHECK(is_cloexec(g.fd()));
-    b.close_client();
 }
 
 TEST_CASE("close guard A-G1: a guard that never adopted is ABORT_NOT_ADOPTED and closes only its "
@@ -1455,6 +1695,8 @@ TEST_CASE("close guard A-G1: a guard that never adopted is ABORT_NOT_ADOPTED and
 TEST_CASE("close guard B5: the API carries only the guard's own values", "[outbound_close_guard]") {
     STATIC_REQUIRE(std::is_same_v<decltype(&CloseGuard::mark_clean),
                                   CleanDecision (CloseGuard::*)(const DrainParams&) noexcept>);
+    STATIC_REQUIRE(std::is_same_v<decltype(&CloseGuard::mark_request_written),
+                                  void (CloseGuard::*)() noexcept>);
     STATIC_REQUIRE(std::is_trivially_copyable_v<DrainParams>);
     STATIC_REQUIRE(std::is_trivially_copyable_v<CleanDecision>);
     STATIC_REQUIRE(std::is_trivially_copyable_v<ReleaseRecord>);
@@ -1464,10 +1706,20 @@ TEST_CASE("close guard B5: the API carries only the guard's own values", "[outbo
     // The only constructor takes the guard's own record.
     STATIC_REQUIRE(std::is_constructible_v<CloseGuard, ReleaseRecord&>);
     STATIC_REQUIRE_FALSE(std::is_default_constructible_v<CloseGuard>);
-    // DrainParams is exactly the two facts send() fixed and the two times.
-    const DrainParams p{true, false, 7ms, Clock::time_point{}};
+    // DrainParams is exactly the three facts send() and the response fixed and the two times.
+    const DrainParams p{.send_ok = true,
+                        .response_complete = true,
+                        .body_handed = false,
+                        .d_drain = 7ms,
+                        .hard_end = Clock::time_point{}};
     CHECK(p.send_ok);
+    CHECK(p.response_complete);
     CHECK_FALSE(p.body_handed);
+    // A-G6: fail closed. A default DrainParams claims nothing.
+    const DrainParams none{};
+    CHECK_FALSE(none.send_ok);
+    CHECK_FALSE(none.response_complete);
+    CHECK_FALSE(none.body_handed);
 }
 
 TEST_CASE("close guard B5: the header names no outcome or library type", "[outbound_close_guard]") {
@@ -1490,6 +1742,7 @@ TEST_CASE("close guard: reason codes keep the spike's names", "[outbound_close_g
     CHECK(clean_reason_name(CleanReason::NotMarked) == "ABORT_NOT_MARKED");
     CHECK(clean_reason_name(CleanReason::AbortAdoptFailed) == "ABORT_ADOPT_FAILED");
     CHECK(clean_reason_name(CleanReason::AbortNotAdopted) == "ABORT_NOT_ADOPTED");
+    CHECK(clean_reason_name(CleanReason::AbortResponseIncomplete) == "ABORT_RESPONSE_INCOMPLETE");
     CHECK(annotation_name(ReleaseAnnotation::None) == "NONE");
     CHECK(is_clean(CleanReason::CleanImmediate));
     CHECK(is_clean(CleanReason::CleanAfterWait));
@@ -1621,8 +1874,14 @@ HttpOutcome http_case(const char* method, std::size_t body, bool early) {
         httplib::Error err = httplib::Error::Success;
         out.ret = cli->send(req, res, err);
         out.body_handed = up_max == body;
-        if (out.ret)
-            (void)g.mark_clean(DrainParams{out.ret, out.body_handed, kLongDrain, far_end()});
+        if (out.ret) {
+            // The test plays the transport: a returned send with a received response is complete.
+            auto p = ok_params(kLongDrain);
+            p.send_ok = out.ret;
+            p.response_complete = out.ret;
+            p.body_handed = out.body_handed;
+            (void)g.mark_clean(p);
+        }
         g.release([&]() noexcept { cli.reset(); });
     }
     st.join();

@@ -144,6 +144,7 @@ enum class CleanReason : std::uint8_t {
     AbortBodyNotHanded,  ///< the whole body was not handed to the library
     AbortAdoptFailed,    ///< a socket of this request could not be guarded (adopt failed)
     AbortNotAdopted, ///< no socket was ever adopted: the guard cannot vouch for a connection (A-G1)
+    AbortResponseIncomplete, ///< the response is not complete: no CLEAN close (A-G6)
     kCount
 };
 
@@ -169,6 +170,8 @@ enum class CleanReason : std::uint8_t {
         return "ABORT_ADOPT_FAILED";
     case CleanReason::AbortNotAdopted:
         return "ABORT_NOT_ADOPTED";
+    case CleanReason::AbortResponseIncomplete:
+        return "ABORT_RESPONSE_INCOMPLETE";
     case CleanReason::kCount:
         break;
     }
@@ -337,7 +340,9 @@ read_unacked_payload(int fd, int max_tries = kUnackedSettleTries) noexcept {
 
 /// `mark_clean`'s inputs: facts `send()` already fixed, and the time budget. Values only.
 struct DrainParams {
-    bool send_ok = false;     ///< send() returned true
+    bool send_ok = false; ///< send() returned true
+    /// The classifier's response_complete(facts) (A-G6). False by default: fail closed.
+    bool response_complete = false;
     bool body_handed = false; ///< upload progress reached the body size
     std::chrono::milliseconds d_drain = kDrainDefault;
     /// D + 500 ms. A default (epoch) value leaves no budget: nothing is waited for.
@@ -366,6 +371,8 @@ struct ReleaseRecord {
     bool reserved = false;    ///< both descriptors were reserved at construction (ready)
     bool adopted = false;
     bool adopt_failed = false; ///< an adopt failed closed (the connect was refused)
+    bool resend_refused =
+        false; ///< a replacement socket was refused: the request may have left (A-G4)
     int replaced_abortive = 0; ///< earlier attempts' dups released with RST (J.1)
     bool released = false;
     bool abortive = false;
@@ -423,7 +430,8 @@ public:
 
     /// The watchdog's cut (A-G2): `shutdown(SHUT_RDWR)` on the adopted socket, under the mutex
     /// shared with `adopt` and the close. Returns true when a shutdown was issued; false (a no-op)
-    /// before an adopt and after the release. Safe from any thread at any time. Needs SIGPIPE
+    /// before an adopt and after the release. Safe from another thread while the guard lives; the
+    /// caller joins that thread before the guard is destroyed (THREADS, A-G5). Needs SIGPIPE
     /// ignored process-wide, as the server's `httplib::Server` does: the next TLS write after the
     /// cut would otherwise kill the process.
     bool cut() noexcept {
@@ -469,6 +477,8 @@ public:
         lib_fd_ = library_socket;
         return true;
     }
+
+    void mark_request_written() noexcept {}
 
     /// J.2 / J.2-A1, success path only. LATCHED: the first call decides; a later call (or a call
     /// after the release) returns the decision already taken and re-arms nothing.
