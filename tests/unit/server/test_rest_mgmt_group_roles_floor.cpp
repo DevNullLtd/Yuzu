@@ -37,6 +37,7 @@
 
 #include "../test_helpers.hpp"
 
+#include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 
 #include <yuzu/metrics.hpp>
@@ -316,6 +317,124 @@ TEST_CASE("GET /management-groups/{id}/roles requires the floored UserManagement
         REQUIRE(res);
         CHECK(res->status == 403);
     }
+}
+
+// ---------------------------------------------------------------------------
+// #7858: the roles listing is the remediation read for a leftover row, so a degraded store must
+// answer a retryable 503, never a 200 with an empty list that reads as "this group has no roles".
+// A genuinely empty group still answers 200 with an empty list, and a populated one is unchanged.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("GET /management-groups/{id}/roles: an empty group is 200 [], a populated one lists "
+          "every row including a leftover ITServiceOwner row",
+          "[pg][rest][mgmt_group][roles][degrade]") {
+    GroupRolesHarness h;
+
+    ManagementGroup g;
+    g.name = "roles-listing";
+    g.membership_type = "static";
+    g.created_by = "tester";
+    auto grp = h.mgmt_bundle->create_group(g);
+    REQUIRE(grp.has_value());
+    const std::string gid = *grp;
+    const std::string path = "/api/v1/management-groups/" + gid + "/roles";
+
+    auto empty = h.sink.Get(path);
+    REQUIRE(empty);
+    CHECK(empty->status == 200);
+    auto empty_body = nlohmann::json::parse(empty->body);
+    REQUIRE(empty_body.contains("data"));
+    CHECK(empty_body["data"].is_array());
+    CHECK(empty_body["data"].empty());
+
+    REQUIRE(h.mgmt_bundle->assign_role(GroupRoleAssignment{gid, "user", "alice", "Viewer"}).has_value());
+    // Planted by SQL: the store refuses a group-scoped ITServiceOwner.
+    yuzu::test::plant_group_role_row_confirmed(
+        h.mgmt_bundle.dsn(), *h.mgmt_bundle,
+        GroupRoleAssignment{gid, "user", "bob", "ITServiceOwner"});
+
+    auto full = h.sink.Get(path);
+    REQUIRE(full);
+    CHECK(full->status == 200);
+    auto full_body = nlohmann::json::parse(full->body);
+    REQUIRE(full_body["data"].is_array());
+    REQUIRE(full_body["data"].size() == 2);
+    CHECK(full_body["data"][0]["role_name"] == "ITServiceOwner");
+    CHECK(full_body["data"][0]["principal_id"] == "bob");
+    CHECK(full_body["data"][1]["role_name"] == "Viewer");
+}
+
+TEST_CASE("GET /management-groups/{id}/roles: a degraded store is a retryable 503, never an empty "
+          "200",
+          "[rest][mgmt_group][roles][degrade]") {
+    // No database: a construct-invalid pool leaves the store closed, so every read degrades.
+    yuzu::server::pg::PgPool pool{{.conninfo = "yuzu_invalid_keyword=1", .size = 1}};
+    ManagementGroupStore closed_store{pool};
+    REQUIRE_FALSE(closed_store.is_open());
+
+    yuzu::MetricsRegistry metrics;
+    RestApiV1 api;
+    yuzu::server::test::TestRouteSink sink;
+    auto auth_fn = [](const httplib::Request&, httplib::Response&) -> std::optional<auth::Session> {
+        auth::Session s;
+        s.username = "tester";
+        s.role = auth::Role::user;
+        s.principal_kind = "human";
+        return s;
+    };
+    auto perm_fn = [](const httplib::Request&, httplib::Response&, const std::string&,
+                      const std::string&) { return true; };
+    auto audit_fn = [](const httplib::Request&, const std::string&, const std::string&,
+                       const std::string&, const std::string&, const std::string&) { return true; };
+    api.register_routes(sink, auth_fn, perm_fn, audit_fn,
+                        /*rbac_store=*/nullptr,
+                        /*mgmt_store=*/&closed_store,
+                        /*token_store=*/nullptr,
+                        /*quarantine_store=*/nullptr,
+                        /*response_store=*/nullptr,
+                        /*instruction_store=*/nullptr,
+                        /*execution_tracker=*/nullptr,
+                        /*schedule_engine=*/nullptr,
+                        /*approval_manager=*/nullptr,
+                        /*tag_store=*/nullptr,
+                        /*audit_store=*/nullptr,
+                        /*tag_push_fn=*/{},
+                        /*inventory_store=*/nullptr,
+                        /*product_pack_store=*/nullptr,
+                        /*sw_deploy_store=*/nullptr,
+                        /*device_token_store=*/nullptr,
+                        /*license_store=*/nullptr,
+                        /*guaranteed_state_store=*/nullptr,
+                        /*metrics_registry=*/&metrics,
+                        /*session_revoke_fn=*/{},
+                        /*execution_event_bus=*/nullptr,
+                        /*result_set_store=*/nullptr,
+                        /*command_dispatch_fn=*/{},
+                        /*step_up_fn=*/{},
+                        /*guardian_push_fn=*/{},
+                        /*dex_perf_fn=*/{},
+                        /*network_api=*/{},
+                        /*lockout_clear_fn=*/{},
+                        /*baseline_store=*/nullptr,
+                        /*scoped_perm_fn=*/{},
+                        /*software_inventory_store=*/nullptr,
+                        /*response_scope_fn=*/{},
+                        /*engine_principal_store=*/nullptr,
+                        /*access_review_store=*/nullptr,
+                        /*auth_db=*/nullptr,
+                        /*directory_sync=*/nullptr);
+
+    auto res = sink.Get("/api/v1/management-groups/deadbeef0000/roles");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Retry-After") == "2");
+    auto body = nlohmann::json::parse(res->body);
+    CHECK_FALSE(body.contains("data"));
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["message"] == "management group store read degraded");
+    CHECK(body["error"]["retry_after_ms"] == 2000);
+    // The store's own text is never echoed.
+    CHECK(res->body.find("yuzu_invalid_keyword") == std::string::npos);
 }
 
 // ---------------------------------------------------------------------------

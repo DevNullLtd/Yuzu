@@ -1673,6 +1673,60 @@ TEST_CASE("ManagementGroupStore: get_group_checked distinguishes a genuine "
 }
 
 
+// #7858: the role LISTING is the remediation read for a leftover row, so a degrade must never read
+// as "this group has no roles". get_group_roles_checked() reports it; the legacy get_group_roles()
+// stays fail-soft (empty vector) for the fixtures that only count rows.
+TEST_CASE("ManagementGroupStore: get_group_roles_checked degrades on a closed store, "
+          "get_group_roles stays fail-soft (#7858)",
+          "[management_group][degrade][roles]") {
+    PgPool pool{{.conninfo = "yuzu_invalid_keyword=1", .size = 1}};
+    ManagementGroupStore store{pool};
+    REQUIRE(!store.is_open());
+
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+
+    CHECK(!store.get_group_roles_checked("deadbeef0000").has_value());
+    CHECK(store.get_group_roles("deadbeef0000").empty());
+}
+
+TEST_CASE("ManagementGroupStore: get_group_roles_checked separates an empty group from a "
+          "populated one and still lists a leftover row (#7858)",
+          "[pg][management_group][degrade][roles]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+
+    ManagementGroup g;
+    g.name = "roles-checked";
+    g.membership_type = "static";
+    g.created_by = "tester";
+    auto group_id = store.create_group(g);
+    REQUIRE(group_id.has_value());
+
+    // A genuinely empty group, and a group id that names nothing, are values, never `unexpected`.
+    auto empty = store.get_group_roles_checked(*group_id);
+    REQUIRE(empty.has_value());
+    CHECK(empty->empty());
+    auto absent = store.get_group_roles_checked("deadbeef0000");
+    REQUIRE(absent.has_value());
+    CHECK(absent->empty());
+
+    GroupRoleAssignment viewer{*group_id, "user", "alice", "Viewer"};
+    REQUIRE(store.assign_role(viewer).has_value());
+    // Planted by SQL: the store refuses a group-scoped ITServiceOwner. The listing is unfiltered.
+    yuzu::test::plant_group_role_row_confirmed(
+        db.dsn(), store, GroupRoleAssignment{*group_id, "user", "bob", "ITServiceOwner"});
+
+    auto roles = store.get_group_roles_checked(*group_id);
+    REQUIRE(roles.has_value());
+    REQUIRE(roles->size() == 2);
+    CHECK((*roles)[0].role_name == "ITServiceOwner"); // ORDER BY role_name
+    CHECK((*roles)[1].role_name == "Viewer");
+}
+
 // The groups page reads the tree and the per-group member counts through degrade-distinguishable
 // twins, so a failed read cannot render as "no groups" or "0 members".
 TEST_CASE("ManagementGroupStore: list_groups_checked and count_members_by_group_checked degrade "

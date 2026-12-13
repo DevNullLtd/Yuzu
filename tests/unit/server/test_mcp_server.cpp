@@ -38368,6 +38368,88 @@ TEST_CASE("MCP list_management_group_roles: without UserManagement:Read the call
     CHECK(body["error"]["message"] == "forbidden");
 }
 
+// #7858: the roles listing is the remediation read for a leftover row, so a degraded store is a
+// retryable internal error, never a successful empty list that reads as "this group has no roles".
+// A genuinely empty group still answers with an empty list, and a populated one is unchanged.
+TEST_CASE("MCP list_management_group_roles: a degraded store is a retryable internal error, never "
+          "an empty list",
+          "[mcp][management_group][degrade]") {
+    // No database: a construct-invalid pool leaves the store closed, so every read degrades.
+    yuzu::server::pg::PgPool pool{{.conninfo = "yuzu_invalid_keyword=1", .size = 1}};
+    yuzu::server::ManagementGroupStore closed_store{pool};
+    REQUIRE_FALSE(closed_store.is_open());
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &closed_store;
+    ts.start();
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":21,)"
+        R"("params":{"name":"list_management_group_roles","arguments":{"group_id":"deadbeef0000"}}})");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK_FALSE(body.contains("result"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+    CHECK(body["error"]["message"] == "management group store read degraded");
+    CHECK(body["error"]["data"]["retry_after_ms"] ==
+          yuzu::server::mcp::kMcpStoreFaultShortRetryMs);
+    // The store's own text is never echoed.
+    CHECK(res->body.find("yuzu_invalid_keyword") == std::string::npos);
+    bool failure_row = false;
+    for (std::size_t i = 0; i < ts.audit_log.size() && i < ts.audit_details.size(); ++i)
+        failure_row = failure_row || (ts.audit_log[i] == "mcp.list_management_group_roles|failure" &&
+                                      ts.audit_details[i] == "management group store read degraded");
+    CHECK(failure_row);
+}
+
+TEST_CASE("MCP list_management_group_roles: an empty group lists [], a populated one lists every "
+          "row including a leftover ITServiceOwner row",
+          "[mcp][pg][management_group][degrade]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    yuzu::server::ManagementGroup g;
+    g.name = "Roles Listing Group";
+    g.membership_type = "static";
+    g.created_by = "admin";
+    auto created = store.create_group(g);
+    REQUIRE(created.has_value());
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+    ts.start();
+    const std::string call =
+        R"({"jsonrpc":"2.0","method":"tools/call","id":22,)"
+        R"("params":{"name":"list_management_group_roles","arguments":{"group_id":")" +
+        *created + R"("}}})";
+
+    auto empty = ts.call(call);
+    REQUIRE(empty);
+    REQUIRE(empty->status == 200);
+    auto empty_body = nlohmann::json::parse(empty->body);
+    REQUIRE(empty_body.contains("result"));
+    REQUIRE(empty_body["result"]["structuredContent"].contains("roles"));
+    CHECK(empty_body["result"]["structuredContent"]["roles"].is_array());
+    CHECK(empty_body["result"]["structuredContent"]["roles"].empty());
+
+    REQUIRE(store.assign_role(yuzu::server::GroupRoleAssignment{*created, "user", "alice", "Viewer"})
+                .has_value());
+    // Planted by SQL: the store refuses a group-scoped ITServiceOwner.
+    yuzu::test::plant_group_role_row_confirmed(
+        db.dsn(), store, yuzu::server::GroupRoleAssignment{*created, "user", "bob", "ITServiceOwner"});
+
+    auto full = ts.call(call);
+    REQUIRE(full);
+    REQUIRE(full->status == 200);
+    auto roles = nlohmann::json::parse(full->body)["result"]["structuredContent"]["roles"];
+    REQUIRE(roles.size() == 2);
+    CHECK(roles[0]["role_name"] == "ITServiceOwner");
+    CHECK(roles[1]["role_name"] == "Viewer");
+}
+
 // MCP surface: the tier is left to the tool ladder (every /mcp/v1/ session has one). A leftover
 // group-scoped ITServiceOwner row admits no session at all, an engine-classed one included: the
 // only authority on both tools is the fleet-wide permission. The engine cases are harness-only:

@@ -524,7 +524,15 @@ public:
     /// visible to the role routes, the access review export and the group delete's audit rows, and
     /// stays removable. A row listed here is not therefore a live grant: the two authority reads
     /// below skip it. Do NOT add the authority filter to this read.
+    /// FAIL-SOFT: a closed store, a pool timeout or a query error all read as an empty list. Use it
+    /// only where that is acceptable (fixtures, a best-effort audit detail); an operator-facing
+    /// listing must call `get_group_roles_checked`.
     std::vector<GroupRoleAssignment> get_group_roles(const std::string& group_id) const;
+    /// The same LISTING read, FAIL-CLOSED: `unexpected(msg)` on a closed store, a pool-acquire
+    /// timeout or a query error, so a degraded store is never presented as "this group has no
+    /// roles". A value (possibly empty) is a genuine, fully-read result. Never filtered.
+    [[nodiscard]] std::expected<std::vector<GroupRoleAssignment>, std::string>
+    get_group_roles_checked(const std::string& group_id) const;
 
     /// Batched (ADR-0017 INV-10) role assignments applicable to a principal:
     /// every `GroupRoleAssignment` whose principal is the user directly

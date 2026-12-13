@@ -83,7 +83,7 @@ static_assert(all_sql_safe_role_names(kRefusedGroupScopedRoles),
 // Group role rows that confer NO authority: a row whose role `assign_role` refuses (#7858). The two
 // AUTHORITY reads of management_group_roles (get_assignments_for_principal, which feeds the scoped
 // resolver, and get_visible_agents, the visibility join) append this to their WHERE; the LISTING
-// reads (get_group_roles, the group delete's grant read, the access review export) and the
+// reads (get_group_roles_checked, the group delete's grant read, the access review export) and the
 // writes never do, so a leftover row stays visible and removable. Built from
 // kRefusedGroupScopedRoles: there is no second list, and a role added to it is refused and inert in
 // the same change. `column` is a fixed column name from this file (never caller data). COLLATE "C"
@@ -1666,19 +1666,39 @@ ManagementGroupStore::unassign_role(const std::string& group_id, const std::stri
 
 std::vector<GroupRoleAssignment>
 ManagementGroupStore::get_group_roles(const std::string& group_id) const {
-    std::vector<GroupRoleAssignment> result;
-    if (!open_)
-        return result;
+    // Fail-soft by design: a degraded read is an empty list. Operator-facing listings must call
+    // get_group_roles_checked() instead, so a degraded store is not presented as an empty group.
+    return get_group_roles_checked(group_id).value_or(std::vector<GroupRoleAssignment>{});
+}
+
+std::expected<std::vector<GroupRoleAssignment>, std::string>
+ManagementGroupStore::get_group_roles_checked(const std::string& group_id) const {
+    if (!open_) {
+        static DegradeSampler sampler;
+        if (note_read_degrade(metrics_, kReasonStoreClosed, sampler))
+            spdlog::warn("ManagementGroupStore::get_group_roles_checked: store not open");
+        return std::unexpected("management group store not open");
+    }
     auto lease = pool_.try_acquire_for(kReadTimeout);
-    if (!lease)
-        return result;
+    if (!lease) {
+        static DegradeSampler sampler;
+        if (note_read_degrade(metrics_, kReasonPoolTimeout, sampler))
+            spdlog::warn("ManagementGroupStore::get_group_roles_checked: pool acquire timed out");
+        return std::unexpected("management group store: pool acquire timed out");
+    }
     pg::PgResult r = pg::exec_params(
         lease.get(),
         "SELECT group_id, principal_type, principal_id, role_name "
         "FROM management_group_store.management_group_roles WHERE group_id = $1 ORDER BY role_name",
         std::vector<std::string>{group_id});
-    if (r.status() != PGRES_TUPLES_OK)
-        return result;
+    if (r.status() != PGRES_TUPLES_OK) {
+        static DegradeSampler sampler;
+        if (note_read_degrade(metrics_, kReasonQueryError, sampler))
+            spdlog::warn("ManagementGroupStore::get_group_roles_checked: query failed: {}",
+                         PQerrorMessage(lease.get()));
+        return std::unexpected(std::string("query failed: ") + PQerrorMessage(lease.get()));
+    }
+    std::vector<GroupRoleAssignment> result;
     for (int i = 0; i < PQntuples(r.get()); ++i) {
         GroupRoleAssignment a;
         a.group_id = text_col(r.get(), i, 0);

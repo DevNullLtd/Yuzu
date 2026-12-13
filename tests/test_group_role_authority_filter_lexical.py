@@ -8,7 +8,7 @@
     `ManagementGroupStore::get_visible_agents`, the permission-agnostic visibility join). Each MUST append
     `authority_role_filter_sql(...)`, the ONE producer of the predicate that drops a row whose role is on
     `kRefusedGroupScopedRoles` (the same list `assign_role` refuses from).
-  * LISTING and WRITE statements (`get_group_roles`, the group delete's grant read, `assign_role`,
+  * LISTING and WRITE statements (`get_group_roles_checked`, the group delete's grant read, `assign_role`,
     `unassign_role`, the access review export) MUST NOT: a leftover row stays visible and removable.
 
 This gate, over comment-stripped source text:
@@ -22,12 +22,14 @@ This gate, over comment-stripped source text:
      entry is [A-Za-z0-9_].
   3. `kRefusedGroupScopedRoles` is defined once, and the literal "ITServiceOwner" appears in
      management_group_store.cpp on that one line only (a second copy of the list would drift).
-  4. The public `ManagementGroupStore::get_group_roles()` returns EVERY row, a leftover one included
-     (it is the unfiltered listing). Its C++ callers are a CLOSED, named allow-list, each a LISTING
+  4. The public `ManagementGroupStore::get_group_roles_checked()` returns EVERY row, a leftover one
+     included (it is the unfiltered, fail-closed listing; `get_group_roles()` is its fail-soft wrapper,
+     for fixtures only). Its C++ callers are a CLOSED, named allow-list, each a LISTING
      (display only: the rows are rendered, never turned into permissions or device visibility). A new
      caller fails with "classify this caller": it must be added to LISTING_CALLERS as display only, or
      it must decide authority through the filtered readers instead. The deleted `group_owner_admits`
-     was exactly such a caller (rows to authority).
+     was exactly such a caller (rows to authority). A production caller of the fail-soft
+     `get_group_roles()` is refused too: a degraded store would read as an empty group.
 
 GREP LIMIT: best-effort source text. It cannot see a branch that never runs or a statement assembled from
 fragments held in another function. The behaviour tests (test_management_group_store.cpp,
@@ -58,7 +60,7 @@ LIST_NAME = "kRefusedGroupScopedRoles"
 # Member functions of ManagementGroupStore that read or write the table, by role.
 AUTHORITY = {"get_assignments_for_principal", "get_visible_agents"}
 LISTING_OR_WRITE = {
-    "get_group_roles",
+    "get_group_roles_checked",
     "delete_group_recording_grants",
     "assign_role",
     "unassign_role",
@@ -71,9 +73,10 @@ OTHER_FILES = {
     SERVER_CPP: "table_name_argument",
 }
 
-# C++ callers of the unfiltered `get_group_roles()`, by file, with the exact number of call sites. Every
-# one is a LISTING: it renders the rows for an operator and decides nothing from them.
-GET_GROUP_ROLES = "get_group_roles"
+# C++ callers of the unfiltered `get_group_roles_checked()`, by file, with the exact number of call sites.
+# Every one is a LISTING: it renders the rows for an operator and decides nothing from them.
+GET_GROUP_ROLES = "get_group_roles_checked"
+FAIL_SOFT_GET_GROUP_ROLES = "get_group_roles"
 LISTING_CALLERS = {
     # GET /api/v1/management-groups/{id}/roles
     os.path.join(SRC, "rest_api_v1.cpp"): 1,
@@ -119,7 +122,7 @@ def problems(sources: dict[str, str]) -> list[str]:
     out: list[str] = []
     # Lex only the files that can matter (a raw-text prefilter: comment-only mentions are dropped by
     # the lexer afterwards). Lexing every file of the server tree would cost minutes of CPU.
-    needles = ("management_group_roles", HELPER, LIST_NAME, GET_GROUP_ROLES)
+    needles = ("management_group_roles", HELPER, LIST_NAME, FAIL_SOFT_GET_GROUP_ROLES)
     lives = {rel: lexh.live_text(text) for rel, text in sources.items()
              if any(n in text for n in needles)}
 
@@ -201,9 +204,13 @@ def problems(sources: dict[str, str]) -> list[str]:
 
     # 4. Closed allow-list of C++ callers of the unfiltered listing.
     caller_re = re.compile(r"\b" + GET_GROUP_ROLES + r"\b")
+    fail_soft_re = re.compile(r"\b" + FAIL_SOFT_GET_GROUP_ROLES + r"\b")
     for rel, live in sorted(lives.items()):
         if rel in GET_GROUP_ROLES_HOME:
             continue
+        if fail_soft_re.search(live):
+            out.append(f"{rel}: calls the fail-soft {FAIL_SOFT_GET_GROUP_ROLES}() (a degraded store reads as "
+                       f"an empty group): use {GET_GROUP_ROLES}()")
         n = len(caller_re.findall(live))
         if not n:
             continue
@@ -251,10 +258,11 @@ def selftest() -> int:
     expect_caught("get_visible_agents unfiltered", with_store(mutated), "get_visible_agents must call")
 
     # A listing read gains the filter.
-    k = store.find("ManagementGroupStore::get_group_roles(")
+    k = store.find("ManagementGroupStore::get_group_roles_checked(")
     k2 = store.find("ORDER BY role_name", k)
     mutated = store[:k2] + "\" + " + HELPER + "(\"role_name\") + \"" + store[k2:]
-    expect_caught("get_group_roles filtered", with_store(mutated), "get_group_roles must NOT call")
+    expect_caught("get_group_roles_checked filtered", with_store(mutated),
+                  "get_group_roles_checked must NOT call")
 
     # A new, unclassified reader.
     extra = ('\nstd::vector<std::string> ManagementGroupStore::new_reader() const {\n'
@@ -301,19 +309,25 @@ def selftest() -> int:
 
     # A new caller of the unfiltered listing in a file that is not on the allow-list.
     other = dict(base)
+    other[os.path.join(SRC, "new_caller.cpp")] = "void f(Store& s) { auto r = s.get_group_roles_checked(g); }\n"
+    expect_caught("unlisted get_group_roles_checked caller", other,
+                  "new_caller.cpp: calls get_group_roles_checked")
+
+    # A production caller of the fail-soft wrapper.
+    other = dict(base)
     other[os.path.join(SRC, "new_caller.cpp")] = "void f(Store& s) { auto r = s.get_group_roles(g); }\n"
-    expect_caught("unlisted get_group_roles caller", other, "new_caller.cpp: calls get_group_roles")
+    expect_caught("fail-soft get_group_roles caller", other, "calls the fail-soft get_group_roles()")
 
     # A second call site in an allow-listed file.
     other = dict(base)
     rest = os.path.join(SRC, "rest_api_v1.cpp")
-    other[rest] = base[rest] + "\nvoid g(Store& s) { auto r = s.get_group_roles(g); }\n"
-    expect_caught("extra get_group_roles call", other, "call(s) of get_group_roles")
+    other[rest] = base[rest] + "\nvoid g(Store& s) { auto r = s.get_group_roles_checked(g); }\n"
+    expect_caught("extra get_group_roles_checked call", other, "call(s) of get_group_roles_checked")
 
     # An allow-listed caller stops calling it (the list went stale).
     other = dict(base)
-    other[rest] = re.sub(r"\bget_group_roles\b", "get_group_roles_x", base[rest])
-    expect_caught("stale allow-list entry", other, "no longer calls get_group_roles")
+    other[rest] = re.sub(r"\bget_group_roles_checked\b", "get_group_roles_x", base[rest])
+    expect_caught("stale allow-list entry", other, "no longer calls get_group_roles_checked")
 
     if failures:
         print("selftest FAILED:")

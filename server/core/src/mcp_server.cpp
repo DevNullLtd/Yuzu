@@ -1233,7 +1233,8 @@ static const ToolDef kTools[] = {
      "gate (the caller must be allowed to see the group at all), AND the fleet-wide "
      "UserManagement:Read permission. A role held on this group does not admit the caller. "
      "Every stored row is listed, including a leftover group-scoped ITServiceOwner row from an "
-     "earlier build, which confers no authority.",
+     "earlier build, which confers no authority. A group with no roles answers an empty list; a "
+     "store that cannot be read is a retryable internal error, never an empty list.",
      R"j({"type":"object","properties":{)j"
      R"j("group_id":{"type":"string","minLength":1,"maxLength":256,"description":"Management group id"})j"
      R"j(},"required":["group_id"]})j",
@@ -17078,9 +17079,22 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
 
-                auto roles = mgmt_store->get_group_roles(group_id);
+                // get_group_roles_checked (not the fail-soft get_group_roles()): a degraded store
+                // is a retryable internal error, never an empty list that reads as "no roles".
+                auto roles = mgmt_store->get_group_roles_checked(group_id);
+                if (!roles) {
+                    spdlog::warn("list_management_group_roles: store read degraded: {}",
+                                 ::yuzu::log_key_token(roles.error()));
+                    mcp_audit("failure", "management group store read degraded");
+                    res.set_content(
+                        a4_error(kInternalError, "management group store read degraded",
+                                 "retry shortly",
+                                 /*retry_after_ms=*/mcp::kMcpStoreFaultShortRetryMs),
+                        "application/json");
+                    return;
+                }
                 JArr arr;
-                for (const auto& r : roles) {
+                for (const auto& r : *roles) {
                     arr.add(JObj()
                                 .add("group_id", r.group_id)
                                 .add("principal_type", r.principal_type)

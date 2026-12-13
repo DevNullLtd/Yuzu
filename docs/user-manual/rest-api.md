@@ -1393,6 +1393,10 @@ A role held on this group does not admit the caller, and a service-scoped
 API token is denied outright (guardian-confinement-2298 PR 3). The list shows
 every stored row, a leftover `ITServiceOwner` row included (see
 [management-groups.md](management-groups.md#a-leftover-itserviceowner-row)).
+A group with no roles answers `200` with an empty `data` array. If the
+management group store cannot be read (closed, pool timeout or query error)
+the call answers `503` with `retry_after_ms` 2000 and a `Retry-After: 2`
+header, never an empty list that would read as "no roles".
 
 **Response:**
 
