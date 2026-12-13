@@ -1304,7 +1304,8 @@ public:
     /// key's eval_mu held and registry_mu_ released. It must not throw, must not block,
     /// and must not call evaluate_key (self-deadlock on eval_mu). still_current() is safe.
     /// With no observer set, no signal is built. With one set, a drift whose signal was
-    /// built is NOT enqueued by the evaluation: the observer reports it via report_fix().
+    /// built is NOT enqueued by the evaluation: the observer reports it via report_fix(),
+    /// and if the observer throws, the runtime sends the drift itself.
     using FixObserver = std::function<void(const std::vector<FixSignal>&)>;
     void set_fix_observer(FixObserver observer);
     /// True while `generation` is the active generation of `rule_id`.

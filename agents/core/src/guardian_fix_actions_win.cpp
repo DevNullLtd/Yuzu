@@ -146,8 +146,11 @@ FixOutcome apply_registry(const RegistrySparkParams& p, const RuleAssertion& a) 
     if (!root)
         return out;
     const auto t0 = std::chrono::steady_clock::now();
+    // An empty key is the hive root itself: written through directly, because opening
+    // or closing a predefined root signals every registry watch held on it (D17).
     KeyCloser key;
-    if (RegOpenKeyExW(root, to_wide(p.key).c_str(), 0, KEY_SET_VALUE, &key.h) != ERROR_SUCCESS) {
+    if (!p.key.empty() &&
+        RegOpenKeyExW(root, to_wide(p.key).c_str(), 0, KEY_SET_VALUE, &key.h) != ERROR_SUCCESS) {
         key.h = nullptr;
         out.action = "registry-create";
         // A value the write would refuse must not create the key chain first.
@@ -157,8 +160,8 @@ FixOutcome apply_registry(const RegistrySparkParams& p, const RuleAssertion& a) 
             return out;
         }
     }
-    out.success =
-        fix_actions::write_registry_value(key.h, a.value_name, a.value_type, a.expected_value);
+    out.success = fix_actions::write_registry_value(p.key.empty() ? root : key.h, a.value_name,
+                                                    a.value_type, a.expected_value);
     out.latency_us = micros_since(t0);
     return out;
 }

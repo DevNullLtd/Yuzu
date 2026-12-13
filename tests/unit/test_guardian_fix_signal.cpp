@@ -262,6 +262,5 @@ TEST_CASE("fix signal: a failed build keeps the drift event, a throwing observer
         [](const std::vector<FixSignal>&) { throw std::runtime_error("observer"); });
     REQUIRE(other.rt->attach_rule("r1", reg_spec(), reg_rule("r1"), true).has_value());
     REQUIRE_NOTHROW(other.rt->evaluate_key(key, EvalReason::Initial));
-    // The signal was built, so the report was the observer's: a later pass signals again.
-    CHECK(other.rt->outbox_size() == 0);
+    CHECK(other.rt->outbox_size() == 1); // the drift is sent despite the observer
 }

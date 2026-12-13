@@ -3,6 +3,10 @@
 #include "guardian_io_executor.hpp"
 #include "guardian_joined_thread_role.hpp"
 
+#include <yuzu/log_token.hpp>
+
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -146,8 +150,12 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         }
         pending.push_back(Record{rule_id, generation, std::move(drift), detected_wall_ns});
         if (pending.size() > cfg.max_pending_records) {
+            // A lost report is an audit gap: say so (first, then every 100th).
+            if (dropped.fetch_add(1) % 100 == 0)
+                spdlog::warn("Guardian: fix report backlog is full; dropped the oldest record, "
+                             "for rule '{}'",
+                             yuzu::log_id_token(pending.front().rule_id));
             pending.pop_front();
-            dropped.fetch_add(1);
         }
     }
 

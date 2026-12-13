@@ -1,0 +1,123 @@
+// test_guardian_fix_actions_win.cpp - the Windows IFixActions adapter against a
+// throwaway HKCU key and a service that does not exist. Empty on other platforms.
+
+#ifdef _WIN32
+
+#include "guardian_fix_actions.hpp"
+
+#include "test_helpers.hpp"
+
+#include <yuzu/agent/spark.hpp>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <string>
+
+using namespace yuzu::agent;
+
+namespace {
+
+/// A key of this test run's own, removed on the way out.
+struct ScratchKey {
+    std::string path{"Software\\YuzuTest\\" +
+                     yuzu::test::unique_temp_path("yuzu_test_fix_").filename().string()};
+    std::wstring wide() const { return std::wstring(path.begin(), path.end()); } // ASCII
+    ~ScratchKey() { RegDeleteTreeW(HKEY_CURRENT_USER, wide().c_str()); }
+    [[nodiscard]] bool exists() const {
+        HKEY h = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, wide().c_str(), 0, KEY_READ, &h) != ERROR_SUCCESS)
+            return false;
+        RegCloseKey(h);
+        return true;
+    }
+    [[nodiscard]] std::wstring value() const {
+        wchar_t buf[64] = {};
+        DWORD bytes = sizeof(buf);
+        if (RegGetValueW(HKEY_CURRENT_USER, wide().c_str(), L"v", RRF_RT_REG_SZ, nullptr, buf,
+                         &bytes) != ERROR_SUCCESS)
+            return L"<unread>";
+        return buf;
+    }
+    [[nodiscard]] SparkSpec spec() const {
+        return SparkSpec{SparkType::Registry, RegistrySparkParams{"HKCU", path}};
+    }
+};
+
+RuleAssertion reg_rule(const std::string& type, const std::string& expected) {
+    RuleAssertion a;
+    a.kind = AssertionKind::RegistryEquals;
+    a.rule_id = "r1";
+    a.value_name = "v";
+    a.value_type = type;
+    a.expected_value = expected;
+    a.enforce = true;
+    return a;
+}
+
+RuleAssertion svc_rule(AssertionKind kind) {
+    RuleAssertion a;
+    a.kind = kind;
+    a.rule_id = "s1";
+    a.enforce = true;
+    return a;
+}
+
+} // namespace
+
+TEST_CASE("fix actions: a missing registry key is created, then left alone, then rewritten",
+          "[guardian][fix]") {
+    const auto actions = make_platform_fix_actions();
+    REQUIRE(actions);
+    ScratchKey key;
+    const auto rule = reg_rule("REG_SZ", "good");
+
+    const FixOutcome created = actions->apply(key.spec(), rule);
+    CHECK(created.attempted);
+    CHECK(created.success);
+    CHECK(created.action == "registry-create");
+    CHECK(key.value() == L"good");
+
+    const FixOutcome again = actions->apply(key.spec(), rule);
+    CHECK_FALSE(again.attempted);
+    CHECK(again.already_compliant);
+
+    const FixOutcome rewritten = actions->apply(key.spec(), reg_rule("REG_SZ", "other"));
+    CHECK(rewritten.success);
+    CHECK(rewritten.action == "registry-write");
+    CHECK(key.value() == L"other");
+}
+
+TEST_CASE("fix actions: a value that cannot be written creates no key", "[guardian][fix]") {
+    const auto actions = make_platform_fix_actions();
+    ScratchKey key;
+    const FixOutcome out = actions->apply(key.spec(), reg_rule("REG_DWORD", "not-a-number"));
+    CHECK(out.attempted);
+    CHECK_FALSE(out.success);
+    CHECK_FALSE(key.exists());
+}
+
+TEST_CASE("fix actions: an absent service is stopped and cannot be started", "[guardian][fix]") {
+    const auto actions = make_platform_fix_actions();
+    const SparkSpec spec{SparkType::Service, ServiceSparkParams{"yuzu_test_no_such_service_4f1c"}};
+
+    const FixOutcome start = actions->apply(spec, svc_rule(AssertionKind::ServiceRunning));
+    CHECK(start.attempted);
+    CHECK_FALSE(start.success);
+    CHECK(start.action == "service-start");
+
+    const FixOutcome stop = actions->apply(spec, svc_rule(AssertionKind::ServiceStopped));
+    CHECK_FALSE(stop.attempted);
+    CHECK(stop.already_compliant);
+}
+
+TEST_CASE("fix actions: nothing but a registry value or a service is written", "[guardian][fix]") {
+    const auto actions = make_platform_fix_actions();
+    RuleAssertion a;
+    a.kind = AssertionKind::FileExists;
+    a.enforce = true;
+    const FixOutcome out =
+        actions->apply(SparkSpec{SparkType::File, FileSparkParams{"C:\\no\\such\\file"}}, a);
+    CHECK_FALSE(out.attempted);
+}
+
+#endif // _WIN32

@@ -4847,6 +4847,16 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
         try {
             fix_observer(fix_signals);
         } catch (...) { // the contract is noexcept; a throw must not escape evaluate_key
+            // The observer did not take the batch: send the drifts left to it here, or
+            // nobody reports them.
+            for (const FixSignal& s : fix_signals) {
+                if (!s.would_report)
+                    continue;
+                try {
+                    (void)report_fix(s.rule_id, s.generation, s.drift, s.detected_wall_ns);
+                } catch (...) { // out of memory twice: the next drifted pass reports again
+                }
+            }
         }
     }
 
