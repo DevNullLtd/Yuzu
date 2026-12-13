@@ -2,11 +2,14 @@
 // contract). Compiles to nothing elsewhere.
 //
 //  - read_file    opens `tag.key` through win_no_reparse_open.hpp (no reparse point followed below the
-//                 drive root; a leaf link is opened as itself), then judges the OPEN handle: a regular file,
-//                 exactly one link, owned by SYSTEM, Administrators or the agent's account (the probe of
-//                 win_echo_db_owner_probe.hpp, which the Echo and KV files use). An owner that cannot be read
-//                 refuses the file: no key rests on a file whose owner is unknown. Reads at most
-//                 kMaxFileBytes. Writes, moves and deletes nothing.
+//                 drive root; a leaf link is opened as itself), then judges the OPEN handle through
+//                 detail::judge_open_file: a regular file, exactly one link, owned by SYSTEM, Administrators
+//                 or the agent's account (the probe of win_echo_db_owner_probe.hpp, which the Echo and KV
+//                 files use; its positive test, so an owner that is absent from the descriptor is refused
+//                 too) and a protected DACL granting only those three, the DACL write_temp applies. An owner
+//                 or DACL that cannot be read refuses the file as io_error: no key rests on a file whose
+//                 protection is unknown. Nothing is repaired. Reads at most kMaxFileBytes. Writes, moves and
+//                 deletes nothing.
 //  - wrap/unwrap  DPAPI with the machine scope and no user interface. The wrap binds the file to this
 //                 machine and stops it working on another; any process on this machine can unwrap it, so the
 //                 DACL below is the access control.
@@ -34,6 +37,8 @@
 #include <dpapi.h>
 #pragma comment(lib, "crypt32.lib")
 
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -85,6 +90,35 @@ TagKeyReason check_volume(const std::filesystem::path& data_dir) {
                                               : TagKeyReason::acl_unsupported_volume;
 }
 
+/// Whether the DACL of the open `file` is the one write_temp applies: protected, and every entry an allow
+/// entry for SYSTEM, Administrators or `agent`. nullopt when the DACL cannot be read. Reads, never repairs.
+std::optional<bool> dacl_is_owner_only(HANDLE file, PSID agent) {
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR raw = nullptr;
+    if (::GetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr,
+                          &raw) != ERROR_SUCCESS)
+        return std::nullopt;
+    const yuzu::win::detail::LocalPtr descriptor{raw, ::LocalFree}; // `dacl` points into it
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    if (!::GetSecurityDescriptorControl(raw, &control, &revision))
+        return std::nullopt;
+    if (dacl == nullptr || (control & SE_DACL_PROTECTED) == 0) // a null DACL grants everyone
+        return false;
+    for (WORD i = 0; i < dacl->AceCount; ++i) {
+        void* ace = nullptr;
+        if (!::GetAce(dacl, i, &ace))
+            return std::nullopt;
+        if (static_cast<const ACE_HEADER*>(ace)->AceType != ACCESS_ALLOWED_ACE_TYPE)
+            return false;
+        PSID sid = reinterpret_cast<PSID>(&static_cast<ACCESS_ALLOWED_ACE*>(ace)->SidStart);
+        if (!::EqualSid(sid, agent) && !::IsWellKnownSid(sid, WinLocalSystemSid) &&
+            !::IsWellKnownSid(sid, WinBuiltinAdministratorsSid))
+            return false;
+    }
+    return true;
+}
+
 TagKeyFileRead read_file(const std::filesystem::path& file) {
     TagKeyFileRead out;
     yuzu::win::NoReparseOpenResult opened = yuzu::win::open_file_no_reparse(file.wstring());
@@ -108,28 +142,25 @@ TagKeyFileRead read_file(const std::filesystem::path& file) {
         out.reason = TagKeyReason::io_error;
         return out;
     }
-    if ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
-        out.reason = TagKeyReason::not_regular;
-        return out;
-    }
-    if (yuzu::win::EchoDbOwnerProbe::extra_links(handle)) {
-        out.reason = TagKeyReason::extra_links;
-        return out;
-    }
     const yuzu::win::EchoDbOwnerProbe probe;
-    DWORD owner_rc = ERROR_SUCCESS;
     if (!probe.ok()) {
         out.reason = TagKeyReason::io_error;
         return out;
     }
-    if (probe.foreign_owner(handle, &owner_rc)) {
-        out.reason = TagKeyReason::foreign_owner;
-        return out;
-    }
-    if (owner_rc != ERROR_SUCCESS) {
+    // foreign_owner is asked for its read error alone (an owner that cannot be read, or a volume that keeps no
+    // ACLs, refuses the file as io_error); what an owner that did read is comes from the positive test.
+    DWORD owner_rc = ERROR_SUCCESS;
+    (void)probe.foreign_owner(handle, &owner_rc);
+    const std::optional<bool> dacl_exact = dacl_is_owner_only(handle, probe.user_sid());
+    if (owner_rc != ERROR_SUCCESS || !dacl_exact) {
         out.reason = TagKeyReason::io_error;
         return out;
     }
+    out.reason = detail::judge_open_file(
+        {(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0,
+         info.nNumberOfLinks, probe.owner_accepted(handle), *dacl_exact});
+    if (out.reason != TagKeyReason::none)
+        return out;
     // One byte past the cap: a longer file is oversize without being read to its end.
     out.bytes.assign(tk::kMaxFileBytes + 1, '\0');
     std::size_t total = 0;
