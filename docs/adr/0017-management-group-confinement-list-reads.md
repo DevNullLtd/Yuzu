@@ -52,7 +52,7 @@ context-refs: #1634 (response-reader ruling), PR #1711 (per-row filter foundatio
 > `get_visible_agents`, which is allow-only, skips such a `management_group_roles` row in SQL. The
 > INV-7 resolver receives every row from `get_assignments_for_principal` and counts no allow from
 > such a row (`ManagementGroupStore::role_refused_at_group_scope`), while a deny on its role still
-> enters the deny set, so it overrides an allow held through another role as before. Custom roles
+> enters the deny set, so it overrides an allow held through another group role as before. Custom roles
 > are not on the list. The listing reads (`get_group_roles_checked`, the group delete's grant read,
 > the access review export) are unfiltered, so a leftover row stays visible and removable. There is
 > one list, the one `assign_role` refuses from; INV-7 stays one resolver.
