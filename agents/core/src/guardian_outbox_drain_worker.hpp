@@ -159,8 +159,9 @@ inline constexpr std::size_t kGuardianDrainBudget = 512;
 /// an enqueue already moved the generation (#2345 Gate 4 UP-1).
 inline constexpr std::chrono::milliseconds kGuardianMinRefillInterval{1'000};
 /// #2469: the longest back-off loop() takes after catching a fault inside one iteration. The
-/// actual back-off is the smaller of this and the periodic bound, so a test worker with a
-/// few-millisecond bound recovers in a few milliseconds without a setting of its own.
+/// actual back-off is the smaller of this and the periodic bound, floored at one
+/// kLoopFaultBackoffSlice, so a test worker with a few-millisecond bound recovers in about one
+/// slice without a setting of its own.
 inline constexpr std::chrono::milliseconds kLoopFaultBackoffMax{1'000};
 /// #2469: the back-off sleeps in slices no longer than this, checking stop_requested() between
 /// them, so stop() never waits out the whole back-off before its join returns.

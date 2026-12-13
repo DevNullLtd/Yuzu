@@ -775,10 +775,12 @@ Whichever PR flips `prefer_spark` MUST also:
     **Superseded by #2469:** a thread that stops on one fault leaves the agent with no outbox
     delivery and no journal upkeep until a restart. `loop()` now catches a fault inside each
     iteration, counts it in the same tag, backs off for the smaller of the periodic bound and
-    1 s, and runs on; the top-level catch stays as a last resort. The seam now takes a count of
-    throws, and the item-13 tests assert recovery (stamps advance and delivery resumes after
-    the fault), that a persistent fault is rate-limited by the back-off, and that `stop()`
-    during a back-off still joins promptly.
+    1 s (floored at one 10 ms slice), and runs on; the top-level catch stays as a last resort.
+    The seam now takes a count of throws, and a second seam throws just after a forced page is
+    consumed. The tests assert recovery (stamps advance and delivery resumes after the fault),
+    that a persistent fault is rate-limited by the back-off, that a zero periodic bound still
+    backs off, that `stop()` during a back-off still joins promptly, and that a fault after a
+    forced page is consumed does not lose the page.
     ~~and the pre-join persist~~ - **the pre-join persist half is DONE (round 7)**: a test parks
     the drain worker inside a blocked send, calls `stop()` on another thread, and asserts the
     pending record reaches disk *while the join is still outstanding*. Asserting after `stop()`
