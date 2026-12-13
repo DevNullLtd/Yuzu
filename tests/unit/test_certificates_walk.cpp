@@ -1702,6 +1702,100 @@ TEST_CASE("walk cursor: the deepest position seals under the walk's label within
     CHECK(cd::encode_cursor(deepest(cw::kWalkDiskDepth + 1), test_key(), cw::kWalkCursor).empty());
 }
 
+TEST_CASE("walk cursor: a walk cursor round-trips the root and frame birth stamps", "[certificates_walk][cursor]") {
+    fsr::Position p;
+    p.root_dev = 7;
+    p.root_file_id = 9;
+    p.root_birth = 0x0123456789ABCDULL; // seven bytes, the top one set
+    p.dirs.push_back({"a", 1, 2, fsr::kBirthMicrosMax});
+    p.dirs.push_back({"b", 3, 4, 0x00FEDCBA987654ULL});
+    p.dirs.push_back({"c", 5, 6, 0}); // a frame of unknown creation time stays unknown
+    p.after = "z";
+    cd::CursorState c;
+    c.position = cd::detail::encode_file_pos({p, 0, std::nullopt});
+    REQUIRE_FALSE(c.position.empty());
+    c.stage = 3;
+    const std::string token = cd::encode_cursor(c, test_key(), cw::kWalkCursor);
+    REQUIRE_FALSE(token.empty());
+    const auto back = cd::decode_cursor(token, test_key(), cw::kWalkCursor);
+    REQUIRE(back.has_value());
+    const auto pos = cd::detail::decode_file_pos(back->position);
+    REQUIRE(pos.has_value());
+    CHECK(pos->pos.root_birth == p.root_birth);
+    REQUIRE(pos->pos.dirs.size() == 3);
+    CHECK(pos->pos.dirs[0].birth == fsr::kBirthMicrosMax);
+    CHECK(pos->pos.dirs[1].birth == 0x00FEDCBA987654ULL);
+    CHECK(pos->pos.dirs[2].birth == 0);
+    CHECK(pos->pos == p);
+}
+
+TEST_CASE("walk cursor: a directory replaced between two slices with the same file id is a restart",
+          "[certificates_walk][cursor]") {
+    Rig rig;
+    const auto old_one = pem_of(synthetic("kept"));
+    const auto first_new = pem_of(synthetic("first"));
+    rig.add("/r/d/m.pem", old_one);
+    rig.add("/r/d/z.pem", pem_of(synthetic("last")));
+    std::uint64_t birth = 1'000'000; // the creation stamp the fake leg reports for /r/d
+    bool park = false;
+    bool cut = false;
+    const auto slice = [&](const std::string& cursor) {
+        std::map<std::string, std::string> p;
+        if (!cursor.empty())
+            p["cursor"] = cursor;
+        const cd::Request req = request_of(p);
+        cw::WalkCtx ctx;
+        ctx.platform.stop = [&] { return park; };
+        auto stages = cw::walk_stages(ctx, no_sources(), no_sources(),
+                                      [] {
+                                          cw::WalkVolumes v;
+                                          v.units.push_back({"/r", "/r", {}});
+                                          return v;
+                                      },
+                                      [&](const cw::WalkUnit&, const std::function<bool()>& stop) {
+                                          cd::FileLeg l = rig.leg();
+                                          const auto page = l.fs.list_page;
+                                          l.fs.list_page = [&, page](const std::string& d, const fsw::ListFloor& f,
+                                                                     std::size_t cap, const std::function<bool()>& s) {
+                                              auto r = page(d, f, cap, s);
+                                              if (d == "/r/d")
+                                                  r.birth = birth;
+                                              return r;
+                                          };
+                                          const auto read = l.read_chunk;
+                                          l.read_chunk = [&, read](const std::string& path, std::uint64_t o, std::size_t n) {
+                                              if (path == "/r/d/z.pem" && !cut) {
+                                                  cut = true;
+                                                  park = true; // the first slice ends as the second file is read
+                                              }
+                                              return read(path, o, n);
+                                          };
+                                          l.stop = stop;
+                                          return l;
+                                      });
+        const Answer a = run(walk_env(req, std::move(stages), [&] { return park; }), req);
+        park = false;
+        return a;
+    };
+    const Answer one = slice({});
+    REQUIRE_FALSE(one.cursor().empty());
+    CHECK(rows_of_kind({one}, "cert") == 1); // m.pem; the slice ended before z.pem was delivered
+
+    // The directory is made again under the same device and file id: a name before the recorded position now exists.
+    rig.add("/r/d/a.pem", first_new);
+    SECTION("the same creation stamp resumes after the recorded position") {
+        const Answer two = slice(one.cursor());
+        CHECK(rows_of_kind({two}, "cert") == 1); // only z.pem: a.pem sorts before the position
+        CHECK(two.cursor().empty());
+    }
+    SECTION("a different creation stamp restarts the directory and reports what the new one holds") {
+        birth = 2'000'000;
+        const Answer two = slice(one.cursor());
+        CHECK(rows_of_kind({two}, "cert") == 3); // a.pem, m.pem and z.pem, each read from the start
+        CHECK(two.cursor().empty());
+    }
+}
+
 TEST_CASE("walk cursor: a directory one level below the disk depth is a depth gap, never cursor_unavailable",
           "[certificates_walk][cursor]") {
     Rig rig;
