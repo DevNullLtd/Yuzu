@@ -12,6 +12,7 @@
 #include "imprint_maintenance.hpp"
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
+#include "win_acl_test_helpers.hpp" // empty off Windows
 
 #include <sqlite3.h>
 
@@ -317,6 +318,58 @@ TEST_CASE("imprint db (Windows): a hard-linked store refuses the open",
 
     REQUIRE(fs::remove(alias)); // one name again: the next open works
     CHECK(ImprintDb::open(path).has_value());
+}
+
+namespace {
+namespace wa = yuzu::test::win_acl;
+
+/// A directory carrying the inheritable Users ACE (as C:\ProgramData does), and the imprint.db
+/// path inside it: a file SQLite created itself would inherit that ACE.
+struct AclStore : wa::AclDbDir {
+    AclStore() : wa::AclDbDir{"yuzu_test_imprint_acl_", "imprint.db"} {}
+};
+} // namespace
+
+TEST_CASE("imprint db (Windows): a fresh store and its sidecars are created owner-only",
+          "[imprint][db][open][hardening]") {
+    AclStore d;
+    auto opened = ImprintDb::open(d.db);
+    REQUIRE(opened.has_value());
+    REQUIRE((*opened)->upsert_volume("vol-a", "/vol/a", "ntfs", false, 1).has_value()); // log live
+    for (const char* sfx : wa::kFiles)
+        wa::assert_owner_only(d.file(sfx)); // exists (REQUIRE), so the sidecar half is not vacuous
+}
+
+TEST_CASE("imprint db (Windows): a world-readable store is re-secured on open",
+          "[imprint][db][open][hardening]") {
+    AclStore d;
+    { REQUIRE(ImprintDb::open(d.db).has_value()); } // created, then closed
+    wa::seed_users_ace(d.db, false);                // unprotected, Users can read
+    REQUIRE_FALSE(wa::dacl_facts(d.db).dacl_protected);
+
+    auto reopened = ImprintDb::open(d.db);
+    REQUIRE(reopened.has_value());
+    REQUIRE((*reopened)->upsert_volume("vol-a", "/vol/a", "ntfs", false, 1).has_value());
+    for (const char* sfx : wa::kFiles)
+        wa::assert_owner_only(d.file(sfx));
+}
+
+TEST_CASE("imprint db (Windows): a foreign-owned store refuses the open and nothing is moved",
+          "[imprint][db][open][hardening]") {
+    AclStore d;
+    { REQUIRE(ImprintDb::open(d.db).has_value()); } // created, then closed
+    if (!wa::set_foreign_owner(d.db, wa::kUsers))
+        SKIP("SeRestorePrivilege unavailable");
+
+    auto refused = ImprintDb::open(d.db);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("owner") != std::string::npos);
+    CHECK(refused.error().find("imprint.db at ") != std::string::npos); // the label of the shared pass
+    CHECK(quarantined_copies(d.db).empty());                           // refused, never set aside
+    CHECK(fs::exists(d.db));
+
+    REQUIRE(wa::hand_back(d.db)); // ours again: the next open works
+    CHECK(ImprintDb::open(d.db).has_value());
 }
 #endif
 
