@@ -7,11 +7,11 @@
 /// PR 0.2b) will be the only production includer, and PR 0.2b will add the lexical check that
 /// enforces it; everything else will use the httplib-free `outbound_send_outcome.hpp`.
 ///
-/// SOURCES. spike-plan §0 C5 (header-writer rule, harness `rule_hw.py`), C6 (Q1: failure after a
+/// SOURCES. spike-plan §0 C5 (header-writer rule), C6 (Q1: failure after a
 /// 2xx status line with the body written is `effect_assumed`), K.1-K.4 (an early 2xx final is
-/// `ambiguous`, `rule_s3.py`), and the interface spec draft 2.1 amendments (A-NB1, A-NB2, A-NS1,
-/// A-NS3, A-NS4, A-NS7). The pre-write allow-list is the spike's `allow_listed()`
-/// (harness_s3.cpp), unchanged.
+/// `ambiguous`), and the interface spec draft 2.1 amendments (A-NB1, A-NB2, A-NS1,
+/// A-NS3, A-NS4, A-NS7). The pre-write allow-list is the spike's `allow_listed()`,
+/// unchanged.
 ///
 /// The facts are built AFTER the watchdog is stopped and joined, so no fact changes under
 /// `classify`. `classify` never returns a reason for which `set_outside_classify` is true.

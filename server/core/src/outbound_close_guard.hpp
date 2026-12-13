@@ -2,8 +2,8 @@
 
 /// @file outbound_close_guard.hpp
 /// The close guard of PR 0.2's outbound transport (spike rule S13; spike-plan §0 J.S and §7), added
-/// before the transport itself (PR 0.2b). Port of the spike's harness file `s13_guard.hpp`
-/// (run-0.59.0). Linux only (the server is, ADR-0035).
+/// before the transport itself (PR 0.2b). Port of the pre-merge spike's S13 close guard.
+/// Linux only (the server is, ADR-0035).
 ///
 /// WHAT IT DECIDES. Only how the connection's socket is released: a normal close (FIN) or an
 /// abortive one (`SO_LINGER {1, 0}`: the kernel discards the send queue and sends RST). It never

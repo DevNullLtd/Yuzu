@@ -2,7 +2,7 @@
  * test_outbound_close_guard.cpp: the outbound transport's close guard
  * (server/core/src/outbound_close_guard.hpp, PR 0.2, spike rule S13).
  *
- * Ported from the spike's run-0.59.0/harness/src/s13_guard_test.cpp (spike-plan §0 J.8, J.2-A1,
+ * Ported from the pre-merge spike's S13 guard test (rules J.8, J.2-A1,
  * review 3), plus the PR 0.2 requirements: the mark_clean latch, the bounded wait, the J.5 release
  * order, RST_AFTER_CLEAN, the reserved descriptor and the structural "no access to the outcome".
  *

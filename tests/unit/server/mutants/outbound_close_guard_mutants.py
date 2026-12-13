@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Mutation suite for server/core/src/outbound_close_guard.hpp (PR 0.2 close guard, spike rule S13).
 
-Adapted from the spike's run-0.59.0/harness/mutate_s13.py. Each mutant is a text patch applied to a
+Adapted from the pre-merge spike's S13 mutation suite. Each mutant is a text patch applied to a
 COPY of the header in a fresh temporary directory, with a copy of
 tests/unit/server/test_outbound_close_guard.cpp beside it in the same relative layout. The copy is
 built standalone (Catch2Main, plain-HTTP httplib from the vcpkg tree) and run. The real header is
@@ -68,7 +68,7 @@ UNACKED_OK = "        const bool unacked_ok = d.at_mark.settled && d.at_mark.val
 
 # name, origin, expect ("run" | "compile"), [(old, new), ...]
 MUTANTS = [
-    # ---- the spike's builder five (S13_MUTANT_* defines in s13_guard.hpp), as text patches
+    # ---- the spike's builder five (its S13_MUTANT_* compile-time defines), as text patches
     ("uncond-fin", "spike S13_MUTANT_UNCONDITIONAL_FIN", "run", [
         ("        const long v = static_cast<long>(q) - fin_outstanding(s1);",
          "        const long v = std::max(0L, static_cast<long>(q) - 1);")]),

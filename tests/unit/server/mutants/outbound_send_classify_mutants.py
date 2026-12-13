@@ -28,7 +28,7 @@ only ever read: their SHA-256 is checked before and after the run, and the scrip
 
 Not a meson test: it builds about twenty-six binaries (baseline, mutants, tests-alone rebuilds), so it is run by hand, one C++ build at a time,
 at nice 19:
-  flock /tmp/yuzu-build.lock nice -n 19 python3 <this file> --vcpkg DIR --report FILE
+  nice -n 19 python3 <this file> --vcpkg DIR --report FILE
 
 usage: outbound_send_classify_mutants.py [--vcpkg DIR] [--cxx CXX] [--only SUBSTR] [--keep]
                                          [--report FILE]
@@ -106,7 +106,7 @@ def swap(a, b, token):
 
 # name, origin, expect ("run" | "compile"), [(old, new), ...]
 MUTANTS = [
-    # ---- builder A's table (A-outcome-20261213.md), rows 1-13, adapted to c6aec872be
+    # ---- the classifier's 13-row decision table, rows 1-13, adapted to c6aec872be
     ("01-step1-drop-send_ok", "A row 1", "run", [
         (STEP1_HEAD, STEP1_HEAD.replace("!f.send_ok && ", "", 1))]),
     ("02-step1-drop-status0", "A row 2", "run", [
