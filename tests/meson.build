@@ -6495,8 +6495,9 @@ test('file_search read tier tripwire selftest',
   timeout: 60,
 )
 
-# #7858: every reader of management_group_roles is classified as AUTHORITY (appends the one
-# refused-role filter) or LISTING/WRITE (must not), the filter has one producer and one list. The
+# #7858: every reader of management_group_roles is classified as the allow-only visibility join
+# (appends the one refused-role filter), the resolver input or a LISTING/WRITE (both must not); the
+# resolver consults the refused-role predicate on its allow arm, and there is one list. The
 # self-test mutates the sources in memory and requires each mutation to be named. Both also run in
 # .github/workflows/docs-lint.yml on every PR.
 test('group role authority filter lexical',

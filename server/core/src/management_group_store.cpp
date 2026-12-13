@@ -58,9 +58,9 @@ constexpr int kMaxHierarchyDepth = 10;
 // match only: no case folding, no trimming. Every consumer of a stored role name matches it
 // exactly, and `sanitize_pg_text` only SUBSTITUTES bad bytes (it never deletes one), so a stored
 // value equals a name here only if the input did; a variant ("itserviceowner", a trailing space, an
-// embedded NUL) is an ordinary custom role, not the built-in one. This is also the set the two
-// AUTHORITY reads skip (authority_role_filter_sql below): a row of a listed role that is already
-// stored confers no authority, and stays listed and removable.
+// embedded NUL) is an ordinary custom role, not the built-in one. A row of a listed role that is
+// already stored grants nothing, but a deny on its role still applies, and the row stays listed and
+// removable: see authority_role_filter_sql below and role_refused_at_group_scope().
 constexpr std::array<std::string_view, 6> kRefusedGroupScopedRoles = {
     "Administrator",  "PlatformEngineer", "ApiTokenManager",
     "ITServiceOwner", "Reviewer",         "ForensicsAnalyst"};
@@ -85,18 +85,21 @@ static_assert(all_sql_safe_role_names(kRefusedGroupScopedRoles),
               "every kRefusedGroupScopedRoles entry must match [A-Za-z0-9_]: it is embedded in SQL "
               "as a literal");
 
-// Group role rows that confer NO authority: a row whose role `assign_role` refuses (#7858). The two
-// AUTHORITY reads of management_group_roles (get_assignments_for_principal, which feeds the scoped
-// resolver, and get_visible_agents, the visibility join) append this to their WHERE; the LISTING
-// reads (get_group_roles_checked, the group delete's grant read, the access review export) and the
-// writes never do, so a leftover row stays visible and removable. Built from
-// kRefusedGroupScopedRoles: there is no second list, and a role added to it is refused and inert in
-// the same change. `column` is a fixed column name from this file (never caller data). COLLATE "C"
-// makes the comparison byte for byte whatever the database collation is, matching assign_role's
-// exact `==`: a variant ("itserviceowner", a trailing space) is an ordinary custom role in both.
-// role_name is part of the primary key and never NULL; were it NULL, `<> ALL` is unknown and the
-// row is dropped, the closed direction. tests/test_group_role_authority_filter_lexical.py pins the
-// two call sites and the absence of a third.
+// Group role rows that GRANT nothing: a row whose role `assign_role` refuses (#7858). The one
+// allow-only read of management_group_roles (get_visible_agents, the visibility join) appends this
+// to its WHERE. The scoped resolver's input (get_assignments_for_principal) must NOT append it:
+// that read carries denies too, and a deny on a refused role still applies, so it returns every row
+// and RbacStore::resolve_perm_groups asks role_refused_at_group_scope() before it counts an allow.
+// The LISTING reads (get_group_roles_checked, the group delete's grant read, the access review
+// export) and the writes never filter, so a leftover row stays visible and removable. The filter
+// and the predicate are both built from kRefusedGroupScopedRoles: there is no second list, and a
+// role added to it is refused and grants nothing in the same change. `column` is a fixed column
+// name from this file (never caller data). COLLATE "C" makes the comparison byte for byte whatever
+// the database collation is, matching assign_role's exact `==`: a variant ("itserviceowner", a
+// trailing space) is an ordinary custom role in both. role_name is part of the primary key and
+// never NULL; were it NULL, `<> ALL` is unknown and the row is dropped, the closed direction.
+// tests/test_group_role_authority_filter_lexical.py pins the one call site and the resolver's use
+// of the predicate.
 std::string authority_role_filter_sql(std::string_view column) {
     std::string sql = " AND ";
     sql += column;
@@ -1603,6 +1606,13 @@ ManagementGroupStore::get_descendant_ids(const std::string& group_id) const {
 
 // ── Group-scoped role assignments ────────────────────────────────────────────
 
+bool ManagementGroupStore::role_refused_at_group_scope(std::string_view role_name) noexcept {
+    for (const auto refused : kRefusedGroupScopedRoles)
+        if (role_name == refused)
+            return true;
+    return false;
+}
+
 std::expected<void, std::string>
 ManagementGroupStore::assign_role(const GroupRoleAssignment& assignment) {
     if (!open_)
@@ -1617,9 +1627,8 @@ ManagementGroupStore::assign_role(const GroupRoleAssignment& assignment) {
     // echo caller text) and the pool acquire. ONE fixed message: never echo the caller's value
     // (REST and MCP put a non-fault refusal verbatim into the response and the audit detail) and
     // never start it with a fault prefix (mgmt_group_error.hpp), so it is a 400-class refusal.
-    for (const auto refused : kRefusedGroupScopedRoles)
-        if (assignment.role_name == refused)
-            return std::unexpected("this role cannot be assigned at management-group scope");
+    if (role_refused_at_group_scope(assignment.role_name))
+        return std::unexpected("this role cannot be assigned at management-group scope");
     // The three key fields are bounded where they are written: the access review freezes this row
     // and attests it by exactly these fields (kMgmtGroupPrincipalIdMaxBytes), so a longer or empty
     // one could never be reviewed and would make a campaign impossible to open. A fixed message,
@@ -1735,12 +1744,11 @@ ManagementGroupStore::get_assignments_for_principal(
 
     // ((principal_type='user' AND principal_id=$1) OR
     //  (principal_type='group' AND principal_id IN ($2,$3,...)))
-    // AND role_name is not a refused role (#7858).
-    // The OUTER parentheses are load-bearing: the filter is an AND, and without them it would bind
-    // to the group arm only, leaving the user arm unfiltered.
+    // Every row, a refused role's included (#7858): the caller needs its denies. Do NOT add the
+    // authority filter here; RbacStore::resolve_perm_groups decides what an allow counts.
     std::string sql = "SELECT group_id, principal_type, principal_id, role_name "
                       "FROM management_group_store.management_group_roles "
-                      "WHERE ((principal_type='user' AND principal_id=$1)";
+                      "WHERE (principal_type='user' AND principal_id=$1)";
     std::vector<std::string> params{user};
     if (!rbac_groups.empty()) {
         sql += " OR (principal_type='group' AND principal_id IN (";
@@ -1750,8 +1758,6 @@ ManagementGroupStore::get_assignments_for_principal(
         }
         sql += "))";
     }
-    sql += ")";
-    sql += authority_role_filter_sql("role_name");
 
     pg::PgResult r = pg::exec_params(lease.get(), sql.c_str(), params);
     if (r.status() != PGRES_TUPLES_OK) {
@@ -1859,7 +1865,8 @@ ManagementGroupStore::get_visible_agents(const std::string& username) const {
             spdlog::warn("ManagementGroupStore::get_visible_agents: pool acquire timed out — DENY");
         return std::nullopt;
     }
-    // A row of a refused role (#7858) confers no visibility: the filter drops it from the join.
+    // A row of a refused role (#7858) grants no visibility: the filter drops it from the join. This
+    // read is allow-only, so there is no deny to keep.
     const std::string sql =
         "SELECT DISTINCT m.agent_id FROM management_group_store.management_group_members m "
         "JOIN management_group_store.management_group_roles r ON m.group_id = r.group_id "

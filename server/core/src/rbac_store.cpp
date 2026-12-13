@@ -3341,7 +3341,10 @@ RbacStore::resolve_perm_groups(const std::string& username, const std::string& s
         if (it->second == -1) {
             if (deny_seen.insert(a.group_id).second)
                 pg.deny_groups.push_back(a.group_id);
-        } else if (allow_seen.insert(a.group_id).second) {
+        } else if (!ManagementGroupStore::role_refused_at_group_scope(a.role_name) &&
+                   allow_seen.insert(a.group_id).second) {
+            // #7858: a row of a role the store refuses at group scope grants nothing. The test sits
+            // on this arm only: a deny on such a role still applies (the arm above).
             pg.allow_groups.push_back(a.group_id);
         }
     }

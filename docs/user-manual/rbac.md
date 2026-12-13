@@ -71,7 +71,7 @@ Recommended order for a fresh install:
 > that can be delegated are `Operator` and `Viewer`; no route assigns
 > `ITServiceOwner` and none is needed. See [`management-groups.md`](management-groups.md)
 > for the delegation API. No other built-in role can be held on a group: a stored
-> group row of one of them confers nothing.
+> group row of one of them grants nothing, but a deny on its role still applies.
 
 > **SSO-only fleets:** only a LOCAL `auth.users` administrator can pass the
 > enable guard above — an SSO session cannot pass the RBAC-off predicate
@@ -693,8 +693,8 @@ What each kind of caller sees (RBAC enforcement off is the default install):
 | Administrator, or a session elevated to it | Yes | All |
 | Legacy `user` account, RBAC enforcement off | Yes | All |
 | Viewer, RBAC on | Yes | Those in their scope |
-| A leftover row of a built-in role other than `Operator` or `Viewer` on the root group (no new one can be assigned; it confers nothing) | No (`403`) | Not reachable: the row is not counted, so the answer is that of an account with no group role |
-| A leftover row of such a role on one group only (confers nothing) | No (`403`) | Not reachable: as above |
+| A leftover row of a built-in role other than `Operator` or `Viewer` on the root group (no new one can be assigned; it grants nothing) | No (`403`) | Not reachable: the row grants nothing, so the answer is that of an account with no group role |
+| A leftover row of such a role on one group only (grants nothing) | No (`403`) | Not reachable: as above |
 | Operator scoped to a group | No (`403`): Operator holds no `ManagementGroup` permission | Not reachable |
 | Service-scoped API token, RBAC on | No (`403`) | Those within the token's service scope |
 

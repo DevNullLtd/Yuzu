@@ -3200,10 +3200,9 @@ TEST_CASE("RbacStore: check_scoped_permission_checked reports a member or ancest
 // scoped to the SAME management group still controls.
 //
 // #7858: this case used to hold the revoked default on `ITServiceOwner` (planted by direct SQL,
-// because the store refuses that role at group scope). A row of a refused role now confers
-// nothing, so that shape no longer reached the resolver and would have passed without proving its
-// point. It is re-seated on two roles the store accepts at group scope and that both hold
-// Tag:Write: `Operator` (the independent grant) and a custom role whose Tag:Write is revoked.
+// because the store refuses that role at group scope). It is re-seated on two roles the store
+// accepts at group scope and that both hold Tag:Write: `Operator` (the independent grant) and a
+// custom role whose Tag:Write is revoked, so the case needs no planted row.
 TEST_CASE("RbacStore: revoking one role's default does not create a scoped deny_group "
           "vetoing a different role's independent grant",
           "[rbac_store][pg]") {
@@ -3244,7 +3243,7 @@ TEST_CASE("RbacStore: revoking one role's default does not create a scoped deny_
     // Both rows must exist: Operator alone would also admit the check below, so without this the
     // test could pass with the revoked-role row missing, which is the case it exists for.
     REQUIRE(mgmt.get_group_roles(*group_id).size() == 2);
-    // And both reach the resolver (neither is a refused role).
+    // And both reach the resolver.
     auto resolved = mgmt.get_assignments_for_principal("alice", {});
     REQUIRE(resolved.has_value());
     REQUIRE(resolved->size() == 2);
@@ -3257,11 +3256,11 @@ TEST_CASE("RbacStore: revoking one role's default does not create a scoped deny_
 
 // ── #7858: a group role row the store refuses to create confers no authority ─────────────────
 //
-// The scoped resolver's one input is ManagementGroupStore::get_assignments_for_principal, which
-// skips a row whose role `assign_role` refuses (every built-in role except Operator and Viewer;
-// these cases use `ITServiceOwner`, test_group_role_authority_filter.cpp covers them all). Every
-// row is stood up by `plant_group_role_row_confirmed` (the store will not author it), which proves
-// it is stored and listed before a case asserts it confers nothing.
+// The scoped resolver (RbacStore::resolve_perm_groups) counts no allow from a row whose role
+// `assign_role` refuses (every built-in role except Operator and Viewer; these cases use
+// `ITServiceOwner`, test_group_role_authority_filter.cpp covers them all, and the deny that still
+// applies). Every row is stood up by `plant_group_role_row_confirmed` (the store will not author
+// it), which proves it is stored and listed before a case asserts it grants nothing.
 namespace {
 struct StaleRowGroups {
     std::string g1; // members a1, a2
@@ -3461,11 +3460,10 @@ TEST_CASE("RbacStore (#7858): a planted row of a refused role confers no scoped 
     }
 }
 
-TEST_CASE("RbacStore (#7858): a refused role's row carries no deny either (the row is absent)",
+TEST_CASE("RbacStore (#7858): a deny on a refused role still applies through its stored row",
           "[rbac_store][pg][authority_filter]") {
-    // R7, the N1 default pinned: the filter drops the row before the resolver reads the role's
-    // effects, so a deny written onto the refused role by direct SQL does not veto the holder's
-    // OTHER role. If this is ruled the other way the case flips and the design changes.
+    // R7, owner ruling: the row grants nothing, but a deny written onto the refused role by
+    // direct SQL still vetoes the holder's OTHER role, on every pair the deny names.
     RBAC_STORE(seed_rbac);
     YUZU_REQUIRE_PG_DB_TPL(db, scoped_mgmt_tpl);
     yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -3489,6 +3487,10 @@ TEST_CASE("RbacStore (#7858): a refused role's row carries no deny either (the r
     const auto groups = seed_stale_row_groups(mgmt);
     yuzu::test::plant_group_role_row_confirmed(db.dsn(), mgmt, stale_row(groups.g1, "user", "alice"));
     REQUIRE(mgmt.assign_role(stale_row(groups.g1, "user", "alice", "Operator")).has_value());
+    CHECK_FALSE(rbac.check_scoped_permission("alice", "Tag", "Write", "a1", &mgmt));
+    // A pair the deny does not name is still admitted through Operator.
+    CHECK(rbac.check_scoped_permission("alice", "Execution", "Execute", "a1", &mgmt));
+    REQUIRE(mgmt.unassign_role(groups.g1, "user", "alice", "ITServiceOwner").has_value());
     CHECK(rbac.check_scoped_permission("alice", "Tag", "Write", "a1", &mgmt));
 }
 

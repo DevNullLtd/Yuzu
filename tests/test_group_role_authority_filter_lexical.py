@@ -1,37 +1,43 @@
 #!/usr/bin/env python3
-"""Tripwire (#7858): a group role row the store refuses to create confers no authority.
+"""Tripwire (#7858): a group role row the store refuses to create grants nothing, a deny still applies.
 
-`management_group_roles` rows are read in two different ways:
+`management_group_roles` rows are read in different ways:
 
-  * AUTHORITY reads turn a row into permissions or device visibility
-    (`ManagementGroupStore::get_assignments_for_principal`, the one input of the scoped resolver, and
-    `ManagementGroupStore::get_visible_agents`, the permission-agnostic visibility join). Each MUST append
-    `authority_role_filter_sql(...)`, the ONE producer of the predicate that drops a row whose role is on
+  * The ALLOW-ONLY visibility join (`ManagementGroupStore::get_visible_agents`) MUST append
+    `authority_role_filter_sql(...)`, the predicate that drops a row whose role is on
     `kRefusedGroupScopedRoles` (the same list `assign_role` refuses from).
+  * The RESOLVER INPUT (`ManagementGroupStore::get_assignments_for_principal`) MUST NOT: it returns
+    every row, because a deny on a refused role still applies. Its one consumer,
+    `RbacStore::resolve_perm_groups`, MUST ask `ManagementGroupStore::role_refused_at_group_scope(...)`
+    (built from the same list) before it counts an ALLOW, and only on the allow arm.
   * LISTING and WRITE statements (`get_group_roles_checked`, the group delete's grant read, `assign_role`,
-    `unassign_role`, the access review export) MUST NOT: a leftover row stays visible and removable.
+    `unassign_role`, the access review export) MUST NOT filter: a leftover row stays visible and removable.
 
 This gate, over comment-stripped source text:
 
   1. Every live string literal under server/core/src that names the table is accounted for in a CLOSED
-     table: an authority reader (must call the helper), a listing or write statement (must not), the
-     table's DDL, or a non-SQL mention. An occurrence in a function that is not in the table fails with
-     "classify this read", so a new reader has to choose.
-  2. `authority_role_filter_sql` is defined once, called exactly twice, in management_group_store.cpp
+     table: the visibility join (must call the helper), the resolver input or a listing or write
+     statement (must not), the table's DDL, or a non-SQL mention. An occurrence in a function that is not
+     in the table fails with "classify this read", so a new reader has to choose.
+  2. `authority_role_filter_sql` is defined once, called exactly once, in management_group_store.cpp
      only, and its output is built from `kRefusedGroupScopedRoles` behind a static_assert that every
      entry is [A-Za-z0-9_].
   3. `kRefusedGroupScopedRoles` is defined once, and no role name on it (nor "ITServiceOwner", which
      must stay on it) is spelled anywhere else in management_group_store.cpp: each appears exactly once,
      inside the list's initializer (a second copy of the list would drift). Whether every seeded role is
      classified is the C++ test's job (test_group_role_authority_filter.cpp), not this gate's.
-  4. The public `ManagementGroupStore::get_group_roles_checked()` returns EVERY row, a leftover one
+  4. `role_refused_at_group_scope` is built from that list. `get_assignments_for_principal` has exactly
+     one caller, `RbacStore::resolve_perm_groups`: any other caller fails with "classify this caller",
+     since the rows it returns are unfiltered. In the resolver the predicate guards the allow arm,
+     negated, after the deny arm, ahead of the one `allow_groups.push_back`.
+  5. The public `ManagementGroupStore::get_group_roles_checked()` returns EVERY row, a leftover one
      included (it is the unfiltered, fail-closed listing; `get_group_roles()` is its fail-soft wrapper,
      for fixtures only). Its C++ callers are a CLOSED, named allow-list, each a LISTING
      (display only: the rows are rendered, never turned into permissions or device visibility). A new
      caller fails with "classify this caller": it must be added to LISTING_CALLERS as display only, or
-     it must decide authority through the filtered readers instead. The deleted `group_owner_admits`
-     was exactly such a caller (rows to authority). A production caller of the fail-soft
-     `get_group_roles()` is refused too: a degraded store would read as an empty group.
+     it must decide authority through the resolver or the visibility join instead. The deleted
+     `group_owner_admits` was exactly such a caller (rows to authority). A production caller of the
+     fail-soft `get_group_roles()` is refused too: a degraded store would read as an empty group.
 
 GREP LIMIT: best-effort source text. It cannot see a branch that never runs or a statement assembled from
 fragments held in another function. The behaviour tests (test_management_group_store.cpp,
@@ -53,14 +59,20 @@ import cpp_lex_helper as lexh  # noqa: E402  (tests run under `python3 -I`, so t
 REPO_ROOT = os.path.dirname(HERE)
 SRC = os.path.join("server", "core", "src")
 STORE_CPP = os.path.join(SRC, "management_group_store.cpp")
+STORE_HPP = os.path.join(SRC, "management_group_store.hpp")
+RBAC_CPP = os.path.join(SRC, "rbac_store.cpp")
 GRANT_OWNER_CPP = os.path.join(SRC, "access_review_grant_owner.cpp")
 SERVER_CPP = os.path.join(SRC, "server.cpp")
 
 HELPER = "authority_role_filter_sql"
 LIST_NAME = "kRefusedGroupScopedRoles"
 
+PREDICATE = "role_refused_at_group_scope"
+RESOLVER_INPUT = "get_assignments_for_principal"
+
 # Member functions of ManagementGroupStore that read or write the table, by role.
-AUTHORITY = {"get_assignments_for_principal", "get_visible_agents"}
+AUTHORITY = {"get_visible_agents"}
+UNFILTERED_AUTHORITY = {RESOLVER_INPUT}
 LISTING_OR_WRITE = {
     "get_group_roles_checked",
     "delete_group_recording_grants",
@@ -124,7 +136,8 @@ def problems(sources: dict[str, str]) -> list[str]:
     out: list[str] = []
     # Lex only the files that can matter (a raw-text prefilter: comment-only mentions are dropped by
     # the lexer afterwards). Lexing every file of the server tree would cost minutes of CPU.
-    needles = ("management_group_roles", HELPER, LIST_NAME, FAIL_SOFT_GET_GROUP_ROLES)
+    needles = ("management_group_roles", HELPER, LIST_NAME, FAIL_SOFT_GET_GROUP_ROLES,
+               RESOLVER_INPUT, PREDICATE)
     lives = {rel: lexh.live_text(text) for rel, text in sources.items()
              if any(n in text for n in needles)}
 
@@ -153,13 +166,18 @@ def problems(sources: dict[str, str]) -> list[str]:
                     if calls != 1:
                         out.append(f"{rel}: authority reader {name} must call {HELPER}() exactly once "
                                    f"(found {calls})")
+                elif name in UNFILTERED_AUTHORITY:
+                    if calls != 0:
+                        out.append(f"{rel}: resolver input {name} must NOT call {HELPER}() (a deny on a "
+                                   "refused role would be dropped): the resolver decides what an allow counts")
                 elif name in LISTING_OR_WRITE:
                     if calls != 0:
                         out.append(f"{rel}: listing/write statement {name} must NOT call {HELPER}() "
                                    "(a leftover row would vanish from the list and could not be removed)")
                 else:
                     out.append(f"{rel}: {name} names management_group_roles but is not in the closed "
-                               "table: classify this read (authority must filter, listing must not)")
+                               "table: classify this read (an allow-only authority read must filter, "
+                               "a resolver input or a listing must not)")
             elif rel in OTHER_FILES:
                 if OTHER_FILES[rel] == "listing" and HELPER in live:
                     out.append(f"{rel}: a listing read must not use {HELPER}")
@@ -167,7 +185,7 @@ def problems(sources: dict[str, str]) -> list[str]:
                 out.append(f"{rel}: names management_group_roles in a string literal and is not in the "
                            "closed table: classify this read")
 
-    # 2. The helper: one definition, two calls, one file, built from the list.
+    # 2. The helper: one definition, one call, one file, built from the list.
     defs = 0
     calls_total = 0
     for rel, live in lives.items():
@@ -178,8 +196,8 @@ def problems(sources: dict[str, str]) -> list[str]:
     calls_total = len(re.findall(r"\b" + HELPER + r"\s*\(", store)) - defs
     if defs != 1:
         out.append(f"{STORE_CPP}: {HELPER} must be defined exactly once (found {defs})")
-    if calls_total != 2:
-        out.append(f"{STORE_CPP}: {HELPER} must be called exactly twice (found {calls_total})")
+    if calls_total != 1:
+        out.append(f"{STORE_CPP}: {HELPER} must be called exactly once (found {calls_total})")
     m = re.search(r"\bstd::string\s+" + HELPER + r"\s*\([^)]*\)\s*\{", store)
     if m:
         # The definition body: up to the next column-0 closing brace.
@@ -209,7 +227,47 @@ def problems(sources: dict[str, str]) -> list[str]:
             out.append(f"{STORE_CPP}: the literal \"{name}\" must appear inside the {LIST_NAME} "
                        f"initializer only (found {n} occurrences in the file)")
 
-    # 4. Closed allow-list of C++ callers of the unfiltered listing.
+    # 4. The predicate, and the one consumer of the unfiltered resolver input.
+    m = re.search(r"\bbool\s+ManagementGroupStore::" + PREDICATE + r"\s*\([^)]*\)[^{;]*\{", store)
+    if not m:
+        out.append(f"{STORE_CPP}: {PREDICATE} is not defined")
+    else:
+        end = store.find("\n}", m.end())
+        if LIST_NAME not in store[m.start() : end if end > 0 else len(store)]:
+            out.append(f"{STORE_CPP}: {PREDICATE} is not built from {LIST_NAME}")
+
+    consume_re = re.compile(r"(?:->|\.|&\s*ManagementGroupStore::)\s*" + RESOLVER_INPUT + r"\b")
+    for rel, live in sorted(lives.items()):
+        if rel in (STORE_CPP, STORE_HPP):
+            continue
+        n = len(consume_re.findall(live))
+        if n and rel != RBAC_CPP:
+            out.append(f"{rel}: calls {RESOLVER_INPUT}() (UNFILTERED rows) and is not the resolver: "
+                       f"classify this caller, it must not count an allow without {PREDICATE}()")
+        elif rel == RBAC_CPP and n != 1:
+            out.append(f"{rel}: {n} call(s) of {RESOLVER_INPUT}(), the resolver makes exactly one: "
+                       "classify the new caller")
+
+    rbac = lives.get(RBAC_CPP, "")
+    m = re.search(r"^RbacStore::resolve_perm_groups\(", rbac, re.M)
+    if not m:
+        out.append(f"{RBAC_CPP}: RbacStore::resolve_perm_groups not found")
+    else:
+        end = rbac.find("\n}", m.end())
+        body = rbac[m.start() : end if end > 0 else len(rbac)]
+        if not consume_re.search(body):
+            out.append(f"{RBAC_CPP}: resolve_perm_groups does not read {RESOLVER_INPUT}()")
+        guard = re.search(r"else\s+if\s*\(\s*!\s*ManagementGroupStore::" + PREDICATE +
+                          r"\s*\(\s*a\.role_name\s*\)\s*&&", body)
+        deny = [x.start() for x in re.finditer(r"\bdeny_groups\.(?:push_back|emplace_back|insert)\b", body)]
+        allow = [x.start() for x in re.finditer(r"\ballow_groups\.(?:push_back|emplace_back|insert)\b", body)]
+        if (not guard or len(re.findall(r"\b" + PREDICATE + r"\b", body)) != 1
+                or len(deny) != 1 or len(allow) != 1 or not deny[0] < guard.start() < allow[0]):
+            out.append(f"{RBAC_CPP}: resolve_perm_groups must consult {PREDICATE}() on the allow arm "
+                       "only: `else if (!...(a.role_name) && ...)` after the one deny push and before "
+                       "the one allow push")
+
+    # 5. Closed allow-list of C++ callers of the unfiltered listing.
     caller_re = re.compile(r"\b" + GET_GROUP_ROLES + r"\b")
     fail_soft_re = re.compile(r"\b" + FAIL_SOFT_GET_GROUP_ROLES + r"\b")
     for rel, live in sorted(lives.items()):
@@ -224,12 +282,11 @@ def problems(sources: dict[str, str]) -> list[str]:
         if rel not in LISTING_CALLERS:
             out.append(f"{rel}: calls {GET_GROUP_ROLES}() (the UNFILTERED listing) and is not in the closed "
                        "allow-list: classify this caller as LISTING (display only, add it to "
-                       "LISTING_CALLERS) or use the authority filter (get_assignments_for_principal / "
-                       "get_visible_agents) instead")
+                       "LISTING_CALLERS) or decide through the resolver or get_visible_agents instead")
         elif n != LISTING_CALLERS[rel]:
             out.append(f"{rel}: {n} call(s) of {GET_GROUP_ROLES}(), the allow-list names "
                        f"{LISTING_CALLERS[rel]}: classify the new caller as LISTING (display only) or "
-                       "use the authority filter")
+                       "decide through the resolver or get_visible_agents")
     for rel in LISTING_CALLERS:
         if rel in lives and not caller_re.search(lives[rel]):
             out.append(f"{rel}: listed in LISTING_CALLERS but no longer calls {GET_GROUP_ROLES}(): "
@@ -263,6 +320,58 @@ def selftest() -> int:
     j = store.find(")", i)
     mutated = store[:i] + '""' + store[j + 1 :]
     expect_caught("get_visible_agents unfiltered", with_store(mutated), "get_visible_agents must call")
+
+    # The resolver input gains the filter (its denies would be dropped).
+    r0 = store.find("ManagementGroupStore::" + RESOLVER_INPUT + "(")
+    r1 = store.find("pg::PgResult r = pg::exec_params", r0)
+    mutated = store[:r1] + "sql += " + HELPER + "(\"role_name\");\n    " + store[r1:]
+    expect_caught("resolver input filtered", with_store(mutated),
+                  RESOLVER_INPUT + " must NOT call")
+
+    # The resolver stops consulting the predicate, or consults it wrongly.
+    rbac = base[RBAC_CPP]
+    guard = "!ManagementGroupStore::role_refused_at_group_scope(a.role_name) &&"
+    if rbac.count(guard) != 1:
+        failures.append("resolver guard text not found once in the unmodified tree")
+
+    def with_rbac(new_rbac: str) -> dict[str, str]:
+        d = dict(base)
+        d[RBAC_CPP] = new_rbac
+        return d
+
+    wrong = "resolve_perm_groups must consult"
+    expect_caught("predicate removed", with_rbac(rbac.replace(guard, "")), wrong)
+    expect_caught("predicate not negated", with_rbac(rbac.replace(guard, guard[1:])), wrong)
+    expect_caught("predicate ORed", with_rbac(rbac.replace(guard, guard[:-2] + "||")), wrong)
+    anchor = "auto it = role_effect.find(a.role_name);"
+    expect_caught(
+        "predicate above the deny arm",
+        with_rbac(rbac.replace(guard, "").replace(
+            anchor, "if (ManagementGroupStore::" + PREDICATE + "(a.role_name))\n            continue;\n"
+                    "        " + anchor)),
+        wrong,
+    )
+    expect_caught(
+        "second unguarded allow push",
+        with_rbac(rbac.replace(anchor, "pg.allow_groups.push_back(a.group_id);\n        " + anchor)),
+        wrong,
+    )
+    expect_caught("second resolver-input call",
+                  with_rbac(rbac + "\nvoid g(const M* m) { m->" + RESOLVER_INPUT + "(u, {}); }\n"),
+                  "the resolver makes exactly one")
+
+    # Another file consumes the unfiltered rows.
+    other = dict(base)
+    other[os.path.join(SRC, "new_consumer.cpp")] = (
+        "void f(const M& m) { auto r = m." + RESOLVER_INPUT + "(u, {}); }\n")
+    expect_caught("second consumer", other, "new_consumer.cpp: calls " + RESOLVER_INPUT)
+
+    # The predicate stops using the list.
+    p0 = store.find("ManagementGroupStore::" + PREDICATE + "(")
+    p1 = store.find(LIST_NAME, p0)
+    expect_caught("predicate not from the list",
+                  with_store(store[:p1] + "other_list" + store[p1 + len(LIST_NAME):]),
+                  PREDICATE + " is not built from")
 
     # A listing read gains the filter.
     k = store.find("ManagementGroupStore::get_group_roles_checked(")
@@ -298,11 +407,11 @@ def selftest() -> int:
         "must be on",
     )
 
-    # A third call of the helper.
+    # A second call of the helper.
     expect_caught(
-        "third call",
+        "second call",
         with_store(store + "\nvoid f() { auto s = " + HELPER + "(\"x\"); }\n"),
-        "called exactly twice",
+        "called exactly once",
     )
 
     # The static_assert disappears.

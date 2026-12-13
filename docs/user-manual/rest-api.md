@@ -5229,7 +5229,7 @@ only while RBAC enforcement is on: with it off, device visibility falls back to
 every enrolled agent and group roles do not narrow it. One
 exception: a leftover group row of a built-in role other than `Operator` or
 `Viewer` is listed, and its permissions are counted in
-`effective_permission_count`, but none of them applies (see
+`effective_permission_count`, but the row grants none of them (see
 [management-groups.md](management-groups.md#leftover-rows-of-other-built-in-roles)). The
 export is assignment evidence at the moment it is pulled, not a historical
 record of which devices a grant reached: it does not freeze the group

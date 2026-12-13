@@ -1,10 +1,11 @@
 /**
  * test_group_role_authority_filter.cpp -- #7858: a group role row the store refuses to create
- * confers no authority, as seen by the visibility and dispatch resolvers the routes bind
+ * grants nothing, as seen by the visibility and dispatch resolvers the routes bind
  * (engine_aware_visibility.hpp, authz::compose_exec_visible) against REAL RbacStore and
  * ManagementGroupStore instances.
  *
  * D5 and D6 cover the whole refused set: every seeded built-in role except Operator and Viewer.
+ * D8 is the other half: a deny on a refused role still applies through such a row.
  *
  * D1b to D4 use `ITServiceOwner` at group scope, which `ManagementGroupStore::assign_role` refuses
  * and which an earlier build (or a direct SQL write) can leave behind. It is stood up through
@@ -170,7 +171,7 @@ TEST_CASE("D3: a service-scoped caller whose minter holds only a refused-role ro
 TEST_CASE("D4: an engine principal's planted row of a refused role shows it nothing (#7858)",
           "[pg][authz][authority_filter]") {
     StaleRig r;
-    // The engine reads go through the same two authority reads: a planted
+    // The engine reads go through the same visibility join and resolver: a planted
     // ('user','engine:<slug>','ITServiceOwner') row must not reach them.
     yuzu::test::plant_group_role_row_confirmed(r.mgmt_bundle.dsn(), r.mgmt,
                                                {r.g1, "user", kEngine, "ITServiceOwner"});
@@ -297,4 +298,78 @@ TEST_CASE("D7: Operator and Viewer on a group still grant their permissions and 
         CHECK(std::set<std::string>(visible->begin(), visible->end()) ==
               std::set<std::string>{"a1", "a2"});
     }
+}
+
+TEST_CASE("D8: a deny on a refused role still applies through its stored row, over an allow from "
+          "another role on the same group or a descendant group (#7858)",
+          "[pg][authz][authority_filter]") {
+    StaleRig r;
+    ManagementGroup c;
+    c.name = "G1-child-7858";
+    c.membership_type = "static";
+    c.parent_id = r.g1;
+    const auto child = r.mgmt.create_group(c);
+    REQUIRE(child.has_value());
+    REQUIRE(r.mgmt.add_member(*child, "a4").has_value());
+    // The row a direct database write would leave: no route writes a deny on a built-in role.
+    REQUIRE(r.rbac.set_permission({"ITServiceOwner", "Response", "Read", "deny"}).has_value());
+
+    // Where the planted deny row sits, where the Viewer allow sits, and the agent under both.
+    std::string deny_group = r.g1;
+    std::string allow_group = r.g1;
+    std::string agent = "a1";
+    std::set<std::string> under_deny{"a1", "a2", "a4"}; // g1 and its descendant
+    std::set<std::string> under_allow{"a1", "a2", "a4"};
+    SECTION("same group") {}
+    SECTION("the deny is on an ancestor of the allow's group") {
+        allow_group = *child;
+        agent = "a4";
+        under_allow = {"a4"};
+    }
+
+    r.grant_scoped(allow_group, kStale, "Viewer");
+    // A second, unrelated allow, so the answer below is a narrowed set and not a blanket refusal.
+    r.grant_scoped(r.g2, kStale, "Viewer");
+    std::set<std::string> everything = under_allow;
+    everything.insert("a3");
+
+    // The deny is absent until the row exists: the allow is live.
+    const auto before =
+        r.rbac.check_scoped_permission_checked(kStale, "Response", "Read", agent, &r.mgmt);
+    REQUIRE(before.has_value());
+    REQUIRE(*before);
+
+    yuzu::test::plant_group_role_row_confirmed(r.mgmt_bundle.dsn(), r.mgmt,
+                                               {deny_group, "user", kStale, "ITServiceOwner"});
+
+    const auto denied =
+        r.rbac.check_scoped_permission_checked(kStale, "Response", "Read", agent, &r.mgmt);
+    REQUIRE(denied.has_value()); // an answer, not a degrade
+    CHECK_FALSE(*denied);
+    const auto kept =
+        r.rbac.check_scoped_permission_checked(kStale, "Response", "Read", "a3", &r.mgmt);
+    REQUIRE(kept.has_value());
+    CHECK(*kept);
+
+    const auto list = r.rbac.authorize_list_read(kStale, "Response", "Read", &r.mgmt);
+    CHECK_FALSE(list.read_failed);
+    REQUIRE(list.decision == ListReadDecision::AdmitScoped);
+    CHECK(list.visible_agents == std::vector<std::string>{"a3"});
+    const auto set = vis::response_visible_set(&r.rbac, &r.mgmt, kStale);
+    REQUIRE(set.has_value());
+    CHECK(*set == std::set<std::string>{"a3"});
+    for (const auto& id : under_deny)
+        CHECK_FALSE(vis::response_agent_in_scope(&r.rbac, &r.mgmt, kStale, id));
+
+    // Removing the refused row restores access.
+    const auto removed = r.mgmt.unassign_role(deny_group, "user", kStale, "ITServiceOwner");
+    REQUIRE(removed.has_value());
+    CHECK(*removed);
+    const auto restored =
+        r.rbac.check_scoped_permission_checked(kStale, "Response", "Read", agent, &r.mgmt);
+    REQUIRE(restored.has_value());
+    CHECK(*restored);
+    const auto after = vis::response_visible_set(&r.rbac, &r.mgmt, kStale);
+    REQUIRE(after.has_value());
+    CHECK(*after == everything);
 }
