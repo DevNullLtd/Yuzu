@@ -1313,6 +1313,7 @@ if host_machine.system() != 'windows' and get_option('b_sanitize') == 'none'
                           include_directories('../agents/plugins/shares/src'),
                           include_directories('../agents/plugins/virtualization/src'),
                           include_directories('../agents/plugins/san_inventory/src'),
+                          include_directories('../agents/plugins/imprint/src'),  # imprint_maintenance.hpp: execute_contained (header-only use)
                           include_directories('../agents/plugins/remote_access_audit/src'),
                           include_directories('../agents/plugins/process_introspect/src'),
                           include_directories('../agents/plugins/file_search/src'),
@@ -1320,7 +1321,7 @@ if host_machine.system() != 'windows' and get_option('b_sanitize') == 'none'
                           include_directories('../agents/core/include'),  # yuzu/agent/runner_status.hpp, subprocess_runner.hpp (mgmt_posture_legs.hpp; header-only use)
                           include_directories('../agents/shared')],
     cpp_args: test_partial_init_args,
-    dependencies: [yuzu_sdk_dep, nlohmann_dep, catch2_dep],
+    dependencies: [yuzu_sdk_dep, nlohmann_dep, sqlite3_dep, catch2_dep],  # sqlite3_dep: imprint_db.hpp, reached through imprint_maintenance.hpp
   )
   test(
     'plugin ABI containment under allocation failure',
@@ -5347,6 +5348,16 @@ test('agent outbound destination guard wiring lexical gate (#8277)',
 test('plugin bounded OS call lexical gate (ADR-3008)',
   _python3_test,
   args: [files('test_bounded_os_call_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
+# ADR-3019 / ADR-3008: Imprint's own text has no directory walker, no process spawn, no detached
+# thread, exactly one std::thread (the worker's, which joins), and no file open but its store.
+# Lexical; carries its own mutation self-test.
+test('imprint source tripwire',
+  _python3_test,
+  args: [files('test_imprint_source_tripwire.py')],
   suite: 'agent',
   timeout: 30,
 )
