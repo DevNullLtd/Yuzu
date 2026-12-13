@@ -219,8 +219,9 @@ private:
         if (cv_.wait_until(lk, at_, [&] { return done_; }))
             return;
         while (!done_) {
-            if (guard_.cut())
+            if (guard_.cut()) {
                 cut_ = true;
+            }
             cv_.wait_for(lk, kWatchdogRepeat, [&] { return done_; });
         }
     }
