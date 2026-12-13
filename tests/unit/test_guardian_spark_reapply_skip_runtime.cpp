@@ -1037,6 +1037,25 @@ TEST_CASE("#4415 PR-A content identity: a change to any single RuleAssertion fie
         auto m = fbase; m.value_name = "n";
         CHECK(field_change_rebuilds(fspec, fbase, m, true, true));
     }
+    {
+        auto m = fbase; m.enforce = !fbase.enforce;
+        CHECK(field_change_rebuilds(fspec, fbase, m, true, true));
+    }
+    {
+        auto m = fbase; m.value_type = "REG_DWORD";
+        CHECK(field_change_rebuilds(fspec, fbase, m, true, true));
+    }
+    const auto resilience_field_rebuilds = [&](auto mutate) {
+        auto m = fbase;
+        mutate(m.resilience);
+        return field_change_rebuilds(fspec, fbase, m, true, true);
+    };
+    CHECK(resilience_field_rebuilds([](auto& r) { r.mode = ResilienceMode::Bounded; }));
+    CHECK(resilience_field_rebuilds([](auto& r) { ++r.max_attempts; }));
+    CHECK(resilience_field_rebuilds([](auto& r) { ++r.quiet_reset_ms; }));
+    CHECK(resilience_field_rebuilds([](auto& r) { ++r.resume_after_ms; }));
+    CHECK(resilience_field_rebuilds([](auto& r) { ++r.backoff_initial_ms; }));
+    CHECK(resilience_field_rebuilds([](auto& r) { ++r.backoff_max_ms; }));
     CHECK(field_change_rebuilds(fspec, fbase, fbase, /*base_emit=*/true, /*changed_emit=*/false));
     // Split collisions: the same concatenation of ADJACENT fields (the order in
     // assertion_content_id is rule_name, debounce_ms, ..., expected_value, value_name) split at a

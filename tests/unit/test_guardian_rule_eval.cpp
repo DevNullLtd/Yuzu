@@ -341,3 +341,42 @@ TEST_CASE("kMaxFileHashBytes: generous relative to the default, bounded well und
     CHECK(kMaxFileHashBytes > 64ull * 1024 * 1024); // strictly above the default - a real ceiling
     CHECK(kMaxFileHashBytes < 4ull * 1024 * 1024 * 1024); // headroom under the 32-bit size_t boundary
 }
+
+TEST_CASE("eval verdict: a steady compliant pass is Compliant though Silent", "[spark][eval][fix]") {
+    const auto a = registry_eq("good");
+    RuleEvalState s;
+    const auto read = read_known(RegistrySnapshot{.present = true, .value = "good"});
+    (void)eval_registry(a, read, s, 0, at_ms(0));
+    const auto out = eval_registry(a, read, s, 0, at_ms(10));
+    REQUIRE(out.status == EvalStatus::Silent);
+    CHECK(out.verdict == ComplianceVerdict::Compliant);
+    CHECK(out.drift.detected_value == "good");
+    CHECK(out.drift.compliant);
+}
+
+TEST_CASE("eval verdict: a drift folded by the debounce is Drifted and keeps its values",
+          "[spark][eval][fix]") {
+    const auto a = registry_eq("good");
+    RuleEvalState s;
+    const auto read = read_known(RegistrySnapshot{.present = true, .value = "bad"});
+    const auto first = eval_registry(a, read, s, 5, at_ms(0));
+    REQUIRE(first.status == EvalStatus::Emit);
+    CHECK(first.verdict == ComplianceVerdict::Drifted);
+    const auto folded = eval_registry(a, read, s, 9, at_ms(10));
+    REQUIRE(folded.status == EvalStatus::Silent);
+    CHECK(folded.verdict == ComplianceVerdict::Drifted);
+    CHECK(folded.drift.rule_id == "r");
+    CHECK(folded.drift.guard_type == "registry");
+    CHECK(folded.drift.detected_value == "bad");
+    CHECK(folded.drift.expected_value == "good");
+    CHECK(folded.drift.detection_latency_us == 9);
+    CHECK_FALSE(folded.drift.compliant);
+}
+
+TEST_CASE("eval verdict: an unreadable target is Unknown", "[spark][eval][fix]") {
+    RuleEvalState s;
+    const auto out = eval_service(service(AssertionKind::ServiceRunning),
+                                  read_unknown<ServiceRunState>("denied"), s, at_ms(0));
+    REQUIRE(out.status == EvalStatus::Unhealthy);
+    CHECK(out.verdict == ComplianceVerdict::Unknown);
+}

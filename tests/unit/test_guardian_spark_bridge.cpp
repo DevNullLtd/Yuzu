@@ -350,3 +350,41 @@ TEST_CASE("rule_assertion_from_rule: an unrecognized assertion type per spark ty
     REQUIRE_FALSE(
         rule_assertion_from_rule(make_rule("r", "registry-change", "file-exists", {})).has_value());
 }
+
+TEST_CASE("rule_assertion_from_rule: carries mode, value type and retry policy",
+          "[spark][bridge][fix]") {
+    Rule r = make_rule("r1", "registry-change", "registry-value-equals",
+                       {{"hive", "HKLM"}, {"value_name", "v"}, {"value_type", "REG_DWORD"},
+                        {"expected", "1"}});
+    r.set_enforcement_mode("enforce");
+    set_remediation_param(r, "mode", "bounded");
+    set_remediation_param(r, "max_attempts", "3");
+    set_remediation_param(r, "quiet_reset_s", "7");
+    set_remediation_param(r, "resume_after_s", "8");
+    set_remediation_param(r, "backoff_initial_ms", "20");
+    set_remediation_param(r, "backoff_max_ms", "40");
+    const auto a = rule_assertion_from_rule(r);
+    REQUIRE(a.has_value());
+    CHECK(a->enforce);
+    CHECK(a->value_type == "REG_DWORD");
+    CHECK(a->resilience.mode == yuzu::agent::ResilienceMode::Bounded);
+    CHECK(a->resilience.max_attempts == 3);
+    CHECK(a->resilience.quiet_reset_ms == 7000);
+    CHECK(a->resilience.resume_after_ms == 8000);
+    CHECK(a->resilience.backoff_initial_ms == 20);
+    CHECK(a->resilience.backoff_max_ms == 40);
+}
+
+TEST_CASE("rule_assertion_from_rule: only enforce mode sets enforce, and no mode rejects",
+          "[spark][bridge][fix]") {
+    for (const char* mode : {"audit", "", "Enforce", "something-else"}) {
+        INFO(mode);
+        Rule r = make_rule("r1", "service-status-change", "service-running",
+                           {{"service_name", "spooler"}});
+        r.set_enforcement_mode(mode);
+        set_remediation_param(r, "mode", "not-a-mode");
+        const auto a = rule_assertion_from_rule(r);
+        REQUIRE(a.has_value());
+        CHECK_FALSE(a->enforce);
+    }
+}

@@ -59,7 +59,8 @@ std::string make_boot_nonce() {
 }
 
 /// #4415: identity of the content a push asks for, for the skip decision in attach_core. Every
-/// RuleAssertion field that changes what the rule enforces or reports, length-prefixed so no two
+/// RuleAssertion field that changes what the rule enforces or reports (mode, value type and retry
+/// policy included), length-prefixed so no two
 /// field splits collide. expected_hash is deliberately absent: attach_core compares it against the
 /// LIVE effective baseline instead (a baseline-on-arm rule's authored hash is empty and its seed
 /// differs push to push). rule_id is the lookup key, never content.
@@ -77,6 +78,14 @@ std::string make_boot_nonce() {
     put(std::to_string(a.max_bytes));
     put(a.expected_value);
     put(a.value_name);
+    put(a.enforce ? "1" : "0");
+    put(a.value_type);
+    put(std::to_string(static_cast<int>(a.resilience.mode)));
+    put(std::to_string(a.resilience.max_attempts));
+    put(std::to_string(a.resilience.quiet_reset_ms));
+    put(std::to_string(a.resilience.resume_after_ms));
+    put(std::to_string(a.resilience.backoff_initial_ms));
+    put(std::to_string(a.resilience.backoff_max_ms));
     put(emit_compliant_edge ? "1" : "0");
     return id;
 }
@@ -4562,6 +4571,8 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
     // the read must drop here (its new generation gets its own pass).
     bool enqueued_any = false;
     std::function<void()> outbox_waker;
+    FixObserver fix_observer;
+    std::vector<FixSignal> fix_signals;
     {
         std::lock_guard<std::mutex> lk{registry_mu_};
         if (stopping_)
@@ -4569,6 +4580,10 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
         const auto kit = keys_.find(key);
         if (kit == keys_.end() || kit->second.get() != pk.get())
             return; // key withdrawn or re-armed under a new PerKey during the read
+        try {
+            fix_observer = fix_observer_; // copy; call after releasing registry_mu_
+        } catch (...) { // no signals this pass; the events below are unaffected
+        }
 
         for (const std::shared_ptr<RuleGeneration>& rg : planned) {
             const auto rrit = rules_.find(rg->assertion.rule_id);
@@ -4607,6 +4622,27 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
             // injected eval-window seam for debounce logic, not a latency measurement).
             const auto detect_wall = std::chrono::system_clock::now();
             const auto detect_mono = std::chrono::steady_clock::now();
+
+            // Built BEFORE the enqueue below, so a full outbox still signals. Allocates:
+            // a failure drops the signal, never the event.
+            if (fix_observer && rg->assertion.enforce && (is_reg || is_svc)) {
+                try {
+                    if (fail_next_fix_signal_for_test_.exchange(false, std::memory_order_relaxed))
+                        throw std::bad_alloc{}; // test seam
+                    FixSignal sig;
+                    sig.key = key;
+                    sig.rule_id = rg->assertion.rule_id;
+                    sig.generation = rg->generation;
+                    sig.reason = reason;
+                    sig.verdict = out.verdict;
+                    sig.would_report = out.status == EvalStatus::Emit && !out.drift.compliant;
+                    sig.drift = out.drift;
+                    sig.spec = spec;
+                    sig.assertion = rg->assertion;
+                    fix_signals.push_back(std::move(sig));
+                } catch (...) {
+                }
+            }
 
             // M1 item (a): a committed repeat Unknown (edge already fired earlier in this
             // errored episode) is due a REFRESH once errored_refresh_ms has elapsed since
@@ -4797,6 +4833,14 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
     // drains everything pending regardless of how many entries accumulated.
     if (outbox_waker)
         outbox_waker();
+    // Delivered with registry_mu_ released and eval_mu still held, so one key's batches
+    // arrive in evaluation order.
+    if (!fix_signals.empty()) {
+        try {
+            fix_observer(fix_signals);
+        } catch (...) { // the contract is noexcept; a throw must not escape evaluate_key
+        }
+    }
 
     // #4606 criterion-10: release eval_lk (this key's serialisation) BEFORE any I/O
     // below, so a slow log write does not extend the window in which OTHER threads wait
@@ -5916,6 +5960,18 @@ void GuardianSparkRuntime::set_outbox_enqueue_waker(std::function<void()> waker)
 std::function<void()> GuardianSparkRuntime::outbox_enqueue_waker_for_test() const {
     std::lock_guard<std::mutex> lk{registry_mu_};
     return outbox_enqueue_waker_;
+}
+
+void GuardianSparkRuntime::set_fix_observer(FixObserver observer) {
+    std::lock_guard<std::mutex> lk{registry_mu_};
+    fix_observer_ = std::move(observer);
+}
+
+bool GuardianSparkRuntime::still_current(const std::string& rule_id,
+                                         std::uint64_t generation) const {
+    std::lock_guard<std::mutex> lk{registry_mu_};
+    const auto it = rules_.find(rule_id);
+    return it != rules_.end() && it->second->active && it->second->generation == generation;
 }
 
 void GuardianSparkRuntime::set_agent_id_provider(std::function<std::string()> provider) {

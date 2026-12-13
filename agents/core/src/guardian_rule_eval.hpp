@@ -198,7 +198,8 @@ enum class EvalStatus {
 
 struct EvalOutcome {
     EvalStatus status{EvalStatus::Silent};
-    GuardDrift drift{};         ///< meaningful iff status == Emit
+    GuardDrift drift{};         ///< the event iff status == Emit; a Silent outcome of a Known read
+                                ///< also carries the identity and value fields
     std::string health_detail;  ///< read-error detail iff status == Unhealthy
     bool recovered{false};      ///< this Known outcome is the FIRST after an Unknown gap; the runtime
                                 ///< also emits guard.healthy so the health stream leaves the errored
@@ -209,6 +210,7 @@ struct EvalOutcome {
                                 ///< errored is suppressed + counted, so a rule stuck Unknown (unreadable
                                 ///< file, EACCES hive, unqueryable service) does not re-mint a fresh
                                 ///< health event on every ~5s convergence re-eval (M1 flood guard).
+    ComplianceVerdict verdict{ComplianceVerdict::Unknown};
 };
 
 /// Evaluate a file rule against a tri-state read. Returns Emit / Silent / Unhealthy.

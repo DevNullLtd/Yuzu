@@ -84,6 +84,7 @@
 #include <yuzu/agent/guardian_rebuild_tally.hpp> // GuardianRebuildReason (#5719)
 
 #include "guardian_emit_seq.hpp"    // GuardianEmitSeqSource (UP-14)
+#include "guardian_fix_types.hpp"   // FixSignal
 #include "guardian_io_executor.hpp" // GuardianIoExecutor, IoClass (#2233 item 3)
 #include "guardian_journal_format.hpp" // JournalRecord + caps (item 7 PR-Ag)
 #include "guardian_outbox.hpp"
@@ -1298,6 +1299,19 @@ public:
     /// GuardianEngine's drain worker (rung 7.5) wake immediately instead of
     /// waiting for the next reconnect or periodic tick. Pass {} to clear.
     void set_outbox_enqueue_waker(std::function<void()> waker);
+    /// The consumer of fix signals: one batch per evaluate_key pass that evaluated an
+    /// enforce Registry or Service rule. It is called on the evaluating thread with this
+    /// key's eval_mu held and registry_mu_ released. It must not throw, must not block,
+    /// and must not call evaluate_key (self-deadlock on eval_mu). still_current() is safe.
+    /// With no observer set, no signal is built.
+    using FixObserver = std::function<void(const std::vector<FixSignal>&)>;
+    void set_fix_observer(FixObserver observer);
+    /// True while `generation` is the active generation of `rule_id`.
+    [[nodiscard]] bool still_current(const std::string& rule_id, std::uint64_t generation) const;
+    /// Test seam: the next signal build fails as an allocation failure would.
+    void fail_next_fix_signal_for_test() {
+        fail_next_fix_signal_for_test_.store(true, std::memory_order_relaxed);
+    }
     /// Test seam: a copy of the currently-installed waker.
     [[nodiscard]] std::function<void()> outbox_enqueue_waker_for_test() const;
     /// Count of Lifecycle audit entries rejected for capacity (arm/disarm still
@@ -2985,6 +2999,8 @@ private:
     /// registry_mu_: evaluate_key's commit section, attach_rule, detach_rule[_locked]).
     /// Called outside BOTH locks after any outbox_/lifecycle_log_ mutation.
     std::function<void()> outbox_enqueue_waker_;
+    FixObserver fix_observer_; ///< registry_mu_-guarded, like the wakers above
+    std::atomic<bool> fail_next_fix_signal_for_test_{false};
     std::function<std::string()> agent_id_fn_;    ///< registry_mu_-guarded; wired by GuardianEngine::wire_spark_engine (#2237)
     /// #4045: baseline-on-arm captures awaiting the engine-owned persister, keyed by rule_id
     /// (registry_mu_-guarded). Bounded by the number of distinct rule_ids with a capture not
