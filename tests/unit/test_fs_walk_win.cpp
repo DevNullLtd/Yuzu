@@ -177,8 +177,8 @@ void set64(std::string& b, std::size_t at, std::uint64_t v) {
 
 } // namespace
 
-TEST_CASE("component_legs_win: WTF-8 round-trips every UTF-16 sequence, unpaired surrogates included",
-          "[component_inventory][fs_win]") {
+TEST_CASE("fs_walk_win decoder: WTF-8 round-trips every UTF-16 sequence, unpaired surrogates included",
+          "[fs_walk][fs_win]") {
     const std::vector<std::u16string> units = {
         u"",
         u"plain.jar",
@@ -203,8 +203,8 @@ TEST_CASE("component_legs_win: WTF-8 round-trips every UTF-16 sequence, unpaired
     CHECK(wtf8_from_utf16(std::u16string{static_cast<char16_t>(0xD800)}) == "\xED\xA0\x80");
 }
 
-TEST_CASE("component_legs_win: WTF-8 decoding refuses what the encoder cannot have written",
-          "[component_inventory][fs_win]") {
+TEST_CASE("fs_walk_win decoder: WTF-8 decoding refuses what the encoder cannot have written",
+          "[fs_walk][fs_win]") {
     for (const std::string_view bad : {
              std::string_view{"\x80"},                          // a stray continuation byte
              std::string_view{"\xC3"},                          // a truncated two-byte sequence
@@ -227,7 +227,7 @@ TEST_CASE("component_legs_win: WTF-8 decoding refuses what the encoder cannot ha
     CHECK(utf16_from_wtf8("\xED\xA0\x80\xED\xA0\x80").has_value());
 }
 
-TEST_CASE("component_legs_win: a native path becomes the walk's form and back", "[component_inventory][fs_win]") {
+TEST_CASE("fs_walk_win decoder: a native path becomes the walk's form and back", "[fs_walk][fs_win]") {
     CHECK(walk_path_from_native("C:\\Program Files\\") == "C:/Program Files");
     CHECK(walk_path_from_native("C:\\Program Files\\\\") == "C:/Program Files");
     CHECK(walk_path_from_native("d:/Program Files (x86)") == "d:/Program Files (x86)");
@@ -246,8 +246,8 @@ TEST_CASE("component_legs_win: a native path becomes the walk's form and back", 
     CHECK_FALSE(native_path_from_walk("C:/x\xFF").has_value()); // not WTF-8
 }
 
-TEST_CASE("component_legs_win: paths with non-ASCII and unpaired-surrogate names round-trip",
-          "[component_inventory][fs_win]") {
+TEST_CASE("fs_walk_win decoder: paths with non-ASCII and unpaired-surrogate names round-trip",
+          "[fs_walk][fs_win]") {
     const std::u16string lone = std::u16string{u"dir"} + static_cast<char16_t>(0xD800);
     for (const std::u16string& name : {std::u16string{u"pr\u00F6gram"}, std::u16string{u"\u65E5\u672C"},
                                        std::u16string{u"\U0001F600"}, lone}) {
@@ -261,8 +261,8 @@ TEST_CASE("component_legs_win: paths with non-ASCII and unpaired-surrogate names
     }
 }
 
-TEST_CASE("component_legs_win: GetDriveTypeW's answer is fixed, not fixed, or unknown, and unknown is never not-fixed",
-          "[component_inventory][fs_win]") {
+TEST_CASE("fs_walk_win decoder: GetDriveTypeW's answer is fixed, not fixed, or unknown, and unknown is never not-fixed",
+          "[fs_walk][fs_win]") {
     CHECK(drive_class_from_type(kDriveFixed) == DriveClass::fixed);
     for (const std::uint32_t t : {kDriveRemovable, kDriveRemote, kDriveCdrom, kDriveRamdisk}) {
         INFO("drive type " << t);
@@ -279,8 +279,8 @@ TEST_CASE("component_legs_win: GetDriveTypeW's answer is fixed, not fixed, or un
 constexpr char kRootWithNulBytes[] = {'C', ':', '/', '\0'};
 constexpr std::string_view kRootWithNul{kRootWithNulBytes, sizeof kRootWithNulBytes};
 
-TEST_CASE("component_legs_win: the drive of a walk path and the per-open fixed-volume gate",
-          "[component_inventory][fs_win]") {
+TEST_CASE("fs_walk_win decoder: the drive of a walk path and the per-open fixed-volume gate",
+          "[fs_walk][fs_win]") {
     CHECK(drive_of_walk_path("C:/Program Files") == 'C');
     CHECK(drive_of_walk_path("e:/Apps/lib.dll") == 'E'); // upper case: the shell asks about `E:\`
     CHECK(drive_of_walk_path("C:/") == 'C');             // a bare root names its drive, so the gate judges it
@@ -315,8 +315,8 @@ TEST_CASE("component_legs_win: the drive of a walk path and the per-open fixed-v
     CHECK(asked.empty());
 }
 
-TEST_CASE("component_legs_win: a reparse point is a link whatever else its attributes say",
-          "[component_inventory][fs_win]") {
+TEST_CASE("fs_walk_win decoder: a reparse point is a link whatever else its attributes say",
+          "[fs_walk][fs_win]") {
     constexpr std::uint32_t kHidden = 0x2, kSystem = 0x4, kReadOnly = 0x1, kOffline = 0x1000;
     CHECK(entry_type_from_attributes(kAttrReparsePoint) == Type::link);                     // a file symlink
     CHECK(entry_type_from_attributes(kAttrReparsePoint | kAttrDirectory) == Type::link);    // a junction, a dir symlink
@@ -331,8 +331,8 @@ TEST_CASE("component_legs_win: a reparse point is a link whatever else its attri
     CHECK(entry_type_from_attributes(kAttrDevice) == Type::other);
 }
 
-TEST_CASE("component_legs_win: a batch gives name, type and file id, skips dot entries and sorts the listing",
-          "[component_inventory][fs_win]") {
+TEST_CASE("fs_walk_win decoder: a batch gives name, type and file id, skips dot entries and sorts the listing",
+          "[fs_walk][fs_win]") {
     const std::u16string lone = std::u16string{u"z"} + static_cast<char16_t>(0xD800) + u".jar";
     const std::string b = batch({
         dot(u"."),
@@ -366,8 +366,8 @@ TEST_CASE("component_legs_win: a batch gives name, type and file id, skips dot e
     CHECK(r.file_id == 0);
 }
 
-TEST_CASE("component_legs_win: an empty directory and one with only dot entries are clean and empty",
-          "[component_inventory][fs_win]") {
+TEST_CASE("fs_walk_win decoder: an empty directory and one with only dot entries are clean and empty",
+          "[fs_walk][fs_win]") {
     const ListResult none = list_from_batches(serve({}), 10);
     CHECK_FALSE(none.error);
     CHECK(none.entries.empty());
@@ -377,15 +377,15 @@ TEST_CASE("component_legs_win: an empty directory and one with only dot entries 
     CHECK(dots.entries.empty());
 }
 
-TEST_CASE("component_legs_win: records across several batches are one listing", "[component_inventory][fs_win]") {
+TEST_CASE("fs_walk_win decoder: records across several batches are one listing", "[fs_walk][fs_win]") {
     const ListResult r = list_from_batches(
         serve({batch({dot(u"."), Rec{u"c.jar"}}), batch({Rec{u"a.jar"}, Rec{u"b.jar"}}), batch({Rec{u"d.jar"}})}), 10);
     REQUIRE_FALSE(r.error);
     CHECK(names_of(r) == std::vector<std::string>{"a.jar", "b.jar", "c.jar", "d.jar"});
 }
 
-TEST_CASE("component_legs_win: the per-directory cap cuts the listing and says so only when a record remained",
-          "[component_inventory][fs_win]") {
+TEST_CASE("fs_walk_win decoder: the per-directory cap cuts the listing and says so only when a record remained",
+          "[fs_walk][fs_win]") {
     const std::string five = batch({Rec{u"a"}, Rec{u"b"}, Rec{u"c"}, Rec{u"d"}, Rec{u"e"}});
 
     const ListResult cut = list_from_batches(serve({five}), 3);
@@ -418,8 +418,8 @@ TEST_CASE("component_legs_win: the per-directory cap cuts the listing and says s
     CHECK(dotted.entries.size() == 2);
 }
 
-TEST_CASE("component_legs_win: a failed or malformed batch is an error with no entries, never a short listing",
-          "[component_inventory][fs_win]") {
+TEST_CASE("fs_walk_win decoder: a failed or malformed batch is an error with no entries, never a short listing",
+          "[fs_walk][fs_win]") {
     const auto is_error = [](const ListResult& r) {
         return r.error && r.entries.empty() && !r.truncated;
     };
@@ -454,7 +454,7 @@ TEST_CASE("component_legs_win: a failed or malformed batch is an error with no e
     CHECK(is_error(r));
 }
 
-TEST_CASE("component_legs_win: a FILETIME is Unix seconds, rounded toward the past", "[component_inventory][fs_win]") {
+TEST_CASE("fs_walk_win decoder: a FILETIME is Unix seconds, rounded toward the past", "[fs_walk][fs_win]") {
     CHECK(unix_seconds_from_filetime(116444736000000000ULL) == 0);
     CHECK(unix_seconds_from_filetime(116444736000000000ULL + 9999999) == 0); // not yet the next second
     CHECK(unix_seconds_from_filetime(116444736000000000ULL + 10000000) == 1);
@@ -462,8 +462,8 @@ TEST_CASE("component_legs_win: a FILETIME is Unix seconds, rounded toward the pa
     CHECK(unix_seconds_from_filetime(0) == -11644473600); // 1601-01-01, before the Unix epoch
 }
 
-TEST_CASE("component_legs_win: read_range serves exact ranges and a short answer only at end of file",
-          "[component_inventory][fs_win]") {
+TEST_CASE("fs_walk_win decoder: read_range serves exact ranges and a short answer only at end of file",
+          "[fs_walk][fs_win]") {
     std::string file(100, '\0');
     for (std::size_t i = 0; i < file.size(); ++i)
         file[i] = static_cast<char>('a' + i % 26);
@@ -520,8 +520,8 @@ TEST_CASE("component_legs_win: read_range serves exact ranges and a short answer
     CHECK_FALSE(read_range(0, 10, fails_second).has_value());
 }
 
-TEST_CASE("component_legs_win: read_range refuses what it cannot serve whole instead of cutting it",
-          "[component_inventory][fs_win]") {
+TEST_CASE("fs_walk_win decoder: read_range refuses what it cannot serve whole instead of cutting it",
+          "[fs_walk][fs_win]") {
     bool asked = false;
     const ReadOnce any = [&asked](std::uint64_t, char*, std::size_t) -> std::optional<std::size_t> {
         asked = true;
@@ -808,8 +808,8 @@ void require_link_or_skip(const std::error_code& ec) {
 
 } // namespace
 
-TEST_CASE("component_fs_win: a symbolic link inside the tree is reported as a link and never entered or opened",
-          "[runtime][component_inventory][fs_win]") {
+TEST_CASE("fs_walk_win leg: a symbolic link inside the tree is reported as a link and never entered or opened",
+          "[runtime][fs_walk][fs_win]") {
     WinTree t;
     const fs::path target = t.root / "target";
     REQUIRE(fs::create_directory(target));
@@ -836,8 +836,8 @@ TEST_CASE("component_fs_win: a symbolic link inside the tree is reported as a li
     CHECK(ops.open_file(walk_of(t.root / "real.jar")).has_value());        // the control
 }
 
-TEST_CASE("component_fs_win: a file reached only through a junction is never opened",
-          "[runtime][component_inventory][fs_win]") {
+TEST_CASE("fs_walk_win leg: a file reached only through a junction is never opened",
+          "[runtime][fs_walk][fs_win]") {
     WinTree t;
     const fs::path target = t.root / "target";
     REQUIRE(fs::create_directory(target));
@@ -855,8 +855,8 @@ TEST_CASE("component_fs_win: a file reached only through a junction is never ope
     CHECK_FALSE(ops.open_file(walk_of(target)).has_value()); // a directory is not a file
 }
 
-TEST_CASE("component_fs_win: a directory swapped for a junction after its listing is refused",
-          "[runtime][component_inventory][fs_win]") {
+TEST_CASE("fs_walk_win leg: a directory swapped for a junction after its listing is refused",
+          "[runtime][fs_walk][fs_win]") {
     WinTree t;
     const fs::path dir = t.root / "dir";
     REQUIRE(fs::create_directory(dir));
@@ -881,8 +881,8 @@ TEST_CASE("component_fs_win: a directory swapped for a junction after its listin
     CHECK_FALSE(ops.open_file(walk_of(dir / "secret.jar")).has_value());
 }
 
-TEST_CASE("component_fs_win: list honours the per-directory cap and reports truncation",
-          "[runtime][component_inventory][fs_win]") {
+TEST_CASE("fs_walk_win leg: list honours the per-directory cap and reports truncation",
+          "[runtime][fs_walk][fs_win]") {
     WinTree t;
     for (const char* name : {"a.jar", "b.jar", "c.jar", "d.jar", "e.jar"})
         write_file(t.root / name, "x");
@@ -903,8 +903,8 @@ TEST_CASE("component_fs_win: list honours the per-directory cap and reports trun
     CHECK(ops.list(walk_of(t.root / "a.jar"), 10).error);
 }
 
-TEST_CASE("component_fs_win: read_at returns exact ranges and a short read only at end of file",
-          "[runtime][component_inventory][fs_win]") {
+TEST_CASE("fs_walk_win leg: read_at returns exact ranges and a short read only at end of file",
+          "[runtime][fs_walk][fs_win]") {
     WinTree t;
     std::string body(100, '\0');
     for (std::size_t i = 0; i < body.size(); ++i)
@@ -952,8 +952,8 @@ TEST_CASE("component_fs_win: read_at returns exact ranges and a short read only 
     CHECK(nothing->empty());
 }
 
-TEST_CASE("component_fs_win: unchanged() turns false after the file is rewritten or resized",
-          "[runtime][component_inventory][fs_win]") {
+TEST_CASE("fs_walk_win leg: unchanged() turns false after the file is rewritten or resized",
+          "[runtime][fs_walk][fs_win]") {
     WinTree t;
     const fs::path p = t.root / "lib.dll";
     const FsOps ops = real_ops();
@@ -996,8 +996,8 @@ TEST_CASE("component_fs_win: unchanged() turns false after the file is rewritten
     }
 }
 
-TEST_CASE("component_fs_win: paths with non-ASCII and unpaired-surrogate names round-trip",
-          "[runtime][component_inventory][fs_win]") {
+TEST_CASE("fs_walk_win leg: paths with non-ASCII and unpaired-surrogate names round-trip",
+          "[runtime][fs_walk][fs_win]") {
     WinTree t;
     const std::vector<std::u16string> dirs = {
         u"pr\u00F6gram",
@@ -1035,8 +1035,8 @@ TEST_CASE("component_fs_win: paths with non-ASCII and unpaired-surrogate names r
     }
 }
 
-TEST_CASE("component_fs_win: a volume that is not fixed is refused at every open, not only at planning",
-          "[runtime][component_inventory][fs_win]") {
+TEST_CASE("fs_walk_win leg: a volume that is not fixed is refused at every open, not only at planning",
+          "[runtime][fs_walk][fs_win]") {
     WinTree t;
     write_file(t.root / "a.jar", "x");
     const std::string dir = walk_of(t.root);
