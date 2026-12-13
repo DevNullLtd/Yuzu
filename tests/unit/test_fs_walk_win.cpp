@@ -58,6 +58,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -1595,13 +1596,29 @@ TEST_CASE("fs_walk_win: a directory replaced between two slices of a paged walk 
     CHECK(visits.size() == 30);
 }
 
-TEST_CASE("fs_walk_win: a 50,001-entry directory is walked completely across slices (real host)",
-          "[.fs_walk_bigdir]") {
+namespace {
+/// The size of the real-host big-directory run: YUZU_TEST_BIGDIR_ENTRIES, or 50,001 (one past the 50,000 mark the
+/// paged walk is measured against). A value that is not a positive number is the default.
+[[nodiscard]] std::size_t bigdir_entries() {
+    constexpr std::size_t kDefault = 50001;
+    const char* raw = std::getenv("YUZU_TEST_BIGDIR_ENTRIES");
+    if (raw == nullptr || *raw == '\0')
+        return kDefault;
+    char* end = nullptr;
+    const unsigned long long n = std::strtoull(raw, &end, 10);
+    return (*end == '\0' && n > 0) ? static_cast<std::size_t>(n) : kDefault;
+}
+} // namespace
+
+// The real-host run: `yuzu_agent_tests "[.fs_walk_bigdir]"` on a Windows host, with the size in
+// YUZU_TEST_BIGDIR_ENTRIES (the #9610 and #9607 measurements read the time it reports).
+TEST_CASE("fs_walk_win: a big directory is walked completely across slices (real host)", "[.fs_walk_bigdir]") {
+    const std::size_t count = bigdir_entries();
     WinTree t;
     REQUIRE(fs::create_directory(t.root / "big"));
-    for (int i = 0; i < 50001; ++i) {
+    for (std::size_t i = 0; i < count; ++i) {
         char name[16];
-        std::snprintf(name, sizeof name, "n%06d", i);
+        std::snprintf(name, sizeof name, "n%06zu", i);
         write_file(t.root / "big" / name, "");
     }
     const FsOps ops = real_ops();
@@ -1613,12 +1630,13 @@ TEST_CASE("fs_walk_win: a 50,001-entry directory is walked completely across sli
     };
     WalkLimits lim;
     lim.paged_dirs = true;
-    lim.max_rows = 100000;
+    lim.max_rows = count * 2;
     lim.max_entries = 20000;
     yuzu::shared::file_search::Position pos;
     std::size_t slices = 0;
+    const auto began = std::chrono::steady_clock::now();
     for (;; ++slices) {
-        REQUIRE(slices < 10);
+        REQUIRE(slices < count / lim.max_entries + 4);
         const auto res = walk_ordered(root, pos, lim, ops, std::chrono::steady_clock::now() + std::chrono::minutes{10}, visit);
         if (res.stop == Stop::complete)
             break;
@@ -1626,8 +1644,11 @@ TEST_CASE("fs_walk_win: a 50,001-entry directory is walked completely across sli
         CHECK_FALSE(res.restarted);
         pos = res.position;
     }
-    CHECK(visits.size() == 50001);
-    CHECK(std::set<std::string>(visits.begin(), visits.end()).size() == 50001); // every name once
+    WARN(count << " entries, " << slices + 1 << " slices, "
+                << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count()
+                << " ms for the whole walk");
+    CHECK(visits.size() == count);
+    CHECK(std::set<std::string>(visits.begin(), visits.end()).size() == count); // every name once
 }
 
 TEST_CASE("fs_walk_win: the volume root opens as a checked directory handle and a non-letter is refused",
