@@ -404,11 +404,20 @@ public:
     /// make that tail throw, so the iteration's catch in loop() (#2469), its back-off and its
     /// journal_maint_exceptions_ increment are otherwise unexercised (flip item 13). Each cycle
     /// that reaches the tail consumes one armed throw, so a count models a persistent fault
-    /// that later clears. Replaces any count still pending. Relaxed atomic, written before
-    /// start() (thread creation is the happens-before edge), consumed only on the worker
-    /// thread; no lock, no mtx_ contact. No production caller.
+    /// that later clears. Replaces any count still pending, and may be called while the worker
+    /// runs (0 clears it): the worker consumes one throw by compare-exchange only while the
+    /// count is positive (take_injected_throw), so a concurrent clear can never wrap it. Relaxed
+    /// atomic; no lock, no mtx_ contact. No production caller.
     void inject_loop_tail_throw_for_test(std::uint64_t count = 1) noexcept {
         inject_loop_tail_throws_.store(count, std::memory_order_relaxed);
+    }
+
+    /// TEST-ONLY (#2469): arm `count` throws right after loop() consumes a forced page, before
+    /// the page pass runs - the window in which loop()'s catch must restore force_page_ or the
+    /// kick is lost. Fires only on a cycle that consumed a forced page. Same consumption and
+    /// threading rules as inject_loop_tail_throw_for_test. No production caller.
+    void inject_post_consume_throw_for_test(std::uint64_t count = 1) noexcept {
+        inject_post_consume_throws_.store(count, std::memory_order_relaxed);
     }
 
     /// TEST-ONLY (#5766): arm a ONE-SHOT throw inside one of wrapped_send()'s three fail-open read
@@ -451,8 +460,10 @@ public:
     }
 
     /// Cumulative count of journal-maintenance passes that threw and were firewalled
-    /// by loop(). Surfaces as `yuzu.guardian_journal_maint_exceptions` alongside the
-    /// heartbeat's retry-persist - that tag is JOURNAL work only. Delivery throws are
+    /// by loop(), plus faults loop() caught outside those passes (an iteration's wait,
+    /// force-page or refill lock, the start-up jitter draw, #2469) and the last-resort catch
+    /// in start(). Surfaces as `yuzu.guardian_journal_maint_exceptions` alongside the
+    /// heartbeat's retry-persist - that tag is never DELIVERY work. Delivery throws are
     /// counted separately (drain_exception_count) and emitted as
     /// `yuzu.guardian_drain_exceptions`: a retention failure and a delivery failure need
     /// different operator responses, so they are deliberately not one number. Lock-free.
@@ -721,7 +732,7 @@ private:
     std::function<void()> stop_race_hook_for_test_; ///< test seam; null = no-op (set-then-use)
     std::function<void()> between_lane_stops_hook_for_test_; ///< test seam; null = no-op, fire-once
     std::atomic<std::uint64_t> drain_exceptions_{0}; ///< firewalled drain-pass throws (item 4 hardening)
-    std::atomic<std::uint64_t> journal_maint_exceptions_{0}; ///< firewalled maintenance-pass throws (C0)
+    std::atomic<std::uint64_t> journal_maint_exceptions_{0}; ///< maint passes + loop faults
     /// Success stamps for the staleness gauges (item 6). Seeded at start() (clamped >= 1 so
     /// 0 stays the unambiguous "never started" sentinel even right after boot, where
     /// steady_clock's epoch-relative reading can itself be ~0), stored at the loop's
@@ -735,6 +746,16 @@ private:
     /// TEST-ONLY: throws still to fire in loop()'s tail (item 13, #2469). One consumed per cycle
     /// that reaches the tail. Default 0 = inert in production (one relaxed load per cycle).
     std::atomic<std::uint64_t> inject_loop_tail_throws_{0};
+    /// TEST-ONLY: see inject_post_consume_throw_for_test(). Default 0 = inert in production.
+    std::atomic<std::uint64_t> inject_post_consume_throws_{0};
+    /// Consume one armed test throw: decrement only while positive (compare-exchange), so a
+    /// concurrent re-arm or clear from the test thread can never wrap the count. True = throw.
+    static bool take_injected_throw(std::atomic<std::uint64_t>& armed) noexcept {
+        auto n = armed.load(std::memory_order_relaxed);
+        while (n > 0 && !armed.compare_exchange_weak(n, n - 1, std::memory_order_relaxed)) {
+        }
+        return n > 0;
+    }
     /// Seam body for set_hold_read_fault_point_for_test(): throws once if `point` is armed.
     /// Called only as the first statement inside wrapped_send()'s three try blocks. Out of line
     /// so the header needs no <stdexcept>.

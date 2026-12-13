@@ -166,10 +166,11 @@ void GuardianOutboxDrainWorker::start() {
     // is untouched.
     thread_ = std::thread([this] {
         // LAST-RESORT firewall. Since #2469 loop() catches a fault inside each iteration and
-        // keeps running, so nothing is expected to reach here; what could is a throw from the
-        // few statements loop() runs outside that try (the setup before the while loop and
-        // the iteration's own catch block). This is a bare thread: an escape would terminate
-        // the whole agent daemon (the #2037 class, #2345 Gate 3 cpp-safety).
+        // keeps running, so nothing is expected to reach here; what could is a throw from
+        // loop()'s setup before its while loop. (The iteration's catch body calls only noexcept
+        // code, so a throw there would terminate rather than land here.) This is a bare thread:
+        // an escape would terminate the whole agent daemon (the #2037 class, #2345 Gate 3
+        // cpp-safety).
         try {
             loop();
         } catch (...) {
@@ -638,29 +639,40 @@ void GuardianOutboxDrainWorker::loop() {
     // log-once latches) survive a fault; re-entering loop() would reset them on every fault and
     // could starve the periodic page and prune.
     bool logged_loop_fault = false; // log-once latch, local like logged_baseline_throw
-    const auto note_loop_fault = [this, &logged_loop_fault](const char* where) noexcept {
-        // Folded into the maintenance-exception tag, the same counter the last-resort catch in start() uses,
-        // so the operator signal is unchanged: a nonzero, climbing maint_exceptions means
-        // journal maintenance is being disturbed. The log line names which case it is.
+    // The maintenance firewall's own log-once latch. It used to key on the shared counter
+    // reaching 1, which was sound only while nothing else incremented that counter during the
+    // loop's life; the loop-fault and jitter paths now do, and a fault there first would have
+    // silenced the maintenance line for good.
+    bool logged_maint_throw = false;
+    const auto note_loop_fault = [this, &logged_loop_fault]() noexcept {
+        // Folded into the maintenance-exception tag, the same counter the last-resort catch in
+        // start() uses, so the operator signal is unchanged: a nonzero, climbing maint_exceptions
+        // means journal maintenance is being disturbed. The log line names which case it is.
         journal_maint_exceptions_.fetch_add(1, std::memory_order_relaxed);
         if (!logged_loop_fault) {
             logged_loop_fault = true;
             try {
-                spdlog::error("Guardian drain worker: {} threw (caught; the worker keeps running "
-                              "and retries after a back-off). Further occurrences counted only.",
-                              where);
+                spdlog::error("Guardian drain worker: an iteration of the loop threw (caught; the "
+                              "worker keeps running and retries after a back-off). Further "
+                              "occurrences counted only.");
             } catch (...) {
             }
         }
     };
-    // The back-off after a caught iteration fault. It must not touch sig_->mu or sig_->cv: either
-    // may be what is throwing. Short sleeps, with the lock-free stop_requested() between them, so
-    // a stop() during the back-off is seen within one slice and join() is not held up for the
-    // full delay. Without a back-off a persistent fault is a hot loop (the next iteration skips
-    // the wait whenever skip_wait is set, and the wait itself may be what throws).
+    // The back-off after a caught iteration fault. It must not take sig_->mu, whose lock may be
+    // what is throwing (waiting on sig_->cv would need that lock too). Short sleeps, with the
+    // lock-free stop_requested() between them, so a stop() during the back-off is seen within
+    // one slice and join() is not held up for the full delay. Without a back-off a persistent
+    // fault is a hot loop (the next iteration skips the wait whenever skip_wait is set, and the
+    // wait's lock may be what throws). The delay is floored at one slice so a zero periodic
+    // bound cannot turn it into a spin, and compared in the bound's own unsigned type so a huge
+    // bound cannot wrap negative.
     const auto loop_fault_backoff = [this]() noexcept {
-        const auto total = (std::min)(std::chrono::milliseconds(periodic_bound_ms_),
-                                      kLoopFaultBackoffMax);
+        const auto total =
+            periodic_bound_ms_ >= static_cast<std::uint64_t>(kLoopFaultBackoffMax.count())
+                ? kLoopFaultBackoffMax
+                : (std::max)(std::chrono::milliseconds(periodic_bound_ms_),
+                             kLoopFaultBackoffSlice);
         const auto deadline = std::chrono::steady_clock::now() + total;
         while (!stop_requested()) {
             const auto now = std::chrono::steady_clock::now();
@@ -676,7 +688,11 @@ void GuardianOutboxDrainWorker::loop() {
     // (the re-arm takes sig_->mu) would drop the kick: the catch restores the flag. A lock-free
     // store, because the lock may be what failed. force_page_not_before_ms_ is left alone: the
     // consumption cleared it, and a notify() since then has set the flag itself and drawn its
-    // own deadline, so the pair stays consistent.
+    // own deadline, so the pair stays consistent. The cost: unlike the locked re-arm, which
+    // zeroes the deadline, a restored page can wait out a deadline such a notify() drew (at most
+    // kGuardianForcedPageJitterMax). The refill re-arm in the loop tail has no such restore: a
+    // fault in its headroom read or its lock drops that kick, and the backlog waits for the next
+    // page cadence.
     bool forced_page_unsettled = false;
 
     while (true) {
@@ -762,6 +778,11 @@ void GuardianOutboxDrainWorker::loop() {
                 }
             }
             forced_page_unsettled = forced_page; // #2469: settled after the page pass below
+            // TEST-ONLY seam (#2469): model a fault while a consumed forced page is unsettled
+            // (the only real one is the re-arm lock below). Fires only on a cycle that consumed a
+            // forced page. Inert in production (default 0; one relaxed load per such cycle).
+            if (forced_page && take_injected_throw(inject_post_consume_throws_))
+                throw std::runtime_error{"injected post-consume throw (#2469 seam)"};
             const bool page_due = forced_page || now - last_page >= maint_.page_interval;
             const bool prune_due = now - last_prune >= maint_.prune_interval;
 
@@ -769,13 +790,14 @@ void GuardianOutboxDrainWorker::loop() {
             // skipped the page that was already marked due - and if that page was FORCED by a
             // reconnect kick, the kick was silently swallowed for a whole cadence interval
             // (#2298 Sol review).
-            const auto firewalled = [this](auto&& fn) {
+            const auto firewalled = [this, &logged_maint_throw](auto&& fn) {
                 try {
                     fn();
                     return true;
                 } catch (...) {
-                    const auto n = journal_maint_exceptions_.fetch_add(1, std::memory_order_relaxed) + 1;
-                    if (n == 1) {
+                    journal_maint_exceptions_.fetch_add(1, std::memory_order_relaxed);
+                    if (!logged_maint_throw) {
+                        logged_maint_throw = true;
                         try {
                             spdlog::error("Guardian drain worker: journal maintenance pass threw "
                                           "(firewalled; agent survives, journal retained). Further "
@@ -931,12 +953,9 @@ void GuardianOutboxDrainWorker::loop() {
             // the real lifecycle_headroom() runs only inside the refill condition below; the point
             // is only to reach the iteration's catch (#2469), so do not "tighten" this into the
             // refill condition. Inert in production (default 0; one relaxed load per cycle). Each
-            // armed throw is consumed by one cycle; the worker thread is the only consumer, so the
-            // load-then-decrement needs no compare-exchange.
-            if (inject_loop_tail_throws_.load(std::memory_order_relaxed) > 0) {
-                inject_loop_tail_throws_.fetch_sub(1, std::memory_order_relaxed);
+            // armed throw is consumed by one cycle that reaches the tail.
+            if (take_injected_throw(inject_loop_tail_throws_))
                 throw std::runtime_error{"injected loop-tail throw (item 13 seam)"};
-            }
 
             // Reconnect refill: while disconnected the send window is normally FULL, so the
             // kick's page finds no headroom and places nothing. The drain that follows empties
@@ -981,7 +1000,7 @@ void GuardianOutboxDrainWorker::loop() {
                 last_refill_page = cycle_end;
             }
         } catch (...) {
-            note_loop_fault("an iteration of the loop");
+            note_loop_fault();
             if (forced_page_unsettled) {
                 forced_page_unsettled = false;
                 force_page_.store(true, std::memory_order_release);

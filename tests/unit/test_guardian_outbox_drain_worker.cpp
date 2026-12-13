@@ -1036,9 +1036,13 @@ TEST_CASE("item 13 / #2469: one throw in loop()'s tail is counted and the worker
     // delivered. Only a running loop can do either.
     CHECK(spin_until([&] { return worker.last_page_success_steady_ms() > page_ms; }));
     CHECK(spin_until([&] { return worker.last_prune_success_steady_ms() > prune_ms; }));
-    const auto delivered_before = sink.count();
     rig.persist("r2");
-    CHECK(spin_until([&] { return sink.count() > delivered_before; }));
+    const auto delivered = [&](const std::string& event_id) {
+        std::lock_guard<std::mutex> lk{sink.mu};
+        return std::any_of(sink.sent.begin(), sink.sent.end(),
+                           [&](const OutboxEntry& e) { return e.event_id == event_id; });
+    };
+    CHECK(spin_until([&] { return delivered("e-r2"); }));
     CHECK(worker.drain_exception_count() == 0); // the DRAIN firewall was not tripped
 
     worker.stop();
@@ -1070,8 +1074,10 @@ TEST_CASE("#2469: a persistent loop fault is rate-limited by the back-off, then 
     worker.start();
     REQUIRE(spin_until([&] { return worker.journal_maint_exception_count() >= 2; }));
 
-    const auto cycles_before = worker.loop_cycles_for_test();
+    // t0 BEFORE the cycle baseline: a stall between the two reads then widens the timed window,
+    // which only loosens the bound, instead of counting cycles outside it.
     const auto t0 = std::chrono::steady_clock::now();
+    const auto cycles_before = worker.loop_cycles_for_test();
     std::this_thread::sleep_for(300ms);
     const auto cycles = worker.loop_cycles_for_test() - cycles_before;
     const auto elapsed_ms =
@@ -1083,17 +1089,16 @@ TEST_CASE("#2469: a persistent loop fault is rate-limited by the back-off, then 
     CHECK(cycles <= static_cast<std::uint64_t>(elapsed_ms) / kBoundMs + 2);
     CHECK(cycles >= 1); // still cycling, not dead
 
-    // Clear the fault. The seam sits after maintenance and the drain, so delivery alone does not
-    // show recovery here; what does is the fault count going flat while the worker keeps
-    // cycling. A cycle already past the seam's load when the count is cleared can still throw
-    // once, hence the settle sleep before the baseline.
+    // Clear the fault. The seam sits after maintenance and the drain, so delivery does not show
+    // recovery here; what does is the fault count going flat while the worker keeps cycling. A
+    // cycle that consumed a throw just before the clear can still be throwing, so the baseline
+    // is taken only after a few further cycles have completed.
     worker.inject_loop_tail_throw_for_test(0);
-    std::this_thread::sleep_for(100ms);
+    const auto cycles_at_clear = worker.loop_cycles_for_test();
+    REQUIRE(spin_until([&] { return worker.loop_cycles_for_test() >= cycles_at_clear + 3; }));
     const auto faults = worker.journal_maint_exception_count();
-    const auto cycles_after_clear = worker.loop_cycles_for_test();
-    rig.persist("r1");
-    CHECK(spin_until([&] { return sink.count() >= 1; }));
-    CHECK(spin_until([&] { return worker.loop_cycles_for_test() > cycles_after_clear + 2; }));
+    const auto cycles_at_baseline = worker.loop_cycles_for_test();
+    REQUIRE(spin_until([&] { return worker.loop_cycles_for_test() >= cycles_at_baseline + 3; }));
     CHECK(worker.journal_maint_exception_count() == faults);
     worker.stop();
 }
@@ -1122,8 +1127,72 @@ TEST_CASE("#2469: stop() during a loop-fault back-off returns promptly and joins
     const auto stop_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
             .count();
-    CHECK(stop_ms < 500 * kSpinScale);
+    // A FIXED bound, deliberately not scaled by kSpinScale: it must stay below the 1 s back-off
+    // or the unsliced-sleep mutant passes on a sanitizer leg. The sliced back-off returns in
+    // about one 10 ms slice.
+    CHECK(stop_ms < 800);
     CHECK(worker.journal_maint_exception_count() == 1); // no second cycle ran
+}
+
+TEST_CASE("#2469: a zero periodic bound still backs off by one slice after a loop fault",
+          "[spark][guardian][drain][maint]") {
+    // The back-off is min(periodic bound, 1 s), floored at kLoopFaultBackoffSlice. Without the
+    // floor a zero bound made the back-off zero and a persistent fault a hot loop.
+    //
+    // MUTATION EVIDENCE (run at verify time, not asserted here): drop the (std::max) floor in
+    // loop_fault_backoff() -> thousands of faults in the window -> red on the bound below.
+    JournalRig rig;
+    CollectingSink sink;
+    GuardianOutboxDrainWorker worker(*rig.rt, std::ref(sink), /*periodic_bound_ms=*/0,
+                                     {.journal = rig.journal,
+                                      .page_interval = 1h,
+                                      .prune_interval = 1h});
+    worker.inject_loop_tail_throw_for_test(1'000'000);
+    worker.start();
+    REQUIRE(spin_until([&] { return worker.journal_maint_exception_count() >= 1; }));
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto faults_before = worker.journal_maint_exception_count();
+    std::this_thread::sleep_for(200ms);
+    const auto faults = worker.journal_maint_exception_count() - faults_before;
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    // At most one fault per 10 ms slice, plus slack for the cycle in progress at each end.
+    CHECK(faults <= static_cast<std::uint64_t>(elapsed_ms) /
+                            static_cast<std::uint64_t>(kLoopFaultBackoffSlice.count()) +
+                        2);
+    worker.stop();
+}
+
+TEST_CASE("#2469: a fault after a forced page is consumed restores the page",
+          "[spark][guardian][drain][maint]") {
+    // loop() takes the boot forced page off force_page_ before the page pass runs. A fault in
+    // that window (in production the re-arm lock; here the post-consume seam) must not drop the
+    // kick: the catch puts force_page_ back, and the next cycle runs the page. With hour-long
+    // cadences only a forced page can place r1 in the send window, so delivery of r1 proves the
+    // restore.
+    //
+    // MUTATION EVIDENCE (run at verify time, not asserted here): delete the force_page_ store in
+    // loop()'s catch -> the boot page is lost, r1 is not paged for an hour -> the spin below
+    // times out -> red.
+    JournalRig rig;
+    rig.persist("r1"); // durable only: nothing but a page can reach the send window
+    CollectingSink sink;
+    GuardianOutboxDrainWorker worker(*rig.rt, std::ref(sink), /*periodic_bound_ms=*/5,
+                                     {.journal = rig.journal,
+                                      .page_interval = 1h,
+                                      .prune_interval = 1h});
+    worker.inject_post_consume_throw_for_test();
+    worker.start();
+    REQUIRE(spin_until([&] { return worker.journal_maint_exception_count() == 1; }));
+    CHECK(spin_until([&] {
+        std::lock_guard<std::mutex> lk{sink.mu};
+        return std::any_of(sink.sent.begin(), sink.sent.end(),
+                           [](const OutboxEntry& e) { return e.event_id == "e-r1"; });
+    }));
+    worker.stop();
+    CHECK(worker.journal_maint_exception_count() == 1);
+    CHECK(rig.journal->pages() == 1); // restored once, not duplicated
 }
 
 TEST_CASE("a throwing send does not suppress journal maintenance (independent firewalls)",
