@@ -1010,6 +1010,31 @@ void fill_to_pages(Store& s, int64_t pages) {
     }
 }
 
+/// Grows the store until SQLite itself refuses the next page, so the file holds exactly `ceiling`
+/// pages: the store is full, not merely near its cap. The second connection is given the store's own
+/// page limit, then names are added to one directory until it answers SQLITE_FULL.
+void fill_until_full(Store& s, int64_t ceiling) {
+    fill_to_pages(s, ceiling - 300);
+    auto raw = raw_open(s.db_path());
+    raw_exec(raw.get(), ("PRAGMA max_page_count=" + std::to_string(ceiling)).c_str());
+    raw_exec(raw.get(), "BEGIN IMMEDIATE");
+    sqlite3_stmt* stmt = nullptr;
+    REQUIRE(sqlite3_prepare_v2(raw.get(),
+                               "INSERT INTO paths(file_row, dir_row, name) "
+                               "SELECT file_row, dir_row, ?1 FROM paths LIMIT 1",
+                               -1, &stmt, nullptr) == SQLITE_OK);
+    int rc = SQLITE_DONE;
+    for (int i = 0; rc == SQLITE_DONE; ++i) {
+        const std::string name = "full" + std::to_string(i);
+        sqlite3_bind_text(stmt, 1, name.c_str(), -1, SQLITE_TRANSIENT);
+        rc = sqlite3_step(stmt);
+        sqlite3_reset(stmt);
+    }
+    sqlite3_finalize(stmt);
+    REQUIRE(rc == SQLITE_FULL);
+    raw_exec(raw.get(), "COMMIT");
+}
+
 } // namespace
 
 TEST_CASE("imprint db: at the cap with the disk under its floor, eviction and trim still run and "
@@ -1023,8 +1048,8 @@ TEST_CASE("imprint db: at the cap with the disk under its floor, eviction and tr
     settings.budget_bytes = kMinBudgetBytes;
     const int64_t low_disk = settings.free_disk_floor_bytes - 1;
     const int64_t ceiling = *s.db->apply_budget(settings.budget_bytes);
-    fill_to_pages(s, ceiling - 300);
-    REQUIRE(s.db->storage_bytes().page_count <= ceiling);
+    fill_until_full(s, ceiling);
+    REQUIRE(s.db->storage_bytes().page_count == ceiling); // full: SQLite refused the next page
 
     REQUIRE(*s.db->admit(s.volume, settings, low_disk, 1) == IndexingState::capped);
     const auto used_before = s.db->storage_bytes().data_bytes();
