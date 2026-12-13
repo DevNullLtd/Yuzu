@@ -2573,9 +2573,9 @@ cross-REPLICA serialisation of a session adopt, not a second-replica safety proo
 two servers; very likely globally only two PostgreSQL databases in a streaming-replication pair. A gateway
 therefore dials SEVERAL upstream servers as the normal case, not a lab configuration. This section records
 what that changes. It is a **design direction**: apart from the breaker classification below and the
-server-side half of item 3 (Update 2026-12-02), none of it is implemented. The only multi-server runs are
-lab runs of the registration reconcile on one two-replica rig (Update 2026-12-10); no per-endpoint
-breaker (#5648) exists.
+server-side half of item 3 (Update 2026-12-02) and the per-endpoint breaker with failover (item 2, built in
+PR #10090), none of it is implemented. The only multi-server runs are lab runs on one two-replica rig: the
+registration reconcile (Update 2026-12-10) and the breaker (`docs/ha-spikes/ws13-6-two-replica-probe.md`).
 
 **What it supersedes.** Section 7c's "Multi-replica statement" rests on the shipped gateway using ONE
 upstream channel and connection, so that a gateway's calls are connection-sticky to one core replica. That
@@ -2591,8 +2591,9 @@ per gateway until the gate lifts.
    sees errors from every server together. A circuit breaker is the wrong response (it drops every agent a
    gateway holds); the server should say "retry in N ms" with the gRPC pushback trailer
    (`grpc-retry-pushback-ms`) and the gateway should treat that as a pause, not a failure.
-2. **Per-endpoint breaker and failover (#5648).** There is one breaker per gateway today, whatever the
-   channel lists. (2026-12-11 stamp: PR #10090 builds one per upstream endpoint, with failover for the idempotent calls.) One dead server out of two must not stop the gateway using the other.
+2. **Per-endpoint breaker and failover (#5648).** Before PR #10090 there was one breaker per gateway,
+   whatever the channel listed; it now builds one per upstream endpoint, with failover for the idempotent calls
+   (a layer-4 VIP is still one endpoint with one breaker). One dead server out of two must not stop the gateway using the other.
 3. **The reconcile decision (#5649).** Either the verdict/replay/re-announce reconcile (7c) is made sticky
    to one upstream endpoint on the gateway side, or it is made safe on any replica on the server side
    (adoption that does not wipe placement; see #5244). Decided 2026-12-02 (see the Update below; the decision is
