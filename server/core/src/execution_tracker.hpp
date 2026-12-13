@@ -441,6 +441,35 @@ struct ExecutionChildrenResult {
     bool truncated{false};
 };
 
+/// One row of an execution's recorded target list (`execution_tracker.execution_target`): what
+/// dispatch did with the device (`disposition`, a `to_token(TargetDisposition)` value) and what
+/// is known of its answer (`outcome`, empty while undecided). Served as stored.
+struct ExecutionTargetRow {
+    std::string agent_id;
+    std::string disposition;
+    std::string outcome;
+    int64_t resolved_at{0};
+    int64_t last_signal_at{0};
+};
+
+/// The most rows one `get_targets_checked` page returns; the REST route clamps its `limit` to it.
+inline constexpr int kExecutionTargetPageMax = 1000;
+
+/// A page request over one execution's target list, keyset-ordered by `agent_id`. An empty
+/// `dispositions` or `outcomes` list is "no filter"; an outcome of "" selects undecided rows.
+struct ExecutionTargetQuery {
+    std::vector<std::string> dispositions;
+    std::vector<std::string> outcomes;
+    std::string after_agent_id; ///< exclusive keyset bound; empty reads from the first row
+    int limit{100};             ///< rows to return; the reader reads one more to set `has_more`
+};
+
+/// One page of `get_targets_checked`. `rows` holds at most `limit` rows in `agent_id` order.
+struct ExecutionTargetPage {
+    std::vector<ExecutionTargetRow> rows;
+    bool has_more{false}; ///< another row matched after the last one in `rows`
+};
+
 class ExecutionTracker {
 public:
     explicit ExecutionTracker(pg::PgPool& pool);
@@ -477,7 +506,7 @@ public:
 
     /// ADR-1007 — optional observability sink for the per-device
     /// concurrency-claim path (skip counts, force-releases) and, since #3834,
-    /// the read-degrade counter of the six `_checked` readers and `overlay_server_outcomes`
+    /// the read-degrade counter of the seven `_checked` readers and `overlay_server_outcomes`
     /// (`yuzu_server_execution_tracker_read_degrade_total{method,reason}`).
     /// nullptr (the default) means no metrics — matches every sibling store's
     /// `set_metrics` idiom (a post-construction setter, not a constructor
@@ -486,7 +515,7 @@ public:
     void set_metrics(yuzu::MetricsRegistry* m) noexcept { metrics_ = m; }
 
     /// #3834 — register (describe) and pre-seed to 0 every `(method, reason)` series of
-    /// `yuzu_server_execution_tracker_read_degrade_total` (7 methods x 3 reasons = 21), so a healthy
+    /// `yuzu_server_execution_tracker_read_degrade_total` (8 methods x 3 reasons = 24), so a healthy
     /// store reads "wired, nothing degraded" on a dashboard instead of "series absent" and
     /// `increase()` has a baseline (docs/observability-conventions.md). The label sets live in
     /// `execution_tracker.cpp`, and the constants the emit sites use are indexed out of the very
@@ -494,7 +523,7 @@ public:
     /// site uses those constants (a convention: `note_read_degrade` accepts any string). Call once
     /// at boot, next to `set_metrics()`. Static: it needs no store.
     ///
-    /// The seven readers it covers: `get_coverage_checked`, `query_executions_checked`,
+    /// The eight readers it covers: `get_targets_checked`, `get_coverage_checked`, `query_executions_checked`,
     /// `get_execution_checked`, `get_agent_statuses_checked`,
     /// `get_agent_statuses_for_executions_checked`, `get_children_checked` and
     /// `overlay_server_outcomes`.
@@ -635,6 +664,16 @@ public:
     /// cap", exactly as before.
     std::optional<ExecutionChildrenResult>
     get_children_checked(const std::string& parent_id, const ExecutionScope& scope) const;
+    /// One page of `execution_id`'s recorded target list, including devices dispatch never
+    /// reached (offline, not_sent, withheld, quarantined): they have no `agent_exec_status` row, so
+    /// this reads `execution_target` directly. `nullopt` on a pool/query failure, never an empty
+    /// page. `scope` is REQUIRED, with no default and no unchecked twin: engaged, only rows of its
+    /// `visible_agents` are read (`agent_id = ANY(...)`, in SQL BEFORE the `LIMIT`, so a confined
+    /// page is full of visible rows and `has_more` is about THEM); engaged-empty matches nothing.
+    /// The caller decides admission to the run itself; `scope.owner` is not consulted here.
+    std::optional<ExecutionTargetPage> get_targets_checked(const std::string& execution_id,
+                                                           const ExecutionTargetQuery& q,
+                                                           const ExecutionScope& scope) const;
 
     // Mutation
     std::expected<std::string, std::string> create_execution(const Execution& exec);

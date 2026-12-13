@@ -70,7 +70,7 @@ constexpr const char* kReadDegradeMetric = "yuzu_server_execution_tracker_read_d
 
 constexpr std::array kReadDegradeMethods{ // CTAD: the compiler counts, so no trailing null slot
     "query_executions", "get_execution", "get_agent_statuses", "get_agent_statuses_for_executions",
-    "get_children",     "get_coverage",  "overlay_server_outcomes"};
+    "get_children",     "get_coverage",  "overlay_server_outcomes", "get_targets"};
 constexpr const char* kMethodQueryExecutions = kReadDegradeMethods[0];
 constexpr const char* kMethodGetExecution = kReadDegradeMethods[1];
 constexpr const char* kMethodGetAgentStatuses = kReadDegradeMethods[2];
@@ -78,6 +78,7 @@ constexpr const char* kMethodGetAgentStatusesForExecutions = kReadDegradeMethods
 constexpr const char* kMethodGetChildren = kReadDegradeMethods[4];
 constexpr const char* kMethodGetCoverage = kReadDegradeMethods[5];
 constexpr const char* kMethodOverlayServerOutcomes = kReadDegradeMethods[6];
+constexpr const char* kMethodGetTargets = kReadDegradeMethods[7];
 
 constexpr std::array kReadDegradeReasons{"store_not_open", "pool_acquire_timeout",
                                          "query_error"};
@@ -1034,10 +1035,10 @@ void ExecutionTracker::seed_read_degrade_metrics(yuzu::MetricsRegistry& metrics)
     // HELP text is 7-bit ASCII (scripts/ci/check-metrics-help-ascii.sh).
     metrics.describe(
         kReadDegradeMetric,
-        "ExecutionTracker reads (the six _checked readers and overlay_server_outcomes) that "
+        "ExecutionTracker reads (the seven _checked readers and overlay_server_outcomes) that "
         "returned a degraded answer instead of data, by method (query_executions|get_execution|"
         "get_agent_statuses|get_agent_statuses_for_executions|get_children|get_coverage|"
-        "overlay_server_outcomes) and reason: store_not_open (the "
+        "overlay_server_outcomes|get_targets) and reason: store_not_open (the "
         "tracker never opened; a running server refuses to boot in that state, so this stays 0), "
         "pool_acquire_timeout (no connection lease was obtained: pool saturated, database "
         "unreachable or in connect backoff, or shutdown), query_error (a lease was held and "
@@ -1454,6 +1455,80 @@ ExecutionTracker::get_children_checked(const std::string& parent_id,
         spdlog::warn("ExecutionTracker::get_children_checked degraded: statement-timeout/"
                      "query failure");
         note_read_degrade(metrics_, kMethodGetChildren, kReasonQueryError);
+        return std::nullopt;
+    }
+    return out;
+}
+
+std::optional<ExecutionTargetPage>
+ExecutionTracker::get_targets_checked(const std::string& execution_id,
+                                      const ExecutionTargetQuery& q,
+                                      const ExecutionScope& scope) const {
+    if (!open_) {
+        note_read_degrade(metrics_, kMethodGetTargets, kReasonStoreNotOpen);
+        return std::nullopt;
+    }
+    const int limit = std::clamp(q.limit, 1, kExecutionTargetPageMax);
+    // Every value is bound; only the column names and placeholder numbers are spelled here. The
+    // visible-agent test sits BEFORE the LIMIT (the same rule ADR-0017 INV-3 sets for the list
+    // reads), so a confined page is full of visible rows. The primary key
+    // (execution_id, agent_id) serves the equality, the keyset bound and the order.
+    std::string sql = "SELECT agent_id, disposition, outcome, resolved_at, last_signal_at FROM "
+                      "execution_tracker.execution_target WHERE execution_id = $1";
+    std::vector<std::string> params{execution_id};
+    int idx = 2;
+    if (!q.after_agent_id.empty()) {
+        sql += " AND agent_id > $" + std::to_string(idx++);
+        params.push_back(q.after_agent_id);
+    }
+    const auto add_any = [&](const char* column, const std::vector<std::string>& values) {
+        const std::vector<std::string_view> views(values.begin(), values.end());
+        sql += std::string(" AND ") + column + " = ANY($" + std::to_string(idx++) + "::text[])";
+        params.push_back(pg::to_text_array(views));
+    };
+    if (scope)
+        add_any("agent_id", scope->visible_agents);
+    if (!q.dispositions.empty())
+        add_any("disposition", q.dispositions);
+    if (!q.outcomes.empty())
+        add_any("outcome", q.outcomes);
+    // One row past the limit tells "more rows" from "exactly a full page"; it is trimmed below.
+    sql += " ORDER BY agent_id LIMIT $" + std::to_string(idx++);
+    params.push_back(std::to_string(limit + 1));
+
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        spdlog::warn("ExecutionTracker::get_targets_checked degraded: pool exhausted");
+        note_read_degrade(metrics_, kMethodGetTargets, kReasonPoolTimeout);
+        return std::nullopt;
+    }
+    std::optional<ExecutionTargetPage> out;
+    const bool committed = pool_.with_txn_on(std::move(lease), [&](PGconn* c) -> bool {
+        pg::PgResult t = pg::exec_params(
+            c, (std::string("SET LOCAL statement_timeout = '") + kChildrenStatementTimeout + "'")
+                  .c_str(),
+            std::vector<std::string>{});
+        if (t.status() != PGRES_COMMAND_OK)
+            return false;
+        pg::PgResult res = pg::exec_params(c, sql.c_str(), params);
+        if (res.status() != PGRES_TUPLES_OK)
+            return false;
+        ExecutionTargetPage page;
+        const int rows = PQntuples(res.get());
+        page.has_more = rows > limit;
+        const int take = page.has_more ? limit : rows;
+        page.rows.reserve(static_cast<std::size_t>(take));
+        for (int i = 0; i < take; ++i)
+            page.rows.push_back({col_str(res.get(), i, 0), col_str(res.get(), i, 1),
+                                 col_str(res.get(), i, 2), to_i64(col(res.get(), i, 3)),
+                                 to_i64(col(res.get(), i, 4))});
+        out = std::move(page);
+        return true;
+    });
+    if (!committed) {
+        spdlog::warn("ExecutionTracker::get_targets_checked degraded: statement-timeout/"
+                     "query failure");
+        note_read_degrade(metrics_, kMethodGetTargets, kReasonQueryError);
         return std::nullopt;
     }
     return out;
