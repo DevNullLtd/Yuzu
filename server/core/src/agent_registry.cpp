@@ -1269,10 +1269,10 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"hardware.memory", "Installed memory modules (DIMMs) with size and type"},
         {"hardware.disks", "Physical disk drives with size and media type"},
         {"hardware.drivers", "Installed device drivers with version, date, provider, class"},
-        {"hardware.chassis", "Chassis type, serial and asset tag (read on Windows; macOS has no public source and answers one unsupported status row; planned on Linux: one unsupported status row)"},
-        {"hardware.baseboard", "Baseboard vendor, product and serial (read on Windows; macOS has no public source and answers one unsupported status row; planned on Linux: one unsupported status row)"},
-        {"hardware.swap", "Swap devices and page files with total and used size (read on Windows and macOS; the macOS total is the swap allocated at the time of the read; planned on Linux: one unsupported status row)"},
-        {"hardware.machine_id", "Fixed-label HMAC-SHA256 of the OS machine identifier, a stable pseudonym that is not secret from a holder of the raw id (read on Windows; macOS has no OS machine identifier beyond the hardware UUID and answers one unsupported status row; planned on Linux: one unsupported status row)"},
+        {"hardware.chassis", "Chassis type, serial and asset tag (read on Windows and Linux; macOS has no public source and answers one unsupported status row)"},
+        {"hardware.baseboard", "Baseboard vendor, product and serial (read on Windows and Linux; macOS has no public source and answers one unsupported status row)"},
+        {"hardware.swap", "Swap devices and page files with total and used size (read on Windows, Linux and macOS; the macOS total is the swap allocated at the time of the read)"},
+        {"hardware.machine_id", "Fixed-label HMAC-SHA256 of the OS machine identifier, a stable pseudonym that is not secret from a holder of the raw id (read on Windows and Linux; macOS has no OS machine identifier beyond the hardware UUID and answers one unsupported status row)"},
         // disk_actions
         {"disk_actions.smart", "Per-physical-drive health: model, transport, media type and, where the OS exposes it, wear indicators"},
         {"disk_actions.volumes", "Mapping between physical drives and the logical volumes they back, with mount points (block-device mounts only on Linux)"},
@@ -1382,7 +1382,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"certificates.delete", "Delete a certificate by thumbprint from a given store"},
         {"certificates.discover", "Discover every certificate in the OS stores of a device, with every decoded data point"},
         {"certificates.protocols", "Report the protocols a device is configured to speak and the certificate each service is configured to present"},
-        {"certificates.scan", "Scan the likely locations of a device for certificate files and keystores (PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS cert9) and report the certificates in them; tries keystore passwords in this order on a machine root: the secret named by keystore_secret_ref when one is delivered, then none, empty and the Java default, and on a per-user profile root only none, empty and the Java default; per-user profiles of Windows and macOS are not read; NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and Windows SST are reported unsupported"},
+        {"certificates.scan", "Scan the likely locations of a device for certificate files and keystores (PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS cert9) and report the certificates in them; tries keystore passwords in this order in a machine directory: the secret named by keystore_secret_ref when one is delivered, then none, empty and the Java default, and in a user directory (a home wherever it sits, a service account's included) only none, empty and the Java default; an /etc/passwd that is not read in full leaves no machine directory; per-user profiles of Windows and macOS are not read; NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and Windows SST are reported unsupported"},
         {"certificates.walk", "Walk the local disks of a device for certificate files and keystores after the likely locations (discover's stores, then scan's places, then every local mount or fixed drive), under approval; network and pseudo filesystems are not walked; Windows profile directories and macOS ones under /Users/<name>, /private/var/root or /Volumes/<volume> are not read, a macOS home kept elsewhere is; tries keystore passwords none, empty and changeit only; a cursor resumes it"},
         // event_logs
         {"event_logs.errors", "Recent error events from a specified log"},

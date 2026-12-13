@@ -696,6 +696,47 @@ TEST_CASE("protocols tls: each crypto-policies back-end that carries TLS setting
     CHECK(jv.rows.size() == 1);
 }
 
+TEST_CASE("protocols tls: the two name-copying parsers emit what an administrator chose as a name, and no more, bounded",
+          "[protocols][tls][secrets]") {
+    // crypto-policies: the first meaningful line is the name; a later line, whatever it holds, reaches no row
+    const auto policy = run([&](Emitter& out) {
+        REQUIRE(parse_crypto_policy_name("# note\nFIPS:OSPP\nkey=/etc/ssl/private/server.p12\n",
+                                         ctx("linux.crypto_policies", "crypto-policies", "/etc/crypto-policies/config"), "policy", out));
+    });
+    REQUIRE(policy.rows.size() == 1);
+    CHECK(as_setting(policy.rows[0]).value == "FIPS:OSPP");
+    CHECK(as_setting(policy.rows[0]).key == "policy");
+    // GnuTLS: every [priorities] key with its value; a key of any other section that is not allow-listed reaches no row
+    const auto gnu = run([&](Emitter& out) {
+        REQUIRE(parse_gnutls_config("[priorities]\nSYSTEM=NONE:+VERS-TLS1.2\nSite-Choice=NORMAL:-VERS-SSL3.0\n"
+                                    "[global]\ntrust = /etc/ssl/private/ca.p12\n[overrides]\npassword = x\n",
+                                    ctx("linux.crypto_policies", "crypto-policies", "/etc/crypto-policies/back-ends/gnutls.config"),
+                                    "crypto_policies.gnutls", out));
+    });
+    REQUIRE(gnu.rows.size() == 2);
+    CHECK(as_setting(gnu.rows[0]).key == "system");
+    CHECK(as_setting(gnu.rows[1]).key == "site-choice");
+    CHECK(as_setting(gnu.rows[1]).value == "NORMAL:-VERS-SSL3.0");
+    // both are bounded like every value: over kMaxProtoValueBytes the text is dashed with its length and the source is partial
+    const std::string big(kMaxProtoValueBytes + 10, 'A');
+    const auto big_policy = run([&](Emitter& out) {
+        REQUIRE(parse_crypto_policy_name(big + "\n", ctx("linux.crypto_policies", "crypto-policies", "/etc/crypto-policies/config"), "policy", out));
+    });
+    REQUIRE(big_policy.rows.size() == 1);
+    CHECK(as_setting(big_policy.rows[0]).value == "-");
+    CHECK(big_policy.end.state == CoverageState::partial);
+    CHECK(big_policy.end.reason == reason::value_over_bound);
+    const auto big_gnu = run([&](Emitter& out) {
+        REQUIRE(parse_gnutls_config("[priorities]\nSYSTEM=" + big + "\n",
+                                    ctx("linux.crypto_policies", "crypto-policies", "/etc/crypto-policies/back-ends/gnutls.config"),
+                                    "crypto_policies.gnutls", out));
+    });
+    REQUIRE(big_gnu.rows.size() == 1);
+    CHECK(as_setting(big_gnu.rows[0]).value == "-");
+    CHECK(big_gnu.end.state == CoverageState::partial);
+    CHECK(big_gnu.end.reason == reason::value_over_bound);
+}
+
 TEST_CASE("protocols tls: GnuTLS overrides keep only their allow-listed keys", "[protocols][tls]") {
     const auto r = run([&](Emitter& out) {
         REQUIRE(parse_gnutls_config("[overrides]\nenabled-version = tls1.0\ntls-disabled-mac = md5\nkey = secret\n",
