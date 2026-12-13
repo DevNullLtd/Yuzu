@@ -98,6 +98,11 @@ std::vector<fs::path> quarantined_copies(const fs::path& db) {
     return out;
 }
 
+/// A change that names all four settings.
+SettingsChange change_to(const Settings& s) {
+    return {s.enabled, s.tags_enabled, s.budget_bytes, s.free_disk_floor_bytes};
+}
+
 /// A healthy foreign-built store at `p` carrying a marker row, closed again.
 void plant_healthy_store(const fs::path& p) {
     auto d = raw_open(p);
@@ -140,7 +145,7 @@ TEST_CASE("imprint db: settings round-trip and a bad row is an error, never a de
         auto db = ImprintDb::open(path);
         REQUIRE(db.has_value());
         const Settings changed{false, false, 123 * kMiB, 7};
-        REQUIRE((*db)->save_settings(changed).has_value());
+        REQUIRE((*db)->update_settings(change_to(changed)).has_value());
         CHECK(*(*db)->settings() == changed);
     }
     {
@@ -156,6 +161,45 @@ TEST_CASE("imprint db: settings round-trip and a bad row is an error, never a de
     const auto bad = (*db)->settings();
     REQUIRE_FALSE(bad.has_value());
     CHECK(bad.error().find("enabled") != std::string::npos);
+}
+
+TEST_CASE("imprint db: a settings change writes only the keys it names and answers what it stored",
+          "[imprint][db][open]") {
+    // A request that names no `enabled` must never put one back: a switch another call turned off
+    // stays off, and the answer reports the stored switch, not a value read before the write.
+    ScratchDir dir{"yuzu_test_imprint_settings_keys_"};
+    const auto path = dir.path / "imprint.db";
+    auto db = ImprintDb::open(path);
+    REQUIRE(db.has_value());
+    REQUIRE((*db)->update_settings(change_to(Settings{false, false, 123 * kMiB, 7})).has_value());
+
+    auto raw = raw_open(path);
+    raw_exec(raw.get(), "CREATE TABLE written(key TEXT);"
+                        "CREATE TRIGGER log_write AFTER INSERT ON config "
+                        "BEGIN INSERT INTO written VALUES (new.key); END");
+
+    SettingsChange budget_only;
+    budget_only.budget_bytes = 256 * kMiB;
+    const auto answer = (*db)->update_settings(budget_only);
+    REQUIRE(answer.has_value());
+    CHECK(*answer == Settings{false, false, 256 * kMiB, 7}); // enabled stays off
+    CHECK(raw_text(raw.get(), "SELECT group_concat(key) FROM written") == "budget_bytes");
+    CHECK(*(*db)->settings() == *answer);
+
+    // A change that names nothing writes nothing and answers the stored settings.
+    CHECK(*(*db)->update_settings({}) == *answer);
+    CHECK(raw_text(raw.get(), "SELECT count(*) FROM written") == "1");
+
+    // A stored row that cannot be read keeps the whole change out: nothing is half written.
+    raw_exec(raw.get(), "UPDATE config SET value='2' WHERE key='tags_enabled'");
+    SettingsChange enable;
+    enable.enabled = true;
+    CHECK_FALSE((*db)->update_settings(enable).has_value());
+    CHECK(raw_text(raw.get(), "SELECT value FROM config WHERE key='enabled'") == "0");
+    // Naming the unreadable key replaces it, and the answer is readable again.
+    SettingsChange repair;
+    repair.tags_enabled = true;
+    CHECK((*db)->update_settings(repair).has_value());
 }
 
 TEST_CASE("imprint db: positive corruption is set aside and a fresh store is built",
@@ -964,7 +1008,7 @@ TEST_CASE("imprint tick: with the switch off it performs no write, and on it enf
     Settings settings;
     settings.budget_bytes = kMinBudgetBytes;
     settings.enabled = false;
-    REQUIRE(s.db->save_settings(settings).has_value());
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
 
     const Snapshot before = snapshot_of(s);
     CHECK(run_tick(*s.db, never_stop, 100) == TickOutcome::idle);
@@ -972,7 +1016,7 @@ TEST_CASE("imprint tick: with the switch off it performs no write, and on it enf
     CHECK(snapshot_of(s) == before);
 
     settings.enabled = true;
-    REQUIRE(s.db->save_settings(settings).has_value());
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
     CHECK(run_tick(*s.db, never_stop, 102) == TickOutcome::more);
     CHECK_FALSE(snapshot_of(s) == before);
     int ticks = 0;
@@ -990,7 +1034,7 @@ TEST_CASE("imprint tick: a stop request ends the tick between batches", "[imprin
     fill_to_pages(s, small_ceiling + 3000);
     Settings settings;
     settings.budget_bytes = kMinBudgetBytes;
-    REQUIRE(s.db->save_settings(settings).has_value());
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
 
     int checks = 0;
     const auto stop_after_two = [&checks] { return ++checks > 2; };

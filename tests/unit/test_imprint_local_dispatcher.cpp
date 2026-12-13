@@ -179,6 +179,13 @@ TEST_CASE("imprint plugin: a switch set through configure is the stored switch",
     CHECK(captured_rows(off.captured)[4] == "indexing|state|off");
     CHECK_FALSE(stored_settings(r.store()).enabled);
 
+    // A request that does not name the switch leaves it where it is, and says so.
+    const auto budget = r.run({{"budget_bytes", "268435456"}});
+    CHECK(budget.rc == 0);
+    CHECK(captured_rows(budget.captured)[0] == "setting|enabled|false");
+    CHECK(captured_rows(budget.captured)[2] == "setting|budget_bytes|268435456");
+    CHECK_FALSE(stored_settings(r.store()).enabled);
+
     CHECK(r.run({{"enabled", "true"}, {"tags_enabled", "false"}}).rc == 0);
     const auto s = stored_settings(r.store());
     CHECK(s.enabled);

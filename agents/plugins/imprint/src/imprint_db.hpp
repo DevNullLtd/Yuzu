@@ -60,6 +60,18 @@ struct Settings {
     bool operator==(const Settings&) const = default;
 };
 
+/// The settings one configure request names. A key left empty is not written, so a request never
+/// puts back a value it did not read in the same transaction.
+struct SettingsChange {
+    std::optional<bool> enabled;
+    std::optional<bool> tags_enabled;
+    std::optional<int64_t> budget_bytes;
+    std::optional<int64_t> free_disk_floor_bytes;
+    [[nodiscard]] bool any() const noexcept {
+        return enabled || tags_enabled || budget_bytes || free_disk_floor_bytes;
+    }
+};
+
 /// Fault points and clocks for the open path. Every member defaults to the production behaviour;
 /// production never sets one.
 struct OpenSeams {
@@ -211,9 +223,11 @@ public:
 
     /// The stored settings. A missing or unparseable row is an error, never a default.
     [[nodiscard]] std::expected<Settings, std::string> settings();
-    /// Replaces all four settings in one transaction.
-    [[nodiscard]] std::expected<void, std::string> save_settings(const Settings& s);
-
+    /// Writes the settings `change` names and answers the four settings as they stand after it, all
+    /// in ONE transaction under one lock: two concurrent changes each keep their own keys, and the
+    /// answer is what was stored, not a stale read. Nothing is written when the stored rows cannot be
+    /// read. A change that names nothing writes nothing.
+    [[nodiscard]] std::expected<Settings, std::string> update_settings(const SettingsChange& change);
 
     /// The store's page and log figures in one pass. `ok` is false when any could not be read.
     [[nodiscard]] StorageBytes storage_bytes();
@@ -286,6 +300,7 @@ public:
 private:
     ImprintDb(std::unique_ptr<sqlite3, DbCloser> db, std::filesystem::path path);
 
+    std::expected<Settings, std::string> settings_locked();
     StorageBytes storage_bytes_locked();
     std::expected<void, std::string> set_volume_state_locked(int64_t volume_id, VolumeState state,
                                                              int64_t now);

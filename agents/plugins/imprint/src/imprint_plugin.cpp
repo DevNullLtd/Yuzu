@@ -212,19 +212,12 @@ private:
                                   "imprint:store_unavailable");
             return 1;
         }
-        auto current = db->settings();
-        if (!current) {
-            ctx.write_output("error|settings_unreadable: " +
-                             yuzu::util::safe_output_field(current.error()));
-            ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
-                                  "imprint:settings_unreadable");
-            return 1;
-        }
-
         // Phase 1: validate every parameter given; nothing is stored until all of them pass.
-        imprint::Settings next = *current;
-        bool changed = false;
-        for (const auto& key : {std::string_view{"enabled"}, std::string_view{"tags_enabled"}}) {
+        imprint::SettingsChange change;
+        for (const auto& [key, slot] : {std::pair<std::string_view, std::optional<bool>*>{
+                                            "enabled", &change.enabled},
+                                        std::pair<std::string_view, std::optional<bool>*>{
+                                            "tags_enabled", &change.tags_enabled}}) {
             if (!params.has(key))
                 continue;
             const auto value = parse_bool(params.get(key));
@@ -232,11 +225,12 @@ private:
                 ctx.write_output(std::format("error|{} must be true or false", key));
                 return 1;
             }
-            (key == "enabled" ? next.enabled : next.tags_enabled) = *value;
-            changed = true;
+            *slot = *value;
         }
-        for (const auto& key :
-             {std::string_view{"budget_bytes"}, std::string_view{"free_disk_floor_bytes"}}) {
+        for (const auto& [key, slot] : {std::pair<std::string_view, std::optional<int64_t>*>{
+                                            "budget_bytes", &change.budget_bytes},
+                                        std::pair<std::string_view, std::optional<int64_t>*>{
+                                            "free_disk_floor_bytes", &change.free_disk_floor_bytes}}) {
             if (!params.has(key))
                 continue;
             const auto value = parse_bytes(params.get(key));
@@ -244,24 +238,28 @@ private:
                 ctx.write_output(std::format("error|{} must be a whole number of bytes", key));
                 return 1;
             }
-            (key == "budget_bytes" ? next.budget_bytes : next.free_disk_floor_bytes) = *value;
-            changed = true;
+            *slot = *value;
         }
 
-        // Phase 2: store all of them in one transaction, then tell the worker.
+        // Phase 2: one store call writes only the keys the request named and answers the settings
+        // read in that same transaction, so a concurrent call cannot be overwritten with a stale
+        // value and the reply is what was stored. Then tell the worker.
+        const bool changed = change.any();
+        auto settings = changed ? db->update_settings(change) : db->settings();
+        if (!settings) {
+            const char* token = changed ? "settings_not_saved" : "settings_unreadable";
+            ctx.write_output(std::format("error|{}: {}", token,
+                                         yuzu::util::safe_output_field(settings.error())));
+            ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
+                                  std::format("imprint:{}", token));
+            return 1;
+        }
         if (changed) {
-            if (auto saved = db->save_settings(next); !saved) {
-                ctx.write_output("error|settings_not_saved: " +
-                                 yuzu::util::safe_output_field(saved.error()));
-                ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE,
-                                      YUZU_RESULT_COMPLETENESS_UNKNOWN, "imprint:settings_not_saved");
-                return 1;
-            }
             std::lock_guard lock(mu_);
             if (worker_)
                 worker_->wake();
         }
-        report(ctx, *db, next);
+        report(ctx, *db, *settings);
         ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL, "");
         return 0;
     }

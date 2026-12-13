@@ -546,6 +546,10 @@ std::expected<bool, std::string> read_flag(sqlite3* db, const char* key) {
 
 std::expected<Settings, std::string> ImprintDb::settings() {
     std::lock_guard lock(mu_);
+    return settings_locked();
+}
+
+std::expected<Settings, std::string> ImprintDb::settings_locked() {
     Settings s;
     auto enabled = read_flag(db_.get(), "enabled");
     if (!enabled)
@@ -568,20 +572,27 @@ std::expected<Settings, std::string> ImprintDb::settings() {
     return s;
 }
 
-std::expected<void, std::string> ImprintDb::save_settings(const Settings& s) {
+std::expected<Settings, std::string> ImprintDb::update_settings(const SettingsChange& change) {
     std::lock_guard lock(mu_);
+    if (!change.any())
+        return settings_locked();
+    // BEGIN IMMEDIATE: the writes and the read that answers for them are one unit, and another
+    // writer waits for it.
     auto txn = Txn::begin(db_.get());
     if (!txn)
         return std::unexpected(std::move(txn.error()));
     auto stmt = prepare(db_.get(), "INSERT OR REPLACE INTO config(key, value) VALUES (?1, ?2)");
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
-    const std::pair<const char*, std::string> rows[] = {
-        {"enabled", s.enabled ? "1" : "0"},
-        {"tags_enabled", s.tags_enabled ? "1" : "0"},
-        {"budget_bytes", std::to_string(s.budget_bytes)},
-        {"free_disk_floor_bytes", std::to_string(s.free_disk_floor_bytes)},
-    };
+    std::vector<std::pair<const char*, std::string>> rows;
+    if (change.enabled)
+        rows.emplace_back("enabled", *change.enabled ? "1" : "0");
+    if (change.tags_enabled)
+        rows.emplace_back("tags_enabled", *change.tags_enabled ? "1" : "0");
+    if (change.budget_bytes)
+        rows.emplace_back("budget_bytes", std::to_string(*change.budget_bytes));
+    if (change.free_disk_floor_bytes)
+        rows.emplace_back("free_disk_floor_bytes", std::to_string(*change.free_disk_floor_bytes));
     for (const auto& [key, value] : rows) {
         sqlite3_reset(stmt->get());
         if (!bind_all(stmt->get(), std::string_view{key}, std::string_view{value}) ||
@@ -589,7 +600,12 @@ std::expected<void, std::string> ImprintDb::save_settings(const Settings& s) {
             return std::unexpected(std::format("config {}: {}", key, sqlite3_errmsg(db_.get())));
         }
     }
-    return txn->commit();
+    auto stored = settings_locked();
+    if (!stored)
+        return std::unexpected(std::move(stored.error())); // the transaction rolls back: nothing is kept
+    if (auto c = txn->commit(); !c)
+        return std::unexpected(std::move(c.error()));
+    return *stored;
 }
 
 namespace {
