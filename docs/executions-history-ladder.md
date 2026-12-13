@@ -868,7 +868,14 @@ wake (at most 3 s), plus the staleness of the credential read itself:
 
 A stream lives on the replica that accepted it and rechecks against the shared store, so a change
 committed on another replica is seen by the same bound. The bound is for a reachable store; an
-unreadable one is covered by the 30 s outage grace above, then the close.
+unreadable one is covered by the 30 s outage grace above, then the close. That includes a cookie
+session whose store read fails: the stream recheck counts it as unreadable, not as revoked. The MCP
+stream pump and the workflow step boundary share the credential walk and still treat it as revoked.
+
+**Limit: a database that stops answering without closing the connection.** The grace is judged when
+a recheck returns. A query already sent to a frozen database has no client-side deadline that this
+feature controls, so the recheck, and with it the stream, can stay open and silent well past the
+grace. A live run against a paused Postgres saw streams do so for about 150 seconds and then resume.
 
 A recheck of a cookie session does **not** slide its idle window: the session read used for rechecks
 adjudicates expiry exactly as a request does and skips only the activity update. An open drawer
@@ -915,9 +922,10 @@ unauthorised caller never receives them.
   frame instead of retrying with its own backoff, and does not stop at `stream-renew`: after the
   30 minute cap the browser's own EventSource reconnects after the `retry:` delay, which is a fresh,
   re-authorised request, and the panels keep refreshing live. A caller who lost access gets
-  `stream-closed` and stops. The dashboard console also re-attaches through its own 10 s heartbeat
-  watchdog, so after a revoke it keeps a slow retry (the watchdog's new connection is refused with no
-  frame to stop on). Source read, not run in a browser.
+  `stream-closed` and stops. The dashboard console is the exception: it also re-attaches through its
+  own 10 s heartbeat watchdog, and the refused connection carries no frame to stop on. A live browser
+  run saw it keep retrying, refused with 403 and backing off to about once a minute, after a grant was
+  removed while the session stayed valid; after a session revoke the page left for the sign-in page.
 
 **Evidence.** Only a server-initiated close for `credential_revoked`, `authority_changed` or
 `auth_unavailable` writes an audit row, one verb per surface (`api.v1.events.close`,
