@@ -4653,9 +4653,25 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
                     sig.detected_wall_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                                detect_wall.time_since_epoch())
                                                .count();
+                    // A drift that follows a compliant verdict is reported even inside the
+                    // debounce window. The server's last word is "compliant", and a drift
+                    // the observer does not write would otherwise wait for a later sweep.
+                    const bool folded_edge = !sig.would_report &&
+                                             out.verdict == ComplianceVerdict::Drifted &&
+                                             rg->eval.emit.last_compliant == true;
+                    if (folded_edge) {
+                        sig.would_report = true;
+                        // This drift was counted as folded; it is the one being reported.
+                        if (scratch.emit.suppressed > 0)
+                            sig.drift.collapsed_count = scratch.emit.suppressed - 1;
+                    }
                     const bool would_report = sig.would_report;
                     fix_signals.push_back(std::move(sig));
                     drift_report_is_signalled = would_report;
+                    if (folded_edge) {
+                        scratch.emit.suppressed = 0;
+                        scratch.emit.last_emit = now;
+                    }
                 } catch (...) {}
             }
 

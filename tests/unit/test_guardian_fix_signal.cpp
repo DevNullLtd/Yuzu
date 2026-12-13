@@ -138,6 +138,38 @@ TEST_CASE("fix signal: an enforce registry rule signals on every pass, folded dr
     CHECK(got[1].drift.rule_id == "r1");
 }
 
+TEST_CASE("fix signal: a drift after a compliant verdict is reported inside the debounce window",
+          "[spark][runtime][fix]") {
+    Rig rig;
+    Collector c;
+    c.install(*rig.rt);
+    const auto key = spark_key(reg_spec());
+    const auto gen = rig.rt->attach_rule("r1", reg_spec(), reg_rule("r1"), true);
+    REQUIRE(gen.has_value());
+    const auto pass = [&](const char* value) {
+        rig.reader->reg = read_known(RegistrySnapshot{.present = true, .value = value});
+        rig.rt->evaluate_key(key, EvalReason::Event);
+        const auto got = c.take();
+        REQUIRE(got.size() == 1);
+        return got.front();
+    };
+
+    CHECK(pass("bad").would_report);
+    CHECK_FALSE(pass("bad").would_report); // folded
+    CHECK_FALSE(pass("good").would_report);
+    const auto again = pass("bad"); // the server last heard "compliant"
+    CHECK(again.would_report);
+    CHECK(again.drift.collapsed_count == 1); // the one folded before the compliant pass
+    CHECK_FALSE(pass("bad").would_report);
+
+    // A successful write is the server hearing "compliant" too.
+    GuardDrift written = again.drift;
+    written.remediation_attempted = true;
+    written.remediation_success = true;
+    REQUIRE(rig.rt->report_fix("r1", *gen, written, 1));
+    CHECK(pass("bad").would_report);
+}
+
 TEST_CASE("fix signal: a compliant and an unreadable pass signal their verdicts",
           "[spark][runtime][fix]") {
     Rig rig;
