@@ -2,16 +2,16 @@
 
 **Date:** 2026-12-12
 **Change:** the approval read tier, owner admission, store-failure honesty on the approval reads, and
-the analytics event strip, on branch `feat/4654-approval-read-tier` (commits `2cf01e7e63`,
-`f1d0c40c66`, `72d8cc6c7b`, `e976eea2dc`, `b20fa8df72`, `3181d2af85`, and the commit that adds this
-note).
+the analytics event strip, on branch `feat/4654-approval-read-tier` (the commits are the branch's own
+history; this note does not list them, because the list goes stale).
 **Control:** least disclosure on the approval queue (SOC 2 CC6.1, CC6.3). The queue holds what an
 operator asked to run, against what scope, and why a reviewer decided as they did.
-**Status:** record of owner rulings and of what the code does. Not yet through `/governance`; this
-note is part of the change that governance will review.
+**Status:** record of owner rulings and of what the code does; governance in progress. This note is
+part of the change that governance reviews.
 
-Line numbers below are at the branch tip when this note was written (`3181d2af85` plus the docs
-commit). Code moves; the function names are the stable handle.
+Sections 1 to 6 name functions, not line numbers, because code moves. Section 7 cites `file:line`
+for each claim at branch commit `d96388eb95`, so a reader can check it, and those numbers will
+drift: search for the named function if a line no longer matches.
 
 ## 1. The exposure before this change
 
@@ -41,7 +41,7 @@ read is audited as a successful `approval.read ... admission=owner` row, not as 
 
 Two more facts from the same measurement. A ticket minted by `POST /api/v1/instructions/{id}/execute`
 with `agent_ids` stores `scope_expression: ""` and no target ids. A per-principal cap of 25 pending
-tickets exists (`kSubmitterPendingCap`, `server/core/src/instruction_execute.hpp:101`); the 26th from
+tickets exists (`kSubmitterPendingCap`, `server/core/src/instruction_execute.hpp`); the 26th from
 one principal answered `429 approval_cap_reached`.
 
 The delivery plan's static read (not re-measured here) adds that an MCP-minted ticket can store
@@ -52,7 +52,7 @@ content.
 
 Option (c) was to filter the queue by the reader's management groups. Two facts defeat it:
 
-- A global grant is `AdmitAll` on the list-read chokepoint (`server/core/src/rbac_store.hpp:137`:
+- A global grant is `AdmitAll` on the list-read chokepoint (`server/core/src/rbac_store.hpp`:
   "global grant, or RBAC loaded-and-disabled, unfiltered read"). Every `Approval:Read` holder named
   in section 1 holds it globally, so a group filter would change nothing for them.
 - Tickets minted from `agent_ids` store an empty scope (section 1), so a list-time filter has
@@ -86,24 +86,24 @@ R10 and R11 are push-time actions, not code. R6 and R7 are stated again where th
 
 - Legacy list and count use the checked reads (`query_checked`, `pending_count_checked`) and answer
   503 on a failure or a null manager, never an empty 200 (`server/core/src/approval_routes.cpp`,
-  `write_store_read_503` at line 46, the list at line 391, the count at line 478).
+  `write_store_read_503` and the legacy list and count handlers).
 - The v1 detail uses `get_checked`; a failure is 503 and only a healthy missing id is 404
-  (`server/core/src/rest_api_v1.cpp:15703`).
+  (`server/core/src/rest_api_v1.cpp`, the v1 detail handler).
 - A permanent failure (store not open, or a permanent SQLSTATE) has `retry_after_ms: null`; a
   transient one has `5000`.
 
 ### 4.2 The tier
 
-- The pure rule is `approval_read_tier` (`server/core/src/approval_read_tier.hpp:46`): FULL when the
+- The pure rule is `approval_read_tier` (`server/core/src/approval_read_tier.hpp`): FULL when the
   credential passes `Approval:Approve`, or the viewer equals `submitted_by` and is non-empty;
   otherwise REDUCED. The tier never hides a row; it changes what a visible row discloses.
 - The `Approval:Approve` answer comes from `AuthRoutes::probe_permission_for_read_tier`
-  (`server/core/src/auth_routes.cpp:916`), wired once in `server/core/src/server.cpp` as
-  `approval_tier_fn` (line 19992) and shared by the legacy list, the v1 list and detail, MCP
-  `list_pending_approvals`, and the fragment (line 20283). It resolves once per request, not per
+  (`server/core/src/auth_routes.cpp`), wired once in `server/core/src/server.cpp` as
+  `approval_tier_fn` and shared by the legacy list, the v1 list and detail, MCP
+  `list_pending_approvals`, and the fragment. It resolves once per request, not per
   row.
 - An RBAC read that cannot be completed is `std::nullopt`, and so is an unwired probe
-  (`resolve_tier_authority`, `approval_read_tier.hpp:66`). Every surface answers 503 (the fragment
+  (`resolve_tier_authority`, `approval_read_tier.hpp`). Every surface answers 503 (the fragment
   renders its degraded note) and builds no rows. An outage is never read as "denied", so it never
   silently reduces a row.
 - The row builder is `approval_row_json(const Approval&, ApprovalReadTier)`
@@ -127,11 +127,11 @@ R10 and R11 are push-time actions, not code. R6 and R7 are stated again where th
 - A caller who is the submitter always reads their own ticket in full; the "mine" test is an exact
   match on a non-empty username.
 - The fragment's pre-existing "can decide" check is unchanged and is separate from the tier
-  (`approvals_fragment_routes.cpp:164-171`).
+  (`approvals_fragment_routes.cpp`).
 
 ### 4.3 Owner admission (the riskiest part)
 
-`admit_approval_read` (`server/core/src/approval_read_admission.hpp:86`) is the ONE decision. It is
+`admit_approval_read` (`server/core/src/approval_read_admission.hpp`) is the ONE decision. It is
 called instead of a bare `Approval:Read` gate by the legacy list and count, the v1 list, count and
 detail, and the two MCP tools (`list_pending_approvals`, `get_pending_approval_count`). Its order:
 
@@ -151,7 +151,7 @@ detail, and the two MCP tools (`list_pending_approvals`, `get_pending_approval_c
 
 In owner mode the list is filtered to the caller's own tickets in the query (`submitted_by` forced
 in SQL, so the cap and the truncation flag stay honest), the count is the caller's own pending count
-(`own_pending_count`, a checked query, `approval_read_admission.hpp:138`), and a detail read serves
+(`own_pending_count`, a checked query, `approval_read_admission.hpp`), and a detail read serves
 only a ticket the caller submitted. Anything else, including another caller's ticket id, a
 nonexistent id and a `submitted_by` filter naming someone else, answers the route's standard 403 and
 its standard `auth.permission_required` row (`refuse_owner_request`), so an owner-mode caller cannot
@@ -169,9 +169,9 @@ queue.
   `status=<s> tier=full|reduced`. Owner mode appends ` admission=owner`. Owner-mode counts write
   `surface=count count=N admission=owner`.
 - The tier check writes no `auth.permission_required` row for any credential class
-  (`withhold_all` in `AuditProbeScope`, `auth_routes.cpp:217` and `:1950`; R6). The one-shot
+  (`withhold_all` in `AuditProbeScope`, `auth_routes.cpp`; R6). The one-shot
   `role.elevation.expired` lifecycle row is written by a different function
-  (`audit_log_for_principal`, called from the cookie resolution at `auth_routes.cpp:617`), which
+  (`audit_log_for_principal`, called from the cookie resolution in `auth_routes.cpp`), which
   does not consult the probe scope, so it is deliberately not withheld; this was read in the code,
   not pinned by a test.
 - A REST approval read refused because the tier or owner admission cannot be decided (503
@@ -254,3 +254,62 @@ cases in `test_approval_routes.cpp` and `test_rest_api_events.cpp`, and the pure
 
 No case varies whether the named targets are within the reader's management groups: the tier does
 not consult device reach, so the tests vary the credential and the submitter match instead.
+
+## 7. Later rulings (2026-12-12 and 2026-12-13)
+
+These were ruled by the owner after the table in section 3 was written. Each states what the code does,
+with `file:line` at branch commit `d96388eb95` (see the note at the top about drift).
+
+- **Ordinary user API and MCP tokens keep the owner view** (owner ruling, Dave, 2026-12-12). A token
+  session reaches the probe and the owner rule like a cookie session: the only sessions that skip
+  them are one with a non-empty `token_scope_service` and an engine session
+  (`approval_read_admission.hpp:106-107`), which keep the route's own gate. The served OpenAPI and
+  MCP tool text say so (an ordinary user API or MCP token is admitted; a service-scoped or engine
+  token is refused). Pinned by the test `owner admission: an ordinary API token and an ordinary MCP
+  token whose owner lacks Approval:Read read only their owner's tickets, marked admission owner`
+  (`tests/unit/server/test_authz_topology_floor.cpp`).
+- **The owner pending count is the fleet predicate narrowed by submitter, with no row cap**
+  (confirmed 2026-12-12). The fleet count is `SELECT COUNT(*) ... WHERE status = 'pending'`
+  (`approval_manager.cpp:1099`); the owner count adds `AND submitted_by = $1`
+  (`approval_manager.cpp:1130`) and is reached through `own_pending_count`
+  (`approval_read_admission.hpp:148-154`), which refuses an empty username before the query. Both
+  are `COUNT(*)`, so an expired-but-unswept pending row is counted in both.
+- **The fragments are not owner-admitted (accepted residual).** `GET /fragments/approvals` keeps the
+  plain `Approval:Read` gate (`approvals_fragment_routes.cpp:94`), so the Approvals page and the
+  tab refuse an owner-mode caller. The navigation badge is part of the shell navigation with no permission filter
+  (`app_shell.cpp:25`, `:214`) and polls the legacy count (`app_shell.cpp:544`), which owner-admits; it stops
+  polling only on a 401 or 403 (`app_shell.cpp:546`). So a caller without `Approval:Read` who has
+  submitted tickets can see a badge with their own count that the page then refuses. This is
+  tracked as UP-3 and is not changed here.
+- **Old analytics events are stripped on read, not rewritten** (owner ruling "strip on read",
+  2026-12-13). `withhold_approval_review_fields` (`analytics_event_redaction.hpp:33`) is called from
+  the one decode seam `parse_event` (`analytics_event_store.cpp:89`), so it covers
+  `GET /api/analytics/recent` and every sink drain. Stored rows keep the text, and copies a sink
+  received before the upgrade keep it (section 4.5).
+- **Username reuse: no stable-id column.** Ownership and the submitter's full tier compare the
+  ticket's `submitted_by` with `Session::username`, which is the stable authorization principal
+  (`include/yuzu/server/auth.hpp:205-213`: the login name for local auth, `oidc:<iss>#<sub>` for an
+  OIDC session). The reasons a name is not reassigned to a different person:
+  - an OIDC session's `username` is `oidc:<iss>#<sub>` (`auth.cpp:3183`) and a SAML session's is
+    `saml:<entity_id>#<name_id>` (`auth.cpp:3286`), so an SSO caller is keyed per person and issuer, not
+    by a SCIM `userName`;
+  - a SCIM account is created with a discarded random password (`scim_routes.cpp:2598-2617`), so a
+    SCIM `userName` that is re-created cannot sign in under the bare name by password, and an SSO
+    sign-in does not use it as the session username (the previous point);
+  - removal of an account is a soft delete (`auth_db_sql_helpers.hpp:57-69`; no `DELETE FROM
+    auth.users` statement appears in `server/core/src`) and an insert under an existing name is
+    refused (`auth_db.cpp:1002-1008`), so a local name keeps referring to the one account row.
+  The decision is therefore to add no stable-id column to `approval_manager.approvals`.
+- **Three residuals, stated plainly.** A follow-up issue tracks all three (number to be filled at
+  push).
+  1. A SAML identity provider that sends a non-persistent NameID could reassign it. The session
+     principal is built from the NameID (`auth.cpp:3286`), and the verifier never rejects a login
+     on the NameID format (`saml_provider.hpp:101-112`), so a reused NameID inherits the
+     earlier holder's tickets and grants. `docs/user-manual/authentication.md` already says a reused
+     SAML NameID inherits the grant.
+  2. Deprovisioning does not invalidate approval tickets. A search of `deprovision_revoke.cpp` and
+     `scim_routes.cpp` finds no reference to the approval store, so a ticket a deprovisioned person
+     submitted stays in the queue under their principal until it expires or is decided.
+  3. Schedule-minted tickets are attributed to the schedule's creator: the schedule runner submits
+     with `s.created_by` as the submitter (`schedule_runner.cpp:485`), so the owner view and the
+     submitter's full tier follow that account, not whoever last edited the schedule.
