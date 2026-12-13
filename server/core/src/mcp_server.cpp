@@ -11806,6 +11806,59 @@ McpServer::HandlerFn McpServer::build_handler(
                             if (!continuation_param.empty())
                                 canon = yuzu::server::approval_continuation::ticket_subject(
                                     args, continuation_param);
+                            // #8891: a covered read whose stored rows are Forensics-tier is
+                            // launched only by a caller who can read them. Decided here, before
+                            // any ticket is minted, recalled or consumed, so a caller without the
+                            // grant spends no approval on a search whose results they cannot see.
+                            // Keyed on the catalogue row, never a plugin name. The resolver is the
+                            // Forensics one only (a plain permission probe floors differently).
+                            if (!continuation_param.empty() &&
+                                (forensics_plugins_ == nullptr ||
+                                 forensics_plugins_->contains(cap->plugin))) {
+                                const auto forensics =
+                                    (forensics_plugins_ != nullptr && forensics_visibility_fn_)
+                                        ? forensics_visibility_fn_(req)
+                                        : yuzu::server::ForensicsVisibility(
+                                              std::unexpected(yuzu::server::ForensicsUnknown::Unwired));
+                                if (!forensics) { // Unknown: retryable, nothing minted
+                                    const std::string cid =
+                                        yuzu::server::detail::make_correlation_id();
+                                    const bool audit_ok = mcp_audit(
+                                        "failure", "forensics tier unresolved correlation_id=" + cid);
+                                    res.set_content(
+                                        a4_error(kInternalError,
+                                                 "Authorization for this read could not be "
+                                                 "resolved; no approval ticket was created or "
+                                                 "consumed",
+                                                 "retry the request", mcp::kMcpStoreFaultRetryMs,
+                                                 cid, audit_ok, "forensics_tier_unresolved"),
+                                        "application/json");
+                                    return;
+                                }
+                                if (*forensics) { // a present set: no global Forensics:Read
+                                    const std::string cid =
+                                        yuzu::server::detail::make_correlation_id();
+                                    const bool audit_ok = mcp_audit(
+                                        "denied",
+                                        std::string("reason=forensics_read_required ") +
+                                            yuzu::server::detail::sanitize_detail_value(
+                                                param_str(args, "plugin")) +
+                                            ":" +
+                                            yuzu::server::detail::sanitize_detail_value(
+                                                param_str(args, "action")) +
+                                            " correlation_id=" + cid);
+                                    res.set_content(
+                                        a4_error(kPermissionDenied,
+                                                 "this search reads Forensics-tier results; the "
+                                                 "caller needs a global Forensics:Read to launch it",
+                                                 "grant Forensics:Read, or have a caller who holds "
+                                                 "it launch the search; no approval ticket was "
+                                                 "created or consumed",
+                                                 -1, cid, audit_ok, "forensics_read_required"),
+                                        "application/json");
+                                    return;
+                                }
+                            }
                         }
                     }
 
