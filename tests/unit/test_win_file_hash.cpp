@@ -45,6 +45,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -175,6 +176,39 @@ std::unique_ptr<HandleHashOps> stalled_ops(const std::shared_ptr<Calls>& calls, 
         return regular_file(1);
     };
     return ops;
+}
+
+/// Where and when a Sentinel was destroyed. Shared with the test, so it outlives an abandoned worker.
+struct Destroyed {
+    std::atomic<bool> done{false};
+    std::thread::id thread;
+    bool slot_held = false; ///< the slot was still held (busy or abandoned) at that moment
+};
+
+/// Stands for a handle: owned only by the ops of one call, so it is destroyed when the last of their
+/// closures is. It records the thread it was destroyed on and whether `slot` was still held.
+struct Sentinel {
+    std::shared_ptr<Destroyed> record;
+    SingleFlightSlot& slot;
+    Sentinel(std::shared_ptr<Destroyed> r, SingleFlightSlot& s) : record(std::move(r)), slot(s) {}
+    Sentinel(const Sentinel&) = delete;
+    Sentinel& operator=(const Sentinel&) = delete;
+    ~Sentinel() {
+        record->slot_held = slot.try_acquire().result != SingleFlightSlot::Acquire::acquired;
+        if (!record->slot_held)
+            slot.release(); // the probe took it: give it back
+        record->thread = std::this_thread::get_id();
+        record->done = true;
+    }
+};
+
+/// Gives `ops` a Sentinel that only their closures own, and says where it was destroyed.
+std::shared_ptr<Destroyed> own_a_sentinel(HandleHashOps& ops, SingleFlightSlot& slot) {
+    auto where = std::make_shared<Destroyed>();
+    ops.reopen = [sentinel = std::make_shared<Sentinel>(where, slot), inner = std::move(ops.reopen)] {
+        return inner();
+    };
+    return where;
 }
 } // namespace
 
@@ -393,14 +427,18 @@ TEST_CASE("a second call while one is in flight answers Busy at once and starts 
     REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
 
     auto other_calls = std::make_shared<Calls>();
+    auto other = counted_ops(other_calls, regular_file(1));
+    const auto where = own_a_sentinel(*other, slot);
     HandleHashResult second;
     yuzu::test::must_return_within(10s, "handle hash behind a healthy one", [&] {
-        second = hash_file_handle_for_test(slot, counted_ops(other_calls, regular_file(1)), 100, kNeverHit,
-                                           nullptr);
+        second = hash_file_handle_for_test(slot, std::move(other), 100, kNeverHit, nullptr);
     });
     CHECK(second.status == BoundedStatus::Busy);
     CHECK(second.hex.empty());
     CHECK(other_calls->held == 0);
+    // The call never ran, so its unused ops end on the calling thread.
+    REQUIRE(where->done.load());
+    CHECK(where->thread == std::this_thread::get_id());
 
     release();
     CHECK(first.get().status == BoundedStatus::Completed);
@@ -449,6 +487,60 @@ TEST_CASE("a call refused by the outstanding-call ceiling is Rejected, runs no o
         }
     }
     CHECK(refused);
+}
+
+TEST_CASE("the ops, and so the handles, are destroyed on the worker thread before the slot is freed",
+          "[win_file_hash][bounded_os_call][agent]") {
+    // A completed hash, and a refusal: both end on the worker, which destroys the ops before it returns.
+    for (const bool refused : {false, true}) {
+        INFO((refused ? "refused" : "hashed"));
+        auto& slot = fresh_slot();
+        auto calls = std::make_shared<Calls>();
+        auto facts = regular_file(3);
+        facts.disk_file = !refused;
+        auto ops = serving_ops(calls, std::make_shared<const std::string>("abc"), 3, nullptr);
+        ops->held_facts = [facts](std::uint32_t&) -> std::optional<HandleHashFacts> { return facts; };
+        const auto where = own_a_sentinel(*ops, slot);
+        const auto r = hash_file_handle_for_test(slot, std::move(ops), 3, kNeverHit, nullptr);
+        CHECK(r.outcome == (refused ? HandleHashOutcome::not_regular : HandleHashOutcome::ok));
+        REQUIRE(where->done.load()); // gone by the time the call returns
+        CHECK(where->thread != std::this_thread::get_id());
+        CHECK(where->slot_held);
+    }
+}
+
+TEST_CASE("an abandoned worker destroys its ops after the OS returns and before it frees the slot",
+          "[win_file_hash][bounded_os_call][agent]") {
+    auto& slot = fresh_slot();
+    std::promise<void> gate;
+    bool gate_open = false;
+    const auto release = [&] {
+        if (!gate_open) {
+            gate_open = true;
+            gate.set_value();
+        }
+    };
+    yuzu::test::ScopeExit opener{[&] {
+        release();
+        slot_recovered(slot);
+    }};
+    auto entered = std::make_shared<std::promise<void>>();
+    auto entered_f = entered->get_future();
+    auto ops = stalled_ops(std::make_shared<Calls>(), gate.get_future().share(), entered);
+    const auto where = own_a_sentinel(*ops, slot);
+    HandleHashResult r;
+    yuzu::test::must_return_within(10s, "handle hash, never returns", [&] {
+        r = hash_file_handle_for_test(slot, std::move(ops), 100, 200ms, nullptr);
+    });
+    CHECK(r.status == BoundedStatus::TimedOut);
+    REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
+    CHECK_FALSE(where->done.load()); // the worker still holds them: the caller has gone and closed nothing
+
+    release();
+    REQUIRE(slot_recovered(slot));
+    REQUIRE(where->done.load());
+    CHECK(where->thread != std::this_thread::get_id());
+    CHECK(where->slot_held); // destroyed while the worker still held the slot
 }
 
 TEST_CASE("the data-right open is made once, after the judgment, and its failure keeps its own cause",
@@ -832,6 +924,26 @@ TEST_CASE("an attribute-only handle is enough: the data right is the call's own 
     const auto r = hash_of(file.h);
     CHECK(r.outcome == HandleHashOutcome::ok);
     CHECK(r.hex == kAbcDigest);
+}
+
+TEST_CASE("when the call returns, every handle it opened is closed: a share-none open of the file succeeds",
+          "[win_file_hash][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_hash_"};
+    const auto path = make_file(dir, "abc.bin", "abc");
+    // A hashed file (the duplicate and the data handle) and an oversize one (the duplicate alone).
+    for (const std::uint64_t cap : {std::uint64_t{1024}, std::uint64_t{1}}) {
+        INFO(cap);
+        {
+            const TestHandle file{CreateFileW(path.c_str(), GENERIC_READ, kAllShares, nullptr, OPEN_EXISTING,
+                                              FILE_ATTRIBUTE_NORMAL, nullptr)};
+            REQUIRE(file.ok());
+            const auto r = hash_file_handle_bounded(file.h, cap, 30s, nullptr, HashIoMode::normal);
+            CHECK(r.outcome == (cap == 1 ? HandleHashOutcome::oversize : HandleHashOutcome::ok));
+        } // the test's own handle is closed: nothing else may still hold the file
+        const TestHandle exclusive{CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                               FILE_ATTRIBUTE_NORMAL, nullptr)};
+        CHECK(exclusive.ok());
+    }
 }
 
 TEST_CASE("a directory handle and a file with the offline attribute are refused",
