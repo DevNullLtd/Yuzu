@@ -26,6 +26,8 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 struct sqlite3;
 
@@ -76,6 +78,71 @@ struct OpenSeams {
     int busy_timeout_ms{0};
 };
 
+/// A volume's state (ADR-3019 D6). `partial` is an answer verdict and is never a volume state.
+enum class VolumeState { building, current, reconciling, capped, unsupported, detached };
+
+[[nodiscard]] constexpr const char* to_string(VolumeState s) noexcept {
+    switch (s) {
+    case VolumeState::building:
+        return "building";
+    case VolumeState::current:
+        return "current";
+    case VolumeState::reconciling:
+        return "reconciling";
+    case VolumeState::capped:
+        return "capped";
+    case VolumeState::unsupported:
+        return "unsupported";
+    case VolumeState::detached:
+        return "detached";
+    }
+    return "building";
+}
+[[nodiscard]] std::optional<VolumeState> parse_volume_state(std::string_view text) noexcept;
+
+/// A scope an answer cannot vouch for (ADR-3019 D13).
+enum class CoverageKind { excluded, evicted, unadmitted, gap, failed };
+
+[[nodiscard]] constexpr const char* to_string(CoverageKind k) noexcept {
+    switch (k) {
+    case CoverageKind::excluded:
+        return "excluded";
+    case CoverageKind::evicted:
+        return "evicted";
+    case CoverageKind::unadmitted:
+        return "unadmitted";
+    case CoverageKind::gap:
+        return "gap";
+    case CoverageKind::failed:
+        return "failed";
+    }
+    return "failed";
+}
+
+struct VolumeRecord {
+    int64_t volume_id{0};
+    std::string volume_key;
+    std::string mount_path;
+    std::string fs_type;
+    bool tag_capable{false};
+    VolumeState state{VolumeState::building};
+    /// The volume's identity was established; 0 is a valid identity value, so this flag, not the
+    /// value, says "unset".
+    bool identity_established{false};
+    bool notify_position_set{false};
+    int64_t coverage_generation{0};
+    int64_t last_reconcile_at{0};
+    int64_t state_changed_at{0};
+};
+
+struct CoverageRow {
+    std::string scope_path;
+    std::string kind;
+    std::string reason;
+    int64_t entries{0};
+    int64_t recorded_at{0};
+};
+
 struct DbCloser {
     void operator()(sqlite3* db) const;
 };
@@ -97,6 +164,21 @@ public:
     [[nodiscard]] std::expected<Settings, std::string> settings();
     /// Replaces all four settings in one transaction.
     [[nodiscard]] std::expected<void, std::string> save_settings(const Settings& s);
+
+    /// Adds a volume (state `building`) or refreshes what the operating system reports about a
+    /// known one, and answers its id. `now` is epoch seconds.
+    [[nodiscard]] std::expected<int64_t, std::string>
+    upsert_volume(std::string_view volume_key, std::string_view mount_path,
+                  std::string_view fs_type, bool tag_capable, int64_t now);
+    [[nodiscard]] std::expected<void, std::string>
+    set_volume_state(int64_t volume_id, VolumeState state, int64_t now);
+    [[nodiscard]] std::expected<VolumeRecord, std::string> volume(int64_t volume_id);
+
+    /// Records (or refreshes) one uncovered scope. One row per volume, scope and kind.
+    [[nodiscard]] std::expected<void, std::string>
+    record_coverage(int64_t volume_id, std::string_view scope_path, CoverageKind kind,
+                    std::string_view reason, int64_t entries, int64_t now);
+    [[nodiscard]] std::expected<std::vector<CoverageRow>, std::string> coverage(int64_t volume_id);
 
 private:
     ImprintDb(std::unique_ptr<sqlite3, DbCloser> db, std::filesystem::path path);

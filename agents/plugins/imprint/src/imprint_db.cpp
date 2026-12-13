@@ -64,6 +64,19 @@ std::expected<StmtPtr, std::string> prepare(sqlite3* db, const char* sql) {
     return stmt;
 }
 
+int bind_one(sqlite3_stmt* s, int i, int64_t v) { return sqlite3_bind_int64(s, i, v); }
+int bind_one(sqlite3_stmt* s, int i, std::string_view v) {
+    // A null data pointer would bind SQL NULL, which no text column here accepts.
+    return sqlite3_bind_text(s, i, v.data() ? v.data() : "", static_cast<int>(v.size()),
+                             SQLITE_TRANSIENT);
+}
+/// Binds the arguments to ?1, ?2, ... in order; false when any bind fails.
+template <class... A>
+bool bind_all(sqlite3_stmt* s, const A&... args) {
+    int i = 0;
+    return ((bind_one(s, ++i, args) == SQLITE_OK) && ...);
+}
+
 /// One write transaction. BEGIN IMMEDIATE, so a writer never fails later with SQLITE_BUSY_SNAPSHOT
 /// without the busy handler. Dropped without commit() it rolls back.
 class Txn {
@@ -160,6 +173,38 @@ constexpr const char* kCreateSchema = R"(
         key   TEXT PRIMARY KEY,
         value TEXT NOT NULL
     ) WITHOUT ROWID;
+
+    -- One row per local volume (ADR-3019 D6). `state` is the D6 list exactly: `partial` is an
+    -- answer verdict, never a volume state. Zero is a valid change-notification position, so the
+    -- *_set / identity_established flags carry "unset", never the value 0.
+    CREATE TABLE IF NOT EXISTS volumes (
+        volume_id            INTEGER PRIMARY KEY,
+        volume_key           TEXT NOT NULL UNIQUE,
+        mount_path           TEXT NOT NULL,
+        fs_type              TEXT NOT NULL,
+        tag_capable          INTEGER NOT NULL DEFAULT 0,
+        state                TEXT NOT NULL CHECK (state IN
+            ('building', 'current', 'reconciling', 'capped', 'unsupported', 'detached')),
+        identity_established INTEGER NOT NULL DEFAULT 0,
+        notify_position      BLOB,
+        notify_position_set  INTEGER NOT NULL DEFAULT 0,
+        coverage_generation  INTEGER NOT NULL DEFAULT 0,
+        last_reconcile_at    INTEGER NOT NULL DEFAULT 0,
+        state_changed_at     INTEGER NOT NULL
+    );
+
+    -- One row per scope not covered (ADR-3019 D13): the source of an answer's remainder.
+    CREATE TABLE IF NOT EXISTS coverage (
+        coverage_row INTEGER PRIMARY KEY,
+        volume_id    INTEGER NOT NULL REFERENCES volumes ON DELETE CASCADE,
+        scope_path   TEXT NOT NULL,
+        kind         TEXT NOT NULL CHECK (kind IN
+            ('excluded', 'evicted', 'unadmitted', 'gap', 'failed')),
+        reason       TEXT NOT NULL DEFAULT '',
+        entries      INTEGER NOT NULL DEFAULT 0,
+        recorded_at  INTEGER NOT NULL,
+        UNIQUE (volume_id, scope_path, kind)
+    );
 )";
 
 // The settings' stored keys and their first values. The defaults are the constants Settings uses.
@@ -338,6 +383,8 @@ ImprintDb::open(const std::filesystem::path& path, const OpenSeams& seams) {
     }
 
     sqlite3* raw_db = guard.get();
+    if (auto r = exec(raw_db, "PRAGMA foreign_keys=ON"); !r)
+        return std::unexpected(std::format("failed to enable foreign keys: {}", r.error()));
     if (auto r = exec(raw_db, "PRAGMA journal_mode=WAL"); !r)
         return std::unexpected(std::format("failed to enable WAL mode: {}", r.error()));
     sqlite3_db_config(raw_db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0, nullptr);
@@ -395,7 +442,7 @@ std::expected<std::string, std::string> read_config(sqlite3* db, const char* key
     auto stmt = prepare(db, "SELECT value FROM config WHERE key = ?1");
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
-    if (sqlite3_bind_text(stmt->get(), 1, key, -1, SQLITE_STATIC) != SQLITE_OK)
+    if (!bind_all(stmt->get(), std::string_view{key}))
         return std::unexpected(std::format("config {}: bind: {}", key, sqlite3_errmsg(db)));
     const int rc = sqlite3_step(stmt->get());
     if (rc == SQLITE_DONE)
@@ -468,13 +515,158 @@ std::expected<void, std::string> ImprintDb::save_settings(const Settings& s) {
     };
     for (const auto& [key, value] : rows) {
         sqlite3_reset(stmt->get());
-        if (sqlite3_bind_text(stmt->get(), 1, key, -1, SQLITE_STATIC) != SQLITE_OK ||
-            sqlite3_bind_text(stmt->get(), 2, value.c_str(), -1, SQLITE_TRANSIENT) != SQLITE_OK ||
+        if (!bind_all(stmt->get(), std::string_view{key}, std::string_view{value}) ||
             sqlite3_step(stmt->get()) != SQLITE_DONE) {
             return std::unexpected(std::format("config {}: {}", key, sqlite3_errmsg(db_.get())));
         }
     }
     return txn->commit();
+}
+
+namespace {
+
+std::optional<std::string> column_text(sqlite3_stmt* stmt, int col) {
+    const auto* t = sqlite3_column_text(stmt, col);
+    if (!t)
+        return std::nullopt;
+    return std::string{reinterpret_cast<const char*>(t), static_cast<std::size_t>(sqlite3_column_bytes(stmt, col))};
+}
+
+std::expected<VolumeRecord, std::string> volume_from_row(sqlite3_stmt* stmt) {
+    VolumeRecord v;
+    v.volume_id = sqlite3_column_int64(stmt, 0);
+    v.volume_key = column_text(stmt, 1).value_or("");
+    v.mount_path = column_text(stmt, 2).value_or("");
+    v.fs_type = column_text(stmt, 3).value_or("");
+    v.tag_capable = sqlite3_column_int64(stmt, 4) != 0;
+    const auto state = parse_volume_state(column_text(stmt, 5).value_or(""));
+    if (!state)
+        return std::unexpected(std::format("volume {} holds an unknown state", v.volume_id));
+    v.state = *state;
+    v.identity_established = sqlite3_column_int64(stmt, 6) != 0;
+    v.notify_position_set = sqlite3_column_int64(stmt, 7) != 0;
+    v.coverage_generation = sqlite3_column_int64(stmt, 8);
+    v.last_reconcile_at = sqlite3_column_int64(stmt, 9);
+    v.state_changed_at = sqlite3_column_int64(stmt, 10);
+    return v;
+}
+
+} // namespace
+
+std::optional<VolumeState> parse_volume_state(std::string_view text) noexcept {
+    for (const auto state : {VolumeState::building, VolumeState::current, VolumeState::reconciling,
+                             VolumeState::capped, VolumeState::unsupported, VolumeState::detached}) {
+        if (text == to_string(state))
+            return state;
+    }
+    return std::nullopt;
+}
+
+std::expected<int64_t, std::string> ImprintDb::upsert_volume(std::string_view volume_key,
+                                                             std::string_view mount_path,
+                                                             std::string_view fs_type,
+                                                             bool tag_capable, int64_t now) {
+    std::lock_guard lock(mu_);
+    // A new volume starts `building`; a known one keeps its state and only refreshes what the
+    // operating system reports about it. RETURNING answers the row id of either case.
+    auto stmt = prepare(
+        db_.get(),
+        "INSERT INTO volumes(volume_key, mount_path, fs_type, tag_capable, state, state_changed_at) "
+        "VALUES (?1, ?2, ?3, ?4, 'building', ?5) "
+        "ON CONFLICT(volume_key) DO UPDATE SET mount_path = excluded.mount_path, "
+        "fs_type = excluded.fs_type, tag_capable = excluded.tag_capable "
+        "RETURNING volume_id");
+    if (!stmt)
+        return std::unexpected(std::move(stmt.error()));
+    if (!bind_all(stmt->get(), volume_key, mount_path, fs_type, int64_t{tag_capable ? 1 : 0}, now))
+        return std::unexpected(std::format("upsert volume: bind: {}", sqlite3_errmsg(db_.get())));
+    if (sqlite3_step(stmt->get()) != SQLITE_ROW)
+        return std::unexpected(std::format("upsert volume: {}", sqlite3_errmsg(db_.get())));
+    const int64_t id = sqlite3_column_int64(stmt->get(), 0);
+    if (sqlite3_step(stmt->get()) != SQLITE_DONE) // RETURNING completes on the last step
+        return std::unexpected(std::format("upsert volume: {}", sqlite3_errmsg(db_.get())));
+    return id;
+}
+
+std::expected<void, std::string> ImprintDb::set_volume_state(int64_t volume_id, VolumeState state,
+                                                             int64_t now) {
+    std::lock_guard lock(mu_);
+    auto stmt = prepare(db_.get(), "UPDATE volumes SET state = ?2, state_changed_at = ?3 "
+                                   "WHERE volume_id = ?1 RETURNING volume_id");
+    if (!stmt)
+        return std::unexpected(std::move(stmt.error()));
+    if (!bind_all(stmt->get(), volume_id, std::string_view{to_string(state)}, now))
+        return std::unexpected(std::format("set volume state: bind: {}", sqlite3_errmsg(db_.get())));
+    const int rc = sqlite3_step(stmt->get());
+    if (rc == SQLITE_DONE)
+        return std::unexpected(std::format("volume {} does not exist", volume_id));
+    if (rc != SQLITE_ROW || sqlite3_step(stmt->get()) != SQLITE_DONE)
+        return std::unexpected(std::format("set volume state: {}", sqlite3_errmsg(db_.get())));
+    return {};
+}
+
+std::expected<VolumeRecord, std::string> ImprintDb::volume(int64_t volume_id) {
+    std::lock_guard lock(mu_);
+    auto stmt = prepare(db_.get(),
+                        "SELECT volume_id, volume_key, mount_path, fs_type, tag_capable, state, "
+                        "identity_established, notify_position_set, coverage_generation, "
+                        "last_reconcile_at, state_changed_at FROM volumes WHERE volume_id = ?1");
+    if (!stmt)
+        return std::unexpected(std::move(stmt.error()));
+    if (!bind_all(stmt->get(), volume_id))
+        return std::unexpected(std::format("volume: bind: {}", sqlite3_errmsg(db_.get())));
+    const int rc = sqlite3_step(stmt->get());
+    if (rc == SQLITE_DONE)
+        return std::unexpected(std::format("volume {} does not exist", volume_id));
+    if (rc != SQLITE_ROW)
+        return std::unexpected(std::format("volume: {}", sqlite3_errmsg(db_.get())));
+    return volume_from_row(stmt->get());
+}
+
+std::expected<void, std::string> ImprintDb::record_coverage(int64_t volume_id,
+                                                            std::string_view scope_path,
+                                                            CoverageKind kind,
+                                                            std::string_view reason,
+                                                            int64_t entries, int64_t now) {
+    std::lock_guard lock(mu_);
+    auto stmt = prepare(
+        db_.get(),
+        "INSERT INTO coverage(volume_id, scope_path, kind, reason, entries, recorded_at) "
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6) "
+        "ON CONFLICT(volume_id, scope_path, kind) DO UPDATE SET reason = excluded.reason, "
+        "entries = excluded.entries, recorded_at = excluded.recorded_at");
+    if (!stmt)
+        return std::unexpected(std::move(stmt.error()));
+    if (!bind_all(stmt->get(), volume_id, scope_path, std::string_view{to_string(kind)}, reason,
+                  entries, now))
+        return std::unexpected(std::format("record coverage: bind: {}", sqlite3_errmsg(db_.get())));
+    if (sqlite3_step(stmt->get()) != SQLITE_DONE)
+        return std::unexpected(std::format("record coverage: {}", sqlite3_errmsg(db_.get())));
+    return {};
+}
+
+std::expected<std::vector<CoverageRow>, std::string> ImprintDb::coverage(int64_t volume_id) {
+    std::lock_guard lock(mu_);
+    auto stmt = prepare(db_.get(), "SELECT scope_path, kind, reason, entries, recorded_at FROM "
+                                   "coverage WHERE volume_id = ?1 ORDER BY scope_path, kind");
+    if (!stmt)
+        return std::unexpected(std::move(stmt.error()));
+    if (!bind_all(stmt->get(), volume_id))
+        return std::unexpected(std::format("coverage: bind: {}", sqlite3_errmsg(db_.get())));
+    std::vector<CoverageRow> rows;
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(stmt->get())) == SQLITE_ROW) {
+        CoverageRow r;
+        r.scope_path = column_text(stmt->get(), 0).value_or("");
+        r.kind = column_text(stmt->get(), 1).value_or("");
+        r.reason = column_text(stmt->get(), 2).value_or("");
+        r.entries = sqlite3_column_int64(stmt->get(), 3);
+        r.recorded_at = sqlite3_column_int64(stmt->get(), 4);
+        rows.push_back(std::move(r));
+    }
+    if (rc != SQLITE_DONE)
+        return std::unexpected(std::format("coverage: {}", sqlite3_errmsg(db_.get())));
+    return rows;
 }
 
 } // namespace yuzu::imprint

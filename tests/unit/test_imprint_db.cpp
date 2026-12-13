@@ -269,3 +269,81 @@ TEST_CASE("imprint db (Windows): a hard-linked store refuses the open",
     CHECK(ImprintDb::open(path).has_value());
 }
 #endif
+
+TEST_CASE("imprint db: a volume takes exactly the six D6 states and `partial` is not one",
+          "[imprint][db][schema]") {
+    ScratchDir dir{"yuzu_test_imprint_volumes_"};
+    const auto path = dir.path / "imprint.db";
+    auto db = ImprintDb::open(path);
+    REQUIRE(db.has_value());
+    const auto id = (*db)->upsert_volume("vol-a", "/vol/a", "apfs", true, 100);
+    REQUIRE(id.has_value());
+
+    for (const auto state : {VolumeState::building, VolumeState::current, VolumeState::reconciling,
+                             VolumeState::capped, VolumeState::unsupported, VolumeState::detached}) {
+        INFO(to_string(state));
+        REQUIRE((*db)->set_volume_state(*id, state, 200).has_value());
+        CHECK((*db)->volume(*id)->state == state);
+        CHECK(parse_volume_state(to_string(state)) == state);
+    }
+    CHECK_FALSE(parse_volume_state("partial").has_value());
+
+    // The table itself refuses it too, whoever writes: the CHECK is the guard line.
+    auto raw = raw_open(path);
+    char* err = nullptr;
+    const int rc = sqlite3_exec(
+        raw.get(), "UPDATE volumes SET state = 'partial' WHERE volume_key = 'vol-a'", nullptr,
+        nullptr, &err);
+    sqlite3_free(err);
+    CHECK(rc == SQLITE_CONSTRAINT);
+    CHECK(raw_text(raw.get(), "SELECT state FROM volumes") == "detached");
+}
+
+TEST_CASE("imprint db: a new volume reads unset until the plugin sets a flag", "[imprint][db][schema]") {
+    // Class 8: zero is a valid position and identity, so "unset" is its own flag, never 0.
+    ScratchDir dir{"yuzu_test_imprint_unset_"};
+    auto db = ImprintDb::open(dir.path / "imprint.db");
+    REQUIRE(db.has_value());
+    const auto id = (*db)->upsert_volume("vol-a", "/vol/a", "ext4", false, 100);
+    REQUIRE(id.has_value());
+    const auto v = (*db)->volume(*id);
+    REQUIRE(v.has_value());
+    CHECK(v->state == VolumeState::building);
+    CHECK_FALSE(v->identity_established);
+    CHECK_FALSE(v->notify_position_set);
+    CHECK_FALSE(v->tag_capable);
+    CHECK(v->state_changed_at == 100);
+
+    // A second report of the same volume refreshes the facts and keeps the state and the id.
+    REQUIRE((*db)->set_volume_state(*id, VolumeState::current, 150).has_value());
+    const auto again = (*db)->upsert_volume("vol-a", "/mnt/a", "ext4", true, 300);
+    REQUIRE(again.has_value());
+    CHECK(*again == *id);
+    const auto refreshed = (*db)->volume(*id);
+    CHECK(refreshed->mount_path == "/mnt/a");
+    CHECK(refreshed->tag_capable);
+    CHECK(refreshed->state == VolumeState::current);
+    CHECK(refreshed->state_changed_at == 150);
+    CHECK_FALSE((*db)->volume(999).has_value());
+    CHECK_FALSE((*db)->set_volume_state(999, VolumeState::current, 1).has_value());
+}
+
+TEST_CASE("imprint db: coverage rows are one per volume, scope and kind", "[imprint][db][schema]") {
+    ScratchDir dir{"yuzu_test_imprint_coverage_"};
+    auto db = ImprintDb::open(dir.path / "imprint.db");
+    REQUIRE(db.has_value());
+    const auto id = (*db)->upsert_volume("vol-a", "/vol/a", "ext4", false, 1);
+    REQUIRE(id.has_value());
+    REQUIRE((*db)->record_coverage(*id, "/vol/a/x", CoverageKind::excluded, "operator", 0, 10).has_value());
+    REQUIRE((*db)->record_coverage(*id, "/vol/a/x", CoverageKind::evicted, "", 5, 11).has_value());
+    REQUIRE((*db)->record_coverage(*id, "/vol/a/x", CoverageKind::evicted, "", 9, 12).has_value());
+    const auto rows = (*db)->coverage(*id);
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 2);
+    CHECK((*rows)[0].kind == "evicted");
+    CHECK((*rows)[0].entries == 9); // the same scope and kind is refreshed, not duplicated
+    CHECK((*rows)[0].recorded_at == 12);
+    CHECK((*rows)[1].kind == "excluded");
+    CHECK((*rows)[1].reason == "operator");
+    CHECK((*db)->coverage(777)->empty());
+}
