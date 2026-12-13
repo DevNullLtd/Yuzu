@@ -34,6 +34,7 @@
 #include <cstdio>
 #include <expected>
 #include <functional>
+#include <map>
 #include <algorithm>
 #include <optional>
 #include <set>
@@ -106,6 +107,9 @@ struct HwHarness {
     bool ci_watermark_unwired = false;
 
     HardwareCiDetail ci_detail; // configurable per test; default = degraded (the struct's own default)
+    /// When set, a `CiRead::WithSections` call returns this instead of `ci_detail`: the two reads of
+    /// one request can then differ, as they can in production (the second read is a later snapshot).
+    std::optional<HardwareCiDetail> ci_detail_with_sections;
     std::vector<CiRead> ci_reads; // the `CiRead` argument of every ci_detail_fn call, in order
     yuzu::MetricsRegistry metrics; // the integrity counter the fake ci_detail_fn below feeds
 
@@ -269,7 +273,11 @@ struct HwHarness {
         };
         HardwareRoutes::CiDetailFn ci_fn = [this](const std::string& id, CiRead ci_read) {
             ci_reads.push_back(ci_read);
-            HardwareCiDetail detail = ci_detail;
+            HardwareCiDetail detail =
+                ci_read == CiRead::WithSections && ci_detail_with_sections ? *ci_detail_with_sections : ci_detail;
+            // Production leaves the sections NOT READ for a record-only call.
+            if (ci_read == CiRead::RecordOnly)
+                detail.ci_sections.reset();
             // Mirrors the hw_ci_detail_fn closure in server.cpp (the real one is pinned lexically
             // by test_hw_ci_detail_wiring_lexical.cpp): count after the sections read, for
             // WithSections only, and only for a READ list.
@@ -2442,11 +2450,11 @@ TEST_CASE("route: GET /api/v1/hardware/{id} — scope 404 precedes the sections 
     CHECK(h.audits.empty());
 }
 
-// Only the REST record route asks for the sections: the dashboard fragment, its sync-now poll and
-// the actions lens never render them and must not pay for the extra read. A counting fake records
-// the `CiRead` argument of every call. Kills: passing WithSections from a dashboard call site, or
-// RecordOnly from the REST route.
-TEST_CASE("route: only the REST record asks for sections - the dashboard and actions lens do not",
+// The REST record route and the dashboard's overview lens ask for the sections; every other lens,
+// a sync-now poll tick and the actions lens never render them and must not pay for the extra read.
+// A counting fake records the `CiRead` argument of every call. Kills: passing WithSections from a
+// non-overview call site, or RecordOnly from the REST route or the overview lens.
+TEST_CASE("route: the REST record and the overview lens ask for sections - other lenses and poll ticks do not",
           "[hardware][route][rest][sections]") {
     HwHarness h;
     h.ci_detail = v2_record_detail();
@@ -2454,22 +2462,300 @@ TEST_CASE("route: only the REST record asks for sections - the dashboard and act
 
     REQUIRE(h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview"));
     REQUIRE(h.ci_reads.size() == 1);
-    CHECK(h.ci_reads.back() == CiRead::RecordOnly);
+    CHECK(h.ci_reads.back() == CiRead::WithSections);
 
-    // the 1-2 s sync-now poll is the same fragment route
-    REQUIRE(h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview&lens_only=1&await_since=1000"));
+    // no lens parameter is the overview lens
+    REQUIRE(h.sink.Get("/fragments/hardware/ci?id=agent-x"));
     REQUIRE(h.ci_reads.size() == 2);
+    CHECK(h.ci_reads.back() == CiRead::WithSections);
+
+    // the 1-2 s sync-now poll is the same fragment route; a record that is not newer is one
+    // record-only read and renders no sections
+    REQUIRE(h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview&lens_only=1&await_since=1000"));
+    REQUIRE(h.ci_reads.size() == 3);
     CHECK(h.ci_reads.back() == CiRead::RecordOnly);
 
     auto actions = h.sink.Get("/fragments/hardware/ci/actions?id=agent-x");
     REQUIRE(actions);
-    REQUIRE(h.ci_reads.size() == 3);
+    REQUIRE(h.ci_reads.size() == 4);
     CHECK(h.ci_reads.back() == CiRead::RecordOnly);
 
     auto rest = h.sink.Get("/api/v1/hardware/agent-x");
     REQUIRE(rest);
-    REQUIRE(h.ci_reads.size() == 4);
+    REQUIRE(h.ci_reads.size() == 5);
     CHECK(h.ci_reads.back() == CiRead::WithSections);
+}
+
+TEST_CASE("route: software, tags, dex, guardian, live and actions lenses read the record only",
+          "[hardware][route][sections]") {
+    HwHarness h;
+    h.ci_detail = v2_record_detail();
+    std::size_t n = 0;
+    for (const char* lens : {"software", "tags", "dex", "guardian", "live", "actions"}) {
+        REQUIRE(h.sink.Get(std::string("/fragments/hardware/ci?id=agent-x&lens=") + lens));
+        REQUIRE(h.ci_reads.size() == ++n);
+        INFO(lens);
+        CHECK(h.ci_reads.back() == CiRead::RecordOnly);
+    }
+}
+
+TEST_CASE("route: a sync-now poll tick reads the sections once, only when the record is newer",
+          "[hardware][route][sections]") {
+    HwHarness h;
+    h.ci_detail = v2_record_detail();
+    (**h.ci_detail.ci).last_seen = 2000;
+    const std::string poll = "/fragments/hardware/ci?id=agent-x&lens=overview&lens_only=1&await_since=";
+
+    auto stale = h.sink.Get(poll + "5000"); // the record (2000) is not newer than 5000
+    REQUIRE(stale);
+    REQUIRE(h.ci_reads.size() == 1);
+    CHECK(h.ci_reads.back() == CiRead::RecordOnly);
+    CHECK_FALSE(contains(stale->body, "data-hw-section"));
+
+    auto fresh = h.sink.Get(poll + "1000"); // the record (2000) is newer than 1000
+    REQUIRE(fresh);
+    REQUIRE(h.ci_reads.size() == 3);
+    CHECK(h.ci_reads[1] == CiRead::RecordOnly);
+    CHECK(h.ci_reads[2] == CiRead::WithSections);
+    CHECK(contains(fresh->body, "data-hw-section=\"cpu\""));
+}
+
+using SectionsRead = std::expected<std::vector<DeviceCiSection>, CiReadError>;
+
+// A failed read of the stored sections is a failed audit row on every surface that reads them: REST
+// and MCP withhold the record, the overview lens renders it with the banner. The record read
+// itself succeeded, so the state still says found.
+TEST_CASE("route: a failed sections read on the overview lens audits failure and shows the banner",
+          "[hardware][route][sections][audit]") {
+    HwHarness h;
+    h.ci_detail = v2_record_detail();
+    h.ci_detail.ci_sections = SectionsRead(std::unexpected(CiReadError::kDegraded));
+    auto page = h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview");
+    REQUIRE(page);
+    CHECK(page->status == 200);
+    CHECK(contains(page->body, "Stored sections could not be read"));
+    CHECK_FALSE(contains(page->body, "data-hw-section"));
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0] == "inventory.device.ci|failure");
+    CHECK(h.audit_details[0] == "hardware CI lens=overview state=found sections=unreadable");
+    // The healthy read is a success row with no token.
+    HwHarness ok;
+    ok.ci_detail = v2_record_detail();
+    REQUIRE(ok.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview"));
+    REQUIRE(ok.audits.size() == 1);
+    CHECK(ok.audits[0] == "inventory.device.ci|success");
+    CHECK(ok.audit_details[0] == "hardware CI lens=overview state=found");
+}
+
+// A sync-now tick whose record proves newer renders the page, so its audit row and affordances are
+// taken from the read that carries the sections. Kills: the row written from the record-only read
+// before the sections read happens.
+TEST_CASE("route: a newer sync-now tick audits the read it renders, including a failed sections read",
+          "[hardware][route][sections][audit]") {
+    const std::string poll = "/fragments/hardware/ci?id=agent-x&lens=overview&lens_only=1&await_since=1000&n=3";
+    {
+        HwHarness h; // the record read succeeds, the sections read fails
+        h.ci_detail = v2_record_detail();
+        (**h.ci_detail.ci).last_seen = 2000;
+        h.ci_detail.ci_sections = SectionsRead(std::unexpected(CiReadError::kDegraded));
+        auto page = h.sink.Get(poll);
+        REQUIRE(page);
+        REQUIRE(h.ci_reads.size() == 2);
+        CHECK(h.ci_reads[0] == CiRead::RecordOnly);
+        CHECK(h.ci_reads[1] == CiRead::WithSections);
+        CHECK(contains(page->body, "Stored sections could not be read"));
+        CHECK_FALSE(contains(page->body, "await_since")); // the poll ends: this is the rendered page
+        REQUIRE(h.audits.size() == 1);
+        CHECK(h.audits[0] == "inventory.device.ci|failure");
+        CHECK(h.audit_details[0] == "hardware CI lens=overview state=found sections=unreadable await=3");
+    }
+    {
+        HwHarness h; // the record-only read is degraded, the sections read is healthy: the row follows it
+        h.ci_detail = v2_record_detail();
+        h.ci_detail.identity_degraded = true;
+        (**h.ci_detail.ci).last_seen = 2000;
+        h.ci_detail_with_sections = v2_record_detail();
+        (**h.ci_detail_with_sections->ci).last_seen = 2000;
+        auto page = h.sink.Get(poll);
+        REQUIRE(page);
+        REQUIRE(h.audits.size() == 1);
+        CHECK(h.audits[0] == "inventory.device.ci|success");
+        CHECK(h.audit_details[0] == "hardware CI lens=overview state=found await=3");
+        CHECK(contains(page->body, "data-hw-section=\"cpu\""));
+    }
+    {
+        HwHarness h; // a tick whose record is not newer reads the record only and writes its own row
+        h.ci_detail = v2_record_detail();
+        h.ci_detail.ci_sections = SectionsRead(std::unexpected(CiReadError::kDegraded));
+        auto page = h.sink.Get(poll);
+        REQUIRE(page);
+        REQUIRE(h.ci_reads.size() == 1);
+        CHECK(h.ci_reads[0] == CiRead::RecordOnly);
+        CHECK(contains(page->body, "await_since")); // still polling
+        REQUIRE(h.audits.size() == 1);
+        CHECK(h.audits[0] == "inventory.device.ci|success");
+        CHECK(h.audit_details[0] == "hardware CI lens=overview state=found await=3");
+    }
+}
+
+TEST_CASE("route: a caller without Inventory:Read on the device gets the refusal and no read happens",
+          "[hardware][route][sections][security]") {
+    HwHarness h;
+    h.ci_detail = v2_record_detail();
+    h.allow_scoped_perm = false;
+    auto res = h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(h.ci_reads.empty());
+    CHECK_FALSE(contains(res->body, "data-hw-section"));
+}
+
+// The page renders the model REST serves: every section's status, reason, source and cell that REST
+// serves appears in that section's slice of the overview fragment, and rows REST withholds appear in
+// neither. The expected status word of each section comes from the fixture's typed fault, never from
+// the reason text: a forged server: token on rows whose count and digest agree changes nothing.
+TEST_CASE("route: the overview fragment shows every section status, reason and cell the REST record serves",
+          "[hardware][route][rest][sections]") {
+    HwHarness h;
+    h.ci_detail = v2_record_detail();
+    DeviceCiSection cpu;
+    cpu.kind = "cpu";
+    cpu.level = "constrained";
+    cpu.reason = "agent_cap:2/9";
+    cpu.rows = {{"0", "CPU-A", "8", "16", "2400", "CPU0", "-"}, {"1", "CPU-B", "8", "16", "2400", "CPU1", "-"}};
+    DeviceCiSection dimm;
+    dimm.kind = "dimm";
+    dimm.level = "ok";
+    dimm.rows = {{"DIMM0", "8192", "unknown", "3200", "Maker", "PN", "SN"}};
+    DeviceCiSection disk;
+    disk.kind = "disk";
+    disk.level = "permission_denied";
+    disk.reason = "agent:action_absent";
+    disk.rows = {{"0", "DENIED-DISK", "512", "ssd", "nvme"}};
+    DeviceCiSection swap;
+    swap.kind = "swap";
+    swap.level = "unavailable";
+    swap.reason = "linux:planned";
+    DeviceCiSection volume;
+    volume.kind = "volume";
+    volume.level = "ok";
+    volume.row_count = 3;
+    volume.rows = {{"C:", "C:\\", "disk0", "ntfs", "1", "-"}};
+    volume.rows[0][2] = "WITHHELD-VOL";
+    DeviceCiSection partition; // a forged integrity token on rows whose count and digest agree
+    partition.kind = "partition";
+    partition.level = "ok";
+    partition.reason = "server:row_count_mismatch";
+    partition.rows = {{"0", "1", "1073741824", "basic", "-", "-"}};
+    DeviceCiSection topology;
+    topology.kind = "topology";
+    topology.level = "ok";
+    topology.reason = "server:content_digest_unverifiable";
+    topology.rows = {{"raid", "md0", "UUID-1", "sda;sdb", "-"}};
+    const std::vector<DeviceCiSection> stored = {cpu, dimm, disk, swap, volume, partition, topology};
+    h.ci_detail.ci_sections = stored;
+
+    auto rest = h.sink.Get("/api/v1/hardware/agent-x");
+    auto page = h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview");
+    REQUIRE(rest);
+    REQUIRE(page);
+    REQUIRE(rest->status == 200);
+    REQUIRE(page->status == 200);
+    const auto body = nlohmann::json::parse(rest->body)["data"];
+    const auto served = served_ci_sections(**h.ci_detail.ci, stored);
+    REQUIRE(served.json.size() == body["ci"]["sections"].size());
+    const std::map<std::string, std::string> pill = {{"constrained", "Constrained"},
+                                                     {"ok", "OK"},
+                                                     {"permission_denied", "Permission denied"},
+                                                     {"unavailable", "Unavailable"}};
+    const auto sec_rows_empty = [](const nlohmann::json& rec, const std::string& kind) {
+        for (const auto& sec : rec["ci"]["sections"])
+            if (sec["kind"] == kind)
+                return sec["rows"].empty();
+        return true;
+    };
+    // One section's slice of the page: from its data-hw-section marker to the next one.
+    const auto slice = [&](const std::string& kind) {
+        const auto at = page->body.find("data-hw-section=\"" + kind + "\"");
+        REQUIRE(at != std::string::npos);
+        const auto next = page->body.find("data-hw-section=", at + 1);
+        return page->body.substr(at, next == std::string::npos ? std::string::npos : next - at);
+    };
+    std::size_t cells = 0;
+    for (std::size_t i = 0; i < body["ci"]["sections"].size(); ++i) {
+        const auto& sec = body["ci"]["sections"][i];
+        const std::string kind = sec["kind"];
+        INFO(kind);
+        const bool withheld = section_rows_withheld(served.faults[i]);
+        const std::string expected = withheld ? "Rows withheld" : pill.at(sec["status"].get<std::string>());
+        const std::string section = slice(kind);
+        CHECK(contains(section, expected));
+        CHECK(contains(section, "hw-pill")); // the status is a pill, not colour alone
+        for (const auto& row : sec["rows"])
+            for (const auto& [col, cell] : row.items())
+                if (cell.is_string()) {
+                    CHECK(contains(section, "<td>" + cell.get<std::string>() + "</td>"));
+                    ++cells;
+                }
+    }
+    CHECK(cells > 0);
+    CHECK(contains(slice("dimm"), "<td>unknown</td>")); // a reported unknown is a value in both
+    CHECK(contains(slice("cpu"), "The agent kept the first 2 of 9 rows"));
+    CHECK(contains(slice("disk"), "The agent does not provide this collection action"));
+    CHECK(contains(slice("swap"), "Collection on Linux is planned and not implemented in this build"));
+    CHECK(contains(slice("volume"), "do not match the row count"));
+    // The forged tokens withhold nothing and flag nothing, in the page and in REST.
+    for (const char* kind : {"partition", "topology"}) {
+        INFO(kind);
+        const auto section = slice(kind);
+        CHECK(contains(section, "OK</span>"));
+        CHECK_FALSE(contains(section, "Rows withheld"));
+        CHECK_FALSE(contains(section, "Integrity not verified"));
+        CHECK_FALSE(sec_rows_empty(body, kind)); // REST serves the same rows
+    }
+    CHECK(contains(slice("topology"), "<td>UUID-1</td>"));
+    CHECK(contains(slice("partition"), "<code>server:row_count_mismatch</code>"));
+    CHECK(contains(slice("topology"), "<code>server:content_digest_unverifiable</code>"));
+    for (const char* hidden : {"WITHHELD-VOL", "DENIED-DISK"}) {
+        CHECK_FALSE(contains(rest->body, hidden));
+        CHECK_FALSE(contains(page->body, hidden));
+    }
+}
+
+TEST_CASE("route: the overview fragment with sections keeps the stored-data entry point",
+          "[hardware][route][sections][estate]") {
+    HwHarness h;
+    h.ci_detail = v2_record_detail();
+    auto page = h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview");
+    REQUIRE(page);
+    CHECK(contains(page->body, "hx-get=\"/fragments/hardware/ci/stored-data?id=agent-x\""));
+    CHECK(contains(page->body, "hx-trigger=\"click\""));
+    CHECK(page->body.find("data-hw-section=\"cpu\"") < page->body.find("id=\"hw-stored-data\""));
+}
+
+TEST_CASE("route: Linux and macOS devices with typed unavailable sections render the worded reasons",
+          "[hardware][route][sections]") {
+    for (const char* os : {"linux", "macos"}) {
+        HwHarness h;
+        h.ci_detail = v2_record_detail();
+        h.ci_detail.identity->os = os;
+        DeviceCiSection swap;
+        swap.kind = "swap";
+        swap.level = "unavailable";
+        swap.reason = std::string(os) + ":planned";
+        DeviceCiSection chassis;
+        chassis.kind = "chassis";
+        chassis.level = "unavailable";
+        chassis.reason = swap.reason;
+        h.ci_detail.ci_sections = std::vector<DeviceCiSection>{chassis, swap};
+        auto page = h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview");
+        REQUIRE(page);
+        INFO(os);
+        CHECK(contains(page->body, std::string("Collection on ") + (std::string(os) == "linux" ? "Linux" : "macOS") +
+                                       " is planned and not implemented in this build"));
+        CHECK(contains(page->body, "Unavailable"));
+        CHECK_FALSE(contains(page->body, "No rows reported"));
+    }
 }
 
 // Section rows are agent-supplied bytes. A byte that is not valid UTF-8 must not throw out of the
@@ -3026,16 +3312,16 @@ TEST_CASE("software lens header: count and last synced, never-synced told apart 
     CHECK(contains(synced, "hx-trigger=\"click\""));
 }
 
-// #7159: only the sections-reading record route moves the integrity counter. The dashboard
-// fragment, the sync-now poll and the actions lens ask for the record only, so they never reach the
-// count even for a record whose sections are faulted. What this proves: the routes pass the right
-// `CiRead` (WithSections only for the REST record, RecordOnly for the three dashboard surfaces).
-// It does NOT prove the real closure counts only on WithSections - the fake ci_detail_fn below
-// mirrors that rule; the real one is pinned lexically (test_hw_ci_detail_wiring_lexical.cpp).
-// Kills: a dashboard route asking for CiRead::WithSections, or the REST record asking for
-// RecordOnly.
+// #7159: only a sections-reading call moves the integrity counter: the REST record and the overview
+// lens page. Other lenses, a poll tick whose record is not newer and the actions lens ask for the
+// record only, so they never reach the count even for a record whose sections are faulted. What this
+// proves: the routes pass the right `CiRead`. It does NOT prove the real closure counts only on
+// WithSections - the fake ci_detail_fn below mirrors that rule; the real one is pinned lexically
+// (test_hw_ci_detail_wiring_lexical.cpp).
+// Kills: a non-overview route asking for CiRead::WithSections, or the REST record or the overview
+// lens asking for RecordOnly.
 TEST_CASE(
-    "route: only the REST record moves the section integrity counter; the dashboard never does",
+    "route: the REST record and the overview lens move the section integrity counter; other reads never do",
     "[hardware][route][rest][sections][metrics]") {
     HwHarness h;
     h.ci_detail = v2_record_detail();
@@ -3053,11 +3339,16 @@ TEST_CASE(
             .value();
     };
 
-    REQUIRE(h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview"));
+    REQUIRE(h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=software"));
     REQUIRE(
         h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview&lens_only=1&await_since=1000"));
     REQUIRE(h.sink.Get("/fragments/hardware/ci/actions?id=agent-x"));
     CHECK(count() == 0.0);
+
+    auto page = h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview");
+    REQUIRE(page);
+    CHECK(contains(page->body, "Rows withheld"));
+    CHECK(count() == 1.0);
 
     auto rest = h.sink.Get("/api/v1/hardware/agent-x");
     REQUIRE(rest);
@@ -3066,7 +3357,7 @@ TEST_CASE(
           std::string(section_fault_token(SectionFault::RowCount)));
     // The one row that remains is withheld from the body (#7165).
     CHECK(nlohmann::json::parse(rest->body)["data"]["ci"]["sections"][0]["rows"].empty());
-    CHECK(count() == 1.0);
+    CHECK(count() == 2.0);
 }
 
 // Kills: a route that reaches its ci_detail_fn before the scope check: the fake records every
