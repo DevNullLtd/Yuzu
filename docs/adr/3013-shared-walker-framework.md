@@ -254,12 +254,13 @@ The framework is layered, so that most of it can be tested without a disk.
   only how a reparse point is treated (refused outright, or a populated cloud folder listed) and never
   carries a listing of its own. On an NTFS volume a faster source of file names can stand behind the same
   answer.
-- **There is one reader of the mount table.** `read_mount_table` (`agents/shared/mount_table_read.hpp`) is the
-  one bounded read of the host's table per OS, and the one path matcher of `network_fstype.hpp` is the one
-  test of a path against it. The file search, the component inventory and the certificates walk read their
-  volumes through the reader; the path guard reads its strict form (a table it cannot take in full or a row it
-  cannot parse is a refusal, never "no network mounts"); a plugin that only judges a path against the table
-  uses the same matcher and carries no copy of either.
+- **The mount table is read through one bounded reader by the consumers named here.** `read_mount_table`
+  (`agents/shared/mount_table_read.hpp`) is the bounded read of the host's table per OS for the file search, the
+  component inventory, the certificates walk (its volumes) and the runtimes and middleware inventories (their
+  network mounts, through `read_network_mounts`). The path guard reads its strict form (a table it cannot take in
+  full or a row it cannot parse is a refusal, never "no network mounts"). The runtimes, middleware, filesystem,
+  remote_access_audit, pkg_inventory and privacy_permissions plugins judge a path against the table with the
+  matcher of `network_fstype.hpp` (`under_network_mount`, `touches_network_mount`) and keep none of their own.
 - **A walk is planned before it starts.** The plan fixes the volumes and the order; the position names its
   place in that plan, which is how a continuation is refused if the question changed.
 - **A plugin is a thin consumer.** Its code is a matcher, an optional reader and the shape of its rows.
