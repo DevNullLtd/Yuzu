@@ -69,12 +69,18 @@
 /// A ready guard whose `adopt` fails (the dup onto the reservation) fails closed and `adopt`
 /// returns false: the library's socket is replaced by a `dup3` of the refusal socket, so its
 /// connect fails (the spike's M4 refusal). That needs no new descriptor, so exhaustion cannot make
-/// the refusal fail; there is no shutdown fallback. A failed adopt is sticky: every later adopt
-/// on the guard is refused too (spec A-S2). The refusal works only on a ready guard (`reserved()`
-/// true); on a guard that is not ready nothing is refused, so the caller must have built no
-/// client. Residual: `dup3` can still fail, e.g. with EBADF if RLIMIT_NOFILE is lowered to or
-/// below the library's descriptor number, or on the kernel's EBUSY race (EINTR is retried); its
-/// result is not checked, so then the library's socket is left as it was and could connect.
+/// it fail for want of one. A failed adopt is sticky: every later adopt on the guard is refused
+/// too (spec A-S2). The refusal works only on a ready guard (`reserved()` true); on a guard that
+/// is not ready nothing is refused, so the caller must have built no client.
+/// LAST RESORT (A-G7). The result of that `dup3` is checked (EINTR is retried). It can still fail,
+/// e.g. with EBADF if RLIMIT_NOFILE is lowered to or below the library's descriptor number, or on
+/// the kernel's EBUSY race. Then the guard calls `shutdown(library_socket, SHUT_RDWR)` on the
+/// library's socket and records `ReleaseRecord::refusal_failed` and `refusal_errno`. The shutdown
+/// is not a refusal of the connect: on the kernel this was written on (Linux 7.0) the library's
+/// connect can still complete (the peer then sees a connection and no byte, and no FIN while the
+/// library holds the socket), and the first send on it fails with EPIPE. The guard cannot know
+/// that the shutdown took effect (its result is not checked). The refusal socket stays the normal
+/// path; the fallback is for the case it cannot be used.
 ///
 /// THREADS (A-G2, A-G5). The request thread calls every member except `cut()`. The watchdog calls
 /// `cut()` from its own thread and never `fd()`: the descriptor number is not lent to other
@@ -295,16 +301,29 @@ inline void set_linger_abort(int fd) noexcept {
 
 /// The spike's M4 refusal: put a copy of the guard's AF_UNIX refusal socket (made in the
 /// constructor, A-G3) under the library's number so its connect fails. No new descriptor is
-/// needed. The result of dup3 is not checked. With no refusal socket (the guard is not ready)
-/// nothing is refused, so the caller must have built no client.
-inline void refuse_connect(int refusal_socket, int library_socket) noexcept {
+/// needed. The result of dup3 is checked (A-G7): on EINTR it is retried; on any other failure
+/// (e.g. EBADF with RLIMIT_NOFILE at or below `library_socket`) the last resort runs,
+/// `shutdown(library_socket, SHUT_RDWR)`, whose result is not checked: it returns ENOTCONN on an
+/// unconnected socket, which is the expected case, but still marks the socket shut down. Observed
+/// on the kernel this was written on (Linux 7.0): the library's connect then can still complete,
+/// and its first send fails with EPIPE, so no byte reaches the peer. Returns 0 when the refusal
+/// socket is in place, or when nothing was tried (no refusal socket: the guard is not ready, so
+/// nothing is refused and the caller must have built no client); otherwise the errno of the
+/// failed dup3.
+[[nodiscard]] inline int refuse_connect(int refusal_socket, int library_socket) noexcept {
     if (refusal_socket < 0)
-        return;
+        return 0;
     int rc = -1;
+    int err = 0;
     do {
         // dup3, not dup2 + fcntl: no inheritable window
         rc = ::dup3(refusal_socket, library_socket, O_CLOEXEC);
-    } while (rc < 0 && errno == EINTR);
+        err = errno; // read before anything else can change it
+    } while (rc < 0 && err == EINTR);
+    if (rc >= 0)
+        return 0;
+    (void)::shutdown(library_socket, SHUT_RDWR);
+    return err;
 }
 
 } // namespace close_guard_detail
@@ -394,12 +413,18 @@ struct ReleaseRecord {
     CleanDecision decision{}; ///< copy of the latched decision
     bool reserved = false;    ///< both descriptors were reserved at construction (ready)
     bool adopted = false;
-    bool adopt_failed = false; ///< an adopt failed closed (ready guard: refusal attempted)
-    bool resend_refused =
-        false; ///< a replacement socket was refused: the request may have left (A-G4)
-    bool refusal_failed = false; ///< (A-G7) declared; set by the next commit
-    int refusal_errno = 0;       ///< (A-G7) declared; set by the next commit
-    int replaced_abortive = 0;   ///< earlier dups given linger {1, 0} before the replacement (J.1)
+    /// An adopt failed closed. On a ready guard the refusal was attempted: see `refusal_failed`.
+    bool adopt_failed = false;
+    /// A socket was refused as a resend: the request may have left (A-G4). The refusal was
+    /// attempted: see `refusal_failed`.
+    bool resend_refused = false;
+    /// The dup3 of the refusal socket over the library's socket failed (A-G7), so the guard fell
+    /// back to `shutdown(SHUT_RDWR)` on it. Set on a ready guard only (a guard that is not ready
+    /// tries no refusal); it comes with `adopt_failed` or `resend_refused`, never alone. Not set
+    /// when the refusal went in place.
+    bool refusal_failed = false;
+    int refusal_errno = 0; ///< errno of that failed dup3 (the last one, if several refusals failed)
+    int replaced_abortive = 0; ///< earlier dups given linger {1, 0} before the replacement (J.1)
     bool released = false;
     bool abortive = false;
     bool library_close_called = false; ///< release(close_library) ran the callback first
@@ -486,8 +511,10 @@ public:
     /// failed dup the library's socket is refused (see RESERVED DESCRIPTORS above) and every later
     /// decision is ABORT. A failed adopt is STICKY (spec A-S2): every later adopt on this guard is
     /// refused too. A refusal is a `dup3` of the refusal socket over the library's socket
-    /// (retried on EINTR). It works only on a ready guard (`reserved()` true): on a guard that is
-    /// not ready nothing is refused, and the caller must have built no client.
+    /// (retried on EINTR). If that dup3 fails, the guard shuts the library's socket down instead
+    /// and sets `ReleaseRecord::refusal_failed` (A-G7); `adopt` returns false either way. A refusal
+    /// works only on a ready guard (`reserved()` true): on a guard that is not ready nothing is
+    /// refused (no `refusal_failed` either), and the caller must have built no client.
     [[nodiscard]] bool adopt(int library_socket) noexcept {
         const std::lock_guard<std::mutex> lock(mu_); // against cut(): adopted_ and the dup target
         if (adopt_failed_ || resend_refused_) {
@@ -614,7 +641,11 @@ private:
     }
 
     void refuse(int library_socket) noexcept {
-        close_guard_detail::refuse_connect(refusal_fd_, library_socket);
+        const int err = close_guard_detail::refuse_connect(refusal_fd_, library_socket);
+        if (err != 0) { // dup3 failed, the shutdown fallback ran (A-G7)
+            record_.refusal_failed = true;
+            record_.refusal_errno = err;
+        }
     }
 
     CleanDecision latch(CleanDecision d) noexcept {
