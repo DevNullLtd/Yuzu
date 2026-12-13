@@ -15514,6 +15514,22 @@ void RestApiV1::register_routes(
                 return;
             }
 
+            // The page names devices, so it is audited like the detail route's per-agent
+            // expansion (the same posture, its own verb): a failed audit write answers 503 with
+            // Sec-Audit-Failed and no rows.
+            if (!detail::emit_behavioral_audit(audit_fn, req, res, "execution.targets.fetch",
+                                               "success", "Execution", exec_id,
+                                               "REST target list cid=" + cid +
+                                                   " rows=" + std::to_string(page->rows.size()))) {
+                res.status = 503;
+                res.set_content(detail::error_json_a4(503,
+                                                      "audit subsystem unavailable; refusing to "
+                                                      "serve target data without durable evidence",
+                                                      cid, 5000, "retry the request"),
+                                "application/json");
+                return;
+            }
+
             nlohmann::json rows = nlohmann::json::array();
             for (const auto& r : page->rows)
                 rows.push_back({{"agent_id", r.agent_id},
