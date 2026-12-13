@@ -1,6 +1,6 @@
 # Resource ledger: #7815 (SSE stream revalidation)
 
-Base: Gate 1 table at 485b02f0e7, updated for the fix commits up to c016d2433f.
+Base: Gate 1 table at 485b02f0e7, updated for the fix commits up to dbe6d628c3.
 cpp-safety judged the ledger complete at 485b02f0e7 and reported no new raw resources in its later passes (a472aae6c3, 2c31dbfe01).
 
 | Resource | Owner | Acquire | Release |
@@ -15,7 +15,8 @@ cpp-safety judged the ledger complete at 485b02f0e7 and reported no new raw reso
 | thread_local closing predicate | RAII scope in `stream_authority_api.cpp` | per recheck | restored on return and throw |
 | `set_recheck_gate_hooks_for_test` hooks (`std::function`, test only) | the seam object | tests, before streams run | with the object; unsynchronised |
 | Browser retry timers and `EventSource` objects (`instruction_ui.cpp`, `static/yuzu-operate.js`) | page script | on a close or renew | teardown in the page script (`clearTimeout` seen in `yuzu-operate.js`; drawer teardown not re-checked for this ledger), or page unload |
+| Session confirmation age (0b573a6d41): optional `std::chrono::milliseconds*` out-parameter of `validate_session`, plus value fields and time points in the watch | caller's stack, watch state | per recheck | scope exit; borrowed pointer not retained (cpp-safety: no new state beyond plain values) |
 
 No new thread, file descriptor, handle, SQLite or OpenSSL object, or subprocess.
 
-Sanitizers: cpp-safety asked for ASan/UBSan and TSan on the stream suites at head. Neither was run on the fix tip.
+Sanitizers: cpp-safety asked for ASan/UBSan and TSan on the stream suites at head. No result is recorded here.
