@@ -1253,11 +1253,13 @@ TEST_CASE("fs_walk_posix: a rename-swap race never opens through the swapped-in 
     write_file(t.root / "other" / "f", "FORBIDDEN");
     fs::create_directory_symlink(t.root / "other", t.root / "q");
     std::atomic<bool> stop{false};
+    std::atomic<std::uint64_t> exchanges{0};
     std::thread flipper([&] {
         const std::string a = (t.root / "p").string(), b = (t.root / "q").string();
         while (!stop.load()) {
             if (::syscall(SYS_renameat2, AT_FDCWD, a.c_str(), AT_FDCWD, b.c_str(), 2 /*RENAME_EXCHANGE*/) != 0)
                 break;
+            exchanges.fetch_add(1);
         }
     });
     int landed_forbidden = 0, opened_real = 0;
@@ -1276,8 +1278,11 @@ TEST_CASE("fs_walk_posix: a rename-swap race never opens through the swapped-in 
     }
     stop = true;
     flipper.join();
+    // A host whose filesystem refuses RENAME_EXCHANGE never raced the opens: that is a skip, not a pass.
+    if (exchanges.load() == 0)
+        SKIP("RENAME_EXCHANGE is not available on this filesystem");
     CHECK(landed_forbidden == 0);
-    INFO("opened_real=" << opened_real);
+    CHECK(opened_real > 0);
 }
 #endif
 
