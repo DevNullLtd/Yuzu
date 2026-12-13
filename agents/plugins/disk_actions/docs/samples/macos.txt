@@ -1,4 +1,4 @@
-captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-10 · euid 501; volume labels and container UUIDs replaced with synthetic values · leg-hash 03bebc1cb945
+captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-10 · euid 501; volume labels and container UUIDs replaced with synthetic values · leg-hash e114e11a912c
 == action=smart
 smart|disk0|APPLE SSD AP0512Z|nvme|ssd|unknown|-|-|device advertises SMART; health attributes are not read on macOS (they require Apple's private IONVMeSMARTUserClient interface)
 smart|disk4|Disk Image|virtual|unknown|unknown|-|-|device does not advertise SMART capability

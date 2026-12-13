@@ -193,9 +193,9 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"diagnostics", "connection_info", kWin | kLin | kMac},
     {"discovery", "scan_subnet", kWin | kLin | kMac},
     {"disk_actions", "smart", kWin | kMac},
-    {"disk_actions", "volumes", kWin | kMac},
-    // partitions: Windows and macOS read it, Linux is planned. topology: macOS reads it, Linux and
-    // Windows are planned. Both are applicable on every OS.
+    {"disk_actions", "volumes", kWin | kLin | kMac},
+    // partitions: Windows, macOS and Linux read it. topology: macOS and Linux read it, Windows is
+    // planned. Both are applicable on every OS.
     {"disk_actions", "partitions", kWin | kLin | kMac},
     {"disk_actions", "topology", kWin | kLin | kMac},
     {"disk_space", "free", kWin | kLin | kMac},
