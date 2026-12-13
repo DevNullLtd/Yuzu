@@ -103,6 +103,10 @@
 #include <fs_read.hpp>
 #include <local_path_policy.hpp>
 #include <network_fstype.hpp>
+#if defined(__APPLE__)
+#include <macos_name_fold.hpp>
+#include <macos_network_mounts.hpp>
+#endif
 #include <posix_dir_walk.hpp>
 #include <posix_secure_read.hpp>
 
@@ -239,16 +243,16 @@ inline constexpr int kMountHopRefused = EXDEV;
     return ReadStatus::io;
 }
 
-// The one spelling a refused-mount judgement compares: ASCII-lower-case on macOS, whose default volumes are
-// case-insensitive (`/volumes/nas` is `/Volumes/nas`), unchanged elsewhere. A non-ASCII case or normalisation
-// variant is not folded (the descriptor check of the content read is what refuses a mount that spelling reaches).
+// The one spelling a refused-mount judgement compares: on macOS the NFC-plus-case-fold name rule of the file search
+// (macos_name_fold.hpp), whose default volumes are normalisation- and case-insensitive (`/volumes/nas` is
+// `/Volumes/nas`, and an NFD spelling is the NFC one); unchanged elsewhere. On a case-sensitive volume the fold
+// refuses a path that differs from a refused mount by case alone: it fails closed.
 [[nodiscard]] inline std::string judged_spelling([[maybe_unused]] std::string path) {
 #if defined(__APPLE__)
-    for (char& c : path)
-        if (c >= 'A' && c <= 'Z')
-            c = static_cast<char>(c - 'A' + 'a');
-#endif
+    return yuzu::shared::macos_canonical_name(path);
+#else
     return path;
+#endif
 }
 
 // The refused mounts as open_checked judges them: each absolute entry in the same collapsed spelling as the path
@@ -260,6 +264,16 @@ inline constexpr int kMountHopRefused = EXDEV;
     for (const auto& m : mounts) {
         std::string spelled = local_path::posix_spelling(m, {}, /*resolve_dotdot=*/false);
         out.push_back(judged_spelling(spelled.empty() ? m : std::move(spelled)));
+#if defined(__APPLE__)
+        // The Data volume's firmlink spelling of the same mount, both ways (`/System/Volumes/Data/home` and `/home`),
+        // in the folded spelling the entries and the path share. The extra entry only ever widens the refusal.
+        const std::string data = judged_spelling(std::string{yuzu::shared::kMacosDataVolume});
+        const std::string kept = out.back();
+        if (kept.size() > data.size() && kept.starts_with(data) && kept[data.size()] == '/')
+            out.push_back(kept.substr(data.size()));
+        else if (kept.starts_with('/'))
+            out.push_back(kept == "/" ? data : data + kept);
+#endif
     }
     return out;
 }

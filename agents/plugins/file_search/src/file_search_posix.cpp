@@ -38,6 +38,7 @@
 
 #include <linux_thread_caps.hpp>
 #include <macos_dataless_off.hpp>
+#include <macos_name_fold.hpp>
 #include <macos_network_mounts.hpp>
 #include <posix_secure_read.hpp>
 
@@ -353,35 +354,7 @@ void os_in_worker_environment(const std::function<void()>& body) {
 #if defined(__APPLE__)
 
 std::string macos_canonical_name(std::string_view name) {
-    // The common case needs no CoreFoundation.
-    if (std::ranges::all_of(name, [](unsigned char c) { return c < 0x80; })) {
-        std::string out(name);
-        for (auto& c : out)
-            if (c >= 'A' && c <= 'Z')
-                c = static_cast<char>(c - 'A' + 'a');
-        return out;
-    }
-    using yuzu::agent::ScopedCFRef;
-    // Not well-formed UTF-8: CoreFoundation refuses it, and the name compares as the bytes it is.
-    // char to unsigned char: the aliasing every byte API permits; `name` outlives the call and CoreFoundation
-    // copies the bytes.
-    const ScopedCFRef<CFStringRef> text(CFStringCreateWithBytes(
-        kCFAllocatorDefault, reinterpret_cast<const UInt8*>(name.data()), static_cast<CFIndex>(name.size()),
-        kCFStringEncodingUTF8, false));
-    if (!text)
-        return std::string(name);
-    ScopedCFRef<CFMutableStringRef> work(CFStringCreateMutableCopy(kCFAllocatorDefault, 0, text.get()));
-    if (!work)
-        return std::string(name);
-    CFStringNormalize(work.get(), kCFStringNormalizationFormC);
-    CFStringFold(work.get(), kCFCompareCaseInsensitive, nullptr);
-    CFStringNormalize(work.get(), kCFStringNormalizationFormC); // folding can leave a sequence unnormalised
-    const CFIndex room = CFStringGetMaximumSizeForEncoding(CFStringGetLength(work.get()), kCFStringEncodingUTF8) + 1;
-    std::string out(static_cast<std::size_t>(room), '\0');
-    if (CFStringGetCString(work.get(), out.data(), room, kCFStringEncodingUTF8) == 0)
-        return std::string(name);
-    out.resize(std::char_traits<char>::length(out.c_str()));
-    return out;
+    return yuzu::shared::macos_canonical_name(name);
 }
 
 fsr::NameSemantics os_name_semantics() {

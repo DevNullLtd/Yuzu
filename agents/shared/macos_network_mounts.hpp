@@ -43,19 +43,28 @@
 
 namespace yuzu::shared {
 
+inline constexpr std::string_view kMacosDataVolume = "/System/Volumes/Data";
+
+/// The root-relative spelling of a path that lives under the Data volume (`/System/Volumes/Data/home` is
+/// `/home`); nullopt for any other path, and for the volume's own mount point.
+[[nodiscard]] inline std::optional<std::string> macos_data_volume_alias(std::string_view path) {
+    if (path.size() > kMacosDataVolume.size() + 1 && path.substr(0, kMacosDataVolume.size()) == kMacosDataVolume &&
+        path[kMacosDataVolume.size()] == '/')
+        return std::string{path.substr(kMacosDataVolume.size())};
+    return std::nullopt;
+}
+
 /// Mount-on paths of the network-typed entries of `table[0..n)`, plus the Data-volume firmlink
 /// spelling of any that live under /System/Volumes/Data.
 [[nodiscard]] inline std::vector<std::string> macos_network_mount_points(const struct statfs* table,
                                                                          int n) {
-    constexpr std::string_view kDataVolume = "/System/Volumes/Data";
     std::vector<std::string> out;
     for (int i = 0; i < n; ++i) {
         if (!is_network_mount_fstype(table[i].f_fstypename)) continue;
         const std::string_view on{table[i].f_mntonname};
         out.emplace_back(on);
-        if (on.size() > kDataVolume.size() + 1 && on.substr(0, kDataVolume.size()) == kDataVolume &&
-            on[kDataVolume.size()] == '/')
-            out.emplace_back(on.substr(kDataVolume.size()));
+        if (auto alias = macos_data_volume_alias(on))
+            out.push_back(std::move(*alias));
     }
     return out;
 }

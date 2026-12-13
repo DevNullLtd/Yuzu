@@ -1349,6 +1349,27 @@ TEST_CASE("fs_walk_posix: a refused mount is judged on one spelling before anyth
         CHECK(reason({upper}, deep) == ReadStatus::ok); // a case-sensitive filesystem: a different name
 #endif
     }
+    SECTION("normalisation, non-ASCII case and the Data volume's spelling of a refused mount") {
+        const std::string nfc = "/mnt/caf\xC3\xA9";           // precomposed e-acute
+        const std::string nfd = "/mnt/cafe\xCC\x81";          // e and a combining acute
+        const std::string upper = "/mnt/CAF\xC3\x89";         // the same name in capitals
+        const std::string via_data = "/System/Volumes/Data/home/nas";
+#if defined(__APPLE__)
+        CHECK(reason({nfc}, nfd + "/x") == ReadStatus::mount_refused);
+        CHECK(reason({nfd}, nfc + "/x") == ReadStatus::mount_refused);
+        CHECK(reason({nfc}, upper + "/x") == ReadStatus::mount_refused);
+        CHECK(reason({"/home/nas"}, via_data + "/f") == ReadStatus::mount_refused);
+        CHECK(reason({via_data}, "/home/nas/f") == ReadStatus::mount_refused);
+        CHECK(reason({"/Volumes/NAS"}, "/volumes/nas/f") == ReadStatus::mount_refused);
+        CHECK(accessed.empty()); // every refusal above came before an open
+        CHECK(reason({"/home/nas"}, "/home/nas2/f") != ReadStatus::mount_refused); // a segment boundary still
+#else
+        // Elsewhere a name is its bytes: another spelling is another name, and /System/Volumes/Data is a path.
+        CHECK(reason({nfc}, nfd + "/x") != ReadStatus::mount_refused);
+        CHECK(reason({nfc}, upper + "/x") != ReadStatus::mount_refused);
+        CHECK(reason({"/home/nas"}, via_data + "/f") != ReadStatus::mount_refused);
+#endif
+    }
     SECTION("a \"..\" in the middle is refused before anything is opened, whatever it reaches") {
         // /root/dir/outer.txt/../inner/deep.txt names the refused mount's file through a component that is not a
         // directory; /root/dir/../dir/inner/deep.txt names it through a real one. Neither may open a hop.
@@ -1375,8 +1396,8 @@ TEST_CASE("fs_walk_posix: a refused mount is judged on one spelling before anyth
         CHECK(accessed.empty());
     }
 #if defined(__linux__)
-    SECTION("the leg itself answers for a pseudo-filesystem file as before; the content read refuses it by descriptor") {
-        CHECK(reason({}, "/proc/version") == ReadStatus::ok);
+    SECTION("a pseudo-filesystem file is refused by its opened descriptor, whatever the refused list says") {
+        CHECK(reason({}, "/proc/version") == ReadStatus::mount_refused);
     }
 #endif
 }
