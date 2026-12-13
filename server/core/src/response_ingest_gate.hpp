@@ -42,6 +42,26 @@
 /// bounded at 2 s each). 10 s of waiting leaves over half of the 30 s for that work, so a
 /// saturated server sheds single frames before the gateway ends a whole batch's stream.
 ///
+/// PROTECTIVE ROUTE (governance F2, 2026-12-13). A terminal answer to a PROTECTIVE command (the
+/// firewall containment actions and `__guard__.push_rules`, `is_protective_action`) is what
+/// confirms a quarantine, a release or a rule push; dropping it in a flood leaves that execution
+/// unresolved exactly when containment matters. Such a frame enters on `IngestPath::kProtective`:
+/// its own FIFO queue, served before both others, and `kProtectiveIngestPermits` permits of its
+/// own beyond `capacity` (so it never waits behind direct or gateway frames, and they never
+/// share its permits). The CALLER decides the route from the server's own dispatch record, never
+/// from the frame: the gateway forwarder from the batch's command (one terminal frame per agent
+/// of a protective batch, and its synthetic outcomes), the direct path from the per-session
+/// record of protective command ids written to that stream, consumed by the first terminal
+/// answer (`AgentRegistry::take_protective_answer`). An agent can therefore put at most one frame
+/// on this route per protective command the server sent it.
+///
+/// UNDROPPABLE ENTRY (governance F3). `enter_until_admitted` is for SERVER-made frames (the
+/// gateway forwarder's synthetic terminal outcomes): no agent stream is being read, so there is
+/// no send-stall to beat, and dropping one would leave an execution with no terminal outcome. It
+/// keeps its FIFO place and waits until admitted, re-checking `abandon` (the forwarder's stop
+/// flag) every `kAbandonPoll`; once `abandon` is set it waits at most one more wait budget. A
+/// store's retry yield on such a thread re-queues the same way.
+///
 /// RETRY YIELD. A store whose connection acquire timed out gives its permit back before trying
 /// again (`yield_for_retry`) and re-queues at the tail, so a permit is never held across the
 /// retry. If re-admission misses the frame's deadline, the thread has LOST its slot: the store
@@ -50,6 +70,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -71,10 +92,26 @@ namespace yuzu::server {
 
 inline constexpr std::chrono::milliseconds kResponseIngestWaitBudget{10'000};
 
-enum class IngestPath : std::size_t { kDirect = 0, kGateway = 1 };
+/// Permits of the protective route, beyond `capacity` (PROTECTIVE ROUTE above). Two: protective
+/// terminal answers are rare (one per protective command sent), and two keeps the gate's total
+/// at most half the default pool plus two.
+inline constexpr std::size_t kProtectiveIngestPermits = 2;
+
+/// How often a waiter of `enter_until_admitted` re-checks its abandon flag.
+inline constexpr std::chrono::milliseconds kAbandonPoll{100};
+
+enum class IngestPath : std::size_t { kDirect = 0, kGateway = 1, kProtective = 2 };
 
 [[nodiscard]] constexpr const char* ingest_path_label(IngestPath p) noexcept {
-    return p == IngestPath::kDirect ? "direct" : "gateway";
+    switch (p) {
+    case IngestPath::kDirect:
+        return "direct";
+    case IngestPath::kGateway:
+        return "gateway";
+    case IngestPath::kProtective:
+        return "protective";
+    }
+    return "direct";
 }
 
 namespace detail {
@@ -86,6 +123,7 @@ struct IngestGateThreadState {
     IngestPath path = IngestPath::kDirect;
     std::chrono::steady_clock::time_point deadline{};
     bool lost = false; // the slot was given back for a retry and not regained
+    const std::atomic<bool>* abandon = nullptr; // set: an enter_until_admitted thread
 };
 } // namespace detail
 
@@ -174,9 +212,25 @@ public:
             std::lock_guard lock(mu_);
             deadline = Clock::now() + wait_budget_;
         }
-        if (!acquire_slot(path, deadline))
+        if (!acquire_slot(path, deadline, nullptr))
             return Permit{};
-        tls_ = Tls{this, 0, path, deadline, false};
+        tls_ = Tls{this, 0, path, deadline, false, nullptr};
+        return Permit{this, true};
+    }
+
+    /// UNDROPPABLE ENTRY (above): waits, in FIFO order, until admitted, or until one wait budget
+    /// after `abandon` is first seen set. `abandon` must outlive the permit. A thread already
+    /// inside the gate passes through exactly as `enter` does.
+    [[nodiscard]] Permit enter_until_admitted(IngestPath path, const std::atomic<bool>& abandon) {
+        if (tls_.gate == this) {
+            ++tls_.nesting;
+            return Permit{this, !tls_.lost};
+        }
+        if (tls_.gate != nullptr)
+            return Permit{nullptr, true};
+        if (!acquire_slot(path, Clock::time_point::max(), &abandon))
+            return Permit{};
+        tls_ = Tls{this, 0, path, Clock::time_point::max(), false, &abandon};
         return Permit{this, true};
     }
 
@@ -191,7 +245,7 @@ public:
         if (tls_.lost)
             return false;
         release_slot(tls_.path);
-        if (acquire_slot(tls_.path, tls_.deadline))
+        if (acquire_slot(tls_.path, tls_.deadline, tls_.abandon))
             return true;
         tls_.lost = true;
         return false;
@@ -226,7 +280,7 @@ public:
     }
     [[nodiscard]] std::size_t waiting() const {
         std::lock_guard lock(mu_);
-        return queue_[0].size() + queue_[1].size();
+        return waiting_locked();
     }
     [[nodiscard]] std::size_t waiting(IngestPath p) const {
         std::lock_guard lock(mu_);
@@ -242,18 +296,35 @@ private:
 
     static constexpr std::size_t idx(IngestPath p) noexcept { return static_cast<std::size_t>(p); }
 
+    [[nodiscard]] std::size_t waiting_locked() const noexcept {
+        return queue_[0].size() + queue_[1].size() + queue_[2].size();
+    }
+
+    // `in_use_` counts the direct and gateway permits only; the protective route has its own.
     [[nodiscard]] bool can_admit_locked(IngestPath p) const noexcept {
         if (capacity_ == 0)
             return true;
+        if (p == IngestPath::kProtective)
+            return in_use_path_[idx(p)] < kProtectiveIngestPermits;
         return in_use_ < capacity_ && in_use_path_[idx(p)] < capacity_ - reserve_;
     }
     void admit_locked(IngestPath p) noexcept {
-        ++in_use_;
+        if (p != IngestPath::kProtective)
+            ++in_use_;
         ++in_use_path_[idx(p)];
     }
 
-    // Hand free permits to the head waiters, alternating between the paths when both can go.
+    // Hand free permits to the head waiters: the protective route first, then alternating
+    // between the other two paths when both can go.
     void dispatch_locked() {
+        auto& pq = queue_[idx(IngestPath::kProtective)];
+        while (!pq.empty() && can_admit_locked(IngestPath::kProtective)) {
+            Waiter* w = pq.front();
+            pq.pop_front();
+            admit_locked(IngestPath::kProtective);
+            w->admitted = true;
+            w->cv.notify_one();
+        }
         for (bool progress = true; progress;) {
             progress = false;
             for (std::size_t n = 0; n < 2; ++n) {
@@ -272,7 +343,11 @@ private:
         }
     }
 
-    bool acquire_slot(IngestPath path, Clock::time_point deadline) {
+    // `abandon` null: wait until `deadline`. Set (enter_until_admitted): wait without a deadline,
+    // polling `abandon`, until one wait budget after it is first seen set. The waiter keeps its
+    // queue place throughout.
+    bool acquire_slot(IngestPath path, Clock::time_point deadline,
+                      const std::atomic<bool>* abandon) {
         WaitObserver obs;
         bool admitted = false;
         Clock::duration waited{};
@@ -287,12 +362,28 @@ private:
             const auto start = Clock::now();
             Waiter w;
             const auto it = q.insert(q.end(), &w);
-            w.cv.wait_until(lock, deadline, [&w] { return w.admitted; });
+            if (abandon == nullptr) {
+                w.cv.wait_until(lock, deadline, [&w] { return w.admitted; });
+            } else {
+                bool abandon_seen = false;
+                Clock::time_point until = Clock::time_point::max();
+                while (!w.admitted) {
+                    if (!abandon_seen && abandon->load()) {
+                        abandon_seen = true;
+                        until = Clock::now() + wait_budget_;
+                    }
+                    const auto slice = Clock::now() + kAbandonPoll;
+                    if (abandon_seen && Clock::now() >= until)
+                        break;
+                    w.cv.wait_until(lock, abandon_seen ? std::min(until, slice) : slice,
+                                    [&w] { return w.admitted; });
+                }
+            }
             admitted = w.admitted;
             if (!admitted)
                 q.erase(it); // dispatch removes an admitted waiter; a timed-out one removes itself
             waited = Clock::now() - start;
-            waiting_after = queue_[0].size() + queue_[1].size();
+            waiting_after = waiting_locked();
             obs = observer_;
         }
         if (obs) {
@@ -306,7 +397,8 @@ private:
 
     void release_slot(IngestPath path) {
         std::lock_guard lock(mu_);
-        --in_use_;
+        if (path != IngestPath::kProtective)
+            --in_use_;
         --in_use_path_[idx(path)];
         dispatch_locked();
     }
@@ -335,8 +427,8 @@ private:
     std::size_t reserve_;
     std::chrono::milliseconds wait_budget_;
     std::size_t in_use_ = 0;
-    std::array<std::size_t, 2> in_use_path_{};
-    std::array<std::list<Waiter*>, 2> queue_;
+    std::array<std::size_t, 3> in_use_path_{};
+    std::array<std::list<Waiter*>, 3> queue_;
     std::size_t next_path_ = 0;
     WaitObserver observer_;
 

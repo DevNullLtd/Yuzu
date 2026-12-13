@@ -329,3 +329,174 @@ TEST_CASE("ResponseIngestGate: capacity 0 is unbounded", "[ingest_gate]") {
         t.join();
     CHECK(entered == 8);
 }
+
+// ── Governance F2: the protective route ───────────────────────────────────────────────────────
+
+TEST_CASE("ResponseIngestGate: a protective answer is admitted at once while both other paths "
+          "are full and have waiters",
+          "[ingest_gate][protective_route]") {
+    ResponseIngestGate gate(4, 200ms); // reserve 1: each path holds at most 3
+    std::atomic<bool> release{false};
+    std::vector<std::thread> holders;
+    for (const auto path : {IngestPath::kDirect, IngestPath::kDirect, IngestPath::kDirect,
+                            IngestPath::kGateway})
+        holders.emplace_back([&, path] {
+            auto p = gate.enter(path);
+            while (p.admitted() && !release)
+                std::this_thread::sleep_for(1ms);
+        });
+    REQUIRE(eventually([&] { return gate.in_use() == 4; }));
+    // A flood of waiters on both paths.
+    std::vector<std::thread> waiters;
+    for (int i = 0; i < 6; ++i)
+        waiters.emplace_back([&, i] {
+            auto p = gate.enter(i % 2 == 0 ? IngestPath::kDirect : IngestPath::kGateway);
+        });
+    REQUIRE(eventually([&] { return gate.waiting() == 6; }));
+    // Two protective answers get their own permits, beyond the capacity.
+    std::atomic<int> admitted{0};
+    std::vector<std::thread> prot;
+    std::atomic<bool> prot_release{false};
+    for (int i = 0; i < 2; ++i)
+        prot.emplace_back([&] {
+            auto p = gate.enter(IngestPath::kProtective);
+            if (p.admitted())
+                ++admitted;
+            while (!prot_release)
+                std::this_thread::sleep_for(1ms);
+        });
+    REQUIRE(eventually([&] { return admitted == 2; }));
+    CHECK(gate.in_use() == 4); // the shared capacity is untouched
+    CHECK(gate.in_use(IngestPath::kProtective) == 2);
+    // A third protective answer waits for a protective permit, never takes a shared one.
+    std::atomic<bool> third{false};
+    std::thread t3([&] {
+        auto p = gate.enter(IngestPath::kProtective);
+        third = p.admitted();
+    });
+    REQUIRE(eventually([&] { return gate.waiting(IngestPath::kProtective) == 1; }));
+    prot_release = true;
+    for (auto& t : prot)
+        t.join();
+    t3.join();
+    CHECK(third);
+    release = true;
+    for (auto& t : holders)
+        t.join();
+    for (auto& t : waiters)
+        t.join();
+    CHECK(gate.in_use() == 0);
+    CHECK(gate.in_use(IngestPath::kProtective) == 0);
+}
+
+TEST_CASE("ResponseIngestGate: protective waiters are served before direct and gateway ones",
+          "[ingest_gate][protective_route]") {
+    ResponseIngestGate gate(1); // no reserve: the one shared permit
+    Order order;
+    auto held = gate.enter(IngestPath::kDirect);
+    std::thread d([&] {
+        auto p = gate.enter(IngestPath::kDirect);
+        if (p.admitted())
+            order.add("direct");
+    });
+    REQUIRE(eventually([&] { return gate.waiting() == 1; }));
+    // A protective answer does not wait for the shared permit at all.
+    {
+        auto p = gate.enter(IngestPath::kProtective);
+        CHECK(p.admitted());
+        order.add("protective");
+    }
+    { auto release = std::move(held); }
+    d.join();
+    const auto seq = order.get();
+    REQUIRE(seq.size() == 2);
+    CHECK(seq[0] == "protective");
+}
+
+// ── Governance F3: the undroppable entry for server-made outcomes ─────────────────────────────
+
+TEST_CASE("ResponseIngestGate: enter_until_admitted waits past the budget and is not dropped",
+          "[ingest_gate][undroppable]") {
+    ResponseIngestGate gate(1, 50ms);
+    std::atomic<bool> abandon{false};
+    auto held = gate.enter(IngestPath::kDirect);
+    std::atomic<bool> done{false};
+    std::atomic<bool> admitted{false};
+    std::thread t([&] {
+        auto p = gate.enter_until_admitted(IngestPath::kGateway, abandon);
+        admitted = p.admitted();
+        // Nested entries pass through on the same permit (one admission for many outcomes).
+        for (int i = 0; i < 100; ++i) {
+            auto n = gate.enter(IngestPath::kGateway);
+            if (!n.admitted())
+                admitted = false;
+        }
+        done = true;
+    });
+    std::this_thread::sleep_for(300ms); // six wait budgets
+    CHECK_FALSE(done);
+    CHECK(gate.waiting() == 1); // still queued, in place
+    { auto release = std::move(held); }
+    t.join();
+    CHECK(admitted);
+    CHECK(gate.in_use() == 0);
+}
+
+TEST_CASE("ResponseIngestGate: enter_until_admitted gives up one budget after abandon is set",
+          "[ingest_gate][undroppable]") {
+    ResponseIngestGate gate(1, 100ms);
+    std::atomic<bool> abandon{false};
+    auto held = gate.enter(IngestPath::kDirect);
+    std::atomic<bool> done{false};
+    std::atomic<bool> admitted{true};
+    std::thread t([&] {
+        auto p = gate.enter_until_admitted(IngestPath::kGateway, abandon);
+        admitted = p.admitted();
+        done = true;
+    });
+    std::this_thread::sleep_for(250ms);
+    CHECK_FALSE(done);
+    const auto set_at = std::chrono::steady_clock::now();
+    abandon = true;
+    t.join();
+    const auto took = std::chrono::steady_clock::now() - set_at;
+    CHECK_FALSE(admitted);
+    CHECK(took >= 90ms);
+    CHECK(took < 2s);
+    CHECK(gate.waiting() == 0);
+    CHECK(gate.in_use() == 1);
+}
+
+TEST_CASE("ResponseIngestGate: a retry yield on an undroppable entry re-queues without a deadline",
+          "[ingest_gate][undroppable]") {
+    ResponseIngestGate gate(1, 50ms);
+    std::atomic<bool> abandon{false};
+    std::atomic<bool> other_in{false};
+    std::atomic<bool> yielded_ok{false};
+    std::atomic<bool> release_other{false};
+    std::thread t([&] {
+        auto p = gate.enter_until_admitted(IngestPath::kGateway, abandon);
+        REQUIRE(p.admitted());
+        // Someone else takes the permit while this thread retries, and holds it past the budget.
+        std::thread other([&] {
+            auto q = gate.enter(IngestPath::kDirect);
+            other_in = q.admitted();
+            while (!release_other)
+                std::this_thread::sleep_for(1ms);
+        });
+        REQUIRE(eventually([&] { return gate.waiting() == 1; }));
+        std::thread releaser([&] {
+            REQUIRE(eventually([&] { return other_in.load(); }));
+            std::this_thread::sleep_for(200ms); // four budgets
+            release_other = true;
+        });
+        yielded_ok = gate.yield_for_retry();
+        CHECK_FALSE(gate.this_thread_lost_slot());
+        other.join();
+        releaser.join();
+    });
+    t.join();
+    CHECK(other_in);
+    CHECK(yielded_ok);
+    CHECK(gate.in_use() == 0);
+}
