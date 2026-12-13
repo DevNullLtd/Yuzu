@@ -3,7 +3,7 @@ status: proposed
 date: 2026-06-22
 owner: Alex Young
 deciders: pending HITL review
-sibling: docs/adr/3014-attack-chain-correlation.md (the deterministic security counterpart;
+sibling: docs/adr/3013-attack-chain-correlation.md (the deterministic security counterpart;
   shares the routing/validation seams, not a core)
 builds-on: docs/adr/0003-telemetry-capture-model.md (federated edge warehouse),
   docs/adr/0001-observed-grounded-reachability.md (low-FP cornerstone),
@@ -41,7 +41,7 @@ honest it is about uncertainty, and how it stays on the right side of the privac
 This ADR scopes **reliability forecasting only** — a probabilistic, regression-shaped problem
 (extrapolate a continuous signal toward a threshold). The deterministic *security* counterpart
 (chained-TTP campaign reconstruction) is a structurally different problem and is decided separately
-in **ADR-3014**; the two share routing and validation plumbing but no core, and are governed,
+in **ADR-3013**; the two share routing and validation plumbing but no core, and are governed,
 gated, and shipped independently.
 
 ## Decision
@@ -106,7 +106,7 @@ Forecasts are **device-scoped machine-health**. The same edge-minimisation the c
 applies (backing-device identifier, never a mount path; no user-attributable content). Per-device
 drill-down reuses the existing device-page DEX-lens gate (`GuaranteedState:Read` + audit-on-open
 `dex.device.view`); fleet rollups are aggregate-only. (This benign posture is precisely what
-diverges in ADR-3014, whose security signal is identity-bearing and gated differently — a reason
+diverges in ADR-3013, whose security signal is identity-bearing and gated differently — a reason
 the two are separate features.)
 
 ## Business value
@@ -151,7 +151,7 @@ an agentic-remediation seam**.
 - **Ship all tiers at once (rejected).** Tier-2/3 lack external ground truth on day one and must be
   observe-only behind §4.
 - **Forecast as an alert/severity (rejected).** Preserves "observations are facts, not alerts."
-- **Bundle with the security counterpart (rejected — see ADR-3014).** Opposite privacy model,
+- **Bundle with the security counterpart (rejected — see ADR-3013).** Opposite privacy model,
   different compute location, different buyer, different maturity; bundling couples a ship-now
   feature to a strategic bet.
 

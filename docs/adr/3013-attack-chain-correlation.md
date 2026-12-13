@@ -12,7 +12,7 @@ builds-on: docs/adr/0002-reachability-graph-data-model.md (host/service nodes, e
   docs/yuzu-guardian-design-v1.1.md (guards), docs/dex-signal-catalog.md (DEX security signals)
 ---
 
-# 3014 — Attack-Chain Correlation: deterministic campaign-state reconstruction over the observed reachability graph
+# 3013 — Attack-Chain Correlation: deterministic campaign-state reconstruction over the observed reachability graph
 
 > **Implementation status:** greenfield proposal. The *sensors* ship today (Guardian guards, the
 > DEX security signals, the event-driven flow warehouse, the observed reachability / attack-path
