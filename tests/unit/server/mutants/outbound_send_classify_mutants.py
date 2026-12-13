@@ -156,6 +156,9 @@ MUTANTS = [
     # ---- spec amendment A-S4 rev 2 (a status below 100 is "no status": httplib's default is -1)
     ("22-complete-status-nonzero-only", "A-S4 rev 2", "run", [
         ("f.status >= 100 && !f.body_over_cap &&", "f.status != 0 && !f.body_over_cap &&")]),
+    # ---- the boundary itself: status 100 is the smallest status that is not "no status"
+    ("23-complete-status-above-100", "A-S4 rev 2", "run", [
+        ("f.status >= 100 && !f.body_over_cap &&", "f.status > 100 && !f.body_over_cap &&")]),
 ]
 
 

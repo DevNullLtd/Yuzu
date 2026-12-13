@@ -4,9 +4,9 @@
  *
  * One named case per row of the spec review R-a2 §2 walk table (spike rows T1-T10, Stage 3 rows
  * EF-*), each asserting the reason AND the outcome label; then an exhaustive walk over every
- * boolean fact combination x every httplib::Error x statuses {0, 199, 200, 299, 301, 413, 503}
- * checking the safety properties of spike-plan §0 C5, C6 and K (spec d2.1 A-NS7b). Pure: no
- * socket, no PG.
+ * boolean fact combination x every httplib::Error x statuses {-1, 0, 99, 100, 199, 200, 299, 301,
+ * 413, 503} checking the safety properties of spike-plan §0 C5, C6 and K (spec d2.1 A-NS7b). Pure:
+ * no socket, no PG.
  */
 
 #include "../../../server/core/src/outbound_send_classify.hpp"
@@ -458,11 +458,12 @@ TEST_CASE("outcome: A-S4 rev 2 a send that returned true with status below 100 i
         refused.reconnect_refused = true;
         expect(refused, "ambiguous", R::ReconnectRefused);
     }
-    // Step 1 reads `status == 0` only: -1 is not "nothing was read" there, so no NotSent.
+    // Step 1 reads `status == 0` only: -1 is not "nothing was read" there, so no NotSent. The
+    // failure falls through to step 8 (ambiguous), the safe direction.
     SendFacts failed;
     failed.error = httplib::Error::Connection;
     failed.status = -1;
-    CHECK(classify(failed) != R::PreWriteError);
+    expect(failed, "ambiguous", R::ErrorAfterHeaderWriter);
 }
 
 TEST_CASE("outcome: A-S4 a 2xx that returned true with a body flag set is effect_assumed",
@@ -580,7 +581,7 @@ std::string describe(unsigned bits, E error, int status, R got) {
 
 TEST_CASE("outcome: exhaustive walk keeps the C5, C6 and K safety properties",
           "[outbound_send_outcome]") {
-    constexpr std::array kStatuses{-1, 0, 99, 199, 200, 299, 301, 413, 503};
+    constexpr std::array kStatuses{-1, 0, 99, 100, 199, 200, 299, 301, 413, 503};
     std::size_t combos = 0;
     std::size_t violations = 0;
     std::string first;

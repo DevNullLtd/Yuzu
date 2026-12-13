@@ -67,7 +67,7 @@ struct SendFacts {
     bool deadline_fired = false;        ///< now >= D when `send()` returned false
     bool watchdog_cut = false;          ///< the watchdog shut down an adopted socket (A-NB1)
     bool body_close_delimited = false;  ///< final response had no Content-Length and no chunking
-    int status = 0; ///< response_handler status, else res.status (204 / HEAD / failed write)
+    int status = 0; ///< response_handler status, else res.status (204 / HEAD / failed write);
                     ///< 0 = none: the transport must store 0, never httplib's -1, for "none";
                     ///< any value below 100 reads as "no status" (A-S4 rev 2)
     bool request_body_empty = false;    ///< the request had no body (counts as handed and acked)
