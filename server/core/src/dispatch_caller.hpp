@@ -114,6 +114,8 @@ struct DispatchCaller {
     ///      for the same principal, the same canonical arguments minus the continuation
     ///      parameter, and a bounded window after the ticket's first use, so the pair dispatched
     ///      is still the one the human approved. No other stamping site reads that flag.
+    ///      That handler is also the ONLY site that sets `continuation_binding` (below), beside
+    ///      this stamp and only when it is `Ticket`.
     ///      Each is safe because the (plugin, action) pair(s) it dispatches are
     ///      bound by the ticket: `execute_instruction` takes them from its own
     ///      arguments, `execute_bundle` from its `steps` argument (the C8 canon

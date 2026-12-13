@@ -27529,6 +27529,14 @@ McpServer::HandlerFn McpServer::build_handler(
                                               approval_covers_continuation)
                                                  ? yuzu::server::ApprovalProvenance::Ticket
                                                  : yuzu::server::ApprovalProvenance::None;
+                // The binding of the approval this call rode, for a covered row's retry rule
+                // (approval_continuation.hpp). A digest failure leaves it empty: the search still
+                // runs, and the device answers no start token.
+                if (caller.approval_provenance == yuzu::server::ApprovalProvenance::Ticket)
+                    caller.continuation_binding =
+                        yuzu::server::approval_continuation::approval_binding(
+                            param_str(args, "approval_id"), session->username)
+                            .value_or(std::string{});
                 // The approval this call rode, appended to this handler's own audit rows so one
                 // approve row joins every execution that used it (the first slice spends it, the
                 // continuation slices cover themselves with it). `approval_id` was matched against

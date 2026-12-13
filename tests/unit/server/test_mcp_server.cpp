@@ -24515,6 +24515,7 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
     struct Seen {
         std::string root;
         std::string cursor;
+        std::string binding;
         yuzu::server::ApprovalProvenance provenance{yuzu::server::ApprovalProvenance::None};
     };
     std::vector<Seen> dispatched;
@@ -24548,6 +24549,7 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
             if (auto it = params.find("cursor"); it != params.end())
                 seen.cursor = it->second;
             seen.provenance = caller.approval_provenance;
+            seen.binding = caller.continuation_binding;
             dispatched.push_back(std::move(seen));
             return {.sent = 1, .command_id = "cmd-search"};
         },
@@ -24608,6 +24610,11 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
     REQUIRE(dispatched.size() == 1);
     CHECK(dispatched[0].provenance == yuzu::server::ApprovalProvenance::Ticket);
     CHECK(dispatched[0].cursor.empty());
+    // The binding is the server's digest of the spent approval and its submitter, on every slice.
+    const auto expected_binding =
+        yuzu::server::approval_continuation::approval_binding(approval_id, "alice");
+    REQUIRE(expected_binding.has_value());
+    CHECK(dispatched[0].binding == *expected_binding);
     int64_t first_use = 0;
     {
         const auto row = appr.get(approval_id);
@@ -24618,8 +24625,9 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
     }
 
     // 3. Two continuation slices ride the spent ticket: stamped as ticketed, the cursor still reaches
-    // the agent, and the ticket is not consumed again.
-    for (const std::string cursor : {"tok-1", "tok-2"}) {
+    // the agent, and the ticket is not consumed again. A start-token-shaped cursor is an ordinary
+    // token to the server, which never reads it.
+    for (const std::string cursor : {"tok-1", "fss1.start-token-shaped.mac"}) {
         const auto slice = call(arguments("/data", cursor, approval_id));
         INFO("slice " << cursor << ": " << slice.dump());
         REQUIRE_FALSE(slice.contains("error"));
@@ -24627,6 +24635,7 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
         CHECK(dispatched.back().provenance == yuzu::server::ApprovalProvenance::Ticket);
         CHECK(dispatched.back().cursor == cursor);
         CHECK(dispatched.back().root == "/data");
+        CHECK(dispatched.back().binding == *expected_binding);
     }
     REQUIRE(dispatched.size() == 3);
     {
