@@ -228,3 +228,97 @@ component and certificate actions and fixed sweeps are outside it, each for the 
 `search_dir` has no gate and its stored rows are in the ordinary tier; that is Migration debt in the ADR.
 
 Examples in this page use `/opt`, `/srv` and `C:\Program Files`; no real host, account or home path appears.
+
+# Part B. Architecture
+
+## 11. Layers
+
+The framework is layered so that most of it can be tested without a disk. The layer names are the ADR's.
+
+```
+  Surfaces     console, REST, MCP, workflow definition
+               server/core/src/file_search_job_routes.cpp, mcp_file_search_job.cpp,
+               instruction execute routes
+      |
+  Server job   target set, slice dispatch, outcomes, retention
+               server/core/src/file_search_job_{api,rules,store,runner}.*
+      |        one slice per call, a position to continue
+  Plugin       the question and the rows for a match
+               agents/plugins/file_search/src/
+      |
+  Walker       order, bounds, load checks, coverage, position
+               agents/shared/fs_walk.hpp, agents/shared/file_search_*.hpp
+      |
+  OS leg       safe directory listing, volume identity, held handles, bounded OS reads
+               agents/shared/fs_walk_{posix,win}.hpp, agents/core/src/
+```
+
+Three properties hold the layers together:
+
+- **The walker is pure.** It does no I/O of its own: every directory listing and clock read comes through a
+  seam, so its rules are tested over an in-memory tree. The OS legs fill the seam for Linux, macOS and
+  Windows.
+- **A walk is planned before it starts.** The plan fixes the volumes and their order, and a position names its
+  place in that plan, which is how a continuation is refused when the question changed.
+- **The server job is the only place a search spans devices.** An agent never talks to another agent.
+
+## 12. The pieces
+
+| Piece | What it owns | File |
+|---|---|---|
+| Ordered walk (`walk_ordered`) | Sorted depth-first traversal, per-slice bounds, resume from a position, gaps for what it could not list | `agents/shared/fs_walk.hpp` |
+| OS legs | Safe directory listing and entry facts on POSIX and on Windows | `agents/shared/fs_walk_posix.hpp`, `agents/shared/fs_walk_win.hpp` |
+| Volume plan (`build_plan`) | Which mounts a search covers, the allow-list, and why a mount is refused | `agents/shared/file_search_volume_plan.hpp` |
+| Slice governor (`SliceGovernor`) | Pacing inside a slice and the stop decisions | `agents/shared/file_search_governor.hpp` |
+| Load limits and tracker (`LoadLimits`, `LoadTracker`) | The four device-load signals, their hysteresis, and how many busy readings end a slice | `agents/shared/file_search_load.hpp` |
+| Cursor and position | The resumable position and the token that carries it | `agents/shared/file_search_cursor.hpp`, `agents/shared/file_search_position.hpp` |
+| Coverage | Volumes, gaps, the bound on named gaps, the verdict | `agents/shared/file_search_coverage.hpp` |
+| Query | The validated request a position is bound to | `agents/shared/file_search_query.hpp` |
+| Names | The reversible name encoding and the match row | `agents/shared/file_search_names.hpp` |
+| Bounded agent-core reads (ADR-3008) | Device load, executable-header version, NTFS file records, handle-relative opens | `agents/core/src/device_load_read.cpp`, `binary_version_read.cpp`, `win_ntfs_enum.cpp`, `confined_fs_*.cpp` |
+| Server job | Target set, slice dispatch, device outcomes, retained matches, the four routes and four tools | `server/core/src/file_search_job_*.{hpp,cpp}`, `server/core/src/mcp_file_search_job.*` |
+
+## 13. Consumers in this build
+
+| Plugin | Takes from the framework | Carries itself |
+|---|---|---|
+| `file_search` | All of it: ordered walk, plan, governor, load checks, cursor, coverage, names | The question (a name, with optional version and product filters) and the shape of its rows |
+| `certificates` | `scan` and `walk` list directories through the ordered walk; `walk` plans volumes with the shared plan and paces on the shared governor and load tracker | Its own cursor and stages, its user-directory rule, no operator-chosen root, and a link seen on Linux or macOS is not counted |
+| `filesystem` | Nothing of the walk | Its own `walk_bounded` behind `search_dir` and `find_by_hash` |
+| `component_inventory` | Nothing of the walk | Its own breadth-first `walk_shared` over roots the operating-system leg chooses |
+
+## 14. Shipped and proposed, side by side
+
+The same facts as the ADR's Migration debt table, read by decision.
+
+| ADR decision | This build | Proposed |
+|---|---|---|
+| D3 Every answer states what it covered | `file_search` states coverage and names gaps up to a bound, counting the rest. `filesystem` and `component_inventory` report with words of their own. | Every plugin uses the framework's coverage statement. |
+| D4 A call is one slice | `file_search` slices with a sealed, authenticated cursor. `filesystem` has no resumable position. | Every walk is resumable. |
+| D5 The walk protects the device | Load checks run in `file_search` and in `certificates` `walk`. Each plugin that walks keeps its own per-device slot. | One bound on walk slices at once on a device, shared across plugins. |
+| D6 Root or every volume | One root per search. A filesystem of type `overlay` is `not_searched`. | A search of every eligible volume, a macOS disk container as one unit, and the overlay root of a container searched as the device's root. |
+| D7 Choosing where to look | `search`, `package_files`, `find_by_hash`, `scan` and `walk` need an administrator or an approval. `search_dir` has no gate and its stored rows are in the ordinary tier. | One gate and the restricted tier for every cross-tree search action. |
+| D8 The walk lists; reading is separate | The header read of `file_search` re-opens each name match by its path from the root, one open per directory level. `find_by_hash` opens by path. | A held-directory model where the walk can offer one, under ADR-3008 and ADR-3010 in their own change. |
+| D9 One vocabulary | `file_search` compares names by the per-OS rule and states it in its `search` row. The other plugins compare in their own way. | Every consumer reports the same kinds of fact in the same way. |
+| D10 A walk across the estate | A job over an explicit list of devices; a device ends `capped` at the retained bound. | A target set from a scope, a group or all devices; the search continues past the retained page. |
+| D11 Every surface reaches the same walk | REST, MCP and the YAML definition start and read the search. A workflow step carries no parameters. | A step carries parameters and reads the typed outcome. |
+| D13 Consumers move wholesale | `file_search` is wholly on the framework; `certificates` partly; `filesystem` and `component_inventory` are not. | Every plugin that walks does so on the framework alone, under the names `files`, `components` and `certificates`. |
+
+## 15. Rules for a new consumer
+
+A plugin that walks a disk uses the framework and adds only its question and its reading. The eight
+[standing invariants](adr/3013-shared-walker-framework.md#standing-invariants) are the checklist, and the
+[Migration debt](adr/3013-shared-walker-framework.md#migration-debt) table lists the walks no new caller may
+use. A change that touches one of those invariants is a change to the ADR first.
+
+## 16. Where the code and tests are
+
+- Walker and shared pieces: `agents/shared/fs_walk*.hpp`, `agents/shared/file_search_*.hpp`.
+- The plugin: `agents/plugins/file_search/` (README, `src/`).
+- Bounded reads: `agents/core/src/` and `agents/core/include/yuzu/agent/`.
+- Server job: `server/core/src/file_search_job_*`, `server/core/src/mcp_file_search_job.*`.
+- Agent tests: `tests/unit/test_file_search_*.cpp`, `tests/unit/test_certificates_walk.cpp`,
+  `tests/unit/test_confined_fs_walk.cpp`, and the fixtures `tests/unit/fs_walk_fixture_tree.hpp` and
+  `tests/unit/file_search_test_support.hpp`.
+- Server tests: `tests/unit/server/test_file_search_job_*.cpp`, `tests/unit/server/test_mcp_file_search_job.cpp`.
+- Source and tier tripwires: `tests/test_file_search_source_tripwire.py`, `tests/test_file_search_read_tier_tripwire.py`.
