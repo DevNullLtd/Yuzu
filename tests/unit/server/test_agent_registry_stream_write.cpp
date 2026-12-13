@@ -768,3 +768,43 @@ TEST_CASE("the registry publishes a stream and its session id together and regis
     CHECK(header.substr(interval, header.find(';', interval) - interval)
               .find("std::chrono::milliseconds{1000}") != std::string_view::npos);
 }
+
+// Governance F2: the direct path's protective route is decided from the server's own record of
+// what it wrote to the stream, never from the answering frame.
+TEST_CASE("take_protective_answer: once per protective command written to the stream, never "
+          "for an ordinary or unknown command",
+          "[server][agent_registry][stream_write][protective_route]") {
+    FakeStream stream;
+    Fixture f;
+    f.add("agent-1");
+    f.registry.set_stream("agent-1", &stream);
+    auto prot = [](const std::string& id, const char* plugin, const char* action) {
+        agent_pb::CommandRequest c;
+        c.set_command_id(id);
+        c.set_plugin(plugin);
+        c.set_action(action);
+        c.set_dispatch_tag("v1|ro|none|0123456789abcdef0123456789abcdef");
+        return ClassifiedCommandTestAccess::make(std::move(c));
+    };
+    REQUIRE(f.registry.send_to("agent-1", prot("q1", "firewall", "quarantine")));
+    REQUIRE(f.registry.send_to("agent-1", prot("g1", "__guard__", "push_rules")));
+    REQUIRE(f.registry.send_to("agent-1", command("o1")));
+    CHECK_FALSE(f.registry.take_protective_answer("agent-1", "o1"));     // ordinary
+    CHECK_FALSE(f.registry.take_protective_answer("agent-1", "made-up")); // never sent
+    CHECK_FALSE(f.registry.take_protective_answer("agent-2", "q1"));     // another agent
+    CHECK(f.registry.take_protective_answer("agent-1", "q1"));
+    CHECK_FALSE(f.registry.take_protective_answer("agent-1", "q1")); // consumed: one frame only
+    CHECK(f.registry.take_protective_answer("agent-1", "g1"));
+    // A write that failed is forgotten.
+    stream.release(false);
+    CHECK_FALSE(f.registry.send_to("agent-1", prot("q2", "firewall", "release")));
+    CHECK_FALSE(f.registry.take_protective_answer("agent-1", "q2"));
+    // Bounded: the oldest record is forgotten past the cap.
+    stream.release(true);
+    for (std::size_t i = 0; i <= AgentRegistry::kMaxProtectiveAwaiting; ++i)
+        REQUIRE(f.registry.send_to("agent-1",
+                                   prot("s" + std::to_string(i), "firewall", "quarantine_status")));
+    CHECK_FALSE(f.registry.take_protective_answer("agent-1", "s0"));
+    CHECK(f.registry.take_protective_answer(
+        "agent-1", "s" + std::to_string(AgentRegistry::kMaxProtectiveAwaiting)));
+}
