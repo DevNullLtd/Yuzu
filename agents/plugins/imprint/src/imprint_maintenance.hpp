@@ -39,7 +39,8 @@ enum class TickOutcome {
     store_error, ///< the settings or the store could not be read or written
 };
 
-/// One tick. Off means no index work and no store write: the settings are read and nothing else.
+/// One tick: up to kMaxBatchesPerTick batches, each reading the stored settings under the store lock
+/// that runs it. Off means no index work and no store write: the settings are read and nothing else.
 /// `stop_requested` is checked between batches.
 [[nodiscard]] TickOutcome run_tick(ImprintDb& db, const std::function<bool()>& stop_requested,
                                    int64_t now_epoch_seconds);

@@ -194,7 +194,9 @@ flowchart LR
 
 - **One thread.** The worker owns the plugin's one `std::thread` and joins it in its destructor, so no
   thread outlives the plugin. A tick is a bounded number of batches that checks for a stop between batches,
-  so a join returns within one batch. With the switch off a tick reads the settings and writes nothing.
+  so a join returns within one batch. Each batch reads the stored switch and budget under the store lock it
+  runs in, so a switch-off or a corrected budget takes effect at the next batch, and with the switch off a
+  batch reads the settings and writes nothing.
 - **One containment.** `execute` runs its body inside `execute_contained`, so an exception becomes one
   `error|<os>:leg:exception` row, an `UNAVAILABLE` status and return code 1. If building that row throws
   too, the action still returns 1 and nothing unwinds across the plugin boundary.

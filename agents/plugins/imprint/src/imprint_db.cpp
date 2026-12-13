@@ -1333,11 +1333,16 @@ std::expected<std::optional<int64_t>, std::string> ImprintDb::coldest_volume_loc
     return best;
 }
 
-std::expected<BudgetStep, std::string> ImprintDb::enforce_budget(const Settings& settings,
-                                                                 int64_t batch_rows,
+std::expected<BudgetStep, std::string> ImprintDb::enforce_budget(int64_t batch_rows,
                                                                  int64_t batch_pages, int64_t now) {
     std::lock_guard lock(mu_);
     BudgetStep step;
+    const auto stored = settings_locked();
+    if (!stored)
+        return std::unexpected(std::move(stored.error()));
+    const Settings& settings = *stored;
+    if (!settings.enabled)
+        return step; // off: the index is kept and inert, and nothing is written
     if (auto r = apply_budget_locked(settings.budget_bytes); !r)
         return std::unexpected(std::move(r.error()));
     const auto bytes = storage_bytes_locked();

@@ -10,24 +10,17 @@ namespace yuzu::imprint {
 
 TickOutcome run_tick(ImprintDb& db, const std::function<bool()>& stop_requested,
                      int64_t now_epoch_seconds) {
-    const auto settings = db.settings();
-    if (!settings) {
-        spdlog::warn("Imprint: the settings could not be read: {}", settings.error());
-        return TickOutcome::store_error;
-    }
-    if (!settings->enabled)
-        return TickOutcome::idle; // off: the index is kept and inert, and nothing is written
-
     TickOutcome outcome = TickOutcome::idle;
     for (int batch = 0; batch < kMaxBatchesPerTick && !stop_requested(); ++batch) {
-        const auto step =
-            db.enforce_budget(*settings, kBatchRows, kBatchPages, now_epoch_seconds);
+        // Each batch reads the settings under the store lock it runs in: off, it does nothing, so no
+        // batch starts after a configure that switched the index off has answered.
+        const auto step = db.enforce_budget(kBatchRows, kBatchPages, now_epoch_seconds);
         if (!step) {
             spdlog::warn("Imprint: the budget could not be enforced: {}", step.error());
             return TickOutcome::store_error;
         }
         if (!step->pending)
-            return TickOutcome::idle;
+            return TickOutcome::idle; // off, or within the budget
         if (step->stuck) {
             spdlog::warn("Imprint: the store is over its budget and has nothing left to evict");
             return TickOutcome::idle;

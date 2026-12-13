@@ -263,13 +263,15 @@ public:
     /// Returns up to `batch_pages` free pages to the filesystem (`PRAGMA incremental_vacuum`) and
     /// answers how many it released.
     [[nodiscard]] std::expected<int64_t, std::string> trim(int64_t batch_pages);
-    /// One bounded step toward `settings.budget_bytes`: apply the page ceiling; if the file is
-    /// still larger than it allows (a lowered budget), return free pages (trim) or, with none to
-    /// return, evict one batch from the coldest directory of any volume; apply the ceiling again.
-    /// Call it until `pending` clears. Never asks the free-disk floor: eviction and trim are what
-    /// make room.
+    /// One bounded step toward the stored budget: apply the page ceiling; if the file is still larger
+    /// than it allows (a lowered budget), return free pages (trim) or, with none to return, evict one
+    /// batch from the coldest directory of any volume; apply the ceiling again. Call it until
+    /// `pending` clears. The settings are read under the same lock that runs the step, so a switch
+    /// turned off or a budget changed by a configure that has answered is seen by the very next step:
+    /// switched off, the step does nothing and is never pending. Never asks the free-disk floor:
+    /// eviction and trim are what make room.
     [[nodiscard]] std::expected<BudgetStep, std::string>
-    enforce_budget(const Settings& settings, int64_t batch_rows, int64_t batch_pages, int64_t now);
+    enforce_budget(int64_t batch_rows, int64_t batch_pages, int64_t now);
 
     /// Adds a volume (state `building`) or refreshes what the operating system reports about a
     /// known one, and answers its id. `now` is epoch seconds.

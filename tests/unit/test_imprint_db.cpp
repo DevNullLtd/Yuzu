@@ -812,7 +812,8 @@ TEST_CASE("imprint db: a name directly in a volume root is never evicted and no 
     // A store over its budget with nothing but root names reads stuck: it keeps what it holds.
     Settings tiny;
     tiny.budget_bytes = 1;
-    const auto step = s.db->enforce_budget(tiny, 100, 100, 3);
+    REQUIRE(s.db->update_settings(change_to(tiny)).has_value());
+    const auto step = s.db->enforce_budget(100, 100, 3);
     REQUIRE(step.has_value());
     CHECK(step->pending);
     CHECK(step->stuck);
@@ -989,12 +990,13 @@ TEST_CASE("imprint db: lowering the budget reports a pending reduction until the
     CHECK(s.db->indexing_state_now(settings, 100 * kGiB) != IndexingState::budget_reduction_pending);
 
     settings.budget_bytes = kMinBudgetBytes;
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
     CHECK(s.db->indexing_state_now(settings, 100 * kGiB) == IndexingState::budget_reduction_pending);
     bool freed_pages = false;
     bool evicted = false;
     int steps = 0;
     for (; steps < 500; ++steps) {
-        const auto step = s.db->enforce_budget(settings, 300, 500, 100 + steps);
+        const auto step = s.db->enforce_budget(300, 500, 100 + steps);
         REQUIRE(step.has_value());
         CHECK_FALSE(step->stuck);
         freed_pages = freed_pages || step->freed_pages > 0;
@@ -1016,7 +1018,8 @@ TEST_CASE("imprint db: lowering the budget reports a pending reduction until the
 
     // A step with nothing over the ceiling changes nothing.
     settings.budget_bytes = 256 * kMiB;
-    const auto idle = s.db->enforce_budget(settings, 300, 500, 999);
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
+    const auto idle = s.db->enforce_budget(300, 500, 999);
     REQUIRE(idle.has_value());
     CHECK_FALSE(idle->pending);
     CHECK(idle->evicted_names == 0);
@@ -1087,6 +1090,35 @@ TEST_CASE("imprint tick: a stop request ends the tick between batches", "[imprin
     const auto stop_after_two = [&checks] { return ++checks > 2; };
     CHECK(run_tick(*s.db, stop_after_two, 1) == TickOutcome::more);
     CHECK(checks == 3); // two batches ran; the third check stopped the tick
+}
+
+TEST_CASE("imprint tick: a switch turned off between batches ends the work at once",
+          "[imprint][db][worker]") {
+    // The tick reads the stored settings for every batch under the lock that runs the batch, so a
+    // configure that has answered `off` cannot be followed by another batch of eviction.
+    Store s{"yuzu_test_imprint_tick_off_"};
+    const int64_t small_ceiling = hard_ceiling_pages(kMinBudgetBytes, 4096);
+    REQUIRE(s.db->apply_budget(256 * kMiB).has_value());
+    fill_to_pages(s, small_ceiling + 3000);
+    Settings settings;
+    settings.budget_bytes = kMinBudgetBytes;
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
+
+    int checks = 0;
+    std::optional<Snapshot> at_off;
+    const auto switch_off_after_the_first_batch = [&] {
+        if (++checks == 2) { // between batch 1 and batch 2, as a configure on another thread would land
+            SettingsChange off;
+            off.enabled = false;
+            REQUIRE(s.db->update_settings(off).has_value());
+            at_off = snapshot_of(s);
+        }
+        return false;
+    };
+    CHECK(run_tick(*s.db, switch_off_after_the_first_batch, 1) == TickOutcome::idle);
+    CHECK(checks == 2);
+    REQUIRE(at_off.has_value());
+    CHECK(snapshot_of(s) == *at_off); // the second batch found the switch off and wrote nothing
 }
 
 TEST_CASE("imprint worker: a stop request returns within the batch in flight",
