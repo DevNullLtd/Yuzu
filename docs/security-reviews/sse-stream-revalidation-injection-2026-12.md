@@ -19,7 +19,7 @@ design decision inside it and the controls that pin it.
 ## The problem
 
 A recheck must answer "would a fresh request with this credential be admitted with the same fleet-read
-scope?" without being a request. The only thing that answers it is `require_fleet_read`, which
+scope?" without being a request (one stale RBAC view case differs; see "Residual risks"). The only thing that answers it is `require_fleet_read`, which
 authenticates through `require_auth(req)`, re-runs the RBAC, management-group and (for a service-scoped
 token) tag reads, and renders a refusal into a response and an audit row. A recheck needs the same answer
 and none of the side effects: it must not slide a cookie session's idle window, must not render, and must

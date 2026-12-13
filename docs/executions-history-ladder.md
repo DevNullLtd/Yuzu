@@ -981,8 +981,8 @@ the response routes.
   refused connection carries no frame to stop on. A live browser run saw it keep retrying, refused with
   `403` and backing off to about once a minute, after a grant was removed while the session stayed valid
   (each refused attach writes a denial row); after a session revoke the page left for the sign-in page.
-  The reconnect behaviour of the drawer, the Executions page and the htmx pages was checked in headless
-  Chrome against a stub server, not a real one.
+  The retry behaviour of the drawer and the Executions page, and the dashboard console's second-stream
+  fix, were checked in headless Chrome against a stub server, not a real one.
 
 **Evidence.** Only a server-initiated close for `credential_revoked`, `authority_changed` or
 `auth_unavailable` writes an audit row (the last one too, although its frame is `stream-renew`), one verb
