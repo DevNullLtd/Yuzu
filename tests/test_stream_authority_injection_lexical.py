@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pin: the stream-recheck session injection in auth_routes.cpp stays one function wide (#7815).
 
-`AuthRoutes::stream_authority` rechecks a held-open SSE stream by running the unchanged
+`AuthRoutes::stream_authorities` rechecks a held-open SSE stream by running the unchanged
 `require_fleet_read` under a file-local probe scope that carries an INJECTED, already-validated
 session and a stream-recheck marker. While the marker is set `require_auth` returns the injected
 session instead of resolving the request, and `audit_log` withholds every row. That is safe only
@@ -14,7 +14,9 @@ on code with comments and string literals blanked:
      `AuthRoutes::require_auth(` (the one read, guarded by the marker) and the body of
      `AuthRoutes::fleet_read_for_stream_recheck(` (the one write);
   3. `stream_recheck` is READ only in `require_auth` and `audit_log`;
-  4. `fleet_read_for_stream_recheck(` has exactly one call, inside `AuthRoutes::stream_authority(`;
+  4. `fleet_read_for_stream_recheck(` has exactly one call, inside
+     `AuthRoutes::read_stream_scope(`, and `read_stream_scope(` has exactly one call, inside
+     `AuthRoutes::stream_authorities(`;
   5. `AuditProbeScope` is named in no file other than auth_routes.cpp (it stays file-local, so no
      other translation unit can build a scope).
 
@@ -83,10 +85,12 @@ def check(files):
     fleet = body_of(home, "AuthRoutes::fleet_read_for_stream_recheck(")
     req_auth = body_of(home, "AuthRoutes::require_auth(")
     audit = body_of(home, "AuthRoutes::audit_log(")
-    stream = body_of(home, "AuthRoutes::stream_authority(")
+    scope_read = body_of(home, "AuthRoutes::read_stream_scope(")
+    stream = body_of(home, "AuthRoutes::stream_authorities(")
     scope = body_of(home, "struct AuditProbeScope {")
     for name, b in (("fleet_read_for_stream_recheck", fleet), ("require_auth", req_auth),
-                    ("audit_log", audit), ("stream_authority", stream),
+                    ("audit_log", audit), ("read_stream_scope", scope_read),
+                    ("stream_authorities", stream),
                     ("struct AuditProbeScope", scope)):
         if b is None:
             fails.append("could not find exactly one definition of %s" % name)
@@ -126,12 +130,16 @@ def check(files):
                 fails.append("(3) `stream_recheck` read outside require_auth/audit_log")
                 break
 
-    # 4. one caller of the recheck gate, inside stream_authority.
+    # 4. one caller of the recheck gate, and one caller of that caller.
     calls = [m.start() for m in re.finditer(r"(?<![A-Za-z0-9_:])fleet_read_for_stream_recheck\s*\(",
                                             home)]
-    if len(calls) != 1 or not inside(calls[0], stream):
+    if len(calls) != 1 or not inside(calls[0], scope_read):
         fails.append("(4) `fleet_read_for_stream_recheck(` must be called exactly once, inside "
-                     "AuthRoutes::stream_authority (found %d)" % len(calls))
+                     "AuthRoutes::read_stream_scope (found %d)" % len(calls))
+    reads = [m.start() for m in re.finditer(r"(?<![A-Za-z0-9_:])read_stream_scope\s*\(", home)]
+    if len(reads) != 1 or not inside(reads[0], stream):
+        fails.append("(4) `read_stream_scope(` must be called exactly once, inside "
+                     "AuthRoutes::stream_authorities (found %d)" % len(reads))
     for rel, c in code.items():
         if rel != HOME and "fleet_read_for_stream_recheck" in c and not rel.endswith("auth_routes.hpp"):
             fails.append("(4) fleet_read_for_stream_recheck named outside its home (%s)" % rel)
@@ -169,8 +177,12 @@ def selftest():
 
     mutate("second marker site", HOME, "bool stream_recheck = false;",
            "bool stream_recheck = false; bool leak() { stream_recheck = true; return true; }")
-    mutate("marker set in stream_authority", HOME, "StreamAuthority out; // defaults",
-           "AuditProbeScope sneak; sneak.stream_recheck = true; StreamAuthority out; // defaults")
+    decl = "std::vector<StreamAuthority> answers(targets.size());"
+    mutate("marker set in stream_authorities", HOME, decl,
+           "AuditProbeScope sneak; sneak.stream_recheck = true; " + decl)
+    mutate("second caller of the scope read", HOME, "bool AuthRoutes::audit_log(",
+           "void leak_read() { read_stream_scope(); }\n"
+           "bool AuthRoutes::audit_log(")
     mutate("scope type leaked to a header", "server/core/src/auth_routes.hpp",
            "class AuthRoutes {", "struct AuditProbeScope; class AuthRoutes {")
     mutate("injected read outside require_auth", HOME, "bool AuthRoutes::audit_log(",
@@ -179,7 +191,7 @@ def selftest():
     if failures:
         print("\n".join(failures))
         return 1
-    print("OK: %d mutations caught" % 4)
+    print("OK: %d mutations caught" % 5)
     return 0
 
 

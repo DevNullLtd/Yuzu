@@ -28,7 +28,11 @@ comments and string literals blanked:
      with `id:`.
   F. each route block holds an `UnwindGuard` between the bus subscription and
      `set_chunked_content_provider`, and dismisses it only after that call: the releaser that
-     undoes the subscription exists only once the provider is installed.
+     undoes the subscription exists only once the provider is installed. A gauge the block bumps is
+     bumped only after that guard, so a throwing subscribe cannot leave it one too high.
+  G. every `set_chunked_content_provider(` call under server/core/src is one counted in
+     PROVIDER_SITES. A new held-open response fails here until someone says how it is ended when
+     the caller's authority changes (or why it need not be).
 
 WHAT THIS DOES NOT PROVE (a lexical gate is not a C++ parser): a call kept in a block but made
 unreachable, a seam passed as a null pointer expression, or a guard whose body is wrong in a way
@@ -65,6 +69,16 @@ ROUTES = {
 }
 
 WATCH_TOKENS = ("make_stream_watch(", ".on_pass(", "close_stream(")
+
+# file -> how many chunked responses it installs, and what ends each on lost authority.
+PROVIDER_SITES = {
+    SRC + "rest_api_v1.cpp": 1,            # the seam (checks A, B)
+    SRC + "workflow_routes.cpp": 1,        # the seam
+    SRC + "legacy_events_routes.cpp": 1,   # the seam
+    SRC + "mcp_stream.cpp": 1,             # McpStreamPump's own revalidation
+    SRC + "mcp_server.cpp": 1,             # McpPostPump's own revalidation
+    SRC + "software_export_routes.cpp": 1,  # a bounded download, not a held-open stream
+}
 
 
 def blank(text: str) -> str:
@@ -155,6 +169,9 @@ def check_route(key, files, watch_checked):
         dismiss = re.search(r"\b%s\s*\.\s*dismiss\s*\(" % guard.group(1), body)
         if not dismiss or dismiss.start() < provider.start():
             fails.append("%s: F: the guard must be dismissed after set_chunked_content_provider" % key)
+        bump = re.search(r"gauge\s*\([^;]*?\.\s*increment\s*\(", body)
+        if bump and bump.start() < guard.start():
+            fails.append("%s: F: a gauge is bumped before the UnwindGuard that undoes it" % key)
 
     # B. the watch call, for the surfaces whose recheck has landed.
     if key in watch_checked:
@@ -246,6 +263,20 @@ def check_frame(files):
     return fails
 
 
+def check_provider_sites(files):
+    found = {}
+    for rel, text in files.items():
+        if not rel.startswith(SRC) or "set_chunked_content_provider" not in text:
+            continue
+        n = len(re.findall(r"set_chunked_content_provider\s*\(", blank(text)))
+        if n:
+            found[rel] = n
+    return ["G: %s installs %d chunked response(s), PROVIDER_SITES says %d"
+            % (rel, found.get(rel, 0), PROVIDER_SITES.get(rel, 0))
+            for rel in sorted(set(found) | set(PROVIDER_SITES))
+            if found.get(rel, 0) != PROVIDER_SITES.get(rel, 0)]
+
+
 def check(files, watch_checked=WATCH_CHECKED_SURFACES):
     fails = []
     for key in ROUTES:
@@ -253,6 +284,7 @@ def check(files, watch_checked=WATCH_CHECKED_SURFACES):
     fails += check_server(files)
     fails += check_require_auth(files)
     fails += check_frame(files)
+    fails += check_provider_sites(files)
     return fails
 
 
@@ -261,6 +293,12 @@ def load():
     for rel in {r[0] for r in ROUTES.values()} | {SRC + "server.cpp", SRC + "auth_routes.cpp",
                                                    SRC + "stream_authority_api.cpp"}:
         files[rel] = (ROOT / rel).read_text(encoding="utf-8", errors="replace")
+    for path in sorted((ROOT / SRC).glob("*.cpp")):
+        rel = SRC + path.name
+        if rel not in files:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if "set_chunked_content_provider" in text:
+                files[rel] = text
     return files
 
 
@@ -337,10 +375,19 @@ def selftest():
     for key, (rel, _anchor, _seam, _captured) in ROUTES.items():
         mutate("%s: unwind guard removed" % key, rel, "UnwindGuard undo_subscribe", "NoGuard undo_subscribe")
         mutate("%s: guard never dismissed" % key, rel, "undo_subscribe.dismiss();", "")
+    # check G: an unlisted held-open response, and a second one in a listed file.
+    new_file = dict(base, **{SRC + "brand_new_routes.cpp":
+                             "void f() { res.set_chunked_content_provider(a, b); }"})
+    if not check(new_file):
+        failures.append("mutation not caught: a chunked response in a new file")
+    mutate("rest: a second chunked response", rest, "undo_subscribe.dismiss();",
+           "undo_subscribe.dismiss(); res.set_chunked_content_provider(a, b);")
+    mutate("rest: gauge bumped before the guard", rest, "bool counted_active = false;",
+           'metrics_registry->gauge("g", {}).increment(); bool counted_active = false;')
     if failures:
         print("\n".join(failures))
         return 1
-    print("OK: 19 mutations caught, check B is not vacuous")
+    print("OK: 22 mutations caught, check B is not vacuous")
     return 0
 
 

@@ -60,6 +60,7 @@ struct Fixture {
     explicit Fixture(std::vector<sr::ScopeSet> attach = {set_of({"a1", "a2"})}) {
         cfg.tick_jitter_max = 0ms;
         cfg.grace_jitter_max = 0ms;
+        cfg.lifetime_jitter_max = 0ms;
         answer = {CredentialCheck::kValid, {admitted(attach.empty() ? sr::ScopeSet{} : attach[0])}};
         if (attach.size() > 1) {
             answer.scopes.clear();
@@ -100,10 +101,12 @@ TEST_CASE("the fixed cadence constants are the ruled values", "[stream][watch][7
     CHECK(sr::kStreamRecheckTick == 10s);
     CHECK(sr::kStreamRecheckGrace == 30s);
     CHECK(sr::kStreamMaxLifetime == 30min);
+    CHECK(sr::kStreamLifetimeJitterMax == 3min);
     Watch::Config cfg;
     CHECK(cfg.tick == sr::kStreamRecheckTick);
     CHECK(cfg.grace == sr::kStreamRecheckGrace);
     CHECK(cfg.lifetime == std::chrono::milliseconds(30min));
+    CHECK(cfg.lifetime_jitter_max == std::chrono::milliseconds(3min));
 }
 
 TEST_CASE("no recheck runs before the tick is due", "[stream][watch][7815]") {
@@ -400,6 +403,68 @@ TEST_CASE("an unknown credential verdict closes", "[stream][watch][7815]") {
     const auto d = f.pass_at_next_check();
     CHECK(d.action == Act::kClose);
     CHECK(d.reason == Reason::kAuthUnavailable);
+}
+
+TEST_CASE("each stream's lifetime is shortened by its own amount and never lengthened",
+          "[stream][watch][7815]") {
+    Fixture f;
+    f.cfg.tick = 1h; // no recheck is due inside the lifetime
+    f.cfg.lifetime_jitter_max = sr::kStreamLifetimeJitterMax;
+    constexpr int kStreams = 64;
+    std::vector<std::unique_ptr<Watch>> streams;
+    for (int i = 0; i < kStreams; ++i) {
+        f.make({set_of({"a1", "a2"})});
+        streams.push_back(std::move(f.watch));
+    }
+    f.advance(27min - 1ms);
+    for (auto& w : streams)
+        REQUIRE(w->on_pass().action == Act::kContinue);
+    f.advance(90s + 1ms);
+    int closed = 0;
+    for (auto& w : streams)
+        closed += w->on_pass().action == Act::kClose ? 1 : 0;
+    CHECK(closed > 0);
+    CHECK(closed < kStreams);
+    f.advance(90s);
+    for (auto& w : streams) {
+        const auto d = w->on_pass();
+        CHECK(d.action == Act::kClose);
+        CHECK(d.reason == Reason::kLifetimeExpired);
+    }
+}
+
+TEST_CASE("the grace is measured from when the confirming recheck was asked, not when it returned",
+          "[stream][watch][7815]") {
+    Fixture f;
+    f.recheck_takes = 4s;
+    REQUIRE(f.pass_at_next_check().action == Act::kContinue);
+    const auto asked = f.now - 4s;
+    f.recheck_takes = 0ms;
+    f.answer.credential = CredentialCheck::kIndeterminate;
+    REQUIRE(f.pass_at_next_check().action == Act::kContinue);
+    f.now = asked + 30s;
+    CHECK(f.watch->on_pass().action == Act::kContinue);
+    f.advance(1ms);
+    const auto d = f.watch->on_pass();
+    CHECK(d.action == Act::kClose);
+    CHECK(d.reason == Reason::kAuthUnavailable);
+}
+
+TEST_CASE("an answer from a stale view confirms the attach scope and is not acted on otherwise",
+          "[stream][watch][7815]") {
+    const bool wider = GENERATE(false, true);
+    CAPTURE(wider);
+    Fixture f; // attached with a1, a2
+    f.answer.scopes[0].stale_view = true;
+    for (int i = 0; i < 12; ++i) // two minutes: the equal answer keeps confirming
+        REQUIRE(f.pass_at_next_check().action == Act::kContinue);
+    f.answer.scopes[0].scope = wider ? set_of({"a1", "a2", "a3"}) : set_of({"a1"});
+    REQUIRE(f.pass_at_next_check().action == Act::kContinue);
+    f.advance(30s);
+    const auto d = f.watch->on_pass();
+    CHECK(d.action == Act::kClose);
+    CHECK(d.reason == Reason::kAuthUnavailable);
+    CHECK(d.cause == Cause::kDegradedGraceExpired);
 }
 
 TEST_CASE("the lifetime closes the stream without needing a recheck", "[stream][watch][7815]") {

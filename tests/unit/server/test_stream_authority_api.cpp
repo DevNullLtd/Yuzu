@@ -97,7 +97,7 @@ struct Rig {
     sr::StreamCloseInfo info(det::SseSurface surface) {
         sr::StreamCloseInfo i;
         i.surface = surface;
-        i.request = &request;
+        i.request = std::make_shared<const httplib::Request>(request);
         i.principal = {"mina", "admin", ""};
         i.correlation_id = "cid-1";
         if (surface != det::SseSurface::kLegacyEvents) {
@@ -442,6 +442,16 @@ TEST_CASE("the close counters are described and seeded at zero for every surface
     CHECK(text.find("# TYPE yuzu_server_sse_stream_closes_total counter") != std::string::npos);
     CHECK(text.find("# TYPE yuzu_server_sse_stream_close_audit_failed_total counter") !=
           std::string::npos);
+    CHECK(text.find("# TYPE yuzu_server_sse_stream_frames_dropped_total counter") !=
+          std::string::npos);
+    // The close count precedes the frame write, so the HELP must not claim delivery.
+    CHECK(text.find("counted before the final frame") != std::string::npos);
+    CHECK(text.find("wrote a final frame") == std::string::npos);
+    for (const char* surface : {"api_events", "dashboard_exec", "legacy_events"}) {
+        const auto series = std::string("yuzu_server_sse_stream_frames_dropped_total{surface=\"") +
+                            surface + "\"} 0";
+        CHECK(text.find(series) != std::string::npos);
+    }
     std::size_t close_series = 0;
     std::size_t failed_series = 0;
     std::size_t at = 0;
@@ -487,6 +497,17 @@ TEST_CASE("make_stream_authority_api refuses a missing recheck and carries the i
     CHECK(api->watch.lifetime == sr::kStreamMaxLifetime);
 }
 
+// A provider must say what stops a recheck between targets, and the close facts must own the
+// request they name. Both are compile-time facts.
+template <class Api>
+concept watch_without_closing = requires(Api api, std::shared_ptr<const httplib::Request> req) {
+    sr::make_stream_watch(api, req, std::string{}, std::vector<sr::ScopeTarget>{},
+                          std::vector<sr::ScopeSet>{});
+};
+static_assert(!watch_without_closing<std::shared_ptr<const sr::StreamAuthorityApi>>);
+static_assert(std::is_same_v<decltype(sr::StreamCloseInfo::request),
+                             std::shared_ptr<const httplib::Request>>);
+
 TEST_CASE("make_stream_watch rechecks with the stream's own request and the attach principal",
           "[stream][close][7815]") {
     int calls = 0;
@@ -508,8 +529,8 @@ TEST_CASE("make_stream_watch rechecks with the stream's own request and the atta
     REQUIRE(api);
     auto req = std::make_shared<httplib::Request>();
     req->set_header("Authorization", "Bearer t");
-    auto watch = sr::make_stream_watch(api, req, "mina", {{"Execution", "Read"}},
-                                       {sr::ScopeSet{}});
+    auto watch =
+        sr::make_stream_watch(api, req, "mina", {{"Execution", "Read"}}, {sr::ScopeSet{}}, {});
     const auto d = watch.on_pass();
     CHECK(calls == 1);
     CHECK(seen_principal == "mina");

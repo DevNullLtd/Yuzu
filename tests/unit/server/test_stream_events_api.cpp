@@ -238,6 +238,7 @@ struct EventsRig {
         seam->watch.grace = opts.grace;
         seam->watch.grace_jitter_max = 0ms;
         seam->watch.lifetime = opts.lifetime;
+        seam->watch.lifetime_jitter_max = 0ms;
         seam->retry_after_min = std::chrono::milliseconds{kRetryMs};
         seam->retry_after_jitter_max = 0ms;
         seam->metrics = &metrics;
@@ -996,6 +997,31 @@ TEST_CASE("events stream: a parked recheck holds no lock a publisher needs",
     CHECK(out.done_called);
 }
 
+namespace {
+struct JoinOnExit {
+    std::thread& thread;
+    ~JoinOnExit() {
+        if (thread.joinable())
+            thread.join();
+    }
+};
+} // namespace
+
+TEST_CASE("events stream: frames the queue cap discards are counted by surface",
+          "[pg][stream][events_api][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    EventsRig R{db.dsn()};
+    const auto exec = R.r.ids.run;
+    auto res = R.attach(exec, ExecutionOwnerRig::bearer(R.r.creds.mina));
+    const int cap = static_cast<int>(det::kPerConnectionQueueCapDefault);
+    for (int i = 0; i < cap + 7; ++i)
+        R.transition(exec, "a1");
+    const auto run = drive(*res);
+    CHECK(run.body.find("\"dropped_count\":7,") != std::string::npos);
+    CHECK(R.metrics.counter(sr::kMetricStreamFramesDropped, {{"surface", "api_events"}}).value() ==
+          7);
+}
+
 TEST_CASE("events stream: publish racing a close never writes a frame after the decision",
           "[pg][stream][events_api][7815]") {
     YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
@@ -1013,6 +1039,8 @@ TEST_CASE("events stream: publish racing a close never writes a frame after the 
             for (int k = 0; k < 100; ++k)
                 R.transition(exec, "a1");
         });
+        // A failed REQUIRE below unwinds past a joinable thread, which would terminate the run.
+        const JoinOnExit join_publisher{publisher};
         const auto out = drive(*res);
         // The pass swapped whatever had arrived and then decided: the body is the close frame
         // alone, however the publisher interleaved with it.

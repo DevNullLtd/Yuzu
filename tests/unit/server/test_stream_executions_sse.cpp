@@ -160,6 +160,7 @@ struct Live {
         sr::StreamAuthorityWatch::Config cfg; // production tick, grace and lifetime
         cfg.tick_jitter_max = 0ms;
         cfg.grace_jitter_max = 0ms;
+        cfg.lifetime_jitter_max = 0ms;
         auto real = sr::recheck_via_auth_routes(*r.auth);
         api = sr::make_stream_authority_api(
             [this, real](const httplib::Request& req, const std::string& principal,
@@ -704,6 +705,8 @@ TEST_CASE("a dashboard reader that stalls loses the oldest frames and is told ho
     CHECK(has(run.body, "event: events-dropped\ndata: {\"execution_id\":\"" + exec +
                             "\",\"type\":\"events-dropped\",\"dropped_count\":5,"));
     CHECK(agents_of(parse_frames(run.body)).size() == static_cast<std::size_t>(cap));
+    CHECK(L.metrics.counter(sr::kMetricStreamFramesDropped, {{"surface", "dashboard_exec"}})
+              .value() == 5);
 }
 
 TEST_CASE("a dashboard recheck that falls due between two frames stops the batch and can end "

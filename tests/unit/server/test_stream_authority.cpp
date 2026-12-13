@@ -221,7 +221,7 @@ TEST_CASE("stream_authority: a cookie served from an unrefreshed session cache r
     auto api = sr::make_stream_authority_api(
         sr::recheck_via_auth_routes(*r.auth), {}, nullptr, [&now] { return now; }, cfg);
     const auto watch_for = [&] {
-        return sr::make_stream_watch(api, req, user, {{"Execution", "Read"}}, {std::nullopt});
+        return sr::make_stream_watch(api, req, user, {{"Execution", "Read"}}, {std::nullopt}, {});
     };
     // Only the session store fails: the grant reads behind the gate keep answering.
     yuzu::test::SqlFault no_generation{
@@ -308,7 +308,8 @@ TEST_CASE("stream_authority: a healthy session store never looks unconfirmed",
     cfg.grace_jitter_max = 0ms;
     auto api = sr::make_stream_authority_api(
         sr::recheck_via_auth_routes(*r.auth), {}, nullptr, [&now] { return now; }, cfg);
-    auto watch = sr::make_stream_watch(api, req, "mina", {{"Execution", "Read"}}, {std::nullopt});
+    auto watch =
+        sr::make_stream_watch(api, req, "mina", {{"Execution", "Read"}}, {std::nullopt}, {});
     for (int tick = 0; tick < 12; ++tick) { // two minutes, four grace windows
         CAPTURE(tick);
         now += cfg.tick;
@@ -362,7 +363,7 @@ TEST_CASE("stream_authority: rechecking a cookie stream never slides the idle wi
           "[pg][stream_authority][idle][7815]") {
     YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
     ExecutionOwnerRig r{db.dsn()};
-    r.auth_mgr.set_session_inactivity(std::chrono::seconds(2));
+    r.auth_mgr.set_session_inactivity(std::chrono::seconds(40));
     const auto token = r.cookie_session("mina");
     const auto cookie = ExecutionOwnerRig::cookie(token);
     const auto age_of_activity = [&] {
@@ -371,18 +372,19 @@ TEST_CASE("stream_authority: rechecking a cookie stream never slides the idle wi
         return std::chrono::system_clock::now() - s->last_activity_at;
     };
 
-    // 1.5 s idle, inside the 2 s window and past the touch granularity: a request would slide it.
-    r.auth_mgr.idle_session_for_test(token, std::chrono::milliseconds(1500));
+    // 20 s idle, inside the 40 s window and past the 10 s touch granularity: a request would slide
+    // it.
+    r.auth_mgr.idle_session_for_test(token, std::chrono::milliseconds(20000));
     for (int i = 0; i < 5; ++i)
         REQUIRE(recheck(r, cookie, "mina").credential == auth::CredentialCheck::kValid);
-    CHECK(age_of_activity() >= std::chrono::milliseconds(1400));
+    CHECK(age_of_activity() >= std::chrono::milliseconds(19900));
 
     // The control: a normal request through the gate slides it.
     REQUIRE(r.session_of(cookie).has_value());
-    CHECK(age_of_activity() < std::chrono::milliseconds(500));
+    CHECK(age_of_activity() < std::chrono::seconds(10));
 
-    // And the stream ends on idle exactly as a request would be refused: 2.7 s idle.
-    r.auth_mgr.idle_session_for_test(token, std::chrono::milliseconds(2700));
+    // And the stream ends on idle exactly as a request would be refused: 50 s idle.
+    r.auth_mgr.idle_session_for_test(token, std::chrono::milliseconds(50000));
     CHECK(recheck(r, cookie, "mina").credential == auth::CredentialCheck::kRevoked);
 }
 
@@ -472,9 +474,106 @@ TEST_CASE("stream_authority: a stale legacy-open view is Degraded, never a lost 
     if (!stale.scope.has_value())
         CHECK(stale.scope.error() == authz::GateFailure::Degraded);
     const auto bob_stale = recheck(r, bob, "bob");
-    CHECK_FALSE(bob_stale.scope.has_value());
-    if (!bob_stale.scope.has_value())
-        CHECK(bob_stale.scope.error() == authz::GateFailure::Degraded);
+    REQUIRE(bob_stale.scope.has_value());
+    CHECK(bob_stale.scope->has_value());
+    CHECK(bob_stale.narrowed_on_stale_view);
+    CHECK_FALSE(bob_fresh.narrowed_on_stale_view);
+}
+
+TEST_CASE("stream_authority: a caller that attached narrowed on a stale view is not cycled",
+          "[pg][stream_authority][7815]") {
+    namespace sr = yuzu::server::stream_revalidate;
+    using namespace std::chrono_literals;
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    ExecutionOwnerRig r{db.dsn()};
+    r.rbac.set_rbac_enabled(false);
+    r.exec_sql("ALTER TABLE rbac_store.rbac_meta RENAME TO rbac_meta_gone");
+    r.rbac.age_refresh_state_for_test(std::chrono::seconds(60));
+    const auto bob = ExecutionOwnerRig::bearer(r.creds.bob);
+    const auto attached = recheck(r, bob, "bob");
+    REQUIRE(attached.scope.has_value());
+    REQUIRE(attached.narrowed_on_stale_view);
+
+    std::chrono::steady_clock::time_point now{std::chrono::steady_clock::time_point{} + 1h};
+    sr::StreamAuthorityWatch::Config cfg;
+    cfg.tick_jitter_max = 0ms;
+    cfg.grace_jitter_max = 0ms;
+    auto api = sr::make_stream_authority_api(
+        sr::recheck_via_auth_routes(*r.auth), {}, nullptr, [&now] { return now; }, cfg);
+    auto watch =
+        sr::make_stream_watch(api, std::make_shared<const httplib::Request>(request_with(bob)),
+                              "bob", {{"Execution", "Read"}}, {*attached.scope}, {});
+    for (int tick = 0; tick < 12; ++tick) { // two minutes, four grace windows
+        CAPTURE(tick);
+        now += cfg.tick;
+        CHECK(watch.on_pass().action == sr::StreamAuthorityWatch::Action::kContinue);
+    }
+}
+
+TEST_CASE("stream_authority: a recheck of two targets reads the credential once, and one target's "
+          "failure hides nothing on the other",
+          "[pg][stream_authority][7815]") {
+    namespace sr = yuzu::server::stream_revalidate;
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    ExecutionOwnerRig r{db.dsn()};
+    int reads = 0;
+    r.auth->set_after_stream_credential_read_for_test([&reads] { ++reads; });
+    const auto run = sr::recheck_via_auth_routes(*r.auth);
+    const std::vector<sr::ScopeTarget> targets{{"Execution", "Read"}, {"Execution", "Read"}};
+
+    const auto healthy =
+        run(request_with(ExecutionOwnerRig::bearer(r.creds.mina)), "mina", targets);
+    CHECK(reads == 1);
+    CHECK(healthy.credential == auth::CredentialCheck::kValid);
+    CHECK(healthy.scopes.size() == 2);
+
+    // The first gate throws; dan holds no Execution:Read, so the second is a refusal.
+    int gates = 0;
+    r.auth->set_recheck_gate_hooks_for_test(
+        [&gates] {
+            if (++gates == 1)
+                throw std::runtime_error("gate threw");
+        },
+        {});
+    const auto mixed = run(request_with(ExecutionOwnerRig::bearer(r.creds.dan)), "dan", targets);
+    CHECK(mixed.credential == auth::CredentialCheck::kValid);
+    REQUIRE(mixed.scopes.size() == 2);
+    CHECK(mixed.scopes[0].answer == sr::ScopeAnswer::kDegraded);
+    CHECK(mixed.scopes[1].answer == sr::ScopeAnswer::kForbidden);
+    r.auth->set_recheck_gate_hooks_for_test({}, {});
+    r.auth->set_after_stream_credential_read_for_test({});
+}
+
+TEST_CASE("session cache: a reader between a found generation change and the clear is not told the "
+          "view is fresh",
+          "[pg][session_generation][stream_authority][7815]") {
+    using namespace std::chrono_literals;
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    ExecutionOwnerRig r{db.dsn()};
+    SessionStore sessions{r.pool};
+    REQUIRE(sessions.is_open());
+    r.auth_mgr.set_session_store(&sessions);
+    const auto token = r.cookie_session("mina");
+    const auto validate = [&](std::chrono::milliseconds* age) {
+        return r.auth_mgr.validate_session(token, auth::SessionTouch::kNone, nullptr, age)
+            .has_value();
+    };
+    std::chrono::milliseconds age{0};
+    REQUIRE(validate(&age));
+    (void)r.cookie_session("dan"); // moves the durable generation
+    r.auth_mgr.age_session_generation_refresh_for_test(10s);
+    r.auth_mgr.expire_session_generation_poll_for_test();
+    std::optional<std::chrono::milliseconds> seen;
+    r.auth_mgr.set_before_session_cache_clear_for_test([&] {
+        std::chrono::milliseconds inner{0};
+        if (validate(&inner)) // served from the cache the change has not yet dropped
+            seen = inner;
+    });
+    REQUIRE(validate(&age));
+    r.auth_mgr.set_before_session_cache_clear_for_test({});
+    REQUIRE(seen.has_value());
+    CHECK(*seen >= 10s);
+    r.auth_mgr.set_session_store(nullptr);
 }
 
 TEST_CASE("stream_authority: a stale legacy-open view downgrades only a narrowed admit and a "
@@ -530,8 +629,13 @@ TEST_CASE("stream_authority: a view that goes stale or recovers while the gate r
     }
     r.auth->set_recheck_gate_hooks_for_test({}, {});
     CHECK(answer.credential == auth::CredentialCheck::kValid);
-    REQUIRE_FALSE(answer.scope.has_value());
-    CHECK(answer.scope.error() == authz::GateFailure::Degraded);
+    if (user == "dan") {
+        REQUIRE_FALSE(answer.scope.has_value());
+        CHECK(answer.scope.error() == authz::GateFailure::Degraded);
+    } else {
+        REQUIRE(answer.scope.has_value());
+        CHECK(answer.narrowed_on_stale_view);
+    }
 }
 
 TEST_CASE("stream_authority: rechecking a service-scoped token does not count another capped "

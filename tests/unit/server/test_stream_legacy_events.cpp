@@ -178,6 +178,7 @@ struct LegacyRoute {
         cfg.grace = 10'000ms;
         cfg.grace_jitter_max = 0ms;
         cfg.lifetime = 24h;
+        cfg.lifetime_jitter_max = 0ms;
         return cfg;
     }
 
@@ -766,7 +767,19 @@ TEST_CASE("a reader that stalls loses the oldest legacy frames and is told how m
     CHECK(run.body.find("data: n99\n") == std::string::npos);
     CHECK(run.body.find("data: n100\n") != std::string::npos);
     CHECK(run.body.find("data: n599\n") != std::string::npos);
+    CHECK(
+        r.metrics.counter(sr::kMetricStreamFramesDropped, {{"surface", "legacy_events"}}).value() ==
+        100);
 }
+
+// The shared provider takes its authority watch explicitly: a new caller cannot get "no recheck"
+// by leaving an argument out.
+template <class State>
+concept provider_without_watch = requires(State state, httplib::DataSink& sink) {
+    detail::sse_content_provider(state, std::size_t{0}, sink,
+                                 static_cast<const detail::StreamBudget*>(nullptr));
+};
+static_assert(!provider_without_watch<std::shared_ptr<detail::SseSinkState>>);
 
 TEST_CASE("a recheck that falls due between two frames stops the batch and can end the stream",
           "[stream][legacy_events][7815]") {
