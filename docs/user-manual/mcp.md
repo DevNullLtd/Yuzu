@@ -1418,7 +1418,8 @@ other tool or action nothing below applies: one approval, one call.
   first run's token still works); after a restart or that displacement it runs and starts a new
   count. A first step the device never answers, or whose rows are lost on the way
   back, and a first step that fails so badly the agent cannot build the token (`internal_error`
-  with no token), need a new approval. `certificates.walk` issues no start token.
+  with no token), need a new approval, and so does a first step that answers `invalid`: it issues no
+  token and the same command sent again is refused. `certificates.walk` issues no start token.
 - **The agent decides whether a token is real.** The server only sees that a non-empty token is
   present; it never reads it. The agent refuses (`bad_cursor`), before it reads anything, a token
   it did not issue for the same arguments, so a made-up token starts nothing. A caller who holds
