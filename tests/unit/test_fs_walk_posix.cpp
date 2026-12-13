@@ -1444,21 +1444,21 @@ TEST_CASE("fs_walk_posix: a refused mount is judged on one spelling before anyth
         const std::string nfc = "/mnt/caf\xC3\xA9";           // precomposed e-acute
         const std::string nfd = "/mnt/cafe\xCC\x81";          // e and a combining acute
         const std::string upper = "/mnt/CAF\xC3\x89";         // the same name in capitals
-        const std::string via_data = "/System/Volumes/Data/home/nas";
+        const std::string via_data = "/System/Volumes/Data/home/jsmith";
 #if defined(__APPLE__)
         CHECK(reason({nfc}, nfd + "/x") == ReadStatus::mount_refused);
         CHECK(reason({nfd}, nfc + "/x") == ReadStatus::mount_refused);
         CHECK(reason({nfc}, upper + "/x") == ReadStatus::mount_refused);
-        CHECK(reason({"/home/nas"}, via_data + "/f") == ReadStatus::mount_refused);
-        CHECK(reason({via_data}, "/home/nas/f") == ReadStatus::mount_refused);
+        CHECK(reason({"/home/jsmith"}, via_data + "/f") == ReadStatus::mount_refused);
+        CHECK(reason({via_data}, "/home/jsmith/f") == ReadStatus::mount_refused);
         CHECK(reason({"/Volumes/NAS"}, "/volumes/nas/f") == ReadStatus::mount_refused);
         CHECK(accessed.empty()); // every refusal above came before an open
-        CHECK(reason({"/home/nas"}, "/home/nas2/f") != ReadStatus::mount_refused); // a segment boundary still
+        CHECK(reason({"/mnt/nas"}, "/mnt/nas2/f") != ReadStatus::mount_refused); // a segment boundary still
 #else
         // Elsewhere a name is its bytes: another spelling is another name, and /System/Volumes/Data is a path.
         CHECK(reason({nfc}, nfd + "/x") != ReadStatus::mount_refused);
         CHECK(reason({nfc}, upper + "/x") != ReadStatus::mount_refused);
-        CHECK(reason({"/home/nas"}, via_data + "/f") != ReadStatus::mount_refused);
+        CHECK(reason({"/home/jsmith"}, via_data + "/f") != ReadStatus::mount_refused);
 #endif
     }
     SECTION("a refused entry spelled with \"..\" is judged as written and as the dots resolve") {
