@@ -212,6 +212,89 @@ TEST_CASE("under_network_mount: segment-boundary match, a root mount covers ever
     CHECK(under_network_mount("/Users/user", root));
 }
 
+TEST_CASE("under_network_mount: a trailing separator on an entry is not part of the mount's name",
+          "[network_fstype]") {
+    const std::vector<std::string> slash{"/mnt/nfs/"};
+    CHECK(under_network_mount("/mnt/nfs", slash));
+    CHECK(under_network_mount("/mnt/nfs/x", slash));
+    CHECK_FALSE(under_network_mount("/mnt/nfs2", slash));
+    CHECK_FALSE(under_network_mount("/mnt", slash));
+    const std::vector<std::string> doubled{"/mnt/nfs//"};
+    CHECK(under_network_mount("/mnt/nfs/x", doubled));
+    // The root spelled with extra separators is still the root, and every path is under it.
+    CHECK(under_network_mount("/anything", std::vector<std::string>{"//"}));
+#if defined(_WIN32)
+    // The Windows walk compares `path.string()`, which spells a separator with a backslash.
+    const std::vector<std::string> win{"C:\\mnt\\nfs\\"};
+    CHECK(under_network_mount("C:\\mnt\\nfs", win));
+    CHECK(under_network_mount("C:\\mnt\\nfs\\x", win));
+    CHECK_FALSE(under_network_mount("C:\\mnt\\nfs2", win));
+#else
+    // On POSIX a backslash is a name byte, never a separator: `/mnt/nfs\` is another directory.
+    const std::vector<std::string> odd{"/mnt/nfs\\"};
+    CHECK_FALSE(under_network_mount("/mnt/nfs", odd));
+    CHECK_FALSE(under_network_mount("/mnt/nfs/x", odd));
+    CHECK(under_network_mount("/mnt/nfs\\/x", odd));
+#endif
+}
+
+TEST_CASE("under_network_mount: an empty entry covers every absolute path", "[network_fstype]") {
+    // No reader emits one; a list that holds one fails closed, as shared has always read it.
+    const std::vector<std::string> empty_entry{""};
+    CHECK(under_network_mount("/Users/test", empty_entry));
+    CHECK_FALSE(under_network_mount("/Users/test", std::vector<std::string>{}));
+}
+
+TEST_CASE("touches_network_mount: a trailing separator on an entry reads as the mount", "[network_fstype]") {
+    const std::vector<std::string> slash{"/mnt/nfs/"};
+    CHECK(touches_network_mount("/mnt/nfs/x", slash)); // under
+    CHECK(touches_network_mount("/mnt", slash));       // contains
+    CHECK_FALSE(touches_network_mount("/mnt/nf", slash));
+    CHECK_FALSE(touches_network_mount("/mnt/nfs2", slash));
+}
+
+TEST_CASE("add_macos_data_volume_aliases: each mount is listed in both spellings", "[network_fstype]") {
+    std::vector<std::string> mounts{"/Volumes/nas", "/System/Volumes/Data/home", "/Users/test/mnt/"};
+    add_macos_data_volume_aliases(mounts);
+    CHECK(mounts == std::vector<std::string>{"/Volumes/nas", "/System/Volumes/Data/home", "/Users/test/mnt/",
+                                             "/System/Volumes/Data/Volumes/nas", "/home",
+                                             "/System/Volumes/Data/Users/test/mnt/"});
+}
+
+TEST_CASE("add_macos_data_volume_aliases: `/`, the volume's own mount point and a relative entry get none",
+          "[network_fstype]") {
+    std::vector<std::string> none{"/", "/System/Volumes/Data", "/System/Volumes/Data/", "rel/mount", ""};
+    const auto before = none;
+    add_macos_data_volume_aliases(none);
+    CHECK(none == before);
+    // A sibling that only shares the volume's name is another path: it is respelled onto the volume, never stripped.
+    std::vector<std::string> sibling{"/System/Volumes/DataX/vol"};
+    add_macos_data_volume_aliases(sibling);
+    CHECK(sibling == std::vector<std::string>{"/System/Volumes/DataX/vol",
+                                              "/System/Volumes/Data/System/Volumes/DataX/vol"});
+    std::vector<std::string> empty;
+    add_macos_data_volume_aliases(empty);
+    CHECK(empty.empty());
+}
+
+TEST_CASE("add_macos_data_volume_aliases: a path in either spelling is under the mount in either spelling",
+          "[network_fstype]") {
+    std::vector<std::string> system_made{"/System/Volumes/Data/home"};
+    add_macos_data_volume_aliases(system_made);
+    CHECK(under_network_mount("/home/dave", system_made));
+    CHECK(under_network_mount("/System/Volumes/Data/home/dave", system_made));
+    CHECK_FALSE(under_network_mount("/homework", system_made));
+    CHECK_FALSE(under_network_mount("/System/Volumes/Data/homework", system_made));
+    std::vector<std::string> user_made{"/Volumes/nas"};
+    add_macos_data_volume_aliases(user_made);
+    CHECK(under_network_mount("/Volumes/nas/x", user_made));
+    CHECK(under_network_mount("/System/Volumes/Data/Volumes/nas/x", user_made));
+    CHECK_FALSE(under_network_mount("/System/Volumes/Data/Volumes/nas2", user_made));
+    CHECK(macos_data_volume_alias("/System/Volumes/Data/home") == "/home");
+    CHECK_FALSE(macos_data_volume_alias("/System/Volumes/Data/").has_value());
+    CHECK_FALSE(macos_data_volume_alias("/System/Volumes/DataX/vol").has_value());
+}
+
 TEST_CASE("touches_network_mount: under a mount or containing one", "[network_fstype]") {
     const std::vector<std::string> mounts{"/Users/test/homebrew"};
     CHECK(touches_network_mount("/Users/test/homebrew/Cellar", mounts)); // under

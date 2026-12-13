@@ -5,9 +5,9 @@
 // server, unprivileged. A mount whose filesystem type is a network one
 // (yuzu::shared::is_network_mount_fstype, network_fstype.hpp) is reported by its mount-on path.
 // The system lists a mount it creates under the Data volume (autofs `/home` can appear as
-// `/System/Volumes/Data/home`), while a walk compares the logical root-relative path, so that
-// spelling is reported with the volume prefix stripped as well; the extra entry only ever widens
-// the guard.
+// `/System/Volumes/Data/home`), while a walk compares the logical root-relative path, so every
+// mount is reported in both spellings (add_macos_data_volume_aliases, network_fstype.hpp); the
+// extra entry only ever widens the guard.
 //
 // `macos_network_mount_points` is the filter over a table the caller already holds (the unit test
 // fills a `statfs` array by hand); `with_macos_mount_table` is the one OS call, and
@@ -44,29 +44,15 @@
 
 namespace yuzu::shared {
 
-inline constexpr std::string_view kMacosDataVolume = "/System/Volumes/Data";
-
-/// The root-relative spelling of a path that lives under the Data volume (`/System/Volumes/Data/home` is
-/// `/home`); nullopt for any other path, and for the volume's own mount point.
-[[nodiscard]] inline std::optional<std::string> macos_data_volume_alias(std::string_view path) {
-    if (path.size() > kMacosDataVolume.size() + 1 && path.substr(0, kMacosDataVolume.size()) == kMacosDataVolume &&
-        path[kMacosDataVolume.size()] == '/')
-        return std::string{path.substr(kMacosDataVolume.size())};
-    return std::nullopt;
-}
-
-/// Mount-on paths of the network-typed entries of `table[0..n)`, plus the Data-volume firmlink
-/// spelling of any that live under /System/Volumes/Data.
+/// Mount-on paths of the network-typed entries of `table[0..n)`, each in both Data-volume spellings.
 [[nodiscard]] inline std::vector<std::string> macos_network_mount_points(const struct statfs* table,
                                                                          int n) {
     std::vector<std::string> out;
     for (int i = 0; i < n; ++i) {
-        if (!is_network_mount_fstype(table[i].f_fstypename)) continue;
-        const std::string_view on{table[i].f_mntonname};
-        out.emplace_back(on);
-        if (auto alias = macos_data_volume_alias(on))
-            out.push_back(std::move(*alias));
+        if (is_network_mount_fstype(table[i].f_fstypename))
+            out.emplace_back(std::string_view{table[i].f_mntonname});
     }
+    add_macos_data_volume_aliases(out);
     return out;
 }
 

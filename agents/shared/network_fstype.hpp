@@ -51,6 +51,8 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -98,13 +100,36 @@ namespace yuzu::shared {
            fstype == "macfuse" || fstype == "osxfuse";
 }
 
+namespace detail {
+
+/// `/` always; `\` too only where the walk spells a path with it (Windows). On POSIX a backslash is a name byte.
+[[nodiscard]] constexpr bool is_mount_separator(char c) noexcept {
+#if defined(_WIN32)
+    return c == '/' || c == '\\';
+#else
+    return c == '/';
+#endif
+}
+
+/// A listed mount point as the matchers compare it: trailing separators dropped, never the whole of `/`. An entry
+/// spelled `/mnt/nfs/` names the mount `/mnt/nfs`.
+[[nodiscard]] constexpr std::string_view without_trailing_separators(std::string_view mount) noexcept {
+    while (mount.size() > 1 && is_mount_separator(mount.back()))
+        mount.remove_suffix(1);
+    return mount;
+}
+
+} // namespace detail
+
 /// True iff `path` (absolute, normalised) is on or under a listed mount point: a segment-boundary
-/// match (`/Users/test` is not under `/Users/tester`), and a `/` mount covers every path.
+/// match (`/Users/test` is not under `/Users/tester`), a trailing separator on an entry is not part of its name, a `/`
+/// mount covers every path, and so does an empty entry (it fails closed; no reader emits one).
 [[nodiscard]] inline bool under_network_mount(std::string_view path,
                                               std::span<const std::string> mounts) noexcept {
-    for (const std::string_view m : mounts) {
+    for (const std::string_view entry : mounts) {
+        const auto m = detail::without_trailing_separators(entry);
         if (m == "/" || path == m ||
-            (path.size() > m.size() && path.starts_with(m) && path[m.size()] == '/'))
+            (path.size() > m.size() && path.starts_with(m) && detail::is_mount_separator(path[m.size()])))
             return true;
     }
     return false;
@@ -116,10 +141,46 @@ namespace yuzu::shared {
                                                 std::span<const std::string> mounts) noexcept {
     if (under_network_mount(path, mounts)) return true;
     if (path == "/") return !mounts.empty();
-    for (const std::string_view m : mounts) {
-        if (path.size() < m.size() && m.starts_with(path) && m[path.size()] == '/') return true;
+    for (const std::string_view entry : mounts) {
+        const auto m = detail::without_trailing_separators(entry);
+        if (path.size() < m.size() && m.starts_with(path) && detail::is_mount_separator(m[path.size()]))
+            return true;
     }
     return false;
+}
+
+/// The macOS Data volume, firmlinked into the root: `/System/Volumes/Data/home` and `/home` are one directory, and a
+/// firmlink is not a symlink, so neither a prefix compare nor a no-follow open tells the two spellings apart
+/// (docs/darwin-compat.md). The system lists a mount it creates (autofs's `/home`) with the volume prefix; a mount a
+/// user makes is listed under the path it was made at.
+inline constexpr std::string_view kMacosDataVolume = "/System/Volumes/Data";
+
+/// The root-relative spelling of a path that lives under the Data volume (`/System/Volumes/Data/home` is
+/// `/home`); nullopt for any other path, for the volume's own mount point and for it spelled with a trailing slash.
+[[nodiscard]] inline std::optional<std::string> macos_data_volume_alias(std::string_view path) {
+    if (path.size() > kMacosDataVolume.size() + 1 && path.substr(0, kMacosDataVolume.size()) == kMacosDataVolume &&
+        path[kMacosDataVolume.size()] == '/')
+        return std::string{path.substr(kMacosDataVolume.size())};
+    return std::nullopt;
+}
+
+/// Adds the other spelling of every mount in `mounts`, in both directions: an entry on the Data volume gets the
+/// root-relative form, any other absolute entry gets the Data-volume form. `/`, the volume's own mount point and a
+/// relative entry get none. Pure string work, so it is made once where a list is made and every matcher then judges
+/// either spelling; the extra entry only ever widens the refusal.
+inline void add_macos_data_volume_aliases(std::vector<std::string>& mounts) {
+    std::vector<std::string> aliases;
+    for (const std::string_view m : mounts) {
+        if (m.size() < 2 || m.front() != '/')
+            continue;
+        const bool on_data_volume = m.starts_with(kMacosDataVolume) &&
+                                    (m.size() == kMacosDataVolume.size() || m[kMacosDataVolume.size()] == '/');
+        if (!on_data_volume)
+            aliases.push_back(std::string{kMacosDataVolume} + std::string{m});
+        else if (auto stripped = macos_data_volume_alias(m))
+            aliases.push_back(std::move(*stripped));
+    }
+    mounts.insert(mounts.end(), std::make_move_iterator(aliases.begin()), std::make_move_iterator(aliases.end()));
 }
 
 /// Decodes the octal escapes /proc/self/mountinfo uses inside a field (\040 space, \011 tab,
