@@ -2076,6 +2076,49 @@ TEST_CASE("PageSet: fill and serve, the floor, an exhausted set, the byte budget
     }
 }
 
+TEST_CASE("HeldPages: a hit needs the path, device, file id and creation stamp each exactly equal, and a floor the set "
+          "answers",
+          "[fs_walk][paged][pageset][birth]") {
+    const auto held = [] {
+        PageSet set({});
+        set.add(F("a"));
+        set.add(F("b"));
+        set.seal();
+        return HeldPages{"/d", 7, 42, 1'700'000'000'000'000ULL, std::move(set)};
+    };
+    const auto opened = [](std::uint64_t dev, std::uint64_t id, std::uint64_t birth) {
+        ListResult r;
+        r.dev = dev;
+        r.file_id = id;
+        r.birth = birth;
+        return r;
+    };
+    const HeldPages h = held();
+    const std::uint64_t birth = 1'700'000'000'000'000ULL;
+
+    CHECK(h.serves("/d", opened(7, 42, birth), {}, 9)); // every half equal: a hit
+    CHECK_FALSE(h.serves("/e", opened(7, 42, birth), {}, 9));      // another path
+    CHECK_FALSE(h.serves("/d", opened(8, 42, birth), {}, 9));      // another device
+    CHECK_FALSE(h.serves("/d", opened(7, 43, birth), {}, 9));      // another file id
+    CHECK_FALSE(h.serves("/d", opened(7, 42, birth + 1), {}, 9));  // the same ids, another creation stamp
+    CHECK_FALSE(h.serves("/d", opened(7, 42, 0), {}, 9));          // the stamp is unknown now: still a miss
+    CHECK_FALSE(h.serves("/d", opened(0, 42, birth), {}, 9));      // an unknown half is a miss, never a refinement
+    CHECK_FALSE(h.serves("/d", opened(7, 0, birth), {}, 9));
+    // The ids all equal but the pass began above the floor asked for: the set cannot answer it, a miss.
+    PageSet above({"b", false});
+    above.add(F("c"));
+    above.seal();
+    const HeldPages later{"/d", 7, 42, birth, std::move(above)};
+    CHECK(later.serves("/d", opened(7, 42, birth), {"c", false}, 9));
+    CHECK_FALSE(later.serves("/d", opened(7, 42, birth), {}, 9));
+    // A set recorded with an unknown stamp hits only a reading with an unknown stamp.
+    PageSet bare({});
+    bare.seal();
+    const HeldPages unknown{"/d", 7, 42, 0, std::move(bare)};
+    CHECK(unknown.serves("/d", opened(7, 42, 0), {}, 9));
+    CHECK_FALSE(unknown.serves("/d", opened(7, 42, birth), {}, 9));
+}
+
 // ---- a paged listing ends part-way when the walk's deadline or row cap fires (#9314) ----
 
 namespace {

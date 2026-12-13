@@ -438,6 +438,27 @@ private:
     std::vector<DirEntry> held_;       // a max-heap in listing order while the pass runs, sorted after seal()
 };
 
+/// What a leg keeps between two pages (FsOps::list_page): the PageSet of its last pass and the directory reading it
+/// was made from. The ONE hit rule of both legs: the set answers a page only when the path, the device, the file id
+/// AND the creation stamp of the directory just opened each equal what the pass recorded, and the set can answer the
+/// floor. Exact equality is the cache key, and it is stricter than identity_changed: an unknown half on either side
+/// is a miss too, so every reading the walker calls changed is a miss, and an unknown creation stamp against a known
+/// one costs one more pass, never an omission (a directory made again under a recycled inode answers from its own
+/// names, never the old set's).
+struct HeldPages {
+    std::string dir;
+    std::uint64_t dev{0};
+    std::uint64_t file_id{0};
+    std::uint64_t birth{0};
+    PageSet set;
+
+    [[nodiscard]] bool serves(const std::string& path, const ListResult& opened, const ListFloor& floor,
+                              std::size_t cap) const {
+        return dir == path && dev == opened.dev && file_id == opened.file_id && birth == opened.birth &&
+               set.can_answer(floor, cap);
+    }
+};
+
 // ---- ordered walk (the on-demand file search) ----
 
 /// A place the ordered walk could not search: the path of the directory (or mount entry) and why.

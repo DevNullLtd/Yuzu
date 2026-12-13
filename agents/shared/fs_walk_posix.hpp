@@ -424,6 +424,9 @@ struct PosixFsOptions {
     bool descriptor_stack{false}; // keep the directories of the current path open (the search leg)
     AroundLookup around;          // wraps a path acquisition, one enumeration, one leaf open
     ReadDirFn read_dir;           // test seam; empty = readdir(3)
+    // test seam: the creation stamp (microseconds, 0 = unknown) a directory opened for listing reports; empty = the
+    // opened directory's own
+    std::function<std::uint64_t(const std::string& dir)> birth;
     // The byte budget of the names one paged pass keeps for the later pages of that directory (PageSet).
     std::size_t page_set_bytes{kPageSetBytes};
 };
@@ -537,11 +540,12 @@ public:
     /// acquired every time (hops, then the identity of the OPENED directory, which is never 0), and its names are
     /// streamed through a PageSet that keeps the smallest ones above `floor` within options.page_set_bytes, so
     /// memory is bounded by that budget and only the names that can still enter the set are typed (a name that
-    /// cannot is never stat'ed). The set is kept: the next page of the same directory, of the same identity, whose
-    /// floor the set covers and whose entries it still holds is served from it with no second pass (a pass
-    /// is one readdir stream of the whole directory). A set cut for want of room, or a floor below the set's, takes a
-    /// new pass, which replaces the set. A set is a snapshot of one pass: a name made after it is not in the later
-    /// pages it serves, and the types are the pass's. The error rules are list()'s.
+    /// cannot is never stat'ed). The set is kept: the next page of the same directory, of the same identity (device,
+    /// file id and creation stamp, HeldPages::serves), whose floor the set covers and whose entries it still holds is
+    /// served from it with no second pass (a pass is one readdir stream of the whole directory). A set cut for want
+    /// of room, or a floor below the set's, takes a new pass, which replaces the set. A set is a snapshot of one
+    /// pass: a name made after it is not in the later pages it serves, and the types are the pass's. The error rules
+    /// are list()'s.
     ///
     /// `stop` (may be empty) is asked on the first name and then every kStopPollNames names of a pass, wanted
     /// or not (a name that is not wanted costs no stat, so the poll is what bounds a long run of them). A true answer
@@ -556,8 +560,7 @@ public:
             pages_.reset();
             return out;
         }
-        if (pages_ && pages_->dir == dir && pages_->dev == out.dev && pages_->file_id == out.file_id &&
-            pages_->set.can_answer(floor, cap)) {
+        if (pages_ && pages_->serves(dir, out, floor, cap)) {
             ListResult served = pages_->set.page(floor, cap);
             out.entries = std::move(served.entries);
             out.truncated = served.truncated;
@@ -577,7 +580,7 @@ public:
         ListResult served = set.page(floor, cap);
         out.entries = std::move(served.entries);
         out.truncated = served.truncated;
-        pages_.emplace(HeldPages{dir, out.dev, out.file_id, std::move(set)});
+        pages_.emplace(HeldPages{dir, out.dev, out.file_id, out.birth, std::move(set)});
         return out;
     }
 
@@ -740,7 +743,7 @@ private:
         }
         out.dev = dev;
         out.file_id = static_cast<std::uint64_t>(st.st_ino);
-        out.birth = birth_micros(a.fd(), st);
+        out.birth = opts_.birth ? opts_.birth(dir) : birth_micros(a.fd(), st);
         out.owner = static_cast<std::uint64_t>(st.st_uid);
         return a;
     }
@@ -979,14 +982,7 @@ private:
     PosixFsOptions opts_;
     mutable std::vector<Held> stack_;
     mutable shared::DirOpen spare_;
-    // The names of the last paged pass (list_page): the directory it read, that directory's identity and the set.
-    struct HeldPages {
-        std::string dir;
-        std::uint64_t dev;
-        std::uint64_t file_id;
-        PageSet set;
-    };
-    mutable std::optional<HeldPages> pages_;
+    mutable std::optional<HeldPages> pages_; // the last paged pass (list_page)
 };
 
 /// The link-free filesystem over `network_mounts`: every path is acquired hop by hop from "/" and no link

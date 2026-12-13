@@ -1945,6 +1945,61 @@ TEST_CASE("fs_walk_posix: a directory replaced by another of the same path is re
     CHECK_FALSE(replaced.entries.empty());
 }
 
+TEST_CASE("fs_walk_posix: a directory made again under the same device and file id is walked from its own names, "
+          "not the kept set's",
+          "[fs_walk][fs_posix][pageset][birth]") {
+    Tree t;
+    make_files(t.root / "d", 0); // the real directory stays empty and keeps its identity; the names are the seam's
+    const std::string root = (t.root / "d").string();
+    SyntheticDir syn(30);
+    std::uint64_t birth = 1'700'000'000'000'000ULL;
+    const ReadDirFn inner = syn.reader();
+    PosixFsOptions opts; // the default set holds the whole directory: it outlives the restart
+    opts.read_dir = [&](DIR* d) {
+        struct dirent* e = inner(d);
+        if (e == nullptr)
+            syn.at = 0; // the next pass starts at the first name
+        return e;
+    };
+    opts.birth = [&birth](const std::string&) { return birth; };
+    const auto fs = std::make_shared<PosixFs>(std::vector<std::string>{}, AccessLog{}, opts);
+    FsOps ops;
+    ops.list = [fs](const std::string& d, std::size_t cap) { return fs->list(d, cap); };
+    ops.list_page = [fs](const std::string& d, const ListFloor& floor, std::size_t cap, const std::function<bool()>& stop) {
+        return fs->list_page(d, floor, cap, stop);
+    };
+    ops.now = [] { return std::chrono::steady_clock::now(); };
+
+    std::vector<std::string> visits;
+    bool replaced = false;
+    const OrderedVisit visit = [&](const std::string& dir, const DirEntry& e, std::uint64_t) {
+        visits.push_back(walk_detail::join(dir, e.name));
+        if (e.name == "n00008" && !replaced) { // the last entry of the first page
+            replaced = true;
+            syn.names.clear(); // another directory under the same device and file id: its names all sort below the floor
+            for (std::size_t i = 1; i <= 30; ++i) {
+                char name[16];
+                std::snprintf(name, sizeof name, "a%05zu", i);
+                syn.names.emplace_back(name);
+            }
+            ++birth;
+        }
+        return true;
+    };
+    WalkLimits lim;
+    lim.paged_dirs = true;
+    lim.max_dir_entries = 8;
+    lim.max_rows = 1000;
+    const auto res = walk_ordered(root, {}, lim, ops, std::chrono::steady_clock::now() + 1h, visit);
+    CHECK(res.stop == Stop::complete);
+    CHECK(res.restarted);
+    REQUIRE(replaced);
+    REQUIRE(visits.size() == 8 + 30); // the old page's eight, then every name of the new directory
+    for (std::size_t i = 8; i < visits.size(); ++i) // none of the old directory's names is served after the restart
+        CHECK(visits[i].starts_with(root + "/a"));
+    CHECK(syn.passes == 3); // the first pass, the pass that found the stamp changed, and the restart's own
+}
+
 TEST_CASE("fs_walk_posix: a creation time is whole microseconds, and one that does not fit is unknown",
           "[fs_walk][fs_posix][birth]") {
     constexpr std::uint64_t kMax = yuzu::shared::file_search::kBirthMicrosMax;

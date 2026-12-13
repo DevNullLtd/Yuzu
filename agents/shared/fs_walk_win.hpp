@@ -969,10 +969,11 @@ public:
     }
 
     /// One page of `dir` (FsOps::list_page): the `cap` entries that sort first above `floor`. The names of ONE pass
-    /// over the held handle are kept in a PageSet, and the next page of the same directory, of the same identity,
-    /// whose floor the set covers is served from it with no second pass; a set that cannot answer takes a new pass,
-    /// which replaces it. `stop` (may be empty) is asked before every batch of a pass and a true answer abandons the
-    /// page as an `interrupted` one, leaving no set behind. The error rules are list()'s.
+    /// over the held handle are kept in a PageSet, and the next page of the same directory, of the same identity
+    /// (device, file id and creation stamp, HeldPages::serves), whose floor the set covers is served from it with no
+    /// second pass; a set that cannot answer takes a new pass, which replaces it. `stop` (may be empty) is asked
+    /// before every batch of a pass and a true answer abandons the page as an `interrupted` one, leaving no set
+    /// behind. The error rules are list()'s.
     [[nodiscard]] ListResult list_page(const std::string& dir, const ListFloor& floor, std::size_t cap,
                                        const std::function<bool()>& stop) {
         ListResult out;
@@ -981,8 +982,7 @@ public:
             pages_.reset();
             return out;
         }
-        if (pages_ && pages_->dir == dir && pages_->dev == out.dev && pages_->file_id == out.file_id &&
-            pages_->set.can_answer(floor, cap)) {
+        if (pages_ && pages_->serves(dir, out, floor, cap)) {
             ListResult served = pages_->set.page(floor, cap);
             out.entries = std::move(served.entries);
             out.truncated = served.truncated;
@@ -1005,7 +1005,7 @@ public:
         ListResult served = set.page(floor, cap);
         out.entries = std::move(served.entries);
         out.truncated = served.truncated;
-        pages_.emplace(HeldPages{dir, out.dev, out.file_id, std::move(set)});
+        pages_.emplace(HeldPages{dir, out.dev, out.file_id, out.birth, std::move(set)});
         return out;
     }
 
@@ -1137,14 +1137,7 @@ private:
     std::optional<yuzu::agent::confined_fs::ConfinedRoot> volume_;
     std::vector<Frame> stack_; // [0] the walk root, then one frame per directory below it
 
-    // The names of the last paged pass (list_page): the directory it read, that directory's identity and the set.
-    struct HeldPages {
-        std::string dir;
-        std::uint64_t dev;
-        std::uint64_t file_id;
-        PageSet set;
-    };
-    std::optional<HeldPages> pages_;
+    std::optional<HeldPages> pages_; // the last paged pass (list_page)
 };
 
 /// One positioned ReadFile on `h` as read_range's ReadOnce: the count read (0 at end of file), nullopt when the
