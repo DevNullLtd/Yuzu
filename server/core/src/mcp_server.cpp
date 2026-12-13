@@ -1232,8 +1232,9 @@ static const ToolDef kTools[] = {
      "/api/v1/management-groups/{id}/roles exactly: requires ManagementGroup:Read as a LEADING "
      "gate (the caller must be allowed to see the group at all), AND the fleet-wide "
      "UserManagement:Read permission. A role held on this group does not admit the caller. "
-     "Every stored row is listed, including a leftover group-scoped ITServiceOwner row from an "
-     "earlier build, which confers no authority. A group with no roles answers an empty list; a "
+     "Every stored row is listed, including a leftover group-scoped row of a built-in role other "
+     "than Operator or Viewer from an earlier build, which confers no authority. A group with no "
+     "roles answers an empty list; a "
      "store that cannot be read is a retryable internal error, never an empty list.",
      R"j({"type":"object","properties":{)j"
      R"j("group_id":{"type":"string","minLength":1,"maxLength":256,"description":"Management group id"})j"

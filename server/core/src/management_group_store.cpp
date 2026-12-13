@@ -49,16 +49,21 @@ constexpr std::chrono::milliseconds kWriteTimeout{4000};
 // Validated trees never approach it (`create_group` caps hierarchy at 5).
 constexpr int kMaxHierarchyDepth = 10;
 
-// Roles `assign_role` refuses at management-group scope. Add the next one here. This is NOT the
-// delegation allowlist: any other role name still stores, so a caller that must restrict which
-// roles it hands out (the REST and MCP routes allow only Operator and Viewer) applies its own
-// check first. EXACT byte match only: no case folding, no trimming. Every consumer of a stored
-// role name matches it exactly, and `sanitize_pg_text` only SUBSTITUTES bad bytes (it never
-// deletes one), so a stored value equals the name only if the input did; a variant
-// ("itserviceowner", a trailing space, an embedded NUL) is an ordinary custom role, not this one.
-// This is also the set the two AUTHORITY reads skip (authority_role_filter_sql below): a row of a
-// listed role that is already stored confers no authority, and stays listed and removable.
-constexpr std::array<std::string_view, 1> kRefusedGroupScopedRoles = {"ITServiceOwner"};
+// Roles `assign_role` refuses at management-group scope: every built-in role that rbac_store.cpp
+// seeds except Operator and Viewer (owner ruling, #7858). A new seeded role is added here unless it
+// is meant to be held on a group; test_group_role_authority_filter.cpp fails until one of the two
+// is decided. This is NOT the delegation allowlist: any other role name, a custom role included,
+// still stores, so a caller that must restrict which roles it hands out (the REST and MCP routes
+// allow only Operator and Viewer) applies its own check first. The match is on the name. EXACT byte
+// match only: no case folding, no trimming. Every consumer of a stored role name matches it
+// exactly, and `sanitize_pg_text` only SUBSTITUTES bad bytes (it never deletes one), so a stored
+// value equals a name here only if the input did; a variant ("itserviceowner", a trailing space, an
+// embedded NUL) is an ordinary custom role, not the built-in one. This is also the set the two
+// AUTHORITY reads skip (authority_role_filter_sql below): a row of a listed role that is already
+// stored confers no authority, and stays listed and removable.
+constexpr std::array<std::string_view, 6> kRefusedGroupScopedRoles = {
+    "Administrator",  "PlatformEngineer", "ApiTokenManager",
+    "ITServiceOwner", "Reviewer",         "ForensicsAnalyst"};
 
 // A refused role's name is embedded in SQL as a literal by authority_role_filter_sql below, so every
 // entry must be a bare identifier ([A-Za-z0-9_]): no quote, no backslash, nothing to escape. Adding

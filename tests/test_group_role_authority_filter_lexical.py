@@ -20,8 +20,10 @@ This gate, over comment-stripped source text:
   2. `authority_role_filter_sql` is defined once, called exactly twice, in management_group_store.cpp
      only, and its output is built from `kRefusedGroupScopedRoles` behind a static_assert that every
      entry is [A-Za-z0-9_].
-  3. `kRefusedGroupScopedRoles` is defined once, and the literal "ITServiceOwner" appears in
-     management_group_store.cpp on that one line only (a second copy of the list would drift).
+  3. `kRefusedGroupScopedRoles` is defined once, and no role name on it (nor "ITServiceOwner", which
+     must stay on it) is spelled anywhere else in management_group_store.cpp: each appears exactly once,
+     inside the list's initializer (a second copy of the list would drift). Whether every seeded role is
+     classified is the C++ test's job (test_group_role_authority_filter.cpp), not this gate's.
   4. The public `ManagementGroupStore::get_group_roles_checked()` returns EVERY row, a leftover one
      included (it is the unfiltered, fail-closed listing; `get_group_roles()` is its fail-soft wrapper,
      for fixtures only). Its C++ callers are a CLOSED, named allow-list, each a LISTING
@@ -197,10 +199,15 @@ def problems(sources: dict[str, str]) -> list[str]:
     for rel, live in lives.items():
         if rel != STORE_CPP and re.search(r"\b" + LIST_NAME + r"\b", live):
             out.append(f"{rel}: {LIST_NAME} named outside {STORE_CPP} (a second consumer or copy)")
-    lines_with_name = [ln for ln in store.splitlines() if '"ITServiceOwner"' in ln]
-    if len(lines_with_name) != 1 or LIST_NAME not in lines_with_name[0]:
-        out.append(f"{STORE_CPP}: the literal \"ITServiceOwner\" must appear on the {LIST_NAME} line only "
-                   f"(found {len(lines_with_name)} lines)")
+    init = re.search(r"\b" + LIST_NAME + r"\s*=\s*\{([^}]*)\}", store)
+    listed = re.findall(r'"(\w+)"', init.group(1)) if init else []
+    if "ITServiceOwner" not in listed:
+        out.append(f"{STORE_CPP}: \"ITServiceOwner\" must be on {LIST_NAME}")
+    for name in listed:
+        n = store.count(f'"{name}"')
+        if n != 1:
+            out.append(f"{STORE_CPP}: the literal \"{name}\" must appear inside the {LIST_NAME} "
+                       f"initializer only (found {n} occurrences in the file)")
 
     # 4. Closed allow-list of C++ callers of the unfiltered listing.
     caller_re = re.compile(r"\b" + GET_GROUP_ROLES + r"\b")
@@ -276,11 +283,19 @@ def selftest() -> int:
         "defined exactly once",
     )
 
-    # A second spelling of the role name.
+    # A second spelling of a refused role name: the first one on the list, and a later one.
+    for name in ("ITServiceOwner", "ForensicsAnalyst"):
+        expect_caught(
+            f"role name copy ({name})",
+            with_store(store + f'\nconstexpr const char* kCopy = "{name}";\n'),
+            "initializer only",
+        )
+
+    # ITServiceOwner leaves the list.
     expect_caught(
-        "role name copy",
-        with_store(store + '\nconstexpr const char* kCopy = "ITServiceOwner";\n'),
-        "must appear on the",
+        "ITServiceOwner dropped",
+        with_store(store.replace('"ITServiceOwner"', '"SomethingElse"')),
+        "must be on",
     )
 
     # A third call of the helper.

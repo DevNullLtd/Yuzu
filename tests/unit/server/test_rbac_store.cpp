@@ -3258,9 +3258,10 @@ TEST_CASE("RbacStore: revoking one role's default does not create a scoped deny_
 // ── #7858: a group role row the store refuses to create confers no authority ─────────────────
 //
 // The scoped resolver's one input is ManagementGroupStore::get_assignments_for_principal, which
-// skips a row whose role `assign_role` refuses (today `ITServiceOwner`). Every row is stood up by
-// `plant_group_role_row_confirmed` (the store will not author it), which proves it is stored and
-// listed before a case asserts it confers nothing.
+// skips a row whose role `assign_role` refuses (every built-in role except Operator and Viewer;
+// these cases use `ITServiceOwner`, test_group_role_authority_filter.cpp covers them all). Every
+// row is stood up by `plant_group_role_row_confirmed` (the store will not author it), which proves
+// it is stored and listed before a case asserts it confers nothing.
 namespace {
 struct StaleRowGroups {
     std::string g1; // members a1, a2

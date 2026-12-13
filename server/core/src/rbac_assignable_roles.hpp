@@ -36,7 +36,8 @@
 /// response rows (Forensics:Read, Response:Read, Execution:Read, Inventory:Read; no
 /// Execute, no write). It is fleet-wide assignable ONLY: management-group scoped
 /// assignment is deliberately not offered (the scoped route's own allow-list stays
-/// Operator/Viewer), and being `is_system` it is structurally refused for engine
+/// Operator/Viewer, and the group store refuses every other built-in role), and being
+/// `is_system` it is structurally refused for engine
 /// principals by `RbacStore::assign_role`.
 ///
 /// EXTEND this, never fork it — REST route validation

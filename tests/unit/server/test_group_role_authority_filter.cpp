@@ -4,8 +4,10 @@
  * (engine_aware_visibility.hpp, authz::compose_exec_visible) against REAL RbacStore and
  * ManagementGroupStore instances.
  *
- * The row is `ITServiceOwner` at group scope, which `ManagementGroupStore::assign_role` refuses and
- * which an earlier build (or a direct SQL write) can leave behind. It is stood up through
+ * D5 and D6 cover the whole refused set: every seeded built-in role except Operator and Viewer.
+ *
+ * D1b to D4 use `ITServiceOwner` at group scope, which `ManagementGroupStore::assign_role` refuses
+ * and which an earlier build (or a direct SQL write) can leave behind. It is stood up through
  * `plant_group_role_row_confirmed` only, which proves the row is stored and listed first, so a case
  * cannot pass because the row was never there. The role holds every pair asserted below, so the
  * "before" answer of each case is admitted; the control in each case (an accepted role on the same
@@ -25,6 +27,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <set>
 #include <string>
 #include <unordered_set>
@@ -178,4 +181,120 @@ TEST_CASE("D4: an engine principal's planted row of a refused role shows it noth
     auto resp = vis::response_visible_set(&r.rbac, &r.mgmt, kEngine);
     REQUIRE(resp.has_value());
     CHECK(resp->empty());
+}
+
+namespace {
+constexpr const char* kGroupRefusal = "this role cannot be assigned at management-group scope";
+} // namespace
+
+TEST_CASE("D5: every seeded built-in role is refused at group scope unless it is Operator or "
+          "Viewer (#7858)",
+          "[pg][authz][authority_filter]") {
+    StaleRig r;
+    // The roles a group may hold. A new seeded role goes either here (an owner decision) or on the
+    // store's refused list.
+    const std::set<std::string> delegable{"Operator", "Viewer"};
+    const auto roles = r.rbac.list_roles_checked();
+    REQUIRE(roles.has_value());
+    int seeded = 0;
+    int delegable_seen = 0;
+    for (const auto& role : *roles) {
+        if (!role.is_system)
+            continue;
+        ++seeded;
+        delegable_seen += delegable.contains(role.name) ? 1 : 0;
+        INFO("seeded role " << role.name
+                            << ": add it to kRefusedGroupScopedRoles (management_group_store.cpp) "
+                               "unless it is meant to be held on a management group");
+        const auto assigned =
+            r.mgmt.assign_role({r.g1, "user", "classify-" + role.name, role.name});
+        CHECK(assigned.has_value() == delegable.contains(role.name));
+        if (!assigned)
+            CHECK(assigned.error() == kGroupRefusal);
+    }
+    CHECK(delegable_seen == 2);
+    CHECK(seeded > delegable_seen); // not vacuous: there are roles to refuse
+}
+
+TEST_CASE("D6: a planted row of any refused built-in role grants no permission and no visibility, "
+          "stays listed and removable, and a custom role with the same pair works (#7858)",
+          "[pg][authz][authority_filter]") {
+    StaleRig r;
+    const auto roles = r.rbac.list_roles_checked();
+    REQUIRE(roles.has_value());
+    int checked = 0;
+    for (const auto& role : *roles) {
+        if (!role.is_system || role.name == "Operator" || role.name == "Viewer")
+            continue;
+        INFO(role.name);
+        ++checked;
+        const std::string user = "planted-" + role.name;
+        // A pair the role really holds, so the row would admit its holder if it counted.
+        const auto perms = r.rbac.get_role_permissions_checked(role.name);
+        REQUIRE(perms.has_value());
+        const auto held = std::find_if(perms->begin(), perms->end(),
+                                       [](const Permission& p) { return p.effect == "allow"; });
+        REQUIRE(held != perms->end());
+        const std::string type = held->securable_type;
+        const std::string op = held->operation;
+
+        const auto refused = r.mgmt.assign_role({r.g1, "user", user, role.name});
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error() == kGroupRefusal);
+        yuzu::test::plant_group_role_row_confirmed(r.mgmt_bundle.dsn(), r.mgmt,
+                                                   {r.g1, "user", user, role.name});
+
+        const auto allowed = r.rbac.check_scoped_permission_checked(user, type, op, "a1", &r.mgmt);
+        REQUIRE(allowed.has_value()); // an answer, not a degrade
+        CHECK_FALSE(*allowed);
+        const auto reach = r.rbac.visible_agents_for_permission(user, type, op, &r.mgmt);
+        REQUIRE(reach.has_value());
+        CHECK(reach->empty());
+        const auto visible = r.mgmt.get_visible_agents(user);
+        REQUIRE(visible.has_value());
+        CHECK(visible->empty());
+
+        // Control: a custom role carrying that pair, on the same group, is admitted.
+        const std::string custom = "Custom" + role.name;
+        REQUIRE(r.rbac.create_role({custom, "", false, 0}).has_value());
+        REQUIRE(r.rbac.set_permission({custom, type, op, "allow"}).has_value());
+        r.grant_scoped(r.g1, user, custom);
+        const auto via_custom =
+            r.rbac.check_scoped_permission_checked(user, type, op, "a1", &r.mgmt);
+        REQUIRE(via_custom.has_value());
+        CHECK(*via_custom);
+
+        const auto removed = r.mgmt.unassign_role(r.g1, "user", user, role.name);
+        REQUIRE(removed.has_value());
+        CHECK(*removed);
+        const auto rows = r.mgmt.get_group_roles_checked(r.g1);
+        REQUIRE(rows.has_value());
+        CHECK(std::none_of(rows->begin(), rows->end(), [&](const GroupRoleAssignment& a) {
+            return a.principal_id == user && a.role_name == role.name;
+        }));
+    }
+    CHECK(checked >= 6);
+}
+
+TEST_CASE("D7: Operator and Viewer on a group still grant their permissions and visibility (#7858)",
+          "[pg][authz][authority_filter]") {
+    StaleRig r;
+    for (const char* role : {"Operator", "Viewer"}) {
+        INFO(role);
+        const std::string user = std::string("kept-") + role;
+        r.grant_scoped(r.g1, user, role);
+        const auto perms = r.rbac.get_role_permissions_checked(role);
+        REQUIRE(perms.has_value());
+        const auto held = std::find_if(perms->begin(), perms->end(),
+                                       [](const Permission& p) { return p.effect == "allow"; });
+        REQUIRE(held != perms->end());
+        const auto allowed = r.rbac.check_scoped_permission_checked(user, held->securable_type,
+                                                                    held->operation, "a1", &r.mgmt);
+        REQUIRE(allowed.has_value());
+        CHECK(*allowed);
+        const auto visible = r.mgmt.get_visible_agents(user);
+        REQUIRE(visible.has_value());
+        CHECK(std::set<std::string>(visible->begin(), visible->end()) ==
+              std::set<std::string>{"a1", "a2"});
+    }
 }

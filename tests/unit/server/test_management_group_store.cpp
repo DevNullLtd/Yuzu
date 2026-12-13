@@ -910,7 +910,7 @@ TEST_CASE("ManagementGroupStore: assign_role refuses a group-scoped ITServiceOwn
         CHECK(store.get_group_roles(*group_id).empty());
     }
 
-    SECTION("other roles are accepted, built-in and custom") {
+    SECTION("Operator, Viewer and a custom role are accepted") {
         REQUIRE(store.assign_role(make("user", "alice", "Operator")).has_value());
         REQUIRE(store.assign_role(make("user", "alice", "Viewer")).has_value());
         REQUIRE(store.assign_role(make("user", "alice", "ForensicsScoped")).has_value());
@@ -3690,10 +3690,11 @@ TEST_CASE("ManagementGroupStore (#7858): a role is refused by assign_role if and
     const std::string kFixedRefusal = "this role cannot be assigned at management-group scope";
 
     const std::vector<std::string> names = {
-        "ITServiceOwner",  "Administrator", "Operator",       "Viewer",
-        "Auditor",         "Reviewer",      "ForensicsAnalyst", "SecurityAnalyst",
-        "itserviceowner",  "ITSERVICEOWNER", "ITServiceOwner ", " ITServiceOwner",
-        "ITServiceOwner2", "ITServiceOwne",  "CustomRole"};
+        "ITServiceOwner",   "Administrator",   "Operator",        "Viewer",
+        "PlatformEngineer", "ApiTokenManager", "Auditor",         "Reviewer",
+        "ForensicsAnalyst", "SecurityAnalyst", "itserviceowner",  "ITSERVICEOWNER",
+        "ITServiceOwner ",  " ITServiceOwner", "ITServiceOwner2", "ITServiceOwne",
+        "administrator",    "Administrator ",  "CustomRole"};
     int refused_count = 0;
     int i = 0;
     for (const auto& role : names) {
@@ -3715,7 +3716,7 @@ TEST_CASE("ManagementGroupStore (#7858): a role is refused by assign_role if and
         });
         CHECK(present == !refused);
     }
-    // The table is not vacuous: at least the one listed role is refused, and not all of them are.
-    CHECK(refused_count >= 1);
-    CHECK(refused_count < static_cast<int>(names.size()));
+    // Exactly the six built-in roles other than Operator and Viewer; every variant and custom name
+    // stores and is read back.
+    CHECK(refused_count == 6);
 }

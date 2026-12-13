@@ -503,8 +503,10 @@ public:
     // ── Group-scoped role assignments ────────────────────────────────────
     /// Refuses, in this order and before any database access: a closed store; an
     /// `engine` principal (scoped engine grants are not shipped); a role on the
-    /// store's one-entry deny-list (`ITServiceOwner`, matched EXACTLY, byte for
-    /// byte: a differently-cased or padded name is an ordinary custom role); then
+    /// store's deny-list (every seeded built-in role except `Operator` and `Viewer`:
+    /// `Administrator`, `PlatformEngineer`, `ApiTokenManager`, `ITServiceOwner`,
+    /// `Reviewer`, `ForensicsAnalyst`; matched on the name EXACTLY, byte for byte: a
+    /// differently-cased or padded name is an ordinary custom role); then
     /// `RbacStore::validate_assignment`. The deny-list refusal is a fixed message
     /// that never echoes the caller's value and is not a store fault. Every other
     /// role name is stored: this is not the delegation allowlist, so a caller
@@ -538,11 +540,11 @@ public:
     /// every `GroupRoleAssignment` whose principal is the user directly
     /// (`principal_type='user' AND principal_id=user`) OR one of the user's
     /// RBAC groups (`principal_type='group' AND principal_id IN rbac_groups`).
-    /// AUTHORITY read (#7858): a row whose role `assign_role` refuses at group scope (today
-    /// `ITServiceOwner`, matched byte for byte) is NOT returned: it confers no authority, on the
-    /// user arm and on the group arm alike. It is the one input of the scoped resolver, so such a
-    /// row grants no permission and carries no deny; it is still returned by `get_group_roles`.
-    /// Fail-closed (ADR-0017 INV-1/INV-5): `unexpected(msg)` on a closed store,
+    /// AUTHORITY read (#7858): a row whose role `assign_role` refuses at group scope (a built-in
+    /// role other than `Operator` and `Viewer`, matched byte for byte) is NOT returned: it confers
+    /// no authority, on the user arm and on the group arm alike. It is the one input of the scoped
+    /// resolver, so such a row grants no permission and carries no deny; it is still returned by
+    /// `get_group_roles`. Fail-closed (ADR-0017 INV-1/INV-5): `unexpected(msg)` on a closed store,
     /// pool-acquire timeout, or a query error, so a read failure denies rather
     /// than silently narrowing to nothing — which, for a principal carrying a
     /// DENY assignment, would fail OPEN (an unseen deny → an un-suppressed
@@ -566,9 +568,10 @@ public:
     /// CONFINEMENT read (ADR-0042): `nullopt` on degrade → the caller shows no
     /// agents (fail-closed).
     ///
-    /// AUTHORITY read (#7858): a row whose role `assign_role` refuses at group scope (today
-    /// `ITServiceOwner`) gives its holder NO visibility here; only rows of other roles count. An
-    /// engaged-and-empty answer is a genuine "sees nothing", distinct from `nullopt`.
+    /// AUTHORITY read (#7858): a row whose role `assign_role` refuses at group scope (a built-in
+    /// role other than `Operator` and `Viewer`) gives its holder NO visibility here; only rows of
+    /// other roles count. An engaged-and-empty answer is a genuine "sees nothing", distinct from
+    /// `nullopt`.
     ///
     /// PRECONDITION: the caller must have already authenticated the session.
     /// When RBAC enforcement is globally DISABLED (probe reports off), returns
