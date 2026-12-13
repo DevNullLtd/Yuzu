@@ -90,7 +90,7 @@ struct LicenseScanParse {
 /// Parse `license_scan` `list` output: keep `lic|` records (fields clamped via
 /// sync_canonical clamp_field, §3.3 layer 2), read `probe_status|` lines ONLY
 /// for the empty-vs-error guard, and skip every other kind (`ent|`, `cfg|`,
-/// blank, unknown) — forward-compat tolerance (ADR-3018 D3).
+/// blank, unknown) (ADR-3018 D3).
 YUZU_EXPORT LicenseScanParse parse_license_scan_output(const std::string& out);
 
 /// HMAC-SHA256(key, profile) truncated to the first 16 lowercase hex chars

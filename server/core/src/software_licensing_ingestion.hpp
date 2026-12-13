@@ -61,8 +61,8 @@ struct SoftwareLicensingParse {
 /// license_type, channel, status, expires_at, source, confidence, key_hint,
 /// exe_hints, user_scope, user_ref); missing trailing fields stay empty, extra
 /// fields are dropped, empty-product rows are dropped. Unknown record kinds
-/// (`ent|` until PR2, the live-only `probe_status|`, anything newer) are
-/// SKIPPED without error — forward-compat both directions (ADR-3018
+/// (`ent|` until PR2, the live-only `probe_status|`, any other kind) are
+/// SKIPPED without error (ADR-3018
 /// Decision 3). Every field is UTF-8-scrubbed, §3.3-stripped and clamped;
 /// enums are whitelisted to the closed §3.2 vocabularies (C-7 — at projection,
 /// after the raw-byte hash by construction); `expires_at` is

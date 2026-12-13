@@ -1261,8 +1261,8 @@ TEST_CASE("AgentDecommission reports a closed presence store as Failed", "[decom
 // ─────────────────────────── DRIFT GUARD (the root cause) ───────────────────────
 //
 // The erasure route's authorization gate is now the single, fixed securable
-// `Decommission:Delete` (ADR-3018 Decision 9, amended Wave 7 PR7.2) — it no longer
-// changes as stores are added, which is the whole point of the promotion. But the
+// `Decommission:Delete` (ADR-3018 Decision 9, amended Wave 7 PR7.2) — it does not
+// change as stores are added, which is the whole point of the promotion. But the
 // securable being fixed does NOT mean the blast radius is: adding a
 // store still widens what ONE Decommission:Delete grant destroys, so this test
 // ties the store list to the documented radius instead of to a conjunction.

@@ -275,8 +275,8 @@ LicenseScanParse parse_license_scan_output(const std::string& out) {
                 (is_primary_surface(tok[1]) || is_authoritative_surface(tok[1])))
                 result.blocking_surface_error = true;
         }
-        // else: `ent|` (PR2), `cfg|`, blank, or any newer kind — SKIP without
-        // error (ADR-3018 D3 forward-compat).
+        // else: `ent|` (PR2), `cfg|`, blank, or any other kind — SKIP without
+        // error (ADR-3018 D3).
     }
     return result;
 }

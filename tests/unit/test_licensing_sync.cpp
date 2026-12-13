@@ -420,7 +420,7 @@ TEST_CASE("zero rows with all surfaces ok is a VALID empty blob (full-replace-to
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// skip-unknown-kinds tolerance (ADR-3018 D3 forward-compat)
+// skip-unknown-kinds tolerance (ADR-3018 D3)
 // ─────────────────────────────────────────────────────────────────────────────
 
 TEST_CASE("parse keeps lic| only and tolerates unknown/blank kinds",

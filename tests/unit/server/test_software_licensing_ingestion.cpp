@@ -217,7 +217,7 @@ TEST_CASE("parse: empty-product rows are dropped", "[sle_ingest][parse]") {
     CHECK(p.rows[0].product == "Office 365 ProPlus");
 }
 
-TEST_CASE("parse: unknown record kinds are skipped without error (forward-compat, ADR-3018 D3)",
+TEST_CASE("parse: unknown record kinds are skipped without error (ADR-3018 D3)",
           "[sle_ingest][parse]") {
     // ent| (PR2), probe_status| (live-only — never legitimately in a blob, but
     // the seam must still skip it gracefully), and arbitrary future kinds.
@@ -402,10 +402,10 @@ TEST_CASE("ingest: interleaved unknown record kinds store fine; the hash covers 
           "[pg][sle_ingest]") {
     SLEING_SHARED(store, pool);
 
-    // A mixed-version blob: the lic record bracketed by kinds this server
+    // A blob with the lic record bracketed by kinds this server
     // doesn't know. Rows project identically to the plain blob, but the hash
     // is over the RAW bytes — unknown kinds are IN it, which is exactly what
-    // keeps a mixed-version fleet loop-free (ADR-3018 Decision 3).
+    // keeps the agent's hash and the server's equal, so the ack loop ends (ADR-3018 Decision 3).
     const std::string mixed =
         rec({"ent", "P", "V", "feat", "10", "3", "subscription", "0", "flexlm", "srv:27000"}) +
         sample_lic() + rec({"future_kind", "x"});
