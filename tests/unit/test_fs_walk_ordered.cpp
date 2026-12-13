@@ -1811,6 +1811,142 @@ TEST_CASE("PageSelector: the floor, the cut, the run rule and the gap twin", "[f
     }
 }
 
+TEST_CASE("PageSet: fill and serve, the floor, an exhausted set, the byte budget and a short page that says more",
+          "[fs_walk][paged][pageset]") {
+    const auto names = [](const ListResult& r) {
+        Strs out;
+        for (const auto& e : r.entries)
+            out.push_back(e.name);
+        return out;
+    };
+    const std::size_t one = 1 + sizeof(DirEntry); // the cost of a one-byte name
+    const auto fill = [](ListFloor floor, std::size_t budget, std::vector<DirEntry> es) {
+        PageSet set(std::move(floor), budget);
+        for (auto& e : es)
+            if (set.offer(e.name))
+                set.add(std::move(e));
+        set.seal();
+        return set;
+    };
+    const auto five = [] { return std::vector<DirEntry>{F("c"), F("a"), F("e"), F("b"), F("d")}; };
+
+    SECTION("a set that holds the directory serves every page and is never exhausted") {
+        const PageSet set = fill({}, kPageSetBytes, five());
+        CHECK_FALSE(set.cut());
+        CHECK(set.size() == 5);
+        CHECK(set.can_answer({}, 3));
+        const auto first = set.page({}, 3);
+        CHECK(names(first) == Strs{"a", "b", "c"});
+        CHECK(first.truncated);
+        CHECK(set.can_answer({"c", false}, 3));
+        const auto second = set.page({"c", false}, 3);
+        CHECK(names(second) == Strs{"d", "e"});
+        CHECK_FALSE(second.truncated); // the set saw the whole directory
+        CHECK(set.can_answer({"e", false}, 3)); // past the end: an empty, final page
+        CHECK(set.page({"e", false}, 3).entries.empty());
+        CHECK_FALSE(set.page({"e", false}, 3).truncated);
+    }
+    SECTION("the floor of a later page is inside the set; one below the pass's floor is not served") {
+        const PageSet set = fill({"b", false}, kPageSetBytes, five());
+        CHECK(names(set.page({"b", false}, 9)) == Strs{"c", "d", "e"});
+        CHECK(names(set.page({"c", true}, 9)) == Strs{"c", "d", "e"});
+        CHECK(names(set.page({"d", false}, 9)) == Strs{"e"});
+        CHECK(set.can_answer({"b", false}, 9));
+        CHECK(set.can_answer({"c", false}, 9));
+        CHECK_FALSE(set.can_answer({"a", false}, 9)); // the pass never saw `b` or below
+        CHECK_FALSE(set.can_answer({"b", true}, 9));  // `b` itself was above the pass's exclusive floor: not held
+        CHECK_FALSE(set.can_answer({}, 9));
+        const PageSet inclusive = fill({"b", true}, kPageSetBytes, five());
+        CHECK(inclusive.can_answer({"b", true}, 9));
+        CHECK(inclusive.can_answer({"b", false}, 9));
+        CHECK(names(inclusive.page({"b", true}, 2)) == Strs{"b", "c"});
+    }
+    SECTION("the byte budget: exactly full is not a cut, one byte under is") {
+        const PageSet exact = fill({}, 5 * one, five());
+        CHECK_FALSE(exact.cut());
+        CHECK(exact.size() == 5);
+        CHECK(exact.bytes() == 5 * one);
+        const PageSet under = fill({}, 5 * one - 1, five());
+        CHECK(under.cut());
+        CHECK(under.size() == 4); // the largest name went
+        CHECK(names(under.page({}, 9)) == Strs{"a", "b", "c", "d"});
+        CHECK(under.page({}, 9).truncated); // entries the set could not hold remain
+    }
+    SECTION("an exhausted set asks for a pass, and a fresh cut set serves a short page that still says more") {
+        const PageSet set = fill({}, 3 * one, five()); // holds a, b, c of five
+        CHECK(set.cut());
+        CHECK(names(set.page({}, 2)) == Strs{"a", "b"});
+        CHECK(set.can_answer({}, 2));                // three held above the floor, more than the page
+        CHECK_FALSE(set.can_answer({"b", false}, 2)); // one held: the page cannot tell whether more follows
+        const auto short_page = set.page({"b", false}, 2);
+        CHECK(names(short_page) == Strs{"c"});
+        CHECK(short_page.truncated); // fewer than the cap, and it still reports that the directory has more
+        // the next pass starts at that page's last name and holds the rest
+        const PageSet next = fill({"c", false}, 3 * one, five());
+        CHECK_FALSE(next.cut());
+        CHECK(names(next.page({"c", false}, 9)) == Strs{"d", "e"});
+        CHECK_FALSE(next.page({"c", false}, 9).truncated);
+    }
+    SECTION("a run of equal names the budget split is dropped whole, and the page never ends inside a run") {
+        const PageSet split = fill({}, 3 * one, {F("a"), F("b"), F("b"), F("b")});
+        CHECK(split.cut());
+        CHECK(names(split.page({}, 9)) == Strs{"a"}); // the run of b may continue past the set
+        CHECK(split.page({}, 9).truncated);
+        const PageSet whole = fill({}, kPageSetBytes, {F("a"), F("b"), F("b"), F("c")});
+        const auto page = whole.page({}, 2);
+        CHECK(names(page) == Strs{"a"}); // a page of two would end inside the run of b
+        CHECK(page.truncated);
+        CHECK(names(whole.page({"a", false}, 2)) == Strs{"b", "b"});
+        const PageSet longer = fill({}, kPageSetBytes, {F("b"), F("b"), F("b"), F("c")});
+        CHECK(longer.page({}, 2).entries.empty()); // a run longer than the page is an empty truncated page
+        CHECK(longer.page({}, 2).truncated);
+    }
+    SECTION("a gap twin is held with, and before, its searchable twin") {
+        const PageSet set = fill({}, kPageSetBytes, {F("x"), G("x", T::file, Cause::permission_denied), F("a")});
+        const auto page = set.page({}, 9);
+        CHECK(names(page) == Strs{"a", "x", "x"});
+        CHECK(page.entries[1].gap.has_value());
+        CHECK_FALSE(page.entries[2].gap.has_value());
+    }
+    SECTION("dot entries and empty names are ignored, and offer says which names can still be held") {
+        PageSet set({}, 2 * one);
+        for (const char* n : {".", "..", ""})
+            CHECK_FALSE(set.offer(n));
+        CHECK_FALSE(set.cut()); // an ignored name is not a name left out
+        set.add(F("c"));
+        set.add(F("d"));
+        CHECK(set.offer("a")); // smaller than the largest held: it would displace it
+        CHECK(set.offer("d")); // equal to the largest held: a gap twin could still displace it
+        CHECK_FALSE(set.cut());
+        CHECK_FALSE(set.offer("e")); // it would displace nothing: it is left out, and the set is cut
+        CHECK(set.cut());
+        CHECK_FALSE(set.offer("d2")); // nothing above a name left out is held, whatever room is left
+        set.seal();
+        CHECK(set.size() == 2);
+    }
+    SECTION("a name that fits in the room a drop left is still refused when it sorts above a name left out") {
+        // "b" is left out for want of room; a shorter "c" would fit the room, but accepting it would leave a hole
+        // between the held names and "c": what is held is always a prefix of the directory above the floor.
+        PageSet set({}, 2 * one + 5);
+        set.add(F("a"));
+        set.add(F("d"));
+        CHECK_FALSE(set.offer("zzzzzzzz")); // too long to fit and above the largest held: left out
+        CHECK_FALSE(set.offer("e"));
+        set.seal();
+        CHECK(names(set.page({}, 9)) == Strs{"a", "d"});
+        CHECK(set.page({}, 9).truncated);
+    }
+    SECTION("the default budget holds a page of the longest names") {
+        static_assert(kPageSetBytes == 8u * 1024 * 1024);
+        PageSet set({});
+        DirEntry longest = F(std::string(yuzu::shared::file_search::kMaxNameBytes, 'n').c_str());
+        set.add(std::move(longest));
+        set.seal();
+        CHECK(set.size() == 1);
+        CHECK_FALSE(set.cut());
+    }
+}
+
 // ---- a paged listing ends part-way when the walk's deadline or row cap fires (#9314) ----
 
 namespace {

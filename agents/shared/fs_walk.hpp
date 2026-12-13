@@ -288,6 +288,137 @@ private:
     std::vector<DirEntry> heap_; // a max-heap in listing order; the root is the largest kept entry
 };
 
+/// The most one PageSet keeps: names and entries of one directory pass, counted as a name's bytes plus an entry's.
+inline constexpr std::size_t kPageSetBytes = 8 * 1024 * 1024;
+static_assert(kPageSetBytes >= yuzu::shared::file_search::kMaxNameBytes + sizeof(DirEntry),
+              "a page set must hold the longest name a listing can carry");
+
+/// The names of ONE directory pass, kept so the pages after the first need no second pass: a bounded window of the
+/// smallest entries above the floor the pass started at, in listing order, held until the leg drops it. Pure and fed
+/// like a PageSelector (`offer`, `add`, then seal()), but bounded by BYTES, not by the page: when the directory holds
+/// more than fits, the set keeps the smallest entries it can and remembers that it was cut. page() is the page above
+/// any floor the set covers, with the same rules as PageSelector::finish (the `cap` first entries in listing order,
+/// `truncated` when an entry remains, a run of equal names never split by the page). can_answer() says whether the
+/// set can give that page without another pass: the floor is at or above the pass's, and either the pass saw every
+/// entry above it or more than `cap` entries are held. A set that cannot answer is exhausted for that floor, and the
+/// leg makes a new pass and serves the page from its fresh set (page() of a cut set with fewer than `cap` entries
+/// left is a SHORT page that still says more follows, so every pass makes progress).
+///
+/// What is held is always a PREFIX of the entries above the floor: once the budget forces a name out, `limit_` is the
+/// smallest name left out and nothing above it is accepted, so no entry between two held names is ever missing.
+class PageSet {
+public:
+    PageSet(ListFloor floor, std::size_t byte_budget = kPageSetBytes)
+        : floor_(std::move(floor)), budget_(byte_budget) {}
+
+    /// Whether a leg should type this name and `add` it. A name above the floor that cannot be held is left out HERE
+    /// (and remembered as left out), so a leg skips typing the names that cannot enter the set and the set still
+    /// knows it was cut.
+    [[nodiscard]] bool offer(std::string_view name) {
+        if (!eligible(name))
+            return false;
+        if (bytes_ + cost(name) <= budget_ || (!held_.empty() && name <= held_.front().name))
+            return true;
+        left_out(name); // it would not displace anything held
+        return false;
+    }
+
+    void add(DirEntry entry) {
+        if (!eligible(entry.name))
+            return;
+        bytes_ += cost(entry.name);
+        held_.push_back(std::move(entry));
+        std::push_heap(held_.begin(), held_.end(), walk_detail::sorts_before);
+        while (bytes_ > budget_ && !held_.empty()) { // the largest entries go first: what stays is a prefix
+            std::pop_heap(held_.begin(), held_.end(), walk_detail::sorts_before);
+            bytes_ -= cost(held_.back().name);
+            left_out(held_.back().name);
+            held_.pop_back();
+        }
+    }
+
+    /// Ends the pass. A cut set whose last name is the smallest name left out drops that run: the budget may have
+    /// split it.
+    void seal() {
+        std::sort_heap(held_.begin(), held_.end(), walk_detail::sorts_before);
+        if (limit_ && !held_.empty() && held_.back().name == *limit_) {
+            const std::string last = *limit_;
+            while (!held_.empty() && held_.back().name == last) {
+                bytes_ -= cost(held_.back().name);
+                held_.pop_back();
+            }
+        }
+    }
+
+    [[nodiscard]] bool can_answer(const ListFloor& floor, std::size_t cap) const {
+        return covers(floor) && (!cut() || remaining(floor) > cap);
+    }
+
+    /// The page above `floor` (which the set must cover). `entries` are copies: the set stays whole for the next page.
+    [[nodiscard]] ListResult page(const ListFloor& floor, std::size_t cap) const {
+        ListResult out;
+        const auto first = std::partition_point(held_.begin(), held_.end(),
+                                                [&](const DirEntry& e) { return !above(floor, e.name); });
+        const std::size_t left = static_cast<std::size_t>(held_.end() - first);
+        std::size_t take = (std::min)(left, cap);
+        if (left > cap) {
+            out.truncated = true;
+            while (take > 0 &&
+                   first[static_cast<std::ptrdiff_t>(take) - 1].name == first[static_cast<std::ptrdiff_t>(take)].name)
+                --take; // never end inside a run of equal names
+        } else {
+            out.truncated = cut(); // the set holds everything above `floor` it was offered; the directory has more
+        }
+        out.entries.assign(first, first + static_cast<std::ptrdiff_t>(take));
+        return out;
+    }
+
+    [[nodiscard]] bool cut() const noexcept { return limit_.has_value(); }
+    [[nodiscard]] std::size_t size() const noexcept { return held_.size(); }
+    [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
+    [[nodiscard]] const ListFloor& floor() const noexcept { return floor_; }
+
+private:
+    [[nodiscard]] static std::size_t cost(std::string_view name) noexcept { return name.size() + sizeof(DirEntry); }
+
+    /// Whether `name` is above `floor`: an empty floor name is no floor, and an inclusive floor admits its own name.
+    [[nodiscard]] static bool above(const ListFloor& floor, std::string_view name) {
+        return floor.name.empty() || name > floor.name || (name == floor.name && floor.inclusive);
+    }
+
+    /// A name the set may hold: above the floor of the pass, not a dot entry, and not above a name already left out.
+    [[nodiscard]] bool eligible(std::string_view name) const {
+        return !name.empty() && name != "." && name != ".." && above(floor_, name) && (!limit_ || name <= *limit_);
+    }
+
+    void left_out(std::string_view name) {
+        if (!limit_ || name < *limit_)
+            limit_ = std::string(name);
+    }
+
+    /// Whether every name above `floor` is above the floor the pass started at (so the pass was offered all that the
+    /// set could be asked for).
+    [[nodiscard]] bool covers(const ListFloor& floor) const {
+        if (floor_.name.empty())
+            return true;
+        if (floor.name.empty())
+            return false;
+        return floor.name > floor_.name || (floor.name == floor_.name && (floor_.inclusive || !floor.inclusive));
+    }
+
+    [[nodiscard]] std::size_t remaining(const ListFloor& floor) const {
+        const auto first = std::partition_point(held_.begin(), held_.end(),
+                                                [&](const DirEntry& e) { return !above(floor, e.name); });
+        return static_cast<std::size_t>(held_.end() - first);
+    }
+
+    ListFloor floor_;
+    std::size_t budget_;
+    std::size_t bytes_{0};
+    std::optional<std::string> limit_; // the smallest name left out for want of room: nothing above it is held
+    std::vector<DirEntry> held_;       // a max-heap in listing order while the pass runs, sorted after seal()
+};
+
 // ---- ordered walk (the on-demand file search) ----
 
 /// A place the ordered walk could not search: the path of the directory (or mount entry) and why.
