@@ -118,8 +118,9 @@ YUZU_EXPORT std::string device_ci_canonical_blob(const CiRecord& rec);
 // Level vocabulary: `ok` | `constrained` | `unavailable` | `permission_denied`.
 // Reason tokens the agent authors: `agent:action_absent` (an older plugin answered `unknown
 // action`), `agent:rc=<n>`, `agent:truncated`, `agent:plugin_not_loaded`,
-// `agent:mount_points_redacted` (a mount point under a user profile or a /Volumes label was
-// replaced), and the cap disclosure `agent_cap:<kept>/<total>`; otherwise the plugin's own typed
+// `agent:mount_points_redacted` (a mount point under a user profile, a /Volumes label or a
+// /media or /run/media removable-media mount was replaced), and the cap disclosure
+// `agent_cap:<kept>/<total>`; otherwise the plugin's own typed
 // provenance / status-row token passes through verbatim (e.g. `linux:planned`).
 //
 // PIPES IN A FIELD: the plugins write a literal `|` as `\|` (and fold a literal backslash to `/`),
@@ -159,7 +160,8 @@ struct CiActionResult {
 };
 
 /// Replace every entry of a comma-separated mount-point list that sits under a user profile
-/// (`/Users`, `/home`, `/Documents and Settings`) or under `/Volumes` (the label is user-chosen)
+/// (`/Users`, `/home`, `/Documents and Settings`), under `/Volumes` (the label is user-chosen) or
+/// under `/media` or `/run/media` (a removable-media mount, named after the user and its label)
 /// with `[redacted]`, and set `redacted` when any entry was. The match ignores case, takes `\` as
 /// `/`, ignores a leading drive letter and looks through a `/System/Volumes/Data` prefix.
 /// A piece that is not a path (the tail of a label that contained a comma) is redacted too. `-` (no
