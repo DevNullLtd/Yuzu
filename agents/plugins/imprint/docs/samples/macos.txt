@@ -7,5 +7,6 @@ setting|free_disk_floor_bytes|1073741824
 indexing|state|active
 store|data_bytes|69632
 store|physical_bytes|139704
+store|entries|0
 [result_status] OK / FULL / 
 
