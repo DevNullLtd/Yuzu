@@ -210,8 +210,10 @@ inline void note_walk_fault(const yuzu::shared::smbios::SmbiosTable& table, Repo
 
 } // namespace detail
 
-/// chassis|<type>|<serial>|<asset_tag>|<source>
-[[nodiscard]] inline Report chassis_report(const yuzu::shared::smbios::SmbiosTable& table) {
+/// chassis|<type>|<serial>|<asset_tag>|<source>. `source` names where the table bytes came from
+/// (the Windows RSMB read, or one of the Linux table rungs).
+[[nodiscard]] inline Report chassis_report(const yuzu::shared::smbios::SmbiosTable& table,
+                                           std::string_view source = kSourceSmbios) {
     using namespace yuzu::shared::smbios;
     if (auto bad = detail::undecoded(table, table.chassis, "smbios:chassis_malformed")) {
         if (bad->outcome == Outcome::ok)
@@ -223,13 +225,14 @@ inline void note_walk_fault(const yuzu::shared::smbios::SmbiosTable& table, Repo
     Report r;
     r.rows.push_back("chassis|" + (name ? yuzu::util::safe_output_field(*name) : std::string{"-"}) +
                      "|" + clean_identity_opt(c.serial) + "|" + clean_identity_opt(c.asset_tag) + "|" +
-                     std::string{kSourceSmbios});
+                     std::string{source});
     detail::note_walk_fault(table, r);
     return r;
 }
 
 /// baseboard|<vendor>|<product>|<serial>|<source>
-[[nodiscard]] inline Report baseboard_report(const yuzu::shared::smbios::SmbiosTable& table) {
+[[nodiscard]] inline Report baseboard_report(const yuzu::shared::smbios::SmbiosTable& table,
+                                             std::string_view source = kSourceSmbios) {
     using namespace yuzu::shared::smbios;
     if (auto bad = detail::undecoded(table, table.baseboard, "smbios:baseboard_malformed")) {
         if (bad->outcome == Outcome::ok)
@@ -240,7 +243,7 @@ inline void note_walk_fault(const yuzu::shared::smbios::SmbiosTable& table, Repo
     Report r;
     r.rows.push_back("baseboard|" + clean_identity_opt(b.manufacturer) + "|" +
                      clean_identity_opt(b.product) + "|" + clean_identity_opt(b.serial) + "|" +
-                     std::string{kSourceSmbios});
+                     std::string{source});
     detail::note_walk_fault(table, r);
     return r;
 }
@@ -253,8 +256,11 @@ struct MachineIdRead {
     std::uint32_t win32_error = 0;    ///< meaningful when `value` is empty
 };
 
-/// machine_id|<hash_hex>|<algorithm>|<source>. The raw id is hashed here and goes no further.
-[[nodiscard]] inline Report machine_id_report(const MachineIdRead& read) {
+/// machine_id|<hash_hex>|<algorithm>|<source>. The raw id is hashed here and goes no further. The
+/// failure tokens are the Windows registry's; a leg that classifies its own read (Linux) calls this
+/// only with a value it has validated and names its own `source`.
+[[nodiscard]] inline Report machine_id_report(const MachineIdRead& read,
+                                              std::string_view source = kSourceRegistry) {
     if (!read.value) {
         const std::uint32_t e = read.win32_error;
         const std::string tok = "windows:machine_guid:";
@@ -274,7 +280,7 @@ struct MachineIdRead {
         return Report::failure(Outcome::unavailable, "windows:machine_guid:empty");
     Report r;
     r.rows.push_back("machine_id|" + *h + "|" + std::string{yuzu::shared::kMachineIdHashAlgorithm} +
-                     "|" + std::string{kSourceRegistry});
+                     "|" + std::string{source});
     return r;
 }
 
@@ -317,15 +323,17 @@ struct PageFileSetting {
 /// on-demand row, and the device-record writer drops it from the daily record. No page file at
 /// all is a definitive answer (ok, zero rows), not a failure. `setting_token` is a failure token
 /// from the optional Win32_PageFileSetting query ("" when it was fine); it constrains the section
-/// because the total may then be the allocation rather than the configured maximum.
+/// because the total may then be the allocation rather than the configured maximum. `source` names
+/// the read (WMI by default, /proc/swaps on Linux).
 [[nodiscard]] inline Report swap_report(const std::vector<PageFile>& files,
                                         const std::vector<PageFileSetting>& settings,
-                                        std::string_view setting_token = {}) {
+                                        std::string_view setting_token = {},
+                                        std::string_view source = kSourceWmi) {
     Report r;
     for (const auto& pf : files) {
         r.rows.push_back("swap|" + yuzu::util::safe_output_field(pf.name) + "|" +
                          std::to_string(stable_swap_total_mb(pf, settings)) + "|" +
-                         std::to_string(pf.current_usage_mb) + "|" + std::string{kSourceWmi});
+                         std::to_string(pf.current_usage_mb) + "|" + std::string{source});
     }
     if (!setting_token.empty()) {
         r.outcome = Outcome::constrained;
@@ -423,12 +431,11 @@ inline constexpr std::uint32_t kArchX64 = 9;
 
 // -- Windows cpu / dimm row formatters --------------------------------------------------------------
 
-/// The Linux and macOS `cpu|idx|model|cores|threads|mhz|-|-` row: those legs read no socket
-/// designation or stepping, so both stay the literal `-`. `model` is /proc/cpuinfo or sysctl text and
-/// is escaped here (a '|' in it would shift every later column, a newline would forge a row), so the
-/// device-CI parse and the live-info card read the right core and thread columns (#7040). `mhz` is
-/// rounded to a whole number as `{:.0f}` always did. ONE builder for both OS legs, so the escape
-/// cannot be dropped from one of them and a unit test covers it on any host.
+/// The macOS `cpu|idx|model|cores|threads|mhz|-|-` row: that leg reads no socket designation or
+/// stepping, so both stay the literal `-`. `model` is sysctl text and is escaped here (a '|' in it
+/// would shift every later column, a newline would forge a row), so the device-CI parse and the
+/// live-info card read the right core and thread columns (#7040). `mhz` is rounded to a whole number
+/// (`{:.0f}`). The escape lives in this one builder and a unit test covers it on any host.
 [[nodiscard]] inline std::string format_cpu_row_sampled(int idx, std::string_view model, int cores,
                                                         int threads, double mhz) {
     return std::format("cpu|{}|{}|{}|{}|{:.0f}|-|-", idx, yuzu::util::safe_output_field(model),
@@ -448,6 +455,18 @@ inline constexpr std::uint32_t kArchX64 = 9;
     r += '|';
     r += stepping;
     return r;
+}
+
+/// SMBIOS memory type code (Win32_PhysicalMemory.SMBIOSMemoryType, type 17 byte 0x12) -> the `type`
+/// column. One mapping for the Windows WMI read and the Linux type-17 read.
+[[nodiscard]] constexpr std::string_view dimm_type_name(unsigned smbios_memory_type) noexcept {
+    switch (smbios_memory_type) {
+    case 20: return "DDR2";
+    case 24: return "DDR3";
+    case 26: return "DDR4";
+    case 34: return "DDR5";
+    default: return "unknown";
+    }
 }
 
 /// `dimm|slot|size_mb|type|speed_mhz|manufacturer|part_number|serial`. `slot` (DeviceLocator) is WMI
