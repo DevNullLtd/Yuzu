@@ -13,6 +13,8 @@ Checks live in PR 1.1a:
      and string literals included) in an `outbound_*` file under server/core/src or a test file
      named `test_outbound_*` / `outbound_*` under tests/unit/server. Exact word list, scope and
      allow-list below; tests ARE in scope (core code and tests in 1.1 use neutral names only).
+ 10. the routed row for the outbound REST engine exists in
+     `.claude/routed-concerns-security-posture.md` and cites `docs/outbound-delivery-contract.md`.
 Checks 2, 3 and 9 have no target yet: they are functions with a synthetic mutant (a self-test
 input that must fail) so a target-less check cannot rot. Later PRs make them live and extend
 ONE_ONE_FILES.
@@ -137,6 +139,31 @@ def check5(files):
         for rel, text in files.items()
         if "spdlog::" in text or any("spdlog" in inc for inc in _INCLUDE_RE.findall(text))
     )
+
+
+# --- the routed row (check 10) ---------------------------------------------------------------
+ROUTED_FILE = ".claude/routed-concerns-security-posture.md"
+ROUTED_DOC = "docs/outbound-delivery-contract.md"
+ROW_TITLE = "Outbound REST engine"
+
+
+def check10(routed_text, doc_exists):
+    """Problems with the routed row: absent, not three populated columns, not citing the
+    contract doc in its Doc column, or the doc missing."""
+    rows = [ln for ln in routed_text.splitlines()
+            if ln.startswith("|") and ROW_TITLE in ln.split("|")[1]]
+    if not rows:
+        return ["no routed row titled " + repr(ROW_TITLE)]
+    problems = []
+    for ln in rows:
+        cells = [c.strip() for c in ln.strip().strip("|").split("|")]
+        if len(cells) != 3 or not all(cells):
+            problems.append("row does not have three populated columns")
+        elif f"`{ROUTED_DOC}`" not in cells[1]:
+            problems.append("the Doc column does not cite " + ROUTED_DOC)
+    if not doc_exists:
+        problems.append(ROUTED_DOC + " does not exist")
+    return problems
 
 
 # --- checks with no target yet: mutant only --------------------------------------------------
@@ -276,6 +303,26 @@ class Check7Mutants(unittest.TestCase):
             text = (ROOT / rel).read_text(encoding="utf-8", errors="replace")
             self.assertEqual([], check7({rel: text}))
             self.assertTrue(check7({rel: text}, allow=set()))
+
+
+class Check10(unittest.TestCase):
+    GOOD = ("| **Outbound REST engine: encoders.** A rule. | `docs/outbound-delivery-contract.md` "
+            "| `security-guardian` on `x.hpp` |\n")
+
+    def test_real_row_exists_and_cites_the_doc(self):
+        text = (ROOT / ROUTED_FILE).read_text(encoding="utf-8")
+        self.assertEqual([], check10(text, (ROOT / ROUTED_DOC).is_file()))
+
+    def test_mutants_fail(self):
+        self.assertEqual([], check10("| a | b | c |\n" + self.GOOD, True))
+        self.assertTrue(check10("| a | b | c |\n", True))  # no row
+        self.assertTrue(check10(self.GOOD.replace("docs/outbound-delivery-contract.md", "docs/x.md"), True))
+        self.assertTrue(check10(self.GOOD.replace("`security-guardian` on `x.hpp`", " "), True))
+        self.assertTrue(check10(self.GOOD, False))  # doc missing
+        # the doc cited only in the title cell does not count
+        self.assertTrue(check10(
+            "| **Outbound REST engine** `docs/outbound-delivery-contract.md` | `docs/x.md` | `a` |\n",
+            True))
 
 
 class Check1And5Mutants(unittest.TestCase):
