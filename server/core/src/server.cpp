@@ -23364,17 +23364,19 @@ private:
             if (!device_inventory_store_ || device_ci_read_gate::refuses(&collation_gate_)) {
                 detail.ci = std::unexpected(CiReadError::kDegraded);
             } else if (ci_read == CiRead::WithSections) {
-                // The v2 per-section statuses and rows (H.7): ONLY the REST record route and the
-                // MCP tool ask for them (the dashboard fragment, its sync-now poll and the actions
-                // lens do not render them). The record and its sections come from ONE
-                // REPEATABLE READ snapshot, so the scalars and the rows are always the same
-                // replace generation; the pure mapping keeps a failed sections read as the error
-                // (the REST route 503s and the MCP tool answers a retryable error on it).
+                // The v2 per-section statuses and rows (H.7): the REST record route, the MCP tool
+                // and the dashboard's overview lens ask for them (the other lenses and the actions
+                // lens do not render them; a sync-now poll tick asks once, when its record proves
+                // newer and the overview page renders). The record and its sections
+                // come from ONE REPEATABLE READ snapshot, so the scalars and the rows are always the
+                // same replace generation; the pure mapping keeps a failed sections read as the
+                // error (the REST route 503s and the MCP tool answers a retryable error on it; the
+                // overview lens renders a banner).
                 apply_ci_with_sections_read(detail, device_inventory_store_->get_device_ci_with_sections(agent_id));
                 // Count (and sample-log) every integrity fault this read SERVES, once per
                 // section per read. Here, and only here: this closure is the one composition
-                // both the REST record route and the MCP tool share, and the dashboard (which
-                // asks CiRead::RecordOnly) never reaches it.
+                // the REST record route, the MCP tool and the overview lens share, and a read that
+                // asks CiRead::RecordOnly never reaches it.
                 if (detail.ci_sections && *detail.ci_sections)
                     record_section_integrity(**detail.ci_sections, agent_id, &metrics_);
             } else {

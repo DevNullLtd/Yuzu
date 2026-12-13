@@ -1358,7 +1358,35 @@ place, **Hardware** and **Software**, each its own page:
     manufacturer, model, serial, system UUID, domain/OU, BIOS, CPU, memory, primary/all
     MAC addresses (each now its own wrapping chip, not one comma-joined line that used
     to run off the page), NIC count, OS name/version/build, architecture, and
-    first/last-synced times. Audited `inventory.device.ci` (behavioural-PII tier). A
+    first/last-synced times. Audited `inventory.device.ci` (behavioural-PII tier). Between
+    the Firmware and Network grids sit the **Identity** block (chassis type and serial, asset tag, board
+    vendor, product and serial, machine-ID hash and algorithm, each group with its source and
+    its status) and one table per stored section in registry order: **Processors**,
+    **Memory**, **Disks**, **Swap**, **Volumes**, **Partitions**, **Storage topology**,
+    **Fibre Channel adapters** and **iSCSI sessions**.
+    They are the sections, statuses, reasons, sources and rows that
+    `GET /api/v1/hardware/{id}` serves, and every status is written in words: **OK**,
+    **Constrained** (rows shown, with the reason), **Unavailable** or **Permission denied**
+    (the reason, no table), **Status not reported**, **Unrecognised status** (the value shown
+    verbatim) and **Rows withheld**. A reason the page has words for is written in words; any
+    other reason is shown as its token: the plugin's own tokens are listed in the Result status
+    table of the hardware plugin README (`agents/plugins/hardware/README.md`), and a server or
+    agent integrity token the section's own verdict does not back is shown verbatim (the server's
+    tokens are described under Versioned record (v2) below). A section whose stored rows fail the server's integrity
+    check (a row-count or content-digest mismatch) reads **Rows withheld** and shows no rows;
+    one the server could not verify shows its rows with the note **Integrity not verified**.
+    **No rows reported** is printed only for an OK or Constrained section with an empty row
+    list, never for a section that is unavailable or denied. An empty cell is a dash, and a
+    row value the device reported, including `unknown`, is shown as reported. A device with
+    no stored sections reads **No stored sections for this device.** A failed read
+    of the stored sections shows one **Stored sections could not be read** banner and keeps
+    the Identity values. A line under the tables states that SAN is not part of the device
+    record in this build. Opening the Overview lens reads the record and its sections in one
+    snapshot and counts section integrity faults in `yuzu_hardware_section_integrity_total`
+    as a REST record read does; the other lenses, and each **Sync now** poll tick while it waits
+    for a newer record, read the record alone, and the tick that sees the newer record reads the
+    sections once and renders the page. The **Stored data…** entry point is the last element of
+    the lens. A
     **Sync now** button (new) requests an immediate out-of-cycle daily sync — a source
     picker (or "all") — instead of waiting for the ~24h cadence; the panel then polls
     until the CI store's freshness stamp passes the request time, with an honest note if
@@ -2210,8 +2238,8 @@ and levels the agent sends.
   machine-id as unsupported (`macos:public_smbios_api:absent`, `macos:os_machine_id:absent`),
   and its one DIMM row is the memory total, constrained `macos:per_dimm_api:absent`; its swap
   row is what macOS has allocated at collection time, so the total moves. The stored sections are served by
-  `GET /api/v1/hardware/{id}` and the MCP `get_hardware_ci` tool (they are not rendered in the
-  dashboard Hardware pages yet).
+  `GET /api/v1/hardware/{id}` and the MCP `get_hardware_ci` tool, and the Overview lens of the
+  device's Hardware page renders them.
   `blob_version` says which format an agent last sent. A device whose agent is still on
   the original format has **no** section rows stored — read that as "not stored", not
   "the device has none". A section reported `constrained` with reason `server_cap:<n>`
@@ -2227,8 +2255,8 @@ and levels the agent sends.
   rows read are **not** the values the agent reported. This holds even when the agent's own level
   was already `constrained` (for example `server_cap:<n>`). Only a full device-record sync
   repairs either. A damaged stored digest alone, with intact rows, is withheld the same way. The
-  stored rows stay in the database (read them with SQL if you need to inspect them; neither REST
-  nor MCP shows them). A lost row
+  stored rows stay in the database (read them with SQL if you need to inspect them; none of the
+  Hardware page, REST and MCP shows them). A lost row
   reports `server:row_count_mismatch` alone. A third token, `server:content_digest_unverifiable`,
   means this **server** could not compute the digest to compare (its digest provider failed, an
   OpenSSL fault): the section is served `constrained` and incomplete with the rows that were read,

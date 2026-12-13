@@ -666,7 +666,7 @@ TEST_CASE("walk windows: a truncated list walks no drive and exactly the cap wit
     CHECK_FALSE(walks_no_drive(cw::windows_volumes(drives(), whole)));
 }
 
-TEST_CASE("walk windows: a linked profile directory stops the disk stage, an absent one or one on another drive is dropped",
+TEST_CASE("walk windows: a linked profile directory stops the disk stage, an absent one stays a user directory, one on another drive is dropped",
           "[certificates_walk][profiles]") {
     auto linked = good_list();
     linked.records[1].root = cw::ProfileRoot::link;
@@ -681,7 +681,7 @@ TEST_CASE("walk windows: a linked profile directory stops the disk stage, an abs
     absent.records[1].root = cw::ProfileRoot::absent;
     const auto a = cw::windows_volumes(drives(), absent);
     CHECK_FALSE(walks_no_drive(a));
-    CHECK(a.user_roots == std::vector<std::string>{"/D:/Profiles/bob"});
+    CHECK(a.user_roots == std::vector<std::string>{"/C:/Users/alice", "/D:/Profiles/bob"}); // the list names it: a directory made there is the user's
 
     // a profile on a drive that is not fixed is dropped, whatever its root state; the control keeps the drive's units
     auto elsewhere = good_list();
@@ -2284,4 +2284,227 @@ TEST_CASE("walk acceptance: a cursor sealed under another key is bad_cursor befo
     // the control: the issuing key resumes
     const auto good = request_of({{"cursor", cd::encode_cursor(state, test_key(), cw::kWalkCursor)}});
     CHECK_FALSE(run(walk_env(good, stages_over(rig, "/r", ctx)), good).trailer().starts_with("discover|invalid|"));
+}
+
+namespace {
+
+/// A disk unit whose root IS (or lies below) a key directory: `name` is read from it, and a certificate file and a
+/// private-key-looking name beside it are never opened. The listing of `root` names `dir_owner` as its owner.
+KeyDirRun walk_rooted(const std::string& root, const std::string& name, const std::string& bytes,
+                      std::optional<std::uint64_t> dir_owner, std::uint64_t file_owner, std::uint64_t links) {
+    Rig rig;
+    rig.add(root + "/" + name, bytes);
+    rig.add(root + "/leaf.pem", leaf_pem());
+    rig.add(root + "/server.key", leaf_pem());
+    return walk_rig(rig, root, dir_owner, file_owner, links, root);
+}
+
+/// The four answers of the owner and one-link rule for a unit rooted in a key directory (#10062): the directory's owner's
+/// file with one link is read, another account's file is refused, a second hard link is refused, and a directory whose
+/// owner is unknown refuses before any read. `own` is how many items the clean file gives.
+void check_rooted_key_dir(const std::string& root, const std::string& name, const std::string& bytes, sc::Kind kind) {
+    INFO(root);
+    const std::string file = root + "/" + name;
+    const auto opened_only_admitted = [&](const KeyDirRun& r) {
+        CHECK(std::ranges::count(r.touched, root + "/leaf.pem") == 0);
+        CHECK(std::ranges::count(r.touched, root + "/server.key") == 0);
+    };
+    const KeyDirRun own = walk_rooted(root, name, bytes, 1000, 1000, 1);
+    CHECK(items_at(own, file) >= 1);
+    CHECK(std::ranges::all_of(own.items, [&](const cd::Item& i) { return i.kind == kind; }));
+    CHECK_FALSE(refused(own));
+    opened_only_admitted(own);
+    const KeyDirRun roots_file = walk_rooted(root, name, bytes, 1000, 0, 1); // root's file is the directory owner's rule too
+    CHECK(items_at(roots_file, file) >= 1);
+    const KeyDirRun foreign = walk_rooted(root, name, bytes, 1000, 2000, 1);
+    CHECK(foreign.items.empty());
+    CHECK(refused(foreign));
+    opened_only_admitted(foreign);
+    const KeyDirRun linked = walk_rooted(root, name, bytes, 1000, 1000, 2);
+    CHECK(linked.items.empty());
+    CHECK(refused(linked));
+    opened_only_admitted(linked);
+    const KeyDirRun unknown = walk_rooted(root, name, bytes, std::nullopt, 1000, 1);
+    CHECK(unknown.items.empty());
+    CHECK(refused(unknown));
+    CHECK(std::ranges::count(unknown.touched, file) == 0); // refused before any read
+    opened_only_admitted(unknown);
+}
+
+}  // namespace
+
+TEST_CASE("walk key directories: a unit rooted below .ssh or at .gnupg keeps the owner and one-link rule, whatever the second link or the owner",
+          "[certificates_walk][key_dir][roots]") {
+    namespace fx = yuzu::test::ssh_openpgp_fixtures;
+    const std::string line = std::string(fx::kSshKeys[0].line) + "\n";
+    const std::string keyring(reinterpret_cast<const char*>(fx::kAlice.binary.data()), fx::kAlice.binary.size());
+    SECTION("a unit rooted below .ssh") {
+        check_rooted_key_dir("/r/home/u/.ssh/sub", "authorized_keys", line, sc::Kind::ssh_key);
+    }
+    SECTION("a unit rooted at .ssh itself, with the second link and the unknown owner") {
+        check_rooted_key_dir("/r/home/u/.ssh", "authorized_keys", line, sc::Kind::ssh_key);
+    }
+    SECTION("a unit rooted at .gnupg") {
+        check_rooted_key_dir("/r/home/u/.gnupg", "pubring.gpg", keyring, sc::Kind::openpgp);
+    }
+    SECTION("a unit rooted below .gnupg, in upper case") {
+        check_rooted_key_dir("/r/home/u/.GNUPG/sub", "trustedkeys.gpg", keyring, sc::Kind::openpgp);
+    }
+}
+
+TEST_CASE("walk user directories: the walk's test and the scan's classifier give one answer over one table of paths",
+          "[certificates_walk][classifier]") {
+    struct Row {
+        fsr::Os os;
+        const char* path;
+        bool user;
+    };
+    const std::vector<std::string> roots = {"/D:/Profiles/alice", "/C:/ProgramData/Profiles/bob"};
+    const Row table[] = {
+        {fsr::Os::windows, "C:/Users/carol", true},
+        {fsr::Os::windows, "C:/Users/carol/AppData/k.pem", true},
+        {fsr::Os::windows, "D:/Profiles/alice", true},
+        {fsr::Os::windows, "d:/profiles/ALICE/x", true},
+        {fsr::Os::windows, "C:/ProgramData/Profiles/bob/x", true},
+        {fsr::Os::windows, "C:/Users/Public", false},
+        {fsr::Os::windows, "C:/ProgramData/App", false},
+        {fsr::Os::windows, "D:/Profiles/alicia", false},
+        {fsr::Os::macos, "/Users/alice", true},
+        {fsr::Os::macos, "/Volumes/X/Users/alice/Documents", true},
+        {fsr::Os::macos, "/private/var/root", true},
+        {fsr::Os::macos, "/Users/Shared", false},
+        {fsr::Os::macos, "/Volumes/X/Users/Shared", false},
+        {fsr::Os::macos, "/opt/app", false},
+        {fsr::Os::linux_os, "/home/alice", false}, // a Linux home is read, below its owner's rule
+    };
+    for (const Row& row : table) {
+        INFO(row.path);
+        scan::Accounts accounts;
+        accounts.os = row.os;
+        accounts.profile_roots = roots;
+        CHECK(cw::in_user_dir(row.path, row.os, roots) == row.user);
+        // the classifier's user class, where a Linux home (read) is no user directory for the walk
+        if (row.os != fsr::Os::linux_os)
+            CHECK((scan::classify_dir(row.path, accounts).cls == scan::DirClass::user) == row.user);
+    }
+}
+
+TEST_CASE("walk profile list: the drive plan and the scan plan judge every ProfileListFacts row alike",
+          "[certificates_walk][classifier][windows]") {
+    const std::vector<scan::WinDrive> drives = {{'C', scan::DriveClass::fixed}};
+    const auto whole = [] {
+        scan::ProfileListFacts f;
+        scan::ProfileFact system;
+        system.sid = "S-1-5-18";
+        system.path = "C:\\WINDOWS\\system32\\config\\systemprofile";
+        system.root = scan::ProfileRoot::ok;
+        scan::ProfileFact user;
+        user.sid = "S-1-5-21-1-1000";
+        user.path = "C:\\ProgramData\\Profiles\\alice";
+        user.root = scan::ProfileRoot::ok;
+        f.records = {system, user};
+        return f;
+    };
+    struct Row {
+        const char* what;
+        std::function<void(scan::ProfileListFacts&)> change;
+        std::optional<cd::SourceStatus> expect;
+    };
+    const std::vector<Row> rows = {
+        {"a whole list", [](scan::ProfileListFacts&) {}, std::nullopt},
+        {"the key did not open", [](scan::ProfileListFacts& f) { f.root_rc = 5; }, cd::SourceStatus{"inaccessible", "read_failed"}},
+        {"the walk ended on another code", [](scan::ProfileListFacts& f) { f.last_rc = 5; }, cd::SourceStatus{"inaccessible", "read_failed"}},
+        {"a failed SID key or path read", [](scan::ProfileListFacts& f) { f.record_failures = 1; }, cd::SourceStatus{"inaccessible", "read_failed"}},
+        {"a path that could not be read", [](scan::ProfileListFacts& f) { f.records[1].unreadable = true; }, cd::SourceStatus{"inaccessible", "read_failed"}},
+        {"a path with no label", [](scan::ProfileListFacts& f) { f.records[1].path = "alice"; }, cd::SourceStatus{"inaccessible", "read_failed"}},
+        {"a profile directory in an unknown state", [](scan::ProfileListFacts& f) { f.records[1].root = scan::ProfileRoot::unknown; },
+         cd::SourceStatus{"inaccessible", "read_failed"}},
+        {"a profile directory that is a link", [](scan::ProfileListFacts& f) { f.records[1].root = scan::ProfileRoot::link; },
+         cd::SourceStatus{"not_attempted", "root_is_link"}},
+        {"a profile directory that is absent", [](scan::ProfileListFacts& f) { f.records[1].root = scan::ProfileRoot::absent; }, std::nullopt},
+        {"a truncated list", [](scan::ProfileListFacts& f) { f.truncated = true; }, cd::SourceStatus{"partial", "walk_budget"}},
+        {"the cap, with a further record",
+         [](scan::ProfileListFacts& f) {
+             f.at_cap = true;
+             f.probe_rc = scan::kErrorSuccess;
+         },
+         cd::SourceStatus{"partial", "walk_budget"}},
+    };
+    for (const Row& row : rows) {
+        INFO(row.what);
+        scan::ProfileListFacts facts = whole();
+        row.change(facts);
+        // the drive plan
+        const cw::WalkVolumes volumes = cw::windows_volumes(drives, facts);
+        std::optional<cd::SourceStatus> walked;
+        for (const cw::WalkNote& note : volumes.notes)
+            if (note.id == "walk:profiles")
+                walked = note.status;
+        // the scan plan, from the same facts
+        scan::ScanInputs in;
+        in.os = fsr::Os::windows;
+        in.program_data = "C:/ProgramData";
+        in.program_files = "C:/Program Files";
+        in.program_files_x86 = "C:/Program Files (x86)";
+        in.system_drive = "C:";
+        in.windows = scan::WindowsFacts{drives, facts};
+        // a ProgramData holding a Profiles directory that holds `alice`: where a scan of the whole list goes and does not go
+        std::vector<std::string> listed;
+        in.make_leg = [&listed](std::vector<std::string>) {
+            cd::FileLeg leg;
+            leg.fs.list = [&listed](const std::string& dir, std::size_t) {
+                listed.push_back(dir);
+                cd::fsw::ListResult r;
+                cd::fsw::DirEntry e;
+                e.type = cd::fsw::DirEntry::Type::dir;
+                if (dir == "C:/ProgramData")
+                    e.name = "Profiles";
+                else if (dir == "C:/ProgramData/Profiles")
+                    e.name = "alice";
+                if (!e.name.empty())
+                    r.entries.push_back(std::move(e));
+                return r;
+            };
+            leg.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
+            leg.now = [] { return std::chrono::steady_clock::now(); };
+            leg.fs.now = leg.now;
+            return leg;
+        };
+        std::optional<cd::SourceStatus> scanned;
+        std::size_t roots = 0;
+        for (const cd::Source& source : scan::scan_plan(in, nullptr)) {
+            if (!source.id.starts_with("scan:C:"))
+                continue;
+            ++roots;
+            if (!row.expect) { // a whole list builds the real root sources: the ProgramData one is read through the listing above
+                if (source.id == "scan:C:/ProgramData")
+                    (void)source.read("", 256, 1u << 20);
+                continue;
+            }
+            const cd::Chunk chunk = source.read("", 256, 1u << 20);
+            REQUIRE_FALSE(chunk.ok);
+            const cd::SourceStatus got{chunk.failure.state, chunk.failure.reason};
+            if (scanned)
+                CHECK((scanned->state == got.state && scanned->reason == got.reason)); // every root says the same
+            scanned = got;
+        }
+        CHECK(roots > 0);
+        // the profile directories the list names: the walk's user roots and the scan's walk of ProgramData agree
+        const bool whole = !row.expect.has_value();
+        CHECK(volumes.user_roots ==
+              (whole ? std::vector<std::string>{"/C:/ProgramData/Profiles/alice"} : std::vector<std::string>{}));
+        CHECK(cw::user_dir_pruned("C:/ProgramData/Profiles", "alice", volumes) == whole);
+        CHECK((std::ranges::find(listed, "C:/ProgramData/Profiles") != listed.end()) == whole);        // the scan reads the root
+        CHECK(std::ranges::find(listed, "C:/ProgramData/Profiles/alice") == listed.end());              // and never the profile
+        CHECK(walked.has_value() == row.expect.has_value());
+        CHECK(scanned.has_value() == row.expect.has_value());
+        if (row.expect) {
+            REQUIRE(walked);
+            REQUIRE(scanned);
+            CHECK(walked->state == row.expect->state);
+            CHECK(walked->reason == row.expect->reason);
+            CHECK(scanned->state == walked->state);
+            CHECK(scanned->reason == walked->reason);
+        }
+    }
 }
