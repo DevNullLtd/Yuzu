@@ -68,6 +68,8 @@
 
 #include <httplib.h>
 
+#include <functional>
+
 #include <memory>
 #include <regex>
 #include <string>
@@ -300,6 +302,30 @@ inline ChunkedProviderRun drive_chunked_provider_once(httplib::Response& res) {
     };
     sink.is_writable = [] { return true; };
     sink.done = [&run] { run.done_called = true; };
+    if (res.content_provider_)
+        run.returned = res.content_provider_(0, 0, sink);
+    return run;
+}
+
+/// As `drive_chunked_provider_once`, with `after_write(n)` run after the n-th sink write: what a
+/// slow socket looks like from the stream authority watch's side.
+inline ChunkedProviderRun
+drive_chunked_provider_with_hook(httplib::Response& res,
+                                 const std::function<void(int)>& after_write) {
+    ChunkedProviderRun run;
+    int writes = 0;
+    httplib::DataSink sink;
+    sink.write = [&](const char* d, size_t n) {
+        run.body.append(d, n);
+        after_write(++writes);
+        return true;
+    };
+    sink.is_writable = [] {
+        return true;
+    };
+    sink.done = [&run] {
+        run.done_called = true;
+    };
     if (res.content_provider_)
         run.returned = res.content_provider_(0, 0, sink);
     return run;

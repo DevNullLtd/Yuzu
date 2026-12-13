@@ -733,28 +733,6 @@ TEST_CASE("publish racing a close never puts a frame after the close frame; the 
 
 namespace {
 
-/// Like `drive_chunked_provider_once`, with `after_write(n)` run after the n-th sink write: what a
-/// slow socket looks like from the watch's side.
-test::ChunkedProviderRun drive_with_hook(httplib::Response& res,
-                                         const std::function<void(int)>& after_write) {
-    test::ChunkedProviderRun run;
-    int writes = 0;
-    httplib::DataSink sink;
-    sink.write = [&](const char* d, size_t n) {
-        run.body.append(d, n);
-        after_write(++writes);
-        return true;
-    };
-    sink.is_writable = [] {
-        return true;
-    };
-    sink.done = [&run] {
-        run.done_called = true;
-    };
-    run.returned = res.content_provider_(0, 0, sink);
-    return run;
-}
-
 std::size_t occurrences(const std::string& hay, const std::string& needle) {
     std::size_t n = 0;
     for (auto at = hay.find(needle); at != std::string::npos; at = hay.find(needle, at + 1))
@@ -800,7 +778,7 @@ TEST_CASE("a recheck that falls due between two frames stops the batch and can e
         r.bus.publish("command-output", d);
 
     // The first write takes longer than the tick, and the credential is revoked meanwhile.
-    auto run = drive_with_hook(*res, [&](int n) {
+    auto run = test::drive_chunked_provider_with_hook(*res, [&](int n) {
         if (n == 1) {
             r.script(revoked());
             r.advance(11s);
@@ -824,7 +802,7 @@ TEST_CASE("a batch cut short by a recheck that passes is finished, in order, on 
     for (const char* d : {"one", "two", "three"})
         r.bus.publish("command-output", d);
 
-    auto run = drive_with_hook(*res, [&](int n) {
+    auto run = test::drive_chunked_provider_with_hook(*res, [&](int n) {
         if (n == 1) {
             r.advance(11s);
             r.bus.publish("command-output", "four");
@@ -866,7 +844,7 @@ TEST_CASE("what a lifetime close cannot write before a recheck is due is reporte
     for (const char* d : {"one", "two", "three"})
         r.bus.publish("command-output", d);
 
-    const auto run = drive_with_hook(*res, [&](int n) {
+    const auto run = test::drive_chunked_provider_with_hook(*res, [&](int n) {
         if (n == 1)
             r.advance(11s);
     });

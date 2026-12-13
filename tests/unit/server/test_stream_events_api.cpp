@@ -784,6 +784,38 @@ TEST_CASE("events stream: the lifetime cap closes with no audit row and a reconn
     CHECK_FALSE(replay.done_called);
 }
 
+TEST_CASE("events stream: a lifetime close that a recheck cuts short writes no marker, and the "
+          "rest is replayed",
+          "[pg][stream][events_api][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    EventsRig R{db.dsn()};
+    const auto exec = R.r.ids.run;
+    R.recheck_override = [](const httplib::Request&, const std::string&,
+                            const std::vector<sr::ScopeTarget>&) {
+        return admitted_unfiltered();
+    };
+    auto res = R.attach(exec, ExecutionOwnerRig::bearer(R.r.creds.mina));
+    for (const char* agent : {"a1", "a2", "b1"}) // ring ids 1 to 3
+        R.transition(exec, agent);
+    R.clock.advance(31min);
+
+    const auto run = test::drive_chunked_provider_with_hook(*res, [&](int n) {
+        if (n == 1)
+            R.clock.advance(10s);
+    });
+    CHECK(run.done_called);
+    CHECK(run.body.find("events-dropped") == std::string::npos);
+    CHECK(agents_of(run.body) == std::vector<std::string>{"a1"});
+    const auto renew = EventsRig::close_frame(*res, exec, "lifetime_expired");
+    REQUIRE(run.body.size() > renew.size());
+    CHECK(run.body.compare(run.body.size() - renew.size(), renew.size(), renew) == 0);
+    res.reset();
+    R.expect_released(exec);
+
+    auto back = R.attach(exec, ExecutionOwnerRig::bearer(R.r.creds.mina), {{"Last-Event-ID", "1"}});
+    CHECK(agents_of(drive(*back).body) == std::vector<std::string>{"a2", "b1"});
+}
+
 TEST_CASE("events stream: a revocation that falls due between two frames stops the batch",
           "[pg][stream][events_api][7815]") {
     YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
@@ -933,7 +965,7 @@ TEST_CASE("events stream: a parked recheck holds no lock a publisher needs",
     R.recheck_override = [&entered, release_signal](const httplib::Request&, const std::string&,
                                                     const std::vector<sr::ScopeTarget>&) {
         entered.set_value();
-        release_signal.wait(); // parked here, on the provider's own worker
+        release_signal.wait_for(30s); // parked here, on the provider's own worker
         return revoked();
     };
     auto res = R.attach(exec, ExecutionOwnerRig::bearer(R.r.creds.mina));

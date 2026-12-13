@@ -36,6 +36,7 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <string>
@@ -705,6 +706,72 @@ TEST_CASE("a dashboard reader that stalls loses the oldest frames and is told ho
     CHECK(agents_of(parse_frames(run.body)).size() == static_cast<std::size_t>(cap));
 }
 
+TEST_CASE("a dashboard recheck that falls due between two frames stops the batch and can end "
+          "the stream",
+          "[pg][stream][executions_sse][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    ExecutionOwnerRig r{db.dsn()};
+    Live L{r};
+    const auto exec = r.ids.run;
+    auto res = attach_and_deliver(L, exec, ExecutionOwnerRig::bearer(r.creds.mina), "a1");
+    L.script = [] {
+        return sr::StreamRecheck{auth::CredentialCheck::kRevoked, {sr::ScopeRead{}}};
+    };
+    for (const char* agent : {"a2", "a1", "a2"})
+        L.publish_agent(exec, agent);
+
+    // The first write takes longer than the tick.
+    const auto cut = test::drive_chunked_provider_with_hook(*res, [&](int n) {
+        if (n == 1)
+            L.advance(11s);
+    });
+    CHECK(cut.returned);
+    CHECK_FALSE(cut.done_called);
+    CHECK(parse_frames(cut.body).size() == 1); // no second frame and no heartbeat
+    CHECK(agents_of(parse_frames(cut.body)) == std::vector<std::string>{"a2"});
+    CHECK(L.recheck_calls == 0);
+
+    const auto next = test::drive_chunked_provider_once(*res);
+    const ClosePass pass{next.returned, next.done_called, next.body, parse_frames(next.body)};
+    expect_one_close_frame(pass, *res, "credential_revoked");
+    CHECK(L.recheck_calls == 1);
+    expect_released(L, exec, res);
+}
+
+TEST_CASE("a dashboard lifetime close that a recheck cuts short writes no marker, and the rest "
+          "is replayed",
+          "[pg][stream][executions_sse][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    ExecutionOwnerRig r{db.dsn()};
+    Live L{r};
+    const auto exec = r.ids.run;
+    auto res = L.attach(exec, ExecutionOwnerRig::bearer(r.creds.mina));
+    REQUIRE(res);
+    L.advance(31min);
+    for (const char* agent : {"a1", "a2", "b1"}) // ring ids 1 to 3
+        L.publish_agent(exec, agent);
+
+    const auto run = test::drive_chunked_provider_with_hook(*res, [&](int n) {
+        if (n == 1)
+            L.advance(11s);
+    });
+    CHECK(run.done_called);
+    CHECK_FALSE(has(run.body, "events-dropped"));
+    const auto frames = parse_frames(run.body);
+    REQUIRE(frames.size() == 2);
+    CHECK(frames[0].id == "1");
+    CHECK(frames[1].event == "stream-renew");
+    CHECK(frames[1].data.value("reason", std::string{}) == "lifetime_expired");
+    expect_released(L, exec, res);
+
+    auto headers = ExecutionOwnerRig::bearer(r.creds.mina);
+    headers["Last-Event-ID"] = "1";
+    auto again = L.attach(exec, headers);
+    REQUIRE(again);
+    const auto replay = parse_frames(test::drive_chunked_provider_once(*again).body);
+    CHECK(agents_of(replay) == std::vector<std::string>{"a2", "b1"});
+}
+
 TEST_CASE("a stopping server ends the dashboard stream with no frame, recheck or audit row",
           "[pg][stream][executions_sse][7815]") {
     YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
@@ -765,32 +832,36 @@ TEST_CASE("a recheck parked on a latch does not block a publisher on the same ex
     const auto exec = r.ids.run;
     auto res = attach_and_deliver(L, exec, ExecutionOwnerRig::bearer(r.creds.mina), "a1");
 
-    std::atomic<bool> entered{false};
-    std::atomic<bool> release{false};
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto release_signal = release.get_future().share();
+    // The bounded waits are watchdogs, not sleeps: they return the instant the event happens.
     L.script = [&]() -> sr::StreamRecheck {
-        entered = true;
-        while (!release.load())
-            std::this_thread::yield();
+        entered.set_value();
+        release_signal.wait_for(30s); // parked here, on the provider's own worker
         return sr::StreamRecheck{auth::CredentialCheck::kValid,
                                  {sr::ScopeRead{sr::ScopeAnswer::kAdmitted, std::nullopt}}};
     };
     L.advance(11s);
     L.publish_agent(exec, "a2");
-    test::ChunkedProviderRun run;
-    std::thread provider([&] { run = test::drive_chunked_provider_once(*res); });
-    while (!entered.load())
-        std::this_thread::yield();
-    // The recheck is parked: neither the sink mutex nor the bus mutex is held, so a publisher on
-    // this very execution completes.
-    std::atomic<bool> published{false};
-    std::thread publisher([&] {
-        L.publish_agent(exec, "a1");
-        published = true;
-    });
-    publisher.join();
-    CHECK(published.load());
-    release = true;
-    provider.join();
+    auto running =
+        std::async(std::launch::async, [&res] { return test::drive_chunked_provider_once(*res); });
+    const bool parked = entered.get_future().wait_for(30s) == std::future_status::ready;
+    bool published = false;
+    if (parked) {
+        // The recheck is parked: neither the sink mutex nor the bus mutex is held, so a
+        // publisher on this very execution completes.
+        auto publisher =
+            std::async(std::launch::async, [&L, &exec] { L.publish_agent(exec, "a1"); });
+        published = publisher.wait_for(10s) == std::future_status::ready;
+        release.set_value();
+        publisher.get();
+    } else {
+        release.set_value();
+    }
+    const auto run = running.get();
+    REQUIRE(parked);
+    CHECK(published);
     CHECK(run.returned);
     CHECK_FALSE(run.done_called);
     expect_released(L, exec, res);
