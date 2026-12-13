@@ -875,7 +875,8 @@ struct FileMechanismTestControls {
     /// change the world, then shorten it.
     std::chrono::milliseconds path_verify_interval{0};
     /// How long a lost path may wait for its cancelled read's completion before
-    /// the stuck-drain observation (a counter and one warn) is made. Production
+    /// it is treated as stuck: counted and warned once, then the read is set aside
+    /// (lost path or retired watch) within the parked-read bounds. Production
     /// default 30 s. Zero leaves the current value unchanged.
     std::chrono::milliseconds path_lost_stuck_deadline{0};
     /// Runs on the detached verification worker, with no lock, before the real
@@ -1063,7 +1064,7 @@ struct FileMechanismDebugCounters {
     std::uint64_t stuck_read_from_retiring{0}; ///< retired watches whose cancelled read outlasted the stuck
                                                ///< deadline, moved out of retiring_ into the parked set
     std::uint64_t stuck_read_drained{0};   ///< parked stuck reads whose completion finally arrived
-    std::uint64_t stuck_read_reaped_in_stop{0}; ///< parked stuck reads stop() cancelled and counted in its reap
+    std::uint64_t stuck_read_reaped_in_stop{0}; ///< parked reads stop() found outstanding and counted in its reap
     std::uint64_t stuck_read_quarantined{0};    ///< parked stuck reads stop() quarantined (completion never seen)
     std::size_t stuck_reads{0};            ///< gauge: reads parked as stuck (counted apart from retiring)
     std::uint64_t path_lost_drained_ok{0}; ///< lost-path drains whose completion carried `ok`

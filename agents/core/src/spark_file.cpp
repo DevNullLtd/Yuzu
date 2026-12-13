@@ -1032,8 +1032,8 @@ static_assert(std::is_nothrow_move_assignable_v<DirWatchState>);
 /// filename inside it. Heap-owned and kept alive until its outstanding I/O drains —
 /// the IOCP teardown contract. Every field is guarded by the mechanism's mu_
 /// EXCEPT that a retired watch (removing=true, moved into retiring_ or stuck_reads_) is owned
-/// by whichever code eventually reaps it (run()'s own drop_watch(), or
-/// stop()'s reap loop) — touched only for its OS handles from that point on.
+/// by whichever code eventually reaps it (run(), which frees it with mu_ released once its
+/// completion is dequeued, or stop()'s reap loop) — touched only for its OS handles from that point on.
 struct DirWatch : DirWatchState {
     const std::uint64_t id{next_watch_id()}; ///< stash identity only (see next_watch_id)
     DirHandle handle;               ///< CreateFileW(FILE_LIST_DIRECTORY, OVERLAPPED), IOCP-associated
@@ -1648,9 +1648,9 @@ public:
         // retiring_) and then REAP the cancelled completions from the IOCP
         // before freeing. UNCHANGED from the pre-PR-B2 shutdown drain.
         std::size_t pending = 0;
-        auto cancel = [&](const std::unique_ptr<DirWatch>& w) {
+        auto cancel = [&](const std::unique_ptr<DirWatch>& w) -> bool {
             if (!w)
-                return;
+                return false;
             if (w->handle && w->io_pending) {
                 bool block = false; // #7875 test seam: model a cancel the OS never completes
                 if (cancel_block_in_stop_ && cancel_block_hook_) {
@@ -1662,7 +1662,9 @@ public:
                 if (!block)
                     ::CancelIoEx(w->handle.get(), &w->ov);
                 ++pending; // counted even when blocked: an uncounted read could end the reap early
+                return true;
             }
+            return false;
         };
         for (auto& [k, w] : dirs_)
             cancel(w);
@@ -1675,8 +1677,8 @@ public:
         // uncounted stuck read that drains here would end the loop one completion early, and
         // the clears after it would free a watch whose read is still outstanding.
         for (auto& w : stuck_reads_) {
-            cancel(w);
-            stuck_read_reaped_in_stop_.fetch_add(1, std::memory_order_relaxed);
+            if (cancel(w))
+                stuck_read_reaped_in_stop_.fetch_add(1, std::memory_order_relaxed);
         }
         // The parent watches (#7877 F2) drain in the SAME loop: cancel every outstanding read
         // in both sentinel containers, count it, and let the reap below clear each slot's
@@ -4709,7 +4711,7 @@ private:
                         // A completion that has not come (a driver or redirector that does
                         // not complete the cancelled read promptly). Observed once per
                         // episode, then escalated (#7875): the read is set aside on the old
-                        // object and a fresh one re-establishes. While the escalation is
+                        // object and a fresh one retries re-establishment. While the escalation is
                         // refused (bounded) the 20 Hz re-cancel stands and the next sweep
                         // tries again.
                         if (!w.path_lost_stuck_warned) {
