@@ -545,7 +545,7 @@ Every OIDC sign-in also records the outcome of this decision on the principal's 
 
 Admin via OIDC is granted **only** through explicit membership in the configured admin group. Email and display name are **never** used to elevate privileges — they are attacker-controllable values, so a match against a local admin account's name does **not** grant admin (enforced in `create_oidc_session`).
 
-> **Note:** Only a single admin group mapping is currently supported via the `--oidc-admin-group` CLI flag. Multi-role group mapping (e.g., mapping different groups to ITServiceOwner or Operator) is planned for a future release and will use the RBAC store's group-scoped role assignments.
+> **Note:** Only a single admin group mapping is currently supported via the `--oidc-admin-group` CLI flag. Multi-role group mapping (e.g., mapping different groups to Operator or Viewer) is planned for a future release and will use the RBAC store's group-scoped role assignments.
 
 ### RBAC Group Provisioning (#1832)
 
@@ -990,10 +990,10 @@ Service-scoped tokens:
 - Cannot access any `/api/v1/admin/*` routes (403 Forbidden)
 - Require RBAC to be enabled; rejected if RBAC is disabled (403 Forbidden)
 - Can be minted only by a caller holding the global `ManagementGroup:Write`
-  permission or `ITServiceOwner` on the `Service: <scope_service>` management
-  group; the `ITServiceOwner` arm is refused for an engine-classed session
-  and, on REST, for any MCP-tier session (those callers need the global
-  permission), and a service-scoped token cannot mint a token at all
+  permission (a role held on a management group, `Service: <scope_service>`
+  included, does not admit the caller; the refusal reads `minting a
+  service-scoped token requires the ManagementGroup:Write permission`), and a
+  service-scoped token cannot mint a token at all
 - Carry a session role floored to the base `user` level regardless of the
   minting principal's own role — an `ITServiceOwner` RBAC grant is the
   authority ceiling for a service-scoped token, never the minter's role, and
