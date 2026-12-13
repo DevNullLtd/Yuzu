@@ -1242,9 +1242,9 @@ struct HttpOutcome {
 };
 
 /// One request through httplib with the guard adopted in set_socket_options and released with
-/// `release([&] { client.reset(); })`, the transport's shape. The fake server answers 204 (POST)
-/// or 200 with Content-Length 5 (HEAD); `early` answers before reading the body and keeps the
-/// connection open.
+/// `release([&] { client.reset(); })`, the shape the transport (PR 0.2b) is to use. The fake server
+/// answers 204 (POST) or 200 with Content-Length 5 (HEAD); `early` answers before reading the body
+/// and keeps the connection open.
 HttpOutcome http_case(const char* method, std::size_t body, bool early) {
     ignore_sigpipe();
     int port = 0;

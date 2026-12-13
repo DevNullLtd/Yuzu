@@ -1,8 +1,9 @@
 #pragma once
 
 /// @file outbound_close_guard.hpp
-/// The outbound transport's close guard (PR 0.2, spike rule S13; spike-plan §0 J.S and §7). Port of
-/// the spike's `run-0.59.0/harness/src/s13_guard.hpp`. Linux only (the server is, ADR-0035).
+/// The close guard of PR 0.2's outbound transport (spike rule S13; spike-plan §0 J.S and §7), added
+/// before the transport itself (PR 0.2b). Port of the spike's harness file `s13_guard.hpp`
+/// (run-0.59.0). Linux only (the server is, ADR-0035).
 ///
 /// WHAT IT DECIDES. Only how the connection's socket is released: a normal close (FIN) or an
 /// abortive one (`SO_LINGER {1, 0}`: the kernel discards the send queue and sends RST). It never
@@ -26,10 +27,11 @@
 ///    the state moved; unsettled is never CLEAN. Never connected (not a TCP socket, SYN_SENT,
 ///    CLOSE) reads 0. TLS records count as payload.
 ///  - J.5 ORDER. SO_LINGER belongs to the socket and acts at its LAST close, so the library's fd
-///    must be closed before the guard's dup is. The transport's order is: join the watchdog (it
-///    must never cut during the wait), record the outcome, `mark_clean` (success only), then
-///    `release(close_library)`, where `close_library` destroys the client. `release` runs it
-///    first and only then releases the dup, so the order cannot be inverted at the call site.
+///    must be closed before the guard's dup is. The order the transport (PR 0.2b) is to follow:
+///    join the watchdog (it must never cut during the wait), record the outcome, `mark_clean`
+///    (success only), then `release(close_library)`, where `close_library` destroys the client.
+///    `release` runs it first and only then releases the dup, so the order cannot be inverted at
+///    the call site.
 ///    Every release records whether the library's fd still named the same socket (`LibFdState`).
 ///    The destructor-only path (an exception) cannot call the library; declare the guard BEFORE
 ///    the client so the client is destroyed first, and the record shows `library_close_called`.
@@ -106,7 +108,9 @@ clamp_drain(std::chrono::milliseconds requested) noexcept {
 }
 
 /// The budget `mark_clean` arms: min(clamp_drain(requested), hard_end - now - kReturnMargin),
-/// never below 0.
+/// never below 0. Accepted range: `hard_end` and `now` are real steady-clock readings a few
+/// seconds apart (the caller's D + 500 ms); `time_point::min()` or `max()` as "no deadline" would
+/// overflow the subtraction, so a caller passes a finite hard end.
 [[nodiscard]] constexpr std::chrono::milliseconds
 bounded_drain(std::chrono::milliseconds requested, std::chrono::steady_clock::time_point now,
               std::chrono::steady_clock::time_point hard_end) noexcept {
