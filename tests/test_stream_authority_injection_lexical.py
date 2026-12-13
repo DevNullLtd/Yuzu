@@ -27,6 +27,7 @@ this gate only catches the marker or the injected session spreading to a second 
 Usage: python3 -I tests/test_stream_authority_injection_lexical.py
 Self-test: python3 -I tests/test_stream_authority_injection_lexical.py --selftest
 """
+import functools
 import pathlib
 import re
 import sys
@@ -38,6 +39,14 @@ import cpp_lex_helper as lexh  # noqa: E402
 SRC = ROOT / "server" / "core"
 HOME = "server/core/src/auth_routes.cpp"
 SUFFIXES = {".hpp", ".cpp", ".h", ".cc"}
+
+
+@functools.lru_cache(maxsize=None)
+def code_of(text: str) -> str:
+    """`lexh.code_only`, cached on the source text: the selftest re-checks the whole tree once per
+    mutation, and only the mutated file differs (lexing everything again cost most of the suite
+    timeout)."""
+    return lexh.code_only(text)
 
 
 def body_of(code: str, header: str):
@@ -66,7 +75,7 @@ def occurrences(code: str, token: str):
 def check(files):
     """`files` maps repo-relative path -> source text. Returns a list of failure strings."""
     fails = []
-    code = {rel: lexh.code_only(text) for rel, text in files.items()}
+    code = {rel: code_of(text) for rel, text in files.items()}
     home = code.get(HOME)
     if home is None:
         return ["%s not found" % HOME]
