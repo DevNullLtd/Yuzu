@@ -17083,9 +17083,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // is a retryable internal error, never an empty list that reads as "no roles".
                 auto roles = mgmt_store->get_group_roles_checked(group_id);
                 if (!roles) {
-                    spdlog::warn("list_management_group_roles: store read degraded: {}",
-                                 ::yuzu::log_key_token(roles.error()));
-                    mcp_audit("failure", "management group store read degraded");
+                    mcp_audit("failure", "management group store read degraded; group=" + group_id);
                     res.set_content(
                         a4_error(kInternalError, "management group store read degraded",
                                  "retry shortly",

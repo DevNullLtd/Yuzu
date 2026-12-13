@@ -49,7 +49,9 @@ Recommended order for a fresh install:
 > **Before enabling RBAC in production:** ensure every operator who needs
 > group-scoped access has at least one management-group role assignment, and that
 > everyone who needs the device list or the device pages holds `Administrator`
-> (the only assignable role with the fleet-wide `Infrastructure:Read` those need). With RBAC
+> (the only assignable role with the fleet-wide `Infrastructure:Read` those need).
+> `Administrator` is the full admin role, and no narrower assignable role has
+> `Infrastructure:Read` today. With RBAC
 > **disabled**, all authenticated users see the full enrolled fleet. Turning RBAC
 > **on** immediately applies role-scoped visibility — a user without a
 > management-group role assignment will see **no agents** (including on the Echo

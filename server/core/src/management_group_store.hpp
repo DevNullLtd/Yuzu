@@ -524,9 +524,9 @@ public:
     /// visible to the role routes, the access review export and the group delete's audit rows, and
     /// stays removable. A row listed here is not therefore a live grant: the two authority reads
     /// below skip it. Do NOT add the authority filter to this read.
-    /// FAIL-SOFT: a closed store, a pool timeout or a query error all read as an empty list. Use it
-    /// only where that is acceptable (fixtures, a best-effort audit detail); an operator-facing
-    /// listing must call `get_group_roles_checked`.
+    /// FAIL-SOFT: a closed store, a pool timeout or a query error all read as an empty list. For
+    /// test fixtures only: a production caller is refused by the lexical test
+    /// (`tests/test_group_role_authority_filter_lexical.py`); call `get_group_roles_checked`.
     std::vector<GroupRoleAssignment> get_group_roles(const std::string& group_id) const;
     /// The same LISTING read, FAIL-CLOSED: `unexpected(msg)` on a closed store, a pool-acquire
     /// timeout or a query error, so a degraded store is never presented as "this group has no

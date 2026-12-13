@@ -431,6 +431,7 @@ TEST_CASE("GET /management-groups/{id}/roles: a degraded store is a retryable 50
     auto body = nlohmann::json::parse(res->body);
     CHECK_FALSE(body.contains("data"));
     REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == 503);
     CHECK(body["error"]["message"] == "management group store read degraded");
     CHECK(body["error"]["retry_after_ms"] == 2000);
     // The store's own text is never echoed.

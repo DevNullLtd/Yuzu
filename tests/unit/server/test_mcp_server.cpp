@@ -38396,11 +38396,20 @@ TEST_CASE("MCP list_management_group_roles: a degraded store is a retryable inte
           yuzu::server::mcp::kMcpStoreFaultShortRetryMs);
     // The store's own text is never echoed.
     CHECK(res->body.find("yuzu_invalid_keyword") == std::string::npos);
-    bool failure_row = false;
-    for (std::size_t i = 0; i < ts.audit_log.size() && i < ts.audit_details.size(); ++i)
-        failure_row = failure_row || (ts.audit_log[i] == "mcp.list_management_group_roles|failure" &&
-                                      ts.audit_details[i] == "management group store read degraded");
-    CHECK(failure_row);
+    REQUIRE(ts.audit_log.size() == ts.audit_details.size());
+    int failure_rows = 0;
+    int success_rows = 0;
+    for (std::size_t i = 0; i < ts.audit_log.size(); ++i) {
+        if (ts.audit_log[i] == "mcp.list_management_group_roles|success")
+            ++success_rows;
+        if (ts.audit_log[i] != "mcp.list_management_group_roles|failure")
+            continue;
+        ++failure_rows;
+        CHECK(ts.audit_details[i] ==
+              "management group store read degraded; group=deadbeef0000");
+    }
+    CHECK(failure_rows == 1);
+    CHECK(success_rows == 0);
 }
 
 TEST_CASE("MCP list_management_group_roles: an empty group lists [], a populated one lists every "

@@ -1688,6 +1688,10 @@ TEST_CASE("ManagementGroupStore: get_group_roles_checked degrades on a closed st
 
     CHECK(!store.get_group_roles_checked("deadbeef0000").has_value());
     CHECK(store.get_group_roles("deadbeef0000").empty());
+    // Two degraded reads, two counts: the fail-soft wrapper delegates to the checked read.
+    CHECK(metrics
+              .counter("yuzu_server_mgmt_group_read_degrade_total", {{"reason", "store_not_open"}})
+              .value() == 2.0);
 }
 
 TEST_CASE("ManagementGroupStore: get_group_roles_checked separates an empty group from a "
@@ -1774,6 +1778,24 @@ TEST_CASE("ManagementGroupStore: a failed query degrades both checked reads and 
     exec_sql(db.dsn(), "DROP TABLE management_group_store.management_group_members");
     CHECK(!store.count_members_by_group_checked().has_value());
     CHECK(query_errors() == 2.0);
+}
+
+TEST_CASE("ManagementGroupStore: a failed group-role query degrades the checked listing and is "
+          "counted (#7858)",
+          "[pg][management_group][degrade][roles]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+
+    exec_sql(db.dsn(), "DROP TABLE management_group_store.management_group_roles");
+    CHECK(!store.get_group_roles_checked("deadbeef0000").has_value());
+    CHECK(metrics
+              .counter("yuzu_server_mgmt_group_read_degrade_total", {{"reason", "query_error"}})
+              .value() == 1.0);
 }
 
 TEST_CASE("ManagementGroupStore: list_groups_checked lists groups and "

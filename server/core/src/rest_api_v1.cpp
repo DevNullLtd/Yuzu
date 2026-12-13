@@ -6125,14 +6125,13 @@ void RestApiV1::register_routes(
                  // group has no roles". A genuinely empty group still answers 200 [].
                  auto roles = mgmt_store->get_group_roles_checked(group_id);
                  if (!roles) {
-                     spdlog::warn("management group roles list: store read degraded: {}",
-                                  ::yuzu::log_key_token(roles.error()));
+                     constexpr auto kRetryMs = mcp::kMcpStoreFaultShortRetryMs;
                      res.status = 503;
-                     res.set_header("Retry-After", "2"); // matches retry_after_ms below
+                     res.set_header("Retry-After", std::to_string((kRetryMs + 999) / 1000));
                      res.set_content(
                          detail::a4_error(res, "management group store read degraded",
                                           detail::A4ErrorOpts{
-                                              .retry_after_ms = 2000,
+                                              .retry_after_ms = kRetryMs,
                                               .remediation = "the management group store could not "
                                                              "be read; retry shortly"}),
                          "application/json");
