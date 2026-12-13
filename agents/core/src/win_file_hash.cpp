@@ -8,6 +8,9 @@
 
 #include <bounded_file_hash.hpp>
 #include <fs_walk_win.hpp> // content_read_refusal: pure above its Windows guard
+#ifdef _WIN32
+#include <win_no_reparse_open.hpp> // NoReparseHandle: the owner of each handle
+#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -153,6 +156,69 @@ HandleHashResult hash_open_file(const HandleHashOps& ops, std::uint64_t max_byte
     return out;
 }
 
+#ifdef _WIN32
+
+static_assert(kErrorAccessDenied == ERROR_ACCESS_DENIED);
+static_assert(kErrorSharingViolation == ERROR_SHARING_VIOLATION);
+static_assert(kErrorLockViolation == ERROR_LOCK_VIOLATION);
+
+namespace fsw = yuzu::shared::fs_walk;
+
+// Process-wide: one hash in flight.
+SingleFlightSlot& g_hash_slot = detail::new_slot();
+
+/// The two handles of one call. Their owners close them wherever the last reference to the ops ends: on
+/// the worker when it returns (a blocked worker closes them after the call), or on the calling thread
+/// when the worker never ran.
+struct OsFile {
+    yuzu::win::NoReparseHandle held; ///< the duplicate of the caller's handle: queried, never read
+    yuzu::win::NoReparseHandle data; ///< the ReOpenFile handle: a file object of its own, with its own position
+};
+
+/// What `h` says about its file: the attribute query, then the stamp query. The OS error of whichever failed.
+std::optional<HandleHashFacts> facts_of(HANDLE h, std::uint32_t& os_error) {
+    const auto attributes = fsw::win_detail::stamp_of(h);
+    if (!attributes) {
+        os_error = GetLastError();
+        return std::nullopt;
+    }
+    const auto stamp = fsw::content_stamp(h);
+    if (!stamp) {
+        os_error = GetLastError();
+        return std::nullopt;
+    }
+    return HandleHashFacts{static_cast<std::uint32_t>(attributes->attributes), GetFileType(h) == FILE_TYPE_DISK,
+                           *stamp};
+}
+
+/// The OS calls of one hash, over the handles `os` owns.
+HandleHashOps os_ops(std::shared_ptr<OsFile> os) {
+    HandleHashOps ops;
+    ops.held_facts = [os](std::uint32_t& os_error) { return facts_of(os->held.get(), os_error); };
+    ops.reopen = [os]() -> std::uint32_t {
+        // The one data-right open. ReOpenFile makes a new file object on the same file, so the caller's file
+        // position cannot move; no backup semantics, no privilege.
+        yuzu::win::NoReparseHandle data{ReOpenFile(os->held.get(), FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                                   FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN)};
+        if (data.get() == INVALID_HANDLE_VALUE)
+            return GetLastError();
+        os->data = std::move(data);
+        return 0;
+    };
+    ops.data_facts = [os](std::uint32_t& os_error) { return facts_of(os->data.get(), os_error); };
+    ops.read = [os](std::uint64_t at, char* buf, std::size_t len,
+                    std::uint32_t& os_error) -> std::optional<std::size_t> {
+        const auto got = fsw::read_file_once(os->data.get())(at, buf, len);
+        if (!got)
+            os_error = GetLastError();
+        return got;
+    };
+    return ops;
+}
+
+#endif // _WIN32
+
 /// The one flow behind the exported function and the test seam. The driver is instantiated here so every
 /// byte the detached thread runs is agent-core text.
 HandleHashResult run(SingleFlightSlot& slot, HandleHashOps ops, std::uint64_t max_bytes,
@@ -174,15 +240,41 @@ HandleHashResult run(SingleFlightSlot& slot, HandleHashOps ops, std::uint64_t ma
 
 } // namespace
 
-HandleHashResult hash_file_handle_bounded(void* /*file_handle*/, std::uint64_t /*max_bytes*/,
-                                          std::chrono::milliseconds /*deadline*/,
-                                          std::shared_ptr<const std::atomic<bool>> /*cancel*/,
+HandleHashResult hash_file_handle_bounded(void* file_handle, std::uint64_t max_bytes,
+                                          std::chrono::milliseconds deadline,
+                                          std::shared_ptr<const std::atomic<bool>> cancel,
                                           HashIoMode /*io_mode*/) {
-    // This build has no handle to hash: answered before any worker starts.
     HandleHashResult out;
     out.status = BoundedStatus::Completed;
-    out.outcome = HandleHashOutcome::unsupported;
+#ifdef _WIN32
+    const auto handle = static_cast<HANDLE>(file_handle);
+    if (handle == nullptr || handle == INVALID_HANDLE_VALUE) {
+        out.os_error = ERROR_INVALID_HANDLE; // the outcome stays `unknown`
+        return out;
+    }
+    // Duplicated here, on the calling thread, into an owner: the worker then holds a handle of its own that
+    // stays valid however long it lives and whatever the caller does with theirs.
+    const auto os = std::make_shared<OsFile>();
+    HANDLE raw = INVALID_HANDLE_VALUE;
+    const bool duplicated =
+        DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &raw, 0, FALSE, DUPLICATE_SAME_ACCESS) != FALSE;
+    const DWORD duplicate_error = duplicated ? 0 : GetLastError();
+    os->held = yuzu::win::NoReparseHandle{raw};
+    if (!duplicated) {
+        out.outcome = outcome_of(duplicate_error, Outcome::unknown);
+        out.os_error = duplicate_error;
+        return out;
+    }
+    return run(g_hash_slot, os_ops(os), max_bytes, deadline, std::move(cancel));
+#else
+    // This build has no handle to hash: answered before any worker starts.
+    static_cast<void>(file_handle);
+    static_cast<void>(max_bytes);
+    static_cast<void>(deadline);
+    static_cast<void>(cancel);
+    out.outcome = Outcome::unsupported;
     return out;
+#endif
 }
 
 HandleHashResult hash_file_handle_for_test(SingleFlightSlot& slot, HandleHashOps ops, std::uint64_t max_bytes,
