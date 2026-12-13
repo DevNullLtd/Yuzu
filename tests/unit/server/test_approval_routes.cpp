@@ -2672,6 +2672,8 @@ TEST_CASE("approval_routes: wiring -- server.cpp builds the read-tier closure fr
     // Never the auditing or gate-shaped probes: they would write denial rows or admit.
     const std::string closure = src.substr(def, probe - def);
     CHECK(closure.find("require_permission") == std::string::npos);
+    // The answer goes through the shared mapping, never a literal (#4654 g8-qe-4).
+    CHECK(closure.find("tier_authority_from_probe(") != std::string::npos);
 
     const auto rest_set = src.find("rest_api_v1_->set_approval_tier_fn(approval_tier_fn)");
     REQUIRE(rest_set != std::string::npos);
@@ -2933,6 +2935,8 @@ TEST_CASE("approval_routes: wiring -- server.cpp builds the owner-admission clos
     CHECK(probe - def < 600); // inside the closure body, not some later unrelated call
     const std::string closure = src.substr(def, probe - def);
     CHECK(closure.find("require_permission") == std::string::npos);
+    // The answer goes through the shared mapping, never a literal (#4654 g8-qe-4).
+    CHECK(closure.find("read_probe_from_probe(") != std::string::npos);
 
     CHECK(src.find(".read_probe_fn = approval_read_probe_fn") != std::string::npos);
     const auto rest_set = src.find("rest_api_v1_->set_approval_read_probe_fn(approval_read_probe_fn)");

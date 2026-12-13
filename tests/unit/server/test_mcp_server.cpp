@@ -2374,6 +2374,8 @@ TEST_CASE("MCP 2g: list_pending_approvals and get_pending_approval_count descrip
               std::string::npos);
         // The typed output declares the optional marker (A5).
         REQUIRE(t.contains("outputSchema"));
+        REQUIRE(t["outputSchema"].contains("properties"));
+        REQUIRE(t["outputSchema"]["properties"].contains("admission"));
         const auto& adm = t["outputSchema"]["properties"]["admission"];
         CHECK(adm["type"] == "string");
         CHECK(adm["enum"] == nlohmann::json::array({"owner"}));

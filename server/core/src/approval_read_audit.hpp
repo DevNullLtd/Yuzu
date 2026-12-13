@@ -12,12 +12,15 @@
 //   target      Approval / the ticket id on the single-ticket route, empty otherwise
 //   detail      `read tier unavailable; surface=<legacy_list|legacy_count|list|count|detail>`
 //
-// Set-and-proceed through `detail::try_persist_audit`: a throwing or failing sink is logged and the
-// 503 is still answered. There is deliberately no cause token: the probe cannot tell an RBAC read
-// that failed from a session lookup that found nothing (`TierProbe::kUnavailable` covers both).
+// Set-and-proceed through `detail::try_persist_audit`: a THROWING sink is logged there; a sink
+// that returns false is ignored (the bool is discarded here). The 503 is answered either way.
+// There is deliberately no cause token: the probe cannot tell an RBAC read that failed from a
+// session lookup that found nothing (`TierProbe::kUnavailable` covers both).
 //
-// ONE helper for every REST site (both refusal sites of each route: the admission step-2 refusal
-// and the tier-resolution `nullopt`). A new REST approval read calls it; it never builds its own row.
+// ONE helper for every REST site (every refusal site of each route: the admission step-2 refusal
+// and, on the list and detail routes, the tier-resolution `nullopt`; the two count routes have only
+// the admission site, because a count resolves no tier). A new REST approval read calls it; it
+// never builds its own row.
 
 #include "rest_audit.hpp"
 

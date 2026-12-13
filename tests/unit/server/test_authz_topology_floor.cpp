@@ -2539,13 +2539,11 @@ struct ApprovalTierSurfaces {
     /// caller's session by then, so ending the credential here is "route session valid, probe
     /// lookup refused" (#4654 adb-4, CH-1).
     std::function<void(const httplib::Request&)> before_probe;
-    int probe_calls{0};
 
     /// The production wiring of server.cpp's `approval_tier_fn`: the real probe, through the same
     /// `tier_authority_from_probe` mapping server.cpp calls.
     ApprovalTierFn tier_fn() {
         return [this](const httplib::Request& req) -> std::optional<TierAuthority> {
-            ++probe_calls;
             if (before_probe)
                 before_probe(req);
             return tier_authority_from_probe(
@@ -2556,7 +2554,6 @@ struct ApprovalTierSurfaces {
     /// The production owner-admission probe (server.cpp's `approval_read_probe_fn`), same mapping.
     ApprovalReadProbeFn read_probe_fn() {
         return [this](const httplib::Request& req) -> ApprovalReadProbe {
-            ++probe_calls;
             if (before_probe)
                 before_probe(req);
             return read_probe_from_probe(
@@ -2804,18 +2801,23 @@ TEST_CASE("owner admission: a user with no Approval:Read reads only their own ti
         const auto lrows = lbody["approvals"];
         CHECK(ApprovalTierSurfaces::ids_of(lrows) == own);
         CHECK(s.full_ids(lrows) == own); // every one in full
+        REQUIRE(lbody.contains("admission"));
         CHECK(lbody["admission"] == "owner"); // #4654 arch-1: the owner marker, top level
         auto v1 = s.v1_sink.Get("/api/v1/approvals", creds);
         REQUIRE(v1);
         REQUIRE(v1->status == 200);
         const auto v1body = nlohmann::json::parse(v1->body);
         CHECK(ApprovalTierSurfaces::ids_of(v1body["data"]) == own);
+        REQUIRE(v1body.contains("admission"));
         CHECK(v1body["admission"] == "owner");
         auto mcp = s.mcp_call(nora, "list_pending_approvals", R"({"status":"pending"})");
         REQUIRE(mcp.status == 200);
         const auto mbody = nlohmann::json::parse(mcp.body);
         REQUIRE(mbody.contains("result"));
         CHECK(ApprovalTierSurfaces::ids_of(mbody["result"]["structuredContent"]["approvals"]) == own);
+        REQUIRE(mbody.contains("result"));
+        REQUIRE(mbody["result"].contains("structuredContent"));
+        REQUIRE(mbody["result"]["structuredContent"].contains("admission"));
         CHECK(mbody["result"]["structuredContent"]["admission"] == "owner");
         // content[].text stays the bare approvals array, so the marker is not there (it has no
         // object to live in); structuredContent is the channel that carries it.
@@ -2832,20 +2834,26 @@ TEST_CASE("owner admission: a user with no Approval:Read reads only their own ti
         REQUIRE(legacy->status == 200);
         const auto lbody = nlohmann::json::parse(legacy->body);
         CHECK(lbody["count"] == 2); // the fleet has 4
+        REQUIRE(lbody.contains("admission"));
         CHECK(lbody["admission"] == "owner");
         auto v1 = s.v1_sink.Get("/api/v1/approvals/pending/count", creds);
         REQUIRE(v1);
         REQUIRE(v1->status == 200);
         const auto v1body = nlohmann::json::parse(v1->body);
         CHECK(v1body["data"]["count"] == 2);
+        REQUIRE(v1body.contains("admission"));
         CHECK(v1body["admission"] == "owner");
         auto mcp = s.mcp_call(nora, "get_pending_approval_count");
         REQUIRE(mcp.status == 200);
         const auto mbody = nlohmann::json::parse(mcp.body);
         CHECK(mbody["result"]["structuredContent"]["count"] == 2);
+        REQUIRE(mbody.contains("result"));
+        REQUIRE(mbody["result"].contains("structuredContent"));
+        REQUIRE(mbody["result"]["structuredContent"].contains("admission"));
         CHECK(mbody["result"]["structuredContent"]["admission"] == "owner");
         // The text channel of the count is the same object, so it carries the marker too.
         const auto text = nlohmann::json::parse(mbody["result"]["content"][0]["text"].get<std::string>());
+        REQUIRE(text.contains("admission"));
         CHECK(text["admission"] == "owner");
         CHECK(s.audited("approval.read|success|surface=count count=2 admission=owner"));
         CHECK(s.audited("mcp.get_pending_approval_count|success|surface=count count=2 admission=owner"));
@@ -2913,6 +2921,7 @@ TEST_CASE("owner admission: a caller with no Approval:Read and no tickets gets a
     const auto ll = nlohmann::json::parse(legacy_list->body);
     CHECK(ll["approvals"].is_array());
     CHECK(ll["approvals"].empty());
+    REQUIRE(ll.contains("admission"));
     CHECK(ll["admission"] == "owner");
 
     auto legacy_count = s.sink.Get("/api/approvals/pending/count", creds);
@@ -2920,6 +2929,7 @@ TEST_CASE("owner admission: a caller with no Approval:Read and no tickets gets a
     REQUIRE(legacy_count->status == 200);
     const auto lc = nlohmann::json::parse(legacy_count->body);
     CHECK(lc["count"] == 0); // the fleet has 2
+    REQUIRE(lc.contains("admission"));
     CHECK(lc["admission"] == "owner");
 
     auto v1_list = s.v1_sink.Get("/api/v1/approvals", creds);
@@ -2929,6 +2939,7 @@ TEST_CASE("owner admission: a caller with no Approval:Read and no tickets gets a
     CHECK(vl["data"].is_array());
     CHECK(vl["data"].empty());
     CHECK(vl["pagination"]["total"] == 0);
+    REQUIRE(vl.contains("admission"));
     CHECK(vl["admission"] == "owner");
 
     auto v1_count = s.v1_sink.Get("/api/v1/approvals/pending/count", creds);
@@ -2936,6 +2947,7 @@ TEST_CASE("owner admission: a caller with no Approval:Read and no tickets gets a
     REQUIRE(v1_count->status == 200);
     const auto vc = nlohmann::json::parse(v1_count->body);
     CHECK(vc["data"]["count"] == 0);
+    REQUIRE(vc.contains("admission"));
     CHECK(vc["admission"] == "owner");
 
     auto mcp_list = s.mcp_call(nora, "list_pending_approvals", R"({"status":"pending"})");
@@ -2943,6 +2955,9 @@ TEST_CASE("owner admission: a caller with no Approval:Read and no tickets gets a
     const auto ml = nlohmann::json::parse(mcp_list.body);
     REQUIRE(ml.contains("result"));
     CHECK(ml["result"]["structuredContent"]["approvals"].empty());
+    REQUIRE(ml.contains("result"));
+    REQUIRE(ml["result"].contains("structuredContent"));
+    REQUIRE(ml["result"]["structuredContent"].contains("admission"));
     CHECK(ml["result"]["structuredContent"]["admission"] == "owner");
 
     auto mcp_count = s.mcp_call(nora, "get_pending_approval_count");
@@ -2950,6 +2965,9 @@ TEST_CASE("owner admission: a caller with no Approval:Read and no tickets gets a
     const auto mc = nlohmann::json::parse(mcp_count.body);
     REQUIRE(mc.contains("result"));
     CHECK(mc["result"]["structuredContent"]["count"] == 0);
+    REQUIRE(mc.contains("result"));
+    REQUIRE(mc["result"].contains("structuredContent"));
+    REQUIRE(mc["result"]["structuredContent"].contains("admission"));
     CHECK(mc["result"]["structuredContent"]["admission"] == "owner");
 
     // The reads are audited as ordinary owner reads, and nothing was refused.
@@ -3007,6 +3025,7 @@ TEST_CASE("owner admission: an ordinary API token and an ordinary MCP token whos
         REQUIRE(legacy->status == 200);
         const auto lb = nlohmann::json::parse(legacy->body);
         CHECK(ApprovalTierSurfaces::ids_of(lb["approvals"]) == own);
+        REQUIRE(lb.contains("admission"));
         CHECK(lb["admission"] == "owner");
         auto legacy_count = s.sink.Get("/api/approvals/pending/count", creds);
         REQUIRE(legacy_count);
@@ -3018,6 +3037,7 @@ TEST_CASE("owner admission: an ordinary API token and an ordinary MCP token whos
         REQUIRE(v1->status == 200);
         const auto vb = nlohmann::json::parse(v1->body);
         CHECK(ApprovalTierSurfaces::ids_of(vb["data"]) == own);
+        REQUIRE(vb.contains("admission"));
         CHECK(vb["admission"] == "owner");
         auto v1_count = s.v1_sink.Get("/api/v1/approvals/pending/count", creds);
         REQUIRE(v1_count);
@@ -3029,6 +3049,7 @@ TEST_CASE("owner admission: an ordinary API token and an ordinary MCP token whos
         const auto db = nlohmann::json::parse(detail->body);
         CHECK(db["data"]["id"] == mine);
         CHECK(db["data"].contains("request")); // full, by the submitter rule
+        REQUIRE(db.contains("admission"));
         CHECK(db["admission"] == "owner");
 
         auto mcp = s.mcp_call(bearer, "list_pending_approvals", R"({"status":"pending"})");
@@ -3053,12 +3074,18 @@ TEST_CASE("owner admission: an ordinary API token and an ordinary MCP token whos
         const auto lb = nlohmann::json::parse(list.body);
         REQUIRE(lb.contains("result"));
         CHECK(ApprovalTierSurfaces::ids_of(lb["result"]["structuredContent"]["approvals"]) == own);
+        REQUIRE(lb.contains("result"));
+        REQUIRE(lb["result"].contains("structuredContent"));
+        REQUIRE(lb["result"]["structuredContent"].contains("admission"));
         CHECK(lb["result"]["structuredContent"]["admission"] == "owner");
         auto count = s.mcp_call(bearer, "get_pending_approval_count");
         REQUIRE(count.status == 200);
         const auto cb = nlohmann::json::parse(count.body);
         REQUIRE(cb.contains("result"));
         CHECK(cb["result"]["structuredContent"]["count"] == 2);
+        REQUIRE(cb.contains("result"));
+        REQUIRE(cb["result"].contains("structuredContent"));
+        REQUIRE(cb["result"]["structuredContent"].contains("admission"));
         CHECK(cb["result"]["structuredContent"]["admission"] == "owner");
         CHECK(denied_row_count() == 0);
     }
@@ -3103,6 +3130,8 @@ TEST_CASE("owner admission: a grant removed after submitting drops the caller to
             auto r = s.mcp_call(olga, tool);
             REQUIRE(r.status == 200);
             const auto b = nlohmann::json::parse(r.body);
+            REQUIRE(b.contains("result")); // an errored call must not pass vacuously
+            REQUIRE(b["result"].contains("structuredContent"));
             CHECK_FALSE(b["result"]["structuredContent"].contains("admission"));
         }
     }
@@ -3195,8 +3224,8 @@ TEST_CASE("read tier and owner admission: a session the probe cannot confirm is 
     // "nora" has no role at all: without the fix she would be served as the owner.
     for (const std::string who : {"olga", "nora"}) {
         INFO("caller " << who);
-        ApprovalTierSurfaces s(rig, nullptr, /*owner_admission=*/true);
-        const auto mine = ApprovalTierSurfaces::mint(*s.approvals, who);
+        // Declared BEFORE `s`: `s.before_probe` holds a reference to `ended`, so `ended` must
+        // outlive `s` (#4654 cpps-4).
         int ended = 0;
         auto end_session = [&](const httplib::Request& req) {
             const std::string cookie = req.get_header_value("Cookie");
@@ -3205,6 +3234,8 @@ TEST_CASE("read tier and owner admission: a session the probe cannot confirm is 
             if (rig.auth_mgr.invalidate_session(cookie.substr(prefix.size())))
                 ++ended;
         };
+        ApprovalTierSurfaces s(rig, nullptr, /*owner_admission=*/true);
+        const auto mine = ApprovalTierSurfaces::mint(*s.approvals, who);
         // A fresh, valid session per request: the hook kills the one it is handed.
         auto fresh = [&]() {
             return ApprovalTierSurfaces::creds(rig.cookie_request(who, auth::Role::user));
@@ -3244,7 +3275,12 @@ TEST_CASE("read tier and owner admission: a session the probe cannot confirm is 
             const int before = ended;
             auto res = s.mcp_call(rig.cookie_request(who, auth::Role::user), tool);
             CHECK(res.body.find(mine) == std::string::npos);
-            CHECK(nlohmann::json::parse(res.body).contains("error"));
+            // The specific refusal (an internal error, message `approval read tier unavailable`;
+            // mcp_server.cpp), not any error (#4654 g8-qe-1).
+            const auto body = nlohmann::json::parse(res.body);
+            REQUIRE(body.contains("error"));
+            CHECK(body["error"]["code"] == -32603);
+            CHECK(body["error"]["message"] == "approval read tier unavailable");
             CHECK(ended > before);
         }
         CHECK_FALSE(s.audited("admission=owner"));

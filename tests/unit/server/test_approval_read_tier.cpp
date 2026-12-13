@@ -1,5 +1,6 @@
 // Pure rule of the approval read tier (#4654): FULL for a caller who may approve or who is the
 // submitter, REDUCED otherwise. Empty names never match.
+#include "approval_probe_mapping.hpp"
 #include "approval_read_tier.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -47,8 +48,6 @@ TEST_CASE("approval_read_tier: an empty name never matches", "[approval][read_ti
 // ── The probe mappings and the tier helpers (#4654 qe-4, cppx-4) ───────────────────────────────
 // server.cpp calls `tier_authority_from_probe` and `read_probe_from_probe`; pinning every case pair
 // here means flipping `kUnavailable` (an outage read as an answer) fails a test.
-#include "approval_probe_mapping.hpp"
-
 using yuzu::server::ApprovalReadProbe;
 using yuzu::server::AuthRoutes;
 

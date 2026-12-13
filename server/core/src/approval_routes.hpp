@@ -99,7 +99,8 @@
 /// read FAILS, through the checked reads `query_checked` / `pending_count_checked`. The 503
 /// body is an A4 envelope with the same permanent-versus-transient classification as the v1
 /// twins (`retry_after_ms` null when the store is not open or the SQLSTATE is permanent, else
-/// 5000). The null-manager body is the older `{"error":{"code":503,"message":...}}` shape.
+/// 5000). The null-manager body is the A4 envelope `approval service unavailable`
+/// (`write_manager_unwired_503`), with `retry_after_ms` null.
 ///
 /// READ TIER (#4654): each row is FULL or REDUCED (`approval_read_tier.hpp`). The tier is
 /// resolved once per request through `deps.tier_fn` (a 503 when it is unwired or the RBAC read
