@@ -18,6 +18,7 @@
 
 #include <sqlite_quarantine.hpp> // FsOps, the quarantine's filesystem seam carried by OpenSeams
 
+#include <array>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -143,6 +144,22 @@ struct CoverageRow {
     int64_t recorded_at{0};
 };
 
+/// A file's 16-byte identity on its volume. Sixteen zero bytes is a valid identity.
+using FileId = std::array<std::uint8_t, 16>;
+
+/// One content stream of a file. `incarnation_known` is false when the filesystem reports none;
+/// the value is then meaningless and 0 is not "unset".
+struct FileInfo {
+    int64_t volume_id{0};
+    FileId file_id{};
+    int64_t incarnation{0};
+    bool incarnation_known{false};
+    std::string stream; ///< empty for the default data stream
+    int64_t size{0};
+    int64_t mtime_ns{0};
+    int64_t changed_at{0};
+};
+
 struct DbCloser {
     void operator()(sqlite3* db) const;
 };
@@ -179,6 +196,20 @@ public:
     record_coverage(int64_t volume_id, std::string_view scope_path, CoverageKind kind,
                     std::string_view reason, int64_t entries, int64_t now);
     [[nodiscard]] std::expected<std::vector<CoverageRow>, std::string> coverage(int64_t volume_id);
+
+    /// The directory `name` under `parent_dir_row` (none for a volume root), added when absent;
+    /// its newest_change_at only moves forward. Answers its row.
+    [[nodiscard]] std::expected<int64_t, std::string>
+    ensure_dir(int64_t volume_id, std::optional<int64_t> parent_dir_row, std::string_view name,
+               int64_t depth, int64_t newest_change_at);
+    /// Adds a content stream (hash state `pending`) or refreshes the stream already stored under the
+    /// same volume, file id, incarnation and stream name. Answers its row.
+    [[nodiscard]] std::expected<int64_t, std::string> put_file(const FileInfo& f);
+    /// Adds one name of a file: a hard-linked file has one per link.
+    [[nodiscard]] std::expected<int64_t, std::string>
+    add_path(int64_t file_row, int64_t dir_row, std::string_view name);
+    /// Drops one name. The file goes with its last name.
+    [[nodiscard]] std::expected<void, std::string> remove_path(int64_t path_row);
 
 private:
     ImprintDb(std::unique_ptr<sqlite3, DbCloser> db, std::filesystem::path path);

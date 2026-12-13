@@ -65,10 +65,16 @@ std::expected<StmtPtr, std::string> prepare(sqlite3* db, const char* sql) {
 }
 
 int bind_one(sqlite3_stmt* s, int i, int64_t v) { return sqlite3_bind_int64(s, i, v); }
+int bind_one(sqlite3_stmt* s, int i, const FileId& v) {
+    return sqlite3_bind_blob(s, i, v.data(), static_cast<int>(v.size()), SQLITE_TRANSIENT);
+}
 int bind_one(sqlite3_stmt* s, int i, std::string_view v) {
     // A null data pointer would bind SQL NULL, which no text column here accepts.
     return sqlite3_bind_text(s, i, v.data() ? v.data() : "", static_cast<int>(v.size()),
                              SQLITE_TRANSIENT);
+}
+int bind_one(sqlite3_stmt* s, int i, std::optional<int64_t> v) {
+    return v ? sqlite3_bind_int64(s, i, *v) : sqlite3_bind_null(s, i);
 }
 /// Binds the arguments to ?1, ?2, ... in order; false when any bind fails.
 template <class... A>
@@ -192,6 +198,53 @@ constexpr const char* kCreateSchema = R"(
         last_reconcile_at    INTEGER NOT NULL DEFAULT 0,
         state_changed_at     INTEGER NOT NULL
     );
+
+    -- One row per directory that holds, or held, indexed entries. A directory is stored once, so a
+    -- subtree can be evicted and named in coverage. The root of a volume is depth 0 with no parent.
+    CREATE TABLE IF NOT EXISTS dirs (
+        dir_row          INTEGER PRIMARY KEY,
+        volume_id        INTEGER NOT NULL REFERENCES volumes ON DELETE CASCADE,
+        parent_dir_row   INTEGER REFERENCES dirs ON DELETE CASCADE,
+        name             TEXT NOT NULL,
+        depth            INTEGER NOT NULL,
+        newest_change_at INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (volume_id, parent_dir_row, name)
+    );
+    CREATE INDEX IF NOT EXISTS dirs_coldest ON dirs(volume_id, newest_change_at, dir_row);
+
+    -- One row per file content stream. file_id is a 16-byte identity (zero is a valid value) and
+    -- incarnation_known says whether `incarnation` was read: the flag, not the value, carries "unset".
+    CREATE TABLE IF NOT EXISTS files (
+        file_row          INTEGER PRIMARY KEY,
+        volume_id         INTEGER NOT NULL REFERENCES volumes ON DELETE CASCADE,
+        file_id           BLOB NOT NULL CHECK (length(file_id) = 16),
+        incarnation       INTEGER NOT NULL,
+        incarnation_known INTEGER NOT NULL,
+        stream            TEXT NOT NULL DEFAULT '',
+        size              INTEGER NOT NULL,
+        mtime_ns          INTEGER NOT NULL,
+        continuity        BLOB,
+        sha256            BLOB CHECK (sha256 IS NULL OR length(sha256) = 32),
+        hash_state        TEXT NOT NULL CHECK (hash_state IN
+            ('hashed', 'pending', 'unstable', 'unreadable', 'skipped')),
+        hash_reason       TEXT NOT NULL DEFAULT '',
+        hashed_at         INTEGER NOT NULL DEFAULT 0,
+        changed_at        INTEGER NOT NULL,
+        tag_state         TEXT NOT NULL DEFAULT 'none',
+        UNIQUE (volume_id, file_id, incarnation, stream)
+    );
+    CREATE INDEX IF NOT EXISTS files_by_sha256 ON files(sha256) WHERE sha256 IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS files_pending_by_size ON files(size) WHERE hash_state = 'pending';
+
+    -- One row per name of a file: a hard-linked file has several.
+    CREATE TABLE IF NOT EXISTS paths (
+        path_row INTEGER PRIMARY KEY,
+        file_row INTEGER NOT NULL REFERENCES files ON DELETE CASCADE,
+        dir_row  INTEGER NOT NULL REFERENCES dirs ON DELETE CASCADE,
+        name     TEXT NOT NULL,
+        UNIQUE (dir_row, name)
+    );
+    CREATE INDEX IF NOT EXISTS paths_by_file ON paths(file_row);
 
     -- One row per scope not covered (ADR-3019 D13): the source of an answer's remainder.
     CREATE TABLE IF NOT EXISTS coverage (
@@ -667,6 +720,116 @@ std::expected<std::vector<CoverageRow>, std::string> ImprintDb::coverage(int64_t
     if (rc != SQLITE_DONE)
         return std::unexpected(std::format("coverage: {}", sqlite3_errmsg(db_.get())));
     return rows;
+}
+
+std::expected<int64_t, std::string> ImprintDb::ensure_dir(int64_t volume_id,
+                                                          std::optional<int64_t> parent_dir_row,
+                                                          std::string_view name, int64_t depth,
+                                                          int64_t newest_change_at) {
+    std::lock_guard lock(mu_);
+    auto txn = Txn::begin(db_.get());
+    if (!txn)
+        return std::unexpected(std::move(txn.error()));
+    // `IS`, not `=`: a NULL parent (the volume root) never equals itself in the UNIQUE index, so
+    // the lookup is what keeps one root row per volume.
+    auto found = prepare(db_.get(), "UPDATE dirs SET newest_change_at = MAX(newest_change_at, ?4) "
+                                    "WHERE volume_id = ?1 AND parent_dir_row IS ?2 AND name = ?3 "
+                                    "RETURNING dir_row");
+    if (!found)
+        return std::unexpected(std::move(found.error()));
+    if (!bind_all(found->get(), volume_id, parent_dir_row, name, newest_change_at))
+        return std::unexpected(std::format("ensure dir: bind: {}", sqlite3_errmsg(db_.get())));
+    int64_t dir_row = 0;
+    int rc = sqlite3_step(found->get());
+    if (rc == SQLITE_ROW) {
+        dir_row = sqlite3_column_int64(found->get(), 0);
+        rc = sqlite3_step(found->get());
+    } else if (rc == SQLITE_DONE) {
+        auto ins = prepare(db_.get(), "INSERT INTO dirs(volume_id, parent_dir_row, name, depth, "
+                                      "newest_change_at) VALUES (?1, ?2, ?3, ?4, ?5) RETURNING dir_row");
+        if (!ins)
+            return std::unexpected(std::move(ins.error()));
+        if (!bind_all(ins->get(), volume_id, parent_dir_row, name, depth, newest_change_at))
+            return std::unexpected(std::format("ensure dir: bind: {}", sqlite3_errmsg(db_.get())));
+        if (sqlite3_step(ins->get()) != SQLITE_ROW)
+            return std::unexpected(std::format("ensure dir: {}", sqlite3_errmsg(db_.get())));
+        dir_row = sqlite3_column_int64(ins->get(), 0);
+        rc = sqlite3_step(ins->get());
+    }
+    if (rc != SQLITE_DONE)
+        return std::unexpected(std::format("ensure dir: {}", sqlite3_errmsg(db_.get())));
+    if (auto c = txn->commit(); !c)
+        return std::unexpected(std::move(c.error()));
+    return dir_row;
+}
+
+std::expected<int64_t, std::string> ImprintDb::put_file(const FileInfo& f) {
+    std::lock_guard lock(mu_);
+    auto stmt = prepare(
+        db_.get(),
+        "INSERT INTO files(volume_id, file_id, incarnation, incarnation_known, stream, size, "
+        "mtime_ns, hash_state, changed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8) "
+        "ON CONFLICT(volume_id, file_id, incarnation, stream) DO UPDATE SET size = excluded.size, "
+        "mtime_ns = excluded.mtime_ns, changed_at = excluded.changed_at RETURNING file_row");
+    if (!stmt)
+        return std::unexpected(std::move(stmt.error()));
+    if (!bind_all(stmt->get(), f.volume_id, f.file_id, f.incarnation,
+                  int64_t{f.incarnation_known ? 1 : 0}, std::string_view{f.stream}, f.size,
+                  f.mtime_ns, f.changed_at))
+        return std::unexpected(std::format("put file: bind: {}", sqlite3_errmsg(db_.get())));
+    if (sqlite3_step(stmt->get()) != SQLITE_ROW)
+        return std::unexpected(std::format("put file: {}", sqlite3_errmsg(db_.get())));
+    const int64_t file_row = sqlite3_column_int64(stmt->get(), 0);
+    if (sqlite3_step(stmt->get()) != SQLITE_DONE)
+        return std::unexpected(std::format("put file: {}", sqlite3_errmsg(db_.get())));
+    return file_row;
+}
+
+std::expected<int64_t, std::string> ImprintDb::add_path(int64_t file_row, int64_t dir_row,
+                                                        std::string_view name) {
+    std::lock_guard lock(mu_);
+    auto stmt = prepare(db_.get(), "INSERT INTO paths(file_row, dir_row, name) VALUES (?1, ?2, ?3) "
+                                   "ON CONFLICT(dir_row, name) DO UPDATE SET file_row = "
+                                   "excluded.file_row RETURNING path_row");
+    if (!stmt)
+        return std::unexpected(std::move(stmt.error()));
+    if (!bind_all(stmt->get(), file_row, dir_row, name))
+        return std::unexpected(std::format("add path: bind: {}", sqlite3_errmsg(db_.get())));
+    if (sqlite3_step(stmt->get()) != SQLITE_ROW)
+        return std::unexpected(std::format("add path: {}", sqlite3_errmsg(db_.get())));
+    const int64_t path_row = sqlite3_column_int64(stmt->get(), 0);
+    if (sqlite3_step(stmt->get()) != SQLITE_DONE)
+        return std::unexpected(std::format("add path: {}", sqlite3_errmsg(db_.get())));
+    return path_row;
+}
+
+std::expected<void, std::string> ImprintDb::remove_path(int64_t path_row) {
+    std::lock_guard lock(mu_);
+    auto txn = Txn::begin(db_.get());
+    if (!txn)
+        return std::unexpected(std::move(txn.error()));
+    // The file goes with its last name; a hard-linked file keeps its other names.
+    auto stmt = prepare(db_.get(), "DELETE FROM paths WHERE path_row = ?1 RETURNING file_row");
+    if (!stmt)
+        return std::unexpected(std::move(stmt.error()));
+    if (!bind_all(stmt->get(), path_row))
+        return std::unexpected(std::format("remove path: bind: {}", sqlite3_errmsg(db_.get())));
+    int rc = sqlite3_step(stmt->get());
+    if (rc == SQLITE_ROW) {
+        const int64_t file_row = sqlite3_column_int64(stmt->get(), 0);
+        rc = sqlite3_step(stmt->get());
+        if (rc != SQLITE_DONE)
+            return std::unexpected(std::format("remove path: {}", sqlite3_errmsg(db_.get())));
+        auto orphan = prepare(db_.get(), "DELETE FROM files WHERE file_row = ?1 AND NOT EXISTS "
+                                         "(SELECT 1 FROM paths WHERE file_row = ?1)");
+        if (!orphan)
+            return std::unexpected(std::move(orphan.error()));
+        if (!bind_all(orphan->get(), file_row) || sqlite3_step(orphan->get()) != SQLITE_DONE)
+            return std::unexpected(std::format("remove path: {}", sqlite3_errmsg(db_.get())));
+    } else if (rc != SQLITE_DONE) {
+        return std::unexpected(std::format("remove path: {}", sqlite3_errmsg(db_.get())));
+    }
+    return txn->commit();
 }
 
 } // namespace yuzu::imprint

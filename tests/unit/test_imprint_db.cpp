@@ -347,3 +347,128 @@ TEST_CASE("imprint db: coverage rows are one per volume, scope and kind", "[impr
     CHECK((*rows)[1].reason == "operator");
     CHECK((*db)->coverage(777)->empty());
 }
+
+namespace {
+
+struct Store {
+    ScratchDir dir;
+    std::unique_ptr<ImprintDb> db;
+    int64_t volume{0};
+    int64_t root{0};
+    explicit Store(std::string_view prefix) : dir(prefix) {
+        auto opened = ImprintDb::open(dir.path / "imprint.db");
+        REQUIRE(opened.has_value());
+        db = std::move(*opened);
+        volume = *db->upsert_volume("vol-a", "/vol/a", "ext4", false, 1);
+        root = *db->ensure_dir(volume, std::nullopt, "", 0, 0);
+    }
+    fs::path db_path() const { return dir.path / "imprint.db"; }
+};
+
+std::string count_of(const Store& s, const std::string& sql) {
+    auto raw = raw_open(s.db_path());
+    return raw_text(raw.get(), sql.c_str());
+}
+
+} // namespace
+
+TEST_CASE("imprint db: the volume root is stored once and a directory only gets newer",
+          "[imprint][db][schema]") {
+    Store s{"yuzu_test_imprint_dirs_"};
+    const auto again = s.db->ensure_dir(s.volume, std::nullopt, "", 0, 0);
+    REQUIRE(again.has_value());
+    CHECK(*again == s.root);
+    const auto child = s.db->ensure_dir(s.volume, s.root, "docs", 1, 50);
+    REQUIRE(child.has_value());
+    REQUIRE(s.db->ensure_dir(s.volume, s.root, "docs", 1, 20).has_value()); // an older change
+    CHECK(count_of(s, "SELECT newest_change_at FROM dirs WHERE name='docs'") == "50");
+    REQUIRE(s.db->ensure_dir(s.volume, s.root, "docs", 1, 90).has_value());
+    CHECK(count_of(s, "SELECT newest_change_at FROM dirs WHERE name='docs'") == "90");
+    CHECK(count_of(s, "SELECT count(*) FROM dirs") == "2");
+}
+
+TEST_CASE("imprint db: a zero file id and a zero incarnation are known values, not unset",
+          "[imprint][db][schema]") {
+    // Class 8: file id of sixteen zero bytes, incarnation 0 and incarnation_known=1 round-trip and
+    // read apart from an incarnation that was never read.
+    Store s{"yuzu_test_imprint_zero_"};
+    FileInfo zero;
+    zero.volume_id = s.volume;
+    zero.incarnation = 0;
+    zero.incarnation_known = true;
+    zero.size = 10;
+    const auto zero_row = s.db->put_file(zero);
+    REQUIRE(zero_row.has_value());
+
+    FileInfo unread;
+    unread.volume_id = s.volume;
+    unread.file_id[15] = 1;
+    unread.incarnation_known = false;
+    unread.size = 11;
+    const auto unread_row = s.db->put_file(unread);
+    REQUIRE(unread_row.has_value());
+    CHECK(*unread_row != *zero_row);
+
+    CHECK(count_of(s, "SELECT hex(file_id) || '/' || incarnation || '/' || incarnation_known FROM "
+                      "files WHERE size = 10") == "00000000000000000000000000000000/0/1");
+    CHECK(count_of(s, "SELECT incarnation_known FROM files WHERE size = 11") == "0");
+    CHECK(count_of(s, "SELECT hash_state FROM files WHERE size = 10") == "pending");
+
+    // The same identity again is the same row, refreshed.
+    zero.size = 99;
+    CHECK(*s.db->put_file(zero) == *zero_row);
+    CHECK(count_of(s, "SELECT size FROM files WHERE file_row = " + std::to_string(*zero_row)) == "99");
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "2");
+
+    // The table refuses an identity that is not sixteen bytes.
+    auto raw = raw_open(s.db_path());
+    CHECK(sqlite3_exec(raw.get(),
+                       "INSERT INTO files(volume_id, file_id, incarnation, incarnation_known, size, "
+                       "mtime_ns, hash_state, changed_at) VALUES (1, x'0102', 0, 1, 1, 1, 'pending', 1)",
+                       nullptr, nullptr, nullptr) == SQLITE_CONSTRAINT);
+}
+
+TEST_CASE("imprint db: a hard-linked file has several names and keeps the file until the last",
+          "[imprint][db][schema]") {
+    Store s{"yuzu_test_imprint_links_"};
+    const auto a = *s.db->ensure_dir(s.volume, s.root, "a", 1, 5);
+    const auto b = *s.db->ensure_dir(s.volume, s.root, "b", 1, 5);
+    FileInfo f;
+    f.volume_id = s.volume;
+    f.file_id[0] = 7;
+    f.incarnation_known = true;
+    f.incarnation = 3;
+    const auto file = s.db->put_file(f);
+    REQUIRE(file.has_value());
+    const auto first = s.db->add_path(*file, a, "x.bin");
+    const auto second = s.db->add_path(*file, b, "link.bin");
+    REQUIRE(first.has_value());
+    REQUIRE(second.has_value());
+    CHECK(count_of(s, "SELECT count(*) FROM paths") == "2");
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "1");
+
+    REQUIRE(s.db->remove_path(*first).has_value());
+    CHECK(count_of(s, "SELECT count(*) FROM paths") == "1");
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "1"); // the other name keeps the file
+    REQUIRE(s.db->remove_path(*second).has_value());
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "0");
+    CHECK(s.db->remove_path(*second).has_value()); // a name that is already gone is not an error
+}
+
+TEST_CASE("imprint db: a named stream is its own row beside the default stream of the same file id",
+          "[imprint][db][schema]") {
+    Store s{"yuzu_test_imprint_streams_"};
+    FileInfo f;
+    f.volume_id = s.volume;
+    f.file_id[0] = 9;
+    f.incarnation_known = true;
+    const auto data = s.db->put_file(f);
+    f.stream = "Zone.Identifier";
+    const auto named = s.db->put_file(f);
+    REQUIRE(data.has_value());
+    REQUIRE(named.has_value());
+    CHECK(*data != *named);
+    CHECK(count_of(s, "SELECT count(*) FROM files WHERE hex(file_id) LIKE '09%'") == "2");
+    CHECK(count_of(s, "SELECT stream FROM files WHERE file_row = " + std::to_string(*named)) ==
+          "Zone.Identifier");
+}
