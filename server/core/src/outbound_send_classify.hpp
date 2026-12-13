@@ -82,11 +82,14 @@ struct SendFacts {
     return status >= 200 && status < 300;
 }
 
-/// A-NB1: a close-delimited body ended by our own watchdog's shutdown reads as a clean EOF, so a
-/// `true` from `send()` is not a complete response then.
+/// A complete response. A-NB1: a close-delimited body ended by our own watchdog's shutdown reads as
+/// a clean EOF, so a `true` from `send()` is not a complete response then. A-S4 (fail closed): the
+/// facts must also agree with it. A `true` with no status line, or with a body flag saying the body
+/// was over the cap, cut short or unreadable, is inconsistent and never complete.
 [[nodiscard]] constexpr bool response_complete(const SendFacts& f) noexcept {
     return f.send_ok && f.error == httplib::Error::Success &&
-           !(f.watchdog_cut && f.body_close_delimited);
+           !(f.watchdog_cut && f.body_close_delimited) && f.status != 0 && !f.body_over_cap &&
+           !f.body_truncated && !f.body_read_failed;
 }
 
 /// Spec d2.1 "Classification": nine steps, first match wins. The order is part of the rule.
@@ -110,8 +113,9 @@ struct SendFacts {
     // 4. K.4 option (b): handed but not acknowledged when the final arrived.
     if (two_xx && !f.request_body_empty && f.ack_sampled && !f.unacked_zero_at_final)
         return R::FinalMidBody;
-    // 5. Q1 / C6 (A-NB2): a 2xx after the whole body was written that did not complete, or whose
-    //    body was not identity-encoded. Reasons in priority order (A-NS3).
+    // 5. Q1 / C6 (A-NB2): a 2xx after the whole body was written that did not complete (A-S4
+    //    included: inconsistent facts), or whose body was not identity-encoded. Reasons in
+    //    priority order (A-NS3).
     if (two_xx && (f.body_not_identity || !complete)) {
         if (f.body_not_identity)
             return R::SuccessBodyEncoded;
@@ -132,7 +136,7 @@ struct SendFacts {
     // 8. Any other failure once a byte may have left.
     if (!complete)
         return pre_write_allow_listed(f.error) ? R::ErrorAfterHeaderWriter : R::ErrorNotAllowListed;
-    // 9. Any status, non-2xx with a non-identity body included (bytes dropped, A-NB2b).
+    // 9. Any status read, non-2xx with a non-identity body included (bytes dropped, A-NB2b).
     return R::Complete;
 }
 
@@ -174,5 +178,27 @@ static_assert([] {
     f.unacked_zero_at_final = true;
     return classify(f);
 }() == OutcomeReason::Complete);
+static_assert([] {
+    SendFacts f; // A-S4: send() returned true but no status was read
+    f.send_ok = true;
+    f.header_writer_fired = true;
+    f.upload_progress_fired = true;
+    f.body_handed = true;
+    f.ack_sampled = true;
+    f.unacked_zero_at_final = true;
+    return classify(f);
+}() == OutcomeReason::ErrorNotAllowListed);
+static_assert([] {
+    SendFacts f; // A-S4: a 2xx that returned true with the body over the cap
+    f.send_ok = true;
+    f.header_writer_fired = true;
+    f.upload_progress_fired = true;
+    f.status = 200;
+    f.body_handed = true;
+    f.ack_sampled = true;
+    f.unacked_zero_at_final = true;
+    f.body_over_cap = true;
+    return classify(f);
+}() == OutcomeReason::SuccessOverCap);
 
 } // namespace yuzu::server::outbound
