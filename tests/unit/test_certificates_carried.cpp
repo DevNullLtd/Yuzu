@@ -532,10 +532,15 @@ std::vector<std::string> slice_rows(const cd::ReadFn& read) {
     return rows_of({cd::Source{"test:/r", "file", read}});
 }
 
+/// The accounts of a device whose account list is known whole and names no account: every directory is the machine's.
+std::shared_ptr<const scan::Accounts> known_accounts() {
+    return std::make_shared<const scan::Accounts>();
+}
+
 /// A slice over the real source of a scan root over `tree`, with the keystore password the action delivered (or none).
 std::vector<std::string> scan_rows(Tree& tree, const char* operator_password = nullptr) {
     std::vector<cd::Source> plan;
-    plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), operator_password));
+    plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), operator_password, known_accounts()));
     return rows_of(std::move(plan));
 }
 
@@ -1907,7 +1912,7 @@ TEST_CASE("carried layers: a layer root never receives the delivered secret", "[
     docker_image(tree, 1, {{"opt/k.p12", sealed}});
     // the control: a machine root opens the keystore with the delivered password
     std::vector<cd::Source> machine;
-    machine.push_back(scan::scan_source({"/r", 2}, tree.leg(), op::kPassword));
+    machine.push_back(scan::scan_source({"/r", 2}, tree.leg(), op::kPassword, known_accounts()));
     CHECK(any_row_has(run_plan(std::move(machine)).rows, "operator_password"));
     // the same keystore in a layer stays locked: the store source is built with no password to hold
     const Paged layered = run_plan(layer_plan(tree));

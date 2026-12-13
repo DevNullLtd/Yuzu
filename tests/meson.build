@@ -147,6 +147,9 @@ elif host_machine.system() == 'windows'
   # component_fs_win.cpp is compiled into this exe (SAM-49): SHGetKnownFolderPath is shell32's; its
   # CoTaskMemFree comes from ole32, above.
   agent_test_native_deps += cxx.find_library('shell32')
+  # test_win_cert_store_read.cpp's salted-store case opens and removes a real LocalMachine store
+  # directly: CertOpenStore, CertAddEncodedCertificateToStore, CertUnregisterSystemStore, CertCloseStore.
+  agent_test_native_deps += cxx.find_library('crypt32')
 endif
 
 # ── Test fixture: FROZEN ABI3-layout plugin (PLAN-03 — real backward-compat) ──
@@ -444,6 +447,7 @@ agent_test_exe = executable(
     'unit/test_ioc_parsers.cpp',  # #7710: exact hostname-column match of /etc/hosts (pure)
     'unit/test_disk_actions_local_dispatcher.cpp', # Wave 6 PR6.1-a-1: real disk_actions dylib/.so/.dll
     'unit/test_disk_actions_partitions.cpp', # H.5b: pure layer of the Windows partitions leg (runs on every host)
+    'unit/test_disk_actions_linux_parsers.cpp', # pure layer of the Linux volumes, partitions and topology legs (runs on every host)
     'unit/test_disk_actions_macos_parsers.cpp', # pure layer of the macOS partitions and topology answers; plist bridge on Apple
     'unit/test_subprocess_degradation.cpp', # shared run-failure cause (agents/shared/subprocess_degradation.hpp), pure
     'unit/test_disk_actions_volumes_win.cpp', # portable half of the Windows volumes leg: rows, cause texts, typed status and token, denial precedence (runs on every host)
@@ -639,6 +643,7 @@ agent_test_exe = executable(
     'unit/test_proc_access.cpp',              # WP13 UP14: /proc refusal tally (agents/shared/proc_access.hpp)
     'unit/test_netstat_parsers.cpp',          # gate-2 remediation: pure escape_pipes() CR/LF handling
                                                 # (netstat_parsers.hpp, portable, every host)
+    'unit/test_proc_net_sockets.cpp',         # /proc/net address, port and TCP-state helpers (agents/shared/proc_net_sockets.hpp), [open_descriptors][agent], POSIX (no-op TU on Windows)
     'unit/test_os_info_macos.cpp',            # Wave 3 PR3.1: os_info_macos.hpp SystemVersion.plist extractor (pure, every host)
     'unit/agent/test_wave3_pr31_macos_actions.cpp', # Wave 3 PR3.1 remediation: real os_info/processes/
                                                 # network_diag/ioc .dylib driven end to end via
@@ -646,6 +651,7 @@ agent_test_exe = executable(
                                                 # shape as test_users_posix_actions.cpp
     'unit/test_hardware_macos_bios.cpp',      # Wave 3 PR3.2: pure Boot ROM / System Firmware Version parser
     'unit/test_hardware_linux_parsers.cpp',   # Wave 3 PR3.2: pure dmidecode memory parser + injected /sys/block disk-row builder
+    'unit/test_hardware_linux_estate.cpp',    # H.11: pure Linux chassis/baseboard/swap/machine_id builders, SMBIOS table ladder, type 17/4 joins, read_dmi_snapshot refusals
     'unit/test_device_identity_macos.cpp',    # Wave 3 PR3.2: pure dsconfigad -show parser (device_identity's first tests)
     'unit/test_hardware_device_identity_posix_actions.cpp', # Wave 3 PR3.2 gate-1 remediation: real
                                                 # hardware.dylib/device_identity.dylib driven end to end
@@ -684,6 +690,9 @@ agent_test_exe = executable(
     'unit/test_process_detail_win.cpp',        # process detail read: Windows snapshot walk, handle-facts settle and list over fixture buffers (agents/shared/process_detail_win.hpp), portable; [process_detail][agent]
     'unit/test_process_detail_macos.cpp',      # process detail read: libproc record mapping, rusage bracket, descriptor count and pid list over plain mirrors (agents/shared/process_detail.hpp), portable; [process_detail][agent]
     'unit/test_process_detail_read.cpp',       # process detail read: a spent deadline on the real function, and one real listing (agents/core process_detail_read.hpp); [process_detail][bounded_os_call][agent]
+    'unit/test_open_descriptors_linux.cpp',    # open descriptors: one Linux process over an injected /proc source, the socket endpoint join, the list (agents/shared/open_descriptors.hpp), portable; [open_descriptors][agent]
+    'unit/test_open_descriptors_macos.cpp',    # open descriptors: one macOS process over plain mirrors of the libproc answers, the two rusage samples, socket endpoints (agents/shared/open_descriptors.hpp), portable; [open_descriptors][agent]
+    'unit/test_open_descriptor_read.cpp',      # open descriptors: the bounded call (agents/core open_descriptor_read.hpp), a stalled reader through the test seam, and one real listing of this process, a held-unreaped child and a pid that cannot exist; [open_descriptors][bounded_os_call][agent]
     'unit/test_bounded_single_flight.cpp',      # the shared single-flight slot, bounded driver and status mapping (portable; the call is injected)
     'unit/test_binary_version_read.cpp',        # agent-core bounded binary version read: the driver over an injected reader, and real files under a temp tree (POSIX; Windows drive and Volume GUID roots); [bounded_os_call][agent]
     'unit/test_win_wts_sessions.cpp',           # agent-core bounded WTS session read (injected reader on every OS; one real-API case on Windows)
@@ -4512,12 +4521,13 @@ test('network_config routes definition',
 # reach: the one caller of PluginConfigStore::open_secret_for_dispatch, the plugin-config codec's
 # audit hook and its clear in stop(), the refusal before every gateway queue push, the identity flag
 # passed to the one set_stream call, no log line that formats a value, the stale sentences, and the
-# gateway's vendored proto not declaring the secrets field. Carries its own mutation self-test.
+# gateway's vendored proto not declaring the secrets field, and the secret-reference check ahead of
+# every site that stores caller parameters (#9745). Carries its own mutation self-test.
 test('secret delivery wiring lexical gate (ADR-3011)',
   _python3_test,
   args: [files('test_secret_delivery_wiring_lexical.py')],
   suite: 'docs',
-  timeout: 60,
+  timeout: 120,
 )
 
 # #1398 data-gate: every capability-catalogue row's authored ExecuteGate
@@ -5348,6 +5358,18 @@ test('process detail reader lexical gate',
   timeout: 30,
 )
 
+# The open-descriptor reader (agent core) describes what a process has open and never reads it: the
+# libproc flavours on macOS, the held-descriptor /proc route with one readlinkat and one statx on
+# Linux, no process or file call on Windows, one bounded read on its own slot, the public header's
+# six includes and no seam, and no plugin naming the test seam are pinned in source text. Lexical;
+# carries its own mutation self-test.
+test('open descriptor reader lexical gate',
+  _python3_test,
+  args: [files('test_open_descriptors_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
 # #8985: the Spark mechanism test-control exports (`*_for_test` in spark_mechanism.hpp) are
 # YUZU_EXPORT; no production file may name one except the three that define them. Lexical; carries
 # its own mutation self-test.
@@ -5751,6 +5773,22 @@ test('file mechanism verification stats surface drift gate (#7658)',
   args: [files('test_spark_file_verify_lexical.py')],
   suite: 'docs',
   timeout: 30,
+)
+
+# Registry mechanism verification stats surface and fleet export (#7658 PR 3): the same kind of
+# lexical pins for spark_registry.cpp (Windows-only): the stats() fill (seven counts from their own
+# atomics plus the lane read, behind the interval AND the engagement latch, no lock), the latch store
+# (once, in commit_locked after the no-wait return, never reset), the heartbeat emitter (its own
+# contained call after File's, the presence row last, the frozen value domains), the server table,
+# accumulate step and ordered publisher, the HELP ASCII list, and the lane cap against the server's
+# MAX ceiling and the alert threshold (R15). Carries its own in-memory mutation self-tests (130,
+# about 26 s in total on the author's machine). No build required. Suite 'docs', for the same reason
+# as the File gate above.
+test('registry mechanism verification export drift gate (#7658)',
+  _python3_test,
+  args: [files('test_spark_registry_export_lexical.py')],
+  suite: 'docs',
+  timeout: 120,
 )
 
 # guardian_backend reader wiring (#2240): lexical pins for what no unit test can see. Every

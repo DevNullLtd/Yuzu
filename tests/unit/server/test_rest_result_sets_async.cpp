@@ -16,6 +16,7 @@
  * row, the no-agents / no-dispatch error paths, and the re-eval sibling rule.
  */
 
+#include "command_capability.hpp"
 #include "execution_tracker.hpp"
 #include "instruction_store.hpp"
 #include "inventory_store.hpp"
@@ -39,6 +40,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <expected>
 #include <format>
 #include <fstream>
 #include <memory>
@@ -50,6 +52,7 @@
 #include <vector>
 
 #include "../test_helpers.hpp"
+#include "../test_log_capture.hpp"
 
 using namespace yuzu::server;
 using yuzu::server::pg::PgConn;
@@ -79,6 +82,35 @@ yuzu::test::PgTestTemplate result_set_tpl{
         if (!store.is_open())
             throw std::runtime_error("resultset template: store failed to migrate");
     }};
+
+// A catalogue row with no secret parameter: what the fake dry run answers by default.
+constexpr CommandCapability kPlainRow{
+    .plugin = "filehash",
+    .action = "check",
+    .dispatch_class = DispatchClass::ReadOnly,
+    .mutability = Mutability::None,
+    .securable = "Infrastructure",
+    .operation = yuzu::server::authz::Operation::Read,
+    .risk_tier = yuzu::server::authz::RiskTier::Low,
+    .system_reserved = false,
+    .execute_gate = ExecuteGate::None,
+};
+// A row that takes a delivered secret by reference (ADR-3011), shaped as `secret_row_well_formed`
+// requires.
+constexpr CommandCapability kSecretRefRow{
+    .plugin = "filehash",
+    .action = "check",
+    .dispatch_class = DispatchClass::ReadOnly,
+    .mutability = Mutability::None,
+    .securable = "Infrastructure",
+    .operation = yuzu::server::authz::Operation::Read,
+    .risk_tier = yuzu::server::authz::RiskTier::Medium,
+    .system_reserved = false,
+    .execute_gate = ExecuteGate::AdminOrApproval,
+    .param_escalation_key = "secret_ref",
+    .param_escalation_securable = "PluginSecret",
+    .secret_param = "secret_ref",
+};
 
 struct DispatchCall {
     std::string plugin, action, scope_expr;
@@ -191,11 +223,19 @@ struct AsyncHarness {
     bool wire_fleet_read_fn{true};
     bool wire_all_agent_ids_fn{true};
 
+    /// The dispatch dry run the producers consult before any record is written (ADR-3011).
+    /// Default: every pair is admitted and carries no secret parameter. A test sets `authorize_row`
+    /// to the catalogue row the dry run answers (static storage: its names are string_views).
+    const CommandCapability* authorize_row{nullptr};
+    int authorize_calls{0};
+    bool wire_authorize{true}; ///< false: left unwired at registration (constructor argument)
+
     explicit AsyncHarness(pg::PgPool& pool, bool with_dispatch = true,
                           InventoryStore* inv = nullptr, bool with_exec_visible = true,
                           bool with_fleet_read_fn = true, bool with_all_agent_ids_fn = true,
-                          bool with_forensics_set = false, bool with_instruction_store = true)
-        : inventory(inv), wire_dispatch(with_dispatch), wire_exec_visible(with_exec_visible),
+                          bool with_forensics_set = false, bool with_instruction_store = true,
+                          bool with_authorize = true)
+        : inventory(inv), wire_authorize(with_authorize), wire_dispatch(with_dispatch), wire_exec_visible(with_exec_visible),
           wire_fleet_read_fn(with_fleet_read_fn), wire_all_agent_ids_fn(with_all_agent_ids_fn) {
         permit_exec = true; // each harness starts permissive
 
@@ -271,6 +311,16 @@ struct AsyncHarness {
             };
         }
 
+        RestApiV1::AuthorizeDispatchFn authorize_fn;
+        if (wire_authorize) {
+            authorize_fn = [this](const yuzu::server::DispatchCaller&, std::string_view,
+                                  std::string_view)
+                -> std::expected<CommandCapability, yuzu::server::detail::DispatchDenial> {
+                ++authorize_calls;
+                return authorize_row ? *authorize_row : kPlainRow;
+            };
+        }
+
         RestApiV1::ExecVisibleFn exec_visible_fn;
         if (wire_exec_visible) {
             exec_visible_fn = [this](const auth::Session&) -> yuzu::server::authz::VisibleSet {
@@ -314,7 +364,10 @@ struct AsyncHarness {
                             /*engine_principal_store=*/nullptr, /*access_review_store=*/nullptr,
                             /*auth_db=*/nullptr, /*directory_sync=*/nullptr,
                             /*stream_budget=*/nullptr, exec_visible_fn,
-                            /*list_read_fn=*/{}, fleet_read_fn);
+                            /*list_read_fn=*/{}, fleet_read_fn, /*agents_fn=*/{},
+                            /*response_visible_set_fn=*/{}, /*verify_api=*/nullptr,
+                            /*device_api=*/nullptr, /*dex_api=*/nullptr, /*dex_perf_api=*/nullptr,
+                            /*guardian_api=*/nullptr, /*tier_policy_fn=*/{}, authorize_fn);
     }
 
     /// Header value from the most recent `post`, "" if absent. Kept so a test
@@ -5893,4 +5946,91 @@ TEST_CASE("instruction-result sets: a stale-source refusal writes one denied row
         const auto id = seed_instruction_result(h, iid, nlohmann::json::object());
         refused("/api/v1/result-sets/" + id + "/re-eval", "", id);
     }
+}
+
+TEST_CASE("from-instruction-result: a malformed secret reference is refused before the execution row, "
+          "the result-set row and the dispatch, and the literal is stored nowhere",
+          "[pg][result_set][async][security][dispatch_secrets]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+    h.authorize_row = &kSecretRefRow;
+    const auto instruction_id = make_instruction(*h.instr);
+    const std::string literal = "Hunter2 Sentinel-LITERAL";
+    const nlohmann::json body = {{"instruction_id", instruction_id},
+                                 {"name", "s"},
+                                 {"params", {{"secret_ref", literal}}}};
+    int status = 0;
+    yuzu::test::LogCapture cap;
+    auto j = h.post("/api/v1/result-sets/from-instruction-result", body.dump(), status);
+    cap.stop();
+    CHECK(status == 400);
+    CHECK(j["error"]["reason"] == "secret_not_configured");
+    // Counted and logged like a chokepoint denial; the line never carries the value.
+    CHECK(h.metrics.counter("yuzu_server_dispatch_denied_total", {{"reason", "secret_not_configured"}})
+              .value() == 1.0);
+    CHECK(cap.text().find("dispatch denied: filehash:check reason=secret_not_configured") !=
+          std::string::npos);
+    CHECK(cap.text().find("Hunter2") == std::string::npos);
+    CHECK(cap.text().find("Sentinel-LITERAL") == std::string::npos);
+    CHECK(h.authorize_calls == 1);
+    CHECK(h.calls.empty());                          // the dispatch closure was never called
+    CHECK(h.tracker->query_executions({}).empty());  // no execution row
+    CHECK(h.store->count_for_owner("operator-1") == 0); // no result-set row
+    CHECK(j.dump().find("Hunter2") == std::string::npos);
+    CHECK(j.dump().find("Sentinel-LITERAL") == std::string::npos);
+    REQUIRE_FALSE(h.audits.empty());
+    for (const auto& a : h.audits) {
+        CHECK(a.detail.find("Hunter2") == std::string::npos);
+        CHECK(a.detail.find("Sentinel-LITERAL") == std::string::npos);
+    }
+    CHECK(h.audits.back().result == "denied");
+    CHECK(h.audits.back().detail == "reason=secret_not_configured source_kind=instruction_result");
+}
+
+TEST_CASE("from-instruction-result: a well-formed secret reference still creates the row before dispatch",
+          "[pg][result_set][async][dispatch_secrets]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+    h.authorize_row = &kSecretRefRow;
+    const auto instruction_id = make_instruction(*h.instr);
+    const nlohmann::json body = {{"instruction_id", instruction_id},
+                                 {"name", "s"},
+                                 {"params", {{"secret_ref", "it_ks"}}}};
+    int status = 0;
+    (void)h.post("/api/v1/result-sets/from-instruction-result", body.dump(), status);
+    CHECK(status == 202);
+    CHECK(h.calls.size() == 1);
+    CHECK(h.tracker->query_executions({}).size() == 1);
+}
+
+TEST_CASE("result-set producers: an unwired dispatch authorizer fails closed and writes nothing",
+          "[pg][result_set][async][security][dispatch_secrets]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    // One rule for both producers: the dry run is consulted whatever the request carries, so a
+    // request with parameters and one with none are refused alike when it is unwired.
+    AsyncHarness h(pool, true, nullptr, true, true, true, false, true, /*with_authorize=*/false);
+    const auto instruction_id = make_instruction(*h.instr);
+    const std::vector<std::pair<std::string, nlohmann::json>> requests = {
+        {"/api/v1/result-sets/from-instruction-result",
+         {{"instruction_id", instruction_id}, {"name", "s"}}},
+        {"/api/v1/result-sets/from-instruction-result",
+         {{"instruction_id", instruction_id}, {"name", "s"}, {"params", {{"secret_ref", "it_ks"}}}}},
+        {"/api/v1/result-sets/from-echo-query", {{"name", "s"}, {"sql", "SELECT 1"}}},
+    };
+    for (const auto& [path, body] : requests) {
+        CAPTURE(path, body.dump());
+        int status = 0;
+        (void)h.post(path, body.dump(), status);
+        CHECK(status == 500);
+    }
+    CHECK(h.authorize_calls == 0);
+    CHECK(h.calls.empty());
+    CHECK(h.tracker->query_executions({}).empty());
+    CHECK(h.store->count_for_owner("operator-1") == 0);
 }

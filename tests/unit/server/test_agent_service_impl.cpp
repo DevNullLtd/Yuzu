@@ -2397,9 +2397,9 @@ TEST_CASE("ProxyInventory: software_licensing is NOT double-stored into the gene
           "InventoryStore (typed-registry same-change rule + SoftwareLicensing boundary)",
           "[pg][agent_service][gateway][inventory][software_licensing]") {
     // Clone of the device_ci H1 parity case for the software_licensing typed key
-    // (ADR-0024 Decision 5 / roadmap C-9 pattern): the gateway generic-blob loop
+    // (ADR-3018 Decision 5 / roadmap C-9 pattern): the gateway generic-blob loop
     // must skip every TYPED source (is_typed_inventory_source) — else detected-
-    // licence rows (incl. `user_ref`, the ADR-0024 D11 pseudonym) land in the
+    // licence rows (incl. `user_ref`, the ADR-3018 D11 pseudonym) land in the
     // generic InventoryStore, which is read on Infrastructure:Read, bypassing
     // the SoftwareLicensing securable (and breaking direct/gateway parity,
     // since the direct path has no generic loop).

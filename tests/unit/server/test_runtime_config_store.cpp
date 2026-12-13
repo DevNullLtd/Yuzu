@@ -372,6 +372,10 @@ bool wait_for_advisory_waiter(PGconn* conn, std::chrono::milliseconds deadline) 
 bool wait_for_lock_waiter(PGconn* conn, std::chrono::milliseconds deadline) {
     const auto start = std::chrono::steady_clock::now();
     while (std::chrono::steady_clock::now() - start < deadline) {
+        // `conn` holds the lock inside an open transaction, and Postgres serves pg_stat_activity
+        // from one snapshot per transaction: discard it before each read, or a first read taken
+        // before the waiter parked would be answered for the whole loop.
+        PgResult{PQexec(conn, "SELECT pg_stat_clear_snapshot()")};
         PgResult r{PQexec(conn, "SELECT count(*) FROM pg_stat_activity WHERE "
                                 "wait_event_type = 'Lock' AND pid <> pg_backend_pid() "
                                 "AND datname = current_database()")};

@@ -632,8 +632,8 @@ on a few at-limit devices to see which walk is largest.
   machine root is dropped, and the agent logs how many. `anchor_app` is one folder name, never a
   path. Every text field of a component row comes from the host's files and is attacker-plantable:
   it is clamped to the field limit on the wire and must stay escaped wherever it is shown.
-- **Mount points.** `device_ci` replaces a volume or partition mount point under a user profile or
-  under `/Volumes` with `[redacted]`.
+- **Mount points.** `device_ci` replaces a volume or partition mount point under a user profile,
+  under `/Volumes`, or under `/media` or `/run/media` with `[redacted]`.
 - **Licences.** `software_licensing` replaces the per-user reference with a keyed hash by default;
   the key never leaves the agent.
 
@@ -657,8 +657,8 @@ sync, defeating the hash-skip protocol.
   node WWNs and iSCSI initiator, target and portal values, identifiers of the same kind; no OS is
   read for them in this build. The same **`--inventory-disable`** flag suppresses
   `device_ci` along with the other sources (it gates the whole daily-sync thread). A volume
-  or partition mount point under a user profile or under `/Volumes` is replaced with
-  `[redacted]` before it is sent. That removes one route to a personal name and is not a
+  or partition mount point under a user profile, under `/Volumes`, or under `/media` or
+  `/run/media` is replaced with `[redacted]` before it is sent. That removes one route to a personal name and is not a
   consent mechanism; other folder mounts, free text in the other columns, and the device
   name, domain and OU are sent as the machine reports them.
 - **Pipes in firmware text.** The `hardware` plugin writes a literal `|` in a CPU model or a
@@ -677,8 +677,8 @@ sync, defeating the hash-skip protocol.
   `<os>:planned` means the collector for that OS is not shipped yet; `agent:action_absent`
   means the loaded plugin does not have the action; `agent:plugin_not_loaded` means the plugin
   that serves the section (`disk_actions` or `san_inventory`) is not loaded on that host;
-  `agent:mount_points_redacted` means at least one mount point under a user profile or under
-  `/Volumes` was replaced with `[redacted]` and the rest of the row is unchanged. A Windows volume
+  `agent:mount_points_redacted` means at least one mount point under a user profile, under
+  `/Volumes`, or under `/media` or `/run/media` was replaced with `[redacted]` and the rest of the row is unchanged. A Windows volume
   read that does not complete is not a section state: the agent skips that day's collection and the
   stored record stands. To see how many devices report each state, query
   `SELECT kind, level, reason, count(*) FROM device_inventory_store.device_ci_section GROUP BY kind, level, reason ORDER BY kind, count(*) DESC;`.
@@ -689,7 +689,7 @@ sync, defeating the hash-skip protocol.
   independently: one section being unavailable never stops the others, or the base device
   fields, from being reported.
 
-On Windows the `chassis`, `baseboard`, `swap` and `machine_id` sections report data (and the `cpu` and `dimm` rows carry the socket, stepping and DIMM identity columns); Linux reports `linux:planned` for the four. A Mac reports `swap`, and reads `unavailable` for `chassis` and `baseboard` (`macos:public_smbios_api:absent`) and `machine_id` (`macos:os_machine_id:absent`). A Mac's `dimm` section is always `constrained` with `macos:per_dimm_api:absent` (macOS has no per-DIMM source; the one row is the memory total), which is the expected answer; any other reason token means the total, type or manufacturer could not be read. A Windows section that could not be read reports `constrained`, `permission_denied` or `unavailable` with a reason token such as `smbios:win32_5`, `windows:machine_guid:absent` or `wmi:<class>:<cause>` (where `<class>` is `processors`, `memory`, `disks`, `pagefile_usage` or `pagefile_setting`); the full token list is in the Result status table of the hardware plugin README (`agents/plugins/hardware/README.md`). On Windows the `cpu`, `dimm` and `disk` sections also carry a non-`ok` status (with the reason token) when their WMI query fails, instead of reading as an empty `ok` section. The Windows `disk` section reads `constrained` (reason `windows:disks:call_in_progress`, `windows:disks:abandoned_call_pending`, `windows:disks:deadline_exceeded` or `windows:disks:probe_unverified`) when the read of the drives' bus and media does not complete or cannot be re-checked: its rows keep index, model and size, the interface reads `unknown`, the media type reads `unknown` or `Removable`, and the disk summary shows that until a later read completes (a drive that answers late keeps this until its call returns, and one that never answers keeps it until the agent restarts). All section values are stored in the device record and returned by `GET /api/v1/hardware/{id}` (the chassis, baseboard and machine-id values in `ci`, and every section's status, reason, source and rows in `ci.sections`; a `constrained` section reads as incomplete, and an `unavailable` or `permission_denied` one shows its reason and no rows). The MCP `get_hardware_ci` tool returns the same body and its output schema declares these keys. They are not yet shown on the Hardware pages. The Hardware list search (`q`) also matches the chassis asset tag, chassis serial and board serial.
+On Windows the `chassis`, `baseboard`, `swap` and `machine_id` sections report data (and the `cpu` and `dimm` rows carry the socket, stepping and DIMM identity columns); on Linux the same four sections report data (from `/sys/class/dmi/id` or the SMBIOS table, `/proc/swaps` and `/etc/machine-id`), and the `cpu` and `dimm` rows carry the socket, stepping and DIMM identity columns. A Linux section that could not be read reports `constrained`, `permission_denied` or `unavailable` with a reason token such as `linux:dmi:serial_denied`, `linux:dmi:absent`, `linux:swap:malformed_rows`, `linux:swap:unrecognised` or `linux:machine_id:invalid`. A Mac reports `swap`, and reads `unavailable` for `chassis` and `baseboard` (`macos:public_smbios_api:absent`) and `machine_id` (`macos:os_machine_id:absent`). A Mac's `dimm` section is always `constrained` with `macos:per_dimm_api:absent` (macOS has no per-DIMM source; the one row is the memory total), which is the expected answer; any other reason token means the total, type or manufacturer could not be read. A Windows section that could not be read reports `constrained`, `permission_denied` or `unavailable` with a reason token such as `smbios:win32_5`, `windows:machine_guid:absent` or `wmi:<class>:<cause>` (where `<class>` is `processors`, `memory`, `disks`, `pagefile_usage` or `pagefile_setting`); the full token list is in the Result status table of the hardware plugin README (`agents/plugins/hardware/README.md`). On Windows the `cpu`, `dimm` and `disk` sections also carry a non-`ok` status (with the reason token) when their WMI query fails, instead of reading as an empty `ok` section. The Windows `disk` section reads `constrained` (reason `windows:disks:call_in_progress`, `windows:disks:abandoned_call_pending`, `windows:disks:deadline_exceeded` or `windows:disks:probe_unverified`) when the read of the drives' bus and media does not complete or cannot be re-checked: its rows keep index, model and size, the interface reads `unknown`, the media type reads `unknown` or `Removable`, and the disk summary shows that until a later read completes (a drive that answers late keeps this until its call returns, and one that never answers keeps it until the agent restarts). All section values are stored in the device record and returned by `GET /api/v1/hardware/{id}` (the chassis, baseboard and machine-id values in `ci`, and every section's status, reason, source and rows in `ci.sections`; a `constrained` section reads as incomplete, and an `unavailable` or `permission_denied` one shows its reason and no rows). The MCP `get_hardware_ci` tool returns the same body and its output schema declares these keys. They are not yet shown on the Hardware pages. The Hardware list search (`q`) also matches the chassis asset tag, chassis serial and board serial.
 
 
 ## App usage inventory (`app_usage`)

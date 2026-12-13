@@ -35,6 +35,20 @@ from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import patch
 
+
+def _import_yaml(case):
+    """PyYAML, or a skip naming why: the workflow-parsing cases need it and it is not stdlib.
+    A server build requires it at configure, so under meson it is present; YUZU_REQUIRE_PYYAML=1
+    turns the skip into a failure (the convention tests/test_metadata_action_flavor.py uses)."""
+    try:
+        import yaml
+    except ImportError:
+        if os.environ.get("YUZU_REQUIRE_PYYAML") == "1":
+            raise
+        case.skipTest("PyYAML is not importable: the workflow YAML was not parsed "
+                      "(install python3-yaml / PyYAML, or set YUZU_REQUIRE_PYYAML=1 to fail instead)")
+    return yaml
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 sys.path.insert(0, os.path.join(ROOT, 'scripts'))
 
@@ -839,7 +853,7 @@ class AssertGatewayTests(unittest.TestCase):
         # fork-dynamic-review.yml configures through scripts/setup.sh and
         # ran `meson test` with no Erlang and no assertion until this check
         # existed. Comment lines are ignored.
-        import yaml
+        yaml = _import_yaml(self)
         found = set()
         for path in sorted(glob.glob(os.path.join(ROOT, '.github', 'workflows', '*.yml'))):
             wf = os.path.basename(path)
@@ -869,7 +883,7 @@ class AssertGatewayTests(unittest.TestCase):
         # declared YAML intent only; the actions runner applies its own RUNNER_*
         # values after a step's env (actions/runner NodeScriptActionHandler), so the
         # isolation it names is not established for the Linux leg.
-        import yaml
+        yaml = _import_yaml(self)
         with open(os.path.join(ROOT, '.github', 'workflows', 'ci.yml'), encoding='utf-8') as f:
             doc = yaml.safe_load(f)
         legs = set()
@@ -957,7 +971,7 @@ class AssertGatewayTests(unittest.TestCase):
         return problems
 
     def test_ci_macos_erlang_step_is_hash_pinned_and_not_setup_beam(self):
-        import yaml
+        yaml = _import_yaml(self)
         with open(os.path.join(ROOT, '.github', 'workflows', 'ci.yml'), encoding='utf-8') as f:
             steps = yaml.safe_load(f)['jobs']['macos']['steps']
         self.assertFalse([s for s in steps if 'setup-beam' in str(s.get('uses', '')).lower()])
@@ -968,7 +982,7 @@ class AssertGatewayTests(unittest.TestCase):
         # In-memory mutations: each one must make the gate report a problem, so its
         # patterns cannot silently go stale (docs/testing/unit-test-conventions.md).
         import copy
-        import yaml
+        yaml = _import_yaml(self)
         with open(os.path.join(ROOT, '.github', 'workflows', 'ci.yml'), encoding='utf-8') as f:
             steps = yaml.safe_load(f)['jobs']['macos']['steps']
         clean, = [s for s in steps if s.get('name') == 'Install Erlang/OTP and rebar3']
@@ -1025,4 +1039,7 @@ class AssertGatewayTests(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    unittest.main()
+    _result = unittest.main(exit=False).result
+    for _case, _reason in _result.skipped:  # name every skip, so an environment gap is never silent
+        print(f"SKIPPED {_case.id()}: {_reason}", file=sys.stderr)
+    sys.exit(0 if _result.wasSuccessful() else 1)

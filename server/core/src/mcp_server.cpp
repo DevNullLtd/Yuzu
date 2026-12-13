@@ -31,6 +31,7 @@
 #include "rotation_confirm_state.hpp" // classify_confirm_state (#2443 confirm_engine_rotation precondition)
 #include "rotation_sweep_naming.hpp" // kApiTokenConfirmTotalMetric (shared REST/MCP metric symbol)
 #include "scope_preview.hpp" // #2146 Batch B2: shared REST v1 + MCP scope-preview builder
+#include "dispatch_secrets.hpp"                // secret_reference_refusal: the one reference check (ADR-3011)
 #include "sensitive_instruction_params.hpp" // redact_sensitive_instruction_params (#3136 blocker)
 #include "inventory_eval.hpp" // #2146 Batch B2: InventoryEvalRequest/evaluate_inventory (create_result_set_from_inventory_query)
 #include "token_rotation_lookup.hpp" // shared REST/MCP human-token rotation successor lookup (P2 #11)
@@ -63,7 +64,7 @@
 #include "crypto_library_model.hpp" // crypto_library::dump_safe (list_issued_certs)
 #include "crypto_widget_catalogue.hpp" // the /crypto widget, layout and Yuzu-issued twins (shared model)
 #include "software_inventory_store.hpp"  // query_installed_software (typed daily-sync store)
-#include "software_licensing_store.hpp"  // query_software_licenses (ADR-0024 discovery store)
+#include "software_licensing_store.hpp"  // query_software_licenses (ADR-3018 discovery store)
 #include "software_curation_api.hpp"    // SAM-29: the five curation twins' shared body
 #include "software_curation_routes.hpp"  // SAM-29: curation_keys::kMaxKeyBytes (the reject key bound)
 #include "software_lifecycle_api.hpp"    // SAM-29: the three lifecycle-rule twins' shared body
@@ -807,7 +808,7 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{"devices":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"hostname":{"type":"string"},"os":{"type":"string"},"arch":{"type":"string"},"agent_version":{"type":"string"},"online":{"type":"boolean"}},"required":["agent_id","hostname","os","arch","agent_version","online"]}}},"required":["devices"]})j"},
 
     {"list_echo_capture_sources_devices",
-     "List the operator-scoped device picker for the Echo capture-sources (ADR-0015 "
+     "List the operator-scoped device picker for the Echo capture-sources (ADR-3016 "
      "enable/disable) frame. Same row shape as list_echo_process_tree_devices — "
      "`online` is always true today, same reason. Requires Infrastructure:Read. "
      "Read-only twin of GET /fragments/echo/capture-sources's device picker / "
@@ -1590,10 +1591,11 @@ static const ToolDef kTools[] = {
      "\"target_resolution_failed\", \"late_denied\", "
      "\"definition_changed\", \"deadline_exceeded\" (the 60 second budget ended the run before "
      "any step reached an agent), \"run_failed\" (the engine closed the run without a single "
-     "dispatch attempt), or one of four chokepoint refusals that are not a permission verdict, "
+     "dispatch attempt), or one of five chokepoint refusals that are not a permission verdict, "
      "each under its own token: \"secret_not_configured\" (a step's action takes a stored secret "
      "and its reference names none), \"secret_unavailable\" (the stored secret could not be "
-     "read: the step's retry policy tries again before the run reports it), \"unclassified\" and "
+     "read: the step's retry policy tries again before the run reports it), \"secret_not_utf8\" "
+     "(the stored secret is not valid UTF-8 text and cannot be delivered), \"unclassified\" and "
      "\"ambiguous\" (the action left the catalogue between the check and the send). This call "
      "always carries an idempotency_key and the key is bound to the "
      "run, so EVERY one of them has retryable false, retry_after_ms null and remediation \"use a "
@@ -1614,7 +1616,7 @@ static const ToolDef kTools[] = {
      R"j("idempotent_replay":{"type":"boolean","description":"Present (true) only when the idempotency_key was already bound to a run and this call sent nothing: the other fields then describe that run, thinly (status, started_at, message), and steps and late_denied are absent"},)j"
      R"j("started_at":{"type":"integer","description":"Present only on an idempotent replay: when the run started, epoch seconds"},)j"
      R"j("workflow_id":{"type":"string"},)j"
-     R"j("status":{"type":"string","description":"The engine's recorded status (completed, failed, ...), partial, aborted or interrupted for a run that sent something and did not succeed, or the zero-reach cause token when no step reached any agent (one of dispatch_denied, containment_unreadable, route_unreadable, os_gate_unreadable, target_resolution_failed, no_agents_reached, quarantined, plugin_not_found, kill_switched_os, no_targets, late_denied, definition_changed, deadline_exceeded, run_failed, secret_not_configured, secret_unavailable, unclassified, ambiguous). On an idempotent replay: the first answer's class judged from the stored steps, never from the engine's status alone: completed (only for a run that succeeded), partial, failed, aborted or interrupted (each retryable false), running (retry_after_ms 2000: poll, never re-send) or indeterminate (a run still running long after it started, or a completed run whose stored steps cannot prove its outcome; retryable false)"},)j"
+     R"j("status":{"type":"string","description":"The engine's recorded status (completed, failed, ...), partial, aborted or interrupted for a run that sent something and did not succeed, or the zero-reach cause token when no step reached any agent (one of dispatch_denied, containment_unreadable, route_unreadable, os_gate_unreadable, target_resolution_failed, no_agents_reached, quarantined, plugin_not_found, kill_switched_os, no_targets, late_denied, definition_changed, deadline_exceeded, run_failed, secret_not_configured, secret_unavailable, secret_not_utf8, unclassified, ambiguous). On an idempotent replay: the first answer's class judged from the stored steps, never from the engine's status alone: completed (only for a run that succeeded), partial, failed, aborted or interrupted (each retryable false), running (retry_after_ms 2000: poll, never re-send) or indeterminate (a run still running long after it started, or a completed run whose stored steps cannot prove its outcome; retryable false)"},)j"
      R"j("late_denied":{"type":"boolean","description":"True when a step was refused at send time because its definition changed after the precheck"},)j"
      R"j("steps":{"type":"array","items":{"type":"object","properties":{"instruction_id":{"type":"string"},"attempt":{"type":"integer","minimum":1,"description":"The 1-based send attempt of this step this entry records: a retry has the next number and the next step starts again at 1. A step is judged by its last attempt"},"command_id":{"type":"string"},"agents_reached":{"type":"integer","minimum":0},"reason":{"type":"string","description":"Present when agents_reached is 0"},"retryable":{"type":"boolean"},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["instruction_id","command_id","agents_reached"]}},)j"
      R"j("remediation":{"type":"string","description":"Present on an idempotent replay of every status but completed and running, and when no step reached any agent (use a new idempotency key (MCP: a new approval) for another run). A replay's text says a step recorded pending or skipped may still have been sent"},)j"
@@ -1778,8 +1780,10 @@ static const ToolDef kTools[] = {
      "(403 without it). If the definition cannot be read the call is refused -32603 and nothing "
      "is minted or spent: error.data.reason effect_unresolvable_store_fault is retryable "
      "(retry_after_ms 5000), effect_unresolvable_store_unwired is a server defect (null). "
-     "A missing instruction still mints a ticket bound to effect=unresolved, which the "
-     "approved recall then refuses and spends. "
+     "A missing instruction with empty params still mints a ticket bound to "
+     "effect=unresolved, which the approved recall then refuses and spends; with non-empty "
+     "params the call is refused -32602 (reason definition_unknown) before any ticket is "
+     "minted or spent. "
      "REST v1 twin: POST "
      "/api/v1/result-sets/from-instruction-result. NEVER re-send this call on a timeout or "
      "an ambiguous/post-dispatch error - it dispatches a real command to the fleet; poll "
@@ -3325,10 +3329,11 @@ static const ToolDef kTools[] = {
      "ZERO-AGENTS DISCRIMINATION (#3424/#3511): a SUCCESS envelope with agents_reached=0 also "
      "carries a status enum, not just \"no_agents_reached\" - branch on status, not message text. "
      "\"dispatch_denied\" (the dispatch chokepoint refused the command at send time, after the "
-     "authorization check above passed) always carries a reason, one of the eight denial reasons: "
+     "authorization check above passed) always carries a reason, one of the nine denial reasons: "
      "the six above, \"secret_not_configured\" (the action takes a stored secret and the "
-     "reference you named is not a configured secret: a caller mistake) and "
-     "\"secret_unavailable\" (the stored secret could not be read). It is PERMANENT "
+     "reference you named is not a configured secret: a caller mistake), "
+     "\"secret_unavailable\" (the stored secret could not be read) and "
+     "\"secret_not_utf8\" (the stored secret is not valid UTF-8 text). It is PERMANENT "
      "(retry_after_ms null) except \"secret_unavailable\", which is transient "
      "(retry_after_ms 5000); its message holds the remediation. "
      "\"invalid_scope\" and \"quarantined\" and \"plugin_not_found\" and \"kill_switched_os\" are "
@@ -3399,7 +3404,7 @@ static const ToolDef kTools[] = {
      // mixed failure never has to infer a count from which branch matched.
      R"j({"oneOf":[)j"
      R"j({"type":"object","properties":{"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"type":"integer","minimum":1},"plugin":{"type":"string"},"action":{"type":"string"}},"required":["command_id","execution_id","agents_reached","plugin","action"],"additionalProperties":false},)j"
-     R"j({"type":"object","properties":{"status":{"const":"dispatch_denied"},"reason":{"enum":["unclassified","ambiguous","anonymous_operator","forbidden","approval_required","kill_switched","secret_not_configured","secret_unavailable"]},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"enum":[null,5000]},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["status","reason","command_id","execution_id","agents_reached","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false},)j"
+     R"j({"type":"object","properties":{"status":{"const":"dispatch_denied"},"reason":{"enum":["unclassified","ambiguous","anonymous_operator","forbidden","approval_required","kill_switched","secret_not_configured","secret_unavailable","secret_not_utf8"]},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"enum":[null,5000]},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["status","reason","command_id","execution_id","agents_reached","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false},)j"
      R"j({"type":"object","properties":{"status":{"const":"invalid_scope"},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"const":null},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["status","command_id","execution_id","agents_reached","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false},)j"
      R"j({"type":"object","properties":{"status":{"const":"containment_unreadable"},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"const":5000},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["status","command_id","execution_id","agents_reached","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false},)j"
      R"j({"type":"object","properties":{"status":{"const":"route_unreadable"},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"const":5000},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["status","command_id","execution_id","agents_reached","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false},)j"
@@ -3468,7 +3473,8 @@ static const ToolDef kTools[] = {
      "action takes could not be read) is transient (retry_after_ms 5000). A dispatch_denied "
      "that is not a permission verdict also carries a reason key, and its message holds the "
      "remediation: secret_not_configured (the secret reference names no configured secret, a "
-     "caller mistake), secret_unavailable, and unclassified or ambiguous (the action left the "
+     "caller mistake), secret_not_utf8 (the stored secret is not valid UTF-8 text), "
+     "secret_unavailable, and unclassified or ambiguous (the action left the "
      "catalogue between the check and the send); only secret_unavailable is retryable. "
      "target_resolution_failed, containment_unreadable, route_unreadable, os_gate_unreadable and "
      "no_agents_reached are transient (retry_after_ms 5000). no_targets means nothing you may "
@@ -3509,7 +3515,7 @@ static const ToolDef kTools[] = {
      R"j({"oneOf":[)j"
      R"j({"type":"object","properties":{"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"type":"integer","minimum":1},"definition_id":{"type":"string"},"plugin":{"type":"string"},"action":{"type":"string"},"audit_persisted":{"const":false}},"required":["command_id","execution_id","agents_reached","definition_id","plugin","action"],"additionalProperties":false},)j"
      R"j({"type":"object","properties":{"status":{"const":"pending_approval"},"approval_id":{"type":"string"},"approval_mode":{"type":"string"},"definition_id":{"type":"string"},"audit_persisted":{"const":false}},"required":["status","approval_id","approval_mode","definition_id"],"additionalProperties":false},)j"
-     R"j({"type":"object","properties":{"status":{"enum":["dispatch_denied","invalid_scope","containment_unreadable","route_unreadable","os_gate_unreadable","quarantined","plugin_not_found","kill_switched_os","no_agents_reached","no_targets","target_resolution_failed"]},"reason":{"enum":["unclassified","ambiguous","secret_not_configured","secret_unavailable"]},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"definition_id":{"type":"string"},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"type":["integer","null"]},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0},"audit_persisted":{"const":false}},"required":["status","command_id","execution_id","agents_reached","definition_id","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false})j"
+     R"j({"type":"object","properties":{"status":{"enum":["dispatch_denied","invalid_scope","containment_unreadable","route_unreadable","os_gate_unreadable","quarantined","plugin_not_found","kill_switched_os","no_agents_reached","no_targets","target_resolution_failed"]},"reason":{"enum":["unclassified","ambiguous","secret_not_configured","secret_unavailable","secret_not_utf8"]},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"definition_id":{"type":"string"},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"type":["integer","null"]},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0},"audit_persisted":{"const":false}},"required":["status","command_id","execution_id","agents_reached","definition_id","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false})j"
      R"j(]})j"},
 
     // ── Live-query bundle (ADR-0011) — MCP/REST parity for /api/v1/bundles ─────
@@ -4474,7 +4480,7 @@ static const ToolDef kTools[] = {
      // typed generically for the same reason as discover_instructions above.
      R"j({"type":"object","properties":{"version":{"type":"integer"},"description":{"type":"string"},"limitation":{"type":"string"},"actions_enriched_with_schema":{"type":"integer"},"plugins":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"version":{"type":"string"},"description":{"type":"string"},"docs":{"type":["object","null"],"description":"Build-embedded documentation summary {summary, kind, platforms, readme, resource} when the plugin has adopted the README standard; null when it has not. kind says whether the plugin is a read-only collector or mutates state and whether it runs on a gather schedule. resource is the per-plugin yuzu://plugin-docs/<name> resource template; the whole catalog is the yuzu://plugin-docs resource.","properties":{"summary":{"type":"string"},"kind":{"type":"object","properties":{"collector":{"type":"boolean"},"mutating":{"type":"boolean"},"gathered":{"type":"boolean"}},"required":["collector","mutating","gathered"]},"platforms":{"type":"object","properties":{"windows":{"type":"string","enum":["supported","constrained","planned","unsupported","undeclared"]},"macos":{"type":"string","enum":["supported","constrained","planned","unsupported","undeclared"]},"linux":{"type":"string","enum":["supported","constrained","planned","unsupported","undeclared"]}},"required":["windows","macos","linux"]},"readme":{"type":"string"},"resource":{"type":"string"}},"required":["summary","kind","platforms","readme","resource"]},"actions":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"parameter_schema":{"type":"object","description":"Present only when the action has a matching published InstructionDefinition"}},"required":["name","description"]}}},"required":["name","version","description","docs","actions"]}},"commands":{"type":"array","items":{"type":"string"}}},"required":["version","description","limitation","actions_enriched_with_schema","plugins","commands"]})j"},
     {"query_software_licenses",
-     "Query a single agent's discovered software licences (ADR-0024 discovery plane) — the "
+     "Query a single agent's discovered software licences (ADR-3018 discovery plane) — the "
      "MCP twin of GET /api/v1/sle/agents/{id}. Returns each detected licence's product, "
      "vendor, version, type, effective state, expiry, channel, key_hint, detector, and "
      "confidence. MACHINE-SCOPE FACTS ONLY: the per-user user_ref personal data (Decision "
@@ -8822,6 +8828,18 @@ void write_service_scoped_denial(const AuditFn& audit_fn, const httplib::Request
     res.set_content(body, "application/json");
 }
 
+// The `params` object of a tool call as the string map every dispatch path reads: a string value
+// as is, any other value in its JSON text. The ONE spelling of that conversion for
+// execute_instruction, so the pre-ticket reference check and the dispatch judge the same map.
+std::unordered_map<std::string, std::string> string_params_of(const nlohmann::json& args) {
+    std::unordered_map<std::string, std::string> params;
+    if (args.contains("params") && args["params"].is_object()) {
+        for (auto& [k, v] : args["params"].items())
+            params[k] = v.is_string() ? v.get<std::string>() : v.dump();
+    }
+    return params;
+}
+
 // #3893 fix round (Doomgoose review, blocking findings 1+2): the ONE place
 // that names which MCP tools are dispatch-capable, for the C8 pre-mint dry
 // run and the per-tool main-handler pre-checks alike — issue #3687's own
@@ -8864,9 +8882,9 @@ dispatch_pairs_for(const std::string& tool_name, const nlohmann::json& args) {
                     pairs.emplace_back(s.plugin, s.action);
             }
             // A parse failure here is NOT this helper's problem to report —
-            // execute_bundle's own handler re-runs validate_bundle_steps and
-            // returns ITS OWN, more precise error. Empty pairs here just
-            // means "nothing to pre-check yet".
+            // the C8 block and execute_bundle's own handler both answer it
+            // through bundle_steps_or_refuse, so a bundle that does not
+            // validate never reaches a ticket mint with empty pairs.
         }
         return pairs;
     }
@@ -10265,6 +10283,71 @@ McpServer::HandlerFn McpServer::build_handler(
                                     "application/json");
                 };
 
+            // ADR-3011: the ONE check of a call's secret-reference parameter before a ticket, for the
+            // three sites whose ticket subject carries the call's parameters (the result-set
+            // producer, execute_instruction and execute_bundle). A value typed into the row's
+            // secret-reference field is stored nowhere unless it is a well-formed reference. A call
+            // that carries parameters and cannot be judged does not mint: with the classifier
+            // unwired the answer is the classifier-unavailable refusal. A pair the catalogue does
+            // not hold declares no such field; the dry run or the dispatch refuses it. Returns true
+            // when the call was refused (the answer is written).
+            auto refuse_secret_reference_before_ticket =
+                [&](const std::string& plugin, const std::string& action,
+                    const std::unordered_map<std::string, std::string>& params) {
+                    if (params.empty())
+                        return false;
+                    if (!classify_fn_) {
+                        const std::string cid = yuzu::server::detail::make_correlation_id();
+                        mcp_audit("denied", std::string("capability classifier unavailable "
+                                                        "correlation_id=") +
+                                                cid);
+                        res.set_content(
+                            a4_error(kInternalError,
+                                     "capability classification is unavailable; " + tool_name +
+                                         " is refused until it is restored",
+                                     kClassifierUnavailableRemediation, -1, cid),
+                            "application/json");
+                        return true;
+                    }
+                    const auto cap = classify_fn_(plugin, action);
+                    if (!cap)
+                        return false;
+                    const auto refused =
+                        yuzu::server::detail::secret_reference_refusal(*cap, params);
+                    if (!refused)
+                        return false;
+                    deny_dispatch_authorization(plugin, action, *refused);
+                    return true;
+                };
+
+            // The `steps` of an execute_bundle call, judged ONCE: the C8 block (before any ticket is
+            // minted or consumed) and the handler both call this, so a bundle that does not validate
+            // is answered the same way on both paths. Returns the validated steps, or writes the
+            // invalid-params refusal and returns nothing.
+            auto bundle_steps_or_refuse =
+                [&](const nlohmann::json& bundle_args) -> std::optional<std::vector<BundleStepSpec>> {
+                if (!bundle_args.contains("steps")) {
+                    res.set_content(error_response(id, kInvalidParams, "steps is required"),
+                                    "application/json");
+                    return std::nullopt;
+                }
+                auto specs = validate_bundle_steps_typed(bundle_args["steps"].dump());
+                if (!specs) {
+                    if (specs.error().kind == BundleStepsError::Kind::kParamKeyInvalid) {
+                        // sg10 / UP-1: counted and audited like every other ingress refusal.
+                        count_param_key_invalid(metrics, "bundle");
+                        (void)audit_fn(req, "bundle.dispatch", "denied", "Execution", "",
+                                       std::string("reason=") +
+                                           std::string(kReasonParamKeyInvalid));
+                    }
+                    res.set_content(
+                        error_response(id, kInvalidParams, "steps: " + specs.error().message),
+                        "application/json");
+                    return std::nullopt;
+                }
+                return std::move(*specs);
+            };
+
             // Deny a fleet-wide tool call to a service-scoped API token, with
             // a denial audit. MCP sibling of REST's
             // deny_fleet_wide_service_scoped (rest_api_v1.cpp) — same
@@ -11397,6 +11480,32 @@ McpServer::HandlerFn McpServer::build_handler(
                                           rs_pair->first, rs_pair->second, "", "")
                                     : std::string(yuzu::server::instruction_execute::
                                                       kUnresolvedEffect);
+                        // The set's source parameters are stored with the ticket's subject: a
+                        // value typed into the row's secret-reference field is refused before a
+                        // ticket is minted unless it is a well-formed reference (ADR-3011).
+                        // Parameters that name no stored definition cannot be judged, so they mint
+                        // nothing either (schedule create refuses them the same way).
+                        if (tool_name == "create_result_set_from_instruction_result") {
+                            const auto rs_params = string_params_of(args);
+                            if (!rs_pair && !rs_params.empty()) {
+                                const std::string cid =
+                                    yuzu::server::detail::make_correlation_id();
+                                const bool audit_ok = mcp_audit(
+                                    "denied", "reason=definition_unknown correlation_id=" + cid);
+                                res.set_content(
+                                    a4_error(kInvalidParams,
+                                             "the parameters cannot be checked: instruction_id "
+                                             "names no stored definition",
+                                             "check instruction_id and re-call; no approval ticket "
+                                             "was created or consumed",
+                                             -1, cid, audit_ok, "definition_unknown"),
+                                    "application/json");
+                                return;
+                            }
+                            if (rs_pair && refuse_secret_reference_before_ticket(
+                                               rs_pair->first, rs_pair->second, rs_params))
+                                return;
+                        }
                         canon = *ticket_bound_effect + args_canon;
                     }
                     // #2146 execute_workflow: the caller-level half of the sequence (prepare:
@@ -11673,6 +11782,14 @@ McpServer::HandlerFn McpServer::build_handler(
                             }
                             }
                         }
+                        // A value typed into the row's secret-reference field is stored
+                        // nowhere unless it is a well-formed reference (ADR-3011): refused BEFORE a
+                        // ticket is minted or consumed, because the ticket's subject carries the
+                        // call's arguments and a card shows the reference to the approver.
+                        if (refuse_secret_reference_before_ticket(
+                                param_str(args, "plugin"), param_str(args, "action"),
+                                string_params_of(args)))
+                            return;
                         // One approval for a whole multi-slice read (approval_continuation.hpp).
                         // A row that declares a continuation parameter binds the ticket to the call
                         // WITHOUT it, so every slice of one search carries the same subject and the
@@ -11836,6 +11953,16 @@ McpServer::HandlerFn McpServer::build_handler(
                     // ...) is completely unaffected: no pairs, no
                     // fail-closed check, mint proceeds exactly as before
                     // this round.
+                    // execute_bundle: the steps are judged BEFORE any ticket is minted or consumed.
+                    // The ticket's subject carries every step's parameters, so a bundle whose
+                    // steps do not validate (a parameter check cannot be run on a step that is not
+                    // parsed) is refused here with the handler's own answer, never minted.
+                    std::optional<std::vector<BundleStepSpec>> bundle_specs;
+                    if (tool_name == "execute_bundle") {
+                        bundle_specs = bundle_steps_or_refuse(args);
+                        if (!bundle_specs)
+                            return;
+                    }
                     if (const auto pairs = dispatch_pairs_for(tool_name, args);
                         !pairs.empty()) {
                         if (!authorize_dispatch_fn_) {
@@ -11873,6 +12000,19 @@ McpServer::HandlerFn McpServer::build_handler(
                         // carve-out as before, now applied per-pair): fall
                         // through to the existing mint/recall logic below
                         // unchanged.
+                    }
+                    // A bundle step's parameters are stored with the ticket's subject: a value typed
+                    // into a step's secret-reference field is refused before a ticket is minted
+                    // unless it is a well-formed reference (ADR-3011). Every validated step is
+                    // judged, whatever the dispatch dry run above had to say about the pairs.
+                    if (bundle_specs) {
+                        for (const auto& step : *bundle_specs) {
+                            if (refuse_secret_reference_before_ticket(
+                                    step.plugin, step.action,
+                                    std::unordered_map<std::string, std::string>(
+                                        step.params.begin(), step.params.end())))
+                                return;
+                        }
                     }
 
                     if (supplied_id.empty()) {
@@ -15592,7 +15732,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 return;
             }
 
-            // ── query_software_licenses (ADR-0024 discovery plane) ─────────
+            // ── query_software_licenses (ADR-3018 discovery plane) ─────────
             // The MCP twin of GET /api/v1/sle/agents/{id}: one agent's discovered-
             // licence FACTS. Machine-scope only — user_scope/user_ref (Decision 11
             // personal data) are DELIBERATELY omitted; that PII is served only by the
@@ -18802,8 +18942,8 @@ McpServer::HandlerFn McpServer::build_handler(
                             "application/json");
                         return;
                     }
-                    if (auto authz_decision = authorize_dispatch_fn_(caller, plugin, action);
-                        !authz_decision) {
+                    const auto authz_decision = authorize_dispatch_fn_(caller, plugin, action);
+                    if (!authz_decision) {
                         std::optional<std::pair<std::string, std::string>> text;
                         if (authz_decision.error().reason ==
                             yuzu::server::detail::DispatchDenialReason::ApprovalRequired) {
@@ -18817,6 +18957,15 @@ McpServer::HandlerFn McpServer::build_handler(
                                 "run it or to change the definition to a non-gated action");
                         }
                         deny_dispatch_authorization(plugin, action, authz_decision.error(), text);
+                        return;
+                    }
+                    // A value typed into the row's secret-reference field is stored nowhere unless
+                    // it is a well-formed reference (ADR-3011): judged here, before the execution
+                    // row and the result-set row below, which carry the parameters. The echo-query
+                    // source dispatches the fixed echo.sql pair, which declares no secret parameter.
+                    if (const auto refused = yuzu::server::detail::secret_reference_refusal(
+                            *authz_decision, params)) {
+                        deny_dispatch_authorization(plugin, action, *refused);
                         return;
                     }
                 }
@@ -27196,12 +27345,7 @@ McpServer::HandlerFn McpServer::build_handler(
 
 
                 // Extract params as string map
-                std::unordered_map<std::string, std::string> params;
-                if (args.contains("params") && args["params"].is_object()) {
-                    for (auto& [k, v] : args["params"].items()) {
-                        params[k] = v.is_string() ? v.get<std::string>() : v.dump();
-                    }
-                }
+                auto params = string_params_of(args);
 
                 auto scope = param_str(args, "scope");
                 std::vector<std::string> agent_ids;
@@ -27415,9 +27559,17 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
 
-                if (auto authz_decision = authorize_dispatch_fn_(caller, plugin, action);
-                    !authz_decision) {
+                const auto authz_decision = authorize_dispatch_fn_(caller, plugin, action);
+                if (!authz_decision) {
                     deny_dispatch_authorization(plugin, action, authz_decision.error());
+                    return;
+                }
+                // A value typed into the row's secret-reference field is stored nowhere unless it
+                // is a well-formed reference (ADR-3011): judged here, before the progress bridge
+                // and the execution row below, which carry the parameters.
+                if (const auto refused =
+                        yuzu::server::detail::secret_reference_refusal(*authz_decision, params)) {
+                    deny_dispatch_authorization(plugin, action, *refused);
                     return;
                 }
 
@@ -27928,9 +28080,9 @@ McpServer::HandlerFn McpServer::build_handler(
                     // (state changing in that narrow window) is read by the
                     // `dispatch_denied` arm first below (#7114) and answers
                     // status `dispatch_denied` with its reason, never
-                    // `no_agents_reached`. The same arm carries the two ADR-3011
+                    // `no_agents_reached`. The same arm carries the three ADR-3011
                     // secret refusals, which the dry run cannot see (it
-                    // evaluates no parameters), so eight reasons reach it.
+                    // evaluates no parameters), so nine reasons reach it.
                     //
                     // PRIORITY, matching /api/command's own cascade
                     // (command_routes.cpp): containment_unreadable first (a
@@ -29547,23 +29699,9 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 if (refuse_unsafe_agent_id(agent_id))
                     return;
-                if (!args.contains("steps")) {
-                    res.set_content(error_response(id, kInvalidParams, "steps is required"),
-                                    "application/json");
+                const auto specs = bundle_steps_or_refuse(args);
+                if (!specs)
                     return;
-                }
-                auto specs = validate_bundle_steps_typed(args["steps"].dump());
-                if (!specs) {
-                    if (specs.error().kind == BundleStepsError::Kind::kParamKeyInvalid) {
-                        // sg10 / UP-1: counted and audited like every other ingress refusal.
-                        count_param_key_invalid(metrics, "bundle");
-                        (void)audit_fn(req, "bundle.dispatch", "denied", "Execution", "",
-                                       std::string("reason=") + std::string(kReasonParamKeyInvalid));
-                    }
-                    res.set_content(error_response(id, kInvalidParams, "steps: " + specs.error().message),
-                                    "application/json");
-                    return;
-                }
                 // Per-step audit ("bundle.<plugin>.<action>", target_type=Agent —
                 // the works-council device-access lens, identical to the REST path)
                 // bound to this request; the orchestrator stays req-free.
@@ -29728,6 +29866,14 @@ McpServer::HandlerFn McpServer::build_handler(
                         else
                             deny_dispatch_authorization(step.plugin, step.action,
                                                         authz_decision.error());
+                        return;
+                    } else if (const auto refused = yuzu::server::detail::secret_reference_refusal(
+                                   *authz_decision, std::unordered_map<std::string, std::string>(
+                                                        step.params.begin(), step.params.end()))) {
+                        // A value typed into a step's secret-reference field is stored nowhere
+                        // unless it is a well-formed reference (ADR-3011); all-or-nothing, like
+                        // the denials above.
+                        deny_dispatch_authorization(step.plugin, step.action, *refused);
                         return;
                     }
                 }

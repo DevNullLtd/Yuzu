@@ -3877,18 +3877,19 @@ TEST_CASE("workflow execute: the zero-reach status list is closed, matches what 
     for (const char* own : {"late_denied", "definition_changed", "deadline_exceeded", "run_failed"})
         CHECK(std::count(kWorkflowZeroReachStatuses.begin(), kWorkflowZeroReachStatuses.end(),
                          std::string_view(own)) == 1);
-    // The four chokepoint denials that are not permission refusals carry their own token.
+    // The five chokepoint denials that are not permission refusals carry their own token.
     for (const auto reason : {detail::DispatchDenialReason::Unclassified,
                               detail::DispatchDenialReason::Ambiguous,
                               detail::DispatchDenialReason::SecretNotConfigured,
-                              detail::DispatchDenialReason::SecretUnavailable}) {
+                              detail::DispatchDenialReason::SecretUnavailable,
+                              detail::DispatchDenialReason::SecretNotUtf8}) {
         const auto token = detail::to_string(reason);
         INFO(token);
         CHECK(std::count(kWorkflowZeroReachStatuses.begin(), kWorkflowZeroReachStatuses.end(),
                          token) == 1);
         CHECK(zero_reach_denial(reason).token == token);
     }
-    CHECK(kWorkflowZeroReachStatuses.size() == 18);
+    CHECK(kWorkflowZeroReachStatuses.size() == 19);
 
     // The three remediation texts that used to say a step with no command_id was never sent.
     CHECK(std::string(kStepNotProvenUnsentText).find("may still have been sent") !=
@@ -3942,7 +3943,7 @@ TEST_CASE("run outcome counter: the closed (outcome, reason) set is reachable-on
                          WorkflowRunOutcome::kAborted})
         tokens.emplace(std::string(workflow_run_outcome_token(o)));
     CHECK(outcomes == tokens);
-    CHECK(series.size() == 39);
+    CHECK(series.size() == 41);
     // Each zero-reach cause the dispatch can note is a `failed` AND an `aborted` reason; `invalid_scope`
     // is not (a workflow names its agents).
     for (const auto cause : {ZeroReachCause::Denied, ZeroReachCause::ContainmentUnreadable,
@@ -3955,7 +3956,8 @@ TEST_CASE("run outcome counter: the closed (outcome, reason) set is reachable-on
         CHECK(seen.count({"failed", std::string(t)}) == 1);
         CHECK(seen.count({"aborted", std::string(t)}) == 1);
     }
-    for (const char* t : {"unclassified", "ambiguous", "secret_not_configured", "secret_unavailable"}) {
+    for (const char* t : {"unclassified", "ambiguous", "secret_not_configured", "secret_unavailable",
+                          "secret_not_utf8"}) {
         INFO(t);
         CHECK(seen.count({"failed", t}) == 1);
         CHECK(seen.count({"aborted", t}) == 1);

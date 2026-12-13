@@ -496,12 +496,29 @@ bool path_is_reserved_unguarded(const fs::path& p, yuzu::filesystem::reserved::W
                 if (e5 && !absent_error(e5))
                     return true;
                 if (reg && !e5) {
+#ifndef _WIN32
+                    // Not fs::equivalent: libstdc++ reports a stat failure on ONE operand as
+                    // no_such_file_or_directory, so an entry this process may list but not stat
+                    // (a 0444 or 0400 reserved dir, a 0644 subdir) read as absent and its hard
+                    // link was served. stat_id tells "no such file" apart from every other error.
+                    const auto entry = yuzu::filesystem::reserved::stat_id(it->path());
+                    if (entry.kind == yuzu::filesystem::reserved::StatKind::Error)
+                        return true;
+                    if (entry.kind == yuzu::filesystem::reserved::StatKind::Present) {
+                        const auto cand = yuzu::filesystem::reserved::stat_id(canon);
+                        if (cand.kind == yuzu::filesystem::reserved::StatKind::Error)
+                            return true;
+                        if (cand.kind == yuzu::filesystem::reserved::StatKind::Present && cand.id == entry.id)
+                            return true;
+                    }
+#else
                     std::error_code e6;
                     const bool same = fs::equivalent(it->path(), canon, e6);
                     if (e6 && !absent_error(e6))
                         return true;
                     if (same && !e6)
                         return true;
+#endif
                 }
                 it.increment(e4);
                 if (e4)

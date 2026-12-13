@@ -36,8 +36,9 @@ comment-stripped code (tests/cpp_lex_helper.py, `code_only`):
   L7   No alert in docs/prometheus/yuzu-alerts.yml reads any gauge of the family (an EMPTY
        allowlist: each future entry would need a reason).
   L8   Vacuity: exactly six rows and six constants are found.
-  L9c  `emit_spark_file_verify_tags` is called once in `emit_spark_heartbeat_tags`, inside
-       `spark_emit_set_contained`, after the legacy per-mechanism loop.
+  L9c  `emit_spark_file_verify_tags` is called once in `emit_spark_heartbeat_tags`, inside exactly
+       one `spark_emit_set_contained` wrapper (the one whose block holds the call; other closed
+       sets may have their own wrappers), after the legacy per-mechanism loop.
   L9d  In the emitter the presence-row assignment is the LAST tag assignment.
   L10  Both new server headers are 7-bit ASCII and the table header is in the HELP ASCII gate's
        `help_tables` list.
@@ -48,6 +49,12 @@ no compile and no behaviour. L2 shows the SHAPE of the `verify_launch_failed` ma
 show that the increment ever executes (no existing test drives a nonzero value).
 
 Each check has an in-memory mutation self-test that must produce ITS OWN diagnostic.
+
+Scoping (#7658 PR 3): further closed sets add wrappers and helper functions to the two headers, so
+every check that reads the helper header or the heartbeat header is scoped to the function or
+wrapper it is about (`function_span`), never to end of file or to a whole-file count, and every
+mutation anchor that sits inside a function is applied inside that function's block
+(`_mutate_in_fn`), with a unique-match assertion within the block.
 
 Usage: python3 tests/test_spark_file_verify_lexical.py
 """
@@ -116,6 +123,19 @@ def block_after(code: str, start: int) -> str:
     raise ValueError("unbalanced braces")
 
 
+def function_span(src: str, marker_re: str):
+    """(start, end) of the brace-balanced block of the one function whose signature matches
+    marker_re, or None when there is no match. Raises if the marker is ambiguous: a scoped check
+    must name exactly one function."""
+    ms = list(re.finditer(marker_re, src))
+    if not ms:
+        return None
+    if len(ms) != 1:
+        raise ValueError(f"function marker {marker_re!r} matches {len(ms)} times, expected 1")
+    start = src.index("{", ms[0].start())
+    return start, start + len(block_after(src, ms[0].start()))
+
+
 def stats_body(code: str):
     m = re.search(r"SparkMechanismStats\s+stats\(\)\s+const\s+override\s*\{", code)
     if not m:
@@ -177,10 +197,12 @@ def export_problems() -> list:
                      r"\s*sfv_os\s*\)", reg):
         out.append("L5: agent_registry.cpp does not publish the table with both meta gauges")
     helper = lexh.code_only(read(HELPER_HPP))
-    if not re.search(r"is_presence\s*\?\s*classify_spark_witness\(", helper):
+    tal = function_span(helper, r"void\s+tally_spark_count_rows\(")
+    if not tal or not re.search(r"is_presence\s*\?\s*classify_spark_witness\(", helper[tal[0]:tal[1]]):
         out.append("L5: the tally does not judge the presence row with classify_spark_witness")
-    pub = re.search(r"void\s+publish_spark_count_set\(.*", helper, re.S)
-    body = pub.group(0) if pub else ""
+    # Only the publisher's own block: later closed sets add functions after it (#7658 PR 3).
+    pub = function_span(helper, r"void\s+publish_spark_count_set\(")
+    body = helper[pub[0]:pub[1]] if pub else ""
     guard = body.find("if (bucket.reporting > 0)")
     meta_rep = body.find(".set(static_cast<double>(bucket.reporting))")
     meta_rej = body.find(".set(static_cast<double>(bucket.rejected))")
@@ -222,17 +244,22 @@ def export_problems() -> list:
     # L9c / L9d / L11: the emitter
     hb = lexh.code_only(read(HB_HPP))
     calls = [m.start() for m in re.finditer(r"\bemit_spark_file_verify_tags\s*\(\s*tags\s*,", hb)]
-    contained = [m.start() for m in re.finditer(r"spark_emit_set_contained\s*\(\s*\[&\]", hb)]
+    # Every wrapper's [start, end) block: other closed sets add their own wrappers (#7658 PR 3),
+    # so only the wrapper that CONTAINS the File call is judged.
+    wrappers = [(m.start(), m.start() + len(block_after(hb, m.start())))
+                for m in re.finditer(r"spark_emit_set_contained\s*\(\s*\[&\]", hb)]
+    contained = [w[0] for w in wrappers if any(w[0] < c < w[1] for c in calls)]
     loop_end = hb.find("if (ms.watch_rejected_total == 0 && ms.quarantined_total == 0")
     if loop_end < 0:
         out.append("L9c: the legacy per-mechanism loop was not found in spark_heartbeat.hpp")
     if len(calls) != 1 or len(contained) != 1:
         out.append(f"L9c: emit_spark_file_verify_tags is called {len(calls)} times inside "
-                   f"{len(contained)} spark_emit_set_contained wrappers (exactly one of each expected)")
+                   f"{len(contained)} spark_emit_set_contained wrappers that contain it "
+                   "(exactly one call, inside exactly one wrapper, expected)")
     elif not (loop_end < contained[0] < calls[0]):
         out.append("L9c: the contained File call is not after the legacy per-mechanism loop, "
                    "inside the wrapper")
-    em = hb.find("void emit_spark_file_verify_tags")
+    em = hb.find("void emit_spark_file_verify_tags(")
     assigns = re.findall(r"tags\[(\w+)\]\s*=", block_after(hb, em)) if em >= 0 else []
     if not assigns or assigns[-1] != "kSparkFileVerifyLaunchedTag" or \
             assigns.count("kSparkFileVerifyLaunchedTag") != 1:
@@ -342,6 +369,21 @@ class SparkFileVerifyLexical(unittest.TestCase):
             return s.replace(old, new, 1)
         return {path: f}
 
+    def _mutate_in_fn(self, path, marker_re, edit):
+        """A transform that applies `edit(block) -> block` to the ONE function matching marker_re,
+        so an anchor needs to be unique within that function only (a later closed set may reuse
+        the same text elsewhere in the file). `edit` asserts its own anchors via `_swap`."""
+        def f(s):
+            span = function_span(s, marker_re)
+            self.assertIsNotNone(span, f"function marker missing: {marker_re!r}")
+            a, b = span
+            return s[:a] + edit(s[a:b]) + s[b:]
+        return {path: f}
+
+    def _swap(self, block, old, new):
+        self.assertEqual(block.count(old), 1, f"mutation anchor missing or ambiguous in its function: {old!r}")
+        return block.replace(old, new, 1)
+
     def _expect(self, transforms, tag, needle=""):
         found = self._problems_with(transforms)
         self.assertTrue(any(p.startswith(tag) and needle in p for p in found),
@@ -444,8 +486,12 @@ class SparkFileVerifyLexical(unittest.TestCase):
         self._expect({TABLE_HPP: f}, "L1")
 
     def test_mutation_containment_removed_from_the_call(self):
-        self._expect(self._mutate("spark_emit_set_contained([&] {\n        if (const auto it",
-                                  "([&] {\n        if (const auto it", path=HB_HPP), "L9c")
+        # The anchor runs through the File lookup: other closed sets' wrappers begin with the same
+        # `spark_emit_set_contained([&] {\n        if (const auto it` text.
+        self._expect(self._mutate("spark_emit_set_contained([&] {\n        if (const auto it = "
+                                  "by_type.find(SparkType::File)",
+                                  "([&] {\n        if (const auto it = by_type.find(SparkType::File)",
+                                  path=HB_HPP), "L9c")
 
     def test_mutation_file_call_moved_before_the_legacy_loop(self):
         def f(s):
@@ -470,39 +516,41 @@ class SparkFileVerifyLexical(unittest.TestCase):
         self._expect({HB_HPP: f}, "L9d")
 
     def test_mutation_count_publication_guard_loosened(self):
-        self._expect(self._mutate("if (bucket.reporting > 0)", "if (bucket.reporting >= 0)",
-                                  path=HELPER_HPP), "L5", "gate each count")
+        self._expect(self._mutate_in_fn(
+            HELPER_HPP, r"void\s+publish_spark_count_set\(",
+            lambda b: self._swap(b, "if (bucket.reporting > 0)", "if (bucket.reporting >= 0)")),
+            "L5", "gate each count")
 
     def test_mutation_count_publication_guard_removed(self):
-        self._expect(self._mutate("        if (bucket.reporting > 0)\n            for",
-                                  "        for", path=HELPER_HPP), "L5", "gate each count")
+        self._expect(self._mutate_in_fn(
+            HELPER_HPP, r"void\s+publish_spark_count_set\(",
+            lambda b: self._swap(b, "        if (bucket.reporting > 0)\n            for", "        for")),
+            "L5", "gate each count")
 
     def test_mutation_reporting_set_before_the_counts(self):
-        def f(s):
+        def edit(b):
             blk = ("        metrics.gauge(reporting_gauge, {{kSparkCountLabelOs, os}}) // LAST: "
                    "see the note above\n            .set(static_cast<double>(bucket.reporting));\n")
-            self.assertEqual(s.count(blk), 1)
-            s = s.replace(blk, "", 1)
+            b = self._swap(b, blk, "")
             anchor = "        if (bucket.reporting > 0)\n            for (std::size_t i = 0; i < N"
-            self.assertEqual(s.count(anchor), 1)
-            return s.replace(anchor, blk + anchor, 1)
-        self._expect({HELPER_HPP: f}, "L5", "LAST")
+            return self._swap(b, anchor, blk + anchor)
+        self._expect(self._mutate_in_fn(HELPER_HPP, r"void\s+publish_spark_count_set\(", edit), "L5", "LAST")
 
     def test_mutation_reporting_cleared_after_the_counts(self):
-        def f(s):
+        def edit(blk):
             a = "    metrics.clear_gauge_family(reporting_gauge);\n"
-            self.assertEqual(s.count(a), 1)
-            s = s.replace(a, "", 1)
+            blk = self._swap(blk, a, "")
             b = "    for (const auto& r : rows)\n        metrics.clear_gauge_family(r.gauge);\n"
-            self.assertEqual(s.count(b), 1)
-            return s.replace(b, b + a, 1)
-        self._expect({HELPER_HPP: f}, "L5", "clear _reporting first")
+            return self._swap(blk, b, b + a)
+        self._expect(self._mutate_in_fn(HELPER_HPP, r"void\s+publish_spark_count_set\(", edit), "L5", "clear _reporting first")
 
     def test_mutation_presence_row_judged_by_the_count_classifier(self):
-        self._expect(self._mutate("is_presence ? classify_spark_witness(it->second)\n"
-                                  "                                         : classify_spark_count(it->second).verdict",
-                                  "classify_spark_count(it->second).verdict", path=HELPER_HPP),
-                     "L5", "witness")
+        self._expect(self._mutate_in_fn(
+            HELPER_HPP, r"void\s+tally_spark_count_rows\(",
+            lambda b: self._swap(b, "is_presence ? classify_spark_witness(it->second)\n"
+                                    "                                         : classify_spark_count(it->second).verdict",
+                                 "classify_spark_count(it->second).verdict")),
+            "L5", "witness")
 
     def test_mutation_describe_loop_replaced_by_a_hand_list(self):
         self._expect(self._mutate("for (const auto& m : detail::kSparkFileVerifyRows)\n"
@@ -531,14 +579,18 @@ class SparkFileVerifyLexical(unittest.TestCase):
         self._expect({TABLE_HPP: lambda s: s + "\n// caf\u00e9\n"}, "L10", "non-ASCII")
 
     def test_mutation_bare_std_min_in_the_emitter(self):
-        self._expect(self._mutate("(std::min)(v, kSparkVerifyWireCeiling)",
-                                  "std::min(v, kSparkVerifyWireCeiling)", path=HB_HPP), "L11")
+        self._expect(self._mutate_in_fn(
+            HB_HPP, r"void\s+emit_spark_file_verify_tags\(",
+            lambda b: self._swap(b, "(std::min)(v, kSparkVerifyWireCeiling)",
+                                 "std::min(v, kSparkVerifyWireCeiling)")), "L11")
 
     def test_mutation_a_field_is_added_to_the_struct(self):
-        self._expect(self._mutate("    std::uint64_t verify_starved_total{0};\n",
-                                  "    std::uint64_t verify_starved_total{0};\n"
-                                  "    std::uint64_t extra_total{0};\n", path=MECH_HPP),
-                     "L2", "CLOSED set")
+        self._expect(self._mutate_in_fn(
+            MECH_HPP, r"struct\s+SparkFileVerifyStats\s*\{",
+            lambda b: self._swap(b, "    std::uint64_t verify_starved_total{0};\n",
+                                 "    std::uint64_t verify_starved_total{0};\n"
+                                 "    std::uint64_t extra_total{0};\n")),
+            "L2", "CLOSED set")
 
 
 if __name__ == "__main__":

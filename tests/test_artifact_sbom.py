@@ -2055,9 +2055,20 @@ class ArtifactSbom(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("2 file(s), OK", r.stdout)
 
-    def test_rpm_rc_named(self):
-        if not shutil.which("cpio"):
+    def require_gnu_cpio(self):
+        # The script unpacks with GNU cpio's --no-absolute-filenames (Linux CI
+        # runners, where .rpm SBOMs are generated). macOS ships bsdcpio, which
+        # does not have that option, so these two cases cannot run there.
+        cpio = shutil.which("cpio")
+        if not cpio:
             self.skipTest("cpio not installed")
+        ver = subprocess.run([cpio, "--version"], capture_output=True, text=True).stdout
+        if "GNU cpio" not in ver:
+            self.skipTest(f"cpio is not GNU cpio ({(ver.splitlines() or ['?'])[0]}): it lacks "
+                          "--no-absolute-filenames, which the script's .rpm unpack requires; runs on Linux CI")
+
+    def test_rpm_rc_named(self):
+        self.require_gnu_cpio()
         make_vcpkg_tree(self.tmp)
         stubs = self.tmp / "bin"
         stubs.mkdir()
@@ -2086,8 +2097,7 @@ class ArtifactSbom(unittest.TestCase):
         # unpacks and exits 0 on, then rpm2cpio exits non-zero. Its exit code
         # is the only signal, so it must fail the run rather than describe a
         # partial tree as the package.
-        if not shutil.which("cpio"):
-            self.skipTest("cpio not installed")
+        self.require_gnu_cpio()
         make_vcpkg_tree(self.tmp)
         stubs = self.tmp / "bin"
         stubs.mkdir()
@@ -2624,4 +2634,7 @@ class ImageSbomAugment(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    sys.exit(0 if unittest.main(exit=False).result.wasSuccessful() else 1)
+    result = unittest.main(exit=False).result
+    for case, reason in result.skipped:  # name every skip, so an environment gap is never silent
+        print(f"SKIPPED {case.id()}: {reason}", file=sys.stderr)
+    sys.exit(0 if result.wasSuccessful() else 1)

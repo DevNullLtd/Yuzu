@@ -58,33 +58,49 @@ inline constexpr std::size_t kMaxMacUserBytes = 256;
 /// The sessions a call reaches, from one read of the dynamic store.
 ///
 /// A target is a session that is on the console and past the login window, of an account other than
-/// root: its session id is the audit session id and its key is `uid:<n>`. A read that did not complete,
-/// or any row that is malformed (a key missing, or an account name that is empty, over 256 bytes or not
-/// printable), makes the whole list unavailable: a session left out would be a user a survey never
-/// reaches, so nothing starts. More on-console rows than kMaxCallSessions is too_many.
+/// root: its session id is the audit session id and its key is `uid:<n>`. A background target is the
+/// same for a session that is not on the console, of a uid that has no target: one per uid, because
+/// launchd has one `gui/<uid>` domain per uid. A call reaches a background target only by naming its
+/// account (select_targets). A read that did not complete, or any row that is malformed (a key
+/// missing, or an account name that is empty, over 256 bytes or not printable), makes the whole list
+/// unavailable: a session left out would be a user a survey never reaches, so nothing starts. More
+/// on-console rows than kMaxCallSessions is too_many.
 [[nodiscard]] inline SessionListing resolve_mac_sessions(const GuiSessionsRead& read) {
     SessionListing out;
     if (read.status != BoundedStatus::Completed || !read.well_formed)
         return out;
     std::size_t on_console = 0;
     std::vector<SessionTarget> targets;
+    std::vector<SessionTarget> background;
     for (const auto& s : read.sessions) {
         if (s.user.empty() || s.user.size() > kMaxMacUserBytes ||
             yuzu::shared::session_wire::printable_text(s.user) != s.user)
             return out;
-        if (!s.on_console)
+        if (!s.on_console) {
+            if (s.login_done && s.uid != 0)
+                background.push_back({s.asid, s.user, user_key_of_uid(s.uid)});
             continue;
+        }
         ++on_console;
         if (!s.login_done || s.uid == 0)
             continue;
         targets.push_back({s.asid, s.user, user_key_of_uid(s.uid)});
     }
+    // One target per uid: a uid with a console target, or an earlier background row, is not added again.
+    const auto has_key = [](const std::vector<SessionTarget>& list, const std::string& key) {
+        return std::ranges::any_of(list, [&](const SessionTarget& t) { return t.user_key == key; });
+    };
+    std::vector<SessionTarget> kept;
+    for (auto& b : background)
+        if (!has_key(targets, b.user_key) && !has_key(kept, b.user_key))
+            kept.push_back(std::move(b));
     if (on_console > kMaxCallSessions) {
         out.state = ListingState::too_many;
         return out;
     }
     out.state = ListingState::usable;
     out.targets = std::move(targets);
+    out.background = std::move(kept);
     return out;
 }
 

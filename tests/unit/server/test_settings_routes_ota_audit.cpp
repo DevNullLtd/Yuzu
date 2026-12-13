@@ -360,6 +360,10 @@ TEST_CASE("a rollout against a DEGRADED registry is audited as failure, never as
 /// returning false is itself a real assertion — see the call site.
 [[nodiscard]] bool wait_for_lock_waiter(PGconn* conn) {
     for (int i = 0; i < 400; ++i) { // ~10s ceiling, far above any real wait
+        // `conn` holds the lock inside an open transaction, and Postgres serves pg_stat_activity
+        // from one snapshot per transaction: discard it before each read, or a first read taken
+        // before the waiter parked would be answered for the whole loop.
+        pg::PgResult{PQexec(conn, "SELECT pg_stat_clear_snapshot()")};
         pg::PgResult r{PQexec(conn, "SELECT count(*) FROM pg_stat_activity "
                                     "WHERE datname = current_database() "
                                     "AND wait_event_type = 'Lock' "
