@@ -458,7 +458,8 @@ std::string AuthRoutes::extract_form_value(const std::string& body, const std::s
 // Auth helpers
 // ---------------------------------------------------------------------------
 
-std::optional<auth::Session> AuthRoutes::synthesize_token_session(const ApiToken& api_token) {
+std::optional<auth::Session> AuthRoutes::synthesize_token_session(const ApiToken& api_token,
+                                                                  bool count_role_cap) {
     // F4 (Hermes pass-2 HIGH H3): explicit three-way branch on the PERSISTED
     // `principal_kind` field — never on the shape of `principal_id` (design
     // doc §6/decision 7; the "engine:" prefix is defense-in-depth/
@@ -520,7 +521,8 @@ std::optional<auth::Session> AuthRoutes::synthesize_token_session(const ApiToken
             // This is a debuggability signal ("the cap is active for this
             // token"), not an anomaly counter — there is no expected-vs-
             // unexpected split to alert on here.
-            if (auto* m = auth_mgr_.metrics_registry()) {
+            // Not on a stream recheck (#7815): it would count one session every tick.
+            if (auto* m = count_role_cap ? auth_mgr_.metrics_registry() : nullptr) {
                 m->counter("yuzu_auth_service_token_role_capped_total").increment();
             }
         } else {
@@ -830,7 +832,8 @@ auth::CredentialCheck AuthRoutes::stream_credential_core(const httplib::Request&
                     // row just read, by the one synthesis a fresh request uses. A refusal here is
                     // an engine principal that went away, or a store that stopped answering,
                     // between the two reads: not a definitive revocation, so indeterminate.
-                    auto synthesized = synthesize_token_session(*checked.token);
+                    auto synthesized =
+                        synthesize_token_session(*checked.token, /*count_role_cap=*/false);
                     if (!synthesized)
                         return R::kIndeterminate;
                     *resolved = std::move(synthesized);
@@ -1040,12 +1043,26 @@ StreamAuthority AuthRoutes::stream_authority(const httplib::Request& req,
             // gate about, so the scope stays Degraded and the consumer rides its grace.
             return out;
         }
+        // With enforcement off, a view this replica cannot refresh within its bound reads as
+        // degraded, and the gate then skips the legacy-open arm: a grant-less caller is
+        // refused, or narrowed, although nothing changed. Sampled on both sides of the gate
+        // (another thread can refresh in between); only an unfiltered admit is taken as it is,
+        // everything else becomes Degraded and the stream rides its grace. Read-only use of
+        // the label: it can only turn an answer into "unknown", never widen one.
+        const auto view_degraded = [this] {
+            return rbac_store_ && rbac_store_->is_open() &&
+                   rbac_enforcement_label(rbac_store_) == RbacEnforcementLabel::kDegraded;
+        };
+        const bool degraded_before = view_degraded();
         httplib::Response scratch; // the gate's 401/403/503 body goes nowhere
         auto gate = fleet_read_for_stream_recheck(req, scratch, *session, securable_type, operation);
         if (gate)
             out.scope = gate->visible_for_query();
         else
             out.scope = std::unexpected(gate.error());
+        const bool unfiltered = out.scope.has_value() && !out.scope->has_value();
+        if (!unfiltered && (degraded_before || view_degraded()))
+            out.scope = std::unexpected(authz::GateFailure::Degraded);
     } catch (const std::exception& e) {
         spdlog::warn("stream_authority: recheck threw ({})", e.what());
         out = StreamAuthority{};

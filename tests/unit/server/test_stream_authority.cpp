@@ -9,10 +9,12 @@
  * session injection it uses cannot outlive the call or be reached by a request.
  */
 
+#include "test_execution_owner_engine.hpp"
 #include "test_execution_owner_scope_rig.hpp"
 #include "test_principal_lock_gate.hpp"
 
 #include "session_store.hpp"
+#include "stream_authority_api.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -302,4 +304,111 @@ TEST_CASE("stream_authority: the injected session cannot outlive the call or rea
     const auto spoofed = r.fleet_scope(spoof);
     CHECK_FALSE(spoofed.admitted);
     CHECK(spoofed.status == 403);
+}
+
+TEST_CASE("stream_authority: a stale legacy-open view is Degraded, never a lost grant",
+          "[pg][stream_authority][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    ExecutionOwnerRig r{db.dsn()};
+    r.rbac.set_rbac_enabled(false);
+    // dan holds no grant: he is admitted only because enforcement is off.
+    const auto dan = ExecutionOwnerRig::bearer(r.creds.dan);
+    const auto fresh = recheck(r, dan, "dan");
+    REQUIRE(fresh.scope.has_value());
+    CHECK_FALSE(fresh.scope->has_value());
+
+    // The generation row turns unreadable, so no refresh lands, and the view ages past its bound.
+    r.exec_sql("ALTER TABLE rbac_store.rbac_meta RENAME TO rbac_meta_gone");
+    r.rbac.age_refresh_state_for_test(std::chrono::seconds(60));
+    REQUIRE(rbac_enforcement_label(&r.rbac) == RbacEnforcementLabel::kDegraded);
+
+    const auto stale = recheck(r, dan, "dan");
+    CHECK(stale.credential == auth::CredentialCheck::kValid);
+    REQUIRE_FALSE(stale.scope.has_value());
+    CHECK(stale.scope.error() == authz::GateFailure::Degraded);
+}
+
+TEST_CASE("stream_authority: rechecking a service-scoped token does not count another capped "
+          "session",
+          "[pg][stream_authority][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    yuzu::MetricsRegistry metrics; // declared first: the rig's AuthManager points at it
+    ExecutionOwnerRig r{db.dsn()};
+    r.auth_mgr.set_metrics_registry(&metrics);
+    auto& capped = metrics.counter("yuzu_auth_service_token_role_capped_total");
+
+    const auto svc = ExecutionOwnerRig::bearer(r.creds.svc_a);
+    REQUIRE(r.session_of(svc).has_value());
+    REQUIRE(capped.value() == 1.0); // a request counts its session
+    for (int i = 0; i < 3; ++i)
+        CHECK(recheck(r, svc, "mina").credential == auth::CredentialCheck::kValid);
+    CHECK(capped.value() == 1.0);
+}
+
+TEST_CASE("stream_authority: a token revoked behind the store's cache is kRevoked at once",
+          "[pg][stream_authority][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    ExecutionOwnerRig r{db.dsn()};
+    const auto mina = ExecutionOwnerRig::bearer(r.creds.mina);
+    REQUIRE(r.session_of(mina).has_value()); // a request warms the 60 s token cache
+    // Revoked by another replica: this process's cache is not told.
+    {
+        // The token store lives in its own database, so this opens its own side connection.
+        yuzu::server::pg::PgConn conn{PQconnectdb(r.api_tokens.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult res{PQexec(
+            conn.get(),
+            "UPDATE api_token_store.api_tokens SET revoked = TRUE WHERE principal_id = 'mina'")};
+        REQUIRE(res.ok());
+    }
+    CHECK(recheck(r, mina, "mina").credential == auth::CredentialCheck::kRevoked);
+}
+
+TEST_CASE("make_stream_watch: a stopping server does not start the next target's reads",
+          "[pg][stream_authority][7815]") {
+    namespace sr = yuzu::server::stream_revalidate;
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    ExecutionOwnerRig r{db.dsn()};
+    std::chrono::steady_clock::time_point now{std::chrono::steady_clock::time_point{} +
+                                              std::chrono::hours(1)};
+    sr::StreamAuthorityWatch::Config cfg;
+    cfg.tick_jitter_max = std::chrono::milliseconds(0);
+    auto api = sr::make_stream_authority_api(
+        sr::recheck_via_auth_routes(*r.auth), {}, nullptr, [&now] { return now; }, cfg);
+    auto req = std::make_shared<const httplib::Request>(
+        request_with(ExecutionOwnerRig::bearer(r.creds.mina)));
+    // The second attach scope is deliberately not what the gate answers, so a recheck that reads
+    // both targets closes the stream; one that stops between them reports "unknown" instead.
+    const std::vector<sr::ScopeTarget> targets{{"Execution", "Read"}, {"Execution", "Read"}};
+    const std::vector<sr::ScopeSet> attach{std::nullopt, std::unordered_set<std::string>{}};
+    bool stopping = false;
+    auto make = [&] {
+        return sr::make_stream_watch(api, req, "mina", targets, attach,
+                                     [&stopping] { return stopping; });
+    };
+    auto running = make();
+    auto draining = make();
+    now += cfg.tick;
+    CHECK(running.on_pass().action == sr::StreamAuthorityWatch::Action::kClose);
+    stopping = true;
+    CHECK(draining.on_pass().action == sr::StreamAuthorityWatch::Action::kContinue);
+}
+
+TEST_CASE("stream_authority: an engine token is valid while its principal is Active and revoked "
+          "once it is not",
+          "[pg][stream_authority][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    yuzu::MetricsRegistry metrics; // declared first: the rig's AuthManager points at it
+    ExecutionOwnerRig r{db.dsn()};
+    yuzu::test::OwnerEngineCreds engines{r, metrics};
+    const auto token = ExecutionOwnerRig::bearer(engines.mint("engine:rig", "ExecutionReader5557"));
+
+    const auto live = recheck(r, token, "engine:rig");
+    CHECK(live.credential == auth::CredentialCheck::kValid);
+    REQUIRE(live.scope.has_value());
+
+    REQUIRE(engines.store().revoke("engine:rig").has_value());
+    const auto gone = recheck(r, token, "engine:rig");
+    CHECK(gone.credential == auth::CredentialCheck::kRevoked);
+    CHECK_FALSE(gone.scope.has_value());
 }

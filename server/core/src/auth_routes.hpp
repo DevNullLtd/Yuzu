@@ -443,7 +443,9 @@ public:
 
     /// A held-open SSE execution stream's per-tick authority recheck (#7815): the credential
     /// verdict AND the fleet-read scope a fresh request carrying `req`'s headers would receive on
-    /// `securable_type:operation`, answered without any of the side effects a request has.
+    /// `securable_type:operation`. Unlike a request it slides no idle window and writes no audit
+    /// row; the gate's own log lines and counters still run. With RBAC enforcement off, a view this
+    /// replica cannot refresh reads as a Degraded scope unless the answer is an unfiltered admit.
     ///
     /// Always `kAuthoritative` (the token row and an engine token's backing principal are read
     /// from Postgres, never a cache). The credential walk is the one `revalidate_stream` runs
@@ -916,7 +918,8 @@ public:
     ///    `get_user_role`. Consults `engine_principal_store_` — a missing/
     ///    revoked or unreachable-store outcome returns `nullopt` (fail-closed;
     ///    no session), as does a null `engine_principal_store_` (not yet wired).
-    std::optional<auth::Session> synthesize_token_session(const ApiToken& api_token);
+    std::optional<auth::Session> synthesize_token_session(const ApiToken& api_token,
+                                                          bool count_role_cap = true);
 
     /// Inject the engine-principal auth-lookup store (nullable — a null
     /// pointer makes every engine-kind token fail closed with no session,
