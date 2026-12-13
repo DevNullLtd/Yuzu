@@ -230,7 +230,7 @@ before the upgrade keep the text; this change cannot remove them.
   from anything this change adds.
 - **With RBAC off, an API token's creator role floors to user when the store read fails** (#4068).
   The token's session is built by re-reading its creator's role, and a `get_user_role` error floors
-  to `Role::user` on purpose (`auth_routes.cpp:530-531`). The tier probe for `Approval:Approve` then
+  to `Role::user` on purpose (`AuthRoutes` API-token session synthesis, the `get_user_role(...).value_or(auth::Role::user)` line, `auth_routes.cpp:531-532` at the time of writing). The tier probe for `Approval:Approve` then
   answers denied, so an administrator's token can be served REDUCED rows for other people's tickets
   during a store blip. This only narrows (never widens), and each reduced row carries
   `"redacted": true`, so the caller can see content was withheld.
@@ -311,7 +311,7 @@ with `file:line` at branch commit `d96388eb95` (see the note at the top about dr
     auth.users` statement appears in `server/core/src`) and an insert under an existing name is
     refused (`auth_db.cpp:1002-1008`), so a local name keeps referring to the one account row;
   - a SCIM POST for a SCIM tombstone REVIVES that row instead of inserting a new one
-    (`scim_routes.cpp:2494-2501` calls `AuthManager::reactivate_user`, `auth.cpp:2750`), so if an
+    (the REVIVE branch of the SCIM user POST handler, `scim_routes.cpp:2494-2501` at the time of writing, calls `AuthManager::reactivate_user`, `auth.cpp:2750`), so if an
     IdP reuses a `userName` for a different person the revived bare-name row is the same row with a
     different human behind it. This is harmless for approvals: the row keeps its discarded
     password (the revive does not touch credentials, `scim_routes.cpp:2496-2499`, and the reset
