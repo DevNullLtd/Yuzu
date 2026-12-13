@@ -485,8 +485,7 @@ Every release states what it adds.
 This is the one way an upgrade can start something, and only for a customer who has left the
 setting on and been told what the release adds. The first release in which the setting exists
 is the exception: until then no customer has been able to set it, so what that release adds to
-an existing installation arrives awaiting decision, and before it no release adds a unit that
-runs by default (D2).
+an existing installation arrives awaiting decision.
 
 - Switching the setting from off to on never switches on a unit that is awaiting decision; each
   stays held until it is accepted.
@@ -496,9 +495,7 @@ runs by default (D2).
   that state covers it, and holds any other until a state that covers it arrives, so a unit
   newer than the server that resolved the state is never on by omission. Before it holds any
   state, a newly installed agent runs the shipped defaults of its catalogue, or its starting
-  state. An agent upgraded from before this model runs only the units that were in its
-  catalogue before the upgrade, with its existing flags as its starting state, and holds any
-  unit the release adds until state covers it.
+  state.
 
 *Rejected:* additions always on (every upgrade could widen collection with no customer
 action); and plugins on but new capture sources off (two defaults to explain again).
@@ -680,9 +677,8 @@ Not in scope, and not changed by this ADR:
 ### What changes for customers
 
 - A new installation will do more out of the box than it does today. The release that delivers
-  this must say so plainly, and must deliver it together with what D2 requires, not before it.
-- An existing installation will do exactly what it did before, and will gain a visible list of
-  what it has switched off and why.
+  this must say so plainly.
+- An installation gains a visible list of what it has switched off and why.
 - "Off" will be true on the endpoint, on every agent that enforces state.
 - One console view and one API will answer what an endpoint is doing.
 
@@ -814,8 +810,7 @@ The decision is being followed when all of the following are true.
 4. Off-rules set on the server before any agent enrols are in force on each agent from its
    first contact; an agent installed with the matching starting state is covered from its
    first second.
-5. Upgrading an existing installation changes what no existing unit does on any endpoint; a
-   unit added by the release, or whose collection the release widens, arrives in the state the
+5. A unit added by a release, or whose collection the release widens, arrives in the state the
    additions setting says (awaiting decision, in the release that introduces the model).
 6. For any unit on any endpoint, the product gives a state, a reason from the closed list and
    every matching rule. A fault in the control plane is never reported as a decision.
@@ -865,8 +860,8 @@ The decision is being followed when all of the following are true.
     latching they cause.
 25. Resolving a change that affects many endpoints runs as a paced job outside the operator's
     request, and the operator's audit record does not wait for it.
-26. An agent upgraded from before this model runs no unit that was not in its catalogue before
-    the upgrade until state covers it.
+26. An agent that holds state runs no unit that state does not cover until a state that covers it
+    arrives.
 27. A preset that keeps off every source that ships off today, and every other usage-class
     source, is available at server deployment and at agent install.
 28. Before an engine is switched off, the operator is shown where it would stop, and the change
