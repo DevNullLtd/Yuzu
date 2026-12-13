@@ -220,6 +220,31 @@ This section matters as much as the positive grants — it documents the privile
 
 The plugins directory specifically being root-owned and read-only-to-agent is a hardening invariant: a compromised plugin should not be able to drop a sibling .so that gets loaded on next agent restart. Plugin code-signing (a future feature) will be a defence-in-depth alongside this.
 
+### Device tag key custody
+
+The agent keeps one secret per device, the device tag key, in `tag.key` directly in its data directory. It authenticates the tag that the retained file identity index writes to a file (ADR-3019, D10). Nothing reads it in this build: `TagKey::open_or_create` and `TagKey::rotate` (`agents/core/include/yuzu/agent/tag_key_store.hpp`, whose header banner is the full contract) are the whole surface, no plugin names them, and `tests/test_tag_key_custody_lexical.py` pins that, with the absence of any key accessor, the log calls and the privilege statement below.
+
+| OS | What is on disk | Who can read it | What it relies on |
+|---|---|---|---|
+| Windows | An envelope around a DPAPI blob of the key, wrapped with the machine scope and no user interface. The file is created with a protected DACL (SYSTEM, Administrators, the agent's account) from its first moment, and the same DACL is applied by handle. | SYSTEM, Administrators and the agent's account, by the DACL. Any process on this machine can unwrap the blob, so the DACL is the access control; the wrap ties the file to this machine and stops it unwrapping on another. | The DACL and the machine binding. |
+| macOS | The payload itself, in the clear: a magic, a version, the generation (0 to 3) and 32 key bytes. | The effective user of the agent (root under the shipped LaunchDaemon). The file is mode exactly `0600`, owned by that user, on one link. | Owner and mode only. This is weaker than the Windows leg: there is no wrap and no second control, and a process that runs as that user, or root, reads the key. |
+| Linux | Nothing. The agent keeps no key and `open_or_create` and `rotate` answer `unsupported`. | - | - |
+
+What the code guarantees:
+
+- **Load never creates, repairs, moves or deletes.** A file that is a link, has a second hard link, belongs to an account the agent does not accept (Windows: not SYSTEM, Administrators or the agent's account; macOS: not the effective user), has any mode but `0600` (macOS), is shorter or longer than the format, carries another magic, version or generation, or does not unwrap answers `unavailable` with its own reason and is left exactly as it was. Only an absent file is created.
+- **A creation is visible.** It sets `created` in the answer and logs one line, `tag key created`, with no key material. Log calls in the key's files are bare literals, so no value reaches a line.
+- **Two first-boot writers end with one key.** Each writes a randomly named temporary file exclusively with owner-only protection, publishes it with a rename that refuses to replace, and reads the published file back; the loser removes its temporary file and uses the winner's key.
+- **A volume without persistent ACLs holds no key** (Windows). The answer is `acl_unsupported_volume` and no file is made, because the DACL would not be kept.
+- **The code enables no privilege.** It asks for no backup semantics, adjusts no token and names no privilege, so it works only on a file the agent's account is allowed to open.
+- **A valid MAC is not trust.** `verify` answers `mismatch` or `authentic_needs_continuity`; there is no third answer. Whether the file the tag sits on is still the one it was written for is the continuity check of the consumer, which does not exist yet.
+
+What it does not defend against:
+
+- **A copy of the whole device carries the key.** A full disk image, a virtual machine clone or a restore from backup holds `tag.key`; on Windows the DPAPI wrap stops it unwrapping on a different machine, and on a restore to the same machine it does not stop anything. ADR-3019 D10 accepts this: a copied key proves nothing on its own, and a tag is relied on only together with a continuity record.
+- **An administrator of the device.** A process running as the agent's account, SYSTEM or an administrator reads the key (ADR-3019 D12).
+- **Loss.** A damaged or foreign file answers `unavailable` and no key exists until the file is dealt with; an absent file gets a new key, and every tag made under the lost key then answers `mismatch`. In both cases the index treats every tag as a lead and rehashes (ADR-3019 D10). Recovery is `TagKey::rotate`, the only call that replaces an existing key file: it steps the generation 0, 1, 2, 3 and wraps to 0, and uses 0 when the file it replaces cannot be decoded. No operator command or plugin calls it in this build.
+
 ---
 
 ## How sudoers entries are constructed
