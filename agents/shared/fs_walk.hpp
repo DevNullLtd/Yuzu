@@ -81,6 +81,16 @@ struct ListResult {
     std::optional<std::uint64_t> owner{};
 };
 
+/// A creation time as the microseconds a directory identity carries: 0 (unknown) for a time at or before the epoch, for
+/// a fraction that is not a valid count of nanoseconds, and for one that does not fit kBirthMicrosMax.
+[[nodiscard]] constexpr std::uint64_t birth_micros_of(std::int64_t sec, std::int64_t nsec) noexcept {
+    constexpr std::int64_t kMaxSec = static_cast<std::int64_t>(yuzu::shared::file_search::kBirthMicrosMax / 1'000'000);
+    if (sec <= 0 || sec > kMaxSec || nsec < 0 || nsec >= 1'000'000'000)
+        return 0;
+    const auto micros = static_cast<std::uint64_t>(sec) * 1'000'000 + static_cast<std::uint64_t>(nsec) / 1'000;
+    return micros <= yuzu::shared::file_search::kBirthMicrosMax ? micros : 0;
+}
+
 // The page a stop hook cut (FsOps::list_page, never list()): no entries, no identity, `error` with the cause
 // `interrupted`. Built field by field so the aggregate needs no designated initialiser
 // (-Wmissing-field-initializers, warning_level=3).
