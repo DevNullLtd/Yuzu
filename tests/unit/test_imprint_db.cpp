@@ -826,7 +826,7 @@ TEST_CASE("imprint db: the eviction selections use no temporary b-tree", "[impri
     // need none, so temporary space is zero by construction. The plan is the proof.
     Store s{"yuzu_test_imprint_plan_"};
     fill(s, 3, 2, 20);
-    for (const char* sql : {kColdestDirSql, kEvictBatchSql}) {
+    for (const char* sql : {kColdestDirSql, kEvictBatchSql, kCoalesceEvictedSql, kCoalesceNameCountSql}) {
         std::string text = sql;
         for (const char* param : {"?1", "?2"}) {
             const auto at = text.find(param);
@@ -904,6 +904,78 @@ TEST_CASE("imprint db: at the coverage ceiling a sibling group becomes one row f
     CHECK((*cov)[0].entries == 6 + 2 + 3);
     CHECK(count_of(s, "SELECT count(*) FROM paths WHERE dir_row IN (SELECT dir_row FROM dirs "
                       "WHERE name IN ('p', 'a', 'b', 'c', 'd'))") == "0");
+}
+
+namespace {
+
+/// `count` names in directory `dir_row`, each its own file, inserted through a second connection in
+/// ONE transaction (a per-name commit would cost seconds).
+void bulk_names(const Store& s, int64_t dir_row, int count) {
+    auto raw = raw_open(s.db_path());
+    raw_exec(raw.get(), "PRAGMA foreign_keys=ON; BEGIN IMMEDIATE");
+    const std::string tag = std::to_string(1000000 + dir_row); // the incarnation marks these files
+    raw_exec(raw.get(),
+             ("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < " +
+              std::to_string(count) + ") INSERT INTO files(volume_id, file_id, incarnation, "
+              "incarnation_known, size, mtime_ns, hash_state, changed_at) SELECT " +
+              std::to_string(s.volume) + ", CAST(printf('%016d', i) AS BLOB), " + tag +
+              ", 1, 1, 1, 'pending', 1 FROM n").c_str());
+    raw_exec(raw.get(), ("INSERT INTO paths(file_row, dir_row, name) SELECT file_row, " +
+                         std::to_string(dir_row) + ", 'n' || file_row FROM files WHERE incarnation = " +
+                         tag).c_str());
+    raw_exec(raw.get(), "COMMIT");
+}
+
+} // namespace
+
+TEST_CASE("imprint db: a group holding more names than one coalesce may remove is refused untouched",
+          "[imprint][db][eviction][coalescing]") {
+    // ADV-C5: the names a coalesce deletes are counted before any is deleted, against a budget of
+    // kMaxCoalesceNames for the whole call. Over it nothing is deleted, no row is merged, and the
+    // volume reads capped, exactly as for the directory bound.
+    OpenSeams seams;
+    seams.max_coverage_rows = 2;
+    Store s{"yuzu_test_imprint_coalesce_names_", seams};
+    const auto p = add_dir_with_files(s, s.root, "p", 1, 5, 0);
+    add_dir_with_files(s, p, "a", 2, 10, 2);
+    add_dir_with_files(s, p, "b", 2, 11, 2);
+    const auto warm = add_dir_with_files(s, p, "d", 2, 100, 1); // warm: not evicted before the others
+    bulk_names(s, warm, static_cast<int>(kMaxCoalesceNames)); // 4097 names below p with the one above
+    add_dir_with_files(s, s.root, "q", 1, 13, 1);
+    REQUIRE(s.db->ensure_dir(s.volume, s.root, "p", 1, 200).has_value()); // p is touched last
+    REQUIRE(s.db->evict_coldest(s.volume, 100, 1)->evicted); // p/a
+    REQUIRE(s.db->evict_coldest(s.volume, 100, 2)->evicted); // p/b: two rows, the ceiling
+
+    // q needs a row, the only group is p's two rows, and p holds one name over the budget.
+    const auto refused = s.db->evict_coldest(s.volume, 100, 3);
+    REQUIRE(refused.has_value());
+    CHECK(refused->blocked);
+    CHECK_FALSE(refused->evicted);
+    CHECK(s.db->volume(s.volume)->state == VolumeState::capped);
+    CHECK(count_of(s, "SELECT count(*) FROM coverage") == "2"); // p/a and p/b: nothing merged
+    CHECK(count_of(s, "SELECT count(*) FROM paths WHERE dir_row = " + std::to_string(warm)) ==
+          std::to_string(kMaxCoalesceNames + 1));
+    CHECK(count_of(s, "SELECT count(*) FROM paths WHERE dir_row = (SELECT dir_row FROM dirs "
+                      "WHERE name = 'q')") == "1");
+
+    // One name fewer is exactly the budget: the group is merged, p's row is true, q gets its row.
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "DELETE FROM paths WHERE path_row = (SELECT min(path_row) FROM paths WHERE "
+                            "dir_row = (SELECT dir_row FROM dirs WHERE name = 'd'))");
+    }
+    const auto merged = s.db->evict_coldest(s.volume, 100, 4);
+    REQUIRE(merged.has_value());
+    CHECK(merged->evicted);
+    CHECK(merged->scope == scope_of("q"));
+    const auto cov = s.db->coverage(s.volume);
+    REQUIRE(cov.has_value());
+    REQUIRE(cov->size() == 2);
+    CHECK((*cov)[0].scope_path == scope_of("p"));
+    CHECK((*cov)[0].entries == 4 + kMaxCoalesceNames); // a and b's four, and the names removed now
+    CHECK((*cov)[1].scope_path == scope_of("q"));
+    CHECK(count_of(s, "SELECT count(*) FROM paths WHERE dir_row IN (SELECT dir_row FROM dirs "
+                      "WHERE name IN ('p', 'a', 'b', 'd'))") == "0");
 }
 
 TEST_CASE("imprint db: only depth-1 rows at the ceiling stops admission and reads capped",

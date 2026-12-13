@@ -40,6 +40,10 @@ inline constexpr int kMaxCoverageRows = 4096;
 /// Directories a coalesced subtree may hold: a parent whose subtree is larger is not coalesced, so
 /// one transaction never has to empty an unbounded tree (the volume reads capped instead).
 inline constexpr int kMaxCoalesceDirs = 4096;
+/// Names one eviction may remove by coalescing, counted before any is deleted: a group holding more
+/// is not coalesced and the volume reads capped, exactly as for the directory bound. It bounds the
+/// work a join waits for to one batch or one coalesce of this many names.
+inline constexpr int64_t kMaxCoalesceNames = 4096;
 /// Names removed per statement batch while a coalesced subtree is emptied.
 inline constexpr int64_t kCoalesceBatchRows = 1000;
 

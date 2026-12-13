@@ -108,8 +108,11 @@ The hard ceiling is the budget less a 16 MiB write-ahead-log allowance, in whole
 **Eviction.** When the store must make room, it removes the coldest directory first: the one whose newest
 change is oldest, ties broken by the order the directory was recorded. Each eviction writes a coverage row
 naming the scope, so what was dropped is always reported. When the coverage rows of a volume reach their
-ceiling (4096), a group of sibling rows is replaced by one row naming their parent; a volume root is never
-named by a coverage row, and a volume that cannot be coalesced further reads `capped`. For the same reason
+ceiling (4096), a group of sibling rows is replaced by one row naming their parent, which also evicts what the
+parent still holds. One such merge covers at most 4096 directories and removes at most 4096 names, counted
+before any is removed (this build's bounds); a group beyond either bound is not merged, nothing is deleted
+and the volume reads `capped`. A volume root is never named by a coverage row, and a volume that cannot be
+coalesced further reads `capped`. For the same reason
 a name directly in a volume's root is never evicted: a store over its budget that holds nothing else is
 left as it is, and the worker logs that there is nothing left to evict.
 
@@ -194,9 +197,9 @@ flowchart LR
 
 - **One thread.** The worker owns the plugin's one `std::thread` and joins it in its destructor, so no
   thread outlives the plugin. A tick is a bounded number of batches that checks for a stop between batches,
-  so a join returns within one batch. Each batch reads the stored switch and budget under the store lock it
-  runs in, so a switch-off or a corrected budget takes effect at the next batch, and with the switch off a
-  batch reads the settings and writes nothing.
+  so a join returns within one batch, or within one merge of coverage rows (at most 4096 names). Each batch
+  reads the stored switch and budget under the store lock it runs in, so a switch-off or a corrected budget
+  takes effect at the next batch, and with the switch off a batch reads the settings and writes nothing.
 - **One containment.** `execute` runs its body inside `execute_contained`, so an exception becomes one
   `error|<os>:leg:exception` row, an `UNAVAILABLE` status and return code 1. If building that row throws
   too, the action still returns 1 and nothing unwinds across the plugin boundary.

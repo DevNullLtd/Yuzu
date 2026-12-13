@@ -3,9 +3,10 @@
  *
  * The worker owns a std::thread. Its destructor signals the thread and joins it, so no thread
  * outlives the plugin (ADR-3019 invariant 7). A tick is a bounded run of batches that checks the
- * stop request between batches, so a join returns within one batch of eviction or trim. In this
- * build a tick reads the settings and enforces the byte budget; it walks nothing, hashes nothing
- * and reads no file outside the data directory.
+ * stop request between batches, so a join returns within one batch of eviction or trim, or within
+ * one coalesce of at most kMaxCoalesceNames names (the one step that deletes more than a batch).
+ * In this build a tick reads the settings and enforces the byte budget; it walks nothing, hashes
+ * nothing and reads no file outside the data directory.
  */
 #pragma once
 

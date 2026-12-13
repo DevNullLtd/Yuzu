@@ -198,6 +198,12 @@ inline constexpr const char* kColdestDirSql =
     "ORDER BY d.newest_change_at, d.dir_row LIMIT 1";
 inline constexpr const char* kEvictBatchSql =
     "SELECT path_row FROM paths WHERE dir_row = ?1 LIMIT ?2";
+/// The selections coalescing runs: a volume's evicted scopes in path order, and a directory's names
+/// counted up to a limit (`?2`), so a group over the names budget is refused before any is deleted.
+inline constexpr const char* kCoalesceEvictedSql =
+    "SELECT scope_path FROM coverage WHERE volume_id = ?1 AND kind = 'evicted' ORDER BY scope_path";
+inline constexpr const char* kCoalesceNameCountSql =
+    "SELECT count(*) FROM (SELECT 1 FROM paths WHERE dir_row = ?1 LIMIT ?2)";
 
 /// One bounded step toward the budget (see enforce_budget).
 struct BudgetStep {
@@ -325,7 +331,8 @@ private:
     std::expected<bool, std::string> make_room_locked(const VolumeRecord& volume,
                                                       const std::string& scope, int64_t now);
     std::expected<bool, std::string> coalesce_group_locked(const VolumeRecord& volume,
-                                                           const std::string& parent, int64_t now);
+                                                           const std::string& parent, int64_t now,
+                                                           int64_t& names_left);
 
     std::mutex mu_;
     std::unique_ptr<sqlite3, DbCloser> db_;

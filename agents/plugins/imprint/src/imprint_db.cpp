@@ -1127,6 +1127,8 @@ std::expected<bool, std::string> ImprintDb::make_room_locked(const VolumeRecord&
             return std::unexpected(std::format("coverage count: {}", sqlite3_errmsg(db_.get())));
         return std::pair{sqlite3_column_int64(count->get(), 0), sqlite3_column_int64(count->get(), 1) != 0};
     };
+    // The names every group coalesced in this call may remove, in all: one call never empties more.
+    int64_t names_left = kMaxCoalesceNames;
     // Every pass either frees a row or lifts one to its parent, and a row is lifted at most as many
     // times as it is deep, so the pass count is bounded by the ceiling times a generous depth.
     for (int64_t pass = 0; pass <= max_coverage_rows_ * 8; ++pass) {
@@ -1135,8 +1137,7 @@ std::expected<bool, std::string> ImprintDb::make_room_locked(const VolumeRecord&
             return std::unexpected(now_rows.error());
         if (now_rows->second || now_rows->first < max_coverage_rows_)
             return true;
-        auto evicted = prepare(db_.get(), "SELECT scope_path FROM coverage WHERE volume_id = ?1 "
-                                          "AND kind = 'evicted' ORDER BY scope_path");
+        auto evicted = prepare(db_.get(), kCoalesceEvictedSql);
         if (!evicted)
             return std::unexpected(std::move(evicted.error()));
         if (!bind_all(evicted->get(), volume.volume_id))
@@ -1151,7 +1152,7 @@ std::expected<bool, std::string> ImprintDb::make_room_locked(const VolumeRecord&
             paths, volume.mount_path, static_cast<char>(std::filesystem::path::preferred_separator));
         if (!parent)
             return false;
-        auto merged = coalesce_group_locked(volume, *parent, now);
+        auto merged = coalesce_group_locked(volume, *parent, now, names_left);
         if (!merged)
             return std::unexpected(std::move(merged.error()));
         if (!*merged)
@@ -1162,7 +1163,7 @@ std::expected<bool, std::string> ImprintDb::make_room_locked(const VolumeRecord&
 
 std::expected<bool, std::string> ImprintDb::coalesce_group_locked(const VolumeRecord& volume,
                                                                   const std::string& parent,
-                                                                  int64_t now) {
+                                                                  int64_t now, int64_t& names_left) {
     namespace fs = std::filesystem;
     // The parent's directory row, walked down from the volume root by name.
     std::vector<int64_t> dirs;
@@ -1220,6 +1221,26 @@ std::expected<bool, std::string> ImprintDb::coalesce_group_locked(const VolumeRe
     }
     if (dirs.size() > static_cast<std::size_t>(kMaxCoalesceDirs))
         return false;
+
+    // Count the names the group holds before any is deleted, reading no further than the budget left:
+    // a group with more names than one call may remove is not coalesced (nothing is deleted and the
+    // caller reads capped), so one transaction never has to empty an unbounded tree.
+    {
+        auto count = prepare(db_.get(), kCoalesceNameCountSql);
+        if (!count)
+            return std::unexpected(std::move(count.error()));
+        int64_t held = 0;
+        for (const int64_t dir_row : dirs) {
+            sqlite3_reset(count->get());
+            if (!bind_all(count->get(), dir_row, names_left - held + 1) ||
+                sqlite3_step(count->get()) != SQLITE_ROW)
+                return std::unexpected(std::format("coalesce: count: {}", sqlite3_errmsg(db_.get())));
+            held += sqlite3_column_int64(count->get(), 0);
+            if (held > names_left)
+                return false;
+        }
+        names_left -= held;
+    }
 
     // The parent's remaining entries go in this transaction, so its row stays true.
     int64_t entries = 0;
