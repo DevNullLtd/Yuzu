@@ -544,7 +544,14 @@ VERBS = ("Get", "Post", "Put", "Delete", "Patch", "Options")
 # 196 -> 192 (file search job tools, ADR-1005 2026-12-11 entry): create_file_search_job, get_file_search_job,
 # cancel_file_search_job and get_file_search_job_results twin the four /api/v1/file-search/jobs routes, and
 # the four v1-keyed exception rows and their pins are removed (#10065).
-BASELINE_UNTWINNED = 192
+# 196 -> 193 (generic inventory reads on the fleet-read gate): post.api-inventory-query,
+# get.api-inventory-tables and get.api-inventory-param-param are twinned (POST /api/v1/inventory/query,
+# GET /api/v1/inventory/tables, GET /api/v1/inventory/{agent_id}/{plugin}; query_inventory,
+# list_inventory_tables, get_agent_inventory). They were the generic placeholder, so
+# BASELINE_GENERIC_PLANNED moves by the same three.
+# The two 196-origin steps above ran on separate branches. Merged: the file search tools retire 4 rows
+# and the generic inventory reads flip 3, the sets are disjoint, so 196 - 4 - 3 = 189.
+BASELINE_UNTWINNED = 189
 
 # The generic "planned:#2146" placeholder means "tracked by nobody in particular". It may only
 # SHRINK (a row flipped to a specific issue, a twin, or an exception); a new row names a specific
@@ -562,7 +569,9 @@ GENERIC_PLANNED_ISSUE = 2146
 # 69 -> 68 (per-device live read serves all 22 kinds, ADR-1005 2026-11-30 entry): get.fragments-device-live-run became twinned.
 # 68 -> 66 (DEX per-device perf and procperf reads, ADR-1005 2026-12-08 entry): get.fragments-dex-device-perf
 # and get.fragments-dex-device-procperf became twinned.
-BASELINE_GENERIC_PLANNED = 66
+# 66 -> 63 (generic inventory reads, see the BASELINE_UNTWINNED note): the three legacy /api/inventory
+# rows became twinned.
+BASELINE_GENERIC_PLANNED = 63
 
 # A revisit date outside this window is a typo (9999-12-31), a shape error. A date at or before
 # today + REVISIT_WARN_DAYS only produces ONE aggregated warning, never a failure.
@@ -2378,7 +2387,7 @@ def extract_mcp_handlers(by_tool, registry, tools):
 # x2, create_result_set), whose extra handler gate their reasons already explain. The switch exists so
 # the selftest can exercise both settings; do not turn it off to unblock a twin.
 HANDLER_PAIR_RULE = True
-GATE_PARITY_KNOWN_MISMATCHES_MAX = 7
+GATE_PARITY_KNOWN_MISMATCHES_MAX = 6
 GATE_PARITY_KNOWN_MISMATCHES = {
     ("GET", "/api/v1/dex/perf/devices", "list_dex_perf_devices"): (
         "refused:GuaranteedState:Read", "confined:GuaranteedState:Read",
@@ -2388,10 +2397,6 @@ GATE_PARITY_KNOWN_MISMATCHES = {
         "refused:GuaranteedState:Read", "confined:GuaranteedState:Read",
         "the MCP handler shares a dispatch branch with other tools that this script cannot "
         "isolate, so the handler-side evidence the comparison needs cannot be read"),
-    ("GET", "/api/v1/inventory/tables", "list_inventory_tables"): (
-        "plain:Inventory:Read", "denied:Infrastructure:Read",
-        "REST requires Inventory:Read, the MCP tool Infrastructure:Read; the MCP gate "
-        "alignment is tracked by #6329"),
     ("GET", "/api/v1/rbac/roles", "discover_permissions"): (
         "plain:UserManagement:Read",
         "denied:Infrastructure:Read; handler also gates on plain:UserManagement:Read",
