@@ -114,9 +114,9 @@ enum class HandleHashOutcome {
     link,              ///< a reparse point that is not a placeholder
     placeholder,       ///< an offline or recall-on-open or recall-on-data-access file
     changed,           ///< the stamp moved, the file ended short of it or ran past it, or the data handle is another file
-    sharing_violation, ///< an open was refused because another handle holds the file (ERROR_SHARING_VIOLATION or ERROR_LOCK_VIOLATION)
-    access_denied,     ///< an open was refused for the account's rights (ERROR_ACCESS_DENIED)
-    read_failed,       ///< a ReadFile failed; `os_error` is its code
+    sharing_violation, ///< refused because another handle holds the file (ERROR_SHARING_VIOLATION or ERROR_LOCK_VIOLATION), at an open, a query or a read
+    access_denied,     ///< refused for the account's rights (ERROR_ACCESS_DENIED), at an open, a query or a read
+    read_failed,       ///< a read failed for any other cause; `os_error` is its code
     reopen_failed,     ///< the one data-right open failed for another cause; `os_error` is its code
     unsupported,       ///< this build has no handle to hash
     unknown,           ///< a failure no other value names (an invalid handle, a failed attribute query); `os_error` is its code
