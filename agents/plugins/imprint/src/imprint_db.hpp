@@ -178,11 +178,19 @@ struct EvictResult {
 /// (the unit suite pins that with EXPLAIN QUERY PLAN): the coldest directory that still holds an
 /// entry, and a bounded batch of one directory's entries.
 inline constexpr const char* kColdestDirSql =
-    "SELECT d.dir_row FROM dirs d WHERE d.volume_id = ?1 AND EXISTS "
+    "SELECT d.dir_row, d.newest_change_at FROM dirs d WHERE d.volume_id = ?1 AND EXISTS "
     "(SELECT 1 FROM paths p WHERE p.dir_row = d.dir_row) "
     "ORDER BY d.newest_change_at, d.dir_row LIMIT 1";
 inline constexpr const char* kEvictBatchSql =
     "SELECT path_row FROM paths WHERE dir_row = ?1 LIMIT ?2";
+
+/// One bounded step toward the budget (see enforce_budget).
+struct BudgetStep {
+    bool pending{false};       ///< the file is still larger than the budget allows
+    int64_t evicted_names{0};  ///< names removed from the coldest directory in this step
+    int64_t freed_pages{0};    ///< free pages returned to the filesystem in this step
+    bool stuck{false};         ///< pending, with nothing left to evict or free
+};
 
 struct DbCloser {
     void operator()(sqlite3* db) const;
@@ -231,6 +239,21 @@ public:
     [[nodiscard]] std::expected<EvictResult, std::string>
     evict_coldest(int64_t volume_id, int64_t batch_rows, int64_t now);
 
+    /// The state the plugin reports for its indexing: the budget decision for the store's bytes now
+    /// (see imprint_budget.hpp). Reads only.
+    [[nodiscard]] IndexingState indexing_state_now(const Settings& settings,
+                                                   std::optional<int64_t> free_disk_bytes);
+    /// Returns up to `batch_pages` free pages to the filesystem (`PRAGMA incremental_vacuum`) and
+    /// answers how many it released.
+    [[nodiscard]] std::expected<int64_t, std::string> trim(int64_t batch_pages);
+    /// One bounded step toward `settings.budget_bytes`: apply the page ceiling; if the file is
+    /// still larger than it allows (a lowered budget), return free pages (trim) or, with none to
+    /// return, evict one batch from the coldest directory of any volume; apply the ceiling again.
+    /// Call it until `pending` clears. Never asks the free-disk floor: eviction and trim are what
+    /// make room.
+    [[nodiscard]] std::expected<BudgetStep, std::string>
+    enforce_budget(const Settings& settings, int64_t batch_rows, int64_t batch_pages, int64_t now);
+
     /// Adds a volume (state `building`) or refreshes what the operating system reports about a
     /// known one, and answers its id. `now` is epoch seconds.
     [[nodiscard]] std::expected<int64_t, std::string>
@@ -267,6 +290,13 @@ private:
     std::expected<void, std::string> set_volume_state_locked(int64_t volume_id, VolumeState state,
                                                              int64_t now);
     std::expected<VolumeRecord, std::string> volume_locked(int64_t volume_id);
+    IndexingState indexing_state_locked(const Settings& settings,
+                                        std::optional<int64_t> free_disk_bytes);
+    std::expected<int64_t, std::string> apply_budget_locked(int64_t budget_bytes);
+    std::expected<int64_t, std::string> trim_locked(int64_t batch_pages);
+    std::expected<std::optional<int64_t>, std::string> coldest_volume_locked();
+    std::expected<EvictResult, std::string> evict_coldest_locked(const VolumeRecord& volume,
+                                                                 int64_t batch_rows, int64_t now);
     std::expected<std::string, std::string> dir_scope_locked(int64_t dir_row,
                                                              const std::string& mount_path);
     std::expected<int64_t, std::string> evict_batch_locked(int64_t dir_row, int64_t batch_rows);

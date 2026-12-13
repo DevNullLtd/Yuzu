@@ -911,6 +911,10 @@ StorageBytes ImprintDb::storage_bytes_locked() {
 
 std::expected<int64_t, std::string> ImprintDb::apply_budget(int64_t budget_bytes) {
     std::lock_guard lock(mu_);
+    return apply_budget_locked(budget_bytes);
+}
+
+std::expected<int64_t, std::string> ImprintDb::apply_budget_locked(int64_t budget_bytes) {
     const auto page_size = pragma_int(db_.get(), "PRAGMA page_size");
     const auto pages = pragma_int(db_.get(), "PRAGMA page_count");
     if (!page_size || !pages)
@@ -932,17 +936,28 @@ std::expected<int64_t, std::string> ImprintDb::pragma_value(std::string_view nam
     return pragma_int(db_.get(), std::format("PRAGMA {}", name));
 }
 
-std::expected<IndexingState, std::string>
-ImprintDb::admit(int64_t volume_id, const Settings& settings, std::optional<int64_t> free_disk_bytes,
-                 int64_t now) {
-    std::lock_guard lock(mu_);
+IndexingState ImprintDb::indexing_state_locked(const Settings& settings,
+                                               std::optional<int64_t> free_disk_bytes) {
     BudgetInputs in;
     in.enabled = settings.enabled;
     in.budget_bytes = settings.budget_bytes;
     in.free_disk_floor_bytes = settings.free_disk_floor_bytes;
     in.bytes = storage_bytes_locked();
     in.free_disk_bytes = free_disk_bytes;
-    const IndexingState decision = indexing_state(in);
+    return yuzu::imprint::indexing_state(in);
+}
+
+IndexingState ImprintDb::indexing_state_now(const Settings& settings,
+                                            std::optional<int64_t> free_disk_bytes) {
+    std::lock_guard lock(mu_);
+    return indexing_state_locked(settings, free_disk_bytes);
+}
+
+std::expected<IndexingState, std::string>
+ImprintDb::admit(int64_t volume_id, const Settings& settings, std::optional<int64_t> free_disk_bytes,
+                 int64_t now) {
+    std::lock_guard lock(mu_);
+    const IndexingState decision = indexing_state_locked(settings, free_disk_bytes);
 
     // The volume reads `capped` while the cap holds and `building` once admission resumes: the
     // evicted scopes keep every answer partial either way (coverage), so `current` is not claimed.
@@ -1027,6 +1042,13 @@ std::expected<EvictResult, std::string> ImprintDb::evict_coldest(int64_t volume_
     auto volume = volume_locked(volume_id);
     if (!volume)
         return std::unexpected(std::move(volume.error()));
+    return evict_coldest_locked(*volume, batch_rows, now);
+}
+
+std::expected<EvictResult, std::string>
+ImprintDb::evict_coldest_locked(const VolumeRecord& volume_record, int64_t batch_rows, int64_t now) {
+    const VolumeRecord* volume = &volume_record;
+    const int64_t volume_id = volume_record.volume_id;
     auto txn = Txn::begin(db_.get());
     if (!txn)
         return std::unexpected(std::move(txn.error()));
@@ -1242,6 +1264,100 @@ std::expected<std::string, std::string> ImprintDb::dir_scope_locked(int64_t dir_
             scope /= *it;
     }
     return scope.string();
+}
+
+std::expected<int64_t, std::string> ImprintDb::trim(int64_t batch_pages) {
+    std::lock_guard lock(mu_);
+    return trim_locked(batch_pages);
+}
+
+std::expected<int64_t, std::string> ImprintDb::trim_locked(int64_t batch_pages) {
+    const auto before = pragma_int(db_.get(), "PRAGMA page_count");
+    if (!before)
+        return std::unexpected(std::move(before.error()));
+    const auto sql = std::format("PRAGMA incremental_vacuum({})", std::max<int64_t>(batch_pages, 1));
+    if (auto r = exec(db_.get(), sql.c_str()); !r)
+        return std::unexpected(std::move(r.error()));
+    const auto after = pragma_int(db_.get(), "PRAGMA page_count");
+    if (!after)
+        return std::unexpected(std::move(after.error()));
+    return *before - *after;
+}
+
+std::expected<std::optional<int64_t>, std::string> ImprintDb::coldest_volume_locked() {
+    // The volume whose coldest directory is the coldest overall: one indexed selection per volume.
+    auto volumes = prepare(db_.get(), "SELECT volume_id FROM volumes ORDER BY volume_id");
+    auto coldest = prepare(db_.get(), kColdestDirSql);
+    if (!volumes || !coldest)
+        return std::unexpected(std::move(!volumes ? volumes.error() : coldest.error()));
+    std::vector<int64_t> ids;
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(volumes->get())) == SQLITE_ROW)
+        ids.push_back(sqlite3_column_int64(volumes->get(), 0));
+    if (rc != SQLITE_DONE)
+        return std::unexpected(std::format("coldest volume: {}", sqlite3_errmsg(db_.get())));
+    std::optional<int64_t> best;
+    std::pair<int64_t, int64_t> best_key{};
+    for (const int64_t id : ids) {
+        sqlite3_reset(coldest->get());
+        if (!bind_all(coldest->get(), id))
+            return std::unexpected(std::format("coldest volume: bind: {}", sqlite3_errmsg(db_.get())));
+        rc = sqlite3_step(coldest->get());
+        if (rc == SQLITE_DONE)
+            continue;
+        if (rc != SQLITE_ROW)
+            return std::unexpected(std::format("coldest volume: {}", sqlite3_errmsg(db_.get())));
+        const std::pair<int64_t, int64_t> key{sqlite3_column_int64(coldest->get(), 1),
+                                              sqlite3_column_int64(coldest->get(), 0)};
+        if (!best || key < best_key) {
+            best = id;
+            best_key = key;
+        }
+    }
+    return best;
+}
+
+std::expected<BudgetStep, std::string> ImprintDb::enforce_budget(const Settings& settings,
+                                                                 int64_t batch_rows,
+                                                                 int64_t batch_pages, int64_t now) {
+    std::lock_guard lock(mu_);
+    BudgetStep step;
+    if (auto r = apply_budget_locked(settings.budget_bytes); !r)
+        return std::unexpected(std::move(r.error()));
+    const auto bytes = storage_bytes_locked();
+    if (!bytes.ok)
+        return std::unexpected("the store's size could not be read");
+    if (!reduction_pending(settings.budget_bytes, bytes))
+        return step;
+    step.pending = true;
+
+    if (bytes.freelist_count > 0) {
+        // Free pages cost nothing to return: they go before any entry is evicted.
+        auto freed = trim_locked(batch_pages);
+        if (!freed)
+            return std::unexpected(std::move(freed.error()));
+        step.freed_pages = *freed;
+    } else {
+        const auto volume_id = coldest_volume_locked();
+        if (!volume_id)
+            return std::unexpected(std::move(volume_id.error()));
+        if (!*volume_id) {
+            step.stuck = true; // larger than the budget, with no entry to evict
+            return step;
+        }
+        auto volume = volume_locked(**volume_id);
+        if (!volume)
+            return std::unexpected(std::move(volume.error()));
+        auto evicted = evict_coldest_locked(*volume, batch_rows, now);
+        if (!evicted)
+            return std::unexpected(std::move(evicted.error()));
+        step.evicted_names = evicted->entries;
+        step.stuck = evicted->blocked || !evicted->evicted;
+    }
+    if (auto r = apply_budget_locked(settings.budget_bytes); !r)
+        return std::unexpected(std::move(r.error()));
+    step.pending = reduction_pending(settings.budget_bytes, storage_bytes_locked());
+    return step;
 }
 
 } // namespace yuzu::imprint

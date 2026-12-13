@@ -391,7 +391,8 @@ void fill(const Store& s, int dirs, int files_per_dir, int name_bytes, int64_t b
         sqlite3_bind_int64(dir_stmt, 2, s.root);
         sqlite3_bind_text(dir_stmt, 3, dname.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_int64(dir_stmt, 4, base + d);
-        REQUIRE(sqlite3_step(dir_stmt) == SQLITE_DONE);
+        if (sqlite3_step(dir_stmt) != SQLITE_DONE)
+            FAIL("fill: " << sqlite3_errmsg(raw.get()));
         sqlite3_reset(dir_stmt);
         const auto dir_row = sqlite3_last_insert_rowid(raw.get());
         for (int f = 0; f < files_per_dir; ++f) {
@@ -403,13 +404,15 @@ void fill(const Store& s, int dirs, int files_per_dir, int name_bytes, int64_t b
             id[4] = 0xAB; // not the all-zero identity
             sqlite3_bind_int64(file_stmt, 1, s.volume);
             sqlite3_bind_blob(file_stmt, 2, id, 16, SQLITE_TRANSIENT);
-            REQUIRE(sqlite3_step(file_stmt) == SQLITE_DONE);
+            if (sqlite3_step(file_stmt) != SQLITE_DONE)
+            FAIL("fill: " << sqlite3_errmsg(raw.get()));
             sqlite3_reset(file_stmt);
             sqlite3_bind_int64(path_stmt, 1, sqlite3_last_insert_rowid(raw.get()));
             sqlite3_bind_int64(path_stmt, 2, dir_row);
             const std::string name = pad + std::to_string(f);
             sqlite3_bind_text(path_stmt, 3, name.c_str(), -1, SQLITE_TRANSIENT);
-            REQUIRE(sqlite3_step(path_stmt) == SQLITE_DONE);
+            if (sqlite3_step(path_stmt) != SQLITE_DONE)
+            FAIL("fill: " << sqlite3_errmsg(raw.get()));
             sqlite3_reset(path_stmt);
         }
     }
@@ -752,7 +755,8 @@ int64_t add_dir_with_files(Store& s, std::optional<int64_t> parent, const char* 
         f.file_id[1] = static_cast<std::uint8_t>(i);
         f.file_id[2] = 0x77;
         f.incarnation_known = true;
-        REQUIRE(s.db->add_path(*s.db->put_file(f), dir, "n" + std::to_string(i)).has_value());
+        if (!s.db->add_path(*s.db->put_file(f), dir, "n" + std::to_string(i)))
+            FAIL("add_dir_with_files");
     }
     return dir;
 }
@@ -823,4 +827,101 @@ TEST_CASE("imprint db: only depth-1 rows at the ceiling stops admission and read
     // Nothing was merged into a volume-root row and z keeps its names.
     CHECK(count_of(s, "SELECT count(*) FROM coverage") == "2");
     CHECK(count_of(s, "SELECT count(*) FROM paths WHERE dir_row = (SELECT dir_row FROM dirs WHERE name='z')") == "2");
+}
+
+namespace {
+
+/// Grows the store through the unlimited second connection until it holds `pages` pages.
+void fill_to_pages(Store& s, int64_t pages) {
+    int next_dir = 0;
+    while (s.db->storage_bytes().page_count < pages) {
+        fill(s, 1, 100, 3000, 1000, next_dir); // about 200 pages a directory
+        ++next_dir;
+    }
+}
+
+} // namespace
+
+TEST_CASE("imprint db: at the cap with the disk under its floor, eviction and trim still run and "
+          "admission stays paused",
+          "[imprint][db][budget][eviction]") {
+    // The headroom is what lets maintenance run at the cap: a store at the hard page ceiling must
+    // still delete, write a coverage row and return pages. SQLITE_FULL here means the headroom is
+    // too small, never that this test should be loosened.
+    Store s{"yuzu_test_imprint_atcap_"};
+    Settings settings;
+    settings.budget_bytes = kMinBudgetBytes;
+    const int64_t low_disk = settings.free_disk_floor_bytes - 1;
+    const int64_t ceiling = *s.db->apply_budget(settings.budget_bytes);
+    fill_to_pages(s, ceiling - 300);
+    REQUIRE(s.db->storage_bytes().page_count <= ceiling);
+
+    REQUIRE(*s.db->admit(s.volume, settings, low_disk, 1) == IndexingState::capped);
+    const auto used_before = s.db->storage_bytes().data_bytes();
+
+    // Evict until the store is under its admission target again; every call must succeed.
+    const int64_t target = admission_target_pages(settings.budget_bytes, 4096);
+    for (int i = 0; i < 2000 && s.db->storage_bytes().used_pages() >= target; ++i) {
+        const auto r = s.db->evict_coldest(s.volume, 200, 10 + i);
+        REQUIRE(r.has_value());
+        REQUIRE(r->evicted);
+    }
+    CHECK(s.db->storage_bytes().data_bytes() < used_before);
+    CHECK(s.db->storage_bytes().used_pages() < target);
+
+    // Trim returns the pages eviction freed.
+    const int64_t file_before = s.db->storage_bytes().page_count;
+    const auto freed = s.db->trim(100000);
+    REQUIRE(freed.has_value());
+    CHECK(*freed > 0);
+    CHECK(s.db->storage_bytes().page_count == file_before - *freed);
+
+    // Below the cap but under the floor: admission is paused, never active.
+    CHECK(*s.db->admit(s.volume, settings, low_disk, 2) == IndexingState::paused_low_disk);
+    CHECK(*s.db->admit(s.volume, settings, 100 * kGiB, 3) == IndexingState::active);
+}
+
+TEST_CASE("imprint db: lowering the budget reports a pending reduction until the file complies",
+          "[imprint][db][budget]") {
+    Store s{"yuzu_test_imprint_lower_"};
+    Settings settings;
+    settings.budget_bytes = 256 * kMiB; // roomy while the store fills
+    REQUIRE(s.db->apply_budget(settings.budget_bytes).has_value());
+    const int64_t small_ceiling = hard_ceiling_pages(kMinBudgetBytes, 4096);
+    fill_to_pages(s, small_ceiling + 800); // larger than a 64 MiB budget allows
+    CHECK(s.db->indexing_state_now(settings, 100 * kGiB) != IndexingState::budget_reduction_pending);
+
+    settings.budget_bytes = kMinBudgetBytes;
+    CHECK(s.db->indexing_state_now(settings, 100 * kGiB) == IndexingState::budget_reduction_pending);
+    bool freed_pages = false;
+    bool evicted = false;
+    int steps = 0;
+    for (; steps < 500; ++steps) {
+        const auto step = s.db->enforce_budget(settings, 300, 500, 100 + steps);
+        REQUIRE(step.has_value());
+        CHECK_FALSE(step->stuck);
+        freed_pages = freed_pages || step->freed_pages > 0;
+        evicted = evicted || step->evicted_names > 0;
+        if (!step->pending)
+            break;
+    }
+    CHECK(steps < 500);
+    CHECK(evicted);
+    CHECK(freed_pages);
+    CHECK(s.db->storage_bytes().page_count <= small_ceiling);
+    CHECK(*s.db->pragma_value("max_page_count") == small_ceiling);
+    CHECK(s.db->indexing_state_now(settings, 100 * kGiB) != IndexingState::budget_reduction_pending);
+    CHECK_FALSE(s.db->coverage(s.volume)->empty()); // what was evicted is named
+
+    // A budget under the smallest workable store is accepted and reports indexing disabled.
+    settings.budget_bytes = kMinBudgetBytes - 1;
+    CHECK(s.db->indexing_state_now(settings, 100 * kGiB) == IndexingState::disabled_budget_too_small);
+
+    // A step with nothing over the ceiling changes nothing.
+    settings.budget_bytes = 256 * kMiB;
+    const auto idle = s.db->enforce_budget(settings, 300, 500, 999);
+    REQUIRE(idle.has_value());
+    CHECK_FALSE(idle->pending);
+    CHECK(idle->evicted_names == 0);
+    CHECK(idle->freed_pages == 0);
 }
