@@ -37,9 +37,11 @@ around, which file has this content. Four agent plugins answer them today, and t
 way.
 
 - `file_search` walks in a fixed, sorted, resumable order, spends a bounded budget per call, resumes from a
-  cursor, protects the device from its own load, names every directory it could not search, and states
+  cursor, protects the device from its own load, accounts for every directory it could not search, and states
   whether the answer is complete.
-- `certificates` runs on the same walker for its on-demand discovery, with its own governor and paging.
+- `certificates` lists directories for `scan` and `walk` through the same ordered walk. `walk` plans volumes
+  through the same plan and is paced by the same slice governor and load checks; its cursor and stages, its
+  user-directory rule and the absence of an operator-chosen root are its own.
 - `filesystem` has a walk of its own for directory search and for finding a file by content hash. It folds
   no case and has no resumable position. It reports some bounds and failures, but has no shared coverage
   statement, and a file beyond its depth limit is absent from the answer without a word.
@@ -94,9 +96,11 @@ coverage statement.
 
 ### D3. Every answer states what it covered
 
-Nothing that hides rows may read as complete. The framework names every part of a search it did not do:
-a directory it could not read, a bound that ended the call, a mount it does not search, a volume it
-declined and why. An answer is complete only when nothing was left out. "Not found" is said only inside
+Nothing that hides rows may read as complete. The framework accounts for every part of a search it did not
+do: a directory it could not read, a bound that ended the call, a mount it does not search, a volume it
+declined and why. Each omission is named, up to a bound, and counted beyond it; an omission with no
+recoverable path is counted. An answer that named or counted any omission is partial, and it is complete
+only when nothing was left out. "Not found" is said only inside
 complete coverage; otherwise the answer is partial or unknown, and says why. A search that searched
 nothing says so, and is never presented as a clean negative. Completeness is relative to what the walk
 observed: a search that continues across slices is not a snapshot, and an entry created behind its position
@@ -108,7 +112,11 @@ surface, including the answer an automated colleague reads.
 
 A call does a bounded amount of work and stops at a budget of entries or time. It returns a position that
 continues the same search. The position is tied to the plan it came from, so it cannot be replayed against a
-different question, root or volume set. Whoever drives the search, an operator by hand or the server on a
+different question, root or volume set. A position is authenticated under a key that only the issuing agent
+process holds, and its body is sealed, so a copy of a request that carries it discloses no name the search
+found. It is bound to the plan and the source that issued it, is refused before any work is done, and does
+not outlive the agent process that issued it. The server never keeps a position in an execution record or
+in the arguments of an approval. Whoever drives the search, an operator by hand or the server on a
 timer, continues it with the position until a slice returns none. A slice that stops early for any reason
 says so; it does not look finished.
 
@@ -154,7 +162,11 @@ declared by the plugin, and its failures are reported as gaps in the answer.
 
 Every consumer reports the same kinds of fact in the same way: a match, the volume it was found on, a gap,
 a coverage statement, the position to continue from, and a closing status that says whether the slice ran.
-Names follow the volume's own rule for case. Links are not followed, and are counted. A new consumer adds
+Names follow one rule per operating system: on Linux, byte for byte; on macOS, normalised to Unicode form C
+and case-folded whatever the volume's own rule; on Windows, upper-cased. A name that is not well-formed
+UTF-8 compares as its bytes, and the answer names the rule that ran. Links are not followed, and are
+counted; where a volume's file records are the source, a link whose own name matches is reported as itself
+and is never followed. A new consumer adds
 its own match rows; it does not add its own words for coverage.
 
 ### D10. A walk across the estate is run by the server
@@ -165,8 +177,9 @@ device's outcome, including a device that stayed busy, was unreachable or ended 
 complete only when every device has reached an outcome, and it does not read a stored answer without a
 closing status as a success. What the server keeps of the matches is bounded, and the answer keeps two
 things apart: how far the search got (coverage), and how much of the result was retained (completeness of
-the stored matches). Starting a job takes the same authority as D7 and an additional confirmation above a
-set device count.
+the stored matches). The job stores each device's position as the sealed token the device issued, unread and
+unaltered, and restarts a device's search once when the device refuses it. Starting a job takes the same
+authority as D7 and an additional confirmation above a set device count.
 
 ### D11. Every surface reaches the same walk
 
@@ -187,7 +200,10 @@ step as done before the devices have answered.
 
 Every plugin that walks a disk does so on the framework alone. The `filesystem` plugin's disk-search actions
 and the `component_inventory` plugin are rewritten onto it and carry no walk of their own, and the
-certificate discovery's remaining differences from the framework are removed. Where a consumer's behaviour
+certificate plugin's `scan` and `walk` already list directories through the shared ordered walk, plan volumes
+(`walk`) through the shared plan and pace on the shared slice governor and load checks. What is its own, its
+cursor and stages, its user-directory rule and having no operator-chosen root, is listed under Migration
+debt. Where a consumer's behaviour
 differs from D3, D7 or D9 it changes to meet them; there is no mode that keeps a plugin's own rules.
 
 ## Initial shape
@@ -219,9 +235,9 @@ The framework is layered, so that most of it can be tested without a disk.
 Breaking any of these makes a walk's answer untrustworthy. They bind every change from merge. Shipped
 code that does not meet one is listed under Migration debt, and that list only shrinks.
 
-1. Nothing that hides rows reads as complete; every unsearched part is named.
+1. Nothing that hides rows reads as complete; every omission is accounted for, named up to a bound and counted beyond it.
 2. "Not found" is said only within complete coverage; a search that searched nothing says so.
-3. A call is bounded and ends with a position or none; a position is never usable for a different plan.
+3. A call is bounded and ends with a position or none. A position is authenticated, sealed, bound to its plan and its source, refused before any work, valid only in the agent process that issued it, and never kept by the server in an execution record or an approval's arguments.
 4. The device's load is judged before and during a slice; there is no override.
 5. The walk never opens a file; a reader cannot be redirected by a link swapped in during the walk.
 6. Links and network mounts are never followed or entered.
