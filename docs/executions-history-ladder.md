@@ -867,7 +867,8 @@ wire, in the audit row and on the counter. The event name of the final frame fol
 | `auth_unavailable` | A recheck could not be completed for longer than the outage grace: a store could not answer, or the stale RBAC view above. A failed re-read of an idle-looking cookie session counts here, not as a revocation. During the grace the stream keeps its attach-time scope and never widens. Nothing was found wrong with the caller, so the final frame is `stream-renew`. |
 | `lifetime_expired` | The stream reached the maximum lifetime. Nothing about the caller changed, so the final frame is `stream-renew`. |
 
-A definitive refusal closes on that tick. An invariant violation or an unknown verdict from the gate
+A definitive refusal closes on that tick, except a `Forbidden` read while the RBAC view is stale (the
+exception above). An invariant violation or an unknown verdict from the gate
 closes at once. `GET /events` stays open only if the credential is valid, the session is not
 service-scoped and the gate admits with no scope for both `Response:Read` and `Execution:Read`.
 Multi-factor proof age is not an input to `require_fleet_read`, so a stream does not close when a
@@ -907,7 +908,7 @@ confirmation. Two things move that figure:
 stream's own worker, so nothing judges the grace while it is parked. A query already sent to a frozen
 database has no client-side deadline that this feature controls, so the recheck, and with it the stream,
 can stay open and silent well past the grace. A live run against a paused Postgres saw streams do so for
-about 150 seconds and then resume. A server shutdown does not interrupt a parked recheck or a parked
+about 150 seconds and then resume. No metric or alert reports a parked recheck. A server shutdown does not interrupt a parked recheck or a parked
 close-row write either: if one outlasts the 15 s listener bound, the process force-exits and skips the
 rest of its teardown. A recheck that asks two permissions (the legacy `/events`) does not start the
 second one once the server is stopping; it reads as unknown. A definitive answer already read, such as a
@@ -1014,7 +1015,7 @@ routes, and both are empty on the legacy `/events` (it is fleet-wide); `detail` 
 `execution.live_subscribe` and `api.v1.events.subscribe` already write a row per reconnect (#9086, #700); the
 legacy `/events` writes no subscribe row.
 The gate's own audit rows are suppressed during a recheck, so a degraded store does not write one row per
-stream per tick; the close row stands in for them, within the limit that follows.
+stream per tick. The close row stands in for them only when it is written (next paragraph).
 
 **The close row is best-effort.** It is attempted once, with no retry queue, and it goes to the same
 PostgreSQL the auth stores use, so an `auth_unavailable` close caused by a database outage will usually

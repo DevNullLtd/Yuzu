@@ -135,3 +135,35 @@ their headers.
 - Role changes reach a stream today only where they change the gate's answer; a change to the role the
   session derives from the account is picked up when the session lifecycle fixes (#7879) land, through the
   same session read.
+
+## Owner rulings
+
+This section records rulings, not reviews. No approval or sign-off of this record or of the change is
+recorded here.
+
+2026-12-12 (all the delivery plan's recommendations approved, except Q8):
+
+| Ruling | Decision |
+|---|---|
+| Q1 | A periodic recheck plus a 30 minute lifetime cap. |
+| Q2 | A session check that does not count as activity may be added to the existing validation functions. |
+| Q3 | The `stream-closed` frame is approved, with no drawer notice in this change (to be corrected by the owner if the notice was meant). |
+| Q4 | A 10 s tick with jitter and a 30 s outage grace. |
+| Q5 | #3788 is closed as well, with a comment naming what remains. |
+| Q6 | A stream lives only while a fresh request with the same credential would be accepted with the same scope; the owning-account check is out of scope. |
+| Q7 | Three audit actions, one per surface; only server-initiated closes are audited and the rest counted; fixed constants, no new flag. |
+| Q8 | One pull request. |
+| Q9 | The validated session is injected through the existing probe, with a `security-guardian` sign-off on the suppressed denial rows and tests that a request cannot reach the mechanism. |
+| Q10 | This change lands first, after the region list is sent to the RBAC work; if that batch is about to start, wait for #7879. |
+| Q11 | `sse-close="stream-closed"` on the legacy `/events` markup, confirmed in a real browser before merge. |
+| Q11b | A lifetime close sends `stream-renew`, so the htmx client reconnects. |
+
+2026-12-13:
+
+- R1: an `auth_unavailable` close is also sent as `stream-renew`; only `credential_revoked` and
+  `authority_changed` send `stream-closed`.
+- R2: blocking and medium findings are fixed.
+- R3: close rows lost in a database outage are documented as best-effort, with no retry queue.
+- UP-7 is fixed in this pull request (relayed by the coordinating session; recorded in the run ledger).
+- Sanitizers are to be run on the stream tests (relayed by the coordinating session; this record holds
+  no result).
