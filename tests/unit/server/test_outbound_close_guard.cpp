@@ -36,6 +36,20 @@
 #include <sys/resource.h>
 #include <sys/wait.h>
 
+// The three J.8 cases at the end drive a loopback httplib::Client, which hits the glibc
+// getaddrinfo_a crash under this repo's TSan build (#2504); they are compiled out there, as in the
+// other loopback-httplib server tests (test_webhook_store.cpp and others). The guard's own cases
+// use raw sockets and stay. This file is only partly guarded, so it does not carry the "Whole file
+// compiled out under TSan" marker of tests/test_tsan_whole_file_guard.py.
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define YUZU_TSAN_BUILD 1
+#endif
+#endif
+#if defined(__SANITIZE_THREAD__)
+#define YUZU_TSAN_BUILD 1
+#endif
+
 using namespace yuzu::server::outbound;
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
@@ -507,6 +521,34 @@ TEST_CASE("close guard J.3: never connected (not a socket, refused) reads 0",
     CHECK(u2.value == 0);
 }
 
+TEST_CASE("close guard S5: a reading that did not settle is never zero", "[outbound_close_guard]") {
+    // J.3: unsettled is never CLEAN. The value is -1, not 0, and `settled` is false.
+    const UnackedReading bad_fd = read_unacked_payload(-1);
+    CHECK_FALSE(bad_fd.settled);
+    CHECK_FALSE(bad_fd.no_socket);
+    CHECK(bad_fd.value == -1);
+
+    Conn p;
+    const UnackedReading no_tries = read_unacked_payload(p.c, 0); // no attempt: nothing settled
+    CHECK_FALSE(no_tries.settled);
+    CHECK(no_tries.value == -1);
+    CHECK(no_tries.tries == 0);
+    const UnackedReading control = read_unacked_payload(p.c, 1); // the same socket, one try
+    CHECK(control.settled);
+    CHECK(control.value == 0);
+}
+
+TEST_CASE("close guard S5: a failed SIOCINQ read is -1, never a quiet queue",
+          "[outbound_close_guard]") {
+    const int dn = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    REQUIRE(dn >= 0);
+    CHECK(recv_queue_bytes(dn) == -1); // not a socket: the ioctl fails
+    ::close(dn);
+    CHECK(recv_queue_bytes(-1) == 0); // nothing reserved or adopted: documented, unsettled first
+    Conn p;
+    CHECK(recv_queue_bytes(p.c) == 0);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Behaviour 1: starts not-CLEAN; every unmarked path is RST.
 
@@ -602,6 +644,36 @@ TEST_CASE("close guard J.6 control: without the drain, unread data draws a kerne
     std::this_thread::sleep_for(5ms);
     p.close_client();
     CHECK(peer_end(p.s, kPeerWait) == "RST");
+}
+
+TEST_CASE("close guard J.6: a drain stops at kRecvDrainCap", "[outbound_close_guard]") {
+    // Under the cap at the decision (so CLEAN), over it by the release: the drain reads the cap
+    // and no more, and says so. The unread rest draws a kernel RST at the close, which is why the
+    // drain is bounded at all.
+    Conn p;
+    const std::string part(40 * 1024, 'd');
+    const auto queued = [](int fd, long want) {
+        for (int i = 0; i < 5000 && recv_queue_bytes(fd) < want; ++i)
+            std::this_thread::sleep_for(1ms);
+        return recv_queue_bytes(fd) >= want;
+    };
+    ::send(p.s, part.data(), part.size(), MSG_NOSIGNAL);
+    REQUIRE(queued(p.c, static_cast<long>(part.size())));
+    ReleaseRecord r;
+    CleanDecision d;
+    {
+        CloseGuard g(r);
+        REQUIRE(g.adopt(p.c));
+        p.close_client();
+        d = g.mark_clean(ok_params(kLongDrain));
+        REQUIRE(d.clean());
+        ::send(p.s, part.data(), part.size(), MSG_NOSIGNAL);
+        REQUIRE(queued(g.fd(), kRecvDrainCap + 1));
+    }
+    INFO("drained " << r.drained << " end " << drain_end_name(r.drain_end));
+    CHECK(r.drain_end == DrainEnd::Cap);
+    CHECK(r.drained == kRecvDrainCap);
+    CHECK(r.decision.clean()); // the decision is unchanged
 }
 
 TEST_CASE("close guard J.2-A1: bytes acked during the wait give CLEAN_AFTER_WAIT and a FIN",
@@ -999,6 +1071,25 @@ TEST_CASE("close guard B2: CLEAN first, a second call changes nothing and re-arm
     CHECK(e == "FIN");
 }
 
+TEST_CASE("close guard B2: mark_clean after the release returns the latched decision and changes "
+          "nothing",
+          "[outbound_close_guard]") {
+    Conn p;
+    ReleaseRecord r;
+    CloseGuard g(r);
+    REQUIRE(g.adopt(p.c));
+    p.close_client();
+    g.release([]() noexcept {}); // released without ever being marked: the abortive default
+    REQUIRE(g.fd() == -1);
+    const CleanDecision d = g.mark_clean(ok_params(kLongDrain));
+    CHECK(d.reason == CleanReason::NotMarked);
+    CHECK(d.wait_polls == 0); // no wait on a released guard
+    CHECK(g.fd() == -1);
+    CHECK(r.decision.reason == CleanReason::NotMarked);
+    CHECK(r.abortive);
+    CHECK(peer_end(p.s, kPeerWait) == "RST");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Behaviour 4: the library's fd is closed before the guard's dup (J.5).
 
@@ -1169,18 +1260,21 @@ TEST_CASE("close guard: a guard that never adopted closes only its reserved desc
           "[outbound_close_guard]") {
     ReleaseRecord r;
     int reserved_no = -1;
+    CleanDecision d;
     {
         CloseGuard g(r);
         reserved_no = g.fd();
-        const CleanDecision d = g.mark_clean(ok_params(kDrainFloor));
-        CHECK(d.at_mark.no_socket);
-        CHECK(d.recvq_at_mark == 0);
+        REQUIRE(reserved_no >= 0);
+        d = g.mark_clean(ok_params(kDrainFloor));
     }
+    CHECK(d.at_mark.no_socket);
+    CHECK(d.recvq_at_mark == 0);
+    CHECK(d.reason == CleanReason::CleanImmediate); // nothing adopted: nothing unacked
     CHECK(r.released);
     CHECK_FALSE(r.adopted);
     CHECK_FALSE(r.abortive);
     CHECK(r.lib_fd == LibFdState::NotAdopted);
-    CHECK(reserved_no >= 0);
+    CHECK(::fcntl(reserved_no, F_GETFD) == -1); // the reserved descriptor was closed
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1236,7 +1330,10 @@ TEST_CASE("close guard: reason codes keep the spike's names", "[outbound_close_g
 }
 
 // ---------------------------------------------------------------------------------------------
-// J.8 through httplib: 204 and HEAD (response_handler is not called for either).
+// J.8 through httplib: 204 and HEAD (response_handler is not called for either). Compiled out
+// under TSan (#2504, see the top of the file).
+
+#ifndef YUZU_TSAN_BUILD
 
 namespace {
 
@@ -1366,7 +1463,9 @@ TEST_CASE("close guard J.8: HEAD is CLEAN and ends with FIN", "[outbound_close_g
 
 TEST_CASE("close guard J.8: an early 204 with body bytes unacknowledged is RST",
           "[outbound_close_guard]") {
-    const HttpOutcome o = http_case("POST", 256 * 1024, true);
+    // 64 KiB against the fake server's 4096-byte receive buffer is unacknowledged at the final; a
+    // body of 256 KiB would also need a send buffer that large, or send() blocks (N9).
+    const HttpOutcome o = http_case("POST", 64 * 1024, true);
     INFO("reason " << clean_reason_name(o.rec.decision.reason) << " unacked at mark "
                    << o.rec.decision.at_mark.value << " peer " << o.peer);
     CHECK(o.ret);
@@ -1377,3 +1476,5 @@ TEST_CASE("close guard J.8: an early 204 with body bytes unacknowledged is RST",
     CHECK(o.rec.lib_fd == LibFdState::Closed);
     CHECK(o.peer == "RST");
 }
+
+#endif // !YUZU_TSAN_BUILD
