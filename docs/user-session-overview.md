@@ -241,7 +241,7 @@ What is proven, and what is not yet:
 | **macOS:** the helper's private memory is at or under 10 MB, idle and with a form on screen | It is the target | A stand-in program with the helper's main-thread shape, built release, read 7.4 MB idle and 16 MB with one panel shown on one Mac: over the target with a panel. The reading of the shipped helper is in the pull request |
 | **macOS:** the agent starts the helper in a person's session and the helper connects | Unit tests of the rules and the channel state; stand-in programs for the launchd calls | Measured on one Mac with one signed-in account: starting a stopped job took about 28 ms to the helper's first message, replacing a running one about 1 second. Not measured for another user's session or under fast user switching |
 | A second standard user cannot read `kv_store.db`, where surveys are stored (section 7) | Not tested by the bridge's own tests; the file protection comes from the agent's key-value store | The file access lists were read on a Windows 11 host and allow only the system, administrators and the agent's service account; a read by a second standard user could not be started there and **has not been run** |
-
+| **Windows:** `network_config.proxy`, `network_config.mapped_drives` and `printing.printer_connections` report the signed-in person's own settings | Row parsing and the bridge's row reduction are unit-tested on every OS; the WinHTTP, WNet and winspool calls are Windows code | Real-host results are in the pull request body, not in this table |
 | **Linux:** a dialog is shown on a real X11 or Wayland desktop, takes input, and the helper sees the person's display variables | The tool's argument lists, the display check and the classification of its endings are unit-tested on every OS; no test starts a tool | Not run on a real desktop |
 | **Linux:** the helper's private memory is at or under 10 MB, idle and with a dialog on screen, with no periodic wake-ups | It is the target | Not measured |
 | **Linux:** the person's systemd manager starts the helper and the helper connects | Unit tests of the rules and of the socket on a Linux build; the unit files are checked key by key | Stand-in programs for the agent and the helper, with the real unit files, user managers and logind, in containers on a 7.0 kernel: an idle start connected in a median 25 to 29 ms on systemd 255.4, 249.11, 247.3 and 239 (the floor) and 280 ms on 245.4 (20 runs each). With the real helper and the agent library's wait on systemd 259, 80 of 80 starts were served. Not measured on a kernel below 6.5 or on a real desktop |
@@ -429,7 +429,10 @@ Who may do what through Yuzu:
   hybrid host, the shipped daemon with the shipped helper on a real host, and the helper's memory and
   wake-ups. The unit files, the one second hold between starts and the package scripts' steps were run on
   systemd 239 to 255 in containers with stand-in programs.
-- **Plugins using the bridge:** `interaction`, and `software_actions` (Windows `list_upgradable`). Other plugins are not built. ADR-3003 names the
+- **Plugins using the bridge:** `interaction`, `software_actions` (Windows `list_upgradable`), and on Windows
+  three read-only actions that report what is set for the signed-in person: `network_config.proxy`,
+  `network_config.mapped_drives` and `printing.printer_connections`. Their rows name the person (`user|`).
+  On a device where nobody is signed in they answer `status|not_reachable`. Other plugins are not built. ADR-3003 names the
   macOS Wi-Fi scan and macOS location as possible users. The foreground-application usage plugin
   needs a helper that stays running, which this on-demand design does not give, and needs its own
   decision (#2744).
