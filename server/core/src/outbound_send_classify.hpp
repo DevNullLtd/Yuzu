@@ -67,8 +67,9 @@ struct SendFacts {
     bool deadline_fired = false;        ///< now >= D when `send()` returned false
     bool watchdog_cut = false;          ///< the watchdog shut down an adopted socket (A-NB1)
     bool body_close_delimited = false;  ///< final response had no Content-Length and no chunking
-    int status =
-        0; ///< response_handler status, else res.status (204 / HEAD / failed write); 0 = none
+    int status = 0; ///< response_handler status, else res.status (204 / HEAD / failed write)
+                    ///< 0 = none: the transport must store 0, never httplib's -1, for "none";
+                    ///< any value below 100 reads as "no status" (A-S4 rev 2)
     bool request_body_empty = false;    ///< the request had no body (counts as handed and acked)
     bool body_handed = false;           ///< upload_progress reached the body size
     bool ack_sampled = false;           ///< an unacked-payload sample was taken at the final
@@ -85,11 +86,12 @@ struct SendFacts {
 
 /// A complete response. A-NB1: a close-delimited body ended by our own watchdog's shutdown reads as
 /// a clean EOF, so a `true` from `send()` is not a complete response then. A-S4 (fail closed): the
-/// facts must also agree with it. A `true` with no status line, or with a body flag saying the body
-/// was over the cap, cut short or unreadable, is inconsistent and never complete.
+/// facts must also agree with it (A-S4 rev 2). A `true` with no valid status (below 100: httplib's
+/// "none" is -1, ours is 0), or with a body flag saying the body was over the cap, cut short or
+/// unreadable, is inconsistent and never complete, whatever the status class.
 [[nodiscard]] constexpr bool response_complete(const SendFacts& f) noexcept {
     return f.send_ok && f.error == httplib::Error::Success &&
-           !(f.watchdog_cut && f.body_close_delimited) && f.status != 0 && !f.body_over_cap &&
+           !(f.watchdog_cut && f.body_close_delimited) && f.status >= 100 && !f.body_over_cap &&
            !f.body_truncated && !f.body_read_failed;
 }
 

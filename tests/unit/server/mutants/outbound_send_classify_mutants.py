@@ -85,7 +85,7 @@ STEP8 = ("    if (!complete)\n"
          "R::ErrorNotAllowListed;\n")
 
 COMPLETE_SENDOK = "    return f.send_ok && f.error == httplib::Error::Success &&\n"
-COMPLETE_CLOSE_DELIM = "!(f.watchdog_cut && f.body_close_delimited) && f.status != 0 &&"
+COMPLETE_CLOSE_DELIM = "!(f.watchdog_cut && f.body_close_delimited) && f.status >= 100 &&"
 
 
 def swap(a, b, token):
@@ -114,7 +114,7 @@ MUTANTS = [
          "        if (cut)\n"
          "            return R::SuccessDeadline;\n")]),
     ("07-complete-drop-A-NB1", "A row 7", "compile", [
-        (COMPLETE_CLOSE_DELIM, "f.status != 0 &&")]),
+        (COMPLETE_CLOSE_DELIM, "f.status >= 100 &&")]),
     ("08-step5-drop-body_not_identity", "A row 8", "run", [
         (STEP5_COND, "    if (two_xx && !complete) {\n")]),
     ("09-step2-drop-error-Write", "A row 9", "run", [
@@ -126,9 +126,9 @@ MUTANTS = [
     ("13-move-step6-before-5", "A row 13", "run", [(STEP6, ""), (STEP5, STEP6 + STEP5)]),
     # ---- spec amendment A-S4 (response_complete fails closed on inconsistent facts)
     ("14-complete-drop-status", "A-S4", "compile", [
-        ("f.status != 0 && !f.body_over_cap &&", "!f.body_over_cap &&")]),
+        ("f.status >= 100 && !f.body_over_cap &&", "!f.body_over_cap &&")]),
     ("15-complete-drop-over_cap", "A-S4", "compile", [
-        ("f.status != 0 && !f.body_over_cap &&", "f.status != 0 &&")]),
+        ("f.status >= 100 && !f.body_over_cap &&", "f.status >= 100 &&")]),
     ("16-complete-drop-truncated", "A-S4", "run", [
         ("!f.body_truncated && !f.body_read_failed;", "!f.body_read_failed;")]),
     ("17-complete-drop-read_failed", "A-S4", "run", [
@@ -142,6 +142,9 @@ MUTANTS = [
         (COMPLETE_SENDOK, "    return f.error == httplib::Error::Success &&\n")]),
     ("21-complete-drop-error-Success", "unmutated (complete)", "run", [
         (COMPLETE_SENDOK, "    return f.send_ok &&\n")]),
+    # ---- spec amendment A-S4 rev 2 (a status below 100 is "no status": httplib's default is -1)
+    ("22-complete-status-nonzero-only", "A-S4 rev 2", "run", [
+        ("f.status >= 100 && !f.body_over_cap &&", "f.status != 0 && !f.body_over_cap &&")]),
 ]
 
 
