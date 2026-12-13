@@ -99,8 +99,8 @@
  */
 #pragma once
 
-#include "fs_read.hpp"
-#include "fs_walk.hpp"
+#include <fs_read.hpp>
+#include <fs_walk.hpp>
 
 #include <algorithm>
 #include <array>
@@ -582,6 +582,10 @@ using ReadOnce = std::function<std::optional<std::size_t>(std::uint64_t offset, 
 
 #if defined(_WIN32)
 
+#include <chrono>
+#include <expected>
+#include <memory>
+
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -591,10 +595,6 @@ using ReadOnce = std::function<std::optional<std::size_t>(std::uint64_t offset, 
 #include <windows.h>
 
 #include <win_no_reparse_open.hpp>
-
-#include <chrono>
-#include <expected>
-#include <memory>
 
 namespace yuzu::shared::fs_walk {
 
