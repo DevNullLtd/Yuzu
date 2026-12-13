@@ -73,14 +73,21 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include <fs_read.hpp> // fs_read::FileStamp (agents/shared)
 
 #include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/plugin.h> // YUZU_EXPORT
+
+namespace yuzu::agent {
+class SingleFlightSlot; // bounded_single_flight.hpp: agent-core and test images only
+}
 
 namespace yuzu::agent::win {
 
@@ -141,5 +148,31 @@ inline constexpr std::chrono::milliseconds kHandleHashDeadlineCeiling{30 * 60 * 
 [[nodiscard]] YUZU_EXPORT HandleHashResult hash_file_handle_bounded(
     void* file_handle, std::uint64_t max_bytes, std::chrono::milliseconds deadline,
     std::shared_ptr<const std::atomic<bool>> cancel, HashIoMode io_mode);
+
+/// What one handle says about its file: its FILE_ATTRIBUTE_* bits, whether it is a disk file, and its stamp.
+struct HandleHashFacts {
+    std::uint32_t attributes = 0;
+    bool disk_file = false;
+    yuzu::shared::fs_read::FileStamp stamp;
+};
+
+/// The OS calls the worker makes, injected by a test. Each answers its failure as an OS error code. The
+/// closures own everything they touch: they run on a worker that can outlive the call.
+struct HandleHashOps {
+    using Facts = std::function<std::optional<HandleHashFacts>(std::uint32_t& os_error)>;
+    Facts held_facts;                       ///< of the caller's file, through the duplicate
+    std::function<std::uint32_t()> reopen;  ///< the ONE data-right open: 0, or the OS error
+    Facts data_facts;                       ///< of the data handle, once it is open
+    /// One sequential read of at most `len` bytes at offset `at` of the data handle: the count read (0 at the end of the file).
+    std::function<std::optional<std::size_t>(std::uint64_t at, char* buf, std::size_t len, std::uint32_t& os_error)> read;
+};
+
+/// Test seam: the same driver, flow and result as hash_file_handle_bounded, over injected ops and a slot
+/// of the test's own (it must outlive any abandoned worker: never destroy it). For test binaries only.
+/// No default arguments (see keychain_read.hpp).
+YUZU_EXPORT HandleHashResult hash_file_handle_for_test(SingleFlightSlot& slot, HandleHashOps ops,
+                                                      std::uint64_t max_bytes,
+                                                      std::chrono::milliseconds deadline,
+                                                      std::shared_ptr<const std::atomic<bool>> cancel);
 
 } // namespace yuzu::agent::win
