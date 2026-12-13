@@ -51,7 +51,7 @@ globalThis.EventSource = class {
 const classes = (...c) => { const s = new Set(c); return {
   add: x => s.add(x), remove: x => s.delete(x), contains: x => s.has(x),
   toggle: x => { if (s.has(x)) s.delete(x); else s.add(x); } }; };
-let content, detail, row;
+let content, detail, row, notes;
 globalThis.document = { querySelectorAll: () => [] };
 globalThis.execEventSources = new Map();
 globalThis.execWatches = new Map();
@@ -62,8 +62,11 @@ const ok = (c, m) => { if (!c) fails.push(m); };
 function open() {
   timers = new Map(); sources = []; reads = [];
   execEventSources.clear(); execDrawerRefreshTimers.clear();
-  content = { name: 'content' };
-  detail = { classList: classes('exec-detail'), querySelector: () => content, querySelectorAll: () => [] };
+  notes = [];
+  content = { name: 'content', insertAdjacentHTML: (where, html) => notes.push({ where, html,
+    remove() { notes.splice(notes.indexOf(this), 1); } }) };
+  detail = { classList: classes('exec-detail'), querySelectorAll: () => [],
+    querySelector: s => s === '.exec-live-off' ? notes[0] || null : content };
   row = { classList: classes('exec-row'), nextElementSibling: detail,
     getAttribute: k => ({ 'data-execution-id': 'e1', 'data-execution-status': 'running' })[k] };
   detail.previousElementSibling = row;
@@ -142,6 +145,7 @@ function openThenRefused() {
 
   es = open(); if (es.onopen) es.onopen(); delays = []; es.emit('stream-closed', { reason: 'credential_revoked' });
   ok(es.closed && !execEventSources.size && !execWatches.size && !delays.length, 'stream-closed stops');
+  ok(!notes.length, 'no line on stream-closed');
   expect(1, 'stream-closed read once');
 
   // authority_changed: probe, reattach while admitted, doubling while it keeps closing.
@@ -170,6 +174,10 @@ function openThenRefused() {
   for (let i = 0; i < 40; i++) await attempt(signIn);
   ok(delays.length === 30 && fetches.length === 30, 'attempt cap: ' + delays.length + '/' + fetches.length);
   ok(!execWatches.size && !timers.size, 'the capped watch is gone');
+  ok(notes.length === 1 && notes[0].where === 'beforebegin' &&
+     notes[0].html.includes('>Live updates unavailable.<'), 'giving up says so once');
+  execStartLiveUpdates(detail, 'e1');
+  ok(!notes.length, 'a new watch removes the line');
 
   // Streams that keep being closed for authority wait up to 5 minutes.
   es = open(); if (es.onopen) es.onopen(); delays = []; cur = es;

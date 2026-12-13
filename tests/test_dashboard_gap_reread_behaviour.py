@@ -69,6 +69,23 @@ ok(reads.length === 1 && lists === 1, 'quiet: one read, got ' + reads.length + '
 ok(reads[0] && reads[0].opts.target === '#results-tbody' && reads[0].opts.source === el('filter-bar'),
    'the read replaces the rows');
 
+sent(); for (let i = 0; i < 5; i++) { drop(); advance(20); }
+advance(10000);
+ok(reads.length === 1 && lists === 1, 'a burst is one read and one list refresh: ' + reads.length + '/' + lists);
+
+// Requests made by elements inside the form bubble to it and are not a Send.
+const child = { target: {} };
+sent(); drop(); instrForm.emit('htmx:beforeRequest', child);
+ok(!el('live-gap').hidden, 'a child request keeps the notice');
+advance(5000); ok(reads.length === 1, 'and the pending read');
+
+sent(-1); instrForm.emit('htmx:beforeSend', child); drop(); advance(5000);
+ok(!timers.size, 'a child request is not a Send in flight');
+
+sent(-1); instrForm.emit('htmx:beforeSend'); instrForm.emit('htmx:afterRequest', child);
+drop(); advance(5000); ok(timers.size === 1, 'a child response does not end the Send');
+instrForm.emit('htmx:afterRequest'); advance(5000);
+
 sent(-1); drop(); advance(60000);
 ok(!reads.length && !el('live-gap').hidden && !timers.size, 'old command: notice, no read');
 
@@ -94,7 +111,7 @@ ok(reads.length === 2 && !timers.size, 'and once more when it pauses, got ' + re
 sent(); drop(); clearResults(); drop(); advance(10000);
 ok(!reads.length, 'Clear: the table is not filled again');
 
-sent(); drop(); instrForm.emit('htmx:beforeRequest'); el('filter-bar').tagName = 'DIV';
+sent(); drop(); instrForm.emit('htmx:beforeRequest');
 ok(el('live-gap').hidden, 'a new Send hides the notice');
 advance(10000); ok(!reads.length, 'a new Send cancels the pending read');
 

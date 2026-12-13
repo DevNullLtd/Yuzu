@@ -760,6 +760,8 @@ function execScheduleDrawerRefresh(drawerEl, execId) {
 function execStartLiveUpdates(drawerEl, execId) {
   if (!execId || execEventSources.has(execId)) return;
   execStopLiveUpdates(execId);
+  var off = drawerEl.querySelector('.exec-live-off');
+  if (off) off.remove();
   var watch = { drawer: drawerEl, opened: false, openedAt: 0, closes: 0, tries: 0, delay: 0,
                 timer: 0 };
   execWatches.set(execId, watch);
@@ -843,7 +845,14 @@ function execOpenStream(execId, watch) {
    (a lapsed session looks like an outage here, and each probe can be audited). */
 function execRetryLater(execId, watch, cap) {
   clearTimeout(watch.timer);
-  if (++watch.tries > 30) { execStopLiveUpdates(execId); return; }
+  if (++watch.tries > 30) {
+    execStopLiveUpdates(execId);
+    /* Outside the content box, so a later re-read does not wipe it. */
+    var box = watch.drawer.querySelector('.exec-detail-content');
+    if (box) box.insertAdjacentHTML('beforebegin',
+        '<p class="hint exec-live-off" role="status">Live updates unavailable.</p>');
+    return;
+  }
   watch.delay = Math.min(watch.delay ? watch.delay * 2 : 1000, cap || 60000);
   watch.timer = setTimeout(function() { execProbe(execId, watch); },
                            watch.delay - Math.floor(Math.random() * watch.delay / 4));
