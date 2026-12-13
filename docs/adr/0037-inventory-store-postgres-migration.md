@@ -276,3 +276,6 @@ An earlier ruling of the same day limited ingest instead; it was replaced before
 Consequences: stored size per device is unlimited, and several devices each under the limit can
 still cut a fleet-wide read. The per-device sums are computed over every record the read matches,
 so a fleet-wide read costs one extra scan.
+
+Schema v6 adds `inventory_data_walk_idx` on `(agent_id COLLATE "C", plugin COLLATE "C")`, the
+order the paged reads walk in; the primary key is in the database collation and cannot serve it.

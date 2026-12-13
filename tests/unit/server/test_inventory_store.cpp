@@ -795,7 +795,18 @@ TEST_CASE("InventoryStore migration upgrades published v2 and repairs the incomp
             std::vector<std::string>{});
         REQUIRE(ver.status() == PGRES_TUPLES_OK);
         REQUIRE(PQntuples(ver.get()) == 1);
-        CHECK(std::string(PQgetvalue(ver.get(), 0, 0)) == "5");
+        CHECK(std::string(PQgetvalue(ver.get(), 0, 0)) == "6");
+
+        // v6: the index the paged order is served by, both ids in byte order.
+        auto idx = pg::exec_params(
+            lease.get(),
+            "SELECT indexdef FROM pg_indexes WHERE schemaname = 'inventory_store' "
+            "AND indexname = 'inventory_data_walk_idx'",
+            std::vector<std::string>{});
+        REQUIRE(idx.status() == PGRES_TUPLES_OK);
+        REQUIRE(PQntuples(idx.get()) == 1);
+        CHECK(std::string(PQgetvalue(idx.get(), 0, 0))
+                  .find(R"((agent_id COLLATE "C", plugin COLLATE "C"))") != std::string::npos);
 
         // v5 drops backfill_state (its sole writer, migrate_from_sqlite, is gone) — assert
         // absence rather than the pre-retirement id=1 row-presence check.

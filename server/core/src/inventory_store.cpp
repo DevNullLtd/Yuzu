@@ -90,6 +90,10 @@ const std::vector<pg::PgMigration>& migrations() {
         // (PgMigrationRunner applies only version > current — renumbering an already-shipped
         // version re-applies it against a database that already ran it).
         {5, "DROP TABLE IF EXISTS backfill_state;"},
+        // The paged walk orders by (agent_id, plugin) in byte order, which the primary key (database
+        // collation) cannot serve. Without this index every page sorts the whole matching set.
+        {6, "CREATE INDEX IF NOT EXISTS inventory_data_walk_idx "
+            "ON inventory_data (agent_id COLLATE \"C\", plugin COLLATE \"C\");"},
     };
     return kMigrations;
 }
