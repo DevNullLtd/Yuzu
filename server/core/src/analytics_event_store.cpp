@@ -84,8 +84,8 @@ std::optional<AnalyticsEvent> parse_event(const char* json_text, std::int64_t id
         auto j = nlohmann::json::parse(json_text);
         auto event = j.get<AnalyticsEvent>();
         // The ONE read-back seam: both query_recent and drain_batch parse through here, so the
-        // approval review comment and approval id of a pre-R9 stored event never leave the store
-        // (analytics_event_redaction.hpp). The stored row is not rewritten.
+        // approval review comment and approval id never leave the store in an `approval.*` event
+        // (analytics_event_redaction.hpp).
         withhold_approval_review_fields(event);
         return event;
     } catch (const std::exception& e) {

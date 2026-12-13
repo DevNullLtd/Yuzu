@@ -948,10 +948,9 @@ TEST_CASE("dashboard_api_routes: /api/analytics/recent reports the emitted event
     CHECK(j["count"] == 1);
 }
 
-// #4654, owner ruling 2026-12-13 "strip on read": an `approval.rejected` event stored BEFORE the
-// R9 change still carries the reviewer's comment (attributes.comment) and the approval id
-// (payload.approval_id). The route withholds both when it reads the event back; the rest of the
-// event is kept.
+// #4654, owner ruling 2026-12-13 "strip on read": a stored `approval.rejected` event that carries
+// the reviewer's comment (attributes.comment) and the approval id (payload.approval_id). The route
+// withholds both when it reads the event back; the rest of the event is kept.
 TEST_CASE("dashboard_api_routes: /api/analytics/recent withholds the review comment and approval id "
           "of a stored old-format approval event and keeps its other fields",
           "[pg][server][routes][dashboard_api_routes][redaction]") {

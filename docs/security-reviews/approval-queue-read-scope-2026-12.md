@@ -189,14 +189,11 @@ queue.
 `approval.approved` and `approval.rejected` carry the reviewer only
 (`approval_routes.cpp`). The comment and the approval id are gone. Audit rows keep both.
 
-Events stored before this change still hold `attributes.comment` (the old `approval.rejected`
-emitter) and `payload.approval_id` (both old emitters), and the analytics buffer is kept
-indefinitely. Those rows are not rewritten. `withhold_approval_review_fields`
+As a further guard, `withhold_approval_review_fields`
 (`server/core/src/analytics_event_redaction.hpp`) drops `review_comment`, `approval_id` and
 `comment` from the attributes and payload of any `approval.*` event when it is read back, at the
 one decode seam `parse_event` in `analytics_event_store.cpp`, so it covers `GET
-/api/analytics/recent` and every analytics sink drain (JSONL, ClickHouse). Copies a sink received
-before the upgrade keep the text; this change cannot remove them.
+/api/analytics/recent` and every analytics sink drain (JSONL, ClickHouse).
 
 ## 5. Residual exposure, stated plainly
 
@@ -207,9 +204,6 @@ before the upgrade keep the text; this change cannot remove them.
   `Approval:Read` no longer sees these callers.
 - **A global approver still sees every row in full.** No option on the table narrows a global
   approver: it would need a group-scoped approver, which does not exist and is out of scope.
-- **Stored analytics events keep the comment and the id in storage** (section 4.5). They are
-  withheld on read, not rewritten, and sink copies exported before the upgrade are outside this
-  change's reach.
 - **Row metadata stays visible to every admitted reader**: id, definition id, status, submitter,
   reviewer and timestamps, and for a bound ticket `request_digest` and `target_count` (R2). The tier hides content, not the existence of a ticket (R2).
 - **Audit rows still carry approval ids** under `AuditLog:Read` (floored to administrator when RBAC
@@ -240,8 +234,8 @@ before the upgrade keep the text; this change cannot remove them.
   lookup and the probe, that lookup fails too, so the row has no principal and no session id; it
   still has the source IP, the user agent, the surface and the ticket id.
 - **Not verified:** whether analytics sinks were configured or delivered approval events, and the
-  runtime content of the `approval.approved` and `approval.rejected` events before this change (the
-  rig never approved or rejected); the strip is read from the code.
+  runtime content of the `approval.approved` and `approval.rejected` events (the rig never approved
+  or rejected); the strip is read from the code.
 
 ## 6. Proof
 
@@ -292,11 +286,10 @@ with `file:line` at branch commit `d96388eb95` (see the note at the top about dr
   polling only on a 401 or 403 (`app_shell.cpp:546`). So a caller without `Approval:Read` who has
   submitted tickets can see a badge with their own count that the page then refuses. This is
   tracked as UP-3 and is not changed here.
-- **Old analytics events are stripped on read, not rewritten** (owner ruling "strip on read",
-  2026-12-13). `withhold_approval_review_fields` (`analytics_event_redaction.hpp:33`) is called from
+- **Approval analytics events are stripped on read, as a further guard** (owner ruling "strip on
+  read", 2026-12-13). `withhold_approval_review_fields` (`analytics_event_redaction.hpp:32`) is called from
   the one decode seam `parse_event` (`analytics_event_store.cpp:89`), so it covers
-  `GET /api/analytics/recent` and every sink drain. Stored rows keep the text, and copies a sink
-  received before the upgrade keep it (section 4.5).
+  `GET /api/analytics/recent` and every sink drain (section 4.5).
 - **Username reuse: no stable-id column.** Ownership and the submitter's full tier compare the
   ticket's `submitted_by` with `Session::username`, which is the stable authorization principal
   (`include/yuzu/server/auth.hpp:205-213`: the login name for local auth, `oidc:<iss>#<sub>` for an

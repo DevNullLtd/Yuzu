@@ -15852,8 +15852,8 @@ returns `503` with the same envelope shape as `/api/analytics/status` above, rat
 possibly-inaccurate `200`.
 
 Stored `approval.*` events have `review_comment`, `approval_id` and `comment` removed on read, at
-the top level of `attributes` and of `payload`. Events written before the approval read tier
-(#4654) can still hold them in the buffer; they are not rewritten, and every other field is kept.
+the top level of `attributes` and of `payload`. The approval routes never write those keys into an
+event (#4654); the removal on read is a further guard, and every other field is kept.
 
 #### `GET /api/nvd/status`
 

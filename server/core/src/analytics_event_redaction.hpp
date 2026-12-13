@@ -3,11 +3,10 @@
 // Withholds approval review content from a STORED analytics event when it is read back (#4654,
 // owner ruling 2026-12-13 "strip on read").
 //
-// The approval routes no longer put the reviewer's comment or the approval id into an
-// `approval.*` analytics event (R9). Events written BEFORE that change are already in the buffer
-// with `attributes.comment` (the old `approval.rejected` emitter) and `payload.approval_id` (both
-// old emitters), and the buffer is kept indefinitely. Stored rows are NOT rewritten; instead every
-// path that reads a stored event back strips these keys through this ONE function:
+// The approval routes do not put the reviewer's comment or the approval id into an
+// `approval.*` analytics event (R9). As a further guard, every path that reads a stored event back
+// strips these keys through this ONE function, so a stored event that carries them never leaves the
+// store with them:
 //   - `AnalyticsEventStore::query_recent` (GET /api/analytics/recent), and
 //   - `AnalyticsEventStore::drain_batch` (what the JSONL and ClickHouse sinks receive),
 // both through `parse_event` in analytics_event_store.cpp. A new reader of `analytics_buffer`

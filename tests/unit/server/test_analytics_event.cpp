@@ -722,9 +722,9 @@ TEST_CASE("AnalyticsEventStore: stop_drain() latches shutdown -- emit/start_drai
 
 // ── Withholding approval review content on read-back (#4654, "strip on read") ──────────────────
 //
-// Events written BEFORE R9 carry the reviewer's comment (`attributes.comment`, the old
-// `approval.rejected` emitter) and the approval id (`payload.approval_id`, both old emitters). The
-// stored rows are not rewritten; every read-back path strips them through ONE helper.
+// The approval routes never write the reviewer's comment (`attributes.comment`) or the approval id
+// (`payload.approval_id`) into an event. As a further guard, every read-back path strips them through
+// ONE helper; these tests store events that carry them and check that the keys do not come back.
 
 namespace {
 

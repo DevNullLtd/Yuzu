@@ -65,7 +65,7 @@ Every event contains:
 | `approval.created` | An instruction execute call created a pending approval: `POST /api/instructions/{id}/execute`, `POST /api/v1/instructions/{id}/execute` or MCP `execute_instruction_definition` | none |
 | `approval.rejected` | Approval denied | reviewer |
 
-`approval.approved` and `approval.rejected` carry the reviewer only. They never carry the review comment or the approval id (#4654): analytics is readable under `Infrastructure:Read` and exportable to sinks. The audit log keeps both. Events stored before that change still hold the comment and the id in storage; `GET /api/analytics/recent` and every analytics sink drain (JSONL, ClickHouse) now withhold them when the event is read back, and copies a sink received before the upgrade keep them.
+`approval.approved` and `approval.rejected` carry the reviewer only. They never carry the review comment or the approval id (#4654): analytics is readable under `Infrastructure:Read` and exportable to sinks. The audit log keeps both. As a further guard, `GET /api/analytics/recent` and every analytics sink drain (JSONL, ClickHouse) withhold `comment`, `review_comment` and `approval_id` from any `approval.*` event they read back.
 
 ### Instruction Lifecycle
 
