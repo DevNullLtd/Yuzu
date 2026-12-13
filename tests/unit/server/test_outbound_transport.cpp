@@ -961,7 +961,7 @@ TEST_CASE("outbound_transport: a socket that read data and is already in TCP_CLO
     // completely, the release must not be CLEAN if the guard saw the socket in TCP_CLOSE. If it
     // does, the transport must not call mark_clean for it (a fix in outbound_transport.cpp, never
     // in the guard); this case is the proof the 0.2a follow-up asked for.
-    const int run = GENERATE(range(0, 5));
+    const int run = GENERATE(0, 1, 2, 3, 4);
     CAPTURE(run);
     fv::Response r;
     r.body = "ok";
