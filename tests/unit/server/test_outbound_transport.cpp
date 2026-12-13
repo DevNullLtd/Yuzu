@@ -99,7 +99,7 @@ TEST_CASE("outbound_transport: interface shapes (A-NN5, N10)", "[outbound_transp
     static_assert(!std::is_const_v<decltype(ob::SendResult::core)>);
     static_assert(std::is_nothrow_move_constructible_v<ob::SendResult>);
     static_assert(std::is_nothrow_move_assignable_v<ob::SendResult>);
-    static_assert(std::is_same_v<decltype(ob::SendResult::release), ob::CleanDecision>);
+    static_assert(std::is_same_v<decltype(ob::SendResult::release), ob::ReleaseRecord>);
     // N10: plain header lines, in order, duplicates kept.
     static_assert(std::is_same_v<ob::Headers, std::vector<std::pair<std::string, std::string>>>);
     // The destination policy is required: a request cannot be built without naming one.
@@ -194,7 +194,7 @@ TEST_CASE("outbound_transport: an invalid request is NotSent InvalidRequest, no 
         const auto tr = timed_send(t, req, deadline_in(2s));
         YUZU_CHECK_SEND(tr.r, O::NotSent, R::InvalidRequest);
         CHECK(tr.r.attempts == 0);
-        CHECK(tr.r.release.reason == ob::CleanReason::NotMarked);
+        CHECK(tr.r.release.decision.reason == ob::CleanReason::NotMarked);
         CHECK(tr.elapsed() < 500ms);
     }
     CHECK(hooks.calls->load() == 0); // no client was ever constructed
@@ -433,7 +433,7 @@ TEST_CASE("outbound_transport: connect refused is NotSent; reset after the reque
         const auto tr = timed_send(t, post(l.url(), body_of_size(512)), deadline_in(3s));
         CHECK(tr.r.core.outcome == O::Ambiguous);
         CHECK(one_of(tr.r.core.reason, {R::ErrorAfterHeaderWriter, R::ErrorNotAllowListed}));
-        CHECK(tr.r.release.reason == ob::CleanReason::NotMarked); // abortive
+        CHECK(tr.r.release.decision.reason == ob::CleanReason::NotMarked); // abortive
         const auto cs = settled(l, 1);
         INFO(describe(cs));
         REQUIRE(cs.size() == 1);
@@ -569,10 +569,13 @@ TEST_CASE("outbound_transport: a success whose drain wait times out returns the 
 
     YUZU_CHECK_SEND(a.r, O::Definite, R::Complete);
     YUZU_CHECK_SEND(b.r, O::Definite, R::Complete); // non-2xx early final: unchanged (T9e ruling)
-    CHECK(a.r.release.clean());
-    CHECK(b.r.release.reason == ob::CleanReason::AbortUnackedTimeout);
+    CHECK(a.r.release.decision.clean());
+    CHECK(b.r.release.decision.reason == ob::CleanReason::AbortUnackedTimeout);
     CHECK(a.r.core == b.r.core); // the wait and the decision never change the result
-    CHECK(b.r.release.budget <= Ms(250));
+    CHECK(b.r.release.decision.budget <= Ms(250));
+    CHECK(b.r.release.abortive);
+    CHECK(b.r.release.annotation == ob::ReleaseAnnotation::None);
+    CHECK_FALSE(a.r.release.abortive);
     CHECK(within_hard_end(b, db));
 }
 
@@ -585,21 +588,21 @@ TEST_CASE("outbound_transport: guard reason codes are logged; CLEAN TLS with a l
         s.late_close_delay = Ms(20); // inside the 250 ms drain
         fv::Listener l{scripted({s}, /*tls=*/true)};
         REQUIRE(l.ok());
-        LogCapture logs;
         ob::HttplibOutboundTransport t(test_config(), fixed_lookup({"127.0.0.1"}),
                                        std::make_shared<net::ResolverPool>());
         const auto tr = timed_send(t, request(l.host_url()), deadline_in(3s));
         YUZU_CHECK_SEND(tr.r, O::Definite, R::Complete);
         CHECK(tr.r.core.response_body == "ok");
-        CHECK(tr.r.release.clean());
+        CHECK(tr.r.release.decision.clean()); // the RST never changes the decision ...
+        // ... and is reported on the result itself, not only in the log.
+        CHECK(tr.r.release.annotation == ob::ReleaseAnnotation::RstAfterClean);
+        CHECK(tr.r.release.drain_end == ob::DrainEnd::RstObserved);
         const auto cs = settled(l, 1);
         INFO(describe(cs));
-        INFO(logs.text());
         REQUIRE(cs.size() == 1);
         CHECK(cs[0].tls_handshake_done);
         CHECK(cs[0].close_notify_sent);
         CHECK(cs[0].peer_reset); // the kernel RST the known limit describes (requirement 8)
-        CHECK(logs.says("RST_AFTER_CLEAN"));
     }
     SECTION("R5: the code is logged on CLEAN and on abort, the reason with it") {
         fv::Response r413;
@@ -617,21 +620,21 @@ TEST_CASE("outbound_transport: guard reason codes are logged; CLEAN TLS with a l
 
         const auto clean = t.send(post(l.url(), "{}"), deadline_in(3s));
         YUZU_CHECK_SEND(clean, O::Definite, R::Complete);
-        REQUIRE(clean.release.clean());
-        CHECK(logs.says(ob::clean_reason_name(clean.release.reason)));
+        REQUIRE(clean.release.decision.clean());
+        CHECK(logs.says(ob::clean_reason_name(clean.release.decision.reason)));
         CHECK(logs.says(ob::reason_name(clean.core.reason)));
         logs.clear();
 
         const auto reset = t.send(post(l.url(), "{}"), deadline_in(3s));
         CHECK(reset.core.outcome == O::Ambiguous);
-        CHECK(reset.release.reason == ob::CleanReason::NotMarked);
+        CHECK(reset.release.decision.reason == ob::CleanReason::NotMarked);
         CHECK(logs.says("ABORT_NOT_MARKED"));
         CHECK(logs.says(ob::reason_name(reset.core.reason)));
         logs.clear();
 
         const auto unacked = t.send(post(l.url(), body_of_size(256 * 1024)), deadline_in(3s));
         YUZU_CHECK_SEND(unacked, O::Definite, R::Complete);
-        CHECK(unacked.release.reason == ob::CleanReason::AbortUnackedTimeout);
+        CHECK(unacked.release.decision.reason == ob::CleanReason::AbortUnackedTimeout);
         CHECK(logs.says("ABORT_UNACKED_TIMEOUT"));
     }
 }
@@ -860,7 +863,7 @@ TEST_CASE("outbound_transport: a throw in a hook is ExceptionDuringSend, no seco
     const auto tr = timed_send(t, post(l.host_url(), body_of_size(4096)), deadline_in(3s));
     YUZU_CHECK_SEND(tr.r, O::Ambiguous, R::ExceptionDuringSend);
     CHECK(tr.r.attempts == 1);
-    CHECK(tr.r.release.reason == ob::CleanReason::NotMarked);
+    CHECK(tr.r.release.decision.reason == ob::CleanReason::NotMarked);
 
     if (l.accepted() > 0)
         (void)l.wait_for_finished(l.accepted(), kSettle);

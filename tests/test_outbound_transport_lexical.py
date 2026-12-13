@@ -10,7 +10,8 @@ a commented-out include neither satisfies nor trips a rule):
      server/core/src header it includes (transitive closure over quoted includes), and does not
      include outbound_send_classify.hpp.
   2. A-NS6. outbound_send_classify.hpp is included only by outbound_transport.cpp and by its unit
-     test (tests/unit/server/test_outbound_send_classify.cpp or test_outbound_send_outcome.cpp).
+     test, tests/unit/server/test_outbound_send_outcome.cpp (workstream A; there is no separate
+     classify test file).
   3. R5.2 / EC6. outbound_transport.hpp and .cpp include no pack, vendor or store header, directly
      or transitively through server/core/src.
   4. R5.1 / EC5. No file under server/core/src other than outbound_transport.cpp includes
@@ -47,7 +48,6 @@ CLASSIFY = "outbound_send_classify.hpp"
 HELPER = SRC + "outbound_http_client.hpp"
 CLASSIFY_ALLOWED = {
     CPP,
-    "tests/unit/server/test_outbound_send_classify.cpp",
     "tests/unit/server/test_outbound_send_outcome.cpp",
 }
 NAMED_CALLERS = (SRC + "webhook_store.cpp", SRC + "offload_target_store.cpp")
@@ -257,8 +257,11 @@ class SelfTest(unittest.TestCase):
         name = SRC + "webhook_store.cpp"
         self.assertNew(self.mutated(name, '#include "outbound_send_classify.hpp"\n' + self.srcs[name]))
         self.assertNew(self.mutated("tests/unit/server/test_other.cpp", '#include "../../../server/core/src/outbound_send_classify.hpp"\n'))
-        # allowed users stay quiet
-        self.assertEqual(self.mutated("tests/unit/server/test_outbound_send_classify.cpp",
+        # a classify test file of its own is not on the allow-list
+        self.assertNew(self.mutated("tests/unit/server/test_outbound_send_classify.cpp",
+                                    '#include "../../../server/core/src/outbound_send_classify.hpp"\n'))
+        # the one allowed unit test stays quiet
+        self.assertEqual(self.mutated("tests/unit/server/test_outbound_send_outcome.cpp",
                                       '#include "../../../server/core/src/outbound_send_classify.hpp"\n'), self.base)
 
     def test_store_pack_vendor_headers_are_caught(self):

@@ -94,10 +94,15 @@ struct SendCore {
 /// The call's result. `core` is held by value and moved once (A-NN5).
 struct SendResult {
     SendCore core;
-    /// The close guard's latched decision for the last attempt (reason code is logged as well).
-    /// `CleanReason::NotMarked` when the call never reached `mark_clean` (every outcome other than
-    /// `Complete`, and every call that constructed no client).
-    CleanDecision release;
+    /// The close guard's record of the last attempt's release, complete at return (the guard is
+    /// released before `send` returns). Its reason code is logged as well.
+    ///  - `release.decision`: the latched decision. `CleanReason::NotMarked` when the call never
+    ///    reached `mark_clean` (every outcome other than `Complete`, and every call that
+    ///    constructed no client).
+    ///  - `release.annotation`: `ReleaseAnnotation::RstAfterClean` when a CLEAN release saw the
+    ///    kernel RST the SHUT_RDWR known limit describes (verdict requirement 8); the decision
+    ///    stays CLEAN and the outcome is unchanged.
+    ReleaseRecord release;
     /// Destination addresses tried (one per guarded attempt). 0 when no client was constructed.
     std::uint8_t attempts = 0;
 };
@@ -135,9 +140,12 @@ struct TransportConfig {
     bool tcp_nodelay = true;
     /// PEM CA bundle file for server verification; empty = the OS trust store.
     std::string ca_cert_path;
-    /// TEST SEAM. Empty in production. When set, called at each `TransportHook` point of an
-    /// attempt; it may throw, which the transport must treat as `ExceptionDuringSend` once a client
-    /// exists.
+    /// TEST-ONLY SEAM: null in production, where nothing sets it. When set, it is called at each
+    /// `TransportHook` point of an attempt and may throw. A throw after a client exists ends the
+    /// call as Ambiguous `ExceptionDuringSend`, with no further address tried (S12). A throw from
+    /// the `SocketOptions` wrapper happens inside httplib's socket creation, before the library
+    /// holds the descriptor. The wrapper must therefore catch it, refuse the connect (the M4
+    /// refusal) and report it after `send()` returns, so the socket is not leaked (G5).
     std::function<void(TransportHook)> fault_hook;
 };
 

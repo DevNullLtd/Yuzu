@@ -647,3 +647,15 @@ template <> struct Catch::StringMaker<yuzu::server::outbound::CleanReason> {
         return std::string(yuzu::server::outbound::clean_reason_name(r));
     }
 };
+
+template <> struct Catch::StringMaker<yuzu::server::outbound::ReleaseAnnotation> {
+    static std::string convert(yuzu::server::outbound::ReleaseAnnotation a) {
+        return std::string(yuzu::server::outbound::annotation_name(a));
+    }
+};
+
+template <> struct Catch::StringMaker<yuzu::server::outbound::DrainEnd> {
+    static std::string convert(yuzu::server::outbound::DrainEnd e) {
+        return std::string(yuzu::server::outbound::drain_end_name(e));
+    }
+};

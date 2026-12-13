@@ -510,7 +510,7 @@ TEST_CASE("partb T7h: within the cap, complete: Definite, body intact (control f
         const auto tr = timed_send(t, post(l.url(), "{}"), deadline_in(3s));
         YUZU_CHECK_SEND(tr.r, O::Definite, R::Complete);
         CHECK(tr.r.core.response_body == body);
-        CHECK(tr.r.release.clean());
+        CHECK(tr.r.release.decision.clean());
     }
     const auto cs = settled(l, static_cast<std::size_t>(n));
     CHECK(cs.size() == static_cast<std::size_t>(n));
@@ -556,7 +556,7 @@ TEST_CASE("partb T4a-d: drips before and after the status, by D + 500 ms (EC2, A
             CHECK(tr.r.core.status == 200); // status captured
         CHECK(tr.returned_at >= d.at - 50ms);
         CHECK(within_hard_end(tr, d));
-        CHECK(tr.r.release.reason == ob::CleanReason::NotMarked);
+        CHECK(tr.r.release.decision.reason == ob::CleanReason::NotMarked);
     }
     const auto cs = settled(l, static_cast<std::size_t>(n));
     INFO(describe(cs));
@@ -655,7 +655,7 @@ TEST_CASE("partb T5b: a stalled 8 MiB upload ends by D + 500 ms with RST, nothin
         INFO("returned " << ms_after_deadline(tr, d) << " ms after D");
         YUZU_CHECK_SEND(tr.r, O::Ambiguous, R::DeadlineExceeded);
         CHECK(within_hard_end(tr, d));
-        CHECK(tr.r.release.reason == ob::CleanReason::NotMarked); // abortive
+        CHECK(tr.r.release.decision.reason == ob::CleanReason::NotMarked); // abortive
     }
     const auto cs = settled(l, static_cast<std::size_t>(n));
     INFO(describe(cs));
