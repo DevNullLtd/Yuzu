@@ -9,15 +9,21 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "imprint_db.hpp"
+#include "imprint_maintenance.hpp"
+#include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
 
 #include <sqlite3.h>
 
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <semaphore>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -924,4 +930,129 @@ TEST_CASE("imprint db: lowering the budget reports a pending reduction until the
     CHECK_FALSE(idle->pending);
     CHECK(idle->evicted_names == 0);
     CHECK(idle->freed_pages == 0);
+}
+
+namespace {
+
+bool never_stop() { return false; }
+
+struct Snapshot {
+    StorageBytes bytes;
+    std::string rows;
+    bool operator==(const Snapshot& o) const {
+        return bytes.page_count == o.bytes.page_count && bytes.freelist_count == o.bytes.freelist_count &&
+               bytes.wal_bytes == o.bytes.wal_bytes && rows == o.rows;
+    }
+};
+
+Snapshot snapshot_of(Store& s) {
+    return {s.db->storage_bytes(),
+            count_of(s, "SELECT (SELECT count(*) FROM paths) || '/' || (SELECT count(*) FROM files) "
+                        "|| '/' || (SELECT count(*) FROM coverage) || '/' || (SELECT count(*) FROM dirs)")};
+}
+
+} // namespace
+
+TEST_CASE("imprint tick: with the switch off it performs no write, and on it enforces the budget",
+          "[imprint][db][worker]") {
+    // Class 17: the plugin honours its own switch. Off, a store that is over its budget is left
+    // exactly as found (row counts and storage bytes); on, the same store is trimmed.
+    Store s{"yuzu_test_imprint_tick_"};
+    const int64_t small_ceiling = hard_ceiling_pages(kMinBudgetBytes, 4096);
+    REQUIRE(s.db->apply_budget(256 * kMiB).has_value());
+    fill_to_pages(s, small_ceiling + 800);
+    Settings settings;
+    settings.budget_bytes = kMinBudgetBytes;
+    settings.enabled = false;
+    REQUIRE(s.db->save_settings(settings).has_value());
+
+    const Snapshot before = snapshot_of(s);
+    CHECK(run_tick(*s.db, never_stop, 100) == TickOutcome::idle);
+    CHECK(run_tick(*s.db, never_stop, 101) == TickOutcome::idle);
+    CHECK(snapshot_of(s) == before);
+
+    settings.enabled = true;
+    REQUIRE(s.db->save_settings(settings).has_value());
+    CHECK(run_tick(*s.db, never_stop, 102) == TickOutcome::more);
+    CHECK_FALSE(snapshot_of(s) == before);
+    int ticks = 0;
+    while (run_tick(*s.db, never_stop, 103) == TickOutcome::more && ++ticks < 200) {
+    }
+    CHECK(ticks < 200);
+    CHECK(s.db->storage_bytes().page_count <= small_ceiling);
+    CHECK(run_tick(*s.db, never_stop, 104) == TickOutcome::idle);
+}
+
+TEST_CASE("imprint tick: a stop request ends the tick between batches", "[imprint][db][worker]") {
+    Store s{"yuzu_test_imprint_tick_stop_"};
+    const int64_t small_ceiling = hard_ceiling_pages(kMinBudgetBytes, 4096);
+    REQUIRE(s.db->apply_budget(256 * kMiB).has_value());
+    fill_to_pages(s, small_ceiling + 3000);
+    Settings settings;
+    settings.budget_bytes = kMinBudgetBytes;
+    REQUIRE(s.db->save_settings(settings).has_value());
+
+    int checks = 0;
+    const auto stop_after_two = [&checks] { return ++checks > 2; };
+    CHECK(run_tick(*s.db, stop_after_two, 1) == TickOutcome::more);
+    CHECK(checks == 3); // two batches ran; the third check stopped the tick
+}
+
+TEST_CASE("imprint worker: a stop request returns within the batch in flight",
+          "[imprint][db][worker]") {
+    // The tick below stands for a batch of eviction: it blocks on a gate the test controls. A stop
+    // request must end the thread after that batch and not start another.
+    using namespace std::chrono_literals;
+    std::counting_semaphore<64> gate{0};
+    std::binary_semaphore entered{0};
+    std::atomic<int> batches{0};
+    MaintenanceWorker worker{
+        [&](const std::function<bool()>& stop) {
+            while (!stop()) {
+                ++batches;
+                entered.release();
+                gate.acquire();
+            }
+            return TickOutcome::idle;
+        },
+        1h};
+    yuzu::test::must_return_within(10s, "the worker enters its first batch", [&] { entered.acquire(); });
+    worker.request_stop();
+    gate.release(32); // room for many more batches: none may start
+    yuzu::test::must_return_within(10s, "the worker joins", [&] { worker.join(); });
+    CHECK(batches == 1);
+}
+
+TEST_CASE("imprint worker: it ticks at once, again when woken, and the destructor joins",
+          "[imprint][db][worker]") {
+    using namespace std::chrono_literals;
+    std::counting_semaphore<64> ran{0};
+    std::atomic<int> ticks{0};
+    {
+        MaintenanceWorker worker{[&](const std::function<bool()>&) {
+                                     ++ticks;
+                                     ran.release();
+                                     return TickOutcome::idle;
+                                 },
+                                 1h};
+        yuzu::test::must_return_within(10s, "the first tick", [&] { ran.acquire(); });
+        worker.wake();
+        yuzu::test::must_return_within(10s, "the woken tick", [&] { ran.acquire(); });
+        CHECK(ticks == 2);
+    } // the destructor signals the thread out of its hour-long wait and joins it
+    CHECK(ticks == 2);
+}
+
+TEST_CASE("imprint worker: a tick that throws is contained and the worker keeps its place",
+          "[imprint][db][worker]") {
+    using namespace std::chrono_literals;
+    std::counting_semaphore<64> ran{0};
+    MaintenanceWorker worker{[&](const std::function<bool()>&) -> TickOutcome {
+                                 ran.release();
+                                 throw std::runtime_error("injected");
+                             },
+                             1h};
+    yuzu::test::must_return_within(10s, "the throwing tick", [&] { ran.acquire(); });
+    worker.wake();
+    yuzu::test::must_return_within(10s, "the next tick", [&] { ran.acquire(); });
 }

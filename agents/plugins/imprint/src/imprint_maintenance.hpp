@@ -1,0 +1,73 @@
+/**
+ * imprint_maintenance.hpp -- the maintenance worker: the plugin's one thread, and the tick it runs.
+ *
+ * The worker owns a std::thread. Its destructor signals the thread and joins it, so no thread
+ * outlives the plugin (ADR-3019 invariant 7). A tick is a bounded run of batches that checks the
+ * stop request between batches, so a join returns within one batch of eviction or trim. In this
+ * build a tick reads the settings and enforces the byte budget; it walks nothing, hashes nothing
+ * and reads no file outside the data directory.
+ */
+#pragma once
+
+#include "imprint_db.hpp"
+
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <thread>
+
+namespace yuzu::imprint {
+
+/// Batches one tick runs at most before it returns and lets the worker wait.
+inline constexpr int kMaxBatchesPerTick = 8;
+/// Names evicted and pages trimmed per batch.
+inline constexpr int64_t kBatchRows = 500;
+inline constexpr int64_t kBatchPages = 256;
+/// How long an idle worker waits before its next tick unless it is woken.
+inline constexpr std::chrono::seconds kTickInterval{60};
+
+enum class TickOutcome {
+    idle,        ///< nothing to do: the switch is off, or the store is within its budget
+    more,        ///< a batch ran and the budget is not yet met: tick again at once
+    store_error, ///< the settings or the store could not be read or written
+};
+
+/// One tick. Off means no index work and no store write: the settings are read and nothing else.
+/// `stop_requested` is checked between batches.
+[[nodiscard]] TickOutcome run_tick(ImprintDb& db, const std::function<bool()>& stop_requested,
+                                   int64_t now_epoch_seconds);
+
+/// The plugin's one worker thread. Runs `tick` at once, then again after each `interval` or sooner
+/// when woken, and at once again while the tick answers `more`.
+class MaintenanceWorker {
+public:
+    using Tick = std::function<TickOutcome(const std::function<bool()>& stop_requested)>;
+
+    MaintenanceWorker(Tick tick, std::chrono::milliseconds interval);
+    /// Signals the thread and joins it.
+    ~MaintenanceWorker();
+    MaintenanceWorker(const MaintenanceWorker&) = delete;
+    MaintenanceWorker& operator=(const MaintenanceWorker&) = delete;
+
+    /// Runs a tick soon (the settings changed).
+    void wake();
+    /// Asks the thread to stop after its current batch; does not wait.
+    void request_stop();
+    /// Waits for the thread to end. Idempotent.
+    void join();
+
+private:
+    void run();
+
+    Tick tick_;
+    std::chrono::milliseconds interval_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool stop_{false};
+    bool wake_{false};
+    std::thread thread_;
+};
+
+} // namespace yuzu::imprint
