@@ -834,6 +834,13 @@ inline constexpr std::size_t kBatchBytes = 64u * 1024; // one GetFileInformation
     return std::wstring(s.begin(), s.end());
 }
 
+/// The eight bytes at `p` as one little-endian value (every Windows target is).
+[[nodiscard]] inline std::uint64_t read_u64(const BYTE* p) {
+    std::uint64_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
 /// What a handle says about its file right now: the pair unchanged() compares, and the attributes the
 /// open checks.
 struct Stamp {
@@ -854,16 +861,24 @@ struct Stamp {
     return s;
 }
 
-/// The batches of directory records of an open directory handle: the first call restarts the scan, the next
-/// ones continue it, an empty span is the end of the directory and nullopt is an OS failure. `buffer` and
-/// `restart` are the caller's (8-byte aligned storage, and the first-call flag), which must outlive the source.
-[[nodiscard]] inline DirBatchSource batch_source(HANDLE h, std::vector<std::uint64_t>& buffer, bool& restart) {
-    return [h, &buffer, &restart]() -> std::optional<std::span<const std::byte>> {
-        const auto cls = restart ? FileIdBothDirectoryRestartInfo : FileIdBothDirectoryInfo;
-        restart = false;
-        if (GetFileInformationByHandleEx(h, cls, buffer.data(), static_cast<DWORD>(kBatchBytes)))
-            return std::span<const std::byte>{reinterpret_cast<const std::byte*>(buffer.data()), kBatchBytes};
-        if (GetLastError() == ERROR_NO_MORE_FILES)
+/// What one pass over a directory carries between its calls: the 8-byte aligned storage of the records, the first-call
+/// flag (the first call restarts the scan, the next ones continue it), and the OS error of the call that failed.
+struct Scan {
+    std::vector<std::uint64_t> buffer = std::vector<std::uint64_t>(kBatchBytes / sizeof(std::uint64_t));
+    bool restart{true};
+    DWORD error{0};
+};
+
+/// The batches of directory records of an open directory handle, as one pass over it: an empty span is the end of
+/// the directory and nullopt is an OS failure (its error is left in `scan.error`). `scan` must outlive the source.
+[[nodiscard]] inline DirBatchSource batch_source(HANDLE h, Scan& scan) {
+    return [h, &scan]() -> std::optional<std::span<const std::byte>> {
+        const auto cls = scan.restart ? FileIdBothDirectoryRestartInfo : FileIdBothDirectoryInfo;
+        scan.restart = false;
+        if (GetFileInformationByHandleEx(h, cls, scan.buffer.data(), static_cast<DWORD>(kBatchBytes)))
+            return std::span<const std::byte>{reinterpret_cast<const std::byte*>(scan.buffer.data()), kBatchBytes};
+        scan.error = GetLastError();
+        if (scan.error == ERROR_NO_MORE_FILES)
             return std::span<const std::byte>{}; // the end of the directory
         return std::nullopt;
     };
@@ -900,9 +915,8 @@ namespace win_detail {
 [[nodiscard]] inline ListResult list_directory(const std::string& dir, std::size_t cap, const DriveClassTest& drive_class) {
     const auto opened = win_detail::open_dir_for_listing(dir, drive_class);
     if (opened.status == yuzu::win::NoReparseOpen::ok) {
-        std::vector<std::uint64_t> buffer(win_detail::kBatchBytes / sizeof(std::uint64_t)); // 8-byte aligned records
-        bool restart = true;
-        return list_from_batches(win_detail::batch_source(opened.file.get(), buffer, restart), cap);
+        win_detail::Scan scan;
+        return list_from_batches(win_detail::batch_source(opened.file.get(), scan), cap);
     }
     ListResult out;
     // Not opened: missing, a reparse point on the way, refused, a volume that is not fixed, or a name it
@@ -927,16 +941,18 @@ namespace win_detail {
     BY_HANDLE_FILE_INFORMATION info{};
     if (!GetFileInformationByHandle(opened.file.get(), &info))
         return failed;
-    std::vector<std::uint64_t> buffer(win_detail::kBatchBytes / sizeof(std::uint64_t));
-    bool restart = true;
-    ListResult page =
-        list_page_from_batches(win_detail::batch_source(opened.file.get(), buffer, restart), floor, cap, stop);
+    win_detail::Scan scan;
+    ListResult page = list_page_from_batches(win_detail::batch_source(opened.file.get(), scan), floor, cap, stop);
     if (page.error) // an interrupted page is an error with the cause `interrupted`: it is returned as it is
         return page;
     page.dev = info.dwVolumeSerialNumber;
     page.file_id = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
     return page;
 }
+
+/// The batches of one directory's records, as the leg asks for them: the OS's by default, a fixed source in a unit case
+/// that counts the passes made over a directory.
+using BatchSourceOf = std::function<DirBatchSource(HANDLE dir, win_detail::Scan& scan)>;
 
 /// How a leg is asked to read one directory. Everything but the volume is optional.
 struct WinDirLegOptions {
@@ -947,6 +963,9 @@ struct WinDirLegOptions {
     std::optional<std::string> fs_name;
     /// Asked ONCE, before the volume root is opened (the drive-type rule); false refuses every call of the leg.
     std::function<bool()> admit;
+    /// The most the names of one pass over a directory keep for its later pages (PageSet).
+    std::size_t page_set_bytes{kPageSetBytes};
+    BatchSourceOf batch_source; // empty: GetFileInformationByHandleEx on the held handle
 };
 
 /// THE ONE WINDOWS DIRECTORY LEG. One volume, opened once and then held: the volume root by `open_root`, every
@@ -1023,6 +1042,69 @@ public:
         return out;
     }
 
+    /// Lists `dir`, at most `cap` entries, sorted by name. The directory's identity is read from the held handle
+    /// (device, file id, creation stamp); a listing without a device is not one. Every entry is typed by the leg's
+    /// reparse policy and carries the id the one id policy gives it.
+    [[nodiscard]] ListResult list(const std::string& dir, std::size_t cap) {
+        ListResult out;
+        const Acquired a = open_listing(dir, out);
+        if (out.error)
+            return out;
+        win_detail::Scan scan;
+        ListResult listed = list_from_batches(source_of(a.handle, scan), cap);
+        if (listed.error) {
+            out.error = true;
+            out.cause = win_rules::list_error_of(yuzu::agent::confined_fs::Reason::OsError, scan.error, 0);
+            return out;
+        }
+        out.entries = std::move(listed.entries);
+        out.truncated = listed.truncated;
+        for (DirEntry& e : out.entries)
+            finish(e);
+        return out;
+    }
+
+    /// One page of `dir` (FsOps::list_page): the `cap` entries that sort first above `floor`. The names of ONE pass
+    /// over the held handle are kept in a PageSet, and the next page of the same directory, of the same identity,
+    /// whose floor the set covers is served from it with no second pass; a set that cannot answer takes a new pass,
+    /// which replaces it. `stop` (may be empty) is asked before every batch of a pass and a true answer abandons the
+    /// page as an `interrupted` one, leaving no set behind. The error rules are list()'s.
+    [[nodiscard]] ListResult list_page(const std::string& dir, const ListFloor& floor, std::size_t cap,
+                                       const std::function<bool()>& stop) {
+        ListResult out;
+        const Acquired a = open_listing(dir, out);
+        if (out.error) {
+            pages_.reset();
+            return out;
+        }
+        if (pages_ && pages_->dir == dir && pages_->dev == out.dev && pages_->file_id == out.file_id &&
+            pages_->set.can_answer(floor, cap)) {
+            ListResult served = pages_->set.page(floor, cap);
+            out.entries = std::move(served.entries);
+            out.truncated = served.truncated;
+            return out;
+        }
+        pages_.reset(); // a pass replaces the set; one that fails or is stopped leaves none
+        PageSet set(floor, options_.page_set_bytes);
+        win_detail::Scan scan;
+        switch (fill_page_set(source_of(a.handle, scan), set, stop, [this](DirEntry& e) { finish(e); })) {
+        case PassEnd::interrupted:
+            return interrupted_page();
+        case PassEnd::failed:
+            out.error = true;
+            out.cause = win_rules::list_error_of(yuzu::agent::confined_fs::Reason::OsError, scan.error, 0);
+            return out;
+        case PassEnd::done:
+            break;
+        }
+        set.seal();
+        ListResult served = set.page(floor, cap);
+        out.entries = std::move(served.entries);
+        out.truncated = served.truncated;
+        pages_.emplace(HeldPages{dir, out.dev, out.file_id, std::move(set)});
+        return out;
+    }
+
     /// The identity of the volume root, for the opens a caller makes below a handle this leg holds. Valid once a
     /// call has succeeded.
     [[nodiscard]] const yuzu::agent::confined_fs::FileIdentity& identity() const { return volume_->identity(); }
@@ -1082,6 +1164,49 @@ private:
         }
     }
 
+    /// The directory `dir` and its identity, read from the held handle into `out`: the 128-bit FileIdInfo gives the
+    /// device (the 64-bit volume serial) and, where ids are stable, the id; where it is not answered (the FAT family)
+    /// the device is the 32-bit serial of the volume root and the id is UNKNOWN. The creation stamp comes from the
+    /// same handle. A failure leaves `out.error` set (and `out.cause` for an open that failed).
+    [[nodiscard]] Acquired open_listing(const std::string& dir, ListResult& out) {
+        Acquired a = acquire(dir);
+        if (a.failure) {
+            out.error = true;
+            out.cause = a.failure->list;
+            return a;
+        }
+        FILE_ID_INFO info{};
+        if (::GetFileInformationByHandleEx(a.handle, FileIdInfo, &info, sizeof(info)) != 0) {
+            out.dev = info.VolumeSerialNumber;
+            out.file_id = win_rules::stable_id(stable_, win_detail::read_u64(info.FileId.Identifier),
+                                               win_detail::read_u64(info.FileId.Identifier + 8));
+        } else {
+            out.dev = volume_->identity().volume_serial;
+        }
+        if (out.dev == 0) { // a listing without a device is not one
+            out.error = true;
+            return a;
+        }
+        FILE_BASIC_INFO basic{};
+        if (::GetFileInformationByHandleEx(a.handle, FileBasicInfo, &basic, sizeof(basic)) != 0)
+            out.birth = birth_micros_from_filetime(static_cast<std::uint64_t>(basic.CreationTime.QuadPart));
+        return a;
+    }
+
+    [[nodiscard]] DirBatchSource source_of(HANDLE dir, win_detail::Scan& scan) const {
+        return options_.batch_source ? options_.batch_source(dir, scan) : win_detail::batch_source(dir, scan);
+    }
+
+    /// Types a decoded entry by the leg's reparse policy and puts the one id policy on its id.
+    void finish(DirEntry& e) const {
+        const auto attributes = static_cast<std::uint32_t>(e.leg_hint >> 32);
+        const auto tag = static_cast<std::uint32_t>(e.leg_hint & 0xFFFFFFFFu);
+        const win_rules::Listed l = win_rules::classify_for(options_.reparse, attributes, tag, e.gap.has_value());
+        e.type = l.type;
+        e.gap = l.gap;
+        e.file_id = win_rules::stable_id(stable_, e.file_id, 0);
+    }
+
     [[nodiscard]] static HANDLE duplicate_of(HANDLE h) {
         HANDLE dup = INVALID_HANDLE_VALUE;
         if (::DuplicateHandle(::GetCurrentProcess(), h, ::GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS) == 0)
@@ -1107,6 +1232,15 @@ private:
     std::optional<win_rules::OpenFailure> failure_;
     std::optional<yuzu::agent::confined_fs::ConfinedRoot> volume_;
     std::vector<Frame> stack_; // [0] the walk root, then one frame per directory below it
+
+    // The names of the last paged pass (list_page): the directory it read, that directory's identity and the set.
+    struct HeldPages {
+        std::string dir;
+        std::uint64_t dev;
+        std::uint64_t file_id;
+        PageSet set;
+    };
+    std::optional<HeldPages> pages_;
 };
 
 /// One positioned ReadFile on `h` as read_range's ReadOnce: the count read (0 at end of file), nullopt when the

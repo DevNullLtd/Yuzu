@@ -916,18 +916,6 @@ TEST_CASE("fs_walk_win: which open a listing takes", "[fs_walk][fs_win]") {
     CHECK(asked.empty());
 }
 
-TEST_CASE("fs_walk_win: a failed open reads in the walk's two vocabularies", "[fs_walk][fs_win]") {
-    namespace wr = win_rules;
-    namespace cfs = yuzu::agent::confined_fs;
-    const auto f = wr::failure_of(cfs::Reason::OsError, 2, 0); // ERROR_FILE_NOT_FOUND
-    CHECK(f.root == RootState::not_found);
-    CHECK(f.list == ListError::unreadable);
-    CHECK(wr::failure_of(cfs::Reason::OsError, 5, 0).list == ListError::permission_denied);
-    CHECK(wr::failure_of(cfs::Reason::ReparseRejected, 0, wr::kTagMountPoint).root == RootState::is_link);
-    CHECK(wr::dataless_failure().list == ListError::dataless);
-    CHECK(wr::dataless_failure().root == RootState::other);
-}
-
 TEST_CASE("fs_walk_win: a leg that refuses reparse directories types every reparse entry a link", "[fs_walk][fs_win]") {
     namespace wr = win_rules;
     namespace cfs = yuzu::agent::confined_fs;
@@ -958,6 +946,18 @@ TEST_CASE("fs_walk_win: a leg that refuses reparse directories types every repar
           yuzu::shared::file_search::GapCause::name_too_long);
     CHECK(wr::classify_for(cfs::ReparseDirs::allow_populated_cloud, 0, 0, true).gap ==
           yuzu::shared::file_search::GapCause::name_too_long);
+}
+
+TEST_CASE("fs_walk_win: a failed open reads in the walk's two vocabularies", "[fs_walk][fs_win]") {
+    namespace wr = win_rules;
+    namespace cfs = yuzu::agent::confined_fs;
+    const auto f = wr::failure_of(cfs::Reason::OsError, 2, 0); // ERROR_FILE_NOT_FOUND
+    CHECK(f.root == RootState::not_found);
+    CHECK(f.list == ListError::unreadable);
+    CHECK(wr::failure_of(cfs::Reason::OsError, 5, 0).list == ListError::permission_denied);
+    CHECK(wr::failure_of(cfs::Reason::ReparseRejected, 0, wr::kTagMountPoint).root == RootState::is_link);
+    CHECK(wr::dataless_failure().list == ListError::dataless);
+    CHECK(wr::dataless_failure().root == RootState::other);
 }
 
 TEST_CASE("fs_walk_win: the components of a walk path below its drive", "[fs_walk][fs_win]") {
@@ -1069,6 +1069,47 @@ struct WinTree {
 /// has its own case below.
 [[nodiscard]] FsOps real_ops() {
     return make_fs_ops([](char) { return DriveClass::fixed; });
+}
+
+/// A WinDirLeg over the drive of `any`, whose walk paths are `X:/...` and whose frame 0 is the volume root, with the
+/// drive judged fixed (the drive class is the volume rule's own case).
+[[nodiscard]] std::unique_ptr<WinDirLeg> leg_over(const fs::path& any, WinDirLegOptions options = {}) {
+    const auto drive = drive_of_walk_path(walk_of(any));
+    REQUIRE(drive.has_value());
+    return std::make_unique<WinDirLeg>(
+        std::string{*drive, ':', '\\'}, std::vector<std::string>{},
+        [](const std::string& dir) { return walk_components(dir); }, std::move(options));
+}
+
+/// What the volume itself says about a directory, read through a handle the test opened on its own: the identity a
+/// listing of it reports (device and file id as the one id policy gives them, creation stamp in microseconds).
+struct VolumeSays {
+    std::uint64_t dev{0};
+    std::uint64_t file_id{0}; // 0 where the filesystem's ids are not stable
+    std::uint64_t birth{0};
+    bool stable{false};
+};
+
+[[nodiscard]] VolumeSays volume_says(const fs::path& dir) {
+    const yuzu::win::NoReparseHandle h{::CreateFileW(dir.c_str(), FILE_READ_ATTRIBUTES,
+                                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                                     OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
+    REQUIRE(h.get() != INVALID_HANDLE_VALUE);
+    FILE_ID_INFO id{};
+    REQUIRE(::GetFileInformationByHandleEx(h.get(), FileIdInfo, &id, sizeof(id)));
+    FILE_BASIC_INFO basic{};
+    REQUIRE(::GetFileInformationByHandleEx(h.get(), FileBasicInfo, &basic, sizeof(basic)));
+    wchar_t fs_name[MAX_PATH + 1] = {};
+    REQUIRE(::GetVolumeInformationByHandleW(h.get(), nullptr, 0, nullptr, nullptr, nullptr, fs_name, MAX_PATH + 1));
+    VolumeSays out;
+    out.stable = std::wstring_view{fs_name} == L"NTFS";
+    out.dev = id.VolumeSerialNumber;
+    std::uint64_t low = 0, high = 0;
+    std::memcpy(&low, id.FileId.Identifier, sizeof(low));
+    std::memcpy(&high, id.FileId.Identifier + 8, sizeof(high));
+    out.file_id = win_rules::stable_id(out.stable, low, high);
+    out.birth = birth_micros_from_filetime(static_cast<std::uint64_t>(basic.CreationTime.QuadPart));
+    return out;
 }
 
 /// Nothing when `ec` is clear, SKIP when only a missing privilege stopped a symbolic link (no
@@ -1737,6 +1778,150 @@ TEST_CASE("fs_walk_win: a drive root is not a file", "[fs_walk][fs_win]") {
     CHECK(ops.open_file(seed).has_value());
     CHECK(open_regular_file(seed, fixed).has_value());
     CHECK(open_for_content(seed, fixed).has_value());
+}
+
+TEST_CASE("fs_walk_win leg: WinDirLeg lists a temp tree sorted, typed, with the identity of the held directory",
+          "[fs_walk][fs_win][leg]") {
+    WinTree t;
+    write_file(t.root / "b.txt", "x");
+    write_file(t.root / "a.txt", "x");
+    REQUIRE(fs::create_directory(t.root / "c"));
+    const auto leg = leg_over(t.root);
+    const ListResult r = leg->list(walk_of(t.root), 100);
+    REQUIRE_FALSE(r.error);
+    CHECK(names_of(r) == std::vector<std::string>{"a.txt", "b.txt", "c"});
+    CHECK(by_name(r).at("a.txt") == Type::file);
+    CHECK(by_name(r).at("c") == Type::dir);
+    const VolumeSays says = volume_says(t.root);
+    CHECK(r.dev == says.dev);
+    CHECK(r.file_id == says.file_id);
+    CHECK(r.birth == says.birth);
+    CHECK(leg->stable_ids() == says.stable);
+    if (says.stable) { // NTFS: every entry carries the id the volume gives it, and the directory's is the id it reports
+        for (const DirEntry& e : r.entries)
+            CHECK(e.file_id != 0);
+    }
+    const ListResult capped = leg->list(walk_of(t.root), 2);
+    CHECK(capped.truncated);
+    CHECK(capped.entries.size() == 2);
+    CHECK(leg->list(walk_of(t.root / "absent"), 10).error);
+    CHECK(leg->list(walk_of(t.root / "a.txt"), 10).error); // a file is no directory
+    CHECK(leg->list("C:/x:stream", 10).error);              // a data stream is no directory
+}
+
+TEST_CASE("fs_walk_win leg: a junction is typed link, never entered, and a leg that refuses reparse dirs says so",
+          "[fs_walk][fs_win][leg]") {
+    WinTree t;
+    const fs::path target = t.root / "target";
+    REQUIRE(fs::create_directory(target));
+    write_file(target / "secret.jar", "secret");
+    const fs::path link = t.root / "link";
+    REQUIRE(yuzu::test::create_junction(link, target));
+    yuzu::test::JunctionCleanup cleanup{link};
+
+    const auto leg = leg_over(t.root);
+    const ListResult top = leg->list(walk_of(t.root), 100);
+    REQUIRE_FALSE(top.error);
+    CHECK(by_name(top).at("link") == Type::link);
+    CHECK(by_name(top).at("target") == Type::dir);
+    const ListResult through = leg->list(walk_of(link), 100);
+    CHECK(through.error);
+    CHECK(through.entries.empty());
+    // Reached through a hop of the path: refused as well, the target's own listing being the control.
+    CHECK(leg->list(walk_of(link / "x"), 100).error);
+    CHECK_FALSE(leg->list(walk_of(target), 100).error);
+    // The root state of the junction is a link, of an absent directory not_found.
+    CHECK(leg->acquire(walk_of(link)).failure.value().root == RootState::is_link);
+    CHECK(leg->acquire(walk_of(t.root / "absent")).failure.value().root == RootState::not_found);
+    CHECK_FALSE(leg->acquire(walk_of(target)).failure.has_value());
+}
+
+TEST_CASE("fs_walk_win leg: the pages of a directory are one enumeration per page set, counted at the batch source",
+          "[fs_walk][fs_win][leg]") {
+    WinTree t;
+    REQUIRE(fs::create_directory(t.root / "d"));
+    for (int i = 0; i < 30; ++i) {
+        char name[16];
+        std::snprintf(name, sizeof name, "n%06d", i);
+        write_file(t.root / "d" / name, "");
+    }
+    const std::string dir = walk_of(t.root / "d");
+    const auto read_all = [&](WinDirLeg& leg, std::size_t cap) {
+        std::vector<std::string> joined;
+        ListFloor floor;
+        for (std::size_t pages = 0;; ++pages) {
+            REQUIRE(pages < 40);
+            const ListResult page = leg.list_page(dir, floor, cap, {});
+            REQUIRE_FALSE(page.error);
+            for (const DirEntry& e : page.entries)
+                joined.push_back(e.name);
+            if (!page.truncated)
+                break;
+            REQUIRE_FALSE(page.entries.empty());
+            floor = {page.entries.back().name, false};
+        }
+        return joined;
+    };
+
+    // A set that holds the directory: four pages, one pass.
+    int passes = 0;
+    WinDirLegOptions whole;
+    whole.batch_source = [&passes](HANDLE h, win_detail::Scan& scan) {
+        ++passes;
+        return win_detail::batch_source(h, scan);
+    };
+    const auto leg = leg_over(t.root, std::move(whole));
+    const std::vector<std::string> all = read_all(*leg, 8);
+    CHECK(all.size() == 30);
+    CHECK(std::set<std::string>(all.begin(), all.end()).size() == 30); // every name once
+    CHECK(passes == 1);
+    CHECK(read_all(*leg, 5) == all); // another page size over the same set: still no second pass
+    CHECK(passes == 1);
+
+    // A set of room for a few names: every refill is one more pass, and the pages still add up.
+    int small_passes = 0;
+    WinDirLegOptions small;
+    small.page_set_bytes = 4 * (sizeof(DirEntry) + 8);
+    small.batch_source = [&small_passes](HANDLE h, win_detail::Scan& scan) {
+        ++small_passes;
+        return win_detail::batch_source(h, scan);
+    };
+    const auto cut = leg_over(t.root, std::move(small));
+    CHECK(read_all(*cut, 3) == all);
+    CHECK(small_passes > 1);
+}
+
+TEST_CASE("fs_walk_win leg: a filesystem without stable ids reports id 0 and the directory is not paged",
+          "[fs_walk][fs_win][leg]") {
+    WinTree t;
+    write_file(t.root / "a.txt", "x");
+    WinDirLegOptions options;
+    options.fs_name = "FAT32"; // the name decides, whatever the test drive is
+    const auto leg = leg_over(t.root, std::move(options));
+    const ListResult r = leg->list(walk_of(t.root), 100);
+    REQUIRE_FALSE(r.error);
+    CHECK(r.dev != 0);    // the device is still the volume's
+    CHECK(r.file_id == 0); // the walker never pages a directory it cannot tell
+    CHECK(r.entries.front().file_id == 0);
+    CHECK_FALSE(leg->stable_ids());
+    CHECK(leg->list_page(walk_of(t.root), {}, 10, {}).file_id == 0);
+}
+
+TEST_CASE("fs_walk_win leg: the drive rule is asked once, and a refusal is kept for every call",
+          "[fs_walk][fs_win][leg]") {
+    WinTree t;
+    int asked = 0;
+    WinDirLegOptions options;
+    options.admit = [&asked] {
+        ++asked;
+        return false;
+    };
+    const auto leg = leg_over(t.root, std::move(options));
+    CHECK(leg->root_state() == RootState::other);
+    CHECK(leg->list(walk_of(t.root), 10).error);
+    CHECK(leg->list_page(walk_of(t.root), {}, 10, {}).error);
+    CHECK(leg->acquire(walk_of(t.root)).failure.has_value());
+    CHECK(asked == 1);
 }
 
 #endif // _WIN32
