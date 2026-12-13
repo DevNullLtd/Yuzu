@@ -178,6 +178,17 @@ TEST_CASE("autoruns plugin: list emits a source status per catalog source, every
 #else
     const std::string native_id = "lnx_systemd_timers_system";
 #endif
+#if defined(__linux__)
+    // lnx_systemd_timers_system is unsupported by design when systemd is not the running init
+    // (the plugin's own /run/systemd/system test): a container or a non-systemd host has no
+    // native timer source to read, so this check cannot run there.
+    if (std::error_code sd_ec; !std::filesystem::is_directory("/run/systemd/system", sd_ec)) {
+        CHECK(autorun_row_count > 0);
+        SKIP("systemd is not running on this host (/run/systemd/system absent), so the native "
+             "source lnx_systemd_timers_system is correctly unsupported; the host-native check "
+             "runs on a systemd host");
+    }
+#endif
     bool native_supported_with_rows = false;
     for (const auto& r : rows) {
         const auto f = fields_of(r);

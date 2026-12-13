@@ -728,6 +728,10 @@ TEST_CASE("autoruns Linux leg: timer_enabled correlates a global-directory "
     yuzu::test::TempDir user_dir("yuzu_test_autoruns_user_");
     std::filesystem::create_directories(vendor_dir.path);
     std::filesystem::create_directories(user_dir.path / "timers.target.wants");
+    // An empty wants dir beside the unit, so a wants directory is always opened: without one the
+    // answer depends on whether THIS host happens to have /etc/systemd/user/timers.target.wants
+    // (no open at all is Enabled::unknown by design).
+    std::filesystem::create_directories(vendor_dir.path / "timers.target.wants");
 
     // The unit file lives ONLY in the vendor (global) directory -- this
     // mirrors /usr/lib/systemd/user on a real host.
@@ -773,7 +777,7 @@ TEST_CASE("autoruns Linux leg: timer_enabled correlates a global-directory "
         yuzu::test::TempDir bob_dir("yuzu_test_autoruns_bob_");
         yuzu::test::TempDir alice_dir("yuzu_test_autoruns_alice_");
         std::filesystem::create_directories(bob_dir.path / "timers.target.wants");
-        std::filesystem::create_directories(alice_dir.path);
+        std::filesystem::create_directories(alice_dir.path / "timers.target.wants"); // opened, empty: see above
 
         const auto bob_unit = bob_dir.path / "same.timer";
         { std::ofstream f(bob_unit); f << "[Timer]\nOnCalendar=daily\n"; }
@@ -1280,6 +1284,11 @@ TEST_CASE("autoruns Linux leg: timer_enabled's wants_scan_incomplete_out out-par
             "out-param false, never a false positive") {
         yuzu::test::TempDir good_base("yuzu_test_autoruns_wantsoutp_good_");
         std::filesystem::create_directories(good_base.path, ec); // no timers.target.wants at all: ENOENT
+        REQUIRE_FALSE(ec);
+        // An empty wants dir beside the unit, so a wants directory is always opened: without one the
+        // answer depends on whether THIS host happens to have /etc/systemd/user/timers.target.wants
+        // (no open at all is Enabled::unknown by design).
+        std::filesystem::create_directories(vendor_dir.path / "timers.target.wants", ec);
         REQUIRE_FALSE(ec);
 
         bool wants_scan_incomplete = false;
