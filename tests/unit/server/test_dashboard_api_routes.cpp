@@ -948,6 +948,51 @@ TEST_CASE("dashboard_api_routes: /api/analytics/recent reports the emitted event
     CHECK(j["count"] == 1);
 }
 
+// #4654, owner ruling 2026-12-13 "strip on read": an `approval.rejected` event stored BEFORE the
+// R9 change still carries the reviewer's comment (attributes.comment) and the approval id
+// (payload.approval_id). The route withholds both when it reads the event back; the rest of the
+// event is kept.
+TEST_CASE("dashboard_api_routes: /api/analytics/recent withholds the review comment and approval id "
+          "of a stored old-format approval event and keeps its other fields",
+          "[pg][server][routes][dashboard_api_routes][redaction]") {
+    yuzu::test::AnalyticsEventStorePg analytics;
+
+    AnalyticsEvent old_event;
+    old_event.event_type = "approval.rejected";
+    old_event.principal = "alice";
+    old_event.attributes = {{"reviewer", "alice"}, {"comment", "secret rationale"}};
+    old_event.payload = {{"approval_id", "0123abcd"}, {"definition", "keep-me"}};
+    analytics->emit(old_event);
+    AnalyticsEvent other;
+    other.event_type = "agent.registered";
+    other.attributes = {{"comment", "not an approval event"}};
+    analytics->emit(other);
+
+    Harness h;
+    h.analytics_store = analytics.get();
+    h.wire();
+
+    auto r = h.sink.Get("/api/analytics/recent");
+    REQUIRE(r);
+    REQUIRE(r->status == 200);
+    // Neither withheld value appears anywhere in the body, not just under the keys we expect.
+    CHECK(r->body.find("secret rationale") == std::string::npos);
+    CHECK(r->body.find("0123abcd") == std::string::npos);
+    auto j = json::parse(r->body);
+    REQUIRE(j["events"].size() == 2);
+    for (const auto& e : j["events"]) {
+        if (e["event_type"] == "approval.rejected") {
+            CHECK_FALSE(e["attributes"].contains("comment"));
+            CHECK_FALSE(e["payload"].contains("approval_id"));
+            CHECK(e["attributes"]["reviewer"] == "alice");
+            CHECK(e["payload"]["definition"] == "keep-me");
+            CHECK(e["principal"] == "alice");
+        } else {
+            CHECK(e["attributes"]["comment"] == "not an approval event");
+        }
+    }
+}
+
 // ── #4644: strict numeric query parameters ──────────────────────────
 
 TEST_CASE("dashboard_api_routes: /api/audit rejects a malformed since/until/limit/offset with "
