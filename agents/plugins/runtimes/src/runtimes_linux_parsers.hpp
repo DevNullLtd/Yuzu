@@ -289,24 +289,11 @@ inline constexpr std::array<std::string_view, 3> kPythonRoots{"usr/bin", "usr/lo
 
 // -- network-mount guard (pure) ---------------------------------------------------
 
-// The mountinfo text parser lives in agents/shared/network_fstype.hpp (remote_access_audit reads the
-// same table); re-exported so this plugin's call sites and tests keep their names.
+// The mountinfo text parser and the path matcher live in agents/shared/network_fstype.hpp (the other plugins that read
+// the same table share them); re-exported so this plugin's call sites and tests keep their names.
 using yuzu::shared::network_mount_points;
+using yuzu::shared::touches_network_mount; // on, under or containing a listed mount point; "/" contains everything
 using yuzu::shared::unescape_mountinfo;
-
-/// True iff `path` (absolute, normalised) is on or under a listed mount point, or contains one:
-/// a walk of `path` then touches that mount. The root mount "/" contains everything.
-[[nodiscard]] inline bool touches_network_mount(std::string_view path,
-                                                std::span<const std::string> mounts) {
-    const auto under = [](std::string_view inner, std::string_view outer) {
-        if (outer == "/") return true;
-        if (outer.size() > inner.size() || inner.substr(0, outer.size()) != outer) return false;
-        return inner.size() == outer.size() || inner[outer.size()] == '/';
-    };
-    for (const auto& m : mounts)
-        if (under(path, m) || under(m, path)) return true;
-    return false;
-}
 
 // -- POSIX walk shell ------------------------------------------------------------
 
