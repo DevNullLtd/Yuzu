@@ -12,6 +12,10 @@
  *    compare that ignores any one byte fails the per-byte case.
  *  - wipe: a guard that does not zero its buffer at scope exit fails the wipe case.
  *  - types: a copyable TagKey, a throwing move or a third verify answer fails the static_asserts.
+ *  - real platform (Windows, macOS): a key file that is not created through the operating system's
+ *    exclusive create and no-replace publish, a second writer that does not read the winner's key back,
+ *    or a refusal path that writes, fails the real-filesystem cases (a two-thread first-boot race, a
+ *    corrupt file compared byte for byte afterwards).
  *  - linux: an open_or_create or rotate that answers anything but unsupported, or that creates a file,
  *    fails the Linux case.
  *  - load: a refusal that does not reach the caller with its own reason, a load that answers ready for a
@@ -35,14 +39,24 @@
 #include <array>
 #include <cstddef>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
+#include <latch>
 #include <map>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+
+#include <aclapi.h>
+#endif
 
 namespace tk = yuzu::shared::tag_key;
 namespace ag = yuzu::agent;
@@ -715,3 +729,109 @@ TEST_CASE("tag key store: rotation is the only call that replaces an existing fi
     CHECK(fs.files.at(std::string(ag::kTagKeyFileName)).bytes == tk::encode_payload(1, key_of(0xD0)));
     CHECK_FALSE(fs.has_temp());
 }
+
+namespace {
+
+[[maybe_unused]] std::string read_all(const std::filesystem::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+[[maybe_unused]] void write_all(const std::filesystem::path& file, std::string_view bytes) {
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+} // namespace
+
+#ifdef _WIN32
+
+TEST_CASE("tag key store (Windows): the key is created wrapped under a protected DACL and loads again",
+          "[tag_key][store][windows]") {
+    const yuzu::test::TempDir dir("yuzu_test_tagkey_");
+    std::filesystem::create_directories(dir.path);
+    const auto first = ag::TagKey::open_or_create(dir.path);
+    REQUIRE(first.status == ag::TagKeyStatus::ready);
+    REQUIRE(first.key.has_value());
+    CHECK(first.created);
+    const auto file = dir.path / std::filesystem::path(ag::kTagKeyFileName);
+    REQUIRE(std::filesystem::is_regular_file(file));
+
+    // The file is the envelope around a DPAPI blob: its own magic once, never the payload's in the clear.
+    const std::string stored = read_all(file);
+    REQUIRE(tk::decode_envelope(stored).has_value());
+    std::size_t magics = 0;
+    for (std::size_t at = stored.find(tk::kMagic); at != std::string::npos;
+         at = stored.find(tk::kMagic, at + 1))
+        ++magics;
+    CHECK(magics == 1);
+
+    // The DACL is protected: it does not inherit the directory's entries.
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    REQUIRE(::GetNamedSecurityInfoW(file.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
+                                    nullptr, nullptr, nullptr, &descriptor) == ERROR_SUCCESS);
+    const std::unique_ptr<void, decltype(&::LocalFree)> descriptor_guard{descriptor, ::LocalFree};
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    REQUIRE(::GetSecurityDescriptorControl(descriptor, &control, &revision));
+    CHECK((control & SE_DACL_PROTECTED) != 0);
+
+    const auto second = ag::TagKey::open_or_create(dir.path);
+    REQUIRE(second.key.has_value());
+    CHECK_FALSE(second.created);
+    CHECK(second.key->mac(bytes_of("m")) == first.key->mac(bytes_of("m")));
+    CHECK(read_all(file) == stored);
+}
+
+TEST_CASE("tag key store (Windows): a hard-linked or corrupt key file is refused and left as it was",
+          "[tag_key][store][windows]") {
+    const yuzu::test::TempDir dir("yuzu_test_tagkey_");
+    std::filesystem::create_directories(dir.path);
+    REQUIRE(ag::TagKey::open_or_create(dir.path).key.has_value());
+    const auto file = dir.path / std::filesystem::path(ag::kTagKeyFileName);
+    const std::string stored = read_all(file);
+
+    const auto link = dir.path / "yuzu_test_hard_link";
+    REQUIRE(::CreateHardLinkW(link.c_str(), file.c_str(), nullptr));
+    const auto linked = ag::TagKey::open_or_create(dir.path);
+    CHECK(linked.status == ag::TagKeyStatus::unavailable);
+    CHECK(linked.reason == TagKeyReason::extra_links);
+    CHECK(read_all(file) == stored);
+    std::filesystem::remove(link);
+
+    write_all(file, "short");
+    const auto corrupt = ag::TagKey::open_or_create(dir.path);
+    CHECK(corrupt.status == ag::TagKeyStatus::unavailable);
+    CHECK(corrupt.reason == TagKeyReason::short_file);
+    CHECK(read_all(file) == "short");
+}
+
+TEST_CASE("tag key store (Windows): two first-boot writers end with one key", "[tag_key][store][windows]") {
+    const yuzu::test::TempDir dir("yuzu_test_tagkey_");
+    std::filesystem::create_directories(dir.path);
+    std::latch start{2};
+    std::optional<ag::TagKeyOpen> one;
+    std::optional<ag::TagKeyOpen> two;
+    std::thread writer_one([&] {
+        start.arrive_and_wait();
+        one = ag::TagKey::open_or_create(dir.path);
+    });
+    std::thread writer_two([&] {
+        start.arrive_and_wait();
+        two = ag::TagKey::open_or_create(dir.path);
+    });
+    writer_one.join();
+    writer_two.join();
+    REQUIRE(one->key.has_value());
+    REQUIRE(two->key.has_value());
+    CHECK(one->key->mac(bytes_of("m")) == two->key->mac(bytes_of("m")));
+    CHECK((one->created ? 1 : 0) + (two->created ? 1 : 0) == 1);
+    std::size_t entries = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir.path)) {
+        (void)entry;
+        ++entries;
+    }
+    CHECK(entries == 1); // the loser's temporary file is gone
+}
+
+#endif // _WIN32

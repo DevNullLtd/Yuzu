@@ -146,6 +146,12 @@ struct TagKeyOps {
     std::function<void(const std::filesystem::path& temp)> remove_temp;
 };
 
+namespace detail {
+/// The file operations of this operating system (tag_key_store_win.cpp, tag_key_store_mac.cpp): the volume
+/// check, the open-handle read, the wrap and the temporary write and publish. Defined where a key is kept.
+[[nodiscard]] TagKeyOps os_ops();
+} // namespace detail
+
 struct TagKeyOpen;
 
 class YUZU_EXPORT TagKey {

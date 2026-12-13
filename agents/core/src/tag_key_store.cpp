@@ -4,7 +4,10 @@
 
 #include <spdlog/spdlog.h>
 
+#include "crypto_random.hpp"
+
 #include <algorithm>
+#include <exception>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -166,10 +169,6 @@ TagMacCheck TagKey::verify(std::span<const std::byte> message,
                                                   : TagMacCheck::mismatch;
 }
 
-TagKeyOpen TagKey::open_or_create(const std::filesystem::path&) {
-    return TagKeyOpen{TagKeyStatus::unsupported, TagKeyReason::none, false, std::nullopt};
-}
-
 struct TagKeyOpener {
     /// The ready answer for a key read from the file, or why it is unavailable.
     static TagKeyOpen build(Loaded& loaded, bool created) {
@@ -239,8 +238,45 @@ TagKeyOpen TagKey::rotate_for_test(const std::filesystem::path& data_dir, const 
     return TagKeyOpener::rotate(data_dir, ops);
 }
 
-TagKeyOpen TagKey::rotate(const std::filesystem::path&) {
+namespace {
+
+/// The operations of this platform, or none where no key is kept. The draw and the removal of a temporary
+/// file are the same on every platform that keeps a key; the rest is the operating system's.
+std::optional<TagKeyOps> platform_ops() {
+#ifdef _WIN32
+    TagKeyOps ops = detail::os_ops();
+    ops.random = [](unsigned char* out, std::size_t n) {
+        try {
+            crypto_random_bytes(out, n);
+            return true;
+        } catch (const std::exception&) {
+            return false;
+        }
+    };
+    ops.remove_temp = [](const std::filesystem::path& temp) {
+        std::error_code ec;
+        std::filesystem::remove(temp, ec);
+    };
+    return ops;
+#else
+    return std::nullopt;
+#endif
+}
+
+TagKeyOpen unsupported() {
     return TagKeyOpen{TagKeyStatus::unsupported, TagKeyReason::none, false, std::nullopt};
+}
+
+} // namespace
+
+TagKeyOpen TagKey::open_or_create(const std::filesystem::path& data_dir) {
+    const std::optional<TagKeyOps> ops = platform_ops();
+    return ops ? TagKeyOpener::open_or_create(data_dir, *ops) : unsupported();
+}
+
+TagKeyOpen TagKey::rotate(const std::filesystem::path& data_dir) {
+    const std::optional<TagKeyOps> ops = platform_ops();
+    return ops ? TagKeyOpener::rotate(data_dir, *ops) : unsupported();
 }
 
 } // namespace yuzu::agent
