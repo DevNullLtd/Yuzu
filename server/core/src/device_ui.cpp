@@ -102,6 +102,12 @@ std::string device_column_label(const std::string& raw) {
         {"topo_kind", "Kind"},
         {"uuid", "UUID"},
         {"members", "Members"},
+        {"port_wwn", "Port WWN"},
+        {"node_wwn", "Node WWN"},
+        {"driver", "Driver"},
+        {"initiator_name", "Initiator"},
+        {"target", "Target"},
+        {"portal", "Portal"},
     };
     const auto it = kLabels.find(raw);
     return it == kLabels.end() ? raw : it->second;
