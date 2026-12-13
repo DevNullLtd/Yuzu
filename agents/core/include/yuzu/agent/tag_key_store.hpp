@@ -111,6 +111,14 @@ struct TagKeyFileRead {
     std::string bytes;                        ///< the file's bytes, at most kMaxFileBytes, when read
 };
 
+/// A temporary file the write operation made: its path, or why none was made.
+struct TagKeyTempWrite {
+    TagKeyReason reason = TagKeyReason::none;
+    std::filesystem::path temp;
+};
+
+enum class TagKeyPublish { published, exists, failed };
+
 /// The operating-system operations behind the key file. The real set is built per OS (Windows,
 /// macOS); the unit tests inject a set over an in-memory file table through `open_or_create_for_test`.
 /// A field left empty means "that step does not exist on this platform".
@@ -123,6 +131,19 @@ struct TagKeyOps {
     /// Windows: the DPAPI blob's plaintext, or nullopt when it does not unwrap on this machine.
     /// Empty when the file holds the payload as it is (macOS).
     std::function<std::optional<std::string>(std::string_view blob)> unwrap;
+    /// Windows: the payload wrapped by DPAPI with the machine scope, or nullopt. Empty when `unwrap` is.
+    std::function<std::optional<std::string>(std::string_view payload)> wrap;
+    /// Fills `n` bytes from the operating system's CSPRNG; false when it fails.
+    std::function<bool(unsigned char* out, std::size_t n)> random;
+    /// Creates a randomly named file in `data_dir` that did not exist, exclusively and with owner-only
+    /// protection from the first moment, writes `bytes` and flushes. On any failure it removes what it made.
+    std::function<TagKeyTempWrite(const std::filesystem::path& data_dir, std::string_view bytes)> write_temp;
+    /// Moves `temp` to `file`. With `replace` false it refuses to replace an existing file and answers
+    /// `exists`; with `replace` true it replaces atomically.
+    std::function<TagKeyPublish(const std::filesystem::path& temp, const std::filesystem::path& file, bool replace)>
+        publish;
+    /// Removes a temporary file this process made.
+    std::function<void(const std::filesystem::path& temp)> remove_temp;
 };
 
 struct TagKeyOpen;

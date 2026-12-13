@@ -2,6 +2,8 @@
 
 #include <tag_key_format.hpp>
 
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <string>
 #include <string_view>
@@ -73,6 +75,62 @@ Loaded load(const TagKeyOps& ops, const std::filesystem::path& file) {
     return out;
 }
 
+/// Removes the temporary file when the scope ends unless the publish consumed it.
+class TempRemover {
+public:
+    TempRemover(const TagKeyOps& ops, const std::filesystem::path& temp) noexcept : ops_(ops), temp_(temp) {}
+    TempRemover(const TempRemover&) = delete;
+    TempRemover& operator=(const TempRemover&) = delete;
+    ~TempRemover() {
+        if (armed_)
+            ops_.remove_temp(temp_);
+    }
+    void dismiss() noexcept { armed_ = false; }
+
+private:
+    const TagKeyOps& ops_;
+    const std::filesystem::path& temp_;
+    bool armed_ = true;
+};
+
+/// Draws a key, writes it to a temporary file and publishes it at `file` without replacing anything.
+/// `published` is false when another writer's file was there first: that file is the key to use.
+TagKeyReason create(const TagKeyOps& ops, const std::filesystem::path& data_dir,
+                    const std::filesystem::path& file, bool& published) {
+    published = false;
+    tk::Key key{};
+    const tk::WipeOnExit wipe_key{key};
+    if (!ops.random(key.data(), key.size()))
+        return TagKeyReason::io_error;
+    std::string payload = tk::encode_payload(0, key);
+    const tk::WipeOnExit wipe_payload{payload};
+    std::string envelope;
+    const tk::WipeOnExit wipe_envelope{envelope};
+    std::string_view to_write = payload;
+    if (ops.wrap) {
+        const auto blob = ops.wrap(payload);
+        if (!blob)
+            return TagKeyReason::io_error;
+        envelope = tk::encode_envelope(*blob);
+        to_write = envelope;
+    }
+    const TagKeyTempWrite temp = ops.write_temp(data_dir, to_write);
+    if (temp.reason != TagKeyReason::none)
+        return temp.reason;
+    TempRemover remove_temp{ops, temp.temp};
+    switch (ops.publish(temp.temp, file, false)) {
+    case TagKeyPublish::published:
+        remove_temp.dismiss();
+        published = true;
+        return TagKeyReason::none;
+    case TagKeyPublish::exists:
+        return TagKeyReason::none;
+    case TagKeyPublish::failed:
+        break;
+    }
+    return TagKeyReason::io_error;
+}
+
 } // namespace
 
 TagKey::TagKey(std::uint8_t generation, const std::array<unsigned char, 32>& key) noexcept
@@ -116,13 +174,23 @@ TagKeyOpen TagKey::open_or_create_for_test(const std::filesystem::path& data_dir
         if (const TagKeyReason reason = ops.check_volume(data_dir); reason != TagKeyReason::none)
             return unavailable(reason);
     }
-    Loaded loaded = load(ops, data_dir / std::filesystem::path(kTagKeyFileName));
+    const std::filesystem::path file = data_dir / std::filesystem::path(kTagKeyFileName);
+    Loaded loaded = load(ops, file);
     const tk::WipeOnExit wipe_key{loaded.payload.key};
-    if (loaded.absent)
-        return unavailable(TagKeyReason::io_error);
+    bool created = false;
+    if (loaded.absent) {
+        // Only an absent file is created. Whoever publishes, the key used is the one read back.
+        if (const TagKeyReason reason = create(ops, data_dir, file, created); reason != TagKeyReason::none)
+            return unavailable(reason);
+        if (created)
+            spdlog::warn("tag key created");
+        loaded = load(ops, file);
+        if (loaded.absent)
+            return unavailable(TagKeyReason::io_error);
+    }
     if (loaded.reason != TagKeyReason::none)
         return unavailable(loaded.reason);
-    TagKeyOpen out{TagKeyStatus::ready, TagKeyReason::none, false, std::nullopt};
+    TagKeyOpen out{TagKeyStatus::ready, TagKeyReason::none, created, std::nullopt};
     out.key.emplace(TagKey(loaded.payload.generation, loaded.payload.key));
     return out;
 }

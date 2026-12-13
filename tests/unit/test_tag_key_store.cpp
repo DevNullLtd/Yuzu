@@ -69,11 +69,19 @@ struct FakeFiles {
     TagKeyReason volume = TagKeyReason::none;
     bool wrapped = false; ///< the file carries the envelope and `unwrap` undoes a one-byte XOR
     bool unwrap_fails = false;
+    // What the key drawn next is, and what fails.
+    tk::Key next_key = key_of(0x11);
+    bool random_fails = false;
+    bool wrap_fails = false;
+    TagKeyReason write_fails = TagKeyReason::none;
+    ag::TagKeyPublish publish_answers_failed = ag::TagKeyPublish::published; ///< `failed` forces a failure
+    std::function<void()> before_publish;                                    ///< runs once, when the next publish starts
     int reads = 0;
     int volume_checks = 0;
     int writes = 0;
     int removes = 0;
     int publishes = 0;
+    int temp_counter = 0;
 
     static std::string xor_all(std::string_view in) {
         std::string out(in);
@@ -107,12 +115,56 @@ struct FakeFiles {
                     return std::nullopt;
                 return xor_all(blob);
             };
+            o.wrap = [this](std::string_view payload) -> std::optional<std::string> {
+                if (wrap_fails)
+                    return std::nullopt;
+                return xor_all(payload);
+            };
         }
+        o.random = [this](unsigned char* out, std::size_t n) {
+            if (random_fails)
+                return false;
+            std::copy_n(next_key.begin(), n, out);
+            return true;
+        };
+        o.write_temp = [this](const std::filesystem::path& dir, std::string_view bytes) {
+            ++writes;
+            ag::TagKeyTempWrite out;
+            if (write_fails != TagKeyReason::none) {
+                out.reason = write_fails;
+                return out;
+            }
+            out.temp = dir / ("tag.key.tmp." + std::to_string(++temp_counter));
+            files[out.temp.filename().string()] = Entry{TagKeyReason::none, std::string(bytes)};
+            return out;
+        };
+        o.publish = [this](const std::filesystem::path& temp, const std::filesystem::path& file, bool replace) {
+            ++publishes;
+            if (before_publish) { // one-shot: taken out first, so the hook may start another writer
+                const auto hook = std::exchange(before_publish, nullptr);
+                hook();
+            }
+            if (publish_answers_failed == ag::TagKeyPublish::failed)
+                return ag::TagKeyPublish::failed;
+            const std::string to = file.filename().string();
+            if (!replace && files.contains(to))
+                return ag::TagKeyPublish::exists;
+            files[to] = std::move(files[temp.filename().string()]);
+            files.erase(temp.filename().string());
+            return ag::TagKeyPublish::published;
+        };
+        o.remove_temp = [this](const std::filesystem::path& temp) {
+            ++removes;
+            files.erase(temp.filename().string());
+        };
         return o;
     }
 
     void put(std::string bytes, TagKeyReason refuse = TagKeyReason::none) {
         files[std::string(ag::kTagKeyFileName)] = Entry{refuse, std::move(bytes)};
+    }
+    [[nodiscard]] bool has_temp() const {
+        return std::ranges::any_of(files, [](const auto& f) { return f.first.starts_with("tag.key.tmp."); });
     }
     [[nodiscard]] std::map<std::string, std::string> snapshot() const {
         std::map<std::string, std::string> out;
@@ -448,4 +500,151 @@ TEST_CASE("tag key store: a destroyed or moved-from TagKey holds no key bytes", 
     // Destroyed: the storage that held the key holds none.
     moved.reset();
     CHECK(key_copies_in(moved, key) == 0);
+}
+
+TEST_CASE("tag key store: a missing key is created once, reported, and the same key loads on the next open",
+          "[tag_key][store]") {
+    FakeFiles fs;
+    fs.next_key = key_of(0x21);
+    const auto first = ag::TagKey::open_or_create_for_test(kDir, fs.ops());
+    REQUIRE(first.status == ag::TagKeyStatus::ready);
+    REQUIRE(first.key.has_value());
+    CHECK(first.created);
+    CHECK(first.key->generation() == 0);
+    CHECK(first.key->mac(bytes_of("m")) == tk::mac16(key_of(0x21), "m"));
+    CHECK(fs.writes == 1);
+    CHECK(fs.publishes == 1);
+    CHECK_FALSE(fs.has_temp());
+    CHECK(fs.files.size() == 1);
+
+    // A later open, even where the generator would now draw another key, reads the published file.
+    fs.next_key = key_of(0x31);
+    const auto second = ag::TagKey::open_or_create_for_test(kDir, fs.ops());
+    REQUIRE(second.key.has_value());
+    CHECK_FALSE(second.created);
+    CHECK(second.key->mac(bytes_of("m")) == first.key->mac(bytes_of("m")));
+    CHECK(fs.writes == 1);
+}
+
+TEST_CASE("tag key store: a created key on a wrapping platform is stored in the envelope",
+          "[tag_key][store]") {
+    FakeFiles fs;
+    fs.wrapped = true;
+    fs.next_key = key_of(0x51);
+    const auto first = ag::TagKey::open_or_create_for_test(kDir, fs.ops());
+    REQUIRE(first.key.has_value());
+    CHECK(first.created);
+    const std::string& stored = fs.files.at(std::string(ag::kTagKeyFileName)).bytes;
+    const auto blob = tk::decode_envelope(stored);
+    REQUIRE(blob.has_value());
+    CHECK(FakeFiles::xor_all(*blob) == tk::encode_payload(0, key_of(0x51)));
+    CHECK(stored.find(std::string(reinterpret_cast<const char*>(key_of(0x51).data()), tk::kKeyBytes)) ==
+          std::string::npos);
+}
+
+TEST_CASE("tag key store: two first-boot writers end with one key in either publish order",
+          "[tag_key][store]") {
+    for (const bool writer_two_publishes_first : {false, true}) {
+        CAPTURE(writer_two_publishes_first);
+        FakeFiles fs; // the one file table both writers share; each draws its own key
+        std::optional<ag::TagKeyOpen> one;
+        std::optional<ag::TagKeyOpen> two;
+        const auto key_one = key_of(0x61);
+        const auto key_two = key_of(0x71);
+        auto ops_for = [&fs](const tk::Key& k) {
+            auto o = fs.ops();
+            o.random = [k](unsigned char* out, std::size_t n) {
+                std::copy_n(k.begin(), n, out);
+                return true;
+            };
+            return o;
+        };
+        if (writer_two_publishes_first) {
+            // Writer two runs to completion while writer one has written its temporary file and not yet
+            // published it, so writer one loses the publish.
+            fs.before_publish = [&] { two = ag::TagKey::open_or_create_for_test(kDir, ops_for(key_two)); };
+            one = ag::TagKey::open_or_create_for_test(kDir, ops_for(key_one));
+        } else {
+            one = ag::TagKey::open_or_create_for_test(kDir, ops_for(key_one));
+            two = ag::TagKey::open_or_create_for_test(kDir, ops_for(key_two));
+        }
+        REQUIRE(one->key.has_value());
+        REQUIRE(two->key.has_value());
+        const tk::Key& winner = writer_two_publishes_first ? key_two : key_one;
+        CHECK(one->key->mac(bytes_of("m")) == tk::mac16(winner, "m"));
+        CHECK(two->key->mac(bytes_of("m")) == tk::mac16(winner, "m"));
+        // Exactly one writer created the key; the loser's temporary file is gone.
+        CHECK(one->created == !writer_two_publishes_first);
+        CHECK(two->created == writer_two_publishes_first);
+        CHECK_FALSE(fs.has_temp());
+        CHECK(fs.files.size() == 1);
+        CHECK(fs.removes == (writer_two_publishes_first ? 1 : 0));
+    }
+}
+
+TEST_CASE("tag key store: a failed draw, wrap, write or publish is unavailable and leaves no file",
+          "[tag_key][store]") {
+    {
+        FakeFiles fs;
+        fs.random_fails = true;
+        const auto opened = ag::TagKey::open_or_create_for_test(kDir, fs.ops());
+        CHECK(opened.status == ag::TagKeyStatus::unavailable);
+        CHECK(opened.reason == TagKeyReason::io_error);
+        CHECK(fs.files.empty());
+        CHECK(fs.writes == 0);
+    }
+    {
+        FakeFiles fs;
+        fs.wrapped = true;
+        fs.wrap_fails = true;
+        const auto opened = ag::TagKey::open_or_create_for_test(kDir, fs.ops());
+        CHECK(opened.status == ag::TagKeyStatus::unavailable);
+        CHECK(opened.reason == TagKeyReason::io_error);
+        CHECK(fs.files.empty());
+        CHECK(fs.writes == 0);
+    }
+    {
+        FakeFiles fs;
+        fs.write_fails = TagKeyReason::io_error;
+        const auto opened = ag::TagKey::open_or_create_for_test(kDir, fs.ops());
+        CHECK(opened.status == ag::TagKeyStatus::unavailable);
+        CHECK(opened.reason == TagKeyReason::io_error);
+        CHECK(fs.files.empty());
+        CHECK(fs.publishes == 0);
+    }
+    {
+        FakeFiles fs;
+        fs.publish_answers_failed = ag::TagKeyPublish::failed;
+        const auto opened = ag::TagKey::open_or_create_for_test(kDir, fs.ops());
+        CHECK(opened.status == ag::TagKeyStatus::unavailable);
+        CHECK(opened.reason == TagKeyReason::io_error);
+        CHECK(fs.files.empty()); // the temporary file was removed, nothing was published
+        CHECK(fs.removes == 1);
+    }
+}
+
+TEST_CASE("tag key store: a volume that cannot hold the protection creates no file", "[tag_key][store]") {
+    FakeFiles fs;
+    fs.volume = TagKeyReason::acl_unsupported_volume;
+    const auto opened = ag::TagKey::open_or_create_for_test(kDir, fs.ops());
+    CHECK(opened.reason == TagKeyReason::acl_unsupported_volume);
+    CHECK(fs.files.empty());
+    CHECK(fs.writes == 0);
+    CHECK(fs.publishes == 0);
+}
+
+TEST_CASE("tag key store: a lost key is created visibly and tags made under the lost key answer mismatch",
+          "[tag_key][store]") {
+    FakeFiles fs;
+    fs.next_key = key_of(0x81);
+    const auto before = ag::TagKey::open_or_create_for_test(kDir, fs.ops());
+    REQUIRE(before.key.has_value());
+    const auto old_mac = before.key->mac(bytes_of("m"));
+
+    fs.files.clear(); // the file is lost
+    fs.next_key = key_of(0x91);
+    const auto after = ag::TagKey::open_or_create_for_test(kDir, fs.ops());
+    REQUIRE(after.key.has_value());
+    CHECK(after.created);
+    CHECK(after.key->verify(bytes_of("m"), old_mac) == ag::TagMacCheck::mismatch);
 }
