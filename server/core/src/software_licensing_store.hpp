@@ -1,7 +1,7 @@
 #pragma once
 
 /// @file software_licensing_store.hpp
-/// Born-on-Postgres detected-licence store (ADR-0024 Decision 4, schema
+/// Born-on-Postgres detected-licence store (ADR-3018 Decision 4, schema
 /// `software_licensing_store`): per-agent detected licence rows for the
 /// `software_licensing` daily-sync source, the compliance evaluator's posture
 /// rollup, and the alert-dedup state behind the `software_license.expiring` /
@@ -9,10 +9,10 @@
 ///
 /// COEXISTS with `ProductRegistryStore` (canonical identities + match links)
 /// — one-store-per-typed-domain is the established precedent; NO cross-schema
-/// SQL or FKs (ADR-0024 Decision 4): cross-store joins happen in C++ in the
+/// SQL or FKs (ADR-3018 Decision 4): cross-store joins happen in C++ in the
 /// evaluator, never holding a lease across another store call.
 ///
-/// HASH-SKIP DIVERGENCE (ADR-0024 Decision 3, roadmap D-2): unlike the three
+/// HASH-SKIP DIVERGENCE (ADR-3018 Decision 3, roadmap D-2): unlike the three
 /// legacy sources, this source's `content_hash` is the SHA-256 of the RAW
 /// received blob bytes, recomputed by the ingest seam
 /// (`software_licensing_ingestion`) — never re-derived from parsed rows and
@@ -26,14 +26,14 @@
 ///
 /// Substrate contract (ADR-0008/0012): holds a `pg::PgPool&`, migrates at
 /// construction on a pinned lease, schema-qualifies every runtime statement,
-/// uses `RETURNING`, bounded leases. Failure posture (ADR-0012 §1 / ADR-0024
+/// uses `RETURNING`, bounded leases. Failure posture (ADR-0012 §1 / ADR-3018
 /// Decision 4):
 ///   - **Ingest:** fail-soft — a transient PG outage returns false; the seam
 ///     nacks and the agent re-sends next cycle.
 ///   - **Reads:** AUTHORITATIVE — a store/pool/query failure returns
 ///     `std::nullopt` / `kDegraded` (logged at warn), NEVER a silent empty. A
 ///     silent-empty read on a compliance surface reads as "nothing detected /
-///     nothing expired" — the fail-open lie ADR-0024 Decision 4 forbids. An
+///     nothing expired" — the fail-open lie ADR-3018 Decision 4 forbids. An
 ///     empty *value* = a genuine zero-row result.
 ///   - `first_seen`/`last_seen` on the state row are the **SERVER receipt
 ///     time**, never the agent-supplied `collected_at` (the #1685 lesson /
@@ -66,7 +66,7 @@ namespace yuzu::server {
 /// `confidence` and `exe_hints` persist from migration v1: hash-skip
 /// suppresses re-sync exactly when nothing changes, so a column added later
 /// would stay empty forever on stable estates. Operators weight `heuristic`
-/// rows via `confidence` (ADR-0024 Decisions 1/2/7); `exe_hints` (roadmap R6)
+/// rows via `confidence` (ADR-3018 Decisions 1/2/7); `exe_hints` (roadmap R6)
 /// is the authoritative product↔exe bridge for the PR3 usage join.
 /// `first_seen`/`last_seen` are store-stamped
 /// (server receipt time of the storing replace); values supplied on write are
@@ -84,7 +84,7 @@ struct AgentLicenseRow {
     std::string confidence;    ///< closed §3.2 set: authoritative|probable|heuristic|unknown
     std::string exe_hints;     ///< product↔exe bridge (roadmap R6)
     std::string user_scope;    ///< "machine" | "user"
-    std::string user_ref;      ///< per ADR-0024 Decision 11 (pseudonym/raw/empty)
+    std::string user_ref;      ///< per ADR-3018 Decision 11 (pseudonym/raw/empty)
     std::int64_t collected_at{0};
     std::int64_t first_seen{0}; ///< store-stamped; ignored on write
     std::int64_t last_seen{0};  ///< store-stamped; ignored on write
@@ -99,7 +99,7 @@ struct DetectedProduct {
 
 // NB: the posture-rollup (`LicensePostureRow`) and alert-dedup
 // (`LicenseAlertState`) types the compliance evaluator produced are NOT defined
-// here — per ADR-0024 "Placement under ADR-1005" the evaluator and its
+// here — per ADR-3018 "Placement under ADR-1005" the evaluator and its
 // posture/alert state are the SAM use-case-engine module's, stored in the
 // module's own database, not created in-server.
 
@@ -136,7 +136,7 @@ public:
     /// holding `std::nullopt` when no state row exists (cold cache → the seam
     /// answers need_full); a value holding the hash otherwise. The hash is
     /// returned VERBATIM as stored — the store never recomputes or normalises
-    /// it (raw-blob contract, ADR-0024 Decision 3).
+    /// it (raw-blob contract, ADR-3018 Decision 3).
     [[nodiscard]] std::expected<std::optional<std::string>, LicensingReadError>
     stored_hash(std::string_view agent_id);
 
@@ -154,7 +154,7 @@ public:
     /// `last_seen` = server receipt time), delete the agent's old
     /// `agent_licenses` rows, batch-insert the new ones. An empty `rows` is a
     /// legitimate replace-to-empty (zero detected licences is a valid state —
-    /// ADR-0024 Decision 3's empty-vs-error rule is enforced upstream at the
+    /// ADR-3018 Decision 3's empty-vs-error rule is enforced upstream at the
     /// agent). Concurrent replaces for ONE agent serialise on a per-agent
     /// advisory lock (the software-inventory precedent). Fail-soft: false on
     /// any failure (the txn rolls back whole — old rows survive untouched;
@@ -181,7 +181,7 @@ public:
 
     // The posture-rollup and alert-dedup read/write methods (replace_posture_rollup,
     // posture_rollup, alert_state, upsert_alert_state) are removed — they are the
-    // compliance evaluator's, and per ADR-0024 "Placement under ADR-1005" the
+    // compliance evaluator's, and per ADR-3018 "Placement under ADR-1005" the
     // evaluator + its posture/alert state are the SAM UCE module's, not in-server.
 
     /// Drop an agent's detected rows AND its state row (the roadmap D-3

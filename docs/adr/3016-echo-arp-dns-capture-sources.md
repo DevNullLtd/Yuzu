@@ -1,4 +1,4 @@
-# ADR-0015: Add ARP and DNS Capture Sources to the Echo Plugin
+# ADR-3016: Add ARP and DNS Capture Sources to the Echo Plugin
 
 **Date:** 2026-06-19
 **Status:** Accepted
