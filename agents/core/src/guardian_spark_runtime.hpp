@@ -1303,11 +1303,19 @@ public:
     /// enforce Registry or Service rule. It is called on the evaluating thread with this
     /// key's eval_mu held and registry_mu_ released. It must not throw, must not block,
     /// and must not call evaluate_key (self-deadlock on eval_mu). still_current() is safe.
-    /// With no observer set, no signal is built.
+    /// With no observer set, no signal is built. With one set, a drift whose signal was
+    /// built is NOT enqueued by the evaluation: the observer reports it via report_fix().
     using FixObserver = std::function<void(const std::vector<FixSignal>&)>;
     void set_fix_observer(FixObserver observer);
     /// True while `generation` is the active generation of `rule_id`.
     [[nodiscard]] bool still_current(const std::string& rule_id, std::uint64_t generation) const;
+
+    /// Buffer the fix observer's record for an armed generation: a fix result, or the
+    /// plain drift. For a signalled drift this is the only drift report, because the
+    /// evaluation does not enqueue its own. False = the outbox is full, try again.
+    /// True otherwise, including a stale generation or a stopping runtime (dropped).
+    [[nodiscard]] bool report_fix(const std::string& rule_id, std::uint64_t generation,
+                                  const GuardDrift& record, std::int64_t detected_wall_ns);
     /// Test seam: the next signal build fails as an allocation failure would.
     void fail_next_fix_signal_for_test() {
         fail_next_fix_signal_for_test_.store(true, std::memory_order_relaxed);
@@ -1452,6 +1460,10 @@ private:
         /// probe repair on the thread that is attaching.
         GuardianRebuildReason unhealthy_why{GuardianRebuildReason::None};
     };
+
+    /// An evaluation gave this rule no verdict: count it toward leaving the priority lane.
+    void note_unanswered_initial_locked(PerKey& pk, const std::string& rule_id, EvalReason reason,
+                                        std::chrono::steady_clock::time_point now);
 
     /// rung 9c R5.2: the per-key claim/queue state machine (replaces #2233 item 3's
     /// single-slot `arming_keys_` busy marker). One KeyClaim is one operation a

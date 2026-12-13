@@ -160,6 +160,9 @@ struct ReadResult {
     bool known{true};
     Snapshot snapshot{};  ///< valid iff `known`
     std::string error;    ///< read-error detail iff `!known` (guard.unhealthy detail)
+    /// With `!known`: the target is between two states (a service starting or
+    /// stopping). The runtime gives no verdict and no health event for it.
+    bool pending{false};
 };
 
 template <typename S>
@@ -169,6 +172,9 @@ template <typename S>
 template <typename S>
 [[nodiscard]] ReadResult<S> read_unknown(std::string why) {
     return ReadResult<S>{false, S{}, std::move(why)};
+}
+template <typename S> [[nodiscard]] ReadResult<S> read_pending() {
+    return ReadResult<S>{false, S{}, "service mid-transition: pending", true};
 }
 
 /// Per-rule mutable eval state kept by the consumer, keyed by rule_id.

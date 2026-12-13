@@ -53,6 +53,11 @@
 
 namespace yuzu::agent {
 
+/// The registry read the state reader makes, on the calling thread with no deadline.
+/// For a caller that is already a bounded worker (the Windows fix actions).
+[[nodiscard]] RegistryRead read_registry_unbounded(const RegistrySparkParams& p,
+                                                   const RegistryReadPlan& plan);
+
 class YUZU_EXPORT GuardianStateReader : public IStateReader {
 public:
     ReadResult<FileSnapshot> read_file(const FileSparkParams& p, const FileReadPlan& plan) override;

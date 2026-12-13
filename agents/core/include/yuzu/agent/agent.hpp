@@ -112,6 +112,9 @@ struct Config {
 
     // SparkEngine (ADR-0021 Stage-2, rung 1) — next-gen event-driven detection engine,
     // instantiated observe-only alongside the enforcing legacy IGuard path.
+    // --spark-fix-disable / YUZU_AGENT_SPARK_FIX_DISABLE: enforce rules detected on
+    // the Spark path are reported and never fixed. The legacy guards are unaffected.
+    bool spark_fix_disable{false};
     bool spark_disable{false}; // --spark-disable / YUZU_AGENT_SPARK_DISABLE: boot-time
                                // deploy opt-out. SparkEngine is never instantiated, watches
                                // nothing, and reports no capability or health counters — but

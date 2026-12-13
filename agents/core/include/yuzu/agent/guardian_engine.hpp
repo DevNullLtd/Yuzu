@@ -82,6 +82,8 @@ struct GuardianSparkFaultStats;
 class GuardianStateReader;
 class GuardianSparkEngineBackend;
 class GuardianLegacySinkExecutor;
+class GuardianFixCoordinator;
+class IFixActions;
 struct GuardianEmitSeqSource;
 struct OutboxEntry;
 enum class SendResult;
@@ -883,10 +885,20 @@ public:
     }
 
     /// TEST-ONLY (#5718): set GuardianSparkRuntime::Config::outbox_capacity (production 4096; the
-    /// runtime floors it at its own minimum of 2) so a case can fill the Spark outbox with a handful
-    /// of rules instead of thousands. Same ordering constraint and same ABI-boundary reason as
-    /// set_spark_backend_op_deadline_for_test above: MUST be called BEFORE wire_spark_engine(), a
-    /// call afterward is silently inert. No production caller.
+    /// runtime floors it at its own minimum of 2) so a case can fill the Spark outbox with a
+    /// handful of rules instead of thousands. Same ordering constraint and same ABI-boundary reason
+    /// as set_spark_backend_op_deadline_for_test above: MUST be called BEFORE wire_spark_engine(),
+    /// a call afterward is silently inert. No production caller.
+    /// --spark-fix-disable: the Spark path reports enforce drifts and writes nothing.
+    /// The legacy guards are not affected. MUST be called BEFORE wire_spark_engine().
+    void set_spark_fix_disabled(bool disabled) { spark_fix_disabled_ = disabled; }
+    /// TEST-ONLY: fix actions to use instead of the platform's. Before wire_spark_engine().
+    void set_fix_actions_for_test(std::shared_ptr<IFixActions> actions) {
+        test_fix_actions_ = std::move(actions);
+    }
+    /// TEST-ONLY: the fix path was constructed (prefer_spark and actions exist).
+    [[nodiscard]] bool fix_path_wired_for_test() const { return fix_coordinator_ != nullptr; }
+
     void set_spark_outbox_capacity_for_test(std::size_t capacity) {
         test_spark_outbox_capacity_ = capacity;
     }
@@ -1777,6 +1789,11 @@ private:
     std::atomic<std::uint64_t> journal_stop_pending_logs_{0};
     std::unique_ptr<ConvergenceScheduler> spark_scheduler_;
     std::unique_ptr<GuardianOutboxDrainWorker> spark_drain_worker_;
+    /// Fixes drifted enforce rules on the Spark path. Null unless prefer_spark_ and the
+    /// platform has fix actions. Declared last: destroyed before the runtime it calls.
+    std::unique_ptr<GuardianFixCoordinator> fix_coordinator_;
+    std::shared_ptr<IFixActions> test_fix_actions_;
+    bool spark_fix_disabled_{false};
 };
 
 /// Test-support helper: builds a __guard__ `CommandRequest` inside the

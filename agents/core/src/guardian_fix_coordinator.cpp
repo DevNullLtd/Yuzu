@@ -1,6 +1,7 @@
 #include "guardian_fix_coordinator.hpp"
 
 #include "guardian_io_executor.hpp"
+#include "guardian_joined_thread_role.hpp"
 
 #include <algorithm>
 #include <array>
@@ -388,6 +389,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
     // ── threads ─────────────────────────────────────────────────────────────
 
     void run_policy() noexcept {
+        const GuardianJoinedThreadRole role_marker; // GuardianEngine::stop() joins this thread
         while (true) {
             std::vector<FixSignal> batch; // vector: constructing one cannot throw
             std::vector<Completion> done;
@@ -437,6 +439,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
     }
 
     void run_rechecks() noexcept {
+        const GuardianJoinedThreadRole role_marker; // GuardianEngine::stop() joins this thread
         while (true) {
             std::string key;
             try {

@@ -174,10 +174,13 @@ TEST_CASE("fix signal: an enforce service rule signals", "[spark][runtime][fix]"
     CHECK(got[0].drift.detected_value == "stopped");
 }
 
-TEST_CASE("fix signal: a drift the outbox rejects still signals", "[spark][runtime][fix]") {
+TEST_CASE("fix signal: a pass whose enqueue the outbox rejects still signals",
+          "[spark][runtime][fix]") {
     GuardianSparkRuntime::Config cfg;
-    cfg.outbox_capacity = 2; // the floor; a third drifting key is rejected
+    cfg.outbox_capacity = 2; // the floor; a third key's entry is rejected
     Rig rig{cfg};
+    // Compliant reads: their edge is enqueued here, a signalled drift is not.
+    rig.reader->reg = read_known(RegistrySnapshot{.present = true, .value = "good"});
     Collector c;
     c.install(*rig.rt);
     for (const char* k : {"a", "b", "c"}) {
@@ -191,7 +194,7 @@ TEST_CASE("fix signal: a drift the outbox rejects still signals", "[spark][runti
     const auto got = c.take();
     REQUIRE(got.size() == 3);
     CHECK(got[2].rule_id == "r-c");
-    CHECK(got[2].would_report);
+    CHECK(got[2].verdict == ComplianceVerdict::Compliant);
 }
 
 TEST_CASE("fix signal: none for an audit rule, a file rule, or a detached rule",
@@ -242,7 +245,7 @@ TEST_CASE("fix signal: still_current follows the armed generation, from inside t
     CHECK_FALSE(rig.rt->still_current("r1", *gen));
 }
 
-TEST_CASE("fix signal: a failed signal build or a throwing observer keeps the drift event",
+TEST_CASE("fix signal: a failed build keeps the drift event, a throwing observer is contained",
           "[spark][runtime][fix]") {
     Rig rig;
     Collector c;
@@ -259,5 +262,6 @@ TEST_CASE("fix signal: a failed signal build or a throwing observer keeps the dr
         [](const std::vector<FixSignal>&) { throw std::runtime_error("observer"); });
     REQUIRE(other.rt->attach_rule("r1", reg_spec(), reg_rule("r1"), true).has_value());
     REQUIRE_NOTHROW(other.rt->evaluate_key(key, EvalReason::Initial));
-    CHECK(other.rt->outbox_size() == 1);
+    // The signal was built, so the report was the observer's: a later pass signals again.
+    CHECK(other.rt->outbox_size() == 0);
 }

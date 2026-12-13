@@ -4590,6 +4590,16 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
             if (rrit == rules_.end() || rrit->second.get() != rg.get() || !rg->active)
                 continue; // withdrawn or superseded during the read
 
+            // A service between two states: no verdict, no event, eval state untouched.
+            // The rule's initial evaluation stays owed, and still leaves the priority
+            // lane by the same demotion bounds as an unreadable one.
+            if (is_svc && !svc_read.known && svc_read.pending) {
+                note_unanswered_initial_locked(*pk, rg->assertion.rule_id, reason, now);
+                if (rg->force_verdict)
+                    rg->force_verdict_deferred = true;
+                continue;
+            }
+
             // copy-eval-enqueue-commit: eval mutates a COPY; commit only if what we
             // needed to buffer was accepted, else leave the eval pending for retry.
             // #5718 freshness contract: a forced-verdict request made at time T (the SET, under
@@ -4625,6 +4635,7 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
 
             // Built BEFORE the enqueue below, so a full outbox still signals. Allocates:
             // a failure drops the signal, never the event.
+            bool drift_report_is_signalled = false;
             if (fix_observer && rg->assertion.enforce && (is_reg || is_svc)) {
                 try {
                     if (fail_next_fix_signal_for_test_.exchange(false, std::memory_order_relaxed))
@@ -4642,7 +4653,9 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
                     sig.detected_wall_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                                detect_wall.time_since_epoch())
                                                .count();
+                    const bool would_report = sig.would_report;
                     fix_signals.push_back(std::move(sig));
+                    drift_report_is_signalled = would_report;
                 } catch (...) {}
             }
 
@@ -4667,24 +4680,17 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
             // EVERY Unknown pass regardless of reason. Only the sweep COUNTER stays
             // Convergence-only: an Event-reason eval (an OS-level change notification,
             // not a poll) must not fast-demote a rule that is merely noisy.
-            if (out.status == EvalStatus::Unhealthy) {
-                const auto pit = pk->pending_initial.find(rg->assertion.rule_id);
-                if (pit != pk->pending_initial.end() && !pit->second.demoted) {
-                    if (reason == EvalReason::Convergence)
-                        ++pit->second.unknown_sweeps;
-                    const bool sweep_due = cfg_.pending_demote_sweeps > 0 &&
-                                          pit->second.unknown_sweeps >= cfg_.pending_demote_sweeps;
-                    const bool time_due = cfg_.pending_demote_ms > 0 &&
-                                          (now - pit->second.first_seen) >=
-                                              std::chrono::milliseconds(cfg_.pending_demote_ms);
-                    if (sweep_due || time_due) {
-                        pit->second.demoted = true;
-                        priority_demoted_.fetch_add(1, std::memory_order_relaxed);
-                    }
-                }
-            }
+            if (out.status == EvalStatus::Unhealthy)
+                note_unanswered_initial_locked(*pk, rg->assertion.rule_id, reason, now);
 
             std::vector<OutboxEntry> entries = build_entries(*rg, out, agent_id, refresh_due);
+            // The observer owns the report of a drift it was signalled: it sends the fix
+            // result, or the plain drift when it does not write. A signal that could not
+            // be built leaves the drift to go out here.
+            if (drift_report_is_signalled)
+                std::erase_if(entries, [](const OutboxEntry& e) {
+                    return e.domain == OutboxDomain::Compliance && !e.drift.compliant;
+                });
             const bool had_entries = !entries.empty(); // captured BEFORE the move below
 
             // #4606 criterion-10: stage one EvalTimingRecord per entry (event_id/domain
@@ -5962,6 +5968,60 @@ void GuardianSparkRuntime::set_outbox_enqueue_waker(std::function<void()> waker)
 std::function<void()> GuardianSparkRuntime::outbox_enqueue_waker_for_test() const {
     std::lock_guard<std::mutex> lk{registry_mu_};
     return outbox_enqueue_waker_;
+}
+
+void GuardianSparkRuntime::note_unanswered_initial_locked(
+    PerKey& pk, const std::string& rule_id, EvalReason reason,
+    std::chrono::steady_clock::time_point now) {
+    const auto pit = pk.pending_initial.find(rule_id);
+    if (pit == pk.pending_initial.end() || pit->second.demoted)
+        return;
+    if (reason == EvalReason::Convergence)
+        ++pit->second.unknown_sweeps;
+    const bool sweep_due =
+        cfg_.pending_demote_sweeps > 0 && pit->second.unknown_sweeps >= cfg_.pending_demote_sweeps;
+    const bool time_due =
+        cfg_.pending_demote_ms > 0 &&
+        (now - pit->second.first_seen) >= std::chrono::milliseconds(cfg_.pending_demote_ms);
+    if (sweep_due || time_due) {
+        pit->second.demoted = true;
+        priority_demoted_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+bool GuardianSparkRuntime::report_fix(const std::string& rule_id, std::uint64_t generation,
+                                      const GuardDrift& record, std::int64_t detected_wall_ns) {
+    std::function<void()> waker;
+    {
+        std::lock_guard<std::mutex> lk{registry_mu_};
+        if (stopping_)
+            return true;
+        const auto it = rules_.find(rule_id);
+        if (it == rules_.end() || !it->second->active || it->second->generation != generation)
+            return true;
+        const std::string agent_id = agent_id_fn_ ? agent_id_fn_() : std::string{};
+        const std::int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::system_clock::now().time_since_epoch())
+                                    .count();
+        std::vector<OutboxEntry> entries;
+        entries.push_back(OutboxEntry::compliance(
+            rule_id, generation, make_event_id(rule_id, ms, agent_id), detected_wall_ns, record));
+        {
+            std::lock_guard<std::mutex> ob{outbox_mu_};
+            for (auto& e : entries)
+                stamp_seq_locked(e);
+            if (!outbox_.enqueue_all(std::move(entries)))
+                return false;
+        }
+        // A successful write restored the value: the result already says so, so the
+        // compliant read that follows is not a second edge (as the legacy guards do).
+        if (record.remediation_attempted && record.remediation_success)
+            it->second->eval.emit.last_compliant = true;
+        waker = outbox_enqueue_waker_;
+    }
+    if (waker)
+        waker();
+    return true;
 }
 
 void GuardianSparkRuntime::set_fix_observer(FixObserver observer) {

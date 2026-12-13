@@ -171,7 +171,10 @@ enum class SendResult {
     Retain, ///< stream down / Write()==false; keep the entry and stop draining
 };
 
-/// FIFO, per-(domain,rule_id)-coalesced, capacity-bounded emit buffer.
+/// FIFO, per-(domain,rule_id)-coalesced, capacity-bounded emit buffer. A Compliance
+/// entry that reports a fix attempt has a slot of its own, so a later drift or
+/// compliant entry of the rule does not overwrite it; two unsent fix results of one
+/// rule fold into the later one, which counts the earlier in collapsed_count.
 /// Non-thread-safe by design: the runtime serialises access under its registry
 /// mutex. A std::list preserves enqueue order with O(1) coalesce-in-place (the
 /// index maps a key to the node, whose iterator stays valid across other edits)
@@ -194,9 +197,11 @@ public:
     bool enqueue(OutboxEntry e) {
         if (e.domain == OutboxDomain::Lifecycle)
             return false;
-        const Key k{e.domain, e.rule_id};
+        const Key k = key_of(e);
         const auto it = index_.find(k);
         if (it != index_.end()) {
+            if (k.fix_result)
+                e.drift.collapsed_count += it->second->drift.collapsed_count + 1;
             *it->second = std::move(e); // coalesce: latest observation wins, keep position
             return true;
         }
@@ -223,7 +228,7 @@ public:
         std::size_t new_keys = 0;
         std::unordered_set<Key, KeyHash> adding;
         for (const auto& e : entries) {
-            const Key k{e.domain, e.rule_id};
+            const Key k = key_of(e);
             if (index_.find(k) == index_.end() && adding.insert(k).second)
                 ++new_keys;
         }
@@ -255,7 +260,7 @@ public:
             }
             if (r != SendResult::Sent)
                 break;
-            index_.erase(Key{front.domain, front.rule_id});
+            index_.erase(key_of(front));
             pending_.pop_front();
             ++sent;
         }
@@ -286,7 +291,7 @@ public:
     bool pop_front_if(std::string_view event_id) {
         if (pending_.empty() || pending_.front().event_id != event_id)
             return false;
-        index_.erase(Key{pending_.front().domain, pending_.front().rule_id});
+        index_.erase(key_of(pending_.front()));
         pending_.pop_front();
         if (pending_.empty())
             ++empty_epoch_;
@@ -298,7 +303,7 @@ public:
         bool removed = false;
         for (auto it = pending_.begin(); it != pending_.end();) {
             if (it->rule_id == rule_id) {
-                index_.erase(Key{it->domain, it->rule_id});
+                index_.erase(key_of(*it));
                 it = pending_.erase(it);
                 removed = true;
             } else {
@@ -315,7 +320,7 @@ public:
         bool removed = false;
         for (auto it = pending_.begin(); it != pending_.end();) {
             if (it->rule_id == rule_id && it->generation < active_generation) {
-                index_.erase(Key{it->domain, it->rule_id});
+                index_.erase(key_of(*it));
                 it = pending_.erase(it);
                 removed = true;
             } else {
@@ -342,12 +347,20 @@ private:
     struct Key {
         OutboxDomain domain;
         std::string rule_id;
-        bool operator==(const Key& o) const { return domain == o.domain && rule_id == o.rule_id; }
+        bool fix_result{false};
+        bool operator==(const Key& o) const {
+            return domain == o.domain && rule_id == o.rule_id && fix_result == o.fix_result;
+        }
     };
+    [[nodiscard]] static Key key_of(const OutboxEntry& e) {
+        return Key{e.domain, e.rule_id,
+                   e.domain == OutboxDomain::Compliance && e.drift.remediation_attempted};
+    }
     struct KeyHash {
         std::size_t operator()(const Key& k) const {
             return std::hash<std::string>{}(k.rule_id) ^
-                   (static_cast<std::size_t>(k.domain) * 0x9e3779b97f4a7c15ull);
+                   (static_cast<std::size_t>(k.domain) * 0x9e3779b97f4a7c15ull) ^
+                   (k.fix_result ? 0x517cc1b727220a95ull : 0ull);
         }
     };
 

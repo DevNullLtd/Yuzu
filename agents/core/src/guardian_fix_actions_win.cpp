@@ -2,6 +2,8 @@
 
 #ifdef _WIN32
 
+#include "guardian_state_reader.hpp" // read_registry_unbounded
+
 #include <yuzu/agent/guard_registry.hpp> // registry_support::parse_registry_dword / qword
 
 #include <win_str.hpp> // shared yuzu::win wide<->UTF-8 helpers (#1681)
@@ -90,5 +92,158 @@ ServiceControlResult control_service(SC_HANDLE service, ServiceGuard::Desired de
 }
 
 } // namespace yuzu::agent::fix_actions
+
+namespace yuzu::agent {
+namespace {
+
+using yuzu::win::to_wide;
+
+HKEY hive_from_name(const std::string& hive) { // the guard's and the reader's four hives
+    if (hive == "HKLM")
+        return HKEY_LOCAL_MACHINE;
+    if (hive == "HKCU")
+        return HKEY_CURRENT_USER;
+    if (hive == "HKCR")
+        return HKEY_CLASSES_ROOT;
+    if (hive == "HKU")
+        return HKEY_USERS;
+    return nullptr;
+}
+
+std::uint64_t micros_since(std::chrono::steady_clock::time_point t0) {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0)
+            .count());
+}
+
+struct KeyCloser {
+    HKEY h{nullptr};
+    ~KeyCloser() {
+        if (h)
+            RegCloseKey(h);
+    }
+};
+struct ScCloser {
+    SC_HANDLE h{nullptr};
+    ~ScCloser() {
+        if (h)
+            CloseServiceHandle(h);
+    }
+};
+
+FixOutcome apply_registry(const RegistrySparkParams& p, const RuleAssertion& a) {
+    // Re-read first, judged by the same evaluation as detection.
+    const RegistryRead read = read_registry_unbounded(p, RegistryReadPlan{{a.value_name}});
+    if (const auto it = read.values.find(a.value_name); it != read.values.end()) {
+        RuleEvalState scratch;
+        const EvalOutcome now =
+            eval_registry(a, it->second, scratch, 0, std::chrono::steady_clock::now(), true);
+        if (now.verdict == ComplianceVerdict::Compliant)
+            return FixOutcome{.already_compliant = true};
+    }
+    FixOutcome out{.attempted = true, .action = "registry-write"};
+    const HKEY root = hive_from_name(p.hive);
+    if (!root)
+        return out;
+    const auto t0 = std::chrono::steady_clock::now();
+    KeyCloser key;
+    if (RegOpenKeyExW(root, to_wide(p.key).c_str(), 0, KEY_SET_VALUE, &key.h) != ERROR_SUCCESS) {
+        key.h = nullptr;
+        out.action = "registry-create";
+        // A value the write would refuse must not create the key chain first.
+        if (!registry_support::expected_is_writable(a.value_type, a.expected_value) ||
+            !fix_actions::create_registry_key(root, p.key, key.h)) {
+            out.latency_us = micros_since(t0);
+            return out;
+        }
+    }
+    out.success =
+        fix_actions::write_registry_value(key.h, a.value_name, a.value_type, a.expected_value);
+    out.latency_us = micros_since(t0);
+    return out;
+}
+
+FixOutcome apply_service(const ServiceSparkParams& p, const RuleAssertion& a) {
+    const ServiceGuard::Desired desired = (a.kind == AssertionKind::ServiceRunning)
+                                              ? ServiceGuard::Desired::Running
+                                              : ServiceGuard::Desired::Stopped;
+    const bool start = desired == ServiceGuard::Desired::Running;
+    FixOutcome failed{.attempted = true, .action = start ? "service-start" : "service-stop"};
+    ScCloser scm{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)};
+    if (!scm.h)
+        return failed;
+    ScCloser svc{OpenServiceW(
+        scm.h, to_wide(p.service_name).c_str(),
+        SERVICE_QUERY_STATUS | (start ? (SERVICE_START | SERVICE_PAUSE_CONTINUE) : SERVICE_STOP))};
+    if (!svc.h) {
+        // An absent service is stopped; it cannot be started.
+        if (!start && GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST)
+            return FixOutcome{.already_compliant = true};
+        return failed;
+    }
+    SERVICE_STATUS_PROCESS ssp{};
+    DWORD needed = 0;
+    if (!QueryServiceStatusEx(svc.h, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp),
+                              sizeof(ssp), &needed))
+        return failed;
+    ServiceState observed{};
+    switch (ssp.dwCurrentState) {
+    case SERVICE_RUNNING:
+        observed = ServiceState::Running;
+        break;
+    case SERVICE_STOPPED:
+        observed = ServiceState::Stopped;
+        break;
+    case SERVICE_PAUSED:
+        observed = ServiceState::Paused;
+        break;
+    default:
+        return FixOutcome{}; // between states: nothing to do now, the next change re-signals
+    }
+    if (service_is_compliant(desired, observed))
+        return FixOutcome{.already_compliant = true};
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto r = fix_actions::control_service(svc.h, desired, observed);
+    return FixOutcome{.attempted = true,
+                      .success = r.success,
+                      .action = r.action,
+                      .latency_us = micros_since(t0)};
+}
+
+class PlatformFixActions final : public IFixActions {
+public:
+    FixOutcome apply(const SparkSpec& spec, const RuleAssertion& a) noexcept override {
+        try {
+            if (const auto* reg = std::get_if<RegistrySparkParams>(&spec.params);
+                reg && a.kind == AssertionKind::RegistryEquals)
+                return apply_registry(*reg, a);
+            if (const auto* svc = std::get_if<ServiceSparkParams>(&spec.params);
+                svc && (a.kind == AssertionKind::ServiceRunning ||
+                        a.kind == AssertionKind::ServiceStopped))
+                return apply_service(*svc, a);
+            return FixOutcome{}; // nothing else is ever written
+        } catch (...) {
+            return FixOutcome{.attempted = true, .success = false};
+        }
+    }
+};
+
+} // namespace
+
+std::shared_ptr<IFixActions> make_platform_fix_actions() {
+    return std::make_shared<PlatformFixActions>();
+}
+
+} // namespace yuzu::agent
+
+#else
+
+namespace yuzu::agent {
+
+std::shared_ptr<IFixActions> make_platform_fix_actions() {
+    return nullptr;
+}
+
+} // namespace yuzu::agent
 
 #endif // _WIN32

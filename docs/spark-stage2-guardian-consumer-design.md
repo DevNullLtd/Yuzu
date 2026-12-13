@@ -2478,6 +2478,15 @@ rung-2 parity assertion — not assumed from the mechanism's edge behavior.
 
 ## Enforce path (ADR-0021 Decision 3 amendment)
 
+**Update 2026-12-13: the built design differs from the text below.** Enforce does not
+run on the queued-consumer thread and there is no enforce lane. Each evaluation of an
+enforce Registry or Service rule hands a signal to `GuardianFixCoordinator`, which
+holds the retry policy and writes on its own bounded `GuardianIoExecutor`, so a
+blocking write delays neither detection nor the consumer thread. A signal is derived
+from a live re-read, not from the queued edge: a dropped edge is picked up by the next
+convergence sweep. See `guardian_fix_coordinator.hpp` and delta registry B1. The text
+below is kept as the decision history.
+
 **Once the rung-3 enforce cutover lands, all Guardian enforce runs on the queued-consumer thread, not inline** (rung 2 is observe-only — see §Kill-switch for what enforces during the rung-2 window).
 
 Today, service remediation (`StartServiceW`/`ControlService` on Windows; systemd

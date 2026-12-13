@@ -30,6 +30,9 @@
 #include "guaranteed_state.pb.h"
 
 // rung 7: the spark detection path GuardianEngine wires alongside legacy IGuard.
+#include "guardian_fix_actions.hpp"
+#include "guardian_fix_coordinator.hpp"
+#include "guardian_fix_port.hpp"
 #include "guardian_arm_ack.hpp" // rung 9c PR-2 Unit 5/6: GuardianArmAckLedger, guardian_push_content_id
 #include "guardian_arm_heartbeat.hpp" // GuardianArmStats (rung 9c PR-3)
 #include "guardian_baseline_persister.hpp" // #4045
@@ -1364,6 +1367,12 @@ void GuardianEngine::stop() {
     // staged while it was winding down, and re-running is safe because persist() erases the
     // durably-written prefix, so a record is never written under two keys.
     stop_journal_flush_locked("journal_flush_1", /*final_flush=*/false);
+    // No more writes from here. The observer is cleared first, so no pass leaves a
+    // drift for a coordinator that has stopped listening.
+    if (fix_coordinator_) {
+        spark_runtime_->set_fix_observer({});
+        fix_coordinator_->request_stop();
+    }
     if (spark_runtime_)
         spark_runtime_->begin_stop();
     // rung 9c PR-2 Unit 6 (§R5.5): retire acknowledgment candidates and prevent
@@ -1373,6 +1382,10 @@ void GuardianEngine::stop() {
     // receipts whose claims begin_stop() just started tearing down.
     ack_ledger_->retire();
     boot_app_open_ = false; // #5513: no application is current after retire()
+    // After begin_stop(), which wakes a recheck waiting on a read. A write already
+    // running is not waited for; active_io_workers() counts it.
+    if (fix_coordinator_)
+        fix_coordinator_->stop();
     if (spark_scheduler_)
         spark_scheduler_->stop();
     if (spark_drain_worker_) {
@@ -4343,6 +4356,20 @@ void GuardianEngine::wire_spark_engine(SparkEngine* engine, bool spark_disabled_
         if (prefer_spark_) {
             spark_scheduler_->start();
             spark_drain_worker_->start();
+            // The fix path, last so nothing after it can fail: no rule arms until this
+            // function returns, so every enforce rule is signalled from its first pass.
+            auto actions = test_fix_actions_ ? test_fix_actions_ : make_platform_fix_actions();
+            if (actions) {
+                fix_coordinator_ = std::make_unique<GuardianFixCoordinator>(
+                    std::move(actions), std::make_shared<RuntimeFixPort>(spark_runtime_));
+                fix_coordinator_->set_enabled(!spark_fix_disabled_);
+                spark_runtime_->set_fix_observer(fix_coordinator_->observer());
+                if (!spark_fix_disabled_)
+                    spdlog::info("Guardian: spark fixing enabled");
+                else
+                    spdlog::info("Guardian: spark fixing disabled by --spark-fix-disable - enforce "
+                                 "rules on the spark path report drift and are not fixed");
+            }
         }
 
         spark_engine_ = engine;
@@ -4371,6 +4398,10 @@ void GuardianEngine::rollback_spark_wiring_locked(SparkEngine* engine, bool regi
     // and without this the join below blocks BOOT for the length of that pass.
     if (lifecycle_journal_)
         lifecycle_journal_->request_stop();
+    if (fix_coordinator_) {
+        spark_runtime_->set_fix_observer({});
+        fix_coordinator_.reset();
+    }
     if (spark_drain_worker_)
         spark_drain_worker_->stop();
     spark_drain_worker_.reset();
@@ -4412,7 +4443,7 @@ std::size_t GuardianEngine::active_io_workers() const {
     // producers' events - always live (constructed unconditionally, not gated on
     // prefer_spark_), and its injected `send` callback reaches AgentImpl state the
     // exact same way (guardian_sink_stream_ + stream_write_mu_ via emit_guardian_
-    // event()). All FOUR must be summed here: this is the orphan-exit contract's
+    // event()). All of them must be summed here: this is the orphan-exit contract's
     // sole source of truth (hard_exit.hpp / guardian_io_executor.hpp) -
     // main.cpp/service_win.cpp refuse normal C++ teardown while this is nonzero, and
     // a source left out of the sum would let a detached worker survive teardown
@@ -4424,6 +4455,9 @@ std::size_t GuardianEngine::active_io_workers() const {
     if (spark_drain_worker_)
         n += spark_drain_worker_->active_send_workers();
     n += legacy_sink_executor_->active_worker_count();
+    // Fifth: the fix coordinator's own executor, whose workers may be inside a write.
+    if (fix_coordinator_)
+        n += fix_coordinator_->active_workers();
     return n;
 }
 

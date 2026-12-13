@@ -669,7 +669,7 @@ ReadResult<ServiceRunState> read_service_blocking(const ServiceSparkParams& p) {
     case SERVICE_STOP_PENDING:
     case SERVICE_CONTINUE_PENDING:
     case SERVICE_PAUSE_PENDING:
-        return read_unknown<ServiceRunState>("service mid-transition: pending");
+        return read_pending<ServiceRunState>(); // held, as the legacy guard holds
     default:
         return read_unknown<ServiceRunState>("unknown SCM state " +
                                              std::to_string(ssp.dwCurrentState));
@@ -708,6 +708,10 @@ std::string io_failure_detail(const char* kind, IoFailure f) {
 }
 
 } // namespace
+
+RegistryRead read_registry_unbounded(const RegistrySparkParams& p, const RegistryReadPlan& plan) {
+    return read_registry_blocking(p, plan);
+}
 
 // Public overrides: route each read through the bounded executor (single-flight on
 // the canonical spark_key, bulkheaded per type, deadline captured at entry) and map

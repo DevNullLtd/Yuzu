@@ -1354,6 +1354,7 @@ public:
         // restart, a restored snapshot - handing thousands of agents the same full journal
         // scan and token burst in the same second (C0 flip-checklist item 12).
         guardian_->set_maintenance_jitter(true);
+        guardian_->set_spark_fix_disabled(cfg_.spark_fix_disable); // before wire_spark_engine()
         // start_local() (the pre-network cached-rule re-arm) is DEFERRED until after
         // the SparkEngine is constructed, started, and wired below (ADR-0021 rung
         // 7.7a): wire_spark_engine() must run before start_local() (the header

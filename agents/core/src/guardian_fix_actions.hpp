@@ -3,10 +3,24 @@
 /**
  * guardian_fix_actions.hpp - the Windows writes behind Guardian enforcement, as
  * plain functions of a handle and a desired state. No Guardian rule, event or
- * guard object is involved; the legacy guards call them.
+ * guard object is involved; the legacy guards call them, and the IFixActions
+ * adapter below calls them for the Spark path.
  *
- * Windows only: empty on other platforms.
+ * The functions are Windows only. Other platforms have no fix actions.
  */
+
+#include "guardian_fix_types.hpp"
+
+#include <yuzu/plugin.h> // YUZU_EXPORT
+
+#include <memory>
+
+namespace yuzu::agent {
+
+/// The platform's fix actions, or null where enforcement is not supported.
+[[nodiscard]] YUZU_EXPORT std::shared_ptr<IFixActions> make_platform_fix_actions();
+
+} // namespace yuzu::agent
 
 #ifdef _WIN32
 

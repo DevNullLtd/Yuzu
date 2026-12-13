@@ -1,0 +1,268 @@
+// test_guardian_fix_wiring.cpp - the fix path joined up: runtime, coordinator, port and
+// outbox with a fake reader and fake actions; the outbox's fix-result slot; the
+// pending-state hold; and GuardianEngine's construction of the path.
+
+#include "guardian_fix_coordinator.hpp"
+#include "guardian_fix_port.hpp"
+#include "guardian_outbox.hpp"
+#include "guardian_spark_runtime.hpp"
+#include "spark_engine.hpp"
+
+#include "test_helpers.hpp"
+
+#include <yuzu/agent/guardian_engine.hpp>
+#include <yuzu/agent/kv_store.hpp>
+#include <yuzu/agent/spark.hpp>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+using namespace yuzu::agent;
+using namespace std::chrono_literals;
+
+namespace {
+
+/// The endpoint: one registry value and one service, readable and "fixable".
+struct World {
+    std::mutex mu;
+    std::string value{"bad"};
+    ReadResult<ServiceRunState> svc{read_known(ServiceRunState::Stopped)};
+    std::atomic<int> writes{0};
+};
+
+struct Reader : IStateReader {
+    std::shared_ptr<World> w;
+    explicit Reader(std::shared_ptr<World> world) : w(std::move(world)) {}
+    ReadResult<FileSnapshot> read_file(const FileSparkParams&, const FileReadPlan&) override {
+        return read_known(FileSnapshot{.exists = true});
+    }
+    RegistryRead read_registry(const RegistrySparkParams&, const RegistryReadPlan& plan) override {
+        std::lock_guard<std::mutex> lk{w->mu};
+        RegistryRead out;
+        for (const auto& name : plan.value_names)
+            out.values.emplace(name,
+                               read_known(RegistrySnapshot{.present = true, .value = w->value}));
+        return out;
+    }
+    ReadResult<ServiceRunState> read_service(const ServiceSparkParams&) override {
+        std::lock_guard<std::mutex> lk{w->mu};
+        return w->svc;
+    }
+    void request_stop() noexcept override {}
+};
+
+struct Backend : ISparkBackend {
+    std::atomic<std::uint64_t> next{1};
+    std::expected<std::uint64_t, std::string> arm(const SparkSpec&) override {
+        return next.fetch_add(1);
+    }
+    void disarm(std::uint64_t) override {}
+};
+
+struct Actions : IFixActions {
+    std::shared_ptr<World> w;
+    explicit Actions(std::shared_ptr<World> world) : w(std::move(world)) {}
+    FixOutcome apply(const SparkSpec&, const RuleAssertion& a) noexcept override {
+        std::lock_guard<std::mutex> lk{w->mu};
+        w->value = a.expected_value;
+        w->writes.fetch_add(1);
+        return FixOutcome{.attempted = true, .success = true, .action = "registry-write"};
+    }
+};
+
+SparkSpec reg_spec() {
+    return SparkSpec{SparkType::Registry, RegistrySparkParams{"HKLM", "Software\\Yuzu"}};
+}
+
+RuleAssertion reg_rule() {
+    RuleAssertion a;
+    a.kind = AssertionKind::RegistryEquals;
+    a.rule_id = "r1";
+    a.rule_name = "name";
+    a.value_name = "v";
+    a.expected_value = "good";
+    a.value_type = "REG_SZ";
+    a.enforce = true;
+    return a;
+}
+
+std::vector<OutboxEntry> drain_all(GuardianSparkRuntime& rt) {
+    std::vector<OutboxEntry> got;
+    rt.drain([&got](const OutboxEntry& e) {
+        if (e.domain != OutboxDomain::Lifecycle)
+            got.push_back(e);
+        return SendResult::Sent;
+    });
+    return got;
+}
+
+/// The wiring GuardianEngine builds, without the engine.
+struct Joined {
+    std::shared_ptr<World> world{std::make_shared<World>()};
+    std::shared_ptr<GuardianSparkRuntime> rt{std::make_shared<GuardianSparkRuntime>(
+        std::make_shared<Reader>(world), std::make_shared<Backend>())};
+    GuardianFixCoordinator co{std::make_shared<Actions>(world),
+                              std::make_shared<RuntimeFixPort>(rt)};
+    std::string key{spark_key(reg_spec())};
+
+    Joined() {
+        rt->set_fix_observer(co.observer());
+        REQUIRE(rt->attach_rule("r1", reg_spec(), reg_rule(), true).has_value());
+    }
+    void settle() {
+        REQUIRE(yuzu::test::spin_until([this] { return co.idle_for_test(); }));
+    }
+};
+
+} // namespace
+
+TEST_CASE("fix wiring: a drift is fixed and reported once, as a result", "[guardian][fix]") {
+    Joined j;
+    j.rt->evaluate_key(j.key, EvalReason::Initial);
+    REQUIRE(yuzu::test::spin_until([&] { return j.world->writes.load() == 1; }));
+    j.settle();
+    auto sent = drain_all(*j.rt);
+    REQUIRE(sent.size() == 1); // no drift.detected beside the result
+    CHECK(sent[0].domain == OutboxDomain::Compliance);
+    CHECK(sent[0].drift.remediation_attempted);
+    CHECK(sent[0].drift.remediation_success);
+    CHECK(sent[0].drift.detected_value == "bad");
+    CHECK(sent[0].seq != 0);
+    // The write's own notification: the result already said compliant, so no second edge.
+    j.rt->evaluate_key(j.key, EvalReason::Event);
+    j.settle();
+    CHECK(drain_all(*j.rt).empty());
+    CHECK(j.world->writes.load() == 1);
+}
+
+TEST_CASE("fix wiring: with fixing disabled the drift is reported and nothing is written",
+          "[guardian][fix]") {
+    Joined j;
+    j.co.set_enabled(false);
+    j.rt->evaluate_key(j.key, EvalReason::Initial);
+    j.settle();
+    const auto sent = drain_all(*j.rt);
+    REQUIRE(sent.size() == 1);
+    CHECK_FALSE(sent[0].drift.remediation_attempted);
+    CHECK_FALSE(sent[0].drift.compliant);
+    CHECK(j.world->writes.load() == 0);
+}
+
+TEST_CASE("fix wiring: a signal that cannot be built leaves the drift to the evaluation",
+          "[guardian][fix]") {
+    Joined j;
+    j.rt->fail_next_fix_signal_for_test();
+    j.rt->evaluate_key(j.key, EvalReason::Initial);
+    j.settle();
+    const auto sent = drain_all(*j.rt);
+    REQUIRE(sent.size() == 1);
+    CHECK_FALSE(sent[0].drift.remediation_attempted);
+    CHECK(j.world->writes.load() == 0);
+}
+
+TEST_CASE("fix wiring: a report for a stale generation or a stopped runtime is dropped",
+          "[guardian][fix]") {
+    Joined j;
+    j.rt->set_fix_observer({});
+    GuardDrift d;
+    d.rule_id = "r1";
+    CHECK(j.rt->report_fix("r1", 999, d, 1));
+    CHECK(j.rt->report_fix("nope", 1, d, 1));
+    CHECK(drain_all(*j.rt).empty());
+    j.rt->begin_stop();
+    CHECK(j.rt->report_fix("r1", 1, d, 1));
+}
+
+TEST_CASE("fix wiring: a service between states gives no verdict and no event", "[guardian][fix]") {
+    auto world = std::make_shared<World>();
+    auto rt = std::make_shared<GuardianSparkRuntime>(std::make_shared<Reader>(world),
+                                                     std::make_shared<Backend>());
+    std::vector<FixSignal> signals;
+    rt->set_fix_observer([&signals](const std::vector<FixSignal>& b) {
+        signals.insert(signals.end(), b.begin(), b.end());
+    });
+    const SparkSpec spec{SparkType::Service, ServiceSparkParams{"spooler"}};
+    RuleAssertion a;
+    a.kind = AssertionKind::ServiceRunning;
+    a.rule_id = "s1";
+    a.enforce = true;
+    REQUIRE(rt->attach_rule("s1", spec, a, true).has_value());
+
+    world->svc = read_pending<ServiceRunState>();
+    rt->evaluate_key(spark_key(spec), EvalReason::Initial);
+    CHECK(signals.empty());
+    CHECK(drain_all(*rt).empty()); // no guard.unhealthy
+
+    world->svc = read_known(ServiceRunState::Running);
+    rt->evaluate_key(spark_key(spec), EvalReason::Event);
+    REQUIRE(signals.size() == 1);
+    CHECK(signals[0].verdict == ComplianceVerdict::Compliant);
+    const auto sent = drain_all(*rt);
+    REQUIRE(sent.size() == 1); // the first verdict: the compliant edge, no recovery pair
+    CHECK(sent[0].drift.compliant);
+}
+
+TEST_CASE("fix outbox: a result is not overwritten by a later drift or compliant entry",
+          "[guardian][fix]") {
+    GuardianOutbox box{8};
+    const auto entry = [](const std::string& id, bool attempted, bool compliant) {
+        GuardDrift d;
+        d.remediation_attempted = attempted;
+        d.compliant = compliant;
+        return OutboxEntry::compliance("r1", 1, id, 0, d);
+    };
+    REQUIRE(box.enqueue(entry("result-1", true, false)));
+    REQUIRE(box.enqueue(entry("drift", false, false)));
+    REQUIRE(box.enqueue(entry("compliant", false, true)));
+    CHECK(box.size() == 2); // the result, and the latest verdict
+    REQUIRE(box.enqueue(entry("result-2", true, false)));
+    CHECK(box.size() == 2);
+    const auto head = box.front_copy();
+    REQUIRE(head.has_value());
+    CHECK(head->event_id == "result-2");
+    CHECK(head->drift.collapsed_count == 1); // counts the result it replaced
+    REQUIRE(box.pop_front_if("result-2"));
+    CHECK(box.front_copy()->event_id == "compliant");
+    box.drop_rule("r1");
+    CHECK(box.empty());
+    REQUIRE(box.enqueue(entry("result-3", true, false))); // the slot was released
+    CHECK(box.size() == 1);
+}
+
+TEST_CASE("fix wiring: the engine builds the fix path only for an active spark path with actions",
+          "[guardian][fix]") {
+    const auto wired = [](bool prefer_spark, bool with_actions) {
+        yuzu::test::TempDbFile db{"yuzu_test_fixwire_"};
+        auto opened = KvStore::open(db.path);
+        REQUIRE(opened.has_value());
+        KvStore kv{std::move(*opened)};
+        SparkEngine spark;
+        spark.start();
+        bool built = false;
+        {
+            GuardianEngine engine{&kv, "agent-test", prefer_spark};
+            if (with_actions)
+                engine.set_fix_actions_for_test(
+                    std::make_shared<Actions>(std::make_shared<World>()));
+            engine.wire_spark_engine(&spark, /*spark_disabled_by_config=*/false,
+                                     [](const OutboxEntry&) { return SendResult::Sent; });
+            built = engine.fix_path_wired_for_test();
+            engine.stop();
+            CHECK(engine.active_io_workers() == 0);
+        }
+        spark.stop();
+        return built;
+    };
+    CHECK(wired(true, true));
+    CHECK_FALSE(wired(false, true)); // production today: prefer_spark is false
+#ifndef _WIN32
+    CHECK_FALSE(wired(true, false)); // no platform fix actions
+#endif
+}
