@@ -5325,23 +5325,24 @@ test('agent outbound destination guard wiring lexical gate (#8277)',
   timeout: 120,
 )
 
+# The device tag key's custody rules (tag_key_store.hpp): no accessor returns the key bytes, every log
+# call in its files is a frozen bare literal, no privilege is named or enabled, no file outside the key's
+# own names the store, TagMacCheck has exactly two answers, and the Windows leg creates the key file with
+# its owner-only descriptor and applies the DACL by handle before any key byte is written. Lexical; carries
+# its own planted-violation self-test.
+test('agent tag key custody lexical gate',
+  _python3_test,
+  args: [files('test_tag_key_custody_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
 # ADR-3008: plugin code makes no direct call to the Windows APIs agent-core bounds, never includes
 # the single-flight driver or names a win_*.hpp test seam, and its bounded_call sites are frozen
 # file by file. Lexical; carries its own mutation self-test.
 test('plugin bounded OS call lexical gate (ADR-3008)',
   _python3_test,
   args: [files('test_bounded_os_call_lexical.py')],
-  suite: 'agent',
-  timeout: 30,
-)
-
-# The device tag key's custody rules (tag_key_store.hpp): no accessor returns the key bytes, every log
-# call in its files is a frozen bare literal, no privilege is named or enabled, no file outside the key's
-# own names the store, and TagMacCheck has exactly two answers. Lexical; carries its own planted-violation
-# self-test.
-test('agent tag key custody lexical gate',
-  _python3_test,
-  args: [files('test_tag_key_custody_lexical.py')],
   suite: 'agent',
   timeout: 30,
 )
