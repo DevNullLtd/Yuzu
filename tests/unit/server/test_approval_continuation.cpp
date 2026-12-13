@@ -181,3 +181,47 @@ TEST_CASE("ticket_subject tolerates arguments with no params object",
     CHECK(subject.find("\"params\":\"not-an-object\"") != std::string::npos);
     CHECK_FALSE(ticket_subject(json::parse("[1,2]"), "cursor").empty());
 }
+
+TEST_CASE("approval_binding is 64 lowercase hex, stable for one id and principal, distinct otherwise",
+          "[server][approval_continuation]") {
+    const auto a = approval_binding("appr-1", "alice");
+    REQUIRE(a.has_value());
+    CHECK(valid_approval_binding(*a));
+    CHECK(*a == *approval_binding("appr-1", "alice"));
+    CHECK(*a != *approval_binding("appr-2", "alice"));
+    CHECK(*a != *approval_binding("appr-1", "bob"));
+    // The id and the principal are separated, so moving a byte between them changes the digest.
+    CHECK(*approval_binding("ab", "c") != *approval_binding("a", "bc"));
+}
+
+TEST_CASE("approval_binding is nullopt for an empty id or an empty principal",
+          "[server][approval_continuation]") {
+    CHECK_FALSE(approval_binding("", "alice").has_value());
+    CHECK_FALSE(approval_binding("appr-1", "").has_value());
+}
+
+TEST_CASE("bind_parameters erases a caller-typed approval_binding whatever its value",
+          "[server][approval_continuation]") {
+    const std::unordered_map<std::string, std::string> typed{
+        {"root", "/data"}, {"approval_binding", "attacker"}, {"pattern", "*.bin"}};
+    const auto good = *approval_binding("appr-1", "alice");
+
+    const auto none = bind_parameters(typed, "");
+    CHECK(none.count("approval_binding") == 0);
+    CHECK(none.at("root") == "/data");
+    CHECK(none.at("pattern") == "*.bin");
+
+    const auto bound = bind_parameters(typed, good);
+    CHECK(bound.at("approval_binding") == good);
+    CHECK(bound.size() == 3);
+}
+
+TEST_CASE("bind_parameters sets the key only for a well-formed binding",
+          "[server][approval_continuation]") {
+    const std::unordered_map<std::string, std::string> params{{"root", "/data"}};
+    CHECK(bind_parameters(params, "").count("approval_binding") == 0);
+    CHECK(bind_parameters(params, "abc").count("approval_binding") == 0);
+    CHECK(bind_parameters(params, std::string(64, 'A')).count("approval_binding") == 0);
+    CHECK(bind_parameters(params, std::string(64, 'a')).count("approval_binding") == 1);
+    CHECK(bind_parameters(params, "").size() == 1);
+}
