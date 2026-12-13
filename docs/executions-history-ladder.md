@@ -986,8 +986,8 @@ the response routes.
   streams keep being closed within a minute of opening. If a reconnect is refused and the stream had been
   open, they retry from 1 s doubling to 60 s. Each wait is shortened by up to a quarter. On either path a
   finished run, a `403` or a `404` stops them; a sign-in redirect, a `401`, a server error or no answer
-  retries. After 30 tries with no successful open a watch ends: the Executions page shows "Live updates
-  unavailable." and the drawer stops silently. A session that has really expired looks the same as an
+  retries. After 30 tries with no successful open a watch ends, and the Executions page
+  and the drawer show "Live updates unavailable.". A session that has really expired looks the same as an
   outage, so the Executions page shows "Reconnecting" until then. Each read that reaches the server writes
   an `execution.detail.view` row and counts as session activity. A stream that never opened is not retried.
 - The legacy `/events` markup carries `sse-close="stream-closed"` (the dashboard console, the groups page

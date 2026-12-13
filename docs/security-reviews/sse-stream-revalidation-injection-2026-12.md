@@ -166,3 +166,20 @@ recorded here.
 - UP-7 is fixed in this pull request (relayed by the coordinating session; recorded in the run ledger).
 - Sanitizers are to be run on the stream tests (relayed by the coordinating session; this record holds
   no result).
+
+2026-12-13, a later questions window (relayed by the coordinating session):
+
+- The executions drawer shows "Live updates unavailable." when it gives up after the retry limit.
+- An open stream keeps closing at once when the first unreadable answer follows a stall of more than
+  30 s (UP-4).
+
+The owner accepted these as left over:
+
+- under unbroken output the dashboard results table may duplicate or miss rows (the "Live updates were
+  missed" banner stays);
+- drops that do not concern the shown results can still cause a re-read;
+- each reconnect cycle writes audit rows;
+- events still pending when access is lost are not delivered;
+- a close is audited before the browser receives it;
+- there is no last permission check when the outage grace expires;
+- an out-parameter style point in the code.
