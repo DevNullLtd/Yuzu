@@ -361,6 +361,16 @@ The `file_search` plugin gains two optional filters, `version` and `product`. Wi
 
 This Update changes nothing about the three-tier partition, the no-arbitrary-exec invariant or the de-escalation-only principle.
 
+## Update (2026-12-11) -- the user-session bridge: a named macOS user outside the console session
+
+This Update amends two sentences of the macOS Update of 2026-12-09. A clause not named here is as the earlier text states it.
+
+**Decision 3, "every operation is bound to a named session identity", for macOS: the third sentence is replaced.** The sentence it replaces: "The only session a call reaches is the one on the console whose login is done, and root is never one." In its place: a call reaches the session on the console whose login is done; a call whose `session_user` names the short account name of a user who is signed in off the console (login done, user id not 0, no console session of the same user id whose login is done) also reaches that user's session; a call that names nobody, and every survey, reach the console session only; root is never one. One user id has one background target, because launchd has one `gui/<uid>` domain per user id. The session id stays the audit session id and the account's identity stays the account key `uid:<decimal>`.
+
+**Context, the `interaction` bullet for macOS: its words "in the signed-in console user's session" are replaced.** In their place: in the console user's session, or, for a call that names a user signed in off the console, in that user's session. A form drawn in a session that is not on the console is not seen until that user switches back to it, and the call ends at its deadline.
+
+**What does not change.** The peer proof: the code-signing requirement refuses other code, and the daemon admits a helper only for the user id it started and only when the connection's audit session id is the target's. The helper runs as the signed-in user and the daemon acquires no privilege. There is still no primitive that runs a command as a user, and the trigger is the same `launchctl` start. Naming an account selects among sessions the daemon already lists; it adds no route to a session.
+
 ## Update (2026-12-11) -- the user-session bridge: `software_actions.list_upgradable` on Windows
 
 `software_actions` is a consumer of the seam the 2026-11-28 Update describes. Its `list_upgradable` action is declared as a Windows session action (`os_mask` Windows, 120 seconds, no collector): on Windows the call runs in the helper, in each signed-in user's session, where `%LOCALAPPDATA%` is that user's and the winget App Execution Alias resolves; on Linux and macOS it runs in the daemon and a `session_user` parameter is an ordinary parameter. This Update names each clause it fills in.
