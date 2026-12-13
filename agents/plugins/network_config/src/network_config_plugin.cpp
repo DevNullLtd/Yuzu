@@ -17,8 +17,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdio>
 #include <format>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -26,7 +28,7 @@
 #include "network_config_parsers.hpp"
 #include "network_config_routes_legs.hpp" // `routes` per-OS legs (own TUs)
 
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
 #include <spdlog/spdlog.h>
 #endif
 
@@ -100,6 +102,7 @@
 #include <win_dns_cache_table.hpp> // DnsCacheTableOwner (F64: frees the DnsGetCacheDataTable list)
 #include <win_str.hpp>  // shared yuzu::win wide<->UTF-8 helpers (#1681)
 #include <iphlpapi.h>
+#include <winnetwk.h> // WNetOpenEnumW / WNetEnumResourceW / WNetCloseEnum (mapped_drives)
 #include <netioapi.h> // GetIpNetTable2 / MIB_IPNET_ROW2 / ConvertInterfaceLuidToAlias (arp)
 #include <winhttp.h>
 #include <vector>
@@ -107,6 +110,7 @@
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "mpr.lib")
 #endif
 
 namespace {
@@ -360,6 +364,18 @@ std::vector<std::string> extract_server_addresses(CFDictionaryRef dict) {
 // wide->UTF-8 conversion now via the shared win_str.hpp (#1681); from_wide is
 // behaviour-identical to the old NUL-terminated wide_to_utf8 for valid input.
 using yuzu::win::from_wide;
+
+// Owner of a string WinHTTP allocated with GlobalAlloc (the IE proxy config's three strings).
+struct GlobalFreeDeleter {
+    void operator()(wchar_t* p) const noexcept { GlobalFree(p); }
+};
+using GlobalFreeStr = std::unique_ptr<wchar_t, GlobalFreeDeleter>;
+
+// Closer for the WNetOpenEnumW handle that mapped_drives enumerates.
+struct WNetEnumCloser {
+    void operator()(HANDLE h) const noexcept { WNetCloseEnum(h); }
+};
+using WNetEnumHandle = std::unique_ptr<void, WNetEnumCloser>;
 
 static_assert(yuzu::network_config::kIfTypeSoftwareLoopback == IF_TYPE_SOFTWARE_LOOPBACK);
 static_assert(yuzu::network_config::kIfTypeTunnel == IF_TYPE_TUNNEL);
@@ -1085,34 +1101,30 @@ int do_dns_servers(yuzu::CommandContext& ctx) {
 
 int do_proxy(yuzu::CommandContext& ctx) {
 #ifdef _WIN32
+    // Runs in the signed-in user's session (session_actions below), so WinHTTP answers that
+    // user's Internet Explorer setting.
     WINHTTP_CURRENT_USER_IE_PROXY_CONFIG proxy_cfg{};
-    if (WinHttpGetIEProxyConfigForCurrentUser(&proxy_cfg)) {
-        if (proxy_cfg.lpszAutoConfigUrl) {
-            ctx.write_output(std::format("proxy_type|pac"));
-            ctx.write_output(
-                yuzu::network_config::format_proxy_address_row(from_wide(proxy_cfg.lpszAutoConfigUrl)));
-            GlobalFree(proxy_cfg.lpszAutoConfigUrl);
-        }
-        if (proxy_cfg.lpszProxy) {
-            auto proxy = from_wide(proxy_cfg.lpszProxy);
-            ctx.write_output(std::format("proxy_type|http"));
-            ctx.write_output(yuzu::network_config::format_proxy_address_row(
-                                     proxy, yuzu::network_config::ProxyShape::list));
-            GlobalFree(proxy_cfg.lpszProxy);
-        }
-        if (proxy_cfg.lpszProxyBypass) {
-            ctx.write_output(yuzu::network_config::format_bypass_row(from_wide(proxy_cfg.lpszProxyBypass)));
-            GlobalFree(proxy_cfg.lpszProxyBypass);
-        }
-        if (!proxy_cfg.lpszAutoConfigUrl && !proxy_cfg.lpszProxy) {
-            if (proxy_cfg.fAutoDetect) {
-                ctx.write_output("proxy_type|auto_detect");
-            } else {
-                ctx.write_output("proxy_type|none");
-            }
-        }
-    } else {
-        ctx.write_output("proxy_type|none");
+    yuzu::network_config::IeProxyConfig ie;
+    ie.read_ok = WinHttpGetIEProxyConfigForCurrentUser(&proxy_cfg) != FALSE;
+    const DWORD winhttp_error = ie.read_ok ? 0 : GetLastError();
+    // The three strings are GlobalAlloc'd by WinHTTP: own them before anything can throw.
+    const GlobalFreeStr pac_owner{proxy_cfg.lpszAutoConfigUrl};
+    const GlobalFreeStr proxy_owner{proxy_cfg.lpszProxy};
+    const GlobalFreeStr bypass_owner{proxy_cfg.lpszProxyBypass};
+    if (ie.read_ok) {
+        ie.auto_detect = proxy_cfg.fAutoDetect != FALSE;
+        ie.pac_url = from_wide(pac_owner.get());
+        ie.proxy = from_wide(proxy_owner.get());
+        ie.bypass = from_wide(bypass_owner.get());
+    }
+    for (const auto& row : yuzu::network_config::ie_proxy_rows(ie))
+        ctx.write_output(row);
+    if (!ie.read_ok) {
+        spdlog::warn("network_config: WinHttpGetIEProxyConfigForCurrentUser failed (error {})",
+                     winhttp_error);
+        ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              "windows:winhttp:ie_proxy_config_failed");
+        return 1;
     }
 
 #elif defined(__linux__)
@@ -1279,6 +1291,63 @@ int do_proxy(yuzu::CommandContext& ctx) {
     return 0;
 }
 
+// ── mapped_drives action ──────────────────────────────────────────────────
+
+// Windows: the network drives connected for the user whose session the call runs in (the table
+// below sends it there), read with the WNet enumeration, which lists this user's own connections
+// without reading the registry. Linux and macOS have no such per-user table: the plugin answers
+// its unsupported row.
+int do_mapped_drives(yuzu::CommandContext& ctx) {
+#ifdef _WIN32
+    const auto fail = [&ctx](const char* token, DWORD error) {
+        spdlog::warn("network_config: mapped_drives {} (error {})", token, error);
+        ctx.write_output(std::format("drive|unavailable|{}", token));
+        ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                             token);
+        return 1;
+    };
+
+    HANDLE raw_enum = nullptr;
+    const DWORD open_rc = WNetOpenEnumW(RESOURCE_CONNECTED, RESOURCETYPE_DISK, 0, nullptr, &raw_enum);
+    if (open_rc != NO_ERROR)
+        return fail("windows:wnet:open_failed", open_rc);
+    const WNetEnumHandle enum_owner{raw_enum};
+
+    std::vector<yuzu::network_config::MappedDrive> drives;
+    bool capped = false;
+    std::vector<std::byte> buffer(16 * 1024); // new[] storage: aligned for NETRESOURCEW
+    while (!capped) {
+        DWORD count = static_cast<DWORD>(-1); // as many entries as fit
+        DWORD size = static_cast<DWORD>(buffer.size());
+        const DWORD rc = WNetEnumResourceW(raw_enum, &count, buffer.data(), &size);
+        if (rc == ERROR_NO_MORE_ITEMS)
+            break;
+        // ERROR_MORE_DATA (one entry larger than the buffer) is a failed read like any other.
+        if (rc != NO_ERROR)
+            return fail("windows:wnet:enum_failed", rc);
+        const auto* entries = reinterpret_cast<const NETRESOURCEW*>(buffer.data());
+        for (DWORD i = 0; i < count; ++i) {
+            if (drives.size() >= yuzu::network_config::kMappedDriveRowCap) {
+                capped = true;
+                break;
+            }
+            drives.push_back({from_wide(entries[i].lpLocalName), from_wide(entries[i].lpRemoteName),
+                              from_wide(entries[i].lpProvider)});
+        }
+    }
+
+    for (const auto& row : yuzu::network_config::mapped_drive_rows(drives))
+        ctx.write_output(row);
+    if (capped) {
+        ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              "windows:wnet:row_cap");
+    }
+#else
+    ctx.write_output("drive|unsupported|mapped drives are read on Windows only");
+#endif
+    return 0;
+}
+
 // ── ABI4 capability declarations (#2204) ────────────────────────────────────
 //
 // Windows reads every leg through native, in-process Win32 APIs (rung 1).
@@ -1299,6 +1368,20 @@ int do_proxy(yuzu::CommandContext& ctx) {
 // AF_UNSPEC, the PF_ROUTE NET_RT_DUMP sysctl for every address family, and
 // GetIpForwardTable2 — the same native readers adapters/ip_addresses/arp use,
 // widened from "the default route" to "every route".
+// proxy and mapped_drives answer one signed-in user's setting, so on Windows they run in that user's
+// session through the agent's session bridge, never in the agent's own account. The table is not
+// #ifdef'd: os_mask says where it applies, and on Linux and macOS both actions stay in the daemon.
+// 30 s is the call deadline: it bounds the read end to end, and a read that has not returned by then is
+// answered status|timeout.
+constexpr const char* kWindowsSessionNote =
+    "runs in each signed-in user's session; not_reachable when nobody is signed in or the "
+    "installer task is absent; answers that user's setting";
+
+const YuzuSessionAction kSessionActions[] = {
+    {"proxy", YUZU_SESSION_OS_WINDOWS, 30, nullptr},
+    {"mapped_drives", YUZU_SESSION_OS_WINDOWS, 30, nullptr},
+};
+
 const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "adapters",
@@ -1348,7 +1431,15 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "a host configured with only those reads as none"},
 #endif
         /* .windows_leg = */
-        {YUZU_SUPPORT_SUPPORTED, 1, "WinHttpGetIEProxyConfigForCurrentUser", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+winhttp_ie_proxy_config",
+         kWindowsSessionNote},
+    },
+    {
+        /* .action      = */ "mapped_drives",
+        /* .linux_leg   = */ {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, nullptr},
+        /* .macos_leg   = */ {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, nullptr},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+wnet_enum", kWindowsSessionNote},
     },
     {
         /* .action      = */ "dns_cache",
@@ -1411,8 +1502,9 @@ public:
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"adapters", "ip_addresses", "dns_servers", "proxy",
-                                     "dns_cache", "arp",         "routes",      nullptr};
+        static const char* acts[] = {"adapters",  "ip_addresses",  "dns_servers", "proxy",
+                                     "dns_cache", "arp",           "routes",      "mapped_drives",
+                                     nullptr};
         return acts;
     }
 
@@ -1421,6 +1513,11 @@ public:
     }
     size_t action_descriptor_count() const noexcept override {
         return sizeof(kActionDescriptors) / sizeof(kActionDescriptors[0]);
+    }
+
+    const YuzuSessionAction* session_actions() const noexcept override { return kSessionActions; }
+    size_t session_action_count() const noexcept override {
+        return sizeof(kSessionActions) / sizeof(kSessionActions[0]);
     }
 
     yuzu::Result<void> init(yuzu::PluginContext& /*ctx*/) override { return {}; }
@@ -1443,6 +1540,8 @@ public:
             return do_arp(ctx);
         if (action == "routes")
             return do_routes(ctx);
+        if (action == "mapped_drives")
+            return do_mapped_drives(ctx);
 
         ctx.write_output(std::format("unknown action: {}", action));
         return 1;

@@ -1358,3 +1358,109 @@ TEST_CASE("windows row builders on an empty table and on a failed read",
         }
     }
 }
+
+// ── Windows proxy rows (the signed-in user's IE setting) ──────────────────
+
+TEST_CASE("ie_proxy_rows: a PAC URL gives the pac pair", "[network_config][proxy]") {
+    IeProxyConfig cfg;
+    cfg.read_ok = true;
+    cfg.pac_url = "http://pac.example/proxy.pac";
+    CHECK(ie_proxy_rows(cfg) == std::vector<std::string>{"proxy_type|pac",
+                                                         "proxy_address|http://pac.example/proxy.pac"});
+}
+
+TEST_CASE("ie_proxy_rows: a proxy list gives the http pair, then the bypass row",
+          "[network_config][proxy]") {
+    IeProxyConfig cfg;
+    cfg.read_ok = true;
+    cfg.proxy = "http=a.example:80;https=b.example:81";
+    cfg.bypass = "*.local;<local>";
+    CHECK(ie_proxy_rows(cfg) ==
+          std::vector<std::string>{"proxy_type|http", "proxy_address|http=a.example:80;https=b.example:81",
+                                   "bypass|*.local;<local>"});
+}
+
+TEST_CASE("ie_proxy_rows: a PAC URL and a proxy list are both reported, with no auto_detect row",
+          "[network_config][proxy]") {
+    IeProxyConfig cfg;
+    cfg.read_ok = true;
+    cfg.auto_detect = true;
+    cfg.pac_url = "http://pac.example/proxy.pac";
+    cfg.proxy = "a.example:80";
+    CHECK(ie_proxy_rows(cfg) ==
+          std::vector<std::string>{"proxy_type|pac", "proxy_address|http://pac.example/proxy.pac",
+                                   "proxy_type|http", "proxy_address|a.example:80"});
+}
+
+TEST_CASE("ie_proxy_rows: neither a PAC URL nor a proxy reads auto_detect or none, after the bypass row",
+          "[network_config][proxy]") {
+    IeProxyConfig cfg;
+    cfg.read_ok = true;
+    CHECK(ie_proxy_rows(cfg) == std::vector<std::string>{"proxy_type|none"});
+    cfg.auto_detect = true;
+    CHECK(ie_proxy_rows(cfg) == std::vector<std::string>{"proxy_type|auto_detect"});
+    cfg.bypass = "*.local";
+    CHECK(ie_proxy_rows(cfg) == std::vector<std::string>{"bypass|*.local", "proxy_type|auto_detect"});
+}
+
+TEST_CASE("ie_proxy_rows: userinfo is redacted and a pipe in a value cannot add a column",
+          "[network_config][proxy]") {
+    IeProxyConfig cfg;
+    cfg.read_ok = true;
+    cfg.proxy = "http://user:secret@proxy.example:8080";
+    cfg.bypass = "a|b";
+    const auto rows = ie_proxy_rows(cfg);
+    REQUIRE(rows.size() == 3);
+    CHECK(rows[1] == "proxy_address|REDACTED@proxy.example:8080");
+    CHECK(rows[2] == "bypass|a\\|b");
+}
+
+TEST_CASE("ie_proxy_rows: a failed read is the single unavailable row, whatever else is set",
+          "[network_config][proxy]") {
+    IeProxyConfig cfg;
+    cfg.read_ok = false;
+    cfg.auto_detect = true;
+    cfg.pac_url = "http://pac.example/proxy.pac";
+    cfg.proxy = "a.example:80";
+    cfg.bypass = "*.local";
+    CHECK(ie_proxy_rows(cfg) == std::vector<std::string>{"proxy_type|unavailable"});
+}
+
+// ── Windows mapped_drives rows ────────────────────────────────────────────
+
+TEST_CASE("format_mapped_drive_row: a full entry keeps the UNC backslashes", "[network_config][drives]") {
+    const MappedDrive d{"Z:", R"(\\srv\share)", "Microsoft Windows Network"};
+    CHECK(format_mapped_drive_row(d) == R"(drive|Z:|\\srv\share|Microsoft Windows Network)");
+}
+
+TEST_CASE("format_mapped_drive_row: an empty local name or provider is a dash",
+          "[network_config][drives]") {
+    const MappedDrive d{"", R"(\\srv\share)", ""};
+    CHECK(format_mapped_drive_row(d) == R"(drive|-|\\srv\share|-)");
+}
+
+TEST_CASE("format_mapped_drive_row: a pipe, CR or LF in any field cannot add a column or a row",
+          "[network_config][drives]") {
+    const MappedDrive d{"Z:", "\\\\srv\\a|b\r\nforged|row\n", "P|Q"};
+    const auto row = format_mapped_drive_row(d);
+    CHECK(row == "drive|Z:|\\\\srv\\a\\|b  forged\\|row |P\\|Q");
+    CHECK(row.find('\n') == std::string::npos);
+    CHECK(row.find('\r') == std::string::npos);
+}
+
+TEST_CASE("format_mapped_drive_row: a trailing backslash cannot glue onto the delimiter",
+          "[network_config][drives]") {
+    const MappedDrive d{"Y:", R"(\\srv\share\)", "P"};
+    CHECK(format_mapped_drive_row(d) == R"(drive|Y:|\\srv\share/|P)");
+}
+
+TEST_CASE("mapped_drive_rows: no entries is drive|none; entries keep their order",
+          "[network_config][drives]") {
+    CHECK(mapped_drive_rows({}) == std::vector<std::string>{"drive|none"});
+    const auto rows = mapped_drive_rows({{"Z:", R"(\\a\b)", "P"}, {"", R"(\\c\d)", ""}});
+    CHECK(rows == std::vector<std::string>{R"(drive|Z:|\\a\b|P)", R"(drive|-|\\c\d|-)"});
+}
+
+TEST_CASE("kMappedDriveRowCap is the 256-row cap the Windows shell enforces", "[network_config][drives]") {
+    CHECK(kMappedDriveRowCap == 256);
+}
