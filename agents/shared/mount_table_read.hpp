@@ -1,8 +1,8 @@
 /**
  * mount_table_read.hpp -- the bounded reading of a mount table: the chunk and line loop that streams a
  * /proc/<pid>/mountinfo-format table, the stream readers over it, and the one read of the host's table per OS
- * (read_mount_table, read_strict_network_mounts). One reading of the table for the file search, the component
- * inventory, the certificates walk and the plugins that judge a path against it.
+ * (read_mount_table, read_strict_network_mounts, read_network_mounts). One reading of the table for the file search,
+ * the component inventory, the certificates walk and the plugins that judge a path against it.
  *
  * Linux reads /proc/<pid>/mountinfo hop by hop from "/", streamed, never held whole. macOS reads
  * getmntinfo_r_np(MNT_NOWAIT), the kernel's cache. Every parsed mount goes to a rule before anything is dropped:
@@ -179,6 +179,29 @@ read_strict_network_mounts_stream(const ReadChunk& read_chunk, std::size_t max_t
     return rule.finish();
 }
 
+/// The network mounts one mount-table read found, and whether that is all of them. `mounts` holds every well-formed
+/// network mount that was parsed (empty when the read failed). `complete` is false when the read failed or a line
+/// could not be parsed: a caller that must not miss a mount refuses the table on it, and one that walks anyway keeps
+/// `mounts` as a partial guard beside the token.
+struct NetworkMounts {
+    std::vector<std::string> mounts;
+    bool complete{false};
+};
+
+/// A mount-table read already kept to the network entries, as the one reduction every consumer shares. Pure: no read,
+/// no OS call. A failed read (nullopt) is an incomplete answer with no mounts; a line the parser refused leaves the
+/// mounts it did parse and makes the answer incomplete.
+[[nodiscard]] inline NetworkMounts network_mounts_of(const std::optional<shared::MountTable>& table) {
+    NetworkMounts out;
+    if (!table)
+        return out;
+    out.mounts.reserve(table->entries.size());
+    for (const auto& e : table->entries)
+        out.mounts.push_back(e.mount_point);
+    out.complete = table->malformed == 0;
+    return out;
+}
+
 #if defined(__linux__)
 
 namespace posix_detail {
@@ -222,6 +245,12 @@ read_strict_network_mounts(std::size_t max_total = kMaxMountTable) {
         [&](const ReadChunk& chunk) { return read_strict_network_mounts_stream(chunk, max_total); });
 }
 
+/// The host's network mounts: /proc/<pid>/mountinfo through read_mount_table, keeping the listed network types.
+[[nodiscard]] inline NetworkMounts read_network_mounts() {
+    return network_mounts_of(
+        read_mount_table([](const shared::MountEntry& e) { return shared::is_network_fstype(e.fstype); }));
+}
+
 #elif defined(__APPLE__)
 
 /// The host's mount table: getmntinfo_r_np(MNT_NOWAIT), the kernel's cache, answered without a call into any server.
@@ -242,6 +271,15 @@ read_strict_network_mounts(std::size_t max_total = kMaxMountTable) {
 /// table is not a byte stream, so there is no byte bound to take.
 [[nodiscard]] inline std::optional<std::vector<std::string>> read_strict_network_mounts(std::size_t = kMaxMountTable) {
     return shared::read_macos_network_mounts();
+}
+
+/// The host's network mounts: the kernel's table filtered to the network types, each in both Data-volume spellings
+/// (read_macos_network_mounts). The table has no line to fail to parse, so it is complete whenever it was read.
+[[nodiscard]] inline NetworkMounts read_network_mounts() {
+    auto mounts = shared::read_macos_network_mounts();
+    if (!mounts)
+        return {};
+    return {std::move(*mounts), true};
 }
 
 #endif

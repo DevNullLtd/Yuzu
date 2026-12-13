@@ -236,6 +236,36 @@ TEST_CASE("read_strict_network_mounts_stream: the text function's answer on ever
     }
 }
 
+// ---- the network-mount reduction ----
+
+TEST_CASE("network_mounts_of: a failed read is incomplete and holds no mounts", "[mount_table_read][network_mounts]") {
+    const auto got = network_mounts_of(std::nullopt);
+    CHECK_FALSE(got.complete);
+    CHECK(got.mounts.empty());
+}
+
+TEST_CASE("network_mounts_of: a line the parser refused leaves the mounts it parsed and makes the answer incomplete",
+          "[mount_table_read][network_mounts]") {
+    MountTable table;
+    table.entries = {mount("/mnt/nfs", "nfs4"), mount("/srv/share", "cifs")};
+    table.malformed = 1;
+    const auto got = network_mounts_of(table);
+    CHECK_FALSE(got.complete);
+    CHECK(got.mounts == std::vector<std::string>{"/mnt/nfs", "/srv/share"});
+}
+
+TEST_CASE("network_mounts_of: a table with no malformed line is complete, empty or not",
+          "[mount_table_read][network_mounts]") {
+    MountTable table;
+    table.entries = {mount("/mnt/nfs", "nfs4")};
+    const auto got = network_mounts_of(table);
+    CHECK(got.complete);
+    CHECK(got.mounts == std::vector<std::string>{"/mnt/nfs"});
+    const auto none = network_mounts_of(MountTable{});
+    CHECK(none.complete);
+    CHECK(none.mounts.empty());
+}
+
 // ---- the host's own table ----
 
 TEST_CASE("read_mount_table and read_strict_network_mounts: the host's table lists its root mount", "[mount_table_read][host]") {

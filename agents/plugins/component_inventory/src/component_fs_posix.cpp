@@ -10,8 +10,6 @@
 
 #if !defined(_WIN32)
 
-#include <macos_network_mounts.hpp> // self-gated to __APPLE__
-
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
@@ -39,30 +37,14 @@ namespace {
     return p;
 }
 
-#if defined(__APPLE__)
-
+// The shared reader's network mounts. A table it could not read in full, or a line it could not parse, is a mount this
+// plan did not see, so the plan refuses the table instead of walking with part of a guard.
 [[nodiscard]] std::optional<std::vector<std::string>> read_network_mounts() {
-    return shared::read_macos_network_mounts();
-}
-
-#else
-
-// /proc/<pid>/mountinfo through the shared bounded reader, keeping the network mounts. A line the parser cannot read is
-// a mount this plan did not see, so it makes the table unreadable, as does a table of more mount points than the reader
-// keeps.
-[[nodiscard]] std::optional<std::vector<std::string>> read_network_mounts() {
-    auto table = shared::fs_walk::read_mount_table(
-        [](const shared::MountEntry& e) { return shared::is_network_fstype(e.fstype); });
-    if (!table || table->malformed > 0)
+    auto read = shared::fs_walk::read_network_mounts();
+    if (!read.complete)
         return std::nullopt;
-    std::vector<std::string> mounts;
-    mounts.reserve(table->entries.size());
-    for (auto& e : table->entries)
-        mounts.push_back(std::move(e.mount_point));
-    return mounts;
+    return std::move(read.mounts);
 }
-
-#endif
 
 } // namespace
 
