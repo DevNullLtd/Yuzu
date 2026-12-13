@@ -228,15 +228,34 @@ MUTANTS = [
         ("        if (!adopted_) {\n            // A-G1: nothing was adopted (the library's socket never reached `adopt`), so no reading\n"
          "            // of ours describes the connection. A release reason like the others, never a CLEAN.\n"
          "            d.reason = CleanReason::AbortNotAdopted;\n            return latch(d);\n        }\n", "")]),
-    # A-G3: no shutdown fallback (the mutants fallback-no-shutdown and fallback-not-recorded went
-    # with it). The refusal socket is made in the constructor and a failure there is reported.
+    # A-G3: the refusal socket is made in the constructor and a failure there is reported (the
+    # shutdown fallback A-G3 removed came back as a last resort in A-G7, below).
     ("construction-failure-ignored", "A-G3", "run", [
         ("            if (refusal_fd_ < 0) { // not ready: hold nothing (A-G3)\n                ::close(fd_);\n"
          "                fd_ = -1;\n            }\n", "")]),
     ("refusal-needs-new-fd", "A-G3", "run", [
-        ("    if (refusal_socket < 0)\n        return;\n",
+        ("    if (refusal_socket < 0)\n        return 0;\n",
          "    refusal_socket = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0); // a new descriptor each time\n"
-         "    if (refusal_socket < 0)\n        return;\n")]),
+         "    if (refusal_socket < 0)\n        return 0;\n")]),
+    # A-G7: the refusal's last resort. A failed dup3 falls back to shutdown(library, SHUT_RDWR) and
+    # is recorded (flag and errno).
+    ("refusal-fallback-removed", "A-G7", "run", [
+        ("    (void)::shutdown(library_socket, SHUT_RDWR);\n", "")]),
+    ("refusal-fallback-wrong-how", "A-G7", "run", [
+        ("    (void)::shutdown(library_socket, SHUT_RDWR);\n",
+         "    (void)::shutdown(library_socket, SHUT_RD);\n")]),
+    ("refusal-flag-not-set", "A-G7", "run", [
+        ("            record_.refusal_failed = true;\n", "")]),
+    ("refusal-errno-not-recorded", "A-G7", "run", [
+        ("            record_.refusal_errno = err;\n", "")]),
+    ("refusal-flag-always", "A-G7", "run", [
+        ("        if (err != 0) { // dup3 failed, the shutdown fallback ran (A-G7)\n",
+         "        if (true) {\n")]),
+    ("refusal-failed-on-unready", "A-G7", "run", [
+        ("    if (refusal_socket < 0)\n        return 0;\n",
+         "    if (refusal_socket < 0)\n        return EBADF;\n")]),
+    ("refusal-dup3-unchecked", "A-G7", "run", [
+        ("    if (rc >= 0)\n        return 0;\n", "    if (true)\n        return 0;\n")]),
     ("cut-no-adopt-check", "A-G2", "run", [
         ("        if (!adopted_ || fd_ < 0)\n            return false;\n        (void)::shutdown(fd_, SHUT_RDWR);",
          "        if (fd_ < 0)\n            return false;\n        (void)::shutdown(fd_, SHUT_RDWR);")]),
