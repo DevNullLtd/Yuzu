@@ -350,14 +350,44 @@ constexpr int kSliceMs = 20;
 constexpr std::size_t kMaxHead = 64 * 1024;
 constexpr std::size_t kPiece = 64 * 1024;
 
-/// tcp_info of `fd`: bytes received (TCP payload) and state.
-bool kernel_sample(int fd, std::uint64_t& rx, int& state) {
+/// One kernel sample of a server socket. `payload` is tcpi_bytes_received without the peer's FIN:
+/// the kernel counts the FIN as one byte of sequence space (verified on Linux: after the client's
+/// close() the value is the payload plus 1), so the raw value would read one high on every
+/// connection whose client has closed.
+struct KernelSample {
+    std::uint64_t raw = 0;     ///< tcpi_bytes_received as the kernel reports it
+    std::uint64_t payload = 0; ///< raw without the FIN
+    bool fin = false;          ///< the peer's FIN was counted in `raw`
+    int state = -1;            ///< tcpi_state
+};
+
+/// tcp_info of `fd`. The peer's FIN is known from the state (CLOSE_WAIT, LAST_ACK, CLOSING,
+/// TIME_WAIT) or, once the socket reads CLOSE (an RST, or a FIN that arrived after our own FIN),
+/// from `peer_eof`: the application has read the EOF. A FIN that arrived after ours and has not
+/// been read yet is not told apart from an RST and is not subtracted.
+bool kernel_sample(int fd, bool peer_eof, KernelSample& out) {
     tcp_info ti{};
     socklen_t l = sizeof(ti);
     if (::getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &l) != 0)
         return false;
-    rx = ti.tcpi_bytes_received;
-    state = ti.tcpi_state;
+    out.raw = ti.tcpi_bytes_received;
+    out.state = ti.tcpi_state;
+    switch (ti.tcpi_state) {
+    case TCP_CLOSE_WAIT:
+    case TCP_LAST_ACK:
+    case TCP_CLOSING:
+    case TCP_TIME_WAIT:
+        out.fin = true;
+        break;
+    case TCP_CLOSE:
+        out.fin = peer_eof;
+        break;
+    default:
+        out.fin = false;
+        break;
+    }
+    out.fin = out.fin && out.raw > 0;
+    out.payload = out.raw - (out.fin ? 1 : 0);
     return true;
 }
 
@@ -659,11 +689,12 @@ private:
             SSL_free(ssl_); // never writes: a TLS shutdown is only ever an explicit step
         ssl_ = nullptr;
         {
-            std::uint64_t rx = 0;
-            int st = -1;
-            if (kernel_sample(fd_, rx, st)) {
-                rec_.kernel_bytes_received = rx;
-                rec_.kernel_tcp_state = st;
+            KernelSample ks;
+            if (kernel_sample(fd_, rec_.peer_closed, ks)) {
+                rec_.kernel_bytes_received = ks.payload;
+                rec_.kernel_bytes_received_raw = ks.raw;
+                rec_.kernel_fin_counted = ks.fin;
+                rec_.kernel_tcp_state = ks.state;
             }
         }
         ::close(fd_);
@@ -1112,31 +1143,41 @@ private:
         return h;
     }
 
-    /// Writes `n` bytes, dripped when `drip`; between drip steps the client's close is watched.
+    /// Writes `n` bytes, dripped when `drip`: `drip_chunk` bytes per step, and `drip_interval`
+    /// between one step and the next. The gap is waited out BEFORE a step (`drip_next_`), never
+    /// after the last one, so a body that has been written whole is recorded as complete at once
+    /// instead of racing the client's close. The client's close is watched during the gap.
     bool emit(const char* d, std::size_t n, const Response& r, bool drip) {
         if (!drip || n == 0)
             return write_all(d, n);
         const std::size_t step = std::max<std::size_t>(r.drip_chunk, 1);
         for (std::size_t i = 0; i < n; i += step) {
+            if (!wait_drip_gap())
+                return false;
             if (!write_all(d + i, std::min(step, n - i)))
                 return false;
-            const auto until = std::min(Clock::now() + r.drip_interval, cap_);
-            while (Clock::now() < until) {
-                if (stopping()) {
-                    end("stop");
-                    return false;
-                }
-                if (peer_gone()) {
-                    rec_.peer_closed = true;
-                    end("peer-closed");
-                    return false;
-                }
-                std::this_thread::sleep_for(Ms(std::min(slice_ms(until), 10)));
-            }
-            if (Clock::now() >= cap_) {
-                end("cap");
+            drip_next_ = std::min(Clock::now() + r.drip_interval, cap_);
+        }
+        return true;
+    }
+
+    /// Waits until `drip_next_` (the previous step's gap), watching stop, the cap and the client.
+    bool wait_drip_gap() {
+        while (Clock::now() < drip_next_) {
+            if (stopping()) {
+                end("stop");
                 return false;
             }
+            if (peer_gone()) {
+                rec_.peer_closed = true;
+                end("peer-closed");
+                return false;
+            }
+            std::this_thread::sleep_for(Ms(std::min(slice_ms(drip_next_), 10)));
+        }
+        if (Clock::now() >= cap_) {
+            end("cap");
+            return false;
         }
         return true;
     }
@@ -1399,10 +1440,9 @@ private:
         rec_.app_bytes_at_action = rec_.app_bytes_received;
         rec_.body_bytes_at_action = rec_.body_bytes_received;
         {
-            std::uint64_t rx = 0;
-            int st = -1;
-            if (kernel_sample(fd_, rx, st))
-                rec_.kernel_bytes_received_at_action = rx;
+            KernelSample ks;
+            if (kernel_sample(fd_, rec_.peer_closed, ks))
+                rec_.kernel_bytes_received_at_action = ks.payload;
         }
         publish();
         switch (script_.action) {
@@ -1461,6 +1501,7 @@ private:
     std::string head_buf_;
     std::string tail_;
     std::uint64_t chunk_got_ = 0;
+    Clock::time_point drip_next_{}; ///< the earliest time of the next dripped write
 };
 
 // ── Accept loop ──────────────────────────────────────────────────────────────
@@ -1672,6 +1713,7 @@ std::vector<ConnectionSnapshot> Listener::snapshot_now() const {
             s.app_bytes_received = core_->app_rx[r.index - 1]->load();
         if (r.finished) {
             s.kernel_bytes_received = r.kernel_bytes_received; // the end sample, taken before close
+            s.kernel_fin_counted = r.kernel_fin_counted;
             s.kernel_tcp_state = r.kernel_tcp_state;
         } else {
             s.live = true;
@@ -1683,11 +1725,11 @@ std::vector<ConnectionSnapshot> Listener::snapshot_now() const {
     for (const auto& [fd, idx] : core_->live_fds) {
         if (idx == 0 || idx > out.size())
             continue;
-        std::uint64_t rx = 0;
-        int st = -1;
-        if (kernel_sample(fd, rx, st)) {
-            out[idx - 1].kernel_bytes_received = rx;
-            out[idx - 1].kernel_tcp_state = st;
+        KernelSample ks;
+        if (kernel_sample(fd, core_->records[idx - 1].peer_closed, ks)) {
+            out[idx - 1].kernel_bytes_received = ks.payload;
+            out[idx - 1].kernel_fin_counted = ks.fin;
+            out[idx - 1].kernel_tcp_state = ks.state;
         }
     }
     return out;

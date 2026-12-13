@@ -79,6 +79,16 @@ struct Sock {
             ::close(fd);
         fd = -1;
     }
+    /// close() with SO_LINGER {1, 0}: an RST at once, whatever is still queued to send. A plain
+    /// close() queues the FIN behind unsent data, so a server that is not reading (zero window)
+    /// never sees it; only an RST reaches it then.
+    void abort() {
+        if (fd >= 0) {
+            const linger l{1, 0};
+            ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &l, sizeof(l));
+        }
+        reset();
+    }
 };
 
 sockaddr_in loopback(int port) {
@@ -496,6 +506,12 @@ TEST_CASE("fake_vendor: records whether a full body arrived", "[fake_vendor]") {
     CHECK(*c[0].kernel_bytes_received == c[0].app_bytes_received);
     REQUIRE(c[1].kernel_bytes_received.has_value());
     CHECK(*c[1].kernel_bytes_received == c[1].app_bytes_received);
+    // Both clients closed before the end sample: the kernel counted each FIN as one more byte.
+    for (const auto& r : c) {
+        CHECK(r.kernel_fin_counted);
+        REQUIRE(r.kernel_bytes_received_raw.has_value());
+        CHECK(*r.kernel_bytes_received_raw == r.app_bytes_received + 1);
+    }
     CHECK(c[1].head_complete);
     CHECK(c[1].body_bytes_received == 4);
     CHECK_FALSE(c[1].body_complete);
@@ -1194,6 +1210,10 @@ TEST_CASE("fake_vendor: early final with a small and a large request body", "[fa
         std::string acc;
         REQUIRE(read_until(s.fd, acc, "\r\n\r\n", kWait));
         CHECK(acc.rfind("HTTP/1.1 " + std::to_string(code) + " ", 0) == 0);
+        // Large: unsent body is still queued on the client and the server's window is closed, so
+        // a FIN would sit behind it for good; the client abandons the connection with an RST.
+        if (large)
+            s.abort();
     }
     REQUIRE(l.wait_for_finished(1, kWait));
     const auto c = l.connection(1);
@@ -1291,7 +1311,7 @@ TEST_CASE("fake_vendor: a server that stops reading an 8 MiB upload", "[fake_ven
     REQUIRE(c);
     CHECK(c->body_bytes_received == 64 * 1024);
     CHECK_FALSE(c->body_complete);
-    s.reset();
+    s.abort(); // a plain close would queue its FIN behind the unsent upload (zero window)
     REQUIRE(l.wait_for_finished(1, kWait));
 }
 
@@ -1478,6 +1498,9 @@ TEST_CASE("fake_vendor: snapshot_now detects bytes that arrive after the snapsho
     CHECK(*fin[0].kernel_bytes_received == *snap[0].kernel_bytes_received + 100); // detected
     CHECK(fin[0].app_bytes_received == snap[0].app_bytes_received);               // never read
     CHECK(*fin[1].kernel_bytes_received == *snap[1].kernel_bytes_received);       // control
+    CHECK(fin[0].kernel_fin_counted); // both clients closed: the raw count is one above the payload
+    CHECK(fin[1].kernel_fin_counted);
+    CHECK(fin[0].kernel_bytes_received_raw == *fin[0].kernel_bytes_received + 1);
     const auto after = l.snapshot_now(); // finished connections report their end sample
     CHECK_FALSE(after[0].live);
     CHECK(after[0].kernel_bytes_received == fin[0].kernel_bytes_received);
