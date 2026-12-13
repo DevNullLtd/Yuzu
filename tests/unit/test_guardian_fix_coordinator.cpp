@@ -68,6 +68,11 @@ struct Port : IFixPort {
     bool refuse{false};
     mutable bool throw_once{false}; ///< still_current throws the next time it is asked
     mutable int stale_after{-1}; ///< still_current answers true this many more times
+    std::vector<std::string> marked; ///< rule ids marked fixed, in order
+    void mark_fixed(const std::string& id, std::uint64_t) override {
+        std::lock_guard<std::mutex> lk{mu};
+        marked.push_back(id);
+    }
 
     bool still_current(const std::string& id, std::uint64_t gen) const override {
         std::lock_guard<std::mutex> lk{mu};
@@ -617,10 +622,56 @@ TEST_CASE("fix coordinator: a stalled fixer is not given more events and does no
             std::this_thread::sleep_for(1ms);
     }));
     REQUIRE(yuzu::test::spin_until([&] { return entered->load(); }));
+    const auto rechecks_before = rig.port->recheck_count();
+    auto parked_ran = std::make_shared<std::atomic<bool>>(false);
+    REQUIRE(dispatch("key", [parked_ran](const FixPreRead&) { parked_ran->store(true); }));
+    // Once the thread counts as stalled, the waiting event goes to the recheck thread.
     REQUIRE(yuzu::test::spin_until(
-        [&] { return !dispatch("key", [](const FixPreRead&) {}); }));
+        [&] { return rig.port->recheck_count() > rechecks_before; }));
+    CHECK_FALSE(parked_ran->load());
+    CHECK_FALSE(dispatch("key", [](const FixPreRead&) {}));
     rig.co->stop();
     CHECK(rig.co->active_workers() == 1);
     release->store(true);
     REQUIRE(yuzu::test::spin_until([&] { return rig.co->active_workers() == 0; }));
+}
+
+TEST_CASE("fix coordinator: a successful write is marked fixed, a failed one is not",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    CHECK(rig.port->marked == std::vector<std::string>{"a"}); // the queued write
+    rig.advance(6s);
+    REQUIRE(rig.co->dispatcher()("key", [](const FixPreRead& pre) { CHECK(pre.fixed.contains("a")); }));
+    rig.expect(2, 2);
+    CHECK(rig.port->marked == std::vector<std::string>{"a", "a"}); // the fix pass
+}
+
+TEST_CASE("fix coordinator: a pass whose evaluation throws leaves no job behind",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    rig.advance(6s);
+    REQUIRE(rig.co->dispatcher()(
+        "key", [](const FixPreRead&) { throw std::runtime_error{"test"}; }));
+    rig.expect(2, 2);
+    rig.advance(6s);
+    rig.send(drift(rig, "a"));
+    rig.expect(3, 3); // the rule and its key are free again
+}
+
+TEST_CASE("fix coordinator: a withdrawn rule's thread goes without another rule signalling",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->current.erase("a");
+    }
+    rig.advance(31s);
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return !rig.co->dispatcher()("key", [](const FixPreRead&) {}); }));
 }

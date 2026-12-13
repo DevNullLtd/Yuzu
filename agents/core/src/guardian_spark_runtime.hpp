@@ -1315,6 +1315,10 @@ public:
     using FixReport = std::function<void(const FixPreRead&)>;
     using FixDispatch = std::function<bool(const std::string&, FixReport)>;
     void set_fix_dispatcher(FixDispatch dispatcher);
+    /// A fix of `rule_id` just succeeded: a compliant read is not a new edge. The result
+    /// record says so when it is stored; this covers the time until then.
+    void mark_fixed(const std::string& rule_id, std::uint64_t generation);
+
     /// True while `generation` is the active generation of `rule_id`.
     [[nodiscard]] bool still_current(const std::string& rule_id, std::uint64_t generation) const;
 

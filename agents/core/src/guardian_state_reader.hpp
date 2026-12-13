@@ -53,10 +53,13 @@
 
 namespace yuzu::agent {
 
-/// The registry read the state reader makes, on the calling thread with no deadline.
-/// For a caller that is already a bounded worker (the Windows fix actions).
-[[nodiscard]] RegistryRead read_registry_unbounded(const RegistrySparkParams& p,
-                                                   const RegistryReadPlan& plan);
+#ifdef _WIN32
+/// One value of an open key, encoded as the state reader encodes it. On the calling
+/// thread with no deadline, for a caller that is already a bounded worker (the Windows
+/// fix actions). HKEY__* is HKEY.
+[[nodiscard]] ReadResult<RegistrySnapshot> read_registry_value(struct HKEY__* key,
+                                                               const std::string& value_name);
+#endif
 
 class YUZU_EXPORT GuardianStateReader : public IStateReader {
 public:

@@ -110,6 +110,17 @@ TEST_CASE("fix actions: the gate is asked only for a drifted value, and can refu
     CHECK(actions->apply(key.spec(), rule).already_compliant); // nothing was written
 }
 
+TEST_CASE("fix actions: a value longer than the first read buffer compares whole",
+          "[guardian][fix]") {
+    ScratchKey key;
+    const auto actions = make_platform_fix_actions();
+    const std::string long_value(2000, 'x');
+    REQUIRE(actions->apply(key.spec(), reg_rule("REG_SZ", long_value)).success);
+    const FixOutcome again = actions->apply(key.spec(), reg_rule("REG_SZ", long_value));
+    CHECK(again.already_compliant);
+    CHECK(actions->apply(key.spec(), reg_rule("REG_SZ", long_value + "y")).success);
+}
+
 TEST_CASE("fix actions: a value that cannot be written creates no key", "[guardian][fix]") {
     const auto actions = make_platform_fix_actions();
     ScratchKey key;

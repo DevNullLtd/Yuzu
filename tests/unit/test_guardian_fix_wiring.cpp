@@ -388,3 +388,23 @@ TEST_CASE("fix wiring: the engine builds the fix path only for an active spark p
     CHECK_FALSE(wired(true, false)); // no platform fix actions
 #endif
 }
+
+TEST_CASE("fix wiring: a compliant read after a successful write is not a change of its own",
+          "[guardian][fix]") {
+    Joined j;
+    j.rt->set_fix_observer({}); // the drift goes out plainly, nothing is written
+    {
+        std::lock_guard<std::mutex> lk{j.world->mu};
+        j.world->value = "good"; // as the write leaves it
+    }
+    FixPreRead pre;
+    pre.registry.emplace("v",
+                         read_known(RegistrySnapshot{.present = true, .value = "worse"}));
+    pre.fixed.insert("r1");
+    j.rt->evaluate_key(j.key, EvalReason::Event, std::nullopt, &pre);
+    const auto first = drain_all(*j.rt);
+    REQUIRE(first.size() == 1);
+    CHECK(first[0].drift.detected_value == "worse");
+    j.rt->evaluate_key(j.key, EvalReason::Convergence); // reads the written value
+    CHECK(drain_all(*j.rt).empty());
+}

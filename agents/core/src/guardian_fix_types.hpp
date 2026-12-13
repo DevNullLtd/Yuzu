@@ -20,6 +20,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 
 namespace yuzu::agent {
@@ -58,6 +59,7 @@ struct FixPreRead {
     std::map<std::string, ReadResult<RegistrySnapshot>> registry; ///< by value name
     std::optional<ReadResult<ServiceRunState>> service;
     std::uint64_t registry_latency_us{0}; ///< reported as the drift's detection latency
+    std::set<std::string> fixed;          ///< rules whose write succeeded
 };
 
 /// What the pre-write read found.
@@ -98,6 +100,9 @@ public:
     /// returns true: the record is dropped.
     [[nodiscard]] virtual bool report(const std::string& rule_id, std::uint64_t generation,
                                       const GuardDrift& record, std::int64_t detected_wall_ns) = 0;
+    /// A write just succeeded and its record is still to come: the compliant read that
+    /// follows is not a change of its own.
+    virtual void mark_fixed(const std::string& /*rule_id*/, std::uint64_t /*generation*/) {}
 };
 
 } // namespace yuzu::agent

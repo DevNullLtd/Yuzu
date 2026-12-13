@@ -2,7 +2,7 @@
 
 #ifdef _WIN32
 
-#include "guardian_state_reader.hpp" // read_registry_unbounded
+#include "guardian_state_reader.hpp" // read_registry_value
 
 #include <yuzu/agent/guard_registry.hpp> // registry_support::parse_registry_dword / qword
 
@@ -133,19 +133,44 @@ struct ScCloser {
 
 FixOutcome apply_registry(const RegistrySparkParams& p, const RuleAssertion& a,
                           const FixGate& may_write) {
-    // Read first, judged by the same evaluation as detection.
-    const RegistryRead read = read_registry_unbounded(p, RegistryReadPlan{{a.value_name}});
+    const HKEY root = hive_from_name(p.hive);
+    // An empty key is the hive root itself: used directly, because opening or closing a
+    // predefined root signals every registry watch held on it (D17).
+    const bool at_root = p.key.empty();
+    const std::wstring wkey = to_wide(p.key);
+    // One open for the read and the write, as the legacy guard holds its target.
+    KeyCloser key;
+    HKEY held = at_root ? root : nullptr;
+    bool writable = held != nullptr;
+    LONG rc = ERROR_SUCCESS;
+    if (root && !at_root) {
+        rc = RegOpenKeyExW(root, wkey.c_str(), 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key.h);
+        writable = rc == ERROR_SUCCESS;
+        if (rc == ERROR_ACCESS_DENIED)
+            rc = RegOpenKeyExW(root, wkey.c_str(), 0, KEY_QUERY_VALUE, &key.h);
+        if (rc == ERROR_SUCCESS)
+            held = key.h;
+        else
+            key.h = nullptr;
+    }
+    // Judged by the same evaluation as detection.
+    const auto r0 = std::chrono::steady_clock::now();
+    const ReadResult<RegistrySnapshot> read =
+        held ? read_registry_value(held, a.value_name)
+        : root && (rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND)
+            ? read_known(RegistrySnapshot{})
+            : read_unknown<RegistrySnapshot>("registry key unreadable rc=" + std::to_string(rc));
     FixOutcome out;
-    out.read_latency_us = read.latency_us;
+    out.read_latency_us = micros_since(r0);
     FixObservation seen;
-    if (const auto it = read.values.find(a.value_name); it != read.values.end()) {
+    {
         RuleEvalState scratch;
         const EvalOutcome now =
-            eval_registry(a, it->second, scratch, 0, std::chrono::steady_clock::now(), true);
-        if (it->second.known)
-            out.registry_seen = it->second;
+            eval_registry(a, read, scratch, 0, std::chrono::steady_clock::now(), true);
         seen = {now.verdict, now.drift.detected_value};
     }
+    if (read.known)
+        out.registry_seen = read;
     if (seen.verdict == ComplianceVerdict::Compliant) {
         out.already_compliant = true;
         return out;
@@ -154,26 +179,30 @@ FixOutcome apply_registry(const RegistrySparkParams& p, const RuleAssertion& a,
         return out;
     out.attempted = true;
     out.action = "registry-write";
-    const HKEY root = hive_from_name(p.hive);
     if (!root)
         return out;
     const auto t0 = std::chrono::steady_clock::now();
-    // An empty key is the hive root itself: written through directly, because opening
-    // or closing a predefined root signals every registry watch held on it (D17).
-    KeyCloser key;
-    if (!p.key.empty() &&
-        RegOpenKeyExW(root, to_wide(p.key).c_str(), 0, KEY_SET_VALUE, &key.h) != ERROR_SUCCESS) {
-        key.h = nullptr;
-        out.action = "registry-create";
-        // A value the write would refuse must not create the key chain first.
-        if (!registry_support::expected_is_writable(a.value_type, a.expected_value) ||
-            !fix_actions::create_registry_key(root, p.key, key.h)) {
-            out.latency_us = micros_since(t0);
-            return out;
+    if (writable)
+        out.success = fix_actions::write_registry_value(held, a.value_name, a.value_type,
+                                                        a.expected_value);
+    if (!out.success) {
+        // No handle that can write (no key, access refused) or the key went away under the
+        // held one: open or create afresh.
+        KeyCloser again;
+        if (!at_root &&
+            RegOpenKeyExW(root, wkey.c_str(), 0, KEY_SET_VALUE, &again.h) != ERROR_SUCCESS) {
+            again.h = nullptr;
+            out.action = "registry-create";
+            // A value the write would refuse must not create the key chain first.
+            if (!registry_support::expected_is_writable(a.value_type, a.expected_value) ||
+                !fix_actions::create_registry_key(root, p.key, again.h)) {
+                out.latency_us = micros_since(t0);
+                return out;
+            }
         }
+        out.success = fix_actions::write_registry_value(at_root ? root : again.h, a.value_name,
+                                                        a.value_type, a.expected_value);
     }
-    out.success = fix_actions::write_registry_value(p.key.empty() ? root : key.h, a.value_name,
-                                                    a.value_type, a.expected_value);
     out.latency_us = micros_since(t0);
     return out;
 }

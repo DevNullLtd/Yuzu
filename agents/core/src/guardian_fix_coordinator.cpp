@@ -46,19 +46,30 @@ struct Job {
     bool owes_alert{false}; ///< a would_report signal is waiting for this write's record
 };
 
+using FixReport = std::function<void(const FixPreRead&)>;
+
 /// One parked thread per watched key: it runs that key's event evaluations and every
 /// write on it, so neither starts a thread.
 struct Fixer {
     std::string key;
     std::condition_variable cv;
     // Guarded by the inbox mutex.
-    std::function<void()> eval; ///< latest event evaluation owed; newer replaces older
+    FixReport eval; ///< latest event evaluation owed; newer replaces older
     std::deque<std::function<void()>> writes;
     bool evaluating{false};
     bool running{false}; ///< inside an evaluation or a write
     bool retire{false};
     TimePoint busy_since{};
 };
+
+/// A rule of a key, as a fix pass needs it.
+struct Target {
+    std::string rule_id;
+    std::uint64_t generation{0};
+    SparkSpec spec;
+    RuleAssertion assertion;
+};
+using Targets = std::shared_ptr<const std::vector<Target>>;
 
 /// One fix pass on a fixer thread: what it wrote, waiting for the evaluation that reports it.
 struct Pass {
@@ -140,6 +151,9 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
 
     // Guarded by state_mu.
     std::map<std::string, Rule> rules;
+    /// Each key's rules, ready for its next event. Erased when they change, rebuilt on use.
+    std::map<std::string, Targets> targets;
+    TimePoint next_prune{};
     std::map<std::uint64_t, Job> jobs;
     std::set<std::pair<IoClass, std::string>> busy_keys;
     std::deque<Record> pending;
@@ -231,28 +245,52 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
 
     // ── the fix pass ────────────────────────────────────────────────────────
 
+    /// The rules of `key`. Under state_mu.
+    Targets targets_of(const std::string& key) {
+        if (const auto it = targets.find(key); it != targets.end())
+            return it->second;
+        auto built = std::make_shared<std::vector<Target>>();
+        for (const auto& [rule_id, r] : rules)
+            if (r.key == key)
+                built->push_back({rule_id, r.generation, r.spec, r.assertion});
+        if (!built->empty())
+            targets.emplace(key, built);
+        return built;
+    }
+
     /// On the key's thread, for an event: write what needs writing, then let the runtime
     /// evaluate it, using for a written value what was read before the write.
-    void fix_then_report(const std::string& key,
-                         const std::function<void(const FixPreRead&)>& report) {
-        struct Target {
-            std::string rule_id;
-            std::uint64_t generation;
-            SparkSpec spec;
-            RuleAssertion assertion;
-        };
-        std::vector<Target> targets;
+    void fix_then_report(const std::string& key, const FixReport& report) {
+        Targets current;
         {
             const std::lock_guard<std::mutex> state{state_mu};
-            for (const auto& [rule_id, r] : rules)
-                if (r.key == key)
-                    targets.push_back({rule_id, r.generation, r.spec, r.assertion});
+            current = targets_of(key);
         }
         Pass pass;
+        // On every way out, a job the evaluation did not report is completed: one left
+        // behind would hold its rule and its key for good.
+        struct Finish {
+            Core& core;
+            Pass& pass;
+            ~Finish() {
+                t_pass = nullptr;
+                if (pass.done.empty())
+                    return;
+                {
+                    const std::lock_guard<std::mutex> state{core.state_mu};
+                    for (const Pass::Done& d : pass.done) {
+                        try {
+                            core.on_completion(Completion{d.job, d.outcome});
+                        } catch (...) {}
+                    }
+                }
+                core.poke();
+            }
+        } finish{*this, pass};
         FixPreRead pre;
-        for (const Target& t : targets) {
+        for (const Target& t : *current) {
             std::uint64_t job = 0;
-            const FixOutcome out = actions->apply(
+            FixOutcome out = actions->apply(
                 t.spec, t.assertion, [this, &t, &pass, &job](const FixObservation& seen) {
                     job = admit_write(t.rule_id, t.generation, seen, pass);
                     return job != 0;
@@ -266,6 +304,12 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                     pass.judged.insert(t.rule_id);
                 continue;
             }
+            const bool wrote = out.success;
+            if (wrote)
+                mark_fixed(t.rule_id, t.generation);
+            pass.done.back().outcome = out; // admit_write added this job's entry
+            if (wrote)
+                pre.fixed.insert(t.rule_id);
             // Only a written value is handed on: anything else is read again, under the
             // evaluation's lock. The first read is the one from before any write.
             if (out.registry_seen) {
@@ -274,25 +318,17 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             }
             if (out.service_seen && !pre.service)
                 pre.service = out.service_seen;
-            pass.done.push_back({job, t.rule_id, out});
         }
         t_pass = &pass;
         try {
             report(pre);
         } catch (...) {}
-        t_pass = nullptr;
-        if (pass.done.empty())
-            return;
-        {
-            // No signal came for these (the rule changed, or the evaluation failed).
-            const std::lock_guard<std::mutex> state{state_mu};
-            for (const Pass::Done& d : pass.done) {
-                try {
-                    on_completion(Completion{d.job, d.outcome});
-                } catch (...) {}
-            }
-        }
-        poke();
+    }
+
+    void mark_fixed(const std::string& rule_id, std::uint64_t generation) noexcept {
+        try {
+            port->mark_fixed(rule_id, generation);
+        } catch (...) {}
     }
 
     /// The gate of a fix pass: the job to write under, or 0 for no write.
@@ -302,39 +338,43 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             if (seen.verdict != ComplianceVerdict::Drifted || stopping.load() ||
                 !port->still_current(rule_id, generation))
                 return 0;
-            std::uint64_t id = 0;
-            {
-                const std::lock_guard<std::mutex> state{state_mu};
-                const auto it = rules.find(rule_id);
-                if (it == rules.end() || it->second.generation != generation || !it->second.strategy)
-                    return 0;
-                Rule& r = it->second;
-                pass.judged.insert(rule_id);
-                r.last_verdict = ComplianceVerdict::Drifted;
-                if (r.job != 0) {
-                    r.dirty = true;
-                    return 0;
-                }
-                const TimePoint now = clock();
-                if (!admit(r, now))
-                    return 0;
-                GuardDrift drift = r.drift;
-                drift.rule_id = rule_id;
-                drift.compliant = false;
-                drift.detected_value = seen.detected;
-                drift.collapsed_count = 0;
-                const auto wall = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                      std::chrono::system_clock::now().time_since_epoch())
-                                      .count();
-                const IoClass cls = r.assertion.kind == AssertionKind::RegistryEquals
-                                        ? IoClass::Registry
-                                        : IoClass::Service;
-                // Recorded before the write, so a write that hangs still alerts.
-                id = open_job(rule_id, r, cls, std::move(drift), wall, now, /*owes_alert=*/true);
-                r.last_write = now;
+            const std::lock_guard<std::mutex> state{state_mu};
+            const auto it = rules.find(rule_id);
+            if (it == rules.end() || it->second.generation != generation || !it->second.strategy)
+                return 0;
+            Rule& r = it->second;
+            pass.judged.insert(rule_id);
+            r.last_verdict = ComplianceVerdict::Drifted;
+            if (r.job != 0) {
+                r.dirty = true;
+                return 0;
             }
-            poke(); // the deadline
-            return id;
+            const TimePoint now = clock();
+            if (!admit(r, now))
+                return 0;
+            GuardDrift drift = r.drift;
+            drift.rule_id = rule_id;
+            drift.compliant = false;
+            drift.detected_value = seen.detected;
+            drift.collapsed_count = 0;
+            const auto wall = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::system_clock::now().time_since_epoch())
+                                  .count();
+            const IoClass cls = r.assertion.kind == AssertionKind::RegistryEquals
+                                    ? IoClass::Registry
+                                    : IoClass::Service;
+            // Recorded before the write, so a write that hangs still alerts: the policy
+            // thread sees the job at its next tick. Waking it here would delay the write.
+            pass.done.push_back({0, rule_id, {}}); // before the job, so it cannot be orphaned
+            try {
+                pass.done.back().job = open_job(rule_id, r, cls, std::move(drift), wall, now,
+                                                /*owes_alert=*/true);
+            } catch (...) {
+                pass.done.pop_back();
+                throw;
+            }
+            r.last_write = now;
+            return pass.done.back().job;
         } catch (...) {
             return 0;
         }
@@ -379,8 +419,8 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
     }
 
     /// Run `job` (an event evaluation of `key`) on the key's thread. False = not taken.
-    bool dispatch(const std::string& key, std::function<void()> job) {
-        std::function<void()> replaced; // destroyed after the lock
+    bool dispatch(const std::string& key, FixReport report) {
+        FixReport replaced; // destroyed after the lock
         std::shared_ptr<Fixer> f;
         {
             std::lock_guard<std::mutex> lk{mu};
@@ -393,7 +433,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             if (f->running && std::chrono::steady_clock::now() - f->busy_since > cfg.fixer_stall)
                 return false;
             replaced.swap(f->eval);
-            f->eval.swap(job);
+            f->eval.swap(report);
         }
         f->cv.notify_one();
         return true;
@@ -409,12 +449,13 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             });
             if (stopping.load())
                 break;
-            std::function<void()> work;
+            std::function<void()> write;
+            FixReport event;
             if (!f->writes.empty()) {
-                work.swap(f->writes.front());
+                write.swap(f->writes.front());
                 f->writes.pop_front();
             } else if (f->eval) {
-                work.swap(f->eval);
+                event.swap(f->eval);
                 f->evaluating = true;
             } else {
                 break; // retired with nothing left
@@ -424,9 +465,13 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             ++fixers_running;
             lk.unlock();
             try {
-                work();
+                if (write)
+                    write();
+                else
+                    fix_then_report(f->key, event);
             } catch (...) {}
-            work = nullptr; // release what it holds before relocking
+            write = nullptr; // release what they hold before relocking
+            event = nullptr;
             lk.lock();
             f->running = false;
             f->evaluating = false;
@@ -435,7 +480,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         if (const auto it = fixers.find(f->key); it != fixers.end() && it->second == f)
             fixers.erase(it);
         // Work never started holds the runtime and this state: drop it, outside the lock.
-        std::function<void()> unrun;
+        FixReport unrun;
         unrun.swap(f->eval);
         std::deque<std::function<void()>> unwritten;
         unwritten.swap(f->writes);
@@ -530,10 +575,12 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
 
     void prune_stale_rules() {
         for (auto it = rules.begin(); it != rules.end();) {
-            if (port->still_current(it->first, it->second.generation))
+            if (port->still_current(it->first, it->second.generation)) {
                 ++it;
-            else
+            } else {
+                targets.erase(it->second.key);
                 it = rules.erase(it); // any write of it is still tracked in `jobs`
+            }
         }
         std::lock_guard<std::mutex> lk{mu};
         for (auto& [key, f] : fixers) {
@@ -556,13 +603,18 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             prune_stale_rules();
         Rule& r = rules[s.rule_id];
         if (r.generation != s.generation || !r.strategy) {
+            targets.erase(r.key);
             r = Rule{};
             r.generation = s.generation;
             r.strategy.emplace(s.assertion.resilience);
         }
-        r.key = s.key;
-        r.spec = s.spec;
-        r.assertion = s.assertion;
+        if (r.key != s.key) {
+            targets.erase(r.key);
+            targets.erase(s.key);
+            r.spec = s.spec;
+            r.assertion = s.assertion;
+            r.key = s.key; // last: a throw above is retried by the next signal
+        }
         if (s.verdict != ComplianceVerdict::Unknown)
             r.drift = s.drift;
         {
@@ -643,7 +695,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
     std::uint64_t open_job(const std::string& rule_id, Rule& r, IoClass cls, GuardDrift drift,
                            std::int64_t detected_wall_ns, TimePoint now, bool owes_alert) {
         const std::uint64_t id = ++next_job;
-        jobs.emplace(id, Job{.rule_id = rule_id,
+        const auto added = jobs.emplace(id, Job{.rule_id = rule_id,
                              .generation = r.generation,
                              .cls = cls,
                              .key = r.key,
@@ -651,7 +703,12 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                              .detected_wall_ns = detected_wall_ns,
                              .deadline = now + cfg.write_deadline,
                              .owes_alert = owes_alert});
-        busy_keys.insert({cls, r.key});
+        try {
+            busy_keys.insert({cls, r.key});
+        } catch (...) {
+            jobs.erase(added.first);
+            throw;
+        }
         r.job = id;
         return id;
     }
@@ -669,7 +726,10 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                 if (self->stopping.load() || !self->enabled.load() ||
                     !self->port->still_current(rule_id, generation))
                     return FixOutcome{};
-                return self->actions->apply(spec, desired);
+                FixOutcome done = self->actions->apply(spec, desired);
+                if (done.success)
+                    self->mark_fixed(rule_id, generation);
+                return done;
             };
             auto run = [self, id, write = std::move(write)] {
                 FixOutcome out{.attempted = true, .success = false};
@@ -811,10 +871,41 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         } catch (...) {}
     }
 
+    /// An event parked behind a read or write that is not returning would not be evaluated
+    /// until a sweep: give it to the recheck thread instead.
+    void hand_back_stalled() {
+        std::vector<FixReport> dropped_events; // destroyed after the locks
+        bool any = false;
+        {
+            const std::lock_guard<std::mutex> state{state_mu};
+            const std::lock_guard<std::mutex> lk{mu};
+            const auto now = std::chrono::steady_clock::now();
+            for (auto& [key, f] : fixers) {
+                if (!f->running || !f->eval || now - f->busy_since <= cfg.fixer_stall)
+                    continue;
+                rechecks.insert(key);
+                dropped_events.emplace_back();
+                dropped_events.back().swap(f->eval);
+                for (auto& [rule_id, r] : rules)
+                    if (r.key == key)
+                        r.act_on_next_drift = true; // an event asked for a write
+                any = true;
+            }
+        }
+        if (any)
+            recheck_cv.notify_one();
+    }
+
     // ── threads ─────────────────────────────────────────────────────────────
 
     void run_policy() noexcept {
         const GuardianJoinedThreadRole role_marker; // GuardianEngine::stop() joins this thread
+        // While any key has a thread, wake at least this often: for a write's deadline, a
+        // stalled thread and rules that were removed.
+        const auto tick = std::min(cfg.fixer_stall, std::chrono::milliseconds{1000});
+        try {
+            next_prune = clock() + cfg.prune_interval;
+        } catch (...) {}
         while (true) {
             std::vector<FixSignal> batch; // vector: constructing one cannot throw
             std::vector<Completion> done;
@@ -830,10 +921,14 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                     return stopping.load() || poked || !signals.empty() || !completions.empty();
                 };
                 policy_busy = false;
-                if (next) {
-                    const auto wait =
-                        std::clamp(std::chrono::ceil<std::chrono::milliseconds>(*next - clock()),
-                                   std::chrono::milliseconds{0}, kMaxWait);
+                if (next || !fixers.empty()) {
+                    auto wait = kMaxWait;
+                    if (next)
+                        wait = std::clamp(
+                            std::chrono::ceil<std::chrono::milliseconds>(*next - clock()),
+                            std::chrono::milliseconds{0}, kMaxWait);
+                    if (!fixers.empty())
+                        wait = std::min(wait, tick);
                     policy_cv.wait_for(lk, wait, ready);
                 } else {
                     policy_cv.wait(lk, ready);
@@ -870,6 +965,13 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                     } catch (...) {}
                 }
                 fire_due(clock());
+                if (const TimePoint now = clock(); now >= next_prune) {
+                    next_prune = now + cfg.prune_interval;
+                    prune_stale_rules();
+                }
+            } catch (...) {}
+            try {
+                hand_back_stalled();
             } catch (...) {}
             for (const FixSignal& s : unhandled)
                 report_unhandled(s);
@@ -969,9 +1071,7 @@ std::size_t GuardianFixCoordinator::active_workers() const {
 std::function<bool(const std::string&, std::function<void(const FixPreRead&)>)>
 GuardianFixCoordinator::dispatcher() {
     return [core = core_](const std::string& key, std::function<void(const FixPreRead&)> report) {
-        return core->dispatch(key, [core, key, report = std::move(report)] {
-            core->fix_then_report(key, report);
-        });
+        return core->dispatch(key, std::move(report));
     };
 }
 

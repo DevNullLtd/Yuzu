@@ -18,8 +18,10 @@
  * signal it failed to handle. A second owned thread makes every
  * IFixPort::request_recheck call, because a recheck performs a blocking read. No
  * mutex here is held across a report, a recheck, a read or a write. One that never
- * returns holds its own key's thread only; after 5 s that key's events are no longer
- * dispatched to it.
+ * returns holds its own key's thread only; after 5 s that key's events are no
+ * longer dispatched to it, and one already waiting goes to the recheck thread.
+ * While any key has a thread the policy thread wakes at least once a second: a
+ * job's deadline is seen then, and withdrawn rules are dropped.
  *
  * WHEN IT ACTS. A Drifted signal is acted on when its reason is Event, when the
  * previous verdict for that generation was not Drifted, or when the coordinator
@@ -63,6 +65,7 @@ public:
         /// A key's fixer busy this long is not given that key's next event.
         std::chrono::milliseconds fixer_stall{5000};
         std::size_t max_fixers{64}; ///< keys beyond it share one overflow thread
+        std::chrono::milliseconds prune_interval{30000}; ///< how often withdrawn rules are dropped
         std::size_t max_pending_records{256}; ///< refused records kept; oldest dropped beyond it
     };
     using Clock = std::function<std::chrono::steady_clock::time_point()>;

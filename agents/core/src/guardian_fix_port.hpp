@@ -24,6 +24,10 @@ public:
         const auto rt = runtime_.lock();
         return rt && rt->still_current(rule_id, generation);
     }
+    void mark_fixed(const std::string& rule_id, std::uint64_t generation) override {
+        if (const auto rt = runtime_.lock())
+            rt->mark_fixed(rule_id, generation);
+    }
     void request_recheck(const std::string& key) override {
         // Convergence, not Event: the coordinator decides whether a recheck may write.
         if (const auto rt = runtime_.lock())

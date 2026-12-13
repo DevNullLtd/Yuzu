@@ -4516,7 +4516,9 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
 
     // Serialise the whole pass (plan + read + fan-out + commit) for THIS key, so
     // read order == commit order and the freshest read commits last (no backward
-    // compliance). Per-key, so sibling keys run concurrently. unique_lock (not
+    // compliance). The exception is a pass given `pre`: those values were read before a
+    // write, outside this lock, so it can commit an older reading over a newer one. The
+    // recheck that follows the write's record settles the rule. Per-key, so sibling keys run concurrently. unique_lock (not
     // lock_guard) so #4606 criterion-10's deferred log emission below can explicitly
     // release it before doing any I/O.
     std::unique_lock<std::mutex> eval_lk{pk->eval_mu};
@@ -4653,7 +4655,8 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
             // exists at commit time; any later change produces its own Event or lane pass and its
             // own edge, because the forced pass commits last_compliant. The staleness bound is
             // one read duration. The bit is read HERE, never in the plan snapshot, so a request
-            // that lands during the read is still served by this pass. The scratch copy and the
+            // that lands during the read is still served by this pass. A pass given `pre` answers
+            // a request with the reading from before its write. The scratch copy and the
             // commit below are one registry_mu_ hold, so the bit cannot change between them.
             // Resetting the scratch decider makes a compliant read an edge again and lets a drift
             // re-emit inside its debounce window; `suppressed` is left alone so the forced
@@ -4861,6 +4864,10 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
             }
 
             rg->eval = std::move(scratch); // COMMIT
+            // This drift was read before a write that succeeded: the target is compliant now.
+            if (pre && out.verdict == ComplianceVerdict::Drifted &&
+                pre->fixed.contains(rg->assertion.rule_id))
+                rg->eval.emit.last_compliant = true;
             // #5718: any committed pass satisfies the request: a Known compliant read (the
             // guard.compliant entry), a Known drifted read (drift.detected) or an Unknown edge
             // (guard.unhealthy, itself a census verdict). Both bits clear together. A REPEAT
@@ -6101,6 +6108,13 @@ bool GuardianSparkRuntime::report_fix(const std::string& rule_id, std::uint64_t 
 void GuardianSparkRuntime::set_fix_observer(FixObserver observer) {
     std::lock_guard<std::mutex> lk{registry_mu_};
     fix_observer_ = std::move(observer);
+}
+
+void GuardianSparkRuntime::mark_fixed(const std::string& rule_id, std::uint64_t generation) {
+    std::lock_guard<std::mutex> lk{registry_mu_};
+    const auto it = rules_.find(rule_id);
+    if (it != rules_.end() && it->second->active && it->second->generation == generation)
+        it->second->eval.emit.last_compliant = true;
 }
 
 bool GuardianSparkRuntime::still_current(const std::string& rule_id,
