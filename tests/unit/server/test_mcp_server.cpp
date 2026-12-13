@@ -54225,6 +54225,8 @@ TEST_CASE("MCP create_result_set_from_inventory_query: a device over the per-dev
     CHECK(payload["device_count"] == 2);
     CHECK(payload["excluded_agents"] == nlohmann::json::array());
     CHECK(payload["excluded_agent_count"] == 0);
+    CHECK(payload["agents_unanswered"] == 0);
+    CHECK(payload["partial"] == false);
     // The result_set.create row; the mcp.<tool> row with the set id follows it.
     CHECK(std::count(ts.audit_details.begin(), ts.audit_details.end(),
                      "inventory_query excluded_agent_count=0") == 1);
@@ -54245,6 +54247,44 @@ TEST_CASE("MCP create_result_set_from_inventory_query: a device over the per-dev
     const auto members =
         rs_bundle.get()->members(payload["id"].get<std::string>(), "", 100, next_member);
     CHECK(members == std::vector<std::string>{"agent-ok"});
+    // The stored set counts the device it could not judge, so it is partial.
+    CHECK(payload["agents_unanswered"] == 1);
+    CHECK(payload["agents_failed"] == 0);
+    CHECK(payload["partial"] == true);
+    const auto limited_id = payload["id"].get<std::string>();
+    const auto owner = payload["owner_principal"].get<std::string>();
+
+    // A child adds its own read's count to the parent's.
+    auto child_args = args;
+    child_args["name"] = "limit-child";
+    child_args["parent_id"] = limited_id;
+    auto child = mcp_inventory_call(ts, "create_result_set_from_inventory_query", child_args);
+    REQUIRE(child.contains("result"));
+    CHECK(mcp_inventory_text(child)["agents_unanswered"] == 2);
+
+    // A scope that needs the set to be complete aborts; a plain reference still resolves.
+    {
+        yuzu::server::detail::EventBus bus;
+        yuzu::MetricsRegistry registry_metrics;
+        yuzu::server::detail::AgentRegistry registry(bus, registry_metrics);
+        for (const char* id : {"agent-ok", "agent-heavy"}) {
+            yuzu::agent::v1::AgentInfo info;
+            info.set_agent_id(id);
+            (void)registry.register_agent(info);
+        }
+        const auto evaluate = [&](const std::string& expression) {
+            auto parsed = yuzu::scope::parse(expression);
+            REQUIRE(parsed.has_value());
+            return registry.evaluate_scope(*parsed, nullptr, nullptr, rs_bundle.get(), owner);
+        };
+        const auto negated = evaluate("NOT from_result_set:" + limited_id);
+        REQUIRE_FALSE(negated.has_value());
+        CHECK(negated.error().kind ==
+              yuzu::server::ScopeEvalError::Kind::ResultSetUnusablePermanent);
+        const auto plain = evaluate("from_result_set:" + limited_id);
+        REQUIRE(plain.has_value());
+        CHECK(*plain == std::vector<std::string>{"agent-ok"});
+    }
 
     // The paged tool still reads the device.
     const auto page = mcp_inventory_text(mcp_inventory_call(

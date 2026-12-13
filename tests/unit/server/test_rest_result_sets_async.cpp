@@ -16,6 +16,8 @@
  * row, the no-agents / no-dispatch error paths, and the re-eval sibling rule.
  */
 
+#include "agent_registry.hpp"
+#include "event_bus.hpp"
 #include "execution_tracker.hpp"
 #include "instruction_store.hpp"
 #include "inventory_store.hpp"
@@ -28,6 +30,7 @@
 #include "rest_api_v1.hpp"
 #include "result_set_members.hpp"
 #include "result_set_store.hpp"
+#include "scope_engine.hpp"
 #include "test_forensics_tier_fixture.hpp"
 #include "test_route_sink.hpp"
 
@@ -6158,6 +6161,42 @@ TEST_CASE("REST inventory evaluate and from-inventory-query leave out a device o
     REQUIRE_FALSE(h.audits.empty());
     CHECK(h.audits.back().result == "success");
     CHECK(h.audits.back().detail == "inventory_query excluded_agent_count=1");
+    // The stored set counts the device it could not judge, so it is partial.
+    CHECK(created["data"]["agents_unanswered"] == 1);
+    CHECK(created["data"]["agents_failed"] == 0);
+    CHECK(created["data"]["partial"] == true);
+    const auto limited_id = created["data"]["id"].get<std::string>();
+    const auto owner = created["data"]["owner_principal"].get<std::string>();
+
+    // A child adds its own read's count to the parent's.
+    auto child = h.post(
+        "/api/v1/result-sets/from-inventory-query",
+        R"({"name":"child","parent_id":")" + limited_id + R"(",)" + conditions + "}", status);
+    REQUIRE(status == 201);
+    CHECK(child["data"]["agents_unanswered"] == 2);
+
+    // A scope that needs the set to be complete aborts; a plain reference still resolves.
+    {
+        yuzu::server::detail::EventBus bus;
+        yuzu::MetricsRegistry registry_metrics;
+        yuzu::server::detail::AgentRegistry registry(bus, registry_metrics);
+        for (const char* id : {"dev-ok", "dev-heavy"}) {
+            yuzu::agent::v1::AgentInfo info;
+            info.set_agent_id(id);
+            (void)registry.register_agent(info);
+        }
+        const auto evaluate = [&](const std::string& expression) {
+            auto parsed = yuzu::scope::parse(expression);
+            REQUIRE(parsed.has_value());
+            return registry.evaluate_scope(*parsed, nullptr, nullptr, h.store.get(), owner);
+        };
+        const auto negated = evaluate("NOT from_result_set:" + limited_id);
+        REQUIRE_FALSE(negated.has_value());
+        CHECK(negated.error().kind == ScopeEvalError::Kind::ResultSetUnusablePermanent);
+        const auto plain = evaluate("from_result_set:" + limited_id);
+        REQUIRE(plain.has_value());
+        CHECK(*plain == std::vector<std::string>{"dev-ok"});
+    }
 
     // The paged read still serves the device (its oversized row is stepped past).
     auto paged = h.post("/api/v1/inventory/query", R"({"agent_id":"dev-heavy"})", status);
@@ -6181,4 +6220,6 @@ TEST_CASE("REST inventory evaluate and from-inventory-query leave out a device o
     REQUIRE(status == 201);
     CHECK(created["data"]["excluded_agents"] == nlohmann::json::array());
     CHECK(created["data"]["excluded_agent_count"] == 0);
+    CHECK(created["data"]["agents_unanswered"] == 0);
+    CHECK(created["data"]["partial"] == false);
 }
