@@ -16,8 +16,9 @@
  *       enabled, tags_enabled  "true" | "false"
  *       budget_bytes, free_disk_floor_bytes  whole bytes
  *     Every parameter is validated before any is stored. With no parameter it changes nothing.
- *     It answers one row per setting, then the indexing state and the store's size:
- *       setting|<key>|<value>   indexing|state|<state>   store|<figure>|<bytes>
+ *     It answers one row per setting, then the indexing state and the store's size and entry count:
+ *       setting|<key>|<value>   indexing|state|<state>   store|<figure>|<n>
+ *     (figure: data_bytes, physical_bytes, or entries; `unknown` when it could not be read)
  */
 
 #include "imprint_db.hpp"
@@ -281,6 +282,11 @@ private:
             ctx.write_output("store|data_bytes|unknown");
             ctx.write_output("store|physical_bytes|unknown");
         }
+        // The entry count (ADR-3019 D8 item 2): names, the unit coverage rows count. A count that
+        // could not be read is `unknown`, never 0.
+        const auto entries = db.entry_count();
+        ctx.write_output(entries ? std::format("store|entries|{}", *entries)
+                                 : std::string{"store|entries|unknown"});
     }
 
     std::mutex mu_; // guards db_, worker_ and open_error_ against shutdown racing an action

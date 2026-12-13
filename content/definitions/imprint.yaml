@@ -20,7 +20,7 @@ metadata:
   description: >
     Reads or sets Imprint's local switch and byte budget on a device. With no
     parameter it changes nothing and answers the current settings, the indexing
-    state and the store's size. With one or more parameters it checks every one
+    state, the store's size and its entry count. With one or more parameters it checks every one
     first; if any is malformed the call stops with exit code 1 and an error| line
     and none of the request is stored. Otherwise all of them are stored together
     and the maintenance worker is woken. Imprint is on by default. Setting
@@ -89,7 +89,8 @@ spec:
   result:
     # setting|<key>|<value>     one row per setting, in this order
     # indexing|state|<state>
-    # store|data_bytes|<n>      store|physical_bytes|<n>   (unknown when the size could not be read)
+    # store|data_bytes|<n>      store|physical_bytes|<n>   store|entries|<n>
+    #                           (unknown when the figure could not be read)
     columns:
       - name: row_kind
         type: string
@@ -102,15 +103,16 @@ spec:
         type: string
         description: >-
           The setting key (enabled, tags_enabled, budget_bytes, free_disk_floor_bytes), "state" on
-          the indexing row, or the size figure (data_bytes, physical_bytes) on a store row.
+          the indexing row, or the store figure (data_bytes, physical_bytes, entries) on a store row.
         example: "budget_bytes"
         platforms: [windows, linux, darwin]
       - name: value
         type: string
         description: >-
           The value as a string. The indexing state is one of off, disabled_budget_too_small,
-          measurement_failed, budget_reduction_pending, capped, paused_low_disk, active. Store
-          sizes are whole bytes, or "unknown" when they could not be read.
+          measurement_failed, budget_reduction_pending, capped, paused_low_disk, active. The
+          store sizes are whole bytes and entries is the number of names the index holds; each is
+          "unknown" when it could not be read.
         example: "4294967296"
         platforms: [windows, linux, darwin]
 

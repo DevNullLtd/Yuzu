@@ -142,7 +142,8 @@ gate, and it is separate from the server's plugin kill switch (section 6).
 | `budget_bytes` | whole bytes | 4294967296 (4 GiB) |
 | `free_disk_floor_bytes` | whole bytes; 0 turns the floor off | 1073741824 (1 GiB) |
 
-With no parameter it changes nothing and answers the settings, the indexing state and the store's size.
+With no parameter it changes nothing and answers the settings, the indexing state, the store's size and the
+number of entries it holds (the names of files; `unknown` when a figure could not be read, never 0).
 With parameters it checks every one first: if any is malformed the call fails with an `error|` row and
 **none of the request is stored**. Otherwise all are stored together and the worker is woken. A budget under
 64 MiB is accepted.

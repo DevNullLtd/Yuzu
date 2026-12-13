@@ -7,7 +7,7 @@
 
 Imprint is the retained file identity index of ADR-3019. In this build it holds the store, the byte budget and the switch, and indexes no file: there is no walker, no hashing and no read of any file outside the agent's data directory. `init` opens `<agent.data_dir>/imprint.db` (owner-only: POSIX mode 0600, a Windows owner-only DACL) and starts one maintenance worker thread, which `shutdown` joins. A store that cannot be opened leaves the plugin loaded, and every call answers a failed status row.
 
-`configure` is the one action. With no parameter it changes nothing and answers the four settings, the indexing state and the store's size. With parameters it checks every one first and stores none if any is malformed; otherwise it stores all of them in one transaction and wakes the worker. Imprint is on by default (`enabled=true`), with a 4 GiB byte budget and a 1 GiB free-disk floor.
+`configure` is the one action. With no parameter it changes nothing and answers the four settings, the indexing state, the store's size and its entry count. With parameters it checks every one first and stores none if any is malformed; otherwise it stores all of them in one transaction and wakes the worker. Imprint is on by default (`enabled=true`), with a 4 GiB byte budget and a 1 GiB free-disk floor.
 
 The worker keeps the store inside its budget in bounded batches that check for a stop between batches. Over the budget it evicts the coldest directory first; below the free-disk floor it admits nothing new but still evicts and trims; with `enabled=false` it writes nothing.
 
@@ -45,7 +45,7 @@ A link at the store file or at one of its three sidecar names (`-wal`, `-shm`, `
 
 ### Outputs
 
-Rows are pipe-delimited `<row_kind>|<name>|<value>`. `configure` answers four `setting` rows (`enabled`, `tags_enabled`, `budget_bytes`, `free_disk_floor_bytes`), one `indexing|state|<state>` row and two `store` rows (`data_bytes`, `physical_bytes`; `unknown` when the size could not be read). A failure answers one `error|<text>` row with return code 1; an unknown action answers `unknown action: <name>`.
+Rows are pipe-delimited `<row_kind>|<name>|<value>`. `configure` answers four `setting` rows (`enabled`, `tags_enabled`, `budget_bytes`, `free_disk_floor_bytes`), one `indexing|state|<state>` row and three `store` rows (`data_bytes`, `physical_bytes` and `entries`, the number of names the index holds; each is `unknown` when it could not be read, never 0). A failure answers one `error|<text>` row with return code 1; an unknown action answers `unknown action: <name>`.
 
 <!-- BEGIN GENERATED: plugin-doc-gen outputs -->
 <!-- END GENERATED -->
@@ -66,7 +66,7 @@ Surfaced as `plugin_result_status` on the command response.
 
 - **Instruction result.** Rows travel over the agent's mTLS gRPC channel as the command response, land in the ResponseStore (90-day default retention), and are queryable at `/api/responses/{id}` and exportable as JSON from `/api/responses/{id}/export`.
 - **Not consumed by** the daily-sync device record, the Echo warehouse, DEX or metrics.
-- **Sensitivity.** The rows are the settings, the indexing state and two byte counts, and identify no person, file or installed software. The store file sits in the agent data directory and holds the settings in this build; it holds no file entry because nothing is indexed. A copied data directory carries the settings and the index with it.
+- **Sensitivity.** The rows are the settings, the indexing state, two byte counts and an entry count, and identify no person, file or installed software. The store file sits in the agent data directory and holds the settings in this build; it holds no file entry because nothing is indexed. A copied data directory carries the settings and the index with it.
 - **Siblings:** `crossplatform.echo.configure` (another local store with its own byte budget).
 
 ## Sample output

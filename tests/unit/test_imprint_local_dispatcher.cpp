@@ -9,6 +9,8 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include <sqlite3.h>
+
 #include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/plugin.h>
 #include <yuzu/plugin.hpp>
@@ -123,6 +125,18 @@ struct Running {
     fs::path store() const { return dir.path / "imprint.db"; }
 };
 
+/// One statement run through a second connection, for the store files these tests damage.
+void exec_raw(const fs::path& store, const char* sql) {
+    sqlite3* raw = nullptr;
+    REQUIRE(sqlite3_open_v2(store.string().c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+    char* err = nullptr;
+    const int rc = sqlite3_exec(raw, sql, nullptr, nullptr, &err);
+    INFO(sql << " -> " << (err ? err : ""));
+    sqlite3_free(err);
+    sqlite3_close(raw);
+    REQUIRE(rc == SQLITE_OK);
+}
+
 /// The stored settings as a second connection reads them.
 Settings stored_settings(const fs::path& store) {
     auto db = ImprintDb::open(store);
@@ -159,7 +173,7 @@ TEST_CASE("imprint plugin: configure with no parameter answers the defaults and 
     CHECK(result.rc == 0);
     CHECK(result.result_status == YUZU_RESULT_STATUS_OK);
     const auto rows = captured_rows(result.captured);
-    REQUIRE(rows.size() == 7);
+    REQUIRE(rows.size() == 8);
     CHECK(rows[0] == "setting|enabled|true");
     CHECK(rows[1] == "setting|tags_enabled|true");
     CHECK(rows[2] == "setting|budget_bytes|4294967296");
@@ -167,7 +181,41 @@ TEST_CASE("imprint plugin: configure with no parameter answers the defaults and 
     CHECK(rows[4] == "indexing|state|active");
     CHECK(rows[5].rfind("store|data_bytes|", 0) == 0);
     CHECK(rows[6].rfind("store|physical_bytes|", 0) == 0);
+    CHECK(rows[7] == "store|entries|0"); // an empty store holds no entry
     CHECK(stored_settings(r.store()) == before);
+}
+
+TEST_CASE("imprint plugin: configure reports the entry count, and unknown when it cannot be read",
+          "[imprint][actions]") {
+    // ADR-3019 D8 item 2: the budget is reported with the entry count. Entries are names, the unit
+    // coverage rows count, so a hard-linked file with two names is two entries.
+    Running r;
+    r.start();
+    {
+        auto db = ImprintDb::open(r.store());
+        REQUIRE(db.has_value());
+        const auto volume = *(*db)->upsert_volume("vol-a", "/vol/a", "ext4", false, 1);
+        const auto root = *(*db)->ensure_dir(volume, std::nullopt, "", 0, 0);
+        const auto dir = *(*db)->ensure_dir(volume, root, "docs", 1, 5);
+        FileInfo f;
+        f.volume_id = volume;
+        f.incarnation_known = true;
+        const auto file = *(*db)->put_file(f);
+        REQUIRE((*db)->add_path(file, dir, "a").has_value());
+        REQUIRE((*db)->add_path(file, dir, "b").has_value());
+        REQUIRE((*db)->add_path(file, root, "c").has_value());
+    }
+    const auto counted = r.run();
+    REQUIRE(counted.rc == 0);
+    CHECK(captured_rows(counted.captured)[7] == "store|entries|3");
+
+    // A count that cannot be read is `unknown` and the answer still carries the rest: never 0.
+    exec_raw(r.store(), "DROP TABLE paths");
+    const auto unreadable = r.run();
+    CHECK(unreadable.rc == 0);
+    const auto rows = captured_rows(unreadable.captured);
+    REQUIRE(rows.size() == 8);
+    CHECK(rows[7] == "store|entries|unknown");
 }
 
 TEST_CASE("imprint plugin: a switch set through configure is the stored switch", "[imprint][actions]") {
@@ -199,7 +247,7 @@ TEST_CASE("imprint plugin: a budget below the minimum is accepted and reported a
     const auto result = r.run({{"budget_bytes", "1048576"}, {"free_disk_floor_bytes", "0"}});
     CHECK(result.rc == 0);
     const auto rows = captured_rows(result.captured);
-    REQUIRE(rows.size() == 7);
+    REQUIRE(rows.size() == 8);
     CHECK(rows[2] == "setting|budget_bytes|1048576");
     CHECK(rows[4] == "indexing|state|disabled_budget_too_small");
 }

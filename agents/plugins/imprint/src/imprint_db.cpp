@@ -904,6 +904,11 @@ std::optional<int64_t> wal_file_bytes(const std::filesystem::path& main_file) {
 
 } // namespace
 
+std::expected<int64_t, std::string> ImprintDb::entry_count() {
+    std::lock_guard lock(mu_);
+    return pragma_int(db_.get(), "SELECT count(*) FROM paths");
+}
+
 StorageBytes ImprintDb::storage_bytes() {
     std::lock_guard lock(mu_);
     return storage_bytes_locked();

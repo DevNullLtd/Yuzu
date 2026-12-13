@@ -238,6 +238,8 @@ public:
     /// read. A change that names nothing writes nothing.
     [[nodiscard]] std::expected<Settings, std::string> update_settings(const SettingsChange& change);
 
+    /// The number of entries: names (one row per name of a file), the unit coverage rows count.
+    [[nodiscard]] std::expected<int64_t, std::string> entry_count();
     /// The store's page and log figures in one pass. `ok` is false when any could not be read.
     [[nodiscard]] StorageBytes storage_bytes();
     /// Sets the hard page ceiling for `budget_bytes` (`PRAGMA max_page_count`) and answers the limit
