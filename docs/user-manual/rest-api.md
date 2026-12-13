@@ -9613,7 +9613,7 @@ the over-limit devices (`POST /api/v1/result-sets` with `device_ids`) and pass i
 to this route. None of the left-out devices is a member of that parent, so the new set does not
 count them, as long as at most 100 devices are left out (above that the full count is kept). The
 new set omits them all the same, so `NOT` over it matches them. Creating the explicit set needs no
-RBAC write permission: the route requires a signed-in caller, `Infrastructure:Read` over every
+RBAC write permission: `POST /api/v1/result-sets` requires a signed-in caller, `Infrastructure:Read` over every
 listed device when `device_ids` is not empty, and for an MCP token the tier check for
 `Infrastructure:Write`; a service-scoped token is refused. Every listed id must be a connected
 agent at that moment, or the whole request is refused, so a device that is offline then is in
