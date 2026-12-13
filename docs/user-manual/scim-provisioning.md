@@ -356,18 +356,18 @@ has the same effect:
   [Crypto: Deprovision erasure](crypto.md#deprovision-erasure).
 - **Open event streams close on their own, within a bound.** A `GET /events`,
   `GET /api/v1/events` or `GET /sse/executions/{id}` stream that was already open is rechecked while
-  it is held; deprovisioning revokes the user's sessions and tokens, so the stream ends with a
-  final `stream-closed` event (`reason=credential_revoked`) and a `*.close` audit row naming the
-  user. The bound is stated once, in "SSE stream revalidation and lifetime" in
-  [`docs/executions-history-ladder.md`](../executions-history-ladder.md); no restart is needed.
-  The MCP stream ends the same way, on its own pump. After the deprovision has committed:
-  1. Confirm the SCIM call answered `2xx`. Ending a stream before this lets the client reconnect
-     with a still-valid credential.
-  2. Verify: the user's reconnect attempt is refused (`401`), and
-     `yuzu_server_sse_stream_closes_total{reason="credential_revoked"}` moved. If a stream is still
-     counted by `yuzu_http_held_open_responses` on a replica after the bound, treat it as a fault
-     in the deprovision (a credential that was not revoked) and investigate, rather than restarting
-     the replica, which drops every held-open stream on it for every operator and service.
+  it is held. When its credential has been revoked it ends with a `stream-closed` event
+  (`reason=credential_revoked`). The bound is stated once, in "SSE stream revalidation and lifetime"
+  in [`docs/executions-history-ladder.md`](../executions-history-ladder.md); no restart is needed.
+  The MCP stream is rechecked on its own pump. A credential the deprovision does not revoke (the
+  carve-outs and residuals described in this guide) keeps its stream open and able to reconnect.
+  To check a deprovision:
+  1. Confirm the SCIM call answered `2xx`.
+  2. Verify that the user's reconnect is refused (`401`). If they had one of these three streams
+     open, the audit log should show an `api.v1.events.close`, `execution.live_close` or
+     `events.stream.close` row naming them. That row is best-effort, so its absence is not proof
+     either way. `yuzu_server_sse_stream_closes_total` and the held-open gauge carry no user
+     identity.
 
 > **API/MCP tokens ARE now revoked on deprovision — including federated
 > (SSO) tokens, if the user is linked.** SCIM deprovisioning (and the

@@ -69,13 +69,13 @@ unchanged). The reasons: after a revoke the gate's `make_audit_event` has no
 principal to name, and with a degraded store it would write one row per stream per tick.
 
 The compensating evidence is the close row. A server-initiated close for `credential_revoked`,
-`authority_changed` or `auth_unavailable` writes exactly one row (`api.v1.events.close`,
+`authority_changed` or `auth_unavailable` attempts exactly one row, best-effort (`api.v1.events.close`,
 `execution.live_close` or `events.stream.close`) under the principal, role and class the stream attached
 with, because that identity is the only one that is still known. The comment on `AuditProbeScope` is
 amended in the same change so the rule it states and the rule the code follows agree. The rule for every
 **other** probe is unchanged.
 
-A `lifetime_expired` close (its final frame is `stream-renew`, so the legacy htmx client reconnects instead of stopping) and a client disconnect write no row; they are counted. A stream that stays
+An `auth_unavailable` or `lifetime_expired` close sends `stream-renew` as its final frame, so the legacy htmx client reconnects instead of stopping. The `auth_unavailable` close is still audited (best-effort); a `lifetime_expired` close and a client disconnect write no row and are counted. A stream that stays
 open writes no row: nothing was denied.
 
 ## Who may set the marker
@@ -114,6 +114,10 @@ their headers.
   and cookie and service-scoped credentials were not measured when this was written.
 - MFA proof age is not an input to `require_fleet_read`, so a stream does not close when a proof ages out.
   This is the same answer a fresh request gets.
+- One case where a recheck does not take the gate's answer as a fresh request would: with RBAC
+  enforcement off and a replica's cached view of that setting older than its refresh bound, any answer
+  other than an unfiltered admit is treated as unreadable and rides the outage grace, so the stream can
+  be held for that long while a fresh request is refused.
 - Role changes reach a stream today only where they change the gate's answer; a change to the role the
   session derives from the account is picked up when the session lifecycle fixes (#7879) land, through the
   same session read.
