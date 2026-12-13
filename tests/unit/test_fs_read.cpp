@@ -553,6 +553,30 @@ TEST_CASE("fs_read: an answer that breaks the contract ends failed/invalid with 
         CHECK(r.status == fr::ReadStatus::invalid);
         CHECK(src.calls.size() == 1); // not asked again: a loop that makes no progress is refused
     }
+    SECTION("end of file claimed with as many bytes as were asked") {
+        Source src{pattern(100), {}, {}, {}};
+        src.script = [&](std::size_t) {
+            fr::Chunk c = src.ok_chunk(0, 10);
+            c.eof = true; // ten bytes asked and ten delivered: not a short read
+            return std::optional<fr::Chunk>{c};
+        };
+        const fr::ReadResult r = run(src, 0, 10);
+        CHECK(r.stop == fr::ReadStop::failed);
+        CHECK(r.status == fr::ReadStatus::invalid);
+        CHECK(r.bytes.empty());
+        CHECK(r.next_offset == 0);
+    }
+    SECTION("end of file claimed with one byte fewer than asked is a complete read") {
+        Source src{pattern(100), {}, {}, {}};
+        src.script = [&](std::size_t) {
+            fr::Chunk c = src.ok_chunk(0, 9);
+            c.eof = true;
+            return std::optional<fr::Chunk>{c};
+        };
+        const fr::ReadResult r = run(src, 0, 10);
+        CHECK(r.stop == fr::ReadStop::complete);
+        CHECK(r.bytes.size() == 9);
+    }
     SECTION("bytes that would carry the offset past UINT64_MAX") {
         Source src{pattern(100), {}, {}, {}};
         src.script = [&](std::size_t) {

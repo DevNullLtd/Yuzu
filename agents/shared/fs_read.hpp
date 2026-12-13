@@ -41,8 +41,8 @@
  * reassembles the file byte for byte; nothing is truncated. A read that ends before its first chunk (a stop, a
  * deadline already passed, a zero byte budget) has seen no file: its stamp is empty, and an empty stamp passed
  * back as `expect` is no expectation. Every answer of the chunk function is validated before it is used: more
- * bytes than asked, no bytes without end of file, or bytes that would carry the offset past UINT64_MAX end the
- * read failed/invalid.
+ * bytes than asked, no bytes without end of file, end of file with as many bytes as were asked (end of file is a
+ * short read), or bytes that would carry the offset past UINT64_MAX end the read failed/invalid.
  *
  * THE DEADLINE IS A BETWEEN-CHUNK CHECK. The loop never interrupts a chunk in flight and keeps its answer,
  * so the worst case past the deadline is ONE chunk call, which the chunk function bounds itself
@@ -253,8 +253,9 @@ template <class StampFn, class ReadFn>
         Chunk c = read_chunk(out.next_offset, asked);
         if (c.status != ReadStatus::ok)
             return fail(c.status); // `changed` included: a chunk that says the stamp moved ends the read like any other
-        // The answer is validated before it is used: a chunk function is a boundary.
-        if (c.bytes.size() > asked || (c.bytes.empty() && !c.eof) ||
+        // The answer is validated before it is used: a chunk function is a boundary. End of file is a SHORT read
+        // (Chunk::eof), so one that claims it with all the bytes asked for contradicts itself.
+        if (c.bytes.size() > asked || (c.bytes.empty() && !c.eof) || (c.eof && c.bytes.size() == asked) ||
             c.bytes.size() > (std::numeric_limits<std::uint64_t>::max)() - out.next_offset)
             return fail(ReadStatus::invalid);
         if (!out.stamp)
