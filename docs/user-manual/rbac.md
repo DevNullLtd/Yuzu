@@ -43,7 +43,7 @@ Recommended order for a fresh install:
    don't already hold it. `POST /api/v1/rbac/roles/Administrator/assignments` for yourself
    (`{"principal_type":"user","principal_id":"<your username>"}`) — see "Fleet-Wide Role
    Assignment" below.
-2. Grant management-group roles to every operator who needs group-scoped access (see the callout immediately below) — RBAC-on applies role-scoped visibility immediately, and a user with no management-group role sees no agents unless they hold the fleet-wide `Infrastructure:Read`. `Operator` and `Viewer` on a group do not give the device list: that needs the fleet-wide `Infrastructure:Read`, which of the assignable roles only `Administrator` holds.
+2. Grant management-group roles to every operator who needs group-scoped access (see the callout immediately below) — RBAC-on applies role-scoped visibility immediately, and a user with no management-group role sees no agents unless they hold the fleet-wide `Infrastructure:Read`, which of the assignable roles only `Administrator` holds. `Operator` and `Viewer` on a group do not give the device list.
 3. `PUT /api/v1/rbac/enforcement {"enabled": true}`.
 
 > **Before enabling RBAC in production:** ensure every operator who needs

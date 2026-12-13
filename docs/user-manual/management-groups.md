@@ -56,8 +56,8 @@ When RBAC is enabled, what a user sees in an agent list depends on the permissio
 > draw from this path. If you later **enable** RBAC, visibility immediately
 > becomes role-scoped — ensure users have appropriate management-group role
 > assignments *before* enabling RBAC in production (see "Enabling RBAC" in
-> [`rbac.md`](rbac.md)), or operators without a role assignment will see no
-> agents.
+> [`rbac.md`](rbac.md)), or operators without a role assignment and without
+> the global `Infrastructure:Read` permission will see no agents.
 
 ## REST API
 

@@ -1780,6 +1780,26 @@ TEST_CASE("ManagementGroupStore: a failed query degrades both checked reads and 
     CHECK(query_errors() == 2.0);
 }
 
+TEST_CASE("ManagementGroupStore: a pool timeout degrades the checked group-role listing and is "
+          "counted (#7858)",
+          "[pg][management_group][degrade][roles]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    REQUIRE(pool.valid());
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+
+    auto held = pool.acquire(); // the one connection of this pool
+    REQUIRE(held);
+    CHECK(!store.get_group_roles_checked("deadbeef0000").has_value());
+    CHECK(metrics
+              .counter("yuzu_server_mgmt_group_read_degrade_total",
+                       {{"reason", "pool_acquire_timeout"}})
+              .value() == 1.0);
+}
+
 TEST_CASE("ManagementGroupStore: a failed group-role query degrades the checked listing and is "
           "counted (#7858)",
           "[pg][management_group][degrade][roles]") {

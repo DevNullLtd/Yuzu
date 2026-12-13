@@ -525,7 +525,7 @@ public:
     /// stays removable. A row listed here is not therefore a live grant: the two authority reads
     /// below skip it. Do NOT add the authority filter to this read.
     /// FAIL-SOFT: a closed store, a pool timeout or a query error all read as an empty list. For
-    /// test fixtures only: a production caller is refused by the lexical test
+    /// test fixtures only: a production caller outside the store is refused by the lexical test
     /// (`tests/test_group_role_authority_filter_lexical.py`); call `get_group_roles_checked`.
     std::vector<GroupRoleAssignment> get_group_roles(const std::string& group_id) const;
     /// The same LISTING read, FAIL-CLOSED: `unexpected(msg)` on a closed store, a pool-acquire
