@@ -75,7 +75,7 @@ would break the maker-checker function itself.
 | R8 | Owner admission | Added (against the recommendation): a submitter without `Approval:Read` may read their own tickets |
 | R8a | Owner scope | Detail plus own lists: `GET /api/v1/approvals/{id}` for own tickets, and the three lists (legacy, v1, MCP) answer with only the caller's own tickets when the caller lacks `Approval:Read`. Service-scoped and engine tokens stay refused |
 | R9 | Side leaks | Fixed in this PR (against the recommendation): the reject comment and the approval id are removed from the `approval.approved` and `approval.rejected` analytics events. Audit rows are unchanged |
-| R10 | MCP refusal format | A separate issue, filed at push time (the approval tools answer a refusal with the REST body, a repo-wide pattern at about 170 sites) |
+| R10 | MCP refusal format | A separate issue, filed at push time: #10351 (the approval tools answer a refusal with the REST body, a repo-wide pattern at about 170 sites) |
 | R11 | Issue #4654 | Retitle and comment at push; keep priority; #1803 stays open unless owner admission fully covers it |
 
 R10 and R11 are push-time actions, not code. R6 and R7 are stated again where the code applies them.
@@ -319,8 +319,8 @@ with `file:line` at branch commit `d96388eb95` (see the note at the top about dr
     person's SSO sessions use `oidc:` or `saml:` principals (first point). A local account is never
     adopted or revived by SCIM (a non-SCIM source answers 409, `scim_routes.cpp:2420-2431`).
   The decision is therefore to add no stable-id column to `approval_manager.approvals`.
-- **Three residuals, stated plainly.** A follow-up issue tracks all three (number to be filled at
-  push).
+- **Three residuals, stated plainly.** Issue #10353 tracks all three,
+  with the badge and RBAC-off role-floor residuals.
   1. A SAML identity provider that sends a non-persistent NameID could reassign it. The session
      principal is built from the NameID (`auth.cpp:3286`), and the verifier never rejects a login
      on the NameID format (`saml_provider.hpp:101-112`), so a reused NameID inherits the
