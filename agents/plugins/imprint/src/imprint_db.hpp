@@ -1,0 +1,109 @@
+/**
+ * imprint_db.hpp -- Imprint's own store, <agent.data_dir>/imprint.db (ADR-3019 "Where it sits").
+ *
+ * One SQLite file with owner-only permissions, opened the way EchoDatabase::open opens its own: the
+ * identity of the file SQLite opened is read at once, the file is checked, and ONLY positive
+ * evidence of corruption (an explicit integrity failure, SQLITE_CORRUPT or SQLITE_NOTADB) sets it
+ * aside and builds a fresh one. Every other failure to open or read it (busy, an I/O error, a
+ * permission refusal, a planted link) refuses the open and moves nothing: the index is derived
+ * state, but a database that could not be READ says nothing about its health, and moving it would
+ * discard a healthy index (ADR-3019 "Durability").
+ *
+ * The store has one writer, this plugin. ImprintDb serialises its callers (the maintenance worker
+ * and the configure action) on one mutex.
+ */
+#pragma once
+
+#include "imprint_budget.hpp"
+
+#include <sqlite_quarantine.hpp> // FsOps, the quarantine's filesystem seam carried by OpenSeams
+
+#include <cstdint>
+#include <expected>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+
+struct sqlite3;
+
+namespace yuzu::imprint {
+
+/// The store's schema version, in the config table. The store is derived state with one build per
+/// deployment: a file carrying another version is refused, not migrated.
+inline constexpr int kSchemaVersion = 1;
+/// How long a statement waits for another connection to release the file.
+inline constexpr int kBusyTimeoutMs = 2000;
+/// Quarantined copies kept beside the store: the newest three.
+inline constexpr std::size_t kKeepQuarantined = 3;
+
+/// What an integrity check says about the file. Only `corrupt` is evidence against it.
+enum class IntegrityVerdict { ok, corrupt, busy, unreadable };
+
+/// Classifies the sqlite rc of a failed check: SQLITE_CORRUPT and SQLITE_NOTADB are `corrupt`,
+/// SQLITE_BUSY and SQLITE_LOCKED are `busy`, every other failure (I/O, permission, cannot-open,
+/// space, a protocol fault) is `unreadable` and says nothing about the file's health.
+[[nodiscard]] IntegrityVerdict classify_integrity_rc(int rc) noexcept;
+
+/// The operator's settings, stored in the config table. Defaults are the ruled ones: Imprint on,
+/// tags on, a 4 GiB budget, a 1 GiB free-disk floor.
+struct Settings {
+    bool enabled{true};
+    bool tags_enabled{true};
+    int64_t budget_bytes{kDefaultBudgetBytes};
+    int64_t free_disk_floor_bytes{kDefaultFreeDiskFloorBytes};
+    bool operator==(const Settings&) const = default;
+};
+
+/// Fault points and clocks for the open path. Every member defaults to the production behaviour;
+/// production never sets one.
+struct OpenSeams {
+    /// Called right before every sqlite3_open_v2 on the database name (a link swapped in after the
+    /// last name check, which SQLITE_OPEN_NOFOLLOW closes).
+    std::function<void()> before_sqlite_open;
+    /// Called after the open and the identity read, right before the integrity check (a name
+    /// swapped while the check runs: the quarantine must then refuse).
+    std::function<void()> before_integrity_check;
+    /// Called after a corrupt file was set aside, before the names are checked for a link again.
+    std::function<void()> after_quarantine;
+    /// Replaces the sqlite rc of the integrity check when it returns a value (SQLITE_OK = healthy).
+    std::function<std::optional<int>()> integrity_rc;
+    /// The filesystem steps of the quarantine (the hard-link claim, a sidecar move, a copy, a remove).
+    yuzu::shared::sqlite_quarantine::FsOps quarantine_ops;
+    /// Busy timeout of the connection. 0 means kBusyTimeoutMs.
+    int busy_timeout_ms{0};
+};
+
+struct DbCloser {
+    void operator()(sqlite3* db) const;
+};
+
+class ImprintDb {
+public:
+    /// Opens (or creates) the store at `path`. The error text names what was refused and why;
+    /// nothing is moved, pruned or recreated unless the file is positively corrupt.
+    static std::expected<std::unique_ptr<ImprintDb>, std::string>
+    open(const std::filesystem::path& path, const OpenSeams& seams = {});
+
+    ~ImprintDb();
+    ImprintDb(const ImprintDb&) = delete;
+    ImprintDb& operator=(const ImprintDb&) = delete;
+
+    [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+
+    /// The stored settings. A missing or unparseable row is an error, never a default.
+    [[nodiscard]] std::expected<Settings, std::string> settings();
+    /// Replaces all four settings in one transaction.
+    [[nodiscard]] std::expected<void, std::string> save_settings(const Settings& s);
+
+private:
+    ImprintDb(std::unique_ptr<sqlite3, DbCloser> db, std::filesystem::path path);
+
+    std::mutex mu_;
+    std::unique_ptr<sqlite3, DbCloser> db_;
+    std::filesystem::path path_;
+};
+
+} // namespace yuzu::imprint
