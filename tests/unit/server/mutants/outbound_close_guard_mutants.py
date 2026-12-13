@@ -222,7 +222,7 @@ MUTANTS = [
     ("mark-after-release", "R-c-0.2a S5 (B2)", "run", [
         ("        if (marked_ || released_)\n            return decision_;\n        marked_ = true;",
          "        if (marked_)\n            return decision_;\n        marked_ = true;")]),
-    # ---- Justin's rulings A-G1..A-G3 (spec amendments, 2026-12-13)
+    # ---- the maintainer's rulings A-G1..A-G3 (spec amendments, 2026-12-13)
     ("not-adopted-clean", "A-G1", "run", [
         ("        if (!adopted_) {\n            // A-G1: nothing was adopted (the library's socket never reached `adopt`), so no reading\n"
          "            // of ours describes the connection. A release reason like the others, never a CLEAN.\n"

@@ -39,4 +39,4 @@ The descriptor is a raw int and not `ScopedFd`, for two reasons (docs/cpp-conven
 
 ## Not covered by this ledger
 
-Sanitizer evidence (ASan and UBSan for the ownership paths, TSan for the guard's thread-adjacent parts) is not part of this fragment and had not been run when it was written. The mutation record is in the `.mutants.md` file with the same stem.
+ASan and UBSan ran standalone on both test files at `d87966372a`: the close guard test (48 cases, 655 assertions) and the outcome test (27 cases, 488 assertions), with 0 sanitizer reports. TSan for the guard's thread-adjacent parts is the nightly job; locally only the two TSan-kind mutants and their baseline (the A-G2 cases) ran. The mutation record is in the `.mutants.md` file with the same stem.
