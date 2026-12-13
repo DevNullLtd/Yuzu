@@ -63,15 +63,18 @@
 // (`Refusal::mount_table_unreadable`) when the POSIX table cannot be read.
 #pragma once
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include "network_fstype.hpp"
@@ -106,10 +109,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#elif defined(__linux__)
-#include "posix_secure_read.hpp"
-#elif defined(__APPLE__)
-#include "macos_network_mounts.hpp"
+#elif defined(__linux__) || defined(__APPLE__)
+#include "mount_table_read.hpp"
 #endif
 
 namespace yuzu::shared::local_path {
@@ -606,29 +607,29 @@ namespace detail {
 class LocalPathGuard {
 public:
     LocalPathGuard() {
-#if defined(__linux__)
-        // /proc/self/mountinfo reports st_size 0, so the reader streams to the cap (the 16 MiB
-        // bound find_by_hash and the runtimes walk use). An unreadable or oversized table is a
-        // refusal: a guard that cannot see the mounts must not read as "no network mounts".
-        constexpr std::size_t kMountinfoCap = 16 * 1024 * 1024;
-        const auto table = yuzu::shared::read_file_no_follow("/proc/self/mountinfo", kMountinfoCap);
-        table_ok_ = table.ok();
-        if (table_ok_)
-            mounts_ = yuzu::shared::network_mount_points(table.data, /*strict=*/true);
-#elif defined(__APPLE__)
-        const auto mounts = yuzu::shared::read_macos_network_mounts();
-        table_ok_ = mounts.has_value();
-        if (mounts)
-            mounts_ = *mounts;
+#if defined(__linux__) || defined(__APPLE__)
+        // The shared strict reading of the host's table (mount_table_read.hpp), bounded by the guard's own 16 MiB. An
+        // unreadable or oversized table is a refusal: a guard that cannot see the mounts must not read as "no network
+        // mounts".
+        adopt(yuzu::shared::fs_walk::read_strict_network_mounts(kMountinfoCap));
 #endif
     }
 
 #if defined(__linux__) || defined(__APPLE__)
     /// Test seam: judge against a GIVEN mountinfo-format table instead of reading the host's, so a
-    /// refusal can be asserted deterministically without a real network mount. Same strict reading
-    /// as the default constructor.
-    explicit LocalPathGuard(std::string_view mountinfo_text)
-        : table_ok_(true), mounts_(yuzu::shared::network_mount_points(mountinfo_text, /*strict=*/true)) {}
+    /// refusal can be asserted deterministically without a real network mount. The text goes through the
+    /// same stream reader and strict rule as the default constructor's table.
+    explicit LocalPathGuard(std::string_view mountinfo_text) {
+        std::size_t pos = 0;
+        adopt(yuzu::shared::fs_walk::read_strict_network_mounts_stream(
+            [&](char* buf, std::size_t len) -> ssize_t {
+                const std::size_t n = std::min(len, mountinfo_text.size() - pos);
+                std::memcpy(buf, mountinfo_text.data() + pos, n);
+                pos += n;
+                return static_cast<ssize_t>(n);
+            },
+            kMountinfoCap));
+    }
 #endif
 
 #if defined(_WIN32)
@@ -654,6 +655,16 @@ public:
 
 private:
 #if defined(__linux__) || defined(__APPLE__)
+    // /proc/self/mountinfo reports st_size 0, so the reader streams to this bound (the 16 MiB find_by_hash and the
+    // runtimes walk use).
+    static constexpr std::size_t kMountinfoCap = 16 * 1024 * 1024;
+
+    void adopt(std::optional<std::vector<std::string>> mounts) {
+        table_ok_ = mounts.has_value();
+        if (mounts)
+            mounts_ = std::move(*mounts);
+    }
+
     bool table_ok_{false};
     std::vector<std::string> mounts_;
 #endif
