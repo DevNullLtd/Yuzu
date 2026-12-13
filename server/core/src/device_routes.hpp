@@ -256,6 +256,12 @@ std::string render_device_live_generic(const std::vector<std::string>& columns,
                                        const std::vector<std::vector<std::string>>& rows,
                                        const std::vector<std::string>& raw_rows);
 
+/// PURE: the display header for a raw table column name, shared by every dashboard table that
+/// shows the same columns (the live generic panels above and the Hardware record's stored
+/// sections), so one column carries one header on every page. An unrecognised name is returned
+/// unchanged and UNESCAPED: the caller escapes it. Defined in device_ui.cpp.
+std::string device_column_label(const std::string& raw);
+
 /// PURE: honest not-found body (unknown / never-enrolled agent_id).
 std::string render_device_not_found(const std::string& agent_id);
 
