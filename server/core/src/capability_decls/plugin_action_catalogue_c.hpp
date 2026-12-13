@@ -42,7 +42,7 @@ namespace yuzu::server::capdecls {
 
 namespace detail {
 
-inline constexpr std::array<CommandCapability, 32> kPluginActionCatalogueC{{
+inline constexpr std::array<CommandCapability, 33> kPluginActionCatalogueC{{
     // ── network_config (agents/plugins/network_config/src/network_config_plugin.cpp) ──
     // All seven actions only report existing adapter/DNS/proxy/route configuration —
     // no local or remote state is ever changed.
@@ -109,6 +109,16 @@ inline constexpr std::array<CommandCapability, 32> kPluginActionCatalogueC{{
     {
         .plugin = "network_config",
         .action = "routes",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Infrastructure",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Low,
+        .execute_gate = ExecuteGate::None,
+    },
+    {
+        .plugin = "network_config",
+        .action = "mapped_drives",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
         .securable = "Infrastructure",
