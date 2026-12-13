@@ -2907,7 +2907,7 @@ compensation age on a healthy agent is therefore normal.
 (#2298 item 6d) is a **separate**, REST-surfaced count derived from the
 `guardian_agent_rule_status` census table, not from these heartbeat gauges - the two
 answer different questions (this family: how much flood-guard activity occurred;
-`errored_rules`: how many rules are errored right now).
+`errored_rules`: on the fleet route, how many rules online agents report errored).
 
 ### Guardian Spark fault-counter fleet gauges (#7658)
 

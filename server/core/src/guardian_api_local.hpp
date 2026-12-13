@@ -15,7 +15,11 @@
 /// lint-enforced: this header is itself in the family's enforced closure set,
 /// so a store `#include` added here fails CI.
 
+#include <functional>
 #include <memory>
+#include <optional>
+#include <string>
+#include <vector>
 
 #include "guardian_api.hpp"
 
@@ -23,6 +27,10 @@ namespace yuzu::server {
 
 class GuaranteedStateStore;
 class BaselineStore;
+
+/// The agents with a live session right now (#7553). `nullopt` means the list could not be read in
+/// full; `status`/`agent_status` then degrade rather than count against a partial list.
+using GuardianOnlineAgentsFn = std::function<std::optional<std::vector<std::string>>()>;
 
 /// Factory for the store-backed implementation (`LocalGuardianApi`,
 /// guardian_api.cpp — kept out of the abstract header so that header stays
@@ -56,6 +64,7 @@ class BaselineStore;
 /// Either way, no in-flight REST/MCP handler can be mid-call into a store
 /// by the time it is destroyed.
 [[nodiscard]] std::shared_ptr<GuardianApi>
-make_local_guardian_api(GuaranteedStateStore* store, BaselineStore* baseline_store);
+make_local_guardian_api(GuaranteedStateStore* store, BaselineStore* baseline_store,
+                        GuardianOnlineAgentsFn online_agents_fn);
 
 } // namespace yuzu::server

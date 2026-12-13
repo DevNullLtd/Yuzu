@@ -29,6 +29,7 @@
  */
 
 #include "baseline_store.hpp"
+#include "guardian_api_local.hpp" // make_local_guardian_api (#7553)
 #include "guardian_model.hpp"
 #include "guardian_routes.hpp"
 #include "guaranteed_state_store.hpp"
@@ -2584,7 +2585,7 @@ TEST_CASE("a decommissioned device leaves the Guardian overview, the guard views
                "</div><div class=\"stat-label\">Unhealthy Guards</div>";
     };
     const auto rollup_errored = [&] {
-        const auto rollup = guardian_status_rollup(*h.store, std::nullopt);
+        const auto rollup = guardian_status_rollup(*h.store, std::nullopt, {"WS-1", "WS-2"});
         REQUIRE(rollup.has_value());
         return rollup->errored_rules;
     };
@@ -2832,4 +2833,31 @@ TEST_CASE("baseline page banner and status card: the pending signal follows the 
             REQUIRE(h.baselines->delete_baseline("bl1").has_value());
         }
     }
+}
+
+// #7553: REST and MCP `errored_rules` come from GuardianApi::status; the dashboard folds an
+// offline agent to unknown. The two must give the same number.
+TEST_CASE("dashboard and GuardianApi::status agree on errored rules when an agent is offline",
+          "[pg][guardian_routes][guard][status]") {
+    Harness h;
+    h.seed_rule(make_rule_with_spark("r1", "GuardOne", "service-status-change"));
+    h.seed_rule(make_rule_with_spark("r2", "GuardTwo", "service-status-change"));
+    h.seed_status("a1", "WS-1", "r1", "guard.errored");
+    h.seed_status("a2", "WS-2", "r2", "guard.errored");
+    h.agents_json = R"([{"agent_id":"WS-1","hostname":"ws1","os":"linux"}])"; // WS-2 offline
+
+    auto api = yuzu::server::make_local_guardian_api(h.store.get(), nullptr, [] {
+        return std::optional{std::vector<std::string>{"WS-1"}};
+    });
+    const auto rollup = api->status(std::nullopt);
+    REQUIRE(rollup.has_value());
+    CHECK(rollup->errored_rules == 1);
+    CHECK(rollup->offline_errored_rules == 1);
+
+    auto res = h.sink.Get("/fragments/guardian/status?view=fleet");
+    REQUIRE(res != nullptr);
+    REQUIRE(res->status == 200);
+    CHECK(has(res->body, "<div class=\"stat-num bad\">1</div><div class=\"stat-label\">"
+                         "Unhealthy Guards</div>"));
+    CHECK(has(res->body, "1 more on offline agents only"));
 }

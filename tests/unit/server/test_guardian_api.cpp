@@ -15,6 +15,7 @@
  */
 
 #include "guardian_api_local.hpp"
+#include "guardian_model.hpp" // guardian_online_scope
 #include "guardian_ingest.hpp"
 #include "guardian_order_json.hpp"
 
@@ -35,6 +36,7 @@
 
 #include <format>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -48,6 +50,11 @@ using yuzu::server::make_local_guardian_api;
 using yuzu::server::pg::PgPool;
 
 namespace {
+
+// #7553: these cases assert no status rollup, so the online-agent list is empty.
+std::optional<std::vector<std::string>> no_online_agents() {
+    return std::vector<std::string>{};
+}
 
 // Pre-migrated templates (see PgTestTemplate in test_helpers.hpp) — SAME
 // shared keys ("guardianstate"/"baselinestore") and setup-callback shape as
@@ -160,7 +167,7 @@ TEST_CASE("GuardianApi::list_rules: forwards an empty catalogue and returns an h
     PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
     BaselineStore baseline_store{bl_pool};
 
-    auto api = make_local_guardian_api(&store, &baseline_store);
+    auto api = make_local_guardian_api(&store, &baseline_store, no_online_agents);
 
     auto rows = api->list_rules();
     REQUIRE(rows.has_value());
@@ -178,7 +185,7 @@ TEST_CASE("GuardianApi::list_rules / get_rule: a created rule round-trips unmodi
 
     REQUIRE(store.create_rule(make_rule("rule-1", "match-me")).has_value());
 
-    auto api = make_local_guardian_api(&store, &baseline_store);
+    auto api = make_local_guardian_api(&store, &baseline_store, no_online_agents);
 
     auto rows = api->list_rules();
     REQUIRE(rows.has_value());
@@ -206,7 +213,7 @@ TEST_CASE("GuardianApi::status: forwards the fleet rollup unmodified on an empty
     PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
     BaselineStore baseline_store{bl_pool};
 
-    auto api = make_local_guardian_api(&store, &baseline_store);
+    auto api = make_local_guardian_api(&store, &baseline_store, no_online_agents);
 
     auto rollup = api->status(std::nullopt);
     REQUIRE(rollup.has_value());
@@ -224,7 +231,7 @@ TEST_CASE("GuardianApi::agent_status / device_guards: an agent with no census ro
     PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
     BaselineStore baseline_store{bl_pool};
 
-    auto api = make_local_guardian_api(&store, &baseline_store);
+    auto api = make_local_guardian_api(&store, &baseline_store, no_online_agents);
 
     auto agent_status = api->agent_status("no-such-agent");
     REQUIRE(agent_status.has_value());
@@ -248,7 +255,7 @@ TEST_CASE("GuardianApi::rule_status: an unknown rule_id is an honest empty censu
     PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
     BaselineStore baseline_store{bl_pool};
 
-    auto api = make_local_guardian_api(&store, &baseline_store);
+    auto api = make_local_guardian_api(&store, &baseline_store, no_online_agents);
 
     auto rows = api->rule_status("does-not-exist");
     REQUIRE(rows.has_value());
@@ -265,7 +272,7 @@ TEST_CASE("GuardianApi::device_compliance: an unknown baseline name is a genuine
     PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
     BaselineStore baseline_store{bl_pool};
 
-    auto api = make_local_guardian_api(&store, &baseline_store);
+    auto api = make_local_guardian_api(&store, &baseline_store, no_online_agents);
 
     bool store_degraded = true; // pre-seed non-default so a no-op wrap can't fake false
     bool pii_access_began = true;
@@ -287,7 +294,7 @@ TEST_CASE("GuardianApi::list_events: forwards an empty, plain-vector, non-option
     PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
     BaselineStore baseline_store{bl_pool};
 
-    auto api = make_local_guardian_api(&store, &baseline_store);
+    auto api = make_local_guardian_api(&store, &baseline_store, no_online_agents);
 
     std::vector<GuaranteedStateEventRow> rows = api->list_events(GuaranteedStateEventQuery{});
     CHECK(rows.empty());
@@ -304,7 +311,7 @@ TEST_CASE("GuardianApi::list_events: a real event round-trips unmodified through
 
     REQUIRE(store.insert_event(make_event("evt-1", "rule-1", "agent-1")).has_value());
 
-    auto api = make_local_guardian_api(&store, &baseline_store);
+    auto api = make_local_guardian_api(&store, &baseline_store, no_online_agents);
 
     auto rows = api->list_events(GuaranteedStateEventQuery{});
     REQUIRE(rows.size() == 1);
@@ -322,7 +329,7 @@ TEST_CASE("GuardianApi: a null baseline_store degrades ONLY device_compliance �
     REQUIRE(store.create_rule(make_rule("rule-1", "match-me")).has_value());
     REQUIRE(store.insert_event(make_event("evt-1", "rule-1", "agent-1")).has_value());
 
-    auto api = make_local_guardian_api(&store, /*baseline_store=*/nullptr);
+    auto api = make_local_guardian_api(&store, /*baseline_store=*/nullptr, no_online_agents);
 
     // All seven store-only methods, each asserted functional — a stray
     // baseline_store null-check added to any one of them fails here.
@@ -356,7 +363,7 @@ TEST_CASE("GuardianApi: a null baseline_store degrades ONLY device_compliance �
 TEST_CASE("GuardianApi: a null guaranteed_state_store degrades every method to its own "
           "unavailable shape (unexpected / nullopt / empty vector)",
           "[guardian_api]") {
-    auto api = make_local_guardian_api(/*store=*/nullptr, /*baseline_store=*/nullptr);
+    auto api = make_local_guardian_api(/*store=*/nullptr, /*baseline_store=*/nullptr, no_online_agents);
 
     CHECK_FALSE(api->list_rules().has_value());
     CHECK_FALSE(api->get_rule("any").has_value());
@@ -385,7 +392,7 @@ TEST_CASE("GuardianApi: a null guaranteed_state_store with a LIVE baseline_store
     PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
     BaselineStore baseline_store{bl_pool};
 
-    auto api = make_local_guardian_api(/*store=*/nullptr, &baseline_store);
+    auto api = make_local_guardian_api(/*store=*/nullptr, &baseline_store, no_online_agents);
 
     bool store_degraded = false;
     bool pii_access_began = true; // pre-seed non-default so a no-op wrap can't fake false
@@ -418,7 +425,7 @@ TEST_CASE("GuardianApi::device_guards: the unrepresented read precedes the censu
         raw_census(dsn, "agent-1", "r1"); // the repair
         return false;                      // not a fault: the read proceeds
     });
-    auto api = make_local_guardian_api(&store, /*baseline_store=*/nullptr);
+    auto api = make_local_guardian_api(&store, /*baseline_store=*/nullptr, no_online_agents);
 
     GuardianReadFault fault = GuardianReadFault::kTransient;
     auto report = api->device_guards("agent-1", &fault);
@@ -447,7 +454,7 @@ TEST_CASE("GuardianApi::device_compliance: the unrepresented read precedes the c
         raw_census(dsn, "agent-1", "r1");
         return false;
     });
-    auto api = make_local_guardian_api(&store, &baseline_store);
+    auto api = make_local_guardian_api(&store, &baseline_store, no_online_agents);
 
     bool store_degraded = true;
     bool pii_access_began = false;
@@ -474,7 +481,7 @@ TEST_CASE("GuardianApi: a failed unrepresented read is kTransient on both reads,
     REQUIRE(store.create_rule(make_rule("r1", "Guard one")).has_value());
     make_deployed_baseline(baseline_store, "B", {"r1"});
     store.set_unrepresented_pending_fault_for_test([] { return true; });
-    auto api = make_local_guardian_api(&store, &baseline_store);
+    auto api = make_local_guardian_api(&store, &baseline_store, no_online_agents);
 
     GuardianReadFault fault = GuardianReadFault::kNone;
     CHECK_FALSE(api->device_guards("agent-1", &fault).has_value());
@@ -513,7 +520,7 @@ TEST_CASE("GuardianApi: a statement timeout of the unrepresented read is kStatem
     REQUIRE(store.create_rule(make_rule("r1", "Guard one")).has_value());
     make_deployed_baseline(baseline_store, "B", {"r1"});
     store.set_unrepresented_pending_timeout_ms_for_test(50);
-    auto api = make_local_guardian_api(&store, &baseline_store);
+    auto api = make_local_guardian_api(&store, &baseline_store, no_online_agents);
 
     {
         yuzu::test::EventsTableLock lock{gs_db.dsn()};
@@ -652,7 +659,7 @@ TEST_CASE("GuardianApi::device_guards: the ordering block is the agent's order r
     send_event(store, 2, "paired-only", std::pair<std::int64_t, std::int64_t>{5, 10});
     send_event(store, 3, "paired-then-unpaired", std::pair<std::int64_t, std::int64_t>{5, 10});
     send_event(store, 4, "paired-then-unpaired");
-    auto api = make_local_guardian_api(&store, /*baseline_store=*/nullptr);
+    auto api = make_local_guardian_api(&store, /*baseline_store=*/nullptr, no_online_agents);
 
     const auto ordering_of = [&](const char* agent) {
         GuardianReadFault fault = GuardianReadFault::kTransient;
@@ -714,7 +721,7 @@ TEST_CASE("GuardianApi::status: unordered_agents and its ids are the scoped, cap
     PgPool gs_pool{{.conninfo = gs_db.dsn(), .size = 2}};
     GuaranteedStateStore store{gs_pool};
     REQUIRE(store.create_rule(make_rule("r1", "Guard one")).has_value());
-    auto api = make_local_guardian_api(&store, /*baseline_store=*/nullptr);
+    auto api = make_local_guardian_api(&store, /*baseline_store=*/nullptr, no_online_agents);
     using Scope = std::optional<std::vector<std::string>>;
 
     SECTION("an empty fleet answers a successful zero") {
@@ -767,7 +774,7 @@ TEST_CASE("GuardianApi: a failed order read degrades the read, never a silent ze
     store.set_metrics(&metrics);
     REQUIRE(store.create_rule(make_rule("r1", "Guard one")).has_value());
     send_event(store, 1, "a");
-    auto api = make_local_guardian_api(&store, /*baseline_store=*/nullptr);
+    auto api = make_local_guardian_api(&store, /*baseline_store=*/nullptr, no_online_agents);
     // Every other read still works; only the order table is gone.
     exec_sql(gs_db.dsn(), "DROP TABLE guaranteed_state_store.guardian_agent_order CASCADE");
     const auto degraded = [&](const char* source) {
@@ -884,7 +891,7 @@ TEST_CASE("GuardianApi::list_baselines: an empty store is a successful empty lis
     YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
     PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
     BaselineStore baseline_store{bl_pool};
-    auto api = make_local_guardian_api(&store, &baseline_store);
+    auto api = make_local_guardian_api(&store, &baseline_store, no_online_agents);
 
     auto list = api->list_baselines();
     REQUIRE(list.has_value());
@@ -901,7 +908,7 @@ TEST_CASE("GuardianApi::list_baselines: summaries carry member count, drift and 
     YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
     PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
     BaselineStore baseline_store{bl_pool};
-    auto api = make_local_guardian_api(&store, &baseline_store);
+    auto api = make_local_guardian_api(&store, &baseline_store, no_online_agents);
 
     // A draft, a deployed-and-unchanged baseline, and a deployed baseline whose live members
     // changed after the deploy.
@@ -953,7 +960,7 @@ TEST_CASE("GuardianApi::list_baselines: past the cap the list is cut and says so
     YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
     PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
     BaselineStore baseline_store{bl_pool};
-    auto api = make_local_guardian_api(&store, &baseline_store);
+    auto api = make_local_guardian_api(&store, &baseline_store, no_online_agents);
 
     const std::size_t cap = yuzu::server::kGuardianBaselineListCap;
     auto add = [&](std::size_t i) {
@@ -995,7 +1002,7 @@ TEST_CASE("GuardianApi::list_baselines: a degraded read behind the list is an er
     YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
     PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
     BaselineStore baseline_store{bl_pool};
-    auto api = make_local_guardian_api(&store, &baseline_store);
+    auto api = make_local_guardian_api(&store, &baseline_store, no_online_agents);
 
     make_baseline(baseline_store, "draft-one", {"r1"});
     make_deployed_baseline(baseline_store, "deployed-one", {"r1"});
@@ -1013,7 +1020,7 @@ TEST_CASE("GuardianApi::list_baselines: a degraded read behind the list is an er
     }
 
     SECTION("a null baseline store") {
-        auto no_baselines = make_local_guardian_api(&store, nullptr);
+        auto no_baselines = make_local_guardian_api(&store, nullptr, no_online_agents);
         CHECK_FALSE(no_baselines->list_baselines().has_value());
     }
     // Recovers once the schema is back.
@@ -1031,7 +1038,7 @@ TEST_CASE("GuardianApi::list_baselines: with only drafts a degraded member table
     YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
     PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
     BaselineStore baseline_store{bl_pool};
-    auto api = make_local_guardian_api(&store, &baseline_store);
+    auto api = make_local_guardian_api(&store, &baseline_store, no_online_agents);
 
     // Drafts only: no row has a snapshot, so no row can be drifted, but every row (a draft
     // included) still reads its members, so a broken member table degrades the whole list.
@@ -1058,7 +1065,7 @@ TEST_CASE("GuardianApi::get_baseline_detail: unknown id is a successful not-foun
     YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
     PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
     BaselineStore baseline_store{bl_pool};
-    auto api = make_local_guardian_api(&store, &baseline_store);
+    auto api = make_local_guardian_api(&store, &baseline_store, no_online_agents);
 
     auto missing = api->get_baseline_detail("does-not-exist");
     REQUIRE(missing.has_value());
@@ -1073,7 +1080,7 @@ TEST_CASE("GuardianApi::get_baseline_detail: members, snapshot, drift, assignmen
     YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
     PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
     BaselineStore baseline_store{bl_pool};
-    auto api = make_local_guardian_api(&store, &baseline_store);
+    auto api = make_local_guardian_api(&store, &baseline_store, no_online_agents);
 
     REQUIRE(store.create_rule(make_rule("rule-1", "Disable SMBv1")).has_value());
     REQUIRE(store.create_rule(make_rule("rule-2", "Lock screen")).has_value());
@@ -1134,7 +1141,7 @@ TEST_CASE("GuardianApi::get_baseline_detail: an empty member rule id is listed w
     YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
     PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
     BaselineStore baseline_store{bl_pool};
-    auto api = make_local_guardian_api(&store, &baseline_store);
+    auto api = make_local_guardian_api(&store, &baseline_store, no_online_agents);
 
     REQUIRE(store.create_rule(make_rule("rule-1", "Disable SMBv1")).has_value());
     REQUIRE(store.create_rule(make_rule("rule-other", "Not in the baseline")).has_value());
@@ -1174,7 +1181,7 @@ TEST_CASE("GuardianApi::get_baseline_detail: a degraded read behind the detail i
     YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
     PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
     BaselineStore baseline_store{bl_pool};
-    auto api = make_local_guardian_api(&store, &baseline_store);
+    auto api = make_local_guardian_api(&store, &baseline_store, no_online_agents);
 
     REQUIRE(store.create_rule(make_rule("rule-1", "Disable SMBv1")).has_value());
     const auto id = make_baseline(baseline_store, "ws", {"rule-1"});
@@ -1208,8 +1215,9 @@ TEST_CASE("GuardianApi::get_baseline_detail: a degraded read behind the detail i
         degraded(api->get_baseline_detail(id));
     }
     SECTION("a null store") {
-        degraded(make_local_guardian_api(nullptr, &baseline_store)->get_baseline_detail(id));
-        degraded(make_local_guardian_api(&store, nullptr)->get_baseline_detail(id));
+        degraded(make_local_guardian_api(nullptr, &baseline_store, no_online_agents)
+                     ->get_baseline_detail(id));
+        degraded(make_local_guardian_api(&store, nullptr, no_online_agents)->get_baseline_detail(id));
     }
 }
 
@@ -1222,7 +1230,7 @@ TEST_CASE("GuardianApi baseline reads: an unreadable deployed snapshot is drifte
     YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
     PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
     BaselineStore baseline_store{bl_pool};
-    auto api = make_local_guardian_api(&store, &baseline_store);
+    auto api = make_local_guardian_api(&store, &baseline_store, no_online_agents);
 
     const auto bad_id = make_baseline(baseline_store, "b-unreadable", {"r1"});
     const auto ok_id = make_baseline(baseline_store, "a-ok", {"r1"});
@@ -1273,7 +1281,7 @@ TEST_CASE("GuardianApi::get_baseline_detail: the census is tallied per member ru
     YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
     PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
     BaselineStore baseline_store{bl_pool};
-    auto api = make_local_guardian_api(&store, &baseline_store);
+    auto api = make_local_guardian_api(&store, &baseline_store, no_online_agents);
 
     REQUIRE(store.create_rule(make_rule("rule-1", "One")).has_value());
     REQUIRE(store.create_rule(make_rule("rule-2", "Two")).has_value());
@@ -1305,7 +1313,7 @@ TEST_CASE("GuardianApi::get_baseline_detail: an order-uncertain pair and an unre
     YUZU_REQUIRE_PG_DB_TPL(bl_db, baselinestore_tpl);
     PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 2}};
     BaselineStore baseline_store{bl_pool};
-    auto api = make_local_guardian_api(&store, &baseline_store);
+    auto api = make_local_guardian_api(&store, &baseline_store, no_online_agents);
 
     REQUIRE(store.create_rule(make_rule("rule-1", "One")).has_value());
     REQUIRE(store.create_rule(make_rule("rule-2", "Two")).has_value());
@@ -1336,4 +1344,89 @@ TEST_CASE("GuardianApi::get_baseline_detail: an order-uncertain pair and an unre
     CHECK(d.census.uncertain == 1);
     CHECK(d.census.unknown == 1);
     CHECK(d.census.total() == 3);
+}
+
+// ── #7553: errored_rules counts online agents only ──
+
+TEST_CASE("guardian_online_scope: no scope is the online list; a scope is intersected and an "
+          "empty result stays empty",
+          "[guardian_api]") {
+    using yuzu::server::guardian_online_scope;
+    const std::vector<std::string> online{"a", "b"};
+    CHECK(guardian_online_scope(std::nullopt, online) == online);
+    CHECK(guardian_online_scope(std::nullopt, {}).empty());
+    CHECK(guardian_online_scope(std::vector<std::string>{"b", "c"}, online) ==
+          std::vector<std::string>{"b"});
+    CHECK(guardian_online_scope(std::vector<std::string>{"c"}, online).empty());
+    CHECK(guardian_online_scope(std::vector<std::string>{}, online).empty());
+    CHECK(guardian_online_scope(std::vector<std::string>{"a"}, {}).empty());
+}
+
+TEST_CASE("GuardianApi::status: a retained errored row follows the agent's liveness, with no new "
+          "event when it comes back",
+          "[pg][guardian_api]") {
+    YUZU_REQUIRE_PG_DB_TPL(gs_db, guardianstate_tpl);
+    PgPool gs_pool{{.conninfo = gs_db.dsn(), .size = 2}};
+    GuaranteedStateStore store{gs_pool};
+
+    REQUIRE(store.create_rule(make_rule("r1", "one")).has_value());
+    auto event = make_event("e1", "r1", "WS-1");
+    event.event_type = "guard.errored";
+    REQUIRE(store.insert_event(event).has_value());
+
+    std::optional<std::vector<std::string>> online{std::vector<std::string>{}};
+    auto api = make_local_guardian_api(&store, nullptr, [&online] { return online; });
+
+    auto offline = api->status(std::nullopt);
+    REQUIRE(offline.has_value());
+    CHECK(offline->errored_rules == 0);
+    CHECK(offline->offline_errored_rules == 1);
+    auto device = api->agent_status("WS-1");
+    REQUIRE(device.has_value());
+    CHECK(device->errored_rules == 1); // last reported state, kept
+    CHECK_FALSE(device->agent_online);
+
+    // The same agent_id registers again: the census is keyed by (agent, rule), so the retained
+    // errored state counts again until a newer event replaces it.
+    online = std::vector<std::string>{"WS-1"};
+    auto back = api->status(std::nullopt);
+    REQUIRE(back.has_value());
+    CHECK(back->errored_rules == 1);
+    CHECK(back->offline_errored_rules == 0);
+    CHECK(api->agent_status("WS-1")->agent_online);
+
+    // Unreadable presence degrades both reads; it never counts against a partial list.
+    online = std::nullopt;
+    CHECK_FALSE(api->status(std::nullopt).has_value());
+    CHECK_FALSE(api->agent_status("WS-1").has_value());
+}
+
+TEST_CASE("GuardianApi::status: a rule errored on one online and one offline agent counts once, "
+          "as online; a fleet-sized online list is applied in SQL",
+          "[pg][guardian_api]") {
+    YUZU_REQUIRE_PG_DB_TPL(gs_db, guardianstate_tpl);
+    PgPool gs_pool{{.conninfo = gs_db.dsn(), .size = 2}};
+    GuaranteedStateStore store{gs_pool};
+
+    for (const char* id : {"r1", "r2"})
+        REQUIRE(store.create_rule(make_rule(id, id)).has_value());
+    const auto errored = [&](const char* event_id, const char* rule, const char* agent) {
+        auto event = make_event(event_id, rule, agent);
+        event.event_type = "guard.errored";
+        REQUIRE(store.insert_event(event).has_value());
+    };
+    errored("e1", "r1", "WS-on");
+    errored("e2", "r1", "WS-off");
+    errored("e3", "r2", "WS-off");
+
+    std::vector<std::string> online{"WS-on"};
+    for (int i = 0; i < 6000; ++i)
+        online.push_back(std::format("filler-{}", i));
+    auto api = make_local_guardian_api(&store, nullptr,
+                                       [online] { return std::optional{online}; });
+
+    auto rollup = api->status(std::nullopt);
+    REQUIRE(rollup.has_value());
+    CHECK(rollup->errored_rules == 1);         // r1
+    CHECK(rollup->offline_errored_rules == 1); // r2
 }

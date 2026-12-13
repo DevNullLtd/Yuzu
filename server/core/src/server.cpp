@@ -23074,8 +23074,18 @@ private:
         // mere absence 503 the other seven routes too).
         // `guaranteed_state_store_`/`baseline_store_` stay wired below too,
         // for the rule/baseline MUTATORS this seam does not cover.
-        auto guardian_api = make_local_guardian_api(guaranteed_state_store_.get(),
-                                                     baseline_store_.get());
+        // #7553: the status rollups count errored rules on online agents only. all_ids()
+        // merges cross-replica presence; a degraded presence read is nullopt, never the
+        // narrowed local list.
+        auto guardian_api = make_local_guardian_api(
+            guaranteed_state_store_.get(), baseline_store_.get(),
+            [this]() -> std::optional<std::vector<std::string>> {
+                bool degraded = false;
+                auto ids = registry_.all_ids(&degraded);
+                if (degraded)
+                    return std::nullopt;
+                return ids;
+            });
         // Per-row/per-page DEX score — wraps dex_device_score against the SAME
         // fixed 7-day window the pre-rewire dashboard code used; dex_device_score
         // itself already returns -1 on a null store, so no separate null-guard is

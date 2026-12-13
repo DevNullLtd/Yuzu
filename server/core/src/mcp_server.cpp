@@ -1947,7 +1947,10 @@ static const ToolDef kTools[] = {
     {"get_guardian_status",
      "Fleet Guaranteed State status rollup: total_rules (global rule-catalogue size, never "
      "confined), compliant_rules/drifted_rules (still 0 — full status ingest lands in a later "
-     "rung), errored_rules (real, management-group-confined for a non-global caller). Mirrors "
+     "rung), errored_rules (real, management-group-confined for a non-global caller; counts a "
+     "rule only when an online agent reports it errored), offline_errored_rules (rules reported "
+     "errored only by agents that are not online, same confinement; read separately, so not one "
+     "snapshot with errored_rules). Mirrors "
      "GET /api/v1/guaranteed-state/status exactly — same shared builder, same "
      "require_list_read (ADR-0017) confinement. uncertain_rules counts live rules with at least "
      "one reported (agent, rule) pair whose census ordering cannot be proven (order_uncertain) or "
@@ -1974,7 +1977,7 @@ static const ToolDef kTools[] = {
      "API token is refused outright (this is a fleet rollup with no per-service slice to narrow "
      "to).",
      R"({"type":"object","properties":{}})",
-     R"j({"type":"object","properties":{"total_rules":{"type":"integer"},"compliant_rules":{"type":"integer"},"drifted_rules":{"type":"integer"},"errored_rules":{"type":"integer"},"uncertain_rules":{"type":"integer"},"unordered_agents":{"type":"integer","minimum":0},"unordered_agent_ids":{"type":"array","maxItems":50,"uniqueItems":true,"items":{"type":"string"}},"note":{"type":"string"}},"required":["total_rules","compliant_rules","drifted_rules","errored_rules","uncertain_rules","unordered_agents","unordered_agent_ids"]})j"},
+     R"j({"type":"object","properties":{"total_rules":{"type":"integer"},"compliant_rules":{"type":"integer"},"drifted_rules":{"type":"integer"},"errored_rules":{"type":"integer"},"offline_errored_rules":{"type":"integer","minimum":0},"uncertain_rules":{"type":"integer"},"unordered_agents":{"type":"integer","minimum":0},"unordered_agent_ids":{"type":"array","maxItems":50,"uniqueItems":true,"items":{"type":"string"}},"note":{"type":"string"}},"required":["total_rules","compliant_rules","drifted_rules","errored_rules","offline_errored_rules","uncertain_rules","unordered_agents","unordered_agent_ids"]})j"},
 
     {"list_guardian_rules",
      "List every Guaranteed State rule (Guard) in the catalogue — full rule bodies "
@@ -2385,14 +2388,16 @@ static const ToolDef kTools[] = {
      "(guardian_agent_status_rollup). Per-device behavioral read — every call is "
      "audit-logged (guardian.device.view). Per-device scoped (management-group aware) via "
      "the SAME gate get_guardian_device_guards uses; a service-scoped API token is confined "
-     "to its own service's agents rather than denied outright. uncertain_rules counts this "
+     "to its own service's agents rather than denied outright. agent_online says whether the "
+     "device is online now; when false the counts are its last reported states. "
+     "uncertain_rules counts this "
      "device's rules whose row is order_uncertain or projection_pending; 0 does not prove "
      "freshness. This rollup counts only pairs that have a census row; a device whose only "
      "evidence is pending events with no census row reads all-zero here. Read "
      "get_guardian_device_guards (GET /guaranteed-state/agents/{agent_id}/rules) or "
      "get_guardian_device_compliance for unrepresented_pending_guards.",
      R"({"type":"object","properties":{"agent_id":{"type":"string","minLength":1,"maxLength":256}},"required":["agent_id"]})",
-     R"j({"type":"object","properties":{"agent_id":{"type":"string"},"total_rules":{"type":"integer"},"compliant_rules":{"type":"integer"},"drifted_rules":{"type":"integer"},"errored_rules":{"type":"integer"},"uncertain_rules":{"type":"integer"},"note":{"type":"string"},"audit_persisted":{"type":"boolean"}},"required":["agent_id","total_rules","compliant_rules","drifted_rules","errored_rules","uncertain_rules"]})j"},
+     R"j({"type":"object","properties":{"agent_id":{"type":"string"},"total_rules":{"type":"integer"},"compliant_rules":{"type":"integer"},"drifted_rules":{"type":"integer"},"errored_rules":{"type":"integer"},"uncertain_rules":{"type":"integer"},"agent_online":{"type":"boolean"},"note":{"type":"string"},"audit_persisted":{"type":"boolean"}},"required":["agent_id","total_rules","compliant_rules","drifted_rules","errored_rules","uncertain_rules","agent_online"]})j"},
 
     {"get_guardian_device_compliance",
      "Is this device compliant with ONE named Baseline: the Guards actually applicable to "
@@ -21247,7 +21252,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 auto rollup = guardian_api_->status(gate.scope);
                 if (!rollup) {
                     res.set_content(
-                        a4_error(kInternalError, "guaranteed-state store degraded", {},
+                        a4_error(kInternalError, "guaranteed-state or agent presence read degraded", {},
                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
                         "application/json");
                     return;
@@ -21264,6 +21269,8 @@ McpServer::HandlerFn McpServer::build_handler(
                                              .add("compliant_rules", rollup->compliant_rules)
                                              .add("drifted_rules", rollup->drifted_rules)
                                              .add("errored_rules", rollup->errored_rules)
+                                             .add("offline_errored_rules",
+                                                  rollup->offline_errored_rules)
                                              .add("uncertain_rules", rollup->uncertain_rules)
                                              .add("unordered_agents", rollup->unordered_agents)
                                              .raw("unordered_agent_ids", unordered_ids.str())
@@ -23503,7 +23510,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     "Agent", agent_id, "per-agent Guaranteed State status via MCP");
                 if (!rollup) {
                     res.set_content(
-                        a4_error(kInternalError, "guaranteed-state store degraded", {},
+                        a4_error(kInternalError, "guaranteed-state or agent presence read degraded", {},
                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
                         "application/json");
                     return;
@@ -23515,12 +23522,15 @@ McpServer::HandlerFn McpServer::build_handler(
                     .add("drifted_rules", rollup->drifted_rules)
                     .add("errored_rules", rollup->errored_rules)
                     .add("uncertain_rules", rollup->uncertain_rules)
+                    .add("agent_online", rollup->agent_online)
                     .add("note", "total_rules and errored_rules are both real (M1 "
                                 "census-derived, #2298 item 6d) and both intersected "
                                 "against the live rule catalogue; compliant_rules/"
                                 "drifted_rules land with full status ingest in a later rung; "
                                 "uncertain_rules counts this device's rules whose row is "
-                                "order-uncertain or pending, and 0 does not prove freshness");
+                                "order-uncertain or pending, and 0 does not prove freshness; "
+                                "agent_online says whether the device is online now, and when "
+                                "it is false the counts are its last reported states");
                 if (!audit_ok)
                     payload.add("audit_persisted", false);
                 res.set_content(
