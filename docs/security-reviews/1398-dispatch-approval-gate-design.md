@@ -253,6 +253,20 @@ diff against a documented list, not a silent addition:
    A job with no approval id is never stamped: the chokepoint judges its creator's
    administrator role.
 
+**`DispatchCaller::continuation_binding` has one stamping site.** It is not a fifth stamp of
+`approval_provenance`; it carries the approval a call rode, so a covered read can retry a
+refused or failed first step. The MCP `execute_instruction` handler sets it beside the
+`Ticket` stamp (site 2), as a digest of the spent approval id and the approved principal
+(`approval_continuation::approval_binding`), and nothing else sets it: a rebuilt caller that
+drops it sends no binding and the device answers no start token (fail closed). The chokepoint
+(`finalize_classified_command`) sets it as the reserved `approval_binding` parameter of a row
+that declares a continuation parameter, in the wire parameters, the dispatch tag and the secret
+attach, and erases a caller-typed `approval_binding` on every such row on every surface; any
+other row's parameters reach the wire unchanged. The device accepts the start token it answers
+once, for the same search and binding, three failed first steps per approval per device. The
+file search job tick (site 4) sets no binding. `tests/test_file_search_source_tripwire.py` pins
+the stamp, its one argument to the chokepoint, the plugin's one read and the wrapper.
+
 **F4 note (security) — the JIT-elevation asymmetry is intentional, stated
 here explicitly rather than left implicit.** `principal_is_admin` is JIT-aware
 (via `effective_role`); the chokepoint's separate RBAC binder deliberately

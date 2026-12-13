@@ -1401,7 +1401,20 @@ other tool or action nothing below applies: one approval, one call.
   and arguments") and writes no `continuation_not_covered` row. A store fault answers like any
   other approval lookup fault (`-32603`, retry) and never says the ticket is spent. A call without a token, or with a
   value that is not a token (empty, a space or control byte, not a string), always needs an
-  unspent ticket, so a first slice that fails before it returns a cursor needs a new approval.
+  unspent ticket. A first slice that is refused as busy or fails answers a start token instead
+  (next item).
+- **Retrying a first step.** For a covered row the server adds the reserved parameter
+  `approval_binding`, a digest of the approval id and the approved caller, to the call it
+  dispatches under an approval, and erases any value a caller types for it. The device answers a
+  `file_search.search` first step that was busy or failed with one `cursor` row before the
+  `search` row: a start token. Sent back with the same `approval_id` and the same arguments, it
+  rides the spent ticket like any token and runs the same search again as a first step. A start
+  token works once, only for the approved caller, and only for that search. An approval is given
+  three failed first steps per device, the first included; a busy answer is not counted and
+  answers a new start token. The limits are held in the agent's memory, so an agent restart ends
+  every start token; a first step the device never answers, or whose rows are lost on the way
+  back, and a first step that fails so badly the agent cannot build the token (`internal_error`
+  with no token), need a new approval. `certificates.walk` issues no start token.
 - **The agent decides whether a token is real.** The server only sees that a non-empty token is
   present; it never reads it. The agent refuses (`bad_cursor`), before it reads anything, a token
   it did not issue for the same arguments, so a made-up token starts nothing. A caller who holds
@@ -1414,9 +1427,11 @@ other tool or action nothing below applies: one approval, one call.
   same ticket cover slices again. Withdrawal is tracked in #8501.
 - **The next token reaches only a reader of the Forensics tier.** The agent's next token comes
   back to a caller only as the stored `cursor` row, which is in the Forensics read tier, and the
-  live output publishes nothing for a Forensics-tier plugin. A non-administrator who holds the
-  approval but not a global `Forensics:Read` can therefore start a search and cannot continue it.
-  This follows from the tier rule.
+  live output publishes nothing for a Forensics-tier plugin. A caller without a global
+  `Forensics:Read` is therefore refused when it launches such a read (`file_search.search`,
+  `certificates.walk`): `-32003`, reason `forensics_read_required`, before any approval ticket is
+  created or consumed. A resolver that cannot answer gives a retryable `-32603`, reason
+  `forensics_tier_unresolved`, and no ticket either.
 - **Audit.** The first use writes `mcp.execute_instruction` `approved` with `consumed
   approval_id=<id>`; each later slice writes `approved` with `continuation approval_id=<id>`.
   The handler's own rows for every slice (success, no agents reached, stream failure) end with
