@@ -1,13 +1,13 @@
 # Resource ledger: #7815 (SSE stream revalidation)
 
-Base: Gate 1 table at 485b02f0e7, updated for the fix commits up to dbe6d628c3.
-cpp-safety judged the ledger complete at 485b02f0e7 and reported no new raw resources in its later passes (a472aae6c3, 2c31dbfe01).
+Base: Gate 1 table at 485b02f0e7, updated for the fix commits up to 86fd1fc44d.
+cpp-safety judged the ledger complete at 485b02f0e7 and reported no new raw resources in its later passes (a472aae6c3, 2c31dbfe01, and at 954dd971bb: no new raw resource boundary).
 
 | Resource | Owner | Acquire | Release |
 |---|---|---|---|
 | `shared_ptr<const StreamAuthorityApi>` | ServerImpl wiring and each provider closure | `make_stream_authority_api` in `server.cpp` | refcount; callables hold `AuthRoutes&` and `MetricsRegistry*` borrows that must outlive the HTTP workers |
 | `shared_ptr<const httplib::Request>` attach request copy (holds credential headers) | watch recheck closure and provider state | after gate and lease, before bus subscribe | with the provider closure |
-| `StreamCloseInfo::request` raw borrow | borrows the copy above (dashboard route keeps it alive through the watch closure only: saf-5, open) | per stream | none |
+| `StreamCloseInfo::request` (809d7fe0b8: shared ownership, was a raw borrow) | the close info and the watch closure share the copy above | per stream | refcount |
 | `StreamAuthorityWatch` state | provider closure (`shared_ptr`) | attach | with the provider |
 | StreamBudget lease, bus subscription | existing RAII and `noexcept` releaser | unchanged | releaser; before it is installed, `UnwindGuard` on all three routes (f1e8ac29bd, separate try blocks 5b4bbe56e2) |
 | `SseSinkState` queue batch | provider pass (swap under mutex); remainder requeued when a check falls due | per pass | scope exit; queues capped at 500 (legacy) and 1000 (dashboard) frames, not bytes |
@@ -16,6 +16,7 @@ cpp-safety judged the ledger complete at 485b02f0e7 and reported no new raw reso
 | `set_recheck_gate_hooks_for_test` hooks (`std::function`, test only) | the seam object | tests, before streams run | with the object; unsynchronised |
 | Browser retry timers and `EventSource` objects (`instruction_ui.cpp`, `static/yuzu-operate.js`) | page script | on a close or renew | teardown in the page script (`clearTimeout` seen in `yuzu-operate.js`; drawer teardown not re-checked for this ledger), or page unload |
 | Session confirmation age (0b573a6d41): optional `std::chrono::milliseconds*` out-parameter of `validate_session`, plus value fields and time points in the watch | caller's stack, watch state | per recheck | scope exit; borrowed pointer not retained (cpp-safety: no new state beyond plain values) |
+| Dropped-frame counter pointer and `on_dropped` watch hook (9a7db40386, 809d7fe0b8) | metrics registry owns the counter; the watch holds the hook | attach | with the registry and the provider |
 
 No new thread, file descriptor, handle, SQLite or OpenSSL object, or subprocess.
 
