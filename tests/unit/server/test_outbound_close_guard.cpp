@@ -217,54 +217,131 @@ private:
     std::thread th_;
 };
 
-/// Child exit codes of the no-descriptor case (0 = every check held).
-enum NoReserveExit : int {
-    kNoReserveOk = 0,
-    kNoReserveRlimit = 10,    ///< getrlimit / setrlimit failed
-    kNoReserveProbe = 11,     ///< could not find the lowest free number
-    kNoReserveReserved = 12,  ///< reserved() true with no descriptor free
-    kNoReserveRecord = 13,    ///< ReleaseRecord::reserved true
-    kNoReserveAdoptOk = 14,   ///< adopt returned true
-    kNoReserveNotFailed = 15, ///< ReleaseRecord::adopt_failed false
-    kNoReserveConnected = 16, ///< the refused socket still connected
-    kNoReserveReason = 17,    ///< mark_clean did not give ABORT_ADOPT_FAILED
+/// Child result codes. Success is the non-zero sentinel kChildOk, never 0 (as kLowFdOk in
+/// test_oidc_provider.cpp): a child that dies silently with status 0, for instance a sanitizer
+/// runtime that cannot start, must not read as a pass.
+constexpr int kChildOk = 42;
+enum ChildFail : int {
+    kChildRlimit = 10,    ///< getrlimit / setrlimit failed
+    kChildProbe = 11,     ///< could not find the lowest free number
+    kChildReserved = 12,  ///< reserved() true with no descriptor free
+    kChildRecord = 13,    ///< ReleaseRecord::reserved true
+    kChildAdoptOk = 14,   ///< adopt returned true
+    kChildNotFailed = 15, ///< ReleaseRecord::adopt_failed false
+    kChildConnected = 16, ///< the refused socket still connected
+    kChildReason = 17,    ///< mark_clean gave another reason
+    kChildCloexec = 18,   ///< the refused socket lost FD_CLOEXEC
+    kChildPolls = 19,     ///< an unreserved guard polled more than once
+    kChildSettled = 20,   ///< an unreserved guard's reading settled
 };
 
-/// The child of the no-descriptor case. Lowers RLIMIT_NOFILE so the guard's reservation fails
-/// with EMFILE, restores it (so the refusal can make its AF_UNIX socket), then checks adopt.
-/// Only syscalls and the guard (no allocation, no Catch2) run here, since the parent may have
-/// other threads; it ends with _exit.
-[[noreturn]] void no_reserve_child(int sock, int port) {
+/// What a forked child gets: a socket made before the fork, and a listener with its port.
+struct ChildArgs {
+    int sock = -1;
+    int listener = -1;
+    int port = 0;
+};
+using ChildFn = void (*)(const ChildArgs&);
+
+/// Lowers RLIMIT_NOFILE so no descriptor is free: the lowest free number becomes the limit.
+/// Returns the saved limits; _exits on failure. Syscalls only.
+rlimit lower_nofile_to_none_free() {
     rlimit saved{};
     if (::getrlimit(RLIMIT_NOFILE, &saved) != 0)
-        ::_exit(kNoReserveRlimit);
+        ::_exit(kChildRlimit);
     const int probe = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
     if (probe < 0)
-        ::_exit(kNoReserveProbe);
+        ::_exit(kChildProbe);
     ::close(probe); // `probe` is the lowest free number: a limit of it leaves none free
     rlimit lim = saved;
     lim.rlim_cur = static_cast<rlim_t>(probe);
     if (::setrlimit(RLIMIT_NOFILE, &lim) != 0)
-        ::_exit(kNoReserveRlimit);
+        ::_exit(kChildRlimit);
+    return saved;
+}
+
+/// The no-descriptor case. Lowers RLIMIT_NOFILE so the guard's reservation fails with EMFILE,
+/// restores it (so the refusal can make its AF_UNIX socket), then checks adopt.
+/// Only syscalls and the guard (no allocation, no Catch2) run in a child, since the parent may
+/// have other threads; a child ends with _exit.
+[[noreturn]] void no_reserve_child(const ChildArgs& a) {
+    const rlimit saved = lower_nofile_to_none_free();
     ReleaseRecord r;
     CloseGuard g(r);
     if (::setrlimit(RLIMIT_NOFILE, &saved) != 0)
-        ::_exit(kNoReserveRlimit);
+        ::_exit(kChildRlimit);
     if (g.reserved())
-        ::_exit(kNoReserveReserved);
+        ::_exit(kChildReserved);
     if (r.reserved)
-        ::_exit(kNoReserveRecord);
-    if (g.adopt(sock)) // must fail closed
-        ::_exit(kNoReserveAdoptOk);
+        ::_exit(kChildRecord);
+    if (g.adopt(a.sock)) // must fail closed
+        ::_exit(kChildAdoptOk);
     if (!r.adopt_failed)
-        ::_exit(kNoReserveNotFailed);
-    const sockaddr_in a = loopback(port);
-    if (::connect(sock, reinterpret_cast<const sockaddr*>(&a), sizeof a) == 0)
-        ::_exit(kNoReserveConnected);
+        ::_exit(kChildNotFailed);
+    // The refusal socket is not inheritable (S8): dup3(O_CLOEXEC), not dup2.
+    if ((::fcntl(a.sock, F_GETFD) & FD_CLOEXEC) == 0)
+        ::_exit(kChildCloexec);
+    const sockaddr_in to = loopback(a.port);
+    if (::connect(a.sock, reinterpret_cast<const sockaddr*>(&to), sizeof to) == 0)
+        ::_exit(kChildConnected);
     const CleanDecision d = g.mark_clean(DrainParams{true, true, kDrainFloor, far_end()});
     if (d.reason != CleanReason::AbortAdoptFailed)
-        ::_exit(kNoReserveReason);
-    ::_exit(kNoReserveOk);
+        ::_exit(kChildReason);
+    ::_exit(kChildOk);
+}
+
+/// A guard that could not reserve a descriptor and never adopted: its reading cannot settle
+/// (EBADF) and never can, so mark_clean gives ABORT_UNSETTLED at once, with one poll.
+[[noreturn]] void unreserved_unsettled_child(const ChildArgs&) {
+    const rlimit saved = lower_nofile_to_none_free();
+    ReleaseRecord r;
+    CloseGuard g(r);
+    if (::setrlimit(RLIMIT_NOFILE, &saved) != 0)
+        ::_exit(kChildRlimit);
+    if (g.reserved())
+        ::_exit(kChildReserved);
+    const CleanDecision d = g.mark_clean(DrainParams{true, true, kDrainFloor, far_end()});
+    if (d.reason != CleanReason::AbortUnsettled)
+        ::_exit(kChildReason);
+    if (d.at_mark.settled)
+        ::_exit(kChildSettled);
+    if (d.wait_polls != 1)
+        ::_exit(kChildPolls);
+    ::_exit(kChildOk);
+}
+
+/// Forks `fn` (a socket and a listener made before the fork) and waits up to 10 s. Returns the
+/// child's exit status, -1 when it did not end in time, -2 when it was killed by a signal.
+/// Run in a child: lowering RLIMIT_NOFILE in the shared test process could make another thread's
+/// open() fail with EMFILE.
+int run_child(ChildFn fn) {
+    ignore_sigpipe();
+    ChildArgs a;
+    a.listener = make_listener(0, a.port);
+    a.sock = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0); // made before the limit
+    const pid_t pid = a.sock >= 0 ? ::fork() : -1;
+    if (pid == 0) {
+        fn(a);
+        ::_exit(kChildProbe); // fn is [[noreturn]] in practice
+    }
+    int status = 0;
+    pid_t got = 0;
+    if (pid > 0) {
+        const auto dl = Clock::now() + 10s;
+        while ((got = ::waitpid(pid, &status, WNOHANG)) == 0 && Clock::now() < dl)
+            std::this_thread::sleep_for(5ms);
+        if (got == 0) {
+            ::kill(pid, SIGKILL);
+            ::waitpid(pid, &status, 0);
+        }
+    }
+    if (a.sock >= 0)
+        ::close(a.sock);
+    ::close(a.listener);
+    REQUIRE(pid > 0);
+    if (got != pid)
+        return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -2;
 }
 
 std::string header_code_without_comments() {
@@ -931,33 +1008,18 @@ TEST_CASE("close guard R-a: the descriptor is reserved at construction", "[outbo
 TEST_CASE("close guard R-a: no descriptor to reserve: reserved() is false and adopt refuses the "
           "connect",
           "[outbound_close_guard]") {
-    // Run in a forked child: lowering RLIMIT_NOFILE in the shared test process could make another
-    // thread's open() fail with EMFILE.
-    ignore_sigpipe();
-    int port = 0;
-    const int l = make_listener(0, port);
-    const int sock = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0); // made before the limit
-    REQUIRE(sock >= 0);
-    const pid_t pid = ::fork();
-    REQUIRE(pid >= 0);
-    if (pid == 0)
-        no_reserve_child(sock, port);
-    int status = 0;
-    pid_t got = 0;
-    const auto dl = Clock::now() + 10s;
-    while ((got = ::waitpid(pid, &status, WNOHANG)) == 0 && Clock::now() < dl)
-        std::this_thread::sleep_for(5ms);
-    if (got == 0) {
-        ::kill(pid, SIGKILL);
-        ::waitpid(pid, &status, 0);
-    }
-    ::close(sock);
-    ::close(l);
-    REQUIRE(got == pid); // the child ended within 10 s
-    INFO("child status " << status);
-    REQUIRE(WIFEXITED(status));
-    CHECK(WEXITSTATUS(status) == kNoReserveOk);
+    const int rc = run_child(no_reserve_child);
+    INFO("child result " << rc << " (" << kChildOk << " = every check held)");
+    CHECK(rc == kChildOk);
     CHECK(clean_reason_name(CleanReason::AbortAdoptFailed) == "ABORT_ADOPT_FAILED");
+}
+
+TEST_CASE("close guard S5: an unreserved guard that never adopted is ABORT_UNSETTLED, never CLEAN",
+          "[outbound_close_guard]") {
+    // J.3: unsettled is never CLEAN. Nothing can change an EBADF reading, so no wait either.
+    const int rc = run_child(unreserved_unsettled_child);
+    INFO("child result " << rc << " (" << kChildOk << " = every check held)");
+    CHECK(rc == kChildOk);
 }
 
 TEST_CASE("close guard R-a: adopting a second socket releases the earlier attempt's dup with RST",
@@ -980,6 +1042,54 @@ TEST_CASE("close guard R-a: adopting a second socket releases the earlier attemp
     CHECK(r.replaced_abortive == 1);
     CHECK(ea == "RST");
     CHECK(eb == "RST");
+}
+
+TEST_CASE("close guard S2: a failed adopt is sticky: a later socket is refused too",
+          "[outbound_close_guard]") {
+    // Spec A-S2: once adopt has failed, no later adopt on the guard may succeed, or a connection
+    // could carry the request while adopt_failed (-> not_sent) is set.
+    int port = 0;
+    const int l = make_listener(0, port);
+    ReleaseRecord r;
+    CleanDecision d;
+    int later_connect = 0;
+    bool later_adopt = true;
+    {
+        CloseGuard g(r);
+        REQUIRE(g.reserved());
+        CHECK_FALSE(g.adopt(-1)); // not a descriptor: the dup fails
+        CHECK(r.adopt_failed);
+        const int later = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        REQUIRE(later >= 0);
+        later_adopt = g.adopt(later); // a good socket, after the failure
+        const sockaddr_in to = loopback(port);
+        later_connect = ::connect(later, reinterpret_cast<const sockaddr*>(&to), sizeof to);
+        ::close(later);
+        d = g.mark_clean(ok_params(kDrainFloor));
+    }
+    ::close(l);
+    CHECK_FALSE(later_adopt);
+    CHECK(later_connect != 0); // refused: its connect fails
+    CHECK_FALSE(r.adopted);
+    CHECK(r.adopt_failed);
+    CHECK(d.reason == CleanReason::AbortAdoptFailed);
+}
+
+TEST_CASE("close guard S2: a failed replacement is not counted as a replaced attempt",
+          "[outbound_close_guard]") {
+    // The earlier dup is only replaced when the dup of the new socket succeeds.
+    Conn a;
+    ReleaseRecord r;
+    {
+        CloseGuard g(r);
+        REQUIRE(g.adopt(a.c));
+        a.close_client();
+        CHECK_FALSE(g.adopt(-1));
+    }
+    CHECK(r.adopted);
+    CHECK(r.adopt_failed);
+    CHECK(r.replaced_abortive == 0);
+    CHECK(peer_end(a.s, kPeerWait) == "RST"); // the earlier attempt's dup is released with RST
 }
 
 TEST_CASE("close guard: a guard that never adopted closes only its reserved descriptor",
