@@ -201,8 +201,18 @@ The framework is layered, so that most of it can be tested without a disk.
 ```
 
 - **The walker is pure.** It does no I/O of its own: every directory listing and clock read comes through
-  a seam, so its rules are tested over an in-memory tree. The OS legs fill the seam for Linux, macOS and
-  Windows; on an NTFS volume a faster source of file names can stand behind the same answer.
+  a seam, so its rules are tested over an in-memory tree. The OS legs fill the seam: one for Linux and
+  macOS (`PosixFs`) and one for Windows (`WinDirLeg`, one per volume, over agent core's handle-relative
+  directory opens). Every consumer of the walker lists through that one leg for its OS; a consumer chooses
+  only how a reparse point is treated (refused outright, or a populated cloud folder listed) and never
+  carries a listing of its own. On an NTFS volume a faster source of file names can stand behind the same
+  answer.
+- **There is one reader of the mount table.** `read_mount_table` (`agents/shared/mount_table_read.hpp`) is the
+  one bounded read of the host's table per OS, and the one path matcher of `network_fstype.hpp` is the one
+  test of a path against it. The file search, the component inventory and the certificates walk read their
+  volumes through the reader; the path guard reads its strict form (a table it cannot take in full or a row it
+  cannot parse is a refusal, never "no network mounts"); a plugin that only judges a path against the table
+  uses the same matcher and carries no copy of either.
 - **A walk is planned before it starts.** The plan fixes the volumes and the order; the position names its
   place in that plan, which is how a continuation is refused if the question changed.
 - **A plugin is a thin consumer.** Its code is a matcher, an optional reader and the shape of its rows.

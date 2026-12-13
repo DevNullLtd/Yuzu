@@ -320,9 +320,15 @@ when the list shifted, and at the first entry when it is gone (a duplicate, neve
 that moves, ahead of the resume point between two slices is not delivered, and nothing reports a gap. A `discover` or `scan` file source lists a directory whole, at most 50,000 names (`WalkLimits::max_dir_entries`, the cap the
 file search uses): a directory over it is skipped whole, none of its entries is read, and its source is `partial` with
 `walk_budget`. Only the disk root of `walk` (D12) sets `paged_dirs`; no other certificates source does. There a directory over
-the cap is read in pages. The page listing is interruptible: it asks the slice's stop hook as it reads names and answers an
-interrupted page, and a read already in flight is not interrupted. It builds no entry for a name the page cannot take; the
-Windows leg converts each name before that test (#9607). A file source resumes by name between two slices, so an entry created below the
+the cap is read in pages. A page is served from the names of one pass over the directory: the leg keeps the smallest names of
+that pass (a byte-bounded set, 8 MiB by default) and gives the pages after the first from it for as long as the directory
+reports the identity the pass read, and a directory whose names do not fit the set takes a further pass for each refill.
+One pass is the unit the slice budget must fit: a pass that outlasts the slice makes no progress in that slice, the next
+slice makes the same pass, and the walker's stall governor counts it. The pass is interruptible: it asks the slice's stop hook
+as it reads names (the POSIX leg on the first name and every 1,024; the Windows leg before each 64 KiB batch of records)
+and answers an interrupted page, and a call already in flight is not interrupted. It builds no entry for a name the page
+cannot take, and the Windows leg compares a UTF-16 name with the page's floor without converting it (#9607). The names and
+types of a page are those of the pass that read them: an entry created after the pass is not in the pages it serves. A file source resumes by name between two slices, so an entry created below the
 resume point between two slices is not visited, and nothing reports a gap. A replayed cursor repeats
 its slice and never skips. The
 `(id, occ_id)` pair is the dedupe key of an `occ` row and the join key of its `prop` rows.
@@ -862,7 +868,7 @@ walk it) walks no drive and says so in the note `walk:profiles`.
 reads busy, answers `busy` with the cursor it was given, builds no plan and reads nothing. The file search's slice governor paces
 every listing and read at a half duty cycle and ends the slice when the device stays busy; a slice ends after 60 seconds.
 
-**Deadline sizing (#9610).** A POSIX page is one full pass of its directory. The walker's list deadline (20 seconds) plus a file's
+**Deadline sizing (#9610).** A page is served from one full pass over its directory (kept for the pages after it, D8), and that pass is what the deadline sizes. The walker's list deadline (20 seconds) plus a file's
 read deadline (30) fit the 60 second action budget (`static_assert`): a floor, not a proof, because a sniffed file read in more than
 one chunk makes three reads, each under its own deadline. What bounds a file is the three-tries rule of D10f. The list deadline is
 more than six times the slowest healthy enumeration measured: the largest real directory on a local Windows host (below), 2.97 s at most. A
@@ -870,9 +876,10 @@ seeded directory of 1,000,000 entries listed with a warm cache took 0.85 s at mo
 a local Windows host; the README's Privileges table has each figure and its scope). The largest real directory found by a read-only scan of one volume of each host (the Windows system volume, the macOS data volume and the Linux lane's root filesystem), listed warm: 37,379 entries under the Windows directory on a local Windows host took 2.83 to 2.87 s in three runs (14.3 percent of the deadline; 2.81 to 2.97 s on a confirming pass), 21,604 entries under a user home on a local Mac host 0.012 to 0.018 s, and 3,372 entries on a local Linux lane 0.002 s or less (the README's Privileges table and deadline-sizing bullet give each figure's scope). A cold cache is not yet measured. The Windows 11 proofs ran on an ARM64 virtual machine with the x64 agent under emulation: the junction at `ProfileList`, the synthetic sync root (skipped whole, no fetch callback) and the antivirus cost (0.159 of one core on the first walk, 0.012 on the repeat) are in the README.
 
 **Residuals.** Directory listings run on the agent's command thread under a cooperative deadline (ADR-3008 D7, #9401), and so does
-the read of the mount table, which has no deadline of its own: `/proc/self/mountinfo` through a size-capped no-follow read (up to
-16 MiB) on Linux, the kernel's cached table (`getmntinfo_r_np`, `MNT_NOWAIT`) on macOS. A mount table over 16,384 entries is no plan: it
-reads `inaccessible` with `read_failed` and no disk is walked, the bound the file search and the macOS shell hold. On Windows the
+the read of the mount table, which has no deadline of its own: `/proc/self/mountinfo` through the one shared reader, streamed and never held
+whole (up to 256 MiB, a line up to 1 MiB) on Linux, the kernel's cached table (`getmntinfo_r_np`, `MNT_NOWAIT`) on macOS. A mount table over
+16,384 distinct mount points, a row that does not parse, or one the reader cannot take in full is no plan: it reads `inaccessible` with
+`read_failed` and no disk is walked, the bound the file search and the component inventory hold. On Windows the
 plan makes the same kind of call on the command thread, with no deadline and no pacing: `GetLogicalDrives`, `GetDriveTypeW` once
 per letter (and again inside each root-state open), the ProfileList registry enumeration (up to 512 subkeys) and one root-state open per profile record. The Windows plan prunes a profile directory only under the drive letter its path names and does not de-duplicate volumes, so a profile at `D:\Profiles\x` is excluded under D and read under E when E names the same volume; this is the profile half of the volume walked twice (D10), and #9681 tracks the root fix, which prunes and de-duplicates by directory or volume identity. A read
 the bounded content reader does not answer (it is busy with another call) is `partial` with `unreadable_file`, never a clean miss, and the next file is read; a file reached by two stages is
