@@ -58,7 +58,7 @@
     "**The `proto` field never says `tcp6`.** Every leg hardcodes the literal `\"tcp\"` in `write_output` (`network_diag_plugin.cpp:72,102,152,155,231,247`), even for a row sourced from `/proc/net/tcp6` (Linux) or a `tcp6`-tagged `SocketInfo` (macOS) — only the address format hints at IPv6.",
     "**Linux IPv6 addresses are raw hex, not text.** `hex_to_ip` only decodes IPv4; its IPv6 branch returns the undecoded hex string (`network_diag_plugin.cpp:108-117`, comment: \"IPv6 — simplified: return hex representation\").",
     "**Windows never queries IPv6.** `list_listening_win`/`list_connections_win` call `GetExtendedTcpTable` with `AF_INET` only (`network_diag_plugin.cpp:55,60,78,83`); an IPv6-only listener or connection on Windows is invisible to either action, unlike Linux (`/proc/net/tcp6`) or macOS (`tcp6` via libproc).",
-    "**A read failure and \"nothing found\" are indistinguishable.** Every leg returns silently on failure — Windows on `size == 0` or a non-`NO_ERROR` return (`:56,61-62,79,84-85`), Linux on `!f.is_open()` (`:121-123`), macOS via `walk_sockets`' empty-vector-on-failure convention (`agents/shared/macos_socket_walk.hpp:104-121`) — and the plugin never calls a result-status setter, so the agent always records `UNDECLARED`/`UNKNOWN`. The Linux sample above (zero rows both actions) cannot be read as proof the container had nothing listening."
+    "**A read failure and \"nothing found\" are indistinguishable.** Every leg returns silently on failure — Windows on `size == 0` or a non-`NO_ERROR` return (`:56,61-62,79,84-85`), Linux on `!f.is_open()` (`:121-123`), macOS via `walk_sockets`' empty-vector-on-failure convention (`agents/shared/macos_socket_walk.hpp:170-195`) — and the plugin never calls a result-status setter, so the agent always records `UNDECLARED`/`UNKNOWN`. The Linux sample above (zero rows both actions) cannot be read as proof the container had nothing listening."
   ],
   "definitions": [
     {
@@ -263,7 +263,7 @@
     },
     {
       "grant": "None — the libproc fd walk needs no entitlement",
-      "if_refused": "`walk_sockets` returns an empty vector on any per-PID enumeration failure, no error surfaced (`agents/shared/macos_socket_walk.hpp:104-121`)",
+      "if_refused": "`walk_sockets` returns an empty vector on any per-PID enumeration failure, no error surfaced (`agents/shared/macos_socket_walk.hpp:170-195`)",
       "measured": "2026-09-07, bare metal, at euid 501 (unprivileged — below the daemon's real root identity)",
       "os": "macOS",
       "runs_as": "agent daemon — runs as root today, no unprivileged `_yuzu` account yet (`docs/agent-privilege-model.md`, #1455)"

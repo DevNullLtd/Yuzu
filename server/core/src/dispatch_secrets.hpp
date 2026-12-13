@@ -21,12 +21,14 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 
 #include <spdlog/spdlog.h>
 
+#include <yuzu/log_token.hpp> // utf8_sequence_length: the one UTF-8 rule
 #include <yuzu/secure_zero.hpp>
 
 #include "agent.pb.h"
@@ -58,12 +60,40 @@ namespace dispatch_secrets_detail {
 }
 } // namespace dispatch_secrets_detail
 
+/// The ONE rule that decides whether the value typed into a row's secret-reference field is a
+/// well-formed reference. A surface calls it BEFORE its first write that can carry the parameter
+/// (an execution row, an approval ticket, an outbox occurrence, an audit detail, a stored
+/// schedule), so a value that is not a well-formed key is refused and never stored. A well-formed
+/// key is recorded as a reference, and the dispatch refuses it when no secret is stored under it.
+/// `attach_dispatch_secrets` calls the same function, so the pre-record check and the dispatch
+/// cannot drift.
+///
+///   * no `secret_param` on the row            -> no refusal; the parameter is never read;
+///   * parameter absent or empty                -> no refusal;
+///   * value not a valid key in `cap.plugin`    -> SecretNotConfigured.
+///
+/// The denial names the parameter's class only; no caller echoes the value.
+[[nodiscard]] inline std::optional<DispatchDenial>
+secret_reference_refusal(const CommandCapability& cap,
+                         const std::unordered_map<std::string, std::string>& parameters) {
+    if (cap.secret_param.empty())
+        return std::nullopt;
+    const auto ref = parameters.find(std::string(cap.secret_param));
+    if (ref == parameters.end() || ref->second.empty())
+        return std::nullopt;
+    if (!plugin_config::parse_plugin_key(cap.plugin, ref->second))
+        return dispatch_secrets_detail::denial(DispatchDenialReason::SecretNotConfigured);
+    return std::nullopt;
+}
+
 /// Attaches the secret `cap` and `parameters` name to `cmd`, or refuses.
 ///
 ///   * no `secret_param` on the row            -> nothing attached; the parameter is never read;
 ///   * parameter absent or empty                -> nothing attached, the action runs without one;
 ///   * row malformed, or no opener              -> SecretUnavailable (fail closed, never open);
-///   * reference not a valid key, not configured, or a value holding NUL -> SecretNotConfigured;
+///   * reference not a valid key (`secret_reference_refusal`), not configured, or a value holding
+///     NUL                                      -> SecretNotConfigured;
+///   * a value that is not valid UTF-8          -> SecretNotUtf8;
 ///   * opener failed or returned an empty value -> SecretUnavailable.
 ///
 /// The opener is called with `cap.plugin` (the catalogue spelling), never the caller's raw
@@ -84,9 +114,9 @@ attach_dispatch_secrets(const CommandCapability& cap,
     if (!secret_cap_well_formed(cap) || !open_secret)
         return std::unexpected(denial(DispatchDenialReason::SecretUnavailable));
 
+    if (const auto refused = secret_reference_refusal(cap, parameters))
+        return std::unexpected(*refused);
     const auto pk = plugin_config::parse_plugin_key(cap.plugin, ref->second);
-    if (!pk)
-        return std::unexpected(denial(DispatchDenialReason::SecretNotConfigured));
 
     auto opened = open_secret(pk->plugin, pk->key);
     if (!opened) {
@@ -97,7 +127,12 @@ attach_dispatch_secrets(const CommandCapability& cap,
     const auto bytes = opened->span();
     if (bytes.empty())
         return std::unexpected(denial(DispatchDenialReason::SecretUnavailable));
-    for (const auto b : bytes) {
+    // One pass; the first offending byte decides. A secret is text (ADR-3011 D6): the plugin
+    // receives it as text and the keystore code converts the password from UTF-8, so a value that is
+    // not valid UTF-8 would be tried as a different password and read as a wrong one.
+    const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    for (std::size_t i = 0; i < text.size();) {
+        const auto b = static_cast<unsigned char>(text[i]);
         if (b == 0) {
             // A secret is a C string on the agent: one holding NUL is not deliverable (ADR-3011
             // D6). The log line names the key only.
@@ -106,10 +141,22 @@ attach_dispatch_secrets(const CommandCapability& cap,
                          cap.plugin, cap.action, pk->key);
             return std::unexpected(denial(DispatchDenialReason::SecretNotConfigured));
         }
+        if (b < 0x80) {
+            ++i;
+            continue;
+        }
+        const std::size_t len = ::yuzu::utf8_sequence_length(text, i);
+        if (len == 0) {
+            spdlog::warn("Dispatch of {}.{} refused: the secret under key '{}' is not valid UTF-8 "
+                         "and cannot be delivered as text",
+                         cap.plugin, cap.action, pk->key);
+            return std::unexpected(denial(DispatchDenialReason::SecretNotUtf8));
+        }
+        i += len;
     }
     auto* out = cmd.add_secrets();
     out->set_key(pk->key);
-    out->set_value(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    out->set_value(text);
     return {};
 }
 

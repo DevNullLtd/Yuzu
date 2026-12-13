@@ -20,7 +20,14 @@
 
 #include "software_actions_parsers.hpp"
 
+#include <session_bridge_wire.hpp> // helper_row_key_allowed: the check a helper's rows pass
 #include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 using namespace yuzu::software_actions;
 
@@ -482,4 +489,92 @@ TEST_CASE("generic nonempty-line count (rpm -qa / pkgutil --pkgs)", "[software_a
     CHECK(count_nonempty_lines("") == 0);
     // A single trailing blank line must not be counted as a record.
     CHECK(count_nonempty_lines("pkg.one\n\n") == 1);
+}
+
+// ── winget in the signed-in user's session ─────────────────────────────────
+
+TEST_CASE("winget_child_deadline: 60 s ceiling, 7 s short of the time left, unrounded",
+          "[software_actions]") {
+    using std::chrono::milliseconds;
+    CHECK(winget_child_deadline(-1) == milliseconds{60'000});
+    CHECK(winget_child_deadline(100'000) == milliseconds{60'000});
+    CHECK(winget_child_deadline(67'000) == milliseconds{60'000});
+    CHECK(winget_child_deadline(40'000) == milliseconds{33'000});
+    // A fractional-second remainder stays exact: rounding up would let the child
+    // outlive the call's own deadline.
+    CHECK(winget_child_deadline(12'500) == milliseconds{5'500});
+    CHECK(winget_child_deadline(7'001) == milliseconds{1});
+    // 7 s = the runner's 2 s drain after a kill + 5 s for the launch and the answer.
+    CHECK_FALSE(winget_child_deadline(7'000).has_value());
+    CHECK_FALSE(winget_child_deadline(0).has_value());
+}
+
+TEST_CASE("winget_child_env: forwards exactly the five profile variables that are set",
+          "[software_actions]") {
+    std::vector<std::string> asked;
+    const auto env = winget_child_env([&](std::string_view name) -> std::string {
+        asked.emplace_back(name);
+        if (name == "LOCALAPPDATA")
+            return "D:\\profile\\Local";
+        if (name == "TEMP")
+            return "D:\\profile\\Local\\Temp";
+        if (name == "APPDATA")
+            return ""; // set but empty: left out
+        if (name == "PATH")
+            return "never asked";
+        return {}; // USERPROFILE, TMP: unset
+    });
+    REQUIRE(env.size() == 2);
+    CHECK(env[0].first == "LOCALAPPDATA");
+    CHECK(env[0].second == "D:\\profile\\Local");
+    CHECK(env[1].first == "TEMP");
+    CHECK(asked == std::vector<std::string>{"LOCALAPPDATA", "APPDATA", "USERPROFILE", "TEMP", "TMP"});
+
+    // Every name set: all five are forwarded, with their own values, in this order.
+    const auto all = winget_child_env([](std::string_view name) { return "v:" + std::string(name); });
+    const std::vector<std::pair<std::string, std::string>> expected = {
+        {"LOCALAPPDATA", "v:LOCALAPPDATA"}, {"APPDATA", "v:APPDATA"}, {"USERPROFILE", "v:USERPROFILE"},
+        {"TEMP", "v:TEMP"},                 {"TMP", "v:TMP"},
+    };
+    CHECK(all == expected);
+}
+
+TEST_CASE("winget_path_from: empty stays empty, a value gains the alias path", "[software_actions]") {
+    CHECK(winget_path_from("").empty());
+    CHECK(winget_path_from("D:\\profile\\Local") ==
+          "D:\\profile\\Local\\Microsoft\\WindowsApps\\winget.exe");
+}
+
+TEST_CASE("upgradable_row: every Windows row has the fixed key, a non-ASCII name stays in the value",
+          "[software_actions]") {
+    constexpr std::string_view out =
+        "Name               Id                        Version      Available    Source\n"
+        "-----------------------------------------------------------------------------\n"
+        "Caf\xC3\xA9 Tool          Cafe.Tool                 1.0          1.1          winget\n";
+    const auto parsed = parse_winget_upgrade(out);
+    REQUIRE(parsed.rows.size() == 1);
+    const auto& r = parsed.rows[0];
+    // The three rows the Windows leg writes: a package, and the two sentinels.
+    const std::vector<std::string> rows = {
+        upgradable_row(r.name, r.current_version, r.available_version),
+        upgradable_row("none", "-", "-"),
+        upgradable_row("none", "System is up to date", "-"),
+    };
+    for (const auto& row : rows) {
+        // The helper's own row check: non-reserved printable-ASCII key.
+        CHECK(yuzu::shared::session_wire::helper_row_key_allowed(row));
+        CHECK(row.substr(0, row.find('|')) == "upgradable");
+    }
+    CHECK(rows[0].starts_with("upgradable|Caf\xC3\xA9 Tool|"));
+    CHECK(rows[1] == "upgradable|none|-|-");
+    CHECK(rows[2] == "upgradable|none|System is up to date|-");
+}
+
+TEST_CASE("winget: a table truncated before its separator is never an up-to-date claim",
+          "[software_actions]") {
+    const auto parsed = parse_winget_upgrade(
+        "Name               Id                        Version      Available    Source\n");
+    CHECK(parsed.rows.empty());
+    CHECK_FALSE(winget_up_to_date_claimable(parsed.rows.empty(), /*exit_code=*/0,
+                                            parsed.separator_found, /*table_incomplete=*/false));
 }

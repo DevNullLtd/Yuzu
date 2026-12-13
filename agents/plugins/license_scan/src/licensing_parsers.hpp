@@ -604,6 +604,27 @@ surface_result_status(const std::vector<ProbeOutcome>& outcomes) {
     return ProbeOutcome{"per_user_hives", true, rows, {}};
 }
 
+/// True when `name` is a package name dpkg itself accepts: non-empty, first
+/// character a letter or digit, the rest letters, digits or one of `-+._`
+/// (dpkg 1.23 `pkg_name_is_illegal`, checked with `dpkg --validate-pkgname`).
+/// Used before a package name from dpkg-query output is spliced into a
+/// filesystem path: no separator, NUL or leading dot can pass, so the result
+/// cannot leave its directory.
+inline bool is_valid_dpkg_package_name(std::string_view name) {
+    if (name.empty())
+        return false;
+    const auto alnum = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    };
+    if (!alnum(name.front()))
+        return false;
+    for (const char c : name) {
+        if (!alnum(c) && c != '-' && c != '+' && c != '.' && c != '_')
+            return false;
+    }
+    return true;
+}
+
 } // namespace yuzu::license_scan
 
 #endif // YUZU_LICENSE_SCAN_LICENSING_PARSERS_HPP
