@@ -4767,9 +4767,6 @@ constexpr auto kDeadlineSweepBudget = std::chrono::seconds(10);
 constexpr std::int64_t kCorrelationRetentionSecs = 24 * 60 * 60;
 /// Bound on remembered lost status writes (agents, across runs).
 constexpr std::size_t kMaxLostReplies = 10000;
-/// An id too long for the key, or containing NUL, is stored as a placeholder so it cannot fail
-/// the whole record.
-constexpr std::size_t kMaxTargetIdBytes = 512;
 /// Bound on runs remembered as failing to sweep.
 constexpr std::size_t kMaxFailedSweeps = 1000;
 

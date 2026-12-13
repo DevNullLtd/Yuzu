@@ -319,6 +319,40 @@ std::string list_json(std::string_view data_json, int64_t total, int64_t start =
         .str();
 }
 
+// One comma-separated, closed-vocabulary filter parameter of GET /api/v1/executions/{id}/targets
+// (`disposition`, `outcome`). Returns the 400 message, which names every valid token, or an empty
+// string when the parameter is absent or well formed; `out` then holds the stored tokens. With
+// `allow_none`, the token `none` selects the undecided (empty) outcome.
+template <std::size_t N>
+std::string parse_target_filter(const httplib::Request& req, const char* name,
+                                const std::array<const char*, N>& valid, bool allow_none,
+                                std::vector<std::string>& out) {
+    if (!req.has_param(name))
+        return {};
+    std::string valid_list;
+    for (const char* v : valid)
+        valid_list += (valid_list.empty() ? "" : ", ") + std::string(v);
+    if (allow_none)
+        valid_list += ", none";
+    const std::string bad = std::string(name) + " must be a comma-separated list of: " + valid_list;
+    const std::string value = req.get_param_value(name);
+    for (std::size_t pos = 0;;) {
+        const auto comma = value.find(',', pos);
+        const std::string token =
+            value.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        if (allow_none && token == "none")
+            out.emplace_back();
+        else if (std::any_of(valid.begin(), valid.end(),
+                              [&](const char* v) { return token == v; }))
+            out.push_back(token);
+        else
+            return bad;
+        if (comma == std::string::npos)
+            return {};
+        pos = comma + 1;
+    }
+}
+
 // ── PR 4.3 — engine-principal lifecycle route helpers ──────────────────────
 
 // §9 Phase-4 structural denial belt (docs/auth-engine-principals-design.md

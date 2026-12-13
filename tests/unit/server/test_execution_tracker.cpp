@@ -8155,3 +8155,23 @@ TEST_CASE("ExecutionTracker targets: the page carries the run's own record of it
     CHECK(page->population == "connected_only");
     CHECK(page->targets_incomplete);
 }
+
+TEST_CASE("ExecutionTracker targets: the filter vocabularies are the stored tokens",
+          "[execution_tracker][targets]") {
+    // The route validates `disposition` against kTargetDispositionTokens, so a token the writer
+    // can store and the list cannot filter on (or the reverse) is caught here, from the enum.
+    const std::set<std::string> from_enum{
+        to_token(TargetDisposition::Contacted),      to_token(TargetDisposition::Offline),
+        to_token(TargetDisposition::NotSent),        to_token(TargetDisposition::Quarantined),
+        to_token(TargetDisposition::PluginAbsent),   to_token(TargetDisposition::OsKillSwitched),
+        to_token(TargetDisposition::ConcurrencySkipped), to_token(TargetDisposition::Withheld)};
+    const std::set<std::string> listed(kTargetDispositionTokens.begin(),
+                                       kTargetDispositionTokens.end());
+    CHECK(from_enum == listed);
+    CHECK(listed.size() == kTargetDispositionTokens.size());
+    const std::set<std::string> outcomes(kTargetOutcomeTokens.begin(), kTargetOutcomeTokens.end());
+    CHECK(outcomes == std::set<std::string>{"success", "failure", "timeout", "rejected",
+                                            "timed_out", "unknown", "not_delivered",
+                                            "undetermined"});
+    CHECK(outcomes.count("") == 0); // undecided is the empty outcome, selected by `none`
+}

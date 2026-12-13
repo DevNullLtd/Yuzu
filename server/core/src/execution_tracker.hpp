@@ -26,8 +26,10 @@
 /// Wave-4 SQLite components — `InstructionDbPool` is deleted once this
 /// store moves.
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -440,6 +442,22 @@ struct ExecutionChildrenResult {
     std::vector<Execution> children;
     bool truncated{false};
 };
+
+/// The longest target id `record_dispatch_targets` stores as given; an id over it, or containing
+/// NUL, is stored as a placeholder so it cannot fail the whole record. Also the longest keyset
+/// bound a target-list read accepts.
+inline constexpr std::size_t kMaxTargetIdBytes = 512;
+
+/// Every `disposition` token a target row can hold (`to_token(TargetDisposition)`), for validating
+/// a filter. A test pins this list to the enum.
+inline constexpr std::array<const char*, 8> kTargetDispositionTokens{
+    "contacted",     "offline",          "not_sent", "quarantined",
+    "plugin_absent", "os_kill_switched", "concurrency_skipped", "withheld"};
+
+/// Every non-empty `outcome` token a target row can hold. The empty outcome is undecided.
+inline constexpr std::array<const char*, 8> kTargetOutcomeTokens{
+    "success", "failure", "timeout", "rejected", "timed_out", "unknown", "not_delivered",
+    "undetermined"};
 
 /// One row of an execution's recorded target list (`execution_tracker.execution_target`): what
 /// dispatch did with the device (`disposition`, a `to_token(TargetDisposition)` value) and what
