@@ -101,6 +101,33 @@ make_stream_authority_api(StreamAuthorityApi::RecheckFn recheck,
     return api;
 }
 
+namespace {
+
+/// The shutdown predicate of the watch whose recheck is running on this thread, if any. Set and
+/// restored by `make_stream_watch`'s closure, read between targets by the production recheck, so
+/// that the seam's signature does not carry it.
+thread_local const std::function<bool()>* g_recheck_closing = nullptr;
+
+class RecheckClosingScope {
+public:
+    explicit RecheckClosingScope(const std::function<bool()>& closing)
+        : previous_(g_recheck_closing) {
+        g_recheck_closing = &closing;
+    }
+    ~RecheckClosingScope() { g_recheck_closing = previous_; }
+    RecheckClosingScope(const RecheckClosingScope&) = delete;
+    RecheckClosingScope& operator=(const RecheckClosingScope&) = delete;
+
+private:
+    const std::function<bool()>* previous_;
+};
+
+bool recheck_closing() {
+    return g_recheck_closing && *g_recheck_closing && (*g_recheck_closing)();
+}
+
+} // namespace
+
 StreamAuthorityApi::RecheckFn recheck_via_auth_routes(AuthRoutes& auth) {
     return [&auth](const httplib::Request& attach_request, const std::string& expected_principal,
                    const std::vector<ScopeTarget>& targets) -> StreamRecheck {
@@ -116,6 +143,10 @@ StreamAuthorityApi::RecheckFn recheck_via_auth_routes(AuthRoutes& auth) {
                 scopes.emplace_back();
                 continue;
             }
+            // The server is stopping: do not start another target's store reads. The answer is
+            // "unknown", and the provider ends the stream on its next pass anyway.
+            if (!scopes.empty() && recheck_closing())
+                return StreamRecheck{};
             const auto answer = auth.stream_authority(attach_request, expected_principal,
                                                       target.securable, target.operation);
             if (credential_rank(answer.credential) > credential_rank(credential))
@@ -165,16 +196,18 @@ void describe_and_seed_stream_close_metrics(yuzu::MetricsRegistry& metrics) {
 StreamAuthorityWatch make_stream_watch(std::shared_ptr<const StreamAuthorityApi> api,
                                        std::shared_ptr<const httplib::Request> attach_request,
                                        std::string principal, std::vector<ScopeTarget> targets,
-                                       std::vector<ScopeSet> attach_scopes) {
+                                       std::vector<ScopeSet> attach_scopes,
+                                       std::function<bool()> closing) {
     const auto cfg = api->watch;
     const auto clock = api->clock;
     std::string expected = principal;
-    return StreamAuthorityWatch(
-        std::move(principal), std::move(attach_scopes), cfg, clock,
-        [api = std::move(api), req = std::move(attach_request), expected = std::move(expected),
-         targets = std::move(targets)]() -> StreamRecheck {
-            return api->recheck(*req, expected, targets);
-        });
+    return StreamAuthorityWatch(std::move(principal), std::move(attach_scopes), cfg, clock,
+                                [api = std::move(api), req = std::move(attach_request),
+                                 expected = std::move(expected), targets = std::move(targets),
+                                 closing = std::move(closing)]() -> StreamRecheck {
+                                    const RecheckClosingScope scope{closing};
+                                    return api->recheck(*req, expected, targets);
+                                });
 }
 
 const char* close_event_name(StreamCloseReason reason) noexcept {

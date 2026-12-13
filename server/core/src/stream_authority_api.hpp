@@ -154,7 +154,8 @@ void describe_and_seed_stream_close_metrics(yuzu::MetricsRegistry& metrics);
 [[nodiscard]] StreamAuthorityWatch
 make_stream_watch(std::shared_ptr<const StreamAuthorityApi> api,
                   std::shared_ptr<const httplib::Request> attach_request, std::string principal,
-                  std::vector<ScopeTarget> targets, std::vector<ScopeSet> attach_scopes);
+                  std::vector<ScopeTarget> targets, std::vector<ScopeSet> attach_scopes,
+                  std::function<bool()> closing = {});
 
 /// What a close names. `request` is the stream's own copy of the attach request (the audit sink
 /// is handed it; it must outlive the call, and a provider must set it: null with a wired audit

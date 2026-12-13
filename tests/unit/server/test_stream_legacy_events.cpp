@@ -17,6 +17,7 @@
  * and release races.
  */
 
+#include "test_execution_owner_scope_rig.hpp"
 #include "test_route_sink.hpp"
 #include "test_stream_authority_api_helpers.hpp"
 
@@ -256,6 +257,7 @@ TEST_CASE("GET /events with an unwired stream authority seam is 503 and takes no
 TEST_CASE("GET /events with the seam wired reaches the gate and opens the stream",
           "[stream][legacy_events][7815]") {
     LegacyRoute r;
+    r.session = make_session("mina", auth::Role::admin);
     const auto res = r.attach();
     REQUIRE(res);
     CHECK(r.fleet_read_calls == 2); // Response:Read then Execution:Read
@@ -533,25 +535,19 @@ TEST_CASE("the lifetime cap closes lifetime_expired and writes no audit row",
     CHECK(r.closes("lifetime_expired") == 1);
 }
 
-// -- the "anonymous" fallback ------------------------------------------------------------------
+// -- an unresolvable session -------------------------------------------------------------------
 
-TEST_CASE("an unresolvable session keeps the anonymous principal and is rechecked as such, "
-          "not read as revoked",
+TEST_CASE("a session that no longer resolves after admission is refused, never streamed as "
+          "anonymous",
           "[stream][legacy_events][7815]") {
-    // The route keeps the "anonymous" bucket as defence in depth (the pre-routing chokepoint 401s
-    // a caller with no session). The recheck must be asked about that SAME string, and when the
-    // seam answers valid for it the stream must stay open.
-    LegacyRoute r; // session left unset
+    LegacyRoute r; // the gates admit; the resolver returns nothing
     const auto res = r.attach();
     REQUIRE(res);
-    const auto run = test::drive_chunked_provider_once(*res);
-    CHECK(run.body == kHeartbeat);
-    CHECK(run.returned);
-    CHECK_FALSE(run.done_called);
-    REQUIRE(r.recheck_count() == 1);
-    CHECK(r.last_principal == "anonymous");
-    CHECK(r.audit_rows.empty());
-    CHECK(r.closes("credential_revoked") == 0);
+    CHECK(res->status == 503);
+    CHECK_FALSE(res->content_provider_);
+    CHECK(r.budget.active() == 0);
+    CHECK(r.bus.listener_count() == 0);
+    CHECK(r.recheck_count() == 0);
 }
 
 // -- a client that left ------------------------------------------------------------------------
@@ -894,4 +890,123 @@ TEST_CASE("UnwindGuard runs on unwind and not after dismiss", "[stream][legacy_e
         guard.dismiss();
     }
     CHECK(ran == 1);
+}
+
+// -- the production recheck under this route -----------------------------------------------
+
+namespace {
+
+/// GET /events wired as server.cpp wires it: the rig's one real AuthRoutes for the fleet-read
+/// gate, the resolver and the stream authority seam, with a clock the test moves.
+struct RealLegacyRoute {
+    yuzu::test::ExecutionOwnerRig& r;
+    detail::EventBus bus;
+    detail::StreamBudget budget{detail::StreamBudget::Config{}};
+    yuzu::MetricsRegistry metrics;
+    std::chrono::steady_clock::time_point now{std::chrono::steady_clock::time_point{} + 1h};
+    /// Runs after each admission the gate answered, with the 1-based call number.
+    std::function<void(int)> after_gate;
+    int gate_calls = 0;
+    test::TestRouteSink sink;
+
+    explicit RealLegacyRoute(yuzu::test::ExecutionOwnerRig& rig) : r(rig) {
+        // The route gates on Response:Read as well as the rig's Execution:Read.
+        REQUIRE(r.rbac.set_permission({"ExecutionReader5557", "Response", "Read", "allow"})
+                    .has_value());
+        sr::StreamAuthorityWatch::Config cfg;
+        cfg.tick_jitter_max = 0ms;
+        cfg.grace_jitter_max = 0ms;
+        legacy_events::Deps deps;
+        deps.event_bus = &bus;
+        deps.stream_budget = &budget;
+        deps.deny_service_scoped_fn = [](const httplib::Request&, httplib::Response&,
+                                         const std::string&, const std::string&, const std::string&,
+                                         const std::string&) {
+            return false;
+        };
+        deps.fleet_read_fn =
+            [this, gate = r.fleet_read_fn()](const httplib::Request& req, httplib::Response& res,
+                                             const std::string& type, const std::string& op) {
+                auto answer = gate(req, res, type, op);
+                if (after_gate)
+                    after_gate(++gate_calls);
+                return answer;
+            };
+        deps.audit_fn = [](const httplib::Request&, const std::string&, const std::string&,
+                           const std::string&, const std::string&, const std::string&) {
+            return true;
+        };
+        deps.resolve_session_fn = r.resolve_session_fn();
+        deps.stream_authority_api = sr::make_stream_authority_api(
+            sr::recheck_via_auth_routes(*r.auth), sr::principal_audit_via_auth_routes(*r.auth),
+            &metrics, [this] { return now; }, cfg);
+        legacy_events::register_legacy_events_routes(sink, std::move(deps));
+    }
+};
+
+} // namespace
+
+TEST_CASE("the legacy stream on the production recheck stays open while the token lives and "
+          "closes when it is revoked",
+          "[pg][stream][legacy_events][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    yuzu::test::ExecutionOwnerRig rig{db.dsn()};
+    RealLegacyRoute r{rig};
+    const auto res = r.sink.Get("/events", yuzu::test::ExecutionOwnerRig::bearer(rig.creds.mina));
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+
+    r.now += 11s;
+    r.bus.publish("command-output", "still-authorised");
+    auto run = test::drive_chunked_provider_once(*res);
+    CHECK(run.body == "event: command-output\ndata: still-authorised\n\n" + kHeartbeat);
+    CHECK_FALSE(run.done_called);
+
+    rig.revoke_token(rig.creds.mina);
+    r.now += 11s;
+    r.bus.publish("command-output", "after-revoke");
+    run = test::drive_chunked_provider_once(*res);
+    CHECK(run.body.find("\"reason\":\"credential_revoked\"") != std::string::npos);
+    CHECK(run.body.find("after-revoke") == std::string::npos);
+    CHECK(run.done_called);
+}
+
+TEST_CASE("a sign-out between the gate and the resolver refuses the legacy attach",
+          "[pg][stream][legacy_events][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    yuzu::test::ExecutionOwnerRig rig{db.dsn()};
+    RealLegacyRoute r{rig};
+    const auto cookie = rig.cookie_session("mina");
+    r.after_gate = [&](int n) {
+        if (n == 2) // after the second admission, before the route asks who this is
+            rig.sign_out(cookie);
+    };
+    const auto res = r.sink.Get("/events", yuzu::test::ExecutionOwnerRig::cookie(cookie));
+    REQUIRE(res);
+    CHECK(r.gate_calls == 2);
+    CHECK(res->status == 503);
+    CHECK_FALSE(res->content_provider_);
+    CHECK(r.budget.active() == 0);
+    CHECK(r.bus.listener_count() == 0);
+    CHECK(rig.audit("events.stream.close").empty());
+}
+
+TEST_CASE("a stopping server ends the legacy stream with no frame, recheck or audit row",
+          "[stream][legacy_events][7815]") {
+    LegacyRoute r;
+    r.session = make_session("mina", auth::Role::admin);
+    {
+        const auto res = r.attach();
+        REQUIRE(res);
+        r.bus.publish("command-output", "queued");
+        r.budget.begin_closing();
+        const auto run = test::drive_chunked_provider_once(*res);
+        CHECK_FALSE(run.returned);
+        CHECK(run.body.empty());
+        CHECK_FALSE(run.done_called);
+        CHECK(r.recheck_count() == 0);
+        CHECK(r.audit_rows.empty());
+    }
+    CHECK(r.budget.active() == 0);
+    CHECK(r.bus.listener_count() == 0);
 }

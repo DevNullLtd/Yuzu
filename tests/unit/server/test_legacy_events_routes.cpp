@@ -70,7 +70,12 @@ struct Harness {
     bool deny_service_scoped{false};
     std::vector<DenyCall> deny_calls;
 
-    std::optional<auth::Session> session_to_return;
+    // Resolvable by default: an unresolvable session is refused (#7815).
+    std::optional<auth::Session> session_to_return = [] {
+        auth::Session s;
+        s.username = "operator";
+        return std::optional<auth::Session>{s};
+    }();
 
     // WP06 F11: fake `require_fleet_read`. Default = admitted with TOP scope.
     bool fleet_wired{true};
@@ -277,18 +282,23 @@ TEST_CASE("legacy_events_routes: an admitted request sets Cache-Control/X-Accel-
     CHECK(bus.listener_count() == 0);
 }
 
-TEST_CASE("legacy_events_routes: resolve_session_fn is best-effort -- an unresolvable "
-          "session still gets admitted (anonymous bucket), never a 401",
+TEST_CASE("legacy_events_routes: a session that no longer resolves after admission is a 503 "
+          "that takes no lease and subscribes nothing (#7815)",
           "[server][routes][legacy_events_routes]") {
     EventBus bus;
     Harness h{&bus};
+    StreamBudget budget{StreamBudget::Config{}};
+    h.budget = &budget;
     h.session_to_return = std::nullopt; // "who is this" lookup fails
     h.wire();
 
     auto res = h.sink.Get("/events");
     REQUIRE(res);
-    CHECK(res->status == 200);
-    CHECK(bus.listener_count() == 1);
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Retry-After") == "5");
+    CHECK_FALSE(res->content_provider_);
+    CHECK(bus.listener_count() == 0);
+    CHECK(budget.active() == 0);
 }
 
 // ── Admission control (ADR-0034) ────────────────────────────────────────

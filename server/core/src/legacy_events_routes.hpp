@@ -104,10 +104,9 @@ struct Deps {
                            const std::string& target_id)>;
     /// Wraps `AuthRoutes::resolve_session` — same shape/posture as every
     /// other #2542 module's `resolve_session_fn` (non-blocking, never
-    /// writes to `res`). Here it is a best-effort "who is this" lookup that
-    /// only widens the per-principal admission-control bucket for a
-    /// resolvable session; an unresolvable one keeps the anonymous bucket,
-    /// never a denial.
+    /// writes to `res`). It names the principal the stream is leased, rechecked
+    /// and audited as. When wired and it returns nothing for a request both
+    /// gates just admitted, the route answers 503 (#7815).
     using ResolveSessionFn = std::function<std::optional<auth::Session>(const httplib::Request&)>;
 
     /// WP06 F11: the injected twin of `AuthRoutes::require_fleet_read` (same

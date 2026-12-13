@@ -53,9 +53,8 @@ void register_legacy_events_routes(HttpRouteSink& sink, Deps deps) {
         // (alongside `/api/` and `/mcp/`), so the handler only ever runs for an
         // authenticated operator. What the lease bounds here is therefore an
         // AUTHENTICATED thread-pinning path, not a pre-auth one.
-        // The anonymous branch below is unreachable today and kept only as
-        // defence-in-depth against a future change to the exempt list — it must not
-        // be read as evidence that this surface is open. The per-connection queue is
+        // A session that no longer resolves after the gates admitted it is refused
+        // (503) below, never served as "anonymous". The per-connection queue is
         // capped (`kPerConnectionQueueCapDefault`, drop-oldest with an
         // `events-dropped` frame), so a slow reader loses frames instead of growing
         // the server's memory without bound.
@@ -128,16 +127,28 @@ void register_legacy_events_routes(HttpRouteSink& sink, Deps deps) {
         std::string principal = "anonymous";
         std::size_t per_principal = detail::kPerPrincipalAnonymous;
         // Who the close audit row names, captured now while the credential is good (the row is
-        // written after it may have been revoked). Empty role and class for the anonymous
-        // fallback, which the route keeps only as defence in depth.
+        // written after it may have been revoked). The "anonymous" values are used only
+        // where no resolver is wired at all, which server.cpp never does.
         stream_revalidate::StreamClosePrincipal close_principal{"anonymous", "", ""};
         if (deps.resolve_session_fn) {
-            if (auto sess = deps.resolve_session_fn(req)) {
-                principal = sess->username;
-                per_principal = detail::kPerPrincipalDashboard;
-                close_principal = {sess->username, auth::role_to_string(auth::effective_role(*sess)),
-                                   sess->is_engine() ? "engine" : ""};
+            const auto sess = deps.resolve_session_fn(req);
+            if (!sess) {
+                // Both gates admitted this caller a moment ago, so no answer here is a
+                // sign-out or a store failure between the two reads. A stream opened as
+                // "anonymous" could not be rechecked as its caller: refuse, retryably,
+                // before the lease and the bus subscription.
+                spdlog::warn("/events: no session after admission; refusing the stream");
+                res.status = 503;
+                res.set_header("Retry-After", "5");
+                res.set_content(detail::a4_denial(res, 503, "service unavailable",
+                                                  detail::A4ErrorOpts{.retry_after_ms = 5000}),
+                                "application/json");
+                return;
             }
+            principal = sess->username;
+            per_principal = detail::kPerPrincipalDashboard;
+            close_principal = {sess->username, auth::role_to_string(auth::effective_role(*sess)),
+                               sess->is_engine() ? "engine" : ""};
         }
         auto lease = std::make_shared<detail::StreamBudget::Lease>();
         if (deps.stream_budget) {
@@ -168,9 +179,10 @@ void register_legacy_events_routes(HttpRouteSink& sink, Deps deps) {
         // identity.
         auto attach_request = std::make_shared<const httplib::Request>(req);
         auto watch_state = std::make_shared<StreamWatchState>(
-            stream_revalidate::make_stream_watch(deps.stream_authority_api, attach_request,
-                                                 principal, std::move(watch_targets),
-                                                 std::move(attach_scopes)),
+            stream_revalidate::make_stream_watch(
+                deps.stream_authority_api, attach_request, principal, std::move(watch_targets),
+                std::move(attach_scopes),
+                [budget = deps.stream_budget] { return budget && budget->closing(); }),
             attach_request);
         watch_state->close_info.surface = detail::SseSurface::kLegacyEvents;
         watch_state->close_info.request = watch_state->request.get();
