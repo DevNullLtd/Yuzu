@@ -456,3 +456,47 @@ TEST_CASE("start wrapper: a first step that answered ok leaves its binding begun
     CHECK(second.cursor.empty());
     CHECK(second.rows.size() == 1);
 }
+
+TEST_CASE("start wrapper: a slice that throws inside a chain is a failed first step with its token",
+          "[file_search][file_search_start]") {
+    StartLedger ledger;
+    const auto qh = hash_for(request_of(kBindingA));
+    int calls = 0;
+    const auto throwing = [&](const Request&) -> SliceResult {
+        ++calls;
+        throw std::runtime_error("boom");
+    };
+
+    auto r = run_search_call(request_of(kBindingA), key_of(), ledger, throwing); // the first no-cursor call
+    CHECK(r.status == Status::failed);
+    CHECK(r.reason == "internal_error");
+    REQUIRE(r.rows.size() == 2);
+    CHECK(r.rows.back() == format_search_row({.status = Status::failed, .reason = "internal_error"}));
+    REQUIRE(has_cursor_row_before_trailer(r));
+    CHECK(decode_start_token(r.cursor, qh, kBindingA, key_of())->failed == 1);
+
+    r = run_search_call(request_of(kBindingA, r.cursor), key_of(), ledger, throwing); // a redeemed token
+    REQUIRE(has_cursor_row_before_trailer(r));
+    CHECK(decode_start_token(r.cursor, qh, kBindingA, key_of())->failed == 2);
+
+    r = run_search_call(request_of(kBindingA, r.cursor), key_of(), ledger, throwing); // the third failure
+    CHECK(r.status == Status::failed);
+    CHECK(r.cursor.empty());
+    CHECK(r.rows.size() == 1);
+    CHECK(calls == 3);
+}
+
+TEST_CASE("start wrapper: a slice that throws outside a chain propagates and leaves the ledger alone",
+          "[file_search][file_search_start]") {
+    StartLedger ledger;
+    const auto throwing = [](const Request&) -> SliceResult { throw std::runtime_error("boom"); };
+
+    CHECK_THROWS_AS(run_search_call(request_of(""), key_of(), ledger, throwing), std::runtime_error);
+    CHECK_THROWS_AS(run_search_call(request_of(kBindingA, "fsv1.real"), key_of(), ledger, throwing),
+                    std::runtime_error);
+    CHECK(ledger.begin(kBindingA)); // neither call began a chain
+
+    // a second no-cursor call under a begun binding is outside the chain
+    CHECK_THROWS_AS(run_search_call(request_of(kBindingA), key_of(), ledger, throwing), std::runtime_error);
+    CHECK(ledger.issue(kBindingA) != 0); // the entry is intact and holds no outstanding token to disturb
+}

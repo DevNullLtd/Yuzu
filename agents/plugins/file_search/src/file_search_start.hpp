@@ -195,7 +195,10 @@ private:
 ///     before the slot.
 /// A chain call that answered no cursor of its own gets a token: busy keeps the count (it is free), failed
 /// adds one, and none is issued once the count reaches kMaxFailedFirstSteps, or for ok and invalid. The token
-/// is one `cursor` row before the trailer. The slot and the search state are never touched here.
+/// is one `cursor` row before the trailer. A chain call whose `run` throws is answered as failed/internal_error
+/// (the one trailer row the execute seam writes) and counted as failed; a throw outside a chain propagates.
+/// A throw while that answer or the token is being built is not caught: the seam answers, with no token. The
+/// slot and the search state are never touched here.
 [[nodiscard]] inline SliceResult run_search_call(const Request& req, const CursorKey& key, StartLedger& ledger,
                                                  const std::function<SliceResult(const Request&)>& run) {
     const std::string_view binding =
@@ -219,7 +222,17 @@ private:
         }
     }
 
-    SliceResult out = run(redeemed ? *redeemed : req);
+    SliceResult out;
+    try {
+        out = run(redeemed ? *redeemed : req);
+    } catch (...) {
+        if (!chain)
+            throw; // the execute seam answers exactly as for any throw
+        // A first step that throws is a failed one: the seam's own `internal_error` trailer, counted, with its token.
+        out.status = Status::failed;
+        out.reason = to_token(Fault::internal_error);
+        out.rows = {format_search_row({.status = Status::failed, .reason = out.reason})};
+    }
     if (!chain || !out.cursor.empty() || out.rows.empty())
         return out;
     unsigned spent = 0;
