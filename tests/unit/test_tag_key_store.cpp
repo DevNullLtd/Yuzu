@@ -27,6 +27,9 @@
  *    file that is short, long, of another magic, version or generation, or that does not unwrap, or a
  *    load that touches the file table (every refusal case compares the table before and after), fails the
  *    matching case. Skipping the volume check fails the volume case (the read must not run).
+ *  - logging: a reason string that carries the key in any spelling (raw, hex, base64) fails the log case,
+ *    as does a log line where the capture reaches agent-core; the lexical gate pins the log calls on every
+ *    toolchain.
  *  - verify: answering authentic for a flipped byte, for another key, or answering anything but the two
  *    enumerators fails the verify case. A TagKey that keeps bytes after a move or a destroy fails the
  *    wipe case, which looks for the key bytes in the storage of the object that held them.
@@ -37,12 +40,15 @@
 #include <yuzu/agent/tag_key_store.hpp>
 
 #include "test_helpers.hpp"
+#include "test_log_capture.hpp"
 
+#include <base64.hpp>
 #include <tag_key_format.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -742,6 +748,55 @@ TEST_CASE("tag key store: rotation is the only call that replaces an existing fi
     CHECK_FALSE(failed.key.has_value());
     CHECK(fs.files.at(std::string(ag::kTagKeyFileName)).bytes == tk::encode_payload(1, key_of(0xD0)));
     CHECK_FALSE(fs.has_temp());
+}
+
+TEST_CASE("tag key store: a known key never appears in a reason string, or in a log line the capture sees",
+          "[tag_key][store][log]") {
+    // The first six bytes of the key in every spelling a log line could carry. Six bytes are two whole
+    // base64 groups, so the base64 of the prefix is a prefix of the base64 of the whole key.
+    const tk::Key injected = key_of(0xA0);
+    const std::string raw(reinterpret_cast<const char*>(injected.data()), 6);
+    std::string lower;
+    std::string upper;
+    for (std::size_t i = 0; i < 6; ++i) {
+        char two[3];
+        std::snprintf(two, sizeof two, "%02x", static_cast<unsigned>(injected[i]));
+        lower += two;
+        std::snprintf(two, sizeof two, "%02X", static_cast<unsigned>(injected[i]));
+        upper += two;
+    }
+    const std::map<std::string, std::string> spellings{
+        {"raw", raw}, {"hex", lower}, {"HEX", upper}, {"base64", yuzu::shared::base64_encode(raw)}};
+
+    yuzu::test::LogCapture capture;
+    FakeFiles fs;
+    fs.next_key = injected;
+    const auto created = ag::TagKey::open_or_create_for_test(kDir, fs.ops()); // the one log line
+    REQUIRE(created.created);
+    REQUIRE(ag::TagKey::open_or_create_for_test(kDir, fs.ops()).key.has_value());
+    FakeFiles refused; // a file that holds the key and is refused for its length
+    refused.put(tk::encode_payload(0, injected) + "x");
+    const auto refusal = ag::TagKey::open_or_create_for_test(kDir, refused.ops());
+    CHECK(refusal.reason == TagKeyReason::oversize);
+    fs.next_key = key_of(0xB0);
+    REQUIRE(ag::TagKey::rotate_for_test(kDir, fs.ops()).created);
+    capture.stop();
+
+    const std::string logs = capture.text();
+    // agent-core is a shared library with its own spdlog state, so the capture reaches its log line only
+    // on some toolchains (test_log_capture.hpp); where it does not, `logs` is empty and the reason
+    // strings are what this case inspects. The pin on the log calls is the lexical gate
+    // (test_tag_key_custody_lexical.py): every call is a bare literal, so no value can reach a line.
+    INFO("log capture reached agent-core: " << (logs.find("tag key created") != std::string::npos));
+    for (const auto& [spelling, needle] : spellings) {
+        CAPTURE(spelling);
+        CHECK(logs.find(needle) == std::string::npos);
+        for (int r = static_cast<int>(TagKeyReason::none);
+             r <= static_cast<int>(TagKeyReason::acl_unsupported_volume); ++r) {
+            const std::string reason{ag::to_string(static_cast<TagKeyReason>(r))};
+            CHECK(reason.find(needle) == std::string::npos);
+        }
+    }
 }
 
 namespace {
