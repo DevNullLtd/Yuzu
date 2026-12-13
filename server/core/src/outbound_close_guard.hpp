@@ -257,8 +257,9 @@ inline void set_linger_abort(int fd) noexcept {
 /// The spike's M4 refusal: put an AF_UNIX socket under the library's number so its connect fails.
 /// When no socket can be made (descriptors exhausted) the fallback is `shutdown(SHUT_RDWR)` on the
 /// not-yet-connected socket. That does NOT make the connect fail: on Linux the shutdown returns
-/// ENOTCONN, the connect then succeeds, and the first send fails with EPIPE, so no application
-/// byte leaves but the connection is made and is not guarded (pinned by a test). Returns true
+/// ENOTCONN, the connect may then succeed (on Linux it does) and the first send fails with EPIPE,
+/// so no application byte leaves but the connection can be made and is not guarded. The test pins
+/// only that the send fails and no byte reaches the peer, not the connect result. Returns true
 /// when the fallback ran, so the release record can say which refusal was used.
 inline bool refuse_connect(int library_socket) noexcept {
     const int u = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
