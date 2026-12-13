@@ -32,6 +32,9 @@ SHARED = ("agents/shared/proc_perf.hpp", "agents/shared/process_detail.hpp",
           "agents/shared/process_detail_win.hpp")
 
 PROCESS_RIGHT = re.compile(r"\bPROCESS_\w+")
+# One type name rather than a right: GetProcessInformation's information class, which the
+# architecture of an ARM64 host's process needs.
+PROCESS_NAME_ALLOWED = {"PROCESS_QUERY_LIMITED_INFORMATION", "PROCESS_INFORMATION_CLASS"}
 OPEN_PROCESS = re.compile(r"\bOpenProcess\b")
 OPEN_PROCESS_CALL = re.compile(
     r"\bOpenProcess\s*\(\s*PROCESS_QUERY_LIMITED_INFORMATION\s*,\s*FALSE\s*,\s*\w+\s*\)")
@@ -108,7 +111,7 @@ def findings(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         for m in LINUX_LITERALS.finditer(code):
             out.append(f'{name}: names the /proc entry "{m.group(1)}"')
         for m in PROCESS_RIGHT.finditer(ident):
-            if m.group(0) != "PROCESS_QUERY_LIMITED_INFORMATION":
+            if m.group(0) not in PROCESS_NAME_ALLOWED:
                 out.append(f"{name}: names the process right {m.group(0)}")
         for m in TOKEN_NAME.finditer(ident):
             if m.group(0) not in TOKEN_ALLOWED:
@@ -172,6 +175,8 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
          "OpenProcess must appear exactly 1"),
         ("a wider open", swap("PROCESS_QUERY_LIMITED_INFORMATION", "PROCESS_ALL_ACCESS"),
          "process right PROCESS_ALL_ACCESS"),
+        ("a wider right named beside the class", add("DWORD r = PROCESS_QUERY_INFORMATION;"),
+         "process right PROCESS_QUERY_INFORMATION"),
         ("a combined open right",
          swap("PROCESS_QUERY_LIMITED_INFORMATION, FALSE",
               "PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE"),

@@ -4684,7 +4684,7 @@ The request body is required: send `{}` when you have no `agent_ids`, `scope` or
 }
 ```
 
-**Zero agents reached** is an error, discriminated by `error.reason`: `dispatch_denied` is `403` (the dispatch chokepoint refused the command for the caller at send time); `secret_not_configured` is `400` (the definition's action takes a stored secret and its reference names no deliverable secret, a caller error) and `secret_unavailable` is `500` with `retry_after_ms` `5000` (the stored secret could not be read, or its delivery could not be recorded), both with `error.remediation` and neither an authorization denial (ADR-3011); `invalid_scope` is `400`; `containment_unreadable`, `route_unreadable`, `os_gate_unreadable`, `quarantined`, `plugin_not_found`, `kill_switched_os`, `no_agents_reached` and `target_resolution_failed` (the target list could not be read) are `503`; `no_targets` is `422` (the list was read and is empty: nothing you may dispatch to matched, and scope and broadcast consider only connected agents, so just after a server or gateway restart wait for agents to reconnect before treating it as final). An unconfined caller who names a device id that does not exist, and a caller who can see no device at all, get `no_agents_reached`, not `no_targets`. `retry_after_ms` is `5000` for `target_resolution_failed`, `containment_unreadable`, `route_unreadable`, `os_gate_unreadable` and `no_agents_reached`, and `null` for the permanent causes (`dispatch_denied`, `invalid_scope`, `quarantined`, `plugin_not_found`, `kill_switched_os`, `no_targets`), where retrying the same request cannot succeed. The error object also carries `command_id`, `execution_id` (the cancelled execution row) and the counts `agents_quarantined`, `agents_unknown_plugin`, `agents_kill_switched_os`. `no_agents_reached` includes the case where a per-device claim excluded every target.
+**Zero agents reached** is an error, discriminated by `error.reason`: `dispatch_denied` is `403` (the dispatch chokepoint refused the command for the caller at send time); `secret_not_configured` is `400` (the definition's action takes a stored secret and its reference names no deliverable secret, a caller error) and `secret_not_utf8` is `400` (the stored secret is not valid UTF-8 text), and `secret_unavailable` is `500` with `retry_after_ms` `5000` (the stored secret could not be read, or its delivery could not be recorded), all with `error.remediation` and none an authorization denial (ADR-3011); `invalid_scope` is `400`; `containment_unreadable`, `route_unreadable`, `os_gate_unreadable`, `quarantined`, `plugin_not_found`, `kill_switched_os`, `no_agents_reached` and `target_resolution_failed` (the target list could not be read) are `503`; `no_targets` is `422` (the list was read and is empty: nothing you may dispatch to matched, and scope and broadcast consider only connected agents, so just after a server or gateway restart wait for agents to reconnect before treating it as final). An unconfined caller who names a device id that does not exist, and a caller who can see no device at all, get `no_agents_reached`, not `no_targets`. `retry_after_ms` is `5000` for `target_resolution_failed`, `containment_unreadable`, `route_unreadable`, `os_gate_unreadable` and `no_agents_reached`, and `null` for the permanent causes (`dispatch_denied`, `invalid_scope`, `quarantined`, `plugin_not_found`, `kill_switched_os`, `no_targets`), where retrying the same request cannot succeed. The error object also carries `command_id`, `execution_id` (the cancelled execution row) and the counts `agents_quarantined`, `agents_unknown_plugin`, `agents_kill_switched_os`. `no_agents_reached` includes the case where a per-device claim excluded every target.
 
 Other errors use the A4 envelope with a `reason`: `500` `dispatch_exception` (the dispatch threw; a `failure` audit row with `reason=dispatch_exception` is written). The execution row is **not** cancelled: whether any agent already received the command is unknown, so the row is left `running` and results from any agent that did receive it are still recorded against it. The error carries two typed fields, so nothing has to be parsed out of the remediation text: `error.execution_id` (always present for this refusal; an empty string when no execution row exists) and `error.agents_sent` (present only when the send path had accepted the command for at least one agent before the failure; a lower bound, because a send in flight when the dispatch threw is not counted; a gateway-routed agent counts once its command is queued for forwarding, which can still fail). The `failure` audit row carries `agents_sent=<n>` (before `correlation_id=`) whenever at least one send was accepted by the send path, whether or not the count could be stored, and it is written before the count is stored. The remediation depends on what happened:
 
@@ -8439,10 +8439,11 @@ devices, or a per-device concurrency claim), `quarantined`, `plugin_not_found`, 
 `no_targets`, `target_resolution_failed`,
 `late_denied`, `deadline_exceeded` (the 60 second run budget ended the run before any step reached
 an agent), `run_failed` (the engine ended the run without a single dispatch attempt, or its final
-state could not be read) and four chokepoint refusals that are not a permission verdict, each under
+state could not be read) and five chokepoint refusals that are not a permission verdict, each under
 its own token: `secret_not_configured` (a step's action takes a stored secret and its reference
 names none), `secret_unavailable` (the stored secret could not be read; the step's retry policy
-tries again before the run reports it), and `unclassified` and `ambiguous` (the action left the
+tries again before the run reports it), `secret_not_utf8` (the stored secret is not valid UTF-8 text
+and cannot be delivered), and `unclassified` and `ambiguous` (the action left the
 capability catalogue between the check and the send).
 
 *With an `Idempotency-Key`* the key was bound to the run when it started, so a repeat of the call
@@ -8454,7 +8455,7 @@ start another under a new key.
 *Without a key* nothing was sent, so a retry is safe for the causes that carry `retry_after_ms: 5000`
 (`containment_unreadable`, `route_unreadable`, `os_gate_unreadable`, `no_agents_reached`, `target_resolution_failed`);
 `dispatch_denied`, `quarantined`, `plugin_not_found`, `kill_switched_os`, `no_targets`, `late_denied`, `deadline_exceeded`,
-`run_failed`, `secret_not_configured`, `unclassified` and `ambiguous` are permanent (`retry_after_ms: null`); `secret_unavailable`
+`run_failed`, `secret_not_configured`, `secret_not_utf8`, `unclassified` and `ambiguous` are permanent (`retry_after_ms: null`); `secret_unavailable`
 is retried inside the run and, if it ends the run, carries `retry_after_ms: 5000`. On this route `no_targets` stays a `503` (the
 other dispatch routes answer `422`). Send a key anyway: it is what makes a lost
 answer safe to ask about.
@@ -14688,11 +14689,22 @@ with a redeemed approval ticket via the governed path, is not subject to this de
 
 **Response (400 / 500): a secret refusal (ADR-3011).** An action that takes a stored secret names its
 KEY in a request parameter. A reference that is not a configured secret (or names one whose value
-holds a NUL byte, which cannot be delivered as a string) is a caller error, not an authorization
-denial: `400` with `error.reason` `secret_not_configured`; a secret that could not be read, or whose
-delivery evidence row could not be stored, is `500` with `error.reason` `secret_unavailable`. Both
-carry `error.message` and `error.remediation` from the shared wording, and neither echoes the
-reference. A dispatch that names a secret is otherwise judged under `PluginSecret:Read` instead of
+holds a NUL byte, which cannot be delivered as text) is a caller error, not an authorization
+denial: `400` with `error.reason` `secret_not_configured`; a stored secret that is not valid UTF-8 text is
+`400` with `error.reason` `secret_not_utf8`; a secret that could not be read, or whose
+delivery evidence row could not be stored, is `500` with `error.reason` `secret_unavailable`. All
+carry `error.message` and `error.remediation` from the shared wording, and none echoes the
+reference. The reference is checked as a key (dot-separated parts that each start with a lower-case
+letter and hold lower-case letters, digits and underscores, at most 128 bytes in all) BEFORE any
+record of the call is written, on every route that stores the call's parameters: `POST /api/v1/commands`,
+`POST /api/v1/instructions/{id}/execute`, the legacy `POST /api/instructions/{id}/execute`,
+`POST /api/v1/bundles` (every step is checked before any step is sent), the result-set producers and
+`POST /api/schedules`. A value that is not a key is therefore refused `400` `secret_not_configured`
+with no execution row, approval ticket, audit detail or stored parameter carrying it. The check
+judges the grammar of the name and not whether a secret is stored under it: a value that is a
+well-formed key is recorded as a reference, and the dispatch refuses it `secret_not_configured` when
+no secret is stored under it. A password is never to be typed into the field. A dispatch that names
+a secret is otherwise judged under `PluginSecret:Read` instead of
 the action's own permission, and a target the server refuses to send a secret to (a gateway-routed
 agent, a certificate-less session) is counted, audited as one `command.dispatch_withheld` row and
 reads as the generic no-agents answer.
@@ -14789,6 +14801,7 @@ marked cancelled), `agents_reached: 0` and the withheld counts in the `error` ob
 | Order | `reason` | Status | `retry_after_ms` | Meaning |
 |---|---|---|---|---|
 | 0 | `secret_not_configured` | `400` | `null` | The action takes a stored secret and the reference in the secret parameter names no deliverable secret (not configured, an invalid key, or a stored value holding a NUL byte). A caller error, not an authorization denial; `error.remediation` says how to fix it. |
+| 0 | `secret_not_utf8` | `400` | `null` | The action takes a stored secret and the stored value is not valid UTF-8, so it cannot be delivered as text. A caller error, not an authorization denial; set the secret again as UTF-8 text (`error.remediation` says how). |
 | 0 | `secret_unavailable` | `500` | `5000` | The secret could not be read, or its delivery evidence row could not be stored; nothing was sent. Retry shortly; if it persists the server's secret or audit store needs attention (alert `YuzuSecretDeliveryUnavailable`). |
 | 0 | `dispatch_denied` | `403` | `null` | The dispatch chokepoint refused the `plugin`/`action` pair for the caller when the command was sent (for example `approval_required`), after the pre-send admission check had passed: an authorization denial, never unreachability. Permanent: retrying alone will not help. |
 | 1 | `invalid_scope` | `400` | `null` | The scope expression did not parse; fix it. |
@@ -15271,6 +15284,16 @@ exist, so list schedules before creating it again.
 A `parameters` object that carries a resume token (`cursor`) or a classified secret key (a grant
 secret or id, or a client secret) is `400` with the refusal text in `error`, and nothing is created;
 no audit row is written for this refusal.
+
+A `parameters` value in the secret-reference field of the definition's action is checked as a key
+before the schedule is stored (ADR-3011). A value that is not a key is `400` with `reason`
+`secret_not_configured` and the shared message; non-empty `parameters` for a definition that
+does not exist is `400` with `reason` `definition_unknown`; a definition lookup that fails answers
+`503` (`retry_after_ms`) and nothing is stored. Each refusal is audited as `schedule.create` with the
+reason token only, never the value (see [audit-log.md](audit-log.md)). Empty `parameters` are
+accepted whatever the lookup says. The check judges the grammar of the key, so a value that is a
+well-formed key is stored as the reference and each fire is refused `secret_not_configured` when no
+secret is stored under it.
 
 #### `DELETE /api/schedules/{id}`
 
