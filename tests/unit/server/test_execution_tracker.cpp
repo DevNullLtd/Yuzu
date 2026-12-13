@@ -7892,7 +7892,7 @@ TEST_CASE("gateway delivery outcome: certain non-delivery is kept apart from und
     CHECK(gateway_delivery_outcome(answered).empty());
 }
 
-// ── #9703 follow-on: get_targets_checked (the per-target list of one run) ─────────────────────
+// ── #2673 follow-on: get_targets_checked (the per-target list of one run) ─────────────────────
 //
 // A device dispatch never reached has a target row and no agent_exec_status row, so the list reads
 // execution_target directly. These cases pin the order, the filters, the keyset, the +1-row
