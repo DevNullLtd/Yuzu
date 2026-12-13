@@ -66,10 +66,12 @@ allow-listed error after the header writer fired is also `ambiguous`
 
 A bare `Connection` or `ConnectionTimeout` error is not enough on its own. httplib can reconnect
 inside one `send`, and the second connect can fail with a connect-class error after the first
-connection already carried request bytes. The transport stops that resend: in the
-`set_socket_options` hook it refuses a connect once this request's header writer has fired. That
-refused connect reads as `ambiguous` (`reconnect_refused`), never `not_sent`. The spike calls this
-mitigation M4. `Expect: 100-continue` (M3) is the tested fallback, not used.
+connection already carried request bytes. The close guard stops that resend: the transport tells
+the guard on entry to the header writer, before any byte is written, and from then on the guard
+refuses every socket it is offered (a socket the library opens to retry cannot connect). The
+transport has no refusal path of its own. That refused connect reads as `ambiguous`
+(`reconnect_refused`), never `not_sent`. The spike calls this mitigation M4. `Expect:
+100-continue` (M3) is the tested fallback, not used.
 
 ### `ambiguous`
 
@@ -78,8 +80,8 @@ The reasons are:
 | Reason | When |
 |---|---|
 | `error_after_header_writer` | Any error once the header writer fired, allow-listed ones included |
-| `reconnect_refused` | M4 refused a reconnect after the header writer fired |
-| `error_not_allow_listed` | An error outside the allow-list, such as a read, write or cancel error |
+| `reconnect_refused` | The close guard refused a reconnect after the header writer fired (M4) |
+| `error_not_allow_listed` | An error outside the allow-list, such as a read, write or cancel error, or a read that returned no final status (below 200: an interim 1xx is never final) |
 | `deadline_exceeded` | The deadline ended the call after the first connect began |
 | `final_before_body` | A 2xx final answer arrived with 0 body bytes written (see below) |
 | `final_mid_body` | A 2xx final answer arrived with some, but not all, body bytes written and acknowledged |
