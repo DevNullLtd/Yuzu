@@ -9,9 +9,10 @@ search that is fully on the framework is [file_search](../agents/plugins/file_se
 page does not restate its numbers (budgets, load limits, caps); each section links to the page that owns
 them.
 
-**How to read this page.** Everything describes this build, with one exception: a paragraph that starts
-`**Proposed (ADR-3013 Dn, not built):**` states a decision of the ADR that no code meets yet. The ADR's
-Migration debt table lists the same gaps from the decision side.
+**How to read this page.** Everything describes this build, with two exceptions. A paragraph that starts
+`**Proposed (ADR-3013 Dn, not built):**` states a decision of the ADR that no code meets yet; the ADR's
+Migration debt table lists the same gaps from the decision side. A paragraph that starts
+`**Proposed (no ADR decision, not built):**` states a change that no code makes and the ADR does not decide.
 
 # Part A. Using the walker
 
@@ -212,7 +213,7 @@ Two worked examples (`{guid}` stands for a real volume GUID):
 In the first, `100%25` decodes once to `100%`. In the second, step 2 supplies the whole `\\?\Volume{guid}\`
 prefix.
 
-**Proposed (ADR-3013 D9, not built):** a separate native-path field on each row, so no reader converts a
+**Proposed (no ADR decision, not built):** a separate native-path field on each row, so no reader converts a
 label by hand.
 
 ## 10. Who may run it and who may read the results
