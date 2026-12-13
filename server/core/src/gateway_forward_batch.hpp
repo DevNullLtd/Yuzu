@@ -32,6 +32,12 @@
 ///     process and is lost, so the server must resolve it itself (`gateway_no_response`).
 ///   - the request size limit of the management listener is `max_message_bytes` (4 MiB in every
 ///     shipped config, the gRPC default), so a batch is kept well under it.
+///   - in the other direction, each streamed SendCommandResponse wraps ONE agent frame, which
+///     the gateway's agent listener accepts up to 4 MiB; with the agent id and field headers it
+///     can exceed 4 MiB. The server's management channel therefore receives up to
+///     `GatewayMgmtStubPool::kMaxReceiveMessageBytes` (5 MiB), and a gateway with the Gate 3 fix
+///     replaces a frame it cannot send within 4 MiB with a per-agent FAILURE (`frame_too_large`)
+///     so one agent's oversized answer never ends its batch-mates' stream.
 ///
 /// Delivery is effectively-at-most-once per batch: the executor sends a batch on ONE RPC and
 /// never re-sends it once the RPC has been started (an agent may already hold the command). The
@@ -77,6 +83,10 @@ struct GatewayForwardRoute {
     grpc::Channel* channel = nullptr;
     /// The metric label: the matched config key or "unknown", never a wire value.
     std::string label;
+    /// Gate 3 F3: the cluster's protective channel (its own HTTP/2 connection), used for a
+    /// protective batch when set; null falls back to `stub`/`channel` (tests).
+    ::yuzu::server::v1::ManagementService::Stub* protective_stub = nullptr;
+    grpc::Channel* protective_channel = nullptr;
 };
 
 /// One SendCommand call: one command, many DISTINCT agents of one cluster.
@@ -140,6 +150,10 @@ void plan_gateway_forward(const std::vector<Item>& pending, Resolve&& resolve,
     struct Group {
         std::size_t base_bytes;
         std::vector<Chunk> chunks; // open and full ones; only the members matter for duplicates
+        // Gate 3 F8: chunks before this index can take no further agent (full by agent count, or
+        // by bytes for even an empty id), so they are never scanned again. Without it every entry scanned every earlier chunk of its group:
+        // O(N^2 / max_agents) for an N-agent fleet command.
+        std::size_t first_open = 0;
     };
     // Key: the route's stub pointer plus the command bytes.
     std::unordered_map<std::string, Group> groups;
@@ -166,7 +180,15 @@ void plan_gateway_forward(const std::vector<Item>& pending, Resolve&& resolve,
 
         const std::size_t cost = gateway_forward_agent_cost(item.agent_id.size());
         Chunk* target = nullptr;
-        for (auto& chunk : group.chunks) {
+        const auto closed = [&](const Chunk& c) {
+            return c.members.size() >= max_agents ||
+                   (!c.members.empty() &&
+                    c.bytes + gateway_forward_agent_cost(0) > limits.max_request_bytes);
+        };
+        while (group.first_open < group.chunks.size() && closed(group.chunks[group.first_open]))
+            ++group.first_open;
+        for (std::size_t c = group.first_open; c < group.chunks.size(); ++c) {
+            Chunk& chunk = group.chunks[c];
             if (chunk.members.contains(item.agent_id))
                 continue;
             if (chunk.members.size() >= max_agents)
@@ -300,8 +322,10 @@ public:
         std::size_t ok_count = 0;
     };
 
-    /// Ends the stream. Callable once.
-    [[nodiscard]] Outcome finish(GatewayBatchEnd end, int grpc_code = 0) const {
+    /// Ends the stream. Callable once. `connect_attempts` is the executor's pre-send attempt
+    /// count, named in the `gateway_unreachable` detail.
+    [[nodiscard]] Outcome finish(GatewayBatchEnd end, int grpc_code = 0,
+                                 int connect_attempts = 3) const {
         Outcome out;
         for (const auto& [agent_id, st] : state_) {
             if (st.terminal) {
@@ -344,13 +368,16 @@ public:
                 r.reason_code = "gateway_forward_failed";
                 r.detail = "Gateway SendCommand RPC failed with grpc status " +
                            std::to_string(grpc_code) +
-                           " — see server logs for the transport error detail";
+                           " after the command was sent; it was not re-sent, and it may have "
+                           "run on the agent without its result arriving (see server logs for "
+                           "the transport error detail)";
                 r.metric_status = "other";
                 break;
             case GatewayBatchEnd::kNeverSent:
                 r.reason_code = "gateway_unreachable";
-                r.detail = "Gateway unreachable after 3 connection attempts — command not "
-                           "delivered";
+                r.detail = "Gateway unreachable after " + std::to_string(connect_attempts) +
+                           (connect_attempts == 1 ? " connection attempt" : " connection attempts") +
+                           " — command not delivered";
                 r.metric_status = "unavailable";
                 break;
             case GatewayBatchEnd::kShutdownNotSent:

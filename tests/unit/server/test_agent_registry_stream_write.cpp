@@ -794,7 +794,9 @@ TEST_CASE("take_protective_answer: once per protective command written to the st
     CHECK_FALSE(f.registry.take_protective_answer("agent-2", "q1"));     // another agent
     CHECK(f.registry.take_protective_answer("agent-1", "q1"));
     CHECK_FALSE(f.registry.take_protective_answer("agent-1", "q1")); // consumed: one frame only
-    CHECK(f.registry.take_protective_answer("agent-1", "g1"));
+    // Gate 3 F6: a Guardian rule push is not recorded: its direct answer is dropped by the
+    // Subscribe loop before the ingest gate, so a record would never be consumed.
+    CHECK_FALSE(f.registry.take_protective_answer("agent-1", "g1"));
     // A write that failed is forgotten.
     stream.release(false);
     CHECK_FALSE(f.registry.send_to("agent-1", prot("q2", "firewall", "release")));

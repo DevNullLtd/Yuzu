@@ -672,8 +672,9 @@ struct AgentSession {
     std::mutex stream_mu;
     /// Serialises writes on `stream`; the only lock held across one (LOCKS, above).
     std::mutex write_mu;
-    /// Governance F2: command ids of PROTECTIVE commands (`is_protective_action`) written to this
-    /// session's direct stream and not yet answered terminally. The server's own dispatch record:
+    /// Governance F2: command ids of CONTAINMENT commands (`is_firewall_control_plugin`; a
+    /// `__guard__` reply never reaches the ingest gate on the direct path, so it is not recorded)
+    /// written to this session's direct stream and not yet answered terminally. The server's own dispatch record:
     /// `AgentRegistry::take_protective_answer` consumes an id on the first terminal answer, which
     /// alone may take the ingest gate's protective route. Bounded at
     /// `kMaxProtectiveAwaiting` (the oldest id is forgotten: its answer then takes the ordinary

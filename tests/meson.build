@@ -6166,6 +6166,15 @@ test('response ingest gate wiring lexical gate',
   timeout: 30,
 )
 
+# ServerImpl::stop() stops the gateway forwarder (its workers reach the tracker and the stores)
+# before any of them is nulled or released; ServerImpl's teardown has no unit harness. Self-testing.
+test('gateway forward stop order lexical gate',
+  _python3_test,
+  args: [files('test_gateway_forward_stop_order_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # The operator repair statement of the device removals feed is printed once in the review record and
 # copied into the [clock-repair] unit case; a C++ test cannot read docs/, so this pins the two together.
 test('removals repair statement pin (#8842)',

@@ -33,34 +33,45 @@
 ///      so its batch-mates, behind its own frames.
 ///   6. Protective lane (ADR-2005's agent-side pattern, applied here). A batch whose command is
 ///      protective (`is_protective_forward`: the ONE predicate `is_protective_action`, never a
-///      second list) waits in its own queue, which every worker takes first, and may run on any
-///      worker. An ordinary batch starts only while fewer than `max_workers - reserved` ordinary
+///      second list) waits in a protective queue, which every worker takes before the ordinary
+///      one. An ordinary batch starts only while fewer than `max_workers - reserved` ordinary
 ///      batches are in flight (`ordinary_may_start_locked`, the one admission rule), so
 ///      `reserved` workers are always free of fleet questions that can hold a worker for up to
 ///      `timeout_seconds + deadline_slack` (360 s by default). The lane guarantees a worker, not
 ///      completion: the gateway, the agent's link and the response ingest gate are shared.
-///   7. Unanswered protective batches never starve a new one (governance F1, 2026-12-13). The
-///      threat: compromised, quarantined agents that accept every protective command and never
-///      answer. The containment reconciler sends each such device a status read every 300 s and
-///      a re-apply after 60 s, so with the router's 360 s hold a few such devices could occupy
-///      every reserved worker and queue a new quarantine for another device behind them. Three
-///      measures, each closing a different part:
+///   7. Containment before rule pushes, and unanswered protective batches never starve a new
+///      containment action (governance F1 and Gate 3 F2, 2026-12-13). The threats: compromised,
+///      quarantined agents that accept every protective command and never answer (the
+///      containment reconciler sends each a status read every 300 s and a re-apply after 60 s),
+///      and a fleet-wide Guardian rule push, which carries one command id per agent and so
+///      queues one ONE-AGENT protective batch per device (40,000 at 40,000 agents). Measures:
 ///        a. A protective batch is sent with `protective_timeout_seconds` (60 s) and held at most
-///           that plus `protective_deadline_slack` (15 s), not 360 s. A protective action is a
-///           local firewall or rule-store change the agent runs on its own reserved worker
-///           (ADR-2005); an honest agent answers in seconds.
+///           that plus `protective_deadline_slack` (15 s) once sent, not 360 s.
 ///        b. At most ONE protective batch is in flight per agent (`protective_agents_`). A later
 ///           protective batch naming a busy agent waits for that agent only: its other agents
-///           are split off and sent at once. So an unanswering device holds at most one worker,
-///           whatever the reconciler sends it, and a second command for it queues behind its
-///           own first one, never behind another device's.
-///        c. A protective batch that finds no idle worker starts one more, up to
-///           `max_workers + protective_overflow` threads (128 by default), instead of waiting.
-///      Together: a new protective batch for a device with nothing in flight starts at once
-///      unless at least `reserved + protective_overflow` OTHER devices (72 by default) each hold
-///      an unanswered protective command at that moment, and even then waits at most 75 s.
-///      The overflow threads are ordinary members of the pool (joined by stop(); idle ones wait
-///      on `cv_`) and never raise the ordinary bound.
+///           are split off and sent at once. So an unanswering device holds at most one worker.
+///        c. Two protective queues (`gateway_forward_lane`): CONTAINMENT
+///           (`is_firewall_control_plugin`, the existing closed four-action set) is taken first
+///           by every worker; GUARD (`__guard__.push_rules`, the rest of the protective set) only
+///           after it. A containment batch that finds no idle worker starts one more thread, up
+///           to `max_workers + protective_overflow` (128 by default); a rule push never does.
+///        d. A rule push runs on at most `reserved / 2` of the reserved workers (4 by default)
+///           plus at most half of the ordinary bound (28 by default, counted against that bound),
+///           so it can occupy neither the whole reserve nor the whole ordinary lane: ordinary
+///           batches keep at least half the ordinary bound, and at least `reserved - reserved/2`
+///           workers (4) plus the overflow are left to containment alone.
+///      What this does and does not promise: a new CONTAINMENT batch for a device with nothing
+///      protective in flight is taken by a worker as soon as it is queued, whatever the rule-push
+///      backlog, unless at least `reserved - reserved/2 + protective_overflow` (68 by default)
+///      OTHER devices each hold an unanswered containment batch at that moment, or no thread
+///      could be started. In that case it waits for one of those to end, each held at most 75 s
+///      once SENT; before sending, a worker can also spend up to `connect_attempts` connection
+///      waits and their backoff on an unreachable gateway (about 21 s by default), and after the
+///      stream ends it applies the batch's outcomes through the ingest gate. A device's second
+///      protective command waits behind its own first one. Rule pushes queue behind each other
+///      and behind containment, never the other way round. The overflow threads are ordinary
+///      members of the pool (joined by stop(); idle ones wait on `cv_`) and never raise the
+///      ordinary bound.
 ///
 /// The I/O is injected (`GatewayForwardIo`), so the unit tests drive a real in-process gRPC
 /// ManagementService and record what is applied and counted.
@@ -164,6 +175,11 @@ inline constexpr std::size_t kGatewayForwardReservedProtectiveWorkers = 8;
     return ::yuzu::protective::is_protective_action(cmd.plugin(), cmd.action());
 }
 
+/// Invariant 7c: which queue a batch waits in. Containment is `is_firewall_control_plugin` (the
+/// closed four-action set), the rest of `is_protective_action` is a rule push; no third list.
+enum class GatewayForwardLane { kContainment, kGuard, kOrdinary };
+[[nodiscard]] GatewayForwardLane gateway_forward_lane(const ::yuzu::agent::v1::CommandRequest& cmd);
+
 /// What the executor admits. `frame_cap`'s output budget is the response store's
 /// `--response-max-rows-per-agent` in production (response_frame_budget.hpp).
 /// `reserved_protective` is clamped by `gateway_forward_reserved_protective`.
@@ -182,14 +198,15 @@ public:
     GatewayForwardExecutor(const GatewayForwardExecutor&) = delete;
     GatewayForwardExecutor& operator=(const GatewayForwardExecutor&) = delete;
 
-    /// Queues one batch (in the protective queue when `is_protective_forward(batch.cmd)`). False
+    /// Queues one batch (in the queue `gateway_forward_lane(batch.cmd)` names). False
     /// when the executor is stopped, the batch is empty (an empty
     /// `agent_ids` is a gateway-wide broadcast, never sent), or no worker could be started: the
     /// caller then resolves the batch's agents itself. Does not throw on a refused batch; it may
     /// throw `bad_alloc` while queueing, in which case nothing was queued.
     [[nodiscard]] bool submit(GatewayForwardBatch batch);
 
-    /// See invariant 4. Idempotent; safe to call from the destructor.
+    /// See invariant 4. Idempotent; safe to call from the destructor. A concurrent second caller
+    /// returns only after the first has joined every worker.
     void stop() noexcept;
 
     /// True once nothing is queued or in flight (tests).
@@ -200,6 +217,9 @@ public:
     [[nodiscard]] std::size_t in_flight() const;
     /// Workers held back for protective batches (after the clamp).
     [[nodiscard]] std::size_t reserved_protective() const noexcept { return reserved_protective_; }
+    /// Invariant 7d: reserved workers a rule push may use, and its share of the ordinary bound.
+    [[nodiscard]] std::size_t guard_reserve() const noexcept { return guard_reserve_; }
+    [[nodiscard]] std::size_t guard_spill_cap() const noexcept { return guard_spill_cap_; }
     [[nodiscard]] std::size_t workers() const;
     /// True once `stop()` has begun.
     [[nodiscard]] bool stopped() const;
@@ -220,11 +240,17 @@ private:
     void publish_depth_locked();
     /// Invariant 6's one admission rule for an ordinary batch.
     [[nodiscard]] bool ordinary_may_start_locked() const noexcept;
+    /// Invariant 7d's admission rule for a rule push.
+    [[nodiscard]] bool guard_may_start_locked() const noexcept;
     [[nodiscard]] bool work_ready_locked();
-    /// Invariant 7b: moves the first protective batch, or the part of it whose agents have no
+    [[nodiscard]] bool runnable_locked(const std::deque<GatewayForwardBatch>& q, bool& dirty) const;
+    /// Invariant 7b: moves the first batch of `q`, or the part of it whose agents have no
     /// protective batch in flight, into `out` and marks those agents busy. False when every
-    /// queued protective batch names only busy agents.
-    bool take_protective_locked(GatewayForwardBatch& out);
+    /// queued batch names only busy agents (then clears `dirty`).
+    bool take_protective_locked(std::deque<GatewayForwardBatch>& q, bool& dirty,
+                                GatewayForwardBatch& out);
+    /// What a running batch counts against (invariants 6 and 7d).
+    enum class Slot { kContainment, kGuardReserve, kGuardSpill, kOrdinary };
     bool sleep_unless_stopping(std::chrono::milliseconds d);
     void apply_guarded(const std::string& agent_id, const ::yuzu::agent::v1::CommandResponse& r,
                        const std::string& command_id, bool protective_terminal);
@@ -244,20 +270,27 @@ private:
     GatewayForwardTiming timing_;
     GatewayForwardPolicy policy_;
     const std::size_t reserved_protective_;
+    const std::size_t guard_reserve_;   // invariant 7d
+    const std::size_t guard_spill_cap_; // invariant 7d
 
+    std::mutex stop_mu_; // held for the whole of stop(); taken before mu_, never under it
     mutable std::mutex mu_;
     std::condition_variable cv_; // queue / stop / idle
-    std::deque<GatewayForwardBatch> queue_;      // ordinary batches
-    std::deque<GatewayForwardBatch> protective_; // protective batches, taken first
+    std::deque<GatewayForwardBatch> queue_;       // ordinary batches
+    std::deque<GatewayForwardBatch> containment_; // containment batches, taken first
+    std::deque<GatewayForwardBatch> guard_;       // rule pushes, taken after containment
     std::vector<std::thread> threads_;
     std::size_t idle_workers_ = 0;
     std::size_t in_flight_ = 0;          // every batch being sent
-    std::size_t ordinary_in_flight_ = 0; // the ordinary ones among them
+    std::size_t ordinary_in_flight_ = 0; // the ordinary ones among them, rule-push spill included
+    std::size_t guard_in_flight_ = 0;    // rule pushes on reserved workers (7d)
+    std::size_t guard_spill_ = 0;        // rule pushes counted against the ordinary bound (7d)
     bool stopping_ = false;
     std::atomic<bool> stop_requested_{false}; // stopping_, readable without mu_ (apply_synthetic)
     std::unordered_set<grpc::ClientContext*> live_contexts_;
     std::unordered_set<std::string> protective_agents_; // invariant 7b
-    bool protective_dirty_ = false; // a queued protective batch may have become runnable
+    bool containment_dirty_ = false; // a queued containment batch may have become runnable
+    bool guard_dirty_ = false;       // a queued rule push may have become runnable
 };
 
 } // namespace yuzu::server

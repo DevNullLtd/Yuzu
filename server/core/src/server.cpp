@@ -8035,8 +8035,8 @@ public:
                 .set(static_cast<double>(ingest_cap));
             metrics_.describe("yuzu_server_response_ingest_waited_total",
                               "Response frames that waited for an ingest permit (the gate was "
-                              "full), by path (direct/gateway) and result (admitted/timeout; a "
-                              "timeout is dropped and counted on "
+                              "full), by path (direct/gateway/protective) and result "
+                              "(admitted/timeout; a timeout is dropped and counted on "
                               "ingest_dropped_total{reason=ingest_gate_timeout})",
                               "counter");
             metrics_.describe("yuzu_server_response_ingest_wait_seconds_total",
@@ -16933,7 +16933,9 @@ private:
                 [this](const std::optional<std::string>& cluster_id) {
                     auto r = gw_mgmt_pool_->resolve(cluster_id);
                     return yuzu::server::GatewayForwardRoute{r.stub, r.channel,
-                                                             std::move(r.label)};
+                                                             std::move(r.label),
+                                                             r.protective_stub,
+                                                             r.protective_channel};
                 },
                 yuzu::server::GatewayForwardLimits{}, plan);
         } catch (...) {

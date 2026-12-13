@@ -105,9 +105,15 @@ not need (there the agent's own commands are the only callers): a protective cal
 gateway time limit (75 s with its deadline margin); at most one protective call is in flight per
 agent, so an unanswering device holds at most one worker and its later protective calls wait
 behind its own first one, a call naming it and other devices sending the others at once; and a
-protective call that finds no idle worker starts one more, up to 64 past the pool. A new
-protective call for a device with nothing in flight then waits only if 72 or more other devices
-each hold an unanswered protective call, and then for at most 75 s.
+containment call that finds no idle worker starts one more, up to 64 past the pool. Gate 3
+(2026-12-13) split the protective queue in two: containment (`is_firewall_control_plugin`) is
+taken before a Guardian rule push, which carries one command id per agent (so a fleet push is one
+one-agent call per device) and may hold at most half the reserve (4) plus half the ordinary bound
+(28), never an overflow thread. A new containment call for a device with nothing protective in
+flight is then taken at once, whatever the rule-push backlog, unless 68 or more other devices
+each hold an unanswered containment call; it then waits for one of those to end, each held at
+most 75 s once sent, plus, before sending, the connection wait and backoff on an unreachable
+gateway (about 21 s by default) and, after the stream ends, the ingest of that call's outcomes.
 
 ## Invariants (catastrophic-if-violated)
 

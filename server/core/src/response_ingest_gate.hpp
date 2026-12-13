@@ -359,6 +359,10 @@ private:
                 admit_locked(path);
                 return true;
             }
+            // Copied BEFORE queueing (Gate 3): a std::function copy can throw, and a throw after
+            // a dispatcher admitted this waiter would leak its permit. A throw here leaves nothing
+            // queued or admitted.
+            obs = observer_;
             const auto start = Clock::now();
             Waiter w;
             const auto it = q.insert(q.end(), &w);
@@ -384,7 +388,6 @@ private:
                 q.erase(it); // dispatch removes an admitted waiter; a timed-out one removes itself
             waited = Clock::now() - start;
             waiting_after = waiting_locked();
-            obs = observer_;
         }
         if (obs) {
             try {

@@ -984,8 +984,12 @@ bool AgentRegistry::deliver(AgentSession& s, const std::string& agent_id,
         return false; // before any Write: nothing reaches a stream that did not prove the agent
     // Governance F2: remember a protective command BEFORE the write (the answer can arrive
     // before Write returns), so its terminal answer takes the ingest gate's protective route.
-    const bool protective = yuzu::protective::is_protective_action(cmd.wire().plugin(),
-                                                                   cmd.wire().action()) &&
+    // Only the containment actions (`is_firewall_control_plugin`): a `__guard__.push_rules`
+    // answer never reaches the ingest gate on this path (the Subscribe loop drops every
+    // `__guard__` reply first), so its id would never be consumed and would only fill this
+    // session's record (Gate 3 F6).
+    const bool protective = yuzu::protective::is_firewall_control_plugin(cmd.wire().plugin(),
+                                                                         cmd.wire().action()) &&
                             !cmd.wire().command_id().empty();
     if (protective) {
         std::lock_guard plock(s.protective_mu);

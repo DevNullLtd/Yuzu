@@ -2401,6 +2401,13 @@ void AgentServiceImpl::process_gateway_synthetic_outcomes(
     std::optional<ResponseIngestGate::Permit> permit;
     for (std::size_t i = 0; i < outcomes.size(); ++i) {
         const auto& o = outcomes[i];
+        // Gate 3 F5: the permit is given back every kSyntheticOutcomesPerPermit outcomes and
+        // taken again (FIFO, behind whoever waits), so one batch end of up to 1000 agents never
+        // holds a permit (on the protective route, one of its few) for the whole set. Still
+        // undroppable: every re-entry waits until admitted. Not once `abandon` is set: shutdown
+        // keeps the permit it holds, so stop() waits for at most one more admission per call.
+        if (permit && i % kSyntheticOutcomesPerPermit == 0 && !abandon.load())
+            permit.reset();
         if (!permit || ingest_gate_.this_thread_lost_slot()) {
             permit.reset(); // a lost slot holds nothing; releasing resets this thread's state
             permit.emplace(ingest_gate_.enter_until_admitted(path, abandon));

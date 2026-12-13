@@ -70,10 +70,12 @@
 #include "../test_log_capture.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -456,6 +458,106 @@ TEST_CASE("process_gateway_response: a frame past the ingest wait budget is drop
     auto rows = h.responses.query_by_execution("exec-late", kAllRows);
     REQUIRE(rows.has_value());
     CHECK(rows->empty());
+}
+
+// Gate 3 F5: a batch end's synthetic outcomes give their protective permit back every
+// kSyntheticOutcomesPerPermit outcomes, so another protective answer waiting behind them is
+// admitted part-way through (FIFO), not after the whole set; and none of the set is dropped.
+TEST_CASE("process_gateway_synthetic_outcomes: gives its permit back part-way, drops nothing",
+          "[pg][agent_service][ingest_gate][f5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    TrackerScope ts{h.svc, pool};
+    h.svc.record_command_dispatch("cmd-chunk", "firewall", "", "exec-chunk");
+    constexpr std::size_t kN = 100;
+    std::vector<yuzu::server::GatewaySyntheticOutcome> outcomes;
+    for (std::size_t i = 0; i < kN; ++i)
+        outcomes.push_back({"agent-" + std::to_string(i),
+                            yuzu::server::build_gateway_forward_terminal_failure(
+                                "cmd-chunk", "gateway_no_response", "no answer")});
+    h.svc.set_response_ingest_capacity(1); // 0 = unbounded: the gate would admit everyone
+    auto& gate = h.svc.response_ingest_gate();
+    const auto poll = [](auto&& pred) {
+        for (int i = 0; i < 2000 && !pred(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        return pred();
+    };
+
+    // Both protective permits are held by two holder threads (a thread re-entering the gate
+    // reuses its own permit, so each holder needs its own thread).
+    std::array<std::atomic<bool>, 2> release_holder{};
+    std::atomic<int> holders_in{0};
+    std::atomic<bool> abandon{false};
+    std::atomic<bool> release_other{false};
+    std::vector<std::thread> holders;
+    std::thread batch;
+    std::thread other;
+    // A failed REQUIRE unwinds through here: every thread is released and joined (bounded).
+    struct Joiner {
+        std::function<void()> fn;
+        ~Joiner() { fn(); }
+    } const joiner{[&] {
+        for (auto& r : release_holder)
+            r = true;
+        release_other = true;
+        abandon = true;
+        for (auto* t : {&batch, &other})
+            if (t->joinable())
+                t->join();
+        for (auto& t : holders)
+            if (t.joinable())
+                t.join();
+    }};
+    for (int k = 0; k < 2; ++k)
+        holders.emplace_back([&, k] {
+            auto p = gate.enter(yuzu::server::IngestPath::kProtective);
+            if (p.admitted())
+                ++holders_in;
+            for (int i = 0; i < 6000 && !release_holder[k]; ++i) // bounded: 30 s
+                std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        });
+    REQUIRE(poll([&] { return holders_in.load() == 2; }));
+
+    std::atomic<bool> batch_done{false};
+    batch = std::thread([&] {
+        h.svc.process_gateway_synthetic_outcomes(outcomes, /*protective=*/true, abandon);
+        batch_done = true;
+    });
+    REQUIRE(poll([&] { return gate.waiting() == 1; }));
+    // Another protective answer queues behind the batch end.
+    std::atomic<bool> other_admitted{false};
+    std::atomic<std::size_t> rows_when_admitted{0};
+    other = std::thread([&] {
+        auto p = gate.enter_until_admitted(yuzu::server::IngestPath::kProtective, abandon);
+        if (p.admitted()) {
+            auto rows = h.responses.query_by_execution("exec-chunk", kAllRows);
+            rows_when_admitted = rows ? rows->size() : 0;
+            other_admitted = true;
+        }
+        for (int i = 0; i < 6000 && !release_other; ++i) // bounded: 30 s
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    });
+    REQUIRE(poll([&] { return gate.waiting() == 2; }));
+    // ONE permit free: the batch takes it (FIFO first); `other` waits until the batch gives it
+    // back after its first chunk, then is admitted ahead of the batch's re-entry. Without the
+    // give-back `other` would be admitted only after all kN outcomes.
+    release_holder[0] = true;
+    holders[0].join();
+    REQUIRE(poll([&] { return other_admitted.load(); }));
+    CHECK(rows_when_admitted.load() ==
+          AgentServiceImpl::kSyntheticOutcomesPerPermit);
+    CHECK_FALSE(batch_done.load());
+    release_other = true;
+    other.join();
+    release_holder[1] = true;
+    holders[1].join();
+    REQUIRE(poll([&] { return batch_done.load(); }));
+    batch.join();
+    auto rows = h.responses.query_by_execution("exec-chunk", kAllRows);
+    REQUIRE(rows.has_value());
+    CHECK(rows->size() == kN); // nothing dropped
+    CHECK(gate.in_use(yuzu::server::IngestPath::kProtective) == 0);
 }
 
 // ── #4672 — gateway-forward terminal-failure synthesis resolves the

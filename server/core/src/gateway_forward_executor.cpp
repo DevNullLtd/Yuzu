@@ -19,34 +19,58 @@ GatewayForwardExecutor::GatewayForwardExecutor(std::size_t max_workers, GatewayF
     : max_workers_(std::max<std::size_t>(1, max_workers)), io_(std::move(io)), timing_(timing),
       policy_(policy),
       reserved_protective_(gateway_forward_reserved_protective(max_workers_,
-                                                               policy.reserved_protective)) {}
+                                                               policy.reserved_protective)),
+      guard_reserve_(reserved_protective_ / 2),
+      guard_spill_cap_(std::max<std::size_t>(1, (max_workers_ - reserved_protective_) / 2)) {}
+
+GatewayForwardLane gateway_forward_lane(const ::yuzu::agent::v1::CommandRequest& cmd) {
+    if (::yuzu::protective::is_firewall_control_plugin(cmd.plugin(), cmd.action()))
+        return GatewayForwardLane::kContainment;
+    if (is_protective_forward(cmd))
+        return GatewayForwardLane::kGuard;
+    return GatewayForwardLane::kOrdinary;
+}
 
 bool GatewayForwardExecutor::ordinary_may_start_locked() const noexcept {
     return ordinary_in_flight_ < max_workers_ - reserved_protective_;
 }
 
-bool GatewayForwardExecutor::work_ready_locked() {
-    if (!queue_.empty() && ordinary_may_start_locked())
-        return true;
-    if (protective_.empty() || !protective_dirty_)
+bool GatewayForwardExecutor::guard_may_start_locked() const noexcept {
+    return guard_in_flight_ < guard_reserve_ ||
+           (ordinary_may_start_locked() && guard_spill_ < guard_spill_cap_);
+}
+
+bool GatewayForwardExecutor::runnable_locked(const std::deque<GatewayForwardBatch>& q,
+                                             bool& dirty) const {
+    if (q.empty() || !dirty)
         return false;
-    // Invariant 7b: runnable only if some queued protective batch names an agent with nothing in
-    // flight. Re-checked only after a push or a release (`protective_dirty_`), so idle workers
-    // woken for other reasons do not rescan a queue that cannot have changed.
-    for (const auto& b : protective_) {
+    // Invariant 7b: runnable only if some queued batch names an agent with nothing protective in
+    // flight. Re-checked only after a push or a release (`dirty`), so idle workers woken for
+    // other reasons do not rescan a queue that cannot have changed. The scan stops at the first
+    // runnable batch: with distinct agents (a fleet rule push) that is the front.
+    for (const auto& b : q) {
         for (const auto& id : b.agent_ids) {
             if (!protective_agents_.contains(id))
                 return true;
         }
     }
-    protective_dirty_ = false;
+    dirty = false;
     return false;
 }
 
-bool GatewayForwardExecutor::take_protective_locked(GatewayForwardBatch& out) {
-    if (protective_.empty() || !protective_dirty_)
+bool GatewayForwardExecutor::work_ready_locked() {
+    if (runnable_locked(containment_, containment_dirty_))
+        return true;
+    if (guard_may_start_locked() && runnable_locked(guard_, guard_dirty_))
+        return true;
+    return !queue_.empty() && ordinary_may_start_locked();
+}
+
+bool GatewayForwardExecutor::take_protective_locked(std::deque<GatewayForwardBatch>& q,
+                                                    bool& dirty, GatewayForwardBatch& out) {
+    if (q.empty() || !dirty)
         return false;
-    for (auto it = protective_.begin(); it != protective_.end(); ++it) {
+    for (auto it = q.begin(); it != q.end(); ++it) {
         std::vector<std::string> free_ids;
         std::vector<std::string> busy_ids;
         for (const auto& id : it->agent_ids)
@@ -79,11 +103,11 @@ bool GatewayForwardExecutor::take_protective_locked(GatewayForwardBatch& out) {
             it->agent_ids = std::move(busy_ids);
         } else {
             out = std::move(*it);
-            protective_.erase(it);
+            q.erase(it);
         }
         return true;
     }
-    protective_dirty_ = false;
+    dirty = false;
     return false;
 }
 
@@ -99,19 +123,20 @@ GatewayForwardExecutor::~GatewayForwardExecutor() {
 bool GatewayForwardExecutor::submit(GatewayForwardBatch batch) {
     if (batch.agent_ids.empty() || batch.route.stub == nullptr)
         return false; // an empty agent_ids is a broadcast to the whole gateway: never sent
-    const bool protective = is_protective_forward(batch.cmd);
+    const GatewayForwardLane lane = gateway_forward_lane(batch.cmd);
+    const bool containment = lane == GatewayForwardLane::kContainment;
     std::unique_lock lock(mu_);
     if (stopping_)
         return false;
     // Start a worker when none is idle and the bound allows one. Workers are started lazily so a
-    // server that never forwards holds none. Both queues count: an idle worker held back by the
-    // ordinary bound still takes a protective batch. A protective batch may start one past
-    // `max_workers`, up to the overflow (invariant 7c), so it never waits for a worker held by
-    // an unanswered earlier batch.
+    // server that never forwards holds none. Every queue counts: an idle worker held back by the
+    // ordinary bound still takes a containment batch. Only a CONTAINMENT batch may start one past
+    // `max_workers`, up to the overflow (invariant 7c), so it never waits for a worker held by an
+    // unanswered earlier batch; a Guardian rule push never takes an overflow thread.
     const std::size_t thread_bound =
-        protective ? max_workers_ + policy_.protective_overflow : max_workers_;
+        containment ? max_workers_ + policy_.protective_overflow : max_workers_;
     const std::size_t waiting_work =
-        protective ? protective_.size() : queue_.size() + protective_.size();
+        containment ? containment_.size() : queue_.size() + guard_.size() + containment_.size();
     if (idle_workers_ <= waiting_work && threads_.size() < thread_bound) {
         try {
             threads_.emplace_back([this] { worker_loop(); });
@@ -128,9 +153,19 @@ bool GatewayForwardExecutor::submit(GatewayForwardBatch batch) {
                          e.what(), threads_.size());
         }
     }
-    (protective ? protective_ : queue_).push_back(std::move(batch));
-    if (protective)
-        protective_dirty_ = true;
+    switch (lane) {
+    case GatewayForwardLane::kContainment:
+        containment_.push_back(std::move(batch));
+        containment_dirty_ = true;
+        break;
+    case GatewayForwardLane::kGuard:
+        guard_.push_back(std::move(batch));
+        guard_dirty_ = true;
+        break;
+    case GatewayForwardLane::kOrdinary:
+        queue_.push_back(std::move(batch));
+        break;
+    }
     publish_depth_locked();
     lock.unlock();
     // notify_all: cv_ is shared with wait_idle and the pre-send backoff sleep, so a single
@@ -147,27 +182,49 @@ void GatewayForwardExecutor::worker_loop() {
         --idle_workers_;
         if (stopping_)
             return; // stop() resolves what is still queued
-        // Invariant 6: a protective batch first, on any worker; an ordinary one only under the
-        // ordinary bound (work_ready_locked held, so one of the two is available). Invariant 7b:
-        // only the protective agents with nothing protective in flight.
+        // Invariant 6/7: a containment batch first, on any worker; then a Guardian rule push
+        // within its own bound (7d); an ordinary batch only under the ordinary bound
+        // (work_ready_locked held, so one of the three is available). Invariant 7b: only the
+        // protective agents with nothing protective in flight.
         GatewayForwardBatch batch;
-        bool protective = false;
+        Slot slot = Slot::kOrdinary;
+        bool taken = false;
         try {
-            protective = take_protective_locked(batch);
+            if (take_protective_locked(containment_, containment_dirty_, batch)) {
+                slot = Slot::kContainment;
+                taken = true;
+            } else if (guard_may_start_locked() &&
+                       take_protective_locked(guard_, guard_dirty_, batch)) {
+                slot = guard_in_flight_ < guard_reserve_ ? Slot::kGuardReserve : Slot::kGuardSpill;
+                taken = true;
+            }
         } catch (...) {
             // An allocation failure while splitting or marking: nothing was taken. Wait for the
             // next push or release before scanning again, so this worker does not spin.
-            protective_dirty_ = false;
+            containment_dirty_ = false;
+            guard_dirty_ = false;
         }
-        if (!protective) {
+        if (!taken) {
             if (queue_.empty() || !ordinary_may_start_locked())
-                continue; // the runnable protective work was taken by another worker
+                continue; // the runnable work was taken by another worker
             batch = std::move(queue_.front());
             queue_.pop_front();
         }
         ++in_flight_;
-        if (!protective)
+        switch (slot) {
+        case Slot::kContainment:
+            break;
+        case Slot::kGuardReserve:
+            ++guard_in_flight_;
+            break;
+        case Slot::kGuardSpill:
+            ++guard_spill_;
             ++ordinary_in_flight_;
+            break;
+        case Slot::kOrdinary:
+            ++ordinary_in_flight_;
+            break;
+        }
         publish_depth_locked();
         lock.unlock();
         try {
@@ -185,12 +242,26 @@ void GatewayForwardExecutor::worker_loop() {
         }
         lock.lock();
         --in_flight_;
-        if (protective) {
+        switch (slot) {
+        case Slot::kContainment:
+            break;
+        case Slot::kGuardReserve:
+            --guard_in_flight_;
+            break;
+        case Slot::kGuardSpill:
+            --guard_spill_;
+            --ordinary_in_flight_;
+            break;
+        case Slot::kOrdinary:
+            --ordinary_in_flight_;
+            break;
+        }
+        if (slot != Slot::kOrdinary) {
             for (const auto& id : batch.agent_ids)
                 protective_agents_.erase(id);
-            protective_dirty_ = true; // a batch waiting for these agents may run now
-        } else {
-            --ordinary_in_flight_;
+            // A batch waiting for these agents, or for a rule-push slot, may run now.
+            containment_dirty_ = true;
+            guard_dirty_ = true;
         }
         publish_depth_locked();
         cv_.notify_all(); // wait_idle
@@ -201,7 +272,7 @@ void GatewayForwardExecutor::publish_depth_locked() {
     if (!io_.depth)
         return;
     try {
-        io_.depth(queue_.size() + protective_.size(), in_flight_);
+        io_.depth(queue_.size() + containment_.size() + guard_.size(), in_flight_);
     } catch (...) { // NOLINT(bugprone-empty-catch): a lost gauge update only
     }
 }
@@ -326,7 +397,8 @@ void GatewayForwardExecutor::resolve_all(const GatewayForwardBatch& batch, Gatew
                                          int grpc_code) {
     try {
         const GatewayBatchTally tally(batch.cmd.command_id(), batch.agent_ids, policy_.frame_cap);
-        resolve_outcome(batch, tally.finish(end, grpc_code));
+        resolve_outcome(batch,
+                        tally.finish(end, grpc_code, std::max(1, timing_.connect_attempts)));
     } catch (...) {
         try {
             spdlog::error("Gateway forwarding: could not resolve the {} agent(s) of command {} "
@@ -351,10 +423,16 @@ void GatewayForwardExecutor::run_batch(const GatewayForwardBatch& batch) {
         protective ? timing_.protective_timeout_seconds : timing_.timeout_seconds;
     const auto deadline_slack =
         protective ? timing_.protective_deadline_slack : timing_.deadline_slack;
+    // Gate 3 F3: a protective batch goes on the cluster's protective channel, its own HTTP/2
+    // connection, so slow, large ordinary streams cannot stall it at the gateway's send limit.
+    const bool own_connection = protective && batch.route.protective_stub != nullptr;
+    auto* const stub = own_connection ? batch.route.protective_stub : batch.route.stub;
+    grpc::Channel* const channel =
+        own_connection ? batch.route.protective_channel : batch.route.channel;
 
     // Pre-send: wait for a READY connection. Nothing has been sent, so this is the one place a
     // retry is safe (invariant 1).
-    if (batch.route.channel != nullptr) {
+    if (channel != nullptr) {
         bool ready = false;
         for (int attempt = 0; attempt < std::max(1, timing_.connect_attempts); ++attempt) {
             {
@@ -364,7 +442,7 @@ void GatewayForwardExecutor::run_batch(const GatewayForwardBatch& batch) {
             }
             if (attempt > 0 && !sleep_unless_stopping(timing_.backoff_base * (1 << attempt)))
                 break;
-            if (batch.route.channel->WaitForConnected(std::chrono::system_clock::now() +
+            if (channel->WaitForConnected(std::chrono::system_clock::now() +
                                                       timing_.connect_wait)) {
                 ready = true;
                 break;
@@ -425,7 +503,7 @@ void GatewayForwardExecutor::run_batch(const GatewayForwardBatch& batch) {
 
     spdlog::debug("Forwarding command {} to gateway (cluster '{}') for {} agent(s)",
                   ::yuzu::log_id_token(cmd_id), label, batch.agent_ids.size());
-    auto reader = batch.route.stub->SendCommand(&ctx, req);
+    auto reader = stub->SendCommand(&ctx, req);
     mgmt::SendCommandResponse resp;
     std::size_t frames = 0;
     // Refused frames are logged once per kind per batch, then counted (governance F5): a stream
@@ -525,18 +603,25 @@ void GatewayForwardExecutor::run_batch(const GatewayForwardBatch& batch) {
 }
 
 void GatewayForwardExecutor::stop() noexcept {
+    // Gate 3: a second, concurrent stop() caller (the destructor after ServerImpl::stop(), say)
+    // waits here until the first has joined every worker and resolved every queued batch, so no
+    // caller returns while a worker may still run.
+    const std::lock_guard stop_lock(stop_mu_);
     std::deque<GatewayForwardBatch> leftover_protective; // swapped out, never copied: no allocation
+    std::deque<GatewayForwardBatch> leftover_guard;
     std::deque<GatewayForwardBatch> leftover;
     std::vector<std::thread> threads;
     {
         std::lock_guard lock(mu_);
-        if (stopping_ && threads_.empty() && queue_.empty() && protective_.empty())
+        if (stopping_ && threads_.empty() && queue_.empty() && containment_.empty() &&
+            guard_.empty())
             return;
         stopping_ = true;
         stop_requested_ = true;
         for (auto* ctx : live_contexts_)
             ctx->TryCancel();
-        leftover_protective.swap(protective_);
+        leftover_protective.swap(containment_);
+        leftover_guard.swap(guard_);
         leftover.swap(queue_);
         threads.swap(threads_);
         publish_depth_locked();
@@ -546,10 +631,11 @@ void GatewayForwardExecutor::stop() noexcept {
         if (t.joinable())
             t.join();
     }
-    // Governance F3: every queued batch's outcomes are applied in ONE call per lane, so stop()
-    // waits for at most one ingest admission per lane (`apply_synthetic` waits one wait budget
+    // Governance F3: every queued batch's outcomes are applied in ONE call per lane (three:
+    // containment, rule push, ordinary), so stop() waits for at most one ingest admission per
+    // lane (`apply_synthetic` waits one wait budget
     // once `stop_requested_` is set), not one per batch or per agent.
-    for (const auto* q : {&leftover_protective, &leftover}) {
+    for (const auto* q : {&leftover_protective, &leftover_guard, &leftover}) {
         if (q->empty())
             continue;
         std::vector<GatewaySyntheticOutcome> outcomes;
@@ -567,20 +653,20 @@ void GatewayForwardExecutor::stop() noexcept {
             } catch (...) { // NOLINT(bugprone-empty-catch): last resort
             }
         }
-        apply_synthetic_guarded(outcomes, q == &leftover_protective, "<shutdown>");
+        apply_synthetic_guarded(outcomes, q != &leftover, "<shutdown>");
     }
 }
 
 bool GatewayForwardExecutor::wait_idle(std::chrono::milliseconds timeout) {
     std::unique_lock lock(mu_);
     return cv_.wait_for(lock, timeout, [this] {
-        return queue_.empty() && protective_.empty() && in_flight_ == 0;
+        return queue_.empty() && containment_.empty() && guard_.empty() && in_flight_ == 0;
     });
 }
 
 std::size_t GatewayForwardExecutor::queued() const {
     std::lock_guard lock(mu_);
-    return queue_.size() + protective_.size();
+    return queue_.size() + containment_.size() + guard_.size();
 }
 
 std::size_t GatewayForwardExecutor::in_flight() const {

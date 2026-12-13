@@ -33,7 +33,7 @@
 ///     the dispatch hot path (`ServerImpl::forward_gateway_pending`).
 ///   - `classify_gateway_forward_response`: pure classification of one
 ///     `SendCommandResponse` read off a forwarding stream, extracted out of
-///     `forward_gateway_pending`'s detached-thread lambda (quality-engineer
+///     the forwarder's per-command lambda (now `GatewayBatchTally`) (quality-engineer
 ///     Gate 3 finding) so the agent-id mismatch guard and the `not_connected`
 ///     synthetic-failure detection are unit-testable without a live gRPC
 ///     connection — no fake `ManagementService` harness exists in this
@@ -190,11 +190,12 @@ public:
     /// management channel. The channel sits idle between commands, and a
     /// gateway node that stops answering WITHOUT resetting the connection (a
     /// dropped route, a frozen host, a partition) is otherwise undetectable:
-    /// every forward then runs to its 300 s deadline on a detached thread
-    /// (`forward_gateway_pending`). Pinging detects it in about
-    /// `kKeepaliveTimeMs + kKeepaliveTimeoutMs` (40 s), after which gRPC fails
-    /// the call as UNAVAILABLE and the forwarder's own retry/`gateway_unavailable`
-    /// path takes over.
+    /// every forward then holds a forwarding worker (gateway_forward_executor.hpp) until its
+    /// RPC deadline (360 s, or 75 s for a protective batch). Pinging detects it in about
+    /// `kKeepaliveTimeMs + kKeepaliveTimeoutMs` (40 s), after which gRPC fails the call as
+    /// UNAVAILABLE: a batch already sent is NOT re-sent (an agent may hold the command) and its
+    /// unanswered agents are resolved `gateway_unavailable`; only the pre-send wait for a ready
+    /// connection is retried.
     ///
     /// This does NOT add a second address or any failover: the management
     /// address is still ONE name, and surviving a dead node still depends on
@@ -212,6 +213,16 @@ public:
     static constexpr int kKeepaliveTimeMs = 30000;
     static constexpr int kKeepaliveTimeoutMs = 10000;
 
+    /// Gate 3 F1: the largest SendCommandResponse this server accepts from a gateway. The
+    /// gateway's agent listener accepts an agent CommandResponse of up to 4 MiB
+    /// (`max_message_bytes`, 4,194,304 in every shipped config), and the management service
+    /// wraps it with the agent id and two field headers. At the gRPC default receive limit
+    /// (also 4 MiB) one full-size agent frame ended the WHOLE batch's stream RESOURCE_EXHAUSTED,
+    /// and up to 999 batch-mates lost their answers. 1 MiB of headroom covers any agent id and
+    /// any framing. A gateway built with the paired fix replaces an over-limit frame with a
+    /// per-agent failure itself; this limit is what keeps an older gateway safe.
+    static constexpr int kMaxReceiveMessageBytes = (4 << 20) + (1 << 20);
+
     [[nodiscard]] static grpc::ChannelArguments default_channel_arguments() {
         grpc::ChannelArguments args;
         args.SetInt(GRPC_ARG_KEEPALIVE_TIME_MS, kKeepaliveTimeMs);
@@ -220,6 +231,20 @@ public:
         args.SetInt(GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS, 1);
         // Client side: never stop pinging because no DATA frame went by.
         args.SetInt(GRPC_ARG_HTTP2_MAX_PINGS_WITHOUT_DATA, 0);
+        args.SetMaxReceiveMessageSize(kMaxReceiveMessageBytes);
+        return args;
+    }
+
+    /// Gate 3 F3: the arguments of the PROTECTIVE channel, one per cluster beside the ordinary
+    /// one. Every batch of a cluster used to share one HTTP/2 connection, so slow, large
+    /// ordinary streams could fill its flow-control window and trip the gateway's 30 s
+    /// send-stall on a protective stream. A local subchannel pool gives this channel its own
+    /// connection (gRPC otherwise shares a subchannel between channels with equal arguments),
+    /// and the lane argument names it in channelz.
+    [[nodiscard]] static grpc::ChannelArguments protective_channel_arguments() {
+        grpc::ChannelArguments args = default_channel_arguments();
+        args.SetInt(GRPC_ARG_USE_LOCAL_SUBCHANNEL_POOL, 1);
+        args.SetString("yuzu.forward_lane", "protective");
         return args;
     }
 
@@ -236,12 +261,29 @@ public:
                 std::shared_ptr<grpc::ChannelCredentials> creds) {
         return create(address, std::move(creds), default_channel_arguments());
     }
+    /// The protective twin of `channel_via` (`protective_channel_arguments()`).
+    [[nodiscard]] static std::shared_ptr<grpc::Channel>
+    protective_channel_via(const ChannelCreateFn& create, const std::string& address,
+                           std::shared_ptr<grpc::ChannelCredentials> creds) {
+        return create(address, std::move(creds), protective_channel_arguments());
+    }
 
     static std::shared_ptr<grpc::Channel>
     default_channel_factory(const std::string& address,
                             std::shared_ptr<grpc::ChannelCredentials> creds) {
         // One line, checked by inspection: it passes the real creator to `channel_via`.
         return channel_via(
+            [](const std::string& a, std::shared_ptr<grpc::ChannelCredentials> c,
+               const grpc::ChannelArguments& args) {
+                return grpc::CreateCustomChannel(a, std::move(c), args);
+            },
+            address, std::move(creds));
+    }
+
+    static std::shared_ptr<grpc::Channel>
+    default_protective_channel_factory(const std::string& address,
+                                       std::shared_ptr<grpc::ChannelCredentials> creds) {
+        return protective_channel_via(
             [](const std::string& a, std::shared_ptr<grpc::ChannelCredentials> c,
                const grpc::ChannelArguments& args) {
                 return grpc::CreateCustomChannel(a, std::move(c), args);
@@ -259,7 +301,9 @@ public:
     GatewayMgmtStubPool(std::string default_address,
                         std::unordered_map<std::string, std::string> cluster_addresses,
                         std::shared_ptr<grpc::ChannelCredentials> credentials,
-                        ChannelFactory channel_factory = default_channel_factory)
+                        ChannelFactory channel_factory = default_channel_factory,
+                        ChannelFactory protective_channel_factory =
+                            default_protective_channel_factory)
         : multi_cluster_mode_(!cluster_addresses.empty()) {
         if (multi_cluster_mode_) {
             if (!default_address.empty() &&
@@ -268,12 +312,13 @@ public:
                                           std::move(default_address));
             }
             for (auto& [id, addr] : cluster_addresses) {
-                entries_.emplace(id, make_entry(addr, credentials, channel_factory));
+                entries_.emplace(id, make_entry(addr, credentials, channel_factory, protective_channel_factory));
                 known_clusters_.insert(id);
             }
         } else if (!default_address.empty()) {
             entries_.emplace(std::string(kDefaultGatewayClusterKey),
-                             make_entry(default_address, credentials, channel_factory));
+                             make_entry(default_address, credentials, channel_factory,
+                                        protective_channel_factory));
         }
     }
 
@@ -294,6 +339,9 @@ public:
         /// The channel under `stub` (null exactly when `stub` is): the batched forwarder waits
         /// on it for a ready connection before it sends anything (gateway_forward_executor.hpp).
         grpc::Channel* channel = nullptr;
+        /// The cluster's protective channel and its stub (Gate 3 F3): its own connection.
+        Stub* protective_stub = nullptr;
+        grpc::Channel* protective_channel = nullptr;
         /// Resolved metric-label value — the matched config key, or
         /// `kUnknownGatewayClusterLabel`. NEVER the raw wire cluster_id.
         std::string label;
@@ -310,24 +358,30 @@ public:
         }
         auto it = entries_.find(key);
         if (it == entries_.end()) {
-            return {nullptr, nullptr,
+            return {nullptr, nullptr, nullptr, nullptr,
                     multi_cluster_mode_ ? std::string(kUnknownGatewayClusterLabel) : key};
         }
-        return {it->second.stub.get(), it->second.channel.get(), key};
+        return {it->second.stub.get(), it->second.channel.get(),
+                it->second.protective_stub.get(), it->second.protective_channel.get(), key};
     }
 
 private:
     struct Entry {
         std::shared_ptr<grpc::Channel> channel;
         std::unique_ptr<Stub> stub;
+        std::shared_ptr<grpc::Channel> protective_channel;
+        std::unique_ptr<Stub> protective_stub;
     };
 
     static Entry make_entry(const std::string& address,
                             const std::shared_ptr<grpc::ChannelCredentials>& credentials,
-                            const ChannelFactory& channel_factory) {
+                            const ChannelFactory& channel_factory,
+                            const ChannelFactory& protective_channel_factory) {
         Entry e;
         e.channel = channel_factory(address, credentials);
         e.stub = ::yuzu::server::v1::ManagementService::NewStub(e.channel);
+        e.protective_channel = protective_channel_factory(address, credentials);
+        e.protective_stub = ::yuzu::server::v1::ManagementService::NewStub(e.protective_channel);
         return e;
     }
 

@@ -519,12 +519,16 @@ public:
                                   bool protective_terminal = false);
 
     /// The gateway forwarder's synthetic terminal outcomes of one batch end, in order (governance
-    /// F3; `GatewayForwardIo::apply_synthetic`). ONE ingest permit, taken with
+    /// F3; `GatewayForwardIo::apply_synthetic`). An ingest permit, taken with
     /// `ResponseIngestGate::enter_until_admitted` on the protective route when `protective`,
-    /// else the gateway path, covers the whole set (re-taken only if a store retry lost it), so
-    /// a thousand outcomes cost one admission, and none is dropped by the per-frame deadline.
-    /// Once `abandon` is set (shutdown) the wait is bounded by one wait budget; outcomes left
-    /// unadmitted then take the counted drop path. Each outcome is applied under its own guard.
+    /// else the gateway path, covers up to `kSyntheticOutcomesPerPermit` outcomes; it is then
+    /// given back and taken again (Gate 3 F5), so a 1000-agent batch end cannot keep one of the
+    /// protective route's few permits for its whole set, and none is dropped by the per-frame
+    /// deadline (also re-taken if a store retry lost it). Once `abandon` is set (shutdown) the
+    /// permit held is kept for the rest and a new wait is bounded by one wait budget; outcomes
+    /// left unadmitted then take the counted drop path. Each outcome is applied under its own
+    /// guard.
+    static constexpr std::size_t kSyntheticOutcomesPerPermit = 32;
     void process_gateway_synthetic_outcomes(const std::vector<GatewaySyntheticOutcome>& outcomes,
                                             bool protective, const std::atomic<bool>& abandon);
 

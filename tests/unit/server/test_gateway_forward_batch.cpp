@@ -12,6 +12,7 @@
 
 #include "gateway_forward_batch.hpp"
 #include "gateway_forward_executor.hpp"
+#include "response_ingest_gate.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -345,6 +346,23 @@ public:
     }
 };
 
+// Blocks a fake gateway handler until `release` or cancellation, bounded at 30 s so a broken test
+// can never hang the run.
+void hold(grpc::ServerContext* ctx, const std::atomic<bool>& release) {
+    for (int i = 0; i < 6000 && !release && !ctx->IsCancelled(); ++i)
+        std::this_thread::sleep_for(5ms);
+}
+
+// Polls `pred` every 5 ms for up to `limit`; returns its last value. Replaces fixed sleeps.
+template <class Pred> bool eventually(Pred&& pred, std::chrono::milliseconds limit = 5s) {
+    const auto until = std::chrono::steady_clock::now() + limit;
+    while (!pred() && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(5ms);
+    return pred();
+}
+
+const std::atomic<bool> kNever{false}; // hold() until cancelled (or the 30 s cap)
+
 // Answers every agent with SUCCESS.
 grpc::Status answer_all(grpc::ServerContext*, const mgmt::SendCommandRequest& req,
                         grpc::ServerWriter<mgmt::SendCommandResponse>* w) {
@@ -604,15 +622,13 @@ TEST_CASE("GatewayForwardExecutor: stop() cancels in flight, joins, and resolves
                       grpc::ServerWriter<mgmt::SendCommandResponse>* w) {
         w->Write(
             frame(req.agent_ids(0), req.command().command_id(), apb::CommandResponse::RUNNING));
-        while (!ctx->IsCancelled() && !release)
-            std::this_thread::sleep_for(5ms);
+        hold(ctx, release);
         return grpc::Status::OK;
     };
     auto ex = std::make_unique<GatewayForwardExecutor>(1, h.io(), fast_timing());
     REQUIRE(ex->submit(h.batch("c1", 2, "x")));
     REQUIRE(ex->submit(h.batch("c2", 2, "y"))); // queued behind the blocked one
-    for (int i = 0; i < 200 && h.gw.calls == 0; ++i)
-        std::this_thread::sleep_for(5ms);
+    (void)eventually([&] { return !(h.gw.calls == 0); });
     REQUIRE(h.gw.calls == 1);
     ex->stop();
     CHECK(ex->workers() == 0);
@@ -679,8 +695,7 @@ TEST_CASE("GatewayForwardExecutor: a protective batch dispatches at once while e
             ++protective_seen;
             return answer_all(ctx, req, w);
         }
-        while (!release && !ctx->IsCancelled())
-            std::this_thread::sleep_for(5ms);
+        hold(ctx, release);
         return answer_all(ctx, req, w);
     };
     GatewayForwardPolicy policy;
@@ -689,18 +704,14 @@ TEST_CASE("GatewayForwardExecutor: a protective batch dispatches at once while e
     // Six long fleet batches: three run (4 workers - 1 reserved), three queue.
     for (int i = 0; i < 6; ++i)
         REQUIRE(ex.submit(h.batch("fleet" + std::to_string(i), 1, "f" + std::to_string(i) + "-")));
-    for (int i = 0; i < 400 && h.gw.concurrent < 3; ++i)
-        std::this_thread::sleep_for(5ms);
-    REQUIRE(h.gw.concurrent == 3);
-    std::this_thread::sleep_for(50ms);
-    CHECK(h.gw.concurrent == 3); // the reserved worker never took an ordinary batch
+    REQUIRE(eventually([&] { return h.gw.concurrent == 3 && ex.queued() == 3; }));
+    CHECK(ex.in_flight() == 3); // the reserved worker never took an ordinary batch
 
     auto q = h.batch("quarantine-1", 1, "q");
     q.cmd.set_plugin("firewall");
     q.cmd.set_action("quarantine");
     REQUIRE(ex.submit(std::move(q)));
-    for (int i = 0; i < 400 && protective_seen == 0; ++i)
-        std::this_thread::sleep_for(5ms);
+    (void)eventually([&] { return !(protective_seen == 0); });
     CHECK(protective_seen == 1); // dispatched while every fleet batch still runs or waits
     {
         std::lock_guard lock(h.mu);
@@ -725,22 +736,24 @@ TEST_CASE("GatewayForwardExecutor: protective batches are taken before queued or
             std::lock_guard lock(order_mu);
             order.push_back(req.command().command_id());
         }
-        while (req.command().command_id() == "hold" && !release && !ctx->IsCancelled())
-            std::this_thread::sleep_for(5ms);
+        if (req.command().command_id() == "hold")
+            hold(ctx, release);
         return answer_all(ctx, req, w);
     };
     GatewayForwardPolicy policy;
-    policy.reserved_protective = 1;
-    GatewayForwardExecutor ex(2, h.io(), fast_timing(), policy);
+    policy.reserved_protective = 2; // a rule push may use reserve/2 = 1 reserved worker (7d)
+    GatewayForwardExecutor ex(3, h.io(), fast_timing(), policy);
     REQUIRE(ex.submit(h.batch("hold", 1, "h")));
-    for (int i = 0; i < 400 && h.gw.calls == 0; ++i)
-        std::this_thread::sleep_for(5ms);
+    (void)eventually([&] { return !(h.gw.calls == 0); });
     REQUIRE(ex.submit(h.batch("ordinary", 1, "o"))); // waits: the one ordinary worker is busy
     auto g = h.batch("guard", 1, "g");
     g.cmd.set_plugin("__guard__");
     g.cmd.set_action("push_rules");
     REQUIRE(ex.submit(std::move(g)));
-    REQUIRE(ex.wait_idle(200ms) == false);
+    REQUIRE(eventually([&] {
+        std::lock_guard lock(order_mu);
+        return order.size() == 2;
+    }));
     {
         std::lock_guard lock(order_mu);
         REQUIRE(order.size() == 2);
@@ -775,8 +788,7 @@ TEST_CASE("GatewayForwardExecutor: stop() resolves queued protective and ordinar
     Harness h;
     h.gw.script = [](grpc::ServerContext* ctx, const mgmt::SendCommandRequest&,
                      grpc::ServerWriter<mgmt::SendCommandResponse>*) {
-        while (!ctx->IsCancelled())
-            std::this_thread::sleep_for(5ms);
+        hold(ctx, kNever);
         return grpc::Status::OK;
     };
     GatewayForwardPolicy fixed; // the fixed pool: no protective overflow thread
@@ -785,8 +797,7 @@ TEST_CASE("GatewayForwardExecutor: stop() resolves queued protective and ordinar
                               fixed); // one worker: the reserve clamps to 0
     CHECK(ex.reserved_protective() == 0);
     REQUIRE(ex.submit(h.batch("hold", 1, "h")));
-    for (int i = 0; i < 400 && h.gw.calls == 0; ++i)
-        std::this_thread::sleep_for(5ms);
+    (void)eventually([&] { return !(h.gw.calls == 0); });
     REQUIRE(ex.submit(h.batch("ordinary", 2, "o")));
     auto q = h.batch("release", 2, "q");
     q.cmd.set_plugin("firewall");
@@ -822,8 +833,7 @@ TEST_CASE("GatewayForwardExecutor: unanswered protective batches never delay a n
         }
         // Ordinary fleet batches and the compromised agents' protective batches: accepted,
         // never answered (until the test ends or the RPC is cancelled).
-        while (!release && !ctx->IsCancelled())
-            std::this_thread::sleep_for(5ms);
+        hold(ctx, release);
         return grpc::Status::OK;
     };
     GatewayForwardPolicy policy;
@@ -842,17 +852,16 @@ TEST_CASE("GatewayForwardExecutor: unanswered protective batches never delay a n
             REQUIRE(ex.submit(std::move(b)));
         }
     }
-    for (int i = 0; i < 400 && h.gw.concurrent < 4; ++i)
-        std::this_thread::sleep_for(5ms);
+    // The precondition: both ordinary workers and both reserved workers are held.
+    REQUIRE(eventually([&] { return h.gw.concurrent == 4; }));
 
     // An operator quarantines another device.
     auto q = h.batch("quarantine-victim", 1, "victim");
     q.cmd.set_plugin("firewall");
     q.cmd.set_action("quarantine");
     REQUIRE(ex.submit(std::move(q)));
-    for (int i = 0; i < 200 && victim_seen == 0; ++i)
-        std::this_thread::sleep_for(5ms);
-    CHECK(victim_seen == 1); // sent within one second, not after the router timeout
+    // Sent within one second (polled), not after the router timeout.
+    CHECK(eventually([&] { return victim_seen == 1; }, 1s));
     release = true;
     REQUIRE(ex.wait_idle(30s));
     const auto t = h.one_terminal_each(1, "victim");
@@ -873,8 +882,7 @@ TEST_CASE("GatewayForwardExecutor: at most one protective batch is in flight per
             seen.emplace_back(req.agent_ids().begin(), req.agent_ids().end());
         }
         if (req.agent_ids(0) == "evil0") {
-            while (!release && !ctx->IsCancelled())
-                std::this_thread::sleep_for(5ms);
+            hold(ctx, release);
             return grpc::Status::OK; // never answered
         }
         return answer_all(ctx, req, w);
@@ -884,8 +892,7 @@ TEST_CASE("GatewayForwardExecutor: at most one protective batch is in flight per
     first.cmd.set_plugin("firewall");
     first.cmd.set_action("quarantine_status");
     REQUIRE(ex.submit(std::move(first)));
-    for (int i = 0; i < 400 && h.gw.calls == 0; ++i)
-        std::this_thread::sleep_for(5ms);
+    (void)eventually([&] { return !(h.gw.calls == 0); });
     // The reconciler's re-apply to the same device, and a release naming it and two others.
     for (int i = 0; i < 3; ++i) {
         auto again = h.batch("reapply-" + std::to_string(i), 1, "evil");
@@ -900,9 +907,9 @@ TEST_CASE("GatewayForwardExecutor: at most one protective batch is in flight per
     rel.cmd.set_action("release");
     rel.agent_ids = {"evil0", "ok0", "ok1"};
     REQUIRE(ex.submit(std::move(rel)));
-    for (int i = 0; i < 400 && h.gw.calls < 2; ++i)
-        std::this_thread::sleep_for(5ms);
-    std::this_thread::sleep_for(100ms);
+    // Settled: the status read and the release's two free agents are sent; the three re-applies
+    // and the release's evil0 part wait (polled, no fixed sleep).
+    REQUIRE(eventually([&] { return h.gw.calls == 2 && ex.queued() == 4; }));
     {
         std::lock_guard lock(seen_mu);
         REQUIRE(seen.size() == 2); // the first status read, and the release's two free agents
@@ -957,8 +964,7 @@ TEST_CASE("GatewayForwardExecutor: the protective overflow is bounded and never 
     std::atomic<bool> release{false};
     h.gw.script = [&](grpc::ServerContext* ctx, const mgmt::SendCommandRequest& req,
                       grpc::ServerWriter<mgmt::SendCommandResponse>* w) {
-        while (!release && !ctx->IsCancelled())
-            std::this_thread::sleep_for(5ms);
+        hold(ctx, release);
         return answer_all(ctx, req, w);
     };
     GatewayForwardPolicy policy;
@@ -973,9 +979,7 @@ TEST_CASE("GatewayForwardExecutor: the protective overflow is bounded and never 
         q.cmd.set_action("quarantine");
         REQUIRE(ex.submit(std::move(q)));
     }
-    for (int i = 0; i < 400 && h.gw.concurrent < 4; ++i)
-        std::this_thread::sleep_for(5ms);
-    std::this_thread::sleep_for(100ms);
+    REQUIRE(eventually([&] { return h.gw.concurrent == 4 && ex.queued() == 5; }));
     CHECK(ex.workers() == 4);        // 2 + overflow 2, never more
     CHECK(h.gw.concurrent == 4);     // one ordinary (2 - 1 reserved) and three protective
     CHECK(ex.queued() == 2 + 3);     // two ordinary and three protective wait
@@ -994,14 +998,16 @@ TEST_CASE("GatewayForwardExecutor: a batch end's synthetic outcomes are applied 
     };
     std::mutex mu;
     std::vector<std::pair<std::size_t, bool>> calls;
+    bool saw_abandon = false; // recorded on the worker, asserted on the test thread
+    std::size_t wrong_code = 0;
     auto io = h.io();
     io.apply_synthetic = [&](const std::vector<GatewaySyntheticOutcome>& out, bool protective,
                              const std::atomic<bool>& abandon) {
-        CHECK_FALSE(abandon.load());
         std::lock_guard lock(mu);
+        saw_abandon = saw_abandon || abandon.load();
         calls.emplace_back(out.size(), protective);
         for (const auto& o : out)
-            CHECK(o.response.error().code() == "gateway_no_response");
+            wrong_code += o.response.error().code() == "gateway_no_response" ? 0 : 1;
     };
     GatewayForwardExecutor ex(2, std::move(io), fast_timing());
     REQUIRE(ex.submit(h.batch("fleet", 500, "f")));
@@ -1011,6 +1017,8 @@ TEST_CASE("GatewayForwardExecutor: a batch end's synthetic outcomes are applied 
     REQUIRE(ex.submit(std::move(q)));
     REQUIRE(ex.wait_idle(20s));
     std::lock_guard lock(mu);
+    CHECK_FALSE(saw_abandon);
+    CHECK(wrong_code == 0);
     REQUIRE(calls.size() == 2);
     std::sort(calls.begin(), calls.end());
     CHECK(calls[0] == std::pair<std::size_t, bool>{3, true});
@@ -1048,4 +1056,337 @@ TEST_CASE("GatewayForwardExecutor: an agent's terminal frame of a protective bat
     REQUIRE(seen.size() == 4);
     for (const auto& [cmd, terminal, protective] : seen)
         CHECK(protective == (cmd == "q" && terminal));
+}
+
+// ── Gate 3 (2026-12-13) ──────────────────────────────────────────────────────────────────────
+
+namespace {
+
+// A CommandResponse whose encoding is exactly `bytes` long: the largest frame the gateway's agent
+// listener accepts is 4,194,304 bytes (`max_message_bytes`).
+apb::CommandResponse frame_of_size(const std::string& cmd, std::size_t bytes) {
+    apb::CommandResponse r;
+    r.set_command_id(cmd);
+    r.set_status(apb::CommandResponse::SUCCESS);
+    std::size_t len = bytes - 64;
+    for (int i = 0; i < 8; ++i) {
+        r.set_output(std::string(len, 'x'));
+        const std::size_t now = r.ByteSizeLong();
+        if (now == bytes)
+            break;
+        len = now > bytes ? len - (now - bytes) : len + (bytes - now);
+    }
+    return r;
+}
+
+grpc::Status big_frame_mid_batch(grpc::ServerContext*, const mgmt::SendCommandRequest& req,
+                                 grpc::ServerWriter<mgmt::SendCommandResponse>* w) {
+    const auto& cmd = req.command().command_id();
+    int i = 0;
+    for (const auto& a : req.agent_ids()) {
+        mgmt::SendCommandResponse f;
+        f.set_agent_id(a);
+        if (i++ == 25)
+            *f.mutable_response() = frame_of_size(cmd, std::size_t{4} << 20);
+        else
+            *f.mutable_response() = frame(a, cmd, apb::CommandResponse::SUCCESS).response();
+        if (!w->Write(f))
+            break;
+    }
+    return grpc::Status::OK;
+}
+
+std::shared_ptr<grpc::Channel> production_args_channel(int port) {
+    return GatewayMgmtStubPool::channel_via(
+        [](const std::string& a, std::shared_ptr<grpc::ChannelCredentials> c,
+           const grpc::ChannelArguments& args) {
+            return grpc::CreateCustomChannel(a, std::move(c), args);
+        },
+        "127.0.0.1:" + std::to_string(port), grpc::InsecureChannelCredentials());
+}
+
+} // namespace
+
+TEST_CASE("GatewayForwardExecutor: a full-size agent frame inside a 50-agent batch is received; "
+          "every batch-mate keeps its own answer",
+          "[gateway_forward_batch][grpc][g3f1]") {
+    REQUIRE(frame_of_size("c1", std::size_t{4} << 20).ByteSizeLong() == (std::size_t{4} << 20));
+    SECTION("the production channel arguments receive it") {
+        Harness h;
+        h.gw.script = big_frame_mid_batch;
+        auto ch = production_args_channel(h.port);
+        auto stub = mgmt::ManagementService::NewStub(ch);
+        GatewayForwardExecutor ex(1, h.io(), fast_timing());
+        auto b = h.batch("c1", 50);
+        b.route = {stub.get(), ch.get(), "default"};
+        REQUIRE(ex.submit(std::move(b)));
+        REQUIRE(ex.wait_idle(30s));
+        const auto t = h.one_terminal_each(50);
+        for (const auto& [a, r] : t)
+            CHECK(r.status() == apb::CommandResponse::SUCCESS);
+        CHECK(t.at("a25").output().size() > (std::size_t{4} << 20) - 64);
+        CHECK(h.counted["ok"] == 50);
+    }
+    SECTION("control: at the gRPC default receive limit the stream fails and batch-mates lose "
+            "their answers (the defect)") {
+        Harness h; // grpc::CreateChannel: default 4 MiB receive limit
+        h.gw.script = big_frame_mid_batch;
+        GatewayForwardExecutor ex(1, h.io(), fast_timing());
+        REQUIRE(ex.submit(h.batch("c1", 50)));
+        REQUIRE(ex.wait_idle(30s));
+        const auto t = h.one_terminal_each(50);
+        int failed = 0;
+        for (const auto& [a, r] : t)
+            failed += r.error().code() == "gateway_forward_failed" ? 1 : 0;
+        CHECK(failed == 25); // a25 and every agent after it
+    }
+}
+
+TEST_CASE("GatewayMgmtStubPool: the management channels receive 5 MiB, and the protective "
+          "channel has its own connection",
+          "[gateway_forward_batch][grpc][g3f1][g3f3]") {
+    CHECK(GatewayMgmtStubPool::kMaxReceiveMessageBytes == (5 << 20));
+    Harness h;
+    std::mutex mu;
+    std::map<std::string, std::string> peer_of; // command -> client address
+    h.gw.script = [&](grpc::ServerContext* ctx, const mgmt::SendCommandRequest& req,
+                      grpc::ServerWriter<mgmt::SendCommandResponse>* w) {
+        {
+            std::lock_guard lock(mu);
+            peer_of[req.command().command_id()] = ctx->peer();
+        }
+        return answer_all(ctx, req, w);
+    };
+    GatewayMgmtStubPool pool("127.0.0.1:" + std::to_string(h.port), {},
+                             grpc::InsecureChannelCredentials());
+    const auto r = pool.resolve(std::nullopt);
+    REQUIRE(r.stub != nullptr);
+    REQUIRE(r.protective_stub != nullptr);
+    CHECK(r.protective_stub != r.stub);
+    CHECK(r.protective_channel != r.channel);
+    const GatewayForwardRoute route{r.stub, r.channel, r.label, r.protective_stub,
+                                    r.protective_channel};
+    GatewayForwardExecutor ex(4, h.io(), fast_timing());
+    auto ord = h.batch("ordinary", 1, "o");
+    ord.route = route;
+    REQUIRE(ex.submit(std::move(ord)));
+    REQUIRE(ex.wait_idle(20s));
+    for (const char* plugin : {"firewall", "__guard__"}) {
+        auto p = h.batch(std::string("prot-") + plugin, 1, std::string("p-") + plugin);
+        p.route = route;
+        p.cmd.set_plugin(plugin);
+        p.cmd.set_action(std::string(plugin) == "firewall" ? "quarantine" : "push_rules");
+        REQUIRE(ex.submit(std::move(p)));
+        REQUIRE(ex.wait_idle(20s));
+    }
+    std::lock_guard lock(mu);
+    REQUIRE(peer_of.size() == 3);
+    // Two connections: the protective batches share one, never the ordinary one's.
+    CHECK(peer_of["prot-firewall"] == peer_of["prot-__guard__"]);
+    CHECK(peer_of["prot-firewall"] != peer_of["ordinary"]);
+}
+
+TEST_CASE("GatewayForwardExecutor: lanes and the rule-push bounds (invariant 7c/7d)",
+          "[gateway_forward_batch][protective_lane][g3f2]") {
+    apb::CommandRequest c = make_cmd("x");
+    c.set_plugin("firewall");
+    for (const char* a : {"quarantine", "release", "quarantine_status", "quarantine_allow"}) {
+        c.set_action(a);
+        CHECK(gateway_forward_lane(c) == GatewayForwardLane::kContainment);
+    }
+    c.set_action("rules");
+    CHECK(gateway_forward_lane(c) == GatewayForwardLane::kOrdinary);
+    c.set_plugin("__guard__");
+    c.set_action("push_rules");
+    CHECK(gateway_forward_lane(c) == GatewayForwardLane::kGuard);
+    GatewayForwardExecutor ex(kGatewayForwardDefaultWorkers, GatewayForwardIo{});
+    CHECK(ex.reserved_protective() == 8);
+    CHECK(ex.guard_reserve() == 4);
+    CHECK(ex.guard_spill_cap() == 28);
+}
+
+// Gate 3 F2: a fleet rule push is one one-agent protective batch per device. 40,000 of them,
+// every one held unanswered by the gateway, must neither delay a new quarantine nor stall
+// ordinary forwarding, and never run more than reserve/2 + half the ordinary bound at once.
+TEST_CASE("GatewayForwardExecutor: 40,000 queued rule pushes never delay a quarantine or "
+          "ordinary forwarding",
+          "[gateway_forward_batch][grpc][protective_lane][g3f2]") {
+    constexpr int kN = 40000;
+    Harness h;
+    std::atomic<bool> release{false};
+    std::atomic<int> push_now{0};
+    std::atomic<int> push_max{0};
+    h.gw.script = [&](grpc::ServerContext* ctx, const mgmt::SendCommandRequest& req,
+                      grpc::ServerWriter<mgmt::SendCommandResponse>* w) {
+        if (req.command().plugin() != "__guard__")
+            return answer_all(ctx, req, w);
+        const int now = ++push_now;
+        int prev = push_max.load();
+        while (now > prev && !push_max.compare_exchange_weak(prev, now)) {}
+        hold(ctx, release); // compromised or slow: never answered
+        --push_now;
+        return grpc::Status::OK;
+    };
+    GatewayForwardExecutor ex(kGatewayForwardDefaultWorkers, h.io(), fast_timing());
+    for (int i = 0; i < kN; ++i) {
+        auto g = h.batch("push-" + std::to_string(i), 1, "g" + std::to_string(i) + "-");
+        g.cmd.set_plugin("__guard__");
+        g.cmd.set_action("push_rules");
+        REQUIRE(ex.submit(std::move(g)));
+    }
+    const int bound = static_cast<int>(ex.guard_reserve() + ex.guard_spill_cap()); // 32
+    REQUIRE(eventually([&] { return push_now.load() == bound; }, 10s));
+
+    auto q = h.batch("quarantine-victim", 1, "victim");
+    q.cmd.set_plugin("firewall");
+    q.cmd.set_action("quarantine");
+    REQUIRE(ex.submit(std::move(q)));
+    REQUIRE(ex.submit(h.batch("fleet-question", 1, "fleet")));
+    const auto answered = [&](const std::string& agent) {
+        std::lock_guard lock(h.mu);
+        return h.applied.contains(agent);
+    };
+    CHECK(eventually([&] { return answered("victim0"); }, 2s));
+    CHECK(eventually([&] { return answered("fleet0"); }, 2s));
+    CHECK(push_max.load() == bound);
+    CHECK(ex.queued() == static_cast<std::size_t>(kN - bound));
+
+    ex.stop(); // resolves the held pushes (cancelled) and the queued ones (shutdown)
+    std::lock_guard lock(h.mu);
+    CHECK(h.applied.size() == static_cast<std::size_t>(kN + 2));
+    std::size_t multi = 0;
+    for (const auto& [a, frames] : h.applied)
+        multi += frames.size() == 1 ? 0 : 1;
+    CHECK(multi == 0); // one outcome each
+    CHECK(h.counted["shutdown"] == kN - bound);
+}
+
+TEST_CASE("plan_gateway_forward: large fleets plan in linear time (Gate 3 F8)",
+          "[gateway_forward_batch][g3f8]") {
+    const auto t0 = std::chrono::steady_clock::now();
+    {
+        std::vector<Pending> pending;
+        for (int i = 0; i < 200000; ++i)
+            pending.push_back({"a" + std::to_string(i), make_cmd("c1"), std::nullopt});
+        GatewayForwardPlan plan;
+        plan_gateway_forward(
+            pending, [](const auto&) { return fake_route(1, "default"); }, GatewayForwardLimits{},
+            plan);
+        REQUIRE(plan.batches.size() == 200);
+        for (const auto& b : plan.batches)
+            CHECK(b.agent_ids.size() == 1000);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    {
+        // A command over the byte budget goes one agent per call: 20,000 calls, each chunk
+        // closed by bytes at once (it used to be rescanned by every later entry).
+        // (A 4 KiB byte budget stands in for the 1 MiB one, so the test copies megabytes, not
+        // gigabytes.)
+        std::vector<Pending> pending;
+        const auto big = make_cmd("big", std::string(5000, 'p'));
+        for (int i = 0; i < 20000; ++i)
+            pending.push_back({"a" + std::to_string(i), big, std::nullopt});
+        GatewayForwardPlan plan;
+        plan_gateway_forward(
+            pending, [](const auto&) { return fake_route(1, "default"); },
+            GatewayForwardLimits{.max_agents = 1000, .max_request_bytes = 4096}, plan);
+        REQUIRE(plan.batches.size() == 20000);
+    }
+    const auto t2 = std::chrono::steady_clock::now();
+    WARN("planned 200,000 agents in " << std::chrono::duration<double>(t1 - t0).count()
+                                     << " s and 20,000 one-agent calls in "
+                                     << std::chrono::duration<double>(t2 - t1).count() << " s");
+    // Loose: the quadratic planner rescanned every earlier one-agent chunk (2e8 set lookups for
+    // the second case).
+    CHECK(t2 - t0 < 30s);
+}
+
+// Item 9: stop() while a worker waits for a full ingest gate returns within its budget and
+// counts what it could not apply.
+TEST_CASE("GatewayForwardExecutor: stop() while a worker waits in a full ingest gate returns "
+          "within budget and counts the drops",
+          "[gateway_forward_batch][grpc][g3]") {
+    Harness h;
+    h.gw.script = [](grpc::ServerContext* ctx, const mgmt::SendCommandRequest&,
+                     grpc::ServerWriter<mgmt::SendCommandResponse>*) {
+        hold(ctx, kNever);
+        return grpc::Status::OK;
+    };
+    ResponseIngestGate gate(1, 300ms); // capacity 0 would admit everyone
+    // Both protective permits held by their own threads (re-entry on one thread reuses a permit).
+    std::atomic<bool> release_holders{false};
+    std::atomic<int> holders_in{0};
+    std::vector<std::jthread> holders; // joined (bounded) even if a REQUIRE unwinds
+    for (int k = 0; k < 2; ++k)
+        holders.emplace_back([&] {
+            auto p = gate.enter(IngestPath::kProtective);
+            if (p.admitted())
+                ++holders_in;
+            for (int i = 0; i < 6000 && !release_holders; ++i)
+                std::this_thread::sleep_for(5ms);
+        });
+    REQUIRE(eventually([&] { return holders_in.load() == 2; }));
+    std::atomic<std::size_t> dropped{0};
+    std::atomic<std::size_t> applied{0};
+    auto io = h.io();
+    io.apply_synthetic = [&](const std::vector<GatewaySyntheticOutcome>& out, bool protective,
+                             const std::atomic<bool>& abandon) {
+        auto p = gate.enter_until_admitted(
+            protective ? IngestPath::kProtective : IngestPath::kGateway, abandon);
+        (p.admitted() ? applied : dropped) += out.size();
+    };
+    GatewayForwardPolicy fixed;
+    fixed.protective_overflow = 0;
+    GatewayForwardExecutor ex(1, std::move(io), fast_timing(), fixed);
+    auto q1 = h.batch("q1", 3, "x");
+    q1.cmd.set_plugin("firewall");
+    q1.cmd.set_action("quarantine");
+    REQUIRE(ex.submit(std::move(q1)));
+    REQUIRE(eventually([&] { return h.gw.calls == 1; }));
+    auto q2 = h.batch("q2", 2, "y");
+    q2.cmd.set_plugin("firewall");
+    q2.cmd.set_action("release");
+    REQUIRE(ex.submit(std::move(q2))); // queued: the one worker is busy
+    const auto t0 = std::chrono::steady_clock::now();
+    ex.stop();
+    const auto took = std::chrono::steady_clock::now() - t0;
+    release_holders = true;
+    for (auto& t : holders)
+        t.join();
+    CHECK(took < 5s); // two lane waits of one 300 ms budget each, plus the cancel
+    CHECK(dropped.load() == 5);
+    CHECK(applied.load() == 0);
+    CHECK(ex.workers() == 0);
+}
+
+// Gate 3: a second stop() caller must not return before the first has joined the workers.
+TEST_CASE("GatewayForwardExecutor: a concurrent second stop() returns only after the workers are "
+          "joined",
+          "[gateway_forward_batch][grpc][g3]") {
+    Harness h;
+    h.gw.script = [](grpc::ServerContext* ctx, const mgmt::SendCommandRequest&,
+                     grpc::ServerWriter<mgmt::SendCommandResponse>*) {
+        hold(ctx, kNever);
+        return grpc::Status::OK;
+    };
+    std::atomic<bool> resolved{false};
+    auto io = h.io();
+    io.apply_synthetic = [&](const std::vector<GatewaySyntheticOutcome>&, bool,
+                             const std::atomic<bool>&) {
+        std::this_thread::sleep_for(300ms); // the in-flight batch resolves slowly
+        resolved = true;
+    };
+    GatewayForwardExecutor ex(1, std::move(io), fast_timing());
+    REQUIRE(ex.submit(h.batch("c1", 2)));
+    REQUIRE(eventually([&] { return h.gw.calls == 1; }));
+    std::jthread first([&] { ex.stop(); });
+    REQUIRE(eventually([&] { return ex.stopped(); }));
+    std::atomic<bool> second_saw_resolved{false};
+    std::jthread second([&] {
+        ex.stop();
+        second_saw_resolved = resolved.load();
+    });
+    first.join();
+    second.join();
+    CHECK(second_saw_resolved.load());
 }

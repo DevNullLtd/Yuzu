@@ -232,6 +232,23 @@ constexpr int kMaxLinkHops = 40;
 enum class Ident { Different, Same, CandidateUnknown, ReservedUnknown };
 
 Ident identity_of(const fs::path& a, const fs::path& b) {
+#ifndef _WIN32
+    namespace rsv = yuzu::filesystem::reserved;
+    // Gate 3 F7: ::stat directly (stat_id), never fs::exists/fs::equivalent: libstdc++ reports
+    // some stat errors (EACCES under an unsearchable directory) as "not found", which read as
+    // Different and failed this guard OPEN. stat_id says Absent only for ENOENT/ENOTDIR.
+    const rsv::StatResult sa = rsv::stat_id(a);
+    if (sa.kind == rsv::StatKind::Error)
+        return Ident::CandidateUnknown;
+    if (sa.kind == rsv::StatKind::Absent)
+        return Ident::Different;
+    const rsv::StatResult sb = rsv::stat_id(b);
+    if (sb.kind == rsv::StatKind::Error)
+        return Ident::ReservedUnknown;
+    if (sb.kind == rsv::StatKind::Absent)
+        return Ident::Different;
+    return sa.id == sb.id ? Ident::Same : Ident::Different;
+#else
     std::error_code e;
     const bool ea = fs::exists(a, e);
     if (e)
@@ -247,6 +264,7 @@ Ident identity_of(const fs::path& a, const fs::path& b) {
     if (e)
         return absent_error(e) ? Ident::Different : Ident::CandidateUnknown;
     return same ? Ident::Same : Ident::Different;
+#endif
 }
 
 // Re-resolve one list of reserved paths in place (the original entries stay; each distinct resolved
