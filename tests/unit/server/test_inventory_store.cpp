@@ -172,7 +172,6 @@ TEST_CASE("InventoryStore degrades (not empty) on a broken pool", "[inventory]")
     CHECK(!store.list_tables(std::nullopt).has_value());
     CHECK(!store.query({}, std::nullopt).has_value());
     CHECK(!store.get_agent_inventory("a", std::nullopt).has_value());
-    CHECK(!store.count().has_value());
 
     // An engaged, EMPTY scope (deny-all) on a store that never opened is still a degrade: the
     // empty-set short circuit must not turn a failure into a quiet empty answer.
@@ -301,12 +300,6 @@ TEST_CASE("InventoryStore upsert/get/query/list_tables/count round-trip", "[pg][
             }
         }
         CHECK(found_installed);
-    }
-
-    SECTION("count reflects total rows") {
-        auto c = store.count();
-        REQUIRE(c.has_value());
-        CHECK(*c == 3);
     }
 
     SECTION("upsert rejects a blank agent_id/plugin (GDPR orphan guard, IS5/UP-7)") {
@@ -613,14 +606,11 @@ TEST_CASE("InventoryStore reads never return a typed source's stray row (ADR-007
             CHECK(raw_row_count(pool, std::string(typed)) == 0);
         CHECK(raw_row_count(pool, "hardware_info") == 0);
     }
-    SECTION("list_tables and count leave typed sources out") {
+    SECTION("list_tables leaves typed sources out") {
         auto tables = store.list_tables(std::nullopt);
         REQUIRE(tables.has_value());
         REQUIRE(tables->size() == 1);
         CHECK(tables->front().plugin == "hardware_info");
-        auto total = store.count();
-        REQUIRE(total.has_value());
-        CHECK(*total == 1);
     }
 }
 

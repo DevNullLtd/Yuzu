@@ -898,34 +898,4 @@ InventoryStore::drain_typed_sources(const TypedPurgeOptions& opt,
 
 // ── Count (authoritative read) ───────────────────────────────────────────────
 
-std::optional<int64_t> InventoryStore::count() const {
-    if (!open_) {
-        static DegradeSampler sampler;
-        if (const auto d = note_read_degrade(metrics_, kReasonStoreNotOpen, sampler); d.should_log)
-            spdlog::warn("InventoryStore: count degraded — store not open (occurrence {})",
-                         d.occurrence);
-        return std::nullopt;
-    }
-    auto lease = pool_.try_acquire_for(kQueryAcquireTimeout);
-    if (!lease) {
-        static DegradeSampler sampler;
-        if (const auto d = note_read_degrade(metrics_, kReasonPoolTimeout, sampler); d.should_log)
-            spdlog::warn("InventoryStore: count degraded — no connection ({}) (occurrence {})",
-                         pool_.last_error(), d.occurrence);
-        return std::nullopt;
-    }
-    pg::PgResult res = pg::exec_params(lease.get(),
-                                       "SELECT COUNT(*) FROM inventory_store.inventory_data "
-                                       "WHERE plugin <> ALL($1::text[])",
-                                       std::vector<std::string>{typed_sources_param()});
-    if (res.status() != PGRES_TUPLES_OK) {
-        static DegradeSampler sampler;
-        if (const auto d = note_read_degrade(metrics_, kReasonQueryError, sampler); d.should_log)
-            spdlog::warn("InventoryStore: count degraded — query failed: {} (occurrence {})",
-                         PQerrorMessage(lease.get()), d.occurrence);
-        return std::nullopt;
-    }
-    return result_i64(res, 0, 0);
-}
-
 } // namespace yuzu::server

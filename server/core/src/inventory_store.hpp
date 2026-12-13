@@ -348,10 +348,6 @@ public:
     [[nodiscard]] TypedPurgeResult
     drain_typed_sources(const TypedPurgeOptions& opt, const std::function<bool()>& should_stop = {});
 
-    /// Count inventory records, typed sources excluded. AUTHORITATIVE read: `std::nullopt` on a
-    /// store/pool/query degrade, NEVER a silent zero.
-    [[nodiscard]] std::optional<int64_t> count() const;
-
 private:
     struct PurgeBatch {
         std::int64_t deleted{0};
