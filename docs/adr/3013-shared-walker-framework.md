@@ -287,7 +287,8 @@ gains a caller of a walk listed here.
 | D5 | Each plugin that walks keeps its own per-device slot; no bound on walk slices running at once spans plugins. | `agents/plugins/certificates/src/certificates_plugin.cpp` (`with_walk_slot`), `agents/plugins/file_search/src/file_search_execute.hpp` |
 | D10 | A job takes explicit `agent_ids` only: it has no group, scope or all-devices form. | `docs/user-manual/rest-api.md`, "File Search Jobs" |
 | D10 | A device ends `capped` when a match does not fit the job's retained bound, and its search is not continued past that point. | `server/core/src/file_search_job_store.hpp` (`record_answer`, `kMaxMatchRows`) |
-| D11 | A workflow step carries no parameters, so a step cannot supply the search's mandatory root and pattern. | `server/core/src/workflow_engine.cpp` (step parsing) |
+| D11 | A workflow step carries no parameters, so a step cannot supply the search's mandatory root and pattern. The one wired step dispatch returns a fixed-shape acknowledgment and does not correlate the agent's response, so a step is recorded as done from the dispatch and not from the answers of the devices. | `server/core/src/workflow_engine.cpp` (step parsing and step dispatch) |
+| D11 | No page of the operator console starts or reads an estate job; the job is reached through the REST routes and the MCP tools. | `server/core/src/file_search_job_routes.cpp`, `server/core/src/mcp_file_search_job.cpp` |
 
 ## Alternatives considered
 

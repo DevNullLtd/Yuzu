@@ -301,7 +301,7 @@ The same facts as the ADR's Migration debt table, read by decision.
 | D8 The walk lists; reading is separate | The header read of `file_search` re-opens each name match by its path from the root, one open per directory level. `find_by_hash` opens by path. | A held-directory model where the walk can offer one, under ADR-3008 and ADR-3010 in their own change. |
 | D9 One vocabulary | `file_search` compares names by the per-OS rule and states it in its `search` row. The other plugins compare in their own way. | Every consumer reports the same kinds of fact in the same way. |
 | D10 A walk across the estate | A job over an explicit list of devices; a device ends `capped` at the retained bound. | A target set from a scope, a group or all devices; the search continues past the retained page. |
-| D11 Every surface reaches the same walk | REST, MCP and the YAML definition start and read the search. A workflow step carries no parameters. | A step carries parameters and reads the typed outcome. |
+| D11 Every surface reaches the same walk | REST, MCP and the YAML definition start and read the search. No console page starts or reads an estate job. A workflow step carries no parameters and is recorded from the dispatch acknowledgment, not from the devices' answers. | The console reaches the job. A step carries parameters and reads the typed outcome. |
 | D13 Consumers move wholesale | `file_search` is wholly on the framework; `certificates` partly; `filesystem` and `component_inventory` are not. | Every plugin that walks does so on the framework alone, under the names `files`, `components` and `certificates`. |
 
 ## 15. Rules for a new consumer
