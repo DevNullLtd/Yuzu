@@ -1924,7 +1924,7 @@ static const ToolDef kTools[] = {
     {"get_pending_approval_count", "Count pending approval requests (REST v1 twin: GET "
      "/api/v1/approvals/pending/count; also matches the legacy GET "
      "/api/approvals/pending/count, #2146 A2-R4). Approval:Read admits the fleet count "
-     "(pending_count_checked); a caller without it who has submitted tickets is answered their "
+     "(pending_count_checked); a caller without it is answered their "
      "own pending count, counted the same way (owner admission: a signed-in session or an ordinary "
      "user API or MCP token; a service-scoped or engine token is refused). An owner-admitted "
      "count carries admission:\"owner\", and a count of 0 for such a caller means THEY have no "
