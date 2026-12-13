@@ -488,6 +488,7 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
     case fr::ReadStatus::placeholder:
     case fr::ReadStatus::io:
     case fr::ReadStatus::busy: // a transient lack reads as its io answer here
+    case fr::ReadStatus::partial: // never a chunk's answer (read_bounded refuses it as invalid)
     case fr::ReadStatus::unanswered:
     case fr::ReadStatus::changed:
         out.status = ListStatus::unreadable;

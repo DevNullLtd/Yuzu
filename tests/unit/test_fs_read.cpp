@@ -121,7 +121,7 @@ TEST_CASE("fs_read: a byte budget ends budget_bytes at next_offset and a resume 
     FakeClock clock;
     const fr::ReadResult first = fr::read_bounded(src.fn(), 0, budget(600 * kKiB, clock), clock.fn());
     CHECK(first.stop == fr::ReadStop::budget_bytes);
-    CHECK(first.status == fr::ReadStatus::ok);
+    CHECK(first.status == fr::ReadStatus::partial);
     CHECK(first.bytes.size() == 600 * kKiB);
     CHECK(first.next_offset == 600 * kKiB);
     REQUIRE(src.calls.size() == 3);
@@ -142,7 +142,7 @@ TEST_CASE("fs_read: a deadline ends budget_time before the next chunk is asked f
     // The clock reads t0, t0+1s, t0+2s before the three checks: the third is AT the deadline, so two chunks
     // were asked for.
     CHECK(r.stop == fr::ReadStop::budget_time);
-    CHECK(r.status == fr::ReadStatus::ok);
+    CHECK(r.status == fr::ReadStatus::partial);
     CHECK(src.calls.size() == 2);
     CHECK(r.bytes.size() == 2 * 256 * kKiB);
     CHECK(r.next_offset == 2 * 256 * kKiB);
@@ -167,7 +167,7 @@ TEST_CASE("fs_read: should_stop is asked before every chunk and ends the read st
     std::size_t asks = 0;
     const fr::ReadResult r = fr::read_bounded(src.fn(), 0, budget(8 * kMiB, clock), clock.fn(), [&] { return ++asks == 3; });
     CHECK(r.stop == fr::ReadStop::stopped);
-    CHECK(r.status == fr::ReadStatus::ok);
+    CHECK(r.status == fr::ReadStatus::partial);
     CHECK(asks == 3);
     CHECK(src.calls.size() == 2); // the chunk function is not called again
     CHECK(r.bytes.size() == 2 * 256 * kKiB);
@@ -294,7 +294,7 @@ TEST_CASE("fs_read: a read that ends before its first chunk has no stamp, and it
         const fr::ReadResult r = fr::read_bounded(src.fn(), 0, e.budget, clock.fn(), e.should_stop);
         INFO("stop " << static_cast<int>(e.stop));
         CHECK(r.stop == e.stop);
-        CHECK(r.status == fr::ReadStatus::ok);
+        CHECK(r.status == fr::ReadStatus::partial);
         CHECK(r.bytes.empty());
         CHECK(r.next_offset == 0);
         CHECK_FALSE(r.stamp.has_value());
@@ -628,6 +628,57 @@ TEST_CASE("fs_read: an empty file is complete with no bytes", "[fs_read]") {
     CHECK(r.bytes.empty());
     CHECK(r.next_offset == 0);
     CHECK(r.stamp == src.stamp());
+}
+
+TEST_CASE("fs_read: only a read that reached end of file answers ok; a stop, a deadline or a budget answers partial",
+          "[fs_read]") {
+    struct Row {
+        const char* name;
+        fr::ReadStop stop;
+        fr::ReadStatus status;
+        std::function<fr::ReadResult(Source&, FakeClock&)> run;
+    };
+    const auto read = [](Source& src, FakeClock& clock, const fr::ReadBudget& b, std::function<bool()> stop = {}) {
+        return fr::read_bounded(src.fn(), 0, b, clock.fn(), stop);
+    };
+    const Row rows[] = {
+        {"complete", fr::ReadStop::complete, fr::ReadStatus::ok,
+         [&](Source& src, FakeClock& clock) { return read(src, clock, budget(8 * kMiB, clock)); }},
+        {"a zero byte budget", fr::ReadStop::budget_bytes, fr::ReadStatus::partial,
+         [&](Source& src, FakeClock& clock) { return read(src, clock, budget(0, clock)); }},
+        {"a byte budget spent mid-file", fr::ReadStop::budget_bytes, fr::ReadStatus::partial,
+         [&](Source& src, FakeClock& clock) { return read(src, clock, budget(300 * kKiB, clock)); }},
+        {"a deadline already passed", fr::ReadStop::budget_time, fr::ReadStatus::partial,
+         [&](Source& src, FakeClock& clock) {
+             return read(src, clock, fr::ReadBudget{8 * kMiB, 256 * kKiB, clock.t});
+         }},
+        {"a stop hook true on the first ask", fr::ReadStop::stopped, fr::ReadStatus::partial,
+         [&](Source& src, FakeClock& clock) { return read(src, clock, budget(8 * kMiB, clock), [] { return true; }); }},
+        {"a stop hook true after one chunk", fr::ReadStop::stopped, fr::ReadStatus::partial,
+         [&](Source& src, FakeClock& clock) {
+             std::size_t asks = 0;
+             return read(src, clock, budget(8 * kMiB, clock), [&asks] { return ++asks == 2; });
+         }},
+    };
+    for (const Row& row : rows) {
+        INFO(row.name);
+        Source src{pattern(kMiB), {}, {}, {}};
+        FakeClock clock;
+        const fr::ReadResult r = row.run(src, clock);
+        CHECK(r.stop == row.stop);
+        CHECK(r.status == row.status);
+    }
+    CHECK(fr::to_token(fr::ReadStatus::partial) == "partial");
+}
+
+TEST_CASE("fs_read: a chunk that answers partial is a contract break, not a status of one chunk", "[fs_read]") {
+    Source src{pattern(100), {}, {}, {}};
+    FakeClock clock;
+    src.script = [](std::size_t) { return std::optional<fr::Chunk>{bad(fr::ReadStatus::partial)}; };
+    const fr::ReadResult r = fr::read_bounded(src.fn(), 0, budget(100, clock), clock.fn());
+    CHECK(r.stop == fr::ReadStop::failed);
+    CHECK(r.status == fr::ReadStatus::invalid);
+    CHECK(r.bytes.empty());
 }
 
 TEST_CASE("fs_read: every status has its own token", "[fs_read]") {

@@ -43,6 +43,9 @@
  *            every other cause of a failed open: a reparse point at an ancestor, a directory leaf and a name the
  *            NT open cannot spell.
  * Any call that did not complete (timed out, busy, abandoned, rejected) is `unanswered` (chunk_of).
+ * A multi-chunk read (fs_read::read_bounded) that ends at its byte budget, its deadline or its stop hook before
+ * end of file keeps its bytes, answers `partial` and resumes at next_offset; only a read that reached end of file
+ * answers `ok`. No single chunk is ever `partial`.
  *
  * WINDOWS OPEN ORDER AND WHAT IT GIVES, BY CONSTRUCTION ONLY. An ATTRIBUTE-ONLY handle (FILE_READ_ATTRIBUTES |
  * SYNCHRONIZE) is opened first and must show a plain local file; no data right is requested for a file whose
