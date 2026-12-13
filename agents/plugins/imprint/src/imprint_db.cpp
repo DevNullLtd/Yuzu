@@ -658,6 +658,11 @@ std::expected<int64_t, std::string> ImprintDb::upsert_volume(std::string_view vo
 std::expected<void, std::string> ImprintDb::set_volume_state(int64_t volume_id, VolumeState state,
                                                              int64_t now) {
     std::lock_guard lock(mu_);
+    return set_volume_state_locked(volume_id, state, now);
+}
+
+std::expected<void, std::string> ImprintDb::set_volume_state_locked(int64_t volume_id,
+                                                                    VolumeState state, int64_t now) {
     auto stmt = prepare(db_.get(), "UPDATE volumes SET state = ?2, state_changed_at = ?3 "
                                    "WHERE volume_id = ?1 RETURNING volume_id");
     if (!stmt)
@@ -674,6 +679,10 @@ std::expected<void, std::string> ImprintDb::set_volume_state(int64_t volume_id, 
 
 std::expected<VolumeRecord, std::string> ImprintDb::volume(int64_t volume_id) {
     std::lock_guard lock(mu_);
+    return volume_locked(volume_id);
+}
+
+std::expected<VolumeRecord, std::string> ImprintDb::volume_locked(int64_t volume_id) {
     auto stmt = prepare(db_.get(),
                         "SELECT volume_id, volume_key, mount_path, fs_type, tag_capable, state, "
                         "identity_established, notify_position_set, coverage_generation, "
@@ -919,6 +928,33 @@ std::expected<int64_t, std::string> ImprintDb::pragma_value(std::string_view nam
     }
     std::lock_guard lock(mu_);
     return pragma_int(db_.get(), std::format("PRAGMA {}", name));
+}
+
+std::expected<IndexingState, std::string>
+ImprintDb::admit(int64_t volume_id, const Settings& settings, std::optional<int64_t> free_disk_bytes,
+                 int64_t now) {
+    std::lock_guard lock(mu_);
+    BudgetInputs in;
+    in.enabled = settings.enabled;
+    in.budget_bytes = settings.budget_bytes;
+    in.free_disk_floor_bytes = settings.free_disk_floor_bytes;
+    in.bytes = storage_bytes_locked();
+    in.free_disk_bytes = free_disk_bytes;
+    const IndexingState decision = indexing_state(in);
+
+    // The volume reads `capped` while the cap holds and `building` once admission resumes: the
+    // evicted scopes keep every answer partial either way (coverage), so `current` is not claimed.
+    auto volume = volume_locked(volume_id);
+    if (!volume)
+        return std::unexpected(std::move(volume.error()));
+    if (decision == IndexingState::capped && volume->state != VolumeState::capped) {
+        if (auto r = set_volume_state_locked(volume_id, VolumeState::capped, now); !r)
+            return std::unexpected(std::move(r.error()));
+    } else if (decision == IndexingState::active && volume->state == VolumeState::capped) {
+        if (auto r = set_volume_state_locked(volume_id, VolumeState::building, now); !r)
+            return std::unexpected(std::move(r.error()));
+    }
+    return decision;
 }
 
 } // namespace yuzu::imprint

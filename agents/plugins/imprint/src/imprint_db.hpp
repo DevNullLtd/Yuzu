@@ -194,6 +194,14 @@ public:
     /// from another one), for the status answer and the tests.
     [[nodiscard]] std::expected<int64_t, std::string> pragma_value(std::string_view name);
 
+    /// May `volume_id` admit one more entry? The budget decision (imprint_budget.hpp) for the
+    /// store's bytes now, `free_disk_bytes` being the injected probe of the volume holding the store
+    /// (nullopt when it failed). A refusal at the admission target sets the volume `capped`; the
+    /// floor pauses admission only and never sets a state. Eviction and trim never ask this.
+    [[nodiscard]] std::expected<IndexingState, std::string>
+    admit(int64_t volume_id, const Settings& settings, std::optional<int64_t> free_disk_bytes,
+          int64_t now);
+
     /// Adds a volume (state `building`) or refreshes what the operating system reports about a
     /// known one, and answers its id. `now` is epoch seconds.
     [[nodiscard]] std::expected<int64_t, std::string>
@@ -227,6 +235,9 @@ private:
     ImprintDb(std::unique_ptr<sqlite3, DbCloser> db, std::filesystem::path path);
 
     StorageBytes storage_bytes_locked();
+    std::expected<void, std::string> set_volume_state_locked(int64_t volume_id, VolumeState state,
+                                                             int64_t now);
+    std::expected<VolumeRecord, std::string> volume_locked(int64_t volume_id);
 
     std::mutex mu_;
     std::unique_ptr<sqlite3, DbCloser> db_;

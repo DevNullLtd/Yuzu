@@ -370,6 +370,55 @@ std::string count_of(const Store& s, const std::string& sql) {
     return raw_text(raw.get(), sql.c_str());
 }
 
+/// Fills the store through a second connection in ONE transaction (no per-row commit): `dirs`
+/// directories under the root, each `files_per_dir` files whose names are padded to `name_bytes`.
+/// Directory i has newest_change_at base + i, so a lower i is colder. The second connection has no
+/// page ceiling: the fill is how a test reaches the cap.
+void fill(const Store& s, int dirs, int files_per_dir, int name_bytes, int64_t base = 1000,
+          int first_dir = 0) {
+    auto raw = raw_open(s.db_path());
+    raw_exec(raw.get(), "PRAGMA foreign_keys=ON; BEGIN IMMEDIATE");
+    sqlite3_stmt* dir_stmt = nullptr;
+    sqlite3_stmt* file_stmt = nullptr;
+    sqlite3_stmt* path_stmt = nullptr;
+    REQUIRE(sqlite3_prepare_v2(raw.get(), "INSERT INTO dirs(volume_id, parent_dir_row, name, depth, newest_change_at) VALUES (?1, ?2, ?3, 1, ?4)", -1, &dir_stmt, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_prepare_v2(raw.get(), "INSERT INTO files(volume_id, file_id, incarnation, incarnation_known, size, mtime_ns, hash_state, changed_at) VALUES (?1, ?2, 1, 1, 1, 1, 'pending', 1)", -1, &file_stmt, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_prepare_v2(raw.get(), "INSERT INTO paths(file_row, dir_row, name) VALUES (?1, ?2, ?3)", -1, &path_stmt, nullptr) == SQLITE_OK);
+    const std::string pad(static_cast<std::size_t>(name_bytes), 'p');
+    for (int d = first_dir; d < first_dir + dirs; ++d) {
+        const std::string dname = "d" + std::to_string(d);
+        sqlite3_bind_int64(dir_stmt, 1, s.volume);
+        sqlite3_bind_int64(dir_stmt, 2, s.root);
+        sqlite3_bind_text(dir_stmt, 3, dname.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(dir_stmt, 4, base + d);
+        REQUIRE(sqlite3_step(dir_stmt) == SQLITE_DONE);
+        sqlite3_reset(dir_stmt);
+        const auto dir_row = sqlite3_last_insert_rowid(raw.get());
+        for (int f = 0; f < files_per_dir; ++f) {
+            std::uint8_t id[16] = {};
+            id[0] = static_cast<std::uint8_t>(d & 0xff);
+            id[1] = static_cast<std::uint8_t>((d >> 8) & 0xff);
+            id[2] = static_cast<std::uint8_t>(f & 0xff);
+            id[3] = static_cast<std::uint8_t>((f >> 8) & 0xff);
+            id[4] = 0xAB; // not the all-zero identity
+            sqlite3_bind_int64(file_stmt, 1, s.volume);
+            sqlite3_bind_blob(file_stmt, 2, id, 16, SQLITE_TRANSIENT);
+            REQUIRE(sqlite3_step(file_stmt) == SQLITE_DONE);
+            sqlite3_reset(file_stmt);
+            sqlite3_bind_int64(path_stmt, 1, sqlite3_last_insert_rowid(raw.get()));
+            sqlite3_bind_int64(path_stmt, 2, dir_row);
+            const std::string name = pad + std::to_string(f);
+            sqlite3_bind_text(path_stmt, 3, name.c_str(), -1, SQLITE_TRANSIENT);
+            REQUIRE(sqlite3_step(path_stmt) == SQLITE_DONE);
+            sqlite3_reset(path_stmt);
+        }
+    }
+    sqlite3_finalize(dir_stmt);
+    sqlite3_finalize(file_stmt);
+    sqlite3_finalize(path_stmt);
+    raw_exec(raw.get(), "COMMIT");
+}
+
 } // namespace
 
 TEST_CASE("imprint db: the volume root is stored once and a directory only gets newer",
@@ -528,4 +577,49 @@ TEST_CASE("imprint db: byte accounting reads used pages plus the log, and a fail
     CHECK_FALSE(failed.ok);
     CHECK(failed.physical_bytes() == 0);
     CHECK(indexing_state({.enabled = true, .bytes = failed}) == IndexingState::measurement_failed);
+}
+
+TEST_CASE("imprint db: admission refuses at the admission target and the volume reads capped",
+          "[imprint][db][budget]") {
+    Store s{"yuzu_test_imprint_admit_"};
+    Settings settings;
+    settings.budget_bytes = kMinBudgetBytes; // the smallest workable store: 16 MiB admission target
+    settings.free_disk_floor_bytes = kGiB;
+    const int64_t plenty = 100 * kGiB;
+    REQUIRE(s.db->apply_budget(settings.budget_bytes).has_value());
+
+    CHECK(*s.db->admit(s.volume, settings, plenty, 10) == IndexingState::active);
+    CHECK(s.db->volume(s.volume)->state == VolumeState::building);
+
+    // 40 directories x 100 names of 3000 bytes: past the 4096-page admission target.
+    fill(s, 40, 100, 3000);
+    const auto bytes = s.db->storage_bytes();
+    REQUIRE(bytes.ok);
+    REQUIRE(bytes.used_pages() >= admission_target_pages(settings.budget_bytes, bytes.page_size));
+    REQUIRE(bytes.page_count <= hard_ceiling_pages(settings.budget_bytes, bytes.page_size));
+
+    CHECK(*s.db->admit(s.volume, settings, plenty, 20) == IndexingState::capped);
+    CHECK(s.db->volume(s.volume)->state == VolumeState::capped);
+
+    // Maintenance writes still succeed in the headroom: a coverage row and a directory.
+    CHECK(s.db->record_coverage(s.volume, "/vol/a/d0", CoverageKind::unadmitted, "cap", 0, 21).has_value());
+    CHECK(s.db->ensure_dir(s.volume, s.root, "extra", 1, 5000).has_value());
+}
+
+TEST_CASE("imprint db: the free-disk floor pauses admission and sets no volume state",
+          "[imprint][db][budget]") {
+    Store s{"yuzu_test_imprint_floor_"};
+    Settings settings;
+    settings.budget_bytes = kMinBudgetBytes;
+    REQUIRE(s.db->apply_budget(settings.budget_bytes).has_value());
+    CHECK(*s.db->admit(s.volume, settings, settings.free_disk_floor_bytes - 1, 10) ==
+          IndexingState::paused_low_disk);
+    CHECK(*s.db->admit(s.volume, settings, std::nullopt, 10) == IndexingState::paused_low_disk);
+    CHECK(s.db->volume(s.volume)->state == VolumeState::building);
+    settings.enabled = false;
+    CHECK(*s.db->admit(s.volume, settings, 100 * kGiB, 10) == IndexingState::off);
+    settings.enabled = true;
+    settings.budget_bytes = kMinBudgetBytes - 1;
+    CHECK(*s.db->admit(s.volume, settings, 100 * kGiB, 10) == IndexingState::disabled_budget_too_small);
+    CHECK_FALSE(s.db->admit(12345, settings, 100 * kGiB, 10).has_value()); // no such volume
 }
