@@ -238,10 +238,37 @@ TEST_CASE("an unreadable credential store rides the grace window, then closes", 
     CHECK(f.pass_at_next_check().action == Act::kContinue);
     // The pass at 30 s sits ON the deadline: still inside (the machine closes strictly after).
     CHECK(f.pass_at_next_check().action == Act::kContinue);
-    const auto d = f.pass_at_next_check(); // 40 s
+    f.advance(1ms); // just past it, with no recheck due
+    const int calls = f.calls;
+    const auto d = f.watch->on_pass();
+    CHECK(f.calls == calls); // judged between rechecks, without a store read
     CHECK(d.action == Act::kClose);
     CHECK(d.reason == Reason::kAuthUnavailable);
     CHECK(d.cause == Cause::kDegradedGraceExpired);
+}
+
+TEST_CASE("the grace bound holds with tick and grace jitter enabled: the provider's wait lands "
+          "just past the grace deadline",
+          "[stream][watch][7815]") {
+    // The production cadence: 10 s + [0, 2] s rechecks, 30 s + [0, 5] s grace. A provider that
+    // waits exactly `wait_hint` each time must close within (30 s, 35 s + 1 ms] of the last
+    // confirmation (the attach), however the jitter falls.
+    for (int round = 0; round < 40; ++round) {
+        Fixture f;
+        f.cfg = Watch::Config{};
+        f.make({set_of({"a1", "a2"})});
+        f.answer.credential = CredentialCheck::kIndeterminate;
+        const auto attach = f.now;
+        Watch::Decision d;
+        for (int pass = 0; pass < 100 && d.action == Act::kContinue; ++pass) {
+            f.advance(f.watch->wait_hint(3000ms));
+            d = f.watch->on_pass();
+        }
+        REQUIRE(d.action == Act::kClose);
+        CHECK(d.reason == Reason::kAuthUnavailable);
+        CHECK(f.now - attach > 30s);
+        CHECK(f.now - attach <= 35s + 1ms);
+    }
 }
 
 TEST_CASE("a recovery inside the grace clears it and the next outage gets a fresh window",

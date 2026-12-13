@@ -256,6 +256,10 @@ StreamAuthorityWatch::Decision StreamAuthorityWatch::on_pass() {
         if (decision.action == Action::kClose)
             return decision;
     }
+    // The grace window is judged on every pass: waiting for the next recheck would add up to one
+    // interval to it. No store read is needed, the deadline is already set.
+    if (grace_expired(now()))
+        return close(StreamCloseReason::kAuthUnavailable, StreamCloseCause::kDegradedGraceExpired);
     // The lifetime is judged AFTER the recheck so a stream that is both past its lifetime and
     // no longer authorised closes with the audited reason.
     if (t >= lifetime_deadline_)
@@ -265,7 +269,11 @@ StreamAuthorityWatch::Decision StreamAuthorityWatch::on_pass() {
 
 std::chrono::milliseconds StreamAuthorityWatch::wait_hint(std::chrono::milliseconds cap) const {
     const auto t = now();
-    const auto until = std::min(next_check_, lifetime_deadline_);
+    auto until = std::min(next_check_, lifetime_deadline_);
+    // The grace closes strictly AFTER its deadline, so wake just past it, never on it (a wake on
+    // the deadline would get kContinue with a zero wait, and spin).
+    if (const auto deadline = grace_.grace_deadline())
+        until = std::min(until, *deadline + std::chrono::milliseconds{1});
     if (until <= t)
         return std::chrono::milliseconds{0};
     const auto left = std::chrono::ceil<std::chrono::milliseconds>(until - t);

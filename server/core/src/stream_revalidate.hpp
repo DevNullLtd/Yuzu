@@ -88,6 +88,13 @@ public:
     /// Feed one tick's verdict; updates grace state and returns the wire outcome.
     Outcome on_verdict(auth::CredentialCheck verdict);
 
+    /// When the current indeterminate spell's budget runs out, if one is armed. A caller that
+    /// ticks less often than its grace can judge the deadline between ticks with the same
+    /// strictly-after comparison `on_verdict` uses.
+    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> grace_deadline() const {
+        return grace_deadline_;
+    }
+
 private:
     std::chrono::steady_clock::time_point now() const {
         return clock_ ? clock_() : std::chrono::steady_clock::now();
@@ -218,7 +225,9 @@ enum class StreamCloseCause : std::uint8_t {
 /// Fail closed: a definitive revocation or a changed scope closes at once; an unreadable store
 /// (credential `kIndeterminate`, or a scope read `kDegraded`) rides one bounded grace window
 /// (`RevalidateGrace`) during which the stream keeps its attach-time scope and never widens,
-/// then closes `kAuthUnavailable`; a recheck that throws counts as unreadable; a recheck that
+/// then closes `kAuthUnavailable` (the window is judged on every pass, not only on rechecks, so
+/// it closes no later than grace plus jitter after the last confirmation, plus however long the
+/// pass itself is held up); a recheck that throws counts as unreadable; a recheck that
 /// answers a different number of scopes than were captured closes `kAuthorityChanged`.
 ///
 /// Once it has decided to close, every later `on_pass()` returns the same decision without
@@ -255,8 +264,9 @@ public:
     [[nodiscard]] Decision on_pass();
 
     /// How long the provider may wait before it must call `on_pass()` again: `cap`, shortened
-    /// to the time left until the next recheck or the lifetime deadline, rounded up to whole
-    /// milliseconds, never negative. Read it with the same lock the wait uses.
+    /// to the time left until the next recheck, the lifetime deadline or (during an unreadable
+    /// spell) the grace deadline, rounded up to whole milliseconds, never negative. Read it with
+    /// the same lock the wait uses.
     [[nodiscard]] std::chrono::milliseconds wait_hint(std::chrono::milliseconds cap) const;
 
     [[nodiscard]] bool closed() const noexcept { return closed_.has_value(); }
@@ -266,6 +276,11 @@ private:
     using TimePoint = std::chrono::steady_clock::time_point;
 
     [[nodiscard]] TimePoint now() const { return clock_ ? clock_() : TimePoint::clock::now(); }
+    /// An unreadable spell's budget is spent (strictly after its deadline).
+    [[nodiscard]] bool grace_expired(TimePoint t) const {
+        const auto deadline = grace_.grace_deadline();
+        return deadline && t > *deadline;
+    }
     [[nodiscard]] TimePoint next_interval_after(TimePoint t) const;
     /// Judge one recheck answer. kContinue, or the close it demands.
     [[nodiscard]] Decision judge(const StreamRecheck& answer);
