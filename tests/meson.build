@@ -4766,6 +4766,16 @@ test('san_inventory definition columns',
   timeout: 30,
 )
 
+# imprint's definition contract (content/definitions/imprint.yaml): the four parameters and their
+# patterns, the three result columns, the approval mode against the catalogue gate, and the
+# documented defaults against imprint_budget.hpp.
+test('imprint definition',
+  _python3_test,
+  args: [files('test_imprint_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # filesystem.exists must refuse a network/device path up front and never fall back to the raw
 # caller path (WP10 review finding; the refusal is Windows-only code, so this pins the shape on
 # every host). Also runs in .github/workflows/docs-lint.yml.
