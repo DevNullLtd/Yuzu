@@ -8,7 +8,7 @@
  * asks libproc for the flavour of its type. Nothing of the target is opened, so a pipe keeps its
  * bytes and a file keeps its offset. A call on a descriptor of an unresponsive network or FUSE
  * filesystem can hold the worker: the caller is bounded by its deadline, and the worker stays
- * abandoned until the OS answers (docs/adr/3012-open-descriptors-of-a-process.md).
+ * abandoned until the OS answers (docs/adr/3019-open-descriptors-of-a-process.md).
  */
 
 #include <yuzu/agent/open_descriptor_read.hpp>

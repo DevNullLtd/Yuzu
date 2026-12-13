@@ -138,7 +138,7 @@ TEST_CASE("macos descriptors: a clean walk returns every row with its kind, name
     REQUIRE(row_of(p, 8).name.has_value());
     CHECK(row_of(p, 8).name->empty());
     CHECK(row_of(p, 8).object_id == 0xABCDEF);
-    // libproc gives a pipe and a socket no link count, so their link state is unknown (ADR-3012 D7).
+    // libproc gives a pipe and a socket no link count, so their link state is unknown (ADR-3019 D7).
     CHECK(row_of(p, 8).link_state == LinkState::unknown);
     CHECK(row_of(p, 9).kind == DescriptorKind::socket);
     CHECK(row_of(p, 9).object_id == 900);
@@ -247,7 +247,7 @@ TEST_CASE("MAC-02 and MAC-04 a process that exits mid-walk returns no row; macOS
     }
 }
 
-TEST_CASE("MAC-03 an exec between the two samples keeps the start stamp: the rows are returned (ADR-3012 D4)",
+TEST_CASE("MAC-03 an exec between the two samples keeps the start stamp: the rows are returned (ADR-3019 D4)",
           "[open_descriptors][agent]") {
     FakeMac fake;
     fake.vnode(3, "/before-exec").vnode(4, "/after-exec");

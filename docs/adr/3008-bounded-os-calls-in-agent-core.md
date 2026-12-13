@@ -265,7 +265,7 @@ quarters of the deadline, so a listing the budget cut returns `Completed` with `
 has, while a call that did not complete returns an empty list with outcome `failed`. Its test seam is declared in
 `agents/core/src/open_descriptor_read_seam.hpp`; no plugin may name the seam or the reader, and
 `tests/test_open_descriptors_lexical.py` fails on any plugin text that does. The measured worst healthy
-time is reported in the pull request. What a listing proves, and what it does not, is ADR-3012.
+time is reported in the pull request. What a listing proves, and what it does not, is ADR-3019.
 
 The time of `read_usn_enum_page` grows with the unused records one call passes, not with its buffer,
 so its constant covers a limited gap only: the header states how large, and a caller that must cover
