@@ -187,6 +187,39 @@ TEST_CASE("fix coordinator: a drift is written once and reported with its result
     CHECK_FALSE(rig.port->record(1).remediation_attempted);
 }
 
+TEST_CASE("fix coordinator: a write is followed by a re-read, so a silent re-drift is written",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    CHECK(rig.port->recheck_count() == 1);
+    auto right = sweep(rig, "a"); // what that re-read finds; the write raised no event
+    right.verdict = ComplianceVerdict::Compliant;
+    rig.send(right);
+    rig.advance(5s);
+    rig.send(sweep(rig, "a"));
+    rig.expect(2, 2);
+}
+
+TEST_CASE("fix coordinator: a write is re-read only once its record is stored", "[guardian][fix]") {
+    Rig rig;
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse = true;
+    }
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.settle();
+    CHECK(rig.port->recheck_count() == 0);
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse = false;
+    }
+    rig.advance(1s);
+    rig.expect(1, 1);
+    CHECK(rig.port->recheck_count() == 1);
+}
+
 TEST_CASE("fix coordinator: a write triggered by a debounced event still yields its record",
           "[guardian][fix]") {
     Rig rig;
@@ -202,9 +235,9 @@ TEST_CASE("fix coordinator: writes of one rule are spaced, and the wake rechecks
     rig.expect(1, 1);
     rig.send(drift(rig, "a")); // inside the 5 s spacing
     rig.expect(1, 2);
-    CHECK(rig.port->recheck_count() == 0);
+    CHECK(rig.port->recheck_count() == 1); // the re-read after the first write
     rig.advance(5s);
-    CHECK(rig.port->recheck_count() == 1);
+    CHECK(rig.port->recheck_count() == 2);
     rig.send(sweep(rig, "a")); // the recheck's pass: a sweep reason, owed a write
     rig.expect(2, 3);
 }
@@ -221,8 +254,9 @@ TEST_CASE("fix coordinator: backoff refuses inside its window and wakes itself",
     rig.send(s);
     rig.expect(1, 2);
     CHECK_FALSE(rig.port->record(1).remediation_attempted);
+    const std::size_t before = rig.port->recheck_count();
     rig.advance(1s);
-    CHECK(rig.port->recheck_count() == 1);
+    CHECK(rig.port->recheck_count() == before + 1); // the backoff wake
     s.reason = EvalReason::Convergence;
     s.would_report = false;
     rig.send(s);
@@ -255,8 +289,9 @@ TEST_CASE("fix coordinator: bounded gives up, sweeps do not reset it, and resume
     }
     rig.expect(2, 3);
 
+    const std::size_t before = rig.port->recheck_count();
     rig.advance(10min);
-    CHECK(rig.port->recheck_count() == 1);
+    CHECK(rig.port->recheck_count() == before + 1); // the resume wake
     rig.send(quiet);
     rig.expect(3, 4);
 }
@@ -313,7 +348,7 @@ TEST_CASE("fix coordinator: a second rule on a busy key is written when the key 
     CHECK_FALSE(rig.port->record(0).remediation_attempted);
     rig.actions->set_hold(false);
     rig.expect(1, 2);
-    REQUIRE(yuzu::test::spin_until([&] { return rig.port->recheck_count() == 1; }));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->recheck_count() >= 1; }));
     rig.settle();
     rig.send(sweep(rig, "b"));
     rig.expect(2, 3);
@@ -353,6 +388,7 @@ TEST_CASE("fix coordinator: a write that finds the value right still alerts the 
     rig.send(drift(rig, "a"));
     rig.expect(1, 1);
     CHECK_FALSE(rig.port->record(0).remediation_attempted);
+    CHECK(rig.port->recheck_count() == 1);
 }
 
 TEST_CASE("fix coordinator: a stale generation is neither written nor reported",
@@ -386,7 +422,7 @@ TEST_CASE("fix coordinator: a write that cannot launch alerts and is tried again
     CHECK_FALSE(rig.port->record(0).remediation_attempted);
     rig.co->fail_launch_for_test(false);
     rig.advance(1s);
-    CHECK(rig.port->recheck_count() == 1);
+    CHECK(rig.port->recheck_count() == 1); // nothing was written, so only the retry wake
     rig.send(sweep(rig, "a"));
     rig.expect(1, 2);
 }

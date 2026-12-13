@@ -21,6 +21,10 @@
  * having refused it). A repeat sweep of an unchanged drift does not reach the
  * ResilienceStrategy, so sweeps cannot reset a Bounded count.
  *
+ * AFTER A WRITE (or a value found already right) the key is re-read once, after the
+ * record is stored, so a write that raises no event still settles to Compliant and a
+ * later drift counts as new. That re-read asks for no write of its own.
+ *
  * ALERTS. Every signal with would_report set ends in a record: the result of a
  * write, or the plain drift when nothing is written for it now. Every attempted
  * write yields a result record. A record the port refuses is kept and retried.

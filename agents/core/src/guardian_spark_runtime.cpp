@@ -6027,6 +6027,10 @@ bool GuardianSparkRuntime::report_fix(const std::string& rule_id, std::uint64_t 
         // compliant read that follows is not a second edge (as the legacy guards do).
         if (record.remediation_attempted && record.remediation_success)
             it->second->eval.emit.last_compliant = true;
+        // A drift record can arrive after a newer pass committed compliant. Note that the
+        // last word sent is now drifted, so the next compliant pass says compliant again.
+        else if (it->second->eval.emit.last_compliant == true)
+            it->second->eval.emit.last_compliant = false;
         waker = outbox_enqueue_waker_;
     }
     if (waker)

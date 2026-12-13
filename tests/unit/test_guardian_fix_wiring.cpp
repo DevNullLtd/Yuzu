@@ -180,6 +180,28 @@ TEST_CASE("fix wiring: a report for a stale generation or a stopped runtime is d
     CHECK(j.rt->report_fix("r1", 1, d, 1));
 }
 
+TEST_CASE("fix wiring: a drift sent after a newer compliant edge is followed by compliant again",
+          "[guardian][fix]") {
+    Joined j;
+    std::vector<FixSignal> held;
+    j.rt->set_fix_observer([&held](const std::vector<FixSignal>& batch) {
+        held.insert(held.end(), batch.begin(), batch.end());
+    });
+    j.rt->evaluate_key(j.key, EvalReason::Initial); // drifted, left to the observer
+    REQUIRE(held.size() == 1);
+    {
+        std::lock_guard<std::mutex> lk{j.world->mu};
+        j.world->value = "good"; // someone else put it right
+    }
+    j.rt->evaluate_key(j.key, EvalReason::Event);
+    REQUIRE(j.rt->report_fix("r1", held[0].generation, held[0].drift, 1)); // late
+    j.rt->evaluate_key(j.key, EvalReason::Convergence);
+    const auto sent = drain_all(*j.rt);
+    REQUIRE_FALSE(sent.empty());
+    CHECK(sent.back().drift.compliant);
+    j.rt->set_fix_observer({});
+}
+
 TEST_CASE("fix wiring: a service between states gives no verdict and no event", "[guardian][fix]") {
     auto world = std::make_shared<World>();
     auto rt = std::make_shared<GuardianSparkRuntime>(std::make_shared<Reader>(world),

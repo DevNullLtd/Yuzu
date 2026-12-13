@@ -64,6 +64,7 @@ struct Record {
     std::uint64_t generation{0};
     GuardDrift drift;
     std::int64_t detected_wall_ns{0};
+    std::string recheck_key; ///< re-read this key once the record is stored, or empty
 };
 
 } // namespace
@@ -106,12 +107,17 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
     std::uint64_t next_job{0};
 
     void post_signals(const std::vector<FixSignal>& batch) {
-        if (stopping.load())
-            return;
+        std::size_t unsent = 0;
         {
             std::lock_guard<std::mutex> lk{mu};
-            signals.insert(signals.end(), batch.begin(), batch.end());
+            if (stopping.load())
+                unsent = static_cast<std::size_t>(std::count_if(
+                    batch.begin(), batch.end(), [](const FixSignal& s) { return s.would_report; }));
+            else
+                signals.insert(signals.end(), batch.begin(), batch.end());
         }
+        if (unsent != 0)
+            spdlog::warn("Guardian: {} drift report(s) not sent, the fix path is stopping", unsent);
         policy_cv.notify_one();
     }
 
@@ -136,7 +142,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
     // ── records ─────────────────────────────────────────────────────────────
 
     void queue_record(const std::string& rule_id, std::uint64_t generation, GuardDrift drift,
-                      std::int64_t detected_wall_ns) {
+                      std::int64_t detected_wall_ns, std::string recheck_key = {}) {
         // Plain drifts of one rule fold while they wait; result records never do.
         if (!drift.remediation_attempted) {
             for (Record& r : pending) {
@@ -144,11 +150,14 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                     !r.drift.remediation_attempted) {
                     drift.collapsed_count += r.drift.collapsed_count + 1;
                     r.drift = std::move(drift);
+                    if (!recheck_key.empty())
+                        r.recheck_key = std::move(recheck_key);
                     return;
                 }
             }
         }
-        pending.push_back(Record{rule_id, generation, std::move(drift), detected_wall_ns});
+        pending.push_back(Record{rule_id, generation, std::move(drift), detected_wall_ns,
+                                 std::move(recheck_key)});
         if (pending.size() > cfg.max_pending_records) {
             // A lost report is an audit gap: say so (first, then every 100th).
             if (dropped.fetch_add(1) % 100 == 0)
@@ -179,7 +188,11 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                 report_retry_at = now + cfg.retry_delay;
                 return;
             }
+            // Only now: the record must be in the outbox before the re-read's verdict.
+            const std::string key = std::move(pending.front().recheck_key);
             pending.pop_front();
+            if (!key.empty())
+                post_recheck(key);
         }
     }
 
@@ -330,6 +343,9 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         --in_flight[io_class_index(j.cls)];
 
         const FixOutcome& out = c.outcome;
+        // After any write, or a value found already right, re-read: a write that raises
+        // no event would otherwise leave the rule Drifted, and a later drift unfixed.
+        bool recheck = out.attempted || out.already_compliant;
         const auto rit = rules.find(j.rule_id);
         if (rit != rules.end() && rit->second.job == c.job) {
             Rule& r = rit->second;
@@ -339,18 +355,21 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             if (r.dirty) {
                 r.dirty = false;
                 r.act_on_next_drift = true;
-                post_recheck(r.key);
+                recheck = true;
             }
         }
+        const std::string key = recheck ? j.key : std::string{};
         if (out.attempted) {
             GuardDrift rec = j.drift;
             rec.remediation_attempted = true;
             rec.remediation_success = out.success;
             rec.remediation_latency_us = out.latency_us;
             rec.remediation_action = out.action;
-            queue_record(j.rule_id, j.generation, std::move(rec), j.detected_wall_ns);
+            queue_record(j.rule_id, j.generation, std::move(rec), j.detected_wall_ns, key);
         } else if (j.owes_alert) {
-            queue_record(j.rule_id, j.generation, std::move(j.drift), j.detected_wall_ns);
+            queue_record(j.rule_id, j.generation, std::move(j.drift), j.detected_wall_ns, key);
+        } else if (recheck) {
+            post_recheck(j.key);
         }
         for (auto& [rule_id, other] : rules) {
             if (other.waiting) {
@@ -392,6 +411,26 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         if (report_retry_at)
             consider(*report_retry_at);
         return next;
+    }
+
+    /// After the threads are joined: say what the stop leaves unreported.
+    void log_unsent() noexcept {
+        try {
+            std::size_t signalled = 0;
+            {
+                std::lock_guard<std::mutex> lk{mu};
+                signalled = static_cast<std::size_t>(
+                    std::count_if(signals.begin(), signals.end(),
+                                  [](const FixSignal& s) { return s.would_report; }));
+                signals.clear();
+            }
+            if (!pending.empty() || !jobs.empty() || signalled != 0)
+                spdlog::warn("Guardian: fix path stopped with {} report(s) unsent, {} write(s) "
+                             "with no result recorded and {} drift(s) not yet handled",
+                             pending.size(), jobs.size(), signalled);
+            pending.clear();
+            jobs.clear();
+        } catch (...) {}
     }
 
     // ── threads ─────────────────────────────────────────────────────────────
@@ -516,6 +555,7 @@ void GuardianFixCoordinator::stop() noexcept {
         policy_thread_.join();
     if (recheck_thread_.joinable())
         recheck_thread_.join();
+    core_->log_unsent();
 }
 
 std::size_t GuardianFixCoordinator::active_workers() const {
