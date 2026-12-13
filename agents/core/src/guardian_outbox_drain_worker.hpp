@@ -435,8 +435,9 @@ public:
     }
 
     /// TEST-ONLY (#2469): arm `count` throws inside loop()'s start-up phase-jitter draw (only
-    /// reached with maint.jitter on), modelling its lock failing. Same consumption and threading
-    /// rules as inject_loop_tail_throw_for_test. No production caller.
+    /// reached with maint.jitter on), modelling a fault while its lock is held. The draw runs
+    /// once per worker, before the first cycle, so at most one throw ever fires: arm it before
+    /// start(). Consumed by take_injected_throw like the other seams. No production caller.
     void inject_jitter_draw_throw_for_test(std::uint64_t count = 1) noexcept {
         inject_jitter_draw_throws_.store(count, std::memory_order_relaxed);
     }

@@ -776,11 +776,14 @@ Whichever PR flips `prefer_spark` MUST also:
     delivery and no journal upkeep until a restart. `loop()` now catches a fault inside each
     iteration, counts it in the same tag, backs off for the smaller of the periodic bound and
     1 s (floored at one 10 ms slice), and runs on; the top-level catch stays as a last resort.
-    The seam now takes a count of throws, and a second seam throws just after a forced page is
-    consumed. The tests assert recovery (stamps advance and delivery resumes after the fault),
+    The seam now takes a count of throws, a second seam throws just after a forced page is
+    consumed, and a third throws in the start-up jitter draw. The back-off duration is the pure
+    `guardian_loop_fault_backoff()`, table-tested at its floor, its 1 s cap and the 5 s
+    production bound. The tests assert recovery (stamps advance and delivery resumes after the fault),
     that a persistent fault is rate-limited by the back-off, that a zero periodic bound still
-    backs off, that `stop()` during a back-off still joins promptly, and that a fault after a
-    forced page is consumed does not lose the page.
+    backs off, that `stop()` during a back-off still joins promptly, that a fault after a
+    forced page is consumed does not lose the page, and that a jitter-draw fault leaves the
+    worker cycling.
     ~~and the pre-join persist~~ - **the pre-join persist half is DONE (round 7)**: a test parks
     the drain worker inside a blocked send, calls `stop()` on another thread, and asserts the
     pending record reaches disk *while the join is still outstanding*. Asserting after `stop()`
