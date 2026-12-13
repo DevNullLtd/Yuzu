@@ -2858,6 +2858,12 @@ public:
         for (const auto reason : {"store_not_open", "pool_acquire_timeout", "query_error",
                                   "invalid_key", "source_limit", "stale"})
             metrics_.counter("yuzu_inventory_ingest_dropped_total", {{"reason", reason}});
+        metrics_.describe(
+            "yuzu_inventory_bulk_read_excluded_devices_total",
+            "Devices left out of a fleet-wide generic inventory read (evaluate, "
+            "from-inventory-query) for holding more than 32 records or 1 MiB, summed over reads",
+            "counter");
+        metrics_.counter("yuzu_inventory_bulk_read_excluded_devices_total");
         metrics_.describe("yuzu_inventory_typed_purge_rows_total",
                           "Stray typed-source rows removed from the generic InventoryStore by the "
                           "once-per-boot background purge",

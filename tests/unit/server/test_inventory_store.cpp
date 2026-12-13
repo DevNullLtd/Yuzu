@@ -1854,7 +1854,17 @@ TEST_CASE("InventoryStore bulk limit: at most 100 devices are named, in byte ord
             std::vector<std::string>{});
         REQUIRE(res.status() == PGRES_COMMAND_OK);
     }
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+    const auto counted = [&] {
+        return metrics.counter("yuzu_inventory_bulk_read_excluded_devices_total").value();
+    };
     const auto read = bulk_read(store);
+    CHECK(counted() == 103.0); // every device left out, not only the 100 named
+    InventoryQuery no_info;
+    no_info.exclude_oversize_agents = true;
+    REQUIRE(store.query(no_info, std::nullopt).has_value()); // counted without a page-info out
+    CHECK(counted() == 206.0);
     CHECK(read.keys.empty());
     CHECK(read.info.excluded_agent_count == 103);
     const auto& ids = read.info.excluded_agents;

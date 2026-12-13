@@ -632,21 +632,38 @@ InventoryStore::query(const InventoryQuery& q, const InventoryAgentScope& scope,
     // breadcrumb (expected/routine pagination-adjacent truncation).
     const bool row_truncated = candidate_count == limit;
     const bool byte_truncated = bounded_count < candidate_count;
+    const std::int64_t excluded =
+        q.exclude_oversize_agents && n > 0 ? result_i64(res, 0, 8) : std::int64_t{0};
+    std::vector<std::string> excluded_ids;
+    if (excluded > 0) {
+        if (!PQgetisnull(res.get(), 0, 9)) {
+            auto ids = nlohmann::json::parse(PQgetvalue(res.get(), 0, 9), nullptr, false);
+            if (ids.is_array())
+                for (auto& id : ids)
+                    if (id.is_string())
+                        excluded_ids.push_back(id.get<std::string>());
+        }
+        if (metrics_)
+            metrics_->counter("yuzu_inventory_bulk_read_excluded_devices_total")
+                .increment(static_cast<double>(excluded));
+        static DegradeSampler sampler;
+        if (const auto d = sample_log(sampler); d.should_log)
+            spdlog::warn(
+                "InventoryStore: fleet-wide read left out {} device(s) over the "
+                "per-device limit, first agent={} (occurrence {})",
+                excluded,
+                excluded_ids.empty()
+                    ? std::string{}
+                    : ::yuzu::log_token(std::string_view(excluded_ids.front()).substr(0, 64)),
+                d.occurrence);
+    }
     if (page) {
         page->row_limit_reached = row_truncated;
         page->byte_capped = byte_truncated;
         page->candidate_rows = candidate_count;
         page->returned_rows = static_cast<std::int64_t>(out.size());
-        if (q.exclude_oversize_agents && n > 0) {
-            page->excluded_agent_count = result_i64(res, 0, 8);
-            if (!PQgetisnull(res.get(), 0, 9)) {
-                auto ids = nlohmann::json::parse(PQgetvalue(res.get(), 0, 9), nullptr, false);
-                if (ids.is_array())
-                    for (auto& id : ids)
-                        if (id.is_string())
-                            page->excluded_agents.push_back(id.get<std::string>());
-            }
-        }
+        page->excluded_agent_count = excluded;
+        page->excluded_agents = std::move(excluded_ids);
         // Rows were selected but the first alone is over the byte budget: name it, so the caller
         // can step past it (the empty page still advances).
         if (out.empty() && byte_truncated && candidate_count > 0 && n > 0 &&
