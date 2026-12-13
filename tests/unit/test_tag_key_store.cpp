@@ -23,6 +23,8 @@
  *    generation, fails the rotation case.
  *  - linux: an open_or_create or rotate that answers anything but unsupported, or that creates a file,
  *    fails the Linux case.
+ *  - verdict: dropping or reordering one of the four checks of detail::judge_open_file (regular, one link,
+ *    owner, protection) fails its row in the verdict case; both operating systems judge through it.
  *  - load: a refusal that does not reach the caller with its own reason, a load that answers ready for a
  *    file that is short, long, of another magic, version or generation, or that does not unwrap, or a
  *    load that touches the file table (every refusal case compares the table before and after), fails the
@@ -339,6 +341,23 @@ static_assert(static_cast<int>(ag::TagMacCheck::mismatch) == 0);
 static_assert(static_cast<int>(ag::TagMacCheck::authentic_needs_continuity) == 1);
 static_assert(!std::is_copy_constructible_v<ag::TagKey> && !std::is_copy_assignable_v<ag::TagKey>);
 static_assert(std::is_nothrow_move_constructible_v<ag::TagKey> && std::is_nothrow_move_assignable_v<ag::TagKey>);
+
+// Both operating systems judge the open key file through this one verdict, so each refusal has a row here
+// on every host, whatever the host can create.
+TEST_CASE("tag key store: the open-file verdict answers each refusal, in a fixed order", "[tag_key][store][verdict]") {
+    using ag::detail::judge_open_file;
+    using ag::detail::OpenFileFacts;
+    static_assert(judge_open_file(OpenFileFacts{true, 1, true, true}) == TagKeyReason::none);
+    CHECK(judge_open_file({false, 1, true, true}) == TagKeyReason::not_regular);
+    CHECK(judge_open_file({true, 0, true, true}) == TagKeyReason::extra_links);
+    CHECK(judge_open_file({true, 2, true, true}) == TagKeyReason::extra_links);
+    CHECK(judge_open_file({true, 1, false, true}) == TagKeyReason::foreign_owner);
+    CHECK(judge_open_file({true, 1, true, false}) == TagKeyReason::insecure_mode);
+    // With more than one defect the first in the order answers.
+    CHECK(judge_open_file({false, 2, false, false}) == TagKeyReason::not_regular);
+    CHECK(judge_open_file({true, 2, false, false}) == TagKeyReason::extra_links);
+    CHECK(judge_open_file({true, 1, false, false}) == TagKeyReason::foreign_owner);
+}
 
 #if !defined(_WIN32) && !defined(__APPLE__)
 TEST_CASE("tag key store: Linux answers unsupported for open_or_create and rotate and creates no file",

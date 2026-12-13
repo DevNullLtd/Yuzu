@@ -2,9 +2,9 @@
 // contract). Compiles to nothing elsewhere.
 //
 //  - read_file   opens `tag.key` without following a link (the flags of posix_secure_read.hpp), then
-//                judges the OPEN descriptor with fstat: a regular file, exactly one link, owned by the
-//                effective user, mode exactly 0600. It never looks at the name again. Reads at most
-//                kMaxFileBytes. Writes, moves and deletes nothing.
+//                judges the OPEN descriptor with fstat through detail::judge_open_file: a regular file,
+//                exactly one link, owned by the effective user, mode exactly 0600. It never looks at the
+//                name again. Reads at most kMaxFileBytes. Writes, moves and deletes nothing.
 //  - write_temp  creates a randomly named file beside the key with O_CREAT | O_EXCL | O_NOFOLLOW at 0600,
 //                asserts 0600 on the descriptor, writes and flushes.
 //  - publish     renameatx_np with RENAME_EXCL, which refuses to replace an existing file; a filesystem
@@ -57,12 +57,8 @@ TagKeyFileRead read_file(const std::filesystem::path& file) {
         out.reason = TagKeyReason::io_error;
         return out;
     }
-    if (!S_ISREG(st.st_mode))
-        out.reason = TagKeyReason::not_regular;
-    else if (st.st_nlink != 1)
-        out.reason = TagKeyReason::extra_links;
-    else if (st.st_uid != ::geteuid() || (st.st_mode & 07777) != kKeyMode)
-        out.reason = TagKeyReason::insecure_mode;
+    out.reason = detail::judge_open_file({S_ISREG(st.st_mode), st.st_nlink, st.st_uid == ::geteuid(),
+                                          (st.st_mode & 07777) == kKeyMode});
     if (out.reason != TagKeyReason::none)
         return out;
     // One byte past the cap: a longer file is oversize without being read to its end.

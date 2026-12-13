@@ -67,8 +67,8 @@ enum class TagKeyReason {
     none,
     not_regular,            ///< a link, a directory, a device or anything but a regular file
     extra_links,            ///< a second hard link to the file
-    foreign_owner,          ///< owned by an account other than the ones the key may belong to
-    insecure_mode,          ///< macOS: not owned by the effective user, or not mode 0600
+    foreign_owner,          ///< owned by an account the key may not belong to (macOS: not the effective user)
+    insecure_mode,          ///< protection other than the key relies on: macOS mode 0600, Windows the protected DACL
     short_file,             ///< fewer bytes than the format has
     oversize,               ///< more bytes than the format has
     bad_magic,
@@ -125,8 +125,8 @@ enum class TagKeyPublish { published, exists, failed };
 struct TagKeyOps {
     /// Judges the data directory before any file operation: none, or why no key may rest on it.
     std::function<TagKeyReason(const std::filesystem::path& data_dir)> check_volume;
-    /// Opens `file` without following a link, judges the OPEN handle (regular file, exactly one link,
-    /// owner and mode) and reads at most kMaxFileBytes. Writes, moves and deletes nothing.
+    /// Opens `file` without following a link, judges the OPEN handle (detail::judge_open_file: regular file,
+    /// exactly one link, owner and protection) and reads at most kMaxFileBytes. Writes, moves and deletes nothing.
     std::function<TagKeyFileRead(const std::filesystem::path& file)> read_file;
     /// Windows: the DPAPI blob's plaintext, or nullopt when it does not unwrap on this machine.
     /// Empty when the file holds the payload as it is (macOS).
@@ -150,6 +150,28 @@ namespace detail {
 /// The file operations of this operating system (tag_key_store_win.cpp, tag_key_store_mac.cpp): the volume
 /// check, the open-handle read, the wrap and the temporary write and publish. Defined where a key is kept.
 [[nodiscard]] TagKeyOps os_ops();
+
+/// What an operating system reports about the OPEN key file: the facts `judge_open_file` decides on.
+struct OpenFileFacts {
+    bool regular;          ///< a regular file: not a directory, a link, a device or a pipe
+    std::uint64_t links;   ///< hard links to the file
+    bool owner_accepted;   ///< macOS: the effective user owns it; Windows: SYSTEM, Administrators or the agent's account does
+    bool protection_exact; ///< macOS: mode exactly 0600; Windows: the DACL is the protected one and no other
+};
+
+/// Why the open key file is refused, or none. Both operating systems judge through this one function, in
+/// this order, so each refusal has one row in the tests on every host.
+[[nodiscard]] constexpr TagKeyReason judge_open_file(const OpenFileFacts& facts) noexcept {
+    if (!facts.regular)
+        return TagKeyReason::not_regular;
+    if (facts.links != 1)
+        return TagKeyReason::extra_links;
+    if (!facts.owner_accepted)
+        return TagKeyReason::foreign_owner;
+    if (!facts.protection_exact)
+        return TagKeyReason::insecure_mode;
+    return TagKeyReason::none;
+}
 } // namespace detail
 
 struct TagKeyOpen;
