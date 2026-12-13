@@ -86,7 +86,8 @@ build_target fuzz_file_search_volume_cursor \
 build_target fuzz_ntfs_usn \
   "$SRC_DIR/tests/fuzz/fuzz_ntfs_usn.cpp"
 
-# The mount-table parsers of agents/shared/network_fstype.hpp, already on the include path above.
+# The mount-table parsers of agents/shared/network_fstype.hpp and the strict stream reader of agents/shared/mount_table_read.hpp
+# (with posix_secure_read.hpp on Linux), already on the include path above.
 build_target fuzz_mount_entries \
   "$SRC_DIR/tests/fuzz/fuzz_mount_entries.cpp"
 
