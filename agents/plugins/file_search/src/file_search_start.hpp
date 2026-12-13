@@ -20,6 +20,9 @@
 #include <file_search_cursor.hpp>
 #include <sealed_token.hpp>
 
+#include "file_search_driver.hpp"
+#include "file_search_request.hpp"
+#include "file_search_rows.hpp"
 #include "file_search_volumes.hpp"
 
 #include <algorithm>
@@ -27,6 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -179,5 +183,61 @@ private:
     std::deque<Entry> entries_;
     std::uint64_t next_{1};
 };
+
+/// One call of the search, with the start-token rule around the untouched `run` (run_slice in production).
+///
+/// A CHAIN is the run of calls one approval binding spends on its first step:
+///   * no cursor and a well-formed binding: `begin` is true once per binding, and that call starts the chain;
+///   * a cursor that opens as a start token for THIS query and THIS binding and is the binding's outstanding
+///     serial: it is redeemed (once) and runs as a first step, with its failed count carried on;
+///   * anything else, a second no-cursor call under a begun binding included, is passed through unchanged
+///     and is outside a chain: `run` refuses a start token it was handed as a cursor with bad_cursor,
+///     before the slot.
+/// A chain call that answered no cursor of its own gets a token: busy keeps the count (it is free), failed
+/// adds one, and none is issued once the count reaches kMaxFailedFirstSteps, or for ok and invalid. The token
+/// is one `cursor` row before the trailer. The slot and the search state are never touched here.
+[[nodiscard]] inline SliceResult run_search_call(const Request& req, const CursorKey& key, StartLedger& ledger,
+                                                 const std::function<SliceResult(const Request&)>& run) {
+    const std::string_view binding =
+        valid_approval_binding(req.approval_binding) ? std::string_view(req.approval_binding) : std::string_view{};
+    const fsr::QueryHash qh = fsr::query_hash(req.query);
+
+    bool chain = false;
+    unsigned failed = 0;
+    std::optional<Request> redeemed;
+    if (!binding.empty()) {
+        if (req.cursor.empty()) {
+            chain = ledger.begin(binding);
+        } else if (req.cursor.starts_with(kStartTokenPrefix)) {
+            const auto token = decode_start_token(req.cursor, qh, binding, key);
+            if (token && ledger.take(binding, token->serial)) {
+                redeemed = req;
+                redeemed->cursor.clear();
+                failed = token->failed;
+                chain = true;
+            }
+        }
+    }
+
+    SliceResult out = run(redeemed ? *redeemed : req);
+    if (!chain || !out.cursor.empty() || out.rows.empty())
+        return out;
+    unsigned spent = 0;
+    if (out.status == Status::busy)
+        spent = failed;
+    else if (out.status == Status::failed)
+        spent = failed + 1;
+    else
+        return out;
+    if (spent >= kMaxFailedFirstSteps)
+        return out;
+    const std::uint64_t serial = ledger.issue(binding);
+    const std::string token = serial == 0 ? std::string{} : encode_start_token({spent, serial}, qh, binding, key);
+    if (token.empty())
+        return out;
+    out.rows.insert(out.rows.end() - 1, format_cursor_row(token));
+    out.cursor = token;
+    return out;
+}
 
 } // namespace yuzu::file_search

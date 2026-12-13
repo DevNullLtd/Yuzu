@@ -14,6 +14,8 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include <file_search_query.hpp>
+
 #include "file_search_driver.hpp"
 #include "file_search_start.hpp"
 
@@ -184,4 +186,273 @@ TEST_CASE("start ledger: the 257th binding evicts the oldest entry and only that
     CHECK(ledger.take(binding_n(255), newest)); // every other entry survives
     CHECK_FALSE(ledger.begin(binding_n(1)));
     CHECK(ledger.begin(binding_n(0))); // an evicted binding can begin again
+}
+
+// ---- the wrapper ----
+
+namespace {
+
+/// A request for `pattern` under `binding` ("" is none) with `cursor`.
+Request request_of(const std::string& binding, const std::string& cursor = "", const std::string& pattern = "abc*") {
+    auto r = parse_request("/r", pattern, "files", cursor, fsr::byte_exact());
+    REQUIRE(r.has_value());
+    r->approval_binding = binding;
+    return std::move(*r);
+}
+
+fsr::QueryHash hash_for(const Request& r) {
+    return fsr::query_hash(r.query);
+}
+
+/// A scripted slice: answers `next` and records every request it was handed.
+struct FakeSlice {
+    Status status{Status::busy};
+    std::string reason{"device_busy"};
+    std::string cursor; // the slice's own cursor, if it issues one
+    std::vector<Request> seen;
+
+    SliceResult operator()(const Request& r) {
+        seen.push_back(r);
+        SliceResult out;
+        out.status = status;
+        out.reason = reason;
+        out.cursor = cursor;
+        if (!cursor.empty())
+            out.rows.push_back(format_cursor_row(cursor));
+        out.rows.push_back(format_search_row({.status = status, .reason = reason}));
+        return out;
+    }
+    [[nodiscard]] std::function<SliceResult(const Request&)> fn() {
+        return [this](const Request& r) { return (*this)(r); };
+    }
+    void answer(Status s, std::string why) {
+        status = s;
+        reason = std::move(why);
+    }
+};
+
+bool has_cursor_row_before_trailer(const SliceResult& r) {
+    return r.rows.size() >= 2 && r.rows[r.rows.size() - 2] == format_cursor_row(r.cursor) && !r.cursor.empty();
+}
+
+} // namespace
+
+TEST_CASE("start wrapper: with no binding a busy and a failed first step are returned unchanged",
+          "[file_search][file_search_start]") {
+    StartLedger ledger;
+    FakeSlice slice;
+    for (const std::string& binding : {std::string{}, std::string("not-a-binding")}) {
+        slice.answer(Status::busy, "device_busy");
+        const auto busy = run_search_call(request_of(binding), key_of(), ledger, slice.fn());
+        slice.answer(Status::failed, "timed_out");
+        const auto failed = run_search_call(request_of(binding), key_of(), ledger, slice.fn());
+        CHECK(busy.cursor.empty());
+        CHECK(busy.rows.size() == 1);
+        CHECK(failed.cursor.empty());
+        CHECK(failed.rows.size() == 1);
+    }
+    CHECK(ledger.begin(kBindingA)); // the ledger was never touched
+}
+
+TEST_CASE("start wrapper: a busy first step answers a start token that reruns the search as a first step "
+          "once",
+          "[file_search][file_search_start]") {
+    StartLedger ledger;
+    FakeSlice slice;
+    const auto first = run_search_call(request_of(kBindingA), key_of(), ledger, slice.fn());
+    REQUIRE(has_cursor_row_before_trailer(first));
+    CHECK(first.status == Status::busy);
+    CHECK(first.rows.back().starts_with("search|busy|"));
+    CHECK(decode_start_token(first.cursor, hash_for(request_of(kBindingA)), kBindingA, key_of()) ==
+          StartToken{0, 1});
+
+    // the token reaches the slice as a FIRST step: its cursor is cleared
+    slice.answer(Status::ok, "none");
+    const auto retried = run_search_call(request_of(kBindingA, first.cursor), key_of(), ledger, slice.fn());
+    REQUIRE(slice.seen.size() == 2);
+    CHECK(slice.seen[1].cursor.empty());
+    CHECK(retried.cursor.empty());
+    CHECK(retried.rows.size() == 1);
+
+    // a second use is passed through as a cursor
+    run_search_call(request_of(kBindingA, first.cursor), key_of(), ledger, slice.fn());
+    REQUIRE(slice.seen.size() == 3);
+    CHECK(slice.seen[2].cursor == first.cursor);
+}
+
+TEST_CASE("start wrapper: a start token already used is refused by the real driver before the slot",
+          "[file_search][file_search_start]") {
+    StartLedger ledger;
+    FakeSlice slice;
+    const auto first = run_search_call(request_of(kBindingA), key_of(), ledger, slice.fn());
+    REQUIRE_FALSE(first.cursor.empty());
+    run_search_call(request_of(kBindingA, first.cursor), key_of(), ledger, slice.fn()); // spends it
+
+    SearchState state;
+    std::atomic<bool> slot{false};
+    Boundaries b{.state = state, .slot = slot};
+    b.cursor_key = key_of();
+    int real_runs = 0;
+    const auto real = [&](const Request& r) {
+        ++real_runs;
+        return run_slice(r, b);
+    };
+    const auto again = run_search_call(request_of(kBindingA, first.cursor), key_of(), ledger, real);
+    CHECK(real_runs == 1);
+    CHECK(again.status == Status::invalid);
+    CHECK(again.reason == "bad_cursor");
+    CHECK(again.rows.size() == 1);
+    CHECK(again.cursor.empty());
+    CHECK_FALSE(slot.load());
+}
+
+TEST_CASE("start wrapper: a token issued under one binding is refused for another person or none",
+          "[file_search][file_search_start]") {
+    StartLedger ledger;
+    FakeSlice slice;
+    const auto first = run_search_call(request_of(kBindingA), key_of(), ledger, slice.fn());
+    REQUIRE_FALSE(first.cursor.empty());
+    ledger.begin(kBindingB);
+
+    SearchState state;
+    std::atomic<bool> slot{false};
+    Boundaries b{.state = state, .slot = slot};
+    b.cursor_key = key_of();
+    const auto real = [&](const Request& r) { return run_slice(r, b); };
+    for (const std::string& other : {kBindingB, std::string{}}) {
+        const auto refused = run_search_call(request_of(other, first.cursor), key_of(), ledger, real);
+        INFO("binding of " << other.size() << " bytes");
+        CHECK(refused.status == Status::invalid);
+        CHECK(refused.reason == "bad_cursor");
+        CHECK(refused.cursor.empty());
+    }
+    // the refused attempts spent nothing: the approved person's token still redeems
+    slice.answer(Status::ok, "none");
+    run_search_call(request_of(kBindingA, first.cursor), key_of(), ledger, slice.fn());
+    REQUIRE(slice.seen.size() == 2);
+    CHECK(slice.seen[1].cursor.empty());
+}
+
+TEST_CASE("start wrapper: three failed first steps in all, the third answers no token",
+          "[file_search][file_search_start]") {
+    StartLedger ledger;
+    FakeSlice slice;
+    slice.answer(Status::failed, "timed_out");
+    const auto qh = hash_for(request_of(kBindingA));
+
+    auto r = run_search_call(request_of(kBindingA), key_of(), ledger, slice.fn());
+    REQUIRE(has_cursor_row_before_trailer(r));
+    CHECK(decode_start_token(r.cursor, qh, kBindingA, key_of())->failed == 1);
+
+    r = run_search_call(request_of(kBindingA, r.cursor), key_of(), ledger, slice.fn());
+    REQUIRE(has_cursor_row_before_trailer(r));
+    CHECK(decode_start_token(r.cursor, qh, kBindingA, key_of())->failed == 2);
+
+    r = run_search_call(request_of(kBindingA, r.cursor), key_of(), ledger, slice.fn());
+    CHECK(r.cursor.empty());
+    CHECK(r.rows.size() == 1);
+    CHECK(r.status == Status::failed);
+    CHECK(slice.seen.size() == 3);
+}
+
+TEST_CASE("start wrapper: a busy answer keeps the count however often it repeats",
+          "[file_search][file_search_start]") {
+    StartLedger ledger;
+    FakeSlice slice;
+    const auto qh = hash_for(request_of(kBindingA));
+    const auto failed_count = [&](const SliceResult& r) {
+        const auto t = decode_start_token(r.cursor, qh, kBindingA, key_of());
+        REQUIRE(t.has_value());
+        return t->failed;
+    };
+
+    slice.answer(Status::failed, "timed_out");
+    auto r = run_search_call(request_of(kBindingA), key_of(), ledger, slice.fn());
+    CHECK(failed_count(r) == 1);
+    slice.answer(Status::busy, "busy");
+    for (int i = 0; i < 6; ++i) {
+        r = run_search_call(request_of(kBindingA, r.cursor), key_of(), ledger, slice.fn());
+        REQUIRE(has_cursor_row_before_trailer(r));
+        CHECK(failed_count(r) == 1);
+    }
+    slice.answer(Status::failed, "timed_out");
+    r = run_search_call(request_of(kBindingA, r.cursor), key_of(), ledger, slice.fn());
+    CHECK(failed_count(r) == 2);
+}
+
+TEST_CASE("start wrapper: ok and invalid first steps get no token and a real cursor is never rewritten",
+          "[file_search][file_search_start]") {
+    FakeSlice slice;
+    for (const auto& [status, why] : {std::pair{Status::ok, "none"}, std::pair{Status::invalid, "bad_kinds"}}) {
+        StartLedger ledger;
+        slice.answer(status, why);
+        const auto r = run_search_call(request_of(kBindingA), key_of(), ledger, slice.fn());
+        CHECK(r.cursor.empty());
+        CHECK(r.rows.size() == 1);
+    }
+    // a slice that issues its own cursor keeps it
+    StartLedger ledger;
+    slice.answer(Status::ok, "none");
+    slice.cursor = "fsv1.own";
+    const auto own = run_search_call(request_of(kBindingA), key_of(), ledger, slice.fn());
+    CHECK(own.cursor == "fsv1.own");
+    CHECK(own.rows.size() == 2);
+
+    // a call carrying a real cursor is passed through whatever it answers, and starts no chain
+    StartLedger fresh;
+    slice.cursor.clear();
+    slice.answer(Status::failed, "timed_out");
+    const auto before = slice.seen.size();
+    const auto real = run_search_call(request_of(kBindingA, "fsv1.real"), key_of(), fresh, slice.fn());
+    REQUIRE(slice.seen.size() == before + 1);
+    CHECK(slice.seen.back().cursor == "fsv1.real");
+    CHECK(real.cursor.empty());
+    CHECK(real.rows.size() == 1);
+    CHECK(fresh.begin(kBindingA)); // the ledger never saw the binding
+}
+
+TEST_CASE("start wrapper: a start token for another search is refused", "[file_search][file_search_start]") {
+    StartLedger ledger;
+    FakeSlice slice;
+    const auto first = run_search_call(request_of(kBindingA, "", "abc*"), key_of(), ledger, slice.fn());
+    REQUIRE_FALSE(first.cursor.empty());
+    run_search_call(request_of(kBindingA, first.cursor, "xyz*"), key_of(), ledger, slice.fn());
+    REQUIRE(slice.seen.size() == 2);
+    CHECK(slice.seen[1].cursor == first.cursor); // passed through, not rewritten into a first step
+}
+
+TEST_CASE("start wrapper: a command run twice under one binding starts one chain",
+          "[file_search][file_search_start]") {
+    for (const auto& [status, why] : {std::pair{Status::busy, "device_busy"}, std::pair{Status::failed, "timed_out"},
+                                      std::pair{Status::ok, "none"}}) {
+        StartLedger ledger;
+        FakeSlice slice;
+        const auto first = run_search_call(request_of(kBindingA), key_of(), ledger, slice.fn());
+        REQUIRE_FALSE(first.cursor.empty());
+
+        slice.answer(status, why);
+        const auto second = run_search_call(request_of(kBindingA), key_of(), ledger, slice.fn());
+        CHECK(second.cursor.empty());
+        CHECK(second.rows.size() == 1);
+
+        // the first run's token still redeems, once
+        slice.answer(Status::ok, "none");
+        run_search_call(request_of(kBindingA, first.cursor), key_of(), ledger, slice.fn());
+        REQUIRE(slice.seen.size() == 3);
+        CHECK(slice.seen[2].cursor.empty());
+        run_search_call(request_of(kBindingA, first.cursor), key_of(), ledger, slice.fn());
+        CHECK(slice.seen[3].cursor == first.cursor);
+    }
+}
+
+TEST_CASE("start wrapper: a first step that answered ok leaves its binding begun",
+          "[file_search][file_search_start]") {
+    StartLedger ledger;
+    FakeSlice slice;
+    slice.answer(Status::ok, "none");
+    CHECK(run_search_call(request_of(kBindingA), key_of(), ledger, slice.fn()).cursor.empty());
+    slice.answer(Status::busy, "device_busy");
+    const auto second = run_search_call(request_of(kBindingA), key_of(), ledger, slice.fn());
+    CHECK(second.cursor.empty());
+    CHECK(second.rows.size() == 1);
 }
