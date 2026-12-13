@@ -6394,8 +6394,8 @@ limit can together still reach the 5000-record or 8 MiB limit of a read.
 **Which device is left out.** Both answers carry `excluded_agents` (agent ids in byte order, at
 most 100) and `excluded_agent_count` (exact). The list holds only devices the caller may read.
 The successful `result_set.create` audit row carries `excluded_agent_count=N` in its detail, not
-the ids. The new result set adds that count to its `agents_unanswered`, so it reads `partial`
-and a scope that negates it aborts with `result_set_unusable`; the set does not keep the ids, so
+the ids. When that count is above zero the new result set adds it to its `agents_unanswered`, so it
+reads `partial` and a scope that negates it aborts with `result_set_unusable`; the set does not keep the ids, so
 keep the create response if you need them later. An excluded device is not judged: it is absent
 from `evaluate` results and from the new set whether or not it would have matched. The exclusion
 is decided before `conditions` and `parent_id` apply, so the list can name devices outside the
@@ -6446,7 +6446,7 @@ device written at the same moment can pass it by the number in flight. Rows of s
 stops reporting are never removed, so a device whose source names keep changing collects them up
 to the limit. The refused source has no row, so a read filtered to it returns nothing for the
 device; a device at the limit holds more than 32 records, so the two fleet-wide reads leave it
-out and name it.
+out.
 
 ## Agent OTA pull bounds
 

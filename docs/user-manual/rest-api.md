@@ -9598,9 +9598,9 @@ A device whose generic records visible to this read are more than 32, or more th
 left out whole and is not judged (see "Generic inventory per-device read limit" in the server
 administration guide). The `201` body's `data` always carries `excluded_agents` (agent ids in
 byte order, at most 100, only devices the caller may read) and `excluded_agent_count` (exact),
-and the audit detail of the success row is `inventory_query excluded_agent_count=N`. The new
-set adds that count to its `agents_unanswered`, so it reads `partial` and a scope that needs it
-to be complete (`NOT`, `LEN`, `STARTSWITH`) aborts with `result_set_unusable`. The exclusion is
+and the audit detail of the success row is `inventory_query excluded_agent_count=N`. When that
+count is above zero the new set adds it to its `agents_unanswered`, so it reads `partial` and a
+scope that needs it to be complete (`NOT`, `LEN`, `STARTSWITH`) aborts with `result_set_unusable`. The exclusion is
 decided before `conditions` and `parent_id` apply, so the list can name devices outside the
 parent set and devices that would not have matched.
 

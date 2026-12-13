@@ -1791,9 +1791,9 @@ static const ToolDef kTools[] = {
      "device whose generic records visible to the read are more than 32, or more than 1 MiB "
      "(data, both ids and 8 bytes per record), is left out whole, before those caps, and is not "
      "judged: the result always carries `excluded_agents` (at most 100, only devices the caller "
-     "may read) and `excluded_agent_count` (exact). The new set counts them in "
-     "agents_unanswered, so it is partial; this is decided before `conditions` and `parent_id`, so "
-     "it can name a device outside the parent set. A parent_id that is "
+     "may read) and `excluded_agent_count` (exact). When any are left out, the "
+     "new set counts them in agents_unanswered and is partial; this is decided before `conditions` "
+     "and `parent_id`, so it can name a device outside the parent set. A parent_id that is "
      "pending or failed is refused -32602 RESULT_SET_NOT_READY; the new set inherits the "
      "parent's agents_failed and agents_unanswered. REST v1 twin: "
      "POST /api/v1/result-sets/from-inventory-query.",
