@@ -14,14 +14,10 @@
 namespace yuzu::certificates_walk {
 
 WalkVolumes read_walk_volumes() {
-    // A table that cannot be had in full (a failed or capped read, a line that yielded no entry) is no table: a mount
-    // the walk did not see could be a network mount. So is one with more mount points than the reader keeps
-    // (fsw::kMaxKeptMounts, the bound the file search holds): the plan is built on the command thread and its cost grows
-    // with the square of the entries.
-    std::optional<fsr::VolumePlan> plan;
-    if (const auto table = fsw::read_mount_table({}); table && table->malformed == 0)
-        plan = fsr::build_plan(*table, "/", fsr::Os::linux_os);
-    return volumes_of(plan, fsr::Os::linux_os);
+    // volumes_of_table decides what a table that was not read, or holds a line that yielded no entry, plans: nothing.
+    // More mount points than the reader keeps (fsw::kMaxKeptMounts, the bound the file search holds) is not read: the
+    // plan is built on the command thread and its cost grows with the square of the entries.
+    return volumes_of_table(fsw::read_mount_table({}), fsr::Os::linux_os);
 }
 
 cd::FileLeg make_walk_leg(const WalkUnit& unit, const std::function<bool()>& stop) {

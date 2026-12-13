@@ -197,6 +197,18 @@ using scan::without_volume;
     return v;
 }
 
+/// The units and notes of one mount-table read, on a POSIX host: a table that was not read (nullopt: a failed or capped
+/// read, more mount points than the reader keeps) or one holding a line that yielded no entry is no table, since a
+/// mount the walk did not see could be a network mount, so it plans nothing and volumes_of gives the one failed note;
+/// otherwise the plan is built from "/" and judged by volumes_of. Both POSIX shells make this one call over
+/// fsw::read_mount_table.
+[[nodiscard]] inline WalkVolumes volumes_of_table(const std::optional<yuzu::shared::MountTable>& table, fsr::Os os) {
+    std::optional<fsr::VolumePlan> plan;
+    if (table && table->malformed == 0)
+        plan = fsr::build_plan(*table, "/", os);
+    return volumes_of(plan, os);
+}
+
 // ---- Windows: the drives and the profile list, judged whole ----
 
 using scan::DriveClass;

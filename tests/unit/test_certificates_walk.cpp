@@ -515,6 +515,34 @@ TEST_CASE("walk plan: more than kMaxVolumes mounts, and a mount point of 241 byt
     CHECK(note_named(fine, "walk:volumes") == nullptr); // the control: 240 bytes alone is no note
 }
 
+TEST_CASE("walk plan: a mount-table read plans only when it was read in full and every line of it parsed",
+          "[certificates_walk][plan]") {
+    const auto good = [] {
+        yuzu::shared::MountTable t;
+        t.entries = {mount("/", "ext4", 1), mount("/data", "ext4", 2)};
+        return t;
+    };
+    for (const fsr::Os os : {fsr::Os::linux_os, fsr::Os::macos}) {
+        // no table: the read failed or passed a bound
+        const auto none = cw::volumes_of_table(std::nullopt, os);
+        CHECK(none.units.empty());
+        CHECK(note_named(none, "walk:mounts") != nullptr);
+        // a table with one line that yielded no entry: no volume is walked, and the one failed note says why
+        auto cut = good();
+        cut.malformed = 1;
+        const auto refused = cw::volumes_of_table(cut, os);
+        CHECK(refused.units.empty());
+        const auto* note = note_named(refused, "walk:mounts");
+        REQUIRE(note != nullptr);
+        CHECK(note->status.state == "inaccessible");
+        CHECK(note->status.reason == "read_failed");
+        // the control: the same table with every line parsed is a plan
+        const auto planned = cw::volumes_of_table(good(), os);
+        CHECK(note_named(planned, "walk:mounts") == nullptr);
+        CHECK(unit_paths(planned) == std::vector<std::string>{"/", "/data"});
+    }
+}
+
 TEST_CASE("walk plan: no mount table, or a table that describes no root, is one failed note and no unit; a false view says so",
           "[certificates_walk][plan]") {
     const auto none = cw::volumes_of(std::nullopt, fsr::Os::linux_os);
