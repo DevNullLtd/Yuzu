@@ -842,13 +842,12 @@ TEST_CASE("outbound_transport: a socket after the header writer is refused by th
     t8b.max_body = 64 * 1024;
     auto t8c = fv::Script::close_notify_after(fv::Read::Request);
     t8c.close_listener_after_read = true;
-    const auto c = GENERATE_COPY(
-        Case{"T8a close_notify after the request", true,
-             fv::Script::close_notify_after(fv::Read::Request), 512, 0},
-        Case{"T8b close_notify mid-body", true, t8b, 512 * 1024, 16384},
-        Case{"T8c listener closed after the read", true, t8c, 512, 0},
-        Case{"T8f plain FIN after the request", false, fv::Script::fin_after(fv::Read::Request),
-             512, 0});
+    const auto c = GENERATE_COPY(Case{"T8a close_notify after the request", true,
+                                      fv::Script::close_notify_after(fv::Read::Request), 512, 0},
+                                 Case{"T8b close_notify mid-body", true, t8b, 512 * 1024, 16384},
+                                 Case{"T8c listener closed after the read", true, t8c, 512, 0},
+                                 Case{"T8f plain FIN after the request", false,
+                                      fv::Script::fin_after(fv::Read::Request), 512, 0});
     CAPTURE(c.name);
     fv::ListenerOptions o = scripted({c.script}, c.tls);
     o.rcvbuf = c.rcvbuf;
@@ -944,9 +943,8 @@ TEST_CASE("outbound_transport: no status is stored as 0, in one place (A-NS0)",
         fv::RefusedPort rp;
         REQUIRE(rp.ok());
         ob::HttplibOutboundTransport t(test_config());
-        const auto tr =
-            timed_send(t, post("http://127.0.0.1:" + std::to_string(rp.port()) + "/", "{}"),
-                       deadline_in(3s));
+        const auto tr = timed_send(
+            t, post("http://127.0.0.1:" + std::to_string(rp.port()) + "/", "{}"), deadline_in(3s));
         YUZU_CHECK_SEND(tr.r, O::NotSent, R::PreWriteError);
         CHECK(tr.r.core.status == 0); // httplib's -1 never leaves the transport
     }
@@ -976,8 +974,8 @@ TEST_CASE("outbound_transport: a socket that read data and is already in TCP_CLO
     const auto& dec = tr.r.release.decision;
     INFO("outcome " << static_cast<int>(tr.r.core.outcome) << " reason "
                     << ob::reason_name(tr.r.core.reason) << " guard "
-                    << ob::clean_reason_name(dec.reason) << " state at mark "
-                    << dec.at_mark.state << " outq " << dec.at_mark.outq);
+                    << ob::clean_reason_name(dec.reason) << " state at mark " << dec.at_mark.state
+                    << " outq " << dec.at_mark.outq);
     if (tr.r.core.reason != R::Complete) {
         WARN("the reset beat the read: no complete response in this run, nothing to judge");
         return;
