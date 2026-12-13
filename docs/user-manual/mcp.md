@@ -1428,7 +1428,7 @@ other tool or action nothing below applies: one approval, one call.
 - **The next token reaches only a reader of the Forensics tier.** The agent's next token comes
   back to a caller only as the stored `cursor` row, which is in the Forensics read tier, and the
   live output publishes nothing for a Forensics-tier plugin. A caller without a global
-  `Forensics:Read` is therefore refused when it launches such a read (`file_search.search`,
+  `Forensics:Read` is therefore refused when `execute_instruction` launches such a read (`file_search.search`,
   `certificates.walk`): `-32003`, reason `forensics_read_required`, before any approval ticket is
   created or consumed. A resolver that cannot answer gives a retryable `-32603`, reason
   `forensics_tier_unresolved`, and no ticket either.
