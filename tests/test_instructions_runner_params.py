@@ -92,6 +92,46 @@ class ContractShapedParameters(unittest.TestCase):
             self.assertEqual(ir._synth_string("from", {}), "0")
             self.assertEqual(ir._synth_string("to", {}), "1234567890")
 
+    def test_certificates_discover_gets_a_source_kind_the_plugin_accepts(self):
+        # The plugin refuses any kind outside its closed vocabulary with bad_source_kinds, which the
+        # runner's free-text default ("x") hit; the synthesised value must be a real kind.
+        params = ir.synthesise_params(self.real("security.certificates.discover").parameters,
+                                      def_id="security.certificates.discover")
+        self.assertEqual(params, {"source_kinds": "trust"})
+
+    def test_certificates_protocols_gets_a_family_the_plugin_accepts(self):
+        # parse_protocols_request refuses any family outside empty, all, tls, ssh and ipsec with bad_family; the
+        # synthesised value is the first of the definition's closed set, and the plugin must take it.
+        params = ir.synthesise_params(self.real("security.certificates.protocols").parameters,
+                                      def_id="security.certificates.protocols")
+        self.assertEqual(params, {"family": "all"})
+        action = (ROOT / "agents" / "plugins" / "certificates" / "src" / "protocols_action.hpp").read_text(encoding="utf-8")
+        # every spelling the parser compares against, read from the source with no seed: removing `all` from
+        # parse_protocols_request (the `family == "all"` line) turns this red
+        accepted = set(re.findall(r'family (?:==|!=) "(\w+)"', action))
+        self.assertEqual(accepted, {"all", "tls", "ssh", "ipsec"})
+        self.assertIn(params["family"], accepted)
+
+    def test_certificates_scan_gets_its_own_source_kind_and_discover_keeps_its_own(self):
+        # scan refuses discover's kinds (bad_source_kinds) and discover refuses scan's: each is synthesised its own
+        scan = ir.synthesise_params(self.real("security.certificates.scan").parameters,
+                                    def_id="security.certificates.scan")
+        self.assertEqual(scan, {"source_kinds": "file"})
+        self.assertEqual(ir._contract_string("source_kinds", "security.certificates.discover"), "trust")
+
+    def test_certificates_walk_never_gets_the_disk_kind_so_a_runner_pass_starts_no_disk_stage(self):
+        # the accepted set is read from the header that enforces it, never seeded from the value under test
+        header = (ROOT / "agents" / "plugins" / "certificates" / "src" / "certificates_walk.hpp").read_text(encoding="utf-8")
+        match = re.search(r"kWalkSourceKinds\s*=\s*\{([^}]*)\}", header)
+        self.assertTrue(match, "kWalkSourceKinds not found in certificates_walk.hpp")
+        accepted = re.findall(r'"(\w+)"', match.group(1))
+        self.assertIn("disk", accepted)
+        walk = ir.synthesise_params(self.real("security.certificates.walk").parameters,
+                                    def_id="security.certificates.walk")
+        self.assertEqual(walk, {"source_kinds": "trust"})
+        self.assertIn(walk["source_kinds"], accepted)
+        self.assertNotIn(walk["source_kinds"], ("disk", ""))
+
     def test_no_rule_synthesises_a_budget_value_for_echo_configure(self):
         # Any db_budget_bytes value is a real write of the agent's Echo budget (the documented
         # default included), so the row is skipped by name instead and no rule may invent one.

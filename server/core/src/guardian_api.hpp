@@ -3,28 +3,34 @@
 /// @file guardian_api.hpp
 /// The NINTH per-family in-process API seam for the presentation/core/engine
 /// split (ADR-0031, WS-A4), covering the Guardian / Guaranteed State READ
-/// surface — the Postgres-backed `GuaranteedStateStore`'s (+ one
-/// `BaselineStore` read) `GET /api/v1/guaranteed-state/{rules,rules/{id},
+/// surface: the Postgres-backed `GuaranteedStateStore`'s (+ three
+/// `BaselineStore`-backed methods: `device_compliance`, `list_baselines` and
+/// `get_baseline_detail`) `GET /api/v1/guaranteed-state/{rules,rules/{id},
 /// status,status/{agent_id},rules/{id}/status,agents/{id}/rules,
-/// device-compliance,events}` resources (and their MCP twins
+/// device-compliance,events,baselines,baselines/{id}}` resources (and their MCP twins
 /// `list_guardian_rules`/`get_guardian_rule`/`get_guardian_status`/
 /// `get_guardian_agent_status`/`get_guardian_rule_status`/
 /// `get_guardian_device_guards`/`get_guardian_device_compliance`/
-/// `list_guardian_events`). Abstract, ZERO store-shaped dependencies — it
-/// includes only the pure `guardian_types.hpp` + std headers, so this header
+/// `list_guardian_events`/`list_guardian_baselines`/`get_guardian_baseline`).
+/// Abstract, ZERO store-shaped dependencies: it
+/// includes only the pure `guardian_types.hpp`, the pure `guardian_baseline_model.hpp` (which
+/// brings in `<nlohmann/json_fwd.hpp>`, a forward declaration only) + std headers, so this header
 /// can be included by a future presentation-side client without dragging the
 /// server's `GuaranteedStateStore`/`BaselineStore` (Postgres-backed stores)
 /// along.
 ///
-/// The eight methods == eight of the nine public REST v1 resources above
+/// The ten methods == ten of the eleven public REST v1 resources above
 /// (plus their MCP twins) — see the DELIBERATELY-NOT-in-this-seam list below
-/// for the ninth (`schemas`) — so a presentation/MCP caller consumes only
+/// for the eleventh (`schemas`), so a presentation/MCP caller consumes only
 /// what the public, versioned core API serves (ADR-0031 B3, INV-31-4 "no
 /// private core API") — a local in-process implementation today
 /// (`LocalGuardianApi`, `guardian_api.cpp`), a core HTTP client after the
 /// WS-B2 cutover. Adding a method here without a corresponding public
 /// REST/MCP resource would reintroduce a private core API and defeat the
-/// point of the seam.
+/// point of the seam. The last two (`list_baselines`/`get_baseline_detail`)
+/// are the Baseline reads, served by the public REST `GET
+/// /api/v1/guaranteed-state/baselines[/{baseline_id}]` and the MCP
+/// `list_guardian_baselines`/`get_guardian_baseline` twins.
 ///
 /// The store-backed factory (`make_local_guardian_api`) lives in the
 /// core-only `guardian_api_local.hpp` — this header names no store type at
@@ -56,11 +62,10 @@
 /// WS-A4 row for the full disclosure):
 ///   - The four RULE MUTATORS (`POST`/`PUT`/`DELETE /guaranteed-state/rules[/{id}]`,
 ///     `POST /guaranteed-state/push`) and the four BASELINE-mutator dashboard
-///     actions — no public REST/MCP twin (mutators) or dashboard-only
-///     (Baselines have ZERO public REST/MCP twin at all today — a WS-A3 gap,
-///     larger in scope than any prior family's, tracked separately). They
-///     keep direct `GuaranteedStateStore*`/`BaselineStore*` access in
-///     `guardian_routes.cpp`, unaffected by this seam.
+///     actions (no public REST/MCP twin for the mutators). They keep direct
+///     `GuaranteedStateStore*`/`BaselineStore*` access in `guardian_routes.cpp`,
+///     unaffected by this seam. (The Baseline READS are the seam's last two
+///     methods above.)
 ///   - `GET /api/v1/guaranteed-state/alerts` — a permanently-empty stub
 ///     (`res.set_content(list_json("[]", 0), ...)`), no MCP twin, no data
 ///     source to route through a seam. Left untouched.
@@ -89,6 +94,7 @@
 /// ISSUE #4576 rewire) and is enforced via the `device` family's TU set in
 /// `check-seam-closure.py` (that fragment's OWN file, not this seam's).
 
+#include "guardian_baseline_model.hpp"
 #include "guardian_types.hpp"
 
 #include <expected>
@@ -206,6 +212,27 @@ public:
     /// something this seam introduces or should paper over.
     [[nodiscard]] virtual std::vector<GuaranteedStateEventRow>
     list_events(const GuaranteedStateEventQuery& q) const = 0;
+
+    /// The Baseline catalogue (config only, no status census), ordered by name and capped at
+    /// `kGuardianBaselineListCap`; `total`/`truncated` report any cut. AUTHORITATIVE like
+    /// `list_rules`: `std::unexpected` on a store/pool/query degrade of ANY read behind it (the
+    /// list, a baseline's members, a baseline's assignment), NEVER a short or empty list a caller
+    /// could mistake for "no baselines". The error string is INTERNAL; a caller runs it through
+    /// its own sanitisation. The reads are not one atomic snapshot.
+    [[nodiscard]] virtual std::expected<BaselineList, std::string> list_baselines() const = 0;
+
+    /// One Baseline in full: summary, live members with their raw status census, the deployed
+    /// snapshot members, the drift flag and the assignment. Three-state like `get_rule`:
+    /// `std::nullopt` = a successful read finding no such baseline; `std::unexpected` = a degrade
+    /// of any read behind it (the Baseline, its members or assignment, the rule catalogue, a
+    /// member's status census) - the caller MUST 503, never collapse a degrade into a 404 or a
+    /// partial detail. The census is RAW (see `guardian_baseline_model.hpp`). The reads are not
+    /// one atomic snapshot: the Baseline is re-read at the end, and a Baseline deleted while the
+    /// detail was being read answers `std::nullopt`; one whose `updated_at` or `deployed_at`
+    /// changed between the two reads answers a degrade (retryable). `list_baselines` is per row
+    /// and may show a Baseline deleted while the list was being built (a ghost row).
+    [[nodiscard]] virtual std::expected<std::optional<BaselineDetail>, GuaranteedStateReadError>
+    get_baseline_detail(const std::string& baseline_id) const = 0;
 };
 
 } // namespace yuzu::server

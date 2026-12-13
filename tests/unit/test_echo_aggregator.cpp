@@ -479,7 +479,7 @@ TEST_CASE("Echo #538: every snapshot-diff source clears its mapped baseline",
     const Case cases[] = {{"process", "process"}, {"tcp", "network"},
                           {"service", "service"}, {"user", "user"},
                           {"software", "software"},
-                          {"arp", "arp"},         {"dns", "dns"}}; // ADR-0015 snapshot-diff sources
+                          {"arp", "arp"},         {"dns", "dns"}}; // ADR-3016 snapshot-diff sources
 
     yuzu::test::TempDbFile tmp{std::string_view{"yuzu_test_echo_538_parity_"}};
     auto opened = yuzu::test::open_echo_db(tmp.path);
@@ -683,8 +683,8 @@ TEST_CASE("Echo #538: diff_state_key mapping is the single source of truth", "[e
     CHECK(diff_state_key("service") == "service");
     CHECK(diff_state_key("user") == "user");
     CHECK(diff_state_key("software") == "software");
-    CHECK(diff_state_key("arp") == "arp"); // ADR-0015
-    CHECK(diff_state_key("dns") == "dns"); // ADR-0015
+    CHECK(diff_state_key("arp") == "arp"); // ADR-3016
+    CHECK(diff_state_key("dns") == "dns"); // ADR-3016
     CHECK(diff_state_key("mapdrive") == "mapdrive"); // §3.8
     // No snapshot-diff baseline: disabling these is a state no-op.
     CHECK(diff_state_key("perf").empty());
@@ -705,7 +705,7 @@ TEST_CASE("Echo #538: every registered capture source is classified by diff_stat
     // module is a stream-drained source (EventRing, like the process ETW/ES
     // stream) with no snapshot-diff baseline, so diff_state_key("module") is
     // empty and disabling it is a state no-op — non-diff, same as perf/netqual.
-    // netconn (ADR-0020) is high-water-mark based: its only state is the
+    // netconn (ADR-3017) is high-water-mark based: its only state is the
     // netconn_backfill_hwm config key, and keeping it across a disable is the
     // FEATURE (the OS event log retains the paused window, so a re-enable
     // recovers it losslessly — no ghost events possible, nothing to clear).

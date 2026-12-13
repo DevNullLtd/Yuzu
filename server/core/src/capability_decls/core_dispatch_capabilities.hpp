@@ -43,7 +43,7 @@
 ///     reversible: a later push supersedes it and a replay is idempotent.
 ///   - `component_inventory.sweep` — the one bounded walk for all component
 ///     kinds. Read-only. For the agent's daily software sync, which calls it
-///     in process (nothing calls it yet); the server never sends it.
+///     in process once per collection; the server never sends it.
 namespace yuzu::server::capdecls {
 
 namespace detail {

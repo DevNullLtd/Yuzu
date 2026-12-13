@@ -1,7 +1,8 @@
 /**
  * process_introspect_parsers.hpp -- the pure core of the process_introspect plugin.
  *
- * No OS call and no SDK include. Every function takes text (or a number) and returns a value;
+ * No OS call; the one SDK-side include is the types-only proc_snapshot_read.hpp, for the mirrored
+ * Win32 constants. Every function takes text (or a number) and returns a value;
  * nothing throws on malformed input, every failure is an empty optional or an `invalid` /
  * `absent` field state. The wire rows are built here too, so the "no free text on the wire"
  * contract is one place: every emitted field is a validated number, a validated 16-digit hex
@@ -15,9 +16,13 @@
  *   cap|<inheritable|permitted|effective|bounding|ambient>|<hex16>
  *   seccomp|<disabled|strict|filter|->|<filters|->|<no_new_privs 0|1|->
  *   oom|<score|->|<score_adj|->
- *   sched|<policy token|->|<nice>|<rt_priority|->|<cpus list|->   (macOS: sched|-|<nice>|-|-)
+ *   sched|<policy token|->|<nice>|<rt_priority|->|<cpus list|->   (macOS: sched|-|<nice>|-|-;
+ *                                                       Windows: sched|<win_ token>|-|-|<cpus|->)
  */
 #pragma once
+
+#include <yuzu/agent/proc_snapshot_read.hpp> // kWin* constants
+#include <proc_visibility.hpp>
 
 #include <array>
 #include <charconv>
@@ -177,14 +182,87 @@ mac_identity_number(std::uint64_t sec, std::uint64_t usec, std::uint64_t abstime
 }
 
 // ---------------------------------------------------------------------------
+// Windows answers (one limited-rights process handle; the pure core of the Windows leg)
+// ---------------------------------------------------------------------------
+
+/// What the Windows leg answers for a facet. All three are PERMANENT answers, not a degraded read.
+enum class WinFacetAnswer {
+    class_and_affinity,
+    no_os_equivalent,
+    not_exposed_for_another_process
+};
+
+// As for macOS above: a new facet must be ruled for Windows.
+static_assert(kFacetNames.size() == 6, "rule every new facet for Windows in win_facet_answer");
+
+[[nodiscard]] constexpr WinFacetAnswer win_facet_answer(Facet f) noexcept {
+    switch (f) {
+    case Facet::sched:
+        return WinFacetAnswer::class_and_affinity;
+    case Facet::sigmasks:
+    case Facet::caps:
+    case Facet::seccomp:
+    case Facet::oom:
+        return WinFacetAnswer::no_os_equivalent;
+    case Facet::resource_limits:
+        return WinFacetAnswer::not_exposed_for_another_process;
+    }
+    // Reached only for a facet with no arm above (a -Wswitch warning); fails closed.
+    return WinFacetAnswer::not_exposed_for_another_process;
+}
+
+/// The boot part of a Windows token: Windows documents no per-boot identifier.
+inline constexpr std::string_view kWinBootPart = "00000000";
+
+/// Priority class to the policy token; prefixed so Linux `idle` is never confused with it.
+[[nodiscard]] constexpr std::optional<std::string_view>
+win_priority_token(std::uint32_t priority_class) noexcept {
+    switch (priority_class) {
+    case yuzu::agent::kWinIdlePriorityClass:
+        return "win_idle";
+    case yuzu::agent::kWinBelowNormalPriorityClass:
+        return "win_below_normal";
+    case yuzu::agent::kWinNormalPriorityClass:
+        return "win_normal";
+    case yuzu::agent::kWinAboveNormalPriorityClass:
+        return "win_above_normal";
+    case yuzu::agent::kWinHighPriorityClass:
+        return "win_high";
+    case yuzu::agent::kWinRealtimePriorityClass:
+        return "win_realtime";
+    default:
+        return std::nullopt;
+    }
+}
+
+/// An affinity mask as a CPU list in the Linux shape (`0-7`, `0,2,4`); empty for a zero mask.
+[[nodiscard]] inline std::string win_cpu_list(std::uint64_t mask) {
+    std::string out;
+    for (int first = 0; first < 64; ++first) {
+        if (((mask >> first) & 1U) == 0)
+            continue;
+        int last = first;
+        while (last < 63 && ((mask >> (last + 1)) & 1U) != 0)
+            ++last;
+        if (!out.empty())
+            out += ',';
+        out += std::to_string(first);
+        if (last > first)
+            out += '-' + std::to_string(last);
+        first = last;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
 // Small text helpers
 // ---------------------------------------------------------------------------
 
 namespace detail {
 
-[[nodiscard]] inline bool is_space(char c) noexcept {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
-}
+using yuzu::shared::mount_text::for_each_line;
+using yuzu::shared::mount_text::is_space;
+using yuzu::shared::mount_text::next_token;
 
 [[nodiscard]] inline std::string_view trim(std::string_view s) noexcept {
     while (!s.empty() && is_space(s.front()))
@@ -192,18 +270,6 @@ namespace detail {
     while (!s.empty() && is_space(s.back()))
         s.remove_suffix(1);
     return s;
-}
-
-/// Next whitespace-delimited token; advances `s` past it. Empty when none is left.
-[[nodiscard]] inline std::string_view next_token(std::string_view& s) noexcept {
-    while (!s.empty() && is_space(s.front()))
-        s.remove_prefix(1);
-    std::size_t n = 0;
-    while (n < s.size() && !is_space(s[n]))
-        ++n;
-    const std::string_view t = s.substr(0, n);
-    s.remove_prefix(n);
-    return t;
 }
 
 template <typename T>
@@ -215,17 +281,6 @@ template <typename T>
     if (ec != std::errc{} || p != s.data() + s.size())
         return std::nullopt;
     return v;
-}
-
-/// Calls `fn(line)` for each '\n'-separated line.
-template <typename Fn> inline void for_each_line(std::string_view text, Fn&& fn) {
-    while (!text.empty()) {
-        const std::size_t nl = text.find('\n');
-        fn(text.substr(0, nl));
-        if (nl == std::string_view::npos)
-            break;
-        text.remove_prefix(nl + 1);
-    }
 }
 
 } // namespace detail
@@ -289,60 +344,11 @@ struct StatFields {
 
 // ---------------------------------------------------------------------------
 // /proc/self/mountinfo: is /proc mounted so that other accounts' processes are hidden?
+// The judge, agents/shared/proc_visibility.hpp, is shared with agent core's open-descriptor reader.
 // ---------------------------------------------------------------------------
 
-enum class ProcVisibility { visible, hidden, unknown };
-
-/// A line counts when its mount point (field 5) is exactly `/proc` and the filesystem type
-/// after the ` - ` separator is `proc`. The LAST counting line decides (a later mount covers an
-/// earlier one). In its super-options, `hidepid=<v>`: absent, 0, off, 1 or noaccess -> visible
-/// (under hidepid=1 the open is refused with EPERM, not ENOENT; measured as permission_denied for
-/// uid 65534 on a WSL2 6.18 kernel, README Privileges); any other value
-/// (2, invisible, 4, ptraceable, or one this code does not know) -> hidden. Kernels before 5.8
-/// print the number, later ones the name, so both are accepted. No counting line -> unknown.
-[[nodiscard]] inline ProcVisibility proc_visibility(std::string_view mountinfo) {
-    std::optional<ProcVisibility> verdict;
-    detail::for_each_line(mountinfo, [&](std::string_view line) {
-        const std::size_t sep = line.find(" - ");
-        if (sep == std::string_view::npos)
-            return;
-        std::string_view pre = line.substr(0, sep);
-        std::string_view post = line.substr(sep + 3);
-        // field 5 of the pre-separator part is the mount point.
-        std::string_view point;
-        for (int i = 0; i < 5; ++i) {
-            point = detail::next_token(pre);
-            if (point.empty())
-                return;
-        }
-        if (point != "/proc")
-            return;
-        const std::size_t t1 = post.find(' ');
-        if (post.substr(0, t1) != "proc" || t1 == std::string_view::npos)
-            return;
-        post.remove_prefix(t1 + 1);
-        const std::size_t t2 = post.find(' '); // skip the mount source
-        if (t2 == std::string_view::npos)
-            return;
-        std::string_view opts = post.substr(t2 + 1);
-        opts = opts.substr(0, opts.find(' '));
-        ProcVisibility v = ProcVisibility::visible;
-        while (!opts.empty()) {
-            const std::size_t c = opts.find(',');
-            const std::string_view o = opts.substr(0, c);
-            if (o.starts_with("hidepid=")) {
-                const std::string_view val = o.substr(8);
-                if (!(val == "0" || val == "off" || val == "1" || val == "noaccess"))
-                    v = ProcVisibility::hidden;
-            }
-            if (c == std::string_view::npos)
-                break;
-            opts.remove_prefix(c + 1);
-        }
-        verdict = v;
-    });
-    return verdict.value_or(ProcVisibility::unknown);
-}
+using yuzu::shared::ProcVisibility;
+using yuzu::shared::proc_visibility;
 
 // ---------------------------------------------------------------------------
 // /proc/<pid>/status
@@ -621,6 +627,11 @@ inline constexpr std::array<LimitName, 16> kLimitNames{{
 /// macOS: only the nice value is exposed; policy, realtime priority and the cpu list read as dashes.
 [[nodiscard]] inline std::string format_sched_nice_only(int nice) {
     return "sched|-|" + std::to_string(nice) + "|-|-";
+}
+
+/// Windows: priority class and cpu list; nice and realtime priority have no equivalent.
+[[nodiscard]] inline std::string format_sched_win(std::string_view token, std::string_view cpus) {
+    return "sched|" + std::string{token} + "|-|-|" + std::string{cpus};
 }
 
 } // namespace yuzu::process_introspect

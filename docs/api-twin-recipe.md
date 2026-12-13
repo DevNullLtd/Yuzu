@@ -553,7 +553,7 @@ rule for every tool. A twin whose data is behavioural PII (ADR-0016: serial, sys
 and whose REST route already fails closed may do the same: it withholds the data when either audit
 row drops and answers a retryable `kInternalError`, with no `audit_persisted` key.
 `get_agent_app_usage`, the hardware CI twins (`list_hardware_ci`, `get_hardware_ci`, `list_hardware_ci_records`), `list_device_removals` (the removals feed; device identifiers tied to a decommission event) and `get_device_live` take this
-posture; `get_device_live` takes a narrower form of it (only its `requested` row is fail-closed, so no probe is sent without durable evidence, while its generic row stays set-and-proceed and no audit row withholds an answer), and a twin that dispatches a command to a device and stores the result is labelled not read-only and not idempotent (through the closed `kDispatchProbeTools` override) even when its security row is a read. State the choice explicitly in the PR, and do not copy it onto a tool whose data is not
+posture; `get_device_live`, `get_dex_device_perf_live` and `get_dex_device_procperf_live` take a narrower form of it (only the `requested` row is fail-closed, so no probe is sent without durable evidence, while their generic row stays set-and-proceed and no audit row withholds an answer), and a twin that dispatches a command to a device and stores the result is labelled not read-only and not idempotent (through the closed `kDispatchProbeTools` override) even when its security row is a read. State the choice explicitly in the PR, and do not copy it onto a tool whose data is not
 behavioural PII.
 
 ### The two functions involved
@@ -656,7 +656,8 @@ comment at `:8965-8969`) show the resulting pattern: the store call runs first, 
 runs second, and a failure only sets `Sec-Audit-Failed: true` — the mutation's success response
 still ships. **Don't try to make a mutating twin "fail closed" on audit failure AFTER the side
 effect has run** the way a read can; set the header (REST), surface `audit_persisted:false` (MCP),
-and ship the result either way.
+and ship the result either way. A REST route may also add `data.audit_persisted:false` beside the
+header, as the Guardian rule create, update and delete do and as the MCP twin does.
 
 Some mutations deliberately audit **first** instead, where an owner or review decision chose it:
 they write an `attempted` row before the store call and refuse if it cannot be stored, then write
@@ -669,7 +670,7 @@ plugin-config tools still answer `503` with no hint (#6178).
 
 The removals feed epoch bump (`POST /api/v1/inventory/removals/epoch-bump` and `bump_device_removals_epoch`)
 audits first too, and its outcome row follows the rule above even though the mutation is NOT idempotent:
-the epoch it replaces is read before the `attempted` row (a failed read is a `503` and no row), an
+the epoch it replaces is read before the `attempted` row (a failed read is a `503` and no row; that read feeds only the `attempted` and `failure` rows, the `success` row and the result take the value read inside the bump transaction), an
 `attempted` row that cannot be stored refuses the bump (REST `503` with `Sec-Audit-Failed`, MCP an error
 carrying `audit_persisted:false`), and an outcome row that cannot be stored after the bump took effect
 answers `200` / a success result with `audit_persisted:false`, never a `503` that would invite a repeat.

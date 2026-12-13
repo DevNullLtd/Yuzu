@@ -1,4 +1,4 @@
-captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith) · leg-hash 12fa059e66fa
+captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-10 · euid 501 · leg-hash 6523e3b90ae7
 == action=list
 subject|issuer|thumbprint|not_before|not_after|serial|store|key_usage
 CN=com.apple.systemdefault, O=System Identity|CN=com.apple.systemdefault, O=System Identity|0C24DA5DE02640D8924F5C7BCB7D5F734815228D|2026-07-18|2046-07-13|076C11D1|System.keychain|Digital Signature, Key Encipherment, Data Encipherment
@@ -17,13 +17,11 @@ C=TR, L=Gebze - Kocaeli, O=Turkiye Bilimsel ve Teknolojik Arastirma Kurumu - TUB
 C=US, O=Google Trust Services LLC, CN=GTS Root R3|C=US, O=Google Trust Services LLC, CN=GTS Root R3|EDE571802BC892B95B833CD232683F09CDA01E46|2016-06-22|2036-06-22|0203E5B882EB20F825276D3D66|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 C=PL, O=Unizeto Technologies S.A., OU=Certum Certification Authority, CN=Certum Trusted Network CA|C=PL, O=Unizeto Technologies S.A., OU=Certum Certification Authority, CN=Certum Trusted Network CA|07E032E020B72C3F192F0628A2593A19A70F069E|2008-10-22|2029-12-31|0444C0|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=US, O=Certainly, CN=Certainly Root E1|C=US, O=Certainly, CN=Certainly Root E1|F9E16DDC0189CFD58245633EC5377DC2EB936F2B|2021-04-01|2046-04-01|062533B1470333275CF98D9AB9BFCCF8|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
-C=RO, O=certSIGN, OU=certSIGN ROOT CA|C=RO, O=certSIGN, OU=certSIGN ROOT CA|FAB7EE36972662FB2DB02AF6BF03FDE87C4B2F9B|2006-07-04|2031-07-04|200605167002|SystemRootCertificates.keychain|Digital Signature, Non Repudiation, Certificate Sign, CRL Sign
 C=CH, O=SwissSign AG, CN=SwissSign Gold CA - G2|C=CH, O=SwissSign AG, CN=SwissSign Gold CA - G2|D8C5388AB7301B1B6ED47AE645253A6F9F1A2761|2006-10-25|2036-10-25|BB401C43F55E4FB0|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=DE, O=T-Systems Enterprise Services GmbH, OU=T-Systems Trust Center, CN=T-TeleSec GlobalRoot Class 2|C=DE, O=T-Systems Enterprise Services GmbH, OU=T-Systems Trust Center, CN=T-TeleSec GlobalRoot Class 2|590D2D7D884F402E617EA562321765CF17D894E9|2008-10-01|2033-10-01|01|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 O=Entrust.net, OU=www.entrust.net/CPS_2048 incorp. by ref. (limits liab.), OU=(c) 1999 Entrust.net Limited, CN=Entrust.net Certification Authority (2048)|O=Entrust.net, OU=www.entrust.net/CPS_2048 incorp. by ref. (limits liab.), OU=(c) 1999 Entrust.net Limited, CN=Entrust.net Certification Authority (2048)|503006091D97D4F5AE39F7CBE7927D7D652D3431|1999-12-24|2029-07-24|3863DEF8|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=DE, O=D-Trust GmbH, CN=D-TRUST Root Class 3 CA 2 2009|C=DE, O=D-Trust GmbH, CN=D-TRUST Root Class 3 CA 2 2009|58E8ABB0361533FB80F79B1B6D29D3FF8D5F00F0|2009-11-05|2029-11-05|0983F3|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=US, O=DigiCert Inc, OU=www.digicert.com, CN=DigiCert Assured ID Root G2|C=US, O=DigiCert Inc, OU=www.digicert.com, CN=DigiCert Assured ID Root G2|A14B48D943EE0A0E40904F3CE0A4C09193515D3F|2013-08-01|2038-01-15|0B931C3AD63967EA6723BFC3AF9AF44B|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
-C=TW, O=Chunghwa Telecom Co., Ltd., OU=ePKI Root Certification Authority|C=TW, O=Chunghwa Telecom Co., Ltd., OU=ePKI Root Certification Authority|67650DF17E8E7E5B8240A4F4564BCFE23D69C6F0|2004-12-20|2034-12-20|15C8BD65475CAFB897005EE406D2BC9D|SystemRootCertificates.keychain|(none)
 C=US, O=GeoTrust Inc., OU=(c) 2007 GeoTrust Inc. - For authorized use only, CN=GeoTrust Primary Certification Authority - G2|C=US, O=GeoTrust Inc., OU=(c) 2007 GeoTrust Inc. - For authorized use only, CN=GeoTrust Primary Certification Authority - G2|8D1784D537F3037DEC70FE578B519A99E610D7B0|2007-11-05|2038-01-18|3CB2F4480A00E2FEEB243B5E603EC36B|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 OU=GlobalSign Root CA - R3, O=GlobalSign, CN=GlobalSign|OU=GlobalSign Root CA - R3, O=GlobalSign, CN=GlobalSign|D69B561148F01C77C54578C10926DF5B856976AD|2009-03-18|2029-03-18|04000000000121585308A2|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=US, ST=New Jersey, L=Jersey City, O=The USERTRUST Network, CN=USERTrust RSA Certification Authority|C=US, ST=New Jersey, L=Jersey City, O=The USERTRUST Network, CN=USERTrust RSA Certification Authority|2B8F1B57330DBBA2D07A6C51F70EE90DDAB9AD8E|2010-02-01|2038-01-18|01FD6D30FCA3CA51A81BBC640E35032D|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
@@ -68,7 +66,6 @@ C=US, ST=Illinois, L=Chicago, O=Trustwave Holdings, Inc., CN=Trustwave Global Ce
 C=GB, O=Sectigo Limited, CN=Sectigo Public Email Protection Root E46|C=GB, O=Sectigo Limited, CN=Sectigo Public Email Protection Root E46|3AC5C378345BE1829246ED1786B393917B51F214|2021-03-22|2046-03-21|6EF5D3A7418EA05940A7306BD2406556|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 C=DE, O=T-Systems Enterprise Services GmbH, OU=T-Systems Trust Center, CN=T-TeleSec GlobalRoot Class 3|C=DE, O=T-Systems Enterprise Services GmbH, OU=T-Systems Trust Center, CN=T-TeleSec GlobalRoot Class 3|55A6723ECBF2ECCDC3237470199D2ABE11E381D1|2008-10-01|2033-10-01|01|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 CN=Apple Root CA - G3, OU=Apple Certification Authority, O=Apple Inc., C=US|CN=Apple Root CA - G3, OU=Apple Certification Authority, O=Apple Inc., C=US|B52CB02FD567E0359FE8FA4D4C41037970FE01B0|2014-04-30|2039-04-30|2DC5FC88D2C54B95|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
-C=BM, O=QuoVadis Limited, CN=QuoVadis Root CA 2|C=BM, O=QuoVadis Limited, CN=QuoVadis Root CA 2|CA3AFBCF1240364B44B216208880483919937CF7|2006-11-24|2031-11-24|0509|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=US, O=Microsoft Corporation, CN=Microsoft RSA Root Certificate Authority 2017|C=US, O=Microsoft Corporation, CN=Microsoft RSA Root Certificate Authority 2017|73A5E64A3BFF8316FF0EDCCC618A906E4EAE4D74|2019-12-18|2042-07-18|1ED397095FD8B4B347701EAABE7F45B3|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 C=US, O=SSL Corporation, CN=SSL.com Client ECC Root CA 2022|C=US, O=SSL Corporation, CN=SSL.com Client ECC Root CA 2022|807B1D9D65723DC756F9ECC5008349F6F2ACF486|2022-08-25|2046-08-19|76F8481EAEF03C701FE03F25540183D5|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 C=BE, O=GlobalSign nv-sa, OU=Root CA, CN=GlobalSign Root CA|C=BE, O=GlobalSign nv-sa, OU=Root CA, CN=GlobalSign Root CA|B1BC968BD4F49D622AA89A81F2150152A41D829C|1998-09-01|2028-01-28|040000000001154B5AC394|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
@@ -87,7 +84,6 @@ C=GB, ST=Greater Manchester, L=Salford, O=Comodo CA Limited, CN=AAA Certificate 
 C=US, O=DigiCert Inc, OU=www.digicert.com, CN=DigiCert Global Root G2|C=US, O=DigiCert Inc, OU=www.digicert.com, CN=DigiCert Global Root G2|DF3C24F9BFD666761B268073FE06D1CC8D4F82A4|2013-08-01|2038-01-15|033AF1E6A711A9A0BB2864B11D09FAE5|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 C=BE, O=GlobalSign nv-sa, CN=GlobalSign Secure Mail Root R45|C=BE, O=GlobalSign nv-sa, CN=GlobalSign Secure Mail Root R45|7618D1F380243D5240C6116AAD5777097D8130A0|2020-03-18|2045-03-18|7653FEA84C50AB9F8D32B51D038F57DC|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 C=US, ST=Illinois, L=Chicago, O=Trustwave Holdings, Inc., CN=Trustwave Global ECC P256 Certification Authority|C=US, ST=Illinois, L=Chicago, O=Trustwave Holdings, Inc., CN=Trustwave Global ECC P256 Certification Authority|B49082DD450CBE8B5BB166D3E2A40826CDED42CF|2017-08-23|2042-08-23|0D6A5F083F285C3E5195DF5D|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
-C=BM, O=QuoVadis Limited, CN=QuoVadis Root CA 3|C=BM, O=QuoVadis Limited, CN=QuoVadis Root CA 3|1F4914F7D874951DDDAE02C0BEFD3A2D82755185|2006-11-24|2031-11-24|05C6|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=EU, L=Madrid (see current address at www.camerfirma.com/address), serialNumber=A82743287, O=AC Camerfirma S.A., CN=Global Chambersign Root - 2008|C=EU, L=Madrid (see current address at www.camerfirma.com/address), serialNumber=A82743287, O=AC Camerfirma S.A., CN=Global Chambersign Root - 2008|4ABDEEEC950D359C89AEC752A12C5B29F6D6AA0C|2008-08-01|2038-07-31|C9CDD3E9D57D23CE|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=TW, O=TAIWAN-CA, OU=Root CA, CN=TWCA Root Certification Authority|C=TW, O=TAIWAN-CA, OU=Root CA, CN=TWCA Root Certification Authority|CF9E876DD3EBFC422697A3B5A37AA076A9062348|2008-08-28|2030-12-31|01|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=EU, L=Madrid (see current address at www.camerfirma.com/address), serialNumber=A82743287, O=AC Camerfirma S.A., CN=Chambers of Commerce Root - 2008|C=EU, L=Madrid (see current address at www.camerfirma.com/address), serialNumber=A82743287, O=AC Camerfirma S.A., CN=Chambers of Commerce Root - 2008|786A74AC76AB147F9C6A3050BA9EA87EFE9ACE3C|2008-08-01|2038-07-31|A3DA427EA4B1AEDA|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
@@ -97,7 +93,6 @@ C=GR, L=Athens, O=Hellenic Academic and Research Institutions Cert. Authority, C
 C=JP, O=SECOM Trust Systems CO.,LTD., OU=Security Communication RootCA2|C=JP, O=SECOM Trust Systems CO.,LTD., OU=Security Communication RootCA2|5F3B8CF2F810B37D78B4CEEC1919C37334B9C774|2009-05-29|2029-05-29|00|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=US, ST=Arizona, L=Scottsdale, O=Starfield Technologies, Inc., CN=Starfield Services Root Certificate Authority - G2|C=US, ST=Arizona, L=Scottsdale, O=Starfield Technologies, Inc., CN=Starfield Services Root Certificate Authority - G2|925A8F8D2C6D04E0665F596AFF22D863E8256F3F|2009-09-01|2037-12-31|00|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=US, ST=Texas, L=Houston, O=SSL Corporation, CN=SSL.com Root Certification Authority RSA|C=US, ST=Texas, L=Houston, O=SSL Corporation, CN=SSL.com Root Certification Authority RSA|B7AB3308D1EA4477BA1480125A6FBDA936490CBB|2016-02-12|2041-02-12|7B2C9BD316803299|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
-C=CH, O=SwissSign AG, CN=SwissSign Silver CA - G2|C=CH, O=SwissSign AG, CN=SwissSign Silver CA - G2|9BAAE59F56EE21CB435ABE2593DFA7F040D11DCB|2006-10-25|2036-10-25|4F1BD42F54BB2F4B|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=US, O=DigiCert Inc, OU=www.digicert.com, CN=DigiCert Assured ID Root G3|C=US, O=DigiCert Inc, OU=www.digicert.com, CN=DigiCert Assured ID Root G3|F517A24F9A48C6C9F8A200269FDC0F482CAB3089|2013-08-01|2038-01-15|0BA15AFA1DDFA0B54944AFCD24A06CEC|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 OU=GlobalSign Root CA - R6, O=GlobalSign, CN=GlobalSign|OU=GlobalSign Root CA - R6, O=GlobalSign, CN=GlobalSign|8094640EB5A7A1CA119C1FDDD59F810263A7FBD1|2014-12-10|2034-12-10|45E6BB038333C3856548E6FF4551|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=US, O=Google Trust Services LLC, CN=GTS Root R2|C=US, O=Google Trust Services LLC, CN=GTS Root R2|9A44497632DBDEFAD0BCFB5A7B17BD9E56092494|2016-06-22|2036-06-22|0203E5AEC58D04251AAB1125AA|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
@@ -107,7 +102,6 @@ C=US, ST=Illinois, L=Chicago, O=Trustwave Holdings, Inc., CN=Trustwave Global EC
 CN=Atos TrustedRoot Root CA RSA TLS 2021, O=Atos, C=DE|CN=Atos TrustedRoot Root CA RSA TLS 2021, O=Atos, C=DE|18523B0D0637E4D63ADF23E498FB5B16FB867448|2021-04-22|2041-04-17|53D5CFE619930BFB2B0512D8C22AA2A4|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 C=US, O=AffirmTrust, CN=AffirmTrust Commercial|C=US, O=AffirmTrust, CN=AffirmTrust Commercial|F9B5B632455F9CBEEC575F80DCE96E2CC7B278B7|2010-01-29|2030-12-31|7777062726A9B17C|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=GB, O=Sectigo Limited, CN=Sectigo Public Server Authentication Root E46|C=GB, O=Sectigo Limited, CN=Sectigo Public Server Authentication Root E46|EC8A396C40F02EBC4275D49FAB1C1A5B67BED29A|2021-03-22|2046-03-21|42F2CCDA1B6937445F15FE752810B8F4|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
-C=US, O=SecureTrust Corporation, CN=SecureTrust CA|C=US, O=SecureTrust Corporation, CN=SecureTrust CA|8782C6C304353BCFD29692D2593E7D44D934FF11|2006-11-07|2029-12-31|0CF08E5C0816A5AD427FF0EB271859D0|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 C=US, O=Apple Inc., CN=Apple Platform TLS ECC Root CA - G1|C=US, O=Apple Inc., CN=Apple Platform TLS ECC Root CA - G1|FEFDCA08C6021E06692D5AF11697268533AD74C8|2024-12-13|2049-12-08|4D8A74FC4872EC07EB890A2EE0389D90|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=HU, L=Budapest, O=Microsec Ltd., CN=Microsec e-Szigno Root CA 2009, emailAddress=info@e-szigno.hu|C=HU, L=Budapest, O=Microsec Ltd., CN=Microsec e-Szigno Root CA 2009, emailAddress=info@e-szigno.hu|89DF74FE5CF40F4A80F9E3377D54DA91E101318E|2009-06-16|2029-12-30|C27E43044E473F19|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=US, O=Apple Inc., OU=Apple Certification Authority, CN=Apple Root CA|C=US, O=Apple Inc., OU=Apple Certification Authority, CN=Apple Root CA|611E5B662C593A08FF58D14AE22452D198DF6C60|2006-04-25|2035-02-09|02|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
@@ -137,7 +131,6 @@ C=GB, O=Sectigo Limited, CN=Sectigo Public Server Authentication Root R46|C=GB, 
 C=DE, O=D-Trust GmbH, CN=D-TRUST Root Class 3 CA 2 EV 2009|C=DE, O=D-Trust GmbH, CN=D-TRUST Root Class 3 CA 2 EV 2009|96C91B0B95B4109842FAD0D82279FE60FAB91683|2009-11-05|2029-11-05|0983F4|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=IN, OU=emSign PKI, O=eMudhra Technologies Limited, CN=emSign Root CA - G1|C=IN, OU=emSign PKI, O=eMudhra Technologies Limited, CN=emSign Root CA - G1|8AC7AD8F73AC4EC1B5754DA540F4FCCF7CB58E8C|2018-02-18|2043-02-18|31F5E4620C6C58EDD6D8|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=AT, O=e-commerce monitoring GmbH, CN=GLOBALTRUST 2020|C=AT, O=e-commerce monitoring GmbH, CN=GLOBALTRUST 2020|D067C11351010CAAD0C76A65373116264F5371A2|2020-02-10|2040-06-10|5A4BBD5AFB4F8A5BFA65E5|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
-C=US, O=DigiCert Inc, OU=www.digicert.com, CN=DigiCert Assured ID Root CA|C=US, O=DigiCert Inc, OU=www.digicert.com, CN=DigiCert Assured ID Root CA|0563B8630D62D75ABBC8AB1E4BDFB5A899B24D43|2006-11-10|2031-11-10|0CE7E0E517D846FE8FE560FC1BF03039|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 C=US, O=Apple Inc., CN=Apple Platform Code Signing RSA Root CA - G1|C=US, O=Apple Inc., CN=Apple Platform Code Signing RSA Root CA - G1|0F1A0FAE886131C02F2CC2AB006D8F05BA542EA7|2024-12-13|2049-12-08|054AA58B4889AAFBAA01549D7B848D3E|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=US, O=Google Trust Services LLC, CN=GTS Root R4|C=US, O=Google Trust Services LLC, CN=GTS Root R4|77D30367B5E00C15F60C3861DF7CE13B92464D47|2016-06-22|2036-06-22|0203E5C068EF631A9C72905052|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 C=US, O=DigiCert Inc, OU=www.digicert.com, CN=DigiCert Global Root CA|C=US, O=DigiCert Inc, OU=www.digicert.com, CN=DigiCert Global Root CA|A8985D3A65E5E5C4B2D7D66D40C6DD2FB19C5436|2006-11-10|2031-11-10|083BE056904246B1A1756AC95991C74A|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
@@ -161,16 +154,288 @@ C=US, O=Entrust, Inc., OU=See www.entrust.net/legal-terms, OU=(c) 2015 Entrust, 
 C=DE, O=Atos, CN=Atos TrustedRoot Root CA ECC G2 2020|C=DE, O=Atos, CN=Atos TrustedRoot Root CA ECC G2 2020|612556DA6294E5AEB33CF811BDB1DCF8A5D8B3E4|2020-12-15|2040-12-10|0B7328111874301CEF6F0884|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
 C=RO, O=CERTSIGN SA, OU=certSIGN ROOT CA G2|C=RO, O=CERTSIGN SA, OU=certSIGN ROOT CA G2|26F993B4ED3D2827B0B94BA7E9151DA38D92E532|2017-02-06|2042-02-06|110034B64EC6362D36|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
 C=US, O=Apple Inc., CN=Apple Platform Bootstrap ECC Root CA - G1|C=US, O=Apple Inc., CN=Apple Platform Bootstrap ECC Root CA - G1|5C27A451BD37843CAA5BF537606BBE5214D0774B|2024-12-13|2054-12-09|2E1530A50431087EF0EFCB0A3E2FE042|SystemRootCertificates.keychain|Certificate Sign, CRL Sign
-not_available|login keychain read failed
+not_available|login keychain read failed (exit 1)
 [result_status] CONSTRAINED / PARTIAL / login-keychain
 
-== action=details thumbprint=0C24DA5DE02640D8924F5C7BCB7D5F734815228D
+== action=details thumbprint=17F3DE5E9F0F19E98EF61F32266E20C407AE30EE
 subject|issuer|thumbprint|not_before|not_after|serial|store|key_usage
-CN=com.apple.systemdefault, O=System Identity|CN=com.apple.systemdefault, O=System Identity|0C24DA5DE02640D8924F5C7BCB7D5F734815228D|2026-07-18|2046-07-13|076C11D1|System.keychain|Digital Signature, Key Encipherment, Data Encipherment
+C=US, O=DigiCert, Inc., CN=DigiCert TLS ECC P384 Root G5|C=US, O=DigiCert, Inc., CN=DigiCert TLS ECC P384 Root G5|17F3DE5E9F0F19E98EF61F32266E20C407AE30EE|2021-01-15|2046-01-14|09E09365ACF7D9C8B93E1C0B042A2EF3|SystemRootCertificates.keychain|Digital Signature, Certificate Sign, CRL Sign
+[result_status] UNDECLARED / UNKNOWN / 
+
+== action=discover where="kind in ssh_cert,ssh_key,openpgp;occ.store_or_path contains yuzu_test_snrcertssh"
+coverage|mac:/Library/Keychains/System.keychain|machine|complete|-|objects=0
+coverage|mac:/System/Library/Keychains/SystemRootCertificates.keychain|trust|complete|-|objects=0
+coverage|mac:/Library/Keychains/apsd.keychain|machine|complete|-|objects=0
+coverage|mac:login|user|inaccessible|read_failed|objects=0
+coverage|mac:other-users-login-keychains|user|not_attempted|needs_user_session|objects=0
+coverage|mac:trust:system|trust|complete|-|objects=0
+coverage|mac:trust:admin|trust|complete|-|objects=0
+coverage|mac:trust:user|trust|not_attempted|needs_user_session|objects=0
+coverage|mac:ssh:/private/etc/ssh|machine|complete|-|objects=0
+coverage|firmware:secure_boot|firmware|unsupported|not_supported_here|objects=0
+coverage|firmware:mok|firmware|unsupported|not_supported_here|objects=0
+coverage|firmware:tpm_ek|firmware|unsupported|not_supported_here|objects=0
+discover|ok|-|seq=1|q=21fd5403|as_of=-|coverage=partial
+[result_status] UNDECLARED / UNKNOWN / 
+
+== action=scan where="kind in ssh_cert,ssh_key,openpgp;occ.store_or_path contains yuzu_test_snrcertssh"
+occ|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|file|scan:/opt|/opt|/opt/homebrew/yuzu_test_snrcertssh/.ssh/authorized_keys||||0|0
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|container.format|text|ssh_authorized_keys|19
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|ssh.line.option|text|command|7
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|ssh.line.option|text|from|4
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|file.modified|time|2026-12-10T20:39:42Z|20
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|file.changed|time|2026-12-10T20:39:42Z|20
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|file.birth|time|2026-12-10T20:39:42Z|20
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|key.association|text|unknown|7
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|key.exportable|text|unknown|7
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|key.note|text|key_may_since_have_been_deleted|31
+cert|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|ssh_key|ok|-|-|-|-|ssh-rsa|3072|-|-
+field|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|ssh.key.type|text|ssh-rsa|4|7
+field|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|ssh.key.bits|int|3072|-|-
+field|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|ssh.fingerprint|text|SHA256:j9EBJi/dBdHYRZQyDzyaGs9N+7HgWQiBWMQWCgE/Bis|-|-
+bytes|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|0|407|AAAAB3NzaC1yc2EAAAADAQABAAABgQChzsDNa7+2q8nj666aiFja+d9p0B6xGDCXTcfYgP8sxCVcJ5zwSkO7UZQGAvKrpfFQWUSWWQsxamVphfg5GST/FjeRCfSIH4ujjUl0aCoXR4CzY8QRqveakHc3OzJTabxkpW/MYT/nmawH6JQpfMSVP7RzfxwuLhioBayBpje/+4m30U25h/6vqnD/QeOUCke44fMTKLWiUbOHzUdmAiCUpDZ8e5rTR4h9znVjXBDroaH5LTQGttDE69Mqbp6FWgVtUK7g+saRdHE/o9hM1TGW4a69hFEpopGucp95UmLHl1wzOpRklcUasMQTwFpQexpUEsim4m2xJN0xuERyoRnfhu6En1bRYcdqGbSZroIteqgqgpxHpwq6vYd67IvPrycyaB/Z4f90JDhQqr5SyHnN4WTzJdfvGiMWThZAMx1r9k+WXY2G9nh7gfnorOIBJ01UcWgHyzU0iQX48V5190cGYbE5jG8wFV/PqW7HOl77rZynT4RnQMMQ8RWlX1PyMl0=
+occ|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|449b14b465a0bfcfdf78c5110e1915a0|file|scan:/opt|/opt|/opt/homebrew/yuzu_test_snrcertssh/.ssh/authorized_keys||||1|606
+prop|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|449b14b465a0bfcfdf78c5110e1915a0|container.format|text|ssh_authorized_keys|19
+prop|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|449b14b465a0bfcfdf78c5110e1915a0|ssh.line.option|text|cert-authority|14
+prop|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|449b14b465a0bfcfdf78c5110e1915a0|ssh.line.option|text|principals|10
+prop|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|449b14b465a0bfcfdf78c5110e1915a0|file.modified|time|2026-12-10T20:39:42Z|20
+prop|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|449b14b465a0bfcfdf78c5110e1915a0|file.changed|time|2026-12-10T20:39:42Z|20
+prop|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|449b14b465a0bfcfdf78c5110e1915a0|file.birth|time|2026-12-10T20:39:42Z|20
+prop|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|449b14b465a0bfcfdf78c5110e1915a0|key.association|text|unknown|7
+prop|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|449b14b465a0bfcfdf78c5110e1915a0|key.exportable|text|unknown|7
+prop|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|449b14b465a0bfcfdf78c5110e1915a0|key.note|text|key_may_since_have_been_deleted|31
+cert|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|ssh_key|ok|-|-|-|-|ssh-ed25519|256|-|-
+field|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|ssh.key.type|text|ssh-ed25519|4|11
+field|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|ssh.key.bits|int|256|-|-
+field|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|ssh.fingerprint|text|SHA256:3L6muKiUPiy7EPtivx2XEOlH9hk5clafZvFqf7aVkJc|-|-
+bytes|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|0|51|AAAAC3NzaC1lZDI1NTE5AAAAIB3wFGTp+a2zVlvxP2bqv8HLvCeS3rJKEUvr7Q4rr1xG
+occ|f7af97453292ddac73fb7495c6b48d8f642d2872afd653614700e2abc774bc3e|91d04a089c102d4c96c3cde45d446160|file|scan:/opt|/opt|/opt/homebrew/yuzu_test_snrcertssh/.ssh/yuzu_test_extra.pub||||0|0
+prop|f7af97453292ddac73fb7495c6b48d8f642d2872afd653614700e2abc774bc3e|91d04a089c102d4c96c3cde45d446160|container.format|text|ssh_public_key|14
+prop|f7af97453292ddac73fb7495c6b48d8f642d2872afd653614700e2abc774bc3e|91d04a089c102d4c96c3cde45d446160|file.modified|time|2026-12-10T20:39:42Z|20
+prop|f7af97453292ddac73fb7495c6b48d8f642d2872afd653614700e2abc774bc3e|91d04a089c102d4c96c3cde45d446160|file.changed|time|2026-12-10T20:39:42Z|20
+prop|f7af97453292ddac73fb7495c6b48d8f642d2872afd653614700e2abc774bc3e|91d04a089c102d4c96c3cde45d446160|file.birth|time|2026-12-10T20:39:42Z|20
+prop|f7af97453292ddac73fb7495c6b48d8f642d2872afd653614700e2abc774bc3e|91d04a089c102d4c96c3cde45d446160|key.association|text|unknown|7
+prop|f7af97453292ddac73fb7495c6b48d8f642d2872afd653614700e2abc774bc3e|91d04a089c102d4c96c3cde45d446160|key.exportable|text|unknown|7
+prop|f7af97453292ddac73fb7495c6b48d8f642d2872afd653614700e2abc774bc3e|91d04a089c102d4c96c3cde45d446160|key.note|text|key_may_since_have_been_deleted|31
+cert|f7af97453292ddac73fb7495c6b48d8f642d2872afd653614700e2abc774bc3e|ssh_key|ok|-|-|-|-|ssh-ed25519|256|-|-
+field|f7af97453292ddac73fb7495c6b48d8f642d2872afd653614700e2abc774bc3e|ssh.key.type|text|ssh-ed25519|4|11
+field|f7af97453292ddac73fb7495c6b48d8f642d2872afd653614700e2abc774bc3e|ssh.key.bits|int|256|-|-
+field|f7af97453292ddac73fb7495c6b48d8f642d2872afd653614700e2abc774bc3e|ssh.fingerprint|text|SHA256:96+XRTKS3axz+3SVxrSNj2QtKHKv1lNhRwDiq8d0vD4|-|-
+bytes|f7af97453292ddac73fb7495c6b48d8f642d2872afd653614700e2abc774bc3e|0|51|AAAAC3NzaC1lZDI1NTE5AAAAIKBOEQnM8uK0H8p8rjwYwUSMfdCFuqAE9yKSVFzorhnK
+occ|754823b0d5f588f310f75d4eda215a971ea9a33f790182fa6b0932871db065a7|fb29bb359538cbc78e7f577ff291cd4e|file|scan:/opt|/opt|/opt/homebrew/yuzu_test_snrcertssh/.ssh/yuzu_test_inner.pub||||0|0
+prop|754823b0d5f588f310f75d4eda215a971ea9a33f790182fa6b0932871db065a7|fb29bb359538cbc78e7f577ff291cd4e|container.format|text|ssh_public_key|14
+prop|754823b0d5f588f310f75d4eda215a971ea9a33f790182fa6b0932871db065a7|fb29bb359538cbc78e7f577ff291cd4e|file.modified|time|2026-12-10T20:39:42Z|20
+prop|754823b0d5f588f310f75d4eda215a971ea9a33f790182fa6b0932871db065a7|fb29bb359538cbc78e7f577ff291cd4e|file.changed|time|2026-12-10T20:39:42Z|20
+prop|754823b0d5f588f310f75d4eda215a971ea9a33f790182fa6b0932871db065a7|fb29bb359538cbc78e7f577ff291cd4e|file.birth|time|2026-12-10T20:39:42Z|20
+prop|754823b0d5f588f310f75d4eda215a971ea9a33f790182fa6b0932871db065a7|fb29bb359538cbc78e7f577ff291cd4e|key.association|text|unknown|7
+prop|754823b0d5f588f310f75d4eda215a971ea9a33f790182fa6b0932871db065a7|fb29bb359538cbc78e7f577ff291cd4e|key.exportable|text|unknown|7
+prop|754823b0d5f588f310f75d4eda215a971ea9a33f790182fa6b0932871db065a7|fb29bb359538cbc78e7f577ff291cd4e|key.note|text|key_may_since_have_been_deleted|31
+cert|754823b0d5f588f310f75d4eda215a971ea9a33f790182fa6b0932871db065a7|ssh_key|ok|-|-|-|-|ssh-ed25519|256|-|-
+field|754823b0d5f588f310f75d4eda215a971ea9a33f790182fa6b0932871db065a7|ssh.key.type|text|ssh-ed25519|4|11
+field|754823b0d5f588f310f75d4eda215a971ea9a33f790182fa6b0932871db065a7|ssh.key.bits|int|256|-|-
+field|754823b0d5f588f310f75d4eda215a971ea9a33f790182fa6b0932871db065a7|ssh.fingerprint|text|SHA256:dUgjsNX1iPMQ911O2iFalx6poz95AYL6awkyhx2wZac|-|-
+bytes|754823b0d5f588f310f75d4eda215a971ea9a33f790182fa6b0932871db065a7|0|51|AAAAC3NzaC1lZDI1NTE5AAAAIOTZUKVw/WBk/bI8q4pImp8unXNoA92FkG83ZLss0S0N
+occ|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|2fe19e3206203e9c2b3a9e48c91aa429|file|scan:/opt|/opt|/opt/homebrew/yuzu_test_snrcertssh/authorized_keys||||0|0
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|2fe19e3206203e9c2b3a9e48c91aa429|container.format|text|ssh_authorized_keys|19
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|2fe19e3206203e9c2b3a9e48c91aa429|ssh.line.option|text|command|7
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|2fe19e3206203e9c2b3a9e48c91aa429|ssh.line.option|text|from|4
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|2fe19e3206203e9c2b3a9e48c91aa429|file.modified|time|2026-12-10T20:39:42Z|20
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|2fe19e3206203e9c2b3a9e48c91aa429|file.changed|time|2026-12-10T20:39:42Z|20
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|2fe19e3206203e9c2b3a9e48c91aa429|file.birth|time|2026-12-10T20:39:42Z|20
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|2fe19e3206203e9c2b3a9e48c91aa429|key.association|text|unknown|7
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|2fe19e3206203e9c2b3a9e48c91aa429|key.exportable|text|unknown|7
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|2fe19e3206203e9c2b3a9e48c91aa429|key.note|text|key_may_since_have_been_deleted|31
+occ|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|ce753a9a5badc0ad1e38ecbe66e837b0|file|scan:/opt|/opt|/opt/homebrew/yuzu_test_snrcertssh/authorized_keys||||1|606
+prop|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|ce753a9a5badc0ad1e38ecbe66e837b0|container.format|text|ssh_authorized_keys|19
+prop|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|ce753a9a5badc0ad1e38ecbe66e837b0|ssh.line.option|text|cert-authority|14
+prop|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|ce753a9a5badc0ad1e38ecbe66e837b0|ssh.line.option|text|principals|10
+prop|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|ce753a9a5badc0ad1e38ecbe66e837b0|file.modified|time|2026-12-10T20:39:42Z|20
+prop|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|ce753a9a5badc0ad1e38ecbe66e837b0|file.changed|time|2026-12-10T20:39:42Z|20
+prop|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|ce753a9a5badc0ad1e38ecbe66e837b0|file.birth|time|2026-12-10T20:39:42Z|20
+prop|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|ce753a9a5badc0ad1e38ecbe66e837b0|key.association|text|unknown|7
+prop|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|ce753a9a5badc0ad1e38ecbe66e837b0|key.exportable|text|unknown|7
+prop|dcbea6b8a8943e2cbb10fb62bf1d9710e947f6193972569f66f16a7fb6959097|ce753a9a5badc0ad1e38ecbe66e837b0|key.note|text|key_may_since_have_been_deleted|31
+occ|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|f9f7ad06f09ff794f9eac5cd1876dfa6|file|scan:/opt|/opt|/opt/homebrew/yuzu_test_snrcertssh/known_hosts||||0|0
+prop|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|f9f7ad06f09ff794f9eac5cd1876dfa6|container.format|text|ssh_known_hosts|15
+prop|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|f9f7ad06f09ff794f9eac5cd1876dfa6|ssh.known_hosts.hashed|bool|false|5
+prop|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|f9f7ad06f09ff794f9eac5cd1876dfa6|ssh.known_hosts.host_count|int|1|1
+prop|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|f9f7ad06f09ff794f9eac5cd1876dfa6|file.modified|time|2026-12-10T20:39:42Z|20
+prop|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|f9f7ad06f09ff794f9eac5cd1876dfa6|file.changed|time|2026-12-10T20:39:42Z|20
+prop|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|f9f7ad06f09ff794f9eac5cd1876dfa6|file.birth|time|2026-12-10T20:39:42Z|20
+prop|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|f9f7ad06f09ff794f9eac5cd1876dfa6|key.association|text|unknown|7
+prop|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|f9f7ad06f09ff794f9eac5cd1876dfa6|key.exportable|text|unknown|7
+prop|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|f9f7ad06f09ff794f9eac5cd1876dfa6|key.note|text|key_may_since_have_been_deleted|31
+cert|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|ssh_key|ok|-|-|-|-|ssh-ed25519|256|-|-
+field|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|ssh.key.type|text|ssh-ed25519|4|11
+field|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|ssh.key.bits|int|256|-|-
+field|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|ssh.fingerprint|text|SHA256:TF92KpxohRIWxIWG0jRKVrFk1lvw2/tC7v3Gj6cwNcw|-|-
+bytes|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|0|51|AAAAC3NzaC1lZDI1NTE5AAAAIJJ4wMP7cKh4JXQAooG5WAKg4zTKOdOW5FeLMCpL3sX9
+occ|c33be8e9f2942057f36da21ad99cd025bb1ee141c9a05bf986928981e295c92e|c10e153f2f5cb3b2af0a0c3fc97972cd|file|scan:/opt|/opt|/opt/homebrew/yuzu_test_snrcertssh/pubring.gpg||||0|0
+prop|c33be8e9f2942057f36da21ad99cd025bb1ee141c9a05bf986928981e295c92e|c10e153f2f5cb3b2af0a0c3fc97972cd|container.format|text|openpgp|7
+prop|c33be8e9f2942057f36da21ad99cd025bb1ee141c9a05bf986928981e295c92e|c10e153f2f5cb3b2af0a0c3fc97972cd|file.modified|time|2026-12-10T20:39:42Z|20
+prop|c33be8e9f2942057f36da21ad99cd025bb1ee141c9a05bf986928981e295c92e|c10e153f2f5cb3b2af0a0c3fc97972cd|file.changed|time|2026-12-10T20:39:42Z|20
+prop|c33be8e9f2942057f36da21ad99cd025bb1ee141c9a05bf986928981e295c92e|c10e153f2f5cb3b2af0a0c3fc97972cd|file.birth|time|2026-12-10T20:39:42Z|20
+prop|c33be8e9f2942057f36da21ad99cd025bb1ee141c9a05bf986928981e295c92e|c10e153f2f5cb3b2af0a0c3fc97972cd|key.association|text|unknown|7
+prop|c33be8e9f2942057f36da21ad99cd025bb1ee141c9a05bf986928981e295c92e|c10e153f2f5cb3b2af0a0c3fc97972cd|key.exportable|text|unknown|7
+prop|c33be8e9f2942057f36da21ad99cd025bb1ee141c9a05bf986928981e295c92e|c10e153f2f5cb3b2af0a0c3fc97972cd|key.note|text|key_may_since_have_been_deleted|31
+cert|c33be8e9f2942057f36da21ad99cd025bb1ee141c9a05bf986928981e295c92e|openpgp|ok|yuzu_test_alice <alice@yuzu-test.invalid>|-|2026-12-09T20:39:42Z|-|eddsa|255|-|-
+field|c33be8e9f2942057f36da21ad99cd025bb1ee141c9a05bf986928981e295c92e|openpgp.version|int|4|-|-
+field|c33be8e9f2942057f36da21ad99cd025bb1ee141c9a05bf986928981e295c92e|openpgp.fingerprint|text|ad6a4b01c7d5904afc7bfd05b818a90456813a7f|-|-
+field|c33be8e9f2942057f36da21ad99cd025bb1ee141c9a05bf986928981e295c92e|openpgp.key_id|text|b818a90456813a7f|-|-
+field|c33be8e9f2942057f36da21ad99cd025bb1ee141c9a05bf986928981e295c92e|openpgp.created|time|2026-12-09T20:39:42Z|-|-
+field|c33be8e9f2942057f36da21ad99cd025bb1ee141c9a05bf986928981e295c92e|openpgp.key.alg|text|eddsa|-|-
+field|c33be8e9f2942057f36da21ad99cd025bb1ee141c9a05bf986928981e295c92e|openpgp.key.bits|int|255|-|-
+field|c33be8e9f2942057f36da21ad99cd025bb1ee141c9a05bf986928981e295c92e|openpgp.key.curve|text|ed25519|-|-
+field|c33be8e9f2942057f36da21ad99cd025bb1ee141c9a05bf986928981e295c92e|openpgp.user_id|text|yuzu_test_alice <alice@yuzu-test.invalid>|56|41
+field|c33be8e9f2942057f36da21ad99cd025bb1ee141c9a05bf986928981e295c92e|openpgp.revoked|bool|false|-|-
+bytes|c33be8e9f2942057f36da21ad99cd025bb1ee141c9a05bf986928981e295c92e|0|97|mQAzBGsZvI4WCSsGAQQB2kcPAQEHQONuRa5Wobiab1g6TJFVZPJgan5ynG7wSgteCUFDi0/EtCl5dXp1X3Rlc3RfYWxpY2UgPGFsaWNlQHl1enUtdGVzdC5pbnZhbGlkPg==
+occ|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|7ac6e48738e0151e0cdcfa10611bf749|file|scan:/opt|/opt|/opt/homebrew/yuzu_test_snrcertssh/ssh_known_hosts||||0|0
+prop|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|7ac6e48738e0151e0cdcfa10611bf749|container.format|text|ssh_known_hosts|15
+prop|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|7ac6e48738e0151e0cdcfa10611bf749|ssh.known_hosts.hashed|bool|false|5
+prop|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|7ac6e48738e0151e0cdcfa10611bf749|ssh.known_hosts.host_count|int|1|1
+prop|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|7ac6e48738e0151e0cdcfa10611bf749|file.modified|time|2026-12-10T20:39:42Z|20
+prop|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|7ac6e48738e0151e0cdcfa10611bf749|file.changed|time|2026-12-10T20:39:42Z|20
+prop|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|7ac6e48738e0151e0cdcfa10611bf749|file.birth|time|2026-12-10T20:39:42Z|20
+prop|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|7ac6e48738e0151e0cdcfa10611bf749|key.association|text|unknown|7
+prop|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|7ac6e48738e0151e0cdcfa10611bf749|key.exportable|text|unknown|7
+prop|4c5f762a9c68851216c48586d2344a56b164d65bf0dbfb42eefdc68fa73035cc|7ac6e48738e0151e0cdcfa10611bf749|key.note|text|key_may_since_have_been_deleted|31
+occ|d2c2d773694708e01a483ecf6b516058113de3b7aa648e3572d57ad777e26d05|94d71a002f598dc0d91af609bccd58b7|file|scan:/opt|/opt|/opt/homebrew/yuzu_test_snrcertssh/yuzu_test_ecdsa.pub||||0|0
+prop|d2c2d773694708e01a483ecf6b516058113de3b7aa648e3572d57ad777e26d05|94d71a002f598dc0d91af609bccd58b7|container.format|text|ssh_public_key|14
+prop|d2c2d773694708e01a483ecf6b516058113de3b7aa648e3572d57ad777e26d05|94d71a002f598dc0d91af609bccd58b7|file.modified|time|2026-12-10T20:39:42Z|20
+prop|d2c2d773694708e01a483ecf6b516058113de3b7aa648e3572d57ad777e26d05|94d71a002f598dc0d91af609bccd58b7|file.changed|time|2026-12-10T20:39:42Z|20
+prop|d2c2d773694708e01a483ecf6b516058113de3b7aa648e3572d57ad777e26d05|94d71a002f598dc0d91af609bccd58b7|file.birth|time|2026-12-10T20:39:42Z|20
+prop|d2c2d773694708e01a483ecf6b516058113de3b7aa648e3572d57ad777e26d05|94d71a002f598dc0d91af609bccd58b7|key.association|text|unknown|7
+prop|d2c2d773694708e01a483ecf6b516058113de3b7aa648e3572d57ad777e26d05|94d71a002f598dc0d91af609bccd58b7|key.exportable|text|unknown|7
+prop|d2c2d773694708e01a483ecf6b516058113de3b7aa648e3572d57ad777e26d05|94d71a002f598dc0d91af609bccd58b7|key.note|text|key_may_since_have_been_deleted|31
+cert|d2c2d773694708e01a483ecf6b516058113de3b7aa648e3572d57ad777e26d05|ssh_key|ok|-|-|-|-|ecdsa-sha2-nistp256|256|-|-
+field|d2c2d773694708e01a483ecf6b516058113de3b7aa648e3572d57ad777e26d05|ssh.key.type|text|ecdsa-sha2-nistp256|4|19
+field|d2c2d773694708e01a483ecf6b516058113de3b7aa648e3572d57ad777e26d05|ssh.key.bits|int|256|-|-
+field|d2c2d773694708e01a483ecf6b516058113de3b7aa648e3572d57ad777e26d05|ssh.fingerprint|text|SHA256:0sLXc2lHCOAaSD7Pa1FgWBE947eqZI41ctV613fibQU|-|-
+bytes|d2c2d773694708e01a483ecf6b516058113de3b7aa648e3572d57ad777e26d05|0|104|AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBGzcsOWX2DzSVktNnr55Beb6o/vpzbgJt1eayBviJuKD4uRdN1Lvnm4XRPaHTN/fEMslRKe5+9fvr537HVhxdmw=
+occ|7d5341b378a0607037e3fb0d05dace55d8dc56b9ad3cdd4f030789b6520995c0|b9e4686cee38c72b1abdc031d0aff3d8|file|scan:/opt|/opt|/opt/homebrew/yuzu_test_snrcertssh/yuzu_test_linked.pub||||0|0
+prop|7d5341b378a0607037e3fb0d05dace55d8dc56b9ad3cdd4f030789b6520995c0|b9e4686cee38c72b1abdc031d0aff3d8|container.format|text|ssh_public_key|14
+prop|7d5341b378a0607037e3fb0d05dace55d8dc56b9ad3cdd4f030789b6520995c0|b9e4686cee38c72b1abdc031d0aff3d8|file.modified|time|2026-12-10T20:39:42Z|20
+prop|7d5341b378a0607037e3fb0d05dace55d8dc56b9ad3cdd4f030789b6520995c0|b9e4686cee38c72b1abdc031d0aff3d8|file.changed|time|2026-12-10T20:39:42Z|20
+prop|7d5341b378a0607037e3fb0d05dace55d8dc56b9ad3cdd4f030789b6520995c0|b9e4686cee38c72b1abdc031d0aff3d8|file.birth|time|2026-12-10T20:39:42Z|20
+prop|7d5341b378a0607037e3fb0d05dace55d8dc56b9ad3cdd4f030789b6520995c0|b9e4686cee38c72b1abdc031d0aff3d8|key.association|text|unknown|7
+prop|7d5341b378a0607037e3fb0d05dace55d8dc56b9ad3cdd4f030789b6520995c0|b9e4686cee38c72b1abdc031d0aff3d8|key.exportable|text|unknown|7
+prop|7d5341b378a0607037e3fb0d05dace55d8dc56b9ad3cdd4f030789b6520995c0|b9e4686cee38c72b1abdc031d0aff3d8|key.note|text|key_may_since_have_been_deleted|31
+cert|7d5341b378a0607037e3fb0d05dace55d8dc56b9ad3cdd4f030789b6520995c0|ssh_key|ok|-|-|-|-|ssh-ed25519|256|-|-
+field|7d5341b378a0607037e3fb0d05dace55d8dc56b9ad3cdd4f030789b6520995c0|ssh.key.type|text|ssh-ed25519|4|11
+field|7d5341b378a0607037e3fb0d05dace55d8dc56b9ad3cdd4f030789b6520995c0|ssh.key.bits|int|256|-|-
+field|7d5341b378a0607037e3fb0d05dace55d8dc56b9ad3cdd4f030789b6520995c0|ssh.fingerprint|text|SHA256:fVNBs3igYHA34/sNBdrOVdjcVrmtPN1PAweJtlIJlcA|-|-
+bytes|7d5341b378a0607037e3fb0d05dace55d8dc56b9ad3cdd4f030789b6520995c0|0|51|AAAAC3NzaC1lZDI1NTE5AAAAIImieqpHszD10AC2QWd2s3JDPAe0Jl07WJmSgU2lBoDa
+occ|587f63b7ce28eeb790a4dbbe808e34ad61486a92f80a4bd0f59ff0bdd2cb0823|fa400ca59759c109b507336f61d6597f|file|scan:/opt|/opt|/opt/homebrew/yuzu_test_snrcertssh/yuzu_test_ring.gpg||||0|0
+prop|587f63b7ce28eeb790a4dbbe808e34ad61486a92f80a4bd0f59ff0bdd2cb0823|fa400ca59759c109b507336f61d6597f|container.format|text|openpgp|7
+prop|587f63b7ce28eeb790a4dbbe808e34ad61486a92f80a4bd0f59ff0bdd2cb0823|fa400ca59759c109b507336f61d6597f|file.modified|time|2026-12-10T20:39:42Z|20
+prop|587f63b7ce28eeb790a4dbbe808e34ad61486a92f80a4bd0f59ff0bdd2cb0823|fa400ca59759c109b507336f61d6597f|file.changed|time|2026-12-10T20:39:42Z|20
+prop|587f63b7ce28eeb790a4dbbe808e34ad61486a92f80a4bd0f59ff0bdd2cb0823|fa400ca59759c109b507336f61d6597f|file.birth|time|2026-12-10T20:39:42Z|20
+prop|587f63b7ce28eeb790a4dbbe808e34ad61486a92f80a4bd0f59ff0bdd2cb0823|fa400ca59759c109b507336f61d6597f|key.association|text|unknown|7
+prop|587f63b7ce28eeb790a4dbbe808e34ad61486a92f80a4bd0f59ff0bdd2cb0823|fa400ca59759c109b507336f61d6597f|key.exportable|text|unknown|7
+prop|587f63b7ce28eeb790a4dbbe808e34ad61486a92f80a4bd0f59ff0bdd2cb0823|fa400ca59759c109b507336f61d6597f|key.note|text|key_may_since_have_been_deleted|31
+cert|587f63b7ce28eeb790a4dbbe808e34ad61486a92f80a4bd0f59ff0bdd2cb0823|openpgp|ok|yuzu_test_ring <ring@yuzu-test.invalid>|-|2026-12-09T20:39:42Z|-|eddsa|255|-|-
+field|587f63b7ce28eeb790a4dbbe808e34ad61486a92f80a4bd0f59ff0bdd2cb0823|openpgp.version|int|4|-|-
+field|587f63b7ce28eeb790a4dbbe808e34ad61486a92f80a4bd0f59ff0bdd2cb0823|openpgp.fingerprint|text|1a71e145372fb984c9aeb4fd407958da2fb0fc38|-|-
+field|587f63b7ce28eeb790a4dbbe808e34ad61486a92f80a4bd0f59ff0bdd2cb0823|openpgp.key_id|text|407958da2fb0fc38|-|-
+field|587f63b7ce28eeb790a4dbbe808e34ad61486a92f80a4bd0f59ff0bdd2cb0823|openpgp.created|time|2026-12-09T20:39:42Z|-|-
+field|587f63b7ce28eeb790a4dbbe808e34ad61486a92f80a4bd0f59ff0bdd2cb0823|openpgp.key.alg|text|eddsa|-|-
+field|587f63b7ce28eeb790a4dbbe808e34ad61486a92f80a4bd0f59ff0bdd2cb0823|openpgp.key.bits|int|255|-|-
+field|587f63b7ce28eeb790a4dbbe808e34ad61486a92f80a4bd0f59ff0bdd2cb0823|openpgp.key.curve|text|ed25519|-|-
+field|587f63b7ce28eeb790a4dbbe808e34ad61486a92f80a4bd0f59ff0bdd2cb0823|openpgp.user_id|text|yuzu_test_ring <ring@yuzu-test.invalid>|56|39
+field|587f63b7ce28eeb790a4dbbe808e34ad61486a92f80a4bd0f59ff0bdd2cb0823|openpgp.revoked|bool|false|-|-
+bytes|587f63b7ce28eeb790a4dbbe808e34ad61486a92f80a4bd0f59ff0bdd2cb0823|0|95|mQAzBGsZvI4WCSsGAQQB2kcPAQEHQFz/rWnaM7hPPJAiuamzAYebJnJuP4rcJwxV5YbrRWyztCd5dXp1X3Rlc3RfcmluZyA8cmluZ0B5dXp1LXRlc3QuaW52YWxpZD4=
+occ|54874ad9e7a81e2fd8856df8f6adc9f1e8d996b28910f117cfc35843d081a9c8|82301e6fbff9e60ebb884579c00373c6|file|scan:/opt|/opt|/opt/homebrew/yuzu_test_snrcertssh/yuzu_test_ring.gpg||||1|95
+prop|54874ad9e7a81e2fd8856df8f6adc9f1e8d996b28910f117cfc35843d081a9c8|82301e6fbff9e60ebb884579c00373c6|container.format|text|openpgp|7
+prop|54874ad9e7a81e2fd8856df8f6adc9f1e8d996b28910f117cfc35843d081a9c8|82301e6fbff9e60ebb884579c00373c6|file.modified|time|2026-12-10T20:39:42Z|20
+prop|54874ad9e7a81e2fd8856df8f6adc9f1e8d996b28910f117cfc35843d081a9c8|82301e6fbff9e60ebb884579c00373c6|file.changed|time|2026-12-10T20:39:42Z|20
+prop|54874ad9e7a81e2fd8856df8f6adc9f1e8d996b28910f117cfc35843d081a9c8|82301e6fbff9e60ebb884579c00373c6|file.birth|time|2026-12-10T20:39:42Z|20
+prop|54874ad9e7a81e2fd8856df8f6adc9f1e8d996b28910f117cfc35843d081a9c8|82301e6fbff9e60ebb884579c00373c6|key.association|text|unknown|7
+prop|54874ad9e7a81e2fd8856df8f6adc9f1e8d996b28910f117cfc35843d081a9c8|82301e6fbff9e60ebb884579c00373c6|key.exportable|text|unknown|7
+prop|54874ad9e7a81e2fd8856df8f6adc9f1e8d996b28910f117cfc35843d081a9c8|82301e6fbff9e60ebb884579c00373c6|key.note|text|key_may_since_have_been_deleted|31
+cert|54874ad9e7a81e2fd8856df8f6adc9f1e8d996b28910f117cfc35843d081a9c8|openpgp|ok|yuzu_test_bob <bob@yuzu-test.invalid>|-|2026-12-09T20:39:42Z|-|eddsa|255|-|-
+field|54874ad9e7a81e2fd8856df8f6adc9f1e8d996b28910f117cfc35843d081a9c8|openpgp.version|int|4|-|-
+field|54874ad9e7a81e2fd8856df8f6adc9f1e8d996b28910f117cfc35843d081a9c8|openpgp.fingerprint|text|85ceace90e4b9a620f256bff56367a306d9c95fb|-|-
+field|54874ad9e7a81e2fd8856df8f6adc9f1e8d996b28910f117cfc35843d081a9c8|openpgp.key_id|text|56367a306d9c95fb|-|-
+field|54874ad9e7a81e2fd8856df8f6adc9f1e8d996b28910f117cfc35843d081a9c8|openpgp.created|time|2026-12-09T20:39:42Z|-|-
+field|54874ad9e7a81e2fd8856df8f6adc9f1e8d996b28910f117cfc35843d081a9c8|openpgp.key.alg|text|eddsa|-|-
+field|54874ad9e7a81e2fd8856df8f6adc9f1e8d996b28910f117cfc35843d081a9c8|openpgp.key.bits|int|255|-|-
+field|54874ad9e7a81e2fd8856df8f6adc9f1e8d996b28910f117cfc35843d081a9c8|openpgp.key.curve|text|ed25519|-|-
+field|54874ad9e7a81e2fd8856df8f6adc9f1e8d996b28910f117cfc35843d081a9c8|openpgp.user_id|text|yuzu_test_bob <bob@yuzu-test.invalid>|56|37
+field|54874ad9e7a81e2fd8856df8f6adc9f1e8d996b28910f117cfc35843d081a9c8|openpgp.revoked|bool|false|-|-
+bytes|54874ad9e7a81e2fd8856df8f6adc9f1e8d996b28910f117cfc35843d081a9c8|0|93|mQAzBGsZvI4WCSsGAQQB2kcPAQEHQArrjlrA/hRqqsDsO/tyo+4k3bUkCAwcZvPvzx3gbxxVtCV5dXp1X3Rlc3RfYm9iIDxib2JAeXV6dS10ZXN0LmludmFsaWQ+
+occ|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ebaa7d632d3fc8ed2ab4dfc5b6abcf15|file|scan:/opt|/opt|/opt/homebrew/yuzu_test_snrcertssh/yuzu_test_user-cert.pub||||0|0
+prop|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ebaa7d632d3fc8ed2ab4dfc5b6abcf15|container.format|text|ssh_public_key|14
+prop|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ebaa7d632d3fc8ed2ab4dfc5b6abcf15|file.modified|time|2026-12-10T20:39:42Z|20
+prop|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ebaa7d632d3fc8ed2ab4dfc5b6abcf15|file.changed|time|2026-12-10T20:39:42Z|20
+prop|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ebaa7d632d3fc8ed2ab4dfc5b6abcf15|file.birth|time|2026-12-10T20:39:42Z|20
+prop|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ebaa7d632d3fc8ed2ab4dfc5b6abcf15|key.association|text|unknown|7
+prop|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ebaa7d632d3fc8ed2ab4dfc5b6abcf15|key.exportable|text|unknown|7
+prop|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ebaa7d632d3fc8ed2ab4dfc5b6abcf15|key.note|text|key_may_since_have_been_deleted|31
+cert|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ssh_cert|ok|yuzu_test_user|SHA256:3L6muKiUPiy7EPtivx2XEOlH9hk5clafZvFqf7aVkJc|2026-12-10T20:38:00Z|2027-12-09T20:39:42Z|ssh-rsa|3072|ssh-ed25519|-
+field|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ssh.key.type|text|ssh-rsa-cert-v01@openssh.com|4|28
+field|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ssh.key.bits|int|3072|-|-
+field|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ssh.fingerprint|text|SHA256:j9EBJi/dBdHYRZQyDzyaGs9N+7HgWQiBWMQWCgE/Bis|-|-
+field|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ssh.cert.type|text|user|-|-
+field|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ssh.cert.serial|text|0|-|-
+field|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ssh.cert.key_id|text|yuzu_test_user|480|14
+field|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ssh.principal|text|yuzu_test_principal|502|19
+field|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ssh.cert.valid_after|time|2026-12-10T20:38:00Z|-|-
+field|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ssh.cert.valid_before|time|2027-12-09T20:39:42Z|-|-
+field|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ssh.cert.extension|text|permit-X11-forwarding|549|21
+field|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ssh.cert.extension|text|permit-agent-forwarding|578|23
+field|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ssh.cert.extension|text|permit-port-forwarding|609|22
+field|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ssh.cert.extension|text|permit-pty|639|10
+field|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ssh.cert.extension|text|permit-user-rc|657|14
+field|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ssh.cert.ca_key_type|text|ssh-ed25519|687|11
+field|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ssh.cert.ca_fingerprint|text|SHA256:3L6muKiUPiy7EPtivx2XEOlH9hk5clafZvFqf7aVkJc|-|-
+field|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|ssh.cert.sig_alg|text|ssh-ed25519|742|11
+bytes|c40e4113576deb04867468312d2ad532f750b076a963a5f4cc9b85d62853b2df|0|821|AAAAHHNzaC1yc2EtY2VydC12MDFAb3BlbnNzaC5jb20AAAAgPMnkMr9wO8BGSFv6gmt26QfqNSFV7402d3+5FcOSRR4AAAADAQABAAABgQChzsDNa7+2q8nj666aiFja+d9p0B6xGDCXTcfYgP8sxCVcJ5zwSkO7UZQGAvKrpfFQWUSWWQsxamVphfg5GST/FjeRCfSIH4ujjUl0aCoXR4CzY8QRqveakHc3OzJTabxkpW/MYT/nmawH6JQpfMSVP7RzfxwuLhioBayBpje/+4m30U25h/6vqnD/QeOUCke44fMTKLWiUbOHzUdmAiCUpDZ8e5rTR4h9znVjXBDroaH5LTQGttDE69Mqbp6FWgVtUK7g+saRdHE/o9hM1TGW4a69hFEpopGucp95UmLHl1wzOpRklcUasMQTwFpQexpUEsim4m2xJN0xuERyoRnfhu6En1bRYcdqGbSZroIteqgqgpxHpwq6vYd67IvPrycyaB/Z4f90JDhQqr5SyHnN4WTzJdfvGiMWThZAMx1r9k+WXY2G9nh7gfnorOIBJ01UcWgHyzU0iQX48V5190cGYbE5jG8wFV/PqW7HOl77rZynT4RnQMMQ8RWlX1PyMl0AAAAAAAAAAAAAAAEAAAAOeXV6dV90ZXN0X3VzZXIAAAAXAAAAE3l1enVfdGVzdF9wcmluY2lwYWwAAAAAaxsNqAAAAABs+vAOAAAAAAAAAIIAAAAVcGVybWl0LVgxMS1mb3J3YXJkaW5nAAAAAAAAABdwZXJtaXQtYWdlbnQtZm9yd2FyZGluZwAAAAAAAAAWcGVybWl0LXBvcnQtZm9yd2FyZGluZwAAAAAAAAAKcGVybWl0LXB0eQAAAAAAAAAOcGVybWl0LXVzZXItcmMAAAAAAAAAAAAAADMAAAALc3NoLWVkMjU1MTkAAAAgHfAUZOn5rbNWW/E/Zuq/wcu8J5LeskoRS+vtDiuvXEYAAABTAAAAC3NzaC1lZDI1NTE5AAAAQJF7G0wM4agvhwSqt2aq43k4UBIefx+hzkdVmnq2fnbICn7Jq7u7XjwvllNWrUD4tUCDZ+hviKaH7IpiDauf0AA=
+occ|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|466b0f1635b8206e9369c857893a2b5e|file|scan:/opt|/opt|/opt/homebrew/yuzu_test_snrcertssh/yuzu_test_user.pub||||0|0
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|466b0f1635b8206e9369c857893a2b5e|container.format|text|ssh_public_key|14
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|466b0f1635b8206e9369c857893a2b5e|file.modified|time|2026-12-10T20:39:42Z|20
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|466b0f1635b8206e9369c857893a2b5e|file.changed|time|2026-12-10T20:39:42Z|20
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|466b0f1635b8206e9369c857893a2b5e|file.birth|time|2026-12-10T20:39:42Z|20
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|466b0f1635b8206e9369c857893a2b5e|key.association|text|unknown|7
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|466b0f1635b8206e9369c857893a2b5e|key.exportable|text|unknown|7
+prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|466b0f1635b8206e9369c857893a2b5e|key.note|text|key_may_since_have_been_deleted|31
+coverage|scan:/private/etc|file|partial|permission_denied|objects=0
+coverage|scan:/opt|file|partial|walk_budget|objects=15
+coverage|scan:/usr/local/etc|file|complete|absent|objects=0
+coverage|scan:/Library/Java/JavaVirtualMachines|file|complete|-|objects=0
+coverage|scan:/Library/Application Support|file|partial|permission_denied|objects=0
+coverage|scan:container_layers|file|unsupported|not_supported_here|objects=0
+coverage|scan:user_profiles|file|not_attempted|user_dir_unmeasured|objects=0
+discover|ok|-|seq=1|q=21fd5403|as_of=-|coverage=partial
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=delete
 error|thumbprint parameter required
 [result_status] UNDECLARED / UNKNOWN / 
 [rc] 1
+
+== action=protocols
+proto|tls|openssl|both|default|mac.openssl|/private/etc/ssl/openssl.cnf|ssl_conf|minprotocol|implementation_default
+proto|tls|openssl|both|default|mac.openssl|/opt/homebrew/etc/openssl@3/openssl.cnf|ssl_conf|minprotocol|implementation_default
+coverage|mac.openssl|file|complete|-|rows=2
+coverage|mac.nginx|file|complete|absent|rows=0
+coverage|mac.apache|file|complete|-|rows=0
+coverage|mac.java|file|complete|absent|rows=0
+coverage|mac.sshd|file|inaccessible|link_not_followed|rows=0
+coverage|mac.ssh|file|inaccessible|link_not_followed|rows=0
+coverage|mac.strongswan|file|complete|absent|rows=0
+coverage|mac.openvpn|file|complete|absent|rows=0
+coverage|mac.profiles|unsupported|unsupported|profiles_not_readable|rows=0
+coverage|mac.managed_prefs|unsupported|unsupported|binary_plist_unsupported|rows=0
+protocols|ok|-|seq=1|q=1ddaaa17|coverage=partial
+[result_status] UNDECLARED / UNKNOWN / 
+
+== action=walk source_kinds=disk fingerprint=17F3DE5E9F0F19E98EF61F32266E20C407AE30EE
+coverage|walk:/System/Volumes/Data|disk|partial|firmlinks_only|objects=0
+coverage|walk:/System/Volumes/Data/home|disk|not_attempted|network_mount|objects=0
+coverage|walk:/dev|disk|not_attempted|fstype_not_allowed|objects=0
+coverage|walk:user_directories|disk|not_attempted|user_dir_unmeasured|objects=0
+coverage|walk:/|disk|partial|permission_denied|objects=0
+cursor|cd1.mewwbb0vE8M0dNjb6I2nfU6scXhebJ8+BWvaUHdrkHUGU+OmCReuS7esQ9UkB02Jjy/hKwXxoMbtpUEJi5IcWlQo2WzNuyEcIlDhvo7A6iFb880XUwlT6TDmhAW9pYW3D3LjySkqJixqwC2MWwgaJM5+BieIq4yegEZ7cY/zYGLOc1PeIUL0Ky7gSfwhwTz83heZW0ICuFaZF398LhcdHtK6/Z6QHDC7pAnHIILlolhmCkfP0U+jzhRyhy2OQoWd5ohLBycaJ16+nkc/GiRMwJ++ZWg3j6wYsIGN5t1XqiKADcDDG3jsJfBXdOYkPGcrmpTokrivGHBh+yhc/CjmreC80Mh+AY+DUXr9uu65y2ISR7yfVfiGevJQknyab0h7eOIzbZjOJW6mzYTAVjuoY7M69/9X402yS4yDU5mNSRKeVkVTVNFIoj+KvqBWt4IMiP0GcvA17nuZrfOyNNaWdgLgpKwfIRL8AF9Qmnk/IIEDZ+DAt2p7jOdLR6YUKoEL5Gu6d19NY1kEr1mM09WvNvBqaLe0lR346Mfg05/XPJTbMEKgk730CFfzRLwNDMFEdAIXPDWsmnhz6kkm+uGfzzBRk4kn36hScrAn5DqWkGEygsBOkg10qHqPHnvCJDZTL83h9Y6aOQ==.cab9f92b28325882c7c660813dec7d34
+discover|ok|-|seq=1|q=ca2929b7|as_of=-|coverage=partial
+[result_status] UNDECLARED / UNKNOWN / 
 

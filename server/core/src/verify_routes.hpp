@@ -46,7 +46,9 @@ public:
     using PermFn = std::function<bool(const httplib::Request&, httplib::Response&,
                                       const std::string& securable_type, const std::string& operation)>;
     /// (id, name) of the management groups offered as the cohort dropdown.
-    using GroupsFn = std::function<std::vector<std::pair<std::string, std::string>>()>;
+    /// `nullopt` = the read failed (a degraded store), never "no groups".
+    using GroupsFn =
+        std::function<std::optional<std::vector<std::pair<std::string, std::string>>>()>;
 
     /// Audit hook — same shape as `DexRoutes::AuditFn`/`NetworkRoutes::AuditFn`
     /// (bool persist-signal), defined LOCALLY rather than borrowed from

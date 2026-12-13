@@ -5,6 +5,7 @@
 #include "hard_exit.hpp" // shared TerminateProcess + F3 orphan-drain poll (rung 7.6)
 #include "service_completion.hpp" // #4666 PR-2: service_main/run_service completion handshake
 #include "log_handoff.hpp"        // for drain_log_bounded()
+#include "session_bridge.hpp"     // poke_session_bridge()
 #include "shutdown_deadline_guard.hpp" // kShutdownDeadlineExitCode (shared exit-code taxonomy)
 
 #include <yuzu/agent/agent.hpp>
@@ -85,7 +86,10 @@ void report_status(DWORD current_state, DWORD win32_exit_code = NO_ERROR,
         status.dwCheckPoint = ++g_checkpoint;
         break;
     case SERVICE_RUNNING:
-        status.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+        // SESSIONCHANGE: a sign-in, sign-out or unlock wakes the user-session bridge, which would
+        // otherwise find a signed-in user only at its next scheduled look.
+        status.dwControlsAccepted =
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE;
         status.dwCheckPoint = 0;
         g_checkpoint = 0;
         break;
@@ -167,6 +171,13 @@ DWORD WINAPI handler_ex(DWORD control, DWORD /*event_type*/, LPVOID /*event_data
                 g_agent->stop();
         }
         return NO_ERROR;
+    case SERVICE_CONTROL_SESSIONCHANGE: {
+        // Under the agent lock, as STOP is: the bridge lives only as long as the agent does.
+        std::lock_guard<std::mutex> lock(g_agent_mu);
+        if (g_agent)
+            yuzu::agent::poke_session_bridge();
+        return NO_ERROR;
+    }
     case SERVICE_CONTROL_INTERROGATE:
         // The SCM already has our most recent SetServiceStatus report; nothing to
         // resend.

@@ -1,0 +1,636 @@
+/**
+ * test_process_detail_linux.cpp -- the Linux side of the process detail read: the /proc parsers, the
+ * row assembly over an injected source, and the pid list assembly. Fixture strings only, so it runs
+ * on every host; the cases that need a real directory are POSIX-only.
+ */
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <process_detail.hpp>
+
+#include "test_helpers.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace pp = yuzu::shared::proc_perf;
+using yuzu::shared::FdCount;
+using yuzu::shared::Field;
+using yuzu::shared::FieldCause;
+using yuzu::shared::LinuxHostFacts;
+using yuzu::shared::LinuxProcSource;
+using yuzu::shared::PidEnumeration;
+using yuzu::shared::ProcAccessTally;
+using yuzu::shared::ProcessDetail;
+using yuzu::shared::ProcessDetailList;
+using yuzu::shared::ProcState;
+using yuzu::shared::RawRead;
+using yuzu::shared::RowOutcome;
+
+namespace {
+
+// pid, comm, then fields 3.. : state ppid pgrp session tty_nr tpgid flags minflt cminflt majflt
+// cmajflt utime stime cutime cstime priority nice num_threads itrealvalue starttime vsize rss ...
+const std::string kStat = "4242 (bash) S 4200 4242 4100 34816 4242 4194304 100 0 0 0 250 50 0 0 "
+                          "20 0 3 0 987654 12345678 2048 18446744073709551615 1 1\n";
+
+const std::string kStatus = "Name:\tbash\nUid:\t1000\t1001\t1000\t1000\nRssAnon:\t     512 kB\n";
+const std::string kIo = "rchar: 9\nread_bytes: 4096\nwrite_bytes: 0\ncancelled_write_bytes: 7\n";
+const LinuxHostFacts kHost{100, 4096, std::int64_t{1'700'000'000'000}};
+
+std::string replaced(std::string text, const std::string& from, const std::string& to) {
+    text.replace(text.find(from), from.size(), to);
+    return text;
+}
+
+RawRead ok(std::string data) { return {RawRead::Err::none, 0, std::move(data)}; }
+RawRead io_error(int err) { return {RawRead::Err::io, err, {}}; }
+RawRead failed(RawRead::Err error) { return {error, 0, {}}; }
+
+/// Answers each file name from its own list, in order; the last answer repeats.
+struct FakeProc {
+    std::map<std::string, std::vector<RawRead>> reads{
+        {"stat", {ok(kStat)}}, {"status", {ok(kStatus)}}, {"io", {ok(kIo)}}};
+    FdCount fds{.count = 7};
+    std::map<std::string, std::size_t> calls;
+
+    LinuxProcSource source() {
+        LinuxProcSource s;
+        s.read = [this](const char* name, std::size_t) {
+            const auto& answers = reads.at(name);
+            return answers[std::min(calls[name]++, answers.size() - 1)];
+        };
+        s.count_fds = [this] { return fds; };
+        return s;
+    }
+};
+
+struct Assembled {
+    RowOutcome outcome{};
+    ProcessDetail row;
+    ProcAccessTally tally;
+};
+
+Assembled assemble(FakeProc& fake) {
+    Assembled a;
+    a.outcome = yuzu::shared::assemble_linux_row(4242, fake.source(), kHost, a.row, a.tally);
+    return a;
+}
+
+template <typename T> std::optional<FieldCause> cause(const Field<T>& field) {
+    return field ? std::nullopt : std::optional<FieldCause>{field.error()};
+}
+
+/// The value, or nothing: comparing a Field with a value directly is ambiguous in C++20.
+template <typename T> std::optional<T> got(const Field<T>& field) {
+    return field ? std::optional<T>{*field} : std::nullopt;
+}
+
+// The structured binding pins the member count: a new member breaks the build here.
+std::vector<std::optional<FieldCause>> causes(const ProcessDetail& d) {
+    const auto& [pid, name, ppid, start_token, start_unix_ms, cpu, resident, private_bytes, threads,
+                 handles, io_read, io_write, state, session, tty, real_uid, effective_uid, rid,
+                 elevated, arch] = d;
+    return {cause(ppid),          cause(start_token), cause(start_unix_ms), cause(cpu),
+            cause(resident),      cause(private_bytes), cause(threads),     cause(handles),
+            cause(io_read),       cause(io_write),    cause(state),         cause(session),
+            cause(tty),           cause(real_uid),    cause(effective_uid), cause(rid),
+            cause(elevated),      cause(arch)};
+}
+
+bool every_field_is(const ProcessDetail& d, FieldCause expected) {
+    const auto all = causes(d);
+    return std::all_of(all.begin(), all.end(), [&](const auto& c) { return c == expected; });
+}
+
+} // namespace
+
+TEST_CASE("stat: a well-formed line yields every field the row needs", "[process_detail][agent]") {
+    const auto s = pp::parse_linux_pid_stat_fields(kStat);
+    REQUIRE(s);
+    CHECK(s->name == "bash");
+    CHECK(s->state == 'S');
+    CHECK(s->ppid == 4200u);
+    CHECK(s->session == 4100u);
+    CHECK(s->tty_nr == 34816u);
+    CHECK(s->flags == 4194304u);
+    CHECK(s->utime == 250u);
+    CHECK(s->stime == 50u);
+    CHECK(s->num_threads == 3u);
+    CHECK(s->starttime == 987654u);
+    CHECK(s->rss_pages == 2048);
+}
+
+TEST_CASE("stat: a comm holding spaces, a ')' and a newline still parses",
+          "[process_detail][agent]") {
+    const std::string text = replaced(kStat, "(bash)", "(a) b\n(c))");
+    const auto s = pp::parse_linux_pid_stat_fields(text);
+    REQUIRE(s);
+    CHECK(s->name == "a) b\\n(c)");
+    CHECK(s->ppid == 4200u);
+    REQUIRE(s->starttime);
+    CHECK(s->starttime == yuzu::shared::parse_stat_start_ticks(text));
+    CHECK(pp::parse_linux_pid_stat_fields(kStat)->starttime ==
+          yuzu::shared::parse_stat_start_ticks(kStat));
+}
+
+TEST_CASE("stat: empty, truncated and diagnostic text are not a stat line",
+          "[process_detail][agent]") {
+    CHECK_FALSE(pp::parse_linux_pid_stat_fields(""));
+    CHECK_FALSE(pp::parse_linux_pid_stat_fields(kStat.substr(0, kStat.find(" 987654"))));
+    CHECK_FALSE(pp::parse_linux_pid_stat_fields("No such process"));
+}
+
+TEST_CASE("stat: a malformed state or tty token leaves only that member empty",
+          "[process_detail][agent]") {
+    const std::string text = replaced(replaced(kStat, ") S ", ") SS "), " 34816 ", " tty ");
+    const auto s = pp::parse_linux_pid_stat_fields(text);
+    REQUIRE(s);
+    CHECK_FALSE(s->state);
+    CHECK_FALSE(s->tty_nr);
+    CHECK(s->ppid == 4200u);
+
+    const auto clean = pp::parse_linux_pid_stat(4242, kStat, 100, 4096);
+    const auto dirty = pp::parse_linux_pid_stat(4242, text, 100, 4096);
+    REQUIRE(clean);
+    REQUIRE(dirty);
+    CHECK(dirty->name == clean->name);
+    CHECK(dirty->cpu_100ns == clean->cpu_100ns);
+    CHECK(dirty->create_time_100ns == clean->create_time_100ns);
+    CHECK(dirty->ws_bytes == clean->ws_bytes);
+    CHECK(dirty->is_kthread == clean->is_kthread);
+}
+
+TEST_CASE("stat: a utime above 2^64 - 1 leaves utime empty", "[process_detail][agent]") {
+    const auto s =
+        pp::parse_linux_pid_stat_fields(replaced(kStat, " 250 ", " 18446744073709551616 "));
+    REQUIRE(s);
+    CHECK_FALSE(s->utime);
+    CHECK(s->stime == 50u);
+}
+
+TEST_CASE("status: the uid pair and RssAnon; the first Uid line wins", "[process_detail][agent]") {
+    const auto f = yuzu::shared::parse_linux_status_fields(kStatus + "Uid:\t5\t6\n");
+    CHECK(f.real_uid == 1000u);
+    CHECK(f.effective_uid == 1001u);
+    CHECK(f.rss_anon_bytes == 512u * 1024u);
+}
+
+TEST_CASE("status: a Groups line of 65,536 gids before RssAnon still yields RssAnon",
+          "[process_detail][agent]") {
+    std::string text = "Uid:\t1\t1\t1\t1\nGroups:\t";
+    for (int i = 0; i < 65536; ++i)
+        text += "4294967295 ";
+    text += "\nRssAnon:\t     512 kB\n";
+    CHECK(text.size() < yuzu::shared::kStatusCap);
+    CHECK(yuzu::shared::parse_linux_status_fields(text).rss_anon_bytes == 512u * 1024u);
+}
+
+TEST_CASE("status: a short or non-numeric Uid line leaves both uids empty",
+          "[process_detail][agent]") {
+    for (const char* text : {"Uid:\t1000\n", "Uid:\t1000\tx\n", "", "No such process\n"}) {
+        const auto f = yuzu::shared::parse_linux_status_fields(text);
+        CHECK_FALSE(f.real_uid);
+        CHECK_FALSE(f.effective_uid);
+        CHECK_FALSE(f.rss_anon_bytes);
+    }
+}
+
+TEST_CASE("io: block I/O bytes; 0 is a value, a missing or cut line is not",
+          "[process_detail][agent]") {
+    const auto f = yuzu::shared::parse_linux_io_fields(kIo);
+    CHECK(f.read_bytes == 4096u);
+    CHECK(f.write_bytes == 0u);
+    const auto zero = yuzu::shared::parse_linux_io_fields("read_bytes: 0\nwrite_bytes: 5");
+    CHECK(zero.read_bytes == 0u);
+    CHECK_FALSE(zero.write_bytes);
+    FakeProc fake;
+    fake.reads["io"] = {ok("write_bytes: 5\n")};
+    const auto a = assemble(fake);
+    CHECK(cause(a.row.io_read_bytes) == FieldCause::unreadable);
+    CHECK(got(a.row.io_write_bytes) == 5u);
+}
+
+TEST_CASE("assemble: good sources give every Linux field a value", "[process_detail][agent]") {
+    FakeProc fake;
+    const auto a = assemble(fake);
+    REQUIRE(a.outcome == RowOutcome::row);
+    CHECK(a.row.pid == 4242u);
+    CHECK(a.row.name == "bash");
+    CHECK(got(a.row.ppid) == 4200u);
+    CHECK(got(a.row.start_token) == 987654u);
+    CHECK(got(a.row.start_unix_ms) == 1'700'000'000'000 + 9'876'540);
+    CHECK(got(a.row.cpu_time_100ns) == 300u * 100'000u);
+    CHECK(got(a.row.resident_bytes) == 2048u * 4096u);
+    CHECK(got(a.row.private_bytes) == 512u * 1024u);
+    CHECK(got(a.row.threads) == 3u);
+    CHECK(got(a.row.handles) == 7u);
+    CHECK(got(a.row.io_read_bytes) == 4096u);
+    CHECK(got(a.row.io_write_bytes) == 0u);
+    CHECK(got(a.row.state) == ProcState::sleeping);
+    CHECK(got(a.row.session_id) == 4100u);
+    CHECK(got(a.row.controlling_tty) == 34816u);
+    CHECK(got(a.row.real_uid) == 1000u);
+    CHECK(got(a.row.effective_uid) == 1001u);
+    CHECK(cause(a.row.arch) == FieldCause::unsupported);
+    CHECK(cause(a.row.integrity_rid) == FieldCause::unsupported);
+    CHECK(cause(a.row.elevated) == FieldCause::unsupported);
+    CHECK(a.tally.refused == 0);
+}
+
+TEST_CASE("assemble: a first stat that is gone is exited with no row", "[process_detail][agent]") {
+    for (const int err : {ENOENT, ESRCH}) {
+        FakeProc fake;
+        fake.reads["stat"] = {io_error(err)};
+        CHECK(assemble(fake).outcome == RowOutcome::exited);
+    }
+}
+
+TEST_CASE("assemble: a refused first stat is a row of permission_denied",
+          "[process_detail][agent]") {
+    FakeProc fake;
+    fake.reads["stat"] = {io_error(EACCES)};
+    const auto a = assemble(fake);
+    REQUIRE(a.outcome == RowOutcome::row);
+    CHECK(a.row.pid == 4242u);
+    CHECK(a.row.name.empty());
+    CHECK(every_field_is(a.row, FieldCause::permission_denied));
+    CHECK(a.tally.refused == 1);
+}
+
+TEST_CASE("assemble: an oversized, linked or off-shape first stat names its own cause",
+          "[process_detail][agent]") {
+    const std::vector<std::pair<RawRead, FieldCause>> cases{
+        {failed(RawRead::Err::oversized), FieldCause::oversized},
+        {failed(RawRead::Err::other), FieldCause::unreadable},
+        {ok("No such process"), FieldCause::unreadable},
+    };
+    for (const auto& [read, expected] : cases) {
+        FakeProc fake;
+        fake.reads["stat"] = {read};
+        const auto a = assemble(fake);
+        REQUIRE(a.outcome == RowOutcome::row);
+        CHECK(every_field_is(a.row, expected));
+        CHECK(a.tally.refused == 0);
+    }
+}
+
+TEST_CASE("assemble: a refused status then an exit keeps the refusal count",
+          "[process_detail][agent]") {
+    FakeProc fake;
+    fake.reads["status"] = {io_error(EACCES)};
+    fake.reads["stat"] = {ok(kStat), io_error(ENOENT)};
+    const auto a = assemble(fake);
+    CHECK(a.outcome == RowOutcome::exited);
+    CHECK(a.tally.refused == 1);
+}
+
+TEST_CASE("assemble: a refused closing stat is a row of permission_denied, never torn",
+          "[process_detail][agent]") {
+    FakeProc fake;
+    fake.reads["stat"] = {ok(kStat), io_error(EACCES)};
+    const auto a = assemble(fake);
+    REQUIRE(a.outcome == RowOutcome::row);
+    CHECK(a.row.name.empty());
+    CHECK(every_field_is(a.row, FieldCause::permission_denied));
+    CHECK(a.tally.refused == 1);
+}
+
+TEST_CASE("assemble: any other failed closing stat names its cause and is never torn",
+          "[process_detail][agent]") {
+    const std::vector<std::pair<RawRead, FieldCause>> cases{
+        {failed(RawRead::Err::oversized), FieldCause::oversized},
+        {io_error(EIO), FieldCause::unreadable},
+        {ok("No such process"), FieldCause::unreadable},
+        // Cut after the start time: the identity reads, the other fields do not.
+        {ok(kStat.substr(0, kStat.find(" 12345678"))), FieldCause::unreadable},
+    };
+    for (const auto& [read, expected] : cases) {
+        FakeProc fake;
+        fake.reads["stat"] = {ok(kStat), read};
+        const auto a = assemble(fake);
+        REQUIRE(a.outcome == RowOutcome::row);
+        CHECK(every_field_is(a.row, expected));
+    }
+}
+
+TEST_CASE("assemble: a refused io marks only the io fields", "[process_detail][agent]") {
+    FakeProc fake;
+    fake.reads["io"] = {io_error(EACCES)};
+    const auto a = assemble(fake);
+    REQUIRE(a.outcome == RowOutcome::row);
+    CHECK(cause(a.row.io_read_bytes) == FieldCause::permission_denied);
+    CHECK(cause(a.row.io_write_bytes) == FieldCause::permission_denied);
+    CHECK(got(a.row.private_bytes) == 512u * 1024u);
+    CHECK(got(a.row.handles) == 7u);
+    CHECK(a.tally.refused == 1);
+}
+
+TEST_CASE("assemble: a missing io file of a live process is unsupported, not an exit",
+          "[process_detail][agent]") {
+    FakeProc live;
+    live.reads["io"] = {io_error(ENOENT)};
+    const auto a = assemble(live);
+    REQUIRE(a.outcome == RowOutcome::row);
+    CHECK(cause(a.row.io_read_bytes) == FieldCause::unsupported);
+    CHECK(cause(a.row.io_write_bytes) == FieldCause::unsupported);
+    CHECK(a.tally.refused == 0);
+
+    FakeProc gone;
+    gone.reads["io"] = {io_error(ENOENT)};
+    gone.reads["stat"] = {ok(kStat), io_error(ENOENT)};
+    CHECK(assemble(gone).outcome == RowOutcome::exited);
+}
+
+TEST_CASE("assemble: differing start ticks are torn", "[process_detail][agent]") {
+    FakeProc fake;
+    fake.reads["stat"] = {ok(kStat), ok(replaced(kStat, " 987654 ", " 987655 "))};
+    CHECK(assemble(fake).outcome == RowOutcome::torn);
+}
+
+TEST_CASE("assemble: an oversized or linked status marks uid and private only",
+          "[process_detail][agent]") {
+    const std::vector<std::pair<RawRead::Err, FieldCause>> cases{
+        {RawRead::Err::oversized, FieldCause::oversized},
+        {RawRead::Err::other, FieldCause::unreadable},
+    };
+    for (const auto& [error, expected] : cases) {
+        FakeProc fake;
+        fake.reads["status"] = {failed(error)};
+        const auto a = assemble(fake);
+        REQUIRE(a.outcome == RowOutcome::row);
+        CHECK(cause(a.row.real_uid) == expected);
+        CHECK(cause(a.row.effective_uid) == expected);
+        CHECK(cause(a.row.private_bytes) == expected);
+        CHECK(got(a.row.resident_bytes) == 2048u * 4096u);
+        CHECK(got(a.row.threads) == 3u);
+    }
+}
+
+TEST_CASE("assemble: no RssAnon is 0 without resident pages and unsupported with them",
+          "[process_detail][agent]") {
+    FakeProc kthread;
+    kthread.reads["status"] = {ok("Uid:\t0\t0\t0\t0\n")};
+    kthread.reads["stat"] = {ok(replaced(kStat, " 2048 ", " 0 "))};
+    CHECK(got(assemble(kthread).row.private_bytes) == 0u);
+
+    FakeProc resident;
+    resident.reads["status"] = {ok("Uid:\t0\t0\t0\t0\n")};
+    CHECK(cause(assemble(resident).row.private_bytes) == FieldCause::unsupported);
+}
+
+TEST_CASE("assemble: a zombie leader with live threads has no resident, private or handle source",
+          "[process_detail][agent]") {
+    const std::string leader = replaced(replaced(kStat, ") S ", ") Z "), " 2048 ", " 0 ");
+    FakeProc fake;
+    fake.reads["stat"] = {ok(leader)};
+    fake.reads["status"] = {ok("Uid:\t1000\t1001\t1000\t1000\n")};
+    fake.fds = {.count = 0};
+    const auto live = assemble(fake);
+    REQUIRE(live.outcome == RowOutcome::row);
+    CHECK(cause(live.row.resident_bytes) == FieldCause::unsupported);
+    CHECK(cause(live.row.private_bytes) == FieldCause::unsupported);
+    CHECK(cause(live.row.handles) == FieldCause::unsupported);
+    CHECK(got(live.row.cpu_time_100ns) == 300u * 100'000u);
+    CHECK(got(live.row.threads) == 3u);
+    CHECK(got(live.row.state) == ProcState::zombie);
+    CHECK(got(live.row.real_uid) == 1000u);
+    CHECK(got(live.row.effective_uid) == 1001u);
+
+    // One thread: a real zombie, whose zeroes are values.
+    fake.reads["stat"] = {ok(replaced(leader, " 3 0 987654 ", " 1 0 987654 "))};
+    const auto dead = assemble(fake);
+    CHECK(got(dead.row.resident_bytes) == 0u);
+    CHECK(got(dead.row.private_bytes) == 0u);
+    CHECK(got(dead.row.handles) == 0u);
+}
+
+TEST_CASE("assemble: a leader exiting in either stat read has no memory or handle source",
+          "[process_detail][agent]") {
+    const std::string zombie = replaced(kStat, ") S ", ") Z ");
+    const std::vector<std::pair<std::string, std::string>> samples{
+        {kStat, zombie},                                            // the closing read only
+        {zombie, replaced(zombie, " 3 0 987654 ", " 1 0 987654 ")}, // the first read only
+        {kStat, replaced(kStat, " 4194304 ", " 4194308 ")},         // exiting, not yet state Z
+    };
+    for (const auto& [first, closing] : samples) {
+        FakeProc fake;
+        fake.reads["stat"] = {ok(first), ok(closing)};
+        fake.fds = {.count = 0};
+        const auto a = assemble(fake);
+        REQUIRE(a.outcome == RowOutcome::row);
+        CHECK(cause(a.row.resident_bytes) == FieldCause::unsupported);
+        CHECK(cause(a.row.private_bytes) == FieldCause::unsupported);
+        CHECK(cause(a.row.handles) == FieldCause::unsupported);
+        CHECK(got(a.row.cpu_time_100ns) == 300u * 100'000u);
+        CHECK(got(a.row.threads) == 3u);
+        CHECK(got(a.row.real_uid) == 1000u);
+        CHECK(got(a.row.effective_uid) == 1001u);
+    }
+}
+
+TEST_CASE("assemble: a zero count from a process with resident memory has no source",
+          "[process_detail][agent]") {
+    const std::string one = replaced(kStat, " 3 0 987654 ", " 1 0 987654 ");
+    const std::vector<std::pair<std::string, std::string>> samples{
+        {kStat, replaced(one, ") S ", ") Z ")}, // exited, the other threads gone too
+        {kStat, one},                           // execve from a thread other than the leader
+        {one, one},                             // the same, the thread started after the first read
+    };
+    for (const auto& [first, closing] : samples) {
+        FakeProc fake;
+        fake.reads["stat"] = {ok(first), ok(closing)};
+        fake.fds = {.count = 0};
+        const auto a = assemble(fake);
+        REQUIRE(a.outcome == RowOutcome::row);
+        CHECK(cause(a.row.handles) == FieldCause::unsupported);
+        CHECK(got(a.row.resident_bytes) == 2048u * 4096u);
+    }
+}
+
+TEST_CASE("assemble: the descriptor count, or the cause of not counting",
+          "[process_detail][agent]") {
+    FakeProc fake;
+    fake.reads["stat"] = {ok(replaced(kStat, " 2048 ", " 0 "))};
+    fake.fds = {.count = 0};
+    CHECK(got(assemble(fake).row.handles) == 0u);
+
+    fake.fds = {.err = EACCES};
+    const auto refused = assemble(fake);
+    CHECK(cause(refused.row.handles) == FieldCause::permission_denied);
+    CHECK(refused.tally.refused == 1);
+
+    fake.fds = {.capped = true, .count = yuzu::shared::kFdCountCap};
+    CHECK(cause(assemble(fake).row.handles) == FieldCause::oversized);
+
+    fake.fds = {.enumeration_error = true, .count = 3};
+    CHECK(cause(assemble(fake).row.handles) == FieldCause::unreadable);
+}
+
+TEST_CASE("a default-constructed row has no field with a value", "[process_detail][agent]") {
+    CHECK(every_field_is(ProcessDetail{}, FieldCause::unreadable));
+}
+
+TEST_CASE("list: a failed enumeration is not listed and has no rows", "[process_detail][agent]") {
+    const PidEnumeration pids{.pids = {1, 2}, .error = EIO};
+    const auto list = yuzu::shared::assemble_posix_list(
+        pids, [](std::uint32_t, ProcessDetail&, ProcAccessTally&) { return RowOutcome::row; });
+    CHECK_FALSE(list.listed);
+    CHECK(list.list_error == EIO);
+    CHECK(list.rows.empty());
+}
+
+TEST_CASE("list: an enumeration with no pid is not a listing", "[process_detail][agent]") {
+    const auto list = yuzu::shared::assemble_posix_list(
+        PidEnumeration{},
+        [](std::uint32_t, ProcessDetail&, ProcAccessTally&) { return RowOutcome::row; });
+    CHECK_FALSE(list.listed);
+    CHECK(list.list_error == EIO);
+    CHECK(list.rows.empty());
+}
+
+TEST_CASE("list: the row cap is listed and truncated; outcomes are kept or counted",
+          "[process_detail][agent]") {
+    const PidEnumeration pids{.pids = {1, 2, 3}, .more = true};
+    const auto list = yuzu::shared::assemble_posix_list(
+        pids, [](std::uint32_t pid, ProcessDetail& row, ProcAccessTally& tally) {
+            row.pid = pid;
+            if (pid == 2) {
+                tally.note(EACCES);
+                return RowOutcome::exited;
+            }
+            return pid == 3 ? RowOutcome::torn : RowOutcome::row;
+        });
+    CHECK(list.listed);
+    CHECK(list.truncated);
+    REQUIRE(list.rows.size() == 1);
+    CHECK(list.rows[0].pid == 1u);
+    CHECK(list.exited == 1);
+    CHECK(list.torn == 1);
+    CHECK(list.refused == 1);
+}
+
+#if !defined(_WIN32)
+
+namespace {
+
+void write_file(const std::filesystem::path& path, const std::string& text) {
+    std::ofstream(path, std::ios::binary) << text;
+}
+
+} // namespace
+
+TEST_CASE("enumerate_proc_pids returns the numeric names, up to the row cap",
+          "[process_detail][agent]") {
+    yuzu::test::TempDir tmp{"yuzu_test_pd_pids_"};
+    for (const char* name : {"1", "42", "4294967295", "4294967296", "self", "12a", "net"})
+        std::filesystem::create_directories(tmp.path / name);
+
+    const auto all = yuzu::shared::open_dir_no_follow(tmp.path.string());
+    REQUIRE(all.opened());
+    auto pids = yuzu::shared::enumerate_proc_pids(all.dir.get(), 100);
+    std::sort(pids.pids.begin(), pids.pids.end());
+    CHECK(pids.pids == std::vector<std::uint32_t>{1, 42, 4294967295u});
+    CHECK_FALSE(pids.more);
+    CHECK(pids.error == 0);
+
+    const auto capped = yuzu::shared::open_dir_no_follow(tmp.path.string());
+    REQUIRE(capped.opened());
+    const auto two = yuzu::shared::enumerate_proc_pids(capped.dir.get(), 2);
+    CHECK(two.pids.size() == 2);
+    CHECK(two.more);
+}
+
+TEST_CASE("enumerate_proc_pids: a readdir that fails part-way leaves no listing",
+          "[process_detail][agent]") {
+    yuzu::test::TempDir tmp{"yuzu_test_pd_eio_"};
+    std::filesystem::create_directories(tmp.path);
+    const auto dir = yuzu::shared::open_dir_no_follow(tmp.path.string());
+    REQUIRE(dir.opened());
+    dirent first{}, second{};
+    std::snprintf(first.d_name, sizeof first.d_name, "1");
+    std::snprintf(second.d_name, sizeof second.d_name, "2");
+    int calls = 0;
+    const auto pids = yuzu::shared::enumerate_proc_pids(dir.dir.get(), 100, [&](DIR*) -> dirent* {
+        switch (calls++) {
+        case 0:
+            return &first;
+        case 1:
+            return &second;
+        default:
+            errno = EIO;
+            return nullptr;
+        }
+    });
+    CHECK(pids.error == EIO);
+    const auto list = yuzu::shared::assemble_posix_list(
+        pids, [](std::uint32_t, ProcessDetail&, ProcAccessTally&) { return RowOutcome::row; });
+    CHECK_FALSE(list.listed);
+    CHECK(list.rows.empty());
+}
+
+TEST_CASE("count_fd_names: the names, the cap and a failed readdir", "[process_detail][agent]") {
+    yuzu::test::TempDir tmp{"yuzu_test_pd_fds_"};
+    for (const char* name : {"0", "1", "2"})
+        std::filesystem::create_directories(tmp.path / name);
+    const auto count = [&tmp](std::size_t cap) {
+        const auto dir = yuzu::shared::open_dir_no_follow(tmp.path.string());
+        REQUIRE(dir.opened());
+        return yuzu::shared::count_fd_names(dir.dir.get(), cap);
+    };
+    const FdCount all = count(10);
+    CHECK(all.count == 3);
+    CHECK_FALSE(all.capped);
+    CHECK_FALSE(all.enumeration_error);
+    const FdCount capped = count(2);
+    CHECK(capped.count == 2);
+    CHECK(capped.capped);
+
+    const auto dir = yuzu::shared::open_dir_no_follow(tmp.path.string());
+    REQUIRE(dir.opened());
+    dirent first{};
+    std::snprintf(first.d_name, sizeof first.d_name, "0");
+    int calls = 0;
+    const FdCount failed =
+        yuzu::shared::count_fd_names(dir.dir.get(), 10, [&](DIR*) -> dirent* {
+            if (calls++ == 0)
+                return &first;
+            errno = EIO;
+            return nullptr;
+        });
+    CHECK(failed.enumeration_error);
+}
+
+TEST_CASE("bind_proc_dir: a planted link is refused", "[process_detail][agent]") {
+    yuzu::test::TempDir tmp{"yuzu_test_pd_link_"};
+    std::filesystem::create_directories(tmp.path / "fd");
+    write_file(tmp.path / "stat", kStat);
+    write_file(tmp.path / "io", kIo);
+    write_file(tmp.path / "elsewhere", kStatus);
+    std::filesystem::create_symlink(tmp.path / "elsewhere", tmp.path / "status");
+
+    const auto dir = yuzu::shared::open_dir_no_follow(tmp.path.string());
+    REQUIRE(dir.opened());
+    ProcessDetail row;
+    ProcAccessTally tally;
+    const auto outcome = yuzu::shared::assemble_linux_row(
+        4242, yuzu::shared::bind_proc_dir(dir.dir.fd()), kHost, row, tally);
+    REQUIRE(outcome == RowOutcome::row);
+    CHECK(got(row.start_token) == 987654u);
+    CHECK(got(row.io_read_bytes) == 4096u);
+    CHECK(cause(row.real_uid) == FieldCause::unreadable);
+    CHECK(cause(row.effective_uid) == FieldCause::unreadable);
+    CHECK(cause(row.private_bytes) == FieldCause::unreadable);
+}
+
+#endif // !defined(_WIN32)

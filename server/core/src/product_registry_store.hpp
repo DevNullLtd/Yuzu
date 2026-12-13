@@ -1,24 +1,24 @@
 #pragma once
 
 /// @file product_registry_store.hpp
-/// Born-on-Postgres canonical product registry (ADR-0024 Decision 4, schema
+/// Born-on-Postgres canonical product registry (ADR-3018 Decision 4, schema
 /// `product_registry_store`). The SLE catalog's identity plane: one `products`
 /// row per canonical product identity (keyed by the deterministic
 /// `product_normalize` norm_key) plus the `product_aliases` match links that
 /// record how each raw (source, name, publisher) triple was resolved onto a
-/// canonical row (ADR-0024 Decision 6 — aliases persist `method` +
+/// canonical row (ADR-3018 Decision 6 — aliases persist `method` +
 /// `confidence` so manual curation and smarter matching can layer on later by
 /// editing aliases, without redesign).
 ///
 /// COEXISTS with `SoftwareLicensingStore` (per-agent detected rows + posture)
 /// — one-store-per-typed-domain is the established precedent; NO cross-schema
-/// SQL or FKs (ADR-0024 Decision 4): cross-store joins happen in C++ in the
+/// SQL or FKs (ADR-3018 Decision 4): cross-store joins happen in C++ in the
 /// compliance evaluator.
 ///
 /// Substrate contract (ADR-0008/0012): holds a `pg::PgPool&`, migrates at
 /// construction on a pinned lease, schema-qualifies every runtime statement,
 /// uses `RETURNING`. Normalized rows only — NO JSONB/GIN. Failure posture
-/// (ADR-0012 §1 / ADR-0024 Decision 4):
+/// (ADR-0012 §1 / ADR-3018 Decision 4):
 ///   - **Writes:** fail-soft — they come from the background compliance
 ///     evaluator's matcher pass; a transient PG outage returns
 ///     `std::nullopt`/false (logged, never thrown) and the next evaluator
@@ -27,7 +27,7 @@
 ///   - **Reads:** AUTHORITATIVE — a store/pool/query failure returns
 ///     `std::nullopt` / `kDegraded` (logged at warn), NEVER a silent empty.
 ///     A silent-empty registry read would let a compliance surface render
-///     detected products as unmatched/absent — the fail-open lie ADR-0024
+///     detected products as unmatched/absent — the fail-open lie ADR-3018
 ///     Decision 4 forbids. An empty *value* = a genuine zero-row result.
 ///
 /// SAM.4 (schema v2) adds the software-title normalisation layer on the same

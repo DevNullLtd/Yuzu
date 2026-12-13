@@ -106,7 +106,7 @@ enum class RulePlacement {
 /// SparkEngine has a registered, ARMABLE mechanism for - registered AND NOT
 /// boot-inert (#4685). This is DELIBERATELY NARROWER than
 /// spark_heartbeat.hpp's own inert-filtering, which excludes the UNION of
-/// boot-inert and runtime-degraded: a mechanism mid a TRANSIENT runtime-degraded
+/// boot-inert and every runtime cause: a mechanism mid a TRANSIENT runtime-degraded
 /// episode (Registry's sweeper / File's worker, three consecutive failed passes,
 /// cleared on the next success) still accepts watch() and serves it once a pass
 /// next succeeds, so it must stay armable here even though the heartbeat CSV
@@ -114,9 +114,24 @@ enum class RulePlacement {
 /// too would strand every rule of that type Unsupported for the whole episode,
 /// with nothing to proactively re-reconcile once the mechanism recovers (the bug
 /// #4685 exists to close - see guardian_engine.cpp's reconcile_rule_locked for
-/// the caller). Callers therefore pass the BOOT-INERT-filtered set, never the
-/// heartbeat's own (union) inert-filtered set. CRITICAL: the discriminator is
-/// capability membership, NEVER the text of an arm() rejection message
+/// the caller). A DEAD Linux or Windows Service worker is inert (#8985) but its
+/// rule also stays in this set (it is not reclassified Unsupported), because
+/// boot_inert is never set by a runtime cause; a new arm attempt is refused by
+/// watch() and logged, and where a refused arm lands under prefer_spark is a
+/// flip-time check (design doc R5.7 (g)(5), the #8985 owner ruling). A stalled or
+/// bus-lost Service worker is inert but still accepts watch(). A File worker stalled inside
+/// a pass (#8985) never sets boot_inert, so its rule stays armable here. If the mechanism
+/// lock is held across the stalled interval, either by the worker's own pass or by a caller
+/// thread the worker is waiting on, watch() waits for it rather than failing. Guardian's arm
+/// is a non-waiting attach (dormant while prefer_spark_ is false): the backend call runs on a
+/// detached runtime worker, a claim unresolved after backend_op_deadline (5 s default) is
+/// abandoned as Wedged on the next heartbeat maintenance tick (that tick returns early while
+/// prefer_spark_ is false), and a worker blocked inside watch() holds the per-type
+/// mechanism-operations mutex, so other File arms and disarms queue behind it. The stall
+/// clears when the pass ends; a pass that never ends needs an agent restart. This filter
+/// reads boot_inert only, by design. Callers therefore pass the
+/// BOOT-INERT-filtered set, never the heartbeat's own (union) inert-filtered set. CRITICAL:
+/// the discriminator is capability membership, NEVER the text of an arm() rejection message
 /// (ADR-0021 platform-rejection) - a string match would silently misfile a
 /// rejection the day the message wording changes.
 [[nodiscard]] inline RulePlacement classify(std::string_view spark_type_token,

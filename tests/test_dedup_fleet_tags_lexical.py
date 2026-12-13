@@ -282,7 +282,11 @@ def problems() -> list:
                        "its LATCH-SKIP branch, after the degrade count and before the return (#3678): an "
                        "uncounted skipped dispatch freezes the outbox redelivery horizon while the agent "
                        "ring fills")
-        if not re.search(r"if\(!recorded\)\{if\(latch\)latch->trip\(\);" + degrade + note + r"\}", flat):
+        # #9163: an owner conflict is not a store outage, so the latch trip and the degrade count sit
+        # inside `if (!owner_conflict)`; the unrecorded-dispatch note stays OUTSIDE it (a conflicting
+        # dispatch is still unrecorded for its own execution id and still widens the horizon).
+        if not re.search(r"if\(!recorded\)\{if\(!owner_conflict\)\{if\(latch\)latch->trip\(\);" + degrade +
+                         r"\}" + note + r"\}", flat):
             out.append("AgentServiceImpl::record_command_dispatch must call note_unrecorded_dispatch() in "
                        "its FAILED-WRITE branch (#3678): an uncounted failed write freezes the outbox "
                        "redelivery horizon while the agent ring fills")

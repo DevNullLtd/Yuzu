@@ -1,4 +1,4 @@
-// SoftwareLicensingStore tests (ADR-0024 Decisions 3/4/7/8): the born-on-
+// SoftwareLicensingStore tests (ADR-3018 Decisions 3/4/7/8): the born-on-
 // Postgres detected-licence store — migration-at-construction, the raw-blob
 // hash-skip trichotomy primitives (stored/touched/need-full), atomic
 // full-replace, the C-10 staleness read, the posture-rollup replace, the
@@ -177,7 +177,7 @@ TEST_CASE("SoftwareLicensingStore replace + read-back round-trips every §7.2 co
     CHECK(g.channel == in.channel);
     CHECK(g.key_hint == in.key_hint);
     CHECK(g.detector == in.detector);
-    CHECK(g.confidence == in.confidence); // persisted from migration v1 (ADR-0024 D1/2/7)
+    CHECK(g.confidence == in.confidence); // persisted from migration v1 (ADR-3018 D1/2/7)
     CHECK(g.exe_hints == in.exe_hints);   // persisted from migration v1 (R6)
     CHECK(g.user_scope == in.user_scope);
     CHECK(g.user_ref == in.user_ref);
@@ -390,7 +390,7 @@ TEST_CASE("SoftwareLicensingStore delete_agent removes child rows AND the state 
 TEST_CASE("SoftwareLicensingStore delete_agent serialises against an in-flight ingest via the "
           "SAME per-agent advisory lock (erasure race, D-11)",
           "[pg][software_licensing][decommission]") {
-    // ADR-0024 Decision-11 erasure guarantee: a decommission racing an in-flight
+    // ADR-3018 Decision-11 erasure guarantee: a decommission racing an in-flight
     // full-replace ingest for the SAME agent must not let the ingest re-insert the
     // just-erased user_ref PII. delete_agent and replace_agent_licenses both take
     // the identical per-agent advisory lock ('software_licensing:' || agent_id);

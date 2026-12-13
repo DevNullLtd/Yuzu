@@ -23,7 +23,7 @@
 /// type (`rbac_store.cpp:292-339`), `operation` reuses only a
 /// `seed_defaults()`-seeded op (`rbac_store.cpp:380`), and every
 /// `risk_tier >= min_risk_tier_for(operation)` (`authz_model.hpp`).
-/// `system_reserved` is `false` on every row below — none of these 44 rows
+/// `system_reserved` is `false` on every row below — none of these 39 rows
 /// is a server-self-issued dispatch.
 ///
 /// FOUR of the six plugins the originating spec called out as carrying
@@ -38,10 +38,11 @@
 /// mandate, those specific rows are classified `DispatchClass::ReadOnly`
 /// here rather than forced non-`ReadOnly` — flagged for the Architect
 /// alongside this patch; `script_exec` (arbitrary command/script execution)
-/// and `interaction` (visible, device-facing dialogs/notifications, plus
-/// `set_dnd`'s persisted local state) are the two members of that same list
-/// whose rows genuinely do warrant a non-`ReadOnly` classification, and are
-/// classified that way below.
+/// is one of the two members of that same list whose rows genuinely do
+/// warrant a non-`ReadOnly` classification, and is classified that way below;
+/// `interaction` is the other, and its rows live in
+/// `plugin_action_catalogue_interaction.hpp` because its answers are stored in
+/// the Forensics read tier.
 namespace yuzu::server::capdecls {
 
 namespace detail {
@@ -50,7 +51,7 @@ using yuzu::server::DispatchClass;
 using yuzu::server::Mutability;
 namespace authz = yuzu::server::authz;
 
-inline constexpr std::array<CommandCapability, 44> kPluginActionCatalogueD{{
+inline constexpr std::array<CommandCapability, 39> kPluginActionCatalogueD{{
     // ── tags (agents/plugins/tags/src/tags_plugin.cpp) ──────────────────────
     // Local <data_dir>/tags.json store; no server round-trip. All 7 actions
     // from the plugin's actions() table, in order.
@@ -164,61 +165,6 @@ inline constexpr std::array<CommandCapability, 44> kPluginActionCatalogueD{{
         .operation = authz::Operation::Read,
         .risk_tier = authz::RiskTier::Low,
         .execute_gate = ExecuteGate::None,
-    },
-
-    // ── interaction (agents/plugins/interaction/src/interaction_plugin.cpp) ─
-    // Desktop notifications/dialogs/DND: every action produces a visible or
-    // persisted device-facing effect (a dialog on screen, a toggled DND
-    // flag) — never an inert read — so all 5 are Mutating, never ReadOnly.
-    {
-        .plugin = "interaction",
-        .action = "notify",
-        .dispatch_class = DispatchClass::Mutating,
-        .mutability = Mutability::Reversible,
-        .securable = "Infrastructure",
-        .operation = authz::Operation::Write,
-        .risk_tier = authz::RiskTier::Medium,
-        .execute_gate = ExecuteGate::AdminOrApproval,
-    },
-    {
-        .plugin = "interaction",
-        .action = "message_box",
-        .dispatch_class = DispatchClass::Mutating,
-        .mutability = Mutability::Reversible,
-        .securable = "Infrastructure",
-        .operation = authz::Operation::Write,
-        .risk_tier = authz::RiskTier::Medium,
-        .execute_gate = ExecuteGate::AdminOrApproval,
-    },
-    {
-        .plugin = "interaction",
-        .action = "input",
-        .dispatch_class = DispatchClass::Mutating,
-        .mutability = Mutability::Reversible,
-        .securable = "Infrastructure",
-        .operation = authz::Operation::Write,
-        .risk_tier = authz::RiskTier::Medium,
-        .execute_gate = ExecuteGate::AdminOrApproval,
-    },
-    {
-        .plugin = "interaction",
-        .action = "survey",
-        .dispatch_class = DispatchClass::Mutating,
-        .mutability = Mutability::Reversible,
-        .securable = "Infrastructure",
-        .operation = authz::Operation::Write,
-        .risk_tier = authz::RiskTier::Medium,
-        .execute_gate = ExecuteGate::AdminOrApproval,
-    },
-    {
-        .plugin = "interaction",
-        .action = "set_dnd",
-        .dispatch_class = DispatchClass::Mutating,
-        .mutability = Mutability::Reversible, // persisted flag, toggled back by a later call
-        .securable = "Infrastructure",
-        .operation = authz::Operation::Write,
-        .risk_tier = authz::RiskTier::Medium,
-        .execute_gate = ExecuteGate::AdminOrApproval,
     },
 
     // ── windows_updates (agents/plugins/windows_updates/src/windows_updates_plugin.cpp) ─

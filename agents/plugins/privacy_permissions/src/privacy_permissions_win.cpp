@@ -65,7 +65,7 @@
  * NonPackaged toggle row. `NonPackaged\Executables` is a container of per-exe prompt flags, not
  * an app, and is skipped by the registry's own (ordinal, case-insensitive) name compare.
  * `app_id` is qualified with the owning profile's name (qualify_app_id, never the SID --
- * ADR-0024 D11); an unqualified app_id is HKLM's own row.
+ * ADR-3018 D11); an unqualified app_id is HKLM's own row.
  *
  * EVERY outcome is a row: ProfileList discovery that was refused, failed, ended on an error or
  * hit its cap (and a refused/failed SID key or ProfileImagePath), a profile that could not be

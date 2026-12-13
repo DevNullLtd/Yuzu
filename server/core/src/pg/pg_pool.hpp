@@ -55,7 +55,10 @@ public:
     /// destroy), which risks self-deadlock, and SHOULD NOT throw
     /// (`on_unhealthy_discard` fires from a noexcept context, where a throw
     /// is swallowed). The server wires these to its Prometheus registry; the
-    /// default — every hook empty — is a zero-overhead no-op. Connection
+    /// default — every hook empty — is a zero-overhead no-op. Releasing a
+    /// lease the caller already holds IS allowed from a hook (the pool's lock
+    /// is not held, and `release()` takes it itself); acquiring, `with_txn`
+    /// and destroying the pool are not. Connection
     /// in_use/open/size are polled gauges via the accessors below, not hooks.
     struct Observer {
         /// A fresh connection attempt failed (feeds a connect-failure counter).

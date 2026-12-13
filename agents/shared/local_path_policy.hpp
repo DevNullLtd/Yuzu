@@ -587,6 +587,28 @@ namespace detail {
 
 } // namespace detail
 
+/// The refusal for the filesystem an OPEN descriptor lives on, whatever path text reached it: a network, FUSE or
+/// pseudo filesystem is refused (this also catches an unlisted network mount and an overlay the mount table could
+/// not name). `unresolvable` when fstatfs fails, with errno in `err`; `none` where there is nothing to judge. The
+/// tail of posix_open_checked, shared with a caller that opens by its own means (the bounded content read,
+/// fs_walk_posix.hpp), so the filesystem rule is stated once.
+[[nodiscard]] inline Refusal posix_fd_refusal([[maybe_unused]] int fd, [[maybe_unused]] int& err) noexcept {
+#if defined(__linux__) || defined(__APPLE__)
+    struct statfs sfs{};
+    if (::fstatfs(fd, &sfs) != 0) {
+        err = errno;
+        return Refusal::unresolvable;
+    }
+#if defined(__linux__)
+    return detail::refusal_for_fs_type(static_cast<unsigned long>(sfs.f_type));
+#else
+    return yuzu::shared::is_network_mount_fstype(sfs.f_fstypename) ? Refusal::network_or_device : Refusal::none;
+#endif
+#else
+    return Refusal::none;
+#endif
+}
+
 ///
 /// The LEAF is always opened with O_NONBLOCK added, whatever `path_flag` is: where there is no
 /// O_PATH (macOS) the leaf is opened O_RDONLY, and a plain O_RDONLY open of a FIFO with no writer
@@ -655,31 +677,12 @@ namespace detail {
             return out;
         }
     }
-#if defined(__linux__)
-    struct statfs sfs{};
-    if (::fstatfs(out.file.fd(), &sfs) != 0) {
-        out.err = errno;
-        out.file = yuzu::shared::ScopedFile{};
-        out.refusal = Refusal::unresolvable;
-        return out;
-    }
-    if (const auto r = detail::refusal_for_fs_type(static_cast<unsigned long>(sfs.f_type)); r != Refusal::none) {
+    int fs_err = 0;
+    if (const auto r = posix_fd_refusal(out.file.fd(), fs_err); r != Refusal::none) {
+        out.err = fs_err;
         out.file = yuzu::shared::ScopedFile{};
         out.refusal = r;
     }
-#elif defined(__APPLE__)
-    struct statfs sfs{};
-    if (::fstatfs(out.file.fd(), &sfs) != 0) {
-        out.err = errno;
-        out.file = yuzu::shared::ScopedFile{};
-        out.refusal = Refusal::unresolvable;
-        return out;
-    }
-    if (yuzu::shared::is_network_mount_fstype(sfs.f_fstypename)) {
-        out.file = yuzu::shared::ScopedFile{};
-        out.refusal = Refusal::network_or_device;
-    }
-#endif
     return out;
 }
 

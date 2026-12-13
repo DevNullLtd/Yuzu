@@ -1,0 +1,484 @@
+/**
+ * disk_actions_linux_parsers.hpp -- the pure layer of the Linux `volumes`, `partitions` and
+ * `topology` legs.
+ *
+ * No OS call, no I/O. The Linux TU (disk_actions_linux.cpp) reads /proc/self/mountinfo once and
+ * /sys/class/block once into a Snapshot; the three builders below turn it into rows and the same
+ * outcome (partitions::Report / partitions::Level) the Windows partitions leg uses, so every rule
+ * is unit-tested on every host. Nothing under a mount point is opened, stat'ed or statvfs'ed:
+ * sizes come from sysfs only.
+ *
+ * PARTIAL READS. A failed read is never an empty or a reduced success (the contract at
+ * disk_actions_partitions.hpp). Each block-device attribute is `absent` (ENOENT: the attribute
+ * does not exist for this device, such as `partition` on a whole disk) or `unread` (any other
+ * errno, an over-cap read, or text that does not parse); the two are never merged. The snapshot
+ * also says whether the /sys/class/block listing was cut short. Per action, with ConstraintAccumulator
+ * tokens `linux:<action>:<token>`:
+ *   mountinfo_unread / sysfs_unread   the source could not be read: UNAVAILABLE, no rows. A mount
+ *                                     table with a line that does not parse is unread; topology
+ *                                     does not use the mount table and never emits mountinfo_unread.
+ *   enumeration_incomplete            the listing was cut short: rows read are kept, CONSTRAINED.
+ *   attr_unread                       a device attribute is unread (or dev/size does not parse):
+ *                                     CONSTRAINED; a device without a usable dev and size has no row.
+ *   unresolved_member                 a parent or slave name names no device in the snapshot (the
+ *                                     layout changed between the listing and the reads): the row
+ *                                     keeps the members that resolved, '-' when none; CONSTRAINED.
+ *   unresolved_device (volumes,       a mounted /dev source matches no block device: no row, and a
+ *     partitions)                     partition's mount join is incomplete; CONSTRAINED.
+ *   zfs_unlisted (volumes)            a zfs mount is present and is not listed; CONSTRAINED.
+ *   uncaptured_layout (topology)      at least one row, or an LVM layer that is not listed (a
+ *                                     device-mapper uuid `LVM-` that is not the plain two-uuid
+ *                                     form): no LVM, md or multipath layout has been captured on
+ *                                     real hardware, so the leg is CONSTRAINED, with no row too.
+ * Each level also applies with zero rows: an action answers ok only when the snapshot carries no
+ * read fault.
+ *
+ * NOT LISTED, by design: network mounts, pseudo filesystems (no block device), loop-backed image
+ * mounts (name loop*) and the partitions of a loop device, device-mapper targets other than LVM and
+ * multipath, the internal layers of an LVM thin pool, snapshot or cache (their uuid carries a layer
+ * suffix; they constrain topology instead), zfs datasets, and a physical volume with no active
+ * logical volume (sysfs has no volume-group object). A loop device is never listed, so an attribute
+ * of its own that cannot be read does not constrain any action.
+ *
+ *   volume|<volume>|<mount_points>|<device>|<fstype>|<total_bytes>|<detail>
+ *   partition|<disk>|<partition>|<size_bytes>|<type>|<mount_points>|<detail>
+ *   topology|<kind>|<name>|<uuid>|<members>|<detail>
+ */
+#pragma once
+
+#include "disk_actions_partitions.hpp"
+
+#include <network_fstype.hpp>
+
+#include <algorithm>
+#include <cstdint>
+#include <initializer_list>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace yuzu::disk_actions::linuxleg {
+
+/// Whether a sysfs attribute exists (`ok`), does not exist (`absent`, ENOENT) or could not be read.
+enum class Read { absent, unread, ok };
+
+struct Attr {
+    Read read = Read::absent;
+    std::string text; ///< file content, unparsed; meaningful only when read == ok
+};
+
+/// One /sys/class/block entry. `parent` is the whole disk a partition sits under (set by the shell
+/// when `partition` is ok); `slaves` are the names under slaves/.
+struct BlockDev {
+    std::string name;
+    Attr dev;       ///< "major:minor"
+    Attr size;      ///< 512-byte sectors
+    Attr partition; ///< partition number, present on partitions only
+    Attr parent;
+    Attr dm_name;
+    Attr dm_uuid;
+    Attr md_level;
+    Attr md_uuid;
+    Read slaves_read = Read::absent;
+    std::vector<std::string> slaves;
+};
+
+struct Snapshot {
+    yuzu::shared::MountTable mounts;
+    bool mountinfo_unread = false;        ///< /proc/self/mountinfo unreadable or over its cap
+    bool sysfs_unread = false;            ///< /sys/class/block could not be listed at all
+    bool enumeration_incomplete = false;  ///< the listing errored part-way or reached its entry cap
+    std::vector<BlockDev> devs;
+};
+
+namespace impl {
+
+using DevNo = std::pair<std::uint32_t, std::uint32_t>;
+
+[[nodiscard]] inline std::string_view trim(std::string_view s) noexcept {
+    const auto ws = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
+    while (!s.empty() && ws(s.front()))
+        s.remove_prefix(1);
+    while (!s.empty() && ws(s.back()))
+        s.remove_suffix(1);
+    return s;
+}
+
+[[nodiscard]] inline std::optional<std::uint64_t> number(const Attr& a) noexcept {
+    return a.read == Read::ok ? partitions::impl::parse_u64(trim(a.text)) : std::nullopt;
+}
+
+/// Sectors, as bytes; nullopt when the text does not parse or the product would overflow.
+[[nodiscard]] inline std::optional<std::uint64_t> size_bytes(const BlockDev& d) noexcept {
+    const auto sectors = number(d.size);
+    if (!sectors || *sectors > UINT64_MAX / 512)
+        return std::nullopt;
+    return *sectors * 512;
+}
+
+[[nodiscard]] inline std::optional<DevNo> devno(const BlockDev& d) noexcept {
+    if (d.dev.read != Read::ok)
+        return std::nullopt;
+    const std::string_view t = trim(d.dev.text);
+    const auto colon = t.find(':');
+    if (colon == std::string_view::npos)
+        return std::nullopt;
+    const auto maj = partitions::impl::parse_u64(t.substr(0, colon));
+    const auto min = partitions::impl::parse_u64(t.substr(colon + 1));
+    if (!maj || !min || *maj > UINT32_MAX || *min > UINT32_MAX)
+        return std::nullopt;
+    return DevNo{static_cast<std::uint32_t>(*maj), static_cast<std::uint32_t>(*min)};
+}
+
+[[nodiscard]] inline bool is_loop(const BlockDev& d) noexcept {
+    return d.name.compare(0, 4, "loop") == 0;
+}
+
+[[nodiscard]] inline bool is_partition(const BlockDev& d) noexcept {
+    return number(d.partition).has_value();
+}
+
+/// True when any attribute the builders rely on is unread, or dev/size/partition does not parse.
+/// An absent attribute is not a fault, except dev and size, which every block device has.
+[[nodiscard]] inline bool has_fault(const BlockDev& d) noexcept {
+    const auto unread = [](const Attr& a) { return a.read == Read::unread; };
+    return !devno(d) || !size_bytes(d) ||
+           (d.partition.read == Read::ok && !number(d.partition)) || unread(d.partition) ||
+           unread(d.parent) || unread(d.dm_name) || unread(d.dm_uuid) || unread(d.md_level) ||
+           unread(d.md_uuid) || d.slaves_read == Read::unread;
+}
+
+[[nodiscard]] inline std::string token(std::string_view action, std::string_view what) {
+    std::string t = "linux:";
+    t += action;
+    t += ':';
+    t += what;
+    return t;
+}
+
+[[nodiscard]] inline std::string join(const std::set<std::string>& names) {
+    std::string out;
+    for (const std::string& n : names) {
+        if (!out.empty())
+            out += ',';
+        out += n;
+    }
+    return out.empty() ? std::string{"-"} : out;
+}
+
+[[nodiscard]] inline std::string row(std::string_view kind,
+                                     std::initializer_list<std::string_view> fields) {
+    std::string out{kind};
+    for (const std::string_view f : fields) {
+        out += '|';
+        out += f.empty() ? std::string{"-"} : yuzu::util::safe_output_field(f);
+    }
+    return out;
+}
+
+/// Name, device-number and dm-name lookups over the snapshot.
+struct Index {
+    std::map<std::string, const BlockDev*, std::less<>> by_name;
+    std::map<DevNo, const BlockDev*> by_devno;
+    std::map<std::string, const BlockDev*, std::less<>> by_dm_name;
+
+    explicit Index(const std::vector<BlockDev>& devs) {
+        for (const BlockDev& d : devs) {
+            by_name.emplace(d.name, &d);
+            if (const auto n = devno(d))
+                by_devno.emplace(*n, &d);
+            if (d.dm_name.read == Read::ok)
+                by_dm_name.emplace(std::string{trim(d.dm_name.text)}, &d);
+        }
+    }
+
+    [[nodiscard]] const BlockDev* find(std::string_view name) const {
+        const auto it = by_name.find(name);
+        return it == by_name.end() ? nullptr : it->second;
+    }
+};
+
+/// Mounted block devices: block name -> its mount entries, in table order.
+struct Mounted {
+    std::map<std::string, std::vector<const yuzu::shared::MountEntry*>> by_dev;
+    bool unresolved_device = false;
+    bool zfs = false;
+};
+
+[[nodiscard]] inline Mounted mounted_devices(const yuzu::shared::MountTable& table, const Index& ix) {
+    Mounted out;
+    for (const yuzu::shared::MountEntry& e : table.entries) {
+        if (e.fstype == "zfs") {
+            out.zfs = true;
+            continue;
+        }
+        if (yuzu::shared::is_network_fstype(e.fstype))
+            continue;
+        const BlockDev* dev = nullptr;
+        if (const auto it = ix.by_devno.find({e.dev_major, e.dev_minor}); it != ix.by_devno.end())
+            dev = it->second;
+        if (dev == nullptr && e.source.compare(0, 5, "/dev/") == 0) {
+            if (e.source == "/dev/fuse")
+                continue; // a FUSE daemon that set no source name: a character device, never a disk
+            // A filesystem that reports an anonymous device number (btrfs subvolumes, fuseblk):
+            // resolve by the /dev source's basename, as a kernel block name or a dm name.
+            const std::string_view base = std::string_view{e.source}.substr(e.source.rfind('/') + 1);
+            dev = ix.find(base);
+            if (dev == nullptr) {
+                if (const auto it = ix.by_dm_name.find(base); it != ix.by_dm_name.end())
+                    dev = it->second;
+            }
+            if (dev == nullptr) {
+                out.unresolved_device = true;
+                continue;
+            }
+        }
+        if (dev == nullptr || is_loop(*dev))
+            continue; // a pseudo filesystem, or a loop-backed image mount
+        out.by_dev[dev->name].push_back(&e);
+    }
+    return out;
+}
+
+/// The whole disks under `d`: the parent of a partition, the slaves of a dm or md device, walked
+/// transitively; a plain disk is its own. `unresolved` is set when a parent or slave names no
+/// device in the snapshot.
+inline void whole_disks(const BlockDev& d, const Index& ix, std::set<std::string>& out,
+                        std::set<std::string>& seen, bool& unresolved) {
+    if (!seen.insert(d.name).second)
+        return;
+    const auto follow = [&](std::string_view name) {
+        if (const BlockDev* next = ix.find(name))
+            whole_disks(*next, ix, out, seen, unresolved);
+        else
+            unresolved = true;
+    };
+    if (is_partition(d)) {
+        follow(trim(d.parent.text));
+    } else if (!d.slaves.empty()) {
+        for (const std::string& s : d.slaves)
+            follow(s);
+    } else {
+        out.insert(d.name);
+    }
+}
+
+/// Opens the report: the source tokens, then the per-device read faults. True when the action
+/// cannot answer at all (a source is unreadable).
+[[nodiscard]] inline bool begin(yuzu::shared::ConstraintAccumulator& acc, std::string_view action,
+                                const Snapshot& s, bool needs_mounts) {
+    const bool mountinfo = needs_mounts && (s.mountinfo_unread || s.mounts.malformed != 0);
+    if (mountinfo)
+        acc.add_failure(token(action, "mountinfo_unread"));
+    if (s.sysfs_unread)
+        acc.add_failure(token(action, "sysfs_unread"));
+    if (mountinfo || s.sysfs_unread)
+        return true;
+    if (s.enumeration_incomplete) {
+        acc.add_failure(token(action, "enumeration_incomplete"));
+        acc.mark_incomplete();
+    }
+    for (const BlockDev& d : s.devs) {
+        if (!is_loop(d) && has_fault(d)) {
+            acc.add_failure(token(action, "attr_unread"));
+            break;
+        }
+    }
+    return false;
+}
+
+inline void conclude(partitions::Report& rep, const yuzu::shared::ConstraintAccumulator& acc,
+                  std::string_view action, bool unavailable) {
+    partitions::impl::finalize(rep, acc,
+                               unavailable ? partitions::Level::Unavailable
+                               : (acc.any_failure() || acc.incomplete()) ? partitions::Level::Constrained
+                                                                         : partitions::Level::Ok,
+                               action);
+}
+
+} // namespace impl
+
+/// `volume|...` rows (no status row: the typed result status carries the level), one per mounted
+/// block device. `rep.status_row` is built but the volumes leg does not write it.
+[[nodiscard]] inline partitions::Report build_volumes(const Snapshot& s) {
+    partitions::Report rep;
+    yuzu::shared::ConstraintAccumulator acc;
+    const bool unavailable = impl::begin(acc, "volumes", s, true);
+    if (!unavailable) {
+        const impl::Index ix{s.devs};
+        const impl::Mounted mounted = impl::mounted_devices(s.mounts, ix);
+        if (mounted.zfs)
+            acc.add_failure(impl::token("volumes", "zfs_unlisted"));
+        if (mounted.unresolved_device)
+            acc.add_failure(impl::token("volumes", "unresolved_device"));
+        bool unresolved = false;
+        for (const auto& [name, entries] : mounted.by_dev) {
+            const BlockDev* dev = ix.find(name);
+            const auto bytes = impl::size_bytes(*dev);
+            if (!bytes || !impl::devno(*dev))
+                continue; // no capacity or device number, no row (attr_unread already says so)
+            std::set<std::string> mount_points;
+            for (const auto* e : entries)
+                mount_points.insert(e->mount_point);
+            std::set<std::string> disks;
+            std::set<std::string> seen;
+            impl::whole_disks(*dev, ix, disks, seen, unresolved);
+            rep.data_rows.push_back(format_volume_row(name, impl::join(mount_points),
+                                                      impl::join(disks), entries.front()->fstype,
+                                                      bytes, "sysfs"));
+        }
+        if (unresolved)
+            acc.add_failure(impl::token("volumes", "unresolved_member"));
+    }
+    impl::conclude(rep, acc, "volumes", unavailable);
+    return rep;
+}
+
+/// One `partition|...` row per block device that carries a partition number.
+[[nodiscard]] inline partitions::Report build_partitions(const Snapshot& s) {
+    partitions::Report rep;
+    yuzu::shared::ConstraintAccumulator acc;
+    const bool unavailable = impl::begin(acc, "partitions", s, true);
+    if (!unavailable) {
+        const impl::Index ix{s.devs};
+        const impl::Mounted mounted = impl::mounted_devices(s.mounts, ix);
+        if (mounted.unresolved_device)
+            acc.add_failure(impl::token("partitions", "unresolved_device"));
+        bool unresolved = false;
+        for (const BlockDev& d : s.devs) {
+            const auto bytes = impl::size_bytes(d);
+            if (impl::is_loop(d) || !impl::is_partition(d) || !bytes || !impl::devno(d))
+                continue;
+            std::string disk{impl::trim(d.parent.text)};
+            if (ix.find(disk) == nullptr) {
+                unresolved = true;
+                disk.clear();
+            }
+            std::set<std::string> mount_points;
+            std::string type;
+            if (const auto it = mounted.by_dev.find(d.name); it != mounted.by_dev.end()) {
+                type = it->second.front()->fstype;
+                for (const auto* e : it->second)
+                    mount_points.insert(e->mount_point);
+            }
+            rep.data_rows.push_back(impl::row("partition", {disk, d.name, std::to_string(*bytes), type,
+                                                            impl::join(mount_points), "sysfs"}));
+        }
+        std::sort(rep.data_rows.begin(), rep.data_rows.end());
+        if (unresolved)
+            acc.add_failure(impl::token("partitions", "unresolved_member"));
+    }
+    impl::conclude(rep, acc, "partitions", unavailable);
+    return rep;
+}
+
+namespace impl {
+
+/// A dm-name is "<vg>-<lv>" with a hyphen inside either name doubled. nullopt when no single
+/// hyphen separates the two.
+[[nodiscard]] inline std::optional<std::pair<std::string, std::string>>
+split_lvm_name(std::string_view dm_name) {
+    std::string vg;
+    for (std::size_t i = 0; i < dm_name.size(); ++i) {
+        if (dm_name[i] != '-') {
+            vg += dm_name[i];
+        } else if (i + 1 < dm_name.size() && dm_name[i + 1] == '-') {
+            vg += '-';
+            ++i;
+        } else {
+            std::string lv;
+            for (std::size_t j = i + 1; j < dm_name.size(); ++j) {
+                lv += dm_name[j];
+                if (dm_name[j] == '-' && j + 1 < dm_name.size() && dm_name[j + 1] == '-')
+                    ++j;
+            }
+            if (vg.empty() || lv.empty())
+                return std::nullopt;
+            return std::pair{std::move(vg), std::move(lv)};
+        }
+    }
+    return std::nullopt;
+}
+
+/// The members of `d` that name a device in the snapshot; `unresolved` is set for any that do not.
+[[nodiscard]] inline std::set<std::string> resolved_slaves(const BlockDev& d, const Index& ix,
+                                                           bool& unresolved) {
+    std::set<std::string> out;
+    for (const std::string& s : d.slaves) {
+        if (ix.find(s) != nullptr)
+            out.insert(s);
+        else
+            unresolved = true;
+    }
+    return out;
+}
+
+} // namespace impl
+
+/// `topology|...` rows: lvm_lv and lvm_vg (dm uuid LVM-), multipath (dm uuid mpath-), md. The leg
+/// is constrained whenever it emits a row (see the header comment).
+[[nodiscard]] inline partitions::Report build_topology(const Snapshot& s) {
+    partitions::Report rep;
+    yuzu::shared::ConstraintAccumulator acc;
+    const bool unavailable = impl::begin(acc, "topology", s, false);
+    if (!unavailable) {
+        constexpr std::string_view kLvm = "LVM-";
+        constexpr std::string_view kMpath = "mpath-";
+        constexpr std::size_t kLvmUuid = 32; // each half of an LVM- uuid
+        const impl::Index ix{s.devs};
+        struct Group {
+            std::string uuid;
+            std::set<std::string> members;
+        };
+        std::map<std::string, Group> groups; // vg name -> group
+        bool unresolved = false;
+        bool unlisted_layer = false;
+        for (const BlockDev& d : s.devs) {
+            const std::string_view uuid = impl::trim(d.dm_uuid.text);
+            const std::string_view name = impl::trim(d.dm_name.text);
+            const bool lvm = d.dm_uuid.read == Read::ok && uuid.substr(0, kLvm.size()) == kLvm;
+            if (lvm && uuid.size() != kLvm.size() + 2 * kLvmUuid) {
+                unlisted_layer = true; // an internal layer (thin pool, snapshot, cache): not listed
+            } else if (lvm) {
+                const std::string_view vg_uuid = uuid.substr(kLvm.size(), kLvmUuid);
+                const std::string_view lv_uuid = uuid.substr(kLvm.size() + kLvmUuid);
+                const auto names = d.dm_name.read == Read::ok ? impl::split_lvm_name(name)
+                                                              : std::nullopt;
+                const std::string vg = names ? names->first : "-";
+                const auto members = impl::resolved_slaves(d, ix, unresolved);
+                rep.data_rows.push_back(impl::row(
+                    "topology", {"lvm_lv", names ? names->second : std::string{name}, lv_uuid,
+                                 impl::join(members), "vg=" + vg}));
+                Group& g = groups[vg];
+                g.uuid = std::string{vg_uuid};
+                g.members.insert(members.begin(), members.end());
+            } else if (d.dm_uuid.read == Read::ok && uuid.substr(0, kMpath.size()) == kMpath &&
+                       uuid.size() > kMpath.size() && d.dm_name.read == Read::ok) {
+                rep.data_rows.push_back(impl::row(
+                    "topology", {"multipath", name, uuid.substr(kMpath.size()),
+                                 impl::join(impl::resolved_slaves(d, ix, unresolved)), "-"}));
+            } else if (d.name.compare(0, 2, "md") == 0 && d.md_level.read == Read::ok) {
+                rep.data_rows.push_back(impl::row(
+                    "topology",
+                    {"md", d.name, d.md_uuid.read == Read::ok ? impl::trim(d.md_uuid.text) : "",
+                     impl::join(impl::resolved_slaves(d, ix, unresolved)),
+                     "level=" + std::string{impl::trim(d.md_level.text)}}));
+            }
+        }
+        for (const auto& [vg, g] : groups)
+            rep.data_rows.push_back(impl::row("topology", {"lvm_vg", vg, g.uuid, impl::join(g.members), "-"}));
+        std::sort(rep.data_rows.begin(), rep.data_rows.end());
+        if (unresolved)
+            acc.add_failure(impl::token("topology", "unresolved_member"));
+        if (!rep.data_rows.empty() || unlisted_layer)
+            acc.add_failure(impl::token("topology", "uncaptured_layout"));
+    }
+    impl::conclude(rep, acc, "topology", unavailable);
+    return rep;
+}
+
+} // namespace yuzu::disk_actions::linuxleg

@@ -2232,10 +2232,11 @@ deadline_after_call_path_close_sends_the_event_again() ->
     ?assertEqual(0, count(?EV_COALESCED)).
 
 %% A probe whose request cannot be encoded resolves through the local_error
-%% clause of resolve_probe/3, which must cancel the deadline timer like every
+%% clause of resolve_probe/4 (resolve_probe/3 before #5648 gave it the endpoint
+%% info as its third argument), which must cancel the deadline timer like every
 %% other resolution. The worker answers at once, so there is no moment at which a
 %% test could read the timer from the state; instead the upstream is call traced
-%% and the timer is taken from the state handed to resolve_probe/3 (the probe is
+%% and the timer is taken from the state handed to resolve_probe/4 (the probe is
 %% still recorded there), then read after the resolution. read_timer/1 is false
 %% for a cancelled timer; the deadline is the maximum, so a live one never fires
 %% inside the test and nothing here waits on a clock.
@@ -2246,14 +2247,14 @@ probe_local_error_cancels_the_timer() ->
     sync(),
     Up = whereis(yuzu_gw_upstream),
     ProbeIdx = up_index(notify_probe),
-    1 = erlang:trace_pattern({yuzu_gw_upstream, resolve_probe, 3}, true, [local]),
+    1 = erlang:trace_pattern({yuzu_gw_upstream, resolve_probe, 4}, true, [local]),
     _ = erlang:trace(Up, true, [call, {tracer, self()}]),
     try
         enter_half_open(),
         ?assertEqual({marshal_failed, <<255>>}, await_attempt()),
         Timer = receive
                     {trace, Up, call, {yuzu_gw_upstream, resolve_probe,
-                                       [_Gen, {local_error, _}, TracedState]}} ->
+                                       [_Gen, {local_error, _}, _Info, TracedState]}} ->
                         #{timer := T} = element(ProbeIdx, TracedState),
                         T
                 after ?AWAIT_MS -> erlang:error(resolve_probe_was_not_called)
@@ -2262,7 +2263,7 @@ probe_local_error_cancels_the_timer() ->
         ?assertEqual(false, erlang:read_timer(Timer))
     after
         _ = erlang:trace(Up, false, [call]),
-        _ = erlang:trace_pattern({yuzu_gw_upstream, resolve_probe, 3}, false, [local])
+        _ = erlang:trace_pattern({yuzu_gw_upstream, resolve_probe, 4}, false, [local])
     end.
 
 %%%===================================================================

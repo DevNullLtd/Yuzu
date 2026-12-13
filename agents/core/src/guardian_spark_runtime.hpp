@@ -899,26 +899,28 @@ public:
     /// #5719 item 4: times probe_key_health's backend-health query threw. Effect: that attach
     /// found the key's health unknown, so it did NOT skip: the rule was rebuilt (torn down and
     /// re-armed) although it may have been healthy and unchanged, and it is tallied as
-    /// health_unknown on the full_sync rebuild line. Read by tests only: no log, heartbeat or
-    /// export reads it, so a swallowed failure is counted here but not visible to an operator.
+    /// health_unknown on the full_sync rebuild line. Exported as heartbeat tag
+    /// `yuzu.guardian_health_probe_failures` (#7658) while prefer_spark_ is true; the throw itself
+    /// is not logged.
     /// probe_key_health is called only from attach_core, which the engine reaches only on the
     /// Spark path (prefer_spark_ true), so this stays zero while prefer_spark_ is false.
     /// Lock-free relaxed read.
     [[nodiscard]] std::uint64_t health_probe_failures() const noexcept {
         return health_probe_failures_.load(std::memory_order_relaxed);
     }
-    /// #5719 item 4: times sweep_key_health could not take its snapshot of the armed keys (an
-    /// allocation failure). Effect: the sweep was skipped for that ONE call and nothing else
-    /// changed. From the convergence scheduler's poll backstop (revalidate_subscriptions, which
-    /// the engine starts only while prefer_spark_ is true) it means a Dead key was not reported on
-    /// that tick; from a full_sync's scoped detach (detach_rules_except runs the sweep whenever
-    /// the push carries a rule) it means the kept rules' faulted bits were not refreshed from the
-    /// backend for that push, so a key that was already deaf was not torn down by it. A later
-    /// full_sync or poll tick repairs it. Unlike health_probe_failures, the scoped-detach call
-    /// site IS reached with prefer_spark_ false (the runtime is wired regardless of it), but no
-    /// key is armed on the Spark path then, so the snapshot is of an empty registry and
-    /// allocates nothing: the counter is zero in practice. Read by tests only (no log, heartbeat
-    /// or export). Lock-free relaxed read.
+    /// #5719 item 4: times sweep_key_health could not take its snapshot of the armed keys (any
+    /// exception, in practice an allocation failure). Effect: the sweep was skipped for that ONE
+    /// call and nothing else changed. From the convergence scheduler's poll backstop
+    /// (revalidate_subscriptions, which the engine starts only while prefer_spark_ is true) it
+    /// means a Dead key was not reported on that tick; from a full_sync's scoped detach
+    /// (detach_rules_except runs the sweep whenever the push carries a rule) it means the kept
+    /// rules' faulted bits were not refreshed from the backend for that push, so a key that was
+    /// already deaf was not torn down by it. A later full_sync or poll tick repairs it. Unlike
+    /// health_probe_failures, the scoped-detach call site IS reached with prefer_spark_ false (the
+    /// runtime is wired regardless of it), but no key is armed on the Spark path then, so the
+    /// snapshot is of an empty registry and allocates nothing: the counter is zero in practice.
+    /// Exported as heartbeat tag `yuzu.guardian_sweep_snapshot_failures` (#7658) while
+    /// prefer_spark_ is true; the throw itself is not logged. Lock-free relaxed read.
     [[nodiscard]] std::uint64_t sweep_snapshot_failures() const noexcept {
         return sweep_snapshot_failures_.load(std::memory_order_relaxed);
     }
@@ -928,8 +930,9 @@ public:
     /// that push) or ignored by the poll backstop (it was not reported dead on that tick), for
     /// that one sweep. The sweep runs in production full_syncs that carry rules, but over an
     /// empty key registry while prefer_spark_ is false, so there is no query to throw and the
-    /// counter is zero for that reason. Read by tests only (no log, heartbeat or export).
-    /// Lock-free relaxed read.
+    /// counter is zero for that reason. Exported as heartbeat tag
+    /// `yuzu.guardian_sweep_health_query_failures` (#7658) while prefer_spark_ is true; the throw
+    /// itself is not logged. Lock-free relaxed read.
     [[nodiscard]] std::uint64_t sweep_health_query_failures() const noexcept {
         return sweep_health_query_failures_.load(std::memory_order_relaxed);
     }

@@ -103,6 +103,7 @@ import re
 WEIGHT_HINTS = {
     "yuzu_gw_notify_ack_tests": 26.3,
     "yuzu_gw_heartbeat_buffer_bound_tests": 20.7,
+    "yuzu_gw_upstream_endpoint_tests": 20.0,  # #5648, measured 20.0 s on the same box, 2026-12-10
     "yuzu_gw_health_tests": 18.0,
     "yuzu_gw_heartbeat_binding_tests": 14.4,
     "yuzu_gw_registration_replay_tests": 14.3,

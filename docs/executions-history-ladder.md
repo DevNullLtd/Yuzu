@@ -13,8 +13,84 @@ document holds the hard invariants every successor PR in the ladder must check.
 not resolve a response landing on a different server instance than the one
 that dispatched it). Since #4990 the table is the server's record of EVERY
 dispatch: one row per command id, carrying the `plugin` the command was
-dispatched as and the `execution_id` (the empty string for an untracked
-dispatch). `ExecutionTracker::record_command_dispatch` /
+dispatched as, the `action` it was dispatched as (#9219, migration 12) and the
+`execution_id` (the empty string for an untracked dispatch). The plugin and the
+action are first-writer-wins: a repeated write for the same command id never
+changes either, and an empty action is stored as `''` (unknown; also what a row
+written before migration 12 reads back as), which can never satisfy a binding to
+a named action. `resolve_response_provenance` still decides the stored label
+from the plugin alone.
+
+The record also carries the OWNER (#9163, migration 13, `owner_key TEXT NOT NULL DEFAULT ''`): the
+opaque `execution_owner_key` of the operator session that dispatched the command. For a normal
+session that key is the session's username; it is empty for a service-scoped session and for an
+empty username. Like the plugin and the action, the owner is first-writer-wins (it is left out of the
+upsert's `DO UPDATE SET`), and an incoming empty owner never erases a stored one. One helper writes
+it, `stamp_record_owner` (`execution_scope_rules.hpp`, through `record_owner_of(execution_owner_key(session))`),
+and it is called from two sanctioned derivations in `server.cpp`. `ServerImpl::derive_dispatch_caller`
+(a dispatch made through it, for example `/api/command`, records its operator) and
+`ServerImpl::derive_live_dispatch_caller` (#9703: the caller of the DEX perf and process-perf panels and
+the device live cards, which stays system-authorized exactly as the shared `command_dispatch_fn` is and
+takes only the owner from the session, so the dispatch authorization identity is system while the record
+names the operator; the operator-named evidence rows, `dex.device.perf.query`, `dex.device.procperf.query`
+and `device.live.<kind>`, name the session account). Every other caller records `''`: the shared `command_dispatch_fn` (the policy evaluator,
+preflight and REST), the scheduler and the other stored-username
+callers (`caller_for_stored_username`), the outbox replay, deployments, the bundle steps, and the REST
+v1 operator-session caller (`caller_from_session` in `rest_api_v1.cpp`). A record whose
+owner is `''` owns nothing: `ExecutionOwnerKey::owns(const CommandRecord&)` is false for it, so it never
+renders to a poll that binds an owner. `record_owner` is read at one place, the record call in
+`build_classified_command`, and is never an authorization input.
+
+Owner conflict. When the id is already recorded with a non-empty owner and the incoming owner is
+non-empty and different, the upsert changes nothing (not `created_at`, not `execution_id`) and the
+call returns false with `owner_conflict` set. That is not a store degrade:
+`AgentServiceImpl::record_command_dispatch` does not trip the per-loop `DispatchRecordLatch`, does not
+count it in `yuzu_exec_correlation_write_degrade_total`, and "check PostgreSQL health first" does not
+apply to it. It still marks the NEW execution id's correlation lost and counts the unrecorded dispatch.
+Its replies are NOT stored `~unverified`: the FIRST record still exists, so a reply attaches to the
+first record's plugin and execution id. Only the new execution's silent targets read `unknown`
+(`mark_correlation_lost`), and the unrecorded count widens the outbox redelivery horizon. The tracker
+logs it at ERROR, throttled, naming the command id and never the owner. There is no new metric. The conflict is
+unreachable today (ids are server-minted 128-bit random values, and the only latched fan-out, the
+Guardian rule push, records an empty owner); the guard is defence in depth. The dispatch itself is not
+stopped. A same-owner re-record refreshes `created_at` and `lookup_command_record` has no age
+predicate, so the 24 hour reap window is the intended minimum retention of the row, not an expiry of
+the ownership it names (the reap is also capped per pass, so a row can outlive 24 hours).
+
+Which polls bind the record. The Echo tree result polls (`/result`, `/device-net`,
+`/capture-sources/load`) bind plugin `echo`, the action their own card dispatched and the owner; the
+Hardware Actions poll (`/fragments/hardware/ci/result`) binds the plugin its command id derives and the
+owner (no fixed action: the operator chose it). Both decide through the one `decide_poll_record_bind`
+(`response_provenance.hpp`). A miss, a mismatch and an owner refusal render exactly as a command with
+no rows yet and are never counted; a lookup degrade is counted in
+`yuzu_server_poll_record_lookup_degraded_total{surface,reason}`. The DEX perf and process-perf polls
+(`/fragments/dex/device/perf`, `/fragments/dex/device/procperf`) bind plugin `echo`, action `sql` and the
+owner through the same helper, closure and counter, on the surface `dex_perf`. The device live cards
+(`/fragments/device/live/result`, for the primary and the second, connections, command id) bind the
+kind's plugin and action and the owner through the same helper and closure, and count a degrade on the
+existing `yuzu_server_live_result_record_lookup_degraded_total{reason}`, not on the poll counter. The
+Hardware Actions `__sync__-` poll is a fixed system command and stays unbound. The run steps of the DEX
+perf and process-perf panels and of the device live cards refuse a service-scoped session before
+dispatching (it has an empty key, so it could never read the result back), with a note and one `failure`
+audit row, `detail` `service_scoped_refused`.
+
+What the binding is not. It is a display bind on those polls and cards, applied whether RBAC is on or
+off (the key is the plain session username, stamped independent of RBAC; a service-scoped session has
+an empty key and sees nothing). It is not an authorization control and not row confidentiality: the
+same stored rows remain readable by command id through the generic response readers
+(`GET /api/v1/responses/{id}[/aggregate|/export]`, the legacy `/api/responses/*` routes,
+`/fragments/results` and the MCP `query_responses` tool), which are gated by `Response:Read`, agent
+visibility and audit and not by the owner. A poll now depends on the record write: a command whose
+record was not written, or was dispatched by an older build with an empty owner, never renders for
+anyone and its card ends in the timeout note. Diagnose in this order:
+`yuzu_exec_correlation_write_degrade_total`, then
+`yuzu_server_poll_record_lookup_degraded_total{surface,reason}` (for the device live cards,
+`yuzu_server_live_result_record_lookup_degraded_total{reason}`), then PostgreSQL pool health. On
+Hardware Actions an unbound poll reaches the timeout and the existing `hardware.action.result`
+`phase=4` row is written, indistinguishable from a slow action; on Echo, the DEX polls and the device
+cards a refused or unbound poll writes no audit row.
+
+`ExecutionTracker::record_command_dispatch` /
 `::lookup_command_record` are the store's write/read entry points;
 `AgentServiceImpl::record_command_dispatch` / `::resolve_response_provenance`
 are the corresponding `AgentServiceImpl`-side wrappers, with
@@ -30,8 +106,8 @@ callers): the dispatch is still recorded, with an empty execution id.
 
 ### Known coverage gap (every PR in this ladder must check this)
 
-Provenance is not part of this gap: since #4990 every dispatch writes its `command_execution` row (plugin
-and, when tracked, execution id) at the shared dispatch builder, so a response normally has a server
+Provenance is not part of this gap: since #4990 every dispatch writes its `command_execution` row (plugin,
+action and, when tracked, execution id) at the shared dispatch builder, so a response normally has a server
 record to be labelled from. A failed record write, a record reaped after its 24 hour window or a degraded
 read yields `~unverified` instead (below). What follows concerns only the EXECUTION ID the record carries.
 
@@ -94,10 +170,12 @@ A failed write has its own counter, `yuzu_exec_correlation_write_degrade_total`,
 reap counters above, and the alert `YuzuDispatchRecordWriteFailing` fires on a sustained rate. A write
 skipped by a tripped per-loop latch (next paragraph) counts there too, so one real write attempt in an
 outage push yields one degrade per target.
+A refusal because the id is already recorded for a different operator is not counted there (see the owner
+conflict paragraph above).
 
 The dispatch-time write also advances `execution_tracker.dispatch_seq` (#3678), the sequence the WS-3
 command outbox measures its redelivery horizon on (`common/include/yuzu/command_replay_horizon.hpp`).
-A dispatch whose record is NOT written (a failed write, a latch skip) is still sent and still takes an
+A dispatch whose record is NOT written (a failed write, a latch skip, an owner-conflict refusal) is still sent and still takes an
 agent dedup-ring slot, so `AgentServiceImpl::record_command_dispatch` counts it into the process-local
 `ExecutionTracker::note_unrecorded_dispatch`. `current_dispatch_position()` returns that count beside the
 shared value, never summed into it (they are on different scales). Only the process that fails to write
@@ -144,9 +222,9 @@ out-of-band dispatch already takes, and a response labelled `~unverified`
 (it is withheld from callers without `Forensics:Read`; see the Forensics
 section below).
 
-### Non-tracked correlation-id prefixes (`polchk-`, `bundle-`, `preflight-`, `deployment-`)
+### Non-tracked correlation-id prefixes (`polchk-`, `bundle-`, `preflight-`, `deployment-`, `fsjob-`)
 
-`notify_exec_tracker` skips four server-minted correlation-id prefixes that ride
+`notify_exec_tracker` skips five server-minted correlation-id prefixes that ride
 the `execution_id` column on `responses` (so their rows are retrievable via
 `ResponseStore::query_by_execution`) but are **NOT operator executions** —
 creating a tracker row for them would publish a phantom `agent-transition` SSE
@@ -173,6 +251,10 @@ event and leave an orphan `agent_exec_status` row that the executions drawer /
   `preflight-` checks, the execute phase MUTATES — but that safety lives in the
   store's claim-before-dispatch CAS, not here; this ladder only keeps the phantom
   tracker rows out.)
+- **`fsjob-`** — minted by `FileSearchJobRunner` as `fsjob-<job_id>-<agent_id>-<slice>`; the
+  one-device slices of a fleet file search job. The runner reads each slice's rows back via
+  `query_by_execution`; there is no `ExecutionTracker` row, and `FileSearchJobStore` is the job's
+  completion authority, deliberately outside this ladder.
 
 All ids are **server-minted, never caller-supplied** into `notify_exec_tracker`,
 and their namespaces are disjoint from real tracker ids (32-hex, no prefix), so a
@@ -281,7 +363,7 @@ notice, and
 `yuzu_server_forensics_tier_withheld_total{reason}` counts it (see `docs/observability-conventions.md`).
 The plugin set comes from the capability catalogue
 (`forensics_plugin_set.hpp`: every plugin with a row on the `Forensics` securable, plus every plugin whose row carries the
-stored-row flag, today `file_search`), never a hand-kept list, and boot refuses an empty set; it also carries the
+stored-row flag, today `file_search`, `interaction` and `certificates`), never a hand-kept list, and boot refuses an empty set; it also carries the
 `~unverified` provenance sentinel (below). Only a global `Forensics:Read` admits a row: there is no scoped
 (management-group) read tier on the stored-response reads, and a hand-authored scoped grant reads nothing from
 them (the per-device application-usage read is a separate data set with its own scoped gate). Only `plugin` is
@@ -292,12 +374,19 @@ out through `unrestricted_internal_consumer()` are frozen by
 dispatched itself from a fixed non-Forensics plugin (the pre-flight check collation, the quarantine
 containment poll, the `echo.fleet_snapshot` topology poll and the deployment collect), none of which returns raw rows
 to an operator. The server-side consumers that used to read the store unfiltered now apply the tier
-through a real filter: the policy evaluator refuses a Forensics check at dispatch (every action of these plugins has an
-execute gate; the policy shows `blocked`) and excludes the Forensics plugins from its read outright, the result-set materializer does the same (and the result-set producers refuse
+through a real filter: the policy evaluator refuses a Forensics check at dispatch (every action of seven of these
+plugins has an execute gate and the policy shows `blocked`; a check on a `certificates` read action is dispatched and shows `unknown`, while one on `certificates.scan` or `certificates.walk` is gated and shows `blocked`) and excludes the Forensics plugins from its read outright, the result-set materializer does the same (and the result-set producers refuse
 such a command as a source), and bundle collation applies the caller's own decision
 (approval to dispatch a step does not imply reading its output; a step the caller may not read stays
 `pending` with an empty output; a collation that serves a Forensics-tier step's output writes the
 `response.forensics.read` row with `surface=bundle`, REST fail-closed and MCP `audit_persisted:false`).
+The file search job tick, which has no request, resolves the job creator's authority with
+`resolve_forensics_visible_stored`, reads each `file_search` slice's rows through
+`ResponseTierFilter::exclude` with that answer, and copies the match rows to
+`file_search_job_store.job_match`. Its one reader is `FileSearchJobRunner::results`, served by
+`GET /api/v1/file-search/jobs/{id}/results` and the MCP tool `get_file_search_job_results`, which
+serves a page only to a global `Forensics:Read` grant and writes one `response.forensics.read` row
+(`surface=rest` or `surface=mcp`) for it.
 `tests/test_forensics_tier_wiring_lexical.py` pins that `server.cpp`
 wires the plugin set and the resolver into each of these.
 
@@ -325,8 +414,13 @@ responses from readers that exclude the Forensics set (the Hardware Actions-lens
 
 **Deployment boundary.** This tier is specified for a deployment created under the hard-cutover contract in
 `docs/user-manual/upgrading.md`: a fresh database, no data imported from earlier builds, every server writer and serving
-replica on this build, earlier binaries excluded. The executable does not enforce it. Data written by earlier builds is
-outside the supported population; this document makes no claim about it, except that notification history is served as stored (no
+replica on this build, earlier binaries excluded. That contract binds every build before the first production release.
+From that release onward, its 2026-12-05 amendment lets a deployment that began on a production release move to a
+later release, or back, only as the later release's upgrade notes state. Server replicas of two releases may share one
+database, at the same time or after a return, only where both apply the same Forensics plugin set. Notes for a
+release that changes the set or the failure-text reduction must state how failure text an earlier release reduced at
+ingest is treated. The executable does not enforce it. Data written by builds before the first
+production release is outside the supported population; this document makes no claim about it, except that notification history is served as stored (no
 read-time scrub, no retention bound), so a carried-forward database would expose earlier failure text through the notification
 list to a holder of `Infrastructure:Read`, and nothing in the executable detects one. Within the contract, failure text is reduced at
 ingest before it reaches the execution record, the notification, the analytics event and the webhook and offload payload,
@@ -608,8 +702,10 @@ rather than re-implementing the envelope.
 ring-buffer loss and per-connection backpressure to the client rather
 than letting them go silent.
 
-- **Replay-gap signal.** If the bus's ring buffer has already evicted
-  events with id ≤ `since_id`, the handler emits a synthetic
+- **Replay-gap signal.** If the request carries a valid cursor above 0 (a malformed
+  `Last-Event-ID` makes it live-only) and the bus's ring buffer, which is not empty, has
+  already evicted events NEWER than that cursor (its oldest buffered id is above
+  `since_id + 1`), the handler emits a synthetic
   `replay-gap` envelope as the first frame
   (`{execution_id, type:"replay-gap", missing_from, missing_to}`) so the
   worker knows state may be inconsistent rather than silently observing
@@ -637,13 +733,65 @@ than letting them go silent.
   and re-publishes them onto the local in-memory bus, so a subscriber
   sees live progress driven from any replica. The poll cursors on a
   Postgres commit-settle horizon (`w_xid < pg_snapshot_xmin(...)`) — its
-  live forward delivery is gapless, at-least-once, and skips this
-  replica's own already-published rows. Its horizon is initialized at
+  live forward delivery is at-least-once, skips no settled row except as
+  listed below, and skips this replica's own already-published rows. Its horizon is initialized at
   ExecutionTracker CONSTRUCTION (before SSE admission), so events that
   commit during the boot→first-poll window are delivered, not ceded. A
   long-running transaction anywhere on the substrate pins the horizon and
-  DELAYS (never drops) cross-replica delivery until it commits.
-  Single-replica deployments are a no-op here (nothing foreign to deliver).
+  DELAYS cross-replica delivery until it commits (a delay past the 24 h
+  outbox retention loses the reaped rows).
+  On a single replica the only rows written by another process are an earlier
+  server process's. One more exception: if the boot cursor read failed, the
+  first pass only sets the cursor, and rows that settled before it are skipped.
+- **Own events after a failed COMMIT report (#3844).** A COMMIT can land while
+  the writer is told it failed (a lost acknowledgement), and skip-own would
+  then hide the rows for good. Every appending transaction runs through
+  `with_outbox_txn`, which remembers the transaction id in that case. Once the
+  id has settled the poll publishes, from the rows stored under it:
+  - the **`execution-completed`** row, with every run count removed from it. A
+    finished run's status does not change, but a device answer after the finish
+    can move the counts, and a count sent late could arrive after a newer one.
+    The terminal-flagged `execution-progress` row of the same commit carries the
+    counts, so it is not sent. A subscriber reads the run for them; the MCP
+    stream bridge's final result on this path has no `agents_success` or
+    `agents_failure`.
+  - a device's OWN final **`agent-transition`**, only while `agent_exec_status`
+    still stores that status, exit code, completion time, plugin result status
+    and error text (or the reduced form of the stored text), and the run is
+    unfinished. A delivery failure the server or gateway made up is never sent
+    late, because the device's answer may replace it; a device's own final
+    result is never replaced. After a finish it is not sent: a non-terminal
+    publish would recreate a collected bus channel that nothing collects. A
+    subscriber learns of the finish from the finish event and should read the
+    run, as the dashboard's Instructions drawer does 500 ms after
+    `execution-completed`, or when connecting or reconnecting to its stream is refused.
+  Nothing else is re-sent (progress and `running` updates): this publish is
+  late and a subscriber applies what arrives last. The device result is checked
+  just before the publish, so the run can finish in between and the result then
+  arrives after the completion. Each poll pass runs this late send FIRST (not on the
+  pass that only sets the cursor), on a pool connection of its own: it reads everything on
+  that connection, releases it, and only then publishes; the pass takes its own connection
+  for the window read afterwards. If the late send cannot get a connection or its read fails, it publishes
+  nothing and the ids stay remembered for the next pass; it does not hold back the window
+  read, which is still delivered, and the pass then returns the failure (counted in
+  `yuzu_exec_outbox_store_degrade_total`). The memory is per process and bounded (1024 ids, oldest forgotten
+  with an error log), so a restart forgets it, and rows past the 24 h retention
+  are forgotten without a message.
+- **Failover and restore (#3844).** If the database's xmin is below the cursor (a
+  lossy promotion or a restore), the cursor moves down to it
+  (`yuzu_exec_outbox_poll_horizon_rewind_total`) and the poll does not go back
+  for earlier rows: delivering rows a second time would put older state after
+  newer. **This guarantee holds only while every replica uses the same database
+  server; failover to a standby is not covered yet**
+  ([#9106](https://github.com/DevNullLtd/Yuzu/issues/9106)). After a restore into
+  a new database server, a logical copy of the rows, or polls moving between two
+  histories, rows at or above the cursor can still be delivered, again or late.
+  Not delivered: other server processes' rows below the moved cursor, rows under
+  reused transaction ids that lie below a cursor xmin has already passed by the
+  next pass (the §3 residuals of ADR-2002), and rows the failover itself
+  destroyed (their paired state writes are destroyed with them). Recovering the
+  first two is left to the durable replay, which is not built. Stop every server
+  before any restore.
 - **The live bus `id` is the per-channel counter, not the durable id
   (HA WS-2a-2 Option A).** The durable global `event_outbox.event_id`
   (a fleet-wide Postgres IDENTITY) is kept in the outbox — it drives the
@@ -662,10 +810,10 @@ than letting them go silent.
   `Last-Event-ID` that is that replica's LOCAL counter — meaningless on
   the new one. Loss-free cross-replica reconnect needs the durable outbox
   replay, served by `execution_id ORDER BY event_id`, with the durable
-  `event_id` becoming the cross-replica cursor (and delivered in id order
-  to avoid the commit-inversion skip). That is the WS-2a-2 follow-up slice
+  `event_id` becoming the cross-replica cursor. That is the WS-2a-2 follow-up slice
   and a precondition for enabling a second replica (ADR-2002 "no committed
-  event lost across failover"). Until it ships, cross-replica failover
+  event lost across failover"). A bare `event_id` resume is not enough for it
+  (see the ID-ordering contract below). Until it ships, cross-replica failover
   reconnect is not covered.
 
 ## Catastrophic invariants (routed-concern detail)
@@ -731,11 +879,11 @@ This closes the case a principal holding global `Execution:Execute` but only sco
 - **Repair and overdue finish.** A recorded run with `agents_targeted = 0`, no send outstanding, contacted targets and none open takes the count from its targets. A running run past its deadline with no contacted target open, still unfinished by the ordinary rules, is force-finished `completed` (`overdue_clause`): one window past the deadline if no send is outstanding and its saved list has a contacted target; otherwise only 24 h after dispatch and only if it reached somebody (`agents_targeted > 0` or an agent status row). A run that reached nobody is left to the stuck-execution reaper.
 - A run with a pending outbox row is skipped. The sweep writes no `agent_exec_status` row and releases no concurrency claim. A late answer is stored on the agent row and counted as `late`; the run's result does not change.
 - **A re-drive whose list was not saved.** The outbox delivery loop stores `targets_incomplete` (`mark_targets_incomplete`) before it marks such an occurrence sent; while that write fails the occurrence stays `pending`. It covers an attempt that could neither announce itself nor save its list, provided that write succeeds on the same attempt. **Known limit:** the failure is not remembered across re-drives. If the announcement, the list save and this write all fail on one attempt (or the process stops after a failed announcement, before the attempt's outcome is handled) and a later attempt saves cleanly, the run can read `succeeded` without devices that only the failed attempt reached (#8918).
-- Each changed run gets one `execution.deadline_sweep` audit row after the pass returns. The rows are queued in memory (`sweep_audit_queue.hpp`): a failed write stops that check's writing and the rows are retried on later checks; after a failed write every waiting row is logged once; past 1,000 the oldest are dropped, counted and logged; rows still queued at shutdown are logged; a crash loses the queued rows. The sweep logs each run it changes as soon as the change commits (`execution_id`, counts, finish), so a lost audit row normally still has that line; a crash between the commit and the log write loses both.
+- Each changed run gets one `execution.deadline_sweep` audit row after the pass returns. The rows are queued in memory (`sweep_audit_queue.hpp`): a failed write stops that check's writing and the rows are retried on later checks; after a failed write every waiting row is logged once; past 1,000 the oldest are dropped, counted and logged; rows still queued at shutdown are logged; a crash loses the queued rows. The sweep logs each run it changes as soon as the change commits (`execution_id`, counts, finish), so a lost audit row normally still has that line; a crash between the commit and the log write loses both. If only the commit acknowledgement is lost, neither is written for that change: the log has the `sweep not confirmed` warning naming the execution (#3844).
 
 Clock guard, outage hold and caps: [clock-guarded-retention.md](clock-guarded-retention.md).
 
-**Confined callers** receive coverage counted over their visible agents only, with `population` and `deadline_at` null; event payloads carry no coverage data. `overlay_server_outcomes` adds the sweep's `timed_out` and `unknown` targets to the confined counts of the REST list, detail and summary routes (legacy and v1), the dashboard, and MCP `list_executions`, `get_execution_status` and `summarize_working_set`. The v1 detail read and `get_execution_status` then take a recorded run's confined counts from coverage, with `agents_responded` including both made-up gateway outcomes. The `include=agents` rows and KPI (REST v1 and MCP, confined or not) apply the same overlay, so a given-up target is listed as `timed_out` or `unknown`; never-reached targets are not listed.
+**Confined callers** receive coverage counted over their visible agents only, with `population` and `deadline_at` null; event payloads carry no coverage data. `overlay_server_outcomes` adds the sweep's `timed_out` and `unknown` targets to the confined counts of the REST list, detail and summary routes (legacy and v1), the dashboard, and MCP `list_executions`, `get_execution_status` and `summarize_working_set`. The v1 detail read and `get_execution_status` then take a recorded run's confined counts from coverage, with `agents_responded` including both made-up gateway outcomes. The `include=agents` rows and KPI (REST v1 and MCP, confined or not) apply the same overlay, so a given-up target is listed as `timed_out` or `unknown`; never-reached targets are not listed. The Instructions drawer applies it to its summary strip, device grid and table, confined or not: such a target counts as failed and shows no exit code or duration. If that read fails the drawer serves the stored rows under a notice that the figures may be incomplete. Its re-reads are issued from the run's row, so htmx runs them after the row's first load.
 
 ## HA WS-2a — durable event outbox (ADR-2002 §5)
 
@@ -743,16 +891,17 @@ The "Restart loss" characteristic above is what WS-2a closes. `ExecutionTracker`
 gains a durable, append-only `event_outbox` table (migration v4) that shadows
 every event `ExecutionEventBus` fans out in-memory. The bus stays the *local*
 fan-out; the outbox is the durable, cross-replica feed. **2a-1 lands the outbox
-and its atomic write only — there is no consumer yet** (the in-memory bus still
-serves live SSE exactly as before). A later slice (2a-2) drives a
-LISTEN/NOTIFY-plus-cursor-poll loop from it.
+and its atomic write only** (the in-memory bus still serves live SSE). The
+consumer is the 2a-2 cursor poll described above ("Cross-replica live
+delivery"); a LISTEN/NOTIFY hint is not built.
 
 - **Atomic-write invariant (§5 invariant 1).** Each event is appended
   (`append_event_outbox`, `execution_tracker.cpp`) on the **caller's live
-  transaction connection**, inside the same `with_txn_for` as the state
-  mutation that produced it — the `agent_exec_status` upsert
+  transaction connection**, inside the same transaction (`with_outbox_txn`) as
+  the state mutation that produced it — the `agent_exec_status` upsert
   (`upsert_agent_status_once`), the aggregate recompute / terminal transition
-  (`refresh_counts_once`), the cancel (`mark_cancelled`), and (#4982 Part B)
+  (`refresh_counts_once`, and the #2673 deadline sweep), the cancel
+  (`mark_cancelled`), and (#4982 Part B)
   the stuck-execution reap sweep's own atomic cancel UPDATE
   (`reap_stuck_running_executions`), which appends inline inside the SAME
   advisory-lock-held transaction rather than calling `mark_cancelled`. A
@@ -782,11 +931,11 @@ LISTEN/NOTIFY-plus-cursor-poll loop from it.
   id until it is proven committed OR proven rolled back (aborted-txn gaps are
   permanent); or **(b)** a txid/snapshot-horizon cursor — poll only rows whose
   inserting xid is below the database's all-committed xmin horizon
-  (`pg_snapshot_xmin(pg_current_snapshot())`). The per-execution `Last-Event-ID`
-  reconnect replay (`execution_id = $1 AND event_id > $since`) is safe with a
-  bare id cursor — those rows are long-committed by reconnect time; the hazard is
-  the live-edge forward poll. The authoritative statement of this contract lives
-  at `append_event_outbox`.
+  (`pg_snapshot_xmin(pg_current_snapshot())`). A per-execution resume
+  (`execution_id = $1 AND event_id > $since`) is **not** safe on its own either:
+  concurrent transitions on one execution commit out of id order, and a client
+  can reconnect after a failover while a lower id is still in flight. The
+  authoritative statement of this contract lives at `append_event_outbox`.
 - **No FK, deliberately.** `event_outbox` carries no foreign key to
   `executions(id)` and no UNIQUE/CHECK beyond the PK — `execution_id`
   legitimately holds non-`executions` ids (`polchk-`/`preflight-`/…), and a

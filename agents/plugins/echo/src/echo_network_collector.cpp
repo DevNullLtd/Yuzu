@@ -68,7 +68,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <iphlpapi.h>
-// netqual (per-connection quality via TCP ESTATS — ADR-0020).
+// netqual (per-connection quality via TCP ESTATS — ADR-3017).
 #include <tcpestats.h>
 #include <atomic>
 #include <cstring>
@@ -801,7 +801,7 @@ void collect_udp6(std::vector<NetConnection>& out) {
     }
 }
 
-// ── netqual: per-connection quality via TCP ESTATS (ADR-0020) ────────────────
+// ── netqual: per-connection quality via TCP ESTATS (ADR-3017) ────────────────
 // Extended stats are DISABLED per connection until SetPerTcp[6]ConnectionEStats
 // enables them (admin-only; a non-elevated agent latches kDenied and netqual
 // records nothing), and the ROD blocks are undefined until the Rw echo reads

@@ -110,6 +110,26 @@ struct HKeyCloser {
     return static_cast<int>(subkey_count);
 }
 
+// One process environment variable as UTF-8 (`name` is ASCII), whatever its
+// length; empty when unset, or when the value disappeared or grew between the
+// two reads (one that shrank or kept its length returns the fresh value).
+// A stack buffer first, then a std::wstring sized from the length the first
+// call returned (the size needed, terminating NUL included).
+[[nodiscard]] std::string read_env_utf8(std::string_view name) {
+    const std::wstring wname(name.begin(), name.end());
+    wchar_t stack_buf[MAX_PATH]{};
+    const DWORD n = GetEnvironmentVariableW(wname.c_str(), stack_buf, MAX_PATH);
+    if (n == 0)
+        return {};
+    if (n < MAX_PATH)
+        return yuzu::win::from_wide(stack_buf, static_cast<int>(n));
+    std::wstring buf(n, L'\0');
+    const DWORD n2 = GetEnvironmentVariableW(wname.c_str(), buf.data(), n);
+    if (n2 == 0 || n2 >= n)
+        return {};
+    return yuzu::win::from_wide(buf.c_str(), static_cast<int>(n2));
+}
+
 // winget ships as a per-user App Execution Alias at
 // %LOCALAPPDATA%\\Microsoft\\WindowsApps\\winget.exe. That alias is a ZERO-BYTE
 // IO_REPARSE_TAG_APPEXECLINK reparse point, NOT a PE image -- verified on a
@@ -125,12 +145,7 @@ struct HKeyCloser {
 // an APPEXECLINK. A genuinely absent winget then surfaces as the runner's own
 // spawn_error -> UNAVAILABLE, which is distinguishable from a winget that ran.
 [[nodiscard]] std::string winget_candidate_path() {
-    wchar_t buf[MAX_PATH]{};
-    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH)
-        return {};
-    return yuzu::win::from_wide(buf, static_cast<int>(n)) +
-           "\\Microsoft\\WindowsApps\\winget.exe";
+    return yuzu::software_actions::winget_path_from(read_env_utf8("LOCALAPPDATA"));
 }
 
 #endif // _WIN32
@@ -183,10 +198,22 @@ int do_list_upgradable(yuzu::CommandContext& ctx) {
                               "software_actions:localappdata_unset");
         return 1;
     }
+    // This leg runs in the signed-in user's session (kSessionActions), inside
+    // the call's own deadline: the wait ends before the call's time does.
+    const auto child_deadline = yuzu::software_actions::winget_child_deadline(ctx.time_left_ms());
+    if (!child_deadline) {
+        ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              "software_actions:no_time_left");
+        return 1;
+    }
     // software_actions/list_upgradable_windows#1 (docs/agent-spawn-sink-manifest.md)
+    // The runner's child environment is a clear slate: the user's profile
+    // variables winget needs are forwarded by name.
     auto res = yuzu::agent::run_bounded_subprocess(
         {tool, "upgrade", "--accept-source-agreements"},
-        yuzu::agent::SubprocessOptions{.deadline = kSlowToolDeadline});
+        yuzu::agent::SubprocessOptions{.deadline = *child_deadline,
+                                       .extra_env = yuzu::software_actions::winget_child_env(read_env_utf8),
+                                       .no_window = true});
     // A runner-level outcome or a truncated capture disqualifies the whole
     // table: parsing a half-captured table would report a SHORTER upgrade list
     // as though it were complete. The exit code is not part of this test --
@@ -258,15 +285,16 @@ int do_list_upgradable(yuzu::CommandContext& ctx) {
                                       YUZU_RESULT_COMPLETENESS_PARTIAL,
                                       "software_actions:winget_no_table");
             }
-            ctx.write_output("upgradable|none|-|-");
+            ctx.write_output(yuzu::software_actions::upgradable_row("none", "-", "-"));
             return 1;
         }
-        ctx.write_output("upgradable|none|System is up to date|-");
+        ctx.write_output(
+            yuzu::software_actions::upgradable_row("none", "System is up to date", "-"));
         return 0;
     }
     for (const auto& r : parsed.rows) {
         ctx.write_output(
-            std::format("upgradable|{}|{}|{}", r.name, r.current_version, r.available_version));
+            yuzu::software_actions::upgradable_row(r.name, r.current_version, r.available_version));
     }
     return 0;
 
@@ -508,10 +536,10 @@ int do_installed_count(yuzu::CommandContext& ctx) {
 // Wave 4 PR4.3b: migrated off popen/_popen on every OS.
 // list_upgradable: Linux (apt/yum via bounded argv runner) and macOS
 // (softwareupdate via bounded argv runner) are SUPPORTED/rung 2. Windows
-// (winget via bounded argv runner) is CONSTRAINED/rung 2 — the winget App
-// Execution Alias is a per-user-session mechanism that can be unavailable to
-// the agent's service context, in which case an honest empty/unavailable
-// result is reported rather than a failure.
+// (winget via bounded argv runner) is SUPPORTED/rung 2 and runs in each
+// signed-in user's session (kSessionActions): winget is that user's App
+// Execution Alias, so the answer is per user, and a device with nobody signed
+// in answers not_reachable.
 // installed_count: Linux (dpkg-query/rpm via bounded argv runner) and macOS
 // (pkgutil --pkgs via bounded argv runner) are SUPPORTED/rung 2. Windows is
 // SUPPORTED/rung 1 — a native Reg*W subkey count of the Uninstall key,
@@ -519,6 +547,15 @@ int do_installed_count(yuzu::CommandContext& ctx) {
 // pins any `powershell -Command` payload at rung 3 forever; this is not a
 // tighter rung-3 wrapper of that payload but its outright replacement by a
 // zero-subprocess native read).
+// list_upgradable's Windows leg runs in each signed-in user's session through the
+// session bridge: winget is that user's App Execution Alias. Linux and macOS
+// stay in the daemon. 120 s = the 60 s winget ceiling + up to 30 s of helper
+// start phases + 30 s margin. The table is never #ifdef'd: os_mask says where
+// the entry applies.
+const YuzuSessionAction kSessionActions[] = {
+    {"list_upgradable", YUZU_SESSION_OS_WINDOWS, 120, nullptr},
+};
+
 const YuzuActionDescriptor kActionDescriptors[] = {
     {"list_upgradable",
      /* linux   = */
@@ -526,11 +563,10 @@ const YuzuActionDescriptor kActionDescriptors[] = {
      /* macos   = */
      {YUZU_SUPPORT_SUPPORTED, 2, "softwareupdate -l via bounded argv runner", nullptr},
      /* windows = */
-     {YUZU_SUPPORT_CONSTRAINED, 2, "winget via bounded argv runner",
-      "winget is a PER-USER App Execution Alias under %LOCALAPPDATA%; under the shipped "
-      "LocalSystem service account that path does not exist, so this leg resolves only when the "
-      "agent runs in a user-session context. An unresolvable winget reports UNAVAILABLE, never a "
-      "clean empty result"}},
+     {YUZU_SUPPORT_SUPPORTED, 2, "user_session_bridge+winget via bounded argv runner",
+      "runs in each signed-in user's session; not_reachable when nobody is signed in; rows are "
+      "that user's winget view. An unresolvable winget reports UNAVAILABLE, never a clean empty "
+      "result"}},
     {"installed_count",
      /* linux   = */
      {YUZU_SUPPORT_SUPPORTED, 2, "dpkg-query/rpm via bounded argv runner", nullptr},
@@ -562,6 +598,11 @@ public:
     }
     size_t action_descriptor_count() const noexcept override {
         return sizeof(kActionDescriptors) / sizeof(kActionDescriptors[0]);
+    }
+
+    const YuzuSessionAction* session_actions() const noexcept override { return kSessionActions; }
+    size_t session_action_count() const noexcept override {
+        return sizeof(kSessionActions) / sizeof(kSessionActions[0]);
     }
 
     yuzu::Result<void> init(yuzu::PluginContext& /*ctx*/) override { return {}; }

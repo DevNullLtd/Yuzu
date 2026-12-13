@@ -1,5 +1,6 @@
 #include "bundle_orchestrator.hpp"
 
+#include "dispatch_denial.hpp" // to_string(DispatchDenialReason): the audit label of a refused step
 #include "response_store.hpp" // ResponseStore, ResponseQuery, StoredResponse
 
 #include <yuzu/metrics.hpp> // MetricsRegistry (optional sink)
@@ -64,7 +65,8 @@ BundleOrchestrator::dispatch(const std::string& agent_id, const std::vector<Bund
                              const std::string& principal, const AuditSink& audit,
                              const yuzu::server::authz::VisibleSet& exec_visible,
                              bool principal_is_admin,
-                             yuzu::server::ApprovalProvenance approval_provenance) {
+                             yuzu::server::ApprovalProvenance approval_provenance,
+                             bool service_scoped) {
     const std::string correlation = std::string(kCorrelationPrefix) + mint_();
     // Time the synchronous fan-out so the cost of holding the HTTP worker through
     // N gRPC writes is observable BEFORE it becomes a thread-pool-starvation
@@ -89,6 +91,7 @@ BundleOrchestrator::dispatch(const std::string& agent_id, const std::vector<Bund
         // ALWAYS stored below (governance UP-1: no orphaned commands).
         std::string command_id;
         bool ok = false;
+        std::string denial_label; // non-empty when the dispatch chokepoint REFUSED the step
         try {
             const auto outcome =
                 // governance UP-8: thread the CALLER's exec_visible through
@@ -117,12 +120,24 @@ BundleOrchestrator::dispatch(const std::string& agent_id, const std::vector<Bund
                           yuzu::server::DispatchCaller{.principal = principal,
                                                        .exec_visible = exec_visible,
                                                        .principal_is_admin = principal_is_admin,
-                                                       .approval_provenance = approval_provenance});
+                                                       .approval_provenance = approval_provenance,
+                                                       .service_scoped = service_scoped});
             command_id = outcome.command_id;
             ok = outcome.sent > 0 && !command_id.empty();
+            // #9164 review: a chokepoint refusal (a missing grant, a service-token ceiling) is a
+            // denial, not an absent device; label it so the access-attempt evidence is not
+            // misread as "no agents".
+            if (!ok && outcome.denied)
+                denial_label = std::string(yuzu::server::detail::to_string(outcome.denied->reason));
         } catch (const std::exception& e) {
             spdlog::warn("BundleOrchestrator: dispatch threw for step {}.{} ({}): {}", s.plugin,
                          s.action, correlation, e.what());
+            ok = false;
+            command_id.clear();
+        } catch (...) { // same isolation for a non-standard throw: the manifest is ALWAYS stored
+            spdlog::warn("BundleOrchestrator: dispatch threw a non-standard exception for step "
+                         "{}.{} ({})",
+                         s.plugin, s.action, correlation);
             ok = false;
             command_id.clear();
         }
@@ -140,11 +155,22 @@ BundleOrchestrator::dispatch(const std::string& agent_id, const std::vector<Bund
         // the manifest below must ALWAYS be reached (governance Gate-8 LOW).
         if (audit) {
             try {
-                audit("bundle." + s.plugin + "." + s.action, ok ? "dispatched" : "no_agents",
-                      "Agent", agent_id, "correlation_id=" + correlation);
+                audit("bundle." + s.plugin + "." + s.action,
+                      ok ? "dispatched" : (denial_label.empty() ? "no_agents" : "denied"), "Agent",
+                      agent_id,
+                      "correlation_id=" + correlation +
+                          (denial_label.empty() ? std::string{} : " reason=" + denial_label) +
+                          // The caller was a service-scoped token: the refusal may be its
+                          // ITServiceOwner ceiling rather than the minter's grant (#9162).
+                          (denial_label.empty() || !service_scoped ? std::string{}
+                                                                   : std::string(" service_scoped=true")));
             } catch (const std::exception& e) {
                 spdlog::warn("BundleOrchestrator: audit sink threw for step {}.{} ({}): {}",
                              s.plugin, s.action, correlation, e.what());
+            } catch (...) { // a non-standard throw must not skip the manifest store below
+                spdlog::warn("BundleOrchestrator: audit sink threw a non-standard exception for "
+                             "step {}.{} ({})",
+                             s.plugin, s.action, correlation);
             }
         }
     }

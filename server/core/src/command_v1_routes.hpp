@@ -186,7 +186,13 @@ struct ZeroReachReply {
     std::string remediation;
 };
 /// `scope_error` is the parser diagnostic of `ConfinedDispatchOutcome::scope_parse_error`
-/// (only read for `InvalidScope`).
-[[nodiscard]] ZeroReachReply zero_reach_reply(ZeroReachCause cause, std::string_view scope_error);
+/// (only read for `InvalidScope`). `denial`, with `plugin` and `action`, is
+/// `ConfinedDispatchOutcome::denied` (only read for `Denied`; null reads as a permission-class
+/// refusal): a denial is answered by its CLASS (`zero_reach_denial`), so a secret reference that is
+/// not configured is a 400 and a failed secret read a retryable 500, each with its own reason
+/// token and the shared wording, never a 403 "authorization denial".
+[[nodiscard]] ZeroReachReply zero_reach_reply(ZeroReachCause cause, std::string_view scope_error,
+                                              const detail::DispatchDenial* denial,
+                                              const std::string& plugin, const std::string& action);
 
 } // namespace yuzu::server::command_v1

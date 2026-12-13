@@ -89,9 +89,14 @@ void VerifyRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         if (!perm_fn_(req, res, "Infrastructure", "Read"))
             return;
         std::vector<std::pair<std::string, std::string>> groups;
-        if (groups_fn_)
-            groups = groups_fn_();
-        res.set_content(render_verify_config(groups), "text/html");
+        bool groups_unreadable = false;
+        if (groups_fn_) {
+            if (auto listed = groups_fn_())
+                groups = std::move(*listed);
+            else
+                groups_unreadable = true;
+        }
+        res.set_content(render_verify_config(groups, groups_unreadable), "text/html");
     });
 
     // ── Aggregate result — reads DEX app-perf → GuaranteedState:Read ──

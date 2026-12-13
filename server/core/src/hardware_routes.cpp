@@ -180,6 +180,25 @@ HwCiAffordances HardwareRoutes::affordances_for(const httplib::Request& req, con
     return aff;
 }
 
+bool HardwareRoutes::poll_binds_(const auth::Session& session, const std::string& command_id,
+                                 const std::string& plugin) const {
+    // The helper refuses an unwired lookup, an unwired owner closure (an EMPTY RequireOwner::fn
+    // fails closed) and a malformed id, all with no lookup and no count.
+    RecordOwnerAdmitsFn admits;
+    if (deps_.record_owner_admits_fn)
+        admits = [this, &session](const CommandRecord& rec) {
+            return deps_.record_owner_admits_fn(session, rec);
+        };
+    // No fixed action: the operator chose it.
+    const auto verdict = decide_poll_record_bind(
+        deps_.command_record_fn, command_id, plugin, std::nullopt, RequireOwner{std::move(admits)});
+    // Only a real lookup degrade is counted: a miss, a mismatch or an owner refusal would signal
+    // which command ids exist.
+    if (!verdict.degrade_reason.empty() && deps_.poll_record_degrade_fn)
+        deps_.poll_record_degrade_fn("hardware_ci", verdict.degrade_reason);
+    return verdict.bound;
+}
+
 void HardwareRoutes::register_routes(httplib::Server& svr, Deps deps) {
     HttplibRouteSink sink(svr);
     register_routes(sink, std::move(deps));
@@ -366,8 +385,24 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             }
         }
 
-        // No sections: the fragment (and its sync-now poll) never renders them.
-        const HardwareCiDetail detail = deps_.ci_detail_fn(id, CiRead::RecordOnly);
+        // Only the overview lens renders the stored sections, so only it reads them (one snapshot
+        // with the record, the same read and verdict as the REST record). A sync-now poll tick reads
+        // the record alone; when that record proves newer the page is rendered, so the sections are
+        // read once, here, before the affordances and the audit row are taken from the detail that
+        // is rendered. Every other lens stays record-only.
+        const bool overview_lens = lens == "overview" || lens.empty();
+        HardwareCiDetail detail =
+            deps_.ci_detail_fn(id, overview_lens && !await_since ? CiRead::WithSections : CiRead::RecordOnly);
+        bool newer = true;
+        if (await_since) {
+            if (overview_lens)
+                newer = detail.ci.has_value() && detail.ci->has_value() &&
+                        (**detail.ci).last_seen > *await_since;
+            else if (lens == "software")
+                newer = detail.software_last_seen && *detail.software_last_seen > *await_since;
+            if (newer && overview_lens)
+                detail = deps_.ci_detail_fn(id, CiRead::WithSections);
+        }
         HwCiAffordances aff = affordances_for(req, id, detail);
         if (lens == "tags")
             aff.can_delete_tags = deps_.scoped_probe_fn && deps_.scoped_probe_fn(req, "Tag", "Delete", id);
@@ -380,19 +415,19 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             state = "roster unreadable";
         else if (detail.identity_degraded)
             state += " identity=roster unreadable";
+        // A failed read of the stored sections is a failed audit row, as on REST and MCP; the record
+        // is still rendered, with the banner in place of the section tables.
+        const bool sections_unreadable = detail.ci_sections && !*detail.ci_sections;
+        if (sections_unreadable)
+            state += " sections=unreadable";
         if (lens == "software") verb = "inventory.device.software";
         (void)detail::emit_behavioral_audit(
-            deps_.audit_fn, req, res, verb, detail.identity_degraded ? "failure" : "success", "Agent", id,
+            deps_.audit_fn, req, res, verb,
+            detail.identity_degraded || sections_unreadable ? "failure" : "success", "Agent", id,
             "hardware CI lens=" + lens + " state=" + state +
                 (await_since ? " await=" + std::to_string(attempt) : ""));
 
         if (await_since) {
-            bool newer = true;
-            if (lens == "overview" || lens.empty())
-                newer = detail.ci.has_value() && detail.ci->has_value() &&
-                        (**detail.ci).last_seen > *await_since;
-            else if (lens == "software")
-                newer = detail.software_last_seen && *detail.software_last_seen > *await_since;
             if (!newer) {
                 // Early exit on an explicit refusal from the agent (e.g. a release 0.13.0
                 // agent answering "plugin not found", or --inventory-disable).
@@ -1462,7 +1497,28 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             send_html(res, render_hardware_action_result(plugin, "", notice));
             return;
         }
-        const auto rows = deps_.responses_fn(command_id, tier, id);
+        // #9163: stored rows are read only when the server's dispatch record for this id names the
+        // plugin it derives and the polling session owns it. An unbound id (a miss, another
+        // operator's id, a legacy record without an owner, a plugin mismatch, a malformed id,
+        // an unwired seam, a service-scoped session, which owns nothing) reads NO row and so
+        // renders what a command with no rows yet renders: the pending card, then the timeout.
+        // Hardware actions have no run arm in this class (the `hwRunAction` page helper POSTs
+        // `/api/command`). That route already refuses a service-scoped token (default-deny:
+        // `kServiceScopeGlobalSafe` is empty), so the page flow ends in a 403 toast with no
+        // dispatch and no poll. Only a poll URL opened directly with such a token reaches this
+        // arm: it never binds and polls to the timeout. The `__sync__-` poll above is a
+        // fixed system command and is deliberately not bound (design ruling 5).
+        bool bound = false;
+        if (deps_.auth_fn) {
+            // A throwaway response: the gates above already authenticated this request, so a
+            // session that expired in between must not write a 401 onto the real response (the
+            // poll would then render a pending card under a 401 status). It simply binds nothing.
+            httplib::Response unused;
+            if (const auto poll_session = deps_.auth_fn(req, unused))
+                bound = poll_binds_(*poll_session, command_id, plugin);
+        }
+        const std::vector<DexAgentResponse> rows =
+            bound ? deps_.responses_fn(command_id, tier, id) : std::vector<DexAgentResponse>{};
         const DexAgentResponse* with_output = nullptr;
         const DexAgentResponse* terminal = nullptr;
         for (const auto& r : rows) {

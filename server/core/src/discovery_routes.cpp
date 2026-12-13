@@ -107,6 +107,17 @@ void DiscoveryRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermF
                          return;
                      }
 
+                     if (!is_valid_entra_tenant_id(ec.tenant_id)) {
+                         (void)detail::emit_behavioral_audit(
+                             audit_fn, req, res, "directory.sync", "failure", "Directory",
+                             "entra", "invalid_tenant_id");
+                         res.status = 400;
+                         res.set_content(
+                             R"({"error":"tenant_id is not a valid Entra tenant id"})",
+                             "application/json");
+                         return;
+                     }
+
                      // Audit-first (ADR-0033 section 9): no `attempted` row, no sync. The
                      // row names the provider only; the credentials never reach it.
                      if (!detail::audit_attempted(audit_fn, req, res, "directory.sync",

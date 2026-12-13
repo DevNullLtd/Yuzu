@@ -2238,8 +2238,20 @@ GuardianHealthStats GuardianEngine::spark_claim_health_stats() const { // #5404
         if (spark_runtime_)
             s = guardian_spark_claim_health_stats(*spark_runtime_);
     }
+    // #7658: filled after the lock is released, like ack_maint_exceptions: engine atomics.
     s.ack_maint_exceptions = ack_maint_exceptions();
+    s.rules_skipped = rules_skipped();
+    s.rules_rebuilt_unhealthy = rules_rebuilt_unhealthy();
     return s;
+}
+
+std::optional<GuardianSparkFaultStats> GuardianEngine::spark_fault_stats() const { // #7658
+    if (!prefer_spark_) // const, immutable for the object's lifetime: no lock needed to decide
+        return std::nullopt;
+    std::lock_guard lock(mtx_);
+    if (!spark_runtime_)
+        return std::nullopt;
+    return guardian_spark_fault_stats(*spark_runtime_);
 }
 
 std::map<SparkType, std::uint64_t> GuardianEngine::unsupported_counts_by_type() const {
@@ -3914,16 +3926,31 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
     if (try_spark) {
         // Capability set: registered AND ARMABLE (not boot-inert) mechanisms (#4685) -
         // NOT spark_heartbeat.hpp's own inert-filtering, which excludes the UNION of
-        // boot-inert and runtime-degraded. A mechanism mid a TRANSIENT runtime-degraded
+        // boot-inert and every runtime cause. A mechanism mid a TRANSIENT runtime-degraded
         // episode (Registry's sweeper / File's worker, three consecutive failed passes)
         // still accepts watch() and serves it once a pass next succeeds, so it must stay
         // armable here - filtering it out would strand every rule of that type
         // Unsupported for the whole episode with nothing to proactively re-reconcile on
         // recovery (the bug this fixes). Only a mechanism that could not bind its OS
-        // facility at start() (every watch() refused) is excluded. `registered` tracks
-        // every type this engine has ANY mechanism for, regardless of boot_inert - it
-        // backs the Unsupported-branch log split below (never-registered vs
-        // registered-but-boot-inert).
+        // facility at start() (every watch() refused) is excluded. A DEAD Linux or Windows
+        // Service worker is inert (#8985) yet is NOT excluded either: boot_inert is never set
+        // by a runtime cause, so its rule stays in this set and is not reclassified
+        // Unsupported. A new arm attempt is refused by watch() and logged; where a refused arm
+        // lands under prefer_spark is a flip-time check (design doc R5.7 (g)(5), the #8985
+        // owner ruling). A stalled or bus-lost Service worker is inert but still accepts
+        // watch(). A File worker stalled inside a pass (an active interval past the 180 s
+        // stall deadline, #8985) never sets boot_inert, so Guardian still treats it as armable:
+        // its rule stays in this set and is not reclassified Unsupported, and the stall clears
+        // when the pass ends (a pass that never ends needs an agent restart). If the mechanism
+        // lock is held across the stalled interval, either by the worker's own pass or by a
+        // caller thread the worker is waiting on, watch() waits for it rather than failing.
+        // The arm below is a non-waiting attach: its backend call runs on a detached runtime
+        // worker, a claim unresolved after backend_op_deadline (5 s default) is abandoned as
+        // Wedged on the next heartbeat maintenance tick, and a worker blocked inside watch()
+        // holds the per-type mechanism-operations mutex (SparkEngine arm_impl), so other File
+        // arms and disarms queue behind it. `registered` tracks every type this engine has ANY
+        // mechanism for, regardless of boot_inert - it backs the
+        // Unsupported-branch log split below (never-registered vs registered-but-boot-inert).
         std::set<SparkType> supported;
         std::set<SparkType> registered;
         if (spark_engine_)
@@ -4004,9 +4031,11 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
             if (res->verdict_forced)
                 ++verdict_resync_marked_; // #5718: mtx_ held; reset at the top of apply_rules' loop
             if (res->skipped) {
-                if (res->kind == GuardianSparkRuntime::ArmOutcomeKind::Armed)
+                if (res->kind == GuardianSparkRuntime::ArmOutcomeKind::Armed) {
                     preserved_tally_.note(rule.rule_id());
-                else
+                    // #7658: the CONFIRMED skip only; the pending skip below is not counted.
+                    rules_skipped_.fetch_add(1, std::memory_order_relaxed);
+                } else
                     preserved_tally_.note_pending(rule.rule_id());
             } else {
                 // #5719: a NON-skipped Armed or Accepted outcome is a rule the runtime (re)built.
@@ -4029,8 +4058,13 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
                     const bool forced_applies = forced != forced_rebuilds_.end() &&
                                                 !forced_target_key.empty() &&
                                                 forced->second.key == forced_target_key;
-                    rebuild_tally_.note(rule.rule_id(),
-                                        forced_applies ? forced->second.why : res->rebuild_reason);
+                    const auto effective_why =
+                        forced_applies ? forced->second.why : res->rebuild_reason;
+                    rebuild_tally_.note(rule.rule_id(), effective_why);
+                    // #7658: the EFFECTIVE reason decides, not attach_rule's own (which after a
+                    // scoped detach reads key_busy or first_attach for a faulted key).
+                    if (is_unhealthy_reason(effective_why))
+                        rules_rebuilt_unhealthy_.fetch_add(1, std::memory_order_relaxed);
                 }
             }
             if (res->kind == GuardianSparkRuntime::ArmOutcomeKind::Armed)
@@ -4065,11 +4099,16 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
         // placement == Unsupported (F7, #2298 rung 2 / design doc §R2 + §Platform-
         // rejection): a known spark type with NO mechanism registered on this host, OR
         // one that is registered but BOOT-INERT (#4685) - a TRANSIENT runtime-degraded
-        // mechanism is EXCLUDED from this branch (it stays armable, see the capability
-        // set above). A distinct terminal state now, not a legacy fallback - withdraw
-        // from BOTH backends and record it. Enforcement is unchanged from before F7 for
-        // the common off-Windows File/Registry case (legacy already no-ops there); what
-        // changes is reporting. That is NOT a universal guarantee, though:
+        // mechanism (a failed-pass File/Registry episode, or a bus-lost Service worker) is
+        // EXCLUDED from this branch (it stays armable, see the capability set above), and so
+        // is a stalled File or Service worker (a stall clears when its pass ends, and one that
+        // never ends needs an agent restart; it is not a transient episode), and
+        // so is a DEAD Service worker (boot_inert is never set by a runtime cause, so its rule
+        // stays in the supported set; a new arm attempt is refused by watch() and logged). A
+        // distinct terminal state now, not a legacy fallback - withdraw from BOTH backends and
+        // record it. Enforcement is unchanged from before F7 for the common off-Windows
+        // File/Registry case (legacy already no-ops there); what changes is reporting. That is
+        // NOT a universal guarantee, though:
         // classify() keys off the REGISTERED-AND-ARMABLE capability set above, so a
         // registration failure or a registered-but-boot-inert mechanism can also land a
         // rule here on a platform where legacy might otherwise have worked. Fleet-loud
@@ -4099,8 +4138,10 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
                     // mechanism's OS facility, so every watch() is refused - a real host
                     // capability was expected and did not come up, distinct from "no
                     // mechanism on this host at all" below. Loud (warn), never emitted
-                    // for a merely runtime-degraded episode (that mechanism stays in
-                    // `supported` above and never reaches this branch at all).
+                    // for a merely runtime-degraded episode (including a File worker stalled
+                    // inside a pass), nor for a dead Service worker
+                    // (those mechanisms stay in `supported` above and never reach this
+                    // branch at all).
                     last_unsupported_log_for_test_.level = UnsupportedLogLevel::Warn;
                     spdlog::warn("Guardian: rule '{}' classified unsupported ({} is "
                                  "registered but initialisation refused at start() "
@@ -4283,6 +4324,8 @@ void GuardianEngine::wire_spark_engine(SparkEngine* engine, bool spark_disabled_
             maint.page_interval = test_page_interval_;
         if (test_prune_interval_.count() > 0)
             maint.prune_interval = test_prune_interval_;
+        if (test_send_stall_threshold_.count() > 0)
+            maint.send_stall_threshold = test_send_stall_threshold_;
         spark_drain_worker_ = std::make_unique<GuardianOutboxDrainWorker>(
             *spark_runtime_, std::move(journaled_send),
             test_periodic_bound_ms_ > 0 ? test_periodic_bound_ms_

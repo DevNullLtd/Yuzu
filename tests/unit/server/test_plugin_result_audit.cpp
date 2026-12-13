@@ -1500,7 +1500,7 @@ TEST_CASE("registry audit live ingest: the row is written before the execution a
     ExecutionEventBus exec_bus;
     yuzu::test::TrackerScope ts{h.svc, h.pool, &exec_bus};
     const auto id = ts.make_exec();
-    h.svc.record_command_dispatch(rid(0xe1), "registry", id);
+    h.svc.record_command_dispatch(rid(0xe1), "registry", "", id);
 
     // The tracker publishes `agent-transition` synchronously from inside the ingest, so the
     // listener sees exactly what a live operator watching the execution would.

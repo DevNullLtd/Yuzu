@@ -365,6 +365,7 @@ PKG_EXPANDED = {
     "yuzu-agent-component.pkg/PackageInfo": b"<pkg-info/>",
     "yuzu-agent-component.pkg/Payload/usr/local/bin/.yuzu-agent.incoming": b"\xcf\xfa\xed\xfe",
     "yuzu-agent-component.pkg/Payload/usr/local/bin/.libyuzu_agent_core.incoming.dylib": b"\xcf\xfa\xed\xfe",
+    "yuzu-agent-component.pkg/Payload/usr/local/bin/.yuzu-session-helper.incoming": b"\xcf\xfa\xed\xfe",
     "yuzu-agent-component.pkg/Payload/usr/local/lib/yuzu/.package-mode.incoming": b"loose\n",
     "yuzu-agent-component.pkg/Payload/usr/local/lib/yuzu/uninstall.sh": b"#!/bin/bash\n",
     "yuzu-agent-component.pkg/Payload/usr/local/lib/yuzu/.package-files.sha256.incoming": b"",
@@ -889,7 +890,7 @@ class Units(unittest.TestCase):
         # fixture at the same payload path.
         script = (ROOT / "deploy" / "packaging" / "macos" / "build-pkg.sh").read_text(encoding="utf-8")
         staged = re.findall(r'record_loose_binary "\$\{STAGING\}/([^"]+)" (\S+)', script)
-        self.assertEqual(len(staged), 2, staged)
+        self.assertEqual(len(staged), 3, staged)
         for rel, installed in staged:
             with self.subTest(rel=rel):
                 base = rel.rsplit("/", 1)[-1]

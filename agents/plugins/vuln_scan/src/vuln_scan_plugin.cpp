@@ -12,8 +12,8 @@
  *   <severity>|config|<title>|<detail>
  *   UNREADABLE|config|<title>|<path>: <cause>   (a Linux file check that could not run; excluded from the issue tally)
  *   summary|<severity>|<count>   (CRITICAL..INFO, then UNREADABLE; TOTAL first)
- *   <INFO|UNREADABLE>|scan|Coverage|<note>   (macOS, scan/cve_scan/config_scan: one per coverage cause)
- *   summary|COVERAGE|<note>                   (macOS, summary: one per coverage cause)
+ *   <INFO|UNREADABLE>|scan|Coverage|<note>   (macOS and Windows, scan/cve_scan/config_scan: one per coverage cause)
+ *   summary|COVERAGE|<note>                   (macOS and Windows, summary: one per coverage cause)
  *   UNREADABLE|config|<title>|Unknown (read failed)   (macOS config check whose tool could not be read)
  */
 
@@ -45,13 +45,18 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <win_profiles.hpp> // ProfileList + HKEY_USERS listing, with_user_hive (agents/shared)
+#include <win_reg_handle.hpp> // yuzu::win::RegKey
 #include <win_str.hpp>  // shared yuzu::win wide<->UTF-8 helpers (#1681)
+
+#include <spdlog/spdlog.h>
 #endif
 
 #include "config_checks.hpp"
 #include "cve_rules.hpp"
 #include "macos_software.hpp"
 #include "single_flight.hpp"
+#include "windows_software.hpp"
 
 namespace {
 
@@ -128,102 +133,140 @@ std::string sanitize_utf8(const std::string& s) {
     return out;
 }
 
-// Escape pipe characters in output values
-std::string escape_pipes(std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        if (c == '|')
-            out += "\\|";
-        else
-            out += c;
-    }
-    return out;
-}
-
 // ── Get installed apps (same approach as installed_apps plugin) ────────────
 
 #ifdef _WIN32
 
-// RAII closer for an HKEY -- releases the handle even if a value read throws
-// (std::string allocation in reg_sz_to_utf8/to_wide). vuln_scan reads HKLM/HKCU
-// directly, so unlike installed_apps it needs no hive load/unload guard.
-struct HKeyCloser {
-    HKEY h{};
-    explicit HKeyCloser(HKEY k) : h(k) {}
-    ~HKeyCloser() {
-        if (h)
-            RegCloseKey(h);
+static_assert(yuzu::vuln::kWinSuccess == ERROR_SUCCESS);
+static_assert(yuzu::vuln::kWinFileNotFound == ERROR_FILE_NOT_FOUND);
+static_assert(yuzu::vuln::kWinNoMoreItems == ERROR_NO_MORE_ITEMS);
+
+// The Win32 calls behind yuzu::vuln::walk_uninstall_key (windows_software.hpp holds the loop and
+// every decision). Reg*W + WideCharToMultiByte(CP_UTF8) so non-ASCII names (e.g. "Café") survive
+// intact -- the *A APIs return the system ANSI code page (cp1252), which then fails UTF-8
+// validation downstream and corrupts the stored / fleet-queryable software-inventory surface
+// (#1662 / #1682). Every key is a yuzu::win::RegKey, so a value read that throws
+// (reg_sz_to_utf8 allocates) still closes it.
+struct UninstallOps {
+    using Key = yuzu::win::RegKey;
+
+    // RegEnumKeyExW's lpcchName is a WCHAR COUNT, not a byte size. The array size and every reset
+    // bind to one constant so the byte-vs-count unit cannot skew -- the #1662 A->W conversion
+    // missed one reset site (gov Gate 3/4 BLOCKING).
+    static constexpr DWORD kNameBufLen = 256;
+    struct Name {
+        wchar_t buf[kNameBufLen]{};
+        DWORD len = kNameBufLen;
+    };
+
+    HKEY root;
+    std::wstring subkey;
+    REGSAM extra_sam;
+
+    long open_root(Key& out) {
+        return RegOpenKeyExW(root, subkey.c_str(), 0,
+                             KEY_READ | KEY_ENUMERATE_SUB_KEYS | extra_sam, out.put());
     }
-    HKeyCloser(const HKeyCloser&) = delete;
-    HKeyCloser& operator=(const HKeyCloser&) = delete;
+
+    long enum_key(const Key& parent, unsigned idx, Name& out) {
+        out.len = kNameBufLen;
+        return RegEnumKeyExW(parent.get(), idx, out.buf, &out.len, nullptr, nullptr, nullptr,
+                             nullptr);
+    }
+
+    long open_app(const Key& parent, const Name& name, Key& out) {
+        return RegOpenKeyExW(parent.get(), name.buf, 0, KEY_READ | extra_sam, out.put());
+    }
+
+    // Value names are compile-time wide literals -> no per-read to_wide allocation in this hot
+    // loop (hundreds of apps x 3 reads). buf is written as bytes and read back through its
+    // declared wchar_t lvalue (LPBYTE is alignment-1).
+    std::string read_str(const Key& app, yuzu::vuln::UninstallValue which) {
+        using yuzu::vuln::UninstallValue;
+        const wchar_t* value_name = which == UninstallValue::display_name       ? L"DisplayName"
+                                    : which == UninstallValue::system_component ? L"SystemComponent"
+                                                                                : L"DisplayVersion";
+        wchar_t buf[512]{};
+        DWORD size = sizeof(buf); // size in BYTES
+        DWORD type = 0;
+        if (RegQueryValueExW(app.get(), value_name, nullptr, &type, reinterpret_cast<LPBYTE>(buf),
+                             &size) == ERROR_SUCCESS &&
+            type == REG_SZ && size >= sizeof(wchar_t)) {
+            return yuzu::win::reg_sz_to_utf8(buf, size);
+        }
+        return {};
+    }
 };
 
-void enumerate_uninstall_key(HKEY root, const char* subkey, REGSAM extra_sam,
-                             std::vector<AppInfo>& apps) {
-    HKEY hkey{};
-    // Reg*W + WideCharToMultiByte(CP_UTF8) so non-ASCII names (e.g. "Café")
-    // survive intact -- the *A APIs return the system ANSI code page (cp1252),
-    // which then fails UTF-8 validation downstream and corrupts the stored /
-    // fleet-queryable software-inventory surface (#1662 / #1682).
-    if (RegOpenKeyExW(root, yuzu::win::to_wide(subkey).c_str(), 0,
-                      KEY_READ | KEY_ENUMERATE_SUB_KEYS | extra_sam, &hkey) != ERROR_SUCCESS) {
-        return;
-    }
-    HKeyCloser hkey_guard{hkey};
-
-    // RegEnumKeyExW's lpcchName is a WCHAR COUNT, not a byte size. Bind the array
-    // size and every reset to one constant so the byte-vs-count unit cannot skew --
-    // the #1662 A->W conversion missed one reset site (gov Gate 3/4 BLOCKING).
-    constexpr DWORD kNameBufLen = 256;
-    wchar_t name_buf[kNameBufLen]{};
-    DWORD idx = 0;
-    DWORD name_len = kNameBufLen;
-
-    while (RegEnumKeyExW(hkey, idx++, name_buf, &name_len, nullptr, nullptr, nullptr, nullptr) ==
-           ERROR_SUCCESS) {
-        HKEY app_key{};
-        if (RegOpenKeyExW(hkey, name_buf, 0, KEY_READ | extra_sam, &app_key) == ERROR_SUCCESS) {
-            HKeyCloser app_guard{app_key};
-            // Value names are compile-time wide literals -> no per-iteration to_wide
-            // allocation in this hot loop (hundreds of apps x 3 reads), and the only
-            // throwing call left is the post-read reg_sz_to_utf8, on which app_guard
-            // still releases app_key (#1682 Gate-4 R4). buf is written as bytes and
-            // read back through its declared wchar_t lvalue (LPBYTE is alignment-1).
-            auto read_str = [&](const wchar_t* value_name) -> std::string {
-                wchar_t buf[512]{};
-                DWORD size = sizeof(buf); // size in BYTES
-                DWORD type = 0;
-                if (RegQueryValueExW(app_key, value_name, nullptr, &type,
-                                     reinterpret_cast<LPBYTE>(buf), &size) == ERROR_SUCCESS) {
-                    if (type == REG_SZ && size >= sizeof(wchar_t)) {
-                        return yuzu::win::reg_sz_to_utf8(buf, size);
-                    }
-                }
-                return {};
-            };
-
-            auto display_name = read_str(L"DisplayName");
-            if (!display_name.empty()) {
-                auto sys_component = read_str(L"SystemComponent");
-                if (sys_component != "1") {
-                    auto version = read_str(L"DisplayVersion");
-                    apps.push_back({std::move(display_name), std::move(version)});
-                }
-            }
-            // app_guard closes app_key (also on the read_str throw path)
-        }
-        name_len = kNameBufLen;
-    }
-    // hkey_guard closes hkey
+// What the walk learned about its own completeness is for the caller to judge: the two HKLM reads
+// do not consume it yet, the per-user read classifies it (read_user_installs).
+yuzu::vuln::UninstallWalkFacts enumerate_uninstall_key(HKEY root, const char* subkey,
+                                                       REGSAM extra_sam,
+                                                       std::vector<AppInfo>& apps) {
+    UninstallOps ops{root, yuzu::win::to_wide(subkey), extra_sam};
+    return yuzu::vuln::walk_uninstall_key(ops, [&apps](std::string name, std::string version) {
+        apps.push_back({std::move(name), std::move(version)});
+    });
 }
 
-std::vector<AppInfo> get_installed_apps([[maybe_unused]] yuzu::vuln::CoverageState* cov = nullptr) {
+const char* const kUninstallKey = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+
+// Per-user installs: the Uninstall key of every user whose hive is loaded. A profile with no loaded
+// hive is counted and not read; a listing, a hive or an entry that could not be read completely is
+// recorded in the coverage. `cov` may be null: the read still runs, only the recording is skipped.
+// Warnings carry Win32 codes and counts only.
+void read_user_installs(yuzu::vuln::CoverageState* cov, std::vector<AppInfo>& apps) {
+    yuzu::vuln::CoverageState unrecorded;
+    yuzu::vuln::CoverageState& state = cov ? *cov : unrecorded;
+
+    const auto listing = yuzu::win::enumerate_profile_list();
+    const auto hku = yuzu::win::enumerate_hku_subkeys_checked();
+    if (!hku.error.empty()) {
+        spdlog::warn("vuln_scan: hku_list_incomplete ({}); per-user installs were not read",
+                     hku.error);
+        state.windows_user_hives_unlisted = true;
+    } else {
+        if (!yuzu::vuln::user_hive_listing_complete(listing.root_rc, listing.last_rc,
+                                                    listing.probe_rc, true) ||
+            !yuzu::vuln::profile_records_complete(listing.record_failures.size(),
+                                                  listing.truncated)) {
+            spdlog::warn("vuln_scan: the user profile list is incomplete (root_rc={}, last_rc={}, "
+                         "probe_rc={}, record_failures={}, truncated={})",
+                         listing.root_rc, listing.last_rc, listing.probe_rc,
+                         listing.record_failures.size(), listing.truncated);
+            state.windows_user_hives_unlisted = true;
+        }
+        for (const auto& profile : yuzu::profiles::build_profile_list(listing.records, hku.names)) {
+            const bool loaded = profile.state == yuzu::profiles::HiveState::loaded;
+            yuzu::vuln::UninstallWalkFacts facts;
+            yuzu::win::HiveAccessReport report;
+            if (loaded) {
+                // The empty profile path makes with_user_hive return before any offline mount.
+                yuzu::win::with_user_hive(
+                    profile.sid, "",
+                    [&](HKEY user_root) {
+                        facts = enumerate_uninstall_key(user_root, kUninstallKey, 0, apps);
+                    },
+                    &report);
+            }
+            const auto outcome =
+                yuzu::vuln::classify_user_hive(loaded, report.live_open_rc, facts);
+            yuzu::vuln::note_user_hive(state, outcome);
+            if (outcome == yuzu::vuln::UserHiveOutcome::unreadable) {
+                spdlog::warn("vuln_scan: a loaded user hive could not be read completely "
+                             "(live_open_rc={}, open_rc={}, enum_end_rc={}, entries_unread={})",
+                             report.live_open_rc, facts.open_rc, facts.enum_end_rc,
+                             facts.entries_unread);
+            }
+        }
+    }
+}
+
+std::vector<AppInfo> get_installed_apps(yuzu::vuln::CoverageState* cov = nullptr) {
     std::vector<AppInfo> apps;
-    static const char* kUninstallKey = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
     enumerate_uninstall_key(HKEY_LOCAL_MACHINE, kUninstallKey, KEY_WOW64_64KEY, apps);
     enumerate_uninstall_key(HKEY_LOCAL_MACHINE, kUninstallKey, KEY_WOW64_32KEY, apps);
-    enumerate_uninstall_key(HKEY_CURRENT_USER, kUninstallKey, 0, apps);
+    read_user_installs(cov, apps);
 
     std::sort(apps.begin(), apps.end(), [](const AppInfo& a, const AppInfo& b) {
         return a.name < b.name || (a.name == b.name && a.version < b.version);
@@ -471,8 +514,7 @@ void output_findings(yuzu::CommandContext& ctx, const std::vector<Finding>& find
 
     for (const auto& f : findings) {
         ctx.write_output(
-            sanitize_utf8(std::format("{}|{}|{}|{}", f.severity, escape_pipes(f.category),
-                                      escape_pipes(f.title), escape_pipes(f.detail))));
+            sanitize_utf8(yuzu::vuln::finding_row(f.severity, f.category, f.title, f.detail)));
     }
 }
 
@@ -491,10 +533,13 @@ void output_summary(yuzu::CommandContext& ctx, const std::vector<Finding>& findi
 //   - scan/summary run BOTH do_cve_scan_impl (get_installed_apps) and
 //     do_config_scan_impl (run_all_config_checks); cve_scan/inventory run
 //     only get_installed_apps; config_scan runs only run_all_config_checks.
-//   - Windows: get_installed_apps reads HKLM/HKCU Uninstall directly
+//   - Windows: get_installed_apps reads the two HKLM Uninstall views and the Uninstall key of
+//     every user whose hive is loaded (under HKEY_USERS, no offline mount) directly
 //     (RegOpenKeyExW/RegEnumKeyExW/RegQueryValueExW); the Windows config
 //     checks (config_checks.hpp #ifdef _WIN32 block) are registry reads too
-//     — every leg native, in-process, rung 1.
+//     — every leg native, in-process, rung 1. The four actions that consume the software list
+//     are CONSTRAINED: signed-out profiles are counted and not read, and an incomplete per-user
+//     read reports a Windows coverage token (windows_software.hpp).
 //   - Linux: get_installed_apps shells out via popen to whichever package
 //     manager is present (dpkg-query/rpm/pacman/apk); run_linux_checks mixes
 //     native /proc + /etc/ssh/sshd_config reads with a popen firewall probe
@@ -511,20 +556,24 @@ void output_summary(yuzu::CommandContext& ctx, const std::vector<Finding>& findi
 //     time (declare_coverage) plus an in-band Coverage row (not inventory). config_scan reads no
 //     software list; its tool-output parsing is measured on one host only, so it is CONSTRAINED
 //     too.
+constexpr const char* kWindowsPerUserNote =
+    "per-user installs are read for users whose registry hive is loaded; signed-out profiles are "
+    "counted and not read";
+
 const YuzuActionDescriptor kActionDescriptors[] = {
     {
         "scan",
         {YUZU_SUPPORT_SUPPORTED, 3, "popen(pkg-manager+iptables/nft/ufw)", nullptr},
         {YUZU_SUPPORT_CONSTRAINED, 2, "argv(system_profiler+security-checks)",
          "Homebrew formulae and casks are not scanned"},
-        {YUZU_SUPPORT_SUPPORTED, 1, "win32_registry", nullptr},
+        {YUZU_SUPPORT_CONSTRAINED, 1, "win32_registry", kWindowsPerUserNote},
     },
     {
         "cve_scan",
         {YUZU_SUPPORT_SUPPORTED, 3, "popen(dpkg-query/rpm/pacman/apk)", nullptr},
         {YUZU_SUPPORT_CONSTRAINED, 2, "argv(system_profiler)",
          "Homebrew formulae and casks are not scanned"},
-        {YUZU_SUPPORT_SUPPORTED, 1, "win32_registry", nullptr},
+        {YUZU_SUPPORT_CONSTRAINED, 1, "win32_registry", kWindowsPerUserNote},
     },
     {
         "config_scan",
@@ -539,14 +588,14 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 3, "popen(pkg-manager+iptables/nft/ufw)", nullptr},
         {YUZU_SUPPORT_CONSTRAINED, 2, "argv(system_profiler+security-checks)",
          "Homebrew formulae and casks are not scanned"},
-        {YUZU_SUPPORT_SUPPORTED, 1, "win32_registry", nullptr},
+        {YUZU_SUPPORT_CONSTRAINED, 1, "win32_registry", kWindowsPerUserNote},
     },
     {
         "inventory",
         {YUZU_SUPPORT_SUPPORTED, 3, "popen(dpkg-query/rpm/pacman/apk)", nullptr},
         {YUZU_SUPPORT_CONSTRAINED, 2, "argv(system_profiler)",
          "Homebrew formulae and casks are not scanned"},
-        {YUZU_SUPPORT_SUPPORTED, 1, "win32_registry", nullptr},
+        {YUZU_SUPPORT_CONSTRAINED, 1, "win32_registry", kWindowsPerUserNote},
     },
 };
 
@@ -644,8 +693,8 @@ public:
             yuzu::vuln::CoverageState cov;
             auto apps = get_installed_apps(&cov);
             for (const auto& app : apps) {
-                ctx.write_output(std::format("{}|{}", escape_pipes(sanitize_utf8(app.name)),
-                                             escape_pipes(sanitize_utf8(app.version))));
+                ctx.write_output(
+                    yuzu::vuln::inventory_row(sanitize_utf8(app.name), sanitize_utf8(app.version)));
             }
             declare_coverage(ctx, cov);
             return 0;

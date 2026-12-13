@@ -10,10 +10,9 @@
  *   "scan"   -- Java archives. Roots: scan_targets(); on Windows the WindowsApps tree under each root is
  *               excluded and counted.
  *   "native" -- shared libraries (ELF .so, Mach-O .dylib, PE .dll), capped at 5,000 rows. Roots:
- *               scan_native_targets(); package-owned trees are excluded and counted. The server
- *               refuses it until an operator switches it on (an action-level kill-switch row seeded
- *               off at boot). Publishes no heartbeat keys: scan and sweep use all 8 keys a plugin
- *               may publish.
+ *               scan_native_targets(); package-owned trees are excluded and counted. On by default;
+ *               the kill switch with action=native switches it off. Publishes no heartbeat keys:
+ *               scan and sweep use all 8 keys a plugin may publish.
  *   "python" -- Python distributions: the METADATA of a `.dist-info`, the PKG-INFO of an `.egg-info`,
  *               first 16 KiB only. Roots: scan_python_targets(). Package source trees are pruned by
  *               design (component_pkg_scan.hpp); the count is logged, never a status token. Not on
@@ -25,9 +24,9 @@
  *               candidate read as the action above reads it. Optional parameter `kinds`: a
  *               comma-separated list of java, python, node, native (default all four). The server never
  *               dispatches it and refuses an operator who does (a system-reserved capability row); it
- *               is for the agent's own daily software sync, and nothing calls it yet. Publishes the
- *               two cycle heartbeat keys, which with scan's six are the 8 a plugin may publish. On
- *               Windows python and node answer planned.
+ *               is for the agent's own daily software sync, which calls it once per collection.
+ *               Publishes the two cycle heartbeat keys, which with scan's six are the 8 a plugin
+ *               may publish. On Windows python and node answer planned.
  *
  * Wire rows (component_scan.hpp): exactly one leading `status|<action>|<level>|<tokens or ->` row,
  * then `comp|<java|native|python|node>|name|version|version_source|path|size|mtime|anchor_app` rows.
@@ -158,8 +157,8 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "section and SONAME read in-process within fixed bounds; network mounts skipped via "
          "/proc/<pid>/mountinfo",
          "versioned shared libraries inside applications only: package-owned trees (/usr/lib and "
-         "friends) are not walked; machine roots only; the server refuses it until an operator "
-         "switches it on; any budget, unreadable directory or changed file answers constrained"},
+         "friends) are not walked; machine roots only; on by default; the kill switch with action=native "
+         "switches it off; any budget, unreadable directory or changed file answers constrained"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
          "bounded read-only walk of /Applications, /usr/local and /opt/homebrew for .dylib files, at "
@@ -167,7 +166,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "and LC_ID_DYLIB (thin, fat or fat64) read in-process within fixed bounds; /usr/local/Cellar "
          "and /opt/homebrew/Cellar excluded and counted; network mounts skipped via getmntinfo_r_np",
          "versioned dynamic libraries inside applications only: extension-less framework binaries "
-         "are not read; machine roots only; the server refuses it until an operator switches it on; "
+         "are not read; machine roots only; on by default; the kill switch with action=native switches it off; "
          "any budget, unreadable directory or changed file answers constrained"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1,
@@ -178,7 +177,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "measured on one host (Windows 11 build 26200, elevated administrator session), where a "
          "system directory whose access list excludes Administrators was refused and the walk returned "
          "exactly 5,000 rows, the row limit, so the action answered constrained; libraries inside applications only; machine "
-         "roots only; the server refuses it until an operator switches it on; a reparse point is counted "
+         "roots only; on by default; the kill switch with action=native switches it off; a reparse point is counted "
          "and never read; any budget, unreadable directory or changed file answers constrained"},
     },
     {

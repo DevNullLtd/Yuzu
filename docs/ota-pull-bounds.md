@@ -10,6 +10,12 @@ document holds the invariants, which are silently regressible and live nowhere e
 The subject is the per-peer admission gate on `DownloadUpdate` and the `OtaTransferWatchdog` that
 enforces its transfer deadline.
 
+A second instance of that watchdog belongs to `AgentRegistry` and bounds command writes on agent
+Subscribe streams (`AgentRegistry::deliver`). Part 1 below, the cancel/erase lock pairing, holds for
+it too, with the `Registration` held by the sending thread. Its own lifetime rule is in the
+`AgentSession` LOCKS comment in `server/core/src/agent_registry.hpp` and in the watchdog header.
+Parts 2 to 4 are about the update-download consumer.
+
 ## CATASTROPHIC — four parts, all silently regressible
 
 ### 1. The cancel/erase lock pairing

@@ -15,9 +15,15 @@
 #include "dispatch_denial_text.hpp" // describe_dispatch_denial: the mapping server.cpp injects
 #include "secure_random.hpp"
 #include "echo_tree_routes.hpp"
+#include "execution_scope_rules.hpp" // execution_owner_key: the owner-admits closure server.cpp builds
+#include "live_outcome.hpp"
 #include "openapi_spec_access.hpp"
+#include "pg/pg_pool.hpp"
+#include "poll_record_degrade_metric.hpp" // the real degrade callback, so the counter is asserted
 #include "source_scan.hpp"
 #include "test_route_sink.hpp"
+
+#include "../test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -26,6 +32,7 @@
 #include <cctype>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -138,6 +145,53 @@ struct EchoHarness {
         std::string session;   ///< the live session_user when the plain writer recorded the row; else empty
     };
     std::vector<AuditRow> audit_log;
+
+    // -- The server's dispatch records the result polls bind to (#9163). --
+    /// command id -> the record the server wrote when it dispatched it. `seed_records` fills the
+    /// seven canonical ids with the pair each card dispatches; a test edits or clears them.
+    std::unordered_map<std::string, CommandRecord> records;
+    /// Command ids whose record lookup reports this degrade reason (and returns no record).
+    std::unordered_map<std::string, std::string> record_degrade;
+    std::vector<std::string> record_lookup_log; ///< every id handed to the record lookup, in order
+    int response_reads = 0;                     ///< every stored-row read (the responses seam)
+    /// When set, the record lookup is this function instead of the `records` map (the end-to-end
+    /// test hands it the REAL `ExecutionTracker::lookup_command_record`, as server.cpp does).
+    CommandRecordLookupFn record_lookup_override;
+    /// Replace every record with the canonical set owned by `owner` (what a dispatch by `owner`
+    /// records): echo/sql for the tree and the DNS/ARP panels, echo/status and
+    /// echo/compatibility for the capture-sources table.
+    void seed_records(const std::string& owner) {
+        records.clear();
+        const auto put = [&](const std::string& id, const char* action) {
+            records[id] = CommandRecord{.plugin = "echo",
+                                        .execution_id = "",
+                                        .action = action,
+                                        .owner_key = owner};
+        };
+        for (const auto& id : {kProcCmd, kTcpCmd, kHoursCmd, kDnsCmd, kArpCmd})
+            put(id, "sql");
+        put(kStatusCmd, "status");
+        put(kCompatCmd, "compatibility");
+    }
+    /// Sum of the degraded-record counter over every `surface`/`reason` series.
+    double poll_degrades() {
+        double n = 0;
+        for (const auto surface : live::kPollRecordDegradeSurfaces)
+            for (const auto reason : live::kRecordLookupDegradeReasons)
+                n += metrics
+                         .counter(live::kPollRecordLookupDegradedMetric,
+                                  {{"surface", std::string(surface)},
+                                   {"reason", std::string(reason)}})
+                         .value();
+        return n;
+    }
+    /// Whether the degraded-record counter holds exactly this series' count (0 when never touched).
+    double poll_degrades(const char* surface, const char* reason) {
+        return metrics
+            .counter(live::kPollRecordLookupDegradedMetric,
+                     {{"surface", surface}, {"reason", reason}})
+            .value();
+    }
     /// Whether the audit store persists a given row (read live per row), applied after
     /// audit_throws. Unset = audit_ok decides for every row.
     std::function<bool(const AuditRow&)> audit_persists;
@@ -276,6 +330,7 @@ struct EchoHarness {
         };
         auto responses = [this](const std::string& cmd,
                                  const std::string& /*agent_id*/) -> std::vector<DexAgentResponse> {
+            ++response_reads;
             if (const auto f = frames_override.find(cmd); f != frames_override.end())
                 return f->second;
             if (cmd == kProcCmd)
@@ -325,6 +380,29 @@ struct EchoHarness {
             return cls == DispatchDenialClass::kPermissionDenied ? 403 : 500;
         });
         routes.set_metrics(&metrics);
+        // The three poll-binding seams, wired as server.cpp wires them: the record lookup, ONE
+        // owner-admits closure built from the real owner key (empty for a service-scoped session or
+        // an empty username), and the real degrade counter.
+        seed_records(session_user);
+        routes.set_command_record_fn(
+            [this](const std::string& id, std::string* degrade) -> std::optional<CommandRecord> {
+                record_lookup_log.push_back(id);
+                if (record_lookup_override)
+                    return record_lookup_override(id, degrade);
+                if (const auto d = record_degrade.find(id); d != record_degrade.end()) {
+                    if (degrade)
+                        *degrade = d->second;
+                    return std::nullopt;
+                }
+                if (const auto it = records.find(id); it != records.end())
+                    return it->second;
+                return std::nullopt;
+            });
+        routes.set_record_owner_admits_fn(
+            [](const auth::Session& s, const CommandRecord& r) {
+                return execution_owner_key(s).owns(r);
+            });
+        routes.set_poll_record_degrade_fn(live::make_poll_record_degrade_fn(&metrics));
         routes.set_fleet_read_fn(fleet_read); // #4027 fix round — REST twins' sole gate
         routes.set_all_devices_fn(all_devices); // #4143 review fix — REST twins' sole row source
     }
@@ -1452,8 +1530,11 @@ TEST_CASE("echo routes: /device-net polled by a second principal audits its DNS 
     CHECK(h.find_audit("echo.dns.read", "success") == nullptr);
     CHECK(h.find_audit("echo.arp.read", "success") == nullptr);
 
-    // A second principal, same scope and Execute, replays those ids (as the /detail replay case does).
+    // A second principal, same scope and Execute, polls ids of its own (the records now name bob as
+    // their dispatcher: another operator's ids are refused, see the owner-binding cases below) and
+    // its reads are audited under bob.
     h.session_user = "bob";
+    h.seed_records("bob");
     auto polled = h.sink.Get(base + "&dcmd=" + kDnsCmd + "&acmd=" + kArpCmd + "&n=1");
     REQUIRE(polled);
     CHECK(polled->status == 200);
@@ -2473,6 +2554,85 @@ TEST_CASE("capture-sources push: every result series exists before the first pus
                         "}") != std::string::npos);
 }
 
+// #9163: owner ruling, the push is refused for a service-scoped token. The refusal comes after the
+// Read and Execute checks (so a row is written only for a device the token may act on), before the
+// result counter and any dispatch, and it writes one `failure` audit row.
+TEST_CASE("capture-sources push: a service-scoped token is refused before anything happens",
+          "[echo][routes][capture-sources][metrics][owner_bind]") {
+    const auto no_series_counted = [](EchoHarness& h) {
+        for (const char* result : {"pushed", "none_applied", "audit_unavailable",
+                                   "permission_revoked", "dispatch_denied", "dispatch_exception"})
+            CHECK(h.metric(kSourcesPushMetric, result) == 0);
+    };
+    SECTION("one failure row, nothing dispatched, nothing counted") {
+        EchoHarness h;
+        h.service_scoped = true;
+        std::unique_ptr<httplib::Response> r;
+        CHECK_NOTHROW(r = push(h, "process%3Don"));
+        REQUIRE(r);
+        CHECK(r->status == 200);
+        CHECK(r->body.find("Service-scoped API tokens cannot change capture sources") !=
+              std::string::npos);
+        CHECK(toast_of(*r).at("level") == "error");
+        CHECK(r->get_header_value("Sec-Audit-Failed").empty());
+        CHECK(h.dispatch_calls == 0);
+        CHECK(h.write_probes == 0);
+        CHECK(h.scoped_calls == 2); // the Read and the Execute check both ran first
+        CHECK(h.find_audit("echo.sources.configure", "attempted") == nullptr);
+        CHECK(h.find_audit("echo.sources.configure", "dispatched") == nullptr);
+        const auto* row = h.find_audit("echo.sources.configure", "failure");
+        REQUIRE(row != nullptr);
+        CHECK(row->target_id == "dev-A");
+        CHECK(row->detail == "service_scoped_refused");
+        CHECK(row->principal == "alice"); // the minting account, stamped by the session-bound writer
+        CHECK(h.audit_log.size() == 1);
+        no_series_counted(h);
+    }
+    SECTION("a device the token may not read gets the gate's refusal and no row from this arm") {
+        EchoHarness h;
+        h.service_scoped = true;
+        h.allow_read = false;
+        const auto r = push(h, "process%3Don");
+        REQUIRE(r);
+        CHECK(r->body.find("Service-scoped API tokens cannot change capture sources") ==
+              std::string::npos);
+        CHECK(h.find_audit("echo.sources.configure", "failure") == nullptr);
+        CHECK(h.dispatch_calls == 0);
+        no_series_counted(h);
+    }
+    SECTION("without Execute the Execute note is shown and no row is written") {
+        EchoHarness h;
+        h.service_scoped = true;
+        h.allow_execute = false;
+        const auto r = push(h, "process%3Don");
+        REQUIRE(r);
+        CHECK(r->body.find("needs the <b>Execute</b> permission") != std::string::npos);
+        CHECK(h.find_audit("echo.sources.configure", "failure") == nullptr);
+        CHECK(h.dispatch_calls == 0);
+    }
+    SECTION("a row that cannot be stored flags the response and the refusal stands") {
+        EchoHarness h;
+        h.service_scoped = true;
+        h.audit_ok = false;
+        const auto r = push(h, "process%3Don");
+        REQUIRE(r);
+        CHECK(r->body.find("Service-scoped API tokens cannot change capture sources") !=
+              std::string::npos);
+        CHECK(r->get_header_value("Sec-Audit-Failed") == "true");
+        CHECK(h.dispatch_calls == 0);
+        no_series_counted(h);
+    }
+    SECTION("an unsafe device id is refused first and writes no row") {
+        EchoHarness h;
+        h.service_scoped = true;
+        const auto r = h.sink.Post(
+            "/fragments/echo/capture-sources/push?device=a%0Ab&changes=process%3Don", "");
+        REQUIRE(r);
+        CHECK(r->status == 400);
+        CHECK(h.audit_log.empty());
+    }
+}
+
 // #7811: a device id reaches target_id on every audit row and the permission-denial audit, so
 // the fragment routes refuse an over-long or control-byte id before any check, audit or dispatch.
 // Every harness below holds `scope_device = "dev-A"`, so the scoped gate would answer 403 for any
@@ -2524,4 +2684,531 @@ TEST_CASE("echo routes: a 256-byte printable device id passes the validator and 
     CHECK(r->status == 403);
     CHECK(r->body.find("Invalid device id.") == std::string::npos);
     CHECK(h.scoped_calls >= 1); // the same harness does reach the permission check for a safe id
+}
+
+// =============================================================================
+// #9163: the result polls bind a stored result to the operator who dispatched it
+// =============================================================================
+
+namespace {
+
+std::string result_url(const std::string& p, const std::string& t, const std::string& hr) {
+    return "/fragments/echo/process-tree/result?device=dev-A&preset=24h&pcmd=" + p + "&tcmd=" + t +
+           "&hcmd=" + hr + "&n=1&hour=7200";
+}
+std::string devnet_url(const std::string& d, const std::string& a) {
+    return "/fragments/echo/process-tree/device-net?device=dev-A&hour=7200&dcmd=" + d +
+           "&acmd=" + a + "&n=1";
+}
+std::string cap_url(const std::string& s, const std::string& c) {
+    return "/fragments/echo/capture-sources/load?device=dev-A&scmd=" + s + "&ccmd=" + c + "&n=1";
+}
+
+// The three polls, each with its own canned answer so a rendered card is told from a pending one.
+struct PollCard {
+    const char* name;
+    std::string url;
+    const char* pending;  // text the card's pending fragment carries
+    const char* rendered; // text a rendered result carries
+};
+std::vector<PollCard> poll_cards() {
+    return {{"tree", result_url(kProcCmd, kTcpCmd, kHoursCmd), "Reconstructing the process tree",
+             "detail?token="},
+            {"device-net", devnet_url(kDnsCmd, kArpCmd), "Loading device DNS / ARP activity",
+             "a.test"},
+            {"capture-sources", cap_url(kStatusCmd, kCompatCmd), "Loading capture sources",
+             "capCards"}};
+}
+void give_answers(EchoHarness& h) {
+    h.dns_output = std::string(kDnsSchema) + "7200|a.test|A|1.1.1.1|1|0\n__total__|1\n";
+    h.arp_output = std::string(kArpSchema) + "7200|eth0|10.0.0.1|aa:bb:cc:dd:ee:ff|1|0\n__total__|1\n";
+    h.status_output = "storage_state|ok\nrecord_count|42\nconfig|process_enabled|true";
+}
+// What a poll for a command with NO rows yet renders: the reference an unbound poll must equal.
+std::string pending_body(const PollCard& c) {
+    EchoHarness none;
+    give_answers(none);
+    none.records.clear(); // every id unknown to the server
+    auto r = none.sink.Get(c.url);
+    REQUIRE(r);
+    CHECK(r->body.find(c.pending) != std::string::npos);
+    return r->body;
+}
+
+} // namespace
+
+TEST_CASE("echo owner bind: the owning operator still renders every card",
+          "[echo][routes][owner_bind]") {
+    for (const auto& c : poll_cards()) {
+        INFO(c.name);
+        EchoHarness h;
+        give_answers(h);
+        auto r = h.sink.Get(c.url);
+        REQUIRE(r);
+        CHECK(r->status == 200);
+        CHECK(r->body.find(c.rendered) != std::string::npos);
+        CHECK(h.response_reads > 0);
+        CHECK(h.poll_degrades() == 0);
+    }
+}
+
+TEST_CASE("echo owner bind: another operator's command ids render pending and read no stored row",
+          "[echo][routes][owner_bind]") {
+    for (const auto& c : poll_cards()) {
+        INFO(c.name);
+        EchoHarness h;
+        give_answers(h);
+        h.session_user = "bob"; // the records name alice
+        auto r = h.sink.Get(c.url);
+        REQUIRE(r);
+        CHECK(r->status == 200);
+        CHECK(h.response_reads == 0);
+        CHECK(r->body.find(c.rendered) == std::string::npos);
+        CHECK(r->body == pending_body(c)); // no new text: the same card as a command with no rows
+        CHECK(h.poll_degrades() == 0);     // a refusal is never counted
+    }
+}
+
+TEST_CASE("echo owner bind: a record naming no owner (written before the column) owns nothing",
+          "[echo][routes][owner_bind]") {
+    for (const auto& c : poll_cards()) {
+        INFO(c.name);
+        EchoHarness h;
+        give_answers(h);
+        for (auto& [id, rec] : h.records)
+            rec.owner_key.clear();
+        auto r = h.sink.Get(c.url);
+        REQUIRE(r);
+        CHECK(h.response_reads == 0);
+        CHECK(r->body == pending_body(c));
+        CHECK(h.poll_degrades() == 0);
+    }
+}
+
+TEST_CASE("echo owner bind: a record miss renders pending, reads no row and is not counted",
+          "[echo][routes][owner_bind]") {
+    for (const auto& c : poll_cards()) {
+        INFO(c.name);
+        EchoHarness h;
+        give_answers(h);
+        h.records.clear();
+        auto r = h.sink.Get(c.url);
+        REQUIRE(r);
+        CHECK(h.response_reads == 0);
+        CHECK(r->body == pending_body(c));
+        CHECK(h.poll_degrades() == 0);
+    }
+}
+
+TEST_CASE("echo owner bind: a poll is bound to the pair its own card dispatched",
+          "[echo][routes][owner_bind]") {
+    SECTION("an echo/status id presented as a tree sql id") {
+        EchoHarness h;
+        auto r = h.sink.Get(result_url(kStatusCmd, kTcpCmd, kHoursCmd)); // pcmd is a status id
+        REQUIRE(r);
+        CHECK(r->body.find("Reconstructing the process tree") != std::string::npos); // pending
+        CHECK(h.response_reads == 2); // only the two sql ids read stored rows
+    }
+    SECTION("a recorded action that is not the poll's pair") {
+        for (const char* wrong : {"status", "compatibility", "configure", ""}) {
+            INFO(wrong);
+            EchoHarness h;
+            h.records[kProcCmd].action = wrong;
+            h.records[kDnsCmd].action = wrong;
+            auto tree = h.sink.Get(result_url(kProcCmd, kTcpCmd, kHoursCmd));
+            REQUIRE(tree);
+            CHECK(tree->body.find("Reconstructing the process tree") != std::string::npos);
+            auto dev = h.sink.Get(devnet_url(kDnsCmd, kArpCmd));
+            REQUIRE(dev);
+            CHECK(dev->body.find("Loading device DNS / ARP activity") != std::string::npos);
+        }
+    }
+    SECTION("the capture-sources ids must be status and compatibility, each its own") {
+        EchoHarness h;
+        h.status_output = "storage_state|ok\nrecord_count|42\nconfig|process_enabled|true";
+        auto swapped = h.sink.Get(cap_url(kCompatCmd, kStatusCmd)); // each id on the other's side
+        REQUIRE(swapped);
+        CHECK(swapped->body.find("Loading capture sources") != std::string::npos);
+        CHECK(h.response_reads == 0);
+        auto sql = h.sink.Get(cap_url(kProcCmd, kCompatCmd)); // an echo/sql id as the status id
+        REQUIRE(sql);
+        CHECK(sql->body.find("Loading capture sources") != std::string::npos);
+        CHECK(h.response_reads == 1); // only the bound compatibility id was read, never the sql id
+    }
+    SECTION("a record of another plugin") {
+        EchoHarness h;
+        h.records[kProcCmd].plugin = "processes";
+        auto r = h.sink.Get(result_url(kProcCmd, kTcpCmd, kHoursCmd));
+        REQUIRE(r);
+        CHECK(r->body.find("Reconstructing the process tree") != std::string::npos);
+    }
+}
+
+TEST_CASE("echo owner bind: a degraded record read renders pending and is counted once per read",
+          "[echo][routes][owner_bind]") {
+    EchoHarness h;
+    h.status_output = "storage_state|ok\nrecord_count|42\nconfig|process_enabled|true";
+    h.record_degrade[kStatusCmd] = "query_failed"; // only the status id degrades
+    auto r = h.sink.Get(cap_url(kStatusCmd, kCompatCmd));
+    REQUIRE(r);
+    CHECK(r->body.find("Loading capture sources") != std::string::npos); // the pending card
+    CHECK(h.poll_degrades("echo_tree", "query_failed") == 1);
+    CHECK(h.poll_degrades() == 1); // nothing else moved
+    // The tick stops at its first degrade: the compat id is not even looked up, so no stored row of
+    // either id is read (the card renders pending and the next poll tick tries again).
+    CHECK(h.record_lookup_log == std::vector<std::string>{kStatusCmd});
+    CHECK(h.response_reads == 0);
+}
+
+TEST_CASE("echo owner bind: the first lookup degrade of a poll tick skips the tick's other lookups "
+          "and counts once; a miss or a refusal never does",
+          "[echo][routes][owner_bind]") {
+    const auto tree = [] { return result_url(kProcCmd, kTcpCmd, kHoursCmd); };
+    const auto ids = [](std::initializer_list<std::string> l) {
+        return std::vector<std::string>(l.begin(), l.end());
+    };
+    SECTION("the first of three degrades") {
+        EchoHarness h;
+        h.record_degrade[kProcCmd] = "query_failed";
+        auto r = h.sink.Get(tree());
+        REQUIRE(r);
+        CHECK(r->body.find("Reconstructing the process tree") != std::string::npos);
+        CHECK(h.record_lookup_log == ids({kProcCmd}));
+        CHECK(h.poll_degrades("echo_tree", "query_failed") == 1);
+        CHECK(h.poll_degrades() == 1);
+        CHECK(h.response_reads == 0);
+    }
+    SECTION("the second of three degrades: the first was looked up, the third is skipped") {
+        EchoHarness h;
+        h.record_degrade[kTcpCmd] = "query_failed";
+        auto r = h.sink.Get(tree());
+        REQUIRE(r);
+        CHECK(h.record_lookup_log == ids({kProcCmd, kTcpCmd}));
+        CHECK(h.poll_degrades("echo_tree", "query_failed") == 1);
+        CHECK(h.poll_degrades() == 1);
+    }
+    SECTION("the third of three degrades") {
+        EchoHarness h;
+        h.record_degrade[kHoursCmd] = "query_failed";
+        auto r = h.sink.Get(tree());
+        REQUIRE(r);
+        CHECK(h.record_lookup_log == ids({kProcCmd, kTcpCmd, kHoursCmd}));
+        CHECK(h.poll_degrades() == 1);
+    }
+    SECTION("every id degrading still counts once") {
+        EchoHarness h;
+        for (const auto& id : {kProcCmd, kTcpCmd, kHoursCmd})
+            h.record_degrade[id] = "query_failed";
+        auto r = h.sink.Get(tree());
+        REQUIRE(r);
+        CHECK(h.record_lookup_log == ids({kProcCmd}));
+        CHECK(h.poll_degrades() == 1);
+    }
+    SECTION("a miss on the first id does not short-circuit and is not counted") {
+        EchoHarness h;
+        h.records.erase(kProcCmd);
+        auto r = h.sink.Get(tree());
+        REQUIRE(r);
+        CHECK(h.record_lookup_log == ids({kProcCmd, kTcpCmd, kHoursCmd}));
+        CHECK(h.poll_degrades() == 0);
+    }
+    SECTION("an owner refusal on the first id does not short-circuit and is not counted") {
+        EchoHarness h;
+        h.records[kProcCmd].owner_key = "bob";
+        auto r = h.sink.Get(tree());
+        REQUIRE(r);
+        CHECK(h.record_lookup_log == ids({kProcCmd, kTcpCmd, kHoursCmd}));
+        CHECK(h.poll_degrades() == 0);
+    }
+    SECTION("a degraded id of the DNS and ARP panel skips the other, and counts once") {
+        EchoHarness h;
+        h.record_degrade[kDnsCmd] = "query_failed";
+        (void)h.sink.Get(devnet_url(kDnsCmd, kArpCmd));
+        CHECK(h.record_lookup_log == ids({kDnsCmd}));
+        CHECK(h.poll_degrades() == 1);
+    }
+    SECTION("a healthy tick looks every id up and counts nothing") {
+        EchoHarness h;
+        auto r = h.sink.Get(tree());
+        REQUIRE(r);
+        CHECK(h.record_lookup_log == ids({kProcCmd, kTcpCmd, kHoursCmd}));
+        CHECK(h.poll_degrades() == 0);
+    }
+    SECTION("the next tick starts clean") {
+        EchoHarness h;
+        h.record_degrade[kProcCmd] = "query_failed";
+        (void)h.sink.Get(tree());
+        h.record_degrade.clear();
+        h.record_lookup_log.clear();
+        (void)h.sink.Get(tree());
+        CHECK(h.record_lookup_log == ids({kProcCmd, kTcpCmd, kHoursCmd}));
+        CHECK(h.poll_degrades() == 1); // only the first tick's
+    }
+}
+
+TEST_CASE("echo owner bind: a degrade reason outside the closed set lands on other, never as a label",
+          "[echo][routes][owner_bind]") {
+    EchoHarness h;
+    h.record_degrade[kDnsCmd] = "totally new reason text";
+    (void)h.sink.Get(devnet_url(kDnsCmd, kArpCmd));
+    CHECK(h.poll_degrades("echo_tree", "other") == 1);
+    CHECK(h.poll_degrades() == 1);
+}
+
+TEST_CASE("echo owner bind: unwired seams fail closed", "[echo][routes][owner_bind]") {
+    SECTION("no record lookup") {
+        for (const auto& c : poll_cards()) {
+            INFO(c.name);
+            EchoHarness h;
+            give_answers(h);
+            h.routes.set_command_record_fn({});
+            auto r = h.sink.Get(c.url);
+            REQUIRE(r);
+            CHECK(h.response_reads == 0);
+            CHECK(r->body == pending_body(c));
+        }
+    }
+    SECTION("no owner closure: an empty predicate must not read as 'do not check an owner'") {
+        for (const auto& c : poll_cards()) {
+            INFO(c.name);
+            EchoHarness h;
+            give_answers(h);
+            h.routes.set_record_owner_admits_fn({});
+            auto r = h.sink.Get(c.url);
+            REQUIRE(r);
+            CHECK(h.response_reads == 0);
+            CHECK(h.record_lookup_log.empty());
+            CHECK(r->body == pending_body(c));
+        }
+    }
+}
+
+// End to end through the REAL tracker: the records are written by `ExecutionTracker` with the owner
+// string the production stamp site computes (`record_owner_of(execution_owner_key(session))`), the
+// poll reads them back through the real `lookup_command_record` (the closure server.cpp wires) and
+// the owner closure is the one server.cpp builds. WHAT THIS DOES NOT PROVE: that
+// `ServerImpl::derive_dispatch_caller` stamps that string and `build_classified_command` hands it to
+// the record call; that stays pinned lexically (tests/test_record_owner_read_site_lexical.py and
+// tests/test_poll_owner_binding_wiring_lexical.py).
+namespace {
+yuzu::test::PgTestTemplate echo_owner_e2e_tpl{"echo_owner_e2e", [](const std::string& dsn) {
+    yuzu::server::pg::PgPool pool{{.conninfo = dsn, .size = 1}};
+    ExecutionTracker tracker{pool};
+    if (!tracker.is_open())
+        throw std::runtime_error("echo owner e2e template: the tracker failed to migrate");
+}};
+
+/// A body with each id masked where it is a query value (`=<id>` and then a non-id character), so
+/// polls of two DIFFERENT id sets can be compared byte for byte without masking `echo-process-tree`.
+std::string mask_ids(std::string body, const std::vector<std::string>& ids) {
+    const auto id_char = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' || c == '-';
+    };
+    for (const auto& id : ids) {
+        const std::string needle = "=" + id;
+        for (std::size_t at = body.find(needle); at != std::string::npos;
+             at = body.find(needle, at + 1)) {
+            const std::size_t end = at + needle.size();
+            if (end < body.size() && id_char(body[end]))
+                continue;
+            body.replace(at + 1, id.size(), "<ID>");
+        }
+    }
+    return body;
+}
+} // namespace
+
+TEST_CASE("echo owner bind end to end: alice's recorded commands render for alice only, and another "
+          "operator's poll cannot tell them from commands that do not exist",
+          "[pg][echo][routes][owner_bind]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, echo_owner_e2e_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ExecutionTracker tracker{pool};
+    REQUIRE(tracker.is_open());
+
+    auth::Session alice_session;
+    alice_session.username = "alice";
+    const std::string owner = record_owner_of(execution_owner_key(alice_session));
+    REQUIRE(owner == "alice");
+    for (const auto& id : {kProcCmd, kTcpCmd, kHoursCmd, kDnsCmd, kArpCmd})
+        REQUIRE(tracker.record_command_dispatch(id, "echo", "sql", "", std::nullopt, owner));
+    REQUIRE(tracker.record_command_dispatch(kStatusCmd, "echo", "status", "", std::nullopt, owner));
+    REQUIRE(tracker.record_command_dispatch(kCompatCmd, "echo", "compatibility", "", std::nullopt,
+                                            owner));
+
+    const auto wire = [&tracker](EchoHarness& h) {
+        give_answers(h);
+        h.record_lookup_override = [&tracker](const std::string& id, std::string* degrade) {
+            return tracker.lookup_command_record(id, degrade);
+        };
+    };
+
+    SECTION("alice, the dispatching operator, renders every card") {
+        for (const auto& c : poll_cards()) {
+            INFO(c.name);
+            EchoHarness h;
+            wire(h);
+            auto r = h.sink.Get(c.url);
+            REQUIRE(r);
+            CHECK(r->body.find(c.rendered) != std::string::npos);
+            CHECK(h.response_reads > 0);
+            CHECK(h.poll_degrades() == 0);
+        }
+    }
+    SECTION("bob renders pending, reads no stored row, and the body equals a missing id set's") {
+        const std::string mp = "echo-m1", mt = "echo-m2", mh = "echo-m3", md = "echo-m4",
+                          ma = "echo-m5", ms = "echo-m6", mc = "echo-m7";
+        struct Pair {
+            const char* name;
+            std::string real;
+            std::string none;
+            std::vector<std::string> real_ids;
+            std::vector<std::string> none_ids;
+        };
+        const std::vector<Pair> pairs = {
+            {"tree", result_url(kProcCmd, kTcpCmd, kHoursCmd), result_url(mp, mt, mh),
+             {kProcCmd, kTcpCmd, kHoursCmd}, {mp, mt, mh}},
+            {"device-net", devnet_url(kDnsCmd, kArpCmd), devnet_url(md, ma), {kDnsCmd, kArpCmd},
+             {md, ma}},
+            {"capture-sources", cap_url(kStatusCmd, kCompatCmd), cap_url(ms, mc),
+             {kStatusCmd, kCompatCmd}, {ms, mc}},
+        };
+        for (const auto& p : pairs) {
+            INFO(p.name);
+            EchoHarness h;
+            wire(h);
+            h.session_user = "bob";
+            auto real = h.sink.Get(p.real);
+            auto none = h.sink.Get(p.none);
+            REQUIRE(real);
+            REQUIRE(none);
+            CHECK(real->status == none->status);
+            CHECK(mask_ids(real->body, p.real_ids) == mask_ids(none->body, p.none_ids));
+            CHECK(h.response_reads == 0);
+            CHECK(h.poll_degrades() == 0);
+        }
+    }
+    SECTION("a service-scoped session minted by alice owns nothing") {
+        for (const auto& c : poll_cards()) {
+            INFO(c.name);
+            EchoHarness h;
+            wire(h);
+            h.service_scoped = true; // username stays alice, the minting account
+            auto r = h.sink.Get(c.url);
+            REQUIRE(r);
+            CHECK(r->body.find(c.rendered) == std::string::npos);
+            CHECK(r->body.find(c.pending) != std::string::npos);
+            CHECK(h.response_reads == 0);
+            CHECK(h.poll_degrades() == 0);
+        }
+    }
+}
+
+TEST_CASE("echo owner bind: a malformed command id does no record lookup and is not counted",
+          "[echo][routes][owner_bind]") {
+    // `echo-` prefix and short enough, so the route's own length/prefix check passes it.
+    for (const char* bad : {"echo-p%00x", "echo-p%20x", "echo-p%C3%28", "echo-p%0D%0A", "echo-p%2F.."}) {
+        INFO(bad);
+        EchoHarness h;
+        auto r = h.sink.Get(result_url(bad, kTcpCmd, kHoursCmd));
+        REQUIRE(r);
+        CHECK(r->status == 200);
+        CHECK(r->body.find("Reconstructing the process tree") != std::string::npos); // pending
+        for (const auto& id : h.record_lookup_log)
+            CHECK(id.find("echo-p") == std::string::npos); // the malformed id never reached a lookup
+        CHECK(h.record_lookup_log.size() == 2);            // only the two well-formed ids did
+        CHECK(h.poll_degrades() == 0);
+    }
+}
+
+TEST_CASE("echo owner bind: a service-scoped token is refused at every run arm before any dispatch",
+          "[echo][routes][owner_bind][security]") {
+    const std::string note = "Service-scoped API tokens cannot run this tool";
+    EchoHarness h;
+    h.service_scoped = true;
+    auto tree = h.sink.Get("/fragments/echo/process-tree/run?device=dev-A&preset=24h");
+    REQUIRE(tree);
+    CHECK(tree->body.find(note) != std::string::npos);
+    auto devnet = h.sink.Get("/fragments/echo/process-tree/device-net?device=dev-A&hour=7200");
+    REQUIRE(devnet);
+    CHECK(devnet->body.find(note) != std::string::npos);
+    auto cap = h.sink.Get("/fragments/echo/capture-sources/load?device=dev-A");
+    REQUIRE(cap);
+    CHECK(cap->body.find(note) != std::string::npos);
+    CHECK(h.dispatch_calls == 0);
+    // Nothing was dispatched, so no dispatch row; each refusal is one `failure` row of the arm's
+    // own audit action (the device-net arm writes its usual pair), naming the device and no input.
+    REQUIRE(h.audit_log.size() == 4);
+    const char* const refused_actions[] = {"echo.process_tree.read", "echo.dns.read",
+                                           "echo.arp.read", "echo.sources.read"};
+    for (std::size_t i = 0; i < 4; ++i) {
+        INFO(refused_actions[i]);
+        CHECK(h.audit_log[i].action == refused_actions[i]);
+        CHECK(h.audit_log[i].result == "failure");
+        CHECK(h.audit_log[i].target_id == "dev-A");
+        CHECK(h.audit_log[i].detail == "service_scoped_refused");
+    }
+    CHECK(tree->get_header_value("Sec-Audit-Failed").empty());
+    // The same three arms dispatch for an operator of the same name (the refusal is the token's).
+    EchoHarness ok;
+    (void)ok.sink.Get("/fragments/echo/process-tree/run?device=dev-A&preset=24h");
+    (void)ok.sink.Get("/fragments/echo/process-tree/device-net?device=dev-A&hour=7200");
+    (void)ok.sink.Get("/fragments/echo/capture-sources/load?device=dev-A");
+    CHECK(ok.dispatch_calls == 7); // three + two + two
+}
+
+TEST_CASE("echo owner bind: a service-scoped refusal whose audit row is dropped still refuses",
+          "[echo][routes][owner_bind][security]") {
+    const std::string note = "Service-scoped API tokens cannot run this tool";
+    for (const char* url : {"/fragments/echo/process-tree/run?device=dev-A&preset=24h",
+                            "/fragments/echo/process-tree/device-net?device=dev-A&hour=7200",
+                            "/fragments/echo/capture-sources/load?device=dev-A"}) {
+        INFO(url);
+        EchoHarness h;
+        h.service_scoped = true;
+        h.audit_ok = false;
+        const auto r = h.sink.Get(url);
+        REQUIRE(r);
+        CHECK(r->body.find(note) != std::string::npos);
+        CHECK(r->get_header_value("Sec-Audit-Failed") == "true");
+        CHECK(h.dispatch_calls == 0);
+    }
+}
+
+TEST_CASE("echo owner bind: a service-scoped token's poll never binds, even with its minter's ids",
+          "[echo][routes][owner_bind][security]") {
+    for (const auto& c : poll_cards()) {
+        INFO(c.name);
+        EchoHarness h;
+        give_answers(h);
+        h.service_scoped = true; // same username as the records' owner, but the token owns nothing
+        auto r = h.sink.Get(c.url);
+        REQUIRE(r);
+        CHECK(h.response_reads == 0);
+        CHECK(r->body.find(c.rendered) == std::string::npos);
+    }
+}
+
+TEST_CASE("echo owner bind: a service-scoped token with its minter's cache token cannot read detail",
+          "[echo][routes][owner_bind][security]") {
+    EchoHarness h;
+    const std::string token = extract_token(h.run_result()->body); // the minter's own session
+    REQUIRE(is_32_hex(token));
+    const auto mine = h.get_detail(token, 0);
+    REQUIRE(mine);
+    REQUIRE(mine->body.find("echo-detail") != std::string::npos);
+
+    h.service_scoped = true; // same username, now a service-scoped token presenting the leaked token
+    auto d = h.get_detail(token, 0);
+    REQUIRE(d);
+    CHECK(d->body.find("belongs to a different session") != std::string::npos);
+    CHECK(d->body.find("echo-detail") == std::string::npos);
+    // The SAME note a second operator gets: the refusal does not say a service scope was seen.
+    h.service_scoped = false;
+    h.session_user = "mallory";
+    auto other = h.get_detail(token, 0);
+    REQUIRE(other);
+    CHECK(other->body == d->body);
+    CHECK(h.find_audit("echo.process_tree.detail", "success") != nullptr); // only the minter's read
+    CHECK(h.audit_log.size() == 2); // the reconstruction + the minter's detail: no row for a refusal
 }

@@ -3,8 +3,10 @@
 /// @file agent_registry.hpp
 /// Agent session tracking, scope evaluation, and fleet health aggregation.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -17,6 +19,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -33,8 +36,10 @@
 #include "dispatch_caller.hpp"
 #include "dex_types.hpp" // DexObserverState (pure enum)
 #include "dispatch_denial.hpp"
+#include "dispatch_secrets.hpp" // ADR-3011: SecretOpenFn, attach_dispatch_secrets, wipe_secrets
 #include "event_bus.hpp"
 #include "offline_endpoint_store.hpp" // HA WS-5: PresenceIdentity is a value member (presence_cache_)
+#include "ota_transfer_watchdog.hpp"  // AgentRegistry::write_watchdog_ bounds command writes
 #include "scope_eval_error.hpp" // #4981 PR-1: ScopeEvalError, evaluate_scope's typed failure surface
 #include "scope_engine.hpp"
 
@@ -283,7 +288,8 @@ class ClassifiedCommand; // Forward decl — completed below; needed as an
     std::string_view raw_plugin, std::string_view raw_action, const std::string& command_id,
     const std::unordered_map<std::string, std::string>& parameters = {},
     const std::string& payload = {}, int stagger_seconds = 0, int delay_seconds = 0,
-    const std::string& target_arm = {}, const std::string& execution_id = {});
+    const std::string& target_arm = {}, const std::string& execution_id = {},
+    const SecretOpenFn& open_secret = {});
 
 /// PLAN item 3 (PLAN-011, provenance not syntax): the type-level guarantee
 /// that a `pb::CommandRequest` reaching `AgentRegistry::send_to`/`send_to_all`
@@ -312,6 +318,35 @@ public:
         return kill_switched_os_;
     }
 
+    /// ADR-3011 D4: how many targets of THIS dispatch the send path refused a secret to (a
+    /// gateway-routed session, the HA directory route, an unbound stream), counted by
+    /// `refuse_secret_route` through every copy of the command. The dispatch site reads it after
+    /// the fan-out and writes ONE aggregate `command.dispatch_withheld` audit row when it is
+    /// non-zero (reason `secret_route_refused`), so a refusal is audited as well as counted. Zero
+    /// for a command that carries no secret.
+    [[nodiscard]] std::size_t secret_refusals() const noexcept {
+        return secret_refusals_ ? secret_refusals_->load(std::memory_order_relaxed) : 0;
+    }
+
+    /// Counts one refused target. Called only by `refuse_secret_route` (agent_registry.cpp), the
+    /// one place a send path refuses a secret; it changes nothing on the wire message, so it
+    /// weakens none of this type's invariants.
+    void note_secret_refusal() const noexcept {
+        if (secret_refusals_)
+            secret_refusals_->fetch_add(1, std::memory_order_relaxed);
+    }
+
+    /// ADR-3011: the delivered secret values (when the command carries any) are zeroed when the
+    /// command is destroyed. Copy and move CONSTRUCTION stay (a copy wipes its own values on its
+    /// own destruction); ASSIGNMENT is deleted, because it would replace a secret-bearing message
+    /// without running the wipe. If a production site ever needs to assign one, write a wiping
+    /// `operator=` and test it; never restore the default.
+    ~ClassifiedCommand() { wipe_secrets(cmd_); }
+    ClassifiedCommand(const ClassifiedCommand&) = default;
+    ClassifiedCommand(ClassifiedCommand&&) noexcept = default;
+    ClassifiedCommand& operator=(const ClassifiedCommand&) = delete;
+    ClassifiedCommand& operator=(ClassifiedCommand&&) = delete;
+
 private:
     friend class yuzu::server::ServerImpl;
     friend struct ClassifiedCommandTestAccess;
@@ -319,15 +354,25 @@ private:
         const CommandCapability&, const KillSwitchFn&,
         std::string_view, std::string_view, const std::string&,
         const std::unordered_map<std::string, std::string>&, const std::string&, int, int,
-        const std::string&, const std::string&);
+        const std::string&, const std::string&, const SecretOpenFn&);
 
     explicit ClassifiedCommand(pb::CommandRequest cmd,
                                std::unordered_set<std::string> kill_switched_os = {})
-        : cmd_(std::move(cmd)), kill_switched_os_(std::move(kill_switched_os)) {}
+        : cmd_(std::move(cmd)), kill_switched_os_(std::move(kill_switched_os)),
+          // Allocated only for a command that carries a secret (attach is the last step before
+          // construction); the defaulted copy and move constructors share it.
+          secret_refusals_(carries_secrets(cmd_)
+                               ? std::make_shared<std::atomic<std::size_t>>(0)
+                               : nullptr) {}
 
     pb::CommandRequest cmd_;
     std::unordered_set<std::string> kill_switched_os_;
+    std::shared_ptr<std::atomic<std::size_t>> secret_refusals_;
 };
+
+static_assert(!std::is_copy_assignable_v<ClassifiedCommand> &&
+                  !std::is_move_assignable_v<ClassifiedCommand>,
+              "ClassifiedCommand assignment would skip the secret wipe (ADR-3011)");
 
 /// #3687 (Gate 6 governance fix): the per-action kill-switch DECISION
 /// `finalize_classified_command` applies (below), extracted to its own
@@ -412,7 +457,8 @@ kill_switch_denial(const CommandCapability& cap, const KillSwitchFn& action_allo
     std::string_view raw_plugin, std::string_view raw_action, const std::string& command_id,
     const std::unordered_map<std::string, std::string>& parameters,
     const std::string& payload, int stagger_seconds, int delay_seconds,
-    const std::string& target_arm, const std::string& execution_id) {
+    const std::string& target_arm, const std::string& execution_id,
+    const SecretOpenFn& open_secret) {
     auto kill_switched_os = kill_switch_denial(cap, action_allowed);
     if (!kill_switched_os) {
         return std::unexpected(kill_switched_os.error());
@@ -434,6 +480,12 @@ kill_switch_denial(const CommandCapability& cap, const KillSwitchFn& action_allo
     const std::map<std::string, std::string> ordered_params(parameters.begin(), parameters.end());
     cmd.set_dispatch_tag(
         compute_dispatch_tag(cap, raw_plugin, raw_action, ordered_params, target_arm, execution_id));
+
+    // ADR-3011: LAST, after classify, authorize, the kill switch and the tag: the one place a
+    // secret is opened. It enters the wire message only, never `parameters` or the tag above.
+    if (auto attached = attach_dispatch_secrets(cap, parameters, open_secret, cmd); !attached) {
+        return std::unexpected(std::move(attached.error()));
+    }
 
     return ClassifiedCommand(std::move(cmd), std::move(*kill_switched_os));
 }
@@ -472,6 +524,29 @@ struct PluginMeta {
     std::vector<std::string> actions;
 };
 
+// -- Command writes on a direct agent stream ----------------------------------
+
+/// The write boundary of a direct agent's Subscribe stream: the interface type (which the live
+/// `grpc::ServerReaderWriter` derives from), so a test can stand a fake in for it.
+using AgentCommandStream =
+    grpc::ServerReaderWriterInterface<pb::CommandRequest, pb::CommandResponse>;
+
+/// Deadline for one command write: kStreamWriteDeadline per started kStreamWriteDeadlineUnitBytes
+/// of the serialised command (the rate the update-download chunk bound allows), for at most
+/// kStreamWriteDeadlineMaxUnits units. That cap is the maximum, enforced here rather than assumed
+/// from a size limit elsewhere.
+// ponytail: no flag; add one when an operator reports a cancel on a healthy slow link.
+inline constexpr std::chrono::seconds kStreamWriteDeadline{30};
+inline constexpr std::size_t kStreamWriteDeadlineUnitBytes{64 * 1024};
+inline constexpr std::size_t kStreamWriteDeadlineMaxUnits{64};
+
+[[nodiscard]] constexpr std::chrono::seconds stream_write_deadline(std::size_t wire_bytes) {
+    const std::size_t units = wire_bytes / kStreamWriteDeadlineUnitBytes +
+                              (wire_bytes % kStreamWriteDeadlineUnitBytes != 0 ? 1u : 0u);
+    return kStreamWriteDeadline * static_cast<int>(std::clamp<std::size_t>(
+                                      units, 1u, kStreamWriteDeadlineMaxUnits));
+}
+
 // -- Agent session (one per connected agent) ----------------------------------
 //
 // IMMUTABILITY CONTRACT: the identity fields (agent_id..scopable_tags) are
@@ -480,7 +555,8 @@ struct PluginMeta {
 // does not edit in place. Lock-free readers (scope evaluation, the DEX perf
 // provider) depend on this — NONE of them reads `gateway_node`,
 // `gateway_wire_capabilities`, or `gateway_stream_home_id` (verified: their
-// readers are send_to/send_to_all, `has_remote_presence`,
+// readers are AgentRegistry::deliver (behind send_to/send_to_all),
+// `send_via_directory`, `has_remote_presence`,
 // `lacks_local_delivery_path`/`needs_directory_consult` (#5685 hp-1, via
 // `no_delivery_path`, which only TRY-locks `stream_mu`) and
 // agent_registry.cpp's own gateway_stream_home_id() accessor, all under
@@ -493,16 +569,36 @@ struct PluginMeta {
 // instead, which both raced stream_mu's readers and contradicted this
 // comment) and the atomics last_activity_epoch_ms and
 // presence_plugins_published and presence_plugins_retry_after_ms (written by HeartbeatIngestion). `session_id` is ALSO
-// rewritten in place after publication, by AgentRegistry::map_session under
+// rewritten in place after publication, by AgentRegistry::map_session (and by
+// set_stream, which shares its body) under
 // AgentRegistry::mu_ (an exception to the identity-field rule above): read
 // it only through session_is()/session_id_of(), never through a
 // get_session()/find_by_session() pointer after the lock is released (#5684).
+//
+// LOCKS. Each session has two, with different jobs:
+//   stream_mu  guards the post-publication connection fields named above. It is held to read or
+//              write them, never across a stream write.
+//   write_mu   serialises writes on the stream and is the ONLY lock held across one. Every write
+//              is registered with the registry's write watchdog, which cancels the stream when
+//              the write is still in flight at its deadline (stream_write_deadline).
+// A sender takes write_mu, reads the fields under stream_mu, releases stream_mu, then writes.
+// detach_stream unpublishes the stream, waits for write_mu, then clears the stream's context and
+// certificate if they are still its own: a stream's handler returns only once no write can still
+// be using that stream or its context, and detach_stream does not clear the context and
+// certificate while a write is still using the stream. (set_stream and clear_stream_if_session
+// replace or clear the published fields at once.)
+// reap_stale_sessions try-locks write_mu and never waits on it: a session with a command write in
+// flight is left to that write's deadline.
+// ORDER: write_mu -> stream_mu -> gw_pending_mu_; write_mu -> the watchdog's own mutex;
+// AgentRegistry::mu_ -> stream_mu (set_stream). Never hold mu_ or stream_mu while waiting for
+// write_mu; never take mu_ under stream_mu or write_mu. Code that takes only mu_ and stream_mu, or
+// only try-locks write_mu, never waits on a stream write.
 // (Governance G3 cpp-safety — keep it true.)
 
 struct AgentSession {
     std::string agent_id;
     // Unique per connection — used to prevent stale cleanup races. Rewritten in place by
-    // map_session under AgentRegistry::mu_: read only via session_is()/session_id_of().
+    // map_session/set_stream under AgentRegistry::mu_: read only via session_is()/session_id_of().
     std::string session_id;
     std::string hostname;
     std::string os;
@@ -528,7 +624,7 @@ struct AgentSession {
     std::string cluster_id;
 
     // Stream pointer -- valid only while Subscribe() RPC is active.
-    grpc::ServerReaderWriter<pb::CommandRequest, pb::CommandResponse>* stream = nullptr;
+    AgentCommandStream* stream = nullptr;
     grpc::ServerContext* server_context = nullptr; // for timeout cancellation
     // PR3 H-1: the client leaf PEM presented when this Subscribe stream was
     // established, captured so a background sweep can re-evaluate revocation on
@@ -536,6 +632,13 @@ struct AgentSession {
     // the agent presented no client cert. Guarded by stream_mu alongside stream/
     // server_context.
     std::string peer_cert_pem;
+    /// ADR-3011: true only when the Subscribe call that attached the current stream presented the
+    /// agent's own verified client certificate (`AgentServiceImpl::stream_identity_bound`). Stored
+    /// by `set_stream` in the same `stream_mu` hold as the stream pointer and cleared with it, so
+    /// the send path reads the flag and the stream together and cannot judge one connection and
+    /// write another. Default false: every `set_stream` caller that does not say so stays
+    /// fail-closed for a secret-bearing command.
+    bool stream_identity_bound = false;
     /// PLAN item 5 (CC-03): the literal wire-capability strings this agent's
     /// gateway advertised on its most recent CONNECTED
     /// `StreamStatusNotification` — empty for a direct (non-gateway) agent
@@ -556,6 +659,8 @@ struct AgentSession {
     /// (`GatewayUpstreamServiceImpl::NotifyStreamStatus`).
     std::string gateway_stream_home_id;
     std::mutex stream_mu;
+    /// Serialises writes on `stream`; the only lock held across one (LOCKS, above).
+    std::mutex write_mu;
 
     /// #5685 follow-up: set once this session's `plugin_names` reached the durable presence row
     /// (a successful `OfflineEndpointStore::upsert` that carried them), so later heartbeats skip
@@ -577,7 +682,12 @@ struct AgentSession {
 
 class AgentRegistry {
 public:
-    explicit AgentRegistry(EventBus& bus, yuzu::MetricsRegistry& metrics);
+    /// `write_sweep_interval` is how often the write watchdog looks for a command write past its
+    /// deadline; 0 starts no sweeper thread (tests, which drive
+    /// `write_watchdog_for_test().sweep_once()` themselves).
+    explicit AgentRegistry(EventBus& bus, yuzu::MetricsRegistry& metrics,
+                           std::chrono::milliseconds write_sweep_interval =
+                               std::chrono::milliseconds{1000});
 
     /// Register (or re-register) an agent. On re-registration, first revokes any device tokens
     /// bound to this agent_id (W1.5 / #823, corrected by #3401 — see `revoke_by_device`) BEFORE
@@ -611,10 +721,29 @@ public:
     [[nodiscard]] std::expected<std::shared_ptr<AgentSession>, std::string>
     register_agent(const pb::AgentInfo& info);
 
-    void set_stream(const std::string& agent_id,
-                    grpc::ServerReaderWriter<pb::CommandRequest, pb::CommandResponse>* stream,
-                    grpc::ServerContext* context = nullptr,
-                    const std::string& peer_cert_pem = {});
+    /// Attach a direct agent's Subscribe stream. A non-empty `session_id` is mapped in the same
+    /// `mu_` hold (as `map_session` does it), so the stream and the session id are published
+    /// together. Returns the session attached to, which the handler passes to `detach_stream`;
+    /// nullptr for an unknown agent.
+    std::shared_ptr<AgentSession> set_stream(const std::string& agent_id,
+                                             AgentCommandStream* stream,
+                                             grpc::ServerContext* context = nullptr,
+                                             const std::string& peer_cert_pem = {},
+                                             const std::string& session_id = {},
+                                             bool identity_bound = false);
+
+    /// A stream's handler calls this on every exit path before it returns. It unpublishes `stream`
+    /// if that is still the session's stream (a finished stream is cleared by identity), waits for
+    /// write_mu, then clears the stream's context and certificate if they are still its own, so a
+    /// send already using the stream has returned when this does, and this call does not clear the
+    /// context and certificate while that write is still using the stream. Takes no registry-wide
+    /// lock, so it also covers a session a re-registration has since replaced. A null session is a
+    /// no-op; safe to call more than once.
+    void detach_stream(const std::shared_ptr<AgentSession>& session,
+                       const AgentCommandStream* stream) noexcept;
+
+    /// TEST ONLY: the watchdog that bounds command writes.
+    OtaTransferWatchdog& write_watchdog_for_test() { return write_watchdog_; }
 
     void clear_stream(const std::string& agent_id);
 
@@ -637,7 +766,8 @@ public:
     /// Update last_activity timestamp for an agent (called on heartbeat + subscribe reads).
     void touch_activity(const std::string& agent_id);
 
-    /// Cancel Subscribe streams for agents that haven't heartbeated within the timeout.
+    /// Cancel Subscribe streams for agents that haven't heartbeated within the timeout. A session
+    /// with a command write in flight is left alone; the write deadline bounds that write.
     void reap_stale_sessions(std::chrono::seconds timeout);
 
     void remove_agent(const std::string& agent_id);
@@ -1064,9 +1194,10 @@ public:
     /// a direct agent has a stream, a gateway agent has a `gateway_node`. False
     /// for an unknown id (that is a plain local miss, handled by the caller).
     /// Takes `mu_` only to copy the session pointer, then only TRY-locks
-    /// `stream_mu` (never both at once): a held `stream_mu` means a send to the
-    /// session is in flight, so it is reported as HAVING a path. A stalled
-    /// stream write therefore cannot stall a caller of this.
+    /// `stream_mu` (never both at once): a held `stream_mu` means the
+    /// connection fields are being read or published, and is reported as HAVING
+    /// a path. `stream_mu` is never held across a stream write, so a caller of
+    /// this never waits on one.
     [[nodiscard]] bool lacks_local_delivery_path(const std::string& agent_id) const;
 
     /// What `GatewayRouteFallback::prepare` asks per candidate, in ONE registry lookup: true when
@@ -1121,7 +1252,8 @@ public:
     /// so a true zero; published by the health sweep as yuzu_fleet_retired_tar_plugin_agents.
     std::size_t retired_tar_only_count() const;
 
-    // Map a session_id to an agent_id (called when Subscribe completes handshake).
+    // Map a session_id to an agent_id (gateway registration; a direct Subscribe maps through
+    // set_stream).
     void map_session(const std::string& session_id, const std::string& agent_id);
 
     // Look up agent session by session_id (for heartbeat validation).
@@ -1350,6 +1482,17 @@ private:
     std::unordered_map<std::string, std::string> session_to_agent_;
     EventBus& bus_;
     yuzu::MetricsRegistry& metrics_;
+
+    /// `map_session`'s body. Caller holds `mu_`.
+    void map_session_locked(const std::string& session_id, const std::string& agent_id);
+    /// The one send path of `send_to` and `send_to_all`: queue `cmd` for a gateway-routed session,
+    /// or write it on the direct stream under `deadline`. Returns whether it was queued, or what
+    /// the write returned. Caller holds `s.write_mu`.
+    bool deliver(AgentSession& s, const std::string& agent_id, const ClassifiedCommand& cmd,
+                 std::chrono::seconds deadline);
+    /// Cancels a direct stream whose command write is still in flight at its deadline. This
+    /// registry's own instance, so the bound cannot be left unwired.
+    OtaTransferWatchdog write_watchdog_;
 
     /// HA WS-5 (ADR-2002 §7a). Empty = presence unconfigured (local-only
     /// behavior, unchanged from pre-WS-5). Set once via configure_presence
@@ -1728,5 +1871,89 @@ private:
         std::unordered_map<std::string, std::vector<double>>& commit_os,
         std::unordered_map<std::string, std::vector<double>>& disk_lat_os);
 };
+
+/// #7658: the fleet-health sweep's own health, so a rollup gone stale is visible. Both are
+/// unlabelled and per core replica.
+inline constexpr const char* kHealthSweepFailuresCounter =
+    "yuzu_server_health_sweep_failures_total";
+inline constexpr const char* kHealthSweepFailuresHelp =
+    "Cumulative fleet-health sweeps (the 15 s recompute_metrics pass) that threw and were "
+    "contained, per core replica. A failed sweep can leave the yuzu_fleet_* families half "
+    "published for up to one interval; the thread and the process continue and the next tick "
+    "runs the sweep again. A non-zero increase() means the fleet rollups were stale for that "
+    "interval; no shipped alert reads it";
+inline constexpr const char* kHealthSweepLastSuccessGauge =
+    "yuzu_fleet_health_sweep_last_success_timestamp_seconds";
+inline constexpr const char* kHealthSweepLastSuccessHelp =
+    "Unix time in seconds at which the last SUCCESSFUL fleet-health sweep finished, per core "
+    "replica. Set at the end of every sweep that completed and never cleared, so it is absent "
+    "only until the first success. time() minus this value is how stale the yuzu_fleet_* "
+    "rollups are; it stops advancing while sweeps keep throwing";
+
+/// Time-based log limiter for run_health_sweep_contained: the first failure logs, then at most
+/// one line per `kHealthSweepLogInterval`, so a persistent fault cannot flood the log at the 15 s
+/// cadence. Nothing resets on success (a flapping fault stays rate-limited). Lock-free.
+class HealthSweepLogLimiter {
+public:
+    static constexpr std::chrono::minutes kHealthSweepLogInterval{5};
+
+    /// True when a line may be logged at `now`; records it as the last logged time. Failures are
+    /// counted regardless (see `total`).
+    bool should_log(std::chrono::steady_clock::time_point now) noexcept {
+        total_.fetch_add(1, std::memory_order_relaxed);
+        const auto now_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+        auto last = last_log_ns_.load(std::memory_order_relaxed);
+        for (;;) {
+            if (last != kNever &&
+                now_ns - last < std::chrono::nanoseconds{kHealthSweepLogInterval}.count())
+                return false;
+            if (last_log_ns_.compare_exchange_weak(last, now_ns, std::memory_order_relaxed))
+                return true;
+        }
+    }
+    /// Failures seen by this limiter (logged or not), for the log line only.
+    std::uint64_t total() const noexcept { return total_.load(std::memory_order_relaxed); }
+
+private:
+    static constexpr std::int64_t kNever = INT64_MIN;
+    std::atomic<std::int64_t> last_log_ns_{kNever};
+    std::atomic<std::uint64_t> total_{0};
+};
+
+/// Runs one fleet-health sweep body (server.cpp's recompute thread passes
+/// `AgentHealthStore::recompute_metrics`) so that a throw (for example an allocation failure in a
+/// labelled series) is CONTAINED: it ends that sweep only, never the thread or the process, and the
+/// next tick runs the sweep again. Returns true when the sweep completed. Every caught failure
+/// (std::exception or not) increments `kHealthSweepFailuresCounter` once; the log is rate-limited
+/// by `limiter` (first failure, then at most once per five minutes). Never throws.
+template <class Sweep>
+inline bool run_health_sweep_contained(Sweep&& sweep, yuzu::MetricsRegistry& metrics,
+                                       HealthSweepLogLimiter& limiter) noexcept {
+    const char* what = nullptr;
+    std::string detail_text;
+    try {
+        sweep();
+        return true;
+    } catch (const std::exception& e) {
+        what = "exception";
+        try {
+            detail_text = e.what();
+        } catch (...) {}
+    } catch (...) {
+        what = "unknown exception";
+    }
+    try {
+        metrics.counter(kHealthSweepFailuresCounter).increment();
+    } catch (...) {}
+    if (limiter.should_log(std::chrono::steady_clock::now())) {
+        try {
+            spdlog::error("Fleet health sweep failed ({}{}{}); the next sweep will run (failure "
+                          "#{} since start)",
+                          what, detail_text.empty() ? "" : ": ", detail_text, limiter.total());
+        } catch (...) {}
+    }
+    return false;
+}
 
 } // namespace yuzu::server::detail

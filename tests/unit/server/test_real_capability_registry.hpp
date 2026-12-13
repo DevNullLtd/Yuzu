@@ -35,6 +35,7 @@
 #include "capability_decls/plugin_action_catalogue_execution_artifacts.hpp"
 #include "capability_decls/plugin_action_catalogue_windows_optional_features.hpp"
 #include "capability_decls/plugin_action_catalogue_peripherals.hpp"
+#include "capability_decls/plugin_action_catalogue_san_inventory.hpp"
 #include "capability_decls/plugin_action_catalogue_printing.hpp"
 #include "capability_decls/plugin_action_catalogue_browser_policy.hpp"
 #include "capability_decls/plugin_action_catalogue_update_source_trust.hpp"
@@ -52,7 +53,9 @@
 #include "capability_decls/plugin_action_catalogue_virtualization.hpp"
 #include "capability_decls/plugin_action_catalogue_remote_access_audit.hpp"
 #include "capability_decls/plugin_action_catalogue_process_introspect.hpp"
+#include "capability_decls/plugin_action_catalogue_certificates.hpp"
 #include "capability_decls/plugin_action_catalogue_file_search.hpp"
+#include "capability_decls/plugin_action_catalogue_interaction.hpp"
 #include "command_capability.hpp"
 
 #include <string_view>
@@ -78,6 +81,7 @@ inline const yuzu::server::CommandCapabilityRegistry& real_capability_registry()
         capdecls::plugin_action_catalogue_execution_artifacts(),
         capdecls::plugin_action_catalogue_windows_optional_features(),
         capdecls::plugin_action_catalogue_peripherals(),
+        capdecls::plugin_action_catalogue_san_inventory(),
         capdecls::plugin_action_catalogue_printing(),
         capdecls::plugin_action_catalogue_browser_policy(),
         capdecls::plugin_action_catalogue_update_source_trust(),
@@ -94,8 +98,10 @@ inline const yuzu::server::CommandCapabilityRegistry& real_capability_registry()
         capdecls::plugin_action_catalogue_remote_access_audit(),
         capdecls::plugin_action_catalogue_process_introspect(),
         capdecls::plugin_action_catalogue_file_search(),
+        capdecls::plugin_action_catalogue_interaction(),
         capdecls::plugin_action_catalogue_middleware(),
         capdecls::plugin_action_catalogue_virtualization(),
+        capdecls::plugin_action_catalogue_certificates(),
         capdecls::core_dispatch_capabilities(),
     };
     return reg;

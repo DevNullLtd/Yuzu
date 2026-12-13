@@ -9,14 +9,14 @@
 /// seam this file is comment-coordinated with; the caps below MUST match it).
 ///
 /// KEY DIFFERENCE from the sibling sources (installed_software / device_ci):
-/// per ADR-0024 Decision 3 / roadmap D-2 the server hash-skips on the SHA-256
+/// per ADR-3018 Decision 3 / roadmap D-2 the server hash-skips on the SHA-256
 /// of the RAW received blob bytes — it never re-derives a canonical form from
 /// re-parsed rows. So this source needs only STABLE bytes across collects of
 /// the same detected state (sort + dedup; the plugin already converts countdowns
 /// to absolute dates), NOT a server-byte-identical canonicalisation. §3.3 field
 /// hygiene (sync_canonical clamp_field) still applies as defence-in-depth.
 ///
-/// Per-user carve-out (ADR-0024 Decision 11): records may carry
+/// Per-user carve-out (ADR-3018 Decision 11): records may carry
 /// `user_scope=user` + a `user_ref`. The `--license-scan-user-ref` knob is
 /// applied HERE, before the blob is built: `collect` passes the plugin's local
 /// profile name through, `hash` replaces it with a per-agent keyed pseudonym
@@ -38,7 +38,7 @@
 
 namespace yuzu::agent {
 
-/// The `--license-scan-user-ref` knob (ADR-0024 Decision 11). Default `hash`.
+/// The `--license-scan-user-ref` knob (ADR-3018 Decision 11). Default `hash`.
 enum class UserRefMode { collect, hash, omit };
 
 /// Wire token for the effective mode — emitted verbatim into the `cfg|` record
@@ -76,7 +76,7 @@ struct LicenseScanParse {
     std::vector<LicRecord> records; ///< `lic|` rows only, fields §3.3-clamped
     /// True iff a CYCLE-BLOCKING surface reported `probe_status|<s>|error`. Two
     /// classes block: a platform *primary* enumeration surface (slp_wmi /
-    /// pkg_metadata / mas_receipt — ADR-0024 D3) and an *authoritative* surface
+    /// pkg_metadata / mas_receipt — ADR-3018 D3) and an *authoritative* surface
     /// whose records would wrongly read as "licence gone" if full-replaced away on
     /// a transient error (entitlement_certs, flexlm_lic; slp_wmi is both). An
     /// authoritative secondary surface therefore keeps last-good exactly like a
@@ -90,11 +90,11 @@ struct LicenseScanParse {
 /// Parse `license_scan` `list` output: keep `lic|` records (fields clamped via
 /// sync_canonical clamp_field, §3.3 layer 2), read `probe_status|` lines ONLY
 /// for the empty-vs-error guard, and skip every other kind (`ent|`, `cfg|`,
-/// blank, unknown) — forward-compat tolerance (ADR-0024 D3).
+/// blank, unknown) (ADR-3018 D3).
 YUZU_EXPORT LicenseScanParse parse_license_scan_output(const std::string& out);
 
 /// HMAC-SHA256(key, profile) truncated to the first 16 lowercase hex chars
-/// (ADR-0024 D11 pseudonym). `key` is the raw 32-byte k_agent. Deterministic:
+/// (ADR-3018 D11 pseudonym). `key` is the raw 32-byte k_agent. Deterministic:
 /// same key + same profile → same 16 hex (pseudonym stability across restarts).
 YUZU_EXPORT std::string user_ref_hmac16(std::string_view key, std::string_view profile);
 
@@ -119,7 +119,7 @@ YUZU_EXPORT std::string software_licensing_canonical_blob(std::vector<LicRecord>
 /// KvStore*) keeps the source unit-testable with a fake key store and lets the
 /// tests assert k_agent never leaks (roadmap R16).
 struct SoftwareLicensingConfig {
-    UserRefMode user_ref_mode{UserRefMode::hash}; ///< default hash (ADR-0024 D11)
+    UserRefMode user_ref_mode{UserRefMode::hash}; ///< default hash (ADR-3018 D11)
     /// Read a persisted value (returns "" when absent). Namespace-scoped upstream.
     std::function<std::string(std::string_view key)> kv_get;
     /// Persist a value. Namespace-scoped upstream.

@@ -2,11 +2,11 @@
  * process_introspect_plugin.cpp -- read-only introspection of ONE process.
  *
  * "inspect" -- one numeric pid and one closed-enum facet per dispatch: resource_limits,
- * sigmasks, caps, seccomp, oom, sched (Linux; macOS answers sched's nice value through libproc and
- * the rest as permanent unsupported rows; Windows is PLANNED). Numbers, masks and
- * fixed tokens only: never file or memory contents, environment values, socket payloads or
- * command-line arguments. One action covers every facet; data above that tier is a NEW action,
- * never a new facet.
+ * sigmasks, caps, seccomp, oom, sched (Linux; macOS answers sched's nice value through libproc,
+ * Windows sched's priority class and CPU list through one limited-rights process handle, and each
+ * answers the rest as permanent unsupported rows). Numbers, masks and fixed tokens only: never
+ * file or memory contents, environment values, socket payloads or command-line arguments. One
+ * action covers every facet; data above that tier is a NEW action, never a new facet.
  *
  * Portable except the single dispatch #if selecting the leg (`kLeg`, `kLegExceptionToken`);
  * all three descriptor legs are declared unconditionally for the capability-matrix generator.
@@ -15,8 +15,6 @@
 #include <yuzu/plugin.hpp>
 
 #include "process_introspect_legs.hpp"
-
-#include <planned_leg.hpp>
 
 #include <string_view>
 
@@ -58,13 +56,29 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "the start time survives an exec, so the token does not tell a program from the one it "
          "exec'd into"},
         /* .windows_leg = */
-        {YUZU_SUPPORT_PLANNED, 1, "NtQueryInformationProcess and toolhelp snapshots",
-         "not read yet: one unsupported status row, windows:planned"},
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "OpenProcess with PROCESS_QUERY_LIMITED_INFORMATION and SYNCHRONIZE only, then "
+         "GetProcessId, WaitForSingleObject, GetProcessTimes, GetPriorityClass and "
+         "GetProcessAffinityMask on that one handle, in agent-core's bounded worker",
+         "constrained: of the six facets only sched is read: the priority class and the CPU list "
+         "of the process's primary processor group (nice and realtime priority read as a dash); "
+         "resource_limits is not exposed for another process and sigmasks, caps, seccomp and oom "
+         "have no Windows equivalent here, so each answers one unsupported status row and reads "
+         "nothing; these answers and the constrained sched status are permanent, not a degraded "
+         "read: do not retry or alert on them; permission_denied only when the kernel refuses the "
+         "open; for sched, a supplied start_time that no longer matches is refused as pid_reused "
+         "(the other five facets are answered before any read and never check it) and a process "
+         "that exits during the read as torn_read; the read has a 5 second deadline: an "
+         "unanswered call reads deadline_exceeded, while that call is still blocked the next "
+         "dispatch reads abandoned_call_pending instead of starting another, and a dispatch that "
+         "overlaps another's healthy read reads call_in_progress (each is one unavailable status "
+         "row and no other row); the token's boot part is 00000000 and the rest is the process "
+         "creation time, so two processes with one pid and one 100 ns creation time are not told "
+         "apart"},
     },
 };
 
-// This build's leg and its exception token, defined together. Windows answers `planned` through
-// the shared reporter.
+// This build's leg and its exception token, defined together.
 #if defined(__linux__)
 constexpr yuzu::process_introspect::LegFn kLeg = &yuzu::process_introspect::run_linux;
 constexpr const char* kLegExceptionToken = "linux:leg:exception";
@@ -72,10 +86,7 @@ constexpr const char* kLegExceptionToken = "linux:leg:exception";
 constexpr yuzu::process_introspect::LegFn kLeg = &yuzu::process_introspect::run_macos;
 constexpr const char* kLegExceptionToken = "macos:leg:exception";
 #elif defined(_WIN32)
-int run_planned(yuzu::CommandContext& ctx, const yuzu::process_introspect::Request&) {
-    return yuzu::shared::report_planned(ctx, "inspect");
-}
-constexpr yuzu::process_introspect::LegFn kLeg = &run_planned;
+constexpr yuzu::process_introspect::LegFn kLeg = &yuzu::process_introspect::run_windows;
 constexpr const char* kLegExceptionToken = "windows:leg:exception";
 #else
 #error "process_introspect: unsupported platform"

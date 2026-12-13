@@ -1,4 +1,4 @@
-captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith) · leg-hash 23dda8161132
+captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith) · leg-hash 550edcb6d369
 == action=ping
 pong
 [result_status] UNDECLARED / UNKNOWN / 
@@ -7,3 +7,6 @@ pong
 echo: (no message)
 [result_status] UNDECLARED / UNKNOWN / 
 
+
+== action=secret_check
+[not captured] agent-context: the secret exists only when the agent delivers one with a command over a server stream, which plugin-capture does not provide; without one the action answers absent

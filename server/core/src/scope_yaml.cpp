@@ -63,6 +63,25 @@ std::size_t count_dash_lines(std::string_view block) {
     return n;
 }
 
+// Index one past the closing quote of the literal opening at `i` (expr[i] is the
+// quote), or expr.size() when unterminated. Mirrors the engine's read_string
+// escape rule: a backslash followed by the active quote or a backslash is an
+// escaped pair (only when a next character exists); any other backslash is
+// literal.
+size_t skip_quoted_literal(std::string_view expr, size_t i) {
+    const char quote = expr[i];
+    ++i;
+    while (i < expr.size() && expr[i] != quote) {
+        if (expr[i] == '\\' && i + 1 < expr.size()) {
+            const char next = expr[i + 1];
+            if (next == quote || next == '\\')
+                ++i; // step onto the escaped char; consumed below
+        }
+        ++i;
+    }
+    return i < expr.size() ? i + 1 : expr.size();
+}
+
 } // namespace
 
 ScopeBlock parse_scope_block(const std::string& yaml_source) {
@@ -189,15 +208,9 @@ std::expected<std::string, ResultSetError> resolve_scope_aliases(std::string_vie
     while (i < expr.size()) {
         char c = expr[i];
         if (c == '"' || c == '\'') { // copy quoted literal verbatim
-            char quote = c;
-            out += c;
-            for (++i; i < expr.size(); ++i) {
-                out += expr[i];
-                if (expr[i] == quote) {
-                    ++i;
-                    break;
-                }
-            }
+            const size_t end = skip_quoted_literal(expr, i);
+            out.append(expr.substr(i, end - i)); // raw span, backslashes included
+            i = end;
             continue;
         }
         bool at_boundary = (i == 0) || !is_scope_ident_char(expr[i - 1]);
@@ -243,12 +256,7 @@ scope_refs_failing_owner_check(std::string_view expr, const std::string& owner,
     while (i < expr.size()) {
         char c = expr[i];
         if (c == '"' || c == '\'') {
-            char quote = c;
-            for (++i; i < expr.size(); ++i)
-                if (expr[i] == quote) {
-                    ++i;
-                    break;
-                }
+            i = skip_quoted_literal(expr, i);
             continue;
         }
         bool at_boundary = (i == 0) || !is_scope_ident_char(expr[i - 1]);

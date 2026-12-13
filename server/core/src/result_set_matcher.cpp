@@ -397,8 +397,21 @@ int echo_row_count(std::string_view output) {
     if (output.starts_with("error|"))
         return 0;
     // Prefer the authoritative trailer the plugin emits.
-    if (const auto total = echo_trailer_total(output))
-        return *total;
+    // Legacy echo_rows_ge accepts the full non-negative int range and LF framing.
+    // Only the last line can declare a total, never a marker within a data row.
+    auto trailer = output;
+    if (trailer.ends_with('\n'))
+        trailer.remove_suffix(1);
+    if (const auto nl = trailer.rfind('\n'); nl != std::string_view::npos)
+        trailer.remove_prefix(nl + 1);
+    constexpr std::string_view prefix = "__total__|";
+    if (trailer.starts_with(prefix)) {
+        const auto tail = trailer.substr(prefix.size());
+        int n = 0;
+        auto [ptr, ec] = std::from_chars(tail.data(), tail.data() + tail.size(), n);
+        if (ec == std::errc{} && ptr == tail.data() + tail.size() && n >= 0)
+            return n;
+    }
     // Fallback: count data lines (exclude schema/total/blank).
     int n = 0;
     for (const auto& line : split_lines(output)) {

@@ -110,10 +110,13 @@ void send_refusal(httplib::Response& res, const Refusal& r) {
 }
 
 void send_zero_reach(httplib::Response& res, const ZeroReach& z) {
-    const bool retry = zero_reach_retryable(z.cause);
-    // A chokepoint denial is a permission-class refusal (403), a bad scope a caller error (400);
-    // everything else is a fleet-state fact (503). No `default:`: a new cause is a build
-    // failure here, not a silent 503.
+    bool retry = zero_reach_retryable(z.cause);
+    std::string_view token = zero_reach_token(z.cause);
+    // A chokepoint denial is answered by its class (`zero_reach_denial`): a permission refusal is
+    // a 403 `dispatch_denied`, a caller mistake (an unknown secret reference) a 400 and a failed
+    // read (ADR-3011) a retryable 500, each with the denial's own token; a bad scope is a caller
+    // error (400); everything else is a fleet-state fact (503). No `default:`: a new cause is a
+    // build failure here, not a silent 503.
     int status = 503;
     switch (z.cause) {
     case ZeroReachCause::InvalidScope:
@@ -121,6 +124,12 @@ void send_zero_reach(httplib::Response& res, const ZeroReach& z) {
         break;
     case ZeroReachCause::Denied:
         status = 403;
+        if (z.denial) {
+            const auto d = zero_reach_denial(z.denial->reason);
+            status = d.status;
+            retry = d.retryable;
+            token = d.token;
+        }
         break;
     case ZeroReachCause::NoTargets:
         status = 422;
@@ -138,7 +147,7 @@ void send_zero_reach(httplib::Response& res, const ZeroReach& z) {
     res.status = status;
     nlohmann::json err{{"code", status},
                        {"message", z.message},
-                       {"reason", std::string(zero_reach_token(z.cause))},
+                       {"reason", std::string(token)},
                        {"retry_after_ms", retry ? nlohmann::json(5000) : nlohmann::json(nullptr)},
                        {"correlation_id", detail::ensure_correlation_id(res)},
                        {"command_id", z.command_id},
@@ -146,6 +155,8 @@ void send_zero_reach(httplib::Response& res, const ZeroReach& z) {
                        {"agents_quarantined", z.agents_quarantined},
                        {"agents_unknown_plugin", z.agents_unknown_plugin},
                        {"agents_kill_switched_os", z.agents_kill_switched_os}};
+    if (!z.remediation.empty())
+        err["remediation"] = z.remediation;
     res.set_content(
         nlohmann::json{{"error", std::move(err)}, {"meta", {{"api_version", "v1"}}}}.dump(),
         "application/json");

@@ -1,6 +1,7 @@
 #include "software_hosts_model.hpp"
 
 #include "ascii_fold.hpp"
+#include "inventory_blob_v3.hpp"
 #include "list_keyset.hpp"
 #include "model_param_helpers.hpp"
 #include "offline_endpoint_types.hpp"
@@ -38,7 +39,9 @@ std::expected<HostsRequest, std::string> parse_hosts_params(const Params& p) {
     r.cursor = first_param_or_empty(p, "cursor");
     const std::string before = first_param_or_empty(p, "last_synced_before");
     const std::string limit = first_param_or_empty(p, "limit");
-    if (auto bad = swc::text_error({&search, &r.cursor, &before}, {}))
+    const std::string coverage = first_param_or_empty(p, "component_coverage");
+    std::string kind = first_param_or_empty(p, "component_kind");
+    if (auto bad = swc::text_error({&search, &r.cursor, &before, &coverage, &kind}, {}))
         return std::unexpected(*bad);
     r.q = sc::clamp_utf8(search, sc::kSearchMaxBytes);
     if (r.cursor.size() > swc::kCursorMaxBytes)
@@ -49,6 +52,14 @@ std::expected<HostsRequest, std::string> parse_hosts_params(const Params& p) {
             return std::unexpected("invalid last_synced_before (expected a non-negative epoch)");
         r.last_synced_before = *v;
     }
+    if (!coverage.empty() && coverage != "incomplete")
+        return std::unexpected("invalid component_coverage (expected incomplete)");
+    if (!kind.empty() && kind != "java" && kind != "native" && kind != "python" && kind != "node")
+        return std::unexpected("invalid component_kind (expected java, native, python or node)");
+    if (!kind.empty() && coverage.empty())
+        return std::unexpected("component_kind requires component_coverage=incomplete");
+    r.component_incomplete = !coverage.empty();
+    r.component_kind = std::move(kind);
     const auto lim = swc::read_limit(limit, swc::kCatalogueDefaultLimit, swc::kCataloguePageMax);
     if (!lim)
         return std::unexpected(lim.error());
@@ -81,7 +92,11 @@ resolve_host_search(std::string_view q, const Roster& roster, const authz::Visib
 
 std::string hosts_fingerprint(const HostsRequest& rq) {
     const std::string before = std::to_string(rq.last_synced_before);
-    return fnv1a_hex16("hosts" + length_prefixed({&rq.q, &before}));
+    std::string in = "hosts" + length_prefixed({&rq.q, &before});
+    // Appended only when set, so an unfiltered cursor keeps the fingerprint it always had.
+    if (rq.component_incomplete)
+        in += "|incomplete" + length_prefixed({&rq.component_kind});
+    return fnv1a_hex16(in);
 }
 
 std::string audit_target(const HostsRequest& rq) {
@@ -90,6 +105,10 @@ std::string audit_target(const HostsRequest& rq) {
         out += ";q=" + ::yuzu::log_token(rq.q);
     if (rq.last_synced_before > 0)
         out += ";last_synced_before=" + std::to_string(rq.last_synced_before);
+    if (rq.component_incomplete)
+        out += ";component_coverage=incomplete";
+    if (!rq.component_kind.empty())
+        out += ";component_kind=" + ::yuzu::log_token(rq.component_kind);
     return out;
 }
 
@@ -131,6 +150,8 @@ decode_hosts_cursor(std::string_view token, std::string_view fp) {
 HostsQuery make_query(const HostsRequest& rq) {
     HostsQuery q;
     q.last_synced_before = rq.last_synced_before;
+    q.component_incomplete = rq.component_incomplete;
+    q.component_kind = rq.component_kind;
     q.limit = static_cast<int>(rq.limit);
     return q;
 }
@@ -152,9 +173,14 @@ read_hosts_page(const HostsReader& read, const HostsRequest& rq, const authz::Vi
 nlohmann::json host_row_json(const SoftwareHostRow& r, const software_list::DeviceFacts& facts) {
     nlohmann::json facets = nlohmann::json::array();
     for (const auto& f : r.facets) {
+        // The component facet's row status reads its token (a partial walk is never `current`).
+        const auto row_status = f.facet == kComponentInventoryFacet
+                                    ? software_list::derive_component_status(f.status, f.enabled,
+                                                                             f.token)
+                                    : software_list::derive_status(f.status, f.enabled);
         facets.push_back({{"facet", f.facet},
                           {"status", f.status},
-                          {"row_status", software_list::derive_status(f.status, f.enabled)},
+                          {"row_status", row_status},
                           {"token", f.token},
                           {"enabled", f.enabled},
                           {"last_confirmed_at",

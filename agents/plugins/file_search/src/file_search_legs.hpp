@@ -6,7 +6,7 @@
  *
  *   MountReader    the mount table at or under a root and the mounts that contain it.
  *   LegFactory     one filesystem leg per searched unit (the POSIX shell builds the search leg of
- *                  component_legs.hpp with that unit's walk root and prune set; the Windows shell builds
+ *                  fs_walk_posix.hpp with that unit's walk root and prune set; the Windows shell builds
  *                  its handle-relative leg). CALLED ON THE SLICE'S WORKER, inside the bound: no leg code
  *                  runs before the cursor is authenticated, the slot is taken and the worker is running,
  *                  and a factory that blocks is a timed-out slice (the slot released, the worker recorded
@@ -16,6 +16,9 @@
  *                  shared::bounded_call_ex (bounded_wait.hpp).
  *   read_file_extents  the extents of one open regular file, bound by the extents shell of the OS the
  *                  plugin is built for (file_search_extents_linux.cpp, file_search_extents_macos.cpp).
+ *   UnitLeg::version  the version and product a matched file's own header declares, asked only when the search
+ *                  carries a version or product filter. The leg reaches it through the one bounded agent-core read
+ *                  (yuzu::agent::read_binary_version, called once in each OS shell); the driver never reads a byte.
  *
  * WORKER LIFETIME. The callable handed to the runner outlives the call that made it when it times out, so
  * it owns every byte it touches (values and shared_ptrs, never a reference to the caller's state) and
@@ -23,10 +26,11 @@
  */
 #pragma once
 
+#include <binary_version.hpp>
 #include <file_search_extents.hpp>
+#include <fs_walk.hpp>
 #include <network_fstype.hpp>
 
-#include "component_walk.hpp"
 #include "file_search_volumes.hpp"
 
 #include <chrono>
@@ -40,24 +44,34 @@ struct stat;
 
 namespace yuzu::file_search {
 
-namespace ci = yuzu::component_inventory;
+namespace fsw = yuzu::shared::fs_walk;
 
 /// What a matched file turned out to be when opened for its facts, and its extents when the shell read
 /// them. `facts.opened` false: size and time read '-'. `extents` is whatever the LEG says, always: the leg
 /// sets `failed` itself when it never reached the extent reader, `unsupported` with a note when it knows
 /// why none can be had; the driver never rewrites it.
 struct FileFacts {
-    ci::MatchFacts facts;
+    fsw::MatchFacts facts;
     FileExtents extents;
 };
 
-/// One unit's filesystem: the walk's listing seam, the per-match facts and the root check. All three are
-/// required: the driver calls them without a null check. `facts` receives the LISTED entry, so a leg sees
-/// its own `leg_hint` and decides from the listing before it opens anything.
+/// What the header read of a matched file answered. `completed` false: the bounded read did not return an
+/// answer (it timed out, was refused, or found another read in flight or abandoned), so the file is neither
+/// reported nor ruled out; it is never read as a file that declares nothing. Meaningful only when `completed`.
+struct VersionFacts {
+    bool completed{false};
+    yuzu::shared::binary_version::BinaryVersionFacts facts;
+};
+
+/// One unit's filesystem: the walk's listing seam, the per-match facts, the version read and the root check.
+/// All four are required: the driver calls them without a null check (`version` only when the search carries
+/// a filter). `facts` and `version` receive the LISTED entry, so a leg sees its own `leg_hint` and decides from
+/// the listing before it opens anything; `version` also gets the identity the listing gave the file.
 struct UnitLeg {
-    ci::FsOps ops;
-    std::function<FileFacts(const std::string& dir, const ci::DirEntry& entry)> facts;
-    std::function<ci::RootState(const std::string& path)> root_state;
+    fsw::FsOps ops;
+    std::function<FileFacts(const std::string& dir, const fsw::DirEntry& entry)> facts;
+    std::function<VersionFacts(const std::string& dir, const fsw::DirEntry& entry, fsr::FileIdentity id)> version;
+    std::function<fsw::RootState(const std::string& path)> root_state;
 };
 
 /// The mount table at or under `root` plus the mounts that contain it (a later entry for a mount point

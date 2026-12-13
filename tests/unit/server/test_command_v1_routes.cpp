@@ -37,6 +37,7 @@
 #include "test_partial_send_dispatch.hpp"
 
 #include "../test_helpers.hpp"
+#include "../test_log_capture.hpp"
 #include "test_route_sink.hpp"
 
 #include "agent.pb.h"
@@ -1439,7 +1440,7 @@ TEST_CASE("command_v1: zero_reach_reply pins the whole status table",
         {ZeroReachCause::Denied, 403},
     };
     for (const auto& e : table) {
-        const auto r = cv1::zero_reach_reply(e.cause, "x");
+        const auto r = cv1::zero_reach_reply(e.cause, "x", nullptr, "os_info", "version");
         CHECK(r.status == e.status);
         CHECK(r.reason == zero_reach_token(e.cause));
         // retry_after_ms is set exactly where the shared predicate says the cause is retryable.
@@ -1491,6 +1492,46 @@ TEST_CASE("POST /api/v1/commands: a chokepoint denial on the outcome is zero-rea
     CHECK(body_of(res)["error"]["reason"] == "dispatch_denied");
     CHECK(body_of(res)["error"]["retry_after_ms"].is_null());
     CHECK(rig.has_audit("failure", "reason=dispatch_denied"));
+}
+
+TEST_CASE("POST /api/v1/commands: a secret denial at build time is worded by its class, never as an "
+          "authorization denial (GOV-B1, ADR-3011)",
+          "[server][command_v1][dispatch][security][dispatch_secrets]") {
+    struct Row {
+        detail::DispatchDenialReason reason;
+        int status;
+        const char* token;
+        bool retryable;
+    };
+    const Row rows[] = {
+        {detail::DispatchDenialReason::SecretNotConfigured, 400, "secret_not_configured", false},
+        {detail::DispatchDenialReason::SecretUnavailable, 500, "secret_unavailable", true},
+        {detail::DispatchDenialReason::SecretNotUtf8, 400, "secret_not_utf8", false},
+    };
+    for (const auto& row : rows) {
+        INFO(row.token);
+        Rig rig;
+        rig.facts = {.legacy_open = true};
+        rig.canned = ConfinedDispatchOutcome{
+            .denied = detail::DispatchDenial{row.reason, "PluginSecret", authz::Operation::Read}};
+        const auto res = rig.post(kRead);
+        REQUIRE(res != nullptr);
+        CHECK(res->status == row.status);
+        const auto err = body_of(res)["error"];
+        CHECK(err["reason"] == row.token);
+        if (row.retryable)
+            CHECK(err["retry_after_ms"] == 5000);
+        else
+            CHECK(err["retry_after_ms"].is_null());
+        // Neither the message nor the remediation calls it an authorization denial or says retrying
+        // will not help for a read that can succeed.
+        CHECK(err["message"].get<std::string>().find("authorization denial") == std::string::npos);
+        CHECK_FALSE(err["remediation"].get<std::string>().empty());
+        if (row.retryable)
+            CHECK(err["remediation"].get<std::string>().find("will not help") == std::string::npos);
+        CHECK(rig.cancelled == std::vector<std::string>{"exec-1"});
+        CHECK(rig.has_audit("failure", std::string("reason=") + row.token));
+    }
 }
 
 TEST_CASE("POST /api/v1/commands: a permission withdrawn inside the execution-row write (the session, "
@@ -1630,4 +1671,51 @@ TEST_CASE("command_v1: a params key with a NUL or control byte is refused 400 pa
               .counter("yuzu_server_dispatch_target_rejected_total",
                        {{"route", "command_v1"}, {"reason", "param_key_invalid"}})
               .value() == 2.0);
+}
+
+TEST_CASE("command_v1: a literal typed into a secret-reference field is refused before any record "
+          "is written, and appears nowhere",
+          "[server][command_v1][dispatch][security]") {
+    constexpr const char* kLiteral = "Hunter2 Sentinel-LITERAL";
+    Rig rig;
+    rig.session.role = auth::Role::admin;
+    rig.visible_agents = Ids{kA};
+    const auto contains_literal = [&](const std::string& s) {
+        return s.find("Hunter2") != std::string::npos || s.find("Sentinel-LITERAL") != std::string::npos;
+    };
+    SECTION("a malformed reference is refused 400 and stored nowhere") {
+        yuzu::test::LogCapture cap;
+        const auto res = rig.post({{"plugin", "certificates"},
+                                   {"action", "scan"},
+                                   {"params", {{"keystore_secret_ref", kLiteral}}},
+                                   {"agent_ids", Ids{kA}}});
+        cap.stop();
+        CHECK(res->status == 400);
+        CHECK(reason_of(res) == "secret_not_configured");
+        CHECK(rig.exec_created == 0);
+        CHECK(rig.exec_params.empty()); // execution.create was never called
+        CHECK(rig.dispatch_calls == 0);
+        CHECK(rig.sent().empty());
+        CHECK_FALSE(contains_literal(res->body));
+        CHECK_FALSE(contains_literal(cap.text()));
+        for (const auto& row : rig.audits)
+            CHECK_FALSE(contains_literal(row.detail + row.target_id));
+        for (const auto& e : rig.emitted)
+            CHECK_FALSE(contains_literal(e.attrs.dump() + e.payload.dump()));
+        CHECK(rig.has_audit("denied", "reason=secret_not_configured"));
+    }
+    SECTION("a well-formed reference still creates the row and dispatches") {
+        ConfinedDispatchOutcome o;
+        o.sent = 1;
+        rig.canned = o;
+        const auto res = rig.post({{"plugin", "certificates"},
+                                   {"action", "scan"},
+                                   {"params", {{"keystore_secret_ref", "it_ks"}}},
+                                   {"agent_ids", Ids{kA}}});
+        CHECK(res->status == 202);
+        CHECK(rig.exec_created == 1);
+        REQUIRE(rig.exec_params.size() == 1);
+        CHECK(rig.exec_params[0].find("it_ks") != std::string::npos);
+        CHECK(rig.dispatch_calls == 1);
+    }
 }

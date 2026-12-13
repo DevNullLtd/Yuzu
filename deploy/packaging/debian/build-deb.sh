@@ -98,6 +98,23 @@ else
     echo "ERROR: yuzu-agent not found in $BIN_DIR" >&2; exit 1
 fi
 cp "$SCRIPT_DIR/../../../deploy/systemd/yuzu-agent.service" "$PKG/usr/lib/systemd/system/"
+# User-session helper (docs/user-session-bridge.md, "Linux"): the program each user's own systemd manager
+# runs, the path and service units that start it, and the link that has every manager watch for it. The
+# helper is required: an agent package without it cannot show a dialog to a signed-in user.
+if [[ -f "$BIN_DIR/yuzu-session-helper" ]]; then
+    SESSION_HELPER="$BIN_DIR/yuzu-session-helper"
+elif [[ -f "$BIN_DIR/agents/core/yuzu-session-helper" ]]; then
+    SESSION_HELPER="$BIN_DIR/agents/core/yuzu-session-helper"
+else
+    echo "ERROR: yuzu-session-helper not found in $BIN_DIR" >&2; exit 1
+fi
+mkdir -p "$PKG/usr/libexec/yuzu" "$PKG/usr/lib/systemd/user/paths.target.wants"
+cp "$SESSION_HELPER" "$PKG/usr/libexec/yuzu/yuzu-session-helper"
+chmod 0755 "$PKG/usr/libexec/yuzu/yuzu-session-helper"
+cp "$SCRIPT_DIR/../../../deploy/systemd/user/yuzu-session-helper.path" "$PKG/usr/lib/systemd/user/"
+cp "$SCRIPT_DIR/../../../deploy/systemd/user/yuzu-session-helper.service" "$PKG/usr/lib/systemd/user/"
+chmod 0644 "$PKG/usr/lib/systemd/user/yuzu-session-helper.path" "$PKG/usr/lib/systemd/user/yuzu-session-helper.service"
+ln -s ../yuzu-session-helper.path "$PKG/usr/lib/systemd/user/paths.target.wants/yuzu-session-helper.path"
 # DMI snapshot helper, run by the unit's ExecStartPre (see yuzu-agent.service).
 mkdir -p "$PKG/usr/share/yuzu/scripts"
 cp "$SCRIPT_DIR/../../../deploy/systemd/yuzu-agent-dmi-snapshot.sh" "$PKG/usr/share/yuzu/scripts/"
@@ -133,6 +150,7 @@ Version: $VERSION
 Architecture: $ARCH
 Maintainer: Yuzu Team <noreply@yuzu.io>
 Depends: adduser
+Suggests: zenity, libnotify-bin
 Section: admin
 Priority: optional
 Homepage: https://github.com/DevNullLtd/Yuzu

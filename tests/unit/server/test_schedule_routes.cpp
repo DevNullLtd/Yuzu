@@ -320,9 +320,15 @@ struct ScheduleRouteHarness {
 
     std::vector<AuditRow> audits;
 
+    /// What the definition lookup answers (ADR-3011). Default: the definition exists and its
+    /// (plugin, action) is not in the catalogue, so no secret-reference field exists.
+    schedule::ScheduleDefinitionLookup lookup_result{
+        schedule::ScheduleDefinitionLookup::Result::kFound, std::nullopt};
+    int lookup_calls{0};
+
     yuzu::server::test::TestRouteSink sink; // LAST — see file header.
 
-    ScheduleRouteHarness() {
+    explicit ScheduleRouteHarness(bool wire_lookup = true) {
         // Manual equivalent of YUZU_REQUIRE_PG_DB_TPL (test_helpers.hpp) —
         // the macro declares a local, non-movable PostgresTestDb, so it
         // can't be used directly to populate a data member; emplace()
@@ -375,6 +381,11 @@ struct ScheduleRouteHarness {
             return true;
         };
         deps.schedule_engine = schedule_engine.get();
+        if (wire_lookup)
+            deps.secret_ref_lookup_fn = [this](const std::string&) {
+                ++lookup_calls;
+                return lookup_result;
+            };
         deps.metrics = &metrics;
         schedule::register_schedule_routes(sink, deps);
     }
@@ -1785,5 +1796,212 @@ TEST_CASE("ScheduleEngine::create_schedule: a parameter_values key with a NUL or
         auto r = h.schedule_engine->create_schedule(s);
         CHECK_FALSE(r.has_value());
     }
+    CHECK(h.schedule_engine->query_schedules().empty());
+}
+
+// ── A literal typed into a secret-reference field is stored nowhere (ADR-3011) ──────────────
+
+namespace {
+
+constexpr CommandCapability kScheduleSecretRow{
+    .plugin = "certificates",
+    .action = "scan",
+    .dispatch_class = DispatchClass::ReadOnly,
+    .mutability = Mutability::None,
+    .securable = "Security",
+    .operation = authz::Operation::Read,
+    .risk_tier = authz::RiskTier::Medium,
+    .system_reserved = false,
+    .execute_gate = ExecuteGate::AdminOrApproval,
+    .param_escalation_key = "keystore_secret_ref",
+    .param_escalation_securable = "PluginSecret",
+    .secret_param = "keystore_secret_ref",
+};
+constexpr CommandCapability kScheduleOrdinaryRow{
+    .plugin = "os_info",
+    .action = "os_version",
+    .dispatch_class = DispatchClass::ReadOnly,
+    .mutability = Mutability::None,
+    .securable = "Inventory",
+    .operation = authz::Operation::Read,
+    .risk_tier = authz::RiskTier::Low,
+    .system_reserved = false,
+    .execute_gate = ExecuteGate::None,
+};
+
+using Lookup = schedule::ScheduleDefinitionLookup;
+using Verdict = schedule::ScheduleReferenceDecision::Verdict;
+
+schedule::DefinitionLookupFn answers(Lookup result) {
+    return [result](const std::string&) { return result; };
+}
+
+constexpr const char* kScheduleLiteral = "Hunter2 Sentinel-LITERAL";
+
+std::string schedule_body_with(const std::string& parameters_json) {
+    return R"({"name":"nightly-scan","definition_id":"def-1","frequency_type":"daily","parameters":)" +
+           parameters_json + "}";
+}
+
+} // namespace
+
+TEST_CASE("decide_schedule_reference: every outcome of the decision",
+          "[server][schedule_routes][dispatch_secrets]") {
+    const std::string bad = R"({"keystore_secret_ref":"Has Space"})";
+    const std::string good = R"({"keystore_secret_ref":"it_ks"})";
+    const Lookup secret{Lookup::Result::kFound, kScheduleSecretRow};
+    const Lookup ordinary{Lookup::Result::kFound, kScheduleOrdinaryRow};
+    const Lookup uncatalogued{Lookup::Result::kFound, std::nullopt};
+    const Lookup absent{Lookup::Result::kAbsent, std::nullopt};
+    const Lookup fault{Lookup::Result::kStoreFault, std::nullopt};
+
+    SECTION("a malformed reference is refused with the dispatch's own reason") {
+        const auto d = schedule::decide_schedule_reference(bad, "def-1", answers(secret));
+        CHECK(d.verdict == Verdict::kRefused);
+        REQUIRE(d.denial);
+        CHECK(d.denial->reason == detail::DispatchDenialReason::SecretNotConfigured);
+        CHECK(d.plugin == "certificates");
+        CHECK(d.action == "scan");
+    }
+    SECTION("a well-formed reference passes") {
+        CHECK(schedule::decide_schedule_reference(good, "def-1", answers(secret)).verdict ==
+              Verdict::kAdmit);
+    }
+    SECTION("a row with no secret_param, or a pair outside the catalogue, passes whatever the "
+            "value is") {
+        CHECK(schedule::decide_schedule_reference(bad, "def-1", answers(ordinary)).verdict ==
+              Verdict::kAdmit);
+        CHECK(schedule::decide_schedule_reference(bad, "def-1", answers(uncatalogued)).verdict ==
+              Verdict::kAdmit);
+    }
+    SECTION("empty parameters pass whatever the lookup says, and the lookup is not asked") {
+        int calls = 0;
+        const schedule::DefinitionLookupFn counting = [&](const std::string&) {
+            ++calls;
+            return fault;
+        };
+        for (const char* empty : {"", "{}"})
+            CHECK(schedule::decide_schedule_reference(empty, "def-1", counting).verdict ==
+                  Verdict::kAdmit);
+        CHECK(calls == 0);
+    }
+    SECTION("an absent definition with parameters is refused, with no denial") {
+        const auto d = schedule::decide_schedule_reference(good, "def-1", answers(absent));
+        CHECK(d.verdict == Verdict::kRefused);
+        CHECK_FALSE(d.denial);
+    }
+    SECTION("a store fault, undecodable parameters and an unwired lookup are unavailable") {
+        CHECK(schedule::decide_schedule_reference(good, "def-1", answers(fault)).verdict ==
+              Verdict::kUnavailable);
+        CHECK(schedule::decide_schedule_reference("[1,2", "def-1", answers(secret)).verdict ==
+              Verdict::kUnavailable);
+        CHECK(schedule::decide_schedule_reference("[1]", "def-1", answers(secret)).verdict ==
+              Verdict::kUnavailable);
+        CHECK(schedule::decide_schedule_reference(good, "def-1", {}).verdict ==
+              Verdict::kUnavailable);
+        CHECK(schedule::decide_schedule_reference("{}", "def-1", {}).verdict ==
+              Verdict::kUnavailable);
+    }
+}
+
+TEST_CASE("POST /api/schedules: a malformed secret reference is refused 400 and stored nowhere",
+          "[server][routes][schedule_routes][dispatch_secrets][rest][pg]") {
+    ScheduleRouteHarness h;
+    h.lookup_result = {Lookup::Result::kFound, kScheduleSecretRow};
+    auto headers = h.session_headers_for("sched-op", "ScheduleAndExecute",
+                                         {{"Schedule", "Write"}, {"Execution", "Execute"}});
+
+    auto res = h.sink.dispatch(
+        "POST", "/api/schedules",
+        schedule_body_with(std::string(R"({"keystore_secret_ref":")") + kScheduleLiteral + R"("})"),
+        "application/json", headers);
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    CHECK(json::parse(res->body)["reason"] == "secret_not_configured");
+    CHECK(h.schedule_engine->query_schedules().empty()); // create_schedule never ran
+    CHECK(res->body.find("Hunter2") == std::string::npos);
+    CHECK(res->body.find("Sentinel-LITERAL") == std::string::npos);
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].result == "denied");
+    CHECK(h.audits[0].detail == "reason=secret_not_configured");
+    for (const auto& a : h.audits) {
+        CHECK(a.detail.find("Hunter2") == std::string::npos);
+        CHECK(a.target_id.find("Hunter2") == std::string::npos);
+    }
+}
+
+TEST_CASE("POST /api/schedules: a well-formed secret reference is stored, and the stored blob holds "
+          "the reference only",
+          "[server][routes][schedule_routes][dispatch_secrets][rest][pg]") {
+    ScheduleRouteHarness h;
+    h.lookup_result = {Lookup::Result::kFound, kScheduleSecretRow};
+    auto headers = h.session_headers_for("sched-op", "ScheduleAndExecute",
+                                         {{"Schedule", "Write"}, {"Execution", "Execute"}});
+
+    auto res = h.sink.dispatch("POST", "/api/schedules",
+                               schedule_body_with(R"({"keystore_secret_ref":"it_ks"})"),
+                               "application/json", headers);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    const auto scheds = h.schedule_engine->query_schedules();
+    REQUIRE(scheds.size() == 1);
+    CHECK(json::parse(scheds[0].parameter_values) == json{{"keystore_secret_ref", "it_ks"}});
+    CHECK(h.lookup_calls == 1);
+}
+
+TEST_CASE("POST /api/schedules: an absent definition is 400 with parameters and accepted without",
+          "[server][routes][schedule_routes][dispatch_secrets][rest][pg]") {
+    ScheduleRouteHarness h;
+    h.lookup_result = {Lookup::Result::kAbsent, std::nullopt};
+    auto headers = h.session_headers_for("sched-op", "ScheduleAndExecute",
+                                         {{"Schedule", "Write"}, {"Execution", "Execute"}});
+
+    auto refused = h.sink.dispatch("POST", "/api/schedules",
+                                   schedule_body_with(R"({"keystore_secret_ref":"it_ks"})"),
+                                   "application/json", headers);
+    REQUIRE(refused);
+    CHECK(refused->status == 400);
+    CHECK(json::parse(refused->body)["reason"] == "definition_unknown");
+    CHECK(h.schedule_engine->query_schedules().empty());
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].result == "denied");
+    CHECK(h.audits[0].detail == "reason=definition_unknown");
+
+    auto accepted = h.sink.dispatch("POST", "/api/schedules", schedule_body_with("{}"),
+                                    "application/json", headers);
+    REQUIRE(accepted);
+    CHECK(accepted->status == 200);
+    CHECK(h.schedule_engine->query_schedules().size() == 1);
+}
+
+TEST_CASE("POST /api/schedules: a definition store fault is 503 and stores nothing",
+          "[server][routes][schedule_routes][dispatch_secrets][rest][pg]") {
+    ScheduleRouteHarness h;
+    h.lookup_result = {Lookup::Result::kStoreFault, std::nullopt};
+    auto headers = h.session_headers_for("sched-op", "ScheduleAndExecute",
+                                         {{"Schedule", "Write"}, {"Execution", "Execute"}});
+
+    auto res = h.sink.dispatch("POST", "/api/schedules",
+                               schedule_body_with(R"({"keystore_secret_ref":"it_ks"})"),
+                               "application/json", headers);
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(h.schedule_engine->query_schedules().empty());
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].result == "failure");
+    CHECK(h.audits[0].detail == "reason=parameters_unchecked");
+}
+
+TEST_CASE("POST /api/schedules: an unwired definition lookup is 503 and stores nothing",
+          "[server][routes][schedule_routes][dispatch_secrets][rest][pg]") {
+    ScheduleRouteHarness h(/*wire_lookup=*/false);
+    auto headers = h.session_headers_for("sched-op", "ScheduleAndExecute",
+                                         {{"Schedule", "Write"}, {"Execution", "Execute"}});
+
+    auto res = h.sink.dispatch("POST", "/api/schedules",
+                               schedule_body_with(R"({"keystore_secret_ref":"it_ks"})"),
+                               "application/json", headers);
+    REQUIRE(res);
+    CHECK(res->status == 503);
     CHECK(h.schedule_engine->query_schedules().empty());
 }

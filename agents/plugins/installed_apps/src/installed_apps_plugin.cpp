@@ -1308,7 +1308,7 @@ private:
         // ProfileImagePath single-pass into a 512-wchar buffer with the return
         // value ignored (silent truncation), enabled neither SeBackup nor
         // SeRestore, and fell back to the SID as a display name in violation
-        // of ADR-0024 D11. It now rides the shared ladder in
+        // of ADR-3018 D11. It now rides the shared ladder in
         // agents/shared/win_profiles.hpp, which is the canonical one.
 
         bool profiles_ok = false;
@@ -1362,7 +1362,7 @@ private:
             if (status == yuzu::win::HiveAccessStatus::file_refused)
                 parsers::report_hive_file_refused(ctx, profile.sid, report.refusal);
 
-            // ADR-0024 D11: an unresolvable profile name is rendered "-", never
+            // ADR-3018 D11: an unresolvable profile name is rendered "-", never
             // the SID. "-" (not "") matches this row's own convention for
             // version/publisher/install_date below, and is distinguishable from
             // a rendering fault. The SID fallback this replaces was a

@@ -43,7 +43,7 @@
 #include <vector>
 
 #ifdef _WIN32
-// windows.h first; aclapi.h/sddl.h follow it. Confined to this TU (the owner-only DACL block).
+// windows.h first; the owner-only DACL code is win_owner_only_db_dacl.hpp (shared with KvStore).
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -55,7 +55,7 @@
 #include <aclapi.h> // SetSecurityInfo, GetSecurityInfo
 #include <sddl.h>   // the SDDL -> security descriptor conversion, ConvertSidToStringSidW
 #include <win_str.hpp>
-#include <win_echo_db_owner_probe.hpp> // the owner / hard-link test app_usage shares
+#include <win_owner_only_db_dacl.hpp> // DACL builder and file-securing pass, shared with KvStore
 #endif
 
 namespace yuzu::echo {
@@ -406,325 +406,64 @@ int exec_ddl_batch(sqlite3* db, const char* ddl, char** err_msg) {
 #ifdef _WIN32
 // ── Windows: protected owner-only DACL on echo.db, echo.db-wal, -shm and -journal ─────────────
 //
-// The state directory inherits C:\ProgramData's ACL (Users: read), and echo.db now holds every
-// capture source. The four files SQLite reads for this database get a PROTECTED DACL (SYSTEM,
-// Administrators and the agent's account, FILE_ALL_ACCESS, no inheritance) -- the counterpart of
-// the 0600 pass in open(), built from one SDDL string as agents/core temp_file.cpp and updater.cpp
-// do (explicit SIDs, not the Owner Rights alias "OW": execution_artifacts_win.cpp stores that one
-// literally). It runs before each sqlite3_open_v2 and once at the end of open():
-//  - a missing file is CREATED here with the protected DACL (no inheritance window; SQLite
-//    then creates nothing on an existing database, and a 0-byte echo.db is a valid empty
-//    database);
-//  - an existing file is re-secured in place (an upgraded echo.db on its first open);
-//  - the end pass exists because, on a FRESH (0-page) database, SQLite deletes the pre-created
-//    -wal and -journal and recreates each with the inherited ACL on the first write.
-// -journal is on the list because SQLite replays a HOT rollback journal found beside the
-// database BEFORE it looks at the WAL, as the agent: a journal planted by a local user would
-// otherwise rewrite echo_config (the #559 class). An empty journal is inert, so the one created
-// here is.
-// A file owned by anyone but SYSTEM, Administrators or the agent account, or carrying more than
-// one hard link, is PLANTED: a foreign WAL or journal is replayed into echo.db, a foreign echo.db is
-// attacker-controlled config (#559 class), and a hard link shares its target's owner and
-// security descriptor, so re-securing or WAL-initialising it would rewrite the OTHER name's
-// target (the owner test cannot see that). A sidecar is therefore deleted and re-created and
-// such an echo.db refuses the open. Only POSITIVE evidence refuses; a failed owner read
-// (FAT/exFAT: no ACL), link-count query or DACL apply is logged and never fails the open. The
-// tests are yuzu::win::EchoDbOwnerProbe's, shared with app_usage, which reads the same files.
-// A file that denies us WRITE_DAC (its owner can do that to dodge the checks) is looked at
-// through a READ_CONTROL-only handle and gets the same two tests; if it passes it keeps its
-// ACL, logged. SQLite's own GENERIC_READ includes READ_CONTROL, so a file we cannot look at
-// that way SQLite cannot open either. FILE_FLAG_OPEN_REPARSE_POINT examines a planted symlink
-// as the link, never its target. RESIDUAL (#1527): both this pass and refuse_linked_db_files
-// judge the directory ENTRY, and SQLite's Windows VFS ignores SQLITE_OPEN_NOFOLLOW (CreateFileW
-// follows a reparse point), so a link swapped into the entry between the last check and SQLite's
-// own CreateFileW is followed. SQLite opens by path, so binding the check to the handle is a VFS
-// redesign, not taken here. What bounds it, from this code (the DIRECTORY is not restricted
-// here, or by the packaged install, beyond what ProgramData grants by inheritance; see
-// docs/agent-privilege-model.md): (i) a planter can only use a FREE name, since a local user holds
-// no DELETE on the four protected files and no delete-child right on the directory; (ii) an
-// entry found at a free name is examined as the planter's own (refuse_linked_db_files, and the
-// owner test above through FILE_FLAG_OPEN_REPARSE_POINT) and refused or re-created; (iii) a file
-// symlink needs SeCreateSymbolicLinkPrivilege or Developer Mode, while a hard link needs neither
-// and is caught only by (ii), so inside window (iv) it is not caught; (iv) the free-name windows
-// that nothing examines before an open are SQLite's own delete-and-recreate of echo.db-wal and
-// echo.db-journal on a 0-page database (the first open of a fresh file and the reopen after a
-// quarantine), which only the end-of-open pass catches afterwards. The POSIX opens are closed by
-// SQLite's own O_NOFOLLOW (SQLITE_OPEN_NOFOLLOW). Lock-out: a later run under a different
-// non-admin account cannot open echo.db. An account switch is not undone by `icacls /reset` (it
-// rewrites the DACL, never the owner): the open fails until the new account holds an ACE for the files (the open
-// asks FILE_READ_ATTRIBUTES, which owning a file does not grant) and, when the former owner is
-// neither SYSTEM nor Administrators, until it owns them too, since the owner test refuses them
-// first. A former owner of SYSTEM or Administrators passes the owner test, so no owner is named:
-// the log shows "could not open ... (error 5)", then "failed to open echo.db". Not yet verified
-// on a Windows host.
+// The mechanism (the protected DACL, the create/re-secure/planted-file pass, the owner and
+// hard-link tests, the access-denied look) is yuzu::win::secure_db_files in
+// agents/shared/win_owner_only_db_dacl.hpp, shared with KvStore::open (kv_store.db). It is the
+// Windows counterpart of the 0600 pass in open(). What stays here is what is Echo's own:
+//  - -journal is on the list because SQLite replays a HOT rollback journal found beside the
+//    database BEFORE it looks at the WAL, as the agent: a journal planted by a local user would
+//    otherwise rewrite echo_config (the #559 class).
+//  - A sidecar is deleted and re-created only beside an echo.db that is established as the
+//    agent's own (created by the pass, or one with no second hard link found whose owner read
+//    back as accepted): one that fails the owner or link test, or that the agent cannot examine.
+//    An entry that cannot be removed fails the open with a refusal that names it. Beside an
+//    echo.db that is not established, nothing is removed or replaced: a sidecar that fails the
+//    owner or link test fails the open and is left in place, and one that cannot be examined
+//    gets a note.
+//  - A foreign-owned or hard-linked echo.db REFUSES the open. So does one that cannot be opened
+//    to check it, for any answer but access denied to both opens, before any sidecar is looked
+//    at. One that answers access denied to both opens is reported by the shared pass as
+//    `main_access_denied`: echo ignores that, the pass removes and creates nothing beside it, and
+//    the open then fails at SQLite. EchoDatabase::open moves aside none of these (KvStore moves
+//    its store aside instead). The corrupt-database quarantine and the tar.db adoption step are
+//    separate, and each can move an echo.db.
+//  - RESIDUAL (#1527): both the pass and refuse_linked_db_files judge the directory ENTRY, and
+//    SQLite's Windows VFS ignores SQLITE_OPEN_NOFOLLOW (CreateFileW follows a reparse point), so a
+//    link swapped into the entry between the last check and SQLite's own CreateFileW is followed.
+//    SQLite opens by path, so binding the check to the handle is a VFS redesign, not taken here.
+//    What bounds it, from this code (the DIRECTORY is not restricted here, or by the packaged
+//    install, beyond what ProgramData grants by inheritance; see docs/agent-privilege-model.md):
+//    (i) a planter can only use a FREE name, since a local user holds no DELETE on the four
+//    protected files and no delete-child right on the directory; (ii) an entry found at a free
+//    name is examined as the planter's own (refuse_linked_db_files, and the owner test through
+//    FILE_FLAG_OPEN_REPARSE_POINT) and refused or re-created; (iii) a file symlink needs
+//    SeCreateSymbolicLinkPrivilege or Developer Mode, while a hard link needs neither and is caught
+//    only by (ii), so inside window (iv) it is not caught; (iv) the free-name windows that nothing
+//    examines before an open are SQLite's own delete-and-recreate of echo.db-wal and
+//    echo.db-journal on a 0-page database (the first open of a fresh file and the reopen after a
+//    quarantine), which only the end-of-open pass catches afterwards. The POSIX opens are closed by
+//    SQLite's own O_NOFOLLOW (SQLITE_OPEN_NOFOLLOW).
+//  - Lock-out: a later run under a different non-admin account cannot open echo.db. An account
+//    switch is not undone by `icacls /reset` (it rewrites the DACL, never the owner): the open
+//    fails until the new account holds an ACE for the files (the open asks FILE_READ_ATTRIBUTES,
+//    which owning a file does not grant) and, when the former owner is neither SYSTEM nor
+//    Administrators, until it owns them too, since the owner test refuses them first. A former
+//    owner of SYSTEM or Administrators passes the owner test, so no owner is named: the log shows
+//    "could not open ... (error 5)", then "failed to open echo.db" (both seen on a Windows 11
+//    host, for a service account after LocalSystem).
 
-using LocalPtr = std::unique_ptr<void, decltype(&::LocalFree)>;
-using HandlePtr = std::unique_ptr<void, decltype(&::CloseHandle)>;
-
-constexpr DWORD kShareAll = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-constexpr SECURITY_INFORMATION kDaclInfo =
-    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
-
-class EchoDbDacl {
-public:
-    EchoDbDacl() { build(); }
-    EchoDbDacl(const EchoDbDacl&) = delete;
-    EchoDbDacl& operator=(const EchoDbDacl&) = delete;
-
-    [[nodiscard]] bool ok() const noexcept { return ok_; }
-    [[nodiscard]] DWORD build_error() const noexcept { return error_; } // set at the failing call
-    // For CreateFileW: a file created with this SD has the protected DACL from creation.
-    [[nodiscard]] SECURITY_ATTRIBUTES* sa() noexcept { return ok_ ? &sa_ : nullptr; }
-    [[nodiscard]] PACL acl() const noexcept { return acl_; } // points into the SD; valid when ok()
-    [[nodiscard]] const yuzu::win::EchoDbOwnerProbe& owner_probe() const noexcept { return probe_; }
-
-private:
-    void build() {
-        if (!probe_.ok()) { // the token user could not be read
-            error_ = probe_.error();
-            return;
-        }
-        // "D:P" = SE_DACL_PROTECTED (a file created with it merges none of the parent's
-        // inheritable ACEs); "FA" = FILE_ALL_ACCESS; an ACE with no flags is NO_INHERITANCE.
-        LPWSTR raw_sid = nullptr;
-        if (!::ConvertSidToStringSidW(probe_.user_sid(), &raw_sid)) {
-            error_ = ::GetLastError();
-            return;
-        }
-        const LocalPtr sid_text{raw_sid, ::LocalFree};
-        std::wstring sddl = L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;";
-        sddl += raw_sid;
-        sddl += L')';
-        PSECURITY_DESCRIPTOR raw_sd = nullptr;
-        if (!::ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1,
-                                                                    &raw_sd, nullptr)) {
-            error_ = ::GetLastError();
-            return;
-        }
-        sd_.reset(raw_sd);
-        BOOL present = FALSE;
-        BOOL defaulted = FALSE;
-        if (!::GetSecurityDescriptorDacl(sd_.get(), &present, &acl_, &defaulted)) {
-            error_ = ::GetLastError();
-            return;
-        }
-        if (!present || acl_ == nullptr) { // never hand SetSecurityInfo a NULL DACL (= everyone)
-            error_ = ERROR_INVALID_ACL;
-            return;
-        }
-        sa_.nLength = sizeof(sa_);
-        sa_.lpSecurityDescriptor = sd_.get();
-        sa_.bInheritHandle = FALSE;
-        ok_ = true;
-    }
-
-    yuzu::win::EchoDbOwnerProbe probe_; // the token user the DACL names; also the owner test
-    LocalPtr sd_{nullptr, ::LocalFree}; // the self-relative protected SD; acl_ points into it
-    PACL acl_ = nullptr;
-    SECURITY_ATTRIBUTES sa_ = {};
-    DWORD error_ = ERROR_SUCCESS;
-    bool ok_ = false;
-};
-
-// Delete a planted sidecar THROUGH a handle opened for DELETE (#6362): POSIX semantics unlink the
-// name at once even while another process holds the file open, and the read-only attribute does
-// not stop it. A plain DeleteFileW fails (sharing violation / access denied) for exactly those two
-// shapes, which is how a planted read-only or held-open sidecar would refuse the open. The handle
-// is opened no-follow, so a link is deleted as the link. Returns ERROR_SUCCESS, or the Win32 error.
-// An OS without FileDispositionInfoEx (before Windows 10 1809) answers ERROR_INVALID_PARAMETER or
-// ERROR_NOT_SUPPORTED, and the old call is tried instead.
-//
-// The struct and constants are declared here rather than taken from winbase.h/winnt.h, whose
-// definitions sit behind an NTDDI_VERSION guard this build does not set: FileDispositionInfoEx is
-// FILE_INFO_BY_HANDLE_CLASS 21, and the flags are FILE_DISPOSITION_FLAG_DELETE (0x1),
-// _POSIX_SEMANTICS (0x2) and _IGNORE_READONLY_ATTRIBUTE (0x10).
-DWORD delete_planted_file(const std::filesystem::path& file) {
-    struct DispositionInfoEx {
-        DWORD Flags;
-    };
-    constexpr auto kFileDispositionInfoEx = static_cast<FILE_INFO_BY_HANDLE_CLASS>(21);
-    constexpr DWORD kDispositionFlags = 0x1 | 0x2 | 0x10;
-    HANDLE raw = ::CreateFileW(file.c_str(), DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
-                               kShareAll, nullptr, OPEN_EXISTING,
-                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (raw != INVALID_HANDLE_VALUE) {
-        const HandlePtr h{raw, ::CloseHandle};
-        DispositionInfoEx info{kDispositionFlags};
-        if (::SetFileInformationByHandle(h.get(), kFileDispositionInfoEx, &info, sizeof(info)))
-            return ERROR_SUCCESS;
-        const DWORD err = ::GetLastError();
-        if (err != ERROR_INVALID_PARAMETER && err != ERROR_NOT_SUPPORTED)
-            return err;
-    }
-    return ::DeleteFileW(file.c_str()) ? ERROR_SUCCESS : ::GetLastError();
-}
-
-// Creates or re-secures echo.db, echo.db-wal, -shm and -journal (see the block comment above).
-// Returns a refusal message when a planted file must stop the open, else nullopt.
+// The shared pass returns notes; this is where Echo logs them, under its own prefix. Returns the
+// pass's refusal message when one must stop the open, else nullopt: an echo.db that is
+// foreign-owned or hard-linked, or that could not be opened to check it; a sidecar that fails
+// the owner or link test beside an echo.db not established as the agent's own (it is left in
+// place); or a sidecar entry that could not be removed or re-created. `main_not_ours` and
+// `main_access_denied` are deliberately ignored: this open moves neither.
 std::optional<std::string> secure_echo_db_files(const std::filesystem::path& db,
-                                               EchoDbDacl& dacl) {
-    if (!dacl.ok())
-        return std::nullopt; // open() warned once, when it built the DACL
-    // FILE_READ_ATTRIBUTES is for the link count below. None of these asks for data or DELETE
-    // access, so share arbitration never weighs the open: no holder's share mode can refuse it.
-    constexpr DWORD kAccess = READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES;
-    constexpr DWORD kLookOnly = READ_CONTROL | FILE_READ_ATTRIBUTES; // no WRITE_DAC
-    constexpr DWORD kFlags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT;
-    const yuzu::win::EchoDbOwnerProbe& probe = dacl.owner_probe();
-    for (const char* suffix : {"", "-wal", "-shm", "-journal"}) {
-        std::filesystem::path file = db;
-        file += suffix;
-        // from_wide, not path::string(): that narrows through the ANSI code page and would
-        // mangle a non-ASCII state directory in the log text and the remedy.
-        const std::string name = yuzu::win::from_wide(file.c_str());
-
-        HANDLE raw = ::CreateFileW(file.c_str(), kAccess, kShareAll, dacl.sa(), OPEN_ALWAYS,
-                                   kFlags, nullptr);
-        const DWORD open_err = ::GetLastError(); // ERROR_ALREADY_EXISTS when it pre-existed
-        bool existed = open_err == ERROR_ALREADY_EXISTS;
-        bool can_secure = true; // the handle carries WRITE_DAC
-        if (raw == INVALID_HANDLE_VALUE && open_err == ERROR_ACCESS_DENIED) {
-            // Either the file cannot be created, or it exists and its DACL withholds WRITE_DAC
-            // from us. The second is how a planted file would dodge the checks below, so look
-            // at it without WRITE_DAC; a file that is not there fails this open too.
-            raw = ::CreateFileW(file.c_str(), kLookOnly, kShareAll, nullptr, OPEN_EXISTING,
-                                kFlags, nullptr);
-            if (raw != INVALID_HANDLE_VALUE) {
-                existed = true;
-                can_secure = false;
-            }
-        }
-        if (raw == INVALID_HANDLE_VALUE) {
-            spdlog::warn("EchoDatabase: could not open {} to secure it (error {}); it keeps its "
-                         "current ACL",
-                         name, open_err);
-            continue;
-        }
-        HandlePtr h{raw, ::CloseHandle};
-        if (!existed)
-            continue; // created just now WITH the protected DACL
-
-        // Positive evidence only: a foreign owner, or a second hard link (which shares the
-        // target's owner and so passes the owner test). A failed owner read or link-count query
-        // is no evidence.
-        DWORD owner_rc = ERROR_SUCCESS;
-        std::string why;
-        std::string remedy;
-        if (auto owned_by = probe.foreign_owner(h.get(), &owner_rc)) {
-            why = std::move(*owned_by);
-            remedy = "move it aside or remove it, then restart the agent; if its owner SID is a "
-                     "former agent account's, take ownership of echo.db, echo.db-wal, echo.db-shm "
-                     "and echo.db-journal and grant the agent account full access instead";
-        } else if (auto linked = yuzu::win::EchoDbOwnerProbe::extra_links(h.get())) {
-            why = std::move(*linked);
-            remedy = std::format("remove the other links (fsutil hardlink list \"{}\" names "
-                                 "them) or remove it, then restart the agent",
-                                 name);
-        }
-        if (owner_rc != ERROR_SUCCESS) {
-            spdlog::warn("EchoDatabase: could not read the owner of {} (error {}); the owner test "
-                         "is skipped for it",
-                         name, owner_rc);
-        }
-        if (!why.empty()) {
-            if (suffix[0] == '\0')
-                return std::format("echo.db at {} {}, and was not opened: {}", name, why, remedy);
-            h.reset(); // release our handle before deleting; a link loses only OUR name
-            if (const DWORD del_err = delete_planted_file(file); del_err != ERROR_SUCCESS) {
-                return std::format("{} {}, and could not be removed (error {}): {}", name, why,
-                                   del_err, remedy);
-            }
-            raw = ::CreateFileW(file.c_str(), kAccess, kShareAll, dacl.sa(), CREATE_NEW, kFlags,
-                                nullptr);
-            if (raw == INVALID_HANDLE_VALUE) {
-                return std::format("{} {}; it was removed but could not be re-created (error "
-                                   "{}), so echo.db was not opened",
-                                   name, why, ::GetLastError());
-            }
-            h.reset(raw);
-            spdlog::warn("EchoDatabase: replaced {}, which {}", name, why);
-            continue; // re-created WITH the protected DACL
-        }
-        if (!can_secure) {
-            // Ours by owner and link count, but its DACL withholds WRITE_DAC: nothing to apply.
-            spdlog::warn("EchoDatabase: could not open {} to secure it (error {}); it keeps its "
-                         "current ACL",
-                         name, open_err);
-            continue;
-        }
-        // Owner read failed (no ACL on this filesystem) or the owner is ours: re-secure in
-        // place. Best-effort -- availability of a diagnostics DB over confidentiality.
-        if (const DWORD rc = ::SetSecurityInfo(h.get(), SE_FILE_OBJECT, kDaclInfo, nullptr,
-                                               nullptr, dacl.acl(), nullptr);
-            rc != ERROR_SUCCESS) {
-            spdlog::warn("EchoDatabase: could not apply the owner-only DACL to {} (error {}); it "
-                         "keeps its current ACL",
-                         name, rc);
-        }
-    }
-    return std::nullopt;
-}
-
-// A sidecar that quarantine_corrupt_db could not rename was COPIED into the quarantine set
-// (agents/shared/sqlite_quarantine.hpp), and a copy is created with the directory's inherited ACL,
-// which can let Users read a corrupt database's WAL (process, network and registry capture) while
-// the live files are protected. Re-apply the protected DACL to each sidecar that exists beside the
-// quarantined file, by handle and without following a link, opened as secure_echo_db_files opens
-// the live names and judged by the same two tests first: the pass runs for every OCCUPIED derived
-// name, and a local user who predicts the quarantine name (the current epoch second) can squat
-// `<claimed>-wal` ahead of time with a hard link, which shares its target's security descriptor,
-// so applying the DACL to it would rewrite the TARGET's. A name with a foreign owner or a second
-// link is therefore left alone and logged (the live sidecar that could not take that name was
-// removed by the quarantine: the first recorded limit in sqlite_quarantine.hpp, the squatted-sidecar name). A renamed sidecar
-// keeps its DACL, so for it this repeats what it has. Not secure_echo_db_files itself: its
-// OPEN_ALWAYS would create empty sidecars beside the evidence.
-// Best effort and logged, the same availability-over-confidentiality posture as the live files.
-void secure_quarantined_sidecars(const std::filesystem::path& quarantined,
-                                 const EchoDbDacl& dacl) {
-    if (!dacl.ok())
-        return; // open() warned once, when it built the DACL
-    constexpr DWORD kAccess = READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES; // link count
-    const yuzu::win::EchoDbOwnerProbe& probe = dacl.owner_probe();
-    for (const char* suffix : {"-wal", "-shm", "-journal"}) {
-        std::filesystem::path file = quarantined;
-        file += suffix;
-        const std::string name = yuzu::win::from_wide(file.c_str());
-        HANDLE raw = ::CreateFileW(file.c_str(), kAccess, kShareAll, nullptr, OPEN_EXISTING,
-                                   FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-        if (raw == INVALID_HANDLE_VALUE) {
-            const DWORD err = ::GetLastError();
-            if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
-                spdlog::warn("EchoDatabase: could not open quarantined {} to secure it (error {}); "
-                             "it keeps its current ACL",
-                             name, err);
-            }
-            continue; // no such sidecar in this quarantine set
-        }
-        const HandlePtr h{raw, ::CloseHandle};
-        // Positive evidence only, as for the live names: a failed owner read is no evidence.
-        DWORD owner_rc = ERROR_SUCCESS;
-        std::optional<std::string> why = probe.foreign_owner(h.get(), &owner_rc);
-        if (!why)
-            why = yuzu::win::EchoDbOwnerProbe::extra_links(h.get());
-        if (owner_rc != ERROR_SUCCESS) {
-            spdlog::warn("EchoDatabase: could not read the owner of quarantined {} (error {}); the "
-                         "owner test is skipped for it",
-                         name, owner_rc);
-        }
-        if (why) {
-            spdlog::warn("EchoDatabase: quarantined {} {} and is not Echo's; it keeps its current "
-                         "ACL",
-                         name, *why);
-            continue;
-        }
-        if (const DWORD rc = ::SetSecurityInfo(h.get(), SE_FILE_OBJECT, kDaclInfo, nullptr, nullptr,
-                                               dacl.acl(), nullptr);
-            rc != ERROR_SUCCESS) {
-            spdlog::warn("EchoDatabase: could not apply the owner-only DACL to quarantined {} "
-                         "(error {}); it keeps its current ACL",
-                         name, rc);
-        }
-    }
+                                               yuzu::win::OwnerOnlyDbDacl& dacl) {
+    auto secured = yuzu::win::secure_db_files(db, dacl, "echo.db");
+    for (const auto& note : secured.notes)
+        spdlog::warn("EchoDatabase: {}", note);
+    return std::move(secured.refusal);
 }
 #endif // _WIN32
 
@@ -919,7 +658,7 @@ std::expected<EchoDatabase, std::string> EchoDatabase::open(const std::filesyste
 #ifdef _WIN32
     // Create or re-secure echo.db, -wal, -shm and -journal BEFORE SQLite touches them, and
     // refuse a planted file (foreign owner or extra hard link); see the DACL block above.
-    EchoDbDacl dacl;
+    yuzu::win::OwnerOnlyDbDacl dacl;
     if (!dacl.ok()) {
         // Without the DACL there is no token user to compare owners against, so the foreign-owner
         // and hard-link checks on echo.db and its sidecars are skipped as well.
@@ -1061,7 +800,8 @@ std::expected<EchoDatabase, std::string> EchoDatabase::open(const std::filesyste
         }
 #ifdef _WIN32
         // A sidecar that had to be copied (not renamed) took the directory's ACL: protect it again.
-        secure_quarantined_sidecars(*quarantined, dacl);
+        for (const auto& note : yuzu::win::secure_quarantined_sidecars(*quarantined, dacl, "Echo"))
+            spdlog::warn("EchoDatabase: {}", note);
 #endif
         if (seams.after_quarantine)
             seams.after_quarantine(); // the link-swap test's fault point

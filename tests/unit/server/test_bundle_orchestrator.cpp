@@ -49,6 +49,7 @@ struct FakeDispatch {
         bool principal_is_admin = false;
         yuzu::server::ApprovalProvenance approval_provenance =
             yuzu::server::ApprovalProvenance::None;
+        bool service_scoped = false; // #9162
     };
     std::vector<Call> calls;
     int sent = 1; // agents_reached returned for every step
@@ -62,7 +63,7 @@ struct FakeDispatch {
             -> yuzu::server::ConfinedDispatchOutcome {
             calls.push_back(Call{plugin, action, correlation, agent_ids, caller.exec_visible,
                                  caller.principal, caller.principal_is_admin,
-                                 caller.approval_provenance});
+                                 caller.approval_provenance, caller.service_scoped});
             return {.sent = sent, .command_id = "cmd-" + plugin + "-" + action};
         };
     }
@@ -172,6 +173,49 @@ TEST_CASE("orchestrator threads the caller's exec_visible into DispatchFn unchan
     }
 }
 
+TEST_CASE("orchestrator audits a step the dispatch chokepoint refused as denied, not no_agents (#9164 review)",
+          "[pg][bundle][orchestrator][9162]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ResponseStore store(pool);
+    REQUIRE(store.is_open());
+    // Step 1 is refused by the chokepoint (a missing grant or a service-token ceiling); step 2 simply
+    // reaches no device. Only the first is a denial.
+    BundleOrchestrator orch(
+        [](const std::string&, const std::string& action, const std::vector<std::string>&,
+           const std::string&, const std::unordered_map<std::string, std::string>&,
+           const std::string&, const yuzu::server::DispatchCaller&)
+            -> yuzu::server::ConfinedDispatchOutcome {
+            yuzu::server::ConfinedDispatchOutcome o;
+            if (action == two_steps()[0].action)
+                o.denied = yuzu::server::detail::DispatchDenial{
+                    yuzu::server::detail::DispatchDenialReason::Forbidden, "UserManagement",
+                    yuzu::server::authz::Operation::Read};
+            return o;
+        },
+        &store, fixed_id("deny"));
+    std::vector<std::pair<std::string, std::string>> rows; // verb, result|detail
+    BundleOrchestrator::AuditSink sink = [&](const std::string& verb, const std::string& result,
+                                             const std::string&, const std::string&,
+                                             const std::string& detail) {
+        rows.emplace_back(verb, result + "|" + detail);
+    };
+    (void)orch.dispatch("agent-1", two_steps(), "alice", sink);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].second.rfind("denied|", 0) == 0);
+    CHECK(rows[0].second.find("reason=forbidden") != std::string::npos);
+    CHECK(rows[0].second.find("service_scoped") == std::string::npos); // an ordinary caller's refusal
+    // The same refusal for a service-scoped token says so: the cause may be the ceiling.
+    rows.clear();
+    (void)orch.dispatch("agent-1", two_steps(), "alice", sink, std::nullopt, false,
+                        yuzu::server::ApprovalProvenance::None, /*service_scoped=*/true);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].second.find("service_scoped=true") != std::string::npos);
+    CHECK(rows[1].second.find("service_scoped") == std::string::npos); // no denial, no marker
+    CHECK(rows[1].second.rfind("no_agents|", 0) == 0);
+    CHECK(rows[1].second.find("reason=") == std::string::npos);
+}
+
 TEST_CASE("orchestrator threads principal_is_admin and approval_provenance into DispatchFn "
           "unchanged (#1398, adversarial-review finding)",
           "[pg][bundle][orchestrator][1398]") {
@@ -211,6 +255,23 @@ TEST_CASE("orchestrator threads principal_is_admin and approval_provenance into 
             CHECK_FALSE(call.principal_is_admin);
             CHECK(call.approval_provenance == yuzu::server::ApprovalProvenance::Ticket);
         }
+    }
+    SECTION("a service-scoped caller reaches every step flagged (#9162)") {
+        auto res = orch.dispatch("agent-1", two_steps(), "alice", null_audit(), std::nullopt,
+                                 /*principal_is_admin=*/false,
+                                 yuzu::server::ApprovalProvenance::None,
+                                 /*service_scoped=*/true);
+        CHECK(res.expected == 2);
+        REQUIRE(fd.calls.size() == 2);
+        for (const auto& call : fd.calls)
+            CHECK(call.service_scoped);
+    }
+    SECTION("the default leaves the flag off") {
+        auto res = orch.dispatch("agent-1", two_steps(), "alice", null_audit(), std::nullopt);
+        CHECK(res.expected == 2);
+        REQUIRE(fd.calls.size() == 2);
+        for (const auto& call : fd.calls)
+            CHECK_FALSE(call.service_scoped);
     }
     SECTION("neither admin nor ticket — defaults preserved, matching pre-#1398 behavior for an "
             "ungated pair") {

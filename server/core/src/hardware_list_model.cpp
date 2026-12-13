@@ -207,68 +207,6 @@ nlohmann::json ci_cell_json(const std::string& s) {
     return s;
 }
 
-/// The declared columns of a list kind (`kDeviceCiSections[i].columns`), split on `,`.
-std::vector<std::string_view> ci_columns(const DeviceCiSectionDef& def) {
-    std::vector<std::string_view> out;
-    std::string_view cols = def.columns;
-    while (!cols.empty()) {
-        const auto comma = cols.find(',');
-        out.push_back(cols.substr(0, comma));
-        if (comma == std::string_view::npos)
-            break;
-        cols.remove_prefix(comma + 1);
-    }
-    return out;
-}
-
-/// `ci.sections`: one entry per section the device reported, in registry order. `complete` is true
-/// only for level `ok` after the row-count and content-digest checks (`verify_section_content`).
-/// Rows are served only for `ok` and `constrained` (a constrained section is a bounded or partial
-/// projection, so its `complete:false` is the whole point), and never for a section whose
-/// server-side integrity check failed (row-count or content-digest mismatch, #7165). Every other
-/// level - `unavailable`, `permission_denied`, or a level this server does not know - renders its
-/// reason and no rows, even if rows were somehow stored. The whole decision is
-/// `section_serves_rows`.
-nlohmann::json ci_sections_json(const DeviceCiRecord& ci,
-                                const std::vector<DeviceCiSection>& sections) {
-    nlohmann::json out = nlohmann::json::array();
-    for (std::size_t i = 0; i < kDeviceCiSectionCount; ++i) {
-        const DeviceCiSectionDef& def = kDeviceCiSections[i];
-        const auto it = std::ranges::find(sections, std::string_view(def.section), &DeviceCiSection::kind);
-        if (it == sections.end())
-            continue; // not reported by this blob: absent from the array, never a fabricated empty section
-        nlohmann::json source = nullptr;
-        if (std::string_view(def.section) == "chassis")
-            source = ci_json_ph(ci.chassis_source);
-        else if (std::string_view(def.section) == "baseboard")
-            source = ci_json_ph(ci.board_source);
-        else if (std::string_view(def.section) == "machine_id")
-            source = ci_json_ph(ci.machine_id_source);
-        // The served level/reason: the stored status reconciled with the rows actually read
-        // (count, then content digest). A downgrade only ever moves ok -> constrained; the rows of
-        // a section whose count or digest failed are then withheld below (#7165), decided from the
-        // verdict's fault, never from the token text.
-        const SectionVerdict verdict = served_section_verdict(*it);
-        nlohmann::json rows = nlohmann::json::array();
-        if (section_serves_rows(def.table != nullptr, it->level, verdict.fault)) {
-            const auto cols = ci_columns(def);
-            for (const auto& r : it->rows) {
-                nlohmann::json row = nlohmann::json::object();
-                for (std::size_t c = 0; c < cols.size(); ++c)
-                    row[std::string(cols[c])] = c < r.size() ? ci_cell_json(r[c]) : nlohmann::json(nullptr);
-                rows.push_back(std::move(row));
-            }
-        }
-        out.push_back({{"kind", def.section},
-                       {"status", verdict.level.empty() ? nlohmann::json(nullptr) : nlohmann::json(verdict.level)},
-                       {"reason", ci_json_ph(verdict.reason)},
-                       {"source", std::move(source)},
-                       {"complete", verdict.level == "ok"},
-                       {"rows", std::move(rows)}});
-    }
-    return out;
-}
-
 /// `ci_ram_bytes` etc. are decimal strings; render as a JSON integer when parseable,
 /// else null — never a stringly-typed number for a well-formed row.
 nlohmann::json ci_json_int(const std::string& s) {
@@ -822,6 +760,72 @@ nlohmann::json hardware_ci_scalars_json(const DeviceCiRecord& ci) {
     };
 }
 
+std::vector<std::string_view> ci_columns(const DeviceCiSectionDef& def) {
+    std::vector<std::string_view> out;
+    std::string_view cols = def.columns;
+    while (!cols.empty()) {
+        const auto comma = cols.find(',');
+        out.push_back(cols.substr(0, comma));
+        if (comma == std::string_view::npos)
+            break;
+        cols.remove_prefix(comma + 1);
+    }
+    return out;
+}
+
+/// `ci.sections`: one entry per section the device reported, in registry order. `complete` is true
+/// only for level `ok` after the row-count and content-digest checks (`verify_section_content`).
+/// Rows are served only for `ok` and `constrained` (a constrained section is a bounded or partial
+/// projection, so its `complete:false` is the whole point), and never for a section whose
+/// server-side integrity check failed (row-count or content-digest mismatch, #7165). Every other
+/// level - `unavailable`, `permission_denied`, or a level this server does not know - renders its
+/// reason and no rows, even if rows were somehow stored. The whole decision is
+/// `section_serves_rows`.
+ServedCiSections served_ci_sections(const DeviceCiRecord& ci, const std::vector<DeviceCiSection>& sections,
+                                    DigestFn digest) {
+    ServedCiSections out;
+    for (std::size_t i = 0; i < kDeviceCiSectionCount; ++i) {
+        const DeviceCiSectionDef& def = kDeviceCiSections[i];
+        const auto it = std::ranges::find(sections, std::string_view(def.section), &DeviceCiSection::kind);
+        if (it == sections.end())
+            continue; // not reported by this blob: absent from the array, never a fabricated empty section
+        nlohmann::json source = nullptr;
+        if (std::string_view(def.section) == "chassis")
+            source = ci_json_ph(ci.chassis_source);
+        else if (std::string_view(def.section) == "baseboard")
+            source = ci_json_ph(ci.board_source);
+        else if (std::string_view(def.section) == "machine_id")
+            source = ci_json_ph(ci.machine_id_source);
+        // The served level/reason: the stored status reconciled with the rows actually read
+        // (count, then content digest). The verdict only ever lowers ok to constrained; the rows of
+        // a section whose count or digest failed are then withheld below (#7165), decided from the
+        // verdict's fault, never from the token text.
+        const SectionVerdict verdict = served_section_verdict(*it, digest);
+        nlohmann::json rows = nlohmann::json::array();
+        if (section_serves_rows(def.table != nullptr, it->level, verdict.fault)) {
+            const auto cols = ci_columns(def);
+            for (const auto& r : it->rows) {
+                nlohmann::json row = nlohmann::json::object();
+                for (std::size_t c = 0; c < cols.size(); ++c)
+                    row[std::string(cols[c])] = c < r.size() ? ci_cell_json(r[c]) : nlohmann::json(nullptr);
+                rows.push_back(std::move(row));
+            }
+        }
+        out.json.push_back({{"kind", def.section},
+                            {"status", verdict.level.empty() ? nlohmann::json(nullptr) : nlohmann::json(verdict.level)},
+                            {"reason", ci_json_ph(verdict.reason)},
+                            {"source", std::move(source)},
+                            {"complete", verdict.level == "ok"},
+                            {"rows", std::move(rows)}});
+        out.faults.push_back(verdict.fault);
+    }
+    return out;
+}
+
+nlohmann::json hardware_ci_sections_json(const DeviceCiRecord& ci, const std::vector<DeviceCiSection>& sections) {
+    return served_ci_sections(ci, sections).json;
+}
+
 nlohmann::json hardware_ci_json(const HardwareCiDetail& detail, std::int64_t /*now_secs*/) {
     nlohmann::json out;
     if (detail.identity) {
@@ -856,7 +860,7 @@ nlohmann::json hardware_ci_json(const HardwareCiDetail& detail, std::int64_t /*n
         // or a not-read state) is not emitted by REST or MCP today; the null arms only keep
         // the serializer total.
         out["ci"]["sections"] = detail.ci_sections && *detail.ci_sections
-                                    ? ci_sections_json(ci, **detail.ci_sections)
+                                    ? hardware_ci_sections_json(ci, **detail.ci_sections)
                                     : nlohmann::json(nullptr);
         out["ci_state"] = "found";
     }

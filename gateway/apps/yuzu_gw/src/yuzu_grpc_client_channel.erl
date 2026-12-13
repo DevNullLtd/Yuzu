@@ -18,6 +18,9 @@
 %%%   {config_error, Problems} present while the most recent attempt failed because
 %%%                            the TLS options are unusable (config_error/1); the
 %%%                            row is deleted when a connection comes up
+%%%   {endpoint_count, N}      how many endpoints the channel has (#5648). Slot `Id' serves
+%%%                            endpoint ((Id - 1) rem N) + 1, so the pool slots of one
+%%%                            endpoint share it; pick/3 reports and avoids by this index
 %%%   {server_max_streams, Cap} the concurrent streams the server allows on the
 %%%                            channel's connections together (server_capacity/1)
 %%%
@@ -59,8 +62,8 @@
 -module(yuzu_grpc_client_channel).
 -behaviour(gen_server).
 
--export([child_spec/1, start_link/1, pick/2, retire/2, max_receive/1, config_error/1,
-         server_capacity/1]).
+-export([child_spec/1, start_link/1, pick/2, pick/3, retire/2, max_receive/1, config_error/1,
+         server_capacity/1, endpoint_count/1, endpoint_connected/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, format_status/1]).
 -export([compact/1, word/1, backoff_ms/1]).
 
@@ -96,7 +99,13 @@
              config_logged_at :: integer() | undefined,
              %% the SETTINGS_MAX_CONCURRENT_STREAMS each current slot connection
              %% declared (gun's settings_changed notification), by connection
-             streams = #{} :: #{pid() => non_neg_integer() | infinity}}).
+             streams = #{} :: #{pid() => non_neg_integer() | infinity},
+             %% callers of await_up that avoid some endpoints (#5648: pick/3 with
+             %% `avoid'), each with the monotonic ms at which it stops waiting and the
+             %% endpoints it avoids. Kept apart from `waiters' (and last in the
+             %% record, like the fields before it) so the tests that read those by
+             %% position are unchanged.
+             avoid_waiters = [] :: [{gen_server:from(), integer(), [pos_integer()]}]}).
 
 %%--------------------------------------------------------------------
 %% API
@@ -121,17 +130,59 @@ start_link(#{name := Name} = Cfg) ->
 %% `catch': the answer is then `no_channel', never a `badarg' for the caller.
 -spec pick(atom(), non_neg_integer()) -> {ok, pid()} | {error, term()}.
 pick(Name, Timeout) ->
+    case pick(Name, Timeout, #{}) of
+        {ok, Pid, _Endpoint} -> {ok, Pid};
+        {error, _} = Error   -> Error
+    end.
+
+%% @doc pick/2 that also answers which endpoint the connection belongs to, and
+%% skips endpoints (#5648). Option `avoid' is a list of endpoint indexes the
+%% caller will not use (its breaker holds them open): a connection of an avoided
+%% endpoint is never returned, there is NO fallback to one, and the wait for a
+%% connection being opened counts only the endpoints that are not avoided. With
+%% every endpoint avoided, or none of the others connected or connecting, the
+%% answer is the last connection error at once. The pick over the endpoints that
+%% remain is the same round-robin as ever, so with nothing avoided this is
+%% pick/2.
+-spec pick(atom(), non_neg_integer(), #{avoid => [pos_integer()]}) ->
+          {ok, pid(), pos_integer()} | {error, term()}.
+pick(Name, Timeout, Opts) ->
+    Avoid = maps:get(avoid, Opts, []),
     try
-        case ets:select(Name, [{{{slot, '_'}, '$1', up}, [], ['$1']}]) of
+        Count = endpoint_count(Name),
+        case eligible_up(Name, Count, Avoid) of
             [] ->
-                wait_for_connection(Name, Timeout);
-            Pids ->
+                wait_for_connection(Name, Timeout, Avoid, Count);
+            Ups ->
                 Counter = ets:lookup_element(Name, rr, 2),
                 ok = counters:add(Counter, 1, 1),
-                {ok, lists:nth(counters:get(Counter, 1) rem length(Pids) + 1, Pids)}
+                {Pid, Endpoint} = lists:nth(counters:get(Counter, 1) rem length(Ups) + 1, Ups),
+                {ok, Pid, Endpoint}
         end
     catch
         error:badarg -> {error, no_channel}
+    end.
+
+%% @doc How many endpoints the channel dials (1 when the table has no such row).
+%% A table read; raises `badarg' when the channel's table is gone.
+-spec endpoint_count(atom()) -> pos_integer().
+endpoint_count(Name) ->
+    case ets:lookup(Name, endpoint_count) of
+        [{_, N}] when is_integer(N), N > 0 -> N;
+        _ -> 1
+    end.
+
+%% @doc For each endpoint, in order, whether one of its connections is up now. A
+%% table read, never a call into the channel (/readyz and the gauges read it);
+%% `unknown' when the channel is not running.
+-spec endpoint_connected(atom()) -> unknown | [boolean()].
+endpoint_connected(Name) ->
+    try
+        Count = endpoint_count(Name),
+        Up = [endpoint_of(Id, Count) || {Id, _Pid} <- up_slots(Name)],
+        [lists:member(E, Up) || E <- lists:seq(1, Count)]
+    catch
+        error:badarg -> unknown
     end.
 
 %% @doc A caller found that connection `Conn' is going away (the server sent
@@ -223,6 +274,7 @@ do_init(#{name := Name, endpoints := Endpoints, pool_size := Size,
     Name = ets:new(Name, [named_table, protected, set, {read_concurrency, true}]),
     true = ets:insert(Name, [{rr, counters:new(1, [write_concurrency])},
                              {max_receive, Max}, {last_error, no_connection_yet},
+                             {endpoint_count, length(Endpoints)},
                              {server_max_streams, none}]),
     Ids = lists:seq(1, length(Endpoints) * Size),
     Slots = maps:from_list(
@@ -248,6 +300,23 @@ do_call({await_up, Timeout}, From, #st{name = Name} = State) ->
                     Now = erlang:monotonic_time(millisecond),
                     Live = [W || {_, Deadline} = W <- State#st.waiters, Deadline > Now],
                     {noreply, State#st{waiters = [{From, Now + Timeout} | Live]}};
+                false ->
+                    {reply, last_error(Name), State}
+            end
+    end;
+do_call({await_up, Timeout, Avoid}, From, #st{name = Name} = State) ->
+    %% A caller that avoids endpoints (#5648): the same, counting only the
+    %% endpoints it does not avoid. It is answered with the endpoint as well.
+    Count = endpoint_count(Name),
+    case eligible_up(Name, Count, Avoid) of
+        [{Pid, Endpoint} | _] ->
+            {reply, {ok, Pid, Endpoint}, State};
+        [] ->
+            case pending(Name, Count, Avoid) of
+                true  ->
+                    Now = erlang:monotonic_time(millisecond),
+                    Live = [W || {_, Deadline, _} = W <- State#st.avoid_waiters, Deadline > Now],
+                    {noreply, State#st{avoid_waiters = [{From, Now + Timeout, Avoid} | Live]}};
                 false ->
                     {reply, last_error(Name), State}
             end
@@ -290,7 +359,7 @@ do_info({gun_up, Pid, _Protocol}, #st{by_pid = ByPid} = State) ->
             erlang:send_after(?STABLE_MS, self(), {stable, Id, Pid}),
             true = ets:delete(State#st.name, config_error),
             State1 = mark(Id, up, State#st{config_logged_at = undefined}),
-            {noreply, reply_waiters({ok, Pid}, State1)};
+            {noreply, reply_up(Id, Pid, reply_waiters({ok, Pid}, State1))};
         error ->
             {noreply, State}
     end;
@@ -342,8 +411,10 @@ terminate(_Reason, #st{name = Name, slots = Slots, by_pid = ByPid}) ->
 
 %% What a crash report or sys:get_status shows of this process: the shape, not
 %% the endpoint and TLS option lists (they name key and certificate files).
-format_status(#{state := #st{name = Name, slots = Slots, waiters = Waiters}} = Status) ->
-    Status#{state := #{channel => Name, slots => maps:size(Slots), waiters => length(Waiters)}};
+format_status(#{state := #st{name = Name, slots = Slots, waiters = Waiters,
+                             avoid_waiters = AvoidWaiters}} = Status) ->
+    Status#{state := #{channel => Name, slots => maps:size(Slots),
+                       waiters => length(Waiters) + length(AvoidWaiters)}};
 format_status(Status) ->
     Status.
 
@@ -450,10 +521,7 @@ failed(Id, Reason, #st{name = Name, slots = Slots} = State0) ->
             Timer = erlang:send_after(Delay, self(), {reconnect, Id}),
             State1 = State#st{slots = Slots#{Id := Slot#slot{fails = Fails + 1, timer = Timer,
                                                              pid = undefined}}},
-            case connecting(Name) orelse up_pids(Name) =/= [] of
-                true  -> State1;
-                false -> reply_waiters({error, Compact}, State1)
-            end
+            fail_waiters(Compact, State1)
     end.
 
 %% The TLS options of an endpoint are unusable: `ssl' rejected the whole option
@@ -522,6 +590,48 @@ reply_waiters(Reply, #st{waiters = Waiters} = State) ->
     _ = [gen_server:reply(From, Reply) || {From, Deadline} <- Waiters, Deadline > Now],
     State#st{waiters = []}.
 
+%% A connection came up: answer the callers that avoid endpoints and wait for one,
+%% each only if the connection is of an endpoint it does not avoid (the others
+%% keep waiting).
+reply_up(Id, Pid, #st{name = Name, avoid_waiters = Waiters} = State) ->
+    Endpoint = endpoint_of(Id, endpoint_count(Name)),
+    Now = erlang:monotonic_time(millisecond),
+    Keep = lists:filter(
+             fun({From, Deadline, Avoid}) ->
+                     case lists:member(Endpoint, Avoid) of
+                         true ->
+                             true;
+                         false ->
+                             _ = Deadline > Now andalso
+                                     gen_server:reply(From, {ok, Pid, Endpoint}),
+                             false
+                     end
+             end, Waiters),
+    State#st{avoid_waiters = Keep}.
+
+%% A slot went down for good (backoff): a caller waiting for a connection of the
+%% endpoints it does not avoid, with none up or being opened, is answered with the
+%% error now; the others keep waiting. A caller that avoids nothing is answered
+%% when the whole channel has none (failed/3).
+fail_waiters(Compact, #st{name = Name, avoid_waiters = AvoidWaiters} = State) ->
+    Count = endpoint_count(Name),
+    Now = erlang:monotonic_time(millisecond),
+    Keep = lists:filter(
+             fun({From, Deadline, Avoid}) ->
+                     case eligible_up(Name, Count, Avoid) =/= [] orelse pending(Name, Count, Avoid) of
+                         true ->
+                             true;
+                         false ->
+                             _ = Deadline > Now andalso gen_server:reply(From, {error, Compact}),
+                             false
+                     end
+             end, AvoidWaiters),
+    State1 = State#st{avoid_waiters = Keep},
+    case connecting(Name) orelse up_pids(Name) =/= [] of
+        true  -> State1;
+        false -> reply_waiters({error, Compact}, State1)
+    end.
+
 %% gun:close/1 asks gun's connection supervisor to terminate the child, and an
 %% unsupervised connection (supervise => false, see gun_opts/2) is not its child:
 %% the call returns {error, not_found} and the process lives on. This process is
@@ -538,6 +648,25 @@ up_pids(Name) ->
 connecting(Name) ->
     ets:select_count(Name, [{{{slot, '_'}, '_', connecting}, [], [true]}]) > 0.
 
+up_slots(Name) ->
+    ets:select(Name, [{{{slot, '$1'}, '$2', up}, [], [{{'$1', '$2'}}]}]).
+
+%% The endpoint a slot serves (see the table doc above).
+endpoint_of(Id, Count) ->
+    (Id - 1) rem Count + 1.
+
+%% The up connections of endpoints that are not avoided, as {Pid, Endpoint}, in
+%% the table's order (the order pick/2 always rounded over).
+eligible_up(Name, Count, Avoid) ->
+    [{Pid, Endpoint} || {Id, Pid} <- up_slots(Name),
+                        Endpoint <- [endpoint_of(Id, Count)],
+                        not lists:member(Endpoint, Avoid)].
+
+%% Whether a connection of an endpoint that is not avoided is being opened.
+pending(Name, Count, Avoid) ->
+    lists:any(fun(Id) -> not lists:member(endpoint_of(Id, Count), Avoid) end,
+              ets:select(Name, [{{{slot, '$1'}, '_', connecting}, [], ['$1']}])).
+
 reset_fails(Id, #st{slots = Slots} = State) ->
     Slot = maps:get(Id, Slots),
     State#st{slots = Slots#{Id := Slot#slot{fails = 0}}}.
@@ -551,14 +680,36 @@ mark(Id, Status, #st{name = Name, slots = Slots} = State) ->
 %% pick/2 helpers
 %%--------------------------------------------------------------------
 
-wait_for_connection(Name, Timeout) when Timeout > 0 ->
-    try gen_server:call(Name, {await_up, Timeout}, Timeout)
+%% Nothing avoided: the wait every caller always made, answered with the pid; the
+%% endpoint is then read from the slot that holds it.
+wait_for_connection(Name, Timeout, [], Count) when Timeout > 0 ->
+    case call_await(Name, {await_up, Timeout}, Timeout) of
+        {ok, Pid} -> {ok, Pid, endpoint_of_pid(Name, Pid, Count)};
+        Other     -> Other
+    end;
+wait_for_connection(Name, Timeout, Avoid, _Count) when Timeout > 0 ->
+    call_await(Name, {await_up, Timeout, Avoid}, Timeout);
+wait_for_connection(Name, _Timeout, _Avoid, _Count) ->
+    last_error(Name).
+
+call_await(Name, Request, Timeout) ->
+    try gen_server:call(Name, Request, Timeout)
     catch
         exit:{timeout, _} -> {error, timeout};
         exit:_            -> last_error(Name)
-    end;
-wait_for_connection(Name, _Timeout) ->
-    last_error(Name).
+    end.
+
+%% The endpoint of the slot that holds Pid. If the slot has just gone (the connection
+%% was lost between the pick and this read) the endpoint is taken to be 1, which can
+%% attribute that one call to the wrong endpoint of a pair; the call's result then
+%% fails with a lost connection like any other, and the next pick is correct. Only
+%% a pick that avoids nothing takes this path (an avoiding pick is answered with the
+%% endpoint by the channel itself).
+endpoint_of_pid(Name, Pid, Count) ->
+    case ets:select(Name, [{{{slot, '$1'}, Pid, '_'}, [], ['$1']}]) of
+        [Id | _] -> endpoint_of(Id, Count);
+        []       -> 1
+    end.
 
 last_error(Name) ->
     try {error, ets:lookup_element(Name, last_error, 2)}

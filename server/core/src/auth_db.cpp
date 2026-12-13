@@ -137,6 +137,12 @@ bool to_bool(const char* s) {
     return s != nullptr && (s[0] == 't' || s[0] == 'T' || s[0] == '1');
 }
 
+/// SQLSTATE of a failed result ("" when none): a 5-character code, safe to log.
+std::string sqlstate_of(const pg::PgResult& res) {
+    const char* p = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE);
+    return p ? std::string(p) : std::string{};
+}
+
 std::string col_str(PGresult* res, int row, int c) { return std::string(col(res, row, c)); }
 
 /// True if `s` contains an embedded NUL byte. PostgreSQL `text` columns
@@ -513,6 +519,13 @@ const std::vector<pg::PgMigration>& migrations() {
          "SET LOCAL lock_timeout = '3s'; "
          "ALTER TABLE users ADD COLUMN mfa_failed_count INTEGER NOT NULL DEFAULT 0, "
          "ADD COLUMN mfa_locked_until TIMESTAMPTZ, ADD COLUMN mfa_last_attempt_at TIMESTAMPTZ;"},
+        // v5 (#5182): the administrator-group fact written by each OIDC sign-in's identity
+        // write. NULL on every existing row (NULL = no sign-in has attested admin); only
+        // upsert_sso_identity writes it. Additive, same lock_timeout shape as v4.
+        {5,
+         "SET LOCAL lock_timeout = '3s'; "
+         "ALTER TABLE users ADD COLUMN idp_admin_group TEXT, "
+         "ADD COLUMN idp_admin_asserted_at TIMESTAMPTZ;"},
     };
     return kMigrations;
 }
@@ -1035,7 +1048,8 @@ std::expected<void, AuthDBError> AuthDB::upsert_sso_identity(const std::string& 
                                                               const std::string& iss,
                                                               const std::string& sub,
                                                               const std::string& display_name,
-                                                              const std::string& source) {
+                                                              const std::string& source,
+                                                              const std::string& idp_admin_group) {
     if (principal.starts_with(kEngineReservedPrefix)) {
         spdlog::warn("upsert_sso_identity rejected reserved 'engine:' principal: '{}'",
                      ::yuzu::log_key_token(principal));
@@ -1046,36 +1060,72 @@ std::expected<void, AuthDBError> AuthDB::upsert_sso_identity(const std::string& 
                      ::yuzu::log_key_token(principal));
         return std::unexpected(AuthDBError::InvalidUsername);
     }
-    // ★ SECURITY (security-guardian LOW): reject an embedded NUL in any of
-    // the identity-matching/display fields before they ever reach
-    // exec_params — see has_embedded_nul's doc comment. `iss`/`sub` are the
-    // re-login match key; `display_name` is operator-facing but stored
-    // alongside them, so it is rejected too rather than silently truncated.
-    if (has_embedded_nul(iss) || has_embedded_nul(sub) || has_embedded_nul(display_name) ||
-        has_embedded_nul(principal)) {
-        spdlog::warn("upsert_sso_identity rejected embedded NUL in principal/iss/sub/display_name");
+    // ★ SECURITY (security-guardian LOW): reject an embedded NUL in any of the
+    // identity-matching fields and in the group fact before they ever reach exec_params, see
+    // has_embedded_nul's doc comment. `iss`/`sub` are the re-login match key and the group
+    // fact is authority material, so none may be silently truncated.
+    if (has_embedded_nul(iss) || has_embedded_nul(sub) || has_embedded_nul(principal) ||
+        has_embedded_nul(idp_admin_group)) {
+        spdlog::warn("upsert_sso_identity rejected embedded NUL in a text field");
         return std::unexpected(AuthDBError::WriteFailed);
     }
+    // `display_name` is an operator-facing label the IdP controls (an OIDC `name` claim may
+    // carry a NUL). It matches nothing and authorises nothing, so a NUL byte is dropped from a
+    // local copy and the sign-in proceeds: the group fact below must still be written.
+    std::string display = display_name;
+    std::erase(display, '\0');
 
     // password_hash/salt_hex are '' — never resolvable on the local login
     // path. role='user' on first insert only; the ON CONFLICT arm
     // deliberately omits role/elevation_eligible/is_active so a standing
     // grant, JIT eligibility, and a deprovisioning-sweep soft-delete all
     // survive re-login (#1852 CRITICAL invariant / governance round).
-    auto lease = impl_->pool.try_acquire_for(kWriteTimeout);
-    if (!lease)
-        return std::unexpected(AuthDBError::WriteFailed);
-    pg::PgResult res = pg::exec_params(
-        lease.get(),
-        "INSERT INTO auth.users(username, password_hash, salt_hex, role, identity_source, "
-        "                       external_iss, external_sub, display_name, last_seen_at) "
-        "VALUES ($1, '', '', 'user', $2, $3, $4, $5, now()) "
-        "ON CONFLICT (username) DO UPDATE SET "
-        "  display_name = excluded.display_name, last_seen_at = now() "
-        "RETURNING id",
-        std::vector<std::string>{principal, source, iss, sub, display_name});
-    if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) == 0) {
-        spdlog::error("upsert_sso_identity failed for '{}'", ::yuzu::log_key_token(principal));
+    //
+    // The administrator-group fact (#5182) is written on EVERY sign-in, in both arms, from the
+    // one decision the session was minted with: a non-empty `idp_admin_group` records it with
+    // the database clock, an empty one stores NULL (a sign-in that did not resolve admin, for
+    // any reason, leaves nothing attested). The ON CONFLICT arm takes the new value as is, so a
+    // demoting sign-in clears an earlier assertion.
+    //
+    // The upsert runs in one short transaction whose lock wait is bounded by `SET LOCAL
+    // lock_timeout` (set_config(..., true), a bound parameter, as recheck_role_locked does) at
+    // kWriteTimeout. Without it the wait on a contended auth.users row falls to the pool's
+    // per-connection lock_timeout and statement_timeout, pinning an httplib worker, and a failed
+    // write refuses the sign-in so the user retries. A lock_timeout expiry (SQLSTATE 55P03) is
+    // an ordinary failed statement: the txn rolls back and the caller counts WriteFailed. A
+    // lost COMMIT acknowledgement is indeterminate and also reads WriteFailed.
+    std::string sqlstate; // of the failed statement; empty when none (zero rows, BEGIN, COMMIT)
+    const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+        pg::PgResult set_lt = pg::exec_params(
+            conn, "SELECT set_config('lock_timeout', $1, true)",
+            std::vector<std::string>{std::to_string(kWriteTimeout.count()) + "ms"});
+        if (set_lt.status() != PGRES_TUPLES_OK) {
+            sqlstate = sqlstate_of(set_lt);
+            return false;
+        }
+        pg::PgResult res = pg::exec_params(
+            conn,
+            "INSERT INTO auth.users(username, password_hash, salt_hex, role, identity_source, "
+            "                       external_iss, external_sub, display_name, last_seen_at, "
+            "                       idp_admin_group, idp_admin_asserted_at) "
+            "VALUES ($1, '', '', 'user', $2, $3, $4, $5, now(), NULLIF($6::text, ''), "
+            "        CASE WHEN $6::text <> '' THEN now() END) "
+            "ON CONFLICT (username) DO UPDATE SET "
+            "  display_name = excluded.display_name, last_seen_at = now(), "
+            "  idp_admin_group = excluded.idp_admin_group, "
+            "  idp_admin_asserted_at = excluded.idp_admin_asserted_at "
+            "RETURNING id",
+            std::vector<std::string>{principal, source, iss, sub, display, idp_admin_group});
+        if (res.status() != PGRES_TUPLES_OK) {
+            sqlstate = sqlstate_of(res);
+            return false;
+        }
+        return PQntuples(res.get()) != 0;
+    });
+    if (!committed) {
+        spdlog::error("upsert_sso_identity failed for '{}' (sqlstate {})",
+                      ::yuzu::log_key_token(principal),
+                      sqlstate.empty() ? std::string_view{"none"} : std::string_view{sqlstate});
         return std::unexpected(AuthDBError::WriteFailed);
     }
     return {};
@@ -2774,12 +2824,6 @@ namespace {
 
 bool text_ok(std::string_view s, std::size_t max_len) {
     return s.size() <= max_len && !has_embedded_nul(s);
-}
-
-/// SQLSTATE of a failed result ("" when none). Used only to recognise 23505.
-std::string sqlstate_of(const pg::PgResult& res) {
-    const char* p = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE);
-    return p ? std::string(p) : std::string{};
 }
 
 int to_int(const char* s) { return static_cast<int>(to_i64(s)); }

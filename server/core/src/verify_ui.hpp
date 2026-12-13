@@ -22,8 +22,10 @@ namespace yuzu::server {
 /// PURE: the VERIFY config form (group dropdown + app/baseline/candidate inputs +
 /// window) and an empty results container. `groups` = (id, name) for the cohort
 /// dropdown. Inlines the `.vf-*` CSS once (this fragment loads with the page).
+/// `groups_unreadable` = the group list could not be read: the dropdown says so.
 [[nodiscard]] std::string
-render_verify_config(const std::vector<std::pair<std::string, std::string>>& groups);
+render_verify_config(const std::vector<std::pair<std::string, std::string>>& groups,
+                     bool groups_unreadable = false);
 
 /// PURE: the aggregate result — factual summary line, the per-metric shift cards
 /// (baseline mean → candidate mean + median per-machine delta), the up/flat/down

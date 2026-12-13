@@ -26,6 +26,8 @@ code{font-family:var(--mds-font-family-mono);font-size:12.5px}
 .empty-state{color:var(--mut);text-align:center;padding:32px 16px;font-size:13.5px;background:var(--surface);border:1px solid var(--line);border-radius:var(--rad-panel)}
 .panel .empty-state,.exec-detail .empty-state{background:none;border:0}
 .exec-detail .empty-state{padding:12px}
+.exec-detail .empty-state.result-degrade-banner{margin-bottom:12px;padding:8px 12px;text-align:left;color:var(--ink2);background:var(--surface2);border:1px solid color-mix(in srgb,var(--warn) 50%,var(--line2));border-radius:var(--rad-panel)}
+.exec-detail .result-degrade-banner b{color:var(--ink)}
 .note{margin-bottom:12px}
 .hint{color:var(--mut);font-size:12.5px}
 /* tables: row skin comes from yuzu.css (.tw table / .panel table) */
@@ -739,8 +741,10 @@ function execScheduleDrawerRefresh(drawerEl, execId) {
     var content = drawerEl.querySelector('.exec-detail-content');
     if (!content) return;
     if (typeof htmx === 'undefined') return; // graceful no-op in tests
+    /* Issued from the row, like its first-load request, so htmx runs one after the
+       other: a slow first load cannot land after this read and overwrite it (#3844). */
     htmx.ajax('GET', '/fragments/executions/' + encodeURIComponent(execId) + '/detail',
-              { target: content, swap: 'innerHTML' });
+              { source: drawerEl.previousElementSibling, target: content, swap: 'innerHTML' });
   }, 500);
   execDrawerRefreshTimers.set(execId, t);
 }
@@ -767,17 +771,22 @@ function execStartLiveUpdates(drawerEl, execId) {
     try { execApplyProgress(drawerEl, execId, JSON.parse(ev.data)); } catch (err) {}
   });
   es.addEventListener('execution-completed', function() {
-    /* Final refresh so the terminal state's responses + KPI duration
-       percentiles render correctly, then stop the EventSource. */
-    execScheduleDrawerRefresh(drawerEl, execId);
+    /* Stop the EventSource, then schedule the final refresh so the terminal
+       state's responses + KPI duration percentiles render. This order
+       matters: execStopLiveUpdates clears any pending refresh timer (#3844). */
     execStopLiveUpdates(execId);
+    execScheduleDrawerRefresh(drawerEl, execId);
   });
   es.addEventListener('heartbeat', function() {});
   es.onerror = function() {
     /* CONNECTING (0) is the auto-reconnect path — let it work. CLOSED (2)
-       means the server hung up permanently (410 Gone or auth lapsed);
-       drop the source. */
-    if (es.readyState === 2 /* CLOSED */) execStopLiveUpdates(execId);
+       means a connect or reconnect was refused (410 for a finished run, a
+       stream limit, lapsed auth); a stream that merely ends reconnects. Drop
+       the source, then re-read the run once: it may have finished while
+       nothing was listening (#3844). */
+    if (es.readyState !== 2 /* CLOSED */) return;
+    execStopLiveUpdates(execId);
+    execScheduleDrawerRefresh(drawerEl, execId);
   };
 }
 

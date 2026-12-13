@@ -32,7 +32,7 @@ separately as **#3849**.
 | Gate state | **OPEN** - 1 of 9 flip-green criteria evidenced |
 | Shipped posture today | `prefer_spark=false`: legacy `IGuard` is the sole live *detection/enforcement* path. Spark itself is **not** dormant - `SparkEngine` is constructed and runs observe-only from boot (`agent.cpp:1207/1225-1226`, logging "instantiated OBSERVE-ONLY"), attempting to register all three mechanisms (`:1222-1224`), though registration is platform-gated and silently no-ops off-platform (`spark_mechanism.hpp:25-31`): all three succeed on Windows, only Service succeeds on Linux-with-libsystemd, and none succeed on macOS or Linux without libsystemd. A Guardian consumer (`guardian-spark`) **is** registered with `SparkEngine` at every boot that instantiates it (not under `--spark-disable`, §6, nor after a boot-time construction failure), independent of `prefer_spark_` (`guardian_engine.cpp:1406`) - what's actually absent is any *armed* rule: `reconcile_rule_locked`'s `try_spark = prefer_spark_ && spark_availability_ == Available` gate (`guardian_engine.cpp:1244`) is always false in production, so the registered consumer's handler is never invoked. This is the fact that determines today's blast radius if `prefer_spark_` were ever flipped outside the documented process: the consumer plumbing is already live, so such a flip would take effect immediately with no additional wiring step in the way - not a safety margin. (Three pre-existing code sites - `agent.cpp:1194/1226`, `:3935-3936` - still say "no consumer at rung 1" in comments/log text; that's now stale relative to the corrected claim above, tracked as a separate doc/code drift, not fixed in this PR.) Nothing in this doc describes current production *enforcement* behavior - it is a readiness gate for a future flip (this document's own top-level PR-5, the flip PR itself - genuinely still not yet written as of this update. **Disambiguation (PR #4529 review round, 2026-09-18): this is NOT the same "PR-5" as §3a's async-arm-acknowledgment track's own internal fault-wiring sub-ladder**, which as of this update has 4 of its 5 pieces merged (5a-5d) and 5e open as PR #4529 - see §3a for that ladder's real status. This row's "not yet written" claim is about the flip PR itself, unaffected by §3a's progress). |
 | Evidence commit | _(placeholder - filled by PR-6, the evidence closeout PR)_ |
-| Sign-off | _(blank - filled by PR-6 once every §2 criterion is green **AND** every §3 row not at a terminal disposition (RULED closed / DONE with no residual / Moved to P3 / Fixed) is itself resolved or explicitly risk-accepted - §2 alone is not the whole gate. Row 4 (#3847) is now fully DONE (items 1/6 via #3884, item 4 via #3961) - superseded by its own residuals, **#3953** and **#3966**, both RESOLVED via `fix/3953-3966-outbox-hardening`, **merged as PR #3982** (`1e7a5346c`, 2026-09-05T18:09:10Z; verified 2026-09-06 via `gh pr view 3982`, not carried forward stale); five of #3953's six items fixed directly, item 5 filed separately as #3972 - **not** risk-accepted at the time, see §5's entry for why. Row 3's #3816 residual is now DONE via **PR-2e** (`fix/3816-guardian-io-executor-abandonment-signal`, merged to `dev` ahead of PR #3982) - #3831, row 3's other residual, was already DONE via #3884. **#3972 is implemented by the bounded symmetric cross-lane launch hold (H = 1 s, N = 64) in PR #5776, awaiting merge and flip-time soak** (merge SHA/date: fill post-merge, as the precedent cells do; **#3980 implemented by the same PR**, loop-tail orphan probe); its server-side residual is **#5690** (the same-second census tie), already C-1 residual (c) in §5, which still gates. As of this PR the remaining gating items are #5690, the flip-time soak and the engine-level TSan run (#5766), each named in §5, plus two of the three PR-2d follow-up items recorded in §5's own register - the three sre observability gaps and the `yuzu.guardian_backend` server-side-reader gap (compliance-officer); the third, `guard.errored` census recognition (PR-2d follow-up C-1), is RESOLVED by the fix for #5667 (mapping and tests verified by the `[pg][guaranteed_state_store][census]` test case "guard.errored maps to the errored census state (C-1)" in `tests/unit/server/test_guaranteed_state_store.cpp`; residuals (a)-(d) recorded in the C-1 bullet of section 5, #5674/#5675/#5676/#5690, also gate), **plus two #4045 items recorded in §3a and §5: the fleet-visible baseline-persist signal (F14 precondition; #5605) and the real-File-mechanism run the operator required before merge (DONE 2026-10-08, passed: in-process harness, section 3a)** (the third #4045 item, the `stop()` deadline wall, #5604, is addressed by the stop busy budget (bounded in the measured cases; see the limits below); its slow-I/O residual, an fsync stall and, on Windows, SQLite's own file-I/O retries outside the busy handler, is a flip-gate item recorded in section 5; its journal-loss route needs, before the flip, either a fleet signal for journal records lost at stop or explicit risk acceptance by the F14 sign-off owner, section 5) - row 9 (#3848/#2818) is fully DONE, both merged (PR-2c merged; PR-2d merged as **PR #4075**, `2026-09-07T13:41:24Z`, closing #2818 the same run - **corrected round, 2026-09-07, superseding this cell's own earlier "not yet pushed" wording**, verified live via `gh pr view 4075`/`gh issue view 2818`; see §3a) - checked here, not folded into a 10th criterion. **Non-gating but tracked** (pre-existing production defects unrelated to `prefer_spark`, named here so none exits this ledger by omission, per compliance-officer's Gate 6 finding): **#4020** (P0, `AuthManager` has no AuthDB fallback on a cache miss) and **#4021** (P0/security, Guardian's baseline-on-arm rebaselining silently reclassifies a still-drifted no-`expected` rule as compliant on any unrelated fleet mutation) - both found during this PR's own criterion-5 evidence-gathering (see §2 criterion 5). **#4252** (task, `guardian_enforced_on_platform()`/`StateRollup::total()` double-count a Linux Service rule's real status row against its `notimpl` bucket at BOTH `guardian_routes.cpp:421-423` and `:1699-1703` - not just the first site - live today via legacy, RULED non-gating - see §8's tenth-round paragraph) has a different provenance: split out of **#4044** in the tenth round below, not from criterion-5 work. **#4044 itself: RULED (2026-09-10).** Deliberate - (a), see §8's ruling paragraph. **Still open, not risk-accepted-away** - its own action item, the `guaranteed-state.md:15` doc edit, is deferred to PR-5 per the pre-existing Scope note (also now a named §7 checklist item, not just recorded here) rather than applied in this doc-only PR; its double-counting risk is CONFIRMED (not dormant) and now tracked independently as #4252, not gating #4044's own resolution. **Also gating, added with the #4472 fix and now narrowed:** the post-K late-failure recovery decision, #5459, is RESOLVED by option D (§3a; the ruling record is there). What still gates the flip from it is not an item of the §2 criteria or of the §3 table; it is the accepted-cost rows in §3a that carry a measurement or test precondition: AC-1 (the unbounded hold and the server's re-push rate, with the endpoint journal-eviction measurement during a held period, FU-1 / #5504), AC-9 to AC-14 (the safety valve and the known limits), and the rows added by the option D governance run, AC-15 to AC-17, AC-18's flip preconditions (a) to (e) (#5718, #5719; (b) is implemented by #5719's rebuild-reason line and counters, whose Spark-path counts stay zero until the flip; see the preconditions beside AC-18 in §3a for the line and for which counters can move earlier), with FU-10 and FU-11 (each now covered by a named test, `[5459fu10]` and `[5459fu11]`, which pin only what AC-16 and the §3a follow-up entries record them asserting; the journal-eviction measurement FU-1 and everything those fake-mechanism tests do not exercise stay unmeasured and still gate) and FU-15 (#5549) and FU-16 (#5550) (a flip precondition), and FU-17 (#5551) (a test gap)_ |
+| Sign-off | _(blank - filled by PR-6 once every §2 criterion is green **AND** every §3 row not at a terminal disposition (RULED closed / DONE with no residual / Moved to P3 / Fixed) is itself resolved or explicitly risk-accepted - §2 alone is not the whole gate. Row 4 (#3847) is now fully DONE (items 1/6 via #3884, item 4 via #3961) - superseded by its own residuals, **#3953** and **#3966**, both RESOLVED via `fix/3953-3966-outbox-hardening`, **merged as PR #3982** (`1e7a5346c`, 2026-09-05T18:09:10Z; verified 2026-09-06 via `gh pr view 3982`, not carried forward stale); five of #3953's six items fixed directly, item 5 filed separately as #3972 - **not** risk-accepted at the time, see §5's entry for why. Row 3's #3816 residual is now DONE via **PR-2e** (`fix/3816-guardian-io-executor-abandonment-signal`, merged to `dev` ahead of PR #3982) - #3831, row 3's other residual, was already DONE via #3884. **#3972 is implemented by the bounded symmetric cross-lane launch hold (H = 1 s, N = 64) in PR #5776, awaiting merge and flip-time soak** (merge SHA/date: fill post-merge, as the precedent cells do; **#3980 implemented by the same PR**, loop-tail orphan probe); its server-side residual is **#5690** (the same-second census tie), already C-1 residual (c) in §5, which still gates. As of this PR the remaining gating items are #5690, the flip-time soak and the engine-level TSan run (#5766), each named in §5, plus two of the three PR-2d follow-up items recorded in §5's own register - the three sre observability gaps and the `yuzu.guardian_backend` server-side-reader gap (compliance-officer); the third, `guard.errored` census recognition (PR-2d follow-up C-1), is RESOLVED by the fix for #5667 (mapping and tests verified by the `[pg][guaranteed_state_store][census]` test case "guard.errored maps to the errored census state (C-1)" in `tests/unit/server/test_guaranteed_state_store.cpp`; residuals (a)-(d) recorded in the C-1 bullet of section 5, #5674/#5675/#5676/#5690, also gate), **plus two #4045 items recorded in §3a and §5: the fleet-visible baseline-persist signal (F14 precondition; #5605) and the real-File-mechanism run the operator required before merge (DONE 2026-10-08, passed: in-process harness, section 3a)** (the third #4045 item, the `stop()` deadline wall, #5604, is addressed by the stop busy budget (bounded in the measured cases; see the limits below); its slow-I/O residual, an fsync stall and, on Windows, SQLite's own file-I/O retries outside the busy handler, is a flip-gate item recorded in section 5; its journal-loss route needs, before the flip, either a fleet signal for journal records lost at stop or explicit risk acceptance by the F14 sign-off owner, section 5) - row 9 (#3848/#2818) is fully DONE, both merged (PR-2c merged; PR-2d merged as **PR #4075**, `2026-09-07T13:41:24Z`, closing #2818 the same run - **corrected round, 2026-09-07, superseding this cell's own earlier "not yet pushed" wording**, verified live via `gh pr view 4075`/`gh issue view 2818`; see §3a) - checked here, not folded into a 10th criterion. **Non-gating but tracked** (pre-existing production defects unrelated to `prefer_spark`, named here so none exits this ledger by omission, per compliance-officer's Gate 6 finding): **#4020** (P0, `AuthManager` has no AuthDB fallback on a cache miss) and **#4021** (P0/security, Guardian's baseline-on-arm rebaselining silently reclassifies a still-drifted no-`expected` rule as compliant on any unrelated fleet mutation) - both found during this PR's own criterion-5 evidence-gathering (see §2 criterion 5). **#4252** (task, `guardian_enforced_on_platform()`/`StateRollup::total()` double-count a Linux Service rule's real status row against its `notimpl` bucket at BOTH `guardian_routes.cpp:421-423` and `:1699-1703` - not just the first site - live today via legacy, RULED non-gating - see §8's tenth-round paragraph) has a different provenance: split out of **#4044** in the tenth round below, not from criterion-5 work. **#4044 itself: RULED (2026-09-10).** Deliberate - (a), see §8's ruling paragraph. **Still open, not risk-accepted-away** - its own action item, the `guaranteed-state.md:15` doc edit, is deferred to PR-5 per the pre-existing Scope note (also now a named §7 checklist item, not just recorded here) rather than applied in this doc-only PR; its double-counting risk is CONFIRMED (not dormant) and now tracked independently as #4252, not gating #4044's own resolution. **Also gating, added with the #4472 fix and now narrowed:** the post-K late-failure recovery decision, #5459, is RESOLVED by option D (§3a; the ruling record is there). What still gates the flip from it is not an item of the §2 criteria or of the §3 table; it is the accepted-cost rows in §3a that carry a measurement or test precondition: AC-1 (the unbounded hold and the server's re-push rate; its endpoint journal-eviction measurement, FU-1 / #5504, is ruled MET with stated limits), AC-9 to AC-14 (the safety valve and the known limits), and the rows added by the option D governance run, AC-15 to AC-17, AC-18's flip preconditions (a) to (e) (#5718, #5719; (b) is implemented by #5719's rebuild-reason line and counters, whose Spark-path counts stay zero until the flip; see the preconditions beside AC-18 in §3a for the line and for which counters can move earlier), with FU-10 and FU-11 (each now covered by a named test, `[5459fu10]` and `[5459fu11]`, which pin only what AC-16 and the §3a follow-up entries record them asserting; the journal-eviction measurement FU-1 was ruled MET with stated limits on 2026-12-13, see AC-1; everything those fake-mechanism tests do not exercise stays unmeasured and still gates) and FU-15 (#5549) and FU-16 (#5550) (a flip precondition), and FU-17 (#5551) (a test gap)_ |
 | This PR | PR-1 of 7: PR-1 (this doc) → **PR-2a (#2233 items 1/6/7 → #3847's original 1/6 slice + #2993; + #3831 batch) - DONE, merged as #3884, 2026-09-03** → **#2233 item 4, #3847 narrowed to this alone - DONE, merged as #3961, 2026-09-04T15:20:25Z - fixed the drain worker's stalled-sink hazard: `drain_bounded()`'s injected `send` now runs on a detached `GuardianOutboxSendExecutor` (guardian_outbox_send_executor.hpp) - one single-flight instance per lane (lifecycle, compliance/health) - instead of the worker's own joined thread, so a stalled sink no longer wedges journal maintenance or the next drain tick; covered by the orphan-exit contract (`GuardianEngine::active_io_workers()`), same as the existing state-reader/arm-disarm executors** → **PR-2c (fault-injection seams + item-9 TSan rerun, #3848) - DONE for #2815/#2833/#2839, merged to `dev`** → **PR-2d (the #2818 fix, `fix/2818-subscription-death-notification`) - DONE, see §5** → **PR-4 (promtool CH-2/CH-5-PROM) - DONE, merged as #3858, 2026-09-02T13:00:49Z** → **PR-2e (#3816's design PR) - `GuardianIoExecutor` abandonment-signal API, shared by `GuardianSparkRuntime` + `GuardianStateReader` - DONE, merged to `dev`** (filed 2026-09-01, predating this doc, missing from this doc's first draft and added only after a PR review caught the omission; see §3 row 3 for the fix itself) → **#3953/#3966's fix - DONE, merged as PR #3982 (`1e7a5346c`, 2026-09-05T18:09:10Z) - closes row 4's residuals, item 5 filed separately as #3972** → **#3972 + #3980's fix - bounded symmetric cross-lane launch hold + loop-tail orphan-stall probe + `yuzu.guardian_send_order_hold_releases` heartbeat tag - implemented in PR #5776, awaiting merge and flip-time soak (merge SHA/date: fill post-merge, do not mark DONE before then); addresses row 4's item 5 and the #3980 filing, residual #5690 stays open** → PR-5 (the flip) → PR-6 (evidence closeout). Sequencing note for §8: PR-4 landed independently of #3816 (neither blocked the other), so Rig A/B provisioning (which follows PR-2a/PR-2c per §8) was never delayed by #3816. PR-3 (#2233 item 8) was dropped before this doc was written - item 8 moved to the P3 lane (§3 row 8). PR-2b (item 5) is dropped by this doc (§3 row 5). |
 | Re-verified against | `origin/dev @ bd387afec` (2026-09-02); the kickoff plan's citations were pinned to `880900f1e1` - every file:line citation below was re-checked against the newer HEAD, not copied blind. Drift is called out inline where found. |
 | Last full re-verification | 2026-09-02, this PR, against `origin/dev @ e333b6cb2` post-rebase (no cited file changed between `bd387afec` and `e333b6cb2` - checked directly). Two later fix rounds (same date) added content re-verified against the same base: #3816 itself (§3 row 3, citing `guardian_spark_runtime.cpp:379-389`, `guardian_io_executor.hpp:376-388`, and `guardian_state_reader.cpp:59-71`), plus independent review nits folded into the same rounds (the "Shipped posture" rewrite citing `agent.cpp:1207/1222-1226`, `guardian_engine.cpp:1244/1406`, `spark_mechanism.hpp:25-31`; the §6 em-dash fix at `agent.cpp:1196`; the §5 "unbounded" addition at `spark_engine.hpp:540-543`). A third round, this PR's own PR-4-merged update, re-based this branch on `origin/dev` post-#3857-merge and re-verified its new citations (`tests/prometheus/yuzu-guardian-journal-extracted.test.yml`'s CH-2a/b/c and CH-5-PROM cases 1-6, `docs/prometheus/yuzu-alerts.yml`'s `TelemetryDark` rule expression) directly against `origin/dev` at that later point, not against `e333b6cb2`. A future reader should treat any citation as unverified past this point until re-run; there is no automated staleness check on this doc. A fourth round, this PR's own item-4 fix, re-based this branch on `origin/dev` post-#3884-merge (`c7febf76a`) and re-verified §3 rows 1/6/7 and row 3's #3831 sub-clause against #3884's actual merged content (`gh pr view 3884`, merge commit `282c3b58a`) rather than the peer-session summary that first reported it - directly, not by re-derivation from the earlier citations above. A fifth round, this PR's own governance fix-up (two BLOCKING concurrency defects found independently by two Gate 2/3 reviewers in the fix's first draft, both fixed; a new direct-coverage test file added), re-based this branch a SECOND time onto `origin/dev` at `e2f745606` (an unrelated ccache/CI PR, #3917, had merged in between) and re-verified every row-4 file:line citation against the post-fix-round tree directly. A sixth round, a fresh doc-only follow-up PR after #3961 merged (`acd83bd48`, 2026-09-04), fixed row 4's stale "awaiting merge" status, its `wrapped_send()` line-number drift (`:389`→`:408`), a self-contradiction where the row still stated a residual count the same PR's own synthesis doc claimed had been dropped, updated the §1 Sign-off row to point at #3953 and #3966 (superseding row 4/#3847 as the gating items, item 4 now DONE), and folded #3966 (a post-merge external adversarial review's admission-race finding, not fixed by anything in this branch) into row 4's own body text as well. This round went through its OWN governance (Gate 2 security-guardian+docs-writer, Gate 4 happy-path+unhappy-path+consistency-auditor, Gate 6 compliance-officer+sre+enterprise-readiness) after an earlier ungoverned push of the same PR was caught and corrected; that review found and fixed three more instances of the identical staleness class in locations the first pass missed - §1's "This PR" ladder row (still framed item 4 as in-flight), a §0 intro-paragraph clause with the same problem, and an overstated "same bounded-by-join reasoning" claim about #3966 relative to the row's other, dormancy-bounded residuals - plus a #3966/#3953 scope-conflation defect the first commit introduced and a markdown bold-span break caught before commit via a bold-marker-count check. Verified directly against `origin/dev @ acd83bd48` - the merge commit itself, not a peer-session summary. **Separately, PR-2e** (a later, distinct PR on branch `fix/3816-guardian-io-executor-abandonment-signal`, built off `origin/dev @ 6d40b3993`) re-verified and fixed row 3's stale `#3816` citations (`guardian_spark_runtime.cpp:379-389` had drifted to `:487-506` pre-fix; row 3's `guardian_io_executor.hpp:376-388`/`:386`/`:387` citations were rewritten to describe the post-fix code, which no longer has that structure) and shipped the fix those citations were tracking - see row 3's own closing paragraph. **Separately, PR-2c** (this PR, #3848, branch `test/3848-spark-fault-injection-matrix`) added §5's #2815/#2818/#2833/#2839 register in three rounds: an initial pass (`6dec4c379`) against the tree at that time; a correction (`792eab501`) after adversarial review (Kimi+Codex) found stale #2839 Windows-evidence wording; and this round (`1fcd82499` + this edit), after governance Gate 4 (consistency-auditor) found the §1 status ladder had fallen out of sync with §5's own PR-2d escalation, and Gate 6 (compliance-officer) found the #2839 entry's "4/4 stable" Windows-hardware sentence had narrowed in scope without being reworded, once two later commits (`1a2855e43`, `0cdd6bb2a`) added further Windows-only production code after it was written - closed with a second real DGRHP hardware round covering both, see the #2839 entry above. **Separately again, this doc-only follow-up** (branch `docs/spark-flip-gate-ch5-findings`, built off `origin/dev @ 57ec64433`, 2026-09-05): records the DGRHP exploratory CH-5-UAT pass (§4, §8) and its two production-defect findings, re-verified directly against this same base - `spark_registry.cpp`'s watcher-callback path and `guardian_spark_runtime.cpp`'s `build_entries()` for the event_id-timestamp semantics (§4), `agent.cpp:2269/:2643` for the Heartbeat deadline claim and its subsequent retraction via a live bounded repro on the DGRHP rig itself (not a citation-only check), and `spark_mechanism.hpp:25-31` for the BigColin platform-blocker citation (§8). Not a numbered PR-1..PR-6 slot - this is evidence toward the CH-5-UAT driver step in §4's own PR-sequence paragraph, which sits outside that ladder. **A seventh round, this same doc-only PR's own `/governance` pass** (Gate 2 security-guardian+docs-writer, a discretionary Gate 3 `authdb` review given the section's falsifiable AuthManager/AuthDB claims): corrected an already-wrong-once root-cause claim's remaining incompleteness (the "not against Postgres" framing omitted the post-password `is_active` check; filed **#4020** for a distinct, more serious cold-cache gap it surfaced), replaced an unresolved "arm-on-spark not independently confirmed" hedge with direct log evidence (`agent.log`'s `detection backend = spark` line, same restart, same second, verified against `agent.cpp`'s own comment that it shares the heartbeat tag's derivation function), connected the baseline-on-arm observation to the already-filed `#3990` and filed **#4021** for the compounding gap, corrected a wrong constant attribution for the ~5-minute periodic cadence (`kGuardianFileLaneCadenceMs`, not `errored_refresh_ms` - the latter structurally cannot re-fire on a persisting divergence), fixed a "twice" vs "three times" self-contradiction, and fixed a cross-reference claiming content was "recorded in §4/§8 below" that was never actually added there. Verified directly against `origin/dev @ a7b47ebda` (fetched and merged fresh into this branch before the review started). **An eighth round, Gate 4 of the same `/governance` pass** (happy-path+unhappy-path+consistency-auditor): found the dashboard-edge claim (`guardian_routes.cpp`'s `render_events_fragment`, `guardian_ui.cpp`'s `.et-drift_detected` class) was source-traced but never actually observed - fixed by fetching `GET /fragments/guardian/events` live against DGRHP and citing the real rendered response; found the "three times, in ONE arm window" header still contradicted the "two arm windows" summary after the seventh round's own fix (the header, not the summary, was wrong); found PR #3982 was cited as "not yet merged" in three places (§1 rows, §3 row 4) when `gh pr view 3982` shows it merged 2026-09-05T18:09:10Z as `1e7a5346c`, predating even the eighth round's own base; found a §3-vs-§4 cross-reference misattribution for the #3989 retraction; and found #4021 (but not #4020, judged out of this doc's own spark/guardian tracking scope) needed a §5 cross-reference next to the existing #3990 entry it compounds with. Verified directly against `origin/dev @ a7b47ebda`, same base as the seventh round - no new upstream commits landed during Gate 2-4's run. **A ninth round, a separate live Linux Service-type drift session on Rig B/BigColin** (branch re-based onto `origin/dev @ c926a171d`, 44 commits ahead of the eighth round's base by this point - the branch had gone stale again in the interim): added the sudoers-grant/Baseline-deploy/`guard.compliant` content in §8, re-verified directly against this new base - `guardian_engine.cpp`'s `attach_rule`/`emit_compliant_edge` call, `guardian_routes.cpp`'s "not deployed" badge and baseline create/deploy fragment routes, `docs/user-manual/guaranteed-state.md`'s Linux service compliant-edge limitation, `docs/os-capability-matrix.md`'s Linux service enforcement-deferred note. This round's own `/governance` pass (Gate 2/3 security-guardian+docs-writer+architect, Gate 4 happy-path+unhappy-path+consistency-auditor) found and fixed: an overclaim ("no error anywhere" - the dashboard actually shows a badge), an unfiled ADR-1005 gap (cross-referenced to the existing duplicate **#3266** instead of filing new), the `guard.compliant`-on-Linux discrepancy (filed **#4044**), a closing-summary overclaim implying dashboard-confirmation parity between DGRHP's and Rig B's evidence when DGRHP's own text disclaims catching its own rule's event, a citation-fidelity nit (a truncated quote), and this ledger row's own staleness (no ninth-round entry existed until this sentence). **Separately, PR-2d** (this PR, branch `fix/2818-subscription-death-notification`, built off `origin/dev` after both PR-2c/#3985 and #3982 had merged) fixed #2818 itself - see the #2818 entry above for the full shape - and updated this row's own §1 Sign-off/"This PR" ladder lines and Owner/Milestone/Revisit-trigger fields to reflect that all four issues in this register row are now resolved. Verified directly against the tree at that branch point, not a peer-session summary. **A tenth round, this PR** (branch `docs/4044-linux-compliant-edge-doc`, built off `origin/dev @ cf34e345a`): rules #4044 as (a) - deliberate - with fresh direct-code citations (`guardian_emit_decider.hpp`'s doc comment, `guardian_rule_eval.cpp:165-167`'s `eval_service` comment, and the introducing commit `97ece94d0`'s own message), independently confirming D4 in `docs/spark-legacy-delta-registry.md` rather than superseding it. Re-verified the Scope note immediately above still applies and left `guaranteed-state.md` untouched per it. Confirmed the Gate 6 `sre` double-counting finding in code (`guardian_push_builder.cpp:87`, `guardian_routes.cpp:260-261/398-424`) rather than treating it as still-dormant, and split it out as **#4252**. Verified directly against `origin/dev @ cf34e345a` - the merge commit itself. **An eleventh round, rung 9c PR-6 item 2** (branch `feat/3990-r57-t2-remeasure`, R5.7 T2 re-measurement, 2026-09-19): added this file's `#3990` R5.7 §5 sub-entry and the WAITING-attach-model qualifier on the `clean-v2` entry above it. Went through a genuine, independently-dispatched (not self-reviewed) full `/governance` pass on the whole branch diff - Gate 2 security-guardian+docs-writer, Gate 3 cpp-expert+cpp-safety+quality-engineer, Gate 4 happy-path+unhappy-path+consistency-auditor, Gate 6 compliance-officer+sre+enterprise-readiness, 11 agents total - which found and fixed one BLOCKING defect in the R5.7 measurement driver itself (a fence-violation classification bug in `sweep_incomplete()`, independently re-discovered by three of the eleven agents after two EARLIER self-review passes had incorrectly recorded it as fixed - see that finding's own superseded ledger rows), plus three more real correctness gaps in the same driver (a concurrent-writer content-blind race, a `run_id` second-granularity collision, a missing tail-truncation guard on the post-run reclassification sweep) and one exception-message truncation gap that kept the sensitive half of an SSH error string instead of discarding it. The one finding against this file (a margin→threshold fix in the new R5.7 §5 entry) is applied in this same commit; no pre-existing content was touched. Verified directly against `origin/dev @ 98b8bbe98` (this branch's own merge base at governance time). **A twelfth round, still this same branch**, covers three further rounds the eleventh round's own entry never recorded (consistency-auditor Gate-4 finding, PR #4614 full-mandatory-set review, 2026-09-19). Round-2 (`b81b29448`, Gate 8 re-review of the eleventh round's own fix) closed a second SSH-exception leak site `ssh_ps()`'s first fix had missed, a fixture-coverage gap in F22 (single-row-only, closed with a mixed-batch Case D), and a dropped residual-risk comment. Round-3 (`5fd6e3f33`, a further Gate 8 pass) fixed a self-contradiction in this entry's OWN eleventh-round text (the "no finding touched this file's own content directly" clause, corrected above) and narrowed an older changelog fragment's now-false "fixed via X" claim. Then PR #4614 (this branch's own push, `a1b6cbf94`..`4bea81a43`, 8 commits) responded to an external bot review ("Doomgoose") plus six further internal scoped-governance rounds (unhappy-path, docs-writer, cpp-safety+quality-engineer, then a full mandatory-set pass: security-guardian, cpp-expert, happy-path, consistency-auditor, compliance-officer, sre, enterprise-readiness) that together found and fixed: two real correctness gaps in the cohort-fetch fix itself (ever-succeeded vs. last-attempt fetch tracking; a single tainted rule voiding a whole cohort's genuine evidence, inverted from this file's own asymmetric-cost doctrine); a false-assurance gap in the new race test's own docstring (claimed protection against an in-lock-reordering regression no runtime test can detect - proven by a reproduced mutant passing 3000/3000 runs under a real TSan build); a missing RAII join guard and an under-specified error check on that same test; a literally-false persisted evidence label; a BLOCKING Resource Ledger policy-floor omission; and the governance-ledger completeness gap this very twelfth-round entry is itself evidence of correcting. No file:line citation in rows 1-11 above was touched by any twelfth-round finding - they all landed in `fullsync_blackout_diag.py`, `test_guardian_spark_runtime.cpp`, changelog fragments, and the governance ledger itself, not in this doc. Verified directly against the branch's own commit history. Not yet pushed as of this entry - 8 commits ahead of `origin/feat/3990-r57-t2-remeasure`. |
@@ -1080,8 +1080,8 @@ flip, with a red-first test each:
   `governance.d/4221-spark-9c-pr5e-kbound-closeout.JdLKyl.jsonl`, unchanged.)
 - **ACCEPTED COSTS of the #4472 fix and of #5459 option D (design consequences, not
   defects; non-blocking today because `prefer_spark_=false`).** Every figure below is
-  an estimate from reading the code, not a measurement (the rate measurement is the
-  first follow-up listed after this bullet).
+  an estimate from reading the code, not a measurement, unless it is marked **Measured
+  (#5504)**.
   - (AC-1) **A wedge, or a compensating teardown, that never returns holds the whole
     generation, UNBOUNDED, and the server keeps re-pushing.** Before #5459 a K-waiver
     ended the re-push churn after three identical re-applies for a hung arm (roughly 75
@@ -1209,8 +1209,76 @@ flip, with a red-first test each:
     heartbeat) applies the push. Before #4415 it paid the full
     teardown and re-arm of every rule, which at R=100 rules is R kv puts, about 2R lifecycle journal
     records and R compliant-edge events (unmeasured at the time; baseline counts are in flip precondition (c)); since #4415 a healthy, unchanged rule
-    pays none of that (AC-18), and those figures describe only the rules that are rebuilt. If the
-    push also holds a healthy rule of the hung call's mechanism type, the forced Reapply used to
+    pays none of that (AC-18), and those figures describe only the rules that are rebuilt.
+    **Measured (#5504).** Comment 7668725452 on #5504 summarises the measurement; the eviction
+    result with 1 or 9 rules rebuilt, the storm batch count, the comparator lock wait and the extra
+    Reapplies of the paced run are from the same runs' raw data and are not in that comment. Linux parts ran at
+    `59ad385e39`, the Windows rig at `be2eba2017` and `f557ffe3f6`. Raw logs, scratch tests and the
+    rig patch are held by the author and are not in the repository.
+
+    **Measured (#5504): agent cost per push at the tested R** (Linux, fake mechanisms, `-O0`
+    build, one box, author-reported, R = 10, 100, 500). A suppressed push and a Reapply that
+    skips every rule wrote 0 lifecycle journal records and sent 0 events (the skipping
+    Reapply writes one KV row, the policy generation). Each rebuilt rule cost 1 watch, 1
+    unwatch, 2 journal records and 3 events. KV rows did not scale that way: about 3, 3 and 5
+    per all-rebuilt Reapply at R = 10, 100 and 500, which supersedes the "R kv puts" estimate
+    above; the 3 events per rebuilt rule include lifecycle records. The engine lock's hold time was not measured;
+    as a proxy, a second thread's longest wait for it during one push was at most about 4.3 ms
+    for a suppressed push, 32 ms for a Reapply that skips every rule and 135 ms for a
+    Reapply that rebuilds every rule (all at R = 500). Those are the wedge-hold cells, not upper
+    bounds: the ordinary-failure comparator at R = 500 waited up to 673 ms. Lifecycle backpressure drops were 0
+    with delivery on; with delivery off and every rule rebuilt in a fast loop, one run's total over
+    thousands of pushes was 5,111 to 163,895 (R = 10 to 500, not a per-push figure). Outbox backpressure drops were not recorded separately. A
+    compensation hold was measured only in process on these fakes (same cadence and
+    per-push counts as a wedge hold, records and events identical, journal batch grouping
+    varying run to run); a real-bus compensation hold is not producible on
+    the Linux Service mechanism.
+
+    **Measured (#5504): extra Reapplies and a loaded host.** "10 suppressed then one Reapply" is the
+    base cadence only. On fakes a retained disarm caused further Reapplies (15 of 180 fast-loop
+    cycles, 7 of 167 paced, and one run of 26 consecutive). On a Windows rig with the real Registry
+    mechanism and 12 busy-loop processes, arms failed in 6 of 90 all-rebuilt pushes at N = 250 and
+    23 of 90 at N = 500 (one box, one load level). Some runs ended with rules unarmed; after the load stopped, 60 s
+    with no push did not clear it and the next push did. The path-verify chain was off throughout. Without the load none failed on the fixed build (`f557ffe3f6`). Accepted risk, not a
+    flip precondition (owner ruling 2026-12-12): see the §5 entry.
+
+    **Measured (#5504): server and Postgres** (real server and one agent, private Postgres,
+    no gateway, R = 10 and 100, one box, author-reported, 3 held and 3 baseline runs per R, a debug `-O0` build, rules with an empty scope (so no
+    per-scope Postgres read is counted), 33 pushes
+    per held window; two validity checks were changed and one run re-scored; the
+    hold was one hung Service arm, an injected stall in `watch()`, NOT a compensation
+    hold). Pushes arrived every 30.0 s (30.02 to 30.55) as 10 suppressed then one Reapply,
+    none shed. Per push over the no-hold baseline: about 1.1 audit rows (result `success`;
+    the raw counts read as 1.0 per push plus about 3 rows from setting up the hold; the action name
+    was not captured), 1.0
+    `command_execution` row and about 6 transactions, with no per-rule status or event
+    rows. The estimates above count only the audit row, not the `command_execution` row. Admission-to-exit reconcile time averaged 14 to 24 ms at R = 10 and 32 to 37 ms
+    at R = 100; that includes the send and the rule-set load wait, which the admission budget does not charge, so it
+    does not confirm or replace the 3 to 8 ms estimate above. Postgres reads per push,
+    R = 500 on the server, a scale run, the audit reaper under this load and a compressed
+    cadence were not measured.
+
+    **Measured (#5504): endpoint journal eviction during a held period.** With every rule
+    skip-eligible (fakes), 3,300 pushes evicted nothing. Eviction DID occur on the fakes
+    when every rule was rebuilt on each Reapply: at R = 500, one push every 4.5 s (one run), the
+    first eviction came after 2 h 07 m 48 s (183 Reapplies, 31 of them extra; byte cap; all 163 batches evicted by the end of the run were
+    `evicted_sent_unacked`, which means a send label existed, not that receipt was
+    proven). In fast loops with delivery off, or with replay labelling behind, batches were
+    evicted with no send evidence (283 of 301 in one R = 100 run with delivery on). Fast loops also
+    evicted at R = 10 and 100, and **eviction did not need a full rebuild**: with only 1 or 9 rules
+    rebuilt per Reapply (fast loops, R = 100 and 500) the batch-count cap was reached after about 1,000 Reapplies
+    (about 10,970 pushes, which at a 30 s heartbeat is arithmetically about 3.8 days of continuous
+    hold). A retained-disarm storm on the fakes (induced by an injected sleep in the fake `watch()`/`unwatch()`) wrote up to 642 batches in about 3.8 minutes, near
+    the roughly 670 at which the byte cap fired at R = 500. On the real server and agent the journal held 2 to 3
+    batches after 33 held pushes at R = 10 and 100, a window of about 16 minutes with few rebuilds,
+    so it says nothing about eviction over a long hold. On a Windows Registry rig
+    (R up to 500, short runs) eviction was not measured. The 7-day age cap was not
+    exercised. Extrapolated, not measured: about 14 hours to the first eviction at a 30 s
+    heartbeat for R = 500 with every rule rebuilt. That is likely optimistic: real records are larger
+    than the harness's and extra Reapplies are ignored.
+
+
+    If the push also holds a healthy rule of the hung call's mechanism type, the forced Reapply used to
     withdraw it and every later push was a Reapply (AC-16, AC-12); since #4415 it is skipped
     like any healthy rule (`[5459fu10]`, on a fake mechanism). The lifecycle journal on the
     endpoint keeps evidence within `kMaxJournalBatches`=1000 / 32 MiB / 7 days and evicts
@@ -1219,7 +1287,10 @@ flip, with a red-first test each:
     `yuzu.guardian_journal_evicted_no_send_evidence` and
     `yuzu.guardian_journal_evicted_unclassified`), so sustained forced-Reapply churn
     could evict earlier `guard.armed` / `guard.disarmed` records before delivery: **a
-    measurement of journal eviction during a held period (FU-1) is a flip precondition.** Trip
+    measurement of journal eviction during a held period (FU-1) is a flip precondition,
+    ruled MET with stated limits (owner ruling 2026-12-13; see the Measured (#5504) journal
+    paragraph above):** eviction did occur on fake mechanisms, with every rule rebuilt on each
+    Reapply and also with only 1 or 9 rebuilt; a long hold on a real agent and the 7-day age cap were not measured. Trip
     signal: `yuzu.guardian_generation` lag (necessary for a held wedge since a wedge is never
     acknowledged, but not wedge-specific: an ordinary refusal, a congestion expiry or a
     latched apply failure also holds the generation, so corroborate with
@@ -1234,7 +1305,9 @@ flip, with a red-first test each:
     back-off (FU-13, tracked on #5504 as a design-input comment; it would cut the push, Postgres and audit cost but delay the re-arm
     after a late failure by up to its interval, and would not remove the pre-throttle
     generation read) is deliberately NOT part of #5459; a later server change should
-    reset it on policy changes.
+    reset it on policy changes. Decided 2026-12-12 (comment 7649828800 on #5504): accept the cost
+    for the flip, with #5612 as the post-flip mitigation; revisit before the first production rule
+    rollout, or at the first agent re-sent every 25 s for over an hour.
   - (AC-2) **OBSOLETE (kept so the AC numbers other rows cite still resolve).** It
     recorded that `begin_application` inherited and saturated `reapply_count` during a
     hold, so a later fresh hung arm was K-waived at its first drain. `reapply_count` is
@@ -1559,7 +1632,8 @@ flip, with a red-first test each:
     Reapply at the valve. Its severity depends on `prefer_spark_` staying off in production (it
     defaults to `false` and no production code passes `true`; a code-read condition, not an
     executed one). **Flip
-    precondition:** the journal-eviction measurement (FU-1) executed, with the two tests
+    precondition:** the journal-eviction measurement (FU-1) executed (ruled MET with stated
+    limits, owner ruling 2026-12-13, see AC-1), with the two tests
     below passing; the same-type sibling test (FU-10) and the late-subscription test (FU-11)
     now exist, in `tests/unit/test_guardian_engine_spark_reconcile.cpp`, on a fake
     mechanism with a synthetic clock. `[5459fu10]` ("#5459 FU-10 (AC-16): ...") was rewritten
@@ -1889,11 +1963,103 @@ flip, with a red-first test each:
       cost and audit statement of item (2) of the File list below applies to the Registry verification of #7836
       by reference, but the Registry verification is OFF by default with a boot-time opt-in, see the REG-15-I2
       paragraph below, and #7876 still owes the runtime switch for it and the File half). The Registry re-open cost is
-      unmeasured at 50, 200 and 500 watched keys.
+      unmeasured at 50, 200 and 500 watched keys (the sweeper's own CPU, a different quantity, is recorded in the
+      #10013 record).
     - REG-15-I2: decide the Registry path verification interval per estate (`--spark-registry-path-verify-interval`,
       0 where the watched keys carry auditing SACLs; the default is 0, off) before enabling it anywhere. With the
       default, flipping leaves the Registry parent-rename deaf watch (#7836 loss 6) open; enabling it is an estate
       decision.
+    - Ancestor event chain (#7877 R3 PR-A). It is dormant through TWO independent layers: no Registry spark
+      watch is armed while `prefer_spark_` is false, AND the factory interval is 0, which keeps the chain off.
+      PR-B is the interval-default change (it flips the Registry verification default); it removes ONLY the
+      interval layer, and flipping `prefer_spark_` is a separate sign-off decision. RESIDUAL (pre-existing, not caused
+      by the chain): after a hive reload alone a root-sheltered Registry watch is recovered by the sampled verification
+      only. With interval 0 there is none, so such a watch stays deaf, reading as healthy with coverage none, until the
+      next change among the names directly under the HKU root (the next profile hive load or unload on that machine);
+      with a positive interval the deaf window is bounded by the interval (at least 5 s) plus the sweep wake, the probe
+      latency and the lane-refusal backoff. FOLLOW-UP: a bounded post-reload recheck for root-sheltered watches (a
+      design decision, experiment E2, one more audited open per Ancestor commit): #9650; it is a named
+      PR-B precondition. Before the chain is
+      relied on the following are owed and unmeasured or unbuilt: the handle, thread and pool cost of many watches at
+      depth; the sibling-churn wake rate under a shared writable ancestor; the Security-log events per chain open on an
+      audited subtree; the end-to-end latency and the rename-loop throughput; the sweeper cost at 50, 200 and 500
+      watches (the CPU figure is partly measured, see the #10013 record in section 5); an export of the chain counters (partial, starved, install failed, lines held off), which is #7658;
+      the runtime off switch (#7876), since the chain has no switch of its own and interval 0 plus a restart also
+      removes the sampled check; the `docs/user-manual/server-admin.md` paragraph for `YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL` (find it by the variable
+      name), which PR-B updates: it must carry the chain cost sentence, and its statement that enabling the check re-opens every
+      watched key every interval (an open per key per interval) is false once the chain is on, because the chain adds opens at
+      every event verification and fire; the post-reload residual below (a decision, with experiment E2); the agent shard F split (#9657; a named PR-B precondition: F is one shard with a 240 s timeout, and the rule is to split it when a typical passing run exceeds 120 s, or before PR-B adds cases. The figures, each with its case count, live only in the Shard F paragraph of `docs/ci-architecture.md`; by those figures the trigger has already fired on the only CI sample, and the split is owed before PR-B. Six cases were added after that CI sample's head (the Windows case W10h and five model cases: the wide-unit separator case, the cut-rules case, two `chain_cause_text` cases and scenario 21), so F is 105 cases and none of those six is in a CI sample;
+      see the Shard F paragraph); and a Windows ASan run (#9021) plus an Application Verifier run. They catch different
+      things: Windows ASan catches callback use-after-free and index or path overruns; Application Verifier (the
+      Handles, Locks and Threadpool layers) catches double close, invalid handles and wait-object lifetime; the
+      twenty-cycle handle pin in the tests catches only leaks. The nightly Windows ASan leg runs `--suite agent`
+      after merge on the same self-hosted pool. The scratch-hive cases ran for real on the PR CI leg (run 47676308782), so they probably
+      run there too, but no nightly log has been read to confirm it; until one is, the owed run is ASan WITH the privileged cases (a rig run). The measurements above have pass or fail thresholds in the delivery
+      plan: no quota failure at 5,000 watches, thread growth below one per 64 waits plus the pool's four, paged pool
+      below 1 KiB per watch at depth 8 (handles and threads), and no event verification queued beyond one floor at
+      500 dependents and 10 changes per second (sibling churn). The sampled check backstops a PERSISTENT change
+      only: a rename away and back through a gap in the chain, and a link re-pointed away and back, are noticed by
+      neither path.
+    - PR-B preconditions of the chain row, recorded by the final-range governance run (each decider is the owner; a name here is a
+      precondition, not a claim that anything is done). (a) Scheduling, #9651: event verifications can pre-empt or starve the periodic
+      check (they share the 4-slot verification lane and one admission backoff, and while the lane is full row 3 restamps `due_at`
+      to now + 50 ms, so the sweeper wakes about 20 times a second). Before PR-B relies on the sentence that the sampled check
+      backstops a persistent change, each of the four outcomes of #9651 is decided, measured under #9603, or accepted in this
+      register. (b) The ADR-0021 amendment (#9658: handles and kernel registrations grow with watches times (K-1) ancestors, the pool
+      waits are two per watch and the waiter threads about one per 64 waits, and neither depends on the path depth) and the dated PR-B
+      ADR note on the default flip. (c) #9650 (the post-reload recheck of root-sheltered watches, already a precondition above) and
+      #9657 (the shard F split and the hive-case skip rate); #9652 (the repair is single-shot) and #9653 (the pool-callback lock
+      policy) are of lower priority. The other tracking issues of the chain row are #9603 (the measurements), #9654 (test gaps) and #9655
+      (the Linux model's fidelity). (d) The #7658 counter export is a NAMED PR-B precondition, not only "owed before relied on":
+      it must carry the chain counters (partial, starved, install failed, lines held off) and the verify-lane counters
+      `verify_workers_active` and `verify_admission_rejected`, because today a partial chain is invisible to the fleet. Note that an exported
+      `chain_debt_starved` reads 0 for a watch whose launches the lane keeps refusing (residual (5) of the register below), so the refusal
+      counters `chain_verify_refused` and `verify_admission_rejected` must be exported and read alongside it. (e) REG-15-I2
+      (owner ruling 2026-11-16: the default is off because Security-log eviction cannot be undone) was reasoned on one open per key
+      per interval. Owner Ruling 36 (2026-11-24, #7877 comment 7129473622, cited as Owner Ruling 36 in #9604) scheduled the 60 s flip once
+      the chain exists and says it does not authorize the `prefer_spark` flip; it did not re-rule the cost. The chain makes the cost
+      churn-driven, up to one event verification per watch per 5 seconds whatever the interval, so REG-15-I2 must be RE-RULED by the
+      owner before PR-B flips the default to 60 s. (f) The server-admin paragraph
+      (above). (g) The PR-B `docs/user-manual/upgrading.md` entry (D8c, acceptance criterion 3 of #9604) carries the hold-off line: the per-watch
+      warnings repeat at most once an hour per watch and kind, which matters to SIEM rules keyed on repeated agent log lines.
+      (h) Questionnaire and data-governance text: the agent log carries watched key paths (a per-user key shows its SID) and the
+      Security-log volume must be measured (#9603 P7) before that text is written. (i) Deciders and reopen rules: the owner decides
+      pass or fail of each measurement, as for File item 48, and records it on #9603. The four thresholds of the delivery plan, and what
+      a failure reopens (the author's inference, not an owner ruling; #9603 records that D16 accepted the per-watch fan-out design on
+      the condition that the figures which would force the shared-trie design are recorded, and that, if a threshold was crossed, the
+      design question reopens before PR-B): a quota failure at 5,000 watches reopens the per-watch fan-out design (the shared-trie alternative); thread
+      growth above one waiter thread per 64 waits plus the pool's four reopens the two-waits-per-watch design; paged pool above 1 KiB per
+      watch at depth 8 (handles and threads) reopens the per-watch handle fan-out; an event verification queued beyond one floor at 500
+      dependents and 10 changes per second (sibling churn) reopens the per-watch staging of event verifications. Owed measurements that
+      have no bound in this tree: the Security-log events per chain open and per event verification (no bound recorded: owner decision);
+      the end-to-end latency and the rename-loop throughput (no bound recorded: owner decision; the throughput is recorded and never
+      enforced); the `stop()` duration at scale (#9603 probe UP-13; no bound recorded: owner decision); the sweeper cost at 50, 200 and 500 watches (the delivery plan's acceptance as #9603 quotes it: CPU below 1 percent of one
+      core at 500 idle watches, `mu_` held below 5 ms per pass at p99; the CPU figure was measured at 200, 257, 300 and 500 watches on one rig
+      for the #10013 fix, author-reported, see that record in section 5; 50 watches and the `mu_` hold per pass are not measured); and the lane-pinned scenario, a verification lane full of chain
+      verifications with the sweeper waking at 20 Hz (#9651, outcome 3: no bound recorded: owner decision). (j) Residuals (1) to (5) of the
+      register below are carried while dormant on the author's judgment alone: each must be fixed, or accepted by the owner on record,
+      before PR-B. (k) Two further trackers: #9023 (applying the held R2 closure edits to this document; acceptance criterion 5 of #9604, which blocks
+      the flip: applied, or explicitly deferred by the owner, before PR-B opens) and #9021 (the R2 measurement and CI evidence debt,
+      including the Windows ASan run of the compound Registry cases; #9604 does not name it, and its body does not mention Application
+      Verifier).
+    - Chain arm budget against the health grace (to be measured under #9603). The chain arm budget (100 ms,
+      `kRegChainTraversalBudget`) exceeds the 50 ms health grace (`kRegHealthGrace`, `kRegCallerWaitBudget`), so an establishment, re-arm
+      or retry on a deep, audited or antivirus-slowed path can raise the "registry watch establishment pending past grace" Fault edge,
+      which clears at the commit (a healthy and faulted flap, not a stuck fault). The cases that run a slow arm set a long `health_grace`
+      (30 s) to keep that edge out of the assertion. A design option, not taken: arm the target first and the chain second.
+    - Known gaps of the chain's tests (R3 PR-A): most older Registry cases run with the chain OFF (counted by grep in the A-6c
+      evidence; the chain is on whenever an interval is set); a lane-full repair case, an everything-refused-then-recovery case and a
+      case where the log hook and the failed-result hook both throw were not built (the first two are covered in
+      substance by the refused-verification, struck-verification and starvation cases; the third cannot be forced
+      with the existing seams); a registry path with a leading or doubled separator is refused at that cut (`denied`, ERROR_INVALID_NAME, before the open; the model pins the cut rules), while a trailing separator is not refused and arms the watched key's own prefix as a redundant node (measured on one rig for the plain registry open on HKCU, author-reported: Windows itself refuses a LEADING backslash, error 161 `ERROR_BAD_PATHNAME`, and accepts a doubled and a trailing separator and the empty string, so the doubled-separator refusal is the repository's stricter rule and not an OS error; what the notification registration does with a trailing separator was not measured); and the Linux
+      model does not model the pull-forward arithmetic, the unnamed-episode gate, the unnamed-watch strike gate, the
+      one-component early return, the row 7 install on a strike or an excuse, the starvation observation, the room test of the verification lane (active workers against the constant `kRegVerifyLaneCap`, in `chain_due_locked` in `spark_registry.cpp`; the model has no room test at all),
+      `chain_enabled` and `want_chain_locked`, `chain_wake_locked`, or the `claim_warn` and `unclaim_warn` arithmetic (the Windows cases do; #9655). The scratch-hive case W20b (a hive force-unloaded while event verifications are parked) used to run with the
+      sampled check off (86400 s) and assert that the watches return; in 5 of 60 isolated rig runs (and 2 of 40 in an instrumented loop) one watch stayed at
+      coverage none with no fault, because after a hive reload alone a root-sheltered watch is recovered by the
+      sampled verification only (the cases that came back earlier were rescued by the load's signal or by an owed
+      event verification). W20b now runs at a 1 s interval like W20a and asserts the sampled recovery; see the
+      residual below.
     - File default (#7877 item 48): decide File's default (opt-in like Registry) or obtain the audit owner's sign-off;
       a runtime off switch (#7876) alone does not stop the check being on by default at the flip.
     - The pre-flip measurement of Security-log behaviour (#7877 item 39) covers watched DIRECTORIES (File: default ON,
@@ -1902,7 +2068,8 @@ flip, with a red-first test each:
       are item 31 (R1: with the opt-in check enabled, a parent renamed away and its path re-created is now detected at
       the next verification sample, by comparing the held handle's name with the one recorded at commit and the fresh
       open's name with the held one; a rename away and back inside one interval stays an ACCEPTED residual, Dave, no
-      independent adjudicator; the name reported through HKCR, a per-user key appearing over a held machine key and a
+      independent adjudicator (R3 PR-A's ancestor event chain notices it only through an ancestor it holds a live
+      notification on, see the chain row below; it is not a closure); the name reported through HKCR, a per-user key appearing over a held machine key and a
       link re-point were measured on the 2026-11-26 rig, the last two now pinned by committed cases) and two more accepted residuals found by the #7836 governance
       review: item 32 (an undecided verification keeps the old handle and so misses a rename it saw until the next
       verification that decides) and item 33 (an Ancestor-mode watch is never verified, so a later rename of its
@@ -1933,8 +2100,10 @@ flip, with a red-first test each:
     - #7877 item 31: a Registry parent renamed and the original path recreated within one verification interval left
       the watch Healthy and deaf. R1 detects it at the sampling bound with both compares (the held handle's name
       against the name recorded at commit, through a `DuplicateHandle` of the held `HKEY`, and the fresh open's name
-      against the held one), only while the opt-in check is enabled (the default stays off until R3). The case where
-      the parent is renamed away and back inside one interval remains, and is R3's.
+      against the held one), only while the opt-in check is enabled (the default stays off; the chain that notices the away-and-back case is dormant until PR-B, see the chain row above). The case where
+      the parent is renamed away and back inside one interval is not noticed by the sampled check; the ancestor event
+      chain (R3 PR-A) notices it only through an ancestor it holds a live notification on (it needs a positive
+      interval and can be partial).
     - #7877 items 32 and 33: an undecided Registry verification keeps the old handle, and an Ancestor-mode Registry
       watch is never verified.
     - The File residual "renamed away and back between two samples" (the same class as item 31): not noticed.
@@ -2058,7 +2227,8 @@ flip, with a red-first test each:
     verification opens; the failure-driven retry opens (30 s doubling to a 300 s cap, after a failed establishment or a
     verdict) are unchanged by it and can write failure-audit events on an audited key; an estate that opts in carries the
     full hazard, which is unmeasured; the File twin is unmitigated (ON by default, see the File default item above);
-    the cost at 50, 200 and 500 keys is unmeasured; the runtime off switch is still owed (#7876); and the persistence of
+    the cost at 50, 200 and 500 keys is unmeasured (the sweeper's own CPU, a different quantity, is in the #10013
+    record); the runtime off switch is still owed (#7876); and the persistence of
     the value across a Windows service restart is not verified. **A bad value is fatal at boot, on every OS** (tracked as
     #7877 item 47): a malformed or out-of-range `--spark-registry-path-verify-interval` or
     `YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL` refuses to start even where the flag is ignored, and `--spark-disable`
@@ -2081,7 +2251,8 @@ flip, with a red-first test each:
     rename the probe saw but could not conclude on (its ancestor walk failed) is missed until the next verification that
     decides; an Ancestor-mode watch is never verified, so after a verdict re-commits the watch in Ancestor mode a later
     rename of its shelter ancestor is missed (and an Ancestor-mode watch whose shelter ancestor is renamed is not
-    verified in general); a rename away and back inside one interval is not noticed;
+    verified in general); a rename away and back inside one interval is not noticed by the sampled check (the ancestor event chain, R3 PR-A,
+    notices it only through an ancestor it holds a live notification on);
     a key deleted and re-created around a verification (an installer) can fault a healthy watch with the same reason
     text and leave it without coverage until the retry, about 30 s, the synthetic fire covering the gap;
     a persistent access-denied on the verification open leaves the watch unverified with no fault and no streak (unlike
@@ -2129,12 +2300,14 @@ flip, with a red-first test each:
     Manipulation on; a verification that a fire converted into the re-arm is not retried as a verification but as an
     ordinary re-arm (a commit with the confirming read, no duplicate). Fire-rate worst case (DERIVED from the code, not
     measured): with the check on, the confirming open runs on every fire-driven re-arm, so the audit cost on a key that
-    fires scales with how often the key fires, not with the interval; the re-arm rate is bounded only by the 50 ms
-    sweep cadence, about 20 commits a second per watch, up to 40 opens a second on an audited key (one by-path open per
-    commit and one for the confirming read; each is one event with Registry auditing alone, four with Handle
-    Manipulation on). Episodes can repeat (DERIVED from the code, not measured): the per-watch warns are once per
+    fires scales with how often the key fires, not with the interval; no rate bound is enforced on re-arms,
+    commits or confirming opens (the sweeper resumes without sleeping within a wake's rotation, #10013, and the admission backoff applies only to a
+    refused launch or an unconfirmed commit, never to an accepted one), so the rate is a throughput limited by the time one establishment takes, not a bound, and no measurement of it exists yet;
+    an earlier derivation of about 20 commits a second per watch from the 50 ms sweep cadence is withdrawn. Each commit
+    still costs one by-path open and one for the confirming read (each is one event with Registry auditing alone, four
+    with Handle Manipulation on). Episodes can repeat (DERIVED from the code, not measured): the per-watch warns are once per
     episode, not once per watch for ever, so an environment that alternates read outcomes can start a new episode and
-    log again, up to about 10 lines a second per watch by code reading; a per-watch hold-off is a follow-up, not done.
+    log again; since #8848 (R3 PR-A) each kind of warn has a per-watch hold-off of one hour, so the rate is at most one line of a kind per watch per hour.
     The "one name read per establishment" statement of the check-off case holds for names that fit one call (up to
     about 4092 bytes, 2046 UTF-16 units; a longer name takes the heap retry: two calls). The cost statement of item (2)
     below and #7876 (now titled for the File and Registry mechanisms) apply to the Registry verification by reference, which the owner accepted; the operator levers until the
@@ -2165,8 +2338,64 @@ flip, with a red-first test each:
       and revert just before the next, a window of about one interval. Not closed; a +-25% jitter is deferred to a
       follow-up (R3 or its own issue).
     - **Rename away and back inside one interval (EXISTING, #7836; the File mechanism has the same class).** The held
-      name is back at its commit-time value, so nothing differs. Not closed; R3. Pinned by the case "a parent renamed
-      away and back inside one interval is not noticed, a documented residual".
+      name is back at its commit-time value, so nothing differs. Not closed for the sampled check; the ancestor event chain
+      (R3 PR-A) notices it only through an ancestor it holds a live notification on. The case "a parent renamed away and back inside one interval is not
+      noticed, a documented residual" pins the sampled check alone (it runs with the chain off).
+    - **A watch that never records a name (R3 PR-A, the unnamed-watch strike).** After an ancestor signal, an event
+      verification of a watch whose commit recorded no name strikes instead of reading Same (the primary compare is off,
+      so a persistent rename could otherwise settle as unchanged). The bound is ONE strike ladder per unnamed episode
+      (three strikes, a fault, the backend retry); after it a decided verification of the still-unnamed watch settles
+      normally, so the original gap, an unobserved persistent rename of an unnamed watch, remains until a commit
+      records a name. The periodic verification of such a watch is unchanged. A watch whose fresh name read always fails is outside this bound: it repeats the ordinary strike, fault and retry ladder every few intervals, as before the rule (item 32).
+    - **A transient chain degrade (R3 PR-A, the prompt repair).** When a re-arm replaces a complete chain with a partial
+      one for a transient cause, the periodic repair is pulled forward to about one floor, ONCE. A first-commit partial
+      chain gets no pull (it waits for its first periodic verification, up to the interval), and a cause that persists
+      after the one repair waits the full interval again.
+    - **Residuals of the chain found by the final-range review and the review rounds after it ((1) to (4) by the final-range run, (5) by a later review round) (R3 PR-A; none closed; each is dormant while `prefer_spark_` is false AND
+      the factory path-verification interval is 0, so no shipped agent can reach it).**
+      (1) No backoff on the periodic re-arm of a partial chain (g4-up-3). A watch whose chain stays partial, or that is in Ancestor
+      mode, re-arms its chain at every periodic verification. For a permanent cause (`denied`, `vanished`, `notify_failed`) that
+      re-opens up to K-1 ancestors every interval (fewer when a refused cut, an exhausted pass or the budget stops the arm early), for the life of the watch, with failure audits on an audited key; for a transient
+      cause (`budget` on a slow hive) every periodic verification re-arms, which loads the 4-slot lane and can starve event
+      verifications (row 3 restamps `due_at` to now + 50 ms, so the sweeper wakes at about 20 Hz). Trigger: a partial chain on an
+      audited or slow path, with many such watches. Carried while dormant (author judgment: both layers keep it off, and the rate is bounded by
+      the interval and the lane's four slots); owner ruling pending. Tracker: #9651 (outcomes 2 and 3 cover the lane half: the
+      shared 4-slot lane and admission backoff, and the full-lane restamp wake; a comment of 2026-12-07 adds the periodic re-arm backoff as
+      a proposed fifth outcome).
+      (2) The unnamed-watch strike counts any signal (g4-up-4). The strike of an event verification of a watch that recorded no key name
+      does not look at what changed: three signals at least one floor apart fault the watch with no rename, once per unnamed episode. A standard
+      user's own sibling churn under `HKU\<SID>` can do it, after about three floors (15 s), costing a Faulted edge, a 30 s deaf
+      retry and a resync. Carried while dormant for the same two reasons (author judgment), and because the ladder is bounded to one per unnamed
+      episode; owner ruling pending. Tracker: #9718.
+      (3) A re-arm commit of an Ancestor-mode watch can report `complete` falsely (g4-up-5). The commit opens the shelter, then arms the
+      chain by path, then reads names: a rename landing between the shelter open and the chain open leaves the shelter on the moved
+      tree and the nodes on the new tree, with the cause `complete`. The next periodic verification catches it (an Ancestor-mode watch
+      re-walks its path at every check since #7877 item 33), but the chain adds a false completeness claim for up to one interval. Carried while
+      dormant for the same two reasons (author judgment); owner ruling pending. Tracker: #9719.
+      (4) `stop()` closes handles one at a time with no bound (g4-up-6). Each watch can now hold up to 63 more handles, and a close
+      stalled by a long hive operation (an open stalled up to 1.3 s in an earlier measurement; the close was not measured) could push a
+      service stop past the service-control timeout and the stop watchdog (#3737). Carried while dormant for the same two reasons (author judgment);
+      owner ruling pending. Tracker: #9603 (its probe UP-13 measures `stop()` wall time at 50, 200 and 500 watches, each at depth 8 and at depth 63).
+      (5) The starvation line cannot see a persistent launch refusal (g8f-sre-1, g8f-up-1). The seventh per-watch warning latches only
+      from Idle visits: the watch must be Idle with its chain debt due at two visits at least three floors (15 s at the 5 s floor)
+      apart, with no launch between them (the verification lane had no room, or the sweeper did not reach the watch in time). A
+      launch the lane declines parks the watch Deferred on the 50 ms to 30 s admission back-off, and a Deferred watch returns to Idle
+      only through Pending, which ends the episode, so a persistent launch refusal never produces the line, and neither does a chain-on
+      interval of 15 s or less under a lane that stays saturated (15 s is the sure-miss bound; a slightly longer interval can also miss,
+      depending on timing: at 60 s the line fires only if the watch stays Idle and due for 15 s). They are visible only through the
+      counters `chain_verify_refused` and `verify_admission_rejected`, which are test-only until #7658, and an exported
+      `chain_debt_starved` would read 0 for them. There is one design option, and the SRE reviewer's verdict is to make no change now,
+      to the option or to the behaviour as it is: the option helps only a watch whose launch is eventually admitted (such a watch
+      bounces Idle, refused, launched, Idle, so its wait accumulates), and it would mean narrowing the single clear
+      `if (w.probe != Idle)` that runs before the switch (to an Idle-only or admitted-launch-only condition) and amending chain pin 15
+      (the clear sites). A refusal that persists forever never returns the watch to Idle, so for that case it would also need the latch
+      evaluated outside the Idle arm, which is a design change. The option concerns the periodic verification only: an EVENT
+      verification's refusal is unaffected, because launching an event verification clears the episode in the reconcile step. Even with the
+      option the line would fire only after a refusal loop ENDS, on the first Idle visit; a loop that never ends stays invisible.
+      The cost of dropping the clear on Pending is that the false fire returns after a periodic verification that stays in flight
+      for more than 15 s (the case the clear on Pending was added to fix). Carried while dormant on the same two grounds (author
+      judgment); owner ruling pending. Tracker: #9651 (its comment of 2026-12-07, point 3, records this
+      residual and the option).
     - **One false fault, self-healing (INTRODUCED by R1).** A link created at the parent after the parent was renamed, and
       a case-only rename of an ancestor, each leave the path resolving to the same key but the exact name compare sees a
       different spelling: one fault, healed at the retry (the case-only class is pinned with an injected name; whether
@@ -2326,8 +2555,9 @@ flip, with a red-first test each:
     renamed away and later restored, with its shelter; and the compound of a hung verification, `stop()`, a
     never-draining read and the hard exit of the process (the stop should finish in under 7 s with exit code 3 and no
     crash dump). (5) Two test gaps: the DENY-ACL case has not been measured
-    under LOCAL SYSTEM, the identity of the Windows CI runner (`deploy/windows/README.md`), so a red first CI run there
-    would mean the case itself does not hold under that identity (a broken leg), not that the mechanism regressed; and
+    under the Windows CI runner's own token (the CI leg's account is NOT LocalSystem and its token is unmeasured; see
+    `docs/ci-architecture.md`), so a red first CI run there would mean the case itself does not hold under that
+    identity (a broken leg), not that the mechanism regressed; and
     `verify_launch_failed` has no test (`verify_refused` is only asserted to stay 0 under a saturated lane). (6) Shard B
     timing: the five round 4 File cases add roughly 10 to 15 s to the Windows agent shard that holds them (an estimate
     from the single-case run times, not a shard measurement); no post-change shard B timing exists, so measure it on
@@ -2599,9 +2829,9 @@ flip, with a red-first test each:
     commit, and the fresh open's name against the held one; the fault reasons are `registry watch key moved from its
     path`, `registry watch path re-pointed to another key` and `registry watch hive unloaded`). The bytes, md5s, counts
     and runs recorded in this record are the #7836 bytes and stand; they were not re-run for R1. R1 does not close the
-    family: a rename away and back inside one interval remains, and the HKCR merged view and a link re-point were
+    family: a rename away and back inside one interval remains (as R1 left it; R3 PR-A's chain is the later partial answer), and the HKCR merged view and a link re-point were
     later measured and are detected (see the open residuals above and the R1 rig run paragraphs below), and the
-    check stays off by default until R3. Measurements taken for R1 on 2026-11-25 on the
+    check stays off by default (the interval-default change is PR-B). Measurements taken for R1 on 2026-11-25 on the
     weecolin rig (build 26100, elevated, peer-run and spot-checked, author-reported like the rest of this record, not
     a CI run, scripts not in the tree): three runs of 33 checks each, 33 passed, 0 failed, re-measured the three
     `DuplicateHandle` facts above (works on a `KEY_NOTIFY`-only `HKEY`; the duplicate's name tracks a rename of the
@@ -2859,7 +3089,7 @@ flip, with a red-first test each:
     **Registry verification, final batch (boot log, `path_verify_ms`, default-chain tripwire, stall fence), rig bytes and runs.** Rig bytes (author-reported, weecolin Windows rig, not a CI run, logs not committed): the commits `0f98b85990` (production and header; whole-repo tree `c5f1fc3b42864715975f4c0f9c039448b9376c61`), `81b458717e` (tests; tree `2a77fd740a0f1af11d5d13a9261c15f29bc4dff6`) and `c2e1751015` (test fix; tree `606f3fbb3f8a079b7309394ddf8ff277baadf504`); md5 `0a07e58cae3693a033d5e0fa0c918a3d` for `test_spark_mechanism.cpp`, `6d46ad00f87c955406619bfeb3458f5a` for `spark_registry.cpp`, `cf2a85f1cc0f998de47740aed90c8f0f` for `spark_mechanism.hpp`, `6970b75feaf01df01a8dc3f3a61274f7` for `agent.cpp`, `37136dc381f338541931c867f601fdd2` for `main.cpp` and `c9c95d473e9e5fdeb8db143195721176` for `agent.hpp`, identical in the normal and the AddressSanitizer trees. The first run of the default-off case with a sweeper-pass fence that waited for two passes after one nudge FAILED on the rig (with the verification off the sweeper has no deadline to wake for, so one nudge is one pass); `c2e1751015` nudges twice instead. Normal build: `[mechanism]` 202 cases (5919 assertions), `[5719]` 77 (2339) and `[4415prA]` 105 (3544) green (before 201, 76, 105); `[known-gap-5719]` matches no case; the `Registry spark (real mechanism): *` pattern 32 cases (800 assertions) and the `File spark (real mechanism): *` pattern 54 cases (1689) green once; each of the eight Registry cases 20 of 20 green, and 50 of 50 green with one busy-loop process per logical core (16). MSVC AddressSanitizer build of the same bytes (same flags as above): the Registry pattern 3 times (32 cases each), `[5719]` 77, `[mechanism]` 202 and the File pattern (54) green, no AddressSanitizer report in any run. Linux debug: `[mechanism]` 64 cases (3543 assertions), `[5719]` 45 (1278) and `[4415prA]` 105 (3544) green. **Mutations** (each built from the restored source, 3 runs per case, restored md5 equal to the committed one): putting the compiled default back to 5 s in the constructor turned the default-off case red 3 of 3 (the other cases stayed green); removing the `count() > 0` guard at the sweeper's stage step turned it red 3 of 3; changing the `Config` field default to 5 turned the new cross-platform `Config` case red (Linux build); changing `main.cpp`'s `->default_val(0)` to 5 turned the lexical tripwire red. Not observed or asserted: Security-log behaviour; not run: a Windows service restart with the value set, any TSan run, any macOS build. The Registry cases add about 15 s of serial time to agent shard B on Windows (unmeasured in CI).
 - **Follow-ups (filed after #5497 merged: FU-1 is #5504; FU-2 to FU-5 are #5505; FU-6 and FU-7 are #5506; FU-8 and FU-9 are #5507).** (1) FU-1: measure the held-hold
   push rate and the endpoint journal eviction during a held period (a flip
-  precondition, see AC-1). (2) FU-2: hang a full class quota of compensations, then
+  precondition, ruled MET with stated limits, owner ruling 2026-12-13, see AC-1). (2) FU-2: hang a full class quota of compensations, then
   re-push, and confirm releasing one slot restores admission in one pass. (3) FU-3: a
   pre-lock hook seam so the AC-4 window can be tested. **Not wanted as stated now that AC-4 is
   obsolete**: the window only mattered to the deleted waiver and a misread across it changes
@@ -2887,7 +3117,8 @@ flip, with a red-first test each:
   does to a healthy same-type sibling and of the outcome AC-16 states (a flip
   precondition). Covered by `[5459fu10]`, rewritten for #4415 (the sibling is now left alone
   instead of withdrawn); what it asserts is listed under AC-16, and the
-  journal-eviction measurement (FU-1), which no test covers, still gates the flip. FU-11: a
+  journal-eviction measurement (FU-1), which no test covers, was ruled MET with stated
+  limits (owner ruling 2026-12-13, see AC-1). FU-11: a
   test that a subscription armed late (a wedged arm whose late
   success is adopted) stays live across the next identical push and the following
   acknowledgment (a flip precondition). Now covered by `[5459fu11]`, on a fake mechanism: with
@@ -2902,7 +3133,7 @@ flip, with a red-first test each:
   push is `[5459valve]`'s. Not measured on a real Service mechanism for this sequence (the held-hold and acknowledgment path); the skip itself was measured on real Service, File and Registry mechanisms, see flip precondition (c) under AC-18. FU-12 (#5547): the delta-omission obligation loss (AC-11), addressed by #5547: a partial
   push that omits a still-unresolved rule now has its unresolved outcome carried into the new
   application (see AC-11 for what that guarantees and does not, including the same-generation case
-  the heartbeat reconcile does not retry). FU-13 (tracked on #5504, design input posted as a comment: https://github.com/DevNullLtd/Yuzu/issues/5504#issuecomment-6034180683; #5504's third acceptance criterion already asks for the per-agent back-off decision): an
+  the heartbeat reconcile does not retry). FU-13 (tracked on #5504, design input posted as a comment: https://github.com/DevNullLtd/Yuzu/issues/5504#issuecomment-6034180683; #5504's third acceptance criterion asked for the per-agent back-off decision, taken 2026-12-12: #5612 after the flip): an
   escalating server back-off for held agents (AC-1), reset on policy change, weighed
   against the delay it adds to the re-arm after a late failure. FU-14 (#5548): the AC-15
   avoidable Reapply (a wedge adopted or settled before the agent has retained it): retain such
@@ -3038,6 +3269,17 @@ review required - detection signal, operator action, owner, milestone, revisit c
 so "restart acceptable with no fleet" never stands alone as if it were a control by itself.
 Where the source material (issues, the delivery plan) does not specify one of these fields,
 that is stated explicitly rather than inferred or invented.
+
+**Loaded-host Registry rebuild storm (retained disarm), #5504** (owner ruling 2026-12-12)
+- Detection signal: expected to be `yuzu.guardian_arm_failed` non-zero with the generation not
+  advancing; not observed on the measurement rig, which had no server.
+- Operator action: reduce host load, then push again. Under load a re-push cleared only two mild
+  cases; one run with 13 of 500 rules unarmed was not observed further.
+- Compensating control: none built. `prefer_spark_` is false in production today; that control
+  lapses at the flip this risk is accepted for.
+- Owner: Dave (repository owner).
+- Milestone: a retained-disarm follow-up issue, not yet filed.
+- Revisit trigger: before the first production rule rollout.
 
 **#2469 + #2278 + #2279** (drain death / retry churn / poison head - one package)
 - Detection signal: staleness gauges (already live) going stale/alerting.
@@ -4540,7 +4782,7 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
   another key` (the fresh open names another key than the held one) or `registry watch hive unloaded`; the new name
   counters are test-only too (#7658). Since the governance fix round a watch whose check cannot decide also logs one
   per-watch warn per blind episode (agent log, key token and status only; it says the watch is not protected until a
-  check decides). The residuals for item 31 are a parent renamed away and back inside one interval (not noticed), UP-1 (an
+  check decides). The residuals for item 31 are a parent renamed away and back inside one interval (not noticed by the sampled check; the R3 PR-A ancestor event chain notices it only through an ancestor it holds a live notification on), UP-1 (an
   administrator-forceable persistent undecided, inherited, closed by R2 item 32) and UP-3 (a deterministic verification
   phase, jitter deferred); see the R1 residual register above. The sub-cases of a per-user key appearing over a held
   machine key and a link re-point were driven on a rig (2026-11-26) and are detected by the fresh-versus-held compare; committed cases pin both (titles ending
@@ -4579,6 +4821,180 @@ stay deaf after a rename; review ids REG-04, REG-01, REG-02)
   7/8 did not pass on this row.
 - Milestone: not assigned.
 - Revisit trigger: before any `prefer_spark` flip.
+
+**#10013** (Registry sweeper never sleeps above 256 watches; found by the #9603 Registry-half measurement)
+- Detection signal: none dedicated. With 257 or more armed Registry watches the sweeper thread ran about 56,000
+  passes a second, about 99.6 percent of one core, on an otherwise idle agent (author-reported, one Windows rig,
+  build `b6c1622572`, N=500 idle at both the 5 s and 60 s verification intervals; the bisect put the edge between
+  256 watches, normal, and 257, spinning). Pass rates, all author-reported on that rig and build: about 56,000
+  passes a second at N=500 (3 runs of 120 s per cell), and 61,000 to 66,000 at N=257 and N=300 (the bisect, 2 runs
+  of 30 s each; N=200, 250 and 256 ran about 10 passes a second). The sweeper's CPU is not exported on the heartbeat, and the Registry
+  mechanism has no sweeper pass counter at all (its only pass debug counter is `sweep_pass_failed`; `sweep_passes`
+  belongs to the File mechanism and is test-only, #7658), so the only signal was the process CPU of the agent.
+- Operator action: none specific to Yuzu; not reachable while `prefer_spark_` is false. On the unfixed code the spin
+  ends either with `--spark-disable` (a boot-time flag, so it needs an agent restart) or by reducing the armed
+  Registry watches to 256 or fewer. A restart alone ends it only if the same watches are not re-armed: the same
+  configuration arms them again and the sweeper spins again. Rolling back this fix itself is a binary revert:
+  nothing is persisted.
+- Compensating control: `prefer_spark_` is false in production, so no rule is armed through Spark and no Registry
+  watch exists for the sweeper to serve; only a rig-flipped agent with more than 256 Registry watches could meet it.
+- Owner rulings recorded nowhere else in the repository (no dated record exists for either, so no date is given for
+  either): (1) the owner ruled that this change may land despite the Spark freeze. `spark_registry.cpp` is a Spark
+  file, so this change is inside the freeze scope, and the exemption rests on that ruling alone. The date 2026-11-18
+  belongs to the owner's narrowing of the freeze scope to Spark and Guardian files, not to this ruling. The freeze
+  list itself is recorded in the owner's local notes only; no committed file states it. (2) The owner ruled the residual
+  spins below held, not filed, until push time; they are now filed as #10094, #10095 and #10096 (see accepted gap (c)).
+- **CONFIRMED and FIXED in this change (option B, ruled by Dave).** Cause: `sweep_locked()` stopped a pass
+  after `kSweepMaxItems` (256) watches and set `nudged_` unconditionally, so the sweeper's next wait returned at once
+  whether or not any watch was due. Fix: one wake earns one rotation. A truncated pass that made progress re-nudges
+  only while the watch visits counted since the wake's first pass are fewer than the watches present; any other wake
+  starts a new rotation, and a pass that processed no watch (its 5 ms budget was spent before the first visit) does
+  not re-nudge. Above 256 watches, for a stable watch set, every watch is therefore visited at least once per wake, in
+  at least `ceil(N/256)` back-to-back passes, and the sweeper then sleeps on `next_wake_locked()`. The pass loop wraps
+  and the counter counts visits against the live watch count, not distinct watches, so a watch can be visited twice in
+  one wake (at N=300 the second pass runs 256 visits, 212 of them repeats). The guarantee is for a stable set only: a
+  watch erased between passes can end a rotation early (the count includes visits to watches since erased); the
+  sweeper releases `mu_` around `run_off_lock` and `unwatch()` and the failed-establishment path erase under `mu_`.
+  No owed work is lost: `next_wake_locked()` is recomputed after every rotation, and a Pending, Deferred or
+  health-edge-owed watch returns a wake within a sweep cadence (an inserted watch starts Pending), so only an idle
+  watch's gratuitous visit can be skipped (see the churn residual below). Below the cap each wake visits each watch
+  once (unless the 5 ms budget truncates a pass), so the per-watch visit rate above 256 watches is not identical to
+  the 256-watch case. No rate bound exists in either case (D12 row in
+  `docs/spark-legacy-delta-registry.md`; the re-arm rate sentence in section 3a, which says the rate is a throughput
+  limited by one establishment); that both stay true here is an argument from the 256-watch case plus the rig CPU
+  and verification figures below, not a test (accepted gap (a)). Alternative considered and not taken: deleting the
+  nudge, which measured 0.58 percent (5 s) and 0.06 percent (60 s) of a core at N=500 idle, 1.21 percent at N=500, 5 s,
+  10 changes a second, and 0.26 percent at N=257 (author-reported, same rig and build as below), but lets a finished
+  probe or an owed fault edge on an unvisited watch wait up to `ceil(N/256)` sweep cadences.
+- Measurement status (author-reported, one Windows rig, `weecolin`; the library was built at `b6c1622572` with only
+  the `spark_registry.cpp` hunk of this change applied; the evidence files are local to the author, not committed).
+  Provenance (release builds; SHA-256 prefixes): the option B library `adb39022`, built from the unpatched rebuild
+  `54f2946b` plus the one hunk, both at `b6c1622572`; the cells ran on 2026-12-08, 15:20 to 18:08 UTC, on the rig
+  `weecolin`.
+  Sweeper-thread CPU, percent of one core, mean of 3 runs of 120 s each:
+  N=500, 5 s verification interval, idle: 0.60 (range 0.58 to 0.63; unpatched 99.6);
+  N=500, 60 s, idle: 0.06 (unpatched 99.6);
+  N=200, 5 s, idle: 0.167 (a same-build unpatched control 0.178, an earlier unpatched run 0.175), so N at or below
+  256 is unchanged;
+  N=300, 5 s, idle: 0.37; N=257, 5 s, idle: 0.29;
+  N=500, 5 s, 10 changes a second: 1.44 (range 1.38 to 1.52), the only cell over the 1 percent bar. The owner ruled
+  it not a blocker; it is tracked in #9651.
+  Zero lost verifications in every cell. Per-pass CPU p99 was at most 0.51 ms in every cell; the `mu_` hold per pass
+  was not measured as such, so the "`mu_` held below 5 ms at p99" clause of the #9603 acceptance is not claimed met.
+  Two 600 s cells (N=200 and N=500) are single runs. Under 1 percent of a core at 500 idle watches at both
+  intervals is met on this evidence. The four new cases (`[10013]`, `agent spark registry sweeper
+  scale (#10013)`) have two rig runs, both author-reported, on the same rig, with the evidence local to the author and
+  uncommitted. First, on 2026-12-09 (01:19 UTC): the first three cases passed in 3 of 3 runs, about 1.6 s each (1.62 to
+  1.68 s) and about 5 s together (4.95 to 4.97 s wall), against the library and test executable built from `505a539b90`
+  (library `ac606e95`, executable `c3cfdf39`; not the `adb39022` library above). That run used the test code of
+  `505a539b90`, BEFORE the RAII change to the test's scratch-key owner and the `passes > pre` guard in the
+  zero-progress case, before the quiet-window bound was raised from 2 to 10 passes, the meson timeout was set to 60 s
+  and `is_parallel: false` was removed from the entry, and before the fourth case existed. Second, on 2026-12-10
+  (the rig lock held 14:35:08Z to 14:44:03Z; release build): the merged tip `3eb0b9925a` (the merge with `origin/dev`
+  compiled; incremental build 314 s, exit 0; test executable SHA-256 prefix `eeedad7c341d856d`, agent-core library
+  `d625514cea226bcf`; the later rebuilds used to restore each variant produced a library with a different hash from
+  the same source, link non-determinism) ran all four cases, and all four passed in 3 of 3 runs: 257 idle watches 1.63 s,
+  the 256 control 1.63 to 1.64 s, the zero-progress case 1.67 to 1.68 s, one nudge at 500 watches 2.26 to 2.27 s; 7.3 s
+  wall for the four (a fourth run with `--durations yes` gave 7.27 s, and the restored final rebuild 7.25 s). The
+  Registry sweeper-scale entry is therefore measured, replacing the earlier "under 15 s" estimate: 7.3 s is about 12
+  percent of its 60 s meson timeout, inside the 50 percent budget rule of `docs/testing/unit-test-conventions.md` (at
+  the 6x I/O amplification that rule leaves headroom for, about 44 s, still under 60 s); it was measured on an otherwise
+  idle rig, not a CI runner. The four cases compiled and ran on the rig at tip `3eb0b9925a`; they have still never run
+  on a CI Windows leg. The run left no scratch key behind (4 `SparkB1_` keys before and 4 after, every run). A subset of
+  the Registry mechanism cases (39 cases of `test_spark_mechanism.cpp`, selected by exact name; 898 assertions, 27 s)
+  also passed on the fixed tip; the Registry cases that write `HKCU` keys outside the `SparkB1_` prefix, the case that
+  changes a DACL on its scratch key and the `[r3chain]` cases were not run.
+- Accepted gaps, recorded and not fixed here:
+  (a) No test proves that a watch beyond position 256 is still served, or measures its harvest latency (the plan's
+  tests 2 and 3; the owner ruled to skip them, and they pass on the unfixed code as well). The pacing claim above is
+  therefore backed only by the 256-watch equivalence argument and the rig CPU and verification figures. The test
+  is tracked as outcome 5 of #10096.
+  (b) The "fails on unfixed code" property was OBSERVED on the rig on 2026-12-10 (author-reported, one rig, evidence
+  local to the author and uncommitted) for the 257-watch case, the zero-progress case and the rotation-at-500 case:
+  rebuilding the tip with the unfixed `spark_registry.cpp` (the `b6c1622572` file, identical to `origin/dev`'s), all
+  three failed at their `stable_for` settle checks and the 256-watch control passed, as designed (28.5 s wall for the
+  entry, not killed by the 60 s timeout). The earlier attempt on 2026-12-09 had been blocked because the unpatched
+  library would not load against the test executable on the rig (0xC0000139). What stays reasoned is the mechanism
+  (why each fails) and the unfixed pass rates in the quiet windows, which the run did not reach or record.
+  (c) The residual spins and the other follow-ups named below are filed as issues (the owner had held them until
+  push time): #10094 (the wake cost above 256 watches: UP-5, UP-6, UP-7, and the churn early end of AR-1 and
+  UP-4), #10095 (the three older sweeper edge cases: UP-8, UP-10 and the Pending watch with no call past its health
+  grace) and #10096 (test hygiene: UP-1, UP-2, UP-3, UP-11, AR-2, AR-5, AR-6, QE-GAP-A (the position-256 test of gap (a)), the surviving mutants and the
+  meson timeout of BUILDCI-P4-1, whose timeout choice stays the owner's decision). Related, already filed: #9651
+  (the Deferred wake rate and the churn cell) and #4229 (Registry exception-safety follow-ups).
+  (d) Narrowed by a fourth case, added after the governance runs (re-reviewed once by governance agents; compiled and
+  run on one Windows rig at tip `3eb0b9925a`, never on a CI Windows leg). The first three cases cannot tell a rotation
+  that completes from a single pass only: a mutant that never continues a rotation (the body of the
+  `processed > 0 && sweep_rotation_visited_ < watches_.size()` branch deleted) passes all three. The fourth case arms 500 watches, nudges the settled sweeper once through the
+  test-control call and requires the passes it earns to be 2 to 4 (expected exactly 2: 256 visits, then 256 more, 512
+  >= 500), then repeats with a second nudge; each nudge is measured once.
+  OBSERVED on the rig on 2026-12-10 (author-reported, one rig, one run per mutant, evidence local to the author and
+  uncommitted), case 4 kills two mutants, and only case 4 fails in each: the never-continues mutant (one pass per
+  nudge, delta 1; case 4 failed in 2.28 s, the other three cases passed) and the mutant that never zeroes
+  `sweep_rotation_visited_` in `sweeper_main()` (the count only grows at truncation sites and arming past 256 watches
+  has already raised it, so the FIRST nudge is a single pass, delta 1; same result). The other kills below are
+  reasoned from the code, NOT run: a continuation that sets `sweep_rotation_pending_` but not `nudged_` (the sweeper
+  sleeps after pass 1, delta 1); and the removal of the `!sweep_rotation_pending_` guard in `sweeper_main()` (the count
+  is zeroed on every wake, so the rotation never ends and the settle fails; the 257 case fails the same way). The
+  `< watches_.size()` test removed (the sweeper never sleeps above 256 watches) is reasoned to be killed by the 257
+  case and by this case's first settle; `processed > 0` removed is reasoned to be killed by the zero-progress case only
+  (case 3), and to survive the 257 and 500 cases, whose passes always have visits.
+  Still open, as honest residuals: the `<` to `<=` mutant is expected to SURVIVE (at N=500
+  the count after pass 2 is 512 and `512 <= 500` is false, so it behaves like the original; the two differ only where
+  the count lands exactly on the watch count, for example N=512, where the mutant runs one extra pass: a
+  near-equivalent mutant, one wasted pass and no wrong result; killing it would need N=512 and an exact count that a
+  stray wake defeats); a continuation threshold of `2 * watches_.size()` is not killed (four passes at N=500, which is
+  the upper bound of the 2 to 4 range: an over-rotation, wasteful and not wrong); and the never-continues mutant plus
+  one stray single-pass wake would pass (unlikely; it needs a stray wake in the window of each of the two nudges).
+  A defect that suppresses exactly ONE nudge in the whole case (a hysteresis reset such as `visited_ > 2 * size`, or an
+  alternating flag) gives delta 1 on that nudge and fails the case, because each nudge is measured once: the second
+  nudge guards the shape where state sticks after one rotation. Known flake, LOW (adversarial review 2026-12-09,
+  ledger row AR-2): a scheduler stall of more than 5 ms between the pass's `t_start` (`spark_registry.cpp`, about line
+  4347) and its first visit makes correct code run one zero-progress pass (no continuation), so a nudge earns one
+  pass, delta 1, and the case can false-red. A rerun clears it. A bounded retry was tried and REMOVED by owner decision
+  (Dave, repository owner, this session): a retry lets a defect that suppresses exactly one nudge pass, which the
+  quality review rated BLOCKING (ledger row QE-AR2-1), and the owner judged a rare rerun the lesser cost. The
+  never-continues-plus-stray-wake residual is back to its original single-chance form. The flake was not observed in the
+  3 rig runs of the fixed code on 2026-12-10, a sample too small to bound its rate. Mutants run on the rig: the
+  never-continues mutant and the never-zeroes mutant only. NOT run, so still reasoned: the `<` to `<=` mutant, the
+  `2 * watches_.size()` threshold, the never-continues mutant plus a stray wake, the `processed > 0` removal, the
+  `< watches_.size()` removal, the guard removal and the `nudged_`-less continuation.
+- Residuals, not fixed here: a pass whose budget is spent before its first visit while a watch is due still retries
+  at once (a spin with starvation while the cause lasts, N-independent); a Pending watch with no call past its
+  health grace keeps the wake in the past (whether a durable instance is reachable is not established); the
+  verification start-up ramp (#8847); the Deferred wake rate and the churn cell over 1 percent (#9651).
+  Known and not fixed here, found in governance (each is an option for a later change, not a decision; the owner has
+  not ruled on any code cap):
+  (#10013 UP-5) Per-pass reserve cost: every pass reserves its containers for `min(N, 256) + 1` visits whatever the
+  rotation has left, which costs most when passes are slow; the reserves could be sized from the remaining rotation.
+  (#10013 UP-6) Wake-rate multiplier: `on_fire` calls `nudge_locked()` unconditionally (after the fire is
+  recorded and again after its probe launch), and each nudge on an idle sweeper starts a full rotation. Anyone with write access to a watched
+  key can fire it, so the rate is not gated on the actor. A hot watched key firing about 500 times a second with
+  N=500 is about 250,000 visits a second (500 x 500), about 50 percent of one core at the measured p99 of 0.51 ms
+  per 256 visits (250,000 / 256 x 0.51 ms, about 0.5 s of CPU per second). Both the visit rate and the CPU figure are
+  derived, not measured: the 0.51 ms is a p99 from idle cells, the callback and re-arm cost is excluded, and nudges
+  that arrive while a rotation runs coalesce, so the real figure is lower or higher by an amount not measured. Same
+  family as the churn cell (#9651); the exposure is dormant while `prefer_spark_` is false. Below 257 watches one
+  wake already visited every watch once, so this fix does not add it.
+  (#10013 UP-7) Wrap revisit waste: above 256 watches the pass loop wraps and repeats watches already visited in the
+  wake (212 repeats at N=300); the second pass could be bounded by `N - sweep_rotation_visited_`.
+  (#10013 AR-1) Churn: "every watch is visited at least once per wake" holds only for a stable watch set. The
+  rotation counts visits against the live `watches_.size()`, and a watch erased between passes can end a rotation
+  while a surviving watch is unvisited. Owed work is re-woken by `next_wake_locked()` (above), so only an idle
+  watch's gratuitous visit can slip, and it is picked up at the next wake. Found by the external adversarial review
+  (2026-12-09; two reviewers independently); the wording was corrected in the code comments, this record, the
+  changelog fragment and the test header, and the code is unchanged. It supersedes the governance ledger's earlier
+  UP-4 row, which judged an early-ending rotation INFO and left the claim unqualified. Tracked in #10094.
+  (#10013 UP-8) Inherited: `sweep_cursor_` is assigned before the visit body, so a watch whose visit threw (the pass
+  is retried) waits until the next rotation reaches it.
+- Owner: Dave (repository owner), who ruled option B and is also the approver of this change. The commits were
+  authored by Claude under the owner's git identity, and no independent adjudicator reviewed the ruling.
+  Compensating review: the commits carry the owner's identity and the owner is also the approver, so author, owner
+  and approver are one identity, and independent review of the pull request is the only compensating control.
+- Milestone: #10013; the measurement belongs to #9603.
+- Revisit trigger: before any `prefer_spark` flip (the #9603 Registry-half re-run on the fixed build is done, see
+  the measurement status above); and when exporting sweeper passes per second, or its CPU, is wanted so that a spin
+  can be detected fleet-side (#7658 does not cover a Registry sweeper pass counter).
 
 ## 6. `--spark-disable` rollback drill procedure
 
@@ -4704,6 +5120,8 @@ switch other than `--log-level`. The trigger is #4606 closing (the benchmark cam
 at that point, or no later than the PR-5 merge if that comes first, they must be retired or their
 emission moved behind a bounded non-blocking hand-off; left unrecorded they ship into the flip as
 permanent unconditional log volume. The retirement and the hand-off are tracked in #4666.
+
+**A fifth deliverable (Gate 8 enterprise-readiness, #7877 R3 PR-A), owned by the PR-5 author:** when `prefer_spark_` flips, remove every hard-coded sentence saying the Registry spark is "not enabled in any shipped agent" (each is true today and false after the flip), in these files: the `--spark-registry-path-verify-interval` help text in `agents/core/src/main.cpp`; the effective-state boot line in `agents/core/src/agent.cpp` (inside the `_WIN32` block that logs it); the Registry paragraph of `deploy/config/yuzu-agent.env.example`; the Registry paragraph of `docs/user-manual/guaranteed-state.md` (around line 82, the sentence "not enabled in any shipped agent" in the chain's heading) AND the `--spark-registry-path-verify-interval` paragraph of the same file (around line 838, which says "No shipped agent arms a Registry spark watch today": a second sentence that is false after the flip); and the changelog fragment `changelog.d/7877-registry-ancestor-chain.security.md` (the fragment in the tree until release; after release the flip's own fragment states the new posture instead). The PR-B interval-default flip removes only the interval layer, so it does not remove these sentences: they stay true until `prefer_spark_` is true for some agent.
 
 **Note (2026-11-29, #2084): the paragraph below is kept as written on 2026-09-20; its
 present-tense statements that these lines are written synchronously, and that a blocked log sink

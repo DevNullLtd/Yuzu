@@ -651,8 +651,9 @@ TEST_CASE("account gate: federated sessions are not gated on an account row (T9)
     // sessions are never gated on an `auth.users` row, so provisioning one changes nothing.
     const auto oidc2 = a.create_oidc_session("Fed Two", "two@example.com", "sub-two", iss);
     REQUIRE_FALSE(oidc2.empty());
-    a.provision_sso_identity(yuzu::server::oidc::oidc_principal_id(iss, "sub-two"), iss, "sub-two",
-                             "Fed Two");
+    REQUIRE(a.provision_sso_identity(yuzu::server::oidc::oidc_principal_id(iss, "sub-two"), iss,
+                                     "sub-two", "Fed Two", "") ==
+            yuzu::server::auth::SsoProvisionOutcome::kOk);
     auto& c = f.add();
     CHECK(c.validate_session(oidc2).has_value());
 

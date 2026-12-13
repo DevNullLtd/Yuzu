@@ -117,9 +117,9 @@ canonical list lives here. For broader auth/RBAC/crypto context, defer to the
   server or completes a CLI one-shot with an unopened `AuthDB`, it is
   CRITICAL.**
 
-- **`PgMigrationRunner` is the canonical schema pattern for this store; there
-  is exactly one migration.** Do not fork a second ad-hoc `CREATE TABLE`
-  path, and do not split the single `auth` migration into a SQLite-era-style
+- **`PgMigrationRunner` is the canonical schema pattern for this store; the
+  `auth` ladder is v1 through v5.** Do not fork a second ad-hoc `CREATE TABLE`
+  path, and do not split the baseline `auth` migration into a SQLite-era-style
   numbered ladder unless there is a genuine forward schema change to make —
   the collapse from the old v1–v7 SQLite migrations into one fresh-start
   Postgres migration was deliberate (there is no legacy data to preserve

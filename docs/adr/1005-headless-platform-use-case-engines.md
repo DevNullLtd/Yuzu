@@ -174,7 +174,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        across the five registered per-agent stores, erasing the device's
        inventory, installed-software, device-CI, app-perf and
        detected-licence rows, including the
-       ADR-0024 Decision-11 pseudonymous `user_ref` personal data (this is
+       ADR-3018 Decision-11 pseudonymous `user_ref` personal data (this is
        the wired GDPR Art. 17 whole-device erasure path). Publishing a
        fleet-data destructor as an MCP tool hands an autonomous worker a
        one-call, unrecoverable data-loss primitive. The twin is withheld
@@ -187,7 +187,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        ledgered as `exception:#2102 revisit:2027-01-13`.
      - **Scoped to the destructive verb only — the capability's read half
        has its twin from day one.** `GET /api/v1/sle/agents/{id}` ships
-       alongside the MCP twin `query_software_licenses` (ADR-0024
+       alongside the MCP twin `query_software_licenses` (ADR-3018
        Decision 9), so SLE *discovery* is fully reachable on both surfaces.
        Only the erasure verb is REST-only; this is not a capability-wide
        twin gap.
@@ -200,7 +200,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        erasure would destroy its own evidence), and truthful per-store
        committed-delete status (a rolled-back store reports `Failed` → 500,
        never a false `decommissioned:true`).
-     - Design record: `docs/adr/0024-software-licensing-entitlements.md`
+     - Design record: `docs/adr/3018-software-licensing-entitlements.md`
        (Decisions 9 and 11); operator-facing behavior:
        `docs/user-manual/software-licensing.md`; wire reference: the
        OpenAPI document (`/sle/agents/{agent_id}`).
@@ -1323,7 +1323,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
       (`mfa_proof_unavailable`) until `yuzu-server --mfa-reset <user>` has been
       run for them from a host shell, which needs the Postgres DSN and the keys
       directory, so an affected operator cannot recover alone. The refusal
-      applies to the step-up routes as follows: the 40 ordinary rows (approve
+      applies to the step-up routes as follows: the 41 ordinary rows (approve
       and reject among them) refuse only while `--mfa-step-up-window-secs` is
       above 0, whereas approve and reject, the 2 factor-credential routes and
       the 3 JIT-elevation routes refuse regardless of the window. An operator
@@ -2205,6 +2205,35 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      - Wire reference: `docs/user-manual/mcp.md` (row 246) and
        `docs/user-manual/rest-api.md`; audit rows: `docs/user-manual/audit-log.md`.
      - Recorded by the change author; ADR-owner acceptance pending.
+   - **2026-11-29 - the hosts read gains a component coverage filter (REST
+     only, the MCP twin is a recorded exception).** `GET
+     /api/v1/inventory/software/hosts` gains `component_coverage=incomplete`,
+     which lists the devices that report installed software but have no
+     `component_inventory` facet row reading `current` (a device that never
+     sent the section, one whose collector is disabled, one whose last section
+     was status-only or carried a partial marker, and a newly enrolled device
+     until its second collection), and `component_kind` (java, native, python
+     or node), which also lists the devices whose current section marks that
+     kind partial, off or not applicable. It is a filter on the existing read,
+     not a route: the response shape and the audit verb `inventory.software.hosts`
+     are unchanged. The MCP tool `list_software_hosts` accepts neither
+     parameter.
+     - **No MCP twin of the filter - tracked follow-up, not a permanent
+       exception.** Why REST first: the owner ruled (2026-11-26) that the REST
+       leg rides with the change that turns the component producer on, so a
+       partial inventory is never invisible; the MCP twin and the UI follow.
+       Tracked by issue **#8793**. **Revisit by 2027-01-31.** This entry retires
+       when `list_software_hosts` accepts the two parameters; the unit test that
+       pins the refusal is then replaced by the REST equality check. The parity
+       ledger (`docs/api-parity-ledger.md`, "Known asymmetry on the component
+       coverage filter") points here.
+     - **The exception relaxes no control.** The route keeps `Inventory:Read`
+       through the fleet-read check as its sole gate, the composed
+       management-group and service scope is applied to every page, the cursor
+       is bound to the filter, a degraded read is a `503`, and the audit row now
+       names the filter (`component_coverage=incomplete`, `component_kind=<kind>`).
+       Wire reference: the OpenAPI operation `getInventorySoftwareHosts`.
+     - Recorded by the change author; ADR-owner acceptance pending.
 
    - **2026-11-28 - the per-device live read serves eleven of the 22 kinds on REST
      and MCP (nine more), with a typed `result_status` and bounded `notes` on
@@ -2254,8 +2283,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        table (`mcp_max_rows`: 1000, 256, 128, 64 or 16, mirrored in the output
        schema's `maxItems` and pinned by a test) and sets `truncated`. The retry
        class of each kind is the table's `slow` flag. Ten kinds are slow: `processes` and
-       `process_tree` (the processes plugin's 120 s action budget; `process_tree` is
-       unserved) and, by owner decision of 2026-11-28, the eight hardware and disk
+       `process_tree` (the processes plugin's 120 s action budget) and, by owner decision of 2026-11-28, the eight hardware and disk
        kinds `hw_disks`, `hw_memory`, `hw_processors`, `hw_drivers`, `battery`, `thermal`, `smart` and `volumes`. On Windows `hw_disks`, `hw_memory`, `hw_processors` and
        `hw_drivers` can take up to 60 s through WMI (above the 25 s poll),
        `smart` and `volumes` have no deadline at all, and `battery` and
@@ -2282,6 +2310,520 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        `docs/user-manual/rest-api.md`; audit rows:
        `docs/user-manual/audit-log.md`; upgrade note:
        `docs/user-manual/upgrading.md`.
+     - Recorded by the change author; ADR-owner acceptance pending.
+
+   - **2026-11-30 - the per-device live read serves all 22 kinds on REST and MCP
+     (the other eleven), and the row `get.fragments-device-live-run` flips to
+     twinned.** This is the fourth change of the per-device live read ladder
+     (#2146), after the 2026-11-28 entry above. The newly served kinds are
+     `adapters`, `wifi`, `services`, `users`, `netconfig`, `arp`, `dns_cache`,
+     `listening`, `connections`, `capture_sources` and `process_tree`. The ledger
+     row `get.fragments-device-live-run` moves from `planned:#2146` to `twinned`
+     (REST twin `POST /api/v1/dex/devices/{param}/live`, MCP twin
+     `get_device_live`); `BASELINE_UNTWINNED` goes 196 to 195 and
+     `BASELINE_GENERIC_PLANNED` 69 to 68, and the row's gate-parity check (check
+     6) now evaluates the pair for the first time. The strict exception pins and
+     `GATE_PARITY_NO_GATE_MAX` (16) do not move. The shell row
+     `get.fragments-device-live` keeps its `exception:#5955` status and its
+     revisit date. Its basis was re-confirmed on 2026-11-30: the route runs the
+     two scoped gates and returns static panel markup, with no dispatch and no
+     device data, and the one route it launches (`device/live/run`) is now
+     twinned. It is not a twin of anything, and moving its revisit date (the
+     shared 2026-11-30 date of the #5955 waiver) is the owner's decision.
+     - **One table, still.** The eleven rows complete in the one kind table of
+       `live_model.cpp` (columns, prefix, status rows, empty rules, row cap,
+       retry class) and render through the same `live_result_json` builder, so
+       REST and MCP cannot drift. The dashboard keeps its typed cards for the
+       kinds that have one. No new outcome word, no new `kind` label (the 22
+       labels and the 1564 series are unchanged) and no new audit verb: a
+       permission refusal is `dispatch_denied`, and a `process_tree` whose
+       connections were omitted is `ok`.
+     - **Owner ruling 1 (2026-11-29): Linux `process_tree` is the tree only.**
+       The Linux `network_diag/connections` leg writes a socket inode where the
+       join needs a pid, and an inode can equal an unrelated process's pid, so
+       joining on it would attach connections to the wrong process. On Linux the
+       second command is not sent; the answer carries `connections_omitted: true`
+       with reason `no_pid_attribution`. Windows and macOS send it and join by
+       pid. An unreadable device OS serves the tree without the second command
+       (reason `os_unknown`). The dashboard path is unchanged.
+     - **Owner ruling 2 (2026-11-29): a second per-kind flag,
+       `no_output_is_normal`.** Meaningful only with `empty_is_normal`. A kind
+       whose plugin leg writes no line at all on a healthy device with nothing
+       to report (`users`, `netconfig`, `arp`, `listening`, `connections`)
+       answers `200` with `count` 0 for no output, where every other kind
+       answers `device_error`. The recorded residual is the same posture as the
+       2026-11-28 entry's `hw_drivers` and `battery`: a read that failed silently
+       writes nothing too and so also reads as `200` with `count` 0; a caller
+       reads `result_status` and `notes`.
+     - **Owner ruling 3 (2026-11-29): plain per-kind grants, no extra audit
+       treatment.** `connections`, `dns_cache` and `users` stay per-kind grants
+       (`Infrastructure:Read`, `Infrastructure:Read`, `UserManagement:Read`),
+       each with its own `device.live.<kind>` verb and the same fail-closed
+       `requested` row as every kind. The data class is stated in the manual:
+       the `wifi` SSID and BSSID (a location key), `arp` neighbour MAC
+       addresses, `users` remote hosts and `connections` remote endpoints are
+       returned unredacted. The grant is the pair's own securable decided by the
+       dispatch chokepoint: nine kinds need `Infrastructure:Read`, `users` needs
+       `UserManagement:Read`, `process_tree` needs `Inventory:Read`. A role
+       without the grant gets `403` (`-32003`) where it got `400` (`-32602`);
+       with RBAC on, `Operator` is refused on ten kinds and `ITServiceOwner` on
+       `users`.
+     - **Owner ruling 4 (2026-11-29): the MCP description pin is not raised.**
+       Per-kind facts (grant, data class, empty rule, retry class,
+       `connections_omitted`) moved into `inputSchema.kind.description`, which
+       has no size pin; the tool description stays under 4096 bytes with at
+       least 150 bytes of headroom, and its pin tests were extended to the new
+       text.
+     - **`process_tree` as one request.** One loop, one deadline (the same 40
+       polls and 25 s as any single command) and one held slot read both
+       commands. The tree governs the request exactly as it would alone. The
+       second command is dispatched only once the tree was sent, as the SAME
+       `DispatchCaller` object (no new construction site, no literal gate call
+       for the second pair), and is decided in the tree's iteration or read for
+       a 3 s grace that never passes the deadline. Its refusal by the chokepoint
+       (the caller lacks `Infrastructure:Read`, or a service-scoped token's
+       ITServiceOwner ceiling does not hold it: ruling 5), a zero-reach cause,
+       a thrown dispatch, a late, partial, failed or over-cap answer omits the
+       connections with a closed reason token and never fails the request. The
+       reason is one of `no_pid_attribution`, `os_unknown`, `dispatch_denied`,
+       `gate_unreadable`, the zero-reach tokens (`plugin_not_found`,
+       `kill_switched_os`, `quarantined`, `invalid_scope`,
+       `containment_unreadable`, `route_unreadable`, `os_gate_unreadable`,
+       `no_targets`, `target_resolution_failed`, `unavailable`), `internal`, or
+       the outcome of a second command that was sent (`timeout`, `incomplete`,
+       `device_failed`, `device_error`, `output_too_large`, `store_degraded`,
+       `shutting_down`); `unavailable` is also what an answer reads when no
+       connections read was supplied to the renderer. The `requested` audit row
+       names both pairs; an omission adds a set-and-proceed `partial` row of
+       `device.live.process_tree` (`connections_omitted reason=<token>`), and
+       the MCP success row gains `connections_omitted=true`. The verb is one, so
+       a read of the tree counts under `device.live.process_tree` only, never
+       under `device.live.connections`. Each node shows at most 16 connections;
+       `connections_total` carries the true count and a connection cut is not
+       `truncated`. A pid's connections are listed once, on the first node of
+       that pid (a node that shares a pid with an earlier one carries
+       `connections_total` only, and a note counts them); the attached
+       connections of one answer are at most its node cap; every free-text
+       field is cut to a byte bound (address 64, name 1024, hash 128, path 4096)
+       with a note counting the cut fields; and the rendered `processes[]` is
+       bounded at 8 MiB (past it the list is cut at a node boundary, a note says
+       so, and the answer is `truncated`). The notes that say something was not
+       shown come first, so the 16-note cap cannot drop them. A cut tree is
+       refused on REST (`output_too_large`) and flagged `truncated` on MCP
+       (2000 nodes). Retrying a whole tree to obtain
+       the connections re-hashes every image, so the hint for a slow kind
+       applies.
+     - **Defaults applied (owner may overrule).** `services` is slow-class; so
+       are `wifi` and `dns_cache` (the Linux Wi-Fi ladder, two 15 s DNS tools and
+       an undeadlined Windows cache read exceed the 25 s poll), which makes 13
+       slow kinds (`processes`, `process_tree`, `services`, `dns_cache`, `wifi`
+       and the eight hardware and disk kinds) and nine quick (`uptime`, `disk`,
+       `adapters`, `users`, `netconfig`, `arp`, `listening`, `connections`,
+       `capture_sources`); the 120 s price is conservative, not measured. The
+       `services` row shape depends on the device OS, which is read from the
+       device record after both scoped gates and the re-decision; the lookup
+       answers four ways that are told apart. A device that is not connected is
+       answered like every other kind answers an unreachable device (`503`,
+       `no_agents_reached`, retryable; audit `reason=os_offline`); a failed
+       lookup (it also reads the tag store) is a retryable `503` `unavailable`
+       (audit `os_lookup_failed`, one WARN log line); a value outside `windows`,
+       `linux` and `darwin` is a permanent `422` (`-32602` on MCP, reason
+       `os_unsupported`, no `retry_after_ms`; audit `os_unsupported`). Nothing is sent in any of
+       the three, and the metric outcome stays `unavailable` for all of them.
+       For `process_tree` an unusable OS only omits the connections (reason
+       `os_unknown`, with the cause in the `partial` row as `os_cause=`). The `services` answer echoes `os` and absorbs a
+       pipe in the free-text cell. `process_tree` is slow-class with a 2000-node
+       MCP cap.
+     - **Accepted residuals (known limits, recorded in the manual, not
+       defects fixed here).** Linux `dns_cache` returned no names on the one host
+       observed, systemd 259 (`resolvectl cache` is not a verb and `systemd-resolve
+       --statistics` is gone): `200`, `count` 0, `result_status` `unavailable`;
+       a host where only the statistics tool works writes statistics lines with
+       no status, so the answer is `200`, `count` 0 with the lines in `notes`;
+       macOS cannot expose the cache and answers an `unsupported` sentinel.
+       The last column of Linux `listening` and `connections` is a socket
+       inode (and IPv6 addresses are raw hex), where Windows and macOS give a
+       pid. A pipe in a service cell that precedes the free-text cell is not
+       disambiguated. The MCP cap cuts a Linux service list over 1000 units
+       (REST serves up to 20000); the macOS agent caps its list at 512 and
+       says so in a note, not a `truncated` flag. A Windows service-control
+       open failure writes nothing and reads as `device_error`. A silently
+       failed read of a no-output kind reads as an empty `200`. The dashboard
+       keeps its own readings: a macOS running count taken from the status
+       text, `errored` capture sources shown as off, and, on Linux, a
+       connections join that treats an inode as a pid (a separate defect on the
+       dashboard path, left unchanged by owner ruling 1). The OS lookup reads
+       the device's tag store as well, so a tag-store fault refuses every
+       `services` read (retryably) and drops the connections of every Windows
+       and macOS `process_tree` for as long as it lasts. Works-council counts are per verb, so
+       the connections read made for a tree is not counted under
+       `device.live.connections`. A group-scoped operator without a global
+       `Infrastructure:Read` always gets the tree with `connections_omitted`
+       reason `dispatch_denied`, because the second grant is global. The 3 s
+       grace can report a lagging macOS socket walk as `timeout`.
+     - **Owner ruling 5 (2026-11-30): the service-token ceiling holds for all
+       22 kinds.** The dispatch chokepoint decides a kind's own pair on the
+       minter's grant and never sees the token's scope, so a service-scoped
+       token whose minter held `UserManagement:Read` could read `users` although
+       the ITServiceOwner ceiling lacks it. One shared table (`kind_grant_pairs`,
+       pinned to the capability catalogue) names the pairs each kind dispatches
+       and one shared check (`decide_live_service_ceiling`, reading through
+       `AuthRoutes::service_ceiling_pair`) runs the ceiling over them for a
+       service-scoped session on REST, on MCP and on the dashboard Get live
+       info cards, before the `requested` row (REST and MCP) and again at the
+       re-decision. The cards were a bypass until this change: they dispatch as
+       the system, so the minter's grants never decided them; a service-scoped
+       session is now refused there before anything is dispatched (the card
+       shows its own note with HTTP 200, because htmx discards a 4xx, and the
+       ceiling writes its `auth.scoped_permission_required` `denied` row). On
+       REST, and on MCP's first decision, a refusal is HTTP `403` with the
+       gate's own A4 body (`error.reason` `dispatch_denied`, no `.permission`
+       because no grant of the minter's would admit the token, nothing sent) and
+       an unreadable ceiling is HTTP `503` with `retry_after_ms`. MCP's
+       re-decision, after the `requested` row, answers JSON-RPC `-32003` (or a
+       retryable `-32603` for `gate_unreadable`); the two decisions do not
+       share one code. A ceiling function that was never wired (and, on REST, an
+       absent authenticator) is a permanent misconfiguration and answers the
+       non-retryable `500` (`not_configured`) an unwired scope gate answers,
+       never a retryable `503`. A `services` read of a device whose OS is
+       outside windows, linux and darwin answers `422` (MCP `-32602`) with its
+       own reason `os_unsupported`, apart from the retryable `unavailable`; the
+       metric outcome label stays `unavailable`. On REST and MCP a
+       service-scoped token's effective read is the intersection of the
+       ceiling and the minter's own grant on each pair: at most the 21 kinds
+       ITServiceOwner covers, and only those whose pair the minter also holds,
+       for devices inside its service (audit rows carry the minter's
+       username). On the dashboard cards the minter's grant is NOT consulted
+       (they dispatch as the system with no caller): only the ceiling and the
+       two scoped route gates apply, and the cards decide the ceiling once per
+       request (no `requested` row, no re-decision within one): the run
+       route before it dispatches, and the result route before it reads a
+       stored row (#9164 review). With the seeded roles the
+       ceiling refuses `users` for every service-scoped token on all three
+       surfaces. A refusal
+       of `process_tree`'s second pair serves the tree with `connections_omitted`
+       (reason `dispatch_denied`, or `gate_unreadable`; the same applies to a
+       chokepoint refusal, which also writes the chokepoint's denial token into
+       the `partial` row as `denial=`). A service-scoped token is still refused
+       outright while RBAC is off. The ceiling is enforced for the per-device
+       live read (REST, MCP and the dashboard cards). It is also enforced on
+       every step of `POST /api/v1/bundles` and the MCP tool `execute_bundle`
+       (a `service_scoped` field on the dispatch caller, #9162; MCP also checks
+       `Execution:Execute`). That closes the gap this ruling accepted on
+       2026-11-30, in this change instead of a follow-up. The owner
+       superseded the deferral on 2026-12-01 (PR #9164, issue comment
+       7323863907).
+     - **Owner ruling 6 (2026-11-30): the `process_tree` join limits are
+       accepted residuals, extending ruling 2.** The tree and the connections
+       are two reads taken a moment apart and matched on pid. (a)
+       `connections_omitted` false means the connections command answered, not
+       that every connection was seen: a Windows or macOS connections read that
+       failed silently writes nothing and joins as no connections, and the
+       Windows leg lists IPv4 established connections only. (b) A pid reused
+       between the two reads can attach one process's connections to its
+       successor. A caller treats `connections` as a point-in-time hint and
+       never as proof that a process has none.
+     - **Owner ruling 7 (2026-11-30): the Windows `adapters` link speed.** An
+       adapter with no link reads `speed_mbps` 18446744073709 from the Windows
+       agent (the API's all-ones speed divided by 10^6, written unchecked); the
+       server maps exactly that value to `0`, as Linux and macOS write unknown,
+       so `0` means "no speed known" on every OS. Any other number is the
+       device's own and is kept.
+     - **Owner ruling 8 (2026-11-30): pipes in device text.** A pipe in a Linux
+       `ut_host` or `ut_user` cannot move a cell into `users` `logon_type` or
+       `session`: the server absorbs surplus cells into `host_or_domain` and
+       anchors the last two columns from the row end (the user and host cells
+       can still be split wrongly). The Windows `dns_cache` name is written
+       unescaped, so a pipe in a cached name shifts that row's cells; that is a
+       documented residual, and escaping it on the agent is a follow-up.
+     - **Where the per-kind grant does not apply (accepted residual).** The
+       grants gate the REST route and the MCP tool. The dashboard Get live info
+       cards dispatch as the system caller behind the two scoped gates only, so
+       a seeded `Operator` reads `users`, connections, the DNS cache, Wi-Fi and
+       ARP there, where REST and MCP answer `403`. A service-scoped session is
+       held to the ceiling there (see owner ruling 5) but the minter's grant is
+       not consulted, so the divergence also covers a service-scoped token: one
+       whose minter lacks `Infrastructure:Read` but whose `ITServiceOwner`
+       ceiling holds it reads connections, ARP, the DNS cache and Wi-Fi on the
+       cards, where REST and MCP answer `403`. **Accepted residual R-5:** Dave
+       Rae ruled on 2026-11-30 to close the ceiling gap on the cards and to
+       accept the minter-grant divergence there. The other dashboard
+       dispatchers (the DEX performance routes in `dex_routes.cpp`, the Echo
+       tree routes and the hardware sync) also dispatch as the system behind
+       scoped gates only: a service-scoped session's reach into those
+       dashboard fragments is not covered by this ceiling and was not verified
+       end to end (UNVERIFIED); a follow-up issue is to be filed at push time.
+       The bundle routes named in owner ruling 5 are no longer such a case:
+       `POST /api/v1/bundles` and MCP `execute_bundle` hold a service-scoped
+       token to the ceiling on every step (#9162, fixed in the C2 change).
+       The stored reply is in the
+       response store, and every `Response:Read` holder (seeded `Operator`,
+       `Viewer` and `ITServiceOwner`) can read the stored rows of these kinds
+       within device visibility: the Forensics tier does not cover them. Moving
+       these kinds to a stored-row tier, or putting the dashboard behind the
+       per-kind grants, is a separate owner decision.
+     - **Further accepted residuals.** Windows `dns_cache` writes
+       `dns_cache|not_available|...` with no typed status when `dnsapi.dll` or
+       its function is missing or the query fails, so that failure reads as
+       `200`, `count` 0 and `result_status` `undeclared`. A service named
+       `__truncated__` reads as a note, and the macOS 512-service cap is only a
+       note (no `truncated` flag). The `capture_sources` `enabled` value is the
+       configured state, not proof that rows are being captured (Linux and
+       macOS answer a source enabled with zero rows).
+     - **Accepted residual (slow-read retry load).** A caller that ignores the
+       120000 ms `retry_after_ms` hint on a slow kind can queue a new command on
+       the device while the earlier one is still running: an orphaned device
+       command is never cancelled and there is no per-device throttle, and
+       `process_tree` sends two commands per attempt. The per-caller cap (2 in
+       flight) and the server-wide cap (4) bound the rate but not the device
+       backlog. Dave Rae accepted this on 2026-11-30; a follow-up issue for a
+       per-device throttle and cancel-on-orphan is to be filed at push time.
+     - Wire reference: `docs/user-manual/mcp.md` (row 246) and
+       `docs/user-manual/rest-api.md`; audit rows:
+       `docs/user-manual/audit-log.md`; per-kind tables and limits:
+       `docs/user-manual/device-management.md` (also the grants an automation
+       account needs); upgrade note: `docs/user-manual/upgrading.md`.
+     - Rulings 1 to 4 were given by Dave Rae in session on 2026-11-29 and
+       rulings 5 to 8 on 2026-11-30; the change author recorded them here.
+       Rulings 1 to 8 are also posted on #2146 (issue comment 7316506606,
+       2026-12-01).
+       Defaults marked "owner may overrule" above remain the author's.
+   - **2026-12-05 - the per-Guard drilldown and the legacy per-policy compliance
+     read apply the caller's scope (#4041, #4333).** The 2026-11-02 entry above
+     left both open: `GET /fragments/guardian/guard/{id}/page` had no
+     confinement, and the legacy `GET /api/compliance/{id}` had no confinement
+     and no audit. The legacy route now gates on `fleet_read_fn_` alone, as
+     `GET /api/v1/compliance/{id}` and MCP `get_policy_agent_statuses` do, builds
+     its rows and summary from the confined set through the shared builders, and
+     writes a fail-closed `compliance.agent_statuses.view` row
+     (`surface=rest-legacy`). The guard page gates on the list-read closure that
+     `GET /api/v1/guaranteed-state/rules/{rule_id}/status` and MCP
+     `get_guardian_rule_status` use; a confined caller gets a reduced page whose
+     device rows are those twins' rows, without the not-implemented rows (which
+     only a deployed Guard has). Each row also shows the device's hostname and
+     online or offline state from the server's device registry, which the twins
+     do not return; both cover in-scope devices only, and the page carries no
+     data about devices outside the caller's scope.
+     The 2026-11-02 entry is left as written; this entry supersedes its "still
+     open" sentence for these two surfaces.
+
+     What changed for a caller: an admission widening, not the closure of a
+     disclosure. A caller whose grant comes only through a management group was
+     refused 403 and now gets its own devices. Global grants and RBAC off read the
+     same body and page as before, except during an authorization-store outage,
+     which moves them from 403 (or, under RBAC off, a served read) to a retryable
+     503: on the compliance route when the RBAC or management-group store is
+     unavailable, on the guard page only when the RBAC store cannot be read. A
+     service-scoped token stays refused on both. Every other Guardian panel and
+     the compliance summary routes keep the global-only gate (#3238), and the
+     other MCP reads on a bare global gate listed on #4041 remain open, so this
+     entry does not establish that Guardian reads are scoped as a class.
+
+     The guard page stays a dashboard fragment with REST and MCP twins; the
+     legacy compliance route stays unversioned beside its v1 twin. Neither row of
+     `docs/presentation-core-split-delivery-matrix.md` changes status beyond
+     the gap note it carried. Wire reference:
+     `docs/user-manual/rest-api.md`; audit rows: `docs/user-manual/audit-log.md`;
+     upgrade note: `docs/user-manual/upgrading.md`.
+
+   - **2026-12-02 - policy fragment re-approve (`POST
+     /api/policy-fragments/{id}/reapprove`) is a legacy route only; its v1 REST
+     and MCP twins are owed and recorded as an exception.** The route replaces
+     the record of the `plugin.action` each of a fragment's instructions is
+     approved for, which policy evaluation compares at every dispatch (WP06 F4,
+     #8695). It is the recovery from `instruction_pair_mismatch` and
+     `snapshot_missing`, so a headless worker needs it; the routed invariant
+     is "REST and MCP, or a recorded ledger exception", and this entry is the
+     exception.
+     - **A dated exception, tracked by #4334.** The twins follow the
+       policy-family twin work in **#4334** (the v1 and MCP twins of the policy
+       and fragment routes; fragment create has neither today), so the
+       re-approve twin is built with its family rather than ahead of it. The
+       row `post.api-policy-fragments-param-reapprove` in
+       `scripts/ci/api-parity/compliance-policy.json` reads
+       `exception:#4334 revisit:2027-03-31`, pinned in
+       `STRICT_EXCEPTION_PINS`; it counts untwinned, which is why
+       `BASELINE_UNTWINNED` rose by one (195 to 196). The row is retired, and
+       the baseline lowered, when the twins land. What the twins carry over is
+       recorded on #4334 (issue comment 7359699929).
+     - **The exception relaxes no control.** The route requires
+       `Policy:Write` and authority over every instruction the fragment names,
+       is compare-and-set, writes an `attempted` audit row before the change
+       and refuses (`503`, `audit_unavailable`) when that row cannot be stored.
+       Wire reference: `docs/user-manual/rest-api.md` ("POST
+       /api/policy-fragments/{id}/reapprove"); operator procedure:
+       `docs/user-manual/policy-engine.md`; audit row:
+       `docs/user-manual/audit-log.md`.
+     - Raised by fjarvis in review of #9285 (review 6159980953). Recorded by
+       the change author; ADR-owner acceptance pending.
+   - **2026-12-08 - the per-device DEX performance and application-performance
+     reads are served on REST and MCP, and the rows `get.fragments-dex-device-perf`
+     and `get.fragments-dex-device-procperf` flip to twinned.** This is the next
+     change of the per-device read ladder (#2146), after the 2026-11-30 entry
+     above. The two rows move from `planned:#2146` to `twinned` (REST twins
+     `POST /api/v1/dex/devices/{id}/perf-live` and
+     `POST /api/v1/dex/devices/{id}/procperf-live`, MCP twins
+     `get_dex_device_perf_live` and `get_dex_device_procperf_live`). Their two
+     result-polling fragments, `get.fragments-dex-device-perf-result` and
+     `get.fragments-dex-device-procperf-result`, leave `exception:#5955` and
+     become `composed-of:` their run row, as `device/live/result` is: the twin
+     answers synchronously and returns the parsed rows, so there is no separate
+     poll to twin. The twin writes the fragment's own audit verbs
+     (`dex.device.perf.query`, `dex.device.procperf.query`) but not on the same
+     terms as the dashboard: it writes a fail-closed `requested` row before the
+     dispatch and a `failure` row for a refusal or an exception, and no
+     delivery row (`rendered`) for a served answer on REST; the MCP tools add
+     the generic `mcp.<tool>` success row. An auditor tells the twin from the
+     panel by `result`. The two strict exception pins for the result rows
+     are removed. `BASELINE_UNTWINNED` goes 196 to 194 and
+     `BASELINE_GENERIC_PLANNED` 68 to 66 (the two retired exceptions stay
+     untwinned, so only the two flipped rows move the first count). The 2026-10-22
+     entry's UI-only list of 23 exceptions becomes 21; the remaining 21 keep the
+     shared revisit date of the #5955 waiver, which this entry does not move
+     (that is the owner's decision). The rows' gate-parity check (check 6) now
+     evaluates both pairs for the first time and agrees with no allowlist entry:
+     the first REST gate is the scoped `GuaranteedState:Read` the MCP tool's
+     `confined` label names, and the second REST gate, the scoped
+     `Execution:Execute` check, is matched by the same call in the MCP handler.
+     `GATE_PARITY_NO_GATE_MAX` (16) and `GATE_PARITY_KNOWN_MISMATCHES_MAX` (7) do
+     not move.
+     - **Owner ruling 1 (2026-12-07, Dave): dispatch as the caller.** Both
+       reads dispatch the canned `echo`/`sql` query AS THE CALLER, so the
+       dispatch chokepoint also requires the global `Infrastructure:Read` that
+       pair is classified under (the dashboard cards dispatch as the server's
+       own system caller and do not).
+     - **Owner ruling 2 (2026-12-07, Dave): no service-scoped caller.** A
+       service-scoped token is refused outright (403, reason
+       `service_scoped_refused`, one failure audit row), as the cards refuse
+       it; the live-read service ceiling is not consulted and its kind table
+       gains no row. Both reads are audited before dispatch and fail closed.
+     - **Owner ruling 3 (2026-12-07, Dave): one change for both reads.** The
+       two routes and the two tools ship together on one registration shape, so
+       they cannot drift.
+     - **Owner ruling 4 (2026-12-07, Dave): no `window` parameter.** Perf is
+       the device's last 48 hourly rollups and procperf the fixed last 24
+       hours; neither takes a body or a query parameter.
+     - **Who can use the twins.** With RBAC on: the scoped
+       `GuaranteedState:Read` and `Execution:Execute` grants for the device and
+       the global `Infrastructure:Read` of the `echo`/`sql` pair. The seeded
+       `Administrator` and `ITServiceOwner` roles hold it; `Viewer` is
+       excluded and `Operator` is refused. Group-scope assignment accepts
+       `Operator` and `Viewer` only, so no group-confined principal passes the
+       twin (the dashboard panel, which dispatches as the system, is still
+       reachable by a group-scoped operator). With RBAC off the twins are
+       admin-only (the legacy branch passes a Read for any authenticated user
+       and requires the admin role for the Execute). "Twinned" in the ledger
+       therefore records reachability by a caller holding the global grant, not
+       parity of audience with the dashboard.
+     - **Supersedes a count.** The earlier statement that "all three
+       `kLiveRead` holders" refuse a new wait during shutdown is superseded:
+       there are now five holders (the REST live route, the MCP
+       `get_device_live` tool, the quarantine release wait, and the two DEX
+       reads, `perf-live` and `procperf-live`, on REST and MCP as one shared
+       flow each). All of them refuse or skip a new wait once draining.
+
+   - **2026-12-08 - the file search job routes (`POST /api/v1/file-search/jobs`,
+     `GET /api/v1/file-search/jobs/{id}` and `POST
+     /api/v1/file-search/jobs/{id}/cancel`) are REST only for now; their MCP
+     twins are owed and recorded as an exception.** The routes create, read and
+     cancel a fleet file search job. A creator who is an administrator runs the
+     job on that role; anyone else asks for an approval, a different person
+     approves it, and the creator spends it in the request that creates the job.
+     The routed invariant is "REST and MCP, or a recorded ledger exception", so
+     the absent tools are recorded rather than left implicit. The exception and
+     its revisit date were ruled for this change on 2026-12-08, and this entry
+     records that ruling.
+     - **A dated exception.** The three v1-keyed rows
+       `post.api-v1-file-search-jobs`, `get.api-v1-file-search-jobs-param` and
+       `post.api-v1-file-search-jobs-param-cancel` in
+       `scripts/ci/api-parity/executions.json` read
+       `exception:#8532 revisit:2027-01-31`, are pinned in
+       `STRICT_EXCEPTION_PINS`, and count untwinned, which is why
+       `BASELINE_UNTWINNED` rose by three (196 to 199). The gate's strict row
+       shape needs an issue number and no issue tracks these tools yet:
+       #8532 (the MCP `list_pending_approvals` continuation marker) is named only
+       to satisfy that shape and does not track them. The tracker is filed once
+       this change is on dev; the three rows, their three pins, the baseline
+       comment in `check-api-parity.py`, this entry and the parity ledger
+       paragraph then take its number in one docs-only change. The rows are
+       retired, and the baseline lowered, when the tools land. A tool reuses the same
+       `FileSearchJobRunner` entry points (`create`, `precheck`, `cancel` and
+       `view`), so the gate, the approval flow and the audit rows are specified
+       once, and it refuses an engine principal before it starts a job.
+     - **The exception relaxes no control.** Each route requires the global
+       `Execution:Execute` grant and refuses a service-scoped token and an engine
+       principal. The runner owns the administrator-or-approval rule and the
+       global `Forensics:Read` entitlement, and writes a `requested` audit row
+       before it stores a job, refusing the request when that row cannot be
+       stored. The parity ledger carries the matching paragraph
+       (`docs/api-parity-ledger.md`, "File search job routes with their MCP twins
+       owed"). Wire reference: `docs/user-manual/rest-api.md`; audit rows:
+       `docs/user-manual/audit-log.md`.
+     - Recorded by the change author; ADR-owner acceptance pending.
+
+   - **2026-12-10 - the file search job results route (`GET
+     /api/v1/file-search/jobs/{id}/results`) is REST only for now; its MCP twin
+     is owed, tracked by #10065, and recorded as an exception.** The route
+     serves a page of the stored match rows of a job and the verdict of each
+     device. It is the one reader of those rows, and it is audited: a served
+     page writes one `response.forensics.read` row, and a refusal for a missing
+     Forensics grant, a caller who is neither the creator nor an administrator,
+     a check that could not be answered, a service-scoped token, an engine
+     principal or a changed principal writes a `file_search_job.results` row
+     (`docs/user-manual/audit-log.md`). The exception and its revisit date were
+     ruled for this change on 2026-12-10, and this entry records that ruling.
+     - **A dated exception.** The v1-keyed row
+       `get.api-v1-file-search-jobs-param-results` in
+       `scripts/ci/api-parity/executions.json` reads
+       `exception:#10065 revisit:2027-01-31`, is pinned in
+       `STRICT_EXCEPTION_PINS`, and counts untwinned, which is why
+       `BASELINE_UNTWINNED` rose by one (197 to 198). The tool is retired from
+       this list, and the baseline lowered, when it lands. It calls
+       `FileSearchJobRunner::results`, so the global `Forensics:Read` check and
+       the audit rows are specified once, and it refuses an engine principal.
+     - **The exception relaxes no control.** The route requires the global
+       `Execution:Execute` grant and refuses a service-scoped token and an engine
+       principal. The runner requires the global `Forensics:Read` grant on every
+       read and answers a caller who is not an administrator the same 404 for
+       another creator's job and for an unknown id. The parity ledger carries the
+       matching paragraph (`docs/api-parity-ledger.md`, "File search job results
+       route with its MCP twin owed"). Wire reference:
+       `docs/user-manual/rest-api.md`; audit rows: `docs/user-manual/audit-log.md`.
+     - Recorded by the change author; ADR-owner acceptance pending.
+   - **2026-12-11 - the four file search job tools land, and the four file
+     search job exception rows are retired.** `create_file_search_job`,
+     `get_file_search_job`, `cancel_file_search_job` and
+     `get_file_search_job_results` are the MCP twins of `POST
+     /api/v1/file-search/jobs`, `GET /api/v1/file-search/jobs/{id}`, `POST
+     /api/v1/file-search/jobs/{id}/cancel` and `GET
+     /api/v1/file-search/jobs/{id}/results`. #10065 tracks all four. The
+     v1-keyed rows `post.api-v1-file-search-jobs`,
+     `get.api-v1-file-search-jobs-param`,
+     `post.api-v1-file-search-jobs-param-cancel` and
+     `get.api-v1-file-search-jobs-param-results` and their pins are removed, and
+     `BASELINE_UNTWINNED` falls by four (196 to 192). The 2026-12-08 and
+     2026-12-10 entries are not edited; this entry supersedes their statements
+     that the tools are owed. The tools call the same ports as the routes, so
+     there is one create sequence, one place an approval is minted or spent and
+     one set of `file_search_job.*` audit rows.
+     - **Three owner rulings.** At the supervised tier a create needs exactly
+       one approval, the job's own; a supervised-tier administrator needs it
+       too, and no MCP ticket is minted. The operator tier is unchanged. Cancel
+       needs no approval at the supervised tier. Status and results need no
+       approval at the supervised tier; they take the same permissions as the
+       routes (results `Forensics:Read` too), and `readonly` is refused as on
+       the routes.
+     - **The gate model.** `kApprovalExemptTools` (`mcp_policy.hpp`) holds
+       three names: `cancel_execution`, `create_file_search_job` and
+       `cancel_file_search_job`. The two reads are declared
+       `{Execution, Read}` in the tool security table with the
+       `Execution:Execute` check in the handler, so `--mcp-read-only` serves
+       them and refuses create and cancel. The routes refuse a supervised-tier
+       token on all four, so for that tier the tools admit more than the routes:
+       a recorded difference.
+     - **MCP page budget.** An MCP results page is cut at 1 MiB of stored row
+       bytes (the route: 4 MiB), always holds its first entry, and one answer is
+       at most 4 MiB, not counting the caller's request id.
      - Recorded by the change author; ADR-owner acceptance pending.
 
 ## Interim rules (until the named follow-ups ship)

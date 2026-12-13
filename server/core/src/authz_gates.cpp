@@ -94,6 +94,49 @@ void AuthRoutes::respond_ceiling_degraded(const httplib::Request& req, httplib::
                     "application/json");
 }
 
+ScopedGateOutcome AuthRoutes::service_ceiling_pair(const httplib::Request& req,
+                                                   httplib::Response& res,
+                                                   const auth::Session& session,
+                                                   const std::string& securable_type,
+                                                   const std::string& operation,
+                                                   bool write_response) {
+    if (session.token_scope_service.empty())
+        return ScopedGateOutcome::Admitted;
+    const std::string perm = securable_type + ":" + operation;
+    // No RBAC store is no verdict: refused as an unreadable ceiling, never admitted.
+    const authz::CeilingResult ceiling =
+        rbac_store_ ? authz::service_ceiling_check(*rbac_store_, securable_type, operation)
+                    : authz::CeilingResult{authz::CeilingVerdict::Degraded, "query_error"};
+    if (ceiling.verdict == authz::CeilingVerdict::Admit)
+        return ScopedGateOutcome::Admitted;
+    if (ceiling.verdict == authz::CeilingVerdict::Degraded) {
+        if (write_response)
+            respond_ceiling_degraded(req, res, "auth.scoped_permission_required",
+                                     "service-scoped token blocked: RBAC read degraded resolving "
+                                     "the ITServiceOwner ceiling for the live read's " + perm,
+                                     ceiling);
+        return ScopedGateOutcome::Unavailable;
+    }
+    // Everything that is not an explicit Admit is refused, an out-of-range value included.
+    if (write_response) {
+        audit_log(req, "auth.scoped_permission_required", "denied", "", "",
+                  "service-scoped token blocked: lacks ITServiceOwner permission " + perm +
+                      " for the live read");
+        res.status = 403;
+        // No `.permission` (routed-concern clause 5): no grant of the minter's would admit this
+        // token, only a change to the ITServiceOwner ceiling.
+        detail::A4ErrorOpts opts;
+        opts.reason = "dispatch_denied";
+        res.set_content(detail::a4_denial(res, 403,
+                                          "service-scoped token does not grant " + perm +
+                                              " (the ITServiceOwner ceiling does not hold it); "
+                                              "nothing was sent",
+                                          opts),
+                        "application/json");
+    }
+    return ScopedGateOutcome::Denied;
+}
+
 void AuthRoutes::refuse_service_scoped_unrestricted(const httplib::Request& req,
                                                     httplib::Response& res,
                                                     const auth::Session& session,

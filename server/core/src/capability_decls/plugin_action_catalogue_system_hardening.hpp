@@ -8,7 +8,7 @@
 
 /// @file plugin_action_catalogue_system_hardening.hpp
 /// One fragment of the command capability catalogue: `system_hardening`'s
-/// single action (`agents/plugins/system_hardening/src/system_hardening_plugin.cpp`).
+/// actions (`agents/plugins/system_hardening/src/system_hardening_plugin.cpp`).
 /// Classified by READING the implementation, not the name.
 /// `securable`/`operation` reuse an EXISTING `RbacStore` `types[]`/`ops[]`
 /// entry; none is minted here.
@@ -20,14 +20,30 @@
 /// enumerates other processes. Grouped under the existing `Security`
 /// securable, as `antivirus.*`, `bitlocker.*`, `firewall.*` and `autoruns.*` are:
 /// the rows say which mitigations are not enforced.
+///
+/// `trace_sessions` (Windows only) is ReadOnly/None too: one `QueryAllTracesW` read of the whole
+/// host's ETW session state, with a session named only when it is on a closed allowlist (every
+/// other session is a count). It stays under `Security`:Read with no execute gate, by owner
+/// decision 2026-11-28, and is on by default (an operator turns it off with the kill switch).
 namespace yuzu::server::capdecls {
 
 namespace detail {
 
-inline constexpr std::array<CommandCapability, 1> kPluginActionCatalogueSystemHardening{{
+inline constexpr std::array<CommandCapability, 2> kPluginActionCatalogueSystemHardening{{
     {
         .plugin = "system_hardening",
         .action = "posture",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Security",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Low,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::None,
+    },
+    {
+        .plugin = "system_hardening",
+        .action = "trace_sessions",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
         .securable = "Security",

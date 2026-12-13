@@ -267,7 +267,7 @@ SoftwareCollectionSettingsStore::put(const std::string& group_id,
     std::optional<PutResult> result;
     bool body_done = false;
 
-    const bool committed = pool_.with_txn_on(std::move(lease), [&](PGconn* c) -> bool {
+    bool committed = pool_.with_txn_on(std::move(lease), [&](PGconn* c) -> bool {
         const auto fail_stmt = [&](std::string_view op, const pg::PgResult& r) {
             error = statement_error(op, r, Kind::WriteFailed);
             return false;
@@ -422,6 +422,8 @@ SoftwareCollectionSettingsStore::put(const std::string& group_id,
         return true;
     });
 
+    if (committed && report_unconfirmed_for_test_)
+        committed = false; // test-only: the row IS live; report the acknowledgement as lost
     if (committed && result)
         return std::move(*result);
     if (error)

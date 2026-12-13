@@ -310,6 +310,20 @@ TEST_CASE("a killed collector turns the default into a document that is pushed",
     CHECK(f.sent[0].document.find("plugin.runtimes=0") != std::string::npos);
 }
 
+TEST_CASE("a component kill turns the default into a document that is pushed; with none it is left alone",
+          "[collection_settings][push]") {
+    Fake f; // no document: the built-in fleet default, with every component key unset
+    f.killed = std::map<std::string, bool>{{"component_inventory", false}};
+    f.hb("a", kNone);
+    CHECK(f.sent.empty());
+
+    Fake g;
+    g.killed = std::map<std::string, bool>{{"component_inventory_native", true}};
+    g.hb("a", kNone);
+    REQUIRE(g.sent.size() == 1);
+    CHECK(g.sent[0].document.find("plugin.component_inventory_native=0") != std::string::npos);
+}
+
 TEST_CASE("a changed document reaches the next heartbeat after the snapshot TTL, inside the gap",
           "[collection_settings][push]") {
     Fake f;

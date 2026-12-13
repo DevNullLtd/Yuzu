@@ -35,13 +35,17 @@
 #
 # Failure contract (SRE gate 6): per-instance failures never stop the loop —
 # every remaining instance is still swept — but the script exits 1 at the end
-# when any instance failed, a pass query errored, or a precondition was
-# degraded (psql missing with a DB present), so the weekly run goes red as
+# when any instance failed, a pass query or the superuser check errored, a
+# listed name failed the bash charset guard, a FORCE (pass A) drop failed,
+# or a precondition was degraded (psql missing with a DB
+# present), so the weekly run goes red as
 # the alert channel instead of degradation hiding in an unread cron log.
 # A box with genuinely nothing to sweep stays green. Usage errors exit 2.
 # Never touches a database whose name doesn't both start with yuzu_test_ and
 # match ^[a-z0-9_]+$ (names are spliced into DROP statements — same charset
 # guard as the C++ sweeper).
+# Clock-guard disposition (no cap, no anchor, and why): the
+# docs/clock-guarded-retention.md register row for this script.
 #
 # Accepted trade-off (governance 2026-07-13): the DSN — password included —
 # is passed to psql as argv, briefly readable via /proc/*/cmdline by
@@ -144,9 +148,17 @@ find_psql() {
     PSQL="psql"
     return 0
   fi
-  # Wee Tam runner services don't put the PG bin dir on PATH; take the
-  # newest installed major (MSYS2 view of C:\Program Files\PostgreSQL).
+  # Wee Tam's runner services don't put the PG bin dir on PATH. Try the two
+  # install locations Provision-Windows-Runner.ps1 knows, in its order: the
+  # zip install at C:\pgsql\bin (Wee Tam's layout; #8231: looking only in
+  # Program Files left the sweep red on every run), then the newest major
+  # under C:\Program Files\PostgreSQL (a winget install; Provision pins one
+  # major, but psql is only the client). MSYS2 paths.
   local candidate
+  if [[ -f /c/pgsql/bin/psql.exe ]]; then
+    PSQL=/c/pgsql/bin/psql.exe
+    return 0
+  fi
   candidate=$(find "/c/Program Files/PostgreSQL" -maxdepth 3 -path '*/bin/psql.exe' 2>/dev/null | sort -V | tail -1 || true)
   if [[ -n "$candidate" ]]; then
     PSQL="$candidate"
@@ -157,7 +169,11 @@ find_psql() {
 
 # shellcheck disable=SC2329
 run_psql_dsn() { # dsn sql
-  timeout 60 "$PSQL" "$1" -X -tA -v ON_ERROR_STOP=1 -c "$2"
+  # psql.exe ends every row with CRLF, and MSYS2 bash strips only the last
+  # line ending from $(...). Without the tr, every name but the last in a
+  # multi-row list kept a \r and the charset guard refused it, so Wee Tam
+  # would have dropped one database per pass (#8231). pipefail keeps psql's status.
+  timeout 60 "$PSQL" "$1" -X -tA -v ON_ERROR_STOP=1 -c "$2" | tr -d '\r'
 }
 
 tcp_probe() { # host port — pure-bash, works in MSYS2 too (ensure-postgres.sh idiom)
@@ -172,14 +188,18 @@ note_summary() { # line — job log always, step summary when under Actions
 }
 
 # ── the sweep itself ──────────────────────────────────────────────────────
-drop_listed() { # runner conn label force names... -> echoes dropped count
-  local runner="$1" conn="$2" label="$3" force="$4" dropped=0 db stmt
+drop_listed() { # runner conn label force names... -> echoes dropped count;
+                # returns 1 if the bash guard refused a name or a FORCE drop failed
+  local runner="$1" conn="$2" label="$3" force="$4" dropped=0 failed=0 db stmt
   shift 4
   for db in "$@"; do
     # Defense in depth: re-guard in bash what SQL already filtered — these
-    # names are spliced into a DROP statement.
+    # names are spliced into a DROP statement. SQL applies the same charset,
+    # so a refusal here means the two disagree (a stray \r did, #8231): that
+    # is a sweep defect and turns the run red, not a warning on a green run.
     if [[ "$db" != yuzu_test_* || ! "$db" =~ ^[a-z0-9_]+$ ]]; then
-      echo "::warning::sweep: refusing suspicious name on ${label}: ${db}" >&2
+      echo "::warning::sweep: refusing suspicious name on ${label}: $(printf '%q' "$db")" >&2
+      failed=1
       continue
     fi
     if [[ "$force" == force ]]; then
@@ -191,16 +211,24 @@ drop_listed() { # runner conn label force names... -> echoes dropped count
       echo "sweep[dry-run] ${label}: would run: ${stmt}" >&2
       continue
     fi
-    local err=""
-    if err=$("$runner" "$conn" "$stmt" 2>&1 >/dev/null); then
+    local err="" rc=0 why
+    err=$("$runner" "$conn" "$stmt" 2>&1 >/dev/null) || rc=$?
+    if (( rc == 0 )); then
       dropped=$((dropped + 1))
       echo "sweep ${label}: dropped ${db}" >&2
+    elif [[ "$force" == force ]]; then
+      # Nothing should stop a FORCE drop of a stale name: privileges, a
+      # server error or a 60 s timeout is a sweep failure, so the run is red.
+      why="rc=${rc}"; (( rc == 124 )) && why="timed out after 60 s"
+      echo "::warning::sweep: ${label}: FORCE drop of ${db} failed (${why}) — left in place: ${err}" >&2
+      failed=1
     else
       # Pass B lands here when a connection raced in (no FORCE): correct veto.
       echo "sweep ${label}: drop of ${db} failed — left in place (${err})" >&2
     fi
   done
   echo "$dropped"
+  return "$failed"
 }
 
 sweep_instance() { # label runner conn
@@ -222,10 +250,15 @@ sweep_instance() { # label runner conn
   if [[ -n "$stale" ]]; then
     # Unquoted on purpose: datnames are single tokens by the charset guard.
     # shellcheck disable=SC2086
-    dropped_a=$(drop_listed "$runner" "$conn" "$label" force $stale)
+    dropped_a=$(drop_listed "$runner" "$conn" "$label" force $stale) || pass_failed=1
   fi
 
-  is_super=$("$runner" "$conn" "$SQL_IS_SUPER") || is_super="f"
+  # A failed read is not "not a superuser": it would skip pass B on a green
+  # run, so it fails the instance (#8231 Gate 4).
+  if is_super=$("$runner" "$conn" "$SQL_IS_SUPER"); then :; else
+    echo "::warning::sweep: ${label}: superuser check failed — catalog-fact pass NOT run" >&2
+    is_super="f" pass_failed=1
+  fi
   if [[ "$is_super" == "t" ]]; then
     if orphan=$("$runner" "$conn" "$SQL_PASS_B"); then :; else
       echo "::warning::sweep: ${label}: pass-B (catalog-fact) query failed — orphaned names are NOT being swept" >&2
@@ -233,7 +266,7 @@ sweep_instance() { # label runner conn
     fi
     if [[ -n "$orphan" ]]; then
       # shellcheck disable=SC2086
-      dropped_b=$(drop_listed "$runner" "$conn" "$label" noforce $orphan)
+      dropped_b=$(drop_listed "$runner" "$conn" "$label" noforce $orphan) || pass_failed=1
     fi
   else
     echo "::notice::sweep: ${label}: catalog-fact pass skipped (needs superuser for pg_stat_file)" >&2

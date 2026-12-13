@@ -33,7 +33,9 @@
 #include "device_removals_page_model.hpp" // device_removals_page::Reader (the removals feed)
 #include "hardware_list_model.hpp"
 #include "inventory_routes.hpp"      // InventoryDeviceRow / InventoryDevicesResult reuse
+#include "live_outcome.hpp"          // live::PollRecordDegradeFn (a callback type; no metrics header)
 #include "quarantine_visible.hpp"    // QuarantineListFn (list pill)
+#include "response_provenance.hpp" // CommandRecordLookupFn, SessionRecordOwnerAdmitsFn (#9163)
 #include "revocation_source_service.hpp" // revocation_source::AdminDecision (the shared administrator verdict)
 #include "audited_write.hpp"         // WriteGate (same-site gate for the sync POSTs)
 #include "software_sync_decision.hpp" // software_sync::{Selector, Resolved, DispatchResult}
@@ -112,9 +114,12 @@ std::string render_hardware_ci_fragment(const std::string& agent_id, const Hardw
 
 /// ONLY the active lens's body (what the lens tabs and the sync poll swap into
 /// `#hw-ci-lens`) — never the header, so a tab click can't nest a second one.
+///
+/// `digest` is the section-verdict seam (`served_section_verdict`): nullptr = `sha256_hex`; only a
+/// test passes anything else, to drive the "server could not check the digest" state.
 std::string render_hardware_lens_body(const std::string& agent_id, const HardwareCiDetail& detail,
                                       const std::string& lens, std::int64_t now_secs,
-                                      const HwCiAffordances& aff);
+                                      const HwCiAffordances& aff, DigestFn digest = nullptr);
 
 /// Sync-now poll: re-fetches the lens body every 2 s until the store's freshness
 /// stamp passes `await_since` (the server clock at request time) or `n` reaches 30.
@@ -136,7 +141,7 @@ std::string render_hardware_software_lens(const std::string& agent_id,
 inline constexpr std::string_view kHwTagKeyHint =
     "Common keys: role, environment (Dev, UAT or Production, exact case), location, service.";
 inline constexpr std::string_view kHwServiceTagSetNote =
-    "Setting it also creates the service's management group if it does not exist. The service "
+    "Setting it creates no management group. The service "
     "tag decides which service-scoped API tokens can reach this device.";
 inline constexpr std::string_view kHwServiceTagRemoveNote =
     "The service tag decides which service-scoped API tokens can reach this device. Removing it "
@@ -258,9 +263,11 @@ public:
     /// `mcp::ToolDeps`, so the REST and MCP records cannot diverge.
     /// `CiRead::WithSections` asks for the v2 per-section statuses and rows (read in the SAME
     /// snapshot as the record: no extra lease, one more set of statements in the same single-lease
-    /// transaction): ONLY the REST record route and the MCP tool pass it. The dashboard fragment
-    /// (including the 1-2 s sync-now poll) and the actions lens pass `CiRead::RecordOnly` and get
-    /// `ci_sections` NOT READ (`std::nullopt`), so they never pay for rows they do not render.
+    /// transaction): the REST record route, the MCP tool and the dashboard fragment's overview lens
+    /// pass it; a sync-now poll tick passes it once, when its record proves newer and the overview
+    /// page renders. Every other lens, a poll tick whose record is not newer and the actions lens
+    /// pass `CiRead::RecordOnly` and get `ci_sections` NOT READ (`std::nullopt`), so they never pay
+    /// for rows they do not render.
     using CiDetailFn = std::function<HardwareCiDetail(const std::string& agent_id, CiRead read)>;
 
     /// One connected agent's advertised plugins/actions — `nullopt` when the agent
@@ -391,7 +398,8 @@ public:
         device_removals_page::EpochProvider removals_epoch_fn;
         /// POST /api/v1/inventory/removals/epoch-bump: the operator bump (production binds
         /// `DeviceInventoryStore::bump_removals_epoch`). Empty answers 503. `removals_epoch_fn` above
-        /// reads the epoch it replaces (the `previous_epoch` of the audit rows and the response).
+        /// reads the epoch the `attempted` and `failure` rows name; the `success` row and the
+        /// response take `previous_epoch` from the bump itself (read inside its transaction).
         device_removals_epoch_bump::EpochBumpFn removals_epoch_bump_fn;
         /// The durable-administrator gate of the bump, INSTEAD OF a securable (the Guardian policy
         /// generation raise's shape). Empty answers 503.
@@ -437,6 +445,19 @@ public:
         /// `sync_unfiltered_fn` == nobody is unfiltered (a caller reads only the runs it started).
         SyncStatusFn sync_status_fn;
         SyncUnfilteredFn sync_unfiltered_fn;
+        /// #9163: the Actions-lens result poll (`/fragments/hardware/ci/result`) reads a stored row
+        /// only for a command id whose SERVER dispatch record names the plugin the id derives
+        /// (`<plugin>-<hex>`) AND is owned by the polling session. Hardware actions are dispatched
+        /// by `/api/command` (the `hwRunAction` page helper), never by this class, so the record
+        /// owner is the operator who pressed Run. All three must be wired for any poll to render a
+        /// result: an unwired lookup or owner closure reads no row and renders the same pending
+        /// card as for a command with no rows yet (fail CLOSED, no oracle for which ids exist). The
+        /// owner closure is the ONE built in server.cpp and shared with the Echo polls; a lookup
+        /// degrade is reported under the surface `hardware_ci`, a miss and a refusal never.
+        /// The `__sync__-` poll is out of this binding (a fixed system command, design ruling 5).
+        CommandRecordLookupFn command_record_fn;
+        SessionRecordOwnerAdmitsFn record_owner_admits_fn;
+        live::PollRecordDegradeFn poll_record_degrade_fn;
         /// Same-site gate for the cookie-authorised sync POSTs (both the fleet and the
         /// per-device route). Unwired fails closed: a header-less request is refused.
         WriteGate write_gate;
@@ -452,6 +473,14 @@ public:
     void register_routes(HttpRouteSink& sink, Deps deps);
 
 private:
+    /// True iff the result poll for `command_id` may read stored rows: the dispatch record names
+    /// `plugin` (the plugin the id derives) and the polling session owns it
+    /// (`decide_poll_record_bind`, no fixed action: the operator chose it). False, with no lookup,
+    /// for an unwired lookup or owner closure and for a command id that is not `[A-Za-z0-9_-]`.
+    /// Counts a lookup DEGRADE (only) on `hardware_ci`.
+    [[nodiscard]] bool poll_binds_(const auth::Session& session, const std::string& command_id,
+                                   const std::string& plugin) const;
+
     /// What the CI record may offer THIS caller for THIS device (sync button state,
     /// tag controls) — probes run here, in the route layer, never in a renderer.
     HwCiAffordances affordances_for(const httplib::Request& req, const std::string& id,

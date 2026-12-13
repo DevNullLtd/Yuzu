@@ -2,6 +2,7 @@
 
 #include <yuzu/audit_retention_rules.hpp>
 #include "guardian_generation_raise.hpp" // kMaxPolicyGenerationTarget
+#include "guardian_rule_error.hpp" // kGuardianPushProbeFault
 #include "guardian_pair_mode.hpp" // detail::kPairValueLimit (the one pair-range constant), the census decision set
 #include "pg/pg_array.hpp"
 #include "pg/pg_exec.hpp"
@@ -931,6 +932,86 @@ int64_t GuaranteedStateStore::compute_ttl_epoch() const {
 
 // ── Rule CRUD (fail-hard) ─────────────────────────────────────────────────────
 
+namespace {
+// The SQL twin of `rule_push_cost_bytes` (guardian_types.hpp): keep the two equal.
+constexpr const char* kRulePushCostSql =
+    "((COALESCE(octet_length(spec_json),0)::bigint * 3 + 1) / 2 + "
+    "COALESCE(octet_length(name),0) + COALESCE(octet_length(rule_id),0) + "
+    "COALESCE(octet_length(scope_expr),0) + COALESCE(octet_length(prerequisites),0) + 1024)";
+static_assert(kGuardianPushSpecFactorNum == 3 && kGuardianPushSpecFactorDen == 2 &&
+                  kGuardianPushRuleOverheadBytes == 1024,
+              "kRulePushCostSql hard-codes the factor and the overhead of rule_push_cost_bytes");
+
+/// Increment the persisted policy generation INSIDE the caller's open transaction, so a rule
+/// write and the generation bump that tells every replica to re-push commit together or not at
+/// all (a bump that failed on its own used to leave a committed rule change that no agent was
+/// told about). `false` means the statement failed and the caller must roll back; `err` carries
+/// the cause for the log.
+bool bump_policy_generation_in_txn(PGconn* conn, std::string& err) {
+    pg::PgResult r = pg::exec_params(
+        conn,
+        "UPDATE guaranteed_state_store.guardian_meta SET value = value + 1 "
+        "WHERE key = 'policy_generation' RETURNING value",
+        std::vector<std::string>{});
+    if (r.status() != PGRES_TUPLES_OK || PQntuples(r.get()) != 1) {
+        err = r.status() != PGRES_TUPLES_OK ? std::string(PQerrorMessage(conn))
+                                            : std::string("policy_generation row missing");
+        return false;
+    }
+    return true;
+}
+
+/// A store fault the caller will answer with a fixed text: log the cause, return the prefixed
+/// message `guardian_rule_error_is_store_fault` recognises (guardian_rule_error.hpp).
+std::string store_fault(const char* prefix, const std::string& cause) {
+    spdlog::warn("GuaranteedStateStore: {}{}", prefix, ::yuzu::log_key_token(cause));
+    return std::string(prefix) + cause;
+}
+
+/// Refuse a rule write that would take the ENABLED rules past the size one push can carry
+/// (`kGuardianPushMaxBytes`). The sum of every enabled rule's cost bounds the largest push any
+/// one agent is sent (a push is a subset of the rules), so refusing here keeps every agent's
+/// push under the limit without knowing which agent a rule reaches. Never refused: a disabled
+/// rule (it is not in a push), an update that does not make its rule larger (so a set that is
+/// already over the limit can still be edited down), an update of a rule that does not exist (the
+/// UPDATE answers not found), and a delete, which never calls this. A re-enable counts as growth:
+/// the rule was not in the sum. An estimate, and a write racing another write can both pass it:
+/// the send-time check on the real serialized size is the guarantee
+/// (`guardian::serialize_push_bounded`). Returns the refusal text, or nullopt to proceed; a
+/// probe that fails is a refusal too (fail-hard writes).
+std::optional<std::string> push_budget_refusal(PGconn* conn, const GuaranteedStateRuleRow& row,
+                                               bool is_update) {
+    if (!row.enabled)
+        return std::nullopt;
+    const std::string sql =
+        std::string("SELECT COALESCE(SUM(") + kRulePushCostSql +
+        ") FILTER (WHERE rule_id <> $1 AND enabled), 0)::bigint, COALESCE(MAX(" +
+        kRulePushCostSql +
+        ") FILTER (WHERE rule_id = $1 AND enabled), 0)::bigint, "
+        "COALESCE(bool_or(rule_id = $1), false) FROM "
+        "guaranteed_state_store.guaranteed_state_rules";
+    pg::PgResult r = pg::exec_params(conn, sql.c_str(), std::vector<std::string>{row.rule_id});
+    if (r.status() != PGRES_TUPLES_OK || PQntuples(r.get()) != 1) {
+        // The cause stays in the log; the caller gets a fixed fault text (a store fault, not a
+        // verdict on its input: guardian_rule_error.hpp), never libpq text.
+        spdlog::warn("guardian: push size probe failed: {}",
+                     ::yuzu::log_key_token(PQerrorMessage(conn)));
+        return std::string(kGuardianPushProbeFault);
+    }
+    const std::int64_t others = std::strtoll(PQgetvalue(r.get(), 0, 0), nullptr, 10);
+    const std::int64_t current = std::strtoll(PQgetvalue(r.get(), 0, 1), nullptr, 10);
+    const bool exists = PQgetvalue(r.get(), 0, 2)[0] == 't';
+    const std::int64_t added = static_cast<std::int64_t>(rule_push_cost_bytes(row));
+    if (is_update && (!exists || added <= current))
+        return std::nullopt;
+    if (others + added > static_cast<std::int64_t>(kGuardianPushMaxBytes))
+        return "the Guardian rule set would exceed the push size limit (an estimated " +
+               std::to_string(others + added) + " of " + std::to_string(kGuardianPushMaxBytes) +
+               " bytes across the enabled rules): disable, shorten or delete a rule first";
+    return std::nullopt;
+}
+} // namespace
+
 std::expected<void, std::string>
 GuaranteedStateStore::create_rule(const GuaranteedStateRuleRow& row) {
     if (!open_)
@@ -942,6 +1023,15 @@ GuaranteedStateStore::create_rule(const GuaranteedStateRuleRow& row) {
     if (!lease)
         return std::unexpected("no database connection: " + pool_.last_error());
     PGconn* conn = lease.get();
+    // One transaction: the size probe, the INSERT and the generation bump commit together (see
+    // bump_policy_generation_in_txn), so a bump that fails undoes the write instead of leaving a
+    // rule no agent was told about.
+    pg::PgResult begin = pg::exec_params(conn, "BEGIN", std::vector<std::string>{});
+    if (begin.status() != PGRES_COMMAND_OK)
+        return std::unexpected(store_fault("BEGIN failed: ", PQerrorMessage(conn)));
+    pg::PgTxn txn(conn);
+    if (auto refusal = push_budget_refusal(conn, row, /*is_update=*/false))
+        return std::unexpected(*refusal);
 
     pg::PgResult res = pg::exec_params(
         conn,
@@ -972,16 +1062,20 @@ GuaranteedStateStore::create_rule(const GuaranteedStateRuleRow& row) {
                                          : ("rule_id '" + row.rule_id + "' already exists");
             return std::unexpected(format_conflict(what));
         }
-        return std::unexpected("insert failed: " + err);
+        return std::unexpected(store_fault("insert failed: ", err));
     }
-    bump_policy_generation_on(conn); // rule set changed → new generation
-    lease.reset();                   // no pool lease held while the hook runs
+    if (std::string bump_err; !bump_policy_generation_in_txn(conn, bump_err))
+        return std::unexpected(store_fault("policy generation bump failed: ", bump_err));
+    if (!txn.commit())
+        return std::unexpected(store_fault("commit failed: ", PQerrorMessage(conn)));
+    lease.reset(); // no pool lease held while the hook runs
     notify_rule_mutation();
     return {};
 }
 
 std::expected<void, std::string>
-GuaranteedStateStore::update_rule(const GuaranteedStateRuleRow& row) {
+GuaranteedStateStore::update_rule(const GuaranteedStateRuleRow& row,
+                                  const GuaranteedStateRuleRow* expected) {
     if (!open_)
         return std::unexpected("database not open");
     // The range is enforced on a version CHANGE only. A row stored before the bound existed (or
@@ -994,33 +1088,75 @@ GuaranteedStateStore::update_rule(const GuaranteedStateRuleRow& row) {
     if (!lease)
         return std::unexpected("no database connection: " + pool_.last_error());
     PGconn* conn = lease.get();
+    // One transaction with the generation bump (see bump_policy_generation_in_txn).
+    pg::PgResult begin = pg::exec_params(conn, "BEGIN", std::vector<std::string>{});
+    if (begin.status() != PGRES_COMMAND_OK)
+        return std::unexpected(store_fault("BEGIN failed: ", PQerrorMessage(conn)));
+    pg::PgTxn txn(conn);
+    if (auto refusal = push_budget_refusal(conn, row, /*is_update=*/true))
+        return std::unexpected(*refusal);
 
-    pg::PgResult res = pg::exec_params(
-        conn,
+    std::vector<std::optional<std::string>> params{
+        row.name, row.yaml_source, std::to_string(row.version),
+        std::string(row.enabled ? "true" : "false"), row.enforcement_mode, row.severity,
+        row.os_target, row.scope_expr,
+        row.signature.empty() ? std::nullopt
+                              : std::optional<std::string>(bytes_to_hex(row.signature)),
+        row.updated_at, row.updated_by, row.spec_json, row.prerequisites, row.rule_id,
+        std::to_string(kMaxRuleVersion)};
+    std::string update_sql =
         "UPDATE guaranteed_state_store.guaranteed_state_rules SET "
         "name = $1, yaml_source = $2, version = $3::bigint, enabled = $4::boolean, "
         "enforcement_mode = $5, severity = $6, os_target = $7, scope_expr = $8, "
         "signature = decode($9,'hex'), updated_at = $10, updated_by = $11, spec_json = $12, "
         "prerequisites = $13 WHERE rule_id = $14 "
-        "AND (version = $3::bigint OR $3::bigint BETWEEN 1 AND $15::bigint) RETURNING rule_id",
-        std::vector<std::optional<std::string>>{
-            row.name, row.yaml_source, std::to_string(row.version),
-            std::string(row.enabled ? "true" : "false"), row.enforcement_mode, row.severity,
-            row.os_target, row.scope_expr,
-            row.signature.empty() ? std::nullopt
-                                  : std::optional<std::string>(bytes_to_hex(row.signature)),
-            row.updated_at, row.updated_by, row.spec_json, row.prerequisites, row.rule_id,
-            std::to_string(kMaxRuleVersion)});
+        "AND (version = $3::bigint OR $3::bigint BETWEEN 1 AND $15::bigint)";
+    if (expected != nullptr) {
+        // Compare-and-set on the row the caller read: every column this UPDATE writes except
+        // the audit stamps, plus created_at and the row's `xmin`. The `xmin` is the incarnation
+        // token: a rule deleted and created again under the same rule_id is a new row version
+        // whatever the wall clock says (created_at has one-second resolution, so a delete and
+        // create inside the same second repeats it). IS NOT DISTINCT FROM keeps the compare
+        // NULL-safe for `signature`, the one nullable column; the rest are NOT NULL.
+        update_sql +=
+            " AND name IS NOT DISTINCT FROM $16 AND yaml_source IS NOT DISTINCT FROM $17"
+            " AND version = $18::bigint AND enabled = $19::boolean"
+            " AND enforcement_mode IS NOT DISTINCT FROM $20 AND severity IS NOT DISTINCT FROM $21"
+            " AND os_target IS NOT DISTINCT FROM $22 AND scope_expr IS NOT DISTINCT FROM $23"
+            " AND spec_json IS NOT DISTINCT FROM $24 AND prerequisites IS NOT DISTINCT FROM $25"
+            " AND created_at IS NOT DISTINCT FROM $26"
+            " AND signature IS NOT DISTINCT FROM decode($27::text,'hex')"
+            " AND xmin::text = $28";
+        for (const std::string* v :
+             {&expected->name, &expected->yaml_source}) {
+            params.emplace_back(*v);
+        }
+        params.emplace_back(std::to_string(expected->version));
+        params.emplace_back(std::string(expected->enabled ? "true" : "false"));
+        for (const std::string* v :
+             {&expected->enforcement_mode, &expected->severity, &expected->os_target,
+              &expected->scope_expr, &expected->spec_json, &expected->prerequisites,
+              &expected->created_at}) {
+            params.emplace_back(*v);
+        }
+        params.emplace_back(expected->signature.empty()
+                                ? std::nullopt
+                                : std::optional<std::string>(bytes_to_hex(expected->signature)));
+        params.emplace_back(expected->row_token);
+    }
+    update_sql += " RETURNING rule_id";
+    pg::PgResult res = pg::exec_params(conn, update_sql.c_str(), params);
     if (res.status() != PGRES_TUPLES_OK) {
         const char* sqlstate_p = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE);
         const std::string sqlstate = sqlstate_p ? sqlstate_p : "";
         if (sqlstate == "23505")
             return std::unexpected(format_conflict("rule name '" + row.name + "' already exists"));
-        return std::unexpected("update failed: " + std::string(PQresultErrorMessage(res.get())));
+        return std::unexpected(store_fault("update failed: ", PQresultErrorMessage(res.get())));
     }
     if (PQntuples(res.get()) == 0) {
-        // Zero rows is either "no such rule" or "the version predicate refused the change".
-        if (!rule_version_in_range(row.version)) {
+        // Zero rows is "no such rule", "the version predicate refused the change" or, with
+        // `expected`, "the rule changed since it was read".
+        if (expected != nullptr || !rule_version_in_range(row.version)) {
             pg::PgResult exists = pg::exec_params(
                 conn,
                 "SELECT 1 FROM guaranteed_state_store.guaranteed_state_rules WHERE rule_id = $1",
@@ -1028,16 +1164,22 @@ GuaranteedStateStore::update_rule(const GuaranteedStateRuleRow& row) {
             // A failed probe is a store error, not "no such rule": reporting not-found would
             // answer an operator 404 for a rule that exists.
             if (exists.status() != PGRES_TUPLES_OK)
-                return std::unexpected("update failed: " +
-                                       std::string(PQresultErrorMessage(exists.get())));
-            if (PQntuples(exists.get()) > 0)
-                return std::unexpected("rule version out of range (1.." +
-                                       std::to_string(kMaxRuleVersion) + ")");
+                return std::unexpected(
+                    store_fault("update failed: ", PQresultErrorMessage(exists.get())));
+            if (PQntuples(exists.get()) > 0) {
+                if (!rule_version_in_range(row.version))
+                    return std::unexpected("rule version out of range (1.." +
+                                           std::to_string(kMaxRuleVersion) + ")");
+                return std::unexpected(format_conflict(std::string(kRuleModifiedSinceRead)));
+            }
         }
         return std::unexpected("not found: rule_id '" + row.rule_id + "'");
     }
-    bump_policy_generation_on(conn); // rule set changed → new generation
-    lease.reset();                   // no pool lease held while the hook runs
+    if (std::string bump_err; !bump_policy_generation_in_txn(conn, bump_err))
+        return std::unexpected(store_fault("policy generation bump failed: ", bump_err));
+    if (!txn.commit())
+        return std::unexpected(store_fault("commit failed: ", PQerrorMessage(conn)));
+    lease.reset(); // no pool lease held while the hook runs
     notify_rule_mutation();
     return {};
 }
@@ -1059,7 +1201,7 @@ std::expected<void, std::string> GuaranteedStateStore::delete_rule(const std::st
     // list is read is not retired here (#6829, #6830's follow-up register).
     pg::PgResult begin = pg::exec_params(conn, "BEGIN", std::vector<std::string>{});
     if (begin.status() != PGRES_COMMAND_OK)
-        return std::unexpected(std::string("BEGIN failed: ") + PQerrorMessage(conn));
+        return std::unexpected(store_fault("BEGIN failed: ", PQerrorMessage(conn)));
     pg::PgTxn txn(conn);
 
     pg::PgResult locked =
@@ -1068,7 +1210,7 @@ std::expected<void, std::string> GuaranteedStateStore::delete_rule(const std::st
                         "WHERE rule_id = $1 AND projection_pending ORDER BY ingest_seq FOR UPDATE",
                         std::vector<std::string>{rule_id});
     if (locked.status() != PGRES_TUPLES_OK)
-        return std::unexpected("delete failed: " + std::string(PQresultErrorMessage(locked.get())));
+        return std::unexpected(store_fault("delete failed: ", PQresultErrorMessage(locked.get())));
     std::vector<std::string> pending_ids;
     for (int i = 0; i < PQntuples(locked.get()); ++i)
         pending_ids.emplace_back(PQgetvalue(locked.get(), i, 0));
@@ -1080,8 +1222,8 @@ std::expected<void, std::string> GuaranteedStateStore::delete_rule(const std::st
                             "SET projection_pending = false WHERE event_id = ANY($1::text[])",
                             std::vector<std::string>{pg::to_text_array(views)});
         if (retired.status() != PGRES_COMMAND_OK)
-            return std::unexpected("delete failed: " +
-                                   std::string(PQresultErrorMessage(retired.get())));
+            return std::unexpected(
+                store_fault("delete failed: ", PQresultErrorMessage(retired.get())));
     }
 
     pg::PgResult res = pg::exec_params(
@@ -1090,7 +1232,7 @@ std::expected<void, std::string> GuaranteedStateStore::delete_rule(const std::st
         "RETURNING rule_id",
         std::vector<std::string>{rule_id});
     if (res.status() != PGRES_TUPLES_OK)
-        return std::unexpected("delete failed: " + std::string(PQresultErrorMessage(res.get())));
+        return std::unexpected(store_fault("delete failed: ", PQresultErrorMessage(res.get())));
     if (PQntuples(res.get()) == 0)
         return std::unexpected("not found: rule_id '" + rule_id +
                                "'"); // txn rolls back, undoing the retire
@@ -1098,13 +1240,14 @@ std::expected<void, std::string> GuaranteedStateStore::delete_rule(const std::st
     // The rule's CURRENT compliance states (unlike the event log, an immutable audit stream
     // kept past rule deletion, the census table holds live state) go with it: the
     // guardian_agent_rule_status foreign key is ON DELETE CASCADE (migration v3), so the one
-    // DELETE above removes both in a single statement. The generation bump below stays outside
-    // that transaction on purpose: it is best-effort (see bump_policy_generation_on) and a failed
-    // bump must not undo the delete.
+    // DELETE above removes both in a single statement. The generation bump commits in the same
+    // transaction (see bump_policy_generation_in_txn): a delete no agent was told about is not
+    // left behind.
+    if (std::string bump_err; !bump_policy_generation_in_txn(conn, bump_err))
+        return std::unexpected(store_fault("policy generation bump failed: ", bump_err));
     if (!txn.commit())
-        return std::unexpected("delete failed: commit: " + std::string(PQerrorMessage(conn)));
-    bump_policy_generation_on(conn); // rule set changed → new generation
-    lease.reset();                   // no pool lease held while the hook runs
+        return std::unexpected(store_fault("commit failed: ", PQerrorMessage(conn)));
+    lease.reset(); // no pool lease held while the hook runs
     notify_rule_mutation();
     return {};
 }
@@ -1342,7 +1485,7 @@ namespace {
 constexpr const char* kRuleCols =
     "rule_id, name, yaml_source, version, enabled, enforcement_mode, severity, os_target, "
     "scope_expr, encode(signature,'hex'), created_at, updated_at, created_by, updated_by, "
-    "spec_json, prerequisites";
+    "spec_json, prerequisites, xmin::text";
 
 GuaranteedStateRuleRow read_rule_row(PGresult* res, int i) {
     GuaranteedStateRuleRow r;
@@ -1363,6 +1506,7 @@ GuaranteedStateRuleRow read_rule_row(PGresult* res, int i) {
     r.updated_by = text_col(res, i, c++);
     r.spec_json = text_col(res, i, c++);
     r.prerequisites = text_col(res, i, c++);
+    r.row_token = text_col(res, i, c++);
     return r;
 }
 } // namespace

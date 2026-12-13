@@ -12,7 +12,7 @@ related: >-
   statement of that relationship). The CVE-matching engine that consumes this ADR's output
   is ADR-0023 (vuln correlation engine), `status: accepted` (merged via PR #1914).
   0018/0019 (server-authoritative vulnerability matching / tri-state findings — downstream
-  consumer, language-ecosystem regime). 0024-software-licensing-entitlements (PR 1920, open —
+  consumer, language-ecosystem regime). 3018-software-licensing-entitlements (PR 1920, open —
   downstream consumer for license/entitlement matching). docs/roadmap.md Issue 18.5 ("SBOM
   Ingest" — companion, import-side of the same capability) and Issue 18.7 (this capability,
   generation-side; added to `docs/roadmap.md` Phase 18, status: Proposed, 2026-07-08).
@@ -89,7 +89,7 @@ artifact a future feature could project this data into or out of (Decision 6).
 This was originally scoped as one piece of a larger monolithic CVE-matching ADR (0025, retired —
 see `supersedes`). It is split out into its own ADR because:
 
-1. **It has consumers beyond CVE matching.** License/entitlement tracking (the open ADR-0024
+1. **It has consumers beyond CVE matching.** License/entitlement tracking (the open ADR-3018
    Software Licensing & Entitlements proposal, PR #1920) needs exactly this per-component data;
    supply-chain/attack-surface visibility is a distinct, independently valuable use.
 2. **It is *mechanism*, not *interpretation*, under ADR-1005's own test**
@@ -1008,7 +1008,7 @@ of this schema — not designed here, and not the at-rest format.
 - **CycloneDX and SPDX serve different downstream consumers Yuzu already has.** CycloneDX is the
   security/VEX-oriented standard (matches this CVE-matching workstream); SPDX 3.0's
   Security/Licensing profiles are the license-compliance-oriented standard (matches the open
-  ADR-0024 SLE proposal). A future export feature likely wants to support **both**, for different
+  ADR-3018 SLE proposal). A future export feature likely wants to support **both**, for different
   audiences — this is a reason to keep the internal schema format-neutral, not a reason to pick one
   external format to store in.
 
@@ -1293,7 +1293,7 @@ principle, and shared-schema intent. It explicitly **does not** fully specify:
 non-CVE consumers actually materializing (per architect review, cross-referencing ADR-1005's own
 "a store whose sole consumer is an interpretation layer moves out with that layer" principle).**
 This ADR argues the store stays core-side because it names consumers beyond CVE matching (licensing/
-ADR-0024, supply-chain visibility, Context point 1). If those consumers never materialize and
+ADR-3018, supply-chain visibility, Context point 1). If those consumers never materialize and
 CVE-matching ends up the only real reader, the store's core placement is contingent on that fact,
 not permanently settled by this ADR — worth re-checking if and when ADR-1005 is accepted.
 
@@ -1372,7 +1372,7 @@ retirement PR itself.
   on-demand path alongside the passive schedule, not as a replacement for it.
 - **Build this as a private implementation detail of the CVE-matching engine, no shared schema, no
   roadmap linkage.** Rejected — throws away reusable value already anticipated by ADR-0018 and
-  needed by the open ADR-0024 SLE proposal.
+  needed by the open ADR-3018 SLE proposal.
 - **Wait for roadmap Issue 18.5 (import) and skip first-party generation.** Rejected as
   insufficient on its own — many endpoints have no CI-produced SBOM to import; generation is
   needed for those, and the two are complementary, not substitutes.
@@ -1416,7 +1416,7 @@ retirement PR itself.
 | 0018 / 0019 (server-authoritative matching / tri-state findings) | Downstream consumer — this ADR's output feeds the language-ecosystem regime of CVE matching. |
 | ADR-0023 (vuln correlation engine, PR #1914, merged 2026-07-07, `status: accepted`) | Downstream consumer of this ADR's schema; that document does not re-specify collection, it assumes this ADR's output as an input. **Open interface contract (Decision 2):** that document still needs an on-demand re-match trigger, keyed off the `component_inventory` action's completion for an agent/scope (not off the `vuln_scan.scan` instruction name specifically) to complete the ad-hoc "refresh a subset, see current vulnerabilities" workflow this ADR's collection half already supports. |
 | 1005 (headless platform / use-case engines, PR #1918/#1926 — merged the proposal text to `dev`; the ADR itself is `status: proposed`, not yet accepted) | This capability is *mechanism* under its Decision-2 test — unaffected by that ADR's outcome. |
-| 0024 (SLE, PR #1920, open) | Downstream consumer — license/entitlement matching needs the same per-endpoint component data. |
+| 3018 (SLE, PR #1920, open) | Downstream consumer — license/entitlement matching needs the same per-endpoint component data. |
 | roadmap Issue 18.1 (Vulnerability Lifecycle) | Named future home (Decision 7) for the *findings*-side history (open→remediated→re-opened, SLA tracking) this ADR deliberately excludes from the component inventory itself. |
 | roadmap Issue 18.5 (SBOM Ingest) | Companion, not duplicate — import-side of the same capability; shares one internal schema across generate/ingest/export (Decisions 5–6). |
 | roadmap Issue 18.7 (`docs/roadmap.md` Phase 18, status: Proposed — entry added following adversarial review, 2026-07-08) | Tracks this ADR's deferred *collection/implementation* items only (Decision 8). Does **not** cover the export/import projection feature — Decision 6 explicitly keeps that as unnumbered future work, not part of Issue 18.7's scope. |
@@ -1647,10 +1647,11 @@ Per-user locations are not read. Python and Node components on Windows are a lat
 *Correction, 2026-11-26.* The Windows leg skips no root silently: a root it names but cannot list, or
 one that is a reparse point, answers `constrained` with `dir_unreadable`.
 
-**No reparse point is followed (Decision 4).** Every directory and file is opened relative to its
-volume root in one kernel name resolution that refuses a reparse point at any path component
+**No reparse point is followed (Decision 4).** Every directory and file below a volume root is opened
+relative to it in one kernel name resolution that refuses a reparse point at any path component
 (`NtCreateFile` with `OBJ_DONT_REPARSE`, in `agents/shared/win_no_reparse_open.hpp`, shared with the
-`runtimes` plugin). An entry that is itself a reparse point (a junction, a symbolic link, a mount
+`runtimes` plugin); the shared leg's one other open is a bare root's own checked handle (a directory,
+not a reparse point), which this plugin never requests. An entry that is itself a reparse point (a junction, a symbolic link, a mount
 point, a cloud placeholder) is counted in `link_skipped` and never opened; a file is read through the
 handle that was opened and checked, never by path again.
 
@@ -1724,3 +1725,76 @@ stop: one blocked listing or read is not interrupted. The hard per-cycle stop is
 wait, which arrives with the daily-report section. No figure here is a measurement of `sweep` on a
 host: how long a cycle takes, how many entries it examines and how often each bound is reached are not
 measured.
+
+## Update (2026-11-29) — components ride the installed-software report, on by default, with a fleet-wide opt-out
+
+**Decision 3, as built.** The daily-report section is not a separate sync source. Components ride the
+`installed_software` report as one more section, the `component_inventory` facet, produced from one
+dispatch of `sweep` per collection (ADR-0016, entry of the same date). The facet is the only component
+section; there is no second source key. The 45 second and 400,000-entry limits hold per collection
+cycle, as the 2026-11-26 ruling set. Chunked reports (Decision 3) are not built: the row and byte
+caps bound one cycle. This supersedes Decision 3's chunked reports and its no-conflation and
+keep-prior-state sentences: a section that cannot ship whole is cut and read partial, and the unreached
+rows of a partial kind are deleted.
+
+**Decision 7's `first_seen`, as built.** The store does not yet preserve a component's `first_seen`
+across a full section: a full section deletes the device's component rows and inserts them again
+(ADR-0016), and a delta keeps `first_seen` for the rows it does not name. Decision 7 stands; its
+preserving upsert is not built (#9037).
+
+**All kinds are on by default.** `component_inventory.native` is no longer seeded switched off, which
+reverses the 2026-11-17 default-off. No `component_inventory.native` row exists unless an operator
+sets one; a switch an operator set is kept, in either direction.
+
+**The permanent opt-out of Decision 2 is the kill switch, carried to the agents.** The plugin-wide
+switch, or the switch of the `sweep` action, stops the daily collection on every device whatever
+action-level rows exist; the stored rows are kept and read `disabled`. A switch on one kind's action
+(`scan`, `python`, `node`, `native`) stops that kind, and its rows leave the device's list at its next
+report. The four on-demand actions follow the kill-switch precedence, so an action with its own enabled
+row still answers until that action is switched off too. Only all-OS switches are carried: a per-OS
+switch is not, and a per-group switch is a later change.
+
+**Decision 4's truncated flag is the section token.** A kind whose walk stopped at a bound is marked
+`<kind>=part`, and a section cut at its row or byte limit carries `cut=rows` or `cut=bytes`; `lim=1`
+says the shared time or entry budget ended the walk. A device with such a section reads `unconfirmed`
+on every read and is listed by the coverage filter of the hosts read (`component_coverage=incomplete`).
+`=off`, `=na` and `lim=1` are not partial markers. The server never reads a flagged section as
+`current`.
+
+**Unreached rows are removed.** When a walk stops at a limit, the rows it did not reach this time are
+removed from that device's list, and all of a kind's rows when it reached none; they return when a
+later walk reaches them. They are not retained, because the agent holds acknowledged hashes only and
+cannot vouch for a row it did not read. One shared budget for all kinds makes this more frequent on
+large hosts. Absence from a component search is not proof for a flagged device.
+
+**The first collection of a new device sends none.** A newly enrolled device's first collection sends
+the facet `not_collected` with the token `awaiting_settings`, so a device never walks a kind that is
+switched off fleet-wide before its settings arrive; its components arrive at its second collection. A
+restarted agent whose acknowledged sets are stored is not held. The hold relies on one heartbeat
+reaching a healthy server before the second collection; delivering the switches at registration is a
+protocol change, not built (#9054).
+
+**Bounds, per collection cycle, as shipped.**
+
+| Bound | Value |
+|---|---|
+| Time, one deadline for all kinds | 45 seconds (`SweepLimits::max_wall`), checked between calls; the caller's hard stop is 60 seconds |
+| Directory entries, one counter | 400,000 (`SweepLimits::max_entries`) |
+| Entries read from one directory | 50,000 (`max_dir_entries`) |
+| Depth from each kind's own root | 32; 8 for Python; at most 8 nested `node_modules` |
+| Rows per application folder | 3,000 |
+| Rows per kind | 20,000; 5,000 for native |
+| Rows and row text of the cycle | 20,000 rows and 3 MiB, a sixteenth of each budget kept for every walked kind (`SharedBudget`), so with four kinds walked one dense kind gets at most 13/16 |
+| One section | 20,000 rows and the report's byte budget, then cut |
+
+An on-demand action is a separate walk of one kind with its own 45 seconds and 400,000 entries.
+
+**Not built.** A count of devices with incomplete coverage on the component search, and the MCP and UI
+legs of the coverage filter (the REST filter ships; the MCP twin is a recorded exception).
+
+**What is not measured.** How long a cycle takes on a real host, how many entries it examines and how
+often each bound is reached are not measured, and no pilot figure or percentile is claimed. The cost of
+the last cycle is published per device (`cycle_entries`, `cycle_ms`) and the share of devices at a limit
+is the gauge `yuzu_software_facet_devices_at_limit`, behind the warning alert
+`YuzuInventoryComponentCycleAtLimit`, which is the kill criterion for the daily collection. The
+reference is [The Daily Sync](../user-manual/daily-sync.md).

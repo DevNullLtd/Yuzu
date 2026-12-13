@@ -37,6 +37,14 @@ their three detail tables) have **no update path** — `store_inputs`/`store_tri
 after creation. This makes the backfill IDENTITY/LIFECYCLE partition unusually clean (see
 Backfill below).
 
+> **Update (2026-12-02, WP06 F4, #8695).** Migration v6 adds three fragment columns that do
+> change after creation: `instruction_pairs` (the record of the `plugin.action` each instruction
+> was approved for) and its `approved_by`/`approved_at`. `PolicyStore::reapprove_fragment` is their
+> only writer besides `create_fragment`: a compare-and-set on the old record, called only from the
+> authorised `POST /api/policy-fragments/{id}/reapprove` route, never from the evaluator. The
+> fragment's YAML and identity columns, and the policies and their detail tables, still have no
+> update path.
+
 `PolicyEvaluator` (`policy_evaluator.{hpp,cpp}`) drives check→verdict→status on a background
 thread: `tick()` = `collect_ready()` then `dispatch_due()`, cadence 10s (`server.cpp:15825`,
 `for (2) sleep(5s)`), grace 15s (`Deps::grace_seconds`), an operator-interval floor of 60s

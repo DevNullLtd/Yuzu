@@ -1035,13 +1035,30 @@ TEST_CASE("lifecycle guard: a name is_valid_username rejects is NotFound / not a
     with_nul.push_back('\0');
     with_nul += "x"; // a libpq parameter would be cut at the NUL, aliasing the real "iv_admin"
     const std::vector<std::string> bad = {with_nul, std::string(65, 'a'), "", "iv admin",
-                                          "iv_admin;--", "oidc:iss#sub"};
+                                          "iv_admin;--"};
     for (const auto& name : bad) {
         CAPTURE(name.size());
         CHECK(store.deactivate_account(name, kNoSessionStore).kind == DKind::kNotFound);
         CHECK(store.set_local_role(name, Role::user).kind == RKind::kNotFound);
         CHECK(store.set_local_role(name, Role::admin).kind == RKind::kNotFound);
         const auto strand = store.would_strand_last_administrator(name);
+        CHECK(strand.ok);
+        CHECK_FALSE(strand.would_strand);
+    }
+    // An SSO principal id is no local username, so the two WRITES stay username-only and answer
+    // NotFound; the advisory read is wider (a valid principal id), and this one is no member of
+    // any population, so it is a definite "no".
+    for (const std::string sso : {"oidc:iss#sub", "saml:iss#sub"}) {
+        CHECK(store.deactivate_account(sso, kNoSessionStore).kind == DKind::kNotFound);
+        CHECK(store.set_local_role(sso, Role::user).kind == RKind::kNotFound);
+        CHECK(store.set_local_role(sso, Role::admin).kind == RKind::kNotFound);
+        const auto strand = store.would_strand_last_administrator(sso);
+        CHECK(strand.ok);
+        CHECK_FALSE(strand.would_strand);
+    }
+    // A string neither a username nor a valid principal id (reserved prefix, forbidden byte).
+    for (const std::string junk : {"oidc:iss sub", "oidc:iss;sub", "engine", "xoidc:iss#sub"}) {
+        const auto strand = store.would_strand_last_administrator(junk);
         CHECK(strand.ok);
         CHECK_FALSE(strand.would_strand);
     }
@@ -1946,4 +1963,119 @@ TEST_CASE("unassign Administrator: an elevation write in flight on the target's 
     CHECK(res->elevations_cleared == 1);
     CHECK_FALSE(has_grant(auth_db.pool(), "user", "s10_tgt"));
     CHECK(elevation_cols(auth_db.pool(), "s10_tgt") == std::vector<std::string>{"0|0"});
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// SSO administrators in the grant floor. An OIDC sign-in writes an auth.users row keyed by its
+// `oidc:<iss>#<sub>` id; the authenticatable-grant JOIN counts it when it is active, so a sole
+// provisioned SSO Administrator is a counted survivor and `would_strand_last_administrator`
+// answers for it. A grant with no row (a saml: id, or a pre-provisioned grant) is not counted.
+// deactivate_account / set_local_role stay username-only.
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+namespace {
+
+const std::string kSsoA = "oidc:https://idp.example.test/realm#sub-a";
+const std::string kSsoB = "oidc:https://idp.example.test/realm#sub-b";
+const std::string kGhost = "saml:https://idp.example.test/entity#ghost@example.test";
+
+void seed_sso(yuzu::test::AuthDbPg& db, const std::string& principal) {
+    const auto hash = principal.find('#');
+    REQUIRE(db->upsert_sso_identity(principal, principal.substr(0, hash), principal.substr(hash + 1),
+                                    "SSO Test User", "oidc")
+                .has_value());
+}
+
+} // namespace
+
+TEST_CASE("lifecycle guard: would_strand is true for the sole provisioned SSO Administrator under "
+          "RBAC ON, false under OFF, and the survivor set is exactly the provisioned grants",
+          "[pg][auth_db][lifecycle_guard][sso]") {
+    LIFECYCLE_FIXTURE(store, auth_db);
+    store.use_no_session_store_for_test(); // no session_store schema in this fixture
+    build_world(auth_db, store, /*rbac_on=*/true, {});
+    seed_sso(auth_db, kSsoA);
+    grant(store, kSsoA);
+
+    CHECK(counted_grant_holders(auth_db.pool()) == std::vector<std::string>{kSsoA});
+    auto strand = store.would_strand_last_administrator(kSsoA);
+    REQUIRE(strand.ok);
+    CHECK(strand.would_strand);
+
+    // A second provisioned SSO administrator: neither is the last any more.
+    seed_sso(auth_db, kSsoB);
+    grant(store, kSsoB);
+    CHECK(counted_grant_holders(auth_db.pool()) == std::vector<std::string>{kSsoA, kSsoB});
+    for (const auto& p : {kSsoA, kSsoB}) {
+        strand = store.would_strand_last_administrator(p);
+        REQUIRE(strand.ok);
+        CHECK_FALSE(strand.would_strand);
+    }
+
+    // The grant floor is RBAC-ON only: under OFF nobody in this world is a column administrator
+    // and the sole grant holder is not a strand.
+    REQUIRE(store.unassign_role("user", kSsoB, "Administrator").has_value());
+    REQUIRE(store.set_rbac_enabled(false).has_value());
+    strand = store.would_strand_last_administrator(kSsoA);
+    REQUIRE(strand.ok);
+    CHECK_FALSE(strand.would_strand);
+    // An SSO id is never a column administrator, whatever the regime.
+    CHECK(active_column_admins(auth_db.pool()).empty());
+}
+
+TEST_CASE("lifecycle guard: a grant with no auth.users row, and a grant on an inactive SSO row, "
+          "are not counted survivors",
+          "[pg][auth_db][lifecycle_guard][sso]") {
+    LIFECYCLE_FIXTURE(store, auth_db);
+    build_world(auth_db, store, /*rbac_on=*/true, {});
+    seed_sso(auth_db, kSsoA);
+    grant(store, kSsoA);
+    grant(store, kGhost); // no auth.users row for a saml: id
+
+    CHECK(counted_grant_holders(auth_db.pool()) == std::vector<std::string>{kSsoA});
+    auto strand = store.would_strand_last_administrator(kSsoA);
+    REQUIRE(strand.ok);
+    CHECK(strand.would_strand); // the ghost is not a survivor
+    strand = store.would_strand_last_administrator(kGhost);
+    REQUIRE(strand.ok);
+    CHECK_FALSE(strand.would_strand); // not a counted member, so nothing to strand
+
+    // An inactive SSO row drops out of the counted set (raw: no product path deactivates one).
+    seed_sso(auth_db, kSsoB);
+    grant(store, kSsoB);
+    exec_raw(auth_db.pool(), "UPDATE auth.users SET is_active = FALSE WHERE username = $1", {kSsoB});
+    CHECK(counted_grant_holders(auth_db.pool()) == std::vector<std::string>{kSsoA});
+    strand = store.would_strand_last_administrator(kSsoA);
+    REQUIRE(strand.ok);
+    CHECK(strand.would_strand);
+}
+
+TEST_CASE("lifecycle guard: unassign_role of an SSO Administrator keeps one counted survivor, "
+          "never empties the set, and leaves a ghost grant out of the count",
+          "[pg][auth_db][lifecycle_guard][sso]") {
+    LIFECYCLE_FIXTURE(store, auth_db);
+    store.use_no_session_store_for_test(); // no session_store schema in this fixture
+    build_world(auth_db, store, /*rbac_on=*/true, {});
+    seed_sso(auth_db, kSsoA);
+    seed_sso(auth_db, kSsoB);
+    grant(store, kSsoA);
+    grant(store, kSsoB);
+    grant(store, kGhost);
+
+    // Two counted + one ghost: removing one counted grant is allowed.
+    auto first = store.unassign_role_detailed("user", kSsoA, "Administrator");
+    REQUIRE(first.has_value());
+    CHECK(first->removed);
+    CHECK(counted_grant_holders(auth_db.pool()) == std::vector<std::string>{kSsoB});
+
+    // The ghost still exists as a grant, but only kSsoB is counted: removing it is refused.
+    auto refused = store.unassign_role_detailed("user", kSsoB, "Administrator");
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(is_rbac_last_admin_refusal(refused.error()));
+    CHECK(counted_grant_holders(auth_db.pool()) == std::vector<std::string>{kSsoB});
+    // Removing the ghost is not a last-Administrator event.
+    auto ghost = store.unassign_role_detailed("user", kGhost, "Administrator");
+    REQUIRE(ghost.has_value());
+    CHECK(ghost->removed);
+    CHECK(counted_grant_holders(auth_db.pool()) == std::vector<std::string>{kSsoB});
 }

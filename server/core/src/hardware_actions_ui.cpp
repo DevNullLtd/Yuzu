@@ -379,7 +379,8 @@ std::string render_hardware_action_result(const std::string& plugin, const std::
                  "</div>";
             break;
         case HwActionResultView::Phase::TimedOut:
-            h += "<span class=\"gp-mute\">Timed out waiting for a response.</span>";
+            h += "<span class=\"gp-mute\">No result is shown for this command. The action may have "
+                 "run: check Executions before running it again.</span>";
             break;
         case HwActionResultView::Phase::NeedsForensicsRead:
             // A permission notice, not a timeout: polling ends here and no reply is shown.

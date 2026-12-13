@@ -88,17 +88,21 @@
 ///     written by earlier builds on the lens carry a constant `"success"`
 ///     written BEFORE the read, so a historical lens row can say `success`
 ///     for a read that rendered the degraded placeholder.
-///   * the eleven `device.live.<kind>` verbs, one per kind of the one live kind
-///     table (`live_model.hpp`: uptime, processes, disk and the eight hardware
-///     and disk kinds hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart and
-///     volumes; the per-device live read: REST `POST /api/v1/dex/devices/{id}/live` and MCP
+///   * the 22 `device.live.<kind>` verbs, one per kind of the one live kind
+///     table (`live_model.hpp`; all 22 kinds are served by the per-device
+///     live read: REST `POST /api/v1/dex/devices/{id}/live` and MCP
 ///     `get_device_live`) audit BEFORE the dispatch with `result="requested"`
 ///     and fail closed: the row says only that the probe was authorised and
 ///     is about to be sent. Nothing is sent when it cannot be stored (while
 ///     audit is on). What happened afterwards is a later `failure` row on the
 ///     same verb (nothing sent, a permission withdrawn or unreadable) or the
 ///     answer itself; the MCP tool adds a generic `mcp.get_device_live` row
-///     after a successful answer. The device-page "Get live info" panel
+///     after a successful answer. process_tree is a two-command read: its
+///     `requested` row names both pairs, and an answer served WITHOUT the
+///     connections (Linux, an unreadable OS, a refused or late second pair)
+///     adds a set-and-proceed `partial` row of the same verb, detail
+///     `connections_omitted reason=<token>`; the request itself is still an
+///     `ok` (no new outcome word and no metric change). The device-page "Get live info" panel
 ///     audits AFTER the dispatch (`dispatched`/`no_agents`, set-and-proceed).
 /// These postures are a known, accepted split across surfaces, not a bug in
 /// any one of them — an auditor reading raw rows must not assume one meaning
@@ -263,6 +267,21 @@ template <class AuditFn>
         return false;
     res.status = 400;
     res.set_content(a4_error(res, "Invalid device id."), "application/json");
+    return true;
+}
+
+/// The policy-id twin of `refuse_unsafe_device_id_a4`, for `GET /api/compliance/{policy_id}`
+/// (#4041): the id reaches `target_id` on the view row, and the decoded path reaches the detail
+/// of the service-scoped denial row, so it clears the same floor (`auth::agent_id_is_audit_safe`:
+/// no byte below `0x20`, at most 256 bytes) with the static message `Invalid policy id.`. Call it
+/// FIRST, before the service-scoped deny, the read gate and any audit write; it writes no audit
+/// row. Never put request data in the message.
+[[nodiscard]] inline bool refuse_unsafe_policy_id_a4(httplib::Response& res,
+                                                     const std::string& id) {
+    if (auth::agent_id_is_audit_safe(id))
+        return false;
+    res.status = 400;
+    res.set_content(a4_error(res, "Invalid policy id."), "application/json");
     return true;
 }
 

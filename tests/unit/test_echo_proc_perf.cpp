@@ -20,6 +20,7 @@
 #include "echo_proc_perf.hpp"
 #include "echo_schema_registry.hpp"
 
+#include <process_detail_win.hpp> // SysProcRow
 #include <yuzu/version_string.hpp>
 
 #include <catch2/catch_approx.hpp>
@@ -785,3 +786,41 @@ TEST_CASE("procperf version: LIVE capture resolves real versions", "[.][procperf
     CHECK(resolved > 0);
 }
 #endif
+
+TEST_CASE("procperf: a Windows snapshot entry becomes a counter", "[echo][procperf]") {
+    yuzu::shared::SysProcRow row;
+    row.pid = 812;
+    row.create_time_100ns = 5;
+    row.cpu_100ns = 70;
+    row.working_set = 4096;
+    const auto app = counter_from_sysproc(row, "a|b.exe");
+    CHECK(app.pid == 812);
+    CHECK(app.create_time_100ns == 5);
+    CHECK(app.cpu_100ns == 70);
+    CHECK(app.ws_bytes == 4096);
+    CHECK(app.name == "a_b.exe");
+    CHECK_FALSE(app.is_kthread);
+
+    row.pid = 4;
+    const auto system = counter_from_sysproc(row, "");
+    CHECK(system.name == "System");
+    CHECK(system.is_kthread);
+}
+
+// The one automated run of the impure shell: it reads this host's process table (no process is
+// spawned and nothing is written), which no fixture can stand in for.
+TEST_CASE("procperf: the real snapshot holds this process", "[echo][procperf]") {
+    const auto snapshot = read_proc_counters();
+#if defined(__APPLE__)
+    CHECK_FALSE(snapshot.valid);
+#else
+    REQUIRE(snapshot.valid);
+#if defined(_WIN32)
+    const auto self = static_cast<std::uint32_t>(::GetCurrentProcessId());
+#else
+    const auto self = static_cast<std::uint32_t>(::getpid());
+#endif
+    CHECK(std::any_of(snapshot.procs.begin(), snapshot.procs.end(),
+                      [&](const ProcCounter& p) { return p.pid == self; }));
+#endif
+}

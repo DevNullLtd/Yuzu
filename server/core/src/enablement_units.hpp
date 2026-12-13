@@ -169,6 +169,10 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"certificates", "list", kWin | kLin | kMac},
     {"certificates", "details", kWin | kLin | kMac},
     {"certificates", "delete", kWin | kLin | kMac},
+    {"certificates", "discover", kWin | kLin | kMac},
+    {"certificates", "protocols", kWin | kLin | kMac},
+    {"certificates", "scan", kWin | kLin | kMac},
+    {"certificates", "walk", kWin | kLin | kMac},
     {"chargen", "chargen_start", kWin | kLin | kMac},
     {"chargen", "chargen_stop", kWin | kLin | kMac},
     {"component_inventory", "scan", kWin | kLin | kMac},
@@ -189,8 +193,9 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"diagnostics", "connection_info", kWin | kLin | kMac},
     {"discovery", "scan_subnet", kWin | kLin | kMac},
     {"disk_actions", "smart", kWin | kMac},
-    {"disk_actions", "volumes", kWin | kMac},
-    // partitions/topology: planned on every leg (applicable); the leg PRs may move some to unsupported.
+    {"disk_actions", "volumes", kWin | kLin | kMac},
+    // partitions: Windows, macOS and Linux read it. topology: macOS and Linux read it, Windows is
+    // planned. Both are applicable on every OS.
     {"disk_actions", "partitions", kWin | kLin | kMac},
     {"disk_actions", "topology", kWin | kLin | kMac},
     {"disk_space", "free", kWin | kLin | kMac},
@@ -198,6 +203,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"event_logs", "query", kWin | kLin | kMac},
     {"example", "ping", kWin | kLin | kMac},
     {"example", "echo", kWin | kLin | kMac},
+    {"example", "secret_check", kWin | kLin | kMac},
     {"execution_artifacts", "shimcache", kWin},
     {"execution_artifacts", "amcache", kWin},
     {"execution_artifacts", "prefetch", kWin},
@@ -236,11 +242,11 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"hardware", "drivers", kWin | kLin},
     {"hardware", "drivers_inventory", kWin | kLin},
     {"hardware", "system", kWin | kLin | kMac},
-    // chassis/baseboard/swap/machine_id: applicable on every leg (read on Windows, planned on Linux/macOS).
-    {"hardware", "chassis", kWin | kLin | kMac},
-    {"hardware", "baseboard", kWin | kLin | kMac},
+    // swap: applicable on every leg. chassis/baseboard/machine_id: read on Windows and Linux, unsupported on macOS.
+    {"hardware", "chassis", kWin | kLin},
+    {"hardware", "baseboard", kWin | kLin},
     {"hardware", "swap", kWin | kLin | kMac},
-    {"hardware", "machine_id", kWin | kLin | kMac},
+    {"hardware", "machine_id", kWin | kLin},
     {"http_client", "download", kWin | kLin | kMac},
     {"http_client", "get", kWin | kLin | kMac},
     {"http_client", "head", kWin | kLin | kMac},
@@ -253,6 +259,8 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"interaction", "input", kWin | kLin | kMac},
     {"interaction", "survey", kWin | kLin | kMac},
     {"interaction", "set_dnd", kWin | kLin | kMac},
+    {"interaction", "survey_result", kWin | kLin | kMac},
+    {"interaction", "survey_cancel", kWin | kLin | kMac},
     {"ioc", "check", kWin | kLin | kMac},
     {"license_scan", "list", kWin | kLin | kMac},
     {"license_scan", "surfaces", kWin | kLin | kMac},
@@ -280,6 +288,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"network_config", "dns_cache", kWin | kLin},
     {"network_config", "arp", kWin | kLin | kMac},
     {"network_config", "routes", kWin | kLin | kMac},
+    {"network_config", "mapped_drives", kWin},
     {"network_diag", "listening", kWin | kLin | kMac},
     {"network_diag", "connections", kWin | kLin | kMac},
     {"os_info", "os_name", kWin | kLin | kMac},
@@ -303,6 +312,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"printing", "printers", kWin | kLin | kMac},
     {"printing", "jobs", kWin | kLin | kMac},
     {"printing", "clear_queue", kWin | kLin | kMac},
+    {"printing", "printer_connections", kWin},
     {"privacy_permissions", "permissions", kWin | kLin | kMac},
     {"processes", "list", kWin | kLin | kMac},
     {"processes", "list_hashed", kWin | kLin | kMac},
@@ -326,6 +336,9 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"runtimes", "dotnet", kWin | kLin | kMac},
     {"runtimes", "jvm", kWin | kLin | kMac},
     {"runtimes", "python", kWin | kLin | kMac},
+    // san_inventory: planned on every leg (applicable).
+    {"san_inventory", "fc_hba", kWin | kLin | kMac},
+    {"san_inventory", "iscsi", kWin | kLin | kMac},
     {"sccm", "client_version", kWin},
     {"sccm", "site", kWin},
     {"script_exec", "exec", kWin | kLin | kMac},
@@ -336,10 +349,13 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"services", "set_start_mode", kWin | kLin | kMac},
     // remote_access_audit: Linux is constrained, macOS supported, Windows `planned` (applicable).
     {"remote_access_audit", "list", kWin | kLin | kMac},
-    // process_introspect: Linux and macOS are constrained, Windows `planned` (applicable).
+    // process_introspect: constrained on Linux, macOS and Windows (applicable on all three).
     {"process_introspect", "inspect", kWin | kLin | kMac},
-    // file_search: constrained on Linux, macOS and Windows (applicable on all three).
+    // file_search: search is constrained on Linux, macOS and Windows; package_files is constrained on
+    // Linux, and macOS and Windows are `planned` (applicable on all three: a planned leg is still
+    // dispatchable and answers unsupported).
     {"file_search", "search", kWin | kLin | kMac},
+    {"file_search", "package_files", kWin | kLin | kMac},
     // shares: Linux, Windows and macOS are all supported.
     {"shares", "list", kWin | kLin | kMac},
     {"software_actions", "list_upgradable", kWin | kLin | kMac},
@@ -358,6 +374,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"storage", "list", kWin | kLin | kMac},
     {"storage", "clear", kWin | kLin | kMac},
     {"system_hardening", "posture", kWin | kLin | kMac},
+    {"system_hardening", "trace_sessions", kWin},
     {"tags", "set", kWin | kLin | kMac},
     {"tags", "get", kWin | kLin | kMac},
     {"tags", "get_all", kWin | kLin | kMac},

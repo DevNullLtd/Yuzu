@@ -590,6 +590,14 @@ TEST_CASE("Usage UI: slice controls carry the request and the pane attributes", 
     CHECK(contains(tpage, "value=\"a&quot;b\""));
     CHECK(contains(tpage, "<span class=\"dx-none\">none defined</span>"));
     CHECK_FALSE(contains(tpage, "<select"));
+
+    // A group list that could not be read is not "none defined".
+    auto u = controls_for(DexUsageSliceKind::Tag, "a\"b");
+    u.groups.clear();
+    u.groups_unreadable = true;
+    const std::string upage = render_dex_apps_usage_fragment(u, base_model());
+    CHECK(contains(upage, "<span class=\"dx-none\">could not be read just now</span>"));
+    CHECK_FALSE(contains(upage, "none defined"));
 }
 
 TEST_CASE("Usage UI: captions name the population, the basis and the cell denominator", "[dex][apps_ui]") {

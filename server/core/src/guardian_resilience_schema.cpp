@@ -154,8 +154,17 @@ validate_and_canonicalize_resilience_params(nlohmann::json& params) {
         auto it = params.find(std::string(sp.key));
         if (it == params.end())
             continue; // absent → default (cross-field checks below use effective())
-        if ((sp.modes & mode_bit) == 0)
-            continue; // present but irrelevant to this mode → pass through
+        if ((sp.modes & mode_bit) == 0) {
+            // Present but irrelevant to this mode: passed through untouched (lenient-in), but a
+            // value that is neither a JSON number nor a string is not a policy value in ANY mode
+            // (a later mode change would meet it), so it is refused here, whatever the mode.
+            if (!it->is_number() && !it->is_string())
+                return ResilienceParamError{
+                    "resilience '" + std::string(sp.key) + "' must be a number or a numeric string",
+                    "provide a whole number (" + std::to_string(sp.min) + "-" +
+                        std::to_string(sp.max) + ") as a JSON number or a numeric string"};
+            continue;
+        }
         auto val = as_uint(*it);
         if (!val)
             return ResilienceParamError{

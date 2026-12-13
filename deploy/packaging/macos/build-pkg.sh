@@ -182,6 +182,22 @@ else
     # @rpath/libyuzu_agent_core.dylib and its only LC_RPATH is @loader_path/.
     install -m 755 "$CORE_LIB" "${STAGING}/usr/local/bin/.libyuzu_agent_core.incoming.dylib"
     record_loose_binary "${STAGING}/usr/local/bin/.libyuzu_agent_core.incoming.dylib" libyuzu_agent_core.dylib
+    # The agent starts this per-user helper through its LaunchAgent when a call
+    # needs the signed-in user, so a package without either file would install
+    # an agent whose interaction actions can never reach a user: the build
+    # refuses it, as it refuses a missing core library.
+    SESSION_HELPER=""
+    for candidate in "$BIN_DIR/yuzu-session-helper" "$BIN_DIR/agents/core/yuzu-session-helper"; do
+        [[ -f "$candidate" ]] || continue
+        SESSION_HELPER="$candidate"
+        break
+    done
+    [[ -n "$SESSION_HELPER" ]] || { echo "ERROR: yuzu-session-helper not found in $BIN_DIR" >&2; exit 1; }
+    install -m 755 "$SESSION_HELPER" "${STAGING}/usr/local/bin/.yuzu-session-helper.incoming"
+    record_loose_binary "${STAGING}/usr/local/bin/.yuzu-session-helper.incoming" yuzu-session-helper
+    install -d "${STAGING}/Library/LaunchAgents"
+    install -m 644 "$SCRIPT_DIR/com.yuzu.session-helper.plist" \
+        "${STAGING}/Library/LaunchAgents/.com.yuzu.session-helper.incoming.plist"
     if [[ -d "$BIN_DIR/plugins" ]]; then
         for plugin in "$BIN_DIR/plugins"/*.dylib; do
             [[ -f "$plugin" ]] || continue

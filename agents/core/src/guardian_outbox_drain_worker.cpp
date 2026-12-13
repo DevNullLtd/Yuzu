@@ -310,6 +310,15 @@ GuardianSparkRuntime::DrainOutcome GuardianOutboxDrainWorker::drain_bounded() {
     return rt_.drain_bounded([this](const OutboxEntry& e) { return wrapped_send(e); }, limits);
 }
 
+void GuardianOutboxDrainWorker::hold_read_fault_here_for_test(int point) {
+    // The plain load keeps the unset path to one relaxed load (no locked read-modify-write).
+    if (hold_read_fault_point_for_test_.load(std::memory_order_relaxed) != point)
+        return;
+    int expected = point;
+    if (hold_read_fault_point_for_test_.compare_exchange_strong(expected, 0, std::memory_order_relaxed))
+        throw std::runtime_error{"injected hold-read fault (#5766 seam)"};
+}
+
 SendResult GuardianOutboxDrainWorker::wrapped_send(const OutboxEntry& entry) {
     // Lifecycle -> lifecycle lane; Compliance and Health -> compliance lane (see lane_of()).
     const Lane x = lane_of(entry.domain);
@@ -347,6 +356,7 @@ SendResult GuardianOutboxDrainWorker::wrapped_send(const OutboxEntry& entry) {
         }
     } else {
         try {
+            hold_read_fault_here_for_test(1);
             const auto front = y == kLifecycleLane ? rt_.lifecycle_front_seq() : rt_.outbox_front_seq();
             const auto snap = exec_of(y).in_flight_snapshot();
             if (snap.running && snap.seq != 0 && snap.seq < entry.seq) {
@@ -395,6 +405,7 @@ SendResult GuardianOutboxDrainWorker::wrapped_send(const OutboxEntry& entry) {
                 // lane waits a fresh H rather than being released. The epoch read takes the same
                 // mutex (outbox_mu_) as the blocker reads above, so a persistent fault throws
                 // there first, which leaves `blocked` false (fails open).
+                hold_read_fault_here_for_test(2);
                 const auto epoch =
                     x == kLifecycleLane ? rt_.lifecycle_empty_epoch() : rt_.outbox_empty_epoch();
                 if (epoch != h.epoch_at_hold) {
@@ -445,6 +456,7 @@ SendResult GuardianOutboxDrainWorker::wrapped_send(const OutboxEntry& entry) {
         if (!h.held_since) {
             h.held_since = std::chrono::steady_clock::now();
             try {
+                hold_read_fault_here_for_test(3);
                 h.epoch_at_hold = x == kLifecycleLane ? rt_.lifecycle_empty_epoch() : rt_.outbox_empty_epoch();
             } catch (...) {
                 // epoch_at_hold keeps the previous episode's value: if the lane has emptied

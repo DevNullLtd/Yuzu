@@ -124,9 +124,9 @@ constexpr const char* kRemovalsEpochBumpSql =
     "VALUES ('removals_epoch_nonce', gen_random_uuid()::text) "
     "ON CONFLICT (key) DO UPDATE SET value = excluded.value";
 // Bounds for the bump's one transaction. The statement timeout is the keyset read's (5 s) and bounds
-// the whole statement, a lock wait included: it fires before the 10 s lock timeout set here, which is
-// kept as the explicit lock bound (the upsert waits only on a concurrent writer of the same row,
-// which is another bump).
+// each statement, the wait for the bump lock below included: it always fires before the 10 s lock
+// timeout set here, which stays as the explicit lock bound should the statement timeout ever be
+// raised. A bump that waits longer than 5 s behind another bump rolls back (kRolledBack, retryable).
 constexpr const char* kEpochBumpLockTimeoutMs = "10000";
 // Serialises bumps (taken first in the bump transaction; released at its end). The key is a fixed
 // text, never derived from the schema name.
@@ -486,6 +486,20 @@ constexpr const char* kMigrationV7Sql =
     "VALUES ('removals_complete_since', (EXTRACT(EPOCH FROM clock_timestamp())::bigint - 300)::text) "
     "ON CONFLICT (key) DO NOTHING;";
 
+// v8: the child tables of the fc_hba and iscsi section kinds, in the v2 child-table shape.
+// Idempotent (IF NOT EXISTS), so a re-run over a database that has them is harmless.
+// FROZEN once written: its SHA-256 is pinned in test_device_inventory_store.cpp.
+constexpr const char* kMigrationV8Sql =
+    "CREATE TABLE IF NOT EXISTS device_ci_fc_hba (agent_id TEXT NOT NULL REFERENCES device_ci (agent_id) ON DELETE CASCADE,"
+    " ord INTEGER NOT NULL, port_wwn TEXT NOT NULL DEFAULT '',"
+    " node_wwn TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',"
+    " driver TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '',"
+    " PRIMARY KEY (agent_id, ord));"
+    "CREATE TABLE IF NOT EXISTS device_ci_iscsi (agent_id TEXT NOT NULL REFERENCES device_ci (agent_id) ON DELETE CASCADE,"
+    " ord INTEGER NOT NULL, initiator_name TEXT NOT NULL DEFAULT '',"
+    " target TEXT NOT NULL DEFAULT '', portal TEXT NOT NULL DEFAULT '',"
+    " source TEXT NOT NULL DEFAULT '', PRIMARY KEY (agent_id, ord));";
+
 const std::vector<pg::PgMigration>& migrations() {
     // Unqualified DDL: the runner sets `search_path` to the store schema for the
     // migration transaction, so `device_ci` lands in `device_inventory_store`.
@@ -532,6 +546,7 @@ const std::vector<pg::PgMigration>& migrations() {
         {5, kMigrationV5Sql},
         {6, kMigrationV6Sql},
         {7, kMigrationV7Sql},
+        {8, kMigrationV8Sql},
     };
     return kMigrations;
 }
@@ -1524,7 +1539,7 @@ std::expected<RemovalsEpochBump, EpochBumpError> DeviceInventoryStore::bump_remo
         // the same previous epoch and each report it as the one it replaced.
         pg::PgResult lk = pg::exec_params(c, kRemovalsEpochBumpLockSql, std::vector<std::string>{});
         if (lk.status() != PGRES_TUPLES_OK) {
-            err = PQerrorMessage(c);
+            err = std::string("waiting for the bump lock: ") + PQerrorMessage(c);
             return false;
         }
         // Reads one epoch token inside this transaction; false (with `err`) on a NULL or mis-shaped one.

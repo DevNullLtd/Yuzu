@@ -18,6 +18,9 @@
  * name verdict exactly as it was before R2 (the held name compared with the commit-time name, the
  * fresh name compared with the held one), and adds the two facts the strike rule needs: whether
  * the held key answered "deleted", and whether anything OTHER than that answer was undecided.
+ * The pure code of the ancestor event chain (#7877 R3: its constants, cause table and install
+ * predicates and its debt record) lives in a separate header, spark_registry_chain.hpp,
+ * because this banner promises no state transitions.
  *
  * The Ancestor-mode half (#7877 item 33) is `relation`, `classify_ancestor_fresh` and
  * `ancestor_verdict`: the TOTAL verdict table of an Ancestor-mode watch (a watch whose target

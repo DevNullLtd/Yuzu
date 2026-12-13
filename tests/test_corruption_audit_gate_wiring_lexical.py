@@ -163,8 +163,7 @@ def problems(server_src, header_src):
          "gate construction handing the observer in as its third argument")
 
     # 4. The sweep gauge: after the health recompute, same block, so every sweep sets it.
-    recompute = find("health_store_.recompute_metrics(metrics_, detail::kAgentHealthStaleness);",
-                     "fleet sweep health recompute")
+    recompute = find(RECOMPUTE, "fleet sweep health recompute")
     gauge = find(f'metrics_.gauge("{TAR_ONLY}").set(static_cast<double>(registry_.retired_tar_only_count()));',
                  f"sweep that sets {TAR_ONLY} from registry_.retired_tar_only_count()")
     if recompute is not None and gauge is not None and not (recompute < gauge and same_block(s, recompute, gauge)):
@@ -185,7 +184,12 @@ SEED_LOOP = ('for (const char* reason : {"lookup_degraded", "lookup_threw", "wri
 GUARDED = f'if (wrote) metrics_.counter("{QUARANTINES}").increment();'
 OBSERVER_COUNT = f'metrics_.counter("{DEGRADED}", {{{{"reason", reason}}}}).increment();'
 GAUGE = f'metrics_.gauge("{TAR_ONLY}").set(static_cast<double>(registry_.retired_tar_only_count()));'
-RECOMPUTE = "health_store_.recompute_metrics(metrics_, detail::kAgentHealthStaleness);"
+# #7658: the recompute runs inside the contained-sweep wrapper, so the anchor is the whole
+# statement. The gauge must still sit after it, in the same block (the wrapper's lambda body is a
+# nested block, which is why the anchor is the wrapper call and not the call inside the lambda).
+RECOMPUTE = ("detail::run_health_sweep_contained([this] { "
+             "health_store_.recompute_metrics(metrics_, detail::kAgentHealthStaleness); }, "
+             "metrics_, sweep_log_limiter);")
 
 # (name, target, template, replacement, expected substring of the problems)
 MUTATIONS = [

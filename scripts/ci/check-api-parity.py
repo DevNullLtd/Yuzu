@@ -522,7 +522,29 @@ VERBS = ("Get", "Post", "Put", "Delete", "Patch", "Options")
 # 197 -> 198 (DEX Apps tab usage view): GET /fragments/dex/apps/usage is a `twinned-rest-only` row.
 # 198 -> 196 (fleet application usage over MCP): get_dex_apps_usage is that row's mcp_twin (the row is
 # now `twinned`), and the v1-keyed exception row and its pin are removed.
-BASELINE_UNTWINNED = 196
+# 196 -> 195 (per-device live read serves all 22 kinds, ADR-1005 2026-11-30 entry): get.fragments-device-live-run
+# is twinned (POST /api/v1/dex/devices/{param}/live and get_device_live).
+# 195 -> 196 (policy fragment re-approve, WP06 F4): POST /api/policy-fragments/{param}/reapprove is a
+# `exception:#4334 revisit:2027-03-31` row recorded by the ADR-1005 2026-12-02 entry (pinned below): its v1 and MCP
+# twins follow the policy-family twin work in #4334. Fragment create has no v1 or MCP twin either.
+# 196 -> 194 (DEX per-device perf and procperf reads, ADR-1005 2026-12-08 entry): get.fragments-dex-device-perf
+# and get.fragments-dex-device-procperf are twinned (POST /api/v1/dex/devices/{id}/perf-live and /procperf-live,
+# get_dex_device_perf_live and get_dex_device_procperf_live). Their two `*-result` rows move from
+# `exception:#5955` to `composed-of:`, which is still untwinned, so only the two twinned rows move the count.
+# 194 -> 197 (file search job routes, ADR-1005 2026-12-08 entry): POST /api/v1/file-search/jobs,
+# GET /api/v1/file-search/jobs/{param} and POST /api/v1/file-search/jobs/{param}/cancel are three v1-keyed
+# `exception:` rows; #10065 tracks their MCP tools (the 196 -> 192 line below retires the rows).
+# 197 -> 195 (Guardian baseline list and detail reads, ADR-1005 2026-12-09 entry): get.fragments-guardian-baselines
+# and get.fragments-guardian-baseline-param-page are twinned (GET /api/v1/guaranteed-state/baselines and
+# /baselines/{baseline_id}, list_guardian_baselines and get_guardian_baseline). They were planned:#3266, not the
+# generic placeholder, so BASELINE_GENERIC_PLANNED does not move.
+# 195 -> 196 (file search job results route, ADR-1005 2026-12-10 entry): GET
+# /api/v1/file-search/jobs/{param}/results is one more v1-keyed `exception:#10065 revisit:2027-01-31` row;
+# #10065 tracks its MCP tool, which retires the row when it lands.
+# 196 -> 192 (file search job tools, ADR-1005 2026-12-11 entry): create_file_search_job, get_file_search_job,
+# cancel_file_search_job and get_file_search_job_results twin the four /api/v1/file-search/jobs routes, and
+# the four v1-keyed exception rows and their pins are removed (#10065).
+BASELINE_UNTWINNED = 192
 
 # The generic "planned:#2146" placeholder means "tracked by nobody in particular". It may only
 # SHRINK (a row flipped to a specific issue, a twin, or an exception); a new row names a specific
@@ -537,7 +559,10 @@ GENERIC_PLANNED_ISSUE = 2146
 # 80 -> 79 (instruction-definition execute twins): post.api-instructions-param-execute became twinned.
 # 79 -> 78 (workflow execute twins, #2146 batch B): post.api-workflows-param-execute became twinned.
 # 78 -> 69 (instruction authoring twins, #2146 batch C): nine rows became twinned.
-BASELINE_GENERIC_PLANNED = 69
+# 69 -> 68 (per-device live read serves all 22 kinds, ADR-1005 2026-11-30 entry): get.fragments-device-live-run became twinned.
+# 68 -> 66 (DEX per-device perf and procperf reads, ADR-1005 2026-12-08 entry): get.fragments-dex-device-perf
+# and get.fragments-dex-device-procperf became twinned.
+BASELINE_GENERIC_PLANNED = 66
 
 # A revisit date outside this window is a typo (9999-12-31), a shape error. A date at or before
 # today + REVISIT_WARN_DAYS only produces ONE aggregated warning, never a failure.
@@ -592,8 +617,6 @@ STRICT_EXCEPTION_PINS = {
     "get.api-help-palette": (5955, "2026-11-30"),
     "get.api-procfetch-status": (5955, "2026-11-30"),
     "get.fragments-device-live": (5955, "2026-11-30"),
-    "get.fragments-dex-device-perf-result": (5955, "2026-11-30"),
-    "get.fragments-dex-device-procperf-result": (5955, "2026-11-30"),
     "get.fragments-results-filter-bar": (5955, "2026-11-30"),
     "post.api-export-json-to-csv": (5955, "2026-11-30"),
     "post.fragments-instructions-yaml-preview": (5955, "2026-11-30"),
@@ -638,6 +661,8 @@ STRICT_EXCEPTION_PINS = {
     "post.api-settings-users": (6325, "2027-03-31"),
     # #7955: the streamed software export is a chunked file download, not a tool call; ADR-1005 exception entry (SAM-36).
     "get.api-v1-inventory-software-export": (7955, "2027-05-31"),
+    # #4334: policy fragment re-approve is a legacy route only; its twins follow the policy-family twin work (ADR-1005 2026-12-02 entry).
+    "post.api-policy-fragments-param-reapprove": (4334, "2027-03-31"),
 }
 
 # `exception:` rows must read `exception:#<issue> revisit:<YYYY-MM-DD> <reason>`. The rows named

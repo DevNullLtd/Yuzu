@@ -413,6 +413,89 @@ TEST_CASE("preflight routes: /fragments/auto/run 400s on a malformed min_gib or 
     CHECK(dispatched == 5 * per_run);
 }
 
+// A group whose members cannot be read is not an empty cohort: the run is refused with words, no
+// check is dispatched, no run is saved, and the refusal is audited.
+TEST_CASE("preflight routes: /fragments/auto/run refuses a group whose members cannot be read",
+          "[pg][preflight][routes][degrade]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, preflight_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PreflightRunStore run_store{pool};
+    REQUIRE(run_store.is_open());
+
+    auto okAuth = [](const httplib::Request&, httplib::Response&) {
+        return std::optional<auth::Session>(auth::Session{});
+    };
+    auto okPerm = [](const httplib::Request&, httplib::Response&, const std::string&,
+                     const std::string&) {
+        return true;
+    };
+    auto devices = [](const std::string&) {
+        DeviceRow d;
+        d.agent_id = "WS-1";
+        d.hostname = "WS-1-host";
+        d.os = "windows";
+        return std::vector<DeviceRow>{d};
+    };
+    int dispatched = 0;
+    auto dispatch = [&dispatched](const std::string&, const std::string&,
+                                  const std::vector<std::string>&, const std::string&,
+                                  const std::unordered_map<std::string, std::string>&,
+                                  const std::string&) -> yuzu::server::ConfinedDispatchOutcome {
+        ++dispatched;
+        return {.sent = 1, .command_id = "cmd-1"};
+    };
+    std::vector<std::string> audit_log;
+    auto audit = [&](const httplib::Request&, const std::string& a, const std::string& r,
+                     const std::string&, const std::string&, const std::string&) -> bool {
+        audit_log.push_back(a + "|" + r);
+        return true;
+    };
+    bool members_degraded = true;
+    PreflightRoutes::GroupMembersFn members_fn =
+        [&](const std::string&) -> std::optional<std::vector<std::string>> {
+        if (members_degraded)
+            return std::nullopt;
+        return std::vector<std::string>{"WS-1"};
+    };
+    bool groups_degraded = true;
+    PreflightRoutes::GroupsFn groups_fn =
+        [&]() -> std::optional<std::vector<std::pair<std::string, std::string>>> {
+        if (groups_degraded)
+            return std::nullopt;
+        return std::vector<std::pair<std::string, std::string>>{{"g1", "Group One"}};
+    };
+
+    PreflightRoutes routes;
+    yuzu::server::test::TestRouteSink sink;
+    routes.register_routes(sink, okAuth, okPerm, devices, groups_fn, members_fn, dispatch,
+                           /*collect_fn=*/{}, audit, &run_store);
+
+    // The config form says the group list could not be read.
+    auto cfg = sink.Get("/fragments/auto");
+    REQUIRE(cfg);
+    CHECK(cfg->body.find("groups could not be read just now") != std::string::npos);
+
+    auto res = sink.Post("/fragments/auto/run", "group=g1", "application/x-www-form-urlencoded");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->body.find("members could not be read") != std::string::npos);
+    CHECK(res->body.find("No visible devices") == std::string::npos);
+    CHECK(dispatched == 0);
+    CHECK(run_store.list_runs("", /*is_admin=*/true, /*limit=*/10).empty());
+    CHECK(std::count(audit_log.begin(), audit_log.end(), "preflight.run|members_unreadable") == 1);
+
+    // With the reads healthy the same request runs.
+    members_degraded = false;
+    groups_degraded = false;
+    auto cfg_ok = sink.Get("/fragments/auto");
+    REQUIRE(cfg_ok);
+    CHECK(cfg_ok->body.find("Group One") != std::string::npos);
+    CHECK(cfg_ok->body.find("groups could not be read") == std::string::npos);
+    auto ok = sink.Post("/fragments/auto/run", "group=g1", "application/x-www-form-urlencoded");
+    REQUIRE(ok);
+    CHECK(dispatched > 0);
+}
+
 // #4644: `cmp_version` read a malformed version threshold as 0, so an `app_min` of `abc` (or
 // `v4.2.0`, `4.2.x`) became "any version" and the go/no-go gate that feeds Deploy passed every
 // device. A non-empty threshold that is not a dotted-decimal version (optionally with a

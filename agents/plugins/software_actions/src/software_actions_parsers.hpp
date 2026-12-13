@@ -19,11 +19,15 @@
  * this branch's changelog, not a silent contract break.
  */
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace yuzu::software_actions {
@@ -524,6 +528,65 @@ struct YumUpgradeRow {
     if (count < 0)
         return std::nullopt;
     return "count|" + std::to_string(count);
+}
+
+/// One `upgradable|name|current|available` row of the Windows leg, whose rows
+/// leave the user-session helper and are checked there. The key is the fixed
+/// ASCII literal, so a package name (any UTF-8) only ever lands in a value.
+[[nodiscard]] inline std::string upgradable_row(std::string_view name, std::string_view current,
+                                                std::string_view available) {
+    std::string row = "upgradable|";
+    row.append(name).append("|").append(current).append("|").append(available);
+    return row;
+}
+
+// ── winget in the signed-in user's session (pure seams) ────────────────────
+
+/// The winget App Execution Alias under one user's %LOCALAPPDATA%, or empty
+/// when the variable is unset or empty (nothing about that user's upgrades
+/// can then be known).
+[[nodiscard]] inline std::string winget_path_from(std::string_view localappdata) {
+    if (localappdata.empty())
+        return {};
+    return std::string(localappdata) + "\\Microsoft\\WindowsApps\\winget.exe";
+}
+
+/// The variables winget needs from the user's session. The runner's child
+/// environment is a clear slate (SystemRoot, windir, PATH, TEMP, TMP), so the
+/// profile variables are forwarded by name: exactly these five, each only when
+/// `lookup` returns a non-empty value. `lookup(name)` returns the value or an
+/// empty string when unset.
+template <typename Lookup>
+[[nodiscard]] std::vector<std::pair<std::string, std::string>> winget_child_env(Lookup&& lookup) {
+    std::vector<std::pair<std::string, std::string>> env;
+    for (const char* name : {"LOCALAPPDATA", "APPDATA", "USERPROFILE", "TEMP", "TMP"}) {
+        std::string value = lookup(std::string_view{name});
+        if (!value.empty())
+            env.emplace_back(name, std::move(value));
+    }
+    return env;
+}
+
+/// The winget child's deadline inside one bounded call: at most 60 s, and 7 s
+/// short of the time the host leaves (`time_left_ms`, -1 when it set none), so
+/// the wait ends before the call's own deadline. The runner starts its clock
+/// after it has launched the child and, once the deadline kills it, drains
+/// the output for up to 2 s more; 5 s is the reserve this function allows for
+/// the launch and the answer (guide section 12.2 rule 7): launch time is not
+/// bounded or subtracted by the runner. Unrounded. nullopt when 7 s or less
+/// remain: no child is spawned.
+[[nodiscard]] inline std::optional<std::chrono::milliseconds>
+winget_child_deadline(std::int64_t time_left_ms) {
+    constexpr std::chrono::milliseconds kCeiling{60'000};
+    constexpr std::chrono::milliseconds kRunnerDrain{2'000};
+    constexpr std::chrono::milliseconds kAnswerRoom{5'000};
+    constexpr std::chrono::milliseconds kMargin = kRunnerDrain + kAnswerRoom;
+    if (time_left_ms < 0)
+        return kCeiling;
+    const std::chrono::milliseconds left{time_left_ms};
+    if (left <= kMargin)
+        return std::nullopt;
+    return std::min(kCeiling, left - kMargin);
 }
 
 } // namespace yuzu::software_actions

@@ -13,6 +13,7 @@
 #include "tag_store.hpp"
 
 #include "../test_helpers.hpp"
+#include "test_mgmt_group_pg_helper.hpp" // PG-backed ManagementGroupStore
 #include "test_route_sink.hpp"
 #include "test_tag_store_pg_helper.hpp" // PG-backed TagStore (ADR-0050)
 
@@ -109,7 +110,7 @@ struct TagRouteHarness {
                             /*response_store=*/nullptr, /*instruction_store=*/nullptr,
                             /*execution_tracker=*/nullptr, /*schedule_engine=*/nullptr,
                             /*approval_manager=*/nullptr, &tag_store,
-                            /*audit_store=*/nullptr, /*service_group_fn=*/{},
+                            /*audit_store=*/nullptr,
                             /*tag_push_fn=*/{}, /*inventory_store=*/nullptr,
                             /*product_pack_store=*/nullptr, /*sw_deploy_store=*/nullptr,
                             /*device_token_store=*/nullptr, /*license_store=*/nullptr,
@@ -340,11 +341,9 @@ TEST_CASE("REST DELETE /api/v1/tags — a non-service-scoped session deleting "
 TEST_CASE("REST PUT /api/v1/tags — a non-service-scoped session writing the "
           "service tag is unaffected (#3289 regression)",
           "[pg][rest][tag][service_scope]") {
-    // NOTE: the harness registers an empty service_group_fn, so this does
-    // NOT exercise ensure_service_management_group's own firing — only that
-    // the #3289 guard doesn't block a non-service-scoped write. The
-    // management-group side effect has its own coverage in
-    // test_rest_api_v1.cpp / the legacy-dashboard tests, not here.
+    // Only that the #3289 guard doesn't block a non-service-scoped write.
+    // That a `service` write creates no management group is pinned by the
+    // case "a service tag write creates no management group" below.
     TagRouteHarness h; // token_scope_service left empty
     h.scope_allow = true;
     auto res = h.put(kBody);
@@ -352,6 +351,71 @@ TEST_CASE("REST PUT /api/v1/tags — a non-service-scoped session writing the "
     CHECK(res->status == 200);
     CHECK(h.scope_fn_called);
     CHECK(tag_value(h.tag_store, "agent-B", "service") == "ServiceA");
+}
+
+// ── #6352: a `service` tag write creates NO management group ──────────────
+//
+// The route used to call a server helper that created a dynamic
+// `Service: <value>` group. The helper and its parameter are gone. This case
+// registers the routes with a REAL ManagementGroupStore (the shared
+// TagRouteHarness passes none) and proves the write leaves the group table
+// untouched. The handler's capture list holds no group store today, so this is
+// an end-to-end pin for a future change that adds one, not proof of a removed
+// code path on its own.
+
+TEST_CASE("REST PUT /api/v1/tags: a service tag write creates no management group (#6352)",
+          "[pg][rest][tag][service_scope]") {
+    yuzu::test::TagStorePg tag_bundle;
+    yuzu::test::ManagementGroupStorePg groups;
+    REQUIRE(tag_bundle->is_open());
+    auto before = groups->list_groups_checked();
+    REQUIRE(before.has_value());
+
+    yuzu::server::test::TestRouteSink sink;
+    RestApiV1 api;
+    auto auth_fn = [](const httplib::Request&,
+                      httplib::Response&) -> std::optional<auth::Session> {
+        auth::Session s;
+        s.username = "alice";
+        return s;
+    };
+    auto perm_fn = [](const httplib::Request&, httplib::Response&, const std::string&,
+                      const std::string&) -> bool { return true; };
+    auto audit_fn = [](const httplib::Request&, const std::string&, const std::string&,
+                       const std::string&, const std::string&, const std::string&) -> bool {
+        return true;
+    };
+    RestApiV1::ScopedPermFn scoped_fn = [](const httplib::Request&, httplib::Response&,
+                                           const std::string&, const std::string&,
+                                           const std::string&) -> bool { return true; };
+    api.register_routes(sink, auth_fn, perm_fn, audit_fn,
+                        /*rbac_store=*/nullptr, /*mgmt_store=*/groups.get(),
+                        /*token_store=*/nullptr, /*quarantine_store=*/nullptr,
+                        /*response_store=*/nullptr, /*instruction_store=*/nullptr,
+                        /*execution_tracker=*/nullptr, /*schedule_engine=*/nullptr,
+                        /*approval_manager=*/nullptr, tag_bundle.get(),
+                        /*audit_store=*/nullptr,
+                        /*tag_push_fn=*/{}, /*inventory_store=*/nullptr,
+                        /*product_pack_store=*/nullptr, /*sw_deploy_store=*/nullptr,
+                        /*device_token_store=*/nullptr, /*license_store=*/nullptr,
+                        /*guaranteed_state_store=*/nullptr, /*metrics_registry=*/nullptr,
+                        /*session_revoke_fn=*/{}, /*execution_event_bus=*/nullptr,
+                        /*result_set_store=*/nullptr, /*command_dispatch_fn=*/{},
+                        /*step_up_fn=*/{}, /*guardian_push_fn=*/{}, /*dex_perf_fn=*/{},
+                        /*network_api=*/{}, /*lockout_clear_fn=*/{},
+                        /*baseline_store=*/nullptr, scoped_fn);
+
+    auto res = sink.Put("/api/v1/tags",
+                        R"({"agent_id":"agent-B","key":"service","value":"printers"})",
+                        "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(tag_value(*tag_bundle, "agent-B", "service") == "printers");
+
+    CHECK_FALSE(groups->find_group_by_name("Service: printers").has_value());
+    auto after = groups->list_groups_checked();
+    REQUIRE(after.has_value());
+    CHECK(after->size() == before->size());
 }
 
 // ── Store-degrade classification at the ROUTE layer (governance qa-1: the
