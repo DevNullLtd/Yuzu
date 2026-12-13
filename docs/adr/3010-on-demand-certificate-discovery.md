@@ -169,7 +169,7 @@ through `/etc/apt`). macOS and Windows have no system OpenPGP keyring location, 
 directories are not `discover`'s: they are `scan`'s, on Linux (D10a), and the per-user directories of macOS and Windows
 stay the one `scan:user_profiles` row. Source ids are `linux:ssh:/etc/ssh`, `mac:ssh:/private/etc/ssh` and
 `win:ssh:<path>` with kind `machine`, and `linux:openpgp:<root>` with kind `trust`. A mount table that cannot be read
-refuses the Linux and macOS sources as it refuses the trust roots (`inaccessible`, `read_failed`); a ProgramData lookup
+in full, or on Linux has a row the parser cannot take, refuses the Linux and macOS sources as it refuses the trust roots (`inaccessible`, `read_failed`); a ProgramData lookup
 that fails is one failing source, `win:ssh`, with the same state and reason.
 
 **Firmware sources.** `discover` and `walk` (through the `discover` stage of its plan) also read the certificates held in
@@ -533,7 +533,7 @@ store `partial` with `reparse_point_not_read`. Each object found in a layer carr
 (the first tag that reaches the layer), `image.refs`, `image.layer`, `image.container` and `image.path`. An absent store is
 `complete` with `absent`; a store that the account may not read is `inaccessible` with `permission_denied`, which is what a
 packaged agent on its unprivileged account reports, since the store root belongs to root; a mount table that cannot be read
-gives each store `inaccessible` with `read_failed`. No other container store is read and no row names one. macOS and Windows
+in full, or on Linux has a row the parser cannot take, gives each store `inaccessible` with `read_failed`. No other container store is read and no row names one. macOS and Windows
 give one row, `scan:container_layers`, `unsupported` with `not_supported_here`.
 
 **Candidates (D10b).** A name decides whether a file is opened (tier 1 read in full; tier 2, a file with no

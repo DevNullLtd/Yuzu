@@ -257,8 +257,9 @@ The framework is layered, so that most of it can be tested without a disk.
 - **The mount table is read through one bounded reader by the consumers named here.** `read_mount_table`
   (`agents/shared/mount_table_read.hpp`) is the bounded read of the host's table per OS for the file search, the
   component inventory, the certificates walk (its volumes) and the runtimes and middleware inventories (their
-  network mounts, through `read_network_mounts`). The path guard reads its strict form (a table it cannot take in
-  full or a row it cannot parse is a refusal, never "no network mounts"). The runtimes, middleware, filesystem,
+  network mounts, through `read_network_mounts`). The path guard and the Linux certificates `discover`, `scan` and
+  `protocols` reads take its strict form, `read_strict_network_mounts` (a table they cannot take in full or a row
+  they cannot parse is a refusal, never "no network mounts"). The runtimes, middleware, filesystem,
   remote_access_audit, pkg_inventory and privacy_permissions plugins judge a path against the table with the
   matcher of `network_fstype.hpp` (`under_network_mount`, `touches_network_mount`) and keep none of their own.
 - **A walk is planned before it starts.** The plan fixes the volumes and the order; the position names its
