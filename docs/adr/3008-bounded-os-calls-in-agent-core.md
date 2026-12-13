@@ -119,8 +119,8 @@ covers the wait for the slot and the call together.
 
 ### D5. The plugin boundary
 
-- Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp` and
-  `process_detail_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
+- Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`,
+  `process_detail_read.hpp` and `open_descriptor_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
   `file_content_read.hpp`, `efi_variable_read.hpp` and the `win_*.hpp` headers only. It does not include
   `bounded_single_flight.hpp`.
 - One transitive exception: `process_introspect` includes `proc_snapshot_read.hpp` for its status
@@ -174,7 +174,7 @@ covers the wait for the slot and the call together.
 | `register_session_task`, `unregister_session_task` | `win_session_task.hpp` (same) | `kSessionTaskRegisterDeadline` | 30000 ms | `g_register_slot` | one registration or one removal of the task |
 | `read_cert_store_names` | `win_cert_store_read.hpp` | `kCertStoreNamesDeadline` | 5000 ms | `g_cert_names_slot` | one `CertEnumSystemStore` of one location, up to 1,024 names |
 | `read_cert_store_page` | `win_cert_store_read.hpp` | `kCertStorePageDeadline` | 15000 ms | `g_cert_page_slot` | the open of one system store (read-only, existing-only) and both enumeration passes of one page: every identity into the page selector, then the bytes and the properties of the selected contexts, up to 256 items |
-| `read_cert_store_item_by_sha1` | `win_cert_store_read.hpp` | `kCertStoreFindDeadline` | 5000 ms | `g_cert_find_slot` | the read-only, existing-only open of one system store and one find by SHA-1 thumbprint; only the SHA-256 identity of the certificate found comes back (the protocols action's binding resolver, ADR-3010 D11). The store name is host data (the HTTP.sys `SslCertStoreName` value, an IIS store name), so a name that is not `valid_cert_store_name` (1 to 64 bytes of ASCII letters, digits, space, `_`, `-` and `.`: no computer prefix, path, colon or control byte) is refused before the worker starts, on every OS, as `open_error` 123. The open and the find keep their own errors (`open_error`, `find_error`): not found is only no such store (2) or `CRYPT_E_NOT_FOUND` from the find, and any other failure of either is a read that could not find out |
+| `read_cert_store_item_by_sha1` | `win_cert_store_read.hpp` | `kCertStoreFindDeadline` | 5000 ms | `g_cert_find_slot` | the read-only, existing-only open of one system store and one find by SHA-1 thumbprint; only the SHA-256 identity of the certificate found comes back (the protocols action's binding resolver, ADR-3010 D11). The store name is host data (the HTTP.sys `SslCertStoreName` value, an IIS store name), so a name that is not `valid_cert_store_name` (valid UTF-8 of 1 to 255 UTF-16 units, the length of a registry key name, with no backslash (so no computer prefix and no path), no control byte below 0x20, no DEL, no NUL and not a name made only of dots) is refused before the worker starts, on every OS, as `open_error` 123. The open and the find keep their own errors (`open_error`, `find_error`): not found is only no such store (2) or `CRYPT_E_NOT_FOUND` from the find, and any other failure of either is a read that could not find out |
 
 Three macOS reads of the certificates `discover` action (`yuzu::agent`, `keychain_read.hpp`, ADR-3010) run on the same driver, each on its own slot, beside the older `read_keychain_bounded`, which stays on `bounded_call_ex` and is not touched:
 
@@ -252,6 +252,20 @@ resource-usage reads, the task and BSD info, the descriptor list and the archite
 snapshot and for each process one limited open, its times, its token queries and its machine query. A listing that
 stops at the row cap is `Completed` with `truncated` set and its rows; a listing whose OS enumeration did not finish
 is `Completed` with `listed` false and no rows. The measured worst healthy time is reported in the pull request.
+
+`yuzu::agent::read_open_descriptors` (`agents/core/include/yuzu/agent/open_descriptor_read.hpp`,
+`kOpenDescriptorsDeadline` 30000 ms, `g_open_descriptor_slot`) bounds one listing of what one process, or every
+process up to 16,384, has open, on Linux and macOS; on Windows it answers `Completed` with `unsupported` and starts
+no worker. One deadline covers the wait for the slot and, on Linux, the `/proc` walk, the agent's own four network
+tables once, for a named pid whose directory is absent one read of this process's own mount table (1 MiB at most),
+and for each process the two directory opens, two `stat` reads and, for each descriptor, one
+`readlinkat` and one `statx`; on macOS, the one pid listing and for each process the two resource-usage reads, the
+descriptor list and one libproc record per descriptor. The worker takes no new process or descriptor after three
+quarters of the deadline, so a listing the budget cut returns `Completed` with `cut_time_budget` and the rows it
+has, while a call that did not complete returns an empty list with outcome `failed`. Its test seam is declared in
+`agents/core/src/open_descriptor_read_seam.hpp`; no plugin may name the seam or the reader, and
+`tests/test_open_descriptors_lexical.py` fails on any plugin text that does. The measured worst healthy
+time is reported in the pull request. What a listing proves, and what it does not, is ADR-3012.
 
 The time of `read_usn_enum_page` grows with the unused records one call passes, not with its buffer,
 so its constant covers a limited gap only: the header states how large, and a caller that must cover

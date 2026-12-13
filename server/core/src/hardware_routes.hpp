@@ -114,9 +114,12 @@ std::string render_hardware_ci_fragment(const std::string& agent_id, const Hardw
 
 /// ONLY the active lens's body (what the lens tabs and the sync poll swap into
 /// `#hw-ci-lens`) — never the header, so a tab click can't nest a second one.
+///
+/// `digest` is the section-verdict seam (`served_section_verdict`): nullptr = `sha256_hex`; only a
+/// test passes anything else, to drive the "server could not check the digest" state.
 std::string render_hardware_lens_body(const std::string& agent_id, const HardwareCiDetail& detail,
                                       const std::string& lens, std::int64_t now_secs,
-                                      const HwCiAffordances& aff);
+                                      const HwCiAffordances& aff, DigestFn digest = nullptr);
 
 /// Sync-now poll: re-fetches the lens body every 2 s until the store's freshness
 /// stamp passes `await_since` (the server clock at request time) or `n` reaches 30.
@@ -260,9 +263,11 @@ public:
     /// `mcp::ToolDeps`, so the REST and MCP records cannot diverge.
     /// `CiRead::WithSections` asks for the v2 per-section statuses and rows (read in the SAME
     /// snapshot as the record: no extra lease, one more set of statements in the same single-lease
-    /// transaction): ONLY the REST record route and the MCP tool pass it. The dashboard fragment
-    /// (including the 1-2 s sync-now poll) and the actions lens pass `CiRead::RecordOnly` and get
-    /// `ci_sections` NOT READ (`std::nullopt`), so they never pay for rows they do not render.
+    /// transaction): the REST record route, the MCP tool and the dashboard fragment's overview lens
+    /// pass it; a sync-now poll tick passes it once, when its record proves newer and the overview
+    /// page renders. Every other lens, a poll tick whose record is not newer and the actions lens
+    /// pass `CiRead::RecordOnly` and get `ci_sections` NOT READ (`std::nullopt`), so they never pay
+    /// for rows they do not render.
     using CiDetailFn = std::function<HardwareCiDetail(const std::string& agent_id, CiRead read)>;
 
     /// One connected agent's advertised plugins/actions — `nullopt` when the agent

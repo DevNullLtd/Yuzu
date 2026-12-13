@@ -8,10 +8,12 @@
  *   "volumes" — The mapping between physical drives and the logical volumes
  *               they back.
  *   "partitions" — read on Windows (Win32_DiskPartition + Win32_LogicalDiskToPartition,
- *               cross-checked against Win32_LogicalDisk, through bounded WMI) and on macOS
- *               (`diskutil list`, internal physical disks); PLANNED on Linux.
+ *               cross-checked against Win32_LogicalDisk, through bounded WMI), on macOS
+ *               (`diskutil list`, internal physical disks) and on Linux
+ *               (/proc/self/mountinfo + /sys/class/block).
  *   "topology"   — read on macOS (`diskutil apfs list`: APFS containers on internal physical
- *               disks); PLANNED on Windows and Linux.
+ *               disks) and on Linux (LVM, md and multipath from /sys/class/block); PLANNED on
+ *               Windows.
  *               A planned action answers one `status|<action>|unsupported|<os>:planned` row
  *               until its leg lands.
  *
@@ -90,9 +92,14 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "volumes",
         /* .linux_leg   = */
-        {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr,
-         "not implemented in this change: the physical-to-logical join is only meaningful "
-         "alongside a bound smart leg, and the Linux smart leg is deferred with it"},
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "/proc/self/mountinfo + /sys/class/block/<name>/{dev,size,partition,slaves,dm/name}",
+         "one row per mounted block device, with the whole disks under it (a partition's disk; "
+         "the disks under a logical volume or md array, walked through slaves) and every mount "
+         "point; total_bytes is the raw media size from sysfs. Network mounts, pseudo "
+         "filesystems, loop-backed image mounts and zfs datasets are not listed, and nothing "
+         "under a mount point is opened. A source or attribute that cannot be read answers a "
+         "constrained or unavailable status, never an empty success"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 1, "IOKit IOMedia provider walk + getmntinfo_r_np(3) MNT_NOWAIT",
          "one row per IOMedia object, keyed on that object's BSD name, carrying the physical whole "
@@ -113,8 +120,11 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "partitions",
         /* .linux_leg   = */
-        {YUZU_SUPPORT_PLANNED, 1, "/proc/self/mountinfo + /sys/block/*/<part>",
-         "not read yet: one unsupported status row, linux:planned"},
+        {YUZU_SUPPORT_SUPPORTED, 1, "/proc/self/mountinfo + /sys/class/block/<name>/{dev,size,partition}",
+         "one row per block device that has a partition number, with its disk, size, the mounted "
+         "filesystem type and mount points; the partition type is the mounted filesystem or '-' "
+         "(no partition table is read); the partitions of a loop device are not listed. A source or attribute that cannot be read answers a "
+         "constrained or unsupported status row, never an empty success"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 2,
          "run_bounded_subprocess(diskutil list -plist internal physical)",
@@ -132,8 +142,11 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "topology",
         /* .linux_leg   = */
-        {YUZU_SUPPORT_PLANNED, 1, "/sys/block/dm-*/dm/{name,uuid}, md*/md, slaves",
-         "not read yet: one unsupported status row, linux:planned"},
+        {YUZU_SUPPORT_CONSTRAINED, 1, "/sys/class/block/dm-*/dm/{name,uuid}, md*/md/{level,uuid}, slaves",
+         "LVM logical volumes and volume groups, md arrays and multipath maps, from sysfs only; "
+         "constrained because no LVM, md or multipath layout has been captured on real hardware. "
+         "Other device-mapper targets are not listed, and a physical volume with no active "
+         "logical volume is not listed (sysfs has no volume-group object)"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 2,
          "run_bounded_subprocess(diskutil apfs list -plist; diskutil list -plist internal "

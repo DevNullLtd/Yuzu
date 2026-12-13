@@ -683,6 +683,7 @@ enum class RefusalAsk { None, SendPermission, CreatorAccount, KillSwitch };
     case Reason::ApprovalRequired:
     case Reason::SecretNotConfigured:
     case Reason::SecretUnavailable:
+    case Reason::SecretNotUtf8:
         return RefusalAsk::None;
     }
     return RefusalAsk::None;
