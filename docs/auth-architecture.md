@@ -5009,8 +5009,9 @@ where the database came from.
 
 ## Render-time permission probes (capability hints)
 
-Six `AuthRoutes` methods answer a permission question without writing a denial row for an
-interactive sign-in, for pages
+Seven `AuthRoutes` methods answer a permission question without writing a denial row for an
+interactive sign-in (the seventh, `probe_permission_for_read_tier`, withholds it for every
+credential class), for pages
 that decide what to DRAW: `has_permission` (the verdict only), `probe_permission` (the verdict
 with the gate's own response kept: it receives the 401/403/503 the gate wrote, and the 503 appears
 only where the gate itself writes one, such as an engine principal with the store not open; an RBAC
@@ -5023,16 +5024,21 @@ answer would serve a `200` with the Forensics rows silently missing, and the sof
 settings per-group read and write (`software_collection_settings_routes.cpp`), where a collapsed
 answer would record an RBAC outage as a refused or withdrawn grant; a new caller needs the same
 justification, and `require_permission` itself stays a `403` on a degrade, ADR-0041), `probe_admin` (`require_admin`'s decision), `probe_fleet_read` (`require_fleet_read`'s decision and
-scope) and `probe_global_list_read` (`require_list_read`'s decision, with a management-group-
+scope), `probe_global_list_read` (`require_list_read`'s decision, with a management-group-
 confined admission refused as a denial, for a resource that is not agent-scoped; its loud twin
-`require_global_list_read` is the gate of the plugin-config REST list). Each runs the gate's own
+`require_global_list_read` is the gate of the plugin-config REST list) and
+`probe_permission_for_read_tier` (the `require_permission_impl` decision with the response
+discarded, answering allowed, denied or unavailable, where a 503 and a 401 from the probe's own
+second session lookup are both unavailable; unlike the others it withholds the denial row for EVERY
+credential class, #4654 owner ruling R6; it is used only by the approval read tier and by owner
+admission, it is never a gate, and a new caller needs the same justification). Each runs the gate's own
 code under the thread-local `AuditProbeScope`. `require_auth`, the first step of every gate,
 records the session the gate authenticated in that scope, and `audit_log` withholds a row **only
 when that session is an interactive cookie sign-in** (`denial_row_may_be_withheld`: `local`,
 `oidc` or `saml` and not an engine principal). The decision rests on the one lookup that decided
 the verdict, never on a second one; the `role.elevation.expired` lifecycle row, written through
 `audit_log_for_principal`, is still written. A request whose gate session is a token or an engine
-principal keeps its row.
+principal keeps its row, except through `probe_permission_for_read_tier`; the approval read route's own `approval.read` row (tier, counts and `admission=owner`) is what is audited there.
 
 What is withheld is the audit row. The denial counters (`yuzu_auth_topology_floor_denied_total`,
 `yuzu_auth_service_scope_default_denied_total`, `yuzu_server_rbac_read_degrade_total`) still tick,
