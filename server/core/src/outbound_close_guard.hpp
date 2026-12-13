@@ -397,7 +397,9 @@ struct ReleaseRecord {
     bool adopt_failed = false; ///< an adopt failed closed (ready guard: refusal attempted)
     bool resend_refused =
         false; ///< a replacement socket was refused: the request may have left (A-G4)
-    int replaced_abortive = 0; ///< earlier dups given linger {1, 0} before the replacement (J.1)
+    bool refusal_failed = false; ///< (A-G7) declared; set by the next commit
+    int refusal_errno = 0;       ///< (A-G7) declared; set by the next commit
+    int replaced_abortive = 0;   ///< earlier dups given linger {1, 0} before the replacement (J.1)
     bool released = false;
     bool abortive = false;
     bool library_close_called = false; ///< release(close_library) ran the callback first
