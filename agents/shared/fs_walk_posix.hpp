@@ -317,7 +317,10 @@ struct Acquired {
     [[nodiscard]] bool opened() const noexcept { return get() != nullptr; }
 };
 
-[[nodiscard]] inline std::optional<std::string> pread_range(int fd, std::uint64_t offset, std::size_t len) {
+/// pread_range over an injected read: `read_once(offset, buf, len)` answers what ::pread answers (bytes read, 0 at
+/// end of file, -1 with errno set). The seam a unit test drives with short reads, EINTR and errors.
+template <class ReadOnce>
+[[nodiscard]] std::optional<std::string> pread_range_with(ReadOnce&& read_once, std::uint64_t offset, std::size_t len) {
     constexpr auto kMaxOffset = static_cast<std::uint64_t>(std::numeric_limits<off_t>::max());
     // A short answer means end of file to the caller, so an oversized request is refused, not cut.
     if (len > posix_detail::kMaxReadAt || offset > kMaxOffset || len > kMaxOffset - offset)
@@ -325,7 +328,7 @@ struct Acquired {
     std::string out(len, '\0');
     std::size_t got = 0;
     while (got < len) {
-        const ssize_t n = ::pread(fd, out.data() + got, len - got, static_cast<off_t>(offset + got));
+        const ssize_t n = read_once(static_cast<off_t>(offset + got), out.data() + got, len - got);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
@@ -337,6 +340,10 @@ struct Acquired {
     }
     out.resize(got);
     return out;
+}
+
+[[nodiscard]] inline std::optional<std::string> pread_range(int fd, std::uint64_t offset, std::size_t len) {
+    return pread_range_with([fd](off_t at, char* buf, std::size_t n) { return ::pread(fd, buf, n, at); }, offset, len);
 }
 
 /// Types one entry of the directory `dir` (open as `dir_fd`). A path in `network_mounts` is
@@ -402,9 +409,10 @@ struct PosixFsOptions {
 /// status-change time (ctime), and the creation time where the OS reports one, the owner (uid) and the hard-link
 /// count of the open file, all from the one fstat (information only: they are out of the stamp's equality). What the
 /// stamp cannot see is in fs_read.hpp. nullopt when fstat fails.
-[[nodiscard]] inline std::optional<fs_read::FileStamp> content_stamp(int fd) {
+template <class StatOf>
+[[nodiscard]] std::optional<fs_read::FileStamp> content_stamp_with(int fd, StatOf&& stat_of) {
     struct stat st {};
-    if (::fstat(fd, &st) != 0)
+    if (stat_of(st) != 0)
         return std::nullopt;
     const struct timespec mt = shared::mtime_of(st);
     const struct timespec ct = shared::ctime_of(st);
@@ -413,6 +421,10 @@ struct PosixFsOptions {
                               static_cast<std::int64_t>(mt.tv_nsec), static_cast<std::int64_t>(ct.tv_sec),
                               static_cast<std::int64_t>(ct.tv_nsec), birth_seconds(fd, st),
                               static_cast<std::uint64_t>(st.st_uid), static_cast<std::uint64_t>(st.st_nlink)};
+}
+
+[[nodiscard]] inline std::optional<fs_read::FileStamp> content_stamp(int fd) {
+    return content_stamp_with(fd, [fd](struct stat& st) { return ::fstat(fd, &st); });
 }
 
 class PosixFs {

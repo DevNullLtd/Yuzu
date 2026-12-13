@@ -372,6 +372,73 @@ TEST_CASE("fs_walk_posix leg: read_at serves ranges from one descriptor", "[runt
     CHECK(*read(0, 4) == body.substr(0, 4));
 }
 
+TEST_CASE("fs_walk_posix leg: pread_range through an injected read keeps the bytes it got and loses none to a retry",
+          "[runtime][fs_walk][fs_posix]") {
+    const std::string body = "0123456789abcdefghij";
+    // A fake read that hands out at most `chunk` bytes at a time and fails with EINTR once at call `eintr_at`.
+    const auto fake = [&](std::size_t chunk, int eintr_at, int& calls) {
+        return [&body, chunk, eintr_at, &calls](off_t at, char* buf, std::size_t n) -> ssize_t {
+            if (++calls == eintr_at) {
+                errno = EINTR;
+                return -1;
+            }
+            if (static_cast<std::size_t>(at) >= body.size())
+                return 0;
+            const std::size_t take = (std::min)({chunk, n, body.size() - static_cast<std::size_t>(at)});
+            std::memcpy(buf, body.data() + at, take);
+            return static_cast<ssize_t>(take);
+        };
+    };
+    SECTION("a short read is followed up to the end of the range") {
+        int calls = 0;
+        const auto got = pread_range_with(fake(3, 0, calls), 2, 10);
+        REQUIRE(got.has_value());
+        CHECK(*got == body.substr(2, 10));
+        CHECK(calls == 4); // 3 + 3 + 3 + 1
+    }
+    SECTION("end of file ends the range with the bytes got") {
+        int calls = 0;
+        const auto got = pread_range_with(fake(8, 0, calls), 15, 100);
+        REQUIRE(got.has_value());
+        CHECK(*got == body.substr(15));
+    }
+    SECTION("EINTR before the first byte is retried") {
+        int calls = 0;
+        const auto got = pread_range_with(fake(20, 1, calls), 0, 20);
+        REQUIRE(got.has_value());
+        CHECK(*got == body);
+        CHECK(calls == 2);
+    }
+    SECTION("EINTR after a partial read is retried and no byte is lost or repeated") {
+        int calls = 0;
+        const auto got = pread_range_with(fake(5, 3, calls), 0, 20);
+        REQUIRE(got.has_value());
+        CHECK(*got == body);
+    }
+    SECTION("any other read error answers nullopt") {
+        const auto got = pread_range_with(
+            [](off_t, char*, std::size_t) -> ssize_t {
+                errno = EIO;
+                return -1;
+            },
+            0, 10);
+        CHECK_FALSE(got.has_value());
+    }
+}
+
+TEST_CASE("fs_walk_posix leg: content_stamp through an injected stat answers nullopt when the stat fails",
+          "[runtime][fs_walk][fs_posix]") {
+    CHECK_FALSE(content_stamp_with(-1, [](struct stat&) { return -1; }).has_value());
+    const auto ok = content_stamp_with(-1, [](struct stat& st) {
+        st.st_size = 42;
+        st.st_ino = 7;
+        return 0;
+    });
+    REQUIRE(ok.has_value());
+    CHECK(ok->size == 42);
+    CHECK(ok->id == 7);
+}
+
 TEST_CASE("fs_walk_posix leg: unchanged() detects an in-place change of size or time",
           "[runtime][fs_walk][fs_posix]") {
     Tree t;
