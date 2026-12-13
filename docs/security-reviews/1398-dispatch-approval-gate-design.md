@@ -264,8 +264,11 @@ that declares a continuation parameter, in the wire parameters, the dispatch tag
 attach, and erases a caller-typed `approval_binding` on every such row on every surface; any
 other row's parameters reach the wire unchanged. The device accepts the start token it answers
 once, for the same search and binding, three failed first steps per approval per device. The
-file search job tick (site 4) sets no binding. `tests/test_file_search_source_tripwire.py` pins
-the stamp, its one argument to the chokepoint, the plugin's one read and the wrapper.
+file search job tick (site 4) sets no binding, and REST's execute routes redeem no ticket, so the
+start-token retry is answered only for a first step `execute_instruction` dispatched: ADR-1005's
+exception ledger records that (2026-12-13, acceptance pending).
+`tests/test_file_search_source_tripwire.py` pins the stamp, its one argument to the chokepoint,
+the plugin's one read and the wrapper.
 
 **F4 note (security) — the JIT-elevation asymmetry is intentional, stated
 here explicitly rather than left implicit.** `principal_is_admin` is JIT-aware

@@ -1440,7 +1440,10 @@ other tool or action nothing below applies: one approval, one call.
   non-administrator's REST route to a fleet file search is a file search job
   (`POST /api/v1/file-search/jobs` or the MCP tool `create_file_search_job`, see
   [rest-api.md](rest-api.md#file-search-jobs)), which has its own approval: that approval is spent
-  only by a job create on either surface, and an `execute_instruction` approval covers no job. A bundle step, a workflow step and a
+  only by a job create on either surface, and an `execute_instruction` approval covers no job. A file
+  search job sets no approval binding, so the start token above is answered only for a first step
+  that `execute_instruction` dispatched; the job runner retries a busy or failed first slice itself.
+  ADR-1005's exception ledger records that (2026-12-13). A bundle step, a workflow step and a
   schedule need one approval per call or occurrence. A search sent to a group or the fleet
   continues by repeating the same targets, one call per device; a device that did not issue the
   token answers `bad_cursor` and reads nothing.
