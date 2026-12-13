@@ -29202,7 +29202,9 @@ TEST_CASE("Registry spark (real mechanism): repeated root-sheltered watch and un
 // result against the shelter it holds (the verdict table in spark_registry_verdict.hpp, one case
 // per cell below: A1 re-commit, A2 fault on a proven loss, A3 re-arm when the target appeared,
 // A4 commit a deeper shelter, A5f fault on a re-point, A6 and A6c discard a result that agrees,
-// A7 strike). Every case waits for the evidence that a verification ran and judged, so a
+// A7 strike). Since #9604 a verification registers no notification, so "re-commit" and "commit" in
+// these cases mean: the verdict stages an ordinary re-arm, and that re-arm commits.
+// Every case waits for the evidence that a verification ran and judged, so a
 // regression fails FOR THAT REASON (a verification counter that never moves, or a fault that
 // never comes inside kDeafBound), never on a crash, a hang or a skipped precondition. P1 is the
 // control: the check off, where nothing may move.
@@ -29525,10 +29527,10 @@ void run_ancestor_strike_row(const char* tag, const StrikeRowSetup& row, bool du
     CHECK(faulted_events(h) == 0);
     CHECK(h.counters().verify_name_lost == 0);
     REQUIRE(eventually([&] { return committed_names(h, 0, rig.mid); }, kDeafBound)); // deeper
-    // The blocked callback of `B`'s notify ran after the commit: it consumed the fresh handle's
-    // notify state and re-armed the watch once more, a second commit.
-    CHECK(eventually([&] { return h.counters().commit_name_recorded >= recorded0 + 2; },
-                     kDeafBound));
+    // The re-arm the verdict staged committed (the blocked callback of `B`'s notify found that
+    // re-arm already owed or running, so it adds no second one that can be counted on).
+    CHECK(
+        eventually([&] { return h.counters().commit_name_recorded >= recorded0 + 1; }, kDeafBound));
     CHECK(eventually(
         [&] {
             return committed_names(h, 0, rig.mid) &&
@@ -29745,6 +29747,88 @@ TEST_CASE("Registry spark (real mechanism): a deeper intermediate appearing whil
         reached = run_ancestor_deeper_race();
     }
     REQUIRE(reached); // five lost windows in a row is a defect, not a slow box
+}
+
+// #9604, a fire-converted Ancestor verification: the verification is parked before its first OS
+// call, a name change under the shelter fires the held notify (which turns the verification into
+// the re-arm), and the park is released. The verification's result holds no notification, so it
+// is retried as an ordinary re-arm and that re-arm commits; creating the target then fires.
+// Mutation pinned: the converted-verification branch of resolve_probe_locked removed -> the result
+// reaches commit_locked, which refuses it and faults, and no commit is recorded.
+TEST_CASE("Registry spark (real mechanism): an Ancestor verification a shelter change converted "
+          "into the re-arm is never committed (#9604)",
+          "[spark][mechanism][windows][5719][9604]") {
+    RegShelterRig rig("anc_conv", 0);
+    REQUIRE(rig.ok);
+    ProbeGate gate; // before the harness
+    auto ctl = [&](std::chrono::milliseconds verify, bool park) {
+        auto c = strike_controls(verify);
+        c.chain = false;
+        if (park)
+            c.probe_hook = gate.hook_for_arrival(rig.target, 1);
+        return c;
+    };
+    RegVerifyHarness h({rig.target}, ctl(60s, false), nullptr, "HKCU", /*wait_healthy=*/false);
+    REQUIRE(await_shelter(h, 0, rig.b));
+    const auto recorded0 = h.counters().commit_name_recorded;
+
+    h.apply(ctl(20ms, true));
+    REQUIRE(eventually([&] { return gate.arrival_parked_count() >= 1; }, kDeafBound));
+    const auto consumed0 = h.counters().notifications_consumed;
+    REQUIRE(rig.create_mid()); // a name change on the shelter `B`, off the target's path
+    REQUIRE(
+        eventually([&] { return h.counters().notifications_consumed > consumed0; }, kDeafBound));
+    h.apply(ctl(60s, false)); // no further verification can rescue a deaf watch
+    gate.release_one();
+
+    REQUIRE(eventually([&] { return h.counters().commit_name_recorded > recorded0; }, kDeafBound));
+    CHECK(faulted_events(h) == 0);
+    CHECK(h.counters().commit_capture_retry == 0); // an Ancestor result has nothing to confirm
+    const auto fired0 = h.fired(0);
+    REQUIRE(rig.create_target());
+    CHECK(eventually([&] { return h.fired(0) > fired0; }, kDeafBound));
+    CHECK_FALSE(gate.arrival_timed_out());
+    h.engine.stop();
+}
+
+// #9604, the window the staged re-arm opens: the shelter moved, the verdict staged the re-arm, and
+// the target is created at its original path before the re-arm's first OS call (the renamed old
+// shelter does not see it). The re-arm opens the target and must emit the appearance, once.
+// Mutation pinned: the re-arm staged without the appearance bit (rearm_from_ancestor) -> the
+// commit of the target emits nothing.
+TEST_CASE("Registry spark (real mechanism): a target created between a moved-shelter verdict and "
+          "its re-arm fires exactly once (#9604)",
+          "[spark][mechanism][windows][5719][9604]") {
+    RegShelterRig rig("anc_gap", 0);
+    REQUIRE(rig.ok);
+    ProbeGate gate; // before the harness
+    auto ctl = [&](std::chrono::milliseconds verify, bool park) {
+        auto c = strike_controls(verify);
+        c.chain = false;
+        if (park) // arrival 1 is the verification, arrival 2 the re-arm it stages
+            c.probe_hook = gate.hook_for_arrival(rig.target, 2);
+        return c;
+    };
+    RegVerifyHarness h({rig.target}, ctl(60s, false), nullptr, "HKCU", /*wait_healthy=*/false);
+    REQUIRE(await_shelter(h, 0, rig.b));
+    REQUIRE(rig.rename_a() == ERROR_SUCCESS);
+
+    h.apply(ctl(20ms, true));
+    REQUIRE(eventually([&] { return gate.arrival_parked_count() >= 1; }, kDeafBound));
+    CHECK(h.counters().verify_ancestor_recommitted == 1);
+    h.apply(ctl(60s, false));
+    const auto fired0 = h.fired(0);
+    REQUIRE(rig.create_target());
+    gate.release_one();
+
+    REQUIRE(eventually([&] { return h.fired(0) > fired0; }, kDeafBound));
+    CHECK(eventually(
+        [&] { return deaf_coverage(h.engine, h.subs[0]) == SparkCoverage::Notification; },
+        kDeafBound));
+    std::this_thread::sleep_for(200ms);
+    CHECK(h.fired(0) == fired0 + 1);
+    CHECK_FALSE(gate.arrival_timed_out());
+    h.engine.stop();
 }
 
 // N7 (A3, the attack): a key re-created ABOVE a moved shelter is the target's appearance. The
@@ -30119,14 +30203,9 @@ TEST_CASE("Registry spark (real mechanism): a moved shelter whose fresh walk rea
 // watch is then deaf); the mechanism instead retries it as an ordinary re-arm, which is NOT a
 // confirmation retry (commit_capture_retry does not move). The watch is root-sheltered again,
 // unfaulted, and creating its target still fires it.
-// Mutation pinned: the converted-root retry branch deleted -> the null-key result is committed,
-// create_x never fires, and the watch faults about three verifications later.
-// Second pin (mutation m10): that mutation alone is invisible to the final fire and fault
-// checks, because later verifications heal the null-key commit before the case looks. What it
-// cannot hide is the commit itself: an Ancestor commit whose key is not the hive root records no
-// name and is counted (commit_name_missing), while the retry's ordinary probe commits the root
-// pseudo-handle, which has no name to miss (D7). The counter only ever grows, so reading it after
-// the retry settled is not a race.
+// Mutation pinned: the converted-verification branch of resolve_probe_locked deleted -> the
+// result reaches commit_locked, which refuses it (it holds no notification, #9604) and faults the
+// watch with the backend reason.
 TEST_CASE("Registry spark (real mechanism): a verification converted by a root change while it "
           "runs is re-armed, never committed with no key (#7877 item 33, D4)",
           "[spark][mechanism][windows][5719][7877]") {
@@ -30158,10 +30237,8 @@ TEST_CASE("Registry spark (real mechanism): a verification converted by a root c
     REQUIRE(eventually([&] { return h.counters().probe_launched > launched0; }, kDeafBound));
     establish_root_sheltered(h, 1);
     CHECK(h.counters().commit_capture_retry == retries0); // not a confirmation retry
-    // m10: the converted verification's null-key result was never committed. Deleting the
-    // `!r->key` branch of resolve_probe_locked commits it as an Ancestor shelter that is not the
-    // hive root (open_key null != root), which counts one commit_name_missing at that commit,
-    // before the next probe can launch, so it is already visible here.
+    // The converted verification's null-key result was never committed: a commit of it would have
+    // been refused and faulted (below), and no commit recorded a missing name.
     CHECK(h.counters().commit_name_missing == 0);
     CHECK(faulted_events(h) == 0);
     CHECK_FALSE(gate.arrival_timed_out());
@@ -30178,14 +30255,13 @@ TEST_CASE("Registry spark (real mechanism): a verification converted by a root c
 // assigns the pseudo-handle and carries on: the verdict is the same (RootHeld x FAr, a forced
 // discard, because the walk reached the root, whatever the name query answered) and so is every
 // counter the other root cases read. What does differ is the work: without the early return
-// each verification arms one more notify on the shared pseudo-handle (about 90 B of kernel paged
-// pool until the next root change) and runs a canonical-name query on it that can only answer
-// STATUS_INVALID_HANDLE. The query goes through the name hook, so it is countable: the hook is
-// given a long pass-through script for the fresh side of the target, and a consumed entry is a
-// name read of a fresh key. The only reads that remain are the ordinary re-arm probes of a root
-// change by another job, each preceded by one consumed notification, so the entries consumed
-// are bounded by the notifications consumed over the same stretch (names read first, so a
-// probe launched by a later notification cannot push it over).
+// each verification runs a canonical-name query on the shared pseudo-handle that can only answer
+// STATUS_INVALID_HANDLE (it registers no notification either way, #9604). The query goes through
+// the name hook, so it is countable: the hook is given a long pass-through script for the fresh
+// side of the target, and a consumed entry is a name read of a fresh key. The only reads that
+// remain are the ordinary re-arm probes of a root change by another job, each preceded by one
+// consumed notification, so the entries consumed are bounded by the notifications consumed over the
+// same stretch (names read first, so a probe launched by a later notification cannot push it over).
 // Mutation pinned (m11): the verification-only early return at the top of probe_once's walk
 // removed -> one fresh-name read per verification, far above the notifications consumed.
 // The case asserts nothing about the verdict: the verdict is unchanged by the mutation.
@@ -34050,20 +34126,18 @@ TEST_CASE("Registry chain (real mechanism): a re-arm that arms no node disarms t
 //   leg 1: a Target at five components arms four nodes at establishment, and a periodic
 //          verification of a Target watch with a complete chain arms NONE (the audit-cost rule:
 //          want_chain is false), so the open counts stay put across four intervals;
-//   leg 2: an Ancestor watch whose shelter is at four components arms three nodes, and every
-//          periodic verification arms three more (want_chain is true: the verdict can move the
-//          shelter); then the shelter is moved SILENTLY (a rename of an ancestor fires nothing on
-//          the held key), the periodic verification re-commits onto the shallower shelter, and the
-//          commit REPLACES the chain with one of one node: nothing is stale;
+//   leg 2: an Ancestor watch whose shelter is at four components arms three nodes, and a periodic
+//          verification of its complete chain arms NONE (#9604); then the shelter is moved
+//          SILENTLY (a rename of an ancestor fires nothing on the held key), the periodic
+//          verification stages an ordinary re-arm onto the shallower shelter, and that commit
+//          REPLACES the chain with one of one node: nothing is stale;
 //   leg 3: a root-sheltered Ancestor watch arms ZERO nodes with cause `root`: no worker stage
 //          runs at establishment or at a periodic verification.
 // Mutations pinned: M39, held_components off by one (legs 1 to 3: the node counts); M44,
-// periodic_wants_chain false for Ancestor mode (leg 2: no node is armed per interval, and the
-// re-commit runs the KEEP tripwire, chain_kept_stale 1); M54, arm_chain reserving held - 1 before
-// the zero guard (leg 3: the cause is `exhausted`, not `root`).
+// periodic_wants_chain true for a complete Ancestor chain (leg 2: nodes armed per interval); M54,
+// arm_chain reserving held - 1 before the zero guard (leg 3: the cause is `exhausted`, not `root`).
 TEST_CASE("Registry chain (real mechanism): held components decide how many nodes arm, and a "
-          "periodic verification arms only where the verdict can move the shelter "
-          "(#7877 R3 A-5, W35)",
+          "periodic verification of a complete chain arms none (#7877 R3 A-5, W35, #9604)",
           "[spark][mechanism][windows][5719][7877][r3chain]") {
     SECTION("leg 1: a Target arms four nodes once and a periodic verification arms none") {
         ChainRig rig("chain_w35t");
@@ -34112,7 +34186,7 @@ TEST_CASE("Registry chain (real mechanism): held components decide how many node
         check_establishment_stands(h);
         h.engine.stop();
     }
-    SECTION("leg 2: an Ancestor arms three nodes per job and a moved shelter re-commits a chain") {
+    SECTION("leg 2: an Ancestor arms three nodes once and a moved shelter re-arms a chain") {
         RegShelterRig rig("chain_w35a", 0);
         REQUIRE(rig.ok);
         auto st = std::make_shared<ChainHookState>();
@@ -34143,36 +34217,23 @@ TEST_CASE("Registry chain (real mechanism): held components decide how many node
         REQUIRE(quiesced(h));
         {
             const auto c = h.counters();
-            const std::size_t jobs = 1 + static_cast<std::size_t>(c.verify_launched);
-            INFO("verify_launched " << c.verify_launched << ", chain opens "
-                                    << st->count(RegistryChainStage::open));
-            // Every verification of an Ancestor watch is built with want_chain: three opens each.
-            // A signal on a SHARED chain node (HKCU\Software, another job's write) earns an event
-            // verification the `jobs` count does not include (`verify_launched` counts the
-            // periodic ones only), so the exact counts hold only when no signal arrived (#9746).
-            // The hook counts are read BEFORE the signal count: a signal landing in between can
-            // only make the case skip, never fail it.
-            const std::size_t opens = st->count(RegistryChainStage::open);
-            std::array<std::size_t, 3> per_level{};
-            for (std::size_t level = 1; level <= 3; ++level)
-                per_level[level - 1] = st->count(RegistryChainStage::open, level);
-            const auto after = h.counters();
-            if (after.chain_signals != 0) {
+            CHECK(c.verify_launched >= 4);
+            // A signal on a SHARED chain node earns an event verification that arms again (#9746):
+            // the exact counts then do not hold.
+            if (c.chain_signals != 0) {
                 chain_exact_counts_skipped("W35 leg 2: a shared-node signal arrived");
-                // Extra jobs are bounded by the signals plus the re-stages of voided verifications
-                // (`chain_extra_arms_allowed`), so the opens stay bounded above as well as below:
-                // a re-arm storm still fails on a noisy box.
-                CHECK(opens >= 3 * jobs);
-                CHECK(opens <= 3 * (jobs + chain_extra_arms_allowed(after)));
             } else {
-                CHECK(opens == 3 * jobs);
-                for (std::size_t level = 1; level <= 3; ++level)
-                    CHECK(per_level[level - 1] == jobs);
+                for (std::size_t level = 1; level <= 3; ++level) {
+                    INFO("level " << level);
+                    CHECK(st->count(RegistryChainStage::open, level) == 1);
+                }
+                CHECK(st->count(RegistryChainStage::open) == 3); // the establishment's, no more
+                CHECK(c.chain_installed_total == 1);
             }
             CHECK(c.chain_nodes_live == 3);
             CHECK(c.chain_kept_stale == 0);
         }
-        // The shelter moves silently; the periodic verification re-commits onto `S` (two
+        // The shelter moves silently; the periodic verification stages a re-arm onto `S` (two
         // components, one node). The commit REPLACES the chain: no stale mark, one live node.
         REQUIRE(rig.rename_a() == ERROR_SUCCESS);
         h.apply(chain_controls(20ms, st, true, true));
