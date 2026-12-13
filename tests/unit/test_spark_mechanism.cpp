@@ -38233,4 +38233,375 @@ TEST_CASE("Registry sweeper (real mechanism): one nudge earns a full rotation ab
     engine.stop();
 }
 
+// ── #9604: the held check, on the real mechanism ────────────────────────────────────────────
+//
+// An event verification of a named Target watch on a complete chain is answered on the handles the
+// watch already holds. These cases are tagged WITHOUT [7877] and [r3chain] on purpose: shards D and
+// F were over their split trigger when they were added, so they run in the complement shard. A
+// sibling create under the watched key's parent (chain node 4 of a ChainRig) is the change that
+// signals the chain without touching the target.
+
+namespace {
+/// chain_controls with a short floor, so an owed event check runs soon after its signal.
+[[nodiscard]] RegistryMechanismTestControls
+held_controls(std::chrono::milliseconds verify, const std::shared_ptr<ChainHookState>& st,
+              std::chrono::milliseconds floor = 50ms) {
+    auto c = chain_controls(verify, st);
+    c.chain_floor = floor;
+    return c;
+}
+
+/// The one way a ProbeGate declared before a harness is opened again however the case ends.
+struct HeldGateOpener {
+    ProbeGate& gate;
+    ~HeldGateOpener() { gate.release(); }
+};
+} // namespace
+
+// The held Same: no open, no new chain, one re-registration of the node that fired, one resync,
+// and the node signals again. Mutations pinned: the fired node not registered again -> the second
+// change signals nothing; the chain wait not armed again after Same -> the same; Same installing or
+// opening anything -> the probe, install and open counts move.
+TEST_CASE("Registry held check (real mechanism): a sibling change is answered on the held handles "
+          "with no open and no new chain, and the fired node signals again (#9604)",
+          "[spark][windows][5719][9604]") {
+    ChainRig rig("held_same");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    RegVerifyHarness h({rig.path}, held_controls(3600s, st));
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    const auto opens0 = st->count(RegistryChainStage::open);
+    const auto notify0 = st->count(RegistryChainStage::notify);
+    const auto node4_0 = st->count(RegistryChainStage::notify, ChainRig::kNodes);
+    const auto fired0 = h.fired();
+    for (int i = 0; i < 2; ++i) {
+        INFO("sibling change " << i);
+        const auto same0 = h.counters().chain_held_same;
+        REQUIRE(rig.make("A\\B\\sib" + std::to_string(i)));
+        REQUIRE(eventually([&] { return h.counters().chain_held_same > same0; }, kDeafBound));
+    }
+    CHECK(eventually([&] { return h.fired() >= fired0 + 2; }, kDeafBound)); // the resyncs
+    REQUIRE(quiesced(h));
+    const auto opens = st->count(RegistryChainStage::open) - opens0;
+    const auto notify = st->count(RegistryChainStage::notify) - notify0;
+    const auto node4 = st->count(RegistryChainStage::notify, ChainRig::kNodes) - node4_0;
+    const auto c = h.counters();
+    if (c.chain_signals == c0.chain_signals + 2) {
+        CHECK(c.chain_held_launched == c0.chain_held_launched + 2);
+        CHECK(c.chain_held_same == c0.chain_held_same + 2);
+        CHECK(c.chain_held_fallthrough == c0.chain_held_fallthrough);
+        CHECK(c.chain_event_path_launched == c0.chain_event_path_launched);
+        CHECK(c.probe_launched == c0.probe_launched + 2); // the two held checks, nothing else
+        CHECK(c.chain_installed_total == c0.chain_installed_total);
+        CHECK(c.chain_debt_owed_now == 0);
+        CHECK(opens == 0);
+        CHECK(notify == 2); // the fired node only, once per change
+        CHECK(node4 == 2);
+    } else {
+        chain_exact_counts_skipped("held Same: a shared-node signal arrived");
+        CHECK(c.chain_held_same >= c0.chain_held_same + 2);
+    }
+    CHECK(c.verify_name_lost == 0);
+    const auto fired1 = h.fired();
+    REQUIRE(rig.write_target(1));
+    CHECK(eventually([&] { return h.fired() > fired1; }, kDeafBound)); // the target is still watched
+    REQUIRE(eventually([&] { return h.all_notification(); }, kDeafBound)); // re-armed after it
+    check_establishment_stands(h);
+    h.engine.stop();
+}
+
+// Rule 1: when the periodic check and the owed event check are both due in one visit, the periodic
+// BY-PATH check takes it and the debt stays owed. The coincidence is forced: a periodic check is
+// parked while a sibling change records debt and the next periodic interval passes, so both are
+// due at the first idle visit after the release. Mutation pinned: the event check staged first and
+// the periodic stamp taken with it -> the held check launches while verify_launched stands still.
+TEST_CASE("Registry held check (real mechanism): a periodic check due with an event check runs "
+          "first, by path, and the debt stays owed (#9604)",
+          "[spark][windows][5719][9604]") {
+    ChainRig rig("held_due");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    ProbeGate gate; // before the harness: it must outlive the detached workers
+    gate.open = true;
+    const auto ctl = [&](std::chrono::milliseconds verify) {
+        auto c = held_controls(verify, st);
+        c.probe_hook = gate.hook_for(rig.path);
+        return c;
+    };
+    RegVerifyHarness h({rig.path}, ctl(3600s));
+    HeldGateOpener opener{gate}; // after the harness: it opens the gate before the harness stops
+    REQUIRE(quiesced(h));
+    constexpr auto kInterval = 1000ms;
+    for (int i = 0; i < 3; ++i) {
+        INFO("round " << i);
+        const auto parked0 = gate.parked.load();
+        {
+            std::lock_guard lk(gate.mu);
+            gate.open = false;
+        }
+        h.apply(ctl(kInterval));
+        REQUIRE(eventually([&] { return gate.parked.load() > parked0; }, kDeafBound));
+        const auto c0 = h.counters();
+        REQUIRE(rig.make("A\\B\\sib" + std::to_string(i)));
+        REQUIRE(eventually([&] { return h.counters().chain_signals > c0.chain_signals; },
+                           kDeafBound));
+        std::this_thread::sleep_for(kInterval + 200ms); // the next periodic check is due too
+        gate.release();
+        REQUIRE(eventually(
+            [&] { return h.counters().chain_held_launched > c0.chain_held_launched; }, kDeafBound));
+        // The periodic check of this interval was launched before the held check, not replaced.
+        CHECK(h.counters().verify_launched >= c0.verify_launched + 1);
+        h.apply(ctl(3600s));
+        REQUIRE(quiesced(h));
+    }
+    CHECK(faulted_events(h) == 0);
+    h.engine.stop();
+}
+
+// Rule 2: a held Same leaves the strike streak and its warn alone. Every by-path check is made to
+// fail before its open while sibling churn keeps the held check answering Same, and the watch
+// still faults at the third periodic result, with one warn. Mutation pinned: a held Same resetting
+// unverifiable_streak -> no fault; resetting undecided_warned -> a second warn.
+TEST_CASE("Registry held check (real mechanism): a held Same between two undecided periodic checks "
+          "does not reset the strike streak (#9604)",
+          "[spark][windows][5719][9604]") {
+    ChainRig rig("held_strike");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    ScriptedProbeHook probes;
+    const auto ctl = [&](std::chrono::milliseconds verify) {
+        auto c = held_controls(verify, st);
+        c.probe_hook = probes.hook();
+        c.backend_retry_base = 2000ms;
+        c.warn_holdoff = 0ms;
+        return c;
+    };
+    RegVerifyHarness h({rig.path}, ctl(3600s));
+    REQUIRE(quiesced(h));
+    probes.throw_next(rig.path, 1000);
+    h.apply(ctl(700ms));
+    const auto same0 = h.counters().chain_held_same;
+    for (int i = 0; i < 80 && faulted_events(h) == 0; ++i) {
+        REQUIRE(rig.make("A\\B\\sib" + std::to_string(i)));
+        std::this_thread::sleep_for(100ms);
+    }
+    REQUIRE(faulted_events(h) >= 1);
+    CHECK(first_fault_reason(h) == kRegReasonUnverifiable);
+    const auto c = h.counters();
+    CHECK(c.chain_held_same >= same0 + 2); // held checks did run between the strikes
+    CHECK(c.verify_strike_faults == 1);
+    CHECK(c.warns_claimed_undecided == 1);
+    probes.throw_next(rig.path, -1000000); // no more failures: the retry recovers
+    h.engine.stop();
+}
+
+// Rule 3: a held check that finds no fired node is not Same. A first change is answered held; a
+// second one records debt inside the floor, and a change to the target re-arms the watch before
+// the floor passes, installing a chain nothing has signalled. The owed check then finds no fired
+// node, says so in its counter and runs by path. Mutation pinned: "no fired node" read as Same ->
+// no fall-through and no by-path check.
+TEST_CASE("Registry held check (real mechanism): a check that finds no fired node falls through to "
+          "the by-path check and is counted (#9604)",
+          "[spark][windows][5719][9604]") {
+    ChainRig rig("held_nofired");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    RegVerifyHarness h({rig.path}, held_controls(3600s, st, /*floor=*/3000ms));
+    REQUIRE(quiesced(h));
+    REQUIRE(rig.make("A\\B\\sib0"));
+    REQUIRE(eventually([&] { return h.counters().chain_held_same >= 1; }, kDeafBound));
+    const auto c0 = h.counters();
+    REQUIRE(rig.make("A\\B\\sib1")); // debt owed, not due for the floor
+    REQUIRE(eventually([&] { return h.counters().chain_signals > c0.chain_signals; }, kDeafBound));
+    REQUIRE(rig.write_target(1)); // the re-arm installs a fresh chain
+    REQUIRE(eventually([&] { return h.counters().chain_installed_total > c0.chain_installed_total; },
+                       kDeafBound));
+    REQUIRE(h.counters().chain_debt_owed_now == 1); // the premise: still owed on the new chain
+    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound * 2));
+    const auto c = h.counters();
+    if (c.chain_signals == c0.chain_signals + 1) {
+        CHECK(c.chain_held_no_fired_node == c0.chain_held_no_fired_node + 1);
+        CHECK(c.chain_held_fallthrough == c0.chain_held_fallthrough + 1);
+        CHECK(c.chain_event_path_launched == c0.chain_event_path_launched + 1);
+        CHECK(c.chain_held_same == c0.chain_held_same);
+    } else {
+        chain_exact_counts_skipped("held no-fired-node: a shared-node signal arrived");
+    }
+    CHECK(faulted_events(h) == 0);
+    h.engine.stop();
+}
+
+// A held name that differs is not judged by the held check: it falls through and the by-path check
+// faults with the moved reason, as before. The rename and the re-creation are both made inside the
+// floor, so the check sees the finished state. Mutation pinned: a differing name read as Same ->
+// no fault.
+TEST_CASE("Registry held check (real mechanism): a renamed ancestor falls through to the by-path "
+          "check, which faults the watch as moved (#9604)",
+          "[spark][windows][5719][9604]") {
+    ChainRig rig("held_moved");
+    REQUIRE(rig.ok);
+    const RegRenameKeyFn rename_key = resolve_reg_rename_key();
+    if (rename_key == nullptr)
+        skip_or_fail_registry("RegRenameKey is missing");
+    auto st = std::make_shared<ChainHookState>();
+    RegVerifyHarness h({rig.path}, held_controls(3600s, st, /*floor=*/1000ms));
+    REQUIRE(quiesced(h));
+    REQUIRE(rig.make("A\\B\\sib0"));
+    REQUIRE(eventually([&] { return h.counters().chain_held_same >= 1; }, kDeafBound));
+    const auto c0 = h.counters();
+    const std::string a = rig.full("A");
+    REQUIRE(rename_key(HKEY_CURRENT_USER, std::wstring(a.begin(), a.end()).c_str(), L"A_away") ==
+            ERROR_SUCCESS);
+    REQUIRE(rig.make(rig.rel));
+    REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+    CHECK(first_fault_reason(h) == kRegReasonMoved);
+    CHECK(h.counters().chain_held_fallthrough > c0.chain_held_fallthrough);
+    CHECK(h.counters().verify_name_lost >= 1);
+    REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
+                       kDeafBound * 2));
+    const auto fired1 = h.fired();
+    REQUIRE(rig.write_target(2));
+    CHECK(eventually([&] { return h.fired() > fired1; }, kDeafBound));
+    h.engine.stop();
+}
+
+// A held check that cannot read the name (an error, or the deleted answer) and one whose
+// re-registration is refused both fall through to the by-path check, which decides; neither is a
+// fault or a strike on its own. Mutations pinned: an unread name or a refused registration read as
+// Same -> no fall-through.
+TEST_CASE("Registry held check (real mechanism): an unreadable held name or a refused "
+          "re-registration falls through to the by-path check (#9604)",
+          "[spark][windows][5719][9604]") {
+    const int leg = GENERATE(0, 1, 2);
+    INFO("leg " << leg << " (0 unreadable, 1 deleted answer, 2 refused registration)");
+    ChainRig rig("held_fall");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    ScriptedNameHook names;
+    const auto ctl = [&] {
+        auto c = held_controls(3600s, st);
+        c.name_hook = names.hook();
+        return c;
+    };
+    RegVerifyHarness h({rig.path}, ctl());
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    if (leg == 2)
+        st->inject_code(RegistryChainStage::notify, ChainRig::kNodes, ERROR_ACCESS_DENIED);
+    else
+        names.push(rig.path, /*held=*/true,
+                   nt_status(leg == 0 ? kNtUnsuccessful : kNtKeyDeleted), 1);
+    REQUIRE(rig.make("A\\B\\sib0"));
+    REQUIRE(eventually(
+        [&] { return h.counters().chain_held_fallthrough > c0.chain_held_fallthrough; },
+        kDeafBound));
+    REQUIRE(eventually(
+        [&] { return h.counters().chain_event_path_launched > c0.chain_event_path_launched; },
+        kDeafBound));
+    st->clear_injections();
+    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound * 2));
+    if (leg != 2)
+        CHECK(names.consumed(rig.path, /*held=*/true) == 1);
+    CHECK(h.counters().verify_strike_faults == 0);
+    CHECK(faulted_events(h) == 0);
+    const auto fired1 = h.fired();
+    REQUIRE(rig.write_target(1));
+    CHECK(eventually([&] { return h.fired() > fired1; }, kDeafBound));
+    h.engine.stop();
+}
+
+// A change to the target while its held check is parked converts the check into the re-arm: the
+// held answer is discarded, the watch re-arms and confirms as usual, and the debt is still settled
+// by a later check. Mutation pinned: a converted held result resolved as a held answer -> the watch
+// stays unarmed and the second write fires nothing.
+TEST_CASE("Registry held check (real mechanism): a change to the target during a held check "
+          "re-arms the watch (#9604)",
+          "[spark][windows][5719][9604]") {
+    ChainRig rig("held_fire");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    NameHookGate gate;
+    const auto ctl = [&] {
+        auto c = held_controls(3600s, st);
+        c.name_hook = gate.hook();
+        return c;
+    };
+    RegVerifyHarness h({rig.path}, ctl());
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    gate.park_next(/*held=*/true);
+    REQUIRE(rig.make("A\\B\\sib0"));
+    REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+    const auto fired0 = h.fired();
+    REQUIRE(rig.write_target(1));
+    REQUIRE(eventually([&] { return h.fired() > fired0; }, kDeafBound));
+    gate.release();
+    REQUIRE(eventually([&] { return h.all_notification(); }, kDeafBound));
+    CHECK(h.counters().chain_installed_total > c0.chain_installed_total);
+    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound * 2));
+    const auto fired1 = h.fired();
+    REQUIRE(rig.write_target(2));
+    CHECK(eventually([&] { return h.fired() > fired1; }, kDeafBound));
+    CHECK(faulted_events(h) == 0);
+    h.engine.stop();
+}
+
+// A watch retired, or a mechanism stopped, while its held check is parked: the worker keeps its
+// own references to both handle sets, finishes, and drops them. A watch armed again on the same
+// key while the old worker is still parked is not touched by it. The handle count is read over
+// three cycles of one complete establishment each (eleven held handles a cycle), so a set that is
+// never released shows.
+TEST_CASE("Registry held check (real mechanism): a watch retired or stopped during a held check "
+          "releases its handle sets (#9604)",
+          "[spark][windows][5719][9604]") {
+    ChainRig rig("held_retire");
+    REQUIRE(rig.ok);
+    int sibling = 0;
+    const auto cycle = [&](bool stop_while_parked) {
+        auto st = std::make_shared<ChainHookState>();
+        NameHookGate gate;
+        const auto ctl = [&] {
+            auto c = held_controls(3600s, st);
+            c.name_hook = gate.hook();
+            return c;
+        };
+        RegVerifyHarness h({rig.path}, ctl());
+        REQUIRE(quiesced(h));
+        gate.park_next(/*held=*/true);
+        REQUIRE(rig.make("A\\B\\sib" + std::to_string(sibling++)));
+        REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+        if (stop_while_parked) {
+            h.engine.stop();
+            gate.release();
+            CHECK(eventually([&] { return h.counters().verify_workers_active == 0; }, kDeafBound));
+            return;
+        }
+        h.engine.disarm(h.subs[0]); // retired and drained under the parked worker
+        auto consumer = h.engine.register_consumer("again", h.got.handler());
+        REQUIRE(consumer.has_value());
+        const auto again = h.engine.arm(*consumer, h.specs[0]);
+        REQUIRE(again.has_value());
+        h.subs[0] = *again;
+        REQUIRE(eventually([&] { return h.all_notification(); }, kDeafBound));
+        gate.release();
+        CHECK(eventually([&] { return h.counters().verify_workers_active == 0; }, kDeafBound));
+        CHECK(eventually([&] { return h.counters().retiring == 0; }, kDeafBound));
+        // The new watch is not the old one: its own held check answers Same.
+        const auto same0 = h.counters().chain_held_same;
+        REQUIRE(rig.make("A\\B\\sib" + std::to_string(sibling++)));
+        CHECK(eventually([&] { return h.counters().chain_held_same > same0; }, kDeafBound));
+        h.engine.stop();
+    };
+    const bool stop_while_parked = GENERATE(false, true);
+    INFO((stop_while_parked ? "stop while parked" : "disarm and arm again while parked"));
+    cycle(stop_while_parked); // warm up: process-wide state created once is not a leak
+    const DWORD before = stable_handle_count();
+    for (int i = 0; i < 3; ++i)
+        cycle(stop_while_parked);
+    const DWORD after = stable_handle_count();
+    INFO("process handles before " << before << ", after " << after);
+    CHECK(after <= before + 6);
+}
+
 #endif // _WIN32
