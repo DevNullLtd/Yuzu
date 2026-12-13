@@ -11,19 +11,29 @@
  *  - mac: not truncating to 16 bytes, or keying the mac with anything but the key, fails the vector; a
  *    compare that ignores any one byte fails the per-byte case.
  *  - wipe: a guard that does not zero its buffer at scope exit fails the wipe case.
+ *  - types: a copyable TagKey, a throwing move or a third verify answer fails the static_asserts.
+ *  - linux: an open_or_create or rotate that answers anything but unsupported, or that creates a file,
+ *    fails the Linux case.
  */
 
 #include <catch2/catch_test_macros.hpp>
+
+#include <yuzu/agent/tag_key_store.hpp>
+
+#include "test_helpers.hpp"
 
 #include <tag_key_format.hpp>
 
 #include <array>
 #include <cstddef>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 namespace tk = yuzu::shared::tag_key;
+namespace ag = yuzu::agent;
 
 namespace {
 
@@ -152,3 +162,27 @@ TEST_CASE("tag key format: WipeOnExit zeroes its buffer when the scope ends", "[
     CHECK(key == tk::Key{});
     CHECK(text.find_first_not_of('\0') == std::string::npos);
 }
+
+// verify has two answers and neither means "trusted": a third enumerator is a decision for the owner, and
+// tests/test_tag_key_custody_lexical.py counts the enumerators too.
+static_assert(static_cast<int>(ag::TagMacCheck::mismatch) == 0);
+static_assert(static_cast<int>(ag::TagMacCheck::authentic_needs_continuity) == 1);
+static_assert(!std::is_copy_constructible_v<ag::TagKey> && !std::is_copy_assignable_v<ag::TagKey>);
+static_assert(std::is_nothrow_move_constructible_v<ag::TagKey> && std::is_nothrow_move_assignable_v<ag::TagKey>);
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+TEST_CASE("tag key store: Linux answers unsupported for open_or_create and rotate and creates no file",
+          "[tag_key][store]") {
+    const yuzu::test::TempDir dir;
+    std::filesystem::create_directories(dir.path);
+    const auto opened = ag::TagKey::open_or_create(dir.path);
+    CHECK(opened.status == ag::TagKeyStatus::unsupported);
+    CHECK(opened.reason == ag::TagKeyReason::none);
+    CHECK_FALSE(opened.created);
+    CHECK_FALSE(opened.key.has_value());
+    const auto rotated = ag::TagKey::rotate(dir.path);
+    CHECK(rotated.status == ag::TagKeyStatus::unsupported);
+    CHECK_FALSE(rotated.key.has_value());
+    CHECK(std::filesystem::is_empty(dir.path));
+}
+#endif
