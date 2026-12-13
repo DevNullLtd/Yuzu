@@ -478,8 +478,10 @@ inline constexpr int kExecutionTargetPageMax = 1000;
 struct ExecutionTargetQuery {
     std::vector<std::string> dispositions;
     std::vector<std::string> outcomes;
-    std::string after_agent_id; ///< exclusive keyset bound; empty reads from the first row
-    int limit{100};             ///< rows to return; the reader reads one more to set `has_more`
+    /// Exclusive keyset bound. A held value is always a bound, the empty string included, because
+    /// a stored target id can be empty; `nullopt` reads from the first row.
+    std::optional<std::string> after_agent_id;
+    int limit{100}; ///< rows to return; the reader reads one more to set `has_more`
 };
 
 /// One page of `get_targets_checked`. `rows` holds at most `limit` rows in `agent_id` order.

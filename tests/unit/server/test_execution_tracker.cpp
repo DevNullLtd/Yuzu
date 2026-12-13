@@ -8003,12 +8003,45 @@ TEST_CASE("ExecutionTracker targets: limit+1 sets has_more and the keyset resume
     CHECK_FALSE(exact->has_more);
 
     // A limit outside the reader's bounds is clamped, never passed to SQL as LIMIT -1.
-    q.after_agent_id.clear();
+    q.after_agent_id.reset();
     q.limit = 0;
     auto clamped = t.get_targets_checked(id, q, std::nullopt);
     REQUIRE(clamped.has_value());
     CHECK(ids_of(*clamped) == std::vector<std::string>{"a"});
     CHECK(clamped->has_more);
+}
+
+TEST_CASE("ExecutionTracker targets: an empty keyset bound is a bound, not the first page",
+          "[pg][execution_tracker][targets]") {
+    yuzu::test::ExecutionTrackerPg bundle;
+    auto& t = *bundle;
+    // A stored id can be empty, or hold a control byte: both are rows a cursor must step over.
+    const auto id = run_with_targets(t, {{"", TargetDisposition::Offline},
+                                         {"a\x01z", TargetDisposition::Offline},
+                                         {"b", TargetDisposition::Offline}});
+    ExecutionTargetQuery q;
+    q.limit = 1;
+    auto first = t.get_targets_checked(id, q, std::nullopt);
+    REQUIRE(first.has_value());
+    CHECK(ids_of(*first) == std::vector<std::string>{""});
+    CHECK(first->has_more);
+
+    // Resuming after the empty id reads the NEXT row; with no bound the empty id comes again.
+    q.after_agent_id = first->rows.back().agent_id;
+    auto second = t.get_targets_checked(id, q, std::nullopt);
+    REQUIRE(second.has_value());
+    CHECK(ids_of(*second) == std::vector<std::string>{"a\x01z"});
+    CHECK(second->has_more);
+    q.after_agent_id = second->rows.back().agent_id;
+    auto third = t.get_targets_checked(id, q, std::nullopt);
+    REQUIRE(third.has_value());
+    CHECK(ids_of(*third) == std::vector<std::string>{"b"});
+    CHECK_FALSE(third->has_more);
+
+    q.after_agent_id.reset();
+    auto again = t.get_targets_checked(id, q, std::nullopt);
+    REQUIRE(again.has_value());
+    CHECK(ids_of(*again) == std::vector<std::string>{""});
 }
 
 TEST_CASE("ExecutionTracker targets: the visible-agent test is applied before the LIMIT, and an "

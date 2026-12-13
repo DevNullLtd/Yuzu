@@ -8784,10 +8784,10 @@ token is never admitted to a run because its minting account dispatched it.
 | `disposition` | Comma-separated tokens to keep: `contacted`, `offline`, `not_sent`, `quarantined`, `plugin_absent`, `os_kill_switched`, `concurrency_skipped`, `withheld`. |
 | `outcome` | Comma-separated tokens to keep: `success`, `failure`, `timeout`, `rejected`, `timed_out`, `unknown`, `not_delivered`, `undetermined`, and `none` for a device with no decided outcome. |
 | `limit` | Rows per page, 1 to 1000, default 100. A number outside the range is clamped. |
-| `cursor` | The `next_cursor` of the previous page. |
+| `cursor` | The `next_cursor` of the previous page. An empty value is a valid cursor: a stored device id can be empty. |
 
-An unknown or empty filter token, a `limit` that is not an integer, and a `cursor` that is too long
-or not valid text each answer `400` (the filter message names the valid tokens).
+An unknown or empty filter token, a `limit` that is not an integer, and a `cursor` over 512 bytes,
+holding a NUL byte or not valid UTF-8 each answer `400` (the filter message names the valid tokens).
 
 **Response:**
 
@@ -8811,7 +8811,8 @@ or not valid text each answer `400` (the filter message names the valid tokens).
 ```
 
 Rows are ordered by `agent_id` and paged by keyset: pass `next_cursor` back as `cursor` until
-`has_more` is false. `next_cursor` is empty when no more rows exist, and `page_size` is the limit
+`has_more` is false. Follow `has_more`, not the cursor: `next_cursor` is empty when no more rows
+exist and also when the last row on the page has an empty device id. `page_size` is the limit
 used after clamping. A later page can differ if the run is still being recorded. An empty
 `outcome` means undecided (no answer yet, or the device was never contacted).
 

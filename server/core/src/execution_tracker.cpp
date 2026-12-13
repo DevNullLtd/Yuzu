@@ -1477,9 +1477,9 @@ ExecutionTracker::get_targets_checked(const std::string& execution_id,
                       "execution_tracker.execution_target WHERE execution_id = $1";
     std::vector<std::string> params{execution_id};
     int idx = 2;
-    if (!q.after_agent_id.empty()) {
+    if (q.after_agent_id) {
         sql += " AND agent_id > $" + std::to_string(idx++);
-        params.push_back(q.after_agent_id);
+        params.push_back(*q.after_agent_id);
     }
     const auto add_any = [&](const char* column, const std::vector<std::string>& values) {
         const std::vector<std::string_view> views(values.begin(), values.end());

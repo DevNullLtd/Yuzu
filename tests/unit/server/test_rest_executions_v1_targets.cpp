@@ -27,7 +27,9 @@
 #include "../test_helpers.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -189,6 +191,23 @@ std::string stable_404(const std::string& body) {
     return j.dump();
 }
 
+// Percent-encodes every byte but unreserved ASCII, so a cursor that is empty or holds a control
+// byte travels as a client would send it.
+std::string percent_encode(const std::string& s) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    for (const unsigned char c : s) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            out += static_cast<char>(c);
+        } else {
+            out += '%';
+            out += kHex[c >> 4];
+            out += kHex[c & 0x0F];
+        }
+    }
+    return out;
+}
+
 bool audited(const TargetsHarness& h, const std::string& action, const std::string& result) {
     return std::any_of(h.audit_log.begin(), h.audit_log.end(), [&](const AuditRecord& r) {
         return r.action == action && r.result == result;
@@ -265,8 +284,10 @@ TEST_CASE("GET /api/v1/executions/:id/targets: filters narrow the list and unkno
     h.get_json(base + "?disposition=", 400); // present but empty is malformed, not "no filter"
     h.get_json(base + "?limit=abc", 400);
     h.get_json(base + "?cursor=" + std::string(kMaxTargetIdBytes + 1, 'x'), 400);
-    h.get_json(base + "?cursor=%01", 400); // a control byte
+    h.get_json(base + "?cursor=%00", 400); // a NUL byte
     h.get_json(base + "?cursor=%FF", 400); // not valid UTF-8
+    h.get_json(base + "?cursor=", 200);    // an empty id is a stored id, so an empty cursor is valid
+    h.get_json(base + "?cursor=%01", 200); // so is one holding a control byte
 }
 
 TEST_CASE("GET /api/v1/executions/:id/targets: page_size is the clamped limit and the cursor "
@@ -309,6 +330,32 @@ TEST_CASE("GET /api/v1/executions/:id/targets: page_size is the clamped limit an
     const auto exact = h.get_json(base + "?limit=2&cursor=c");
     CHECK(agent_ids(exact) == std::vector<std::string>{"d", "e"});
     CHECK(exact["data"]["has_more"] == false);
+}
+
+TEST_CASE("GET /api/v1/executions/:id/targets: a walk at limit=1 reaches every stored id once, "
+          "an empty one and one holding a control byte included",
+          "[pg][rest][executions][v1][targets]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::execution_tracker_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    TargetsHarness h(pool);
+    const auto id = h.make_run("tester", {{"", TargetDisposition::Offline},
+                                          {"a\x01z", TargetDisposition::Offline},
+                                          {"b", TargetDisposition::Offline}});
+    const std::string base = "/api/v1/executions/" + id + "/targets";
+
+    std::vector<std::string> walked;
+    std::optional<std::string> cursor;
+    for (int pages = 0;; ++pages) {
+        REQUIRE(pages < 10);
+        const auto body =
+            h.get_json(base + "?limit=1" + (cursor ? "&cursor=" + percent_encode(*cursor) : ""));
+        for (const auto& a : agent_ids(body))
+            walked.push_back(a);
+        if (!body["data"]["has_more"].get<bool>())
+            break;
+        cursor = body["data"]["next_cursor"].get<std::string>();
+    }
+    CHECK(walked == std::vector<std::string>{"", "a\x01z", "b"});
 }
 
 TEST_CASE("GET /api/v1/executions/:id/targets: a gate denial is a 403 and reads and audits nothing",
