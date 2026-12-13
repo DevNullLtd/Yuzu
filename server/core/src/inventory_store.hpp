@@ -14,7 +14,7 @@
 /// skipped by the generic gateway ingest loop (`is_typed_inventory_source`)
 /// precisely so their rows never land here; every OTHER plugin's blob still
 /// lands in this store. Every read (`list_tables`, `get`, `query`,
-/// `get_agent_inventory`, `count`) also excludes every typed source in SQL, so
+/// `get_agent_inventory`) also excludes every typed source in SQL, so
 /// a stray typed row written by an older server is never readable here
 /// (ADR-0070 D12). See
 /// `docs/postgres-migration-ladder.md` and ADR-0037.
@@ -31,11 +31,13 @@
 ///  - **Ingest (`upsert`)**: FAIL-SOFT. A transient lease/query failure logs
 ///    a warning and returns — never throws, never blocks the gRPC/gateway
 ///    ingest thread. The next changed/full report re-sends the same blob
-///    (bounded by the weekly full floor), so a dropped write self-heals
-///    (mirrors `SoftwareInventoryStore`'s ingest posture).
-///  - **Reads (`list_tables`, `get`, `query`, `get_agent_inventory`,
-///    `count`)**: AUTHORITATIVE. A store/pool/query failure is reported as a
-///    degrade — `std::nullopt` for the list/count reads, `std::unexpected(
+///    (bounded by the weekly full floor), so a write dropped by such a failure
+///    self-heals (mirrors `SoftwareInventoryStore`'s ingest posture). A REFUSED
+///    write (an over-bound or blank key, or a new source past `kMaxSourcesPerAgent`; see `upsert`)
+///    is not of that kind: it is refused again while the entry is unchanged.
+///  - **Reads (`list_tables`, `get`, `query`, `get_agent_inventory`)**:
+///    AUTHORITATIVE. A store/pool/query failure is reported as a
+///    degrade — `std::nullopt` for the list reads, `std::unexpected(
 ///    InventoryReadError::kDegraded)` for the single-record `get` — NEVER a
 ///    silent empty. An empty *value* is a genuine zero-row result; a degrade
 ///    means the store could not be read at all. Callers MUST surface a
@@ -54,6 +56,7 @@
 /// store — see `docs/user-manual/upgrading.md`'s InventoryStore section for the operator note.
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -68,11 +71,44 @@ class MetricsRegistry;
 
 namespace yuzu::server::pg {
 class PgPool;
+struct PgMigration;
 }
 
 namespace yuzu::server {
 
 // ── Data types ───────────────────────────────────────────────────────────────
+
+/// The store's migration array (schema `inventory_store`), so a test can pin the text a migration
+/// carries (the transaction-local settings of v6) without a second copy of it.
+[[nodiscard]] const std::vector<pg::PgMigration>& inventory_store_migrations();
+
+/// The longest `plugin` (source) name `upsert` stores, in bytes: the bound the MCP schemas already
+/// advertise (`maxLength` 128). With the `agent_id` bound (`auth::kMaxAgentIdLength`, 256) it is
+/// what guarantees every NEWLY stored key fits a page cursor token (`inventory_model.hpp`,
+/// `kMaxCursorChars`); a longer name is refused at ingest.
+inline constexpr std::size_t kMaxPluginBytes = 128;
+
+/// Per-agent bounds of the two fleet-wide bulk reads (inventory evaluate and
+/// from-inventory-query), set by `InventoryQuery::exclude_oversize_agents`: a device whose generic
+/// rows matched by that read are more than `kBulkReadMaxRowsPerAgent`, or more than
+/// `kBulkReadMaxBytesPerAgent` bytes (a row counting as the read byte budget counts it: the data,
+/// both ids and 8), is left out of the read WHOLE and named in `InventoryPageInfo`. They limit the
+/// READ only (ingest has its own bound on sources, `kMaxSourcesPerAgent`, and none on bytes per
+/// agent), and several devices each under a bound can together still reach the row or byte cap of
+/// one read.
+inline constexpr std::int64_t kBulkReadMaxBytesPerAgent = 1024 * 1024;
+inline constexpr std::int64_t kBulkReadMaxRowsPerAgent = 32;
+/// The most distinct generic source names one agent can hold (owner ruling 2026-12-13), enforced
+/// at ingest: a name the agent does not already hold is refused once it holds this many; a name it
+/// holds is always written. Decided in the write statement itself, with no lock, so concurrent
+/// writers for one agent can pass it by the number in flight.
+inline constexpr std::int64_t kMaxSourcesPerAgent = 1000;
+/// The most excluded ids one read names; `InventoryPageInfo::excluded_agent_count` is exact.
+inline constexpr std::int64_t kMaxExcludedAgentsListed = 100;
+
+/// Hard ceiling on the rows one `query` materialises, whatever `limit` the caller names, so the
+/// store can never allocate an unbounded result set.
+inline constexpr int kInventoryQueryRowCap = 100000;
 
 struct InventoryRecord {
     std::string agent_id;
@@ -87,6 +123,59 @@ struct InventoryTable {
     int64_t last_collected{0};   // Most recent collection timestamp
 };
 
+/// Which agents a generic read may see, REQUIRED (no default) on every `InventoryStore` read so a
+/// caller that forgets it fails to compile (precedent: `ResponseTierFilter` on the response store).
+///   std::nullopt        no restriction: every agent's rows (the caller's gate has already admitted
+///                       an unrestricted read, or the read is not on behalf of an operator).
+///   present, non-empty  only rows whose `agent_id` is in the set.
+///   present, EMPTY      deny-all: nothing is returned. It is never an unrestricted fallthrough.
+/// The restriction is pushed into the SQL `WHERE` (`agent_id = ANY($n::text[])`, one bind
+/// parameter), so ORDER BY, the keyset position, LIMIT, the aggregate byte cap and the truncation
+/// signals are all computed over the permitted rows only: a page is as full as the permitted rows
+/// allow, and a row outside the set can neither consume a page slot nor truncate a page. It
+/// intersects with an `InventoryQuery::agent_id` filter and never widens it.
+using InventoryAgentScope = std::optional<std::vector<std::string>>;
+
+/// The position of one row in the PAGED order: `(agent_id, plugin)`, the primary key, compared as
+/// bytes. A key names exactly one position and never changes while the row exists.
+struct InventoryRowKey {
+    std::string agent_id;
+    std::string plugin;
+    bool operator==(const InventoryRowKey&) const = default;
+};
+
+/// Ask `query` for the paged order, `(agent_id, plugin)` in byte order, instead of newest first.
+struct InventoryKeyWalk {
+    /// When set, only rows strictly AFTER this key are read. Pushed into the SQL `WHERE` as bind
+    /// parameters together with the caller's `InventoryAgentScope`, so the scope is re-applied on
+    /// every page and a position can only ever narrow what the caller may already see.
+    std::optional<InventoryRowKey> after;
+};
+
+/// Facts about the page a `query` returned, so a caller can name the next page's start itself. A
+/// page may hold fewer rows than were selected (the aggregate byte cap), so the next page starts
+/// after the last row RETURNED (or, when none was, after `first_candidate`), never after the
+/// last row selected.
+struct InventoryPageInfo {
+    /// The selected page reached the effective row limit, so more rows MAY exist (this is also
+    /// true when the permitted set holds exactly `limit` rows, the exact-at-cap false positive).
+    bool row_limit_reached{false};
+    /// The aggregate payload budget dropped rows from the tail of the selected page.
+    bool byte_capped{false};
+    /// Rows the page selected before the byte cap applied (<= the effective limit).
+    std::int64_t candidate_rows{0};
+    /// Rows actually returned (== the returned vector's size).
+    std::int64_t returned_rows{0};
+    /// The key of the first selected row, set only when rows were selected but NONE was returned
+    /// (the first row alone is over the byte budget). It is the position a paging client must step
+    /// past, or it would never advance.
+    std::optional<InventoryRowKey> first_candidate;
+    /// Set only by a read with `exclude_oversize_agents`: the devices it left out whole, at most
+    /// `kMaxExcludedAgentsListed` in byte order of the id, all of them inside the read's scope.
+    std::vector<std::string> excluded_agents;
+    std::int64_t excluded_agent_count{0};
+};
+
 struct InventoryQuery {
     std::string agent_id;   // Filter by agent (empty = all)
     std::string plugin;     // Filter by plugin (empty = all)
@@ -96,7 +185,13 @@ struct InventoryQuery {
     std::optional<int64_t> since;
     std::optional<int64_t> until;
     int limit{100};
-    int offset{0};
+    /// Leave out, whole, every device over `kBulkReadMaxRowsPerAgent` or
+    /// `kBulkReadMaxBytesPerAgent`, decided over the rows the other filters and the scope match and
+    /// BEFORE `limit` and the byte cap. For the fleet-wide bulk reads only, not for paged reads.
+    bool exclude_oversize_agents{false};
+    /// Engaged: the paged order (see `InventoryKeyWalk`). Unset: newest collection first
+    /// (`collected_at DESC, agent_id, plugin`), which has no position to resume from.
+    std::optional<InventoryKeyWalk> walk;
 };
 
 /// Error type for the authoritative single-record read. The success type is
@@ -137,10 +232,18 @@ public:
     /// Upsert inventory data for an agent+plugin pair. FAIL-SOFT ingest: a
     /// lease/query failure is logged and this returns without throwing — the
     /// agent's next changed/full report re-sends the same blob (a drop bumps
-    /// `yuzu_inventory_ingest_dropped_total`). A blank (empty/whitespace-only)
-    /// `agent_id` or `plugin` is REJECTED (logged, no write) — never persisted
-    /// as an un-erasable orphan the decommission cascade's empty-id guard
-    /// could never reach (GDPR). If data already exists for (agent_id,
+    /// `yuzu_inventory_ingest_dropped_total`). A refused key, below, does not
+    /// recover that way. A
+    /// blank (empty/whitespace-only) `agent_id` or `plugin` is REJECTED (logged, no write) — never
+    /// persisted as an un-erasable orphan the decommission cascade's empty-id guard could never
+    /// reach (GDPR). An `agent_id` over `auth::kMaxAgentIdLength` or a `plugin` over
+    /// `kMaxPluginBytes` is likewise rejected (logged sampled, counted `invalid_key`, no write):
+    /// the key must fit a page cursor token. A `plugin` the agent does not already hold, when it
+    /// holds `kMaxSourcesPerAgent` generic rows or more, is rejected too (logged sampled, counted
+    /// `source_limit`, no write); a held one is always written. A `collected_at` of zero or below
+    /// (not supplied, or nonsense) is replaced by the server receipt time, and a future one is
+    /// clamped to it. If data
+    /// already exists for (agent_id,
     /// plugin), it is replaced ONLY when `collected_at` is not older than the
     /// stored row's — a reordered/duplicate older report can never clobber
     /// newer data (a same-instant re-report, `collected_at` equal, still
@@ -151,14 +254,21 @@ public:
     /// List available inventory "tables" (distinct plugins with agent
     /// counts). AUTHORITATIVE read: `std::nullopt` on a store/pool/query
     /// degrade, NEVER a silent empty. An empty value = no plugins reported.
-    /// Typed sources are excluded (see the file comment).
-    [[nodiscard]] std::optional<std::vector<InventoryTable>> list_tables() const;
+    /// Typed sources are excluded (see the file comment). `scope` restricts which agents
+    /// contribute (see `InventoryAgentScope`): `agent_count` and `last_collected` are computed over
+    /// the permitted agents' rows only, a plugin with no permitted row is absent, and an empty
+    /// set returns an empty list (still `std::nullopt`, never empty, on a degrade).
+    [[nodiscard]] std::optional<std::vector<InventoryTable>>
+    list_tables(const InventoryAgentScope& scope) const;
 
     /// Get inventory data for a specific agent+plugin. AUTHORITATIVE read:
     /// see `InventoryReadError` above for the three-state contract (degrade
-    /// vs genuinely-absent vs found). A typed source's row reads as absent.
+    /// vs genuinely-absent vs found). A typed source's row reads as absent, and so does a row of
+    /// an agent outside `scope` (see `InventoryAgentScope`): out of scope is indistinguishable
+    /// from absent.
     [[nodiscard]] std::expected<std::optional<InventoryRecord>, InventoryReadError>
-    get(const std::string& agent_id, const std::string& plugin) const;
+    get(const std::string& agent_id, const std::string& plugin,
+        const InventoryAgentScope& scope) const;
 
     /// Query inventory across agents with filters; typed sources are
     /// excluded (see the file comment). AUTHORITATIVE read:
@@ -166,22 +276,36 @@ public:
     /// empty value = no rows matched. When the result count hits the
     /// effective row limit or the aggregate 8 MiB payload budget, more rows
     /// may exist past what is returned — this is logged and bumps
-    /// `yuzu_inventory_query_truncated_total` so an operator/caller can tell
-    /// "capped at N" from "exactly N" (full keyset pagination is a follow-up).
+    /// `yuzu_inventory_query_truncated_total`. The `limit` caps ONE read; a caller that needs more
+    /// pages with `q.walk`. An exact "cut vs complete" answer for a capped read comes from
+    /// asking for one row more than the cap (`inventory_read::kEvalRowCap`) and reading `page`.
     /// Governance M1 (2026-07-29): pass `truncated` to receive that signal in
     /// process — a caller that PERSISTS the result as a targeting set (the
     /// from-inventory-query result-set route) must refuse a capped read
     /// rather than materialise a silently-incomplete set; the metric alone
-    /// cannot reach that decision point. Cap ceiling + exact-at-cap false
-    /// positive tracked in #2633 (keyset pagination / limit+1 probe).
+    /// cannot reach that decision point. Exact-at-cap false positive: a read of
+    /// exactly `limit` rows reports `truncated`; the `limit`+1 probe above makes
+    /// the verdict exact (#2633).
+    /// `scope` restricts which agents' rows are visible (see `InventoryAgentScope`); an engaged,
+    /// empty set returns an empty vector and runs no SQL, but only after the open and lease checks,
+    /// so a closed or saturated store is still a degrade. The order is `collected_at DESC,
+    /// agent_id, plugin` (newest first) unless `q.walk` asks for the paged order, `(agent_id,
+    /// plugin)` in byte order, in which successive pages resume after `walk->after`. A row's key
+    /// never changes, so a walk returns no key twice and meets every row that matches for the whole
+    /// walk, whatever is re-reported, deleted or re-created meanwhile. There is NO snapshot: a row
+    /// added behind the position is not seen by that walk.
+    /// `page` (optional) receives the page facts a caller needs to name the next page's start.
     [[nodiscard]] std::optional<std::vector<InventoryRecord>>
-    query(const InventoryQuery& q, bool* truncated = nullptr) const;
+    query(const InventoryQuery& q, const InventoryAgentScope& scope, bool* truncated = nullptr,
+          InventoryPageInfo* page = nullptr) const;
 
     /// Get all inventory records for a specific agent. AUTHORITATIVE read:
     /// same nullopt-on-degrade and optional truncation contract as `query`
-    /// (this delegates to it).
+    /// (this delegates to it). An agent outside `scope` yields an empty vector, the same answer
+    /// as an agent with no rows.
     [[nodiscard]] std::optional<std::vector<InventoryRecord>>
-    get_agent_inventory(const std::string& agent_id, bool* truncated = nullptr) const;
+    get_agent_inventory(const std::string& agent_id, const InventoryAgentScope& scope,
+                        bool* truncated = nullptr, InventoryPageInfo* page = nullptr) const;
 
     /// Delete inventory data for an agent from PostgreSQL. Idempotent; returns
     /// false if the delete fails so the decommission cascade can retry and
@@ -223,10 +347,6 @@ public:
     /// `yuzu_inventory_typed_purge_failures_total` once when a pass fails.
     [[nodiscard]] TypedPurgeResult
     drain_typed_sources(const TypedPurgeOptions& opt, const std::function<bool()>& should_stop = {});
-
-    /// Count inventory records, typed sources excluded. AUTHORITATIVE read: `std::nullopt` on a
-    /// store/pool/query degrade, NEVER a silent zero.
-    [[nodiscard]] std::optional<int64_t> count() const;
 
 private:
     struct PurgeBatch {
