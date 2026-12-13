@@ -99,7 +99,8 @@ never as an empty result.
 
 | Word | Where | Meaning |
 |---|---|---|
-| `complete` | `volume` and `coverage` rows | Everything under the root was searched |
+| `complete` | `volume` row | That mount's walk finished. A gap inside it shows in the `gap` rows and on the `coverage` row, so read those before treating the mount as fully searched |
+| `complete` | `coverage` row | Everything under the root was searched: no gap, no dropped gap, no mount left unsearched and no cursor to continue from |
 | `partial` | `volume` and `coverage` rows | Something was not searched or the call stopped early; the `gap` rows and the reason say what |
 | `not_searched` | `volume` row | A mount that was refused, with its reason (for example a network mount, a filesystem type not on the allow-list, or a disk beneath a network mount) |
 | `gap` | row | One path that could not be read or searched, with its cause |
