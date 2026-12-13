@@ -24,7 +24,6 @@
 #include "rest_audit.hpp"            // detail::emit_behavioral_audit, try_persist_audit
 #include "body_cap_policy.hpp"        // resolve_body_cap (the pre-routing twin of kBodyMaxBytes)
 
-#include <yuzu/protective_actions.hpp> // protective::is_firewall_control_plugin
 #include <yuzu/server/auth.hpp> // auth::kMaxAgentIdLength
 
 #include <nlohmann/json.hpp>
@@ -93,22 +92,6 @@ std::string url_encode_id(const std::string& s) {
         }
     }
     return out;
-}
-
-// Same accepted-character set + length cap as command_routes.cpp's bad_ident
-// (that copy is anonymous-namespace/internal linkage, so this file defines its
-// own rather than exporting a shared one) — a plugin/action string outside this
-// set is refused by POST /api/command before it would ever dispatch, so an
-// action row built from one is never offered a Run control (hardware_ui side)
-// and a result poll naming one is rejected here too.
-bool bad_hw_ident(std::string_view v) {
-    constexpr std::size_t kIdentMax = 128;
-    if (v.empty() || v.size() > kIdentMax)
-        return true;
-    return std::any_of(v.begin(), v.end(), [](unsigned char c) {
-        return !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-                 c == '_' || c == '.' || c == '-');
-    });
 }
 
 std::string hw_lens_or_overview(const std::string& raw, bool containment_ui) {
@@ -197,6 +180,21 @@ bool HardwareRoutes::poll_binds_(const auth::Session& session, const std::string
     if (!verdict.degrade_reason.empty() && deps_.poll_record_degrade_fn)
         deps_.poll_record_degrade_fn("hardware_ci", verdict.degrade_reason);
     return verdict.bound;
+}
+
+HwActionSources HardwareRoutes::action_sources() const {
+    HwActionSources src;
+    src.actions_fn = deps_.actions_fn;
+    if (deps_.ci_detail_fn)
+        src.agent_os_fn = [this](const std::string& id) {
+            const auto ident = deps_.ci_detail_fn(id, CiRead::RecordOnly).identity; // identity only
+            return ident ? ident->os : std::string{};
+        };
+    src.classify_fn = deps_.classify_fn;
+    src.schema_fn = deps_.schema_fn;
+    src.manifest_fn = deps_.manifest_fn;
+    src.action_descriptions = deps_.action_descriptions;
+    return src;
 }
 
 void HardwareRoutes::register_routes(httplib::Server& svr, Deps deps) {
@@ -1362,51 +1360,10 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             }
         }
 
-        std::vector<HwActionRow> rows;
-        for (const auto& plugin : *plugins) {
-            std::unordered_map<std::string, std::string> schemas =
-                deps_.schema_fn ? deps_.schema_fn(plugin.name)
-                                : std::unordered_map<std::string, std::string>{};
-            const std::optional<std::string> manifest =
-                deps_.manifest_fn ? deps_.manifest_fn(plugin.name) : std::nullopt;
-            for (const auto& action : plugin.actions) {
-                // Hidden with the rest of the containment UI: a Run button on the four
-                // firewall containment actions (quarantine, release, quarantine_status,
-                // quarantine_allow) is a quarantine control; firewall.state and firewall.rules
-                // stay listed. REST, MCP and the Instructions page are unchanged.
-                if (!deps_.containment_ui &&
-                    yuzu::protective::is_firewall_control_plugin(plugin.name, action))
-                    continue;
-                HwActionRow row;
-                row.plugin = plugin.name;
-                row.action = action;
-                row.bad_ident = bad_hw_ident(plugin.name) || bad_hw_ident(action);
-                if (deps_.action_descriptions) {
-                    auto it = deps_.action_descriptions->find(plugin.name + "." + action);
-                    if (it != deps_.action_descriptions->end())
-                        row.description = it->second;
-                }
-                if (!row.bad_ident && deps_.classify_fn) {
-                    auto cap = deps_.classify_fn(plugin.name, action);
-                    if (cap) row.cap = *cap;
-                    else row.ambiguous = cap.error() == ClassificationError::Ambiguous;
-                }
-                if (row.cap) {
-                    auto s_it = schemas.find(action);
-                    if (s_it != schemas.end())
-                        row.form = parse_action_form_spec(s_it->second);
-                    // Parameter hints (round 2): the plugin-docs manifest's inputs[] +
-                    // captured example. Also supplies typed fields when this deployment's
-                    // store has no enabled definition for the action.
-                    if (manifest)
-                        apply_manifest_hints(row.form, *manifest, action, agent_os);
-                }
-                rows.push_back(std::move(row));
-            }
-        }
+        const std::vector<HwActionRow> rows =
+            build_hw_action_rows(*plugins, agent_os, action_sources(), deps_.containment_ui);
         (void)detail::try_persist_audit(deps_.audit_fn, req, "hardware.actions.view", "success",
-                                        "Agent", id,
-                                        "actions catalogue: " + std::to_string(rows.size()) + " rows");
+                                        "Agent", id, hw_action_audit_detail(rows.size()));
         send_html(res, render_hardware_actions_lens(id, hostname, rows, HwActionsState::Ready));
     });
 

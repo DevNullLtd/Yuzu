@@ -1,0 +1,228 @@
+/// @file test_hardware_actions_model.cpp
+/// The pure action-catalogue model (hardware_actions_model.hpp): the row builder the Actions lens
+/// shares with its twins, and the twins' JSON. No store, no HTTP.
+
+#include "hardware_actions_model.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <nlohmann/json.hpp>
+
+#include <string>
+#include <vector>
+
+using namespace yuzu::server;
+
+namespace {
+
+/// Providers over literals: `firewall.rules` and `demo.typed` / `demo.hinted` classify,
+/// `demo.twice` is ambiguous, everything else is unclassified.
+struct Fake {
+    std::optional<std::vector<HwPluginActions>> plugins{std::vector<HwPluginActions>{
+        {.name = "demo", .version = "2.1", .actions = {"typed", "hinted", "twice", "unknown"}},
+        {.name = "firewall", .version = "1", .actions = {"rules", "quarantine"}}}};
+    int schema_calls = 0;
+    int os_calls = 0;
+    std::unordered_map<std::string, std::string> descriptions{{"demo.typed", "Typed action"}};
+
+    HwActionSources sources() {
+        HwActionSources src;
+        src.actions_fn = [this](const std::string&) { return plugins; };
+        src.agent_os_fn = [this](const std::string&) {
+            ++os_calls;
+            return std::string("darwin");
+        };
+        src.classify_fn = [](std::string_view plugin, std::string_view action)
+            -> std::expected<CommandCapability, ClassificationError> {
+            if (action == "twice")
+                return std::unexpected(ClassificationError::Ambiguous);
+            if (action == "unknown")
+                return std::unexpected(ClassificationError::Unclassified);
+            return CommandCapability{.plugin = plugin,
+                                     .action = action,
+                                     .dispatch_class = DispatchClass::Destructive,
+                                     .mutability = Mutability::Irreversible,
+                                     .securable = "Execution",
+                                     .operation = authz::Operation::Execute,
+                                     .risk_tier = authz::RiskTier::High,
+                                     .execute_gate = ExecuteGate::AlwaysApproval};
+        };
+        src.schema_fn = [this](const std::string& plugin) {
+            ++schema_calls;
+            std::unordered_map<std::string, std::string> out;
+            if (plugin == "demo")
+                out["typed"] =
+                    R"({"type":"object","required":["mode"],"properties":{)"
+                    R"("mode":{"type":"string","enum":["fast","full"],"default":"fast","description":"How"},)"
+                    R"("limit":{"type":"integer"},"client_secret":{"type":"string"}}})";
+            return out;
+        };
+        src.manifest_fn = [](const std::string& plugin) -> std::optional<std::string> {
+            if (plugin != "demo")
+                return std::nullopt;
+            return std::string(
+                R"({"actions":[{"action":"hinted","definition_ids":["demo.hinted"]}],)"
+                R"("inputs":[{"definition_id":"demo.hinted","name":"path","type":"string",)"
+                R"("required":true,"description":"Where"}],)"
+                R"("samples":{"linux":{"actions":[{"action":"hinted","params":"path=/var"}]},)"
+                R"("macos":{"actions":[{"action":"hinted","params":"path=/Users"}]}}})");
+        };
+        src.action_descriptions = &descriptions;
+        return src;
+    }
+};
+
+/// The action object `plugin.action`; fails the test when it is absent.
+nlohmann::json action_of(const nlohmann::json& data, const std::string& plugin,
+                         const std::string& action) {
+    for (const auto& a : data.at("actions"))
+        if (a.at("plugin") == plugin && a.at("action") == action)
+            return a;
+    FAIL("no action " << plugin << "." << action);
+    return {};
+}
+
+nlohmann::json read(Fake& f, const HwActionQuery& q) {
+    const auto catalogue = read_hw_action_catalogue("agent-1", f.sources(), q);
+    REQUIRE(catalogue.has_value());
+    return hw_action_catalogue_json("agent-1", *catalogue);
+}
+
+} // namespace
+
+TEST_CASE("hw actions model: a classified action carries its classification and typed parameters",
+          "[hardware][actions]") {
+    Fake f;
+    const auto data = read(f, {.include_definition_parameters = true});
+    CHECK(data.at("agent_id") == "agent-1");
+    CHECK(data.at("state") == "ready");
+    CHECK(data.at("definition_parameters_included") == true);
+
+    const auto typed = action_of(data, "demo", "typed");
+    CHECK(typed.at("plugin_version") == "2.1");
+    CHECK(typed.at("description") == "Typed action");
+    CHECK(typed.at("dispatchable") == true);
+    CHECK(typed.at("classification") == nlohmann::json{{"dispatch_class", "Destructive"},
+                                                       {"mutability", "Irreversible"},
+                                                       {"securable", "Execution"},
+                                                       {"operation", "Execute"},
+                                                       {"risk_tier", "High"},
+                                                       {"execute_gate", "AlwaysApproval"}});
+    CHECK(typed.at("example").is_null());
+
+    nlohmann::json by_name = nlohmann::json::object();
+    for (const auto& p : typed.at("parameters"))
+        by_name[p.at("name").get<std::string>()] = p;
+    REQUIRE(by_name.size() == 3);
+    CHECK(by_name.at("mode") == nlohmann::json{{"name", "mode"},
+                                               {"type", "string"},
+                                               {"description", "How"},
+                                               {"required", true},
+                                               {"sensitive", false},
+                                               {"default", "fast"},
+                                               {"enum", {"fast", "full"}}});
+    CHECK(by_name.at("limit").at("type") == "integer");
+    CHECK(by_name.at("limit").at("default").is_null());
+    CHECK(by_name.at("limit").at("enum") == nlohmann::json::array());
+    CHECK(by_name.at("client_secret").at("sensitive") == true);
+}
+
+TEST_CASE("hw actions model: manifest hints supply parameters and the example for the device OS",
+          "[hardware][actions]") {
+    Fake f;
+    const auto hinted = action_of(read(f, {.include_definition_parameters = true}), "demo", "hinted");
+    REQUIRE(hinted.at("parameters").size() == 1);
+    CHECK(hinted.at("parameters")[0].at("name") == "path");
+    CHECK(hinted.at("parameters")[0].at("required") == true);
+    // "darwin" reads the manifest's macos sample.
+    CHECK(hinted.at("example") == "path=/Users");
+}
+
+TEST_CASE("hw actions model: without definition parameters the schema provider is never called",
+          "[hardware][actions]") {
+    Fake f;
+    const auto data = read(f, {.include_definition_parameters = false});
+    CHECK(f.schema_calls == 0);
+    CHECK(data.at("definition_parameters_included") == false);
+    // The definition-derived fields are gone, the build-embedded manifest hints stay.
+    CHECK(action_of(data, "demo", "typed").at("parameters") == nlohmann::json::array());
+    CHECK(action_of(data, "demo", "hinted").at("parameters").size() == 1);
+}
+
+TEST_CASE("hw actions model: unclassified, ambiguous and bad names are listed but not dispatchable",
+          "[hardware][actions]") {
+    Fake f;
+    f.plugins = std::vector<HwPluginActions>{
+        {.name = "demo", .version = "1", .actions = {"twice", "unknown", "bad name"}}};
+    const auto rows = build_hw_action_rows(*f.plugins, "linux", f.sources(),
+                                           /*include_containment=*/true);
+    REQUIRE(rows.size() == 3);
+    CHECK(rows[0].ambiguous);
+    CHECK_FALSE(rows[1].ambiguous);
+    CHECK(rows[2].bad_ident);
+    CHECK_FALSE(rows[2].cap.has_value());
+
+    const auto data = read(f, {.include_definition_parameters = true});
+    for (const auto& a : data.at("actions")) {
+        CHECK(a.at("dispatchable") == false);
+        CHECK(a.at("classification").is_null());
+        CHECK(a.at("parameters") == nlohmann::json::array());
+        CHECK(a.at("example").is_null());
+    }
+}
+
+TEST_CASE("hw actions model: the twins list containment actions, the lens can leave them out",
+          "[hardware][actions]") {
+    Fake f;
+    const auto data = read(f, {});
+    CHECK(action_of(data, "firewall", "quarantine").at("dispatchable") == true);
+
+    const auto lens_rows =
+        build_hw_action_rows(*f.plugins, "linux", f.sources(), /*include_containment=*/false);
+    for (const auto& row : lens_rows)
+        CHECK_FALSE((row.plugin == "firewall" && row.action == "quarantine"));
+    CHECK(lens_rows.size() == 5);
+}
+
+TEST_CASE("hw actions model: the plugin filter is an exact name", "[hardware][actions]") {
+    Fake f;
+    const auto only = read(f, {.plugin = "firewall"});
+    REQUIRE(only.at("actions").size() == 2);
+    for (const auto& a : only.at("actions"))
+        CHECK(a.at("plugin") == "firewall");
+
+    const auto none = read(f, {.plugin = "fire"});
+    CHECK(none.at("state") == "ready");
+    CHECK(none.at("actions") == nlohmann::json::array());
+}
+
+TEST_CASE("hw actions model: offline is an explicit state, unwired is no answer",
+          "[hardware][actions]") {
+    Fake f;
+    f.plugins = std::nullopt;
+    const auto data = read(f, {.include_definition_parameters = true});
+    CHECK(data.at("state") == "offline");
+    CHECK(data.at("actions") == nlohmann::json::array());
+    CHECK(data.at("definition_parameters_included") == true);
+    CHECK(f.os_calls == 0); // no identity read for a device with no session
+
+    CHECK_FALSE(read_hw_action_catalogue("agent-1", HwActionSources{}, {}).has_value());
+}
+
+TEST_CASE("hw actions model: definition parameters need the grant and no service scope",
+          "[hardware][actions]") {
+    auth::Session session;
+    session.username = "alice";
+    std::string asked;
+    const auto holds = [&asked](const std::string& user) {
+        asked = user;
+        return true;
+    };
+    CHECK(may_read_hw_definition_parameters(session, holds));
+    CHECK(asked == "alice");
+    CHECK_FALSE(may_read_hw_definition_parameters(session,
+                                                  [](const std::string&) { return false; }));
+    CHECK_FALSE(may_read_hw_definition_parameters(session, nullptr));
+
+    session.token_scope_service = "payments";
+    CHECK_FALSE(may_read_hw_definition_parameters(session, holds));
+}

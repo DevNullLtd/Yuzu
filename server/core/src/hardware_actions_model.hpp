@@ -1,0 +1,136 @@
+#pragma once
+
+/// @file hardware_actions_model.hpp
+/// PURE model of a device's action catalogue: every `plugin.action` a connected agent reports,
+/// with its capability classification and parameter hints. No httplib, no store types.
+///
+/// ONE row builder for the three surfaces that show it, so they cannot disagree: the Actions lens
+/// (`/fragments/hardware/ci/actions`), `GET /api/v1/hardware/{id}/actions` and the MCP tool
+/// `list_device_actions`. Authorization is the CALLER's job: nothing here gates, audits or
+/// decides who may see a device. Listing an action never runs one.
+
+#include "command_capability.hpp"   // CommandCapability, ClassificationError
+#include "hardware_action_form.hpp" // ActionFormSpec
+
+#include <yuzu/server/auth.hpp> // auth::Session
+
+#include <nlohmann/json.hpp>
+
+#include <expected>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace yuzu::server {
+
+/// One plugin's advertised actions, as reported by a connected agent: a light mirror of
+/// `AgentRegistry::PluginMeta` that keeps gRPC/registry headers out of this header (only the
+/// wiring in server.cpp touches `AgentRegistry` directly).
+struct HwPluginActions {
+    std::string name;
+    std::string version;
+    std::vector<std::string> actions;
+};
+
+/// One row of the catalogue. `cap` is `nullopt` when `plugin.action` fails
+/// `CommandCapabilityRegistry::classify` (Unclassified, not in the compile-time catalogue, or
+/// Ambiguous, two fragments claiming the same pair). POST /api/command would 400 either case, so
+/// the lens renders the row disabled and the twins report `dispatchable: false`.
+struct HwActionRow {
+    std::string plugin;
+    std::string action;
+    std::string description;
+    std::optional<CommandCapability> cap;
+    bool ambiguous{false};
+    bool bad_ident{false};
+    ActionFormSpec form;
+    std::string plugin_version;
+};
+
+/// One connected agent's advertised plugins/actions: `nullopt` when the agent has no live session
+/// (actions are dispatch-to-a-connected-agent only, unlike the CI record which is
+/// offline-survivable).
+using HwActionsFn =
+    std::function<std::optional<std::vector<HwPluginActions>>(const std::string& agent_id)>;
+
+/// The device's reported OS, "" when unknown. Only chooses which captured example is shown.
+using HwAgentOsFn = std::function<std::string(const std::string& agent_id)>;
+
+using HwClassifyFn = std::function<std::expected<CommandCapability, ClassificationError>(
+    std::string_view plugin, std::string_view action)>;
+
+/// Enabled `InstructionDefinition`s' `parameter_schema` for one plugin, keyed by action name
+/// (object-shaped schemas only, the same filter `discover_routes.cpp`'s catalogue join applies).
+/// An action with no entry falls back to the manifest hints.
+using HwSchemaFn =
+    std::function<std::unordered_map<std::string, std::string>(const std::string& plugin)>;
+
+/// One plugin's pre-serialised plugin-docs manifest JSON (`plugin_docs_manifest`), nullopt when
+/// no manifest documents that plugin.
+using HwManifestFn = std::function<std::optional<std::string>(const std::string& plugin)>;
+
+/// The providers the catalogue is built from. Every member may be empty; an empty provider
+/// contributes nothing (an empty `actions_fn` makes `read_hw_action_catalogue` answer nullopt).
+struct HwActionSources {
+    HwActionsFn actions_fn;
+    HwAgentOsFn agent_os_fn;
+    HwClassifyFn classify_fn;
+    HwSchemaFn schema_fn;
+    HwManifestFn manifest_fn;
+    const std::unordered_map<std::string, std::string>* action_descriptions{nullptr};
+};
+
+/// A plugin or action name POST /api/command would refuse before dispatch: empty, over 128 bytes,
+/// or outside `[A-Za-z0-9_.-]`. Same accepted-character set and length cap as
+/// command_routes.cpp's bad_ident (that copy has internal linkage).
+[[nodiscard]] bool bad_hw_ident(std::string_view v);
+
+/// The rows, in the agent's reported order. `include_containment == false` leaves out the four
+/// firewall containment actions (the lens does so while the containment UI is hidden); the twins
+/// pass true and list every action.
+[[nodiscard]] std::vector<HwActionRow>
+build_hw_action_rows(const std::vector<HwPluginActions>& plugins, std::string_view agent_os,
+                     const HwActionSources& sources, bool include_containment);
+
+/// What the twins were asked for.
+struct HwActionQuery {
+    std::string plugin; ///< exact plugin name; "" = every plugin
+    /// False: `schema_fn` is never called and the parameters come from the manifest alone. Decide
+    /// it with `may_read_hw_definition_parameters`.
+    bool include_definition_parameters{false};
+};
+
+/// The twins' answer for one device.
+struct HwActionCatalogue {
+    std::optional<std::vector<HwActionRow>> rows; ///< nullopt = the agent has no live session
+    bool definition_parameters_included{false};
+};
+
+/// The twins' whole read: every action, containment included. nullopt = `actions_fn` is not
+/// wired (the caller answers "unavailable", never "offline" and never an empty list).
+[[nodiscard]] std::optional<HwActionCatalogue>
+read_hw_action_catalogue(const std::string& agent_id, const HwActionSources& sources,
+                         const HwActionQuery& query);
+
+/// `{agent_id, state: "ready"|"offline", definition_parameters_included, actions[]}`, the `data`
+/// of the REST envelope and the MCP tool's structured result. An offline device is
+/// `state: "offline"` with an empty `actions`. Device-supplied strings are carried as they are:
+/// serialise with `error_handler_t::replace`.
+[[nodiscard]] nlohmann::json hw_action_catalogue_json(const std::string& agent_id,
+                                                      const HwActionCatalogue& catalogue);
+
+/// The detail of the `hardware.actions.view` audit row, without the surface marker.
+[[nodiscard]] std::string hw_action_audit_detail(std::size_t rows);
+
+/// May this session see parameters derived from an `InstructionDefinition`? The soft, audit-free
+/// `InstructionDefinition:Read` check `GET /api/v1/discover/plugins` makes (`holds_definition_read`
+/// is that RBAC read, by username). A service-scoped session never may: that route refuses one
+/// outright, so it holds no such read there. An empty check answers false.
+[[nodiscard]] bool may_read_hw_definition_parameters(
+    const auth::Session& session,
+    const std::function<bool(const std::string& username)>& holds_definition_read);
+
+} // namespace yuzu::server
