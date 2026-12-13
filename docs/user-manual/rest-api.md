@@ -13139,8 +13139,7 @@ behind the dashboard's Unhealthy Guards card, not the (reaped, 30-day) event log
 vanishing. They come from two reads, not one snapshot. "Online" means a live session on
 any server replica, read from this replica's sessions and cross-replica presence. A
 disconnect that no server recorded (for example a server that stopped uncleanly) can
-leave a device counted as online for up to the session timeout the server started with,
-90 seconds by default. The dashboard counts only the sessions of the
+leave a device counted as online until the session timeout lapses (90 seconds by default; a changed `heartbeat_timeout` applies to sessions the serving server holds itself). The dashboard counts only the sessions of the
 server that renders it, so with several replicas the two can differ.
 `compliant_rules` and `drifted_rules` stay `0` deliberately — full status ingest
 (`action=="status"`) lands in a later rung. This route's SOLE authorization gate is

@@ -359,7 +359,7 @@ private:
         if (!online)
             spdlog::warn("GuardianApi: online-agent list unavailable (agent presence read degraded or "
                          "unwired); see yuzu_server_agent_presence_store_failed_total"
-                         "{{op=\"query_live_ids\"}}");
+                         "{op=\"query_live_ids\"}");
         return online;
     }
 

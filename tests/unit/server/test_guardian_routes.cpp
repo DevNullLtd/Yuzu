@@ -2869,5 +2869,8 @@ TEST_CASE("dashboard and GuardianApi::status agree on errored rules when an agen
                     R"({"agent_id":"WS-2","hostname":"ws2","os":"linux"}])";
     auto all_online = h.sink.Get("/fragments/guardian/status?view=fleet");
     REQUIRE(all_online != nullptr);
+    REQUIRE(all_online->status == 200);
+    CHECK(has(all_online->body, "<div class=\"stat-num bad\">2</div><div class=\"stat-label\">"
+                                "Unhealthy Guards</div>"));
     CHECK_FALSE(has(all_online->body, "offline agents only"));
 }
