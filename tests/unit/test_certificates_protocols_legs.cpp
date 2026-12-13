@@ -11,6 +11,7 @@
 #include "protocols_legs.hpp"
 
 #include <fs_walk_win.hpp> // the pure part: the rule a Windows leg lists a root by (a Windows build adds the leg)
+#include <mount_table_read.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -18,6 +19,8 @@
 #include <cstdint>
 #if defined(_WIN32)
 #include <filesystem>
+#else
+#include <cstring>
 #endif
 #include <map>
 #include <stdexcept>
@@ -2132,6 +2135,21 @@ TEST_CASE("protocols legs: a directory's mount is judged by the reader on the sp
     CHECK(end.reason == reason::include_path_refused);
 }
 
+#if !defined(_WIN32)
+namespace {
+// The strict mount read the Linux shell makes (read_strict_network_mounts), over a table served in one read.
+[[nodiscard]] RefusedMounts strict_mounts_of(std::string table) {
+    return fsw::read_strict_network_mounts_stream(
+        [table = std::move(table), pos = std::size_t{0}](char* buf, std::size_t len) mutable -> ssize_t {
+            const std::size_t n = std::min(len, table.size() - pos);
+            std::memcpy(buf, table.data() + pos, n);
+            pos += n;
+            return static_cast<ssize_t>(n);
+        });
+}
+} // namespace
+#endif
+
 TEST_CASE("protocols legs: a mount table that could not be read refuses every read and listing, with no call",
           "[protocols][legs][boundary]") {
     FakeReader reader;
@@ -2143,18 +2161,24 @@ TEST_CASE("protocols legs: a mount table that could not be read refuses every re
         return fsw::ListResult{};
     };
 
-    // the decision: the table text is read strictly, and a table not read in full is no table
-    CHECK_FALSE(linux_refused_mounts(false, "").has_value());
-    CHECK_FALSE(linux_refused_mounts(false, "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n").has_value());
-    const RefusedMounts empty_host = linux_refused_mounts(true, "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n");
-    REQUIRE(empty_host.has_value()); // a table that was read and names no network mount is an answer
+    // the decision: a table with a row the parser cannot take is no table, and one that names no network mount is an answer
+#if !defined(_WIN32)
+    const std::string host_row = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n";
+    const RefusedMounts unreadable =
+        strict_mounts_of(host_row + "36 22 0:30 / /mnt/nfs rw - nfs4 server:/export rw\nno separator here\n");
+    CHECK_FALSE(unreadable.has_value());
+    const RefusedMounts empty_host = strict_mounts_of(host_row);
+    REQUIRE(empty_host.has_value());
     CHECK(empty_host->empty());
+#else
+    const RefusedMounts unreadable = std::nullopt;
+#endif
 
     // the read and the listing answer without any OS call
-    const auto file = read_config_file("/mnt/nfs/x.conf", std::nullopt, kNever, reader.fn(), kFrozenClock);
+    const auto file = read_config_file("/mnt/nfs/x.conf", unreadable, kNever, reader.fn(), kFrozenClock);
     CHECK(file.status == ReadStatus::mount_table_unreadable);
     CHECK(file.text.empty());
-    CHECK(list_config_dir(ops, "/mnt/nfs/conf.d", kMaxListEntries, std::nullopt, reader.fn()).status ==
+    CHECK(list_config_dir(ops, "/mnt/nfs/conf.d", kMaxListEntries, unreadable, reader.fn()).status ==
           ListStatus::mount_table_unreadable);
     CHECK(reader.paths.empty());
     CHECK(listed == 0);
@@ -2162,10 +2186,10 @@ TEST_CASE("protocols legs: a mount table that could not be read refuses every re
     // end to end through the same wiring the shells use: the source is inaccessible, with its own reason
     Boundaries b;
     b.read_file = [&](const std::string& path) {
-        return read_config_file(path, std::nullopt, kNever, reader.fn(), kFrozenClock);
+        return read_config_file(path, unreadable, kNever, reader.fn(), kFrozenClock);
     };
     b.list_dir = [&](const std::string& dir, std::size_t max) {
-        return list_config_dir(ops, dir, max, std::nullopt, reader.fn());
+        return list_config_dir(ops, dir, max, unreadable, reader.fn());
     };
     b.out_of_time = [] { return false; };
     const RowSink sink = [](const Row&) { return true; };
@@ -2176,17 +2200,17 @@ TEST_CASE("protocols legs: a mount table that could not be read refuses every re
     CHECK(listed == 0);
 }
 
+#if !defined(_WIN32)
 TEST_CASE("protocols legs: the mount table is read strictly and its entries reach the reader", "[protocols][legs][boundary]") {
     const std::string table =
         "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
         "36 22 0:30 / /mnt/nfs rw,relatime shared:1 - nfs4 server:/export rw,vers=4.2\n"
         "40 22 0:35 / /mnt/fuse rw - fuse.unknownfs unknown rw\n"
         "41 22 0:36 / /var/lib/overlay rw - overlay overlay rw,lowerdir=/mnt/nfs/lower,upperdir=/var/u,workdir=/var/w\n";
-    const RefusedMounts mounts = linux_refused_mounts(true, table);
+    const RefusedMounts mounts = strict_mounts_of(table);
     REQUIRE(mounts.has_value());
     // strict: the unlisted FUSE client and the overlay over a network mount are refused as well
     CHECK(mounts == std::vector<std::string>{"/mnt/nfs", "/mnt/fuse", "/var/lib/overlay"});
-    CHECK(yuzu::shared::network_mount_points(table) == std::vector<std::string>{"/mnt/nfs"});
 
     FakeReader reader;
     reader.bytes = "Ciphers a\n";
@@ -2196,6 +2220,7 @@ TEST_CASE("protocols legs: the mount table is read strictly and its entries reac
     for (const auto& seen : reader.mounts_seen)
         CHECK(seen == *mounts); // the reader judges the path and the opened file against exactly these
 }
+#endif // !_WIN32
 
 TEST_CASE("protocols legs: glob_match follows fnmatch for one component", "[protocols][legs]") {
     CHECK(glob_match("*.conf", "a.conf"));
