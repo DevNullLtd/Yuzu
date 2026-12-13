@@ -138,7 +138,8 @@ opens:
 - **Typed-source isolation**: legacy `installed_software`, `app_perf`, `device_ci`, and
   `software_licensing` blobs are not copied into the generic store. Their typed stores have
   distinct securables; preserving the old generic duplicate would expose them through
-  `Infrastructure:Read` after upgrade.
+  `Infrastructure:Read` (the generic reads' permission until #6329; `Inventory:Read` now) after
+  upgrade.
 - **Never clobbers a live row**: every backfilled row is inserted
   `ON CONFLICT (agent_id, plugin) DO NOTHING` — if a live agent has already re-reported for
   that `(agent_id, plugin)` pair since this boot sequence started (a race the boot-time
