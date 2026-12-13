@@ -12,6 +12,7 @@
 #include "access_review_store.hpp" // Periodic Access Reviews — campaign persistence
 #include "access_review_attest_gate.hpp" // reviewer != subject of the grant, shared with MCP
 #include "approval_model.hpp" // #2146 A2-R4: shared approval-row JSON builder (REST v1 + MCP)
+#include "approval_read_audit.hpp" // audit_read_tier_unavailable: the REST 503 audit row (#4654 adb-2)
 #include "pg_error_class.hpp" // is_permanent_pg_error — approval store error classification (PR #4656)
 #include "directory_sync.hpp"      // access-review read-model optional email enrichment
 #include "engine_store_error_class.hpp" // shared REST/MCP store-error classifier
@@ -15689,9 +15690,13 @@ void RestApiV1::register_routes(
             if (!session)
                 return;
             // Admission (#4654 R8): the caller holds Approval:Read, or reads only their OWN ticket.
-            const auto admission = admit_approval_read(req, res, &*session, perm_fn,
-                                                       approval_read_probe_fn,
-                                                       detail::write_approval_read_unavailable);
+            // Every tier-unavailable 503 of this route writes the same audit row (adb-2).
+            const std::string ticket_id = req.matches[1];
+            const auto admission = admit_approval_read(
+                req, res, &*session, perm_fn, approval_read_probe_fn, [&](httplib::Response& r) {
+                    audit_read_tier_unavailable(audit_fn, req, "detail", ticket_id);
+                    detail::write_approval_read_unavailable(r);
+                });
             if (admission == ApprovalReadAdmission::kRefused)
                 return;
             const bool owner_mode = admission == ApprovalReadAdmission::kOwner;
@@ -15747,6 +15752,7 @@ void RestApiV1::register_routes(
                                        ? std::optional<TierAuthority>{TierAuthority::kApproveDenied}
                                        : resolve_tier_authority(approval_tier_fn, req);
             if (!authority) {
+                audit_read_tier_unavailable(audit_fn, req, "detail", ticket_id);
                 res.status = 503;
                 res.set_content(detail::error_json_a4(503, "approval read tier unavailable", cid,
                                                       /*retry_after_ms=*/5000,
@@ -15801,9 +15807,11 @@ void RestApiV1::register_routes(
             auto session = auth_fn(req, res);
             if (!session)
                 return;
-            const auto admission = admit_approval_read(req, res, &*session, perm_fn,
-                                                       approval_read_probe_fn,
-                                                       detail::write_approval_read_unavailable);
+            const auto admission = admit_approval_read(
+                req, res, &*session, perm_fn, approval_read_probe_fn, [&](httplib::Response& r) {
+                    audit_read_tier_unavailable(audit_fn, req, "list");
+                    detail::write_approval_read_unavailable(r);
+                });
             if (admission == ApprovalReadAdmission::kRefused)
                 return;
             const bool owner_mode = admission == ApprovalReadAdmission::kOwner;
@@ -15868,6 +15876,7 @@ void RestApiV1::register_routes(
                                        ? std::optional<TierAuthority>{TierAuthority::kApproveDenied}
                                        : resolve_tier_authority(approval_tier_fn, req);
             if (!authority) {
+                audit_read_tier_unavailable(audit_fn, req, "list");
                 res.status = 503;
                 res.set_content(detail::error_json_a4(503, "approval read tier unavailable", cid,
                                                       /*retry_after_ms=*/5000,
@@ -15922,9 +15931,11 @@ void RestApiV1::register_routes(
             auto session = auth_fn(req, res);
             if (!session)
                 return;
-            const auto admission = admit_approval_read(req, res, &*session, perm_fn,
-                                                       approval_read_probe_fn,
-                                                       detail::write_approval_read_unavailable);
+            const auto admission = admit_approval_read(
+                req, res, &*session, perm_fn, approval_read_probe_fn, [&](httplib::Response& r) {
+                    audit_read_tier_unavailable(audit_fn, req, "count");
+                    detail::write_approval_read_unavailable(r);
+                });
             if (admission == ApprovalReadAdmission::kRefused)
                 return;
             const bool owner_mode = admission == ApprovalReadAdmission::kOwner;

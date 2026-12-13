@@ -2602,8 +2602,19 @@ TEST_CASE("read tier: GET /api/approvals reduces an unbound file-search job subj
         CHECK(list->body.find(secret) == std::string::npos);
 }
 
-TEST_CASE("read tier: GET /api/approvals answers 503 with no rows and no audit row when the tier "
-          "cannot be decided",
+// The audit row every REST tier-unavailable 503 writes (#4654 adb-2): the same row MCP writes, as
+// `approval.read` / `failure`, with no ticket id and the surface named in the detail.
+static void check_one_unavailable_row(const Harness& h, const std::string& surface) {
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].action == "approval.read");
+    CHECK(h.audits[0].result == "failure");
+    CHECK(h.audits[0].target_type == "Approval");
+    CHECK(h.audits[0].target_id.empty());
+    CHECK(h.audits[0].detail == "read tier unavailable; surface=" + surface);
+}
+
+TEST_CASE("read tier: GET /api/approvals answers 503 with no rows and ONE failure audit row when the "
+          "tier cannot be decided",
           "[server][routes][approval_routes][pg][read_tier]") {
     yuzu::test::ApprovalManagerPg mgr;
     mint_populated_bound(*mgr, "submitter1");
@@ -2619,7 +2630,7 @@ TEST_CASE("read tier: GET /api/approvals answers 503 with no rows and no audit r
         CHECK(list->body.find("approvals") == std::string::npos);
         CHECK(list->body.find("host-1") == std::string::npos);
         CHECK(body(list->body)["error"]["retry_after_ms"] == 5000);
-        CHECK(h.audits.empty());
+        check_one_unavailable_row(h, "legacy_list");
     }
     SECTION("the tier closure is unwired") {
         Harness h;
@@ -2630,7 +2641,7 @@ TEST_CASE("read tier: GET /api/approvals answers 503 with no rows and no audit r
         REQUIRE(list);
         CHECK(list->status == 503);
         CHECK(list->body.find("host-1") == std::string::npos);
-        CHECK(h.audits.empty());
+        check_one_unavailable_row(h, "legacy_list");
     }
     SECTION("the session cannot be resolved after the gate passed") {
         Harness h;
@@ -2641,7 +2652,7 @@ TEST_CASE("read tier: GET /api/approvals answers 503 with no rows and no audit r
         REQUIRE(list);
         CHECK(list->status == 503);
         CHECK(list->body.find("host-1") == std::string::npos);
-        CHECK(h.audits.empty());
+        check_one_unavailable_row(h, "legacy_list");
     }
 }
 
@@ -2841,7 +2852,14 @@ TEST_CASE("owner admission: an unreadable RBAC store is a 503 with no rows and n
         CHECK(res->status == 503);
         CHECK(res->body.find(mine) == std::string::npos);
     }
-    CHECK(h.audits.empty());
+    // One failure row per refusal, naming the surface (#4654 adb-2).
+    REQUIRE(h.audits.size() == 2);
+    CHECK(h.audits[0].action == "approval.read");
+    CHECK(h.audits[0].result == "failure");
+    CHECK(h.audits[0].detail == "read tier unavailable; surface=legacy_list");
+    CHECK(h.audits[1].action == "approval.read");
+    CHECK(h.audits[1].result == "failure");
+    CHECK(h.audits[1].detail == "read tier unavailable; surface=legacy_count");
     CHECK(h.gate_read_calls == 0);
 }
 

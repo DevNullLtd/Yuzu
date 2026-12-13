@@ -2226,7 +2226,12 @@ TEST_CASE("read tier: the v1 approval routes answer 503 with no rows when the ti
             check_nothing_withheld_leaks(res->body);
             CHECK(res->body.find(id) == std::string::npos);
         }
-        CHECK(h.audit_calls.empty());
+        // One failure row per refusal (#4654 adb-2), the list and then the single ticket.
+        REQUIRE(h.audit_calls.size() == 2);
+        CHECK(h.audit_calls[0] == std::make_tuple("approval.read", "failure",
+                                                  "read tier unavailable; surface=list"));
+        CHECK(h.audit_calls[1] == std::make_tuple("approval.read", "failure",
+                                                  "read tier unavailable; surface=detail"));
     }
     SECTION("the tier closure is unwired") {
         RestApprovalsHarness h(/*with_manager=*/true, /*wire_tier=*/false);
@@ -2237,7 +2242,11 @@ TEST_CASE("read tier: the v1 approval routes answer 503 with no rows when the ti
             CHECK(res->status == 503);
             check_nothing_withheld_leaks(res->body);
         }
-        CHECK(h.audit_calls.empty());
+        REQUIRE(h.audit_calls.size() == 2);
+        CHECK(std::get<1>(h.audit_calls[0]) == "failure");
+        CHECK(std::get<2>(h.audit_calls[0]) == "read tier unavailable; surface=list");
+        CHECK(std::get<1>(h.audit_calls[1]) == "failure");
+        CHECK(std::get<2>(h.audit_calls[1]) == "read tier unavailable; surface=detail");
     }
 }
 
@@ -2478,7 +2487,15 @@ TEST_CASE("owner admission: an unreadable RBAC store is a 503 with no rows and n
         CHECK(res->status == 503);
         CHECK(res->body.find(mine) == std::string::npos);
     }
-    CHECK(h.audit_calls.empty());
+    // One failure row per refusal (#4654 adb-2), in request order: detail, list, count.
+    REQUIRE(h.audit_calls.size() == 3);
+    const char* const surfaces[] = {"detail", "list", "count"};
+    for (std::size_t i = 0; i < 3; ++i) {
+        CHECK(std::get<0>(h.audit_calls[i]) == "approval.read");
+        CHECK(std::get<1>(h.audit_calls[i]) == "failure");
+        CHECK(std::get<2>(h.audit_calls[i]) ==
+              std::string("read tier unavailable; surface=") + surfaces[i]);
+    }
     CHECK(h.gate_read_calls == 0);
 }
 

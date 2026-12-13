@@ -3,6 +3,7 @@
 #include "approval_manager.hpp"
 #include "approval_model.hpp" // approval_row_json (the shared read-row builder)
 #include "approval_read_admission.hpp" // admit_approval_read (#4654 R8)
+#include "approval_read_audit.hpp" // audit_read_tier_unavailable (#4654 adb-2)
 #include "approval_read_tier.hpp" // approval_read_tier, TierTally (#4654)
 #include "approver_assurance.hpp"
 #include "audited_write.hpp" // WriteGate (same-site gate for the cookie-authorised write)
@@ -399,9 +400,14 @@ void register_approval_routes(HttpRouteSink& sink, Deps deps) {
         // Admission (#4654 R8): the caller holds Approval:Read, or reads only their OWN tickets.
         const auto session = deps.resolve_session_fn ? deps.resolve_session_fn(req)
                                                      : std::optional<auth::Session>{};
+        // Every tier-unavailable 503 of this route writes the same audit row (adb-2).
+        const auto write_unavailable = [&](httplib::Response& r) {
+            audit_read_tier_unavailable(deps.audit_fn, req, "legacy_list");
+            write_read_tier_503(r);
+        };
         const auto admission = admit_approval_read(req, res, session ? &*session : nullptr,
                                                    deps.perm_fn, deps.read_probe_fn,
-                                                   write_read_tier_503);
+                                                   write_unavailable);
         if (admission == ApprovalReadAdmission::kRefused)
             return;
         const bool owner_mode = admission == ApprovalReadAdmission::kOwner;
@@ -453,12 +459,8 @@ void register_approval_routes(HttpRouteSink& sink, Deps deps) {
         const auto authority = owner_mode
                                    ? std::optional<TierAuthority>{TierAuthority::kApproveDenied}
                                    : resolve_tier_authority(deps.tier_fn, req);
-        if (!authority) {
-            write_read_tier_503(res);
-            return;
-        }
-        if (!session) {
-            write_read_tier_503(res);
+        if (!authority || !session) {
+            write_unavailable(res);
             return;
         }
         nlohmann::json arr = nlohmann::json::array();
@@ -485,7 +487,10 @@ void register_approval_routes(HttpRouteSink& sink, Deps deps) {
                                                               : std::optional<auth::Session>{};
                  const auto admission = admit_approval_read(
                      req, res, session ? &*session : nullptr, deps.perm_fn, deps.read_probe_fn,
-                     write_read_tier_503);
+                     [&](httplib::Response& r) {
+                         audit_read_tier_unavailable(deps.audit_fn, req, "legacy_count");
+                         write_read_tier_503(r);
+                     });
                  if (admission == ApprovalReadAdmission::kRefused)
                      return;
                  if (!deps.approval_manager) {

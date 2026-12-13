@@ -3069,6 +3069,10 @@ TEST_CASE("owner admission: an RBAC store that cannot be read is a 503 with no r
         }
         CHECK_FALSE(s.audited("admission=owner"));
         CHECK_FALSE(s.audited("approval.read|success"));
+        // Every REST refusal writes the failure row (#4654 adb-2): the five REST routes asked above.
+        for (const char* surface : {"legacy_list", "legacy_count", "list", "count", "detail"})
+            CHECK(s.audited(std::string("approval.read|failure|read tier unavailable; surface=") +
+                            surface));
         auto rows = audit.query(AuditQuery{.action = "auth.permission_required", .limit = 50});
         REQUIRE(rows.has_value());
         CHECK(rows->empty());
