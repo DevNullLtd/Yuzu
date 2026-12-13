@@ -5184,3 +5184,51 @@ TEST_CASE("#5766 S1 watchdog: a forced hang ends the child with exit code 3 and 
                    "ending the test process") != std::string::npos);
 }
 #endif // _WIN32
+
+TEST_CASE("#2469: guardian_loop_fault_backoff caps at 1 s, floors at one slice, never wraps",
+          "[spark][guardian][drain][maint]") {
+    // The production bound is kDefaultPeriodicBoundMs (5 s), so the cap branch is the one that
+    // ships; no threaded test observes it (they use small bounds to stay fast). Pinned here.
+    using std::chrono::milliseconds;
+    STATIC_REQUIRE(guardian_loop_fault_backoff(0) == kLoopFaultBackoffSlice);
+    STATIC_REQUIRE(guardian_loop_fault_backoff(1) == kLoopFaultBackoffSlice);
+    STATIC_REQUIRE(guardian_loop_fault_backoff(10) == milliseconds{10});
+    STATIC_REQUIRE(guardian_loop_fault_backoff(20) == milliseconds{20});
+    STATIC_REQUIRE(guardian_loop_fault_backoff(999) == milliseconds{999});
+    STATIC_REQUIRE(guardian_loop_fault_backoff(1'000) == kLoopFaultBackoffMax);
+    constexpr auto kProductionBound = GuardianOutboxDrainWorker::kDefaultPeriodicBoundMs;
+    STATIC_REQUIRE(guardian_loop_fault_backoff(kProductionBound) == kLoopFaultBackoffMax);
+    STATIC_REQUIRE(guardian_loop_fault_backoff(std::numeric_limits<std::uint64_t>::max()) ==
+                   kLoopFaultBackoffMax);
+    STATIC_REQUIRE(kLoopFaultBackoffMax == milliseconds{1'000});
+}
+
+TEST_CASE("#2469: a fault in the start-up jitter draw is counted and the worker runs on",
+          "[spark][guardian][drain][maint]") {
+    // The jitter draw takes sig_->mu before the loop starts. Its catch must count the fault and
+    // let the loop run unjittered; without it the throw reaches the last-resort catch and the
+    // worker never cycles.
+    //
+    // MUTATION EVIDENCE (run at verify time, not asserted here): rethrow from the jitter catch
+    // -> the worker ends at the last-resort catch -> loop_cycles stays 0 and r1 is never paged
+    // -> red.
+    JournalRig rig;
+    rig.persist("r1");
+    CollectingSink sink;
+    // Short cadences so the jittered boot page (deferred up to one page interval) lands quickly.
+    GuardianOutboxDrainWorker worker(*rig.rt, std::ref(sink), /*periodic_bound_ms=*/5,
+                                     {.journal = rig.journal,
+                                      .page_interval = 50ms,
+                                      .prune_interval = 50ms,
+                                      .jitter = true});
+    worker.inject_jitter_draw_throw_for_test();
+    worker.start();
+    REQUIRE(spin_until([&] { return worker.loop_cycles_for_test() >= 3; }));
+    CHECK(spin_until([&] {
+        std::lock_guard<std::mutex> lk{sink.mu};
+        return std::any_of(sink.sent.begin(), sink.sent.end(),
+                           [](const OutboxEntry& e) { return e.event_id == "e-r1"; });
+    }));
+    worker.stop();
+    CHECK(worker.journal_maint_exception_count() == 1);
+}

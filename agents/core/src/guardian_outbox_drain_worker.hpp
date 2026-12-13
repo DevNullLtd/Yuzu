@@ -167,6 +167,19 @@ inline constexpr std::chrono::milliseconds kLoopFaultBackoffMax{1'000};
 /// them, so stop() never waits out the whole back-off before its join returns.
 inline constexpr std::chrono::milliseconds kLoopFaultBackoffSlice{10};
 
+/// #2469: the back-off loop() takes after a caught iteration fault, for a given periodic bound:
+/// the smaller of the bound and kLoopFaultBackoffMax, floored at one kLoopFaultBackoffSlice so a
+/// zero bound cannot spin. Compared in the bound's own unsigned type so a huge bound cannot wrap
+/// negative. Pure, so the boundaries are table-tested without a thread.
+[[nodiscard]] constexpr std::chrono::milliseconds
+guardian_loop_fault_backoff(std::uint64_t periodic_bound_ms) noexcept {
+    if (periodic_bound_ms >= static_cast<std::uint64_t>(kLoopFaultBackoffMax.count()))
+        return kLoopFaultBackoffMax;
+    const std::chrono::milliseconds bound{
+        static_cast<std::chrono::milliseconds::rep>(periodic_bound_ms)};
+    return bound < kLoopFaultBackoffSlice ? kLoopFaultBackoffSlice : bound;
+}
+
 /// How far a RECONNECT-forced page may be deferred when jitter is on (item 12). Small on
 /// purpose: the kick exists for promptness, and replay volume is bucket-paced anyway, so a
 /// few seconds of fleet spread costs nothing an operator would notice while turning a
@@ -419,6 +432,13 @@ public:
     /// threading rules as inject_loop_tail_throw_for_test. No production caller.
     void inject_post_consume_throw_for_test(std::uint64_t count = 1) noexcept {
         inject_post_consume_throws_.store(count, std::memory_order_relaxed);
+    }
+
+    /// TEST-ONLY (#2469): arm `count` throws inside loop()'s start-up phase-jitter draw (only
+    /// reached with maint.jitter on), modelling its lock failing. Same consumption and threading
+    /// rules as inject_loop_tail_throw_for_test. No production caller.
+    void inject_jitter_draw_throw_for_test(std::uint64_t count = 1) noexcept {
+        inject_jitter_draw_throws_.store(count, std::memory_order_relaxed);
     }
 
     /// TEST-ONLY (#5766): arm a ONE-SHOT throw inside one of wrapped_send()'s three fail-open read
@@ -749,6 +769,8 @@ private:
     std::atomic<std::uint64_t> inject_loop_tail_throws_{0};
     /// TEST-ONLY: see inject_post_consume_throw_for_test(). Default 0 = inert in production.
     std::atomic<std::uint64_t> inject_post_consume_throws_{0};
+    /// TEST-ONLY: see inject_jitter_draw_throw_for_test(). Default 0 = inert in production.
+    std::atomic<std::uint64_t> inject_jitter_draw_throws_{0};
     /// Consume one armed test throw: decrement only while positive (compare-exchange), so a
     /// concurrent re-arm or clear from the test thread can never wrap the count. True = throw.
     static bool take_injected_throw(std::atomic<std::uint64_t>& armed) noexcept {

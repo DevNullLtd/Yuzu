@@ -557,6 +557,8 @@ void GuardianOutboxDrainWorker::loop() {
         // than not at all (the timers are only moved after both draws succeed).
         try {
             std::lock_guard<std::mutex> lk{sig_->mu}; // the RNG lives under this lock
+            if (take_injected_throw(inject_jitter_draw_throws_)) // TEST-ONLY seam, inert at 0
+                throw std::runtime_error{"injected jitter-draw throw (#2469 seam)"};
             const auto prune_offset = guardian_jitter_offset(jitter_rng_, maint_.prune_interval);
             const auto page_offset = guardian_jitter_offset(jitter_rng_, maint_.page_interval);
             last_prune -= prune_offset;
@@ -664,15 +666,10 @@ void GuardianOutboxDrainWorker::loop() {
     // lock-free stop_requested() between them, so a stop() during the back-off is seen within
     // one slice and join() is not held up for the full delay. Without a back-off a persistent
     // fault is a hot loop (the next iteration skips the wait whenever skip_wait is set, and the
-    // wait's lock may be what throws). The delay is floored at one slice so a zero periodic
-    // bound cannot turn it into a spin, and compared in the bound's own unsigned type so a huge
-    // bound cannot wrap negative.
+    // wait's lock may be what throws). The duration is guardian_loop_fault_backoff() (floored,
+    // capped, wrap-safe; see its doc).
     const auto loop_fault_backoff = [this]() noexcept {
-        const auto total =
-            periodic_bound_ms_ >= static_cast<std::uint64_t>(kLoopFaultBackoffMax.count())
-                ? kLoopFaultBackoffMax
-                : (std::max)(std::chrono::milliseconds(periodic_bound_ms_),
-                             kLoopFaultBackoffSlice);
+        const auto total = guardian_loop_fault_backoff(periodic_bound_ms_);
         const auto deadline = std::chrono::steady_clock::now() + total;
         while (!stop_requested()) {
             const auto now = std::chrono::steady_clock::now();
