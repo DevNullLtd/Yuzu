@@ -53,7 +53,7 @@ using yuzu::agent::read_open_descriptors;
 using yuzu::agent::read_open_descriptors_for_test;
 namespace sh = yuzu::shared;
 
-// The numbers ADR-3019 states (D1 the process cap, D5 the name cap, D6 the list caps, the table caps
+// The numbers ADR-3012 states (D1 the process cap, D5 the name cap, D6 the list caps, the table caps
 // and the deadline) and the ADR-3008 paragraph repeats. A change to one is a change to those
 // documents, and it fails here until the code and the documents agree.
 static_assert(sh::kMaxProcessDetailRows == 16384);
@@ -277,7 +277,7 @@ TEST_CASE("a real listing of this process names each kind of descriptor it holds
         REQUIRE(p != nullptr);
         CHECK(p->kind == sh::DescriptorKind::pipe);
         REQUIRE(p->name.has_value());
-        // ADR-3019 D7: Linux names a pipe with the kernel's own label, which carries the row's own
+        // ADR-3012 D7: Linux names a pipe with the kernel's own label, which carries the row's own
         // inode; macOS gives a pipe no name.
 #if defined(__APPLE__)
         CHECK(p->name->empty());
@@ -341,7 +341,7 @@ TEST_CASE("a pid that cannot exist is one exited entry with no rows",
     CHECK(read.list.outcome == sh::ListOutcome::listed);
     REQUIRE(read.list.processes.size() == 1);
     CHECK(read.list.processes[0].pid == 0x7fffffffu);
-    // ADR-3019 D4: "no such file" is `exited` only where /proc shows every account's processes. On a
+    // ADR-3012 D4: "no such file" is `exited` only where /proc shows every account's processes. On a
     // hidepid=2 mount, or one whose options cannot be read, the same answer is `unreadable`; those
     // outcomes are pinned with controlled mount text in test_open_descriptors_linux.cpp. The host's
     // own mount table is judged here with the judge the reader uses.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lexical gate for the open-descriptor reader (agent core, ADR-3019).
+"""Lexical gate for the open-descriptor reader (agent core, ADR-3012).
 
 The reader describes what a process has open and never reads it, so what it may call is pinned in
 source text:
@@ -13,7 +13,7 @@ source text:
   * the one other /proc file the TU names is this process's `mountinfo`, read once for the hidepid
     judge (agents/shared/proc_visibility.hpp);
   * one bounded read, on the TU's own slot, with the caller's deadline;
-  * a name that fills its buffer is a cut name (ADR-3019 D5): the Linux link text and the macOS
+  * a name that fills its buffer is a cut name (ADR-3012 D5): the Linux link text and the macOS
     vnode path are each compared with `>=` against the buffer, written once, so a name of exactly
     the buffer's size is never read as whole;
   * the time budget is counted from the call: the start is taken from the steady clock in
@@ -118,7 +118,7 @@ BUDGET_STARTED_AT_CALL = re.compile(
 SLOT_DEFINITION = re.compile(r"\bSingleFlightSlot\s*&\s*g_open_descriptor_slot\s*=")
 SEAM = re.compile(r"\b(?:read_open_descriptors_for_test|open_descriptor_read_seam)\b")
 # The reader and its public header are agent-core's: a plugin that names either is a plugin that
-# reads another process's descriptors, which is a new action with its own review (ADR-3019 D8).
+# reads another process's descriptors, which is a new action with its own review (ADR-3012 D8).
 READER = re.compile(r"\bread_open_descriptors\b|\bopen_descriptor_read\.hpp\b")
 READER_ALLOWED: set[str] = set()
 

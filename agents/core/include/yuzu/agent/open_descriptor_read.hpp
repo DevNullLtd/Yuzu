@@ -2,9 +2,9 @@
 
 /**
  * open_descriptor_read.hpp -- what one process, or every process, has open, in one bounded call
- * (ADR-3008, ADR-3019). Agent-core runs the read on its own slot; a plugin calls the function and
+ * (ADR-3008, ADR-3012). Agent-core runs the read on its own slot; a plugin calls the function and
  * gets copied rows. The row types, every decision that builds a row, the outcomes and the limits of
- * the snapshot are in open_descriptors.hpp and docs/adr/3019-open-descriptors-of-a-process.md.
+ * the snapshot are in open_descriptors.hpp and docs/adr/3012-open-descriptors-of-a-process.md.
  *
  * Linux and macOS only: on Windows the answer is Completed with ListOutcome::unsupported and no
  * worker is started.

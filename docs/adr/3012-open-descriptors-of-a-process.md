@@ -18,7 +18,7 @@ related: ["3008-bounded-os-calls-in-agent-core", "3009-cap-sys-ptrace-on-the-pac
 context-refs: ["agents/core/include/yuzu/agent/open_descriptor_read.hpp", "agents/core/src/open_descriptor_read.cpp", "agents/shared/open_descriptors.hpp", "agents/shared/proc_net_sockets.hpp", "tests/test_open_descriptors_lexical.py", "tests/unit/test_open_descriptors_linux.cpp", "tests/unit/test_open_descriptors_macos.cpp", "tests/unit/test_open_descriptor_read.cpp"]
 ---
 
-# ADR-3019: the open descriptors of a process
+# ADR-3012: the open descriptors of a process
 
 ## Context
 
