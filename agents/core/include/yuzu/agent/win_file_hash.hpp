@@ -52,9 +52,15 @@
  * One call per process is in flight: a second concurrent call answers `Busy` at once and starts no
  * worker. A call past its deadline answers `TimedOut`; its worker stops at the next chunk boundary
  * (its own deadline has passed too), or, when it is blocked inside one ReadFile, stays blocked until the
- * OS returns and then closes the duplicate and the data handle on its own thread. Callers are answered
- * `Abandoned` until it has. A refusal by the outstanding-call ceiling is `Rejected`, and the owners are
- * then closed on the calling thread.
+ * OS returns. Callers are answered `Abandoned` until it has returned. A refusal by the outstanding-call
+ * ceiling is `Rejected`.
+ *
+ * WHO CLOSES THE HANDLES. The duplicate is made on the calling thread, the only thread on which the
+ * caller's handle is known to be open, and handed to the worker: once a call is admitted the worker is
+ * the sole owner of the duplicate and of the data handle, and closes both on its own thread, inside its
+ * body, before the slot is freed (a worker blocked in a ReadFile closes them after the OS returns, and
+ * only then frees the slot). A call whose worker never runs (`Busy`, `Abandoned`, `Rejected`, or a
+ * budget already spent) closes its unused duplicate on the calling thread; no data handle exists then.
  *
  * `cancel` is read before every chunk (and before the first open): once it is set the call ends with
  * `cancelled` at the next chunk boundary, with no digest. A null `cancel` is never cancelled.
@@ -167,10 +173,11 @@ struct HandleHashOps {
     std::function<std::optional<std::size_t>(std::uint64_t at, char* buf, std::size_t len, std::uint32_t& os_error)> read;
 };
 
-/// Test seam: the same driver, flow and result as hash_file_handle_bounded, over injected ops and a slot
-/// of the test's own (it must outlive any abandoned worker: never destroy it). For test binaries only.
-/// No default arguments (see keychain_read.hpp).
-YUZU_EXPORT HandleHashResult hash_file_handle_for_test(SingleFlightSlot& slot, HandleHashOps ops,
+/// Test seam: the same driver, flow and result as hash_file_handle_bounded, over injected ops (non-null,
+/// handed over: the worker destroys them before it frees the slot, a call that never runs destroys them on
+/// the calling thread) and a slot of the test's own (it must outlive any abandoned worker: never destroy
+/// it). For test binaries only. No default arguments (see keychain_read.hpp).
+YUZU_EXPORT HandleHashResult hash_file_handle_for_test(SingleFlightSlot& slot, std::unique_ptr<HandleHashOps> ops,
                                                       std::uint64_t max_bytes,
                                                       std::chrono::milliseconds deadline,
                                                       std::shared_ptr<const std::atomic<bool>> cancel);

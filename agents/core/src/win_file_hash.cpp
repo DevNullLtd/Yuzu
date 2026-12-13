@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <memory>
 #include <utility>
 
 namespace yuzu::agent::win {
@@ -167,9 +168,9 @@ namespace fsw = yuzu::shared::fs_walk;
 // Process-wide: one hash in flight.
 SingleFlightSlot& g_hash_slot = detail::new_slot();
 
-/// The two handles of one call. Their owners close them wherever the last reference to the ops ends: on
-/// the worker when it returns (a blocked worker closes them after the call), or on the calling thread
-/// when the worker never ran.
+/// The two handles of one call. The ops hold the only references to it, so the handles close when the
+/// ops end: on the worker, inside its body (so before the slot is freed, however late the OS returns), or
+/// on the calling thread when the worker never ran.
 struct OsFile {
     yuzu::win::NoReparseHandle held; ///< the duplicate of the caller's handle: queried, never read
     yuzu::win::NoReparseHandle data; ///< the ReOpenFile handle: a file object of its own, with its own position
@@ -191,11 +192,12 @@ std::optional<HandleHashFacts> facts_of(HANDLE h, std::uint32_t& os_error) {
                            *stamp};
 }
 
-/// The OS calls of one hash, over the handles `os` owns.
-HandleHashOps os_ops(std::shared_ptr<OsFile> os) {
-    HandleHashOps ops;
-    ops.held_facts = [os](std::uint32_t& os_error) { return facts_of(os->held.get(), os_error); };
-    ops.reopen = [os]() -> std::uint32_t {
+/// The OS calls of one hash, over the handles `os` owns. The caller hands `os` over and keeps no
+/// reference to it.
+std::unique_ptr<HandleHashOps> os_ops(std::shared_ptr<OsFile> os) {
+    auto ops = std::make_unique<HandleHashOps>();
+    ops->held_facts = [os](std::uint32_t& os_error) { return facts_of(os->held.get(), os_error); };
+    ops->reopen = [os]() -> std::uint32_t {
         // The one data-right open. ReOpenFile makes a new file object on the same file, so the caller's file
         // position cannot move; no backup semantics, no privilege.
         yuzu::win::NoReparseHandle data{ReOpenFile(os->held.get(), FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
@@ -206,8 +208,8 @@ HandleHashOps os_ops(std::shared_ptr<OsFile> os) {
         os->data = std::move(data);
         return 0;
     };
-    ops.data_facts = [os](std::uint32_t& os_error) { return facts_of(os->data.get(), os_error); };
-    ops.read = [os](std::uint64_t at, char* buf, std::size_t len,
+    ops->data_facts = [os](std::uint32_t& os_error) { return facts_of(os->data.get(), os_error); };
+    ops->read = [os](std::uint64_t at, char* buf, std::size_t len,
                     std::uint32_t& os_error) -> std::optional<std::size_t> {
         const auto got = fsw::read_file_once(os->data.get())(at, buf, len);
         if (!got)
@@ -246,7 +248,7 @@ struct BackgroundIo { // no thread mode off Windows
 
 /// The one flow behind the exported function and the test seam. The driver is instantiated here so every
 /// byte the detached thread runs is agent-core text.
-HandleHashResult run(SingleFlightSlot& slot, HandleHashOps ops, std::uint64_t max_bytes,
+HandleHashResult run(SingleFlightSlot& slot, std::unique_ptr<HandleHashOps> ops, std::uint64_t max_bytes,
                      std::chrono::milliseconds deadline, std::shared_ptr<const std::atomic<bool>> cancel,
                      HashIoMode io_mode) {
     deadline = (std::min)(deadline, kHandleHashDeadlineCeiling);
@@ -256,9 +258,13 @@ HandleHashResult run(SingleFlightSlot& slot, HandleHashOps ops, std::uint64_t ma
     // a second answers Busy at once and starts no worker.
     auto flight = ::yuzu::agent::detail::bounded_single_flight(
         slot, deadline, SlotWait::none,
-        [ops = std::move(ops), max_bytes, stop_at, cancel = std::move(cancel), io_mode] {
+        [ops = std::move(ops), max_bytes, stop_at, cancel = std::move(cancel), io_mode]() mutable {
+            // Moved into a local: the ops (and with them both handles) end with this body, before the driver
+            // frees the slot, however late the OS returns. A moved-from unique_ptr is empty, so no other copy
+            // of the closures is left to close them later or elsewhere.
+            const std::unique_ptr<HandleHashOps> mine = std::move(ops);
             const BackgroundIo mode{io_mode}; // for the worker thread only, ended when the worker returns
-            return hash_open_file(ops, max_bytes, stop_at, cancel.get());
+            return hash_open_file(*mine, max_bytes, stop_at, cancel.get());
         });
     HandleHashResult out = flight.value ? std::move(*flight.value) : HandleHashResult{};
     out.status = flight.status; // a call that did not complete keeps no answer
@@ -282,7 +288,7 @@ HandleHashResult hash_file_handle_bounded([[maybe_unused]] void* file_handle,
     }
     // Duplicated here, on the calling thread, into an owner: the worker then holds a handle of its own that
     // stays valid however long it lives and whatever the caller does with theirs.
-    const auto os = std::make_shared<OsFile>();
+    auto os = std::make_shared<OsFile>();
     HANDLE raw = INVALID_HANDLE_VALUE;
     const bool duplicated =
         DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &raw, 0, FALSE, DUPLICATE_SAME_ACCESS) != FALSE;
@@ -293,7 +299,7 @@ HandleHashResult hash_file_handle_bounded([[maybe_unused]] void* file_handle,
         out.os_error = duplicate_error;
         return out;
     }
-    return run(g_hash_slot, os_ops(os), max_bytes, deadline, std::move(cancel), io_mode);
+    return run(g_hash_slot, os_ops(std::move(os)), max_bytes, deadline, std::move(cancel), io_mode);
 #else
     // This build has no handle to hash: answered before any worker starts.
     out.outcome = Outcome::unsupported;
@@ -301,7 +307,8 @@ HandleHashResult hash_file_handle_bounded([[maybe_unused]] void* file_handle,
 #endif
 }
 
-HandleHashResult hash_file_handle_for_test(SingleFlightSlot& slot, HandleHashOps ops, std::uint64_t max_bytes,
+HandleHashResult hash_file_handle_for_test(SingleFlightSlot& slot, std::unique_ptr<HandleHashOps> ops,
+                                           std::uint64_t max_bytes,
                                            std::chrono::milliseconds deadline,
                                            std::shared_ptr<const std::atomic<bool>> cancel) {
     return run(slot, std::move(ops), max_bytes, deadline, std::move(cancel), HashIoMode::normal);

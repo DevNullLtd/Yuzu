@@ -88,22 +88,22 @@ HandleHashFacts regular_file(std::uint64_t size) {
 }
 
 /// Ops over a healthy file whose facts are `facts`: the data handle shows the same facts and the file
-/// reads as empty.
-HandleHashOps counted_ops(const std::shared_ptr<Calls>& calls, const HandleHashFacts& facts) {
-    HandleHashOps ops;
-    ops.held_facts = [calls, facts](std::uint32_t&) -> std::optional<HandleHashFacts> {
+/// reads as empty. The seam takes the ops by owning pointer: a moved-from one holds nothing.
+std::unique_ptr<HandleHashOps> counted_ops(const std::shared_ptr<Calls>& calls, const HandleHashFacts& facts) {
+    auto ops = std::make_unique<HandleHashOps>();
+    ops->held_facts = [calls, facts](std::uint32_t&) -> std::optional<HandleHashFacts> {
         ++calls->held;
         return facts;
     };
-    ops.reopen = [calls]() -> std::uint32_t {
+    ops->reopen = [calls]() -> std::uint32_t {
         ++calls->reopen;
         return 0;
     };
-    ops.data_facts = [calls, facts](std::uint32_t&) -> std::optional<HandleHashFacts> {
+    ops->data_facts = [calls, facts](std::uint32_t&) -> std::optional<HandleHashFacts> {
         ++calls->data;
         return facts;
     };
-    ops.read = [calls](std::uint64_t, char*, std::size_t, std::uint32_t&) -> std::optional<std::size_t> {
+    ops->read = [calls](std::uint64_t, char*, std::size_t, std::uint32_t&) -> std::optional<std::size_t> {
         ++calls->read;
         return std::size_t{0};
     };
@@ -122,10 +122,11 @@ using ReadLog = std::vector<std::pair<std::uint64_t, std::size_t>>; // (offset, 
 
 /// Ops over a file whose stamp says `stamped_size` bytes and whose reads serve `content`, logging each
 /// request. The log is read after the call completed.
-HandleHashOps serving_ops(const std::shared_ptr<Calls>& calls, std::shared_ptr<const std::string> content,
-                          std::uint64_t stamped_size, std::shared_ptr<ReadLog> log) {
-    HandleHashOps ops = counted_ops(calls, regular_file(stamped_size));
-    ops.read = [calls, content = std::move(content), log = std::move(log)](
+std::unique_ptr<HandleHashOps> serving_ops(const std::shared_ptr<Calls>& calls,
+                                           std::shared_ptr<const std::string> content, std::uint64_t stamped_size,
+                                           std::shared_ptr<ReadLog> log) {
+    auto ops = counted_ops(calls, regular_file(stamped_size));
+    ops->read = [calls, content = std::move(content), log = std::move(log)](
                    std::uint64_t at, char* buf, std::size_t len, std::uint32_t&) -> std::optional<std::size_t> {
         ++calls->read;
         if (log)
@@ -163,10 +164,10 @@ void check_ended(const HandleHashResult& r, HandleHashOutcome why) {
 
 /// An open gate-controlled stall of the held-facts query: the first call into it announces itself on
 /// `entered`, then waits for `opened`.
-HandleHashOps stalled_ops(const std::shared_ptr<Calls>& calls, std::shared_future<void> opened,
-                          std::shared_ptr<std::promise<void>> entered) {
-    HandleHashOps ops = counted_ops(calls, regular_file(1));
-    ops.held_facts = [opened = std::move(opened), entered = std::move(entered),
+std::unique_ptr<HandleHashOps> stalled_ops(const std::shared_ptr<Calls>& calls, std::shared_future<void> opened,
+                                           std::shared_ptr<std::promise<void>> entered) {
+    auto ops = counted_ops(calls, regular_file(1));
+    ops->held_facts = [opened = std::move(opened), entered = std::move(entered),
                       calls](std::uint32_t&) -> std::optional<HandleHashFacts> {
         if (++calls->held == 1)
             entered->set_value();
@@ -272,8 +273,8 @@ TEST_CASE("a failed query keeps its own cause and its OS code, never ok",
                             Failure{0, HandleHashOutcome::unknown}}) {
         INFO(f.os_error);
         auto calls = std::make_shared<Calls>();
-        HandleHashOps ops = counted_ops(calls, regular_file(1));
-        ops.held_facts = [calls, f](std::uint32_t& os_error) -> std::optional<HandleHashFacts> {
+        auto ops = counted_ops(calls, regular_file(1));
+        ops->held_facts = [calls, f](std::uint32_t& os_error) -> std::optional<HandleHashFacts> {
             ++calls->held;
             os_error = f.os_error;
             return std::nullopt;
@@ -314,11 +315,11 @@ TEST_CASE("a never-returning query times out, then Abandoned, then recovers",
     auto entered = std::make_shared<std::promise<void>>();
     auto entered_f = entered->get_future();
     auto calls = std::make_shared<Calls>();
-    const HandleHashOps stalled = stalled_ops(calls, gate.get_future().share(), entered);
+    const auto opened = gate.get_future().share();
 
     HandleHashResult first;
     yuzu::test::must_return_within(10s, "handle hash, never returns", [&] {
-        first = hash_file_handle_for_test(slot, stalled, 100, 200ms, nullptr);
+        first = hash_file_handle_for_test(slot, stalled_ops(calls, opened, entered), 100, 200ms, nullptr);
     });
     CHECK(first.status == BoundedStatus::TimedOut);
     CHECK(first.hex.empty());
@@ -326,7 +327,7 @@ TEST_CASE("a never-returning query times out, then Abandoned, then recovers",
 
     HandleHashResult second;
     yuzu::test::must_return_within(10s, "handle hash on an abandoned slot", [&] {
-        second = hash_file_handle_for_test(slot, stalled, 100, kNeverHit, nullptr);
+        second = hash_file_handle_for_test(slot, stalled_ops(calls, opened, entered), 100, kNeverHit, nullptr);
     });
     CHECK(second.status == BoundedStatus::Abandoned);
     CHECK(second.hex.empty());
@@ -385,9 +386,10 @@ TEST_CASE("a second call while one is in flight answers Busy at once and starts 
     auto entered = std::make_shared<std::promise<void>>();
     auto entered_f = entered->get_future();
     auto healthy_calls = std::make_shared<Calls>();
-    const HandleHashOps healthy = stalled_ops(healthy_calls, gate.get_future().share(), entered);
-    first = std::async(std::launch::async,
-                       [&] { return hash_file_handle_for_test(slot, healthy, 100, kNeverHit, nullptr); });
+    auto healthy = stalled_ops(healthy_calls, gate.get_future().share(), entered);
+    first = std::async(std::launch::async, [&] {
+        return hash_file_handle_for_test(slot, std::move(healthy), 100, kNeverHit, nullptr);
+    });
     REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
 
     auto other_calls = std::make_shared<Calls>();
@@ -429,11 +431,10 @@ TEST_CASE("a call refused by the outstanding-call ceiling is Rejected, runs no o
         auto token = std::make_shared<int>(0);
         const std::weak_ptr<int> owner = token;
         auto make_ops = [&, token = std::move(token)]() mutable {
-            HandleHashOps ops = stalled_ops(calls, opened, entered);
-            ops.reopen = [token = std::move(token)]() -> std::uint32_t { return 0; };
+            auto ops = stalled_ops(calls, opened, entered);
+            ops->reopen = [token = std::move(token)]() -> std::uint32_t { return 0; };
             return ops;
         };
-        // A temporary, never a named local: a moved-from std::function can keep its closure alive.
         const auto r = hash_file_handle_for_test(slot, make_ops(), 100, 20ms, nullptr);
         if (r.status == BoundedStatus::Rejected) {
             refused = true;
@@ -462,8 +463,8 @@ TEST_CASE("the data-right open is made once, after the judgment, and its failure
                             Failure{1117, HandleHashOutcome::reopen_failed}}) {
         INFO(f.os_error);
         auto calls = std::make_shared<Calls>();
-        HandleHashOps ops = counted_ops(calls, regular_file(10));
-        ops.reopen = [calls, f]() -> std::uint32_t {
+        auto ops = counted_ops(calls, regular_file(10));
+        ops->reopen = [calls, f]() -> std::uint32_t {
             ++calls->reopen;
             return f.os_error;
         };
@@ -492,8 +493,8 @@ TEST_CASE("the data handle is judged again before the first read",
         auto calls = std::make_shared<Calls>();
         HandleHashFacts later = regular_file(10);
         later.attributes = c.attributes;
-        HandleHashOps ops = counted_ops(calls, regular_file(10));
-        ops.data_facts = [calls, later](std::uint32_t&) -> std::optional<HandleHashFacts> {
+        auto ops = counted_ops(calls, regular_file(10));
+        ops->data_facts = [calls, later](std::uint32_t&) -> std::optional<HandleHashFacts> {
             ++calls->data;
             return later;
         };
@@ -521,8 +522,8 @@ TEST_CASE("a data handle on another file, or one that grew past the cap, is refu
         HandleHashFacts later = regular_file(m.size);
         later.stamp.dev = m.dev;
         later.stamp.id = m.id;
-        HandleHashOps ops = counted_ops(calls, regular_file(10));
-        ops.data_facts = [calls, later](std::uint32_t&) -> std::optional<HandleHashFacts> {
+        auto ops = counted_ops(calls, regular_file(10));
+        ops->data_facts = [calls, later](std::uint32_t&) -> std::optional<HandleHashFacts> {
             ++calls->data;
             return later;
         };
@@ -535,8 +536,8 @@ TEST_CASE("a data handle on another file, or one that grew past the cap, is refu
 TEST_CASE("a failed query of the data handle keeps its own cause and its OS code",
           "[win_file_hash][bounded_os_call][agent]") {
     auto calls = std::make_shared<Calls>();
-    HandleHashOps ops = counted_ops(calls, regular_file(10));
-    ops.data_facts = [calls](std::uint32_t& os_error) -> std::optional<HandleHashFacts> {
+    auto ops = counted_ops(calls, regular_file(10));
+    ops->data_facts = [calls](std::uint32_t& os_error) -> std::optional<HandleHashFacts> {
         ++calls->data;
         os_error = 1117;
         return std::nullopt;
@@ -586,8 +587,8 @@ TEST_CASE("short reads are followed to the end of the file",
           "[win_file_hash][bounded_os_call][agent]") {
     const auto content = file_content(10000);
     auto calls = std::make_shared<Calls>();
-    HandleHashOps ops = serving_ops(calls, content, 10000, nullptr);
-    ops.read = [content](std::uint64_t at, char* buf, std::size_t len, std::uint32_t&) -> std::optional<std::size_t> {
+    auto ops = serving_ops(calls, content, 10000, nullptr);
+    ops->read = [content](std::uint64_t at, char* buf, std::size_t len, std::uint32_t&) -> std::optional<std::size_t> {
         if (at >= content->size())
             return std::size_t{0};
         const std::size_t n = (std::min)({len, std::size_t{1000}, content->size() - static_cast<std::size_t>(at)});
@@ -604,9 +605,9 @@ TEST_CASE("a count past the request is clamped to it, and the total never passes
           "[win_file_hash][bounded_os_call][agent]") {
     const auto content = file_content(150000);
     auto calls = std::make_shared<Calls>();
-    HandleHashOps ops = serving_ops(calls, content, 150000, nullptr);
+    auto ops = serving_ops(calls, content, 150000, nullptr);
     // Over-reports every full chunk by 5000 bytes it never wrote.
-    ops.read = [content](std::uint64_t at, char* buf, std::size_t len, std::uint32_t&) -> std::optional<std::size_t> {
+    ops->read = [content](std::uint64_t at, char* buf, std::size_t len, std::uint32_t&) -> std::optional<std::size_t> {
         if (at >= content->size())
             return std::size_t{0};
         const std::size_t n = (std::min)(len, content->size() - static_cast<std::size_t>(at));
@@ -656,9 +657,9 @@ TEST_CASE("a stamp that differs after the last read is changed with no digest, w
         INFO(move.field);
         auto calls = std::make_shared<Calls>();
         const auto content = file_content(100);
-        HandleHashOps ops = serving_ops(calls, content, 100, nullptr);
+        auto ops = serving_ops(calls, content, 100, nullptr);
         // The first query (the judgment on the data handle) is true; the one after the read is not.
-        ops.data_facts = [calls, apply = move.apply](std::uint32_t&) -> std::optional<HandleHashFacts> {
+        ops->data_facts = [calls, apply = move.apply](std::uint32_t&) -> std::optional<HandleHashFacts> {
             HandleHashFacts facts = regular_file(100);
             if (++calls->data > 1)
                 apply(facts.stamp);
@@ -684,8 +685,8 @@ TEST_CASE("a failed read keeps its own cause and OS code and offers no digest",
         INFO(f.os_error);
         const auto content = file_content(200000);
         auto calls = std::make_shared<Calls>();
-        HandleHashOps ops = serving_ops(calls, content, 200000, nullptr);
-        ops.read = [calls, f](std::uint64_t, char* buf, std::size_t len,
+        auto ops = serving_ops(calls, content, 200000, nullptr);
+        ops->read = [calls, f](std::uint64_t, char* buf, std::size_t len,
                               std::uint32_t& os_error) -> std::optional<std::size_t> {
             if (++calls->read == 2) { // the second chunk fails
                 os_error = f.os_error;
@@ -708,8 +709,8 @@ TEST_CASE("a cancel set while reading stops at the next chunk with no digest",
     const auto content = file_content(300000);
     auto calls = std::make_shared<Calls>();
     const auto cancel = std::make_shared<std::atomic<bool>>(false);
-    HandleHashOps ops = serving_ops(calls, content, 300000, nullptr);
-    ops.read = [calls, cancel](std::uint64_t, char* buf, std::size_t len,
+    auto ops = serving_ops(calls, content, 300000, nullptr);
+    ops->read = [calls, cancel](std::uint64_t, char* buf, std::size_t len,
                                std::uint32_t&) -> std::optional<std::size_t> {
         if (++calls->read == 2)
             *cancel = true; // asked for between the second and the third chunk
@@ -729,8 +730,8 @@ TEST_CASE("the deadline is checked between chunks: a reader that never ends stop
     auto& slot = fresh_slot();
     auto calls = std::make_shared<Calls>();
     // A file of a terabyte that serves zeros for ever: only the deadline ends the call.
-    HandleHashOps ops = counted_ops(calls, regular_file(1ull << 40));
-    ops.read = [calls](std::uint64_t, char* buf, std::size_t len, std::uint32_t&) -> std::optional<std::size_t> {
+    auto ops = counted_ops(calls, regular_file(1ull << 40));
+    ops->read = [calls](std::uint64_t, char* buf, std::size_t len, std::uint32_t&) -> std::optional<std::size_t> {
         ++calls->read;
         std::memset(buf, 0, len);
         return len;
