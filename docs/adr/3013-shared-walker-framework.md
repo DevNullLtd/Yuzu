@@ -139,14 +139,25 @@ presents one disk under several names (snapshots, firmlinked data volumes, bind 
 searches each distinct searchable tree once. Equivalent views of the same tree are searched once; separate
 volumes or subvolumes on one disk stay separate, and any snapshot it declines is reported as not searched.
 
-### D7. Choosing where to look is a privileged act
+### D7. Choosing where to look across a tree is a privileged act
 
-A walk that returns names reveals the contents of a directory tree to whoever reads the answer. The
-authority to pick the root, or to ask for every volume, is therefore decided at the point the caller
-chooses it, and it is the same for every plugin that accepts a root: the same dispatch gate, and stored
-results in the same restricted read tier. A plugin that runs a fixed sweep with no caller-chosen root may
-keep a lighter gate for that sweep alone; adding a root parameter to it re-decides the gate. Every search is
-audited under the access-control spine (ADR-0033).
+A search across a directory tree discloses the names in it to whoever reads the answer. D7 governs the
+actions that search across a tree from a caller-chosen root, or across every volume, and return names:
+search by name and search by content hash. For every such action, wherever it is offered, the authority to
+choose the root is decided at the point the caller chooses it, and it is the same: one dispatch gate (an
+administrator or an approval, `AdminOrApproval`) and stored results in the restricted read tier. Every such
+search is audited under the access-control spine (ADR-0033).
+
+Outside D7, each for its own reason:
+
+- **A one-level listing of one named directory.** One call returns the names of one directory the caller
+  already named, capped, as its own audited dispatch under `FileRetrieval:Read`. Reading a tree this way
+  takes one audited call per directory, where a cross-tree search discloses a whole tree in one act.
+- **The component and certificate actions with an operator-chosen root.** They return only what the plugin
+  recognises (component identities, certificate objects), not the names in the tree. D7 adds no gate to
+  them: `scan` and `walk` keep their own approval gate, and every certificates row stays in the restricted
+  read tier.
+- **A fixed sweep with no caller-chosen root.**
 
 ### D8. The walk lists; reading a file is a separate, bounded act
 
@@ -206,6 +217,10 @@ cursor and stages, its user-directory rule and having no operator-chosen root, i
 debt. Where a consumer's behaviour
 differs from D3, D7 or D9 it changes to meet them; there is no mode that keeps a plugin's own rules.
 
+The plugins converge on three names. `files` carries every action of `file_search` and `filesystem`,
+`components` replaces `component_inventory`, and `certificates` keeps its name. No alias is kept for a name
+that goes.
+
 ## Initial shape
 
 The framework is layered, so that most of it can be tested without a disk.
@@ -241,7 +256,7 @@ code that does not meet one is listed under Migration debt, and that list only s
 4. The device's load is judged before and during a slice; there is no override.
 5. The walk never opens a file; a reader cannot be redirected by a link swapped in during the walk.
 6. Links and network mounts are never followed or entered.
-7. Choosing the root is an authorised act, gated and audited the same way for every plugin.
+7. Choosing the root of a cross-tree search is an authorised act, gated and audited the same way for every plugin.
 8. No plugin carries a walk of its own. The two that do are Migration debt and gain no caller.
 
 ## Migration debt
@@ -268,9 +283,10 @@ gains a caller of a walk listed here.
 - **Each plugin keeps its own walk (today's `filesystem` and `component_inventory`).** Rejected: it is the
   source of the differing answers. The rules for case, depth, coverage and device protection are written
   more than once, and every fix has to be made more than once.
-- **Merge the plugins into one.** Rejected as the means. Plugins differ in what they ask and what they
-  read, and in authority; the shared part is the walk. The framework is the unification; which plugin owns
-  which action is a separate, smaller decision.
+- **Merge the plugins into one as the means of unifying the walk.** Rejected. Plugins differ in what they
+  ask, what they read and in authority; the shared part is the walk, and the framework is the unification.
+  Separately, `file_search` and `filesystem` become one plugin (D13), because both answer questions about
+  files; that is a decision about names and ownership, not the means.
 - **A retained index only.** A retained identity index answers exact-content questions in seconds and is
   complementary (D12); it cannot answer name, pattern, component or version questions, so the walk remains.
 - **The operating system's own search indexer.** It indexes names and words for users, skips system
@@ -285,13 +301,15 @@ gains a caller of a walk listed here.
 
 - The same question gets the same answer from every plugin. Where two plugins differ (case, depth gaps,
   coverage, the default kind of match), one of them changes.
-- `filesystem`'s disk-search actions and `component_inventory` are rewritten onto the framework; the work
-  lands in separate changes, each one area.
-- A plugin that gains a caller-chosen root gains a gate and a restricted stored-result tier at the same
-  time (D7). The component and certificate plugins' fixed sweeps keep theirs. Because the stored tier is
-  decided per plugin today, this also tightens `filesystem`'s existing root-taking actions: callers that run
-  `search_dir` ungated now need approval, and its stored results leave live output and result sets, unless
-  action ownership is separated by a later decision.
+- `filesystem`'s disk-search actions and `component_inventory` are rewritten onto the framework, and the
+  actions of `file_search` and `filesystem` are offered by one plugin, `files` (D13); the work lands in
+  separate changes, each one area.
+- A cross-tree search action gains the dispatch gate and the restricted stored-result tier together (D7),
+  wherever it is offered. Through `files`, a caller who is not an administrator needs an approval to run
+  `search_dir`, which runs ungated in this build, and its stored results leave live output and result sets.
+  A one-level listing keeps its gate, and the component and certificate plugins keep their own. The stored
+  tier is derived per plugin in this build, so how `files`, which also holds actions that are not cross-tree
+  searches, carries that tier is an engineering decision of the merge that creates it, not of this ADR.
 - The bounded content readers move to a held-directory model where the walk can offer one; this changes the
   accepted path-based reading model of ADR-3008 and ADR-3010 and is carried out under them.
 - The agent's daily inventory sync is a consumer of the component sweep. Its migration keeps one useful
@@ -320,7 +338,9 @@ The framework is not called complete until, on a real device of each operating s
 5. A directory replaced by a link during a walk does not redirect a read of a match.
 6. A search of every volume from the server ends at an outcome for every device, including one that was
    busy, and says whether the stored matches were cut.
-7. A caller without the authority to choose a root is refused by every plugin that accepts one.
+7. A caller without the authority to choose the root of a cross-tree search is refused by every plugin that
+   offers one.
+8. The stored results of a migrated cross-tree search action are readable only in the restricted read tier.
 
 ## Review record
 
