@@ -25,7 +25,10 @@ Subscribe loop has no unit harness (bidi gRPC stream), so this pin is its covera
   3a. Each permit names `protective_terminal ? IngestPath::kProtective : <its path>` (governance
      F2); on the Subscribe path the flag comes only from `registry_.take_protective_answer` (the
      server's record of what it wrote), never from the frame; the gateway forwarder's synthetic
-     outcomes take their one permit with `enter_until_admitted` (F3).
+     outcomes take their one permit with `enter_until_admitted` (F3), or, in the bounded mode
+     forward_gateway_pending uses on the request thread (Gate 5 M2), with `enter_server_made`
+     (server-made on the protective route, so it takes the synthetic share and never borrows).
+     server.cpp names `SyntheticApply::kBounded` exactly once (that caller).
   4. notify_exec_tracker checks `ingest_gate_.this_thread_lost_slot()` (a frame that lost its
      permit in a store retry yield runs no tracker write).
   5. server.cpp sets the capacity from `resolve_response_ingest_capacity(` exactly once and wires
@@ -94,7 +97,9 @@ DIRECT_PERMIT_RE = (r"const auto ingest_permit = ingest_gate_\.enter\(protective
 DIRECT_PROTECTIVE = ("const bool protective_terminal = resp.status() != "
                      "pb::CommandResponse::RUNNING && registry_.take_protective_answer(agent_id, "
                      "resp.command_id());")
-SYNTH_ENTER = "permit.emplace(ingest_gate_.enter_until_admitted(path, abandon));"
+SYNTH_ENTER = ("permit.emplace(bounded ? ingest_gate_.enter_server_made(path) : "
+               "ingest_gate_.enter_until_admitted(path, abandon));")
+BOUNDED_CALLER = "detail::AgentServiceImpl::SyntheticApply::kBounded"
 
 
 def normalise(text: str) -> str:
@@ -171,7 +176,10 @@ def problems(svc: str, server: str, tally: str = "", executor: str = "") -> list
                    " registry_.take_protective_answer, just before its permit")
     if s.count(SYNTH_ENTER) != 1:
         out.append("process_gateway_synthetic_outcomes must take its one permit with"
-                   " enter_until_admitted")
+                   " enter_until_admitted (or enter_server_made in its bounded mode)")
+    if server.count(BOUNDED_CALLER) != 1:
+        out.append("server.cpp's forward_gateway_pending must apply its outcomes in the bounded"
+                   " mode (SyntheticApply::kBounded) exactly once")
     fn = s.find(GW_FN)
     if fn < 0:
         out.append("process_gateway_response definition not found")
@@ -234,6 +242,16 @@ class Gate(unittest.TestCase):
         m = self._sub(r"ingest_gate_\.enter_until_admitted\(path, abandon\)",
                       "ingest_gate_.enter(path)", self.svc)
         self.assertTrue(problems(m, self.server))
+
+    def test_selftest_bounded_mode_not_server_made(self):
+        m = self._sub(r"ingest_gate_\.enter_server_made\(path\)", "ingest_gate_.enter(path)",
+                      self.svc)
+        self.assertTrue(problems(m, self.server))
+
+    def test_selftest_request_thread_unbounded(self):
+        m = self._sub(r"detail::AgentServiceImpl::SyntheticApply::kBounded",
+                      "detail::AgentServiceImpl::SyntheticApply::kUntilAdmitted", self.server)
+        self.assertTrue(problems(self.svc, m))
 
     def _mutated(self, old: str, new: str, text: str) -> str:
         self.assertIn(old, text, f"self-test mutation pattern no longer matches: {old!r}")
