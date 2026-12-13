@@ -1117,6 +1117,32 @@ TEST_CASE("fs_walk_posix: open_checked says why a file did not open, and open_fi
     CHECK_FALSE(fs_mounts.open_file(refused_mount + "/deep.txt").has_value());
 }
 
+TEST_CASE("fs_walk_posix: open_checked_detail carries the errno and the descriptor refusal behind each reason",
+          "[fs_walk][fs_posix]") {
+    using fs_read::ReadStatus;
+    namespace lp = yuzu::shared::local_path;
+    Tree t;
+    write_file(t.root / "plain.txt", "plain");
+    fs::create_symlink(t.root / "plain.txt", t.root / "link_leaf");
+    const PosixFs fs;
+    const auto failure = [&](const std::string& path) { return fs.open_checked_detail(path).error(); };
+
+    const auto missing = failure((t.root / "nope.txt").string());
+    CHECK(missing.status == ReadStatus::not_found);
+    CHECK(missing.err == ENOENT);
+    CHECK(missing.refusal == lp::Refusal::none);
+    CHECK(failure((t.root / "link_leaf").string()).status == ReadStatus::link);
+    CHECK(failure("relative/path").status == ReadStatus::invalid);
+    CHECK(fs.open_checked_detail((t.root / "plain.txt").string()).has_value());
+#if defined(__linux__)
+    // The OPEN file's filesystem is judged inside open_checked: a pseudo filesystem is mount_refused, once.
+    const auto proc = failure("/proc/version");
+    CHECK(proc.status == ReadStatus::mount_refused);
+    CHECK(proc.refusal == lp::Refusal::pseudo_filesystem);
+    CHECK(PosixFs{}.open_checked("/proc/version").error() == ReadStatus::mount_refused);
+#endif
+}
+
 TEST_CASE("fs_walk_posix: a refused mount is judged on one spelling before anything is opened (GOV-B1)",
           "[fs_walk][fs_posix]") {
     using fs_read::ReadStatus;

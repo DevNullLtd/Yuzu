@@ -427,6 +427,14 @@ template <class StatOf>
     return content_stamp_with(fd, [fd](struct stat& st) { return ::fstat(fd, &st); });
 }
 
+// Why open_checked_detail refused: the status a content read reports, the descriptor filesystem refusal when that
+// check is what refused (none otherwise), and the errno of the call that failed (0 when none did).
+struct OpenFailure {
+    fs_read::ReadStatus status{fs_read::ReadStatus::io};
+    local_path::Refusal refusal{local_path::Refusal::none};
+    int err{0};
+};
+
 class PosixFs {
 public:
     explicit PosixFs(const std::vector<std::string>& network_mounts = {}, AccessLog log = {},
@@ -485,7 +493,7 @@ public:
 
     // Opens the regular file `path` (absolute) one component at a time from "/", no link followed at any
     // component, the leaf opened without blocking, and answers the reason when it does not open (the table
-    // in the banner). The one open both open_file and the bounded content reader go through.
+    // in the banner), with the refusal and errno behind it (OpenFailure).
     //
     // The refused mounts are judged BEFORE anything is opened, on the path rebuilt from its components (`//` and
     // `.` collapse in the judged spelling), by component boundary, with a "/" entry matching every path, and
@@ -493,45 +501,62 @@ public:
     // The leaf is then typed with fstatat(AT_SYMLINK_NOFOLLOW) and a link or a non-regular leaf (a device node,
     // FIFO or socket) is refused without being opened; a FIFO, device node or directory swapped in between the typing
     // and the open is opened non-blocking and refused on its descriptor, with no read (a socket's open fails: `io`).
-    [[nodiscard]] std::expected<shared::FileOpen, fs_read::ReadStatus> open_checked(const std::string& path) const {
+    [[nodiscard]] std::expected<shared::FileOpen, OpenFailure> open_checked_detail(const std::string& path) const {
         using fs_read::ReadStatus;
+        const auto fail = [](ReadStatus status, int err = 0, local_path::Refusal refusal = local_path::Refusal::none) {
+            return std::unexpected(OpenFailure{status, refusal, err});
+        };
         const std::size_t slash = path.rfind('/');
         if (slash == std::string::npos || slash + 1 == path.size() || path.find('\0') != std::string::npos)
-            return std::unexpected(ReadStatus::invalid);
+            return fail(ReadStatus::invalid);
         const std::string leaf = path.substr(slash + 1);
         if (leaf == "." || leaf == "..")
-            return std::unexpected(ReadStatus::invalid);
+            return fail(ReadStatus::invalid);
         const std::string spelled = local_path::posix_spelling(path, {}, /*resolve_dotdot=*/false);
         if (spelled.empty()) // not absolute
-            return std::unexpected(ReadStatus::invalid);
+            return fail(ReadStatus::invalid);
         // A ".." anywhere is refused before any hop is opened. The hop opener would stop at it anyway (it refuses a
         // "." or ".." hop with EINVAL), but only after opening the hops before it, and the mount judgement below
         // sees only the kept spelling; refusing here makes the answer deterministic and the access log empty.
         const auto parts = components_of(path);
         if (!parts || std::ranges::find(*parts, "..") != parts->end())
-            return std::unexpected(ReadStatus::invalid);
+            return fail(ReadStatus::invalid);
         if (local_path::posix_under_mount(posix_detail::judged_spelling(spelled), judged_))
-            return std::unexpected(ReadStatus::mount_refused);
+            return fail(ReadStatus::mount_refused);
         const Acquired parent = acquire(slash == 0 ? std::string{"/"} : path.substr(0, slash));
         if (!parent.opened())
-            return std::unexpected(parent.link ? ReadStatus::link : posix_detail::read_status_of(parent.err));
+            return fail(parent.link ? ReadStatus::link : posix_detail::read_status_of(parent.err), parent.err);
         posix_detail::note(log_, path);
         struct stat typed {};
         if (::fstatat(parent.fd(), leaf.c_str(), &typed, AT_SYMLINK_NOFOLLOW) != 0)
-            return std::unexpected(posix_detail::read_status_of(errno));
+            return fail(posix_detail::read_status_of(errno), errno);
         if (S_ISLNK(typed.st_mode))
-            return std::unexpected(ReadStatus::link);
+            return fail(ReadStatus::link);
         if (!S_ISREG(typed.st_mode))
-            return std::unexpected(ReadStatus::not_regular);
+            return fail(ReadStatus::not_regular);
         shared::FileOpen f = shared::open_file_no_follow_at(parent.fd(), leaf.c_str());
         if (!f.opened()) {
             if (f.error == shared::ReadError::symlink_refused)
-                return std::unexpected(ReadStatus::link);
+                return fail(ReadStatus::link);
             if (f.error == shared::ReadError::not_regular)
-                return std::unexpected(ReadStatus::not_regular);
-            return std::unexpected(posix_detail::read_status_of(f.err));
+                return fail(ReadStatus::not_regular);
+            return fail(posix_detail::read_status_of(f.err), f.err);
         }
+        // The refused-mount list is a test of spelling. The filesystem the OPEN file lives on is judged too, before
+        // any stamp or read: a network, FUSE or pseudo filesystem is refused whatever path text reached it.
+        int fs_err = 0;
+        if (const auto r = local_path::posix_fd_refusal(f.file.fd(), fs_err); r != local_path::Refusal::none)
+            return fail(r == local_path::Refusal::unresolvable ? ReadStatus::io : ReadStatus::mount_refused, fs_err, r);
         return f;
+    }
+
+    // open_checked_detail, answering the reason alone: the one open both open_file and the bounded content
+    // reader go through.
+    [[nodiscard]] std::expected<shared::FileOpen, fs_read::ReadStatus> open_checked(const std::string& path) const {
+        auto opened = open_checked_detail(path);
+        if (!opened)
+            return std::unexpected(opened.error().status);
+        return std::move(*opened);
     }
 
     [[nodiscard]] std::optional<FileView> open_file(const std::string& path) const {
