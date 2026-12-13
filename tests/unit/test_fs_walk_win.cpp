@@ -1171,7 +1171,7 @@ TEST_CASE("fs_walk_win leg: a file reached only through a junction is never open
     CHECK_FALSE(ops.open_file(walk_of(target)).has_value()); // a directory is not a file
 }
 
-TEST_CASE("fs_walk_win leg: a directory swapped for a junction after its listing is refused",
+TEST_CASE("fs_walk_win leg: a directory swapped for a junction after its listing is never listed through it",
           "[runtime][fs_walk][fs_win]") {
     WinTree t;
     const fs::path dir = t.root / "dir";
@@ -1186,15 +1186,24 @@ TEST_CASE("fs_walk_win leg: a directory swapped for a junction after its listing
     REQUIRE_FALSE(before.error);
     CHECK(names_of(before) == std::vector<std::string>{"inside.jar"});
 
-    // The planter's step: the listed directory is replaced by a junction to the victim.
-    fs::remove_all(dir);
+    // The planter's step: the listed directory is moved away and a junction to the victim takes its name. The leg
+    // opened the directory with FILE_SHARE_DELETE, so the move is expected to succeed under its held handle.
+    std::error_code ec;
+    fs::rename(dir, t.root / "dir_old", ec);
+    REQUIRE_FALSE(ec);
     REQUIRE(yuzu::test::create_junction(dir, victim));
     yuzu::test::JunctionCleanup cleanup{dir};
 
-    const ListResult after = ops.list(walk_of(dir), 100);
+    // The leg that listed `dir` holds the directory it opened: it never lists the junction's target.
+    const std::vector<std::string> held = names_of(ops.list(walk_of(dir), 100));
+    CHECK(std::ranges::find(held, "secret.jar") == held.end());
+
+    // The next leg meets the junction, and refuses it.
+    const FsOps next = real_ops();
+    const ListResult after = next.list(walk_of(dir), 100);
     CHECK(after.error);
     CHECK(after.entries.empty());
-    CHECK_FALSE(ops.open_file(walk_of(dir / "secret.jar")).has_value());
+    CHECK_FALSE(next.open_file(walk_of(dir / "secret.jar")).has_value());
 }
 
 TEST_CASE("fs_walk_win leg: list honours the per-directory cap and reports truncation",
@@ -1351,7 +1360,7 @@ TEST_CASE("fs_walk_win leg: paths with non-ASCII and unpaired-surrogate names ro
     }
 }
 
-TEST_CASE("fs_walk_win leg: a volume that is not fixed is refused at every open, not only at planning",
+TEST_CASE("fs_walk_win leg: a volume that is not fixed is refused when its root opens, and a file open asks again",
           "[runtime][fs_walk][fs_win]") {
     WinTree t;
     write_file(t.root / "a.jar", "x");
@@ -1359,8 +1368,8 @@ TEST_CASE("fs_walk_win leg: a volume that is not fixed is refused at every open,
     const std::string file = walk_of(t.root / "a.jar");
     const char drive = static_cast<char>(std::toupper(static_cast<unsigned char>(dir[0])));
 
-    // A volume that is not fixed, or whose type cannot be told, refuses the directory open and the file
-    // open alike; the drive it is asked about is the path's own, once per open.
+    // A volume that is not fixed, or whose type cannot be told, refuses the listing and the file open
+    // alike; the drive it is asked about is the path's own, once for the leg's root and once per file open.
     for (const DriveClass c : {DriveClass::not_fixed, DriveClass::unknown}) {
         std::vector<char> asked;
         const FsOps ops = make_fs_ops([&](char d) {
@@ -1374,15 +1383,23 @@ TEST_CASE("fs_walk_win leg: a volume that is not fixed is refused at every open,
         CHECK(asked == std::vector<char>{drive, drive});
     }
 
-    // The staged step: the same leg, fixed when planned and used, then the drive stops being fixed
-    // (SUBST, a disk swap): the next open is refused although nothing about the path changed.
+    // The staged step: the same leg, fixed when its root opened and used, then the drive stops being fixed
+    // (SUBST, a disk swap). A listing goes on from the root handle the leg holds, which no drive letter can move,
+    // and the drive is not asked again for it; a file open resolves the drive letter again, so it is asked and refused.
+    std::size_t asked_now = 0;
     DriveClass now = DriveClass::fixed;
-    const FsOps ops = make_fs_ops([&](char) { return now; });
+    const FsOps ops = make_fs_ops([&](char) {
+        ++asked_now;
+        return now;
+    });
     REQUIRE_FALSE(ops.list(dir, 100).error);
     REQUIRE(ops.open_file(file).has_value());
+    CHECK(asked_now == 2); // once for the leg's root, once for the file
     now = DriveClass::not_fixed;
-    CHECK(ops.list(dir, 100).error);
+    CHECK_FALSE(ops.list(dir, 100).error);
+    CHECK(asked_now == 2);
     CHECK_FALSE(ops.open_file(file).has_value());
+    CHECK(asked_now == 3);
 
     // The live wiring (GetDriveTypeW through drive_class_from_type) opens this tree when its drive is fixed.
     const wchar_t root[] = {static_cast<wchar_t>(drive), L':', L'\\', L'\0'};
@@ -1471,7 +1488,7 @@ TEST_CASE("fs_walk_win: open_for_content says why a file did not open, and open_
     CHECK_FALSE(open_regular_file(walk_of(t.root / "absent.txt"), fixed).has_value());
 }
 
-TEST_CASE("fs_walk_win: list_page reports the identity of the opened directory, which list() still does not (P2)",
+TEST_CASE("fs_walk_win: list and list_page report the identity of the held directory, the same on every page (P2)",
           "[fs_walk][fs_win]") {
     WinTree t;
     REQUIRE(fs::create_directory(t.root / "d"));
@@ -1482,21 +1499,13 @@ TEST_CASE("fs_walk_win: list_page reports the identity of the opened directory, 
     }
     const FsOps ops = real_ops();
     const std::string dir = walk_of(t.root / "d");
+    const VolumeSays says = volume_says(t.root / "d");
     const ListResult whole = ops.list(dir, 1000);
     REQUIRE_FALSE(whole.error);
-    CHECK(whole.dev == 0);
-    CHECK(whole.file_id == 0);
-
-    // The identity the volume itself gives the directory.
-    const HANDLE h = ::CreateFileW((t.root / "d").c_str(), FILE_READ_ATTRIBUTES,
-                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                                   FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    REQUIRE(h != INVALID_HANDLE_VALUE);
-    BY_HANDLE_FILE_INFORMATION info{};
-    REQUIRE(::GetFileInformationByHandle(h, &info));
-    ::CloseHandle(h);
-    const std::uint64_t serial = info.dwVolumeSerialNumber;
-    const std::uint64_t index = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+    CHECK(whole.dev != 0);
+    CHECK(whole.dev == says.dev);
+    CHECK(whole.file_id == says.file_id);
+    CHECK(whole.birth == says.birth);
 
     std::vector<std::string> joined;
     ListFloor floor;
@@ -1505,9 +1514,9 @@ TEST_CASE("fs_walk_win: list_page reports the identity of the opened directory, 
         const ListResult page = ops.list_page(dir, floor, 8, {});
         REQUIRE_FALSE(page.error);
         CHECK(page.dev != 0);
-        CHECK(page.file_id != 0);
-        CHECK(page.dev == serial);
-        CHECK(page.file_id == index);
+        CHECK(page.dev == says.dev);
+        CHECK(page.file_id == says.file_id);
+        CHECK(page.birth == says.birth); // the same creation stamp on every page
         for (const auto& e : page.entries)
             joined.push_back(e.name);
         if (!page.truncated)
@@ -1519,7 +1528,8 @@ TEST_CASE("fs_walk_win: list_page reports the identity of the opened directory, 
 
     // The stop hook through the real seam: a hook that is already true is asked before the first batch, so the page
     // is an interrupted one: an error with that cause, no entries and no identity.
-    const ListResult cut = ops.list_page(dir, {}, 8, [] { return true; });
+    const FsOps fresh = real_ops(); // a leg that holds no page set, so the pass is made and asks the hook
+    const ListResult cut = fresh.list_page(dir, {}, 8, [] { return true; });
     CHECK(cut.cause == ListError::interrupted);
     CHECK(cut.error);
     CHECK(cut.entries.empty());
@@ -1559,7 +1569,10 @@ TEST_CASE("fs_walk_win: a directory replaced between two slices of a paged walk 
     make("a"); // every name sorts below the stale floor
     visits.clear();
     lim.max_rows = 1000;
-    const auto second = walk_ordered(root, first.position, lim, ops, std::chrono::steady_clock::now() + std::chrono::hours{1}, visit);
+    // The second slice is a new walk, so it builds a new leg (the first one holds the directory it opened) and meets
+    // the newcomer, whose identity is not the position's.
+    const FsOps next = real_ops();
+    const auto second = walk_ordered(root, first.position, lim, next, std::chrono::steady_clock::now() + std::chrono::hours{1}, visit);
     CHECK(second.stop == Stop::complete);
     CHECK(second.restarted);
     CHECK(visits.size() == 30);
@@ -1716,19 +1729,11 @@ TEST_CASE("fs_walk_win: list_page of a drive root reports the identity of the ro
     CHECK(page.entries.front().name == first->name);
 
     // The identity the volume itself gives its root, read through a handle the test opened on its own.
-    const std::wstring native{static_cast<wchar_t>((*root)[0]), L':', L'\\'};
-    const yuzu::win::NoReparseHandle independent{
-        ::CreateFileW(native.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
-    REQUIRE(independent.get() != INVALID_HANDLE_VALUE);
-    BY_HANDLE_FILE_INFORMATION info{};
-    REQUIRE(::GetFileInformationByHandle(independent.get(), &info));
-    const std::uint64_t serial = info.dwVolumeSerialNumber;
-    const std::uint64_t index = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+    const VolumeSays says = volume_says(fs::path{std::wstring{static_cast<wchar_t>((*root)[0]), L':', L'\\'}});
     CHECK(page.dev != 0);
-    CHECK(page.file_id != 0);
-    CHECK(page.dev == serial);
-    CHECK(page.file_id == index);
+    CHECK(page.dev == says.dev);
+    CHECK(page.file_id == says.file_id);
+    CHECK(page.birth == says.birth);
 }
 
 TEST_CASE("fs_walk_win: a drive root is listed only on a fixed drive", "[fs_walk][fs_win]") {
@@ -1750,7 +1755,7 @@ TEST_CASE("fs_walk_win: a drive root is listed only on a fixed drive", "[fs_walk
         const ListResult page = ops.list_page(*root, {}, 100, {});
         CHECK(page.error);
         CHECK(page.entries.empty());
-        CHECK(asked == std::vector<char>{drive, drive});
+        CHECK(asked == std::vector<char>{drive}); // judged once, when the leg's root was asked for
     }
     // Control: the same root lists when the drive is fixed.
     const ListResult listing = real_ops().list(*root, 1'000'000);

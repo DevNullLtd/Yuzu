@@ -800,6 +800,8 @@ using ReadOnce = std::function<std::optional<std::size_t>(std::uint64_t offset, 
 #include <yuzu/agent/confined_fs.hpp> // after windows.h: the one handle-relative opener the leg binds
 
 #include <filesystem>
+#include <map>
+#include <mutex>
 
 namespace yuzu::shared::fs_walk {
 
@@ -1363,22 +1365,108 @@ open_for_content(const std::string& walk_path, const DriveClassTest& drive_class
     return std::move(data.file);
 }
 
-/// The filesystem the walk goes through. A bare volume root (`X:/`) is listed through the opener's root handle,
-/// the CreateFileW on `X:\` that every open below a root makes first, checked to be a directory and not a
-/// reparse point; no name below the drive letter is resolved for it. Every directory and file BELOW a root is
-/// opened relative to that root with no reparse point followed at any component, and an entry that is itself a
-/// reparse point is typed link and never opened. `drive_class` is re-asked before EVERY open, a root's
-/// included (live_drive_class in production).
-[[nodiscard]] inline FsOps make_fs_ops(const DriveClassTest& drive_class) {
-    FsOps ops;
-    ops.list = [drive_class](const std::string& dir, std::size_t cap) { return list_directory(dir, cap, drive_class); };
-    ops.list_page = [drive_class](const std::string& dir, const ListFloor& floor, std::size_t cap,
-                                  const std::function<bool()>& stop) {
-        return list_directory_page(dir, floor, cap, drive_class, stop);
+/// The legs of a walk that crosses volumes: one WinDirLeg per drive letter, built on the first call that names the
+/// drive and held until this object is destroyed. A walk path is `X:/` plus components (walk_components); the drive's
+/// type is asked ONCE, when its leg opens the root (DriveClass::fixed admits it, anything else refuses every call
+/// for that drive), because everything below the held root handle is opened relative to it, so a drive letter
+/// re-pointed afterwards cannot move a listing. Every call takes the volume's lock: a leg is one walk's, and this is
+/// as safe to call from two threads as the stateless leg it replaces. The handles of the current path stay open
+/// (kMaxPositionDepth + 1 per volume at most) until the destructor.
+class WinVolumeLegs {
+public:
+    explicit WinVolumeLegs(DriveClassTest drive_class,
+                           yuzu::agent::confined_fs::ReparseDirs reparse = yuzu::agent::confined_fs::ReparseDirs::refuse)
+        : drive_class_(std::move(drive_class)), reparse_(reparse) {}
+
+    [[nodiscard]] ListResult list(const std::string& dir, std::size_t cap) {
+        const auto volume = volume_of(dir);
+        if (!volume)
+            return refused();
+        const std::lock_guard lock(volume->mu);
+        return volume->leg.list(dir, cap);
+    }
+
+    [[nodiscard]] ListResult list_page(const std::string& dir, const ListFloor& floor, std::size_t cap,
+                                       const std::function<bool()>& stop) {
+        const auto volume = volume_of(dir);
+        if (!volume)
+            return refused();
+        const std::lock_guard lock(volume->mu);
+        return volume->leg.list_page(dir, floor, cap, stop);
+    }
+
+    /// What `dir` is to the walk, reached with no link followed: ok, or what the first failed open says.
+    [[nodiscard]] RootState root_state(const std::string& dir) {
+        const auto volume = volume_of(dir);
+        if (!volume)
+            return RootState::other;
+        const std::lock_guard lock(volume->mu);
+        const WinDirLeg::Acquired a = volume->leg.acquire(dir);
+        return a.failure ? a.failure->root : RootState::ok;
+    }
+
+private:
+    struct Volume {
+        std::mutex mu;
+        WinDirLeg leg;
+        Volume(char drive, const DriveClassTest& drive_class, yuzu::agent::confined_fs::ReparseDirs reparse)
+            : leg(std::string{drive, ':', '\\'}, {},
+                  [drive](const std::string& dir) -> std::optional<std::vector<std::string>> {
+                      if (drive_of_walk_path(dir) != drive)
+                          return std::nullopt;
+                      return walk_components(dir);
+                  },
+                  options_of(drive, drive_class, reparse)) {}
+
+        [[nodiscard]] static WinDirLegOptions options_of(char drive, const DriveClassTest& drive_class,
+                                                         yuzu::agent::confined_fs::ReparseDirs reparse) {
+            WinDirLegOptions o;
+            o.reparse = reparse;
+            o.admit = [drive, drive_class] { return drive_class(drive) == DriveClass::fixed; };
+            return o;
+        }
     };
+
+    [[nodiscard]] static ListResult refused() {
+        ListResult out;
+        out.error = true; // not a walk path: nothing is opened
+        return out;
+    }
+
+    /// The volume of a walk path's drive, built on the first call that names it; null for a path that names none.
+    [[nodiscard]] Volume* volume_of(std::string_view dir) {
+        const auto drive = drive_of_walk_path(dir);
+        if (!drive)
+            return nullptr;
+        const std::lock_guard lock(mu_);
+        auto& slot = volumes_[*drive];
+        if (!slot)
+            slot = std::make_unique<Volume>(*drive, drive_class_, reparse_);
+        return slot.get();
+    }
+
+    DriveClassTest drive_class_;
+    yuzu::agent::confined_fs::ReparseDirs reparse_;
+    std::mutex mu_;
+    std::map<char, std::unique_ptr<Volume>> volumes_;
+};
+
+/// The filesystem the walk goes through, over `legs`: every listing is the held leg of its drive (WinVolumeLegs).
+/// Every file is opened relative to its volume root with no reparse point followed at any component, and an entry
+/// that is itself a reparse point is typed link and never opened; `drive_class` is re-asked before every FILE open
+/// (live_drive_class in production), a file open resolving its drive letter again.
+[[nodiscard]] inline FsOps make_fs_ops(const std::shared_ptr<WinVolumeLegs>& legs, const DriveClassTest& drive_class) {
+    FsOps ops;
+    ops.list = [legs](const std::string& dir, std::size_t cap) { return legs->list(dir, cap); };
+    ops.list_page = [legs](const std::string& dir, const ListFloor& floor, std::size_t cap,
+                           const std::function<bool()>& stop) { return legs->list_page(dir, floor, cap, stop); };
     ops.open_file = [drive_class](const std::string& path) { return open_regular_file(path, drive_class); };
     ops.now = [] { return std::chrono::steady_clock::now(); };
     return ops;
+}
+
+[[nodiscard]] inline FsOps make_fs_ops(const DriveClassTest& drive_class) {
+    return make_fs_ops(std::make_shared<WinVolumeLegs>(drive_class), drive_class);
 }
 
 } // namespace yuzu::shared::fs_walk
