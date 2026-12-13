@@ -2587,11 +2587,12 @@ TEST_CASE("scan throw: a stop hook that throws is a try at the position the read
 // secring.gpg skip in `candidate` and in `keyring_dir_admit`; the SSH arm of the sniff; the secret-packet and secret-blob
 // returns of the parsers; the unknown-type and walk_budget gaps of the SSH parser; the by-name `unsupported` answer; and
 // each of the four name-only admit rules; `fr.owner = root.owner` in scan_source ("scan_source gives a dedicated root the
-// owner it checks"); the key-directory rule of a root with no admit rule (`FileRoot::key_dir`: the name-only admit, the rule's parser
-// and presence answer, the owner of the CONTAINING directory, an unknown or failed directory listing refusing before any
-// read, and the outermost key-directory component deciding: "a key directory under a general root is read by file name
-// only"); the directory a dedicated root reads left to it (`ScanRoot::left_to`, `FileRoot::skip_dir`, `at_or_below`: "a
-// home under a general root is read once" and "left to a dedicated root on a component boundary"); the key-file parser chosen by a root's admit rule ("a keybox with a header and
+// owner it checks"); the key-directory rule of a root with no admit rule (the `key` arm of `scan_dir_rule`: the name-only admit, the
+// rule's parser and presence answer, the owner of the CONTAINING directory, an unknown or failed directory listing refusing
+// before any read, and the outermost key-directory component deciding, `outermost_key_dir`: "a key directory under a general
+// root is read by file name only"); the directory a dedicated root reads left to it (the `account` of the `key` verdict and
+// the skip arms of `scan_dir_rule`: "a home under a general root is read once" and "left to a dedicated root on a component
+// boundary"); the key-file parser chosen by a root's admit rule ("a keybox with a header and
 // no key blob"); a keybox that frames whole with no key blob saying nothing; the hash id and the MPI count refusals at
 // file level ("an OpenPGP signature hash outside the table"); the kind filter's mapping ("a filtered scan returns only the
 // SSH certificate by principal"); and each arm of `key_source` ("no leg"). The wipe order of a refused file's buffers is
@@ -3796,13 +3797,6 @@ TEST_CASE("scan roots: the key directory names are one table, and a directory is
     CHECK_FALSE(key_rule_of("/alice/x.ssh").has_value());
     for (std::size_t i = 0; i < scan::kLinuxUserKeyRoots.size(); ++i)
         CHECK(key_rule_of(std::string("/h/") + std::string(scan::kLinuxUserKeyRoots[i].path)) == i);
-    // at or below, on a component boundary
-    CHECK(scan::at_or_below("/srv/alice/.ssh", "/srv/alice/.ssh"));
-    CHECK(scan::at_or_below("/srv/alice/.ssh/sub", "/srv/alice/.ssh"));
-    CHECK_FALSE(scan::at_or_below("/srv/alice/.ssh2", "/srv/alice/.ssh"));
-    CHECK_FALSE(scan::at_or_below("/srv/alice", "/srv/alice/.ssh"));
-    CHECK_FALSE(scan::at_or_below("/srv/alice/.ssh", ""));
-    CHECK(scan::at_or_below("/srv", "/"));
     // the plan: a general root leaves the dedicated roots below it to them, in both nestings, and no other root does
     const std::vector<scan::LocalUser> users = {{"alice", "/srv/alice", 1000}, {"bob", "/home/bob", 1001}};
     const auto accounts = accounts_for(users);

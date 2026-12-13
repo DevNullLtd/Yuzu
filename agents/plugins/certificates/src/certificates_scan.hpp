@@ -954,10 +954,6 @@ struct KeyDirAt {
     return std::nullopt;
 }
 
-/// True when `path` is `base` or lies below it, on a component boundary (`/a/b` is below `/a`; `/ab` is not).
-[[nodiscard]] inline bool at_or_below(std::string_view path, std::string_view base) noexcept {
-    return !base.empty() && path.starts_with(base) && (path.size() == base.size() || path[base.size()] == '/' || base.back() == '/');
-}
 /// The most local users whose homes are scanned; the rest are a `walk_budget` gap.
 inline constexpr std::size_t kMaxScanUsers = 64;
 
