@@ -402,9 +402,9 @@ public:
 
     /// httplib's `set_socket_options` callback: after socket(), before connect(). A second adopt
     /// (another address) releases the earlier attempt's dup abortively first (J.1). On failure the
-    /// library's socket is refused (its connect fails) and every later decision is ABORT. A failed
-    /// adopt is STICKY (spec A-S2): every later adopt on this guard is refused too, so no
-    /// connection can carry the request while `adopt_failed` is set.
+    /// library's socket is refused (see RESERVED DESCRIPTOR above) and every later decision is
+    /// ABORT. A failed adopt is STICKY (spec A-S2): every later adopt on this guard is refused too,
+    /// so no connection can carry the request while `adopt_failed` is set.
     [[nodiscard]] bool adopt(int library_socket) noexcept {
         if (adopt_failed_) {
             refuse(library_socket);

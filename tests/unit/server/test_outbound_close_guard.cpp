@@ -1256,6 +1256,22 @@ TEST_CASE("close guard S2: a failed replacement is not counted as a replaced att
     CHECK(peer_end(a.s, kPeerWait) == "RST"); // the earlier attempt's dup is released with RST
 }
 
+TEST_CASE("close guard S8: the guard's dup is close-on-exec after every adopt",
+          "[outbound_close_guard]") {
+    // dup3(O_CLOEXEC): a forked child must not inherit the socket and hold the RST back.
+    Conn a;
+    Conn b;
+    ReleaseRecord r;
+    CloseGuard g(r);
+    CHECK((::fcntl(g.fd(), F_GETFD) & FD_CLOEXEC) != 0); // the reservation
+    REQUIRE(g.adopt(a.c));
+    CHECK((::fcntl(g.fd(), F_GETFD) & FD_CLOEXEC) != 0);
+    a.close_client();
+    REQUIRE(g.adopt(b.c));
+    CHECK((::fcntl(g.fd(), F_GETFD) & FD_CLOEXEC) != 0);
+    b.close_client();
+}
+
 TEST_CASE("close guard: a guard that never adopted closes only its reserved descriptor",
           "[outbound_close_guard]") {
     ReleaseRecord r;
