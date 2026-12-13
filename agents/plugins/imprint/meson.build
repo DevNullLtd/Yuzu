@@ -4,10 +4,20 @@
 
 imprint_deps = [yuzu_sdk_dep, yuzu_agent_core_dep, nlohmann_dep, spdlog_dep, sqlite3_dep]
 
+imprint_sources = files(
+  'src/imprint_plugin.cpp',
+  'src/imprint_db.cpp',
+  'src/imprint_maintenance.cpp',
+)
+
+if host_machine.system() == 'windows'
+  imprint_deps += cxx.find_library('advapi32')  # imprint_db.cpp: the owner-only DACL pass
+endif
+
 # Assigned (not anonymous) so tests/meson.build's link_depends can name this build output.
 imprint_plugin_lib = shared_library(
   'imprint',
-  files('src/imprint_plugin.cpp'),
+  imprint_sources,
   name_prefix: '',
   # ../../shared: sqlite_quarantine.hpp, win_owner_only_db_dacl.hpp
   include_directories: include_directories('../../shared'),

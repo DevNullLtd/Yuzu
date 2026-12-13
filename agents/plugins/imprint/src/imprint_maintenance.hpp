@@ -11,11 +11,15 @@
 
 #include "imprint_db.hpp"
 
+#include <yuzu/plugin.hpp>
+
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <string>
+#include <string_view>
 #include <thread>
 
 namespace yuzu::imprint {
@@ -38,6 +42,25 @@ enum class TickOutcome {
 /// `stop_requested` is checked between batches.
 [[nodiscard]] TickOutcome run_tick(ImprintDb& db, const std::function<bool()>& stop_requested,
                                    int64_t now_epoch_seconds);
+
+/// The plugin's ABI containment. Runs an action body so that no exception leaves it: a throw gets
+/// one `error|<token>` row and an UNAVAILABLE typed status, and the action fails with 1. If writing
+/// that row throws too (an allocation failure), the action still returns 1 and nothing unwinds across
+/// the plugin boundary. A template, so the unit tests drive it with an allocator that refuses.
+template <class Leg>
+int execute_contained(yuzu::CommandContext& ctx, std::string_view token, Leg&& leg) {
+    try {
+        return leg();
+    } catch (...) {
+        try {
+            ctx.write_output(std::string{"error|"} + std::string{token});
+            ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
+                                  std::string{token});
+        } catch (...) {
+        }
+        return 1;
+    }
+}
 
 /// The plugin's one worker thread. Runs `tick` at once, then again after each `interval` or sooner
 /// when woken, and at once again while the tick answers `more`.
