@@ -36,12 +36,17 @@ the operating system's change notifications and reconciliation, and queried for 
 
 ## 2. Where the store lives
 
-The store is one SQLite file, `imprint.db`, in the agent's data directory (`agent.data_dir`):
+The store is one SQLite file, `imprint.db`, in the agent's data directory (`agent.data_dir`, the agent's
+`--data-dir`). The packaged agents set it:
 
-| OS | Default location |
-|---|---|
-| Windows | `C:\ProgramData\yuzu\agent\imprint.db` |
-| Linux and macOS | `/var/lib/yuzu/agent/imprint.db` |
+| OS | Packaged data directory | Store |
+|---|---|---|
+| Windows (installer) | `%ProgramData%\Yuzu` | `%ProgramData%\Yuzu\imprint.db` |
+| Linux (systemd unit) | `/var/lib/yuzu-agent` | `/var/lib/yuzu-agent/imprint.db` |
+| macOS (package) | `/Library/Application Support/Yuzu` | `/Library/Application Support/Yuzu/imprint.db` |
+
+A host that passes the plugin no data directory (a test harness) gets the plugin's last-resort path,
+`C:\ProgramData\yuzu\agent` on Windows and `/var/lib/yuzu/agent` elsewhere, the same one Echo's store uses.
 
 The file is owner-only (POSIX mode 0600; on Windows an owner-only access list). A link at `imprint.db` or at
 one of its three sidecar names (`-wal`, `-shm`, `-journal`) is refused, and a store that is not a regular
@@ -205,8 +210,8 @@ flowchart LR
   `error|<os>:leg:exception` row, an `UNAVAILABLE` status and return code 1. If building that row throws
   too, the action still returns 1 and nothing unwinds across the plugin boundary.
 - **Pure core, thin shell.** Every budget decision is a free function in `imprint_budget.hpp`; the store's
-  open path takes injected seams for the filesystem, the owner probe and the write-ahead-log size, so the
-  unit tests drive failures without a real fault.
+  open path takes injected seams for the integrity result, the quarantine's filesystem steps, the
+  write-ahead-log size and the coverage-row ceiling, so the unit tests drive failures without a real fault.
 - **Storage rules.** Eviction and trimming read their selection with `RETURNING`, never
   `sqlite3_changes()`, and their query plans use no temporary b-tree. `PRAGMA max_page_count=0` is a read,
   so lowering the ceiling below the page count keeps the current count.
