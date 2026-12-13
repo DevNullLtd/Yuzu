@@ -87,9 +87,13 @@ init([]) ->
 handle_call({send_command, AgentIds, CommandReq, Opts}, {CallerPid, _Tag}, State) ->
     TimeoutS = command_timeout_s(Opts),
 
+    %% An agent listed twice is dispatched once: the agent process keeps ONE
+    %% waiter per command id and refuses a second dispatch of a pending one
+    %% (yuzu_gw_agent's duplicate_command_id), so a repeat in one request
+    %% would stream a FAILURE for an agent whose real answer follows.
     Targets = case AgentIds of
         []    -> yuzu_gw_registry:all_agents();
-        List  -> List
+        List  -> unique(List)
     end,
 
     FanoutRef = make_ref(),
@@ -215,6 +219,18 @@ handle_info(_Info, State) ->
 
 terminate(_Reason, _State) ->
     ok.
+
+%% The agent ids in their first-seen order, each once.
+-spec unique([binary()]) -> [binary()].
+unique(Ids) ->
+    unique(Ids, #{}, []).
+
+unique([], _Seen, Acc) ->
+    lists:reverse(Acc);
+unique([Id | Rest], Seen, Acc) when is_map_key(Id, Seen) ->
+    unique(Rest, Seen, Acc);
+unique([Id | Rest], Seen, Acc) ->
+    unique(Rest, Seen#{Id => true}, [Id | Acc]).
 
 %% The fan-outs in flight, reported whenever the number changes (a gauge kept
 %% by the process that owns the map, so no other process asks this one).

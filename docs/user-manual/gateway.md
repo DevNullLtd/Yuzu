@@ -709,6 +709,34 @@ printed the command request including its parameters (OBSERVED by a security
 review probe with the real application and a marker value, not on a rig); see the
 crash report entry under "Known limits".
 
+One `SendCommand` stream carries the answers of every agent in the request (up
+to 1000 agent ids per request from the server), so one agent's answer never
+ends the stream for the others:
+
+- **An answer too large to forward.** The gateway never sends a
+  `SendCommandResponse` that encodes to more than 4,194,304 bytes (gRPC's
+  default receive limit, the limit a server that has not raised its
+  management-channel receive limit enforces; one larger message would end the
+  whole stream `RESOURCE_EXHAUSTED`). An agent can produce such a frame, because
+  the agent listener admits a `CommandResponse` of up to its `max_message_bytes`
+  (4 MiB) and wrapping it adds the agent id. Such a frame, and a frame that
+  cannot be encoded at all (a string field that is not UTF-8), is replaced by a
+  `FAILURE` for that agent with exit code -1, the request's command id, and the
+  output and error code `frame_too_large` (or `frame_unencodable`). That
+  `FAILURE` is the agent's terminal answer on the stream even when the frame it
+  replaced was a `RUNNING` one: the agent's later frames for the request are
+  dropped, so the server sees exactly one terminal for it. The other agents'
+  answers are unaffected. The gateway logs one warning per affected
+  `SendCommand` with the counts.
+- **Every dispatch is answered.** An agent that is still connecting answers
+  `not_connected`, and one whose process is stopping answers
+  `agent_disconnected`; a second request for a command id that is already
+  running on the agent is refused with `duplicate_command_id` (the first
+  request keeps the agent's answer). Each of these counts as the agent's
+  terminal, so the stream ends when every other agent has answered rather than
+  at the request's timeout. An agent id listed twice in one request is sent
+  the command once.
+
 ### Inventory Proxy
 
 Full inventory reports from agents are forwarded to the C++ server via

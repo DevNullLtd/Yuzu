@@ -737,9 +737,13 @@ connecting(cast, {stream_ready, StreamPid}, Data) ->
                                        stream_mon = Mon,
                                        connected_at = erlang:system_time(millisecond)}};
 
-connecting(cast, {dispatch, _CommandReq, {ReplyTo, FanoutRef}}, Data) ->
-    %% Cannot dispatch while still connecting — reject immediately.
-    ReplyTo ! {command_error, FanoutRef, Data#data.agent_id, not_connected},
+connecting(cast, {dispatch, _CommandReq, Waiter}, #data{agent_id = AgentId}) ->
+    %% Cannot dispatch while still connecting: reject immediately, AND count
+    %% the answer as this agent's terminal for the fan-out. Without the
+    %% fanout_terminal the router kept waiting for this agent until its
+    %% fan-out timeout (300 s by default), holding the whole SendCommand
+    %% stream, and the server's forwarding worker for the batch, that long.
+    refuse_dispatch(not_connected, Waiter, AgentId),
     keep_state_and_data;
 
 connecting({call, From}, get_info, Data) ->
@@ -792,28 +796,27 @@ connecting(cast, {upstream_reannounced, _OtherSessionId}, _Data) ->
 streaming(enter, _OldState, _Data) ->
     keep_state_and_data;
 
-streaming(cast, {dispatch, CommandReq, {ReplyTo, FanoutRef}}, Data) ->
-    #data{stream_pid = StreamPid, agent_id = AgentId, pending = Pending} = Data,
-    CmdId = maps:get(<<"command_id">>, CommandReq, maps:get(command_id, CommandReq, undefined)),
-    Plugin = maps:get(<<"plugin">>, CommandReq,
-                      maps:get(plugin, CommandReq, <<"unknown">>)),
-
-    %% Send command to the subscribe handler, which writes it to the HTTP/2 stream.
-    %% CommandReq is forwarded whole — `dispatch_tag` (field 9) rides through
-    %% untouched here exactly like `payload` (field 8) does: neither is read
-    %% or rebuilt on this path, so the stream handler's gpb re-encode is the
-    %% only place either field could be lost, and both are mirrored into the
-    %% gateway's vendored agent.proto for that reason.
-    StreamPid ! {send_command, CommandReq},
-
-    telemetry:execute([yuzu, gw, command, dispatched],
-                      #{count => 1},
-                      #{agent_id => AgentId, plugin => Plugin,
-                        command_id => CmdId}),
-
-    Pending2 = Pending#{CmdId => {ReplyTo, FanoutRef, erlang:monotonic_time(millisecond),
-                                  Plugin}},
-    {keep_state, Data#data{pending = Pending2}};
+streaming(cast, {dispatch, CommandReq, Waiter}, #data{pending = Pending} = Data) ->
+    case is_map_key(command_id_of(CommandReq), Pending) of
+        true ->
+            %% A command id that is already pending on this agent. The
+            %% agent's answers are correlated by command id alone, so one id
+            %% can have ONE waiter: replacing the pending entry (as this
+            %% process used to) left the FIRST waiter without a terminal, its
+            %% fan-out waiting out the router's timeout (300 s by default)
+            %% with the server's forwarding worker held. The FIRST dispatch is
+            %% kept (the agent is already running it and its answer goes to
+            %% that waiter); the duplicate is not sent to the agent and its
+            %% waiter gets an immediate FAILURE (`duplicate_command_id')
+            %% counted as this agent's terminal for ITS fan-out. The router
+            %% de-duplicates the agent ids of one request, so a duplicate here
+            %% comes from a second request reusing the command id while the
+            %% first is still pending.
+            refuse_dispatch(duplicate_command_id, Waiter, Data#data.agent_id),
+            keep_state_and_data;
+        false ->
+            dispatch_to_stream(CommandReq, Waiter, Data)
+    end;
 
 streaming(info, {stream_data, ResponseFrame}, #data{agent_id = AgentId} = Data) ->
     %% Guardian side-channel ("__guard__") frames are unsolicited (no
@@ -893,6 +896,15 @@ disconnected(enter, _OldState, Data) ->
     do_cleanup(Data),
     {stop, normal, Data};
 
+disconnected(cast, {dispatch, _CommandReq, Waiter}, #data{agent_id = AgentId}) ->
+    %% Not reached today (entering this state stops the process), kept so a
+    %% dispatch is never dropped here unanswered: an unanswered dispatch held
+    %% its fan-out, and the server's forwarding worker, for the router's
+    %% timeout. Dispatches still queued when the process stops are answered in
+    %% terminate/3 (refuse_queued_dispatches/1).
+    refuse_dispatch(agent_disconnected, Waiter, AgentId),
+    keep_state_and_data;
+
 disconnected(_EventType, _Event, _Data) ->
     keep_state_and_data.
 
@@ -900,29 +912,41 @@ disconnected(_EventType, _Event, _Data) ->
 %% terminate
 %%--------------------------------------------------------------------
 
-terminate(normal, _State, Data) ->
+terminate(Reason, State, #data{agent_id = AgentId} = Data) ->
+    %% Dispatches cast to this process that it will never handle (they are
+    %% still in the mailbox) are answered first: the router looked this pid up
+    %% before it stopped, and nothing else would answer them.
+    refuse_queued_dispatches(AgentId),
+    terminate_state(Reason, State, Data);
+terminate(Reason, State, Data) ->
+    %% A restarted owner that stopped before it rebuilt its data (recovering):
+    %% the agent id is not known here, and the routing table does not name
+    %% this process until recovery has registered it again.
+    terminate_state(Reason, State, Data).
+
+terminate_state(normal, _State, Data) ->
     %% Already cleaned up in disconnected(enter, ...), a refused registration
     %% that registered nothing, or a restarted owner that ended the session.
     %% Not restarted: the row goes.
     yuzu_gw_agent_sup:owner_delete(owner_key_of(Data));
-terminate(Reason, State, Data) when Reason =:= shutdown;
-                                    is_tuple(Reason), element(1, Reason) =:= shutdown ->
+terminate_state(Reason, State, Data) when Reason =:= shutdown;
+                                          is_tuple(Reason), element(1, Reason) =:= shutdown ->
     %% A supervisor shutdown (planned stop, the agent supervisor escalating)
     %% or a stop asked for: not restarted, so this process ends the session.
     shutdown_cleanup(State, Data),
     yuzu_gw_agent_sup:owner_delete(owner_key_of(Data));
-terminate(_Reason, registering, _Data) ->
+terminate_state(_Reason, registering, _Data) ->
     %% Not registered, not announced: nothing to undo (a restart finds nothing
     %% announced and ends).
     ok;
-terminate(_Reason, recovering, _Data) ->
+terminate_state(_Reason, recovering, _Data) ->
     %% The row stays for the next restart.
     ok;
-terminate(_Reason, _State, #data{owner_key = Key} = Data) when Key =/= undefined ->
+terminate_state(_Reason, _State, #data{owner_key = Key} = Data) when Key =/= undefined ->
     %% Restarted next: the successor sends the DISCONNECTED (one sender, see the
     %% module doc). Only this process knows its pending commands' waiters.
     fail_pending(Data);
-terminate(_Reason, _State, Data) ->
+terminate_state(_Reason, _State, Data) ->
     %% Not supervised, so never restarted: clean up here.
     do_cleanup(Data),
     ok.
@@ -1098,6 +1122,60 @@ do_cleanup(#data{agent_id = AgentId, session_id = SessionId, owner_key = Key} = 
     yuzu_gw_registry:deregister_agent(AgentId, self(), SessionId),
     fail_pending(Data),
     announce_disconnected(Data, normal).
+
+%% Send a dispatched command to the agent's stream and record its waiter.
+dispatch_to_stream(CommandReq, {ReplyTo, FanoutRef}, Data) ->
+    #data{stream_pid = StreamPid, agent_id = AgentId, pending = Pending} = Data,
+    CmdId = command_id_of(CommandReq),
+    Plugin = maps:get(<<"plugin">>, CommandReq,
+                      maps:get(plugin, CommandReq, <<"unknown">>)),
+
+    %% Send command to the subscribe handler, which writes it to the HTTP/2 stream.
+    %% CommandReq is forwarded whole — `dispatch_tag` (field 9) rides through
+    %% untouched here exactly like `payload` (field 8) does: neither is read
+    %% or rebuilt on this path, so the stream handler's gpb re-encode is the
+    %% only place either field could be lost, and both are mirrored into the
+    %% gateway's vendored agent.proto for that reason.
+    StreamPid ! {send_command, CommandReq},
+
+    telemetry:execute([yuzu, gw, command, dispatched],
+                      #{count => 1},
+                      #{agent_id => AgentId, plugin => Plugin,
+                        command_id => CmdId}),
+
+    Pending2 = Pending#{CmdId => {ReplyTo, FanoutRef, erlang:monotonic_time(millisecond),
+                                  Plugin}},
+    {keep_state, Data#data{pending = Pending2}}.
+
+%% The command id of a CommandRequest (decoded maps use atom keys, the
+%% binary key is accepted as the rest of this module does).
+command_id_of(CommandReq) ->
+    maps:get(<<"command_id">>, CommandReq, maps:get(command_id, CommandReq, undefined)).
+
+%% Answer a dispatch this process will not send to the agent: the waiter (the
+%% management handler of the fan-out) gets a command_error, which it streams
+%% as this agent's FAILURE, and the router TRACKING the fan-out (on the
+%% waiter's node, see handle_stream_response/2) counts it as this agent's
+%% terminal. Both, always: the error alone leaves the fan-out open until the
+%% router's timeout.
+refuse_dispatch(Why, {ReplyTo, FanoutRef}, AgentId) ->
+    ReplyTo ! {command_error, FanoutRef, AgentId, Why},
+    {yuzu_gw_router, node(ReplyTo)} ! {fanout_terminal, FanoutRef, AgentId},
+    ok.
+
+%% Answer, as agent_disconnected, every dispatch still in this process's
+%% mailbox (called from terminate/3). gen_statem:cast/2 delivers
+%% `{'$gen_cast', Msg}', the format matched here. Only dispatch casts are
+%% taken; any other message is left where it is.
+refuse_queued_dispatches(AgentId) ->
+    receive
+        {'$gen_cast', {dispatch, _CommandReq, {ReplyTo, FanoutRef} = Waiter}}
+          when is_pid(ReplyTo), is_reference(FanoutRef) ->
+            refuse_dispatch(agent_disconnected, Waiter, AgentId),
+            refuse_queued_dispatches(AgentId)
+    after 0 ->
+        ok
+    end.
 
 %% Notify pending command waiters that the agent disconnected, and notify the
 %% router so it can complete fanout tracking.
