@@ -705,6 +705,26 @@ TEST_CASE("a dashboard reader that stalls loses the oldest frames and is told ho
     CHECK(agents_of(parse_frames(run.body)).size() == static_cast<std::size_t>(cap));
 }
 
+TEST_CASE("a stopping server ends the dashboard stream with no frame, recheck or audit row",
+          "[pg][stream][executions_sse][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    ExecutionOwnerRig r{db.dsn()};
+    Live L{r};
+    const auto exec = r.ids.run;
+    auto res = L.attach(exec, ExecutionOwnerRig::bearer(r.creds.mina));
+    REQUIRE(res);
+    L.publish_agent(exec, "a1");
+    L.advance(11s);
+    L.budget.begin_closing();
+    const auto run = test::drive_chunked_provider_once(*res);
+    CHECK_FALSE(run.returned);
+    CHECK(run.body.empty());
+    CHECK_FALSE(run.done_called);
+    CHECK(L.recheck_calls == 0);
+    CHECK(close_rows(r).empty());
+    expect_released(L, exec, res);
+}
+
 // ── cadence and lock discipline (plan 5.1 case 12, 10) ──────────────────────
 
 TEST_CASE("the recheck runs once per tick, not once per wake",

@@ -819,6 +819,25 @@ TEST_CASE("events stream: a revocation that falls due between two frames stops t
     CHECK(out.done_called);
 }
 
+TEST_CASE("events stream: a stopping server ends the stream with no frame, recheck or audit row",
+          "[pg][stream][events_api][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    EventsRig R{db.dsn()};
+    const auto exec = R.r.ids.run;
+    auto res = R.attach(exec, ExecutionOwnerRig::bearer(R.r.creds.mina));
+    R.transition(exec, "a1");
+    R.clock.advance(10s);
+    R.budget.begin_closing();
+    const auto out = drive(*res);
+    CHECK_FALSE(out.returned);
+    CHECK(out.body.empty());
+    CHECK_FALSE(out.done_called);
+    CHECK(R.rechecks == 0);
+    CHECK(R.close_rows().empty());
+    res.reset();
+    R.expect_released(exec);
+}
+
 // ── audit and client-gone paths ──────────────────────────────────────────────
 
 TEST_CASE("events stream: a failing audit sink still closes and is counted",
