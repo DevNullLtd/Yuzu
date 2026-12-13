@@ -584,19 +584,22 @@ TEST_CASE("Registry name-verdict test seams: declared everywhere, default off, a
           "[spark][mechanism][7877]") {
     RegistryMechanismTestControls ctl;
     CHECK_FALSE(static_cast<bool>(ctl.name_hook));
-    CHECK_FALSE(ctl.verify_fail_duplicate);
     CHECK(ctl.staged_fault_serial_skew == 0); // #8849
     const RegistryMechanismDebugCounters zero;
     CHECK(zero.verify_name_lost == 0);
     CHECK(zero.verify_name_undecided == 0);
     CHECK(zero.commit_name_recorded == 0);
     CHECK(zero.commit_name_missing == 0);
-    CHECK(zero.verify_dup_failed == 0);
     CHECK(zero.commit_capture_retry == 0);
     CHECK(zero.warns_claimed_name_missing == 0);
     CHECK(zero.warns_claimed_undecided == 0);
-    CHECK(zero.warns_claimed_dup_failed == 0);
     CHECK(zero.warns_claimed_commit_unconfirmed == 0);
+    // #9604: the held check's counters.
+    CHECK(zero.chain_held_launched == 0);
+    CHECK(zero.chain_held_same == 0);
+    CHECK(zero.chain_held_fallthrough == 0);
+    CHECK(zero.chain_held_no_fired_node == 0);
+    CHECK(zero.chain_event_path_launched == 0);
     // Registry R2 (#7877 items 32 and 33): the eight new fields default to zero everywhere.
     CHECK(zero.verify_strike_faults == 0);
     CHECK(zero.verify_deleted_excused == 0);
@@ -24781,13 +24784,13 @@ struct KeyOpenCounter {
 
 // ── #7877 item 31 (R1): the Registry watch's NAME verdicts ───────────────────────────────────
 //
-// A verification now also reads the canonical NT name of the HELD key (NtQueryKey on a
-// duplicate of its handle) and of the fresh key the probe armed, and faults the watch when the
+// A verification now also reads the canonical NT name of the HELD key (NtQueryKey through the
+// worker's own reference to the watch's target set, #9604) and of the fresh key the probe armed, and faults the watch when the
 // held key has moved (primary compare: held name vs the name recorded at commit) or the path
 // names a different key (secondary compare: fresh vs held). The helpers below drive that
 // through RegistryMechanismTestControls::name_hook, which runs on the detached probe worker
 // IMMEDIATELY BEFORE each NtQueryKey: `held == false` is the fresh key (also called on every
-// establishment and re-arm), `held == true` the duplicate (verification probes only).
+// establishment and re-arm), `held == true` the held key (verifications only).
 //
 // Every hook state is owned by a shared_ptr that the hook captures BY VALUE: the hook runs on
 // detached workers nothing joins (the rule of VerifyHookState and ProbeGate above).
@@ -24862,7 +24865,7 @@ NameHookFn inject_hook(std::shared_ptr<NameInject> st) {
 
 /// Pass-through hook state that counts the name queries PER SUBKEY and side (the NameInject
 /// counters are per side only), so a case with two watches can say which watch's worker made a
-/// held-name query, i.e. which watch's verification really carried a duplicate.
+/// held-name query, i.e. which watch's verification really carried its held key.
 struct KeyedNameCount {
     std::mutex mu;
     std::map<std::string, int> held;
@@ -25054,11 +25057,10 @@ struct NameHookGate {
       << ", commit_capture_retry " << c.commit_capture_retry << ", verify_launched "
       << c.verify_launched << ", verify_name_lost " << c.verify_name_lost
       << ", verify_name_undecided " << c.verify_name_undecided << ", verify_lost "
-      << c.verify_lost << ", verify_undecided " << c.verify_undecided << ", verify_dup_failed "
-      << c.verify_dup_failed << ", warns_claimed_commit_unconfirmed "
+      << c.verify_lost << ", verify_undecided " << c.verify_undecided
+      << ", warns_claimed_commit_unconfirmed "
       << c.warns_claimed_commit_unconfirmed << ", warns_claimed_name_missing "
-      << c.warns_claimed_name_missing << ", warns_claimed_undecided " << c.warns_claimed_undecided
-      << ", warns_claimed_dup_failed " << c.warns_claimed_dup_failed;
+      << c.warns_claimed_name_missing << ", warns_claimed_undecided " << c.warns_claimed_undecided;
     return o.str();
 }
 /// The re-arm that a consumed notification owes has COMMITTED, and the watch reads healthy:
@@ -25106,7 +25108,7 @@ struct NameHookGate {
 }
 
 /// F1: scripted name answers, keyed by subkey and side (`held == false` is the fresh key the probe
-/// armed, `held == true` the duplicate of the watch's held handle; verification probes only). Per
+/// armed, `held == true` the watch's held handle; verifications only). Per
 /// (subkey, side): a FIFO of answers, one consumed per call (an empty `NameResult` entry is a
 /// pass-through to the real query), then a persistent `fallback` once the FIFO is empty (empty =
 /// pass-through). NameInject (above) is persistent and ignores the subkey, so it cannot say "the
@@ -26012,11 +26014,10 @@ TEST_CASE("Registry spark (real mechanism): an idle healthy watch is verified an
     CHECK(h.counters().verify_lost == 0);
     CHECK(h.counters().verify_undecided == 0);
     // #7877 item 31 (R1), the positive control for the name verdicts: the held and the fresh
-    // name were read on every verification (a failed duplicate or query would count as
+    // name were read on every verification (a failed query would count as
     // name-undecided) and agreed with the name recorded at commit (nothing was lost).
     CHECK(h.counters().verify_name_lost == 0);
     CHECK(h.counters().verify_name_undecided == 0);
-    CHECK(h.counters().verify_dup_failed == 0);
     CHECK(h.counters().commit_name_recorded >= 1);
     // The observer: the recorded name is a real canonical name of THIS key. A dropped store at
     // commit would still leave the secondary compare working, so only this observer sees it.
@@ -26034,8 +26035,8 @@ TEST_CASE("Registry spark (real mechanism): an idle healthy watch is verified an
 // #7877 item 31 (R1), the pin of the #7836 residual INVERTED. A parent renamed away and a key
 // re-created at the original path BEFORE the next verification used to be invisible: the fresh
 // open succeeded and was never compared with the key the watch holds, so the watch stayed
-// deaf on the renamed tree. The verification now reads the HELD handle's canonical name (a
-// duplicate, NtQueryKey) and compares it with the name recorded at commit: the held key has
+// deaf on the renamed tree. The verification now reads the HELD handle's canonical name
+// (NtQueryKey) and compares it with the name recorded at commit: the held key has
 // moved, so the watch faults with its own reason, owes a synthetic fire, and the ordinary
 // backend retry re-opens the path onto the NEW key. This case runs with the ancestor chain
 // pinned off (`pre_chain`), so a rename away and back inside one interval is NOT detected here
@@ -26376,7 +26377,7 @@ TEST_CASE("Registry spark (real mechanism): a re-created path whose open is refu
 // for a flip between those two back-to-back reads, which the commit-race cases below drive.)
 //   held_side == false: the worker is parked after its fresh OPEN and notify arm, before the
 //     fresh NAME query; the parent is renamed AND the path re-created, then the worker is
-//     released. Both handles it then reads (the fresh one and the duplicate) sit on the
+//     released. Both handles it then reads (the fresh one and the held one) sit on the
 //     renamed tree and AGREE, so a fresh-versus-held compare alone would call it healthy.
 //   held_side == true: the worker is parked between the two queries (fresh name already read
 //     at the old name); the parent is renamed (no re-creation) before the held query. This is
@@ -26475,7 +26476,6 @@ TEST_CASE("Registry spark (real mechanism): deleting the watched key and re-crea
     // The hold really ran verifications against the re-created key (it is not vacuous).
     CHECK(h.counters().verify_launched >= verifies0 + 3);
     CHECK(h.counters().verify_name_lost == 0);
-    CHECK(h.counters().verify_dup_failed == 0);
     h.engine.stop();
 }
 
@@ -26693,91 +26693,12 @@ TEST_CASE("Registry spark (real mechanism): a fresh key whose name differs from 
     h.engine.stop();
 }
 
-// T12: DuplicateHandle of the held key fails (the seam makes the sweeper treat it as failed
-// for every verification it stages). The PATH check still runs and the name check is undecided
-// (counted). R1 left it at that, never a fault; #7877 item 32 (Registry R2) makes it a strike
-// like any other: the THIRD such result faults the watch, with the duplicate's own warn (the
-// generic "could not decide" warn stays suppressed for it, as before). When the duplicate works
-// again the retry recovers the watch and the name check is back: a rename-plus-recreate is
-// then caught, with its own reason. Without the strike rule the watch would never fault.
-TEST_CASE("Registry spark (real mechanism): a failed DuplicateHandle leaves the path check "
-          "running, and the third such result faults the watch with the duplicate's own warn "
-          "(#7877 item 31, #7877 item 32)",
-          "[spark][mechanism][windows][5719][7877]") {
-    RegRenameRig rig("name_dupfail");
-    REQUIRE(rig.ok);
-    auto ctl = [&](std::chrono::milliseconds verify, bool fail_duplicate) {
-        auto c = strike_controls(verify);
-        c.chain = false; // pre-chain oracle (A-6c audit)
-        c.verify_fail_duplicate = fail_duplicate;
-        return c;
-    };
-    RegVerifyHarness h({rig.child}, ctl(60s, false));
-    h.apply(ctl(20ms, true));
-    REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
-    // Mutation pinned: the strike gate removed -> no fault (the R1 behaviour).
-    CHECK(first_fault_reason(h) == kRegReasonUnverifiable);
-    {
-        // Exactly three verifications were staged, failed their duplicate and resolved blind: the
-        // fault is at the third, and the Deferred watch stages no fourth (the 2 s retry holds).
-        const auto d = h.counters();
-        CHECK(d.verify_dup_failed == 3);
-        CHECK(d.verify_name_undecided == 3);
-        CHECK(d.verify_strike_faults == 1);
-        CHECK(d.verify_name_lost == 0);
-        CHECK(d.verify_lost == 0);
-        CHECK(d.verify_undecided == 0); // the path decided at every result
-    }
-    // The failed duplicate warns ONCE with its own text (kind DupFailed), however many
-    // verifications failed; the generic "could not decide" warn is SUPPRESSED for it (the
-    // duplicate already reported), the strike fault included.
-    CHECK(eventually([&] { return h.counters().warns_claimed_dup_failed >= 1; }, kDeafBound));
-    CHECK(h.counters().warns_claimed_dup_failed == 1);
-    CHECK(h.counters().warns_claimed_undecided == 0);
-
-    // The duplicate works again: the retry recovers the watch, and the failure counters stop
-    // growing once it has.
-    h.apply(ctl(20ms, false));
-    REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
-                       kDeafBound * 2));
-    std::this_thread::sleep_for(100ms); // a verification already staged finishes
-    const auto failed = h.counters().verify_dup_failed;
-    const auto undecided = h.counters().verify_name_undecided;
-    std::this_thread::sleep_for(200ms);
-    CHECK(h.counters().verify_dup_failed == failed);
-    CHECK(h.counters().verify_name_undecided == undecided);
-    CHECK(faulted_events(h) == 1);
-    // ... and the name check catches a rename-plus-recreate again. The rename and the
-    // re-creation are two calls, so for about 0.4 ms between them the path genuinely names
-    // nothing, and a verification whose open lands there is rightly judged by the PATH verdict
-    // (the Ancestor row, which has precedence and its own reason). On Windows that is not a
-    // rare overlap: in the logged runs the rename began within tens of microseconds of the
-    // sweeper's pass (both appear to wake on the same coarse timer tick), so a rename-and-
-    // recreate made while verification runs at 20 ms hit the gap in 6 of 8 isolated runs and
-    // 28 of 40 runs with a random delay (rig, 2026-11-25).
-    // So verification is held off (60 s) across the two calls and then released, which is the
-    // order the other rename cases use; the by-name verdict is what is then decided, and its
-    // reason is asserted exactly. The Faulted event is read past the baseline: how many events
-    // came before it is not asserted.
-    h.apply(ctl(60s, false));
-    std::this_thread::sleep_for(100ms); // a verification already staged finishes
-    const auto faults0 = faulted_events(h);
-    REQUIRE(rig.rename_parent() == ERROR_SUCCESS);
-    REQUIRE(rig.create_child());
-    h.apply(ctl(20ms, false));
-    CHECK(eventually([&] { return faulted_events(h) > faults0; }, kDeafBound));
-    CHECK(nth_fault_reason(h, 0, faults0) == kRegReasonMoved);
-    CHECK(h.counters().verify_name_lost >= 1);
-    CHECK(h.counters().verify_lost == 0); // the path resolved at every verification
-    h.engine.stop();
-}
-
-// T7: the duplicate lives INSIDE the F3-counted verification worker. While that worker is
+// T7: the held-key reference lives INSIDE the F3-counted verification worker. While that worker is
 // parked (a hung hive) it stays counted on the shared F3 counter, whether the watch is retired
 // underneath it or the engine stops; and the counter returns to zero, with no worker active,
-// once the worker exits (its local owner closes the duplicate on every exit of the call).
+// once the worker exits (its local owner drops the reference on every exit of the call).
 TEST_CASE("Registry spark (real mechanism): a verification worker parked while holding the "
-          "duplicate stays counted on the F3 counter, reaches the held-name query after it is "
+          "held key stays counted on the F3 counter, reaches the held-name query after it is "
           "released, and exits on every path (#7877 item 31)",
           "[spark][mechanism][windows][5719][7877]") {
     RegRenameRig rig("name_f3");
@@ -26786,9 +26707,9 @@ TEST_CASE("Registry spark (real mechanism): a verification worker parked while h
     ProbeGate gate; // before the harness: it must outlive the engine's detached workers
     gate.open = true;
     // A pass-through name hook that counts the calls: the HELD-side call can only happen when
-    // the parked job really carries a duplicate, so reaching it after the release proves the
-    // duplicate was staged (a job without one never queries the held name). That the duplicate
-    // is then CLOSED is asserted by the process-handle-count case, not here.
+    // the parked job really carries the held key, so reaching it after the release proves the
+    // reference was staged (a job without one never queries the held name). That nothing is
+    // left open afterwards is asserted by the process-handle-count case, not here.
     auto names = std::make_shared<NameInject>();
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
@@ -26837,18 +26758,18 @@ TEST_CASE("Registry spark (real mechanism): a verification worker parked while h
 }
 
 // A verification refused by the verify lane hands its job back to the sweeper, which drops it
-// (and the duplicate it carries) off-lock; the retry re-enters with a fresh duplicate. Proved
+// (and the reference it carries) off-lock; the retry re-enters with a fresh reference. Proved
 // end to end for the RETRY: while key A's verification parks in the only verify-lane slot (the
 // verification lane has its own cap since #7877 R3 A0-2), key B's
 // verifications are refused repeatedly; B's world is then changed; once the lane frees, B's
-// retried verification (with a NEW duplicate, shown by the held-name hook being reached)
+// retried verification (with a NEW reference, shown by the held-name hook being reached)
 // catches the rename-plus-recreate. A stays healthy throughout. That the refused job's own
-// duplicate is closed is not asserted here by name: no handle of it is observable, and a leak
-// of one per refusal would show only in the process-handle-count case. The truly
+// reference is dropped is not asserted here: it is not observable, and a handle set kept alive
+// by one would not change the handle count until the watch re-armed. The truly
 // never-OFFERED path (a throw between staging and the launch loop,
 // reconcile_probe_launches_locked) has no seam and is not reachable deterministically: review.
 TEST_CASE("Registry spark (real mechanism): a verification refused by the verify lane is retried "
-          "and the retried one still compares names through a fresh duplicate (#7877 item 31, "
+          "and the retried one still compares names through a fresh reference (#7877 item 31, "
           "R3 A0-2)",
           "[spark][mechanism][windows][5719][7877]") {
     RegRenameRig rig("name_lane_a");
@@ -26889,7 +26810,7 @@ TEST_CASE("Registry spark (real mechanism): a verification refused by the verify
     CHECK(eventually([&] { return faulted_events(h, 1) >= 1; }, kDeafBound));
     CHECK(first_fault_reason(h, 1) == kRegReasonMoved);
     CHECK(h.counters().verify_name_lost >= 1);
-    // B's retried verification really carried a duplicate: B (not A, whose own released
+    // B's retried verification really carried the held key: B (not A, whose own released
     // verification also reaches its held query) made a held-name query. Establishment makes
     // fresh queries only, so a held query for B's key can only be a verification's.
     CHECK(names->held_for(other.child) >= 1);
@@ -27224,10 +27145,10 @@ struct DeepKeyRig : SaltedHkcuTree {
     return true;
 }
 
-/// One parked-worker lifecycle: a verification worker parks (holding its duplicate), the engine
+/// One parked-worker lifecycle: a verification worker parks (holding the held key), the engine
 /// stops, the worker is released and exits. Everything it created is destroyed before return.
 /// Positive control: after the release the worker reaches its HELD-name query, which only a job
-/// that carries a duplicate makes, so the duplicate whose closure the caller then counts
+/// that carries the held key makes, so the reference whose release the caller then counts
 /// really existed in every cycle.
 void parked_worker_stop_cycle() {
     RegRenameRig rig("name_hcount_stop");
@@ -27522,24 +27443,24 @@ TEST_CASE("Registry spark (real mechanism): a re-arm whose confirming read is re
     h.engine.stop();
 }
 
-// B3, the duplicate is closed. ASan cannot see a kernel handle, so this reads the process handle
-// count. Each verification takes a duplicate of the held key; a duplicate left open would add one
-// handle per verification (60 here), against an allowance of 12 for what the harness may
-// legitimately keep between the two quiescent samples (a lazily created pool thread, a timer, a
-// cached event). The second section stops an engine while a worker parked in a hung-hive
-// probe holds its duplicate, releases it, and repeats the cycle: one leaked duplicate per cycle
-// is 12 against an allowance of 5. Both are bounds, not zero: the process owns handles the test
-// does not control. The tolerances are sized against the leak being hunted (one handle per
-// verification or per cycle), so they detect a leak on EVERY item (60 against 12, 12 against 5)
-// and not a stray one; a defect that leaks on one verification in five would sit near the
-// first allowance and is not claimed to be caught. Each section warms up before its baseline
-// (lazily created process-wide state such as a pool thread is then already counted), and each
-// carries a positive control that the duplicate really existed (the held-name hook count),
-// so a mechanism that stopped taking duplicates cannot pass as "closed". The handle count is
-// REQUIREd non-zero (process_handle_count). Run single-threaded (nothing else in the binary
-// runs concurrently).
-TEST_CASE("Registry spark (real mechanism): the verification's duplicate handle is closed after "
-          "every verification and after a stop with a parked worker (#7877 item 31, handles)",
+// B3, no handle is left behind. ASan cannot see a kernel handle, so this reads the process handle
+// count. Each by-path verification opens a fresh key and creates its event and reads the held key
+// through its own reference to the watch's target set; anything left open would add one handle per
+// verification (60 here), against an allowance of 12 for what the harness may legitimately keep
+// between the two quiescent samples (a lazily created pool thread, a timer, a cached event). The
+// second section stops an engine while a worker parked in a hung-hive probe holds its reference,
+// releases it, and repeats the cycle: one leaked handle per cycle is 12 against an allowance of 5.
+// Both are bounds, not zero: the process owns handles the test does not control. The tolerances
+// are sized against the leak being hunted (one handle per verification or per cycle), so they
+// detect a leak on EVERY item (60 against 12, 12 against 5) and not a stray one; a defect that
+// leaks on one verification in five would sit near the first allowance and is not claimed to be
+// caught. Each section warms up before its baseline (lazily created process-wide state such as a
+// pool thread is then already counted), and each carries a positive control that the held key was
+// really read (the held-name hook count), so a mechanism that stopped reading it cannot pass as
+// "closed". The handle count is REQUIREd non-zero (process_handle_count). Run single-threaded
+// (nothing else in the binary runs concurrently).
+TEST_CASE("Registry spark (real mechanism): a verification leaves no handle behind, over sixty "
+          "of them and after a stop with a parked worker (#7877 item 31, handles)",
           "[spark][mechanism][windows][5719][7877]") {
     SECTION("over sixty verifications") {
         RegRenameRig rig("name_hcount");
@@ -27566,10 +27487,9 @@ TEST_CASE("Registry spark (real mechanism): the verification's duplicate handle 
         REQUIRE(quiesced(h));
         const DWORD after = process_handle_count();
         INFO("process handles before " << before << ", after " << after);
-        CHECK(h.counters().verify_dup_failed == 0);
-        CHECK(h.counters().verify_name_undecided == 0); // every verification really held a duplicate
-        // Positive control: the duplicates whose closure is counted existed. Each verification
-        // that read its held name did so through one (the count is of those queries).
+        CHECK(h.counters().verify_name_undecided == 0); // every verification really read the held key
+        // Positive control: the held key was read through a reference of the worker's own (the
+        // count is of those queries).
         CHECK(names->held_calls.load() >= held0 + 50);
         CHECK(after <= before + 12);
         h.engine.stop();
@@ -27652,7 +27572,6 @@ TEST_CASE("Registry spark (real mechanism): a blind watch warns once per blind e
     std::this_thread::sleep_for(150ms);
     CHECK(h.counters().warns_claimed_undecided == 4);
     CHECK(h.counters().warns_claimed_name_missing == 0);
-    CHECK(h.counters().warns_claimed_dup_failed == 0);
     h.engine.stop();
 }
 
@@ -28163,7 +28082,7 @@ TEST_CASE("Registry spark (real mechanism): a verification converted into the re
 
 // T3 (xplat X5, sre F1), the check OFF (the factory default). What a default agent pays for the
 // name check is ONE name read on the handle the probe already holds, per establishment or
-// re-arm: no second by-path open (the confirming read), no duplicate, no warn. Counted through
+// re-arm: no second by-path open (the confirming read), no held-name read, no warn. Counted through
 // the name hook, which sees every name query: exactly one fresh-side call per establishment and
 // per re-arm, never two. The positive control, a second watch with the check ON, makes exactly
 // two (the capture and the confirming read), so the counter can see a confirming read.
@@ -28179,7 +28098,7 @@ TEST_CASE("Registry spark (real mechanism): with the check off a commit makes on
         RegVerifyHarness h({rig.child}, ctl);
         CHECK(h.counters().path_verify_ms == 0);
         CHECK(names->fresh_calls.load() == 1); // the capture only: no confirming second read
-        CHECK(names->held_calls.load() == 0);  // and no duplicate
+        CHECK(names->held_calls.load() == 0);  // and no held-name read
         CHECK(h.counters().commit_capture_retry == 0);
         CHECK(h.counters().commit_name_recorded >= 1); // the name is still recorded at commit
         const auto recorded = registry_committed_name_for_test(*h.raw, spark_key(h.specs[0]));
@@ -28198,7 +28117,6 @@ TEST_CASE("Registry spark (real mechanism): with the check off a commit makes on
         CHECK(c.verify_launched == 0);
         CHECK(c.warns_claimed_name_missing == 0);
         CHECK(c.warns_claimed_undecided == 0);
-        CHECK(c.warns_claimed_dup_failed == 0);
         CHECK(c.warns_claimed_commit_unconfirmed == 0);
         h.engine.stop();
     }
@@ -29215,8 +29133,7 @@ TEST_CASE("Registry spark (real mechanism): repeated root-sheltered watch and un
 // case relies on an `== 0` of them alone.
 //
 // The one log assertion (N9c-open): the ShelterConstrained warn contains
-// the text "shelter is constrained" and the code as "Win32 error 5", never the text
-// "DuplicateHandle", never a canonical NT name (`\REGISTRY\...`).
+// the text "shelter is constrained" and the code as "Win32 error 5", never a canonical NT name (`\REGISTRY\...`).
 //
 // Conventions as the item 32 cases above: salted keys removed by RAII, hook state held by
 // shared_ptr-fixtures declared before the harness, a deny scope declared AFTER the rig and the
@@ -29401,25 +29318,20 @@ struct StrikeRowSetup {
     int fresh_unreadable{0};  ///< the fresh name read fails (FAu)
     int held_unreadable{0};   ///< the held name read fails (Unreadable)
     int held_deleted{0};      ///< the held name read answers "deleted"
-    bool fail_duplicate{false}; ///< DuplicateHandle of the held key counts as failed (NotQueried)
 };
 
 /// One strike row of N12 for an Ancestor watch on a plain rig (shelter `B`, depth 0): the scripted
 /// answers make every verification undecided, the THIRD result faults it with
-/// kRegReasonUnverifiable, and the engine's coverage reads None the whole way. `dup_row` adds the
-/// DuplicateHandle expectations: a failed duplicate warns on its own channel and a strike with a
-/// duplicate failure stages no second (Undecided) warn.
-void run_ancestor_strike_row(const char* tag, const StrikeRowSetup& row, bool dup_row) {
+/// kRegReasonUnverifiable, and the engine's coverage reads None the whole way.
+void run_ancestor_strike_row(const char* tag, const StrikeRowSetup& row) {
     RegShelterRig rig(tag, 0);
     REQUIRE(rig.ok);
     ScriptedNameHook names;
     ScriptedProbeHook probes;
-    bool fail_duplicate = false;
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
         c.name_hook = names.hook();
         c.probe_hook = probes.hook();
-        c.verify_fail_duplicate = fail_duplicate;
         return c;
     };
     RegVerifyHarness h({rig.target}, ctl(60s), nullptr, "HKCU", /*wait_healthy=*/false);
@@ -29433,7 +29345,6 @@ void run_ancestor_strike_row(const char* tag, const StrikeRowSetup& row, bool du
         names.push(rig.target, /*held=*/true, nt_status(kNtUnsuccessful), row.held_unreadable);
     if (row.held_deleted > 0)
         names.push(rig.target, /*held=*/true, nt_status(kNtKeyDeleted), row.held_deleted);
-    fail_duplicate = row.fail_duplicate;
     h.apply(ctl(20ms));
 
     const FaultWait fw = wait_first_fault(h, 0);
@@ -29451,12 +29362,6 @@ void run_ancestor_strike_row(const char* tag, const StrikeRowSetup& row, bool du
               static_cast<std::size_t>(row.held_unreadable));
     if (row.probe_throws > 0)
         CHECK(h.counters().verify_undecided == static_cast<std::uint64_t>(row.probe_throws));
-    if (dup_row) {
-        CHECK(h.counters().verify_dup_failed >= 3);
-        CHECK(eventually([&] { return h.counters().warns_claimed_dup_failed >= 1; }, kDeafBound));
-        CHECK(h.counters().warns_claimed_dup_failed == 1);
-        CHECK(h.counters().warns_claimed_undecided == 0); // the duplicate warn is the one
-    }
     names.clear();
     h.engine.stop();
 }
@@ -30354,7 +30259,7 @@ TEST_CASE("Registry spark (real mechanism): a shelter constrained at establishme
 
         // The log text of that warn, asserted only after the REQUIRE and eventually waits above
         // (so a verification that never ran fails there, never reaches this skip). A swapped log
-        // arm would print the DuplicateHandle text or a canonical NT name; the code of the
+        // arm would print another kind's text or a canonical NT name; the code of the
         // refused open is stated, the path never.
         if (cap.hits() == 0)
             skip_or_fail_registry("the default-logger swap did not reach the mechanism's logging, "
@@ -30362,7 +30267,6 @@ TEST_CASE("Registry spark (real mechanism): a shelter constrained at establishme
         const std::string line = cap.find("shelter is constrained");
         REQUIRE_FALSE(line.empty());
         CHECK(line.find("Win32 error 5") != std::string::npos);
-        CHECK(line.find("DuplicateHandle") == std::string::npos);
         CHECK(lower_name(std::wstring(line.begin(), line.end())).find(L"\\registry\\") ==
               std::wstring::npos);
     }
@@ -30539,38 +30443,31 @@ TEST_CASE("Registry spark (real mechanism): a link re-pointed under an Ancestor 
 
 // N12 (the strike rows of an Ancestor watch): a verification that cannot decide is one strike per
 // RESULT, and the third faults the watch with kRegReasonUnverifiable, with the engine's coverage
-// None the whole way. Five ways to be blind: the probe produces no result at all (FX: it throws
+// None the whole way. Four ways to be blind: the probe produces no result at all (FX: it throws
 // before any OS call), the fresh name read fails (FAu), the held name read fails (Unreadable),
-// DuplicateHandle of the held key is treated as failed (NotQueried; it warns on its own channel
-// and stages no second warn), and the watch holds the hive root (RootHeld; no duplicate, no
-// name, and the strike still warns: the DuplicateHandle that was never taken is not "missing").
-// A RootHeld result that carries a value and strikes is not reachable on the rig (a clean
-// root-held walk is a forced discard, and a top-level change that makes it constrained re-arms
-// the watch, which re-commits and resets its flags); the table's RootHeld x FAu/FX cells are
-// pinned by V1 alone and this row drives the no-result strike. Mutations pinned: strike rows
-// treated as a discard -> no fault; the RootHeld duplicate or name warns not suppressed ->
-// warns_claimed_name_missing or warns_claimed_dup_failed above 0.
+// and the watch holds the hive root (RootHeld; no name, and the strike still warns). A RootHeld
+// result that carries a value and strikes is not reachable on the rig (a clean root-held walk is
+// a forced discard, and a top-level change that makes it constrained re-arms the watch, which
+// re-commits and resets its flags); the table's RootHeld x FAu/FX cells are pinned by V1 alone
+// and this row drives the no-result strike. Mutations pinned: strike rows treated as a discard ->
+// no fault; the RootHeld name warn not suppressed -> warns_claimed_name_missing above 0.
 TEST_CASE("Registry spark (real mechanism): an Ancestor-mode watch that cannot decide faults at "
           "the third result (#7877 item 33, strike rows)",
           "[spark][mechanism][windows][5719][7877]") {
-    const int row = GENERATE(0, 1, 2, 3, 4);
+    const int row = GENERATE(0, 1, 2, 3);
     INFO("strike row " << row);
     if (row == 0) {
         StrikeRowSetup setup;
         setup.probe_throws = 3; // FX
-        run_ancestor_strike_row("n12_fx", setup, /*dup_row=*/false);
+        run_ancestor_strike_row("n12_fx", setup);
     } else if (row == 1) {
         StrikeRowSetup setup;
         setup.fresh_unreadable = 3; // FAu
-        run_ancestor_strike_row("n12_fau", setup, /*dup_row=*/false);
+        run_ancestor_strike_row("n12_fau", setup);
     } else if (row == 2) {
         StrikeRowSetup setup;
         setup.held_unreadable = 3; // Unreadable
-        run_ancestor_strike_row("n12_held", setup, /*dup_row=*/false);
-    } else if (row == 3) {
-        StrikeRowSetup setup;
-        setup.fail_duplicate = true; // NotQueried
-        run_ancestor_strike_row("n12_dup", setup, /*dup_row=*/true);
+        run_ancestor_strike_row("n12_held", setup);
     } else {
         RegRootShelterRig rig("n12_root", 1);
         ScriptedProbeHook probes; // before the harness
@@ -30593,10 +30490,8 @@ TEST_CASE("Registry spark (real mechanism): an Ancestor-mode watch that cannot d
         CHECK(first_fault_reason(h) == kRegReasonUnverifiable);
         CHECK(h.counters().verify_strike_faults == 1);
         // The strike warns (>= 1: another job's top-level create re-arms a root-sheltered watch,
-        // and a commit re-arms the warn), and says nothing about a duplicate or a missing name.
+        // and a commit re-arms the warn), and says nothing about a missing name.
         CHECK(eventually([&] { return h.counters().warns_claimed_undecided >= 1; }, kDeafBound));
-        CHECK(h.counters().verify_dup_failed == 0);
-        CHECK(h.counters().warns_claimed_dup_failed == 0);
         CHECK(h.counters().commit_name_missing == 0);
         CHECK(h.counters().warns_claimed_name_missing == 0);
     }
@@ -30839,9 +30734,7 @@ TEST_CASE("Registry spark (real mechanism): a root-sheltered constrained watch i
             CHECK(h.counters().warns_claimed_shelter_constrained == 1);
         CHECK(h.counters().verify_strike_faults == 0);
         CHECK(faulted_events(h) == 0);
-        // A root-held watch takes no duplicate and has no name to be "missing".
-        CHECK(h.counters().verify_dup_failed == 0);
-        CHECK(h.counters().warns_claimed_dup_failed == 0);
+        // A root-held watch has no name to be "missing".
         CHECK(h.counters().commit_name_missing == 0);
         CHECK(h.counters().warns_claimed_name_missing == 0);
 
@@ -30954,14 +30847,12 @@ TEST_CASE("Registry spark (real mechanism): with the check off an Ancestor watch
 // `!w.subkey.empty()` exclusion keeps it out and the loop of the SR:789 open stays #8846's.
 //
 // Part 2: a watch sheltering on the hive ROOT (its top-level key is absent) IS verified, by path:
-// every result is the root outcome with no key (a forced discard), so it never faults, takes no
-// duplicate (a predefined root cannot be duplicated: DuplicateHandle fails with 6 on it, always)
-// and has no name to be missing (neither the commit count nor the warn). Creating the top
-// re-arms it onto the top, creating the target fires it. Eventually-positive assertions only
+// every result is the root outcome with no key (a forced discard), so it never faults, reads no
+// held name (a predefined root has none) and has no name to be missing (neither the commit count
+// nor the warn). Creating the top re-arms it onto the top, creating the target fires it. Eventually-positive assertions only
 // (HKCU is shared by every job of the host).
 // Mutations pinned: the exclusion dropped -> part 1's verify_launched grows; pseudo-handle
-// watches excluded from verification -> part 2's verify_launched stays 0; the pseudo-handle
-// guard of the duplicate staging dropped -> verify_dup_failed grows.
+// watches excluded from verification -> part 2's verify_launched stays 0.
 TEST_CASE("Registry spark (real mechanism): the empty-subkey root-key watch is never verified and "
           "a root-sheltered Ancestor watch is (#7877 item 33, D4)",
           "[spark][mechanism][windows][5719][7877]") {
@@ -31008,7 +30899,6 @@ TEST_CASE("Registry spark (real mechanism): the empty-subkey root-key watch is n
         INFO("probe_launched " << c.probe_launched << " (informational: #8846's loop)");
         CHECK(c.verify_launched == 0); // a root-key watch must not be staged
         CHECK(c.verify_name_undecided == 0);
-        CHECK(c.verify_dup_failed == 0);
         CHECK(c.verify_name_lost == 0);
         CHECK(c.verify_undecided == 0);
         CHECK(c.commit_name_missing == 0); // a root key is not "a watch that could not record one"
@@ -31038,8 +30928,6 @@ TEST_CASE("Registry spark (real mechanism): the empty-subkey root-key watch is n
         CHECK(h.engine.stats().armed_faulted == 0);
         CHECK(faulted_events(h) == 0);
         CHECK(h.counters().verify_walk_constrained == 0);
-        CHECK(h.counters().verify_dup_failed == 0); // no duplicate of a pseudo-handle is taken
-        CHECK(h.counters().warns_claimed_dup_failed == 0);
         CHECK(h.counters().commit_name_missing == 0); // a root shelter has no name to record
         CHECK(h.counters().warns_claimed_name_missing == 0);
 
@@ -31077,9 +30965,9 @@ TEST_CASE("Registry spark (real mechanism): the empty-subkey root-key watch is n
 //           The shelter is `Software\Yuzu`, shared by every scratch key of the suite and by
 //           sibling jobs on the same HKCU: a create under it re-arms the shelter onto itself,
 //           which owes no synthetic fire (only a Target commit does), so the exact count holds.
-// Before the retry the duplicate is made healthy again and verification is turned off (60 s), so
+// Before the retry the held name is made readable again and verification is turned off (60 s), so
 // the retry's commit is the next thing that happens and the count of synthetic fires is read
-// at exactly one. Verification then resumes with the duplicate healthy: it decides and faults
+// at exactly one. Verification then resumes with the name readable: it decides and faults
 // nothing. Mutations pinned: the debt not recorded at the strike fault -> the wait for the
 // synthetic fire times out; a second commit-time delivery of the same debt -> the count reads
 // two (the debt itself is a flag, so a second record is a no-op).
@@ -31092,26 +30980,28 @@ TEST_CASE("Registry spark (real mechanism): a change made inside the Deferred wi
                                       << " inside the window");
     RegRenameRig rig(revert ? "ch1_revert" : "ch1_left");
     REQUIRE(rig.ok);
-    auto ctl = [&](std::chrono::milliseconds verify, bool fail_duplicate) {
+    auto names = std::make_shared<NameInject>(); // before the harness
+    auto ctl = [&](std::chrono::milliseconds verify, bool blind) {
+        names->set(std::nullopt, blind ? nt_status(kNtUnsuccessful) : NameResult{});
         auto c = strike_controls(verify);
         c.chain = false; // pre-chain oracle (A-6c audit)
         c.backend_retry_base = 1500ms; // the Deferred window: wide enough for the steps below
-        c.verify_fail_duplicate = fail_duplicate;
+        c.name_hook = inject_hook(names);
         return c;
     };
     RegVerifyHarness h({rig.child}, ctl(60s, false));
     const auto rsyn_pre = h.counters().synthetic_fires;
     const auto fired0 = h.fired();
 
-    // Blind verifications (the duplicate fails): the third faults the watch, once.
+    // Blind verifications (the held name cannot be read): the third faults the watch, once.
     h.apply(ctl(100ms, true));
     REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
     CHECK(first_fault_reason(h) == kRegReasonUnverifiable);
-    CHECK(h.counters().verify_dup_failed == 3);
+    CHECK(h.counters().verify_name_undecided == 3);
     CHECK(h.counters().verify_strike_faults == 1);
     const auto launched0 = h.counters().verify_launched;
 
-    // Inside the window: the duplicate works again, verification is off, and the change is made.
+    // Inside the window: the held name reads again, verification is off, and the change is made.
     h.apply(ctl(60s, false));
     REQUIRE(rig.rename_parent() == ERROR_SUCCESS);
     if (revert)
@@ -31139,7 +31029,7 @@ TEST_CASE("Registry spark (real mechanism): a change made inside the Deferred wi
 
     if (revert) {
         // (d) Back on the same key: healthy, Notification coverage, the name it had, and a
-        // verification that runs with a working duplicate decides and never faults it again.
+        // verification that can read the held name decides and never faults it again.
         REQUIRE(eventually([&] { return h.settled(fired0, rsyn_pre); }, kDeafBound));
         const auto recorded = registry_committed_name_for_test(*h.raw, spark_key(h.specs[0]));
         REQUIRE(recorded.has_value());
@@ -33625,8 +33515,8 @@ namespace {
 
 /// One W10 stage: what is injected, and what establishment must then own. `handles_missing` is
 /// the number of kernel handles the chain's end state lacks against a complete chain (the keys
-/// never opened or closed again, the chain event, the chain wait), measured against a reference
-/// establishment of the same key in the same process.
+/// never opened or closed again, each node's own event since #9604, the shared chain event, the
+/// chain wait), measured against a reference establishment of the same key in the same process.
 struct W10Stage {
     const char* tag;
     RegistryChainStage stage;
@@ -33715,13 +33605,13 @@ TEST_CASE("Registry chain (real mechanism): a refused reservation degrades the c
           "the establishment (#7877 R3 A-5, W10a)",
           "[spark][mechanism][windows][5719][7877][r3chain]") {
     run_w10_stage({"chain_w10a", RegistryChainStage::reserve, 0, ERROR_NOT_ENOUGH_MEMORY, false,
-                   registry_chain::ChainCause::exhausted, 0, 1, 6});
+                   registry_chain::ChainCause::exhausted, 0, 1, 10});
 }
 TEST_CASE("Registry chain (real mechanism): a refused chain event degrades the chain and never "
           "the establishment (#7877 R3 A-5, W10b)",
           "[spark][mechanism][windows][5719][7877][r3chain]") {
     run_w10_stage({"chain_w10b", RegistryChainStage::event, 0, ERROR_NOT_ENOUGH_MEMORY, false,
-                   registry_chain::ChainCause::exhausted, 0, 1, 6});
+                   registry_chain::ChainCause::exhausted, 0, 1, 10});
 }
 // W10c: the chain wait is refused. Every node is still armed and the node count is the full
 // four, but the cause is `no_wait`, never `complete` (a chain with no wait sees nothing).
@@ -33737,13 +33627,13 @@ TEST_CASE("Registry chain (real mechanism): a node whose open is refused is a pa
           "never a failed establishment (#7877 R3 A-5, W10d)",
           "[spark][mechanism][windows][5719][7877][r3chain]") {
     run_w10_stage({"chain_w10d", RegistryChainStage::open, 2, ERROR_ACCESS_DENIED, false,
-                   registry_chain::ChainCause::denied, ChainRig::kNodes - 1, 1, 1});
+                   registry_chain::ChainCause::denied, ChainRig::kNodes - 1, 1, 2});
 }
 TEST_CASE("Registry chain (real mechanism): a node whose registration is refused is closed again "
           "and the chain is partial (#7877 R3 A-5, W10e)",
           "[spark][mechanism][windows][5719][7877][r3chain]") {
     run_w10_stage({"chain_w10e", RegistryChainStage::notify, 2, ERROR_INVALID_FUNCTION, false,
-                   registry_chain::ChainCause::notify_failed, ChainRig::kNodes - 1, 1, 1});
+                   registry_chain::ChainCause::notify_failed, ChainRig::kNodes - 1, 1, 2});
 }
 // W10h: a node whose open answers "not found" is the cause `vanished`, not `denied` (the same
 // shape as W10d with the other answer; the only executed case that reaches `vanished`).
@@ -33752,7 +33642,7 @@ TEST_CASE("Registry chain (real mechanism): a node whose open finds no key is a 
           "with the cause vanished (#7877 R3 A-5, W10h)",
           "[spark][mechanism][windows][5719][7877][r3chain]") {
     run_w10_stage({"chain_w10h", RegistryChainStage::open, 2, ERROR_FILE_NOT_FOUND, false,
-                   registry_chain::ChainCause::vanished, ChainRig::kNodes - 1, 1, 1});
+                   registry_chain::ChainCause::vanished, ChainRig::kNodes - 1, 1, 2});
 }
 // W10f: the install stage throws at its entry. The result's chain goes to the pass's off-lock
 // disposal (the handles return to what a chainless watch owns), nothing is installed, and the
@@ -33765,7 +33655,7 @@ TEST_CASE("Registry chain (real mechanism): an install that throws at its entry 
           "[spark][mechanism][windows][5719][7877][r3chain]") {
     SECTION("establishment: the result's chain is disposed, nothing is installed") {
         run_w10_stage({"chain_w10f", RegistryChainStage::install, 0, 0, true,
-                       registry_chain::ChainCause::install_failed, 0, 0, 6});
+                       registry_chain::ChainCause::install_failed, 0, 0, 10});
     }
     SECTION("a re-arm whose install throws keeps the existing chain") {
         ChainRig rig("chain_w10f_keep");
@@ -34930,6 +34820,22 @@ ev_controls(std::chrono::milliseconds verify, const std::shared_ptr<ChainHookSta
     return c;
 }
 
+/// #9604: an event on a named Target watch with a complete chain is answered on the handles the
+/// watch holds. A case whose subject is the BY-PATH event verification makes the held name of the
+/// watch unreadable once, so that held check falls through to it. The read after that is real.
+void fail_next_held_read(ScriptedNameHook& names, const std::string& sub) {
+    names.push(sub, /*held=*/true, nt_status(kNtUnsuccessful), 1);
+}
+
+/// `first`'s answer when it gives one, else `second`'s.
+[[nodiscard]] NameHookFn name_hooks(NameHookFn first, NameHookFn second) {
+    return [first = std::move(first), second = std::move(second)](std::string_view sub,
+                                                                   bool held) -> NameResult {
+        NameResult r = first(sub, held);
+        return r ? r : second(sub, held);
+    };
+}
+
 /// ChainRig plus the registry changes the event cases make: a sibling under node A, and the
 /// rename of A or of T away and back (RegRenameKey).
 struct EvRig : ChainRig {
@@ -35271,10 +35177,11 @@ TEST_CASE("Registry chain (real mechanism): a fire-converted event verification 
     EvRig rig("chain_w17");
     REQUIRE(rig.ok);
     NameHookGate gate; // before the harness: the hook outlives nothing the engine joins
+    ScriptedNameHook names;
     auto st = std::make_shared<ChainHookState>();
     const auto ctl = [&] {
         auto c = ev_controls(86400s, st, 1500ms);
-        c.name_hook = gate.hook();
+        c.name_hook = name_hooks(names.hook(), gate.hook());
         c.health_grace = 30000ms;
         return c;
     };
@@ -35282,6 +35189,7 @@ TEST_CASE("Registry chain (real mechanism): a fire-converted event verification 
     REQUIRE(quiesced(h));
     const auto c0 = h.counters();
     gate.park_next(false); // the next FRESH read parks: the event verification's
+    fail_next_held_read(names, rig.path); // by path: the held check reads no fresh name
     REQUIRE(rig.add_sibling("Sib"));
     REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
     const auto retry0 = h.counters().commit_capture_retry;
@@ -35332,7 +35240,8 @@ TEST_CASE("Registry chain (real mechanism): a struck event verification installs
     RegVerifyHarness h({rig.path}, ctl());
     REQUIRE(quiesced(h));
     const auto c0 = h.counters();
-    names.push(rig.path, /*held=*/true, nt_status(kNtUnsuccessful), 1);
+    // Two blind held reads: the held check's, which falls through, and the by-path verification's.
+    names.push(rig.path, /*held=*/true, nt_status(kNtUnsuccessful), 2);
     REQUIRE(rig.add_sibling("Sib"));
     REQUIRE(eventually([&] { return h.counters().chain_verify_unverifiable >= 1; }, kDeafBound));
     REQUIRE(eventually([&] { return h.counters().verify_name_undecided >= 1; }, kDeafBound));
@@ -35417,10 +35326,12 @@ TEST_CASE("Registry chain (real mechanism): an event verification whose worker t
     EvRig rig("chain_w36");
     REQUIRE(rig.ok);
     VerGate gate;
+    ScriptedNameHook names;
     auto st = std::make_shared<ChainHookState>();
     const auto ctl = [&] {
         auto c = ev_controls(86400s, st, 200ms);
         c.probe_hook = gate.hook(rig.path);
+        c.name_hook = names.hook();
         c.backend_retry_base = 200ms;
         c.health_grace = 30000ms;
         return c;
@@ -35429,6 +35340,7 @@ TEST_CASE("Registry chain (real mechanism): an event verification whose worker t
     REQUIRE(quiesced(h));
     const auto c0 = h.counters();
     gate.close();
+    fail_next_held_read(names, rig.path);
     REQUIRE(rig.add_sibling("Sib"));
     REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
     const auto fired0 = h.fired();
@@ -35470,12 +35382,16 @@ TEST_CASE("Registry chain (real mechanism): an installed empty chain settles the
         EvRig rig("chain_e42s1");
         REQUIRE(rig.ok);
         auto st = std::make_shared<ChainHookState>();
-        RegVerifyHarness h({rig.path}, ev_controls(86400s, st, 200ms));
+        ScriptedNameHook names;
+        auto ctl = ev_controls(86400s, st, 200ms);
+        ctl.name_hook = names.hook();
+        RegVerifyHarness h({rig.path}, ctl);
         REQUIRE(quiesced(h));
         const auto c0 = h.counters();
         CHECK(c0.chain_nodes_live == ChainRig::kNodes);
         st->throw_at(RegistryChainStage::reserve);
         st->clear_calls();
+        fail_next_held_read(names, rig.path); // the held check arms no chain: go by path
         REQUIRE(rig.add_sibling("Sib")); // ONE chain signal of this case's own (node A)
         chain_await_resync(h, c0.chain_same_resync, 1);
         REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound)); // settled
@@ -35526,10 +35442,14 @@ TEST_CASE("Registry chain (real mechanism): an installed empty chain settles the
         EvRig rig("chain_e42s2");
         REQUIRE(rig.ok);
         auto st = std::make_shared<ChainHookState>();
-        RegVerifyHarness h({rig.path}, ev_controls(86400s, st, 200ms));
+        ScriptedNameHook names;
+        auto ctl = ev_controls(86400s, st, 200ms);
+        ctl.name_hook = names.hook();
+        RegVerifyHarness h({rig.path}, ctl);
         REQUIRE(quiesced(h));
         const auto c0 = h.counters();
         st->throw_at(RegistryChainStage::install);
+        fail_next_held_read(names, rig.path); // the held check installs nothing: go by path
         REQUIRE(rig.add_sibling("Sib")); // ONE chain signal of this case's own (node A)
         // the resync is staged whatever the install did
         chain_await_resync(h, c0.chain_same_resync, 1);
@@ -35793,15 +35713,18 @@ TEST_CASE("Registry chain (real mechanism): stop and unwatch with an event verif
         EvRig rig("chain_w21_stop");
         REQUIRE(rig.ok);
         VerGate gate;
+        ScriptedNameHook names;
         auto st = std::make_shared<ChainHookState>();
         const auto ctl = [&] {
             auto c = ev_controls(86400s, st, 200ms);
             c.probe_hook = gate.hook(rig.path);
+            c.name_hook = names.hook();
             return c;
         };
         RegVerifyHarness h({rig.path}, ctl());
         REQUIRE(quiesced(h));
         gate.close();
+        fail_next_held_read(names, rig.path);
         REQUIRE(rig.add_sibling("Sib"));
         REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
         h.engine.stop(); // returns with the worker still parked
@@ -35819,6 +35742,8 @@ TEST_CASE("Registry chain (real mechanism): stop and unwatch with an event verif
         auto ctl = ev_controls(86400s, st, 200ms);
         ctl.caller_wait_budget = 5000ms;
         ctl.probe_hook = gate.hook(rig.path);
+        ScriptedNameHook names;
+        ctl.name_hook = names.hook();
         REQUIRE(set_registry_test_controls_for_test(*mech, std::move(ctl)));
         mech->start([](const std::string&, SparkData) {},
                     [](const std::string&, bool, std::string_view) {});
@@ -35829,6 +35754,7 @@ TEST_CASE("Registry chain (real mechanism): stop and unwatch with an event verif
             return registry_debug_counters_for_test(*mech).value_or(RegistryMechanismDebugCounters{});
         };
         gate.close();
+        fail_next_held_read(names, rig.path);
         REQUIRE(rig.add_sibling("Sib"));
         REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
         const auto c0 = counters();
@@ -36118,7 +36044,9 @@ TEST_CASE("Registry chain (real mechanism): debt that finds no room on the verif
         }
     } gate_open{gate};
     auto st = std::make_shared<ChainHookState>();
+    ScriptedNameHook names;
     auto ctl = ev_controls(86400s, st, 200ms);
+    ctl.name_hook = names.hook();
     // The log-failure seam (declared before the harness: it runs on the sweeper thread). Section
     // (b) scripts one throwing DebtStarved log call; section (a) leaves it at zero.
     std::atomic<int> log_calls{0};
@@ -36157,6 +36085,8 @@ TEST_CASE("Registry chain (real mechanism): debt that finds no room on the verif
             std::lock_guard lk(gate->mu);
             gate->open = false;
         }
+        for (std::size_t i = 0; i < 4; ++i) // by path: the probe hook below parks no held check
+            fail_next_held_read(names, keys[i]);
         REQUIRE(x.add_sibling("Sib" + std::to_string(episode))); // four event verifications park
         REQUIRE(eventually([&] { return gate->parked.load() >= parked0 + 4; }, kDeafBound));
         base.starved0 = h.counters().chain_debt_starved;
@@ -37274,9 +37204,8 @@ TEST_CASE("Registry chain (real mechanism): two kinds of warning on one watch ho
 // the target re-arms the chain each time) leave the process handle count where it started, and the
 // hook tally agrees with the install count: every complete install repoints the wait and retires
 // the superseded chain exactly once, so repoint == retire == installs. A leaked retired chain (a
-// key per level) or a chain left unretired fails the handle bound by at least four per cycle (five
-// handles per leaked chain; a real leak of every retired chain leaks about 80 over the twenty
-// cycles).
+// key and an event per level, and the shared event: nine handles on this four-node chain, derived
+// from the code) or a chain left unretired fails the handle bound.
 // Mutations pinned: the retire not recorded (the tally check), and a real leak: the retired chain's
 // keys never closed (the handle bound).
 TEST_CASE("Registry chain (real mechanism): twenty re-arm cycles retire every superseded chain and "
@@ -37324,10 +37253,9 @@ TEST_CASE("Registry chain (real mechanism): twenty re-arm cycles retire every su
     cycle_run(20);
     const DWORD after = stable_handle_count();
     INFO("process handles before " << before << ", after " << after);
-    // A leaked retired chain is four key handles and an event (five) per leaked cycle, and the real
-    // leak mutation leaks about 80 over twenty cycles; the bound allows four handles of slack
-    // because a long process (the [7877] run) acquires lazily created handles (a pool thread)
-    // during the loop.
+    // A leaked retired chain is nine handles per leaked cycle (four keys, four node events and the
+    // shared event, derived from the code); the bound allows four handles of slack because a long
+    // process (the [7877] run) acquires lazily created handles (a pool thread) during the loop.
     CHECK(after <= before + 4);
 }
 
@@ -37488,7 +37416,12 @@ TEST_CASE("Registry chain (real mechanism): an event verification of a watch wit
             gate.park();
         return r;
     };
-    ctl.name_hook = [&fail_fresh](std::string_view, bool held) -> NameResult {
+    // The named control's first event is a held check: its read is made to fail once, so the
+    // by-path verification (whose chain arm is what gets parked) runs.
+    std::atomic<bool> fail_held{false};
+    ctl.name_hook = [&fail_fresh, &fail_held](std::string_view, bool held) -> NameResult {
+        if (held && fail_held.exchange(false))
+            return NameResult{std::in_place, kNtUnsuccessful, std::wstring{}};
         if (!held && fail_fresh.load(std::memory_order_acquire))
             return NameResult{std::in_place, kNtUnsuccessful, std::wstring{}};
         return std::nullopt;
@@ -37499,6 +37432,7 @@ TEST_CASE("Registry chain (real mechanism): an event verification of a watch wit
     CHECK((h.counters().commit_name_missing >= 1) == unnamed);
     fail_fresh.store(false, std::memory_order_release); // later fresh reads are real
     park_next.store(true, std::memory_order_release);
+    fail_held.store(!unnamed, std::memory_order_release); // an unnamed watch has no held check
     REQUIRE(rig.add_sibling("s1")); // a signal under node A: an event verification is staged
     REQUIRE(gate.wait_entered(kDeafBound)); // its chain arm is parked before the open of level 3
     // A signal on a SHARED chain node (HKCU\Software, another job's write) earns an event
@@ -37807,12 +37741,15 @@ TEST_CASE("Registry chain (real mechanism): an install that throws at its entry 
         }
         return r;
     };
+    ScriptedNameHook names;
+    ctl.name_hook = names.hook();
     RegVerifyHarness h({rig.path}, ctl);
     OpenGateOnExit open_gate{gate}; // after h: a failed REQUIRE while parked unparks the sweeper first
     REQUIRE(quiesced(h));
     const auto c0 = h.counters();
     keep_throwing.store(true, std::memory_order_release); // from here every install throws
     arm_park.store(true, std::memory_order_release);
+    fail_next_held_read(names, rig.path); // the held check installs nothing: go by path
     REQUIRE(rig.add_sibling("S1")); // a signal: an event verification is staged and harvested
     REQUIRE(gate.wait_entered(kDeafBound)); // its install is parked at the entry, under the lock
     REQUIRE(rig.add_sibling("S2")); // a second signal during the park

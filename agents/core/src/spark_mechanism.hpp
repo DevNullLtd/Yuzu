@@ -1160,7 +1160,6 @@ enum class RegistryChainStage : std::uint8_t {
 enum class StagedWarnKind : std::uint8_t {
     NameMissing,
     Undecided,
-    DupFailed,
     CommitUnconfirmed,
     ShelterConstrained,
     ChainPartial,
@@ -1232,10 +1231,11 @@ struct RegistryMechanismTestControls {
     /// at the next wake (the control call nudges the sweeper), so a test can hold it long, change
     /// the world, then shorten it.
     std::chrono::milliseconds path_verify_interval{0};
-    /// Name-capture seam (#7877 item 31, R1). Runs on the detached probe worker
-    /// IMMEDIATELY BEFORE each NtQueryKey name query, after the open and the notify arm:
-    /// `held == false` is the fresh key the probe just armed, `held == true` is the
-    /// duplicate of the watch's held handle (verification probes only). Parking here lets
+    /// Name-capture seam (#7877 item 31, R1). Runs on a detached worker
+    /// IMMEDIATELY BEFORE each NtQueryKey name query:
+    /// `held == false` is the fresh key a probe just opened, `held == true` is the watch's
+    /// HELD handle (a by-path verification, after its fresh read; a held check, after it has
+    /// registered the fired chain nodes again, #9604). Parking here lets
     /// a test land a rename between the fresh open and the fresh-name query, or between the
     /// two queries. Return `nullopt` to run the real query; return a value to SKIP the query
     /// and use that raw NTSTATUS (and, when the status is 0, that name). A throw is a
@@ -1252,18 +1252,13 @@ struct RegistryMechanismTestControls {
     /// read, no second open. The interval is fixed when each probe is launched. A value
     /// returned for the confirming read is its name and skips the open (it confirms when its
     /// status is 0 and the name equals the first read); `nullopt` runs the real open and
-    /// query. A verification (duplicate present, or one whose duplicate failed) makes the
-    /// fresh read, then the held read (`held == true`) when it has a duplicate, and no
-    /// confirming read. Because the first read follows the probe's own open, parking the
+    /// query. A by-path verification makes the fresh read, then the held read
+    /// (`held == true`) when the watch has a held name to read, and no confirming read; a held
+    /// check makes the held read only. Because the first read follows the probe's own open, parking the
     /// FIRST `held == false` call is how a test lands a rename between the open and the read
     /// that a confirmed commit must survive.
     std::function<std::optional<std::pair<long, std::wstring>>(std::string_view subkey, bool held)>
         name_hook;
-    /// The sweeper treats DuplicateHandle of the held key as failed for every verification
-    /// it stages: the path check still runs and the name check is undecided, which is a strike
-    /// (#7877 item 32: the third consecutive undecided result faults the watch). Assigned
-    /// (not "leave unchanged") on every control call, so a later call clears it.
-    bool verify_fail_duplicate{false};
     /// Every launch on the VERIFICATION lane answers LaunchFailed (a deterministic refusal of a
     /// path check (periodic or chain event), counted in `verify_admission_rejected`;
     /// establishments, re-arms and retries use the probe lane and are unaffected). Assigned (not
@@ -1290,7 +1285,8 @@ struct RegistryMechanismTestControls {
     /// Independent of the shelter walk's own budget.
     std::chrono::milliseconds chain_traversal_budget{0};
     /// The chain stage hook (see RegistryChainStage). Like `name_hook`, a call that leaves it
-    /// null clears any installed hook.
+    /// null clears any installed hook. A held check also asks it, at the `notify` stage, before
+    /// it registers a fired node again (#9604).
     RegistryChainHook chain_hook;
     /// Runs on the sweeper thread, under the mechanism's lock, INSIDE the contained diagnostic of a
     /// failed probe result (a present result whose fresh open failed: the "probe ... failed at"
@@ -1370,7 +1366,7 @@ struct RegistryMechanismDebugCounters {
     /// hive root while the held shelter is still readable (the path no longer reaches the held
     /// key at all: the table's Held::Readable x FAr cell, FaultRepointed). It never counts an
     /// Ancestor re-arm staged for a moved shelter (`verify_ancestor_recommitted` does).
-    /// `verify_name_undecided` counts a verification where a name query (or the duplicate it needs)
+    /// `verify_name_undecided` counts a by-path verification where a name query
     /// was attempted and could not yield a comparable pair; equal names, a root-key (empty subkey)
     /// watch, and a held name that reads fine against an EMPTY committed name (the
     /// held-versus-commit-time compare is disabled for that watch, and `commit_name_missing` is its
@@ -1383,8 +1379,6 @@ struct RegistryMechanismDebugCounters {
     /// watch until a later commit records a name).
     std::uint64_t commit_name_recorded{0};
     std::uint64_t commit_name_missing{0}; ///< also surfaced (#7658)
-    /// DuplicateHandle of the held key failed (or `verify_fail_duplicate`) for a verification.
-    std::uint64_t verify_dup_failed{0};
     /// Commits not accepted and retried (#7877 item 31, R1). It counts BOTH of two different
     /// causes: an UNCONFIRMED deferral (a probe result whose confirming second by-path name
     /// read did not agree with the first, or could not be made; retried on the admission
@@ -1403,11 +1397,10 @@ struct RegistryMechanismDebugCounters {
     /// call returned without throwing (the counter cannot see whether a sink wrote the line):
     /// a watch with no recorded canonical name (at a commit, or at a verification; only while
     /// verification is on), a verification that could not decide (once per blind episode of a
-    /// watch), a DuplicateHandle failure, and a commit that could not be confirmed (once per
+    /// watch), and a commit that could not be confirmed (once per
     /// deferral episode; never from watch(), which logs nothing).
     std::uint64_t warns_claimed_name_missing{0};
     std::uint64_t warns_claimed_undecided{0};
-    std::uint64_t warns_claimed_dup_failed{0};
     std::uint64_t warns_claimed_commit_unconfirmed{0};
     /// Registry R2 (#7877 items 32 and 33); `verify_strike_faults` is also surfaced (#7658), the
     /// rest are test-only like the other counters here. None of these is a
@@ -1506,6 +1499,19 @@ struct RegistryMechanismDebugCounters {
     /// at the sweeper's Idle visits only. Observation only: it faults nothing (its warn line has
     /// its own counter, `warns_claimed_chain_debt_starved`).
     std::uint64_t chain_debt_starved{0};
+    /// The held check (#9604): an event verification answered on the handles the watch already
+    /// holds. `chain_held_launched` are those launched (also counted in
+    /// `chain_verify_launched`), `chain_held_same` those that settled (also counted in
+    /// `chain_verify_same`), `chain_held_fallthrough` every other answer of an armed watch (each
+    /// is followed by a by-path event verification), and `chain_held_no_fired_node` the
+    /// fall-throughs where no node's own event was signalled. `chain_event_path_launched` are
+    /// the event verifications launched by path (each opens the watched key by path): under
+    /// changes beside the watched path, a watch eligible for the held check adds none.
+    std::uint64_t chain_held_launched{0};
+    std::uint64_t chain_held_same{0};
+    std::uint64_t chain_held_fallthrough{0};
+    std::uint64_t chain_held_no_fired_node{0};
+    std::uint64_t chain_event_path_launched{0};
     /// The effective verification interval in ms (0 = off). Production default 0.
     std::int64_t path_verify_ms{0};
     std::size_t probe_workers_active{0};
