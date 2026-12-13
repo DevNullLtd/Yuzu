@@ -2013,6 +2013,82 @@ TEST_CASE("fs_walk_posix: a directory replaced between two slices of a paged wal
     CHECK(visits.back() == root + "/a000029");
 }
 
+TEST_CASE("fs_walk_posix: a directory replaced between two pages of one slice is walked again from its start "
+          "(real tree, a set of one page)",
+          "[fs_walk][fs_posix][birth]") {
+    Tree t;
+    make_files(t.root / "d", 30);
+    PosixFsOptions opts;
+    opts.page_set_bytes = 8 * (std::string("n000000").size() + sizeof(DirEntry)); // one page: every page is a pass
+    const auto fs = std::make_shared<PosixFs>(std::vector<std::string>{}, AccessLog{}, opts);
+    FsOps ops;
+    ops.list = [fs](const std::string& d, std::size_t cap) { return fs->list(d, cap); };
+    ops.list_page = [fs](const std::string& d, const ListFloor& floor, std::size_t cap, const std::function<bool()>& stop) {
+        return fs->list_page(d, floor, cap, stop);
+    };
+    ops.now = [] { return std::chrono::steady_clock::now(); };
+    const std::string root = (t.root / "d").string();
+    std::vector<std::string> visits;
+    bool replaced = false;
+    const OrderedVisit visit = [&](const std::string& dir, const DirEntry& e, std::uint64_t) {
+        visits.push_back(walk_detail::join(dir, e.name));
+        if (e.name == "n000007" && !replaced) { // the last entry of the first page
+            replaced = true;
+            fs::rename(t.root / "d", t.root / "d_old");
+            make_files(t.root / "d", 30, "a"); // every name of the new directory sorts below the floor
+        }
+        return true;
+    };
+    WalkLimits lim;
+    lim.paged_dirs = true;
+    lim.max_dir_entries = 8;
+    lim.max_rows = 1000;
+    const auto res = walk_ordered(root, {}, lim, ops, std::chrono::steady_clock::now() + 1h, visit);
+    CHECK(res.stop == Stop::complete);
+    CHECK(res.restarted);
+    REQUIRE(replaced);
+    // the new directory is read from its start: every one of its names is visited (the old page's eight come first)
+    const std::set<std::string> seen(visits.begin(), visits.end());
+    for (std::size_t i = 0; i < 30; ++i) {
+        char name[16];
+        std::snprintf(name, sizeof name, "a%06zu", i);
+        CHECK(seen.contains(root + "/" + name));
+    }
+    CHECK(visits.size() == 8 + 30);
+}
+
+TEST_CASE("fs_walk_posix: every page of one unchanged directory reports one identity, each page a pass of its own",
+          "[fs_walk][fs_posix][birth]") {
+    Tree t;
+    make_files(t.root / "d", 30);
+    const std::string dir = (t.root / "d").string();
+    PosixFsOptions opts;
+    opts.page_set_bytes = 8 * (std::string("n000000").size() + sizeof(DirEntry));
+    const PosixFs fs{std::vector<std::string>{}, AccessLog{}, opts};
+    std::optional<ListResult> first;
+    ListFloor floor;
+    std::size_t pages = 0;
+    for (;; ++pages) {
+        REQUIRE(pages < 20);
+        const ListResult page = fs.list_page(dir, floor, 8, {});
+        REQUIRE_FALSE(page.error);
+        if (!first)
+            first = page;
+        CHECK(page.dev == first->dev);
+        CHECK(page.file_id == first->file_id);
+        CHECK(page.birth == first->birth);
+        if (!page.truncated)
+            break;
+        floor = {names_of(page).back(), false};
+    }
+    CHECK(pages + 1 == 4); // 30 names, 8 to a page: 8, 8, 8 and 6
+    CHECK(first->file_id != 0);
+    CHECK(first->dev != 0);
+#if defined(__APPLE__)
+    CHECK(first->birth != 0);
+#endif
+}
+
 TEST_CASE("fs_walk_posix: a 50,001-entry directory is walked completely across slices (real host)",
           "[.fs_walk_bigdir]") {
     Tree t;
