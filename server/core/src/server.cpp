@@ -23734,6 +23734,16 @@ private:
         const software_sync::UnfilteredFn sync_unfiltered_fn = [this](const auth::Session& sess) {
             return !derive_exec_visible(sess).has_value();
         };
+        // Who the action-catalogue twin shows definition-derived parameters to: the soft
+        // InstructionDefinition:Read check /api/v1/discover/plugins makes; the helper refuses a
+        // service-scoped token. Another surface serving the catalogue should take this closure.
+        const HardwareRoutes::DefinitionReadFn hw_definition_read_fn =
+            [this](const auth::Session& session) {
+                return may_read_hw_definition_parameters(session, [this](const std::string& user) {
+                    return rbac_store_ && rbac_store_->is_open() &&
+                           rbac_store_->check_permission(user, "InstructionDefinition", "Read");
+                });
+            };
         hardware_routes_ = std::make_unique<HardwareRoutes>();
         hardware_routes_->register_routes(
             *web_server_, HardwareRoutes::Deps{
@@ -23861,6 +23871,7 @@ private:
                                          return std::nullopt;
                                      return doc->json;
                                  },
+                             .definition_read_fn = hw_definition_read_fn,
                              // Sync-on-demand for ONE device: push_sync_now (the Guardian-push
                              // path, NOT dispatch_confined - #3511).
                              .sync_dispatch_fn =

@@ -245,8 +245,8 @@ public:
     /// for rows they do not render.
     using CiDetailFn = std::function<HardwareCiDetail(const std::string& agent_id, CiRead read)>;
 
-    /// The catalogue providers of the Actions lens (see `hardware_actions_model.hpp` for each
-    /// contract).
+    /// The catalogue providers of the Actions lens and its REST twin (see
+    /// `hardware_actions_model.hpp` for each contract).
     using ActionsFn = HwActionsFn;
     using ClassifyFn = HwClassifyFn;
     using SchemaFn = HwSchemaFn;
@@ -287,6 +287,10 @@ public:
     using AgentVersionFn = std::function<std::optional<std::string>(const std::string& agent_id)>;
     /// One plugin's plugin-docs manifest JSON (see `HwManifestFn`).
     using ManifestFn = HwManifestFn;
+    /// May this session be shown parameters derived from an instruction definition by the actions
+    /// twin? Production wires one closure in server.cpp: `may_read_hw_definition_parameters` over
+    /// the RBAC store.
+    using DefinitionReadFn = std::function<bool(const auth::Session&)>;
 
     /// DEX experience score 0-100 for one device (`dex_device_score`, one GROUP-BY
     /// query); -1 = not scored / store unwired. Called ONLY on the page's rendered
@@ -383,6 +387,9 @@ public:
         ScopedProbeFn scoped_probe_fn;
         const std::unordered_map<std::string, std::string>* action_descriptions{nullptr};
         ManifestFn manifest_fn;           // parameter hints (R2.5)
+        /// GET /api/v1/hardware/{id}/actions: empty omits the definition-derived parameters for
+        /// every caller. The lens does not ask (it shows them to whoever it shows the lens to).
+        DefinitionReadFn definition_read_fn;
         SyncDispatchFn sync_dispatch_fn;  // Sync now (R2.3)
         AgentVersionFn agent_version_fn;  // Sync now version floor (R2.3)
         DexScoreFn dex_score_fn;          // Devices-page merge (round 3)
@@ -446,7 +453,7 @@ private:
     [[nodiscard]] bool poll_binds_(const auth::Session& session, const std::string& command_id,
                                    const std::string& plugin) const;
 
-    /// The catalogue providers, assembled from `deps_`.
+    /// The catalogue providers, assembled from `deps_` for the lens and the REST twin.
     [[nodiscard]] HwActionSources action_sources() const;
 
     /// What the CI record may offer THIS caller for THIS device (sync button state,

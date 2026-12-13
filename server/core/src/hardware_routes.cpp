@@ -1,7 +1,8 @@
 /// @file hardware_routes.cpp
 /// /hardware route registration — the page shells + the read-only HTMX fragments +
-/// the REST v1 twins (`GET /api/v1/hardware`, `GET /api/v1/hardware/{id}`, and the bulk
-/// `GET /api/v1/hardware-ci` keyset page of stored CI rows), all
+/// the REST v1 twins (`GET /api/v1/hardware`, `GET /api/v1/hardware/{id}`,
+/// `GET /api/v1/hardware/{id}/actions`, and the bulk `GET /api/v1/hardware-ci` keyset page of
+/// stored CI rows), all
 /// self-registered on the shared `HttpRouteSink` (the preflight_routes.cpp pattern)
 /// so this module owns its own REST surface without growing rest_api_v1.cpp's
 /// register_routes argument list. Renderers live in hardware_ui.cpp; query/sort/
@@ -1315,6 +1316,59 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         };
         // Section rows are agent-supplied bytes: a byte that is not valid UTF-8 must not throw
         // out of dump() AFTER the access audit row persisted (the MCP twin's dump_replace).
+        res.set_content(out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
+                        "application/json");
+    });
+
+    // -- REST v1: GET /api/v1/hardware/{id}/actions: the Actions lens as data --
+    // The lens's two gates, in its order, both scoped to the device: Inventory:Read, then
+    // Execution:Execute. Where the lens probes the second and renders a note, this answers the
+    // gate's own refusal; for a supervised-tier MCP token that is the approval refusal the scoped
+    // gate gives the pair on any path but /mcp/v1/. Read only: nothing is dispatched. It lists the
+    // containment actions even when the lens hides them (that is a choice about the page).
+    sink.Get(R"(/api/v1/hardware/([^/]+)/actions)", [this](const httplib::Request& req,
+                                                           httplib::Response& res) {
+        detail::ensure_correlation_id(res);
+        const std::string id = req.matches[1].str();
+        if (!auth::agent_id_is_audit_safe(id)) {
+            res.status = 400;
+            res.set_content(detail::a4_error(res, "invalid device id"), "application/json");
+            return;
+        }
+        const auto unavailable = [&res] {
+            res.status = 503;
+            res.set_content(detail::a4_error(res, "hardware actions are unavailable on this server"),
+                            "application/json");
+        };
+        if (!deps_.scoped_perm_fn || !deps_.auth_fn) {
+            unavailable();
+            return;
+        }
+        if (!deps_.scoped_perm_fn(req, res, "Inventory", "Read", id)) return;
+        if (!deps_.scoped_perm_fn(req, res, "Execution", "Execute", id)) return;
+        const auto session = deps_.auth_fn(req, res);
+        if (!session) return;
+
+        const HwActionQuery query{
+            .plugin = req.has_param("plugin") ? req.get_param_value("plugin") : std::string{},
+            .include_definition_parameters =
+                deps_.definition_read_fn && deps_.definition_read_fn(*session)};
+        const auto catalogue = read_hw_action_catalogue(id, action_sources(), query);
+        if (!catalogue) {
+            unavailable();
+            return;
+        }
+        // Set-and-proceed (machine metadata, not behavioural data): a failed write flags
+        // Sec-Audit-Failed and the list is served. An offline answer serves no list and, like the
+        // lens, writes no row.
+        if (catalogue->rows)
+            (void)detail::emit_behavioral_audit(
+                deps_.audit_fn, req, res, "hardware.actions.view", "success", "Agent", id,
+                hw_action_audit_detail(catalogue->rows->size()) + " (REST)");
+        const nlohmann::json out = {{"data", hw_action_catalogue_json(id, *catalogue)},
+                                    {"meta", {{"api_version", "v1"}}}};
+        // Plugin names and versions are agent-supplied bytes: a byte that is not valid UTF-8 must
+        // not throw out of dump() after the access audit row persisted.
         res.set_content(out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
                         "application/json");
     });
