@@ -38,11 +38,13 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <limits>
+#include <malloc.h> // _aligned_malloc: a page-aligned buffer for the unbuffered write of the measurement
 #include <memory>
 #include <optional>
 #include <string>
@@ -911,6 +913,24 @@ HandleHashResult hash_of(HANDLE h, HashIoMode mode = HashIoMode::normal) {
     return hash_file_handle_bounded(h, 1024 * kMiB, 30s, nullptr, mode);
 }
 
+/// Writes `mib` MiB to a new file at `path` with no cache (unbuffered, written through), so the file's first
+/// read comes from the disk. An unbuffered write needs an aligned buffer.
+bool write_uncached(const std::filesystem::path& path, std::uint64_t mib) {
+    const TestHandle file{CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                      FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH, nullptr)};
+    const std::unique_ptr<void, void (*)(void*)> block{_aligned_malloc(static_cast<std::size_t>(kMiB), 4096),
+                                                       [](void* p) { _aligned_free(p); }};
+    if (!file.ok() || !block)
+        return false;
+    std::memset(block.get(), 'm', static_cast<std::size_t>(kMiB));
+    for (std::uint64_t i = 0; i < mib; ++i) {
+        DWORD written = 0;
+        if (!WriteFile(file.h, block.get(), static_cast<DWORD>(kMiB), &written, nullptr) || written != kMiB)
+            return false;
+    }
+    return true;
+}
+
 constexpr const char* kAbcDigest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
 } // namespace
@@ -1075,31 +1095,37 @@ TEST_CASE("a handle value that is not open in the process fails the duplicate: u
     CHECK(hash_of(file.h).outcome == HandleHashOutcome::ok);
 }
 
-// Real-host measurement for ADR-3008 D6: run by hand on a Windows host (`yuzu_agent_tests "[win_file_hash_measure]"`),
-// once idle and once under a saturating load, on a path outside antivirus exclusions. It prints one line per size,
-// mode and pass; the deadline constants are set from the slowest healthy rate with at least 4x margin.
+// Real-host measurement for ADR-3008 D6, run by hand on a Windows host: `yuzu_agent_tests "[win_file_hash_measure]"`.
+// Run it once on an idle host and once while another process saturates the same volume (that run may be stopped
+// after the 1 GiB lines). The files go under YUZU_TEST_FILE_HASH_RATE_DIR, which must name a directory outside any
+// antivirus exclusion; unset, it is a yuzu_test_ directory under the temp path, which is inside the Defender
+// exclusion, and the printed `dir=` line says which one ran. Each size and mode gets a freshly written file,
+// written with no cache, so its first pass is a cold read and its second a warm one; one line per size, mode and
+// pass says which. The deadline constants are set from the slowest healthy rate with at least 4x margin.
 TEST_CASE("hash rate of a held handle by size and I/O mode", "[.][win_file_hash_measure]") {
-    const yuzu::test::TempDir dir{"yuzu_test_file_hash_rate_"};
-    std::filesystem::create_directories(dir.path);
-    const std::string block(static_cast<std::size_t>(kMiB), 'm');
+    const char* const root = std::getenv("YUZU_TEST_FILE_HASH_RATE_DIR");
+    const auto salted = yuzu::test::unique_temp_path("yuzu_test_file_hash_rate_");
+    const auto dir = (root != nullptr && *root != '\0') ? std::filesystem::path{root} / salted.filename() : salted;
+    std::filesystem::create_directories(dir);
+    yuzu::test::ScopeExit cleanup{[&] {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }};
+    std::printf("file_hash_rate dir=%s\n", dir.string().c_str());
     for (const std::uint64_t mib : {1ull, 64ull, 1024ull, 4096ull}) {
-        const auto path = dir.path / ("rate_" + std::to_string(mib) + ".bin");
-        {
-            std::ofstream out(path, std::ios::binary);
-            for (std::uint64_t i = 0; i < mib; ++i)
-                out.write(block.data(), static_cast<std::streamsize>(block.size()));
-        }
-        const TestHandle file{CreateFileW(path.c_str(), GENERIC_READ, kAllShares, nullptr, OPEN_EXISTING,
-                                          FILE_ATTRIBUTE_NORMAL, nullptr)};
-        REQUIRE(file.ok());
         for (const HashIoMode mode : {HashIoMode::normal, HashIoMode::background}) {
-            for (const char* pass : {"first", "second"}) {
+            const char* const mode_name = mode == HashIoMode::normal ? "normal" : "background";
+            const auto path = dir / ("rate_" + std::to_string(mib) + "_" + mode_name + ".bin");
+            REQUIRE(write_uncached(path, mib));
+            const TestHandle file{CreateFileW(path.c_str(), GENERIC_READ, kAllShares, nullptr, OPEN_EXISTING,
+                                              FILE_ATTRIBUTE_NORMAL, nullptr)};
+            REQUIRE(file.ok());
+            for (const auto& [pass, cache] : {std::pair{"first", "cold"}, std::pair{"second", "warm"}}) {
                 const auto start = std::chrono::steady_clock::now();
                 const auto r = hash_file_handle_bounded(file.h, 8192 * kMiB, kHandleHashDeadlineCeiling, nullptr, mode);
                 const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-                std::printf("file_hash_rate size_mib=%llu mode=%s pass=%s status=%d outcome=%d seconds=%.3f mib_per_s=%.1f\n",
-                            static_cast<unsigned long long>(mib),
-                            mode == HashIoMode::normal ? "normal" : "background", pass, static_cast<int>(r.status),
+                std::printf("file_hash_rate size_mib=%llu mode=%s pass=%s cache=%s status=%d outcome=%d seconds=%.3f mib_per_s=%.1f\n",
+                            static_cast<unsigned long long>(mib), mode_name, pass, cache, static_cast<int>(r.status),
                             static_cast<int>(r.outcome), seconds, static_cast<double>(mib) / (seconds > 0 ? seconds : 1e-9));
                 CHECK(r.outcome == HandleHashOutcome::ok);
             }
