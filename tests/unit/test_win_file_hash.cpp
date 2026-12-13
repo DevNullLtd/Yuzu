@@ -330,6 +330,22 @@ TEST_CASE("a cancel set before the call ends it cancelled with no OS call",
     CHECK(calls->held == 0);
 }
 
+TEST_CASE("a cancel that comes while the held handle is queried ends the call before the data-right open",
+          "[win_file_hash][bounded_os_call][agent]") {
+    auto calls = std::make_shared<Calls>();
+    const auto cancel = std::make_shared<std::atomic<bool>>(false);
+    auto ops = counted_ops(calls, regular_file(10));
+    ops->held_facts = [calls, cancel](std::uint32_t&) -> std::optional<HandleHashFacts> {
+        ++calls->held;
+        *cancel = true; // asked for during the query
+        return regular_file(10);
+    };
+    const auto r = hash_file_handle_for_test(fresh_slot(), std::move(ops), 100, kNeverHit, cancel);
+    check_ended(r, HandleHashOutcome::cancelled);
+    CHECK(calls->held == 1);
+    CHECK(calls->reopen == 0);
+}
+
 TEST_CASE("a never-returning query times out, then Abandoned, then recovers",
           "[win_file_hash][bounded_os_call][agent]") {
     auto& slot = fresh_slot();
@@ -369,6 +385,8 @@ TEST_CASE("a never-returning query times out, then Abandoned, then recovers",
 
     release();
     REQUIRE(slot_recovered(slot));
+    // The worker released from the stalled query found its own stop point passed: no data-right open.
+    CHECK(calls->reopen == 0);
 }
 
 TEST_CASE("a 1 ms budget is a bounded TimedOut, never an unbounded wait",

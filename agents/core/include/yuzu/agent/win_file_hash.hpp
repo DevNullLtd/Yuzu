@@ -62,8 +62,11 @@
  * only then frees the slot). A call whose worker never runs (`Busy`, `Abandoned`, `Rejected`, or a
  * budget already spent) closes its unused duplicate on the calling thread; no data handle exists then.
  *
- * `cancel` is read before every chunk (and before the first open): once it is set the call ends with
- * `cancelled` at the next chunk boundary, with no digest. A null `cancel` is never cancelled.
+ * `cancel` is read before the first query, before the data-right open and before every chunk; the
+ * call's own stop point (its deadline) is read before the data-right open and before every chunk. Once
+ * `cancel` is set the call ends with `cancelled` at the next of those points, with no digest; a cancel
+ * that comes after the last chunk does not discard a digest that is finished and stamp-verified. A null
+ * `cancel` is never cancelled.
  *
  * THE RESULT. `status` says whether the call completed (BoundedStatus); every other field is empty
  * unless it is Completed. For a Completed call `outcome` is the typed cause and is never collapsed:

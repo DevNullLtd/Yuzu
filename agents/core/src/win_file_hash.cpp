@@ -84,6 +84,12 @@ HandleHashResult hash_open_file(const HandleHashOps& ops, std::uint64_t max_byte
     if (held->stamp.size > max_bytes)
         return stop(Outcome::oversize);
 
+    // A stop that came while the held handle was queried ends the call here, before any data-right open.
+    if (cancelled())
+        return stop(Outcome::cancelled);
+    if (yuzu::shared::HashClock::now() >= stop_at)
+        return stop(Outcome::timeout);
+
     // The ONE data-right open, then the same judgment on the handle the reads will use: a file can gain
     // a recall attribute between the first judgment and the open.
     err = ops.reopen();
