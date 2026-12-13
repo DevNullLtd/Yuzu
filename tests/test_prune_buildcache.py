@@ -280,12 +280,29 @@ class PruneBuildcache(unittest.TestCase):
         self.assertIn("nothing removed", out)
         self.assertEqual(self.blobs(), before)
         p.unlink()
-        p.write_bytes(b"[" * 100000 + b"]" * 100000)
+        deep = b"[" * 100000 + b"]" * 100000
+        p.write_bytes(deep)
         os.utime(p, (time.time() - 2 * DAY,) * 2)
+        # Whether this interpreter can parse the nesting decides what the script may do with it.
+        # The Python 3.9 decoder recurses and raises RecursionError, so the blob's references
+        # cannot be read and the directory must be skipped with nothing removed. The 3.15 decoder
+        # parses it without recursing, so the script reads it (iteratively) as a document that
+        # names no blob: the manifest itself, which the index names, must survive, and the blobs
+        # nothing names any more are pruned as usual.
+        try:
+            json.loads(deep)
+            parses = True
+        except RecursionError:
+            parses = False
         ok, out = pb.prune(str(self.cache))
-        self.assertFalse(ok)
-        self.assertIn("nested too deeply", out)
-        self.assertTrue(old <= self.blobs())
+        if parses:
+            self.assertTrue(ok, out)
+            self.assertIn(man, self.blobs())
+            self.assertFalse(old & self.blobs(), out)
+        else:
+            self.assertFalse(ok)
+            self.assertIn("nested too deeply", out)
+            self.assertTrue(old <= self.blobs())
 
     def test_a_failing_removal_is_reported_and_the_rest_still_go(self):
         export(self.cache, [b"a"])
