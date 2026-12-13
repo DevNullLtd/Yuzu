@@ -1436,37 +1436,6 @@ TEST_CASE("HA WS-5: evaluate_scope ABORTS PresenceDegraded when query_live_ids r
     }
 }
 
-// #7553: a gateway session has nothing to cancel, so the reaper marks it quiet instead.
-TEST_CASE("online_ids leaves out a quiet gateway session until it is heard from again",
-          "[ha][presence][guardian]") {
-    using yuzu::server::PresenceIdentity;
-    yuzu::MetricsRegistry metrics;
-    EventBus bus;
-    AgentRegistry registry(bus, metrics);
-    (void)registry.register_agent(make_agent_info("gw-1", "linux", "h1"));
-    CHECK(contains(registry.online_ids(), "gw-1"));
-
-    registry.reap_stale_sessions(std::chrono::seconds(-1)); // everything is stale
-    CHECK_FALSE(contains(registry.online_ids(), "gw-1"));
-    CHECK(contains(registry.all_ids(), "gw-1")); // still registered
-
-    SECTION("activity brings it back") {
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        registry.touch_activity("gw-1");
-        CHECK(contains(registry.online_ids(), "gw-1"));
-    }
-
-    SECTION("a live presence row still counts it, once") {
-        registry.configure_presence(
-            [](std::chrono::seconds)
-                -> std::expected<std::vector<PresenceIdentity>, PresenceReadError> {
-                return std::vector<PresenceIdentity>{{"gw-1", "h1", "linux", "1", "x86_64"}};
-            },
-            std::chrono::seconds(90));
-        CHECK(registry.online_ids() == std::vector<std::string>{"gw-1"});
-    }
-}
-
 // #7553: the online list server.cpp hands GuardianApi. A degraded presence read must not come
 // through as the narrower local-only list.
 TEST_CASE("guardian online agents: degraded presence is nullopt, never the local list",
@@ -1489,13 +1458,6 @@ TEST_CASE("guardian online agents: degraded presence is nullopt, never the local
         REQUIRE(ids.has_value());
         CHECK(contains(*ids, "local-1"));
         CHECK(contains(*ids, "remote-1"));
-    }
-
-    SECTION("a quiet gateway session is not counted") {
-        registry.reap_stale_sessions(std::chrono::seconds(-1));
-        const auto ids = online();
-        REQUIRE(ids.has_value());
-        CHECK_FALSE(contains(*ids, "local-1"));
     }
 
     SECTION("degraded presence") {

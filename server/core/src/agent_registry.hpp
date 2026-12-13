@@ -676,11 +676,6 @@ struct AgentSession {
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch())
             .count()};
-
-    // #7553: the last_activity_epoch_ms value reap_stale_sessions last found stale on a session it
-    // cannot cancel (gateway sessions have no server_context). Equal to the current value means no
-    // activity since, so online_ids() leaves the session out; any touch makes them differ.
-    std::atomic<int64_t> quiet_activity_ms{-1};
 };
 
 // -- Agent registry -----------------------------------------------------------
@@ -1136,12 +1131,6 @@ public:
     // wired), this is byte-identical to the pre-WS-5 local-only behavior.
     std::vector<std::string> all_ids(bool* degraded = nullptr) const;
 
-    // #7553: all_ids() without the local sessions reap_stale_sessions found quiet and could not
-    // cancel (a gateway agent whose disconnect notice was lost). A quiet id that has a live
-    // presence row is still listed. Those sessions stay registered: all_ids(), dispatch and the
-    // agent list are unaffected.
-    std::vector<std::string> online_ids(bool* degraded = nullptr) const;
-
     // The ids of the sessions held ON THIS REPLICA only, under the same lock all_ids() takes, and
     // with NO presence read at all: nothing here can fail, be truncated or hit Postgres. The
     // Hardware list uses it for the part of "online" the database cannot know (a session whose
@@ -1582,8 +1571,6 @@ private:
     std::chrono::seconds missing_plugin_ttl_{};
     mutable std::unordered_map<std::string, MissingPluginCacheEntry> missing_plugin_cache_;
     mutable std::unordered_set<std::string> missing_plugin_inflight_;
-
-    std::vector<std::string> ids_with_presence(bool skip_quiet, bool* degraded) const;
 
     /// Returns the cached (or freshly-fetched, if stale/first-call) live
     /// presence set — or the cached/fresh `PresenceReadError` on a degraded

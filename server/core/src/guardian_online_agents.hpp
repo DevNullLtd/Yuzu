@@ -13,14 +13,13 @@
 
 namespace yuzu::server {
 
-/// `online_ids()` merges cross-replica presence and leaves out quiet gateway sessions. A degraded
-/// presence read is `nullopt`, never the narrowed local list. `registry` must outlive the returned
-/// callable.
+/// `all_ids()` merges cross-replica presence. A degraded presence read is `nullopt`, never the
+/// narrowed local list. `registry` must outlive the returned callable.
 [[nodiscard]] inline GuardianOnlineAgentsFn
 make_registry_online_agents(const detail::AgentRegistry& registry) {
     return [&registry]() -> std::optional<std::vector<std::string>> {
         bool degraded = false;
-        auto ids = registry.online_ids(&degraded);
+        auto ids = registry.all_ids(&degraded);
         if (degraded)
             return std::nullopt;
         return ids;

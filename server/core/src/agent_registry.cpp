@@ -423,23 +423,18 @@ void AgentRegistry::reap_stale_sessions(std::chrono::seconds timeout) {
     auto timeout_ms = std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count();
 
     // Collect shared_ptrs (not raw pointers) to keep sessions alive during TryCancel.
-    struct Stale {
-        std::string id;
-        std::shared_ptr<AgentSession> session;
-        int64_t last_activity_ms;
-    };
-    std::vector<Stale> stale;
+    std::vector<std::pair<std::string, std::shared_ptr<AgentSession>>> stale;
     {
         std::lock_guard lock(mu_);
         for (auto& [id, session] : agents_) {
             auto last = session->last_activity_epoch_ms.load(std::memory_order_relaxed);
             if ((now_ms - last) > timeout_ms) {
-                stale.push_back({id, session, last});
+                stale.emplace_back(id, session);
             }
         }
     }
 
-    for (auto& [id, session, last_activity_ms] : stale) {
+    for (auto& [id, session] : stale) {
         // A command write in flight is bounded by its own deadline (deliver): leave the session
         // to it. try_lock, so this thread never waits on a stream write.
         std::unique_lock wlock(session->write_mu, std::try_to_lock);
@@ -452,13 +447,6 @@ void AgentRegistry::reap_stale_sessions(std::chrono::seconds timeout) {
                          "(no activity for >{}s)",
                          id, timeout.count());
             session->server_context->TryCancel();
-        } else if (session->quiet_activity_ms.exchange(last_activity_ms,
-                                                       std::memory_order_relaxed) !=
-                   last_activity_ms) {
-            // #7553: nothing to cancel. Left registered; online_ids() stops listing it.
-            spdlog::info("Session quiet: agent {} has sent no heartbeat for >{}s and has no "
-                         "stream to cancel; no longer online on this replica's own evidence",
-                         id, timeout.count());
         }
     }
 }
@@ -2048,7 +2036,7 @@ std::string AgentRegistry::palette_html(std::string_view query) const {
     return html;
 }
 
-std::vector<std::string> AgentRegistry::ids_with_presence(bool skip_quiet, bool* degraded) const {
+std::vector<std::string> AgentRegistry::all_ids(bool* degraded) const {
     // HA WS-5: live_presence() is cached (kPresenceCacheTtl) and runs OFF
     // mu_ — the same rule the evaluate_scope preloads follow, never holding
     // the registry lock across Postgres I/O. An empty presence_reader_
@@ -2079,30 +2067,16 @@ std::vector<std::string> AgentRegistry::ids_with_presence(bool skip_quiet, bool*
     std::lock_guard lock(mu_);
     std::vector<std::string> ids;
     ids.reserve(agents_.size() + presence.size());
-    const auto quiet = [](const AgentSession& s) {
-        return s.quiet_activity_ms.load(std::memory_order_relaxed) ==
-               s.last_activity_epoch_ms.load(std::memory_order_relaxed);
-    };
-    for (const auto& [id, session] : agents_) {
-        if (!skip_quiet || !quiet(*session))
-            ids.push_back(id);
+    for (const auto& id : agents_ | std::views::keys) {
+        ids.push_back(id);
     }
-    // Local always wins: a presence row for an id already listed locally adds nothing (and must
-    // not duplicate it). A quiet local session does not hide a live presence row.
+    // Local always wins: a presence row for an id this replica already knows
+    // locally adds nothing (and must not duplicate it).
     for (const auto& p : presence) {
-        auto it = agents_.find(p.agent_id);
-        if (it == agents_.end() || (skip_quiet && quiet(*it->second)))
+        if (!agents_.contains(p.agent_id))
             ids.push_back(p.agent_id);
     }
     return ids;
-}
-
-std::vector<std::string> AgentRegistry::all_ids(bool* degraded) const {
-    return ids_with_presence(/*skip_quiet=*/false, degraded);
-}
-
-std::vector<std::string> AgentRegistry::online_ids(bool* degraded) const {
-    return ids_with_presence(/*skip_quiet=*/true, degraded);
 }
 
 std::vector<std::string> AgentRegistry::local_ids() const {
