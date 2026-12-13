@@ -5,7 +5,9 @@
  * that throws, and that unloading joins the maintenance worker.
  *
  * Unguarded TU on all three platforms; only the plugin's file extension is #if'd. No test sleeps:
- * the store is observed through a second connection after each call returns.
+ * the store is observed through a second connection after each call returns, and the two cases
+ * that wait on the worker poll through `yuzu::test::spin_until` (liveness only, a bound and no
+ * timing property).
  */
 #include <catch2/catch_test_macros.hpp>
 
@@ -146,6 +148,44 @@ Settings stored_settings(const fs::path& store) {
     return *s;
 }
 
+/// One value of the store as a second connection reads it.
+std::string scalar(const fs::path& store, const char* sql) {
+    sqlite3* raw = nullptr;
+    REQUIRE(sqlite3_open_v2(store.string().c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+    sqlite3_stmt* stmt = nullptr;
+    REQUIRE(sqlite3_prepare_v2(raw, sql, -1, &stmt, nullptr) == SQLITE_OK);
+    std::string out;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        const auto* text = sqlite3_column_text(stmt, 0);
+        out = text ? reinterpret_cast<const char*>(text) : "";
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_close(raw);
+    return out;
+}
+
+/// Four names in two directories below a volume root, and `budget_bytes` 0 with the switch off:
+/// written before the plugin loads, so the worker's first tick finds a store it must leave alone.
+void seed_switched_off_store(const fs::path& store) {
+    auto db = ImprintDb::open(store);
+    REQUIRE(db.has_value());
+    const auto volume = *(*db)->upsert_volume("vol-a", "/vol/a", "ext4", false, 1);
+    const auto root = *(*db)->ensure_dir(volume, std::nullopt, "", 0, 0);
+    FileInfo f;
+    f.volume_id = volume;
+    f.incarnation_known = true;
+    const auto file = *(*db)->put_file(f);
+    for (const auto* name : {"docs", "src"}) {
+        const auto dir = *(*db)->ensure_dir(volume, root, name, 1, 5);
+        for (const auto* leaf : {"a", "b"})
+            REQUIRE((*db)->add_path(file, dir, leaf).has_value());
+    }
+    SettingsChange off;
+    off.enabled = false;
+    off.budget_bytes = 0; // a ceiling of no pages: when the switch is on, every name is over it
+    REQUIRE((*db)->update_settings(off).has_value());
+}
+
 int throwing_leg() { throw std::runtime_error("injected"); }
 
 int seam_execute(YuzuCommandContext* raw, const char* /*action*/, const YuzuParam* /*params*/,
@@ -164,6 +204,18 @@ TEST_CASE("imprint plugin: configure with no parameter answers the defaults and 
           "[imprint][actions]") {
     Running r;
     r.start();
+    // The first call, before anything is stored: the four settings are the ruled defaults, the
+    // 1 GiB free-disk floor among them. (The state row depends on the disk the test runs on, so it
+    // is asserted below, after the floor is zeroed.)
+    const auto first = r.run();
+    REQUIRE(first.rc == 0);
+    const auto first_rows = captured_rows(first.captured);
+    REQUIRE(first_rows.size() == 8);
+    CHECK(first_rows[0] == "setting|enabled|true");
+    CHECK(first_rows[1] == "setting|tags_enabled|true");
+    CHECK(first_rows[2] == "setting|budget_bytes|4294967296");
+    CHECK(first_rows[3] == "setting|free_disk_floor_bytes|1073741824");
+
     // The free-disk floor is the one setting that depends on the machine running the test: zero
     // it so the state row is the same on a full disk.
     REQUIRE(r.run({{"free_disk_floor_bytes", "0"}}).rc == 0);
@@ -312,6 +364,80 @@ TEST_CASE("imprint plugin: the descriptor declares configure supported on every 
     CHECK(a.linux_leg.support == YUZU_SUPPORT_SUPPORTED);
     CHECK(a.macos_leg.support == YUZU_SUPPORT_SUPPORTED);
     CHECK(a.windows_leg.support == YUZU_SUPPORT_SUPPORTED);
+}
+
+TEST_CASE("imprint plugin: switching on through configure wakes the worker, which evicts to the budget",
+          "[imprint][lifecycle]") {
+    // The store is over its budget from the start and the switch is off, so the first tick has
+    // nothing it may do. Turning the switch on is the only thing that starts the work, and the
+    // tick interval is a minute: the names go within the bound only if `configure` wakes the
+    // worker. The "off writes nothing" half is pinned at the tick (test_imprint_db.cpp, "with the
+    // switch off it performs no write"); the first tick here may not have run yet when the switch
+    // goes on, which can only let this case pass early, never fail it.
+    Running r;
+    seed_switched_off_store(r.store());
+    r.start();
+    REQUIRE(scalar(r.store(), "SELECT count(*) FROM paths") == "4");
+
+    REQUIRE(r.run({{"enabled", "true"}}).rc == 0);
+    CHECK(yuzu::test::spin_until(
+        [&] { return scalar(r.store(), "SELECT count(*) FROM paths") == "0"; },
+        std::chrono::seconds{10}));
+    // Every evicted directory is reported: nothing left the index unrecorded.
+    CHECK(scalar(r.store(), "SELECT sum(entries) FROM coverage WHERE kind = 'evicted'") == "4");
+}
+
+TEST_CASE("imprint plugin: shutting down in the middle of the work returns and leaves a consistent store",
+          "[imprint][lifecycle]") {
+    // A store of 40000 names over a budget of no pages, the switch on: the worker has eighty
+    // batches to run the moment the plugin loads. Shutdown asks it to stop between batches and
+    // joins it. Whether it was mid-batch when asked is the scheduler's; the batch-level proof is
+    // the worker test ("a stop request returns within the batch in flight"). What is pinned here
+    // is the whole plugin: the call returns within the bound, and whatever stopped it left every
+    // name either present or counted in a coverage row (a batch commits its deletes and its row
+    // together), the file intact, and the next open unmoved.
+    constexpr int kDirs = 200;
+    constexpr int kNames = 40000;
+    Running r;
+    {
+        auto db = ImprintDb::open(r.store());
+        REQUIRE(db.has_value());
+        const auto volume = *(*db)->upsert_volume("vol-a", "/vol/a", "ext4", false, 1);
+        REQUIRE((*db)->ensure_dir(volume, std::nullopt, "", 0, 0).has_value());
+        SettingsChange none;
+        none.budget_bytes = 0;
+        REQUIRE((*db)->update_settings(none).has_value());
+    }
+    exec_raw(r.store(),
+             ("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;"
+              "INSERT INTO dirs(volume_id, parent_dir_row, name, depth, newest_change_at) "
+              "SELECT v.volume_id, d.dir_row, 'd' || n.i, 1, n.i FROM volumes v, dirs d, "
+              "(WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < " +
+              std::to_string(kDirs) + ") SELECT i FROM s) n WHERE d.parent_dir_row IS NULL;"
+              "INSERT INTO files(volume_id, file_id, incarnation, incarnation_known, size, mtime_ns, "
+              "hash_state, changed_at) SELECT (SELECT volume_id FROM volumes), "
+              "CAST(printf('%016d', i) AS BLOB), 1, 1, 1, 1, 'pending', 1 FROM "
+              "(WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < " +
+              std::to_string(kNames) + ") SELECT i FROM s);"
+              "INSERT INTO paths(file_row, dir_row, name) SELECT file_row, "
+              "(SELECT dir_row FROM dirs WHERE name = 'd' || (1 + file_row % " + std::to_string(kDirs) +
+              ")), 'n' || file_row FROM files; COMMIT;")
+                 .c_str());
+    REQUIRE(scalar(r.store(), "SELECT count(*) FROM paths") == std::to_string(kNames));
+
+    r.start(); // the first tick starts evicting at once
+    yuzu::test::must_return_within(std::chrono::seconds{10}, "imprint plugin shutdown mid-work",
+                                   [&] { r.plugin->descriptor()->shutdown(r.ctx.get()); });
+    r.initialised = false;
+
+    CHECK(scalar(r.store(), "PRAGMA integrity_check") == "ok");
+    CHECK(scalar(r.store(), "PRAGMA foreign_key_check").empty());
+    // Present or recorded, never lost: the two add back to what was seeded.
+    CHECK(scalar(r.store(), "SELECT (SELECT count(*) FROM paths) + "
+                            "(SELECT coalesce(sum(entries), 0) FROM coverage WHERE kind = 'evicted')") ==
+          std::to_string(kNames));
+    auto reopened = ImprintDb::open(r.store());
+    CHECK(reopened.has_value()); // nothing was set aside
 }
 
 TEST_CASE("imprint plugin: unloading joins the worker and a second shutdown is harmless",
