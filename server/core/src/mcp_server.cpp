@@ -64,7 +64,7 @@
 #include "crypto_library_model.hpp" // crypto_library::dump_safe (list_issued_certs)
 #include "crypto_widget_catalogue.hpp" // the /crypto widget, layout and Yuzu-issued twins (shared model)
 #include "software_inventory_store.hpp"  // query_installed_software (typed daily-sync store)
-#include "software_licensing_store.hpp"  // query_software_licenses (ADR-0024 discovery store)
+#include "software_licensing_store.hpp"  // query_software_licenses (ADR-3018 discovery store)
 #include "software_curation_api.hpp"    // SAM-29: the five curation twins' shared body
 #include "software_curation_routes.hpp"  // SAM-29: curation_keys::kMaxKeyBytes (the reject key bound)
 #include "software_lifecycle_api.hpp"    // SAM-29: the three lifecycle-rule twins' shared body
@@ -88,7 +88,6 @@
 // handler's pre-validation can never diverge from what the store accepts.
 #include "upload_grant_parsers.hpp"
 #include "engine_principal_store.hpp"     // PR 4.2: engine role-assignment MCP twins
-#include "mgmt_group_owner_gate.hpp"        // the one management-group owner-arm predicate
 #include "rbac_admin_predicate.hpp"       // A2: is_rbac_administrator/is_self_target — global human role assignment gate
 #include "rbac_assignable_roles.hpp"      // A2: kRbacAssignableRoles/is_rbac_assignable_role — closed 7-role set
 #include "rbac_assignable_principal.hpp"  // A2: is_rbac_assignable_principal: username or exact oidc:/saml: id
@@ -808,7 +807,7 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{"devices":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"hostname":{"type":"string"},"os":{"type":"string"},"arch":{"type":"string"},"agent_version":{"type":"string"},"online":{"type":"boolean"}},"required":["agent_id","hostname","os","arch","agent_version","online"]}}},"required":["devices"]})j"},
 
     {"list_echo_capture_sources_devices",
-     "List the operator-scoped device picker for the Echo capture-sources (ADR-0015 "
+     "List the operator-scoped device picker for the Echo capture-sources (ADR-3016 "
      "enable/disable) frame. Same row shape as list_echo_process_tree_devices — "
      "`online` is always true today, same reason. Requires Infrastructure:Read. "
      "Read-only twin of GET /fragments/echo/capture-sources's device picker / "
@@ -1229,27 +1228,27 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{"added":{"type":"boolean"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the closing success row could not be stored; the member was added. A closing failure row that could not be stored is not reported here (nothing was added then)"}},"required":["added"]})j"},
 
     {"list_management_group_roles",
-     "List a management group's role-assignment grants (who holds ITServiceOwner/Operator/Viewer "
-     "on this group) — authorization TOPOLOGY, not group metadata. Mirrors GET "
+     "List a management group's role-assignment grants (who holds Operator/Viewer on this "
+     "group): authorization TOPOLOGY, not group metadata. Mirrors GET "
      "/api/v1/management-groups/{id}/roles exactly: requires ManagementGroup:Read as a LEADING "
-     "gate (the caller must be allowed to see the group at all), then EITHER the fleet-wide "
-     "UserManagement:Read permission OR the caller holding ITServiceOwner on THIS group (a "
-     "group-scoped admin can read the role grants of a group it administers even without the "
-     "fleet-wide permission) - the ITServiceOwner fallback is skipped for a service-scoped MCP "
-     "token, matching REST.",
+     "gate (the caller must be allowed to see the group at all), AND the fleet-wide "
+     "UserManagement:Read permission. A role held on this group does not admit the caller. "
+     "Every stored row is listed, including a leftover group-scoped row of a built-in role other "
+     "than Operator or Viewer written straight to the database, which confers no authority. A group with no "
+     "roles answers an empty list; a "
+     "store that cannot be read is a retryable internal error, never an empty list.",
      R"j({"type":"object","properties":{)j"
      R"j("group_id":{"type":"string","minLength":1,"maxLength":256,"description":"Management group id"})j"
      R"j(},"required":["group_id"]})j",
      R"j({"type":"object","properties":{"roles":{"type":"array","items":{"type":"object","properties":{"group_id":{"type":"string"},"principal_type":{"type":"string"},"principal_id":{"type":"string"},"role_name":{"type":"string"}},"required":["group_id","principal_type","principal_id","role_name"]}}},"required":["roles"]})j"},
 
     {"assign_management_group_role",
-     "Delegate a group-scoped role (ITServiceOwner-of-this-group can only delegate Operator or "
-     "Viewer, never ITServiceOwner itself or any fleet-wide/admin role) to a user/group/engine "
+     "Assign a group-scoped role to a user/group/engine "
      "principal on this management group. Mirrors POST /api/v1/management-groups/{id}/roles. "
-     "Gate is compound, mirrored exactly: authorized by the fleet-wide ManagementGroup:Write "
-     "permission OR by the caller already holding ITServiceOwner on THIS group (skipped for a "
-     "service-scoped MCP token). role_name is restricted to \"Operator\" or \"Viewer\" only — no "
-     "other role, including ITServiceOwner itself, can be delegated via this route. The "
+     "Gate, mirrored exactly: the fleet-wide ManagementGroup:Write permission "
+     "alone (a role held on this group does not admit the caller). role_name is restricted to "
+     "\"Operator\" or \"Viewer\" only: no other role, including ITServiceOwner, can be "
+     "assigned via this route. The "
      "underlying store ALSO runs RbacStore::validate_assignment (Gate 4 happy-path fix: the "
      "protection that actually fires here is its F2 shadow-row guard against a user/group "
      "principal_id spoofed with an \"engine:\" prefix - assign_role already rejects "
@@ -3940,9 +3939,9 @@ static const ToolDef kTools[] = {
      "Mint a new API token for the CALLING PRINCIPAL — always self-issued, like create_token's "
      "REST twin (there is no operator-mints-for-another-user path on this route). An mcp_tier or "
      "scope_service token MUST carry an expires_at (90-day cap for an mcp_tier token). A "
-     "scope_service token additionally requires the caller to hold ITServiceOwner on the "
-     "'Service: <scope_service>' management group (or the fleet-wide ManagementGroup:Write "
-     "permission) — the SAME multi-store check (rbac_store + mgmt_store) the REST route runs; "
+     "scope_service token additionally requires the fleet-wide ManagementGroup:Write "
+     "permission (a role held on a management group does not admit the caller), the SAME "
+     "check the REST route runs; "
      "RBAC must be enabled for a scope_service token at all. The raw token is returned exactly "
      "once - store it now. Mirrors POST /api/v1/tokens. Requires ApiToken:Write (approval-gated "
      "at the supervised MCP tier - maker-checker for self-service credential minting). Requires "
@@ -3957,7 +3956,7 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{)j"
      R"j("name":{"type":"string","maxLength":256,"description":"Human-readable label"},)j"
      R"j("expires_at":{"type":"integer","description":"Unix seconds; required if mcp_tier or scope_service is set (90-day cap for mcp_tier); 0/omitted = never expires"},)j"
-     R"j("scope_service":{"type":"string","maxLength":256,"description":"Scope this token to one IT service (change-window token); requires RBAC on and ITServiceOwner authority for that service"},)j"
+     R"j("scope_service":{"type":"string","maxLength":256,"description":"Scope this token to one IT service (change-window token); requires RBAC on and the fleet-wide ManagementGroup:Write permission"},)j"
      R"j("mcp_tier":{"type":"string","enum":["readonly","operator","supervised"],"description":"Mint this as an MCP token at the given tier; omit for an ordinary REST-only token"})j"
      R"j(},"required":["name"]})j",
      R"j({"type":"object","properties":{"token":{"type":"string","description":"The raw token secret — shown once, never retrievable again"},"name":{"type":"string"},"scope_service":{"type":"string"}},"required":["token","name"]})j"},
@@ -4223,9 +4222,9 @@ static const ToolDef kTools[] = {
      "is a stronger gate than an ordinary Security:Write permission check, since it mints "
      "standing authority (including, potentially, Administrator itself). principal_type "
      "must be \"user\" (group-scoped assignment is not supported yet). 'ITServiceOwner' is "
-     "REJECTED for this fleet-wide surface — its confinement model requires a "
-     "management-group scope this tool does not carry; use the management-group role route "
-     "instead. A role that is not a built-in role but holds a built-in role's name is "
+     "REJECTED for this fleet-wide surface: it is the ceiling of a service-scoped token and "
+     "is not assignable to a person anywhere (the group role routes accept only "
+     "Operator and Viewer). A role that is not a built-in role but holds a built-in role's name is "
      "refused with invalid params and nothing is assigned. principal_id is a local username "
      "or the exact lower-case oidc: or saml: id of a single sign-on user (engine:, ad: and "
      "upper-case prefixes are refused). Assigning to a principal with "
@@ -4500,7 +4499,7 @@ static const ToolDef kTools[] = {
      // typed generically for the same reason as discover_instructions above.
      R"j({"type":"object","properties":{"version":{"type":"integer"},"description":{"type":"string"},"limitation":{"type":"string"},"actions_enriched_with_schema":{"type":"integer"},"plugins":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"version":{"type":"string"},"description":{"type":"string"},"docs":{"type":["object","null"],"description":"Build-embedded documentation summary {summary, kind, platforms, readme, resource} when the plugin has adopted the README standard; null when it has not. kind says whether the plugin is a read-only collector or mutates state and whether it runs on a gather schedule. resource is the per-plugin yuzu://plugin-docs/<name> resource template; the whole catalog is the yuzu://plugin-docs resource.","properties":{"summary":{"type":"string"},"kind":{"type":"object","properties":{"collector":{"type":"boolean"},"mutating":{"type":"boolean"},"gathered":{"type":"boolean"}},"required":["collector","mutating","gathered"]},"platforms":{"type":"object","properties":{"windows":{"type":"string","enum":["supported","constrained","planned","unsupported","undeclared"]},"macos":{"type":"string","enum":["supported","constrained","planned","unsupported","undeclared"]},"linux":{"type":"string","enum":["supported","constrained","planned","unsupported","undeclared"]}},"required":["windows","macos","linux"]},"readme":{"type":"string"},"resource":{"type":"string"}},"required":["summary","kind","platforms","readme","resource"]},"actions":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"parameter_schema":{"type":"object","description":"Present only when the action has a matching published InstructionDefinition"}},"required":["name","description"]}}},"required":["name","version","description","docs","actions"]}},"commands":{"type":"array","items":{"type":"string"}}},"required":["version","description","limitation","actions_enriched_with_schema","plugins","commands"]})j"},
     {"query_software_licenses",
-     "Query a single agent's discovered software licences (ADR-0024 discovery plane) — the "
+     "Query a single agent's discovered software licences (ADR-3018 discovery plane) — the "
      "MCP twin of GET /api/v1/sle/agents/{id}. Returns each detected licence's product, "
      "vendor, version, type, effective state, expiry, channel, key_hint, detector, and "
      "confidence. MACHINE-SCOPE FACTS ONLY: the per-user user_ref personal data (Decision "
@@ -4533,7 +4532,8 @@ static const ToolDef kTools[] = {
      "gated on a GLOBAL AccessReview:Read (a dedicated securable seeded to Administrator + "
      "the Reviewer role, NOT AuditLog:Read), not a management-group-confined read — a scoped "
      "slice would be useless as fleet-wide CC6.2 evidence; a group-scoped grant is listed "
-     "with its group, not filtered by it. For fleet-wide grants only use "
+     "with its group, not filtered by it (a group row of a built-in role other than Operator "
+     "or Viewer is listed but confers nothing and is not counted). For fleet-wide grants only use "
      "list_rbac_role_assignments. An empty rows array means the grant tables hold no grants; "
      "a failed read is an internal error with a retry hint, never a partial list. The "
      "same retryable error (about 5 seconds) is returned when three access-review builds are "
@@ -6545,18 +6545,15 @@ static const ToolSecurityEntry kToolSecurityRows[] = {
     {"get_management_group", {"ManagementGroup", "Read"}},
     {"update_management_group", {"ManagementGroup", "Write"}},
     {"add_management_group_member", {"ManagementGroup", "Write"}},
-    // list_management_group_roles: mapped to the REST route's PRIMARY gate arm
-    // (UserManagement:Read) — the ITServiceOwner-of-this-group fallback is a
-    // DATA check the handler runs itself, not an RBAC op this generic C8 tier
-    // gate can see. UserManagement is in the "authorization-topology reads"
+    // list_management_group_roles: mapped to the REST route's second gate
+    // (UserManagement:Read); the handler also asks ManagementGroup:Read first,
+    // exactly as the REST route does. UserManagement is in the "authorization-topology reads"
     // category mcp_policy.hpp's tier_allows() explicitly keeps reachable at
     // every MCP tier (never in the #520/#4031 server-administration deny list).
     {"list_management_group_roles", {"UserManagement", "Read"}},
-    // assign_management_group_role: mapped to the REST route's PRIMARY gate arm
-    // (ManagementGroup:Write) — same reasoning as list_management_group_roles
-    // above; the handler's own perm_fn call mirrors the SAME compound gate the
-    // REST route runs (fleet-wide ManagementGroup:Write OR ITServiceOwner-of-
-    // this-group).
+    // assign_management_group_role: mapped to the REST route's gate
+    // (ManagementGroup:Write); the handler's own perm_fn call asks the SAME
+    // single fleet-wide permission the REST route does.
     {"assign_management_group_role", {"ManagementGroup", "Write"}},
     // #1634 (adversarial-review K3/D3 follow-up) — both migrated onto
     // fleet_read_fn_ alongside the response tools above; same reclassification
@@ -11826,6 +11823,59 @@ McpServer::HandlerFn McpServer::build_handler(
                             if (!continuation_param.empty())
                                 canon = yuzu::server::approval_continuation::ticket_subject(
                                     args, continuation_param);
+                            // #8891: a covered read whose stored rows are Forensics-tier is
+                            // launched only by a caller who can read them. Decided here, before
+                            // any ticket is minted, recalled or consumed, so a caller without the
+                            // grant spends no approval on a search whose results they cannot see.
+                            // Keyed on the catalogue row, never a plugin name. The resolver is the
+                            // Forensics one only (a plain permission probe floors differently).
+                            if (!continuation_param.empty() &&
+                                (forensics_plugins_ == nullptr ||
+                                 forensics_plugins_->contains(cap->plugin))) {
+                                const auto forensics =
+                                    (forensics_plugins_ != nullptr && forensics_visibility_fn_)
+                                        ? forensics_visibility_fn_(req)
+                                        : yuzu::server::ForensicsVisibility(
+                                              std::unexpected(yuzu::server::ForensicsUnknown::Unwired));
+                                if (!forensics) { // Unknown: retryable, nothing minted
+                                    const std::string cid =
+                                        yuzu::server::detail::make_correlation_id();
+                                    const bool audit_ok = mcp_audit(
+                                        "failure", "forensics tier unresolved correlation_id=" + cid);
+                                    res.set_content(
+                                        a4_error(kInternalError,
+                                                 "Authorization for this read could not be "
+                                                 "resolved; no approval ticket was created or "
+                                                 "consumed",
+                                                 "retry the request", mcp::kMcpStoreFaultRetryMs,
+                                                 cid, audit_ok, "forensics_tier_unresolved"),
+                                        "application/json");
+                                    return;
+                                }
+                                if (*forensics) { // a present set: no global Forensics:Read
+                                    const std::string cid =
+                                        yuzu::server::detail::make_correlation_id();
+                                    const bool audit_ok = mcp_audit(
+                                        "denied",
+                                        std::string("reason=forensics_read_required ") +
+                                            yuzu::server::detail::sanitize_detail_value(
+                                                param_str(args, "plugin")) +
+                                            ":" +
+                                            yuzu::server::detail::sanitize_detail_value(
+                                                param_str(args, "action")) +
+                                            " correlation_id=" + cid);
+                                    res.set_content(
+                                        a4_error(kPermissionDenied,
+                                                 "this search reads Forensics-tier results; the "
+                                                 "caller needs a global Forensics:Read to launch it",
+                                                 "grant Forensics:Read, or have a caller who holds "
+                                                 "it launch the search; no approval ticket was "
+                                                 "created or consumed",
+                                                 -1, cid, audit_ok, "forensics_read_required"),
+                                        "application/json");
+                                    return;
+                                }
+                            }
                         }
                     }
 
@@ -15752,7 +15802,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 return;
             }
 
-            // ── query_software_licenses (ADR-0024 discovery plane) ─────────
+            // ── query_software_licenses (ADR-3018 discovery plane) ─────────
             // The MCP twin of GET /api/v1/sle/agents/{id}: one agent's discovered-
             // licence FACTS. Machine-scope only — user_scope/user_ref (Decision 11
             // personal data) are DELIBERATELY omitted; that PII is served only by the
@@ -16759,7 +16809,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 // hint.
                 auto g = mgmt_store->get_group_checked(group_id);
                 if (!g) {
-                    mcp_audit("failure", "management group store read degraded; group=" + group_id);
+                    mcp_audit("failure", "management group store read degraded; group=" +
+                                             audit_caller_id(group_id));
                     res.set_content(
                         a4_error(kInternalError, "management group store read degraded",
                                  "retry shortly",
@@ -16779,7 +16830,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 // matching the REST twin's 503.
                 auto members = mgmt_store->get_members_checked(group_id);
                 if (!members) {
-                    mcp_audit("failure", "management group store read degraded; group=" + group_id);
+                    mcp_audit("failure", "management group store read degraded; group=" +
+                                             audit_caller_id(group_id));
                     res.set_content(
                         a4_error(kInternalError, "management group store read degraded",
                                  "retry shortly",
@@ -16787,7 +16839,7 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                mcp_audit("success", group_id);
+                mcp_audit("success", audit_caller_id(group_id));
                 // Shared builder (management_group_model.hpp) - the REST twin
                 // GET /api/v1/management-groups/{id} calls the SAME function,
                 // so the two JSON shapes cannot drift (docs/api-twin-recipe.md
@@ -17263,12 +17315,12 @@ McpServer::HandlerFn McpServer::build_handler(
             }
 
             // ── list_management_group_roles (B4, #2146 API-parity) ────────
-            // Gate is COMPOUND, mirrored exactly from GET /api/v1/management-groups/
-            // {id}/roles: authorized by the fleet-wide UserManagement:Read
-            // permission OR by the caller holding ITServiceOwner on THIS group
-            // (skipped for a service-scoped token — same as the REST route's own
-            // guardian-confinement-2298 PR3 §3e fix). NOT ManagementGroup:Read —
-            // this response is authorization TOPOLOGY, not group metadata.
+            // Gate is mirrored exactly from GET /api/v1/management-groups/
+            // {id}/roles: ManagementGroup:Read, then the fleet-wide
+            // UserManagement:Read permission (a role row held on this group does
+            // not admit). The second gate is UserManagement:Read, not
+            // ManagementGroup:Read alone: this response is authorization
+            // TOPOLOGY, not group metadata.
             if (tool_name == "list_management_group_roles") {
                 if (!tier_allows(tier, "UserManagement", "Read")) {
                     res.set_content(
@@ -17278,13 +17330,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 // #2376 (gov security-guardian finding, B4 fix round): the REST
                 // twin (GET /api/v1/management-groups/{id}/roles) requires
-                // ManagementGroup:Read as a LEADING gate, on top of the compound
-                // UserManagement:Read-OR-ITServiceOwner check below -- "the
+                // ManagementGroup:Read as a LEADING gate, on top of the
+                // UserManagement:Read check below -- "the
                 // caller must be allowed to see the group AND allowed to see
-                // role assignments." This tool was missing that first gate,
-                // letting a caller with group-scoped ITServiceOwner but no
-                // ManagementGroup:Read/UserManagement:Read read the role graph
-                // via MCP where REST would 403 them.
+                // role assignments."
                 if (!perm_fn(req, res, "ManagementGroup", "Read"))
                     return;
                 const auto group_id_arg = mg_string_arg("group_id");
@@ -17312,27 +17361,35 @@ McpServer::HandlerFn McpServer::build_handler(
                                     "application/json");
                     return;
                 }
-                httplib::Response probe; // throwaway: the fleet-wide arm, never sent
-                bool authorized = perm_fn(req, probe, "UserManagement", "Read");
-                if (!authorized)
-                    authorized = group_owner_admits(*mgmt_store, group_id, *session,
-                                                    RbacAdminSurface::kMcp);
-                if (!authorized) {
+                httplib::Response probe; // throwaway: the permission probe, never sent
+                if (!perm_fn(req, probe, "UserManagement", "Read")) {
                     mcp_audit("denied", "forbidden");
                     res.set_content(a4_error(kPermissionDenied, "forbidden"), "application/json");
                     return;
                 }
 
-                auto roles = mgmt_store->get_group_roles(group_id);
+                // get_group_roles_checked (not the fail-soft get_group_roles()): a degraded store
+                // is a retryable internal error, never an empty list that reads as "no roles".
+                auto roles = mgmt_store->get_group_roles_checked(group_id);
+                if (!roles) {
+                    mcp_audit("failure", "management group store read degraded; group=" +
+                                             audit_caller_id(group_id));
+                    res.set_content(
+                        a4_error(kInternalError, "management group store read degraded",
+                                 "retry shortly",
+                                 /*retry_after_ms=*/mcp::kMcpStoreFaultShortRetryMs),
+                        "application/json");
+                    return;
+                }
                 JArr arr;
-                for (const auto& r : roles) {
+                for (const auto& r : *roles) {
                     arr.add(JObj()
                                 .add("group_id", r.group_id)
                                 .add("principal_type", r.principal_type)
                                 .add("principal_id", r.principal_id)
                                 .add("role_name", r.role_name));
                 }
-                mcp_audit("success", group_id);
+                mcp_audit("success", audit_caller_id(group_id));
                 res.set_content(
                     success_response(id,
                                       tool_result_split(arr.str(),
@@ -17343,10 +17400,9 @@ McpServer::HandlerFn McpServer::build_handler(
             }
 
             // ── assign_management_group_role (B4, #2146 API-parity) ───────
-            // Gate is COMPOUND, mirrored exactly from POST /api/v1/management-groups/
-            // {id}/roles: fleet-wide ManagementGroup:Write OR the caller already
-            // holding ITServiceOwner on THIS group (skipped for a service-scoped
-            // token). role_name restricted to Operator/Viewer ONLY, matching REST's
+            // Gate is mirrored exactly from POST /api/v1/management-groups/
+            // {id}/roles: fleet-wide ManagementGroup:Write only. role_name restricted
+            // to Operator/Viewer ONLY, matching REST's
             // own explicit check — no other role, including ITServiceOwner itself,
             // can be delegated here. The store's assign_role() ALSO runs
             // RbacStore::validate_assignment - Gate 4 happy-path fix: the protection
@@ -17403,13 +17459,9 @@ McpServer::HandlerFn McpServer::build_handler(
                                     "application/json");
                     return;
                 }
-                httplib::Response probe; // throwaway: the fleet-wide arm, never sent
-                bool authorized = perm_fn(req, probe, "ManagementGroup", "Write");
-                const bool fleet_wide = authorized; // asked again at the re-check
-                if (!authorized)
-                    authorized = group_owner_admits(*mgmt_store, group_id, *session,
-                                                    RbacAdminSurface::kMcp);
-                if (!authorized) {
+                httplib::Response probe; // throwaway: the permission probe, never sent
+                // Asked again at the re-check below.
+                if (!perm_fn(req, probe, "ManagementGroup", "Write")) {
                     mcp_audit("denied", "forbidden");
                     res.set_content(a4_error(kPermissionDenied, "forbidden"), "application/json");
                     return;
@@ -17504,12 +17556,10 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 // The attempted row can wait on the audit pool: authenticate and authorise
                 // again, so a credential revoked or a grant removed meanwhile adds nothing. The
-                // permission is the one the call started with (fleet-wide Write, or
-                // ITServiceOwner of this group).
+                // permission is the one the call started with (fleet-wide Write).
                 // A request that carries two credentials of one user resolves the other one once
                 // the first is revoked: the user name still matches, so the MCP tier is compared
-                // too (the tier gate at the top of this tool was decided on the first credential,
-                // and the owner arm below has no tier rule of its own).
+                // too (the tier gate at the top of this tool was decided on the first credential).
                 const auto fresh = auth_fn(req, res);
                 if (!fresh || fresh->username != session->username ||
                     fresh->mcp_tier != session->mcp_tier ||
@@ -17526,13 +17576,9 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 {
-                    httplib::Response again; // throwaway: the fleet-wide arm, never sent
-                    // Never wider than the first decision: the fleet-wide permission is asked
-                    // again only when it admitted the call, as on the REST twin.
-                    const bool still_allowed =
-                        (fleet_wide && perm_fn(req, again, "ManagementGroup", "Write")) ||
-                        group_owner_admits(*mgmt_store, group_id, *fresh, RbacAdminSurface::kMcp);
-                    if (!still_allowed) {
+                    httplib::Response again; // throwaway: the permission probe, never sent
+                    // The fleet-wide permission is asked again, as on the REST twin.
+                    if (!perm_fn(req, again, "ManagementGroup", "Write")) {
                         (void)mg_audit_bound("management_group.assign_role", "failure", group_id,
                                              mgmt_group_failure_detail("permission_revoked", key));
                         res.set_content(a4_error(kPermissionDenied, "forbidden"),
@@ -27626,6 +27672,14 @@ McpServer::HandlerFn McpServer::build_handler(
                                               approval_covers_continuation)
                                                  ? yuzu::server::ApprovalProvenance::Ticket
                                                  : yuzu::server::ApprovalProvenance::None;
+                // The binding of the approval this call rode, for a covered row's retry rule
+                // (approval_continuation.hpp). A digest failure leaves it empty: the search still
+                // runs, and the device answers no start token.
+                if (caller.approval_provenance == yuzu::server::ApprovalProvenance::Ticket)
+                    caller.continuation_binding =
+                        yuzu::server::approval_continuation::approval_binding(
+                            param_str(args, "approval_id"), session->username)
+                            .value_or(std::string{});
                 // The approval this call rode, appended to this handler's own audit rows so one
                 // approve row joins every execution that used it (the first slice spends it, the
                 // continuation slices cover themselves with it). `approval_id` was matched against
@@ -36685,9 +36739,9 @@ McpServer::HandlerFn McpServer::build_handler(
             // Mirrors POST /api/v1/tokens: always self-issued (create_token's
             // principal_id argument is ALWAYS session->username, never caller-
             // supplied), the mcp_tier/scope_service expiry rules, the 90-day
-            // MCP-tier TTL cap, the length caps, and the multi-store
-            // (rbac_store + mgmt_store) ITServiceOwner-of-service-group check for
-            // a scope_service token. Does NOT mirror the REST route's MFA
+            // MCP-tier TTL cap, the length caps, and the fleet-wide
+            // ManagementGroup:Write check for a scope_service token.
+            // Does NOT mirror the REST route's MFA
             // step-up gate -- no MCP tool in this file calls step_up_fn. Unlike
             // that gap, this one IS closed by a compensating control: ApiToken:Write
             // is approval-gated at the supervised MCP tier (mcp_policy.hpp's
@@ -36853,24 +36907,15 @@ McpServer::HandlerFn McpServer::build_handler(
                             "application/json");
                         return;
                     }
-                    // Same multi-store (rbac_store + mgmt_store) authority check as
-                    // the REST route: fleet-wide ManagementGroup:Write OR the caller
-                    // already holding ITServiceOwner on the 'Service: <scope_service>'
-                    // management group (the owner arm skips a service-scoped or
-                    // engine-classed session: mgmt_group_owner_gate.hpp).
-                    httplib::Response probe; // throwaway: the fleet-wide arm, never sent
-                    bool authorized = perm_fn(req, probe, "ManagementGroup", "Write");
-                    if (!authorized && mgmt_store) {
-                        auto svc_group = mgmt_store->find_group_by_name("Service: " + scope_service);
-                        if (svc_group)
-                            authorized = group_owner_admits(*mgmt_store, svc_group->id, *session,
-                                                            RbacAdminSurface::kMcp);
-                    }
-                    if (!authorized) {
-                        mcp_audit("denied", "ITServiceOwner authority required");
+                    // Same authority check as the REST route: fleet-wide
+                    // ManagementGroup:Write only; a role row held on a management
+                    // group does not admit.
+                    httplib::Response probe; // throwaway: the permission probe, never sent
+                    if (!perm_fn(req, probe, "ManagementGroup", "Write")) {
+                        mcp_audit("denied", "ManagementGroup:Write required");
                         res.set_content(
-                            a4_error(kPermissionDenied, "ITServiceOwner authority required for service '" +
-                                                       scope_service + "'"),
+                            a4_error(kPermissionDenied, "minting a service-scoped token requires the "
+                                                       "ManagementGroup:Write permission"),
                             "application/json");
                         return;
                     }

@@ -41,6 +41,7 @@
 #include <yuzu/plugin.hpp>
 
 #include "local_dispatcher.hpp"
+#include "session_bridge_route.hpp" // validate_session_declarations, decide_route
 
 #include <cstdlib>
 #include <filesystem>
@@ -171,7 +172,7 @@ TEST_CASE("printing plugin: ABI4 descriptors declare all three OS legs for every
         return;
     }
 
-    REQUIRE(plugin->descriptor->action_descriptor_count == 3);
+    REQUIRE(plugin->descriptor->action_descriptor_count == 4);
     REQUIRE(plugin->descriptor->action_descriptors != nullptr);
 
     for (std::size_t i = 0; i < plugin->descriptor->action_descriptor_count; ++i) {
@@ -181,6 +182,76 @@ TEST_CASE("printing plugin: ABI4 descriptors declare all three OS legs for every
         CHECK(d.macos_leg.support != YUZU_SUPPORT_UNDECLARED);
         CHECK(d.windows_leg.support != YUZU_SUPPORT_UNDECLARED);
     }
+}
+
+// The session table is read from the real library on every OS, never #ifdef'd: exactly one action,
+// printer_connections, flagged for Windows. printers, jobs and clear_queue stay in the daemon.
+TEST_CASE("printing plugin: declares exactly one session action, printer_connections, for Windows "
+          "only",
+          "[printing][descriptors][session]") {
+    auto plugin = load_printing_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto* d = plugin->descriptor;
+
+    REQUIRE(d->session_actions != nullptr);
+    REQUIRE(d->session_action_count == 1);
+    CHECK(std::string{d->session_actions[0].action} == "printer_connections");
+    CHECK(d->session_actions[0].os_mask == YUZU_SESSION_OS_WINDOWS);
+    CHECK(d->session_actions[0].deadline_seconds == 30);
+    CHECK(d->session_actions[0].deferred_collector == nullptr);
+    CHECK(d->session_collector_count == 0);
+    CHECK_FALSE(yuzu::agent::validate_session_declarations(d).has_value());
+
+    using yuzu::agent::RouteKind;
+    using yuzu::agent::RouteMode;
+    const auto route = [&](const char* action, std::uint32_t os) {
+        return yuzu::agent::decide_route(d, action, false, os, RouteMode::daemon);
+    };
+    CHECK(route("printer_connections", YUZU_SESSION_OS_WINDOWS) == RouteKind::session_call);
+    CHECK(route("printer_connections", YUZU_SESSION_OS_LINUX) == RouteKind::in_process);
+    CHECK(route("printer_connections", YUZU_SESSION_OS_MACOS) == RouteKind::in_process);
+    for (const char* a : {"printers", "jobs", "clear_queue"})
+        CHECK(route(a, YUZU_SESSION_OS_WINDOWS) == RouteKind::in_process);
+
+    bool listed = false;
+    for (auto a = d->actions; a != nullptr && *a != nullptr; ++a)
+        listed = listed || std::string{*a} == "printer_connections";
+    CHECK(listed);
+}
+
+// printer_connections through the daemon's dispatcher. On macOS and Linux the action is the plugin's
+// own: one unsupported row and a non-OK typed status, with or without session_user. On Windows the
+// daemon never runs it: the action is flagged for this OS, so with no session bridge the answer is
+// the bridge's not_reachable row, and no printer row is read in the caller's own context.
+TEST_CASE("printing plugin: printer_connections — unsupported on macOS and Linux; on Windows the "
+          "daemon answers not_reachable and never runs it",
+          "[printing][actions][session]") {
+    auto plugin = load_printing_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+
+    yuzu::agent::LocalDispatcher dispatcher;
+    const auto result = dispatcher.run(plugin->descriptor, "printer_connections");
+    const auto rows = captured_rows(result.captured);
+    CHECK(result.rc == 1);
+    REQUIRE(rows.size() == 1);
+    CHECK(result.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+#if defined(_WIN32)
+    CHECK(rows.front() == "status|not_reachable");
+#else
+    CHECK(rows.front() == "printer|unsupported|windows_only");
+    // Off Windows session_user is an ordinary parameter of an in-process action: the same answer.
+    const YuzuParam named[] = {{"session_user", "someone"}};
+    const auto with_user = dispatcher.run(plugin->descriptor, "printer_connections", named);
+    CHECK(with_user.rc == 1);
+    CHECK(with_user.captured == result.captured);
+#endif
 }
 
 // Case 1 (live read, unconditional): with a CUPS Unix socket present (or

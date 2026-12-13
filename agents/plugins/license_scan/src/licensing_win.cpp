@@ -1,6 +1,6 @@
 /**
  * licensing_win.cpp — Windows detection surfaces for the license_scan plugin
- * (SLE roadmap §5 PR1 detection-surface table; ADR-0024 Decisions 2/11).
+ * (SLE roadmap §5 PR1 detection-surface table; ADR-3018 Decisions 2/11).
  *
  * Surfaces (probe_status tokens):
  *   slp_wmi         — WMI SoftwareLicensingProduct via the bounded enumerator
@@ -31,7 +31,7 @@
  * R17: every registry read goes through wide Reg*W APIs +
  * agents/shared/win_str.hpp (never the *A siblings).
  *
- * ADR-0024 D11 (binds the emission): per-user records carry
+ * ADR-3018 D11 (binds the emission): per-user records carry
  * user_scope=user and user_ref=<local profile name>; when the profile name
  * cannot be resolved user_ref stays EMPTY — NEVER a SID. That invariant now
  * belongs to yuzu::profiles::build_profile_list, which every per-user
@@ -301,7 +301,7 @@ void run_slp_surface(long long now_epoch, std::vector<LicRecord>& records,
 
     if (result.truncated) {
         // The enumeration did not complete (C-8 row cap) — not a structural
-        // success (ADR-0024 D3). Rows collected so far are still emitted for
+        // success (ADR-3018 D3). Rows collected so far are still emitted for
         // diagnostics; the sync source decides skip semantics off this status.
         outcomes.push_back({"slp_wmi", false, emitted, "row_cap_exceeded"});
     } else {
@@ -462,7 +462,7 @@ void run_per_user_surfaces(std::vector<LicRecord>& records, std::vector<ProbeOut
         }
         // A per-profile load failure (hive corrupt/locked) is still not a
         // surface failure: per-user hives are never a primary surface
-        // (ADR-0024 D3/R15) — the profile is skipped, the cycle proceeds.
+        // (ADR-3018 D3/R15) — the profile is skipped, the cycle proceeds.
         stamp_user_records(records, before, profile.profile_name);
         hive_rows += records.size() - before;
 
@@ -482,7 +482,7 @@ void run_per_user_surfaces(std::vector<LicRecord>& records, std::vector<ProbeOut
     // Precedence (per_user_hives_outcome, licensing_parsers.hpp): privilege_missing >
     // hive_file_refused > hive_unload_failed > profile_list_truncated > ok. Rows probed before
     // any one profile degraded are carried on every branch (they ride `list` regardless) --
-    // per-user hives are never a primary surface (sync source, ADR-0024 D3/R15). The aggregate
+    // per-user hives are never a primary surface (sync source, ADR-3018 D3/R15). The aggregate
     // reason names only `hive_file_refused`; the per-profile sid + specific token already went to
     // the agent log above.
     outcomes.push_back(per_user_hives_outcome(privilege_missing, hive_file_refused,

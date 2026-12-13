@@ -532,7 +532,7 @@ else the `PACKAGER` tag.
 > `None`) and with the home directory's name in clear as the row's owner. That is
 > deliberate, under the owner's rulings of 2026-11-18 (the owner name, inside `packages`)
 > and 2026-11-20 (no receipt field is read or carried on a user row: its install time, tap
-> and requested flag are `-`). The sync still never collects a user row. ADR-0024 D11's
+> and requested flag are `-`). The sync still never collects a user row. ADR-3018 D11's
 > pseudonymous `user_ref` is not reused: that ADR confines it to its own source and
 > requires any other use to be its own decision.
 
@@ -821,15 +821,15 @@ only because the writer minimises it: before the blob is built, every entry that
 `/Users`, `/home`, `/Documents and Settings` or `/Volumes` is replaced with `[redacted]`. The match
 ignores case, reads `\` as `/`, ignores a leading drive letter and looks through a
 `/System/Volumes/Data` prefix, which macOS can use to spell the firmlinked user tree. The boot volume's label is user-chosen, so every
-`/Volumes` entry goes. A piece that is not a path (the tail of a label that held a comma) is
-replaced with it. A section in which any entry was replaced is `constrained` with
+`/Volumes` entry goes. The Linux removable-media roots `/media` and `/run/media`
+(`/media/<user>/<label>`) are matched the same way, on every OS, so every entry under them goes,
+and so does a Windows folder mount such as `D:\Media\<name>`. A piece that is
+not a path (the tail of a label that held a comma) is replaced with it. A section in which any entry was replaced is `constrained` with
 `agent:mount_points_redacted`, placed before any plugin reason so the reason clamp cannot drop it.
 Drive letters, `/`, the `/System/Volumes/*` volumes themselves and any other folder mount pass
 through as the OS reported them, so the column can still name a folder an administrator chose; it is
-minimised, not proven free of names. Not covered by this paragraph: those other folder mounts; the
-user-chosen roots the Linux legs will report once they emit mount points (`/media/<user>`,
-`/run/media/<user>`), which the leg that adds them must add to the roots table and to this paragraph;
-free text in the other columns once a leg fills them with user-chosen labels; and the v1 `hostname`,
+minimised, not proven free of names. Not covered by this paragraph: those other folder mounts;
+free text in the other columns once a leg fills them with user-chosen labels (the Linux `topology` leg does: its `name` column carries the logical-volume, volume-group, md array or multipath map name, with a multipath alias or WWID; its `uuid` column the uuid or WWID; and its `detail` column `vg=<volume group name>` or `level=<md level>`; its `members` column holds kernel block device names only, never logical-volume, volume-group or md names; all are sent as read); and the v1 `hostname`,
 `domain` and `ou` fields, which name a machine and are frozen. Redaction removes one route to a personal
 name. It does not change the stable-identifier capability (serial, UUID, MAC, chassis, board) that makes
 works-council review applicable, and it is not a consent mechanism: `--inventory-disable` remains the only
