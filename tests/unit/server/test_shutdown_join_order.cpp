@@ -383,6 +383,9 @@ TEST_CASE("server.cpp: web_thread_.join() runs before file_search_job_runner_.re
     const int web_join_line = require_one_line(text, "web_thread_.join()", "web_thread_.join()");
     const int runner_reset_line =
         require_one_line(text, "file_search_job_runner_.reset()", "file_search_job_runner_.reset()");
+    // The MCP tools borrow the runner through the same ports and are served by the same listener,
+    // so the join above covers them too. One wiring site.
+    require_one_line(text, "set_file_search_job_deps(", "set_file_search_job_deps(");
 
     INFO("web_thread_.join() at server.cpp:" << web_join_line);
     INFO("file_search_job_runner_.reset() at server.cpp:" << runner_reset_line);

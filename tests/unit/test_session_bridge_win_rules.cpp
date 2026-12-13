@@ -187,7 +187,7 @@ TEST_CASE("resolve_sessions with a usable session list keeps every active user",
         REQUIRE(r.targets.size() == 1);
         CHECK(r.targets[0].session_id == 1);
         CHECK(r.targets[0].account == "CORP\\jsmith");
-        CHECK(r.targets[0].user_sid == kSidA);
+        CHECK(r.targets[0].user_key == kSidA);
     }
 
     SECTION("a truncated list is too many, with no target") {
@@ -203,7 +203,7 @@ TEST_CASE("resolve_sessions with a usable session list keeps every active user",
             wts_of({active(1, "CORP", "jsmith")}), sids_of({sid_entry("CORP\\jsmith", "", 0, 1332)}),
             reg_of({reg_child("1", kSidA, "corp\\JSMITH")}));
         REQUIRE(r.targets.size() == 1);
-        CHECK(r.targets[0].user_sid == kSidA);
+        CHECK(r.targets[0].user_key == kSidA);
     }
 
     SECTION("V2-P1: a user whose lookup failed and who has no registry row stays, unresolved") {
@@ -213,9 +213,9 @@ TEST_CASE("resolve_sessions with a usable session list keeps every active user",
             RegRead{});
         CHECK(r.state == ListingState::usable);
         REQUIRE(r.targets.size() == 2);
-        CHECK(r.targets[0].user_sid == kSidA);
+        CHECK(r.targets[0].user_key == kSidA);
         CHECK(r.targets[1].account == "CORP\\kdoe");
-        CHECK(r.targets[1].user_sid.empty());
+        CHECK(r.targets[1].user_key.empty());
     }
 
     SECTION("a SID of another kind does not resolve the account, the registry row does") {
@@ -224,7 +224,7 @@ TEST_CASE("resolve_sessions with a usable session list keeps every active user",
             sids_of({sid_entry("CORP\\jsmith", kSidB, /*SidTypeGroup*/ 2)}),
             reg_of({reg_child("1", kSidA, "CORP\\jsmith")}));
         REQUIRE(r.targets.size() == 1);
-        CHECK(r.targets[0].user_sid == kSidA);
+        CHECK(r.targets[0].user_key == kSidA);
     }
 
     SECTION("a registry row for another account does not resolve this one") {
@@ -232,7 +232,7 @@ TEST_CASE("resolve_sessions with a usable session list keeps every active user",
             wts_of({active(1, "CORP", "jsmith")}), sids_of({sid_entry("CORP\\jsmith", "", 0, 1332)}),
             reg_of({reg_child("1", kSidB, "CORP\\kdoe")}));
         REQUIRE(r.targets.size() == 1);
-        CHECK(r.targets[0].user_sid.empty());
+        CHECK(r.targets[0].user_key.empty());
     }
 
     SECTION("a SID read that did not complete resolves nobody by lookup") {
@@ -240,7 +240,7 @@ TEST_CASE("resolve_sessions with a usable session list keeps every active user",
         sids.status = BoundedStatus::TimedOut;
         const auto r = resolve_sessions(wts_of({active(1, "CORP", "jsmith")}), sids, RegRead{});
         REQUIRE(r.targets.size() == 1);
-        CHECK(r.targets[0].user_sid.empty());
+        CHECK(r.targets[0].user_key.empty());
     }
 
     SECTION("a registry row that is not usable is not used, though the list still is") {
@@ -248,7 +248,7 @@ TEST_CASE("resolve_sessions with a usable session list keeps every active user",
         reg.win_error = 5;
         const auto r = resolve_sessions(wts_of({active(1, "CORP", "jsmith")}), AccountSidsRead{}, reg);
         REQUIRE(r.targets.size() == 1);
-        CHECK(r.targets[0].user_sid.empty());
+        CHECK(r.targets[0].user_key.empty());
     }
 
     SECTION("a SID that fails the SDDL check is not taken from the lookup") {
@@ -256,7 +256,7 @@ TEST_CASE("resolve_sessions with a usable session list keeps every active user",
                                         sids_of({sid_entry("CORP\\jsmith", "S-1-5-18)(A;;GA;;;WD")}),
                                         RegRead{});
         REQUIRE(r.targets.size() == 1);
-        CHECK(r.targets[0].user_sid.empty());
+        CHECK(r.targets[0].user_key.empty());
     }
 
     SECTION("a session with no domain is named by its user alone") {
@@ -264,7 +264,7 @@ TEST_CASE("resolve_sessions with a usable session list keeps every active user",
                                         sids_of({sid_entry("jsmith", kSidA)}), RegRead{});
         REQUIRE(r.targets.size() == 1);
         CHECK(r.targets[0].account == "jsmith");
-        CHECK(r.targets[0].user_sid == kSidA);
+        CHECK(r.targets[0].user_key == kSidA);
     }
 }
 
@@ -279,7 +279,7 @@ TEST_CASE("resolve_sessions without a session list uses the registry only when i
         CHECK(r.state == ListingState::usable);
         REQUIRE(r.targets.size() == 2);
         CHECK(r.targets[0].session_id == 2);
-        CHECK(r.targets[0].user_sid == kSidB);
+        CHECK(r.targets[0].user_key == kSidB);
         CHECK(r.targets[1].account == "CORP\\jsmith");
     }
 
@@ -350,7 +350,7 @@ TEST_CASE("resolve_sessions without a session list uses the registry only when i
         const auto r = resolve_sessions(kWtsRefused, no_sids,
                                         reg_of({reg_child("1", kSidA, "CORP\\jsmith")}));
         REQUIRE(r.targets.size() == 1);
-        const auto sddl = pipe_sddl(kSidC, r.targets[0].user_sid);
+        const auto sddl = pipe_sddl(kSidC, r.targets[0].user_key);
         REQUIRE(sddl.has_value());
         CHECK(sddl->ends_with(std::string{";;;"} + kSidA + ")"));
     }

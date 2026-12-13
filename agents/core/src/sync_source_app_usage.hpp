@@ -8,7 +8,7 @@
 /// (agents/plugins/app_usage/src/app_usage_plugin.cpp). The server persists the
 /// projection in `AppUsageStore` (server/core/src/app_usage_store.hpp).
 ///
-/// HASH-SKIP over RAW bytes (mirrors `software_licensing`, ADR-0024 Decision 3 /
+/// HASH-SKIP over RAW bytes (mirrors `software_licensing`, ADR-3018 Decision 3 /
 /// roadmap D-2): the server hash-skips on the SHA-256 of the RAW received blob
 /// bytes, never re-derived from re-parsed rows. So this source needs only
 /// STABLE bytes across collects of the same detected state (sort + dedup),

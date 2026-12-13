@@ -985,7 +985,7 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 |---|---|---|---|---|---|
 | `crossplatform.software.inventory` | list | Q | WLM | *(none)* | name:string, version:string, publisher:string, install_date:string, install_location:string, bundle_id:string |
 | `crossplatform.software.query` | query | Q | WLM | name:string (req) | found:bool, name:string, version:string, publisher:string |
-| `device.software_actions.list_upgradable` | upgradable | Q | WLM | *(none)* | package_name:string, current_version:string, available_version:string |
+| `device.software_actions.list_upgradable` | upgradable | Q | WLM | session_user:string (optional; Windows only, ignored elsewhere) | user:string, session:int64, status:string (Windows: the agent writes user, session and status), package_name:string, current_version:string, available_version:string |
 | `device.software_actions.installed_count` | count | Q | WLM | *(none)* | count:int32 |
 | `windows.software.msi.list` | msi list | Q | W | *(none)* | product_code:guid, name:string, version:string |
 | `windows.software.msi.product_codes` | msi codes | Q | W | *(none)* | product_code:guid, name:string |

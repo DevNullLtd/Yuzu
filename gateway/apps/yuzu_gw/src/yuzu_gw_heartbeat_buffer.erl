@@ -359,8 +359,13 @@ do_flush(BatchReq, N) ->
     %% yuzu_grpc_client does not catch). Neither may end this process, which holds
     %% every buffered heartbeat: only the class is kept, never the reason (it
     %% can hold the request).
+    %% The endpoints whose breaker is not closed are avoided (#5648): round-robin
+    %% onto a hung endpoint would stall every other chunk of this serial flush by
+    %% the call timeout and starve the healthy replica's lease renewals. The flush
+    %% reports no result to the breaker and so never takes a probe.
     Result = try yuzu_grpc_client:unary(#{}, Path, BatchReq, Def,
-                                        #{channel => default_channel})
+                                        #{channel => default_channel,
+                                          avoid => avoid_set()})
              catch
                  Caught:_ -> {caught, Caught}
              end,
@@ -427,6 +432,13 @@ do_flush(BatchReq, N) ->
             logger:warning("BatchHeartbeat failed (~b in chunk): ~p",
                            [N, Reason]),
             {error, {internal, Reason}}
+    end.
+
+%% The endpoints the flush leaves alone (yuzu_gw_upstream:avoid_set/0); none when
+%% the upstream process is not running.
+avoid_set() ->
+    try yuzu_gw_upstream:avoid_set()
+    catch _:_ -> []
     end.
 
 %% @doc Queue one heartbeat: drop it when it can never be sent (screen/1), else

@@ -1,10 +1,10 @@
-// software_licensing daily-sync source tests (SLE, ADR-0024; roadmap §5 PR1
+// software_licensing daily-sync source tests (SLE, ADR-3018; roadmap §5 PR1
 // test-matrix row test_licensing_sync). Covers the user_ref knob (default hash;
 // collect pass-through; omit), HMAC pseudonym stability + distinctness, the
 // k_agent no-leak guarantee (blob AND logs — roadmap R16), the empty-vs-error
 // structural guard (primary- AND authoritative-surface errors skip; probable/
 // heuristic surfaces incl. per-user hives do not; all-ok zero rows is a valid
-// empty blob — ADR-0024 D3 / R15), the cfg| config
+// empty blob — ADR-3018 D3 / R15), the cfg| config
 // record (D-10), blob stability, skip-unknown-kinds tolerance, and the R5
 // over-cap skips. Plugin output is injected through a fake descriptor whose
 // `list` action writes canned lines (mirrors test_inventory_sync's bulk
@@ -172,7 +172,7 @@ TEST_CASE("user_ref knob: hash replaces the profile with a 16-hex pseudonym",
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// HMAC pseudonym stability + distinctness (roadmap R16 / ADR-0024 D11)
+// HMAC pseudonym stability + distinctness (roadmap R16 / ADR-3018 D11)
 // ─────────────────────────────────────────────────────────────────────────────
 
 TEST_CASE("user_ref_hmac16: stable for the same key+profile, distinct per profile",
@@ -243,7 +243,7 @@ TEST_CASE("k_agent never appears in the blob or in captured logs", "[licensing_s
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// empty profile stays empty in every mode (ADR-0024 D11: no SID, no hash-of-empty)
+// empty profile stays empty in every mode (ADR-3018 D11: no SID, no hash-of-empty)
 // ─────────────────────────────────────────────────────────────────────────────
 
 TEST_CASE("an empty (unresolvable) profile stays empty in every mode",
@@ -259,7 +259,7 @@ TEST_CASE("an empty (unresolvable) profile stays empty in every mode",
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cfg| config record (ADR-0024 D-10)
+// cfg| config record (ADR-3018 D-10)
 // ─────────────────────────────────────────────────────────────────────────────
 
 TEST_CASE("blob carries exactly one cfg|user_ref|<mode> record at the front",
@@ -292,7 +292,7 @@ TEST_CASE("cfg| record is blob-stable and changes only with the mode",
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// blob stability (ADR-0024 D3 blob-stability rule)
+// blob stability (ADR-3018 D3 blob-stability rule)
 // ─────────────────────────────────────────────────────────────────────────────
 
 TEST_CASE("blob is order-independent: same state, any collection order → same bytes",
@@ -320,12 +320,12 @@ TEST_CASE("two collects of identical state → identical hash", "[licensing_sync
     REQUIRE(r2.has_value());
     CHECK(r1->second == r2->second);
     // The hash is the SHA-256 of exactly the blob bytes (the server hashes the
-    // same raw bytes — ADR-0024 D-2).
+    // same raw bytes — ADR-3018 D-2).
     CHECK(r1->second == sha256_hex(r1->first));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// empty-vs-error structural guard (ADR-0024 D3 / roadmap R15)
+// empty-vs-error structural guard (ADR-3018 D3 / roadmap R15)
 // ─────────────────────────────────────────────────────────────────────────────
 
 TEST_CASE("parse flags a primary-surface error, not a per-user-hive error",
@@ -364,7 +364,7 @@ TEST_CASE("parse flags an AUTHORITATIVE-surface error, not a probable-surface er
           "[licensing_sync][guard]") {
     // Authoritative SECONDARY surfaces block the cycle just like a primary surface
     // — dropping their records via full-replace on a transient error reads as
-    // "licence gone" (ADR-0024 D3). entitlement_certs (RHEL subscription expiry)
+    // "licence gone" (ADR-3018 D3). entitlement_certs (RHEL subscription expiry)
     // and flexlm_lic (feature expiry) are authoritative.
     CHECK(parse_license_scan_output("probe_status|entitlement_certs|error|cert_parse_failed\n")
               .blocking_surface_error);
@@ -420,7 +420,7 @@ TEST_CASE("zero rows with all surfaces ok is a VALID empty blob (full-replace-to
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// skip-unknown-kinds tolerance (ADR-0024 D3 forward-compat)
+// skip-unknown-kinds tolerance (ADR-3018 D3)
 // ─────────────────────────────────────────────────────────────────────────────
 
 TEST_CASE("parse keeps lic| only and tolerates unknown/blank kinds",

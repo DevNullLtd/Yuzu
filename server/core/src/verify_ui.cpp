@@ -124,7 +124,8 @@ const char* kVerifyCss = R"CSS(<style>
 
 } // namespace
 
-std::string render_verify_config(const std::vector<std::pair<std::string, std::string>>& groups) {
+std::string render_verify_config(const std::vector<std::pair<std::string, std::string>>& groups,
+                                 bool groups_unreadable) {
     std::string h = kVerifyCss;
     h += "<div class=\"af-note\">"
          "How the <b>same machines</b> performed on the version they ran before vs the version "
@@ -134,6 +135,8 @@ std::string render_verify_config(const std::vector<std::pair<std::string, std::s
     h += "<div class=\"vf-cfg\" id=\"verify-cfg\">";
     h += "<div class=\"vf-fld\"><label>Cohort (management group)</label><select name=\"group\">";
     h += "<option value=\"\">(select a group)</option>";
+    if (groups_unreadable)
+        h += "<option value=\"\" disabled>(groups could not be read just now - reload)</option>";
     for (const auto& [id, name] : groups)
         h += "<option value=\"" + esc(id) + "\">" + esc(name) + "</option>";
     h += "</select></div>";

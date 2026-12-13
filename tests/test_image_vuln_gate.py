@@ -3832,9 +3832,11 @@ class AttachBundleReport(unittest.TestCase):
         else:
             j.write_text(body)
 
-    def run_attach(self, interrupt=""):
+    def run_attach(self, interrupt="", bundle="success"):
+        # bundle: needs.docker-publish-agent-bundle.result (#9727).
         env = {k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "STUB_"))}
         env.update(PATH=f"{self.bin}{os.pathsep}{env.get('PATH', '')}", GH_REPO="o/r", GH_TOKEN="x",
+                   BUNDLE_RESULT=bundle,
                    SIGN_REPOSITORY="o/r", SIGN_REF="refs/tags/v1.2.3", GITHUB_REF_NAME="v1.2.3",
                    PUBLISH=str(PUBLISH), RUNNER_TEMP=str(self.tmp / "rt"),
                    STUB_GH_STATE=str(self.state), STUB_GH_LOG=str(self.log), STUB_GH_INTERRUPT=interrupt)
@@ -4000,24 +4002,53 @@ class AttachBundleReport(unittest.TestCase):
 
     def test_every_attempt_is_attached_and_the_journal_decides(self):
         # The report is tied to the push by the journal (G8P5-security-guardian-1):
-        # (gate result, journal end, attach exit status).
+        # (gate result, journal end, the bundle job's result, attach exit status).
         cases = (
-            ("pass", "tagged", 0),
-            ("pass", None, 0),                    # gate passed, cancelled before the journal opened
-            ("pass", "push-started", 0),          # a candidate, never tagged
-            ("pass", "signed-attested", 0),
-            ("pass", "tagging", 1),               # attached, then refused: a tag may name either digest
-            ("FAIL: fixable CRITICAL", None, 0),  # a refusal: nothing pushed
-            ("FAIL: fixable CRITICAL", "none", 1),  # a journal beside a failed gate is illegal
-            ("FAIL: cancelled (SIGINT) before this image was judged", "tagged", 1),
+            ("pass", "tagged", "success", 0),
+            ("pass", None, "cancelled", 0),          # gate passed, cancelled before the journal opened
+            ("pass", "push-started", "failure", 0),  # a candidate, never tagged
+            ("pass", "signed-attested", "failure", 0),
+            ("pass", "tagging", "failure", 1),       # attached, then refused: a tag may name either digest
+            ("FAIL: fixable CRITICAL", None, "failure", 0),  # a refusal: nothing pushed
+            ("FAIL: fixable CRITICAL", "none", "failure", 1),  # a journal beside a failed gate is illegal
+            ("FAIL: cancelled (SIGINT) before this image was judged", "tagged", "cancelled", 1),
+            # #9727: a GREEN bundle job whose attempt did not end `tagged` (its Tag
+            # step skipped or its failure hidden) is attached, then refused.
+            ("pass", None, "success", 1),
+            ("pass", "none", "success", 1),
+            ("pass", "push-started", "success", 1),
+            ("pass", "verified", "success", 1),
+            ("pass", "signed-attested", "success", 1),
+            ("FAIL: fixable CRITICAL", None, "success", 1),
+            # A green job's hidden tag failure that stopped at `tagging` gets the
+            # #9727 refusal, never the exit-3 remedy of re-running the bundle job,
+            # which is forbidden once it succeeded (sg-1, #9727 governance).
+            ("pass", "tagging", "success", 1),
+            ("pass", "tagging", "cancelled", 1),
+            ("pass", "tagged", "failure", 0),
+            ("pass", "tagged", "cancelled", 0),
         )
-        for result, upto, rc in cases:
-            with self.subTest(result=result, upto=upto):
+        for result, upto, bundle, rc in cases:
+            with self.subTest(result=result, upto=upto, bundle=bundle):
                 self.state.write_text(json.dumps({"tag": "v1.2.3", "release_id": 42, "next_id": 100, "assets": []}))
                 self.log.unlink(missing_ok=True)
                 self.write_report(result=result, upto=upto)
-                r = self.run_attach()
+                r = self.run_attach(bundle=bundle)
                 self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+                if bundle == "success" and upto != "tagged":
+                    self.assertIn("docker-publish-agent-bundle succeeded while its latest attempt (2) did not "
+                                  "end 'tagged': ", r.stdout)
+                    self.assertIn("an attempt stopped while moving the bundle's tag (above), so the tag may name "
+                                  "the image of an attempt that ends 'tagging', or none" if upto == "tagging"
+                                  else "no attempt published",
+                                  r.stdout)
+                    # No re-run advice anywhere in the step's log, image-publish.sh's own
+                    # annotation on stderr included (g8-sg-1).
+                    self.assertNotIn("re-run docker-publish-agent-bundle", r.stdout + r.stderr)
+                    self.assertNotIn("Re-run the job", r.stdout + r.stderr)
+                elif upto == "tagging":
+                    self.assertIn("re-run docker-publish-agent-bundle so a new attempt completes 'tagged'", r.stdout)
+                    self.assertNotIn("did not end 'tagged'", r.stdout)
                 legal = not (result != "pass" and upto is not None)
                 if legal:
                     names = set(self.assets())
@@ -4058,7 +4089,7 @@ class AttachBundleReport(unittest.TestCase):
         # attempt 3 refused after a re-run; every attempt's files are attached.
         self.write_report(result="FAIL: fixable CRITICAL", upto=None, attempt=1)
         self.write_report(result="FAIL: cancelled (SIGTERM) before this image was judged", upto=None, attempt=3)
-        r = self.run_attach()
+        r = self.run_attach(bundle="cancelled")   # attempt 3 was the bundle job's latest
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("attempt 2 published", r.stdout)
         names = set(self.assets())
@@ -4066,6 +4097,47 @@ class AttachBundleReport(unittest.TestCase):
             self.assertIn(f"trivy-yuzu-agent-bundle-chisel.attempt-{n}.gate.txt", names)
             self.assertIn(f"yuzu-agent-bundle-chisel-image-vuln-gate.attempt-{n}.SHA256SUMS", names)
             self.assertIn(f"yuzu-agent-bundle-chisel-image-vuln-gate.attempt-{n}.SHA256SUMS.sigstore", names)
+
+    def test_a_green_rerun_that_did_not_tag_is_refused_after_attaching(self):
+        # #9727: attempt 2 published; a green attempt 3 that never moved the tag
+        # leaves the tag on attempt 2's image, which is not what the job reports.
+        self.write_report(upto="signed-attested", attempt=3)
+        r = self.run_attach(bundle="success")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("latest attempt (3) did not end 'tagged': the bundle's tag still names attempt 2's image",
+                      r.stdout)
+        self.assertIn("publish-yuzu-agent-bundle-chisel.attempt-3.txt", self.assets())
+        self.assertEqual(self.run_attach(bundle="failure").returncode, 0)
+
+    def test_a_green_attempt_above_one_stopped_while_tagging_gets_the_green_refusal(self):
+        # UP-3/ca-3 (#9727 governance): attempt 3 stopped at `tagging`, the
+        # bundle job was re-run, and attempt 4 went green without tagging. The
+        # exit-3 remedy (re-run the bundle job) is forbidden for a green job.
+        self.write_report(upto="tagging", attempt=3, digest="sha256:" + "f" * 64)
+        self.write_report(upto="signed-attested", attempt=4, digest="sha256:" + "a" * 64)
+        r = self.run_attach(bundle="success")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("latest attempt (4) did not end 'tagged': an attempt above attempt 2 stopped while "
+                      "moving the bundle's tag (above), so the tag may name attempt 2's image or that of an attempt "
+                      "that ends 'tagging'", r.stdout)
+        self.assertNotIn("re-run docker-publish-agent-bundle", r.stdout + r.stderr)
+        self.assertNotIn("Re-run the job", r.stdout + r.stderr)
+        names = set(self.assets())
+        for n in (2, 3, 4):
+            self.assertIn(f"publish-yuzu-agent-bundle-chisel.attempt-{n}.txt", names)
+        # The same journals behind a red bundle job keep the exit-3 remedy.
+        r = self.run_attach(bundle="failure")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("re-run docker-publish-agent-bundle so a new attempt completes 'tagged'", r.stdout)
+
+    def test_an_unknown_bundle_result_attaches_nothing(self):
+        # Fail closed on anything but the three results the job-level `if:` admits.
+        for bundle in ("", "skipped", "Success"):
+            with self.subTest(bundle=bundle):
+                r = self.run_attach(bundle=bundle)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("unexpected docker-publish-agent-bundle result", r.stdout)
+                self.assertEqual(self.gh_calls(), [])
 
     def test_an_unexpected_file_is_refused(self):
         (self.work / "bundle-gate" / "trivy-yuzu-server.attempt-1.gate.txt").write_text("gate: pass\n")

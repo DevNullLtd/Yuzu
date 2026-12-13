@@ -2248,7 +2248,7 @@ TEST_CASE("classify_authority_refusal and dispatch_denial_is_outage: one mapping
     CHECK(dispatch_denial_is_outage(R::KillSwitched, false, true));
     CHECK_FALSE(dispatch_denial_is_outage(R::KillSwitched, true, false));
     for (const auto reason : {R::Unclassified, R::Ambiguous, R::AnonymousOperator, R::ApprovalRequired,
-                              R::SecretNotConfigured, R::SecretUnavailable})
+                              R::SecretNotConfigured, R::SecretUnavailable, R::SecretNotUtf8})
         CHECK_FALSE(dispatch_denial_is_outage(reason, true, true));
 }
 

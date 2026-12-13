@@ -1,0 +1,143 @@
+/**
+ * hardware_macos_estate.hpp -- the pure half of the macOS answers for `processors`, `memory`,
+ * `swap`, `chassis`, `baseboard` and `machine_id`.
+ *
+ * Data in, a Report out: no OS call, no I/O, no OS header. hardware_plugin.cpp does the reads.
+ *
+ * ESCAPING. Each sysctl or tool string is escaped EXACTLY ONCE: safe_output_field folds a
+ * backslash to a slash, so a second pass corrupts the value. format_cpu_row_sampled escapes the
+ * model itself; format_dimm_row does not escape the type or manufacturer columns.
+ */
+#pragma once
+
+#include "hardware_estate_legs.hpp"
+#include "hardware_estate_parsers.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <cstdint>
+#include <format>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace yuzu::hardware::estate {
+
+// -- processors ---------------------------------------------------------------------------------
+
+/// One `cpu` row per processor package, cores and threads divided between them. A package count
+/// that was not read, or that does not divide both counts, gives ONE row carrying the totals and
+/// says so. `brand` is the raw sysctl string.
+[[nodiscard]] inline Report cpu_report_macos(std::string_view brand,
+                                             std::optional<std::int32_t> packages,
+                                             std::optional<std::int32_t> cores,
+                                             std::optional<std::int32_t> threads, double mhz) {
+    const std::string_view model = brand.empty() ? std::string_view{"unknown"} : brand;
+    const int c = cores.value_or(0);
+    const int t = threads.value_or(0);
+    Report r;
+    int n = 1;
+    if (!packages || *packages < 1) {
+        r.outcome = Outcome::constrained;
+        r.token = "macos:sysctl_hw_packages:unread";
+    } else if (c % *packages != 0 || t % *packages != 0) {
+        r.outcome = Outcome::constrained;
+        r.token = "macos:sysctl_hw_packages:uneven";
+    } else {
+        n = *packages;
+    }
+    for (int i = 0; i < n; ++i)
+        r.rows.push_back(format_cpu_row_sampled(i, model, c / n, t / n, mhz));
+    return r;
+}
+
+// -- swap ---------------------------------------------------------------------------------------
+
+struct SwapUsage {
+    std::uint64_t total_bytes = 0;
+    std::uint64_t used_bytes = 0;
+};
+
+/// `swap|<device>|<total_mb>|<used_mb>|sysctl`. The total is what macOS has allocated now (it
+/// grows and shrinks swap itself). A total of 0 is a definitive "no swap": ok, no row.
+[[nodiscard]] inline Report swap_report_macos(const std::optional<SwapUsage>& usage,
+                                              std::string_view device) {
+    if (!usage)
+        return Report::failure(Outcome::constrained, "macos:sysctl_vm_swapusage:unread");
+    Report r;
+    if (usage->total_bytes == 0)
+        return r;
+    constexpr std::uint64_t kMiB = 1024 * 1024;
+    r.rows.push_back("swap|" + clean_identity(device) + "|" +
+                     std::to_string(usage->total_bytes / kMiB) + "|" +
+                     std::to_string(usage->used_bytes / kMiB) + "|" + std::string{kSourceSysctl});
+    return r;
+}
+
+// -- memory -------------------------------------------------------------------------------------
+
+/// The token of a clean `memory` read: macOS has no per-DIMM source, so the one row is a total.
+inline constexpr std::string_view kMacosPerDimmAbsent = "macos:per_dimm_api:absent";
+
+/// One aggregate `dimm|total|...` row. The size is hw.memsize; the type and manufacturer are the
+/// first `SPMemoryDataType` element's own `dimm_type` / `dimm_manufacturer` (nothing else in the
+/// document is read). `run_cause` is why the system_profiler run is unusable ("" when it is
+/// usable). Always constrained; the one token says what is missing, and the per-DIMM token alone
+/// needs BOTH fields usable.
+[[nodiscard]] inline Report memory_report_macos(std::optional<std::uint64_t> memsize_bytes,
+                                                std::string_view run_cause,
+                                                std::string_view json) {
+    std::string type{"unknown"};
+    std::string manufacturer{"-"};
+    std::string cause{run_cause};
+    if (cause.empty()) {
+        const auto doc = nlohmann::json::parse(json, nullptr, /*allow_exceptions=*/false);
+        if (doc.is_discarded()) {
+            cause = "json_unparseable";
+        } else {
+            cause = "aggregate_fields_absent";
+            const auto list = doc.is_object() ? doc.find("SPMemoryDataType") : doc.end();
+            if (list != doc.end() && list->is_array() && !list->empty() &&
+                list->front().is_object()) {
+                const auto& first = list->front();
+                const auto field = [&first](const char* key) {
+                    const auto it = first.find(key);
+                    return it != first.end() && it->is_string()
+                               ? dimm_identity_field(it->get<std::string>())
+                               : std::string{"-"};
+                };
+                const auto read_type = field("dimm_type");
+                if (read_type != "-")
+                    type = read_type;
+                manufacturer = field("dimm_manufacturer");
+                if (read_type != "-" && manufacturer != "-")
+                    cause.clear();
+            }
+        }
+    }
+
+    Report r;
+    r.outcome = Outcome::constrained;
+    if (!memsize_bytes) {
+        r.token = "macos:sysctl_hw_memsize:unread";
+        r.rows.emplace_back("dimm|total|unknown|unknown|0|-|-|-");
+        return r;
+    }
+    r.token = cause.empty() ? std::string{kMacosPerDimmAbsent}
+                            : std::format("macos:system_profiler_memory:{}", cause);
+    r.rows.push_back(format_dimm_row("total", *memsize_bytes / (1024 * 1024), type, 0, manufacturer,
+                                     "-", "-"));
+    return r;
+}
+
+// -- the absent sources -------------------------------------------------------------------------
+
+/// chassis, baseboard and machine_id: macOS has no source, and the token names which one. `kind`
+/// is one of those three (swap is read).
+[[nodiscard]] inline Report absent_report(Kind kind) {
+    return Report::failure(Outcome::unavailable, kind == Kind::machine_id
+                                                     ? "macos:os_machine_id:absent"
+                                                     : "macos:public_smbios_api:absent");
+}
+
+} // namespace yuzu::hardware::estate

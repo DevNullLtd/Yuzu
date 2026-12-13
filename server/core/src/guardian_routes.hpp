@@ -200,11 +200,6 @@ private:
         const std::optional<std::vector<std::string>>& scope = std::nullopt,
         std::size_t* visible_agents = nullptr) const;
 
-    /// True iff a DEPLOYED Baseline's current member set differs from the set
-    /// captured at its last deploy (`deployed_snapshot`) — i.e. members were
-    /// added/removed but not yet re-deployed, so the change has not reached agents.
-    /// False for draft Baselines and for legacy rows with no snapshot.
-    bool baseline_members_drifted(const Baseline& b) const;
     std::string render_guard_form_fragment() const;
     std::string render_baseline_form_fragment() const;
     /// The "Edit Baseline" modal form for `baseline_id`, pre-filled with the

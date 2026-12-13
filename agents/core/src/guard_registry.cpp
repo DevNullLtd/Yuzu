@@ -158,16 +158,16 @@ bool write_value(HKEY key, const std::string& value_name, const std::string& val
     std::wstring wname = to_wide(value_name);
     const wchar_t* name = value_name.empty() ? nullptr : wname.c_str();
     if (value_type == "REG_DWORD") {
-        DWORD v = 0;
-        auto [ptr, ec] = std::from_chars(expected.data(), expected.data() + expected.size(), v);
-        if (ec != std::errc{}) return false;
+        const auto parsed = registry_support::parse_registry_dword(expected);
+        if (!parsed) return false;
+        const DWORD v = *parsed;
         return RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&v),
                               sizeof(v)) == ERROR_SUCCESS;
     }
     if (value_type == "REG_QWORD") {
-        unsigned long long v = 0;
-        auto [ptr, ec] = std::from_chars(expected.data(), expected.data() + expected.size(), v);
-        if (ec != std::errc{}) return false;
+        const auto parsed = registry_support::parse_registry_qword(expected);
+        if (!parsed) return false;
+        const unsigned long long v = *parsed;
         return RegSetValueExW(key, name, 0, REG_QWORD, reinterpret_cast<const BYTE*>(&v),
                               sizeof(v)) == ERROR_SUCCESS;
     }
@@ -178,7 +178,10 @@ bool write_value(HKEY key, const std::string& value_name, const std::string& val
         return RegSetValueExW(key, name, 0, t, reinterpret_cast<const BYTE*>(w.c_str()), bytes) ==
                ERROR_SUCCESS;
     }
-    return false; // unsupported type — refuse rather than write garbage
+    // Unsupported type: refuse rather than write garbage. Keep in step with
+    // registry_support::expected_is_writable() (guard_registry.hpp), which the
+    // remediation path consults before creating an absent key.
+    return false;
 }
 
 // RAII owner for an HKEY obtained from RegOpenKeyExW. Closes on reset/destruction.
@@ -383,7 +386,10 @@ void RegistryGuard::run() try {
                     // the value. write_value uses the freshly-opened handle create_target
                     // stores in `target`. If create is denied, ok stays false below.
                     d.remediation_action = "registry-create";
-                    ok = create_target() &&
+                    // A value write_value would refuse (malformed numeric `expected`)
+                    // must not create the key chain first and leave it empty.
+                    ok = registry_support::expected_is_writable(cfg_.value_type, cfg_.expected) &&
+                         create_target() &&
                          write_value(target.get(), cfg_.value_name, cfg_.value_type, cfg_.expected);
                 } else {
                     d.remediation_action = "registry-write";

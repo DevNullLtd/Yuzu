@@ -447,6 +447,35 @@ TEST_CASE("deploy_baseline marks deployed, writes the snapshot, and pushes fleet
     CHECK(h.audit_count("guaranteed_state.baseline.deploy", "success") == 1);
 }
 
+TEST_CASE("baseline deploy and delete refusals mark a lost audit row with Sec-Audit-Failed",
+          "[pg][guardian_routes][baseline][deploy][delete][audit]") {
+    Harness h;
+    h.audit_ok = false;
+
+    // An absent baseline is refused (a `denied` row); a lost row sets the header and leaves the
+    // refusal body as it was.
+    auto d = h.sink.dispatch("POST", "/fragments/guardian/baseline/nope/deploy", "",
+                             "application/x-www-form-urlencoded");
+    REQUIRE(d != nullptr);
+    CHECK(d->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(d->body.find("Baseline not found") != std::string::npos);
+
+    auto x = h.sink.dispatch("POST", "/fragments/guardian/baseline/nope/delete", "",
+                             "application/x-www-form-urlencoded");
+    REQUIRE(x != nullptr);
+    CHECK(x->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(x->body.find("Baseline not found") != std::string::npos);
+    CHECK(h.audit_attempts == 2);
+
+    // Control: with the sink working, the same refusals carry no header.
+    h.audit_ok = true;
+    auto ok = h.sink.dispatch("POST", "/fragments/guardian/baseline/nope/deploy", "",
+                              "application/x-www-form-urlencoded");
+    REQUIRE(ok != nullptr);
+    CHECK(ok->get_header_value("Sec-Audit-Failed").empty());
+    CHECK(h.audit_count("guaranteed_state.baseline.deploy", "denied") == 1);
+}
+
 TEST_CASE("deploy_baseline is gated on GuaranteedState:Push (no push when denied)",
           "[pg][guardian_routes][baseline][deploy][rbac]") {
     Harness h;
@@ -2220,7 +2249,10 @@ TEST_CASE("guard page shell: dialog module loads first and the delete copy is th
     CHECK(dlg < ctl);
     CHECK(html.find("Deletes the Guard and its live compliance state; agents already enforcing it keep enforcing until the next push (#4304).") !=
           std::string::npos);
-    CHECK(html.find("Last write wins") != std::string::npos);
+    // The dialog carries no row token, so it must NOT claim a concurrent-edit check (#8952 D-up-1:
+    // only the REST and MCP twins compare against the row they read).
+    CHECK(html.find("does not check for a concurrent edit") != std::string::npos);
+    CHECK(html.find("Last write wins") == std::string::npos);
     CHECK(html.find("(read-only)") != std::string::npos);
 }
 
@@ -2592,5 +2624,212 @@ TEST_CASE("a decommissioned device leaves the Guardian overview, the guard views
         const auto left = h.store->agent_rule_statuses_for_agent("WS-1");
         REQUIRE(left.has_value());
         CHECK(left->empty());
+    }
+}
+
+TEST_CASE("dashboard guard create refuses a name over 256 bytes and stores nothing",
+          "[pg][guardian_routes][guard][create][sg5]") {
+    Harness h;
+    const std::string huge(257, 'n');
+    auto res = h.sink.dispatch("POST", "/fragments/guardian/guards?name=" + huge, /*body=*/"",
+                               "application/x-www-form-urlencoded");
+    REQUIRE(res != nullptr);
+    CHECK(res->body.find("name must be at most 256 bytes") != std::string::npos);
+    auto rules = h.store->list_rules();
+    REQUIRE(rules.has_value());
+    CHECK(rules->empty());
+}
+
+TEST_CASE("dashboard guard create and edit accept a name of exactly 256 bytes",
+          "[pg][guardian_routes][guard][create][update][sg5]") {
+    Harness h;
+    const std::string exact(256, 'n');
+    // A file-exists trigger needs only its two required params, so the create reaches the store.
+    auto created = h.sink.dispatch("POST",
+                                   "/fragments/guardian/guards?name=" + exact +
+                                       "&trigger_type=file-exists&file-exists__path=/etc/x"
+                                       "&file-exists__expected=present",
+                                   /*body=*/"", "application/x-www-form-urlencoded");
+    REQUIRE(created != nullptr);
+    CHECK(created->body.find("name must be at most 256 bytes") == std::string::npos);
+    auto rules = h.store->list_rules();
+    REQUIRE(rules.has_value());
+    REQUIRE(rules->size() == 1);
+    CHECK((*rules)[0].name == exact);
+
+    h.seed_guard("edit-me", "short");
+    const std::string exact_edit(256, 'e');
+    auto edited = h.sink.dispatch(
+        "POST", "/fragments/guardian/guard/edit-me/update?name=" + exact_edit + "&severity=low", "",
+        "application/x-www-form-urlencoded");
+    REQUIRE(edited != nullptr);
+    CHECK(edited->status == 200);
+    auto row = h.store->get_rule("edit-me");
+    REQUIRE(row.has_value());
+    REQUIRE(row->has_value());
+    CHECK((*row)->name == exact_edit);
+}
+
+TEST_CASE("dashboard guard edit: an over-long stored name stays editable, a new over-long name is refused",
+          "[pg][guardian_routes][guard][update][sg5]") {
+    Harness h;
+    const std::string stored_name(300, 's'); // stored before the 256-byte bound existed
+    h.seed_guard("long-name", stored_name);
+
+    // The edit dialog posts the unchanged name with every save.
+    auto keep = h.sink.dispatch(
+        "POST", "/fragments/guardian/guard/long-name/update?name=" + stored_name + "&severity=low", "",
+        "application/x-www-form-urlencoded");
+    REQUIRE(keep != nullptr);
+    CHECK(keep->status == 200);
+    auto row = h.store->get_rule("long-name");
+    REQUIRE(row.has_value());
+    REQUIRE(row->has_value());
+    CHECK((*row)->severity == "low");
+
+    // A different over-long name is refused and nothing changes.
+    auto bad = h.sink.dispatch("POST",
+                               "/fragments/guardian/guard/long-name/update?name=" + std::string(300, 'x') +
+                                   "&severity=high",
+                               "", "application/x-www-form-urlencoded");
+    REQUIRE(bad != nullptr);
+    CHECK(bad->status == 400);
+    CHECK(bad->body.find("name must be at most 256 bytes") != std::string::npos);
+    auto after = h.store->get_rule("long-name");
+    REQUIRE(after.has_value());
+    REQUIRE(after->has_value());
+    CHECK((*after)->severity == "low");
+    CHECK((*after)->name == stored_name);
+}
+
+// ── Baseline dashboard fragments: pins of the CURRENT rendering over the shared read model ─────
+// The list card, the Baseline page banner and the status-view card all render the "changes
+// pending" signal from ONE predicate (`baseline_members_drifted`), the same one the REST and MCP
+// twins use through `build_baseline_summary`. An unreadable deployed snapshot therefore reads as
+// pending on every one of them.
+
+namespace {
+
+// Mark `id` deployed with exactly this snapshot text (a valid JSON array, or junk).
+void deploy_with_snapshot(Harness& h, const std::string& id, const std::string& snapshot) {
+    auto b = h.baselines->get_baseline(id);
+    REQUIRE(b.has_value());
+    b->lifecycle = kBaselineDeployed;
+    b->deployed_snapshot = snapshot;
+    REQUIRE(h.baselines->update_baseline(*b).has_value());
+}
+
+} // namespace
+
+TEST_CASE("baseline list fragment: member count and the included / excluded group text",
+          "[pg][guardian_routes][baseline][fragment]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_guard("g2", "GuardTwo");
+    h.seed_baseline("bl1", "Both", {"g1", "g2"});
+    REQUIRE(h.baselines
+                ->set_assignment("bl1", {{"g-a", kAssignInclude},
+                                         {"g-b", kAssignInclude},
+                                         {"g-c", kAssignExclude}})
+                .has_value());
+    h.seed_baseline("bl2", "None", {"g1"});
+    h.seed_baseline("bl3", "ExcludeOnly", {});
+    REQUIRE(h.baselines->set_assignment("bl3", {{"g-x", kAssignExclude}}).has_value());
+
+    auto res = h.sink.Get(kBaselinesPath);
+    REQUIRE(res != nullptr);
+    REQUIRE(res->status == 200);
+    CHECK(has(res->body, "<span>2 Guards</span>"));
+    CHECK(has(res->body, "2 included &middot; 1 excluded group(s)"));
+    CHECK(has(res->body, "<span>1 Guards</span>"));
+    CHECK(has(res->body, "No management groups assigned"));
+    CHECK(has(res->body, "<span>0 Guards</span>"));
+    CHECK(has(res->body, "0 included &middot; 1 excluded group(s)"));
+}
+
+TEST_CASE("baseline list fragment: changes pending shows for a drifted deployed Baseline only",
+          "[pg][guardian_routes][baseline][fragment]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_guard("g2", "GuardTwo");
+
+    SECTION("a clean deployed Baseline has no marker") {
+        h.seed_baseline("bl1", "Clean", {"g1", "g2"});
+        deploy_with_snapshot(h, "bl1", R"(["g1","g2"])");
+        auto res = h.sink.Get(kBaselinesPath);
+        REQUIRE(res != nullptr);
+        CHECK(has(res->body, "lifecycle-deployed"));
+        CHECK_FALSE(has(res->body, "changes pending"));
+    }
+    SECTION("a draft never shows the marker") {
+        h.seed_baseline("bl1", "Draft", {"g1", "g2"});
+        auto res = h.sink.Get(kBaselinesPath);
+        REQUIRE(res != nullptr);
+        CHECK(has(res->body, "lifecycle-draft"));
+        CHECK_FALSE(has(res->body, "changes pending"));
+    }
+    SECTION("members changed since the deploy") {
+        h.seed_baseline("bl1", "Drifted", {"g1", "g2"});
+        deploy_with_snapshot(h, "bl1", R"(["g1"])");
+        auto res = h.sink.Get(kBaselinesPath);
+        REQUIRE(res != nullptr);
+        CHECK(has(res->body, "class=\"baseline-pending\">changes pending</span>"));
+    }
+    SECTION("an unreadable deployed snapshot reads as changes pending") {
+        h.seed_baseline("bl1", "Unreadable", {"g1", "g2"});
+        deploy_with_snapshot(h, "bl1", "this is not json");
+        auto res = h.sink.Get(kBaselinesPath);
+        REQUIRE(res != nullptr);
+        CHECK(has(res->body, "class=\"baseline-pending\">changes pending</span>"));
+    }
+    SECTION("a snapshot with a non-string element is unreadable too") {
+        h.seed_baseline("bl1", "Mixed", {"g1"});
+        deploy_with_snapshot(h, "bl1", R"(["g1",7])");
+        auto res = h.sink.Get(kBaselinesPath);
+        REQUIRE(res != nullptr);
+        CHECK(has(res->body, "changes pending"));
+    }
+}
+
+TEST_CASE("baseline page banner and status card: the pending signal follows the shared drift "
+          "predicate",
+          "[pg][guardian_routes][baseline][fragment]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_guard("g2", "GuardTwo");
+
+    SECTION("drifted: banner and status-card pill") {
+        h.seed_baseline("bl1", "Drifted", {"g1", "g2"});
+        deploy_with_snapshot(h, "bl1", R"(["g1"])");
+        auto page = h.sink.Get("/fragments/guardian/baseline/bl1/page");
+        REQUIRE(page != nullptr);
+        CHECK(has(page->body, "Member Guards changed since last deploy"));
+        auto status = h.sink.Get("/fragments/guardian/status?view=baseline");
+        REQUIRE(status != nullptr);
+        CHECK(has(status->body, "<span class=\"gs-cpill sev-medium\">changes pending</span>"));
+    }
+    SECTION("clean: neither shows") {
+        h.seed_baseline("bl1", "Clean", {"g1", "g2"});
+        deploy_with_snapshot(h, "bl1", R"(["g1","g2"])");
+        auto page = h.sink.Get("/fragments/guardian/baseline/bl1/page");
+        REQUIRE(page != nullptr);
+        CHECK_FALSE(has(page->body, "Member Guards changed since last deploy"));
+        auto status = h.sink.Get("/fragments/guardian/status?view=baseline");
+        REQUIRE(status != nullptr);
+        CHECK_FALSE(has(status->body, "changes pending"));
+    }
+    SECTION("unreadable snapshot: the one shared predicate shows the banner and the pill") {
+        for (const char* bad : {"this is not json", R"(["g1",7])", ""}) {
+            INFO(bad);
+            h.seed_baseline("bl1", "Unreadable", {"g1", "g2"});
+            deploy_with_snapshot(h, "bl1", bad);
+            auto page = h.sink.Get("/fragments/guardian/baseline/bl1/page");
+            REQUIRE(page != nullptr);
+            CHECK(has(page->body, "Member Guards changed since last deploy"));
+            auto status = h.sink.Get("/fragments/guardian/status?view=baseline");
+            REQUIRE(status != nullptr);
+            CHECK(has(status->body, "<span class=\"gs-cpill sev-medium\">changes pending</span>"));
+            REQUIRE(h.baselines->delete_baseline("bl1").has_value());
+        }
     }
 }

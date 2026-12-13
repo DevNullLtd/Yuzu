@@ -51,7 +51,8 @@ namespace yuzu::agent {
 // The set is closed, value domains included: row 0 is only "0" or "1" (a latched witness that
 // periodic identity checks have launched, never a per-beat counter), rows 1 to 5 are counts
 // saturated at kSparkVerifyWireCeiling. None collides with the composed legacy keys
-// `yuzu.spark_<type>_{watch_rejected,quarantined,slow_op}` written by the loop below.
+// `yuzu.spark_<type>_{watch_rejected,quarantined,slow_op}` written by the loop below, or with
+// `yuzu.spark_<type>_unsupported` written by guardian_unsupported_heartbeat.hpp.
 inline constexpr char kSparkFileVerifyLaunchedTag[] = "yuzu.spark_file_verify_launched"; // row 0
 inline constexpr char kSparkFileVerifyUnverifiableTag[] = "yuzu.spark_file_verify_unverifiable";
 inline constexpr char kSparkFileVerifyRefusedTag[] = "yuzu.spark_file_verify_refused";
@@ -88,6 +89,64 @@ void emit_spark_file_verify_tags(TagMap& tags, const std::optional<SparkFileVeri
     tags[kSparkFilePathLostStuckTag] = std::move(path_lost);
     tags[kSparkFileVerifyStarvedTag] = std::move(starved);
     tags[kSparkFileVerifyLaunchedTag] = std::move(launched); // row 0, last
+}
+
+// ── The Registry verification set (#7658) ─────────────────────────────────────────
+// A CLOSED set of eight tags. `SparkRegistryVerifyStats` field order is the wire row order;
+// `verify_launched` is row 0 and the presence row, written LAST. Rows 1 to 6 are counts saturated
+// at kSparkVerifyWireCeiling; row 7 (`verify_workers_active`) is the verification lane's gauge,
+// sent as a plain decimal and NOT saturated (the server keeps its fleet maximum and rejects, never
+// clamps, a value above its ceiling). Row 0 is only "0" or "1" (a latched witness that periodic
+// path checks have launched, never a per-beat counter). None collides with the composed legacy
+// keys `yuzu.spark_<type>_{watch_rejected,quarantined,slow_op}` written by the loop below, or with
+// `yuzu.spark_<type>_unsupported` written by guardian_unsupported_heartbeat.hpp. Note that the
+// four legacy Registry keys share the `yuzu.spark_registry_` prefix with these eight tags, so a
+// prefix match is not a way to select the verification set.
+inline constexpr char kSparkRegistryVerifyLaunchedTag[] =
+    "yuzu.spark_registry_verify_launched"; // row 0
+inline constexpr char kSparkRegistryVerifyAdmissionRejectedTag[] =
+    "yuzu.spark_registry_verify_admission_rejected";
+inline constexpr char kSparkRegistryVerifyLostTag[] = "yuzu.spark_registry_verify_lost";
+inline constexpr char kSparkRegistryVerifyUndecidedTag[] = "yuzu.spark_registry_verify_undecided";
+inline constexpr char kSparkRegistryVerifyNameUndecidedTag[] =
+    "yuzu.spark_registry_verify_name_undecided";
+inline constexpr char kSparkRegistryCommitNameMissingTag[] =
+    "yuzu.spark_registry_commit_name_missing";
+inline constexpr char kSparkRegistryVerifyStrikeFaultsTag[] =
+    "yuzu.spark_registry_verify_strike_faults";
+inline constexpr char kSparkRegistryVerifyWorkersActiveTag[] =
+    "yuzu.spark_registry_verify_workers_active";
+
+/// Writes the Registry verification set. `nullopt` (the path check is configured off, or the
+/// mechanism has never committed a registration: not measured) writes NOTHING. Engaged: all eight
+/// rows are written, INCLUDING 0, every value string built BEFORE any row is assigned and row 0
+/// assigned LAST, so a throw before a write leaves nothing and a throw after one leaves siblings
+/// without the presence row, never the presence row without its siblings. Not gated on `inert`.
+template <typename TagMap>
+void emit_spark_registry_verify_tags(TagMap& tags,
+                                     const std::optional<SparkRegistryVerifyStats>& s) {
+    if (!s)
+        return;
+    // `(std::min)` is parenthesised on purpose: see emit_spark_file_verify_tags.
+    const auto sat = [](std::uint64_t v) {
+        return std::to_string((std::min)(v, kSparkVerifyWireCeiling));
+    };
+    std::string admission_rejected = sat(s->verify_admission_rejected_total);
+    std::string lost = sat(s->verify_lost_total);
+    std::string undecided = sat(s->verify_undecided_total);
+    std::string name_undecided = sat(s->verify_name_undecided_total);
+    std::string name_missing = sat(s->commit_name_missing_total);
+    std::string strike_faults = sat(s->verify_strike_faults_total);
+    std::string workers_active = std::to_string(s->verify_workers_active); // a gauge: not saturated
+    std::string launched = s->verify_launched_total > 0 ? "1" : "0";
+    tags[kSparkRegistryVerifyAdmissionRejectedTag] = std::move(admission_rejected);
+    tags[kSparkRegistryVerifyLostTag] = std::move(lost);
+    tags[kSparkRegistryVerifyUndecidedTag] = std::move(undecided);
+    tags[kSparkRegistryVerifyNameUndecidedTag] = std::move(name_undecided);
+    tags[kSparkRegistryCommitNameMissingTag] = std::move(name_missing);
+    tags[kSparkRegistryVerifyStrikeFaultsTag] = std::move(strike_faults);
+    tags[kSparkRegistryVerifyWorkersActiveTag] = std::move(workers_active);
+    tags[kSparkRegistryVerifyLaunchedTag] = std::move(launched); // row 0, last
 }
 
 /// Runs one closed set's emitter so that its failure cannot skip the sets emitted AFTER it (#7658).
@@ -278,11 +337,16 @@ void emit_spark_heartbeat_tags(TagMap& tags, bool running, const SparkEngineStat
         if (ms.slow_op_total > 0)
             tags[p + "slow_op"] = std::to_string(ms.slow_op_total);
     }
-    // The closed File verification set (#7658): the LAST statement, after the legacy loop,
-    // contained.
+    // The closed verification sets (#7658), after the legacy loop, each contained in its own
+    // wrapper so one set's failure cannot skip the next: File, then Registry (the LAST
+    // statement).
     spark_emit_set_contained([&] {
         if (const auto it = by_type.find(SparkType::File); it != by_type.end())
             emit_spark_file_verify_tags(tags, it->second.file_verify);
+    });
+    spark_emit_set_contained([&] {
+        if (const auto it = by_type.find(SparkType::Registry); it != by_type.end())
+            emit_spark_registry_verify_tags(tags, it->second.registry_verify);
     });
 }
 

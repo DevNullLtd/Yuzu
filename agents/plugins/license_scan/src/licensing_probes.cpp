@@ -1,6 +1,6 @@
 /**
  * licensing_probes.cpp — ProbeSpec engine, the v1 probe table, and the
- * default filesystem ProbeHost operations (SLE roadmap §5 PR1; ADR-0024 D2).
+ * default filesystem ProbeHost operations (SLE roadmap §5 PR1; ADR-3018 D2).
  *
  * Compiles on every OS: all platform I/O goes through ProbeHost, and the only
  * platform-conditional code here is the UTF-8 <-> std::filesystem::path

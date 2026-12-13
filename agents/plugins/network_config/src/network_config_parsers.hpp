@@ -122,6 +122,76 @@ enum class ProxyShape { single, list };
     return "bypass|" + yuzu::shared::row_field(raw);
 }
 
+/// The signed-in user's Internet Explorer proxy setting as WinHTTP returned it, decoded to UTF-8.
+/// An empty string means the field was absent (WinHTTP returns a null pointer for an absent one).
+/// `read_ok == false` is a failed call, which is not the same answer as "no proxy".
+struct IeProxyConfig {
+    bool read_ok{false};
+    bool auto_detect{false};
+    std::string pac_url;
+    std::string proxy;
+    std::string bypass;
+};
+
+/// The `proxy` rows for the Windows leg. A failed read is the single row `proxy_type|unavailable`;
+/// a read that worked is a pac row, an http row, the bypass row and, when neither a PAC URL nor a
+/// proxy is set, `auto_detect` or `none`.
+[[nodiscard]] inline std::vector<std::string> ie_proxy_rows(const IeProxyConfig& cfg) {
+    std::vector<std::string> rows;
+    if (!cfg.read_ok) {
+        rows.emplace_back("proxy_type|unavailable");
+        return rows;
+    }
+    if (!cfg.pac_url.empty()) {
+        rows.emplace_back("proxy_type|pac");
+        rows.push_back(format_proxy_address_row(cfg.pac_url));
+    }
+    if (!cfg.proxy.empty()) {
+        rows.emplace_back("proxy_type|http");
+        rows.push_back(format_proxy_address_row(cfg.proxy, ProxyShape::list));
+    }
+    if (!cfg.bypass.empty())
+        rows.push_back(format_bypass_row(cfg.bypass));
+    if (cfg.pac_url.empty() && cfg.proxy.empty())
+        rows.emplace_back(cfg.auto_detect ? "proxy_type|auto_detect" : "proxy_type|none");
+    return rows;
+}
+
+/// One connected network drive of the signed-in user. An empty field means the OS gave none.
+struct MappedDrive {
+    std::string local;    ///< "Z:"; empty for a connection with no drive letter
+    std::string remote;   ///< the UNC path; user-controlled text
+    std::string provider; ///< the network provider's name
+};
+
+/// The most `drive|` rows one call reports.
+inline constexpr std::size_t kMappedDriveRowCap = 256;
+
+/// One `drive|<local>|<remote>|<provider>` row. A missing local name or provider is `-`; every field
+/// goes through yuzu::shared::row_field, so a '|', CR or LF in a share path cannot add a column or
+/// forge a row, and the UNC backslashes are kept.
+[[nodiscard]] inline std::string format_mapped_drive_row(const MappedDrive& d) {
+    const auto field_or_dash = [](const std::string& v) {
+        return v.empty() ? std::string{"-"} : yuzu::shared::row_field(v);
+    };
+    return "drive|" + field_or_dash(d.local) + "|" + yuzu::shared::row_field(d.remote) + "|" +
+           field_or_dash(d.provider);
+}
+
+/// The `mapped_drives` rows: one per drive, or `drive|none` when the user has none.
+[[nodiscard]] inline std::vector<std::string>
+mapped_drive_rows(const std::vector<MappedDrive>& drives) {
+    std::vector<std::string> rows;
+    if (drives.empty()) {
+        rows.emplace_back("drive|none");
+        return rows;
+    }
+    rows.reserve(drives.size());
+    for (const auto& d : drives)
+        rows.push_back(format_mapped_drive_row(d));
+    return rows;
+}
+
 // ── Windows adapters / ip_addresses / dns_servers rows ───────────────────
 
 // SDK values, static_asserted against the headers in network_config_plugin.cpp.

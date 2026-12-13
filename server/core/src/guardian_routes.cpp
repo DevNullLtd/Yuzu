@@ -4,10 +4,16 @@
 
 #include "guardian_routes.hpp"
 
+#include "guardian_rule_body_shape.hpp" // the ONE rule type table and value sets (SG-5)
+#include "guardian_rule_error.hpp"      // guardian_rule_error_is_store_fault: shared with REST and MCP
+#include "mcp_retry.hpp"                // mcp::kMcpStoreFaultRetryMs
+
 #include "guaranteed_state_store.hpp"
 #include "guardian_runbook_pointer.hpp"
 #include "baseline_store.hpp"
 #include "http_route_sink.hpp"
+#include "guardian_baseline_model.hpp" // shared drift rule + list summary
+#include "guardian_baseline_store_map.hpp"
 #include "guardian_form_render.hpp"
 #include "guardian_model.hpp" // #4037 — shared per-guard census builder
                               // (guardian_rule_agent_status_rows), so this
@@ -372,10 +378,11 @@ std::atomic<std::uint64_t> g_matrix_stale_count{0};
 void note_platform_matrix_stale(yuzu::MetricsRegistry* metrics, std::string_view agent_id,
                                 std::string_view rule_id, std::string_view spark_type) {
     // The metric label is the CLOSED set advertised in docs/user-manual/metrics.md — never
-    // the raw authored token. spark.type is operator-authored free text with no membership
-    // check on the create/update path (guardian_rule_spec.cpp's derive_rule_spec validates
-    // only non-emptiness), so passing it through verbatim would let a privileged operator
-    // mint an unbounded, never-evicted Prometheus series per distinct typo/garbage value —
+    // the raw authored token. spark.type is operator-authored free text. derive_rule_spec
+    // (guardian_rule_spec.cpp) now refuses a type the server does not publish on create and
+    // update, but a rule stored before that check (or written past it) can still carry one, so
+    // passing it through verbatim would let a stored typo/garbage value
+    // mint an unbounded, never-evicted Prometheus series per distinct value, which is
     // exactly what docs/observability-conventions.md's closed/bounded/pre-seeded-label rule
     // exists to prevent (precedent: dispatch_confined_arms.hpp's kQuarantineGateOutcomes
     // drives both the pre-seed and the emit side from one closed constant). The raw token
@@ -767,7 +774,7 @@ std::string GuardianRoutes::render_status_fragment(const std::string& view) cons
             const std::string life = std::string("<span class=\"gs-cpill") + (deployed ? " on" : "") + "\">" +
                 (deployed ? "&#9679; deployed" : "&#9675; draft") + "</span>";
             const std::string pending =
-                baseline_members_drifted(b)
+                baseline_members_drifted(b.lifecycle, b.deployed_snapshot, members)
                     ? "<span class=\"gs-cpill sev-medium\">changes pending</span>"
                     : "";
 
@@ -1144,6 +1151,9 @@ void GuardianRoutes::apply_guard_change(const httplib::Request& req, httplib::Re
     if (!*rule)
         return fail("No such Guard: " + rule_id);
 
+    // The row as read: the store lands the rewrite below only while the stored rule still equals
+    // it, so a parallel edit is refused instead of reverted by this whole-row write (#8952 D-up-1).
+    const GuaranteedStateRuleRow read_rule = **rule;
     (*rule)->enabled = enabled;
     // ADR-0033 §9: no audit row, no mutation. Disabling an enforcing Guard is the most
     // security-relevant change here, so it must not be the unaudited route around the
@@ -1154,10 +1164,21 @@ void GuardianRoutes::apply_guard_change(const httplib::Request& req, httplib::Re
                                        "success", "GuaranteedState", rule_id, audit_detail))
         return fail("The audit record could not be written, so the change was not applied. "
                     "Try again.");
-    if (auto r = store_->update_rule(**rule); !r) {
-        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.rule.update",
-                                            "failure", "GuaranteedState", rule_id, r.error());
-        return fail("Update failed: " + r.error());
+    if (auto r = store_->update_rule(**rule, &read_rule); !r) {
+        if (guardian_rule_error_is_store_fault(r.error())) {
+            spdlog::warn("guaranteed_state.rule.update store failure: {}",
+                         ::yuzu::log_key_token(r.error()));
+            (void)detail::emit_behavioral_audit(audit_fn_, req, res,
+                                                "guaranteed_state.rule.update", "failure",
+                                                "GuaranteedState", rule_id,
+                                                std::string(kGuardianTokenStoreError));
+            return fail("The rule store is unavailable. Try again shortly.");
+        }
+        const bool conflict = is_conflict_error(r.error());
+        (void)detail::emit_behavioral_audit(
+            audit_fn_, req, res, "guaranteed_state.rule.update", "failure", "GuaranteedState",
+            rule_id, conflict ? std::string(kGuardianTokenConflict) : r.error());
+        return fail("Update failed: " + std::string(strip_conflict_prefix(r.error())));
     }
 
     // STATE-ONLY (no push). A Guard's enabled flag is global state, not an
@@ -1255,6 +1276,10 @@ void GuardianRoutes::update_guard_action(const httplib::Request& req, httplib::R
         updated.name = get("name");
         if (updated.name.empty())
             return fail(400, "Name is required.");
+        // The edit dialog always posts the name, so an unchanged name is never refused: a rule
+        // stored with a longer name before the bound existed stays editable (the other fields).
+        if (updated.name.size() > guardian::kRuleNameMaxBytes && updated.name != (**found).name)
+            return fail(400, std::string(guardian::kRuleNameText) + ".");
     }
     if (req.has_param("enabled")) {
         // Closed 0/1: any other value must not silently disable an enforcing Guard.
@@ -1266,7 +1291,7 @@ void GuardianRoutes::update_guard_action(const httplib::Request& req, httplib::R
     if (req.has_param("severity")) {
         const std::string sv = get("severity");
         // Closed enum: severity renders into a CSS class (same as create).
-        if (sv != "critical" && sv != "high" && sv != "medium" && sv != "low")
+        if (!guardian::rule_severity_ok(sv))
             return fail(400, "Severity must be critical, high, medium or low.");
         updated.severity = sv;
     }
@@ -1294,16 +1319,30 @@ void GuardianRoutes::update_guard_action(const httplib::Request& req, httplib::R
     if (!detail::emit_behavioral_audit(audit_fn_, req, res, kVerb, "success", "GuaranteedState",
                                        rule_id, updated.name))
         return audit_unavailable(res);
-    if (auto r = store_->update_rule(updated); !r) {
+    if (auto r = store_->update_rule(updated, &**found); !r) {
+        if (guardian_rule_error_is_store_fault(r.error())) {
+            spdlog::warn("guaranteed_state.rule.update store failure: {}",
+                         ::yuzu::log_key_token(r.error()));
+            res.status = 503;
+            res.set_content(
+                detail::a4_error(res, "Guardian rule store unavailable",
+                                 detail::A4ErrorOpts{.retry_after_ms = mcp::kMcpStoreFaultRetryMs,
+                                                     .remediation = "retry shortly"}),
+                "application/json");
+            (void)detail::emit_behavioral_audit(audit_fn_, req, res, kVerb, "failure",
+                                                "GuaranteedState", rule_id,
+                                                std::string(kGuardianTokenStoreError));
+            return;
+        }
         const bool conflict = is_conflict_error(r.error());
         res.status = conflict ? 409 : 400;
         res.set_content(detail::a4_error(res, std::string(strip_conflict_prefix(r.error()))),
                         "application/json");
-        (void)detail::emit_behavioral_audit(audit_fn_, req, res, kVerb, "failure", "GuaranteedState",
-                                            rule_id, r.error());
+        (void)detail::emit_behavioral_audit(
+            audit_fn_, req, res, kVerb, "failure", "GuaranteedState", rule_id,
+            conflict ? std::string(kGuardianTokenConflict) : r.error());
         return;
     }
-    // Last write wins: no concurrency check (#4303), same as the REST PUT.
     res.set_content(nlohmann::json{{"updated", true}, {"version", updated.version}}.dump(),
                     "application/json");
 }
@@ -1343,10 +1382,20 @@ void GuardianRoutes::delete_guard_action(const httplib::Request& req, httplib::R
                                        rule_id, (*found)->name))
         return audit_unavailable(res);
     if (auto r = store_->delete_rule(rule_id); !r) {
-        res.status = 404;
-        res.set_content(detail::a4_error(res, r.error()), "application/json");
-        (void)detail::emit_behavioral_audit(audit_fn_, req, res, kVerb, "failure", "GuaranteedState",
-                                            rule_id, r.error());
+        const bool fault = guardian_rule_error_is_store_fault(r.error());
+        if (fault)
+            spdlog::warn("guaranteed_state.rule.delete store failure: {}",
+                         ::yuzu::log_key_token(r.error()));
+        res.status = fault ? 503 : 404;
+        res.set_content(fault ? detail::a4_error(res, "Guardian rule store unavailable",
+                                                 detail::A4ErrorOpts{
+                                                     .retry_after_ms = mcp::kMcpStoreFaultRetryMs,
+                                                     .remediation = "retry shortly"})
+                              : detail::a4_error(res, r.error()),
+                        "application/json");
+        (void)detail::emit_behavioral_audit(
+            audit_fn_, req, res, kVerb, "failure", "GuaranteedState", rule_id,
+            fault ? std::string(kGuardianTokenStoreError) : r.error());
         return;
     }
     // Does NOT unarm agents already enforcing it (#4304): they keep enforcing until
@@ -1375,6 +1424,8 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
     const std::string name = get("name");
     if (name.empty())
         return fail("Name is required.");
+    if (name.size() > guardian::kRuleNameMaxBytes)
+        return fail(std::string(guardian::kRuleNameText) + ".");
     // One "Mode" control (Watch | Enforce) replaces the old enforcement-mode +
     // remediation-action pair. Watch = observe & alert (no write-back); Enforce =
     // auto-remediate. The dashboard speaks "Watch"; the stored enforcement_mode
@@ -1431,10 +1482,10 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
     row.enforcement_mode = enforcement_mode;
     // Validate severity against the closed enum — the dashboard renders it into a
     // CSS class attribute, so an unconstrained value is an XSS vector (gov sec-H1).
-    // Anything not in {critical,high,low} (incl. empty/garbage) falls back to medium.
+    // Anything not in the closed set (incl. empty/garbage) falls back to medium.
     {
         const std::string sv = get("severity");
-        row.severity = (sv == "critical" || sv == "high" || sv == "low") ? sv : "medium";
+        row.severity = guardian::rule_severity_ok(sv) ? sv : "medium";
     }
     // The dashboard create-form doesn't expose an os_target choice, so it always
     // stamps Windows — this predates #4252 and is still correct for two of the
@@ -1456,12 +1507,27 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
         row.updated_by = session->username;
     }
 
-    if (auto r = store_->create_rule(row); !r)
-        return fail("Create failed: " + r.error());
+    if (auto r = store_->create_rule(row); !r) {
+        if (guardian_rule_error_is_store_fault(r.error())) {
+            spdlog::warn("guaranteed_state.rule.create store failure: {}",
+                         ::yuzu::log_key_token(r.error()));
+            (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.rule.create",
+                                                "failure", "GuaranteedState", row.rule_id,
+                                                std::string(kGuardianTokenStoreError));
+            return fail("The rule store is unavailable. Try again shortly.");
+        }
+        const bool conflict = is_conflict_error(r.error());
+        (void)detail::emit_behavioral_audit(
+            audit_fn_, req, res, "guaranteed_state.rule.create", conflict ? "failure" : "denied",
+            "GuaranteedState", row.rule_id,
+            conflict ? std::string(kGuardianTokenConflict) : r.error());
+        return fail("Create failed: " + std::string(strip_conflict_prefix(r.error())));
+    }
 
-    audit_fn_(req, "guaranteed_state.rule.create", "success", "GuaranteedState", row.rule_id,
-              row.name + " (trigger=" + trigger + ", mode=" + row.enforcement_mode + ", action=" +
-                  action + ")");
+    (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.rule.create",
+                                        "success", "GuaranteedState", row.rule_id,
+                                        row.name + " (trigger=" + trigger + ", mode=" +
+                                            row.enforcement_mode + ", action=" + action + ")");
 
     // Success: a confirmation card in the modal, an out-of-band refresh of the
     // guards list, and a toast (the dashboard's HX-Trigger convention).
@@ -1563,8 +1629,9 @@ void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
         if (auto r = baseline_store_->set_members(id, member_ids); !r)
             return fail("Baseline created, but adding Guards failed: " + r.error());
 
-    audit_fn_(req, "guaranteed_state.baseline.create", "success", "GuaranteedState", id,
-              name + " (members=" + std::to_string(member_ids.size()) + ", draft)");
+    (void)detail::emit_behavioral_audit(
+        audit_fn_, req, res, "guaranteed_state.baseline.create", "success", "GuaranteedState", id,
+        name + " (members=" + std::to_string(member_ids.size()) + ", draft)");
 
     // Success: confirmation card in the modal + out-of-band refresh of the
     // baselines list + a toast (the dashboard's HX-Trigger convention).
@@ -1600,8 +1667,9 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
                "class=\"btn btn-secondary\" onclick=\"guardianCloseModal()\">Close</button></div></div>";
     };
     if (!baseline_store_ || !baseline_store_->is_open()) {
-        audit_fn_(req, "guaranteed_state.baseline.deploy", "denied", "GuaranteedState", baseline_id,
-                  "baseline store unavailable");
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
+                                            "denied", "GuaranteedState", baseline_id,
+                                            "baseline store unavailable");
         res.set_content(panel("Baseline store unavailable."), "text/html; charset=utf-8");
         return;
     }
@@ -1613,15 +1681,17 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
         // not be misreported as "Baseline not found" and audit-logged
         // "denied" for a baseline that still exists.
         if (!baseline_store_ok) {
-            audit_fn_(req, "guaranteed_state.baseline.deploy", "degraded", "GuaranteedState",
-                      baseline_id, "baseline read degraded");
+            (void)detail::emit_behavioral_audit(
+                audit_fn_, req, res, "guaranteed_state.baseline.deploy", "degraded",
+                "GuaranteedState", baseline_id, "baseline read degraded");
             res.set_content(
                 panel("Deploy failed: baseline store degraded, could not read the baseline. Retry."),
                 "text/html; charset=utf-8");
             return;
         }
-        audit_fn_(req, "guaranteed_state.baseline.deploy", "denied", "GuaranteedState", baseline_id,
-                  "no such baseline");
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
+                                            "denied", "GuaranteedState", baseline_id,
+                                            "no such baseline");
         res.set_content(panel("Baseline not found."), "text/html; charset=utf-8");
         return;
     }
@@ -1634,8 +1704,9 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     // ADR-0055 (baseline_store.hpp get_members_checked doc).
     auto members_result = baseline_store_->get_members_checked(baseline_id);
     if (!members_result) {
-        audit_fn_(req, "guaranteed_state.baseline.deploy", "degraded", "GuaranteedState",
-                  baseline_id, "member read degraded: " + members_result.error());
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
+                                            "degraded", "GuaranteedState", baseline_id,
+                                            "member read degraded: " + members_result.error());
         res.set_content(panel("Deploy failed: baseline store degraded, could not read the "
                               "current member set. Retry."),
                         "text/html; charset=utf-8");
@@ -1659,8 +1730,9 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
         b->updated_by = session->username;
     }
     if (auto r = baseline_store_->update_baseline(*b); !r) {
-        audit_fn_(req, "guaranteed_state.baseline.deploy", "failure", "GuaranteedState", baseline_id,
-                  "update failed: " + r.error());
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
+                                            "failure", "GuaranteedState", baseline_id,
+                                            "update failed: " + r.error());
         res.set_content(panel("Deploy failed: " + html_escape(r.error())),
                         "text/html; charset=utf-8");
         return;
@@ -1689,10 +1761,11 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     const std::string deploy = pushed >= 0 ? ("agents=" + std::to_string(pushed))
                                : degraded  ? "a store read degraded - fan-out deferred to reconcile"
                                            : "push not wired/failed";
-    audit_fn_(req, "guaranteed_state.baseline.deploy", degraded ? "degraded" : "success",
-              "GuaranteedState", baseline_id,
-              b->name + " deployed fleet-wide (" + deploy +
-                  ", members=" + std::to_string(baseline_store_->member_count(baseline_id)) + ")");
+    (void)detail::emit_behavioral_audit(
+        audit_fn_, req, res, "guaranteed_state.baseline.deploy", degraded ? "degraded" : "success",
+        "GuaranteedState", baseline_id,
+        b->name + " deployed fleet-wide (" + deploy +
+            ", members=" + std::to_string(baseline_store_->member_count(baseline_id)) + ")");
 
     if (degraded)
         res.set_header(
@@ -1773,8 +1846,9 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
         return fail("Saved name, but updating Guards failed: " + r.error());
 
     const bool deployed = b->lifecycle == kBaselineDeployed;
-    audit_fn_(req, "guaranteed_state.baseline.update", "success", "GuaranteedState", baseline_id,
-              name + " (members=" + std::to_string(member_ids.size()) + ")");
+    (void)detail::emit_behavioral_audit(
+        audit_fn_, req, res, "guaranteed_state.baseline.update", "success", "GuaranteedState",
+        baseline_id, name + " (members=" + std::to_string(member_ids.size()) + ")");
 
     // Member edits to a DEPLOYED baseline only reach agents on the next Re-deploy
     // (no generation bump here — the deferred Q-A behaviour). Nudge the operator.
@@ -1802,23 +1876,26 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
                "class=\"btn btn-secondary\" onclick=\"guardianCloseModal()\">Close</button></div></div>";
     };
     if (!baseline_store_ || !baseline_store_->is_open()) {
-        audit_fn_(req, "guaranteed_state.baseline.delete", "denied", "GuaranteedState", baseline_id,
-                  "baseline store unavailable");
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
+                                            "denied", "GuaranteedState", baseline_id,
+                                            "baseline store unavailable");
         res.set_content(panel("Baseline store unavailable."), "text/html; charset=utf-8");
         return;
     }
     auto b = baseline_store_->get_baseline(baseline_id);
     if (!b) {
-        audit_fn_(req, "guaranteed_state.baseline.delete", "denied", "GuaranteedState", baseline_id,
-                  "no such baseline");
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
+                                            "denied", "GuaranteedState", baseline_id,
+                                            "no such baseline");
         res.set_content(panel("Baseline not found."), "text/html; charset=utf-8");
         return;
     }
     const bool was_deployed = b->lifecycle == kBaselineDeployed;
     const std::string nm = b->name;
     if (auto r = baseline_store_->delete_baseline(baseline_id); !r) {
-        audit_fn_(req, "guaranteed_state.baseline.delete", "failure", "GuaranteedState", baseline_id,
-                  "delete failed: " + r.error());
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
+                                            "failure", "GuaranteedState", baseline_id,
+                                            "delete failed: " + r.error());
         res.set_content(panel("Delete failed: " + html_escape(r.error())), "text/html; charset=utf-8");
         return;
     }
@@ -1840,13 +1917,14 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
     // stays "success", but the detail and toast say the fleet was not re-converged.
     const bool degraded = was_deployed && pushed == -2;
     const bool not_pushed = was_deployed && pushed == -1;
-    const std::string detail =
+    const std::string outcome_detail =
         nm + (!was_deployed ? " (draft)"
               : degraded    ? " (was deployed; a store read degraded - fan-out deferred to reconcile)"
               : not_pushed  ? " (was deployed; push not wired or failed; fleet not re-converged)"
                             : " (was deployed; reconciled agents=" + std::to_string(pushed) + ")");
-    audit_fn_(req, "guaranteed_state.baseline.delete", degraded ? "degraded" : "success",
-              "GuaranteedState", baseline_id, detail);
+    (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
+                                        degraded ? "degraded" : "success", "GuaranteedState",
+                                        baseline_id, outcome_detail);
 
     // Close the modal (its subject is gone) and refresh both lists out-of-band.
     // No main-target content → htmx clears #guardian-modal-content; guardianModalClose
@@ -1910,22 +1988,6 @@ std::string GuardianRoutes::render_events_fragment(const std::string& type_filte
     return html;
 }
 
-bool GuardianRoutes::baseline_members_drifted(const Baseline& b) const {
-    if (b.lifecycle != kBaselineDeployed || b.deployed_snapshot.empty() || !baseline_store_)
-        return false;
-    auto snap = nlohmann::json::parse(b.deployed_snapshot, nullptr, /*allow_exceptions=*/false);
-    if (!snap.is_array())
-        return false;
-    std::vector<std::string> deployed;
-    for (const auto& e : snap)
-        if (e.is_string())
-            deployed.push_back(e.get<std::string>());
-    std::sort(deployed.begin(), deployed.end());
-    auto current = baseline_store_->get_members(b.baseline_id);  // ORDER BY rule_id
-    std::sort(current.begin(), current.end());                   // defensive
-    return current != deployed;
-}
-
 std::string GuardianRoutes::render_baselines_fragment() const {
     if (!baseline_store_ || !baseline_store_->is_open())
         return empty_state("Baseline store unavailable",
@@ -1940,12 +2002,15 @@ std::string GuardianRoutes::render_baselines_fragment() const {
     std::string html;
     for (const auto& b : baselines) {
         const bool deployed = b.lifecycle == kBaselineDeployed;
-        const bool drifted = baseline_members_drifted(b);
-        const std::size_t members = baseline_store_->member_count(b.baseline_id);
+        const auto live_members = baseline_store_->get_members(b.baseline_id); // ORDER BY rule_id
         const auto assign = baseline_store_->get_assignment(b.baseline_id);
-        int inc = 0, exc = 0;
-        for (const auto& a : assign)
-            (a.disposition == kAssignInclude ? inc : exc)++;
+        const auto summary = build_baseline_summary(
+            baseline_record_from_store(b), live_members,
+            baseline_split_assignment(baseline_group_refs_from_store(assign)));
+        const bool drifted = summary.drifted;
+        const std::size_t members = summary.member_count;
+        const std::size_t inc = summary.include_group_count;
+        const std::size_t exc = summary.exclude_group_count;
         const std::string rid = html_escape(b.baseline_id);
         const std::string target =
             assign.empty() ? std::string("No management groups assigned")
@@ -2136,7 +2201,7 @@ std::string GuardianRoutes::render_baseline_page_fragment(const std::string& bas
          bid + "/delete',{confirm:'Delete this baseline? Guards it uniquely delivers will be removed from "
          "agents on the next reconcile.',go:'/guardian'})\">Delete</button></div></div>";
 
-    if (baseline_members_drifted(*b))
+    if (baseline_members_drifted(b->lifecycle, b->deployed_snapshot, members))
         h += "<div class=\"gp-banner\">Member Guards changed since last deploy &mdash; "
              "<b>Re-deploy</b> to apply to agents.</div>";
 

@@ -39,9 +39,13 @@
 -module(yuzu_grpc_client_config).
 
 -export([from_env/0, channels/1, channel/2, nodelay_default/0]).
--export([env_key/0, replaced_options/1, option_limits/0]).
+-export([env_key/0, replaced_options/1, option_limits/0, max_endpoints/0]).
 -export_type([channel/0, endpoint/0, replaced/0]).
 
+%% The most endpoints one channel may have (#5648): yuzu_gw_upstream keeps a
+%% breaker per endpoint in a fixed-size lock-free cell, and labels its metrics by
+%% endpoint, so the count is bounded. Keep in step with ?MAX_ENDPOINTS there.
+-define(MAX_ENDPOINTS, 16).
 -define(DEFAULT_POOL_SIZE, 1).
 -define(MAX_POOL_SIZE, 64).
 -define(DEFAULT_CONNECT_TIMEOUT_MS, 5000).
@@ -100,6 +104,9 @@ channels(Other) ->
 %% @doc One channel definition, with the TCP_NODELAY default for the endpoints
 %% that do not say.
 -spec channel(term(), boolean()) -> {ok, channel()} | {error, term()}.
+channel({Name, Endpoints, Options}, _Nodelay)
+  when is_atom(Name), is_list(Endpoints), length(Endpoints) > ?MAX_ENDPOINTS, is_map(Options) ->
+    {error, {too_many_endpoints, Name, length(Endpoints), ?MAX_ENDPOINTS}};
 channel({Name, Endpoints, Options}, Nodelay)
   when is_atom(Name), is_list(Endpoints), Endpoints =/= [], is_map(Options) ->
     case collect([endpoint(E, Nodelay) || E <- Endpoints]) of
@@ -178,6 +185,10 @@ socket_options(Settings, Nodelay) ->
         Bad ->
             {error, {bad_socket_options, shape(Bad)}}
     end.
+
+%% @doc The most endpoints a channel may have.
+-spec max_endpoints() -> pos_integer().
+max_endpoints() -> ?MAX_ENDPOINTS.
 
 %% @doc The integer options this module's channels accept: `{Key, Min, Max, Default}'.
 -spec option_limits() -> [{atom(), integer(), integer(), integer()}, ...].

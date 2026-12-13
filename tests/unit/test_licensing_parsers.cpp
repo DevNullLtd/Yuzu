@@ -1,6 +1,6 @@
 /**
  * test_licensing_parsers.cpp — pure-parser coverage for the license_scan
- * plugin (SLE roadmap §5 PR1 test matrix; ADR-0024 Decision 2).
+ * plugin (SLE roadmap §5 PR1 test matrix; ADR-3018 Decision 2).
  *
  * Everything here runs against fixture strings — no WMI, registry, rpm or
  * filesystem on the test host — because licensing_parsers.hpp and
@@ -10,7 +10,7 @@
  *   - the channel / SPDX / DEP-5 / Office-release classifiers
  *     (unknown-preserving, closed-vocabulary discipline, §3.2),
  *   - the FlexLM INCREMENT parser (dates, permanent, uncounted, malformed),
- *   - key_hint derivation NEVER echoing raw key material (ADR-0024 D2),
+ *   - key_hint derivation NEVER echoing raw key material (ADR-3018 D2),
  *   - grace countdown → ABSOLUTE midnight-epoch conversion (blob stability, D3),
  *   - the expires_at wire encoding (UTC-midnight epoch decimal, §3.1 pins),
  *   - the §3.3 layer-1 record sanitiser (byte set + 1024 B clamp),
@@ -505,7 +505,7 @@ TEST_CASE("entitlement_certs_outcome: every cert parsing cleanly is a genuine su
     CHECK(o.error.empty());
 
     // Zero certs found (no failure, nothing to fail) is also clean --
-    // structurally a successful probe of an empty surface (ADR-0024 D3).
+    // structurally a successful probe of an empty surface (ADR-3018 D3).
     auto o2 = entitlement_certs_outcome(false, false, 0, false);
     CHECK(o2.ok);
     CHECK(o2.rows == 0);
@@ -658,4 +658,20 @@ TEST_CASE("render_probe_status_line of a refused per_user_hives surface",
           "[licensing][per_user_hives]") {
     CHECK(render_probe_status_line({"per_user_hives", false, 2, "hive_file_refused"}) ==
           "probe_status|per_user_hives|error|hive_file_refused");
+}
+
+TEST_CASE("is_valid_dpkg_package_name accepts what dpkg accepts",
+          "[licensing][dpkg_name]") {
+    for (const char* n : {"bash", "libstdc++6", "g++-13", "python3.12", "a", "0ad", "Foo",
+                          "foo_bar"})
+        CHECK(is_valid_dpkg_package_name(n));
+}
+
+TEST_CASE("is_valid_dpkg_package_name rejects path-shaped and malformed names",
+          "[licensing][dpkg_name]") {
+    for (const char* n : {"", ".", "..", "../x", "a/b", "a\\b", "/etc", ".x", "-x", "+x",
+                          "a b", "a\tb", "a\nb"})
+        CHECK_FALSE(is_valid_dpkg_package_name(n));
+    CHECK_FALSE(is_valid_dpkg_package_name(std::string_view("a\0b", 3)));
+    CHECK_FALSE(is_valid_dpkg_package_name(std::string_view("\0", 1)));
 }

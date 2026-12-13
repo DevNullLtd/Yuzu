@@ -1531,6 +1531,22 @@ TEST_CASE("protocols legs: an include that names a secret store is refused befor
     CHECK(names_secret("/etc/PKI/TLS/Private/x", true));
     CHECK_FALSE(names_secret("/etc/pki/tls/Private/x", false));
 
+    // a key-file extension is a secret store wherever it sits, each also in upper case on a case-folded volume; a
+    // certificate file beside it is still read
+    for (const char* ext : {".p12", ".pfx", ".pkcs12", ".p8", ".jks", ".keystore"}) {
+        const std::string lower = std::string("/etc/app/server") + ext;
+        std::string upper = lower;
+        std::ranges::transform(upper, upper.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        CHECK(names_secret(lower, false));
+        CHECK(names_secret(lower, true));
+        CHECK(names_secret(upper, true));
+        CHECK_FALSE(names_secret(upper, false)); // a case-sensitive volume: another name
+    }
+    CHECK_FALSE(names_secret("/etc/app/server.pem", true));
+    CHECK_FALSE(names_secret("/etc/app/server.crt", false));
+    CHECK_FALSE(names_secret("/etc/app/server.p12.pem", false)); // the extension is the last dot of the component
+    CHECK_FALSE(names_secret("/etc/app/keystore", false));       // a name with no extension
+
     // the plan's own paths and look-alikes are not refused
     CHECK_FALSE(names_secret("/etc/ssl/openssl.cnf", false));
     CHECK_FALSE(names_secret("/etc/ssl/privateer/x", false));

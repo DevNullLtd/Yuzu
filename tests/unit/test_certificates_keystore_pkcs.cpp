@@ -768,6 +768,20 @@ TEST_CASE("pkcs12 operator password: a file sealed with it opens, says operator_
     CHECK(has_gap(without.file, "partial", "keystore_locked"));
 }
 
+TEST_CASE("pkcs12 operator password: a non-ASCII UTF-8 password opens the file and says operator_password",
+          "[certificates_keystore][passwords][operator]") {
+    const char* utf8 = "p\xC3\xA4ssw\xC3\xB6rd-\xE5\xAF\x86\xE7\xA0\x81"; // "passwoerd" with two umlauts, then two CJK characters
+    const std::string bytes = build_p12(utf8, 2048, {{kLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    const Read r = read_p12(bytes, {}, utf8);
+    REQUIRE(r.file.objects.size() == 1);
+    CHECK(opened_with(r.file.objects[0]) == "operator_password");
+    CHECK(r.file.gaps.empty());
+    // the ASCII spelling of the same word is another password: the bytes are not cut at the first non-ASCII byte
+    const Read ascii = read_p12(bytes, {}, "passwoerd-");
+    CHECK(ascii.file.objects.empty());
+    CHECK(has_gap(ascii.file, "partial", "keystore_locked"));
+}
+
 TEST_CASE("pkcs12 operator password: it is tried first, so the default as the operator password reads operator_password",
           "[certificates_keystore][passwords][operator]") {
     const std::string bytes = build_p12("changeit", 2048, {{kLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});

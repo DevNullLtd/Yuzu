@@ -1202,6 +1202,76 @@ TEST_CASE("GuardianReconcileFlow: a directory-routed push counts sent_remote, no
     CHECK(rig.gate.in_flight() == 0);
 }
 
+// #8952 G8-ch-1 / D-up-6: a push over the size limit is withheld whole, never truncated.
+TEST_CASE("GuardianReconcileFlow: a push over the size limit sends nothing, counts push_too_large "
+          "every slot and audits and logs once per generation",
+          "[guardian][reconcile_flow][sg5]") {
+    Rig rig;
+    rig.set_rules({rule("r1"), rule("r2")});
+    {
+        auto deps = rig.make_deps();
+        deps.push_max_bytes = 16;  // every real push is larger
+        rig.flow = std::make_unique<GuardianReconcileFlow>(std::move(deps));
+    }
+    LogCapture log;
+    rig.run();
+    CHECK(rig.sent.empty());  // nothing reached the send seam, and no narrowed push either
+    CHECK(rig.count("push_too_large") == 1.0);
+    CHECK(rig.count("sent") == 0.0);
+    CHECK(rig.dispatched() == 0.0);
+    CHECK(rig.metrics.counter("yuzu_guardian_push_refused_total", {{"reason", "too_large"}})
+              .value() == 1.0);
+    REQUIRE(rig.audits.size() == 1);
+    CHECK(rig.audits[0].detail.find("ABORTED") != std::string::npos);
+    CHECK(rig.audits[0].detail.find("push over the size limit") != std::string::npos);
+    CHECK(log.count("over the push size limit") == 1);
+    CHECK(rig.gate.claims_size() == 1);  // the claim is kept: one look per slot
+    CHECK(rig.gate.in_flight() == 0);
+
+    // The next slot, same generation: counted again, but no second audit row or log line.
+    rig.clock.advance(26s);
+    rig.run();
+    CHECK(rig.sent.empty());
+    CHECK(rig.count("push_too_large") == 2.0);
+    CHECK(rig.audits.size() == 1);
+    CHECK(log.count("over the push size limit") == 1);
+
+    // A new generation is reported again.
+    rig.store_generation = rig.store_generation + 1;
+    rig.clock.advance(26s);
+    rig.run();
+    CHECK(rig.count("push_too_large") == 3.0);
+    CHECK(rig.audits.size() == 2);
+}
+
+TEST_CASE("GuardianReconcileFlow: a push exactly at the size limit is sent",
+          "[guardian][reconcile_flow][sg5]") {
+    Rig rig;
+    rig.run();
+    REQUIRE(rig.sent.size() == 1);
+    const std::size_t size = rig.sent[0].bytes.size();
+
+    Rig at_limit;
+    {
+        auto deps = at_limit.make_deps();
+        deps.push_max_bytes = size;
+        at_limit.flow = std::make_unique<GuardianReconcileFlow>(std::move(deps));
+    }
+    at_limit.run();
+    CHECK(at_limit.sent.size() == 1);
+    CHECK(at_limit.count("push_too_large") == 0.0);
+
+    Rig one_under;
+    {
+        auto deps = one_under.make_deps();
+        deps.push_max_bytes = size - 1;
+        one_under.flow = std::make_unique<GuardianReconcileFlow>(std::move(deps));
+    }
+    one_under.run();
+    CHECK(one_under.sent.empty());
+    CHECK(one_under.count("push_too_large") == 1.0);
+}
+
 TEST_CASE("GuardianReconcileFlow: a degraded route-directory read sends as nothing, counts degraded and audits ABORTED",
           "[guardian][reconcile_flow]") {
     Rig rig;

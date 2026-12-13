@@ -34,7 +34,9 @@ metadata:
     state, certificate issuers, and OS distribution. Install this pack
     against any UAT or demo fleet and run any of the six instructions
     from the dashboard "Send" panel — a chart card auto-renders above
-    the results table.
+    the results table. The certificate issuers chart reads stored
+    certificates results, which are served only with a global
+    Forensics:Read: a reader without it sees that chart empty.
 spec:
   publisher:
     name: Yuzu Core

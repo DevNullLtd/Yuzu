@@ -705,15 +705,22 @@ bool PluginConfigStore::action_allowed(std::string_view plugin, std::string_view
 
 std::optional<std::unordered_set<std::string>>
 PluginConfigStore::kill_switch_decision(std::string_view plugin, std::string_view action) const {
+    // Every read that could not answer collapses to "no decision" here: fail closed.
+    return kill_switch_decision_checked(plugin, action).value_or(std::nullopt);
+}
+
+std::expected<std::optional<std::unordered_set<std::string>>, PluginConfigStore::Error>
+PluginConfigStore::kill_switch_decision_checked(std::string_view plugin,
+                                                std::string_view action) const {
     if (!open_)
-        return std::nullopt; // degraded/unopened — fail closed, never "enabled"
+        return std::unexpected(Error::Unavailable); // degraded/unopened, never "enabled"
     auto scope = plugin_config::parse_kill_switch_scope(plugin, action);
     if (!scope)
-        return std::nullopt; // an unresolvable scope must never resolve to "allowed"
+        return std::unexpected(Error::InvalidInput); // an unresolvable scope is never "allowed"
 
     auto lease = pool_.try_acquire_for(kKillSwitchCheckTimeout);
     if (!lease)
-        return std::nullopt; // lease timeout — fail closed
+        return std::unexpected(Error::Unavailable); // lease timeout
 
     // ONE statement covering every scope level (not sequential ones) — a
     // single SELECT reads a single MVCC snapshot, so a concurrently-committed
@@ -725,7 +732,7 @@ PluginConfigStore::kill_switch_decision(std::string_view plugin, std::string_vie
         "WHERE plugin = $1 AND (action = '' OR action = $2)",
         std::vector<std::string>{scope->plugin, scope->action});
     if (res.status() != PGRES_TUPLES_OK)
-        return std::nullopt; // query failure — fail closed
+        return std::unexpected(Error::Unavailable); // query failure
 
     const int n = PQntuples(res.get());
     // The views point into `res`, which outlives them; resolve_kill_switch

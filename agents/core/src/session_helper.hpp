@@ -46,6 +46,27 @@ struct HelperExit {
 [[nodiscard]] YUZU_EXPORT HelperExit run_session_helper(HelperChannel& channel,
                                                         const HelperTimes& times);
 
+#ifdef __APPLE__
+/// The session loop of the macOS helper process (yuzu-session-helper): dial the daemon's Mach service,
+/// knock, and serve the connection with run_session_helper() until the loop ends. Returns the process
+/// exit code. It runs on a thread the program owns, because the program's main thread runs
+/// NSApplication's event loop, which is what delivers mouse and keyboard events to the panels a plugin
+/// draws (session_helper_mac_main.mm). When workers are still running at the end (a form on screen, a
+/// wedged plugin call) it ends the process itself and does not return. Defined in
+/// session_bridge_mac.mm.
+[[nodiscard]] YUZU_EXPORT int run_mac_session_helper();
+#endif
+
+#ifdef __linux__
+/// The whole of the Linux helper process (yuzu-session-helper): dial the daemon's per-start socket for the
+/// helper's own user, check that the listener is the daemon, and serve the connection with
+/// run_session_helper() until the loop ends. Returns the process exit code: 0 when the loop ends or when
+/// nobody is waiting on the socket, 3 when the listener is refused, 4 and 5 as the other helpers'. When
+/// workers are still running at the end (a form on screen, a wedged plugin call) it ends the process
+/// itself and does not return. Defined in session_bridge_linux.cpp.
+[[nodiscard]] YUZU_EXPORT int run_linux_session_helper();
+#endif
+
 #ifdef _WIN32
 /// The whole of the Windows helper process (yuzu-session-helper.exe): open the pipe the daemon made
 /// (its name is `pipe_suffix`), check that it is the daemon's, and serve it with run_session_helper()

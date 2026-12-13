@@ -151,7 +151,9 @@ constexpr std::string_view kNetwork[] = {"get_network_fleet", "list_network_devi
 constexpr std::string_view kExecution[] = {"execute_instruction", "execute_instruction_definition",
                                            "execute_bundle", "get_bundle_result",
                                            "sync_hardware_software",
-                                           "get_software_sync_status"}; // SAM-21
+                                           "get_software_sync_status", // SAM-21
+                                           "create_file_search_job", "get_file_search_job",
+                                           "cancel_file_search_job", "get_file_search_job_results"};
 constexpr std::string_view kRemediation[] = {"quarantine_device", "list_quarantined_devices"};
 // gap-matrix #10 (ADR-1005 A5 parity): issue_code_signing_cert joins the
 // family — same Security securable domain, same "Certificates" mental model.
@@ -233,6 +235,8 @@ constexpr std::string_view kDiscovery[] = {"discover_permissions", "discover_ins
 // raise_guardian_policy_generation (recovery of a restored policy-generation
 // counter) joins this family: it acts on the same live rule-set state the push
 // tool distributes, and get_guardian_policy_generation is its read-only twin.
+// list_guardian_baselines / get_guardian_baseline read the Baseline catalogue and one Baseline's
+// raw census; the census can differ from the dashboard percentage.
 constexpr std::string_view kGuardian[] = {
     "get_guardian_status",         "list_guardian_rules",
     "get_guardian_rule_status",    "list_guardian_events",
@@ -240,7 +244,8 @@ constexpr std::string_view kGuardian[] = {
     "get_guardian_rule",           "update_guardian_rule",
     "delete_guardian_rule",        "push_guardian_rules",
     "get_guardian_agent_status",   "get_guardian_device_compliance",
-    "raise_guardian_policy_generation", "get_guardian_policy_generation"};
+    "raise_guardian_policy_generation", "get_guardian_policy_generation",
+    "list_guardian_baselines",      "get_guardian_baseline"};
 // #4036 (api-parity Batch A) — the /auto pre-flight ASSESS + deploy ACT
 // stages' read twins. Own family, distinct from Fleet & agents / Live
 // execution: these are owner-scoped readiness/preview reads over the

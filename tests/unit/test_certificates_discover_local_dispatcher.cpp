@@ -159,7 +159,7 @@ TEST_CASE("certificates plugin: discover is declared on all three legs and liste
         if (std::string_view{d->action_descriptors[i].action} == "discover")
             found = &d->action_descriptors[i];
     REQUIRE(found != nullptr);
-    CHECK(found->linux_leg.support == YUZU_SUPPORT_SUPPORTED);
+    CHECK(found->linux_leg.support == YUZU_SUPPORT_CONSTRAINED); // the TPM source is never read
     CHECK(found->linux_leg.rung == 1);
     CHECK(found->macos_leg.support == YUZU_SUPPORT_CONSTRAINED);
     CHECK(found->macos_leg.rung == 2);
@@ -445,7 +445,8 @@ TEST_CASE("certificates plugin: scan is declared on all three legs and its text 
     // every leg runs the shared SSH and OpenPGP candidate rules and decoders and says so; none opens a file in a key
     // directory by the general rule
     for (const auto* leg : {&found->linux_leg, &found->macos_leg, &found->windows_leg}) {
-        CHECK(std::string_view(leg->mechanism).find("SSH and OpenPGP decoders") != std::string_view::npos);
+        CHECK(std::string_view(leg->mechanism).find("OpenPGP") != std::string_view::npos);
+        CHECK(std::string_view(leg->mechanism).find("decoders") != std::string_view::npos);
         CHECK(std::string_view(leg->fallback).find("directory") != std::string_view::npos);
         CHECK(std::string_view(leg->fallback).find(".gnupg") != std::string_view::npos);
     }

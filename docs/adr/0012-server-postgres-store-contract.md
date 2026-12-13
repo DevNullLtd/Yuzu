@@ -446,8 +446,11 @@ now refuses a bound text parameter that contains a NUL byte: the call returns a 
 (SQLSTATE 22021, "parameter $N contains a NUL byte") and the caller's statement is not executed.
 The value is never echoed. An open transaction aborts exactly as it does for any other failed
 statement, so a caller that runs inside `with_txn_for` rolls back as it already does for a failed
-query. A caller that manages its own `BEGIN` with `pg::PgTxn` gets `false` from `commit()` when a statement aborted the transaction (the guard rolls it back at once); `PgPool::with_txn*` already refused to commit an aborted transaction. A failed statement recovered with `ROLLBACK TO SAVEPOINT` still commits. Only NUL is refused; tab, newline and the rest of the control range are valid text and are
-bound unchanged. The refusal is produced by a server-side `DO` block, so it needs `USAGE` on
+query. A caller that manages its own `BEGIN` with `pg::PgTxn` gets `false` from `commit()` when a
+statement aborted the transaction (the guard rolls it back at once); `PgPool::with_txn*` already
+refused to commit an aborted transaction. A failed statement recovered with `ROLLBACK TO SAVEPOINT`
+still commits. Only NUL is refused; tab, newline and the rest of the control range are valid text and
+are bound unchanged. The refusal is produced by a server-side `DO` block, so it needs `USAGE` on
 `plpgsql`, which every database has by default.
 
 A trust boundary (a route or tool that takes the value from a client) should validate first, so the
@@ -599,12 +602,26 @@ only because `RbacStore` and `ManagementGroupStore` share ONE pool/database (ADR
 statement closed with an undefined-table error, never a half population. It applies no authorization: the
 caller's `AccessReview:Read` gate is the surface's duty.
 
+## Update (2026-12-06) -- `pg::PgTxn::commit()` is `[[nodiscard]]`
+
+`commit()` returns `false` when the transaction is not known to have persisted. That includes a
+COMMIT whose answer was lost with the connection, which the server may have applied, so `false` is
+never proof that nothing was written. A caller that drops the result now draws a compiler warning
+(the build does not treat warnings as errors, so `tests/unit/server/test_pg_raii.cpp` also pins the
+attribute lexically). The one bare discard in the tree, the seed-time grant lambda in `rbac_store.cpp`
+(`seed_defaults`), now logs the failure and carries on, so a later grant in the same seed still
+applies. Three sites in `revocation_source_store.cpp` discard the result with an explicit `(void)`:
+`list()` and `get()` close a read-only snapshot transaction after the rows are loaded, and the
+unchanged branch of `replace()` closes a transaction that wrote nothing. They carry no comment of
+their own, because there is no write for the answer to confirm; a new discard of this kind must say
+why the answer cannot matter.
+
 ## Update (2026-12-06) -- a tenth query owner: CollectionSettingsOrphanOwner
 
 A tenth query owner: `CollectionSettingsOrphanOwner` (`collection_settings_orphan_owner.{hpp,cpp}`, #7274),
 the pass that removes the collection settings (`settings`) and the settings history (`settings_history`)
 of a management group that no longer exists. The settings store has no foreign key to the group (a
-cross-schema key is banned, ADR-0024 D4), so a deleted group left its document and up to 200 history rows,
+cross-schema key is banned, ADR-3018 D4), so a deleted group left its document and up to 200 history rows,
 which carry the writing user's name. The owner READS
 `management_group_store.management_groups` and DELETES from `software_collection_settings_store`, in one
 transaction with one deleting statement (the first boot pass adds a read-only count before it) on one

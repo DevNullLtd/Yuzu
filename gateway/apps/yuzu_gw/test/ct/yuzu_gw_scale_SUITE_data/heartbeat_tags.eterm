@@ -8,6 +8,8 @@
 %% Five Guardian keys were added for #7658 (the three Spark runtime catch counters and
 %% yuzu.guardian_rules_skipped / yuzu.guardian_rules_rebuilt_unhealthy), in sorted position.
 %% Six File verification keys were added for #7658 (yuzu.spark_file_*), in sorted position.
+%% Eight Registry verification keys were added for #7658 (yuzu.spark_registry_verify_* and
+%% yuzu.spark_registry_commit_name_missing), in sorted position.
 {tags, [
     {<<"yuzu.agent_version">>, <<"0.14.0">>},
     {<<"yuzu.arch">>, <<"x86_64">>},
@@ -114,6 +116,14 @@
     {<<"yuzu.spark_file_verify_unverifiable">>, <<"0">>},
     {<<"yuzu.spark_mechs">>, <<"file,process,registry">>},
     {<<"yuzu.spark_queued_dropped">>, <<"0">>},
+    {<<"yuzu.spark_registry_commit_name_missing">>, <<"0">>},
+    {<<"yuzu.spark_registry_verify_admission_rejected">>, <<"0">>},
+    {<<"yuzu.spark_registry_verify_launched">>, <<"0">>},
+    {<<"yuzu.spark_registry_verify_lost">>, <<"0">>},
+    {<<"yuzu.spark_registry_verify_name_undecided">>, <<"0">>},
+    {<<"yuzu.spark_registry_verify_strike_faults">>, <<"0">>},
+    {<<"yuzu.spark_registry_verify_undecided">>, <<"0">>},
+    {<<"yuzu.spark_registry_verify_workers_active">>, <<"0">>},
     {<<"yuzu.spark_running">>, <<"1">>},
     {<<"yuzu.spark_watch_faults">>, <<"0">>},
     {<<"yuzu.uptime_s">>, <<"86412">>}

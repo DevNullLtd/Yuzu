@@ -54,17 +54,23 @@
     "method": "GET",
     "path": "/fragments/guardian/baseline/{param}/page",
     "capability_id": "get.fragments-guardian-baseline-param-page",
-    "rest_v1_twin": null,
-    "mcp_twin": null,
-    "status": "planned:#3266"
+    "rest_v1_twin": {
+      "method": "GET",
+      "path": "/api/v1/guaranteed-state/baselines/{baseline_id}"
+    },
+    "mcp_twin": "get_guardian_baseline",
+    "status": "twinned"
   },
   {
     "method": "GET",
     "path": "/fragments/guardian/baselines",
     "capability_id": "get.fragments-guardian-baselines",
-    "rest_v1_twin": null,
-    "mcp_twin": null,
-    "status": "planned:#3266"
+    "rest_v1_twin": {
+      "method": "GET",
+      "path": "/api/v1/guaranteed-state/baselines"
+    },
+    "mcp_twin": "list_guardian_baselines",
+    "status": "twinned"
   },
   {
     "method": "POST",

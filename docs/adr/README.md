@@ -19,6 +19,16 @@ Not on the list? Use `0xxx` (platform) or ask for a block.
 
 This is why ADR-0022 was renumbered to **ADR-1005** — it is Dave Rae's, and 0022 sat in the platform block.
 
+Alex Young's five ADRs that sat in the platform block carry `3xxx` numbers too. A changelog entry or governance ledger row that cites one of the numbers on the left means the ADR on the right:
+
+| Cited as | ADR |
+|---|---|
+| `0013` | `3014-attack-chain-correlation.md` |
+| `0014` | `3015-prediction-engine.md` |
+| `0015` | `3016-echo-arp-dns-capture-sources.md` |
+| `0020` | `3017-echo-netqual-windows-retrospective.md` |
+| `0024` | `3018-software-licensing-entitlements.md` |
+
 ### Picking your next number
 
 ```bash
@@ -29,9 +39,9 @@ Take the next free number in your block. Filename is `<number>-<kebab-slug>.md`.
 
 ## The convention binds prospectively
 
-It was adopted **after** most `0xxx` ADRs were written, so the low block is mixed: roughly 25 ADRs sit in `0xxx` whose owner or Authors line names a namespaced author (10 @lesault, 7 Dave Rae, 5 Alex Young, 2 Liam Somerville, 1 Fraser Jarvis; recounted 2026-11-14). The Postgres store-migration ADRs (0030, 0036–0065) are counted as platform records whatever their committer. Two of the 25 (0070, 0071) were numbered after this convention was adopted.
+It was adopted **after** most `0xxx` ADRs were written, so the low block is mixed: roughly 20 ADRs sit in `0xxx` whose owner or Authors line names a namespaced author (10 @lesault, 7 Dave Rae, 2 Liam Somerville, 1 Fraser Jarvis; recounted 2026-12-12). The Postgres store-migration ADRs (0030, 0036–0065) are counted as platform records whatever their committer. Two of the 20 (0070, 0071) were numbered after this convention was adopted.
 
-**Those are not errors and are deliberately not being renumbered.** They predate the rule, and renumbering them would churn thousands of inbound references across `CLAUDE.md`, `AGENTS.md`, `CONTEXT.md`, `docs/`, and code comments — several through routed-concern rows carrying catastrophic-if-violated invariants. Leave them where they are.
+**Those are not errors, and are renumbered only when their author chooses to move them.** They predate the rule, and renumbering them would churn thousands of inbound references across `CLAUDE.md`, `AGENTS.md`, `CONTEXT.md`, `docs/`, and code comments — several through routed-concern rows carrying catastrophic-if-violated invariants. Otherwise leave them where they are. <!-- cutover-ok: ADRs written before the numbering rule; not a build -->
 
 New ADRs follow the table above.
 

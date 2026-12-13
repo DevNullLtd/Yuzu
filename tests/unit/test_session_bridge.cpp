@@ -298,6 +298,14 @@ SessionListing one_user() {
 SessionListing two_users() {
     return {ListingState::usable, {{1, "CORP\\jsmith", kSidA}, {2, "CORP\\adoe", kSidB}}};
 }
+/// The macOS shape: one user on the console, one signed in off it.
+SessionListing console_and_background() {
+    SessionListing l;
+    l.state = ListingState::usable;
+    l.targets = {{1, "kim", "uid:501"}};
+    l.background = {{3, "sam", "uid:502"}};
+    return l;
+}
 
 // A plugin with a survey: the action `ask` may take an answer window, and `ask_collector` serves it.
 const char* const kSurveyActions[] = {"ask", "local", "ask_result", "ask_cancel", nullptr};
@@ -531,6 +539,69 @@ TEST_CASE("session bridge: an account with no SID is reported and nothing is sta
     CHECK(has_line(reply, "user|CORP\\late"));
     CHECK(has_line(reply, "status|not_reachable"));
     CHECK(h.backend->starts() == 1);
+}
+
+TEST_CASE("session bridge: a call that names a background user reaches that session only",
+          "[session_bridge][call]") {
+    Harness h{console_and_background()};
+    const auto reply = h.call({{"session_user", "SAM"}});
+    CHECK(reply.rc == 0);
+    CHECK(reply.lines == std::vector<std::string>{"user|sam", "session|3", "response|ok"});
+    REQUIRE(h.backend->starts() == 1);
+    CHECK(h.backend->started[0].user_key == "uid:502");
+    CHECK(h.backend->started[0].session_id == 3);
+    CHECK(h.backend->pipe(0)->sent_of<wire::Call>().size() == 1);
+}
+
+TEST_CASE("session bridge: an ask-now survey reaches the console session only, even when it names a background user",
+          "[session_bridge][call]") {
+    Harness h{console_and_background()};
+    const auto ask = [&](const char* user) {
+        const std::vector<YuzuParam> params{{"session_user", user}};
+        return h.bridge->route({RouteKind::session_call, survey_plugin(), "ask", params, "cmd-1"});
+    };
+    const auto background = ask("sam");
+    CHECK(has_line(background, "status|not_reachable"));
+    CHECK(background.provenance == "bridge:no_session");
+    CHECK(h.backend->starts() == 0);
+    // A named console user is reached.
+    const auto console = ask("kim");
+    CHECK(console.rc == 0);
+    CHECK(console.lines == std::vector<std::string>{"user|kim", "session|1", "response|ok"});
+    REQUIRE(h.backend->starts() == 1);
+    CHECK(h.backend->started[0].user_key == "uid:501");
+}
+
+TEST_CASE("session bridge: a call that names nobody never reaches a background session",
+          "[session_bridge][call]") {
+    Harness h{console_and_background()};
+    const auto reply = h.call();
+    CHECK(reply.rc == 0);
+    CHECK(reply.lines == std::vector<std::string>{"user|kim", "session|1", "response|ok"});
+    REQUIRE(h.backend->starts() == 1);
+    CHECK(h.backend->started[0].user_key == "uid:501");
+}
+
+TEST_CASE("session bridge: a background user whose helper cannot start is reported, never left out",
+          "[session_bridge][call]") {
+    Harness h{console_and_background()};
+    h.backend->start_error = "mac:helper_connect_timeout";
+    const auto reply = h.call({{"session_user", "sam"}});
+    CHECK(reply.rc == 1);
+    CHECK(reply.lines.front() == "user|sam");
+    CHECK(has_line(reply, "status|not_reachable"));
+    CHECK(reply.provenance == "mac:helper_connect_timeout");
+    CHECK(h.backend->starts() == 1);
+}
+
+TEST_CASE("session bridge: a name that is in neither list is not reachable, with no background list too",
+          "[session_bridge][call]") {
+    Harness shaped{console_and_background()};
+    CHECK(shaped.call({{"session_user", "nobody"}}).provenance == "bridge:no_session");
+    Harness plain{one_user()}; // a Windows or Linux listing has no background list
+    CHECK(plain.call({{"session_user", "sam"}}).provenance == "bridge:no_session");
+    CHECK(shaped.backend->starts() == 0);
+    CHECK(plain.backend->starts() == 0);
 }
 
 namespace {
@@ -1728,6 +1799,29 @@ TEST_CASE("session bridge: a member waiting for a sign-in is looked for every fi
     CHECK(h.backend->started.at(0).session_id == 2);
 }
 
+TEST_CASE("session bridge: a survey reaches the console session only, even when it names a background user",
+          "[session_bridge][stream][reconcile]") {
+    Harness h{console_and_background()};
+    std::atomic<int> lists{0};
+    h.backend->on_list = [&] { ++lists; };
+    // A survey that names nobody is asked in the console session and in no other.
+    const std::string everyone = stream_id_in(h.defer({}, "cmd-all"));
+    REQUIRE_FALSE(everyone.empty());
+    REQUIRE(yuzu::test::spin_until([&] { return h.backend->starts() == 1; }, kHang));
+    REQUIRE(wait_stream_starts(h.backend->pipe(0), 1));
+    CHECK(h.backend->started.at(0).user_key == "uid:501");
+
+    // A survey that names the background user is kept pending: the relist pass starts nothing for it.
+    const auto named = h.defer({{"session_user", "sam"}}, "cmd-sam");
+    REQUIRE(named.rc == 0);
+    CHECK(has_line(named, "user|sam"));
+    const int seen = lists;
+    advance(301s);
+    CHECK(h.cancel_of(everyone).lines[1] == "state|cancelled"); // wakes the bridge thread
+    REQUIRE(yuzu::test::spin_until([&] { return lists > seen; }, kHang));
+    CHECK(h.backend->starts() == 1);
+}
+
 namespace {
 
 /// True when the survey's result carries a gap line of this reason.
@@ -1742,7 +1836,7 @@ bool has_gap(Harness& h, const std::string& id, const char* reason) {
 void put_survey(yuzu::test::FakeJournalStore& store, const std::string& id, std::string_view command,
                 std::int64_t expires_at, bool answered) {
     auto rec = stream::make_record(id, command, "survey_plugin", "ask", "ask_collector", {},
-                                   {{.account = "CORP\\jsmith", .user_sid = kSidA}}, expires_at - 600, 10);
+                                   {{.account = "CORP\\jsmith", .user_key = kSidA}}, expires_at - 600, 10);
     rec.expires_at = expires_at;
     if (answered)
         rec.members[0].state = stream::MemberState::answered;
@@ -2122,7 +2216,7 @@ TEST_CASE("session bridge: a survey held back for room reads pending until it ha
         std::string id(30, '0');
         id += (i < 10 ? "0" : "") + std::to_string(i);
         auto rec = stream::make_record(id, "", "survey_plugin", "ask", "ask_collector", {},
-                                       {{.account = "CORP\\jsmith", .user_sid = kSidA}}, now - 1000 + i, 60);
+                                       {{.account = "CORP\\jsmith", .user_key = kSidA}}, now - 1000 + i, 60);
         rec.expires_at = now + 3600;
         store.set("__bridge__", "stream/" + id, stream::record_to_json(rec));
         ids.push_back(id);
@@ -2164,7 +2258,7 @@ TEST_CASE("session bridge: stored surveys are read at start, and only open ones 
     const std::int64_t now = test_wall();
     const auto put = [&](const std::string& id, bool answered) {
         auto rec = stream::make_record(id, "", "survey_plugin", "ask", "ask_collector", {},
-                                       {{.account = "CORP\\jsmith", .user_sid = kSidA}}, now - 100, 60);
+                                       {{.account = "CORP\\jsmith", .user_key = kSidA}}, now - 100, 60);
         rec.expires_at = now + 3600;
         if (answered)
             rec.members[0].state = stream::MemberState::answered;
@@ -2257,7 +2351,7 @@ TEST_CASE("session bridge: a survey that ended long ago is purged, behind its cl
     const std::int64_t now = test_wall();
     const auto put = [&](const std::string& id, std::int64_t expires_at) {
         auto rec = stream::make_record(id, "", "survey_plugin", "ask", "ask_collector", {},
-                                       {{.account = "CORP\\jsmith", .user_sid = kSidA}}, expires_at - 600, 10);
+                                       {{.account = "CORP\\jsmith", .user_key = kSidA}}, expires_at - 600, 10);
         rec.members[0].state = stream::MemberState::answered;
         store.set("__bridge__", "stream/" + id, stream::record_to_json(rec));
     };
@@ -2430,7 +2524,7 @@ TEST_CASE("session bridge: the least that fits 500 surveys and 32 MiB, and no mo
     for (int i = 0; i < 500; ++i) {
         ids.push_back(std::format("{:032x}", i + 1));
         auto rec = stream::make_record(ids.back(), "", "survey_plugin", "ask", "ask_collector", {},
-                                       {{.account = "CORP\\jsmith", .user_sid = kSidA}}, now - 7200, 10);
+                                       {{.account = "CORP\\jsmith", .user_key = kSidA}}, now - 7200, 10);
         rec.members[0].state = stream::MemberState::answered;
         for (std::size_t r = 0; r < wire::kStreamRowsPerRun; ++r) // the budget's worst case
             rec.members[0].rows.push_back(std::string(wire::kStreamRowBytesPerRun / wire::kStreamRowsPerRun, '"'));

@@ -20,21 +20,23 @@
  *             Win32 form for message_box, input and survey (interaction_form_win.cpp, its
  *             rules in interaction_form_model.hpp), Shell_NotifyIconW for notify. No
  *             interpreter and no subprocess. A survey may be answered later (a collector).
- *   Linux   — notify-send, zenity
- *   macOS   — osascript (display notification, display dialog)
+ *   macOS   — the same bridge and the same collector: a native AppKit panel for message_box,
+ *             input and survey (interaction_form_mac.mm, on the same form model) and a transient
+ *             panel for notify, drawn in the helper the daemon starts in the console user's
+ *             session or, for a call that names a user, in that user's (kMacSessionNote and
+ *             kMacSurveyNote say which). No interpreter and no subprocess.
+ *   Linux   — the same bridge, the helper a systemd user unit starts in the signed-in user's
+ *             session: zenity for message_box, input and survey (interaction_form_linux.cpp, on
+ *             the same form model, its argv in interaction_form_tools.hpp) and notify-send for
+ *             notify. A survey is shown now; there is no answer-later collector on Linux.
  *
- * Input validation: title/message/prompt fields are sanitized before being
- * embedded in an osascript script fragment or passed as a zenity/notify-send
- * argument (and, as ever, before they reach a Windows form). Every spawn goes
- * through the bounded argv runner (yuzu::agent::run_bounded_subprocess) with
- * clean argv end to end on every OS — no shell is ever invoked. On macOS,
- * osascript's own multi-statement `-e` form carries each AppleScript fragment
- * as its own argv element (ADR-3002 Decision 5: osascript is the deepest
- * interpreter intentionally invoked and sets the rung, but the outer spawn is
- * argv-clean). On Linux, zenity/notify-send are plain binaries with no
- * interpreter role at all — ordinary rung-2 argv candidates, each flag/value
- * its own argv element. Only alphanumeric, spaces, and safe punctuation are
- * allowed through sanitize().
+ * Input validation: title/message/prompt fields are sanitized before they reach a
+ * form, a panel or a zenity/notify-send argument. On Linux every spawn goes through
+ * the bounded argv runner (yuzu::agent::run_bounded_subprocess) with clean argv end
+ * to end — no shell is ever invoked: zenity/notify-send are plain binaries with no
+ * interpreter role at all (ordinary rung-2 argv candidates), each flag/value its own
+ * argv element. Only alphanumeric, spaces, and safe punctuation are allowed through
+ * sanitize().
  */
 
 #include <yuzu/plugin.hpp>
@@ -46,7 +48,6 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
-#include <cstdlib>
 #include <format>
 #include <span>
 #include <string>
@@ -63,9 +64,13 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <win_str.hpp>  // shared yuzu::win wide<->UTF-8 helpers (#1681)
-#else
-#include <yuzu/agent/runner_status.hpp>     // yuzu::agent::forward_runner_failure (ABI4 result seam)
-#include <yuzu/agent/subprocess_runner.hpp> // yuzu::agent::run_bounded_subprocess (arch-L1)
+#elif defined(__linux__)
+#include "interaction_form_tools.hpp" // show_notify_tool, notify_provenance
+#endif
+
+// The OSes that draw message_box, input and survey from the shared form model.
+#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
+#define YUZU_INTERACTION_FORMS 1
 #endif
 
 namespace {
@@ -77,14 +82,9 @@ namespace {
  * message/prompt. Blocks backticks, $, |, ;, &, <, >, (, ), {, }, [, ], \,
  * newlines, single quotes, double quotes, and other metacharacters.
  *
- * M13: Single and double quotes are blocked on macOS/Linux because
- * osascript's AppleScript fragments embed this text inside their own string
- * literal syntax (`"..."`) — an unescaped quote would break out of that
- * literal into the surrounding script, an AppleScript-syntax injection even
- * though the outer process spawn itself is clean argv with no shell involved.
- * Allowing quotes would enable exactly that break-out. On Windows the text
- * goes to a native form and Shell_NotifyIconW, where quotes are safe — but we
- * block them uniformly for defense-in-depth.
+ * The text goes to a native form or panel (Windows, macOS) or to a zenity/
+ * notify-send argument (Linux), where quotes are safe — but they are blocked
+ * uniformly on every OS for defense-in-depth (M13).
  */
 bool is_safe_char(char c) {
     if (c >= 'a' && c <= 'z') return true;
@@ -92,9 +92,7 @@ bool is_safe_char(char c) {
     if (c >= '0' && c <= '9') return true;
     // Safe punctuation: space, period, comma, hyphen, underscore, colon,
     // question mark, exclamation, slash, at, hash, percent, plus, equals.
-    // Note: single quote and double quote are intentionally excluded (M13)
-    // to prevent AppleScript string-literal injection into the script
-    // fragments these values are embedded in.
+    // Note: single quote and double quote are intentionally excluded (M13).
     switch (c) {
     case ' ':  case '.':  case ',':  case '-':  case '_':
     case ':':  case '?':  case '!':  case '/':  case '@':
@@ -133,102 +131,6 @@ bool require_param(yuzu::CommandContext& ctx, std::string_view value,
     }
     return true;
 }
-
-#if !defined(_WIN32)
-// A generous per-call wall-clock bound for the interaction dialog spawns.
-// osascript/zenity/notify-send calls are interactive and can legitimately
-// block on a user, so this is deliberately long — it only fires on a
-// genuinely wedged invocation.
-constexpr std::chrono::seconds kInteractionCmdDeadline{120};
-
-#if defined(__APPLE__)
-// The stable, well-known location of osascript -- the only candidate probed
-// (ADR-3002 "tool path probing"): probe_tool_path() verifies it exists and
-// is executable at call time rather than assuming a hardcoded path is safe
-// to exec unchecked.
-constexpr const char* kOsascriptPath = "/usr/bin/osascript";
-#elif defined(__linux__)
-// zenity/notify-send ship at one of these paths across the mainstream
-// Linux distros this agent targets.
-const std::vector<std::string> kZenityPaths = {"/usr/bin/zenity", "/usr/local/bin/zenity"};
-const std::vector<std::string> kNotifySendPaths = {"/usr/bin/notify-send",
-                                                   "/usr/local/bin/notify-send"};
-
-/**
- * Whether this process has a plausible GUI session to talk to. zenity fails
- * to connect ("Failed to open display", exit 1) when neither an X11 DISPLAY
- * nor a Wayland WAYLAND_DISPLAY is set -- the normal state for a headless
- * daemon, which is the ordinary deployment posture for a Linux Yuzu agent
- * (docs/agent-privilege-model.md). zenity's own exit-code contract cannot
- * distinguish that delivery failure from a real user decline -- `--info`
- * has no decline at all, so ANY nonzero exit there is a delivery failure
- * with no legitimate alternate reading, and `--question`/`--entry` collapse
- * a real Cancel/No onto the exact same exit code a display failure produces
- * (verified live: `DISPLAY= zenity --question/--info/--entry ...` -> exit 1,
- * "Failed to open display", indistinguishable from rc=1 on a real display).
- * Checking this UPFRONT, before ever spawning zenity, closes that honest-
- * status gap at its root instead of trying to infer it from an ambiguous
- * exit code after the fact.
- */
-bool has_linux_display_session() {
-    const char* display = std::getenv("DISPLAY");
-    const char* wayland = std::getenv("WAYLAND_DISPLAY");
-    return (display && *display) || (wayland && *wayland);
-}
-#endif
-
-/**
- * Result of run_tool(): the captured output plus the process exit code,
- * from a single run_bounded_subprocess round trip.
- */
-struct CommandResult {
-    std::string output;
-    int exit_code = -1;
-    // Full runner result, kept alongside output/exit_code so a caller can
-    // forward a genuine runner-level failure (spawn error/deadline/cancel/
-    // signal death) through the ABI4 result seam (runner_status.hpp) before
-    // ever trusting exit_code/output as a real dialog outcome -- see
-    // classify_posix_capture in interaction_parsers.hpp.
-    yuzu::agent::SubprocessResult res;
-};
-
-/**
- * Run a tool via clean argv through the bounded, fork-lock-covered,
- * CLOEXEC-pipe runner (arch-L1) -- no shell involved, so there is nothing to
- * quote or escape. `merge_stderr` folds the tool's stderr into `output`
- * (the old shell string's `2>&1`); the default (false) discards it, the
- * runner's native equivalent of the old `2>/dev/null`.
- *
- * Captures output and exit status in ONE invocation (unlike calling two
- * separate runner calls, which would run an interactive dialog -- e.g. an
- * osascript dialog -- twice), so a caller can tell "the tool ran and
- * produced this text" apart from "the tool failed" (non-zero exit, e.g. no
- * reachable GUI session for the daemon to display a dialog on) without a
- * second round trip.
- *
- * An empty argv[0] (a probe_tool_path miss) is rejected before ever
- * attempting an OS call, reporting the same shape run_bounded_subprocess
- * uses for its own runtime-reject (tool_ran=false) -- the same idiom
- * users_plugin.cpp's run_tool() uses.
- */
-CommandResult run_tool(std::vector<std::string> argv, bool merge_stderr = false) {
-    if (argv.empty() || argv.front().empty()) {
-        return CommandResult{};
-    }
-    auto res = yuzu::agent::run_bounded_subprocess(
-        argv, yuzu::agent::SubprocessOptions{.deadline = kInteractionCmdDeadline,
-                                             .merge_stderr = merge_stderr});
-    CommandResult result;
-    result.output = res.output;
-    result.exit_code = res.exit_code;
-    while (!result.output.empty() &&
-           (result.output.back() == '\n' || result.output.back() == '\r')) {
-        result.output.pop_back();
-    }
-    result.res = std::move(res);
-    return result;
-}
-#endif // !_WIN32
 
 // ── Platform: notify ──────────────────────────────────────────────────────────
 
@@ -319,74 +221,39 @@ int platform_notify(yuzu::CommandContext& ctx, const std::string& title,
 
 #elif defined(__APPLE__)
 
+/// A transient panel in the corner of the screen, in the user's session (interaction_form_mac.mm), for
+/// the shorter of kNotifyShow and what the call has left less the form return margin. A panel that could
+/// not be made shows nothing, and the answer says so.
 int platform_notify(yuzu::CommandContext& ctx, const std::string& title,
                     const std::string& message, const std::string& /*type*/) {
-    std::string safe_title = sanitize(title);
-    std::string safe_msg = sanitize(message);
-
-    // sink: interaction/posix_osascript_notify#1 -- osascript given a
-    // script fragment via -e; no shell is involved (ADR-3002 Decision 5:
-    // rung-3 governed-interpreter site -- osascript is the deepest
-    // interpreter intentionally invoked and sets the rung; the outer spawn
-    // is argv-clean, not a Decision-7 shell exception -- see
-    // docs/agent-spawn-sink-manifest.md).
-    auto osascript_path = yuzu::agent::probe_tool_path({kOsascriptPath});
-    auto result = run_tool(
-        {osascript_path, "-e",
-         std::format("display notification \"{}\" with title \"{}\"", safe_msg, safe_title)});
-
-    if (result.exit_code == 0) {
-        ctx.write_output("status|ok");
-        return 0;
-    }
-    // Non-zero exit from osascript on a daemon most often means there is
-    // no reachable GUI session to post the notification to. Report that
-    // honestly rather than a bare "failed" (which reads like a bug in
-    // this plugin rather than an environment limitation) — but still
-    // return non-zero so the agent core records this command as a
-    // terminal FAILURE rather than SUCCESS, since nothing was ever shown
-    // to the user. forward_runner_failure is a no-op for a genuine
-    // nonzero osascript exit (TerminationReason::exited) and only sets the
-    // ABI4 typed status for an actual runner-level failure (spawn error,
-    // deadline, signal death, or an empty probe_tool_path miss).
-    yuzu::agent::forward_runner_failure(ctx, result.res);
-    ctx.write_output("status|unavailable|no reachable GUI session");
-    return 1;
+    constexpr std::chrono::seconds kNotifyShow{5};
+    const bool shown = yuzu::interaction::show_notify(
+        title, message, yuzu::interaction::form_wait(kNotifyShow, ctx.time_left_ms()));
+    const auto decision = yuzu::interaction::classify_notify_add(shown);
+    if (decision.unavailable)
+        ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              "interaction:notify_icon_failed");
+    ctx.write_output(decision.output_line);
+    return decision.rc;
 }
 
 #elif defined(__linux__)
 
+/// notify-send in the user's session (interaction_form_linux.cpp), for the shorter of kNotifyShow and
+/// what the call has left less the form return margin. A notification the tool did not show is reported
+/// as such, with the reason as its provenance: the tool is not installed, or it did not exit cleanly.
 int platform_notify(yuzu::CommandContext& ctx, const std::string& title,
                     const std::string& message, const std::string& type) {
-    std::string safe_title = sanitize(title);
-    std::string safe_msg = sanitize(message);
-
-    // Map type to urgency
-    std::string urgency = "normal";
-    if (type == "error") urgency = "critical";
-    else if (type == "warning") urgency = "normal";
-    else urgency = "low";
-
-    // sink: interaction/posix_notify_send#1 -- notify-send is a plain
-    // binary with no interpreter role; clean argv, no shell (ADR-3002
-    // Decision 1: rung-2 candidate).
-    auto notify_send_path = yuzu::agent::probe_tool_path(kNotifySendPaths);
-    // ADR-3002 Decision 6 argv hygiene: title/message are positional (no
-    // preceding --summary/--body flag), so sanitize()'s allowed leading '-'
-    // could otherwise be parsed as a notify-send option instead of data
-    // (e.g. a title of "-i" reads as --icon) -- "--" ends option parsing.
-    auto result = run_tool({notify_send_path, "-u", urgency, "--", safe_title, safe_msg});
-
-    if (result.exit_code == 0) {
-        ctx.write_output("status|ok");
-        return 0;
-    }
-    // A consumer keying off the command's execution-level return code
-    // (rather than parsing the status|error text) must not read a failed
-    // notification as a successful command -- matches the macOS leg above.
-    yuzu::agent::forward_runner_failure(ctx, result.res);
-    ctx.write_output("status|error|notify-send not available or failed");
-    return 1;
+    using namespace yuzu::interaction;
+    constexpr std::chrono::seconds kNotifyShow{5};
+    const NotifyToolEnd end =
+        show_notify_tool(title, message, type, form_wait(kNotifyShow, ctx.time_left_ms()));
+    const auto decision = classify_notify_add(end == NotifyToolEnd::shown);
+    if (decision.unavailable)
+        ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              notify_provenance(end));
+    ctx.write_output(decision.output_line);
+    return decision.rc;
 }
 
 #else
@@ -401,7 +268,7 @@ int platform_notify(yuzu::CommandContext& ctx, const std::string& /*title*/,
 
 // ── Platform: message_box ─────────────────────────────────────────────────────
 
-#ifdef _WIN32
+#ifdef YUZU_INTERACTION_FORMS
 
 /// Show `spec` for at most `fixed` (or what the call has left, less the margin), and report how it
 /// ended: the rows, the return code and the typed status come from the pure model.
@@ -437,143 +304,6 @@ int platform_message_box(yuzu::CommandContext& ctx, const std::string& title,
     return run_form_call(ctx, spec, std::chrono::seconds{270});
 }
 
-#elif defined(__APPLE__)
-
-int platform_message_box(yuzu::CommandContext& ctx, const std::string& title,
-                         const std::string& message, const std::string& buttons) {
-    std::string safe_title = sanitize(title);
-    std::string safe_msg = sanitize(message);
-
-    std::string btn_spec;
-    if (buttons == "yesno") {
-        btn_spec = "buttons {\"No\", \"Yes\"} default button \"Yes\"";
-    } else if (buttons == "okcancel") {
-        btn_spec = "buttons {\"Cancel\", \"OK\"} default button \"OK\"";
-    } else {
-        btn_spec = "buttons {\"OK\"} default button \"OK\"";
-    }
-
-    // Wrap the dialog in try/on-error and return a sentinel so an unreachable
-    // display server (this agent is a root LaunchDaemon with no Aqua/GUI
-    // session — see docs/agent-privilege-model.md) is reported honestly as
-    // not_reachable instead of a false button. The bare substring match this
-    // replaced fell through to "response|ok" for ANY unrecognised output,
-    // claiming the user clicked OK on a dialog that was never shown. The
-    // try/on-error idiom mirrors platform_input; capturing the error NUMBER
-    // keeps a genuine user-cancel (-128) distinct from an undeliverable
-    // session.
-    //
-    // sink: interaction/posix_osascript_message_box#1 -- osascript given a
-    // multi-statement script via -e flags, clean argv, no shell (ADR-3002
-    // Decision 5: rung-3 governed-interpreter site -- osascript is the
-    // deepest interpreter intentionally invoked and sets the rung; the
-    // outer spawn is argv-clean). safe_msg/safe_title are already
-    // sanitize()d (unsafe chars replaced with '_'); btn_spec and every
-    // sentinel/-e fragment are fixed compile-time literals — no
-    // operator-supplied text controls the argv's shape.
-    auto osascript_path = yuzu::agent::probe_tool_path({kOsascriptPath});
-    std::vector<std::string> argv = {osascript_path};
-    auto dialog_argv = yuzu::interaction::build_dialog_argv(safe_title, safe_msg, btn_spec);
-    argv.insert(argv.end(), dialog_argv.begin(), dialog_argv.end());
-    auto result = run_tool(argv, /*merge_stderr=*/true);
-
-    switch (yuzu::interaction::parse_dialog_result(result.output)) {
-    case yuzu::interaction::DialogOutcome::ok:
-        ctx.write_output("response|ok");
-        break;
-    case yuzu::interaction::DialogOutcome::cancel:
-        ctx.write_output("response|cancel");
-        break;
-    case yuzu::interaction::DialogOutcome::yes:
-        ctx.write_output("response|yes");
-        break;
-    case yuzu::interaction::DialogOutcome::no:
-        ctx.write_output("response|no");
-        break;
-    case yuzu::interaction::DialogOutcome::not_reachable:
-        // No GUI session / TCC denial / osascript failure — honest status,
-        // never a fabricated button. forward_runner_failure is a no-op for
-        // a genuine AppleScript-level error (TerminationReason::exited,
-        // e.g. a real non-(-128) osascript error number) and only sets the
-        // ABI4 typed status for an actual runner-level failure. Rides the
-        // new `status` result column AND returns terminal FAILURE so a
-        // generic success/failure consumer (the executions drawer, retry/
-        // automation logic) does not read a dialog that was never shown as
-        // SUCCESS. This matches the sibling actions notify/input/survey,
-        // which already return 1 for the identical undeliverable-session
-        // condition.
-        yuzu::agent::forward_runner_failure(ctx, result.res);
-        ctx.write_output("status|not_reachable");
-        return 1;
-    }
-    return 0;
-}
-
-#elif defined(__linux__)
-
-int platform_message_box(yuzu::CommandContext& ctx, const std::string& title,
-                         const std::string& message, const std::string& buttons) {
-    if (!has_linux_display_session()) {
-        // Closes the round-2 review blocker at its root: zenity's own exit
-        // code cannot distinguish "no display" from a real button press
-        // (--info has no legitimate nonzero reading at all), so check
-        // upfront rather than spawn and guess.
-        ctx.write_output("status|unavailable|no reachable GUI session");
-        return 1;
-    }
-
-    std::string safe_title = sanitize(title);
-    std::string safe_msg = sanitize(message);
-    auto zenity_path = yuzu::agent::probe_tool_path(kZenityPaths);
-
-    // sink: interaction/posix_zenity_message_box#1 -- zenity is a plain
-    // binary with no interpreter role; clean argv, no shell (ADR-3002
-    // Decision 1: rung-2 candidate).
-    if (buttons == "yesno") {
-        auto result = run_tool({zenity_path, "--question", "--title", safe_title, "--text",
-                                safe_msg});
-        // zenity's own contract: 0=Yes, 1=No, 5=timeout/ESC. -1 is the
-        // runner's documented sentinel for a genuine spawn error/deadline/
-        // signal death -- never to be misread as the user clicking No, the
-        // same honest-status gap already closed on the input/survey legs.
-        if (result.exit_code == -1) {
-            yuzu::agent::forward_runner_failure(ctx, result.res);
-            ctx.write_output("status|unavailable|zenity dialog failed to complete");
-            return 1;
-        }
-        ctx.write_output(result.exit_code == 0 ? "response|yes" : "response|no");
-    } else if (buttons == "okcancel") {
-        auto result = run_tool({zenity_path, "--question", "--title", safe_title, "--text",
-                                safe_msg, "--ok-label", "OK", "--cancel-label", "Cancel"});
-        if (result.exit_code == -1) {
-            yuzu::agent::forward_runner_failure(ctx, result.res);
-            ctx.write_output("status|unavailable|zenity dialog failed to complete");
-            return 1;
-        }
-        ctx.write_output(result.exit_code == 0 ? "response|ok" : "response|cancel");
-    } else {
-        auto result = run_tool({zenity_path, "--info", "--title", safe_title, "--text",
-                                safe_msg});
-        if (result.exit_code == -1) {
-            yuzu::agent::forward_runner_failure(ctx, result.res);
-            ctx.write_output("status|unavailable|zenity dialog failed to complete");
-            return 1;
-        }
-        // `--info` has no button to decline -- there is no legitimate
-        // reading of a nonzero exit here other than a delivery failure
-        // (e.g. a DISPLAY that is set but stale/unreachable, since the
-        // has_linux_display_session() check above only catches the unset
-        // case). Never fabricate response|ok on a dialog that may never
-        // have been shown.
-        if (result.exit_code != 0) {
-            ctx.write_output("status|unavailable|zenity dialog did not complete");
-            return 1;
-        }
-        ctx.write_output("response|ok");
-    }
-    return 0;
-}
-
 #else
 
 int platform_message_box(yuzu::CommandContext& ctx, const std::string& /*title*/,
@@ -586,7 +316,7 @@ int platform_message_box(yuzu::CommandContext& ctx, const std::string& /*title*/
 
 // ── Platform: input ───────────────────────────────────────────────────────────
 
-#ifdef _WIN32
+#ifdef YUZU_INTERACTION_FORMS
 
 int platform_input(yuzu::CommandContext& ctx, const std::string& title,
                    const std::string& prompt, const std::string& default_value) {
@@ -596,95 +326,6 @@ int platform_input(yuzu::CommandContext& ctx, const std::string& title,
     spec.body = prompt;
     spec.default_value = default_value;
     return run_form_call(ctx, spec, std::chrono::seconds{120});
-}
-
-#elif defined(__APPLE__)
-
-int platform_input(yuzu::CommandContext& ctx, const std::string& title,
-                   const std::string& prompt, const std::string& default_value) {
-    std::string safe_title = sanitize(title);
-    std::string safe_prompt = sanitize(prompt);
-    std::string safe_default = sanitize(default_value);
-
-    // "on error number err_num" + re-raising every code other than -128
-    // (the AppleScript "User canceled" error) ensures only a genuine Cancel
-    // click is converted to the "##CANCELLED##" sentinel at exit 0; any
-    // other failure (e.g. no reachable GUI session) propagates as a
-    // non-zero osascript exit so it is never misreported as cancellation.
-    //
-    // sink: interaction/posix_osascript_input#1 -- osascript given a
-    // multi-statement script via -e flags, clean argv, no shell (ADR-3002
-    // Decision 5: rung-3 governed-interpreter site -- osascript is the
-    // deepest interpreter intentionally invoked and sets the rung; the
-    // outer spawn is argv-clean).
-    auto osascript_path = yuzu::agent::probe_tool_path({kOsascriptPath});
-    std::vector<std::string> argv = {
-        osascript_path, "-e", "try",
-        "-e",
-        std::format("set result to text returned of (display dialog \"{}\" with title \"{}\" "
-                    "default answer \"{}\")",
-                    safe_prompt, safe_title, safe_default),
-        "-e", "return result",
-        "-e", "on error number err_num",
-        "-e", "if err_num is -128 then return \"##CANCELLED##\"",
-        "-e", "error number err_num",
-        "-e", "end try",
-    };
-    auto result = run_tool(argv, /*merge_stderr=*/true);
-
-    // The exit-code/output decision is the pure classify_input_capture (qe-L2,
-    // unit-tested): a non-zero exit is a delivery failure reported as an honest
-    // status|unavailable (never the error text wrapped as a response), the
-    // ##CANCELLED## sentinel is a user cancel, everything else is real input.
-    auto decision = yuzu::interaction::classify_input_capture(result.exit_code, result.output);
-    if (decision.rc != 0) {
-        // No-op for a genuine AppleScript-level error (TerminationReason::
-        // exited); sets the ABI4 typed status only for an actual
-        // runner-level failure, so a wedged/missing osascript is
-        // distinguishable on the wire from an honest no-GUI-session exit.
-        yuzu::agent::forward_runner_failure(ctx, result.res);
-    }
-    ctx.write_output(decision.output_line);
-    return decision.rc;
-}
-
-#elif defined(__linux__)
-
-int platform_input(yuzu::CommandContext& ctx, const std::string& title,
-                   const std::string& prompt, const std::string& default_value) {
-    if (!has_linux_display_session()) {
-        ctx.write_output("status|unavailable|no reachable GUI session");
-        return 1;
-    }
-
-    std::string safe_title = sanitize(title);
-    std::string safe_prompt = sanitize(prompt);
-    std::string safe_default = sanitize(default_value);
-
-    // sink: interaction/posix_zenity_input#1 -- zenity is a plain binary
-    // with no interpreter role; clean argv, no shell (ADR-3002 Decision 1:
-    // rung-2 candidate).
-    auto zenity_path = yuzu::agent::probe_tool_path(kZenityPaths);
-    auto result = run_tool({zenity_path, "--entry", "--title", safe_title, "--text", safe_prompt,
-                            "--entry-text", safe_default});
-
-    switch (yuzu::interaction::classify_posix_capture(result.exit_code)) {
-    case yuzu::interaction::PosixCaptureOutcome::runner_failure:
-        // exit_code == -1: the runner itself never produced a real zenity
-        // exit status (spawn error, deadline, or signal death) -- report it
-        // honestly instead of misreading it as the user clicking Cancel.
-        yuzu::agent::forward_runner_failure(ctx, result.res);
-        ctx.write_output("status|unavailable|zenity dialog failed to complete");
-        return 1;
-    case yuzu::interaction::PosixCaptureOutcome::cancelled:
-        // zenity's own contract: a real nonzero exit here is Cancel/dismiss.
-        ctx.write_output("cancelled|true");
-        break;
-    case yuzu::interaction::PosixCaptureOutcome::real_output:
-        ctx.write_output(std::format("response|{}", result.output));
-        break;
-    }
-    return 0;
 }
 
 #else
@@ -776,7 +417,7 @@ std::vector<SurveyQuestion> parse_questions_json(std::string_view json) {
 
 // ── Platform: survey ──────────────────────────────────────────────────────────
 
-#ifdef _WIN32
+#ifdef YUZU_INTERACTION_FORMS
 
 /// The form of a survey: the same sanitised text every leg shows.
 yuzu::interaction::FormSpec survey_spec(const std::string& title,
@@ -803,276 +444,6 @@ int platform_survey(yuzu::CommandContext& ctx, const std::string& title,
     return run_form_call(ctx, survey_spec(title, questions), std::chrono::seconds{600});
 }
 
-#elif defined(__APPLE__)
-
-int platform_survey(yuzu::CommandContext& ctx, const std::string& title,
-                    const std::vector<SurveyQuestion>& questions) {
-    // macOS: sequential osascript dialogs for each question. "cancelled|false"
-    // is emitted only after every question below has succeeded (see the tail
-    // of this function) — emitting it up front here would contradict a later
-    // "status|unavailable" or "cancelled|true" for the very same survey.
-    auto osascript_path = yuzu::agent::probe_tool_path({kOsascriptPath});
-
-    for (size_t i = 0; i < questions.size(); ++i) {
-        const auto& q = questions[i];
-        std::string safe_prompt = sanitize(q.prompt);
-        std::string safe_title = sanitize(title);
-
-        if (q.type == "yesno") {
-            // sink: interaction/posix_osascript_survey_yesno#1 -- osascript
-            // given a multi-statement script via -e flags, clean argv, no
-            // shell (ADR-3002 Decision 5: rung-3 governed-interpreter
-            // site -- osascript is the deepest interpreter intentionally
-            // invoked and sets the rung; the outer spawn is argv-clean).
-            std::vector<std::string> argv = {
-                osascript_path, "-e", "try",
-                "-e",
-                std::format("set r to button returned of (display dialog \"{}\" with title "
-                            "\"{}\" buttons {{\"No\", \"Yes\"}} default button \"Yes\")",
-                            safe_prompt, safe_title),
-                "-e", "return r",
-                "-e", "on error number err_num",
-                "-e", "if err_num is -128 then return \"##CANCELLED##\"",
-                "-e", "error number err_num",
-                "-e", "end try",
-            };
-            auto result = run_tool(argv, /*merge_stderr=*/true);
-            if (result.exit_code != 0) {
-                // osascript failed outright (not the AppleScript-level "on
-                // error", which exits 0) — no reachable GUI session. Stop
-                // the survey rather than fabricate an answer. Non-zero
-                // return so the agent core records this command as a
-                // terminal FAILURE rather than SUCCESS.
-                yuzu::agent::forward_runner_failure(ctx, result.res);
-                ctx.write_output("status|unavailable|no reachable GUI session");
-                return 1;
-            }
-            if (result.output == "##CANCELLED##") {
-                ctx.write_output("cancelled|true");
-                return 0;
-            }
-            // The AppleScript's button set is exactly {"No", "Yes"}, so a
-            // successful invocation should return exactly one of those two
-            // labels. Match exactly rather than by substring — anything
-            // else is unrecognized output, not a "no" answer, so it is
-            // reported honestly (non-zero) instead of fabricated.
-            if (result.output == "Yes") {
-                ctx.write_output(std::format("answer_{}|yes", i));
-            } else if (result.output == "No") {
-                ctx.write_output(std::format("answer_{}|no", i));
-            } else {
-                ctx.write_output("status|unavailable|unrecognized osascript response");
-                return 1;
-            }
-
-        } else if (q.type == "choice" && !q.choices.empty()) {
-            // Build AppleScript choose from list
-            std::string items;
-            std::vector<std::string> safe_choices;
-            safe_choices.reserve(q.choices.size());
-            for (size_t ci = 0; ci < q.choices.size(); ++ci) {
-                if (ci > 0) items += ", ";
-                safe_choices.push_back(sanitize(q.choices[ci]));
-                items += "\"" + safe_choices.back() + "\"";
-            }
-            // sink: interaction/posix_osascript_survey_choice#1 -- osascript
-            // given a multi-statement script via -e flags, clean argv, no
-            // shell (ADR-3002 Decision 5: rung-3 governed-interpreter
-            // site -- osascript is the deepest interpreter intentionally
-            // invoked and sets the rung; the outer spawn is argv-clean).
-            std::vector<std::string> argv = {
-                osascript_path, "-e", "try",
-                "-e",
-                "set r to choose from list {" + items + "} with title \"" + safe_title +
-                    "\" with prompt \"" + safe_prompt + "\"",
-                "-e", "if r is false then",
-                "-e", "return \"##CANCELLED##\"",
-                "-e", "else",
-                "-e", "return item 1 of r",
-                "-e", "end if",
-                "-e", "on error number err_num",
-                "-e", "if err_num is -128 then return \"##CANCELLED##\"",
-                "-e", "error number err_num",
-                "-e", "end try",
-            };
-            auto result = run_tool(argv, /*merge_stderr=*/true);
-            if (result.exit_code != 0) {
-                // Non-zero return so the agent core records this command
-                // as a terminal FAILURE rather than SUCCESS.
-                yuzu::agent::forward_runner_failure(ctx, result.res);
-                ctx.write_output("status|unavailable|no reachable GUI session");
-                return 1;
-            }
-            if (result.output == "##CANCELLED##") {
-                ctx.write_output("cancelled|true");
-                return 0;
-            }
-            // "choose from list" can only return an item from the list we
-            // supplied. Confirm the output matches one of the sanitized
-            // choices we offered rather than trusting it blindly — output
-            // that matches none of them is unrecognized, not a genuine
-            // selection, so it is reported honestly (non-zero) instead of
-            // fabricated.
-            bool recognized = std::find(safe_choices.begin(), safe_choices.end(),
-                                        result.output) != safe_choices.end();
-            if (!recognized) {
-                ctx.write_output("status|unavailable|unrecognized osascript response");
-                return 1;
-            }
-            ctx.write_output(std::format("answer_{}|{}", i, result.output));
-
-        } else {
-            // text input
-            // sink: interaction/posix_osascript_survey_text#1 -- osascript
-            // given a multi-statement script via -e flags, clean argv, no
-            // shell (ADR-3002 Decision 5: rung-3 governed-interpreter
-            // site -- osascript is the deepest interpreter intentionally
-            // invoked and sets the rung; the outer spawn is argv-clean).
-            std::vector<std::string> argv = {
-                osascript_path, "-e", "try",
-                "-e",
-                std::format("set r to text returned of (display dialog \"{}\" with title \"{}\" "
-                            "default answer \"\")",
-                            safe_prompt, safe_title),
-                "-e", "return r",
-                "-e", "on error number err_num",
-                "-e", "if err_num is -128 then return \"##CANCELLED##\"",
-                "-e", "error number err_num",
-                "-e", "end try",
-            };
-            auto result = run_tool(argv, /*merge_stderr=*/true);
-            if (result.exit_code != 0) {
-                // Non-zero return so the agent core records this command
-                // as a terminal FAILURE rather than SUCCESS.
-                yuzu::agent::forward_runner_failure(ctx, result.res);
-                ctx.write_output("status|unavailable|no reachable GUI session");
-                return 1;
-            }
-            if (result.output == "##CANCELLED##") {
-                ctx.write_output("cancelled|true");
-                return 0;
-            }
-            ctx.write_output(std::format("answer_{}|{}", i, result.output));
-        }
-    }
-    // All questions completed without failure or cancellation — only now is
-    // it accurate to report the survey as not cancelled.
-    ctx.write_output("cancelled|false");
-    ctx.write_output(std::format("question_count|{}", questions.size()));
-    return 0;
-}
-
-#elif defined(__linux__)
-
-int platform_survey(yuzu::CommandContext& ctx, const std::string& title,
-                    const std::vector<SurveyQuestion>& questions) {
-    // Linux: sequential zenity dialogs for each question. "cancelled|false"
-    // is emitted only after every question below has succeeded (see the tail
-    // of this function) — matching macOS/Windows; emitting it up front here
-    // would contradict a later "status|unavailable" or "cancelled|true" for
-    // the very same survey.
-    if (!has_linux_display_session()) {
-        ctx.write_output("status|unavailable|no reachable GUI session");
-        return 1;
-    }
-
-    auto zenity_path = yuzu::agent::probe_tool_path(kZenityPaths);
-
-    for (size_t i = 0; i < questions.size(); ++i) {
-        const auto& q = questions[i];
-        std::string safe_prompt = sanitize(q.prompt);
-        std::string safe_title = sanitize(title);
-
-        if (q.type == "yesno") {
-            // sink: interaction/posix_zenity_survey_yesno#1 -- zenity is a
-            // plain binary with no interpreter role; clean argv, no shell
-            // (ADR-3002 Decision 1: rung-2 candidate).
-            //
-            // Not classify_posix_capture: zenity's yesno leg has a genuine
-            // three-way exit-code contract (0=Yes, 1=No, 5=timeout/ESC) that
-            // classifier's two-way real_output/cancelled split would collapse
-            // (a real "No" click, rc=1, would misclassify as "cancelled").
-            // The runner-failure sentinel is still checked explicitly first
-            // -- without it, a genuine spawn/deadline failure (exit_code=-1)
-            // fell into the rc!=0 branch and reported a fabricated "no" (the
-            // same honest-status gap this PR closes on the sibling
-            // choice/text legs below).
-            auto result = run_tool({zenity_path, "--question", "--title", safe_title, "--text",
-                                    safe_prompt});
-            if (result.exit_code == -1) {
-                yuzu::agent::forward_runner_failure(ctx, result.res);
-                ctx.write_output("status|unavailable|zenity dialog failed to complete");
-                return 1;
-            }
-            if (result.exit_code == 5) { // zenity returns 5 for timeout/ESC
-                ctx.write_output("cancelled|true");
-                return 0;
-            }
-            ctx.write_output(std::format("answer_{}|{}", i, result.exit_code == 0 ? "yes" : "no"));
-
-        } else if (q.type == "choice" && !q.choices.empty()) {
-            // sink: interaction/posix_zenity_survey_choice#1 -- zenity is a
-            // plain binary with no interpreter role; clean argv, no shell
-            // (ADR-3002 Decision 1: rung-2 candidate). Each choice is its own
-            // trailing positional argv element (zenity --list's own contract)
-            // rather than a space-joined, individually-quoted shell string.
-            std::vector<std::string> argv = {zenity_path,  "--list", "--title",
-                                             safe_title,   "--text", safe_prompt,
-                                             "--column=Option"};
-            // ADR-3002 Decision 6 argv hygiene: the choices are trailing
-            // positional argv elements with no preceding flag, so a choice
-            // starting with '-' (sanitize() allows a leading hyphen) could
-            // otherwise be parsed as a zenity option instead of a list item
-            // (e.g. "-timeout" -> "This option is not available") -- "--"
-            // ends option parsing before the first positional element.
-            argv.push_back("--");
-            for (const auto& ch : q.choices) {
-                argv.push_back(sanitize(ch));
-            }
-            auto result = run_tool(argv);
-
-            switch (yuzu::interaction::classify_posix_capture(result.exit_code)) {
-            case yuzu::interaction::PosixCaptureOutcome::runner_failure:
-                yuzu::agent::forward_runner_failure(ctx, result.res);
-                ctx.write_output("status|unavailable|zenity dialog failed to complete");
-                return 1;
-            case yuzu::interaction::PosixCaptureOutcome::cancelled:
-                ctx.write_output("cancelled|true");
-                return 0;
-            case yuzu::interaction::PosixCaptureOutcome::real_output:
-                ctx.write_output(std::format("answer_{}|{}", i, result.output));
-                break;
-            }
-
-        } else {
-            // text entry
-            // sink: interaction/posix_zenity_survey_text#1 -- zenity is a
-            // plain binary with no interpreter role; clean argv, no shell
-            // (ADR-3002 Decision 1: rung-2 candidate).
-            auto result = run_tool({zenity_path, "--entry", "--title", safe_title, "--text",
-                                    safe_prompt});
-
-            switch (yuzu::interaction::classify_posix_capture(result.exit_code)) {
-            case yuzu::interaction::PosixCaptureOutcome::runner_failure:
-                yuzu::agent::forward_runner_failure(ctx, result.res);
-                ctx.write_output("status|unavailable|zenity dialog failed to complete");
-                return 1;
-            case yuzu::interaction::PosixCaptureOutcome::cancelled:
-                ctx.write_output("cancelled|true");
-                return 0;
-            case yuzu::interaction::PosixCaptureOutcome::real_output:
-                ctx.write_output(std::format("answer_{}|{}", i, result.output));
-                break;
-            }
-        }
-    }
-    // All questions completed without failure or cancellation — only now is
-    // it accurate to report the survey as not cancelled.
-    ctx.write_output("cancelled|false");
-    ctx.write_output(std::format("question_count|{}", questions.size()));
-    return 0;
-}
-
 #else
 
 int platform_survey(yuzu::CommandContext& ctx, const std::string& /*title*/,
@@ -1087,24 +458,25 @@ int platform_survey(yuzu::CommandContext& ctx, const std::string& /*title*/,
 //
 // Per-OS rung split (docs/agent-spawn-sink-manifest.md is the authoritative
 // evidence ledger; this table must stay consistent with it):
-// linux: notify/message_box/input/survey spawn notify-send/zenity via clean
-// argv through run_bounded_subprocess -- rung 2 (plain binaries, no
-// interpreter role; ADR-3002 Decision 1). has_linux_display_session() checks
-// DISPLAY/WAYLAND_DISPLAY upfront before ever spawning, but that is a
-// runtime honest-degrade path, not a change to the platform's rung.
-// macos: the same four actions spawn osascript via its own multi-`-e` argv
-// form -- rung 3 (ADR-3002 Decision 5: osascript is the deepest interpreter
-// intentionally invoked and sets the rung, even though the outer spawn is
-// argv-clean). macOS additionally has no reachable Aqua/GUI session when
-// running as a root LaunchDaemon (docs/agent-privilege-model.md); the code
-// explicitly detects and reports that ("no reachable GUI session" /
-// "not_reachable"), so those 4 legs are CONSTRAINED rather than SUPPORTED.
+// linux: all four run in the signed-in user's session, in the user-session
+// helper, reached through the agent's user-session bridge. notify spawns
+// notify-send and message_box/input/survey spawn zenity, via clean argv
+// through run_bounded_subprocess -- rung 2 (plain binaries, no interpreter
+// role; ADR-3002 Decision 1). The form tools check the session's display
+// socket before spawning, but that is a runtime honest-degrade path, not a
+// change to the platform's rung.
 // windows: all four run in the signed-in user's session, in the user-session
 // helper, reached through the agent's user-session bridge. message_box,
 // input and survey are one native Win32 form (interaction_form_win.cpp) and
 // notify is Shell_NotifyIconW: no interpreter and no subprocess, rung 1.
+// macos: the same bridge, the helper a LaunchAgent starts in the console
+// user's session or a named user's (kMacSessionNote, kMacSurveyNote):
+// message_box, input and survey are one native AppKit form
+// (interaction_form_mac.mm) and notify is a transient panel; no interpreter
+// and no subprocess, rung 1.
 // survey_result and survey_cancel are answered by the agent core from its
-// store on Windows; on Linux and macOS they are planned with the bridge.
+// store on Windows and macOS; on Linux they are planned (a survey there is
+// shown now, with no answer-later collector).
 // set_dnd is a pure in-process KV-store write on every OS (rung 1).
 constexpr const char* kWindowsSessionNote =
     "runs in the signed-in user's session; not_reachable when nobody is signed in or the "
@@ -1112,34 +484,44 @@ constexpr const char* kWindowsSessionNote =
 constexpr const char* kWindowsNotifyNote =
     "runs in the signed-in user's session; not_reachable when nobody is signed in or the "
     "installer task is absent; can be suppressed by the user's notification settings";
+constexpr const char* kMacSessionNote =
+    "runs in the console user's session, or in the session of the user session_user names when "
+    "that user is signed in off the console (a form there is not seen until the user switches "
+    "back to it); not_reachable when nobody is signed in on the console, when the named user is "
+    "not signed in, when the session helper is not installed, or when this build carries no "
+    "signing identity for it";
+constexpr const char* kMacSurveyNote =
+    "runs in the console user's session, whatever session_user names; not_reachable when nobody is "
+    "signed in on the console, when session_user names a user who is not the console user, when "
+    "the session helper is not installed, or when this build carries no signing identity for it";
+constexpr const char* kLinuxSessionNote =
+    "runs in the signed-in user's graphical session; not_reachable when nobody is signed in to one, "
+    "on a kernel without SO_PEERPIDFD, or when the session helper units are not installed; "
+    "unavailable when the dialog tool is not installed or the display cannot be reached";
 
 const YuzuActionDescriptor kActionDescriptors[] = {
     {"notify",
-     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "notify_send", nullptr},
+     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "user_session_bridge+notify_send", kLinuxSessionNote},
      /* macos   = */
-     {YUZU_SUPPORT_CONSTRAINED, 3, "osascript",
-      "no reachable GUI session under a headless/root LaunchDaemon"},
+     {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+native_panel", kMacSessionNote},
      /* windows = */
      {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+shell_notifyicon", kWindowsNotifyNote}},
     {"message_box",
-     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "zenity", nullptr},
+     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "user_session_bridge+zenity", kLinuxSessionNote},
      /* macos   = */
-     {YUZU_SUPPORT_CONSTRAINED, 3, "osascript",
-      "no reachable GUI session under a headless/root LaunchDaemon"},
+     {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+native_form", kMacSessionNote},
      /* windows = */
      {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+native_form", kWindowsSessionNote}},
     {"input",
-     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "zenity", nullptr},
+     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "user_session_bridge+zenity", kLinuxSessionNote},
      /* macos   = */
-     {YUZU_SUPPORT_CONSTRAINED, 3, "osascript",
-      "no reachable GUI session under a headless/root LaunchDaemon"},
+     {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+native_form", kMacSessionNote},
      /* windows = */
      {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+native_form", kWindowsSessionNote}},
     {"survey",
-     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "zenity", nullptr},
+     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "user_session_bridge+zenity", kLinuxSessionNote},
      /* macos   = */
-     {YUZU_SUPPORT_CONSTRAINED, 3, "osascript",
-      "no reachable GUI session under a headless/root LaunchDaemon"},
+     {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+native_form", kMacSurveyNote},
      /* windows = */
      {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+native_form", kWindowsSessionNote}},
     {"set_dnd",
@@ -1148,37 +530,41 @@ const YuzuActionDescriptor kActionDescriptors[] = {
      /* windows = */ {YUZU_SUPPORT_SUPPORTED, 1, "local_kv_store", nullptr}},
     {"survey_result",
      /* linux   = */ {YUZU_SUPPORT_PLANNED, 1, "user_session_bridge", nullptr},
-     /* macos   = */ {YUZU_SUPPORT_PLANNED, 1, "user_session_bridge", nullptr},
+     /* macos   = */ {YUZU_SUPPORT_SUPPORTED, 1, "agent_store", nullptr},
      /* windows = */ {YUZU_SUPPORT_SUPPORTED, 1, "agent_store", nullptr}},
     {"survey_cancel",
      /* linux   = */ {YUZU_SUPPORT_PLANNED, 1, "user_session_bridge", nullptr},
-     /* macos   = */ {YUZU_SUPPORT_PLANNED, 1, "user_session_bridge", nullptr},
+     /* macos   = */ {YUZU_SUPPORT_SUPPORTED, 1, "agent_store", nullptr},
      /* windows = */ {YUZU_SUPPORT_SUPPORTED, 1, "agent_store", nullptr}},
 };
 
 // ── Session bridge declarations (ABI v5) ────────────────────────────────────
 //
-// Never #ifdef'd on the target OS: os_mask says where each entry applies. On Windows the four
-// dialog actions run in the user's session, in the helper, never in the agent daemon; a survey may
-// be answered later, by the `survey` collector, which the core serves through survey_result and
-// survey_cancel. Linux and macOS declare nothing yet, so their legs are untouched. The longest one
-// call may take is each action's form time (270 s, 120 s, 600 s) with room to return the answer.
+// Never #ifdef'd on the target OS: os_mask says where each entry applies. On every OS the four dialog
+// actions run in the user's session, in the helper, never in the agent daemon. On Windows and macOS a
+// survey may be answered later, by the `survey` collector, which the core serves through survey_result
+// and survey_cancel; on Linux a survey is shown at once, so its entry names no collector and the
+// collector is declared for Windows and macOS only. The longest one call may take is each action's
+// form time (270 s, 120 s, 600 s) with room to return the answer.
 // do-not-disturb is read from storage in the helper, so a change made in the daemon is seen there.
 
-constexpr std::uint32_t kWindowsOnly = YUZU_SESSION_OS_WINDOWS;
+constexpr std::uint32_t kDialogOs =
+    YUZU_SESSION_OS_LINUX | YUZU_SESSION_OS_MACOS | YUZU_SESSION_OS_WINDOWS;
+constexpr std::uint32_t kCollectorOs = YUZU_SESSION_OS_MACOS | YUZU_SESSION_OS_WINDOWS;
 
 int survey_collect(YuzuPluginContext* plugin, YuzuStreamContext* stream, const YuzuParam* params,
                    size_t count);
 
 const YuzuSessionAction kSessionActions[] = {
-    {"notify", kWindowsOnly, 30, nullptr},
-    {"message_box", kWindowsOnly, 300, nullptr},
-    {"input", kWindowsOnly, 150, nullptr},
-    {"survey", kWindowsOnly, 630, "survey"},
+    {"notify", kDialogOs, 30, nullptr},
+    {"message_box", kDialogOs, 300, nullptr},
+    {"input", kDialogOs, 150, nullptr},
+    {"survey", kCollectorOs, 630, "survey"},
+    {"survey", YUZU_SESSION_OS_LINUX, 630, nullptr},
 };
 
 const YuzuSessionCollector kSessionCollectors[] = {
-    {"survey", kWindowsOnly, &survey_collect, "survey_result", "survey_cancel"},
+    {"survey", kCollectorOs, &survey_collect, "survey_result", "survey_cancel"},
 };
 
 const char* const kSessionStorageKeys[] = {yuzu::interaction::kDndStateKey, nullptr};
@@ -1204,7 +590,7 @@ bool is_dnd_active(yuzu::PluginContext storage) {
 /// and nothing will be, and YUZU_COLLECT_RETRY otherwise (the daemon shows it again).
 int survey_collect(YuzuPluginContext* plugin, YuzuStreamContext* stream, const YuzuParam* params,
                    size_t count) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     try {
         yuzu::StreamContext rows{stream};
         if (is_dnd_active(yuzu::PluginContext{plugin})) {
@@ -1238,7 +624,7 @@ int survey_collect(YuzuPluginContext* plugin, YuzuStreamContext* stream, const Y
     (void)stream;
     (void)params;
     (void)count;
-    return YUZU_COLLECT_RETRY; // declared for Windows only: the host never runs it elsewhere
+    return YUZU_COLLECT_RETRY; // declared for Windows and macOS only: the host never runs it elsewhere
 #endif
 }
 
@@ -1286,7 +672,7 @@ public:
     }
 
     void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {
-#ifdef _WIN32
+#ifdef YUZU_INTERACTION_FORMS
         yuzu::interaction::release_form_resources();
 #endif
     }
@@ -1305,7 +691,7 @@ public:
             return do_set_dnd(ctx, params);
         if (action == "survey_result" || action == "survey_cancel") {
             // The agent core answers these from its store. They reach the plugin only where the
-            // core did not take them: an OS with no answer-later survey.
+            // core did not take them: an OS with no answer-later survey (Linux).
             ctx.write_output("status|error|answer-later surveys are not available on this OS");
             return 1;
         }

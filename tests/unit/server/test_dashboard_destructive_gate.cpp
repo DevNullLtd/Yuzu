@@ -348,7 +348,8 @@ TEST_CASE("dashboard execute: a secret denial says what it is, never 'Not permit
     using yuzu::server::detail::DispatchDenial;
     using yuzu::server::detail::DispatchDenialReason;
     for (const auto reason : {DispatchDenialReason::SecretNotConfigured,
-                              DispatchDenialReason::SecretUnavailable}) {
+                              DispatchDenialReason::SecretUnavailable,
+                              DispatchDenialReason::SecretNotUtf8}) {
         const std::string token(yuzu::server::detail::to_string(reason));
         INFO(token);
         ExecHarness h;

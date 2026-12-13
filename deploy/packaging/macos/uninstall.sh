@@ -59,6 +59,8 @@ MODE_FILE="$YUZU_LIB/package-mode"
 MANIFEST="$YUZU_LIB/package-files.list"
 HASHES="$YUZU_LIB/package-files.sha256"
 LOOSE_BIN="/usr/local/bin"
+LAUNCH_AGENT_DIR="/Library/LaunchAgents"
+HELPER_LABEL="com.yuzu.session-helper"
 LEGACY_APP="/Library/Application Support/Yuzu/YuzuAgent.app"
 LEGACY_TEAM_ID="7RLSYL2JM7"
 LEGACY_APP_ID="7RLSYL2JM7.co.uk.devnullsecurity.yuzu-agent"
@@ -216,6 +218,19 @@ remove_receipted_plugins() {
     done <<< "$receipt"
 }
 
+# The session helper's job is loaded in the gui domain of every signed-in user,
+# so removing its files would leave the job and any running helper behind. One
+# bootout per uid that owns a loginwindow process: the process table lists a
+# directory account's session exactly as a local account's, and uid 0 is no GUI
+# session. Best effort: a user who is not signed in has no job loaded.
+boot_out_session_helpers() {
+    local uid command
+    while read -r uid command; do
+        [[ "$uid" =~ ^[1-9][0-9]*$ && "$command" == */loginwindow ]] || continue
+        launchctl bootout "gui/$uid/$HELPER_LABEL" >/dev/null 2>&1 || true
+    done < <(/bin/ps -axo uid=,comm=)
+}
+
 # Interrupted-install state is cleared once the agent has stopped and before
 # anything is removed, pointer before snapshots: with no pointer, no later
 # recovery can restore (and restart) the agent this script removes (PR #4482
@@ -258,6 +273,7 @@ stop_service || {
     exit 1; }
 clear_recovery_state
 retire_legacy_app
+boot_out_session_helpers
 if [[ ! -f "$MANIFEST" ]]; then
     remove_receipted_plugins
 elif manifest_is_stale; then
@@ -276,6 +292,8 @@ rm -rf "/Library/Application Support/YuzuAgent/YuzuAgent.app" \
 rm -f "$LOOSE_BIN/yuzu-agent" "$LOOSE_BIN/.yuzu-agent.incoming" \
       "$LOOSE_BIN/yuzu-agent.old" "$LOOSE_BIN/.yuzu-update-verified" \
       "$LOOSE_BIN/libyuzu_agent_core.dylib" "$LOOSE_BIN/.libyuzu_agent_core.incoming.dylib" \
+      "$LOOSE_BIN/yuzu-session-helper" "$LOOSE_BIN/.yuzu-session-helper.incoming" \
+      "$LAUNCH_AGENT_DIR/$HELPER_LABEL.plist" "$LAUNCH_AGENT_DIR/.$HELPER_LABEL.incoming.plist" \
       /usr/local/lib/libyuzu_agent_core.dylib /usr/local/lib/.libyuzu_agent_core.incoming.dylib \
       "$YUZU_LIB/.bundle-contents.incoming.zip" \
       "$PLIST" /Library/LaunchDaemons/.com.yuzu.agent.incoming.plist \

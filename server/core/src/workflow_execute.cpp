@@ -578,9 +578,9 @@ namespace {
 
 /// The zero-reach causes a workflow step's dispatch can note (`classify_zero_reach` minus
 /// `invalid_scope`: a workflow names its agents, so the dispatch never parses a scope), and the
-/// four chokepoint denials that are not permission refusals, each under its own reason token
+/// five chokepoint denials that are not permission refusals, each under its own reason token
 /// (`zero_reach_denial`).
-constexpr std::array<std::string_view, 14> kStepZeroReachCauses{
+constexpr std::array<std::string_view, 15> kStepZeroReachCauses{
     zero_reach_token(ZeroReachCause::Denied),
     zero_reach_token(ZeroReachCause::ContainmentUnreadable),
     zero_reach_token(ZeroReachCause::RouteUnreadable),
@@ -594,7 +594,8 @@ constexpr std::array<std::string_view, 14> kStepZeroReachCauses{
     detail::to_string(detail::DispatchDenialReason::Unclassified),
     detail::to_string(detail::DispatchDenialReason::Ambiguous),
     detail::to_string(detail::DispatchDenialReason::SecretNotConfigured),
-    detail::to_string(detail::DispatchDenialReason::SecretUnavailable)};
+    detail::to_string(detail::DispatchDenialReason::SecretUnavailable),
+    detail::to_string(detail::DispatchDenialReason::SecretNotUtf8)};
 
 constexpr std::string_view kReasonDeadlineExceeded = "deadline_exceeded";
 constexpr std::string_view kReasonServerShutdown = "server_shutdown";

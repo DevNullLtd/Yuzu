@@ -2452,7 +2452,7 @@ message ReattachResponse {
     `AgentDecommissionStores`; (b) register it in `agent_decommission.cpp`'s registration list;
     (c) bump `kCascadeStoreCount` in `tests/unit/server/test_agent_decommission.cpp`; (d) add it
     to the blast-radius lists in `sle_routes.hpp`/`.cpp`, `rest_api_v1.cpp`'s delete block,
-    ADR-0024 Decisions 9 and 11, and `docs/user-manual/rest-api.md`.
+    ADR-3018 Decisions 9 and 11, and `docs/user-manual/rest-api.md`.
   - **Cascade against a concurrent registration.** The cascade's delete does not take
     `registration_lock_for`. A registration that commits after the delete re-creates the row. That
     is by design: an agent still connected after a decommission re-registers and is present
@@ -3476,7 +3476,7 @@ of every ~30 s. The content is unchanged.
   fields (hostname, os, arch, version, scopable tags, plugin set; no secret) and its retention
   (until decommission).
 - The decommission blast-radius lists: `sle_routes.hpp`/`.cpp`, `rest_api_v1.cpp`'s delete block,
-  ADR-0024 Decisions 9 and 11, and `docs/user-manual/rest-api.md` (the cascade header's step (d)).
+  ADR-3018 Decisions 9 and 11, and `docs/user-manual/rest-api.md` (the cascade header's step (d)).
 - `docs/auth-architecture.md`: the gateway no longer holds enrollment tokens; reattach authority.
 - `docs/user-manual/audit-log.md`: the `agent.reattach` refusal row; the
   `viz.fleet_topology.invalidate` row, which today says the request forced a cache invalidation

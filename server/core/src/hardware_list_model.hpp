@@ -19,6 +19,7 @@
 /// orders, filters, and paginates that roster — it never fetches it.
 
 #include "authz_model.hpp"                // authz::VisibleSet
+#include "device_ci_kinds.hpp"           // DeviceCiSectionDef (the constexpr section registry only)
 #include "device_containment_render.hpp" // kContainmentUi
 #include "device_inventory_types.hpp"    // DeviceCiRecord, CiReadError
 #include "digest_fn.hpp"                 // DigestFn (the verify seam; no OpenSSL here)
@@ -186,8 +187,10 @@ struct HardwareListPage {
 
 /// What a `CiDetailFn` caller asks the record composition to read (#7162; it replaced a
 /// `bool with_sections`). `WithSections` reads the v2 per-section statuses and rows in the SAME
-/// snapshot as the record; ONLY the REST record route and the MCP tool `get_hardware_ci` ask for
-/// it. `RecordOnly` (the dashboard fragment, its sync-now poll, the actions lens) leaves
+/// snapshot as the record; the REST record route, the MCP tool `get_hardware_ci` and the dashboard
+/// fragment's overview lens ask for it. A sync-now poll tick asks for `RecordOnly`, and asks again
+/// with `WithSections` once, when its record proves newer and the overview page renders.
+/// `RecordOnly` (every other lens, a poll tick whose record is not newer, the actions lens) leaves
 /// `HardwareCiDetail::ci_sections` NOT READ.
 enum class CiRead : std::uint8_t { RecordOnly, WithSections };
 
@@ -204,9 +207,10 @@ struct HardwareCiDetail {
     /// The v2 per-section statuses and list rows, in registry order, read in the SAME
     /// REPEATABLE READ snapshot as `ci` (`DeviceInventoryStore::get_device_ci_with_sections`; see
     /// `apply_ci_with_sections_read`). THREE states, which the type keeps apart (#7162):
-    ///  - `std::nullopt` = NOT READ: the caller asked for `CiRead::RecordOnly` (the dashboard
-    ///    fragment and the actions lens do), or the record read itself failed so none was made.
-    ///    This is the default-constructed state.
+    ///  - `std::nullopt` = NOT READ: the caller asked for `CiRead::RecordOnly` (every lens but
+    ///    the overview, a sync-now poll tick whose record is not newer, and the actions lens do),
+    ///    or the record read itself failed so none was made. This is the default-constructed
+    ///    state.
     ///  - a value holding a vector = READ. An EMPTY vector means "no section stored" (a v1 agent,
     ///    a record that carries none, or no record), never "the device has none".
     ///  - a value holding an error = the sections read itself FAILED. Both the REST route (503) and
@@ -276,6 +280,12 @@ inline constexpr std::string_view kSectionContentDigestMismatchReason = "server:
 inline constexpr std::string_view kSectionContentDigestUnverifiableReason =
     "server:content_digest_unverifiable";
 
+/// The prefix of the reason token the ingest path appends when it keeps only the first `row_cap`
+/// rows of a list kind: `server_cap:<row_cap>` (`device_ci_ingestion.cpp`). It is appended to the
+/// agent's own reason text, so the text alone does not show the server wrote it: a reader names the
+/// cap only where the section's shape agrees (the registry's `row_cap` rows, served `constrained`).
+inline constexpr std::string_view kSectionServerCapPrefix = "server_cap:";
+
 /// Whether a section with this fault is served with `rows: []` (#7165, option (c)): the two
 /// MISMATCH faults withhold, because the rows read are known not to be what the agent reported.
 /// `Unverifiable` does not (the server could not compare, which says nothing about the rows) and
@@ -293,11 +303,11 @@ inline constexpr std::string_view kSectionContentDigestUnverifiableReason =
     return false;
 }
 
-/// THE row-serving decision `ci_sections_json` makes for one section, as a pure function so every
-/// input is testable without a digest provider: rows are served only for a table-backed kind whose
-/// STORED level is `ok` or `constrained` and whose fault is not a withholding one. A section at any
-/// other level (`unavailable`, `permission_denied`, an unknown or blank level) serves no rows even
-/// if some were stored; `Unverifiable` and `None` serve them.
+/// THE row-serving decision `hardware_ci_sections_json` makes for one section, as a pure function
+/// so every input is testable without a digest provider: rows are served only for a table-backed
+/// kind whose STORED level is `ok` or `constrained` and whose fault is not a withholding one. A
+/// section at any other level (`unavailable`, `permission_denied`, an unknown or blank level) serves
+/// no rows even if some were stored; `Unverifiable` and `None` serve them.
 [[nodiscard]] constexpr bool section_serves_rows(bool table_backed, std::string_view stored_level,
                                                  SectionFault fault) noexcept {
     return table_backed && (stored_level == "ok" || stored_level == "constrained") &&
@@ -351,7 +361,7 @@ inline constexpr std::string_view kSectionContentDigestUnverifiableReason =
                                                     DigestFn digest);
 
 /// THE serving predicate: the level and reason `section` is served with, as one function both
-/// the response body (`ci_sections_json`) and the integrity counter
+/// the response body (`hardware_ci_sections_json`) and the integrity counter
 /// (`record_section_integrity`, hardware_section_integrity.hpp) call. A kind that is not in the
 /// section registry, or is registered but not table-backed (status-only), is served exactly as
 /// stored with `fault == None` - even if it carries a stored `row_count` or digest, which are
@@ -474,6 +484,32 @@ enum class HardwareCiRead {
 /// `sections`. `hardware_ci_json` builds `ci` from this plus `sections`, and the bulk CI page
 /// (`hardware_ci_page_model.hpp`) uses it alone, so the two cannot disagree on a field.
 [[nodiscard]] nlohmann::json hardware_ci_scalars_json(const DeviceCiRecord& ci);
+
+/// `ci.sections` of `hardware_ci_json`: one `{kind, status, reason, source, complete, rows}` entry
+/// per section the device reported, in registry order. `status`/`reason` are the served verdict
+/// (`served_section_verdict`) and `rows` is empty unless `section_serves_rows`. The REST record,
+/// the MCP tool and the hardware record page all render exactly this, so they cannot disagree on
+/// a section's status, reason, source or rows.
+[[nodiscard]] nlohmann::json hardware_ci_sections_json(const DeviceCiRecord& ci,
+                                                       const std::vector<DeviceCiSection>& sections);
+
+/// `hardware_ci_sections_json` with the typed `SectionFault` of every entry's served verdict:
+/// `faults[i]` belongs to `json[i]` (one `served_section_verdict` call per section). A reader that
+/// must tell WHY a section's rows are withheld, or that its digest could not be checked, reads the
+/// fault: the `reason` text is whatever the agent stored plus the server's own tokens, and an
+/// agent can write any of those words. `digest` is the `served_section_verdict` seam (nullptr =
+/// `sha256_hex`).
+struct ServedCiSections {
+    nlohmann::json json = nlohmann::json::array();
+    std::vector<SectionFault> faults;
+};
+[[nodiscard]] ServedCiSections served_ci_sections(const DeviceCiRecord& ci,
+                                                  const std::vector<DeviceCiSection>& sections,
+                                                  DigestFn digest = nullptr);
+
+/// The declared columns of a list kind (`kDeviceCiSections[i].columns`), split on `,`: the order
+/// of the keys of a row object in `ci.sections[].rows[]` and of the cells of a stored row.
+[[nodiscard]] std::vector<std::string_view> ci_columns(const DeviceCiSectionDef& def);
 
 /// `ci_state`, `sections_state` and `identity_state` in the output are each one of "found" |
 /// "absent" | "degraded" — never inferred by the reader from a blank field. `sections_state` is

@@ -597,3 +597,14 @@ TEST_CASE("partitions: reasons from the association and the cross-check accumula
     CHECK(rep.reason ==
           "windows:partitions:mount_points:row_cap,windows:partitions:mount_points:logical_disks:row_cap");
 }
+
+TEST_CASE("partitions: finalize writes the action name it is given into the status row",
+          "[disk_actions_partitions]") {
+    yuzu::shared::ConstraintAccumulator acc;
+    dp::Report rep;
+    dp::impl::finalize(rep, acc, dp::Level::Ok, "topology");
+    CHECK(rep.status_row == "status|topology|supported|-");
+    acc.add_failure("linux:topology:x");
+    dp::impl::finalize(rep, acc, dp::Level::Constrained, "partitions");
+    CHECK(rep.status_row == "status|partitions|constrained|linux:topology:x");
+}

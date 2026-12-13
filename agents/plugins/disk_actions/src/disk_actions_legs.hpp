@@ -17,24 +17,28 @@
  *   partition|<disk>|<partition>|<size_bytes>|<type>|<mount_points>|<detail>
  *   topology|<kind>|<name>|<uuid>|<members>|<detail>
  *
- * `partitions` is read on Windows (disk_actions_partitions.hpp builds its rows); on Linux and
- * macOS, and `topology` everywhere, are PLANNED: until their leg PRs land they answer one
- * `status|<action>|unsupported|<os>:planned` row (agents/shared/planned_leg.hpp). The leg PR
- * that fills one adds its row formatter; the columns are declared in
- * content/definitions/disk_actions.yaml.
+ * `partitions` is read on Windows (disk_actions_partitions.hpp builds its rows), on macOS and on
+ * Linux, and `topology` on macOS and Linux (disk_actions_macos_parsers.hpp and
+ * disk_actions_linux_parsers.hpp build the rows); `topology` on Windows is PLANNED: until its leg
+ * lands it answers one
+ * `status|<action>|unsupported|<os>:planned` row (agents/shared/planned_leg.hpp). The columns are
+ * declared in content/definitions/disk_actions.yaml.
  *
  * `health`, `bus` and `media` are FIXED vocabularies emitted verbatim (they are
  * derived from enums, never from parsed text); every other field is untrusted
  * OS-supplied text and goes through yuzu::util::safe_output_field.
  *
  * THE EMPTY-RESULT PLACEHOLDER, and how a consumer tells it from a real row.
- * When a leg finds nothing it still emits one row rather than silence, so a
- * consumer never reads zero rows and infers "this host has no disks". A smart
- * placeholder is typed: `health` is `unsupported`, a value no real drive row
- * carries. A volume placeholder has NO such column, so it is identified by its
- * `volume` field being "-": a real volume always has a name, and "-" in that
- * position is reserved for the placeholder. Both are accompanied by an
- * UNAVAILABLE result status, which is the authoritative signal.
+ * A leg that writes one emits it rather than silence, so a consumer never reads
+ * zero rows and infers "this host has no disks". A smart placeholder is typed:
+ * `health` is `unsupported`, a value no real drive row carries. A volume
+ * placeholder has NO such column, so it is identified by its `volume` field
+ * being "-": a real volume always has a name, and "-" in that position is
+ * reserved for the placeholder. Both are accompanied by an UNAVAILABLE result
+ * status, which is the authoritative signal. The placeholder belongs to the legs
+ * that write it: the Linux volumes leg writes none, and answers UNAVAILABLE or
+ * CONSTRAINED through the typed result status with the rows it has, possibly
+ * none; a consumer reads that status, never the row count alone.
  */
 #pragma once
 

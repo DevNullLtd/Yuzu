@@ -175,12 +175,14 @@ shasum() { echo 'testdigest fixture'; }
 
     @unittest.skipIf(os.name == "nt", "POSIX packaging fixture")
     def test_loose_builder_supports_nested_flat_and_empty_plugin_layouts(self) -> None:
-        for layout in ("nested", "flat", "empty", "duplicate", "no core"):
+        for layout in ("nested", "flat", "empty", "duplicate", "no core", "no helper"):
             with self.subTest(layout=layout), tempfile.TemporaryDirectory(prefix="yuzu_test_loose_pkg_") as temporary:
                 root = Path(temporary)
                 binaries = root / "build"
                 (binaries / "agents/core").mkdir(parents=True)
                 (binaries / "agents/core/yuzu-agent").write_bytes(b"agent fixture")
+                if layout != "no helper":
+                    (binaries / "agents/core/yuzu-session-helper").write_bytes(b"helper fixture")
                 if layout != "no core":
                     (binaries / "agents/core/libyuzu_agent_core.dylib").write_bytes(b"core fixture")
                 if layout != "empty":
@@ -222,6 +224,12 @@ shasum() { echo 'testdigest fixture'; }
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("libyuzu_agent_core.dylib not found", result.stderr)
                     self.assertFalse(captured.exists())
+                elif layout == "no helper":
+                    # The interaction actions reach a user only through the session
+                    # helper: a package without it is refused, never shipped.
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("yuzu-session-helper not found", result.stderr)
+                    self.assertFalse(captured.exists())
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
                     # The first line names the package version (governance rd-2).
@@ -236,6 +244,7 @@ shasum() { echo 'testdigest fixture'; }
         (binaries / "agents/core").mkdir(parents=True)
         (binaries / "agents/core/yuzu-agent").write_bytes(b"agent fixture")
         (binaries / "agents/core/libyuzu_agent_core.dylib").write_bytes(b"core fixture")
+        (binaries / "agents/core/yuzu-session-helper").write_bytes(b"helper fixture")
         (binaries / "plugins").mkdir()
         (binaries / "plugins" / plugin_name).write_bytes(b"plugin fixture")
         tools = root / "tools"
@@ -301,6 +310,9 @@ shasum() { echo 'testdigest fixture'; }
             self.assertNotIn("merge-launchd-plist", payload)
             self.assertIn("./usr/local/bin/.yuzu-agent.incoming", payload)
             self.assertIn("./usr/local/bin/.libyuzu_agent_core.incoming.dylib", payload)
+            # The session helper and the LaunchAgent that starts it travel with the daemon.
+            self.assertIn("./usr/local/bin/.yuzu-session-helper.incoming", payload)
+            self.assertIn("./Library/LaunchAgents/.com.yuzu.session-helper.incoming.plist", payload)
 
     @macos_userland
     def test_builder_records_each_plugin_hash(self) -> None:
@@ -311,12 +323,13 @@ shasum() { echo 'testdigest fixture'; }
             self.assertEqual(result.returncode, 0, result.stderr)
             agent = hashlib.sha256(b"agent fixture").hexdigest()
             core = hashlib.sha256(b"core fixture").hexdigest()
+            helper = hashlib.sha256(b"helper fixture").hexdigest()
             expected = hashlib.sha256(b"plugin fixture").hexdigest()
             # The loose binary and core are recorded too, so postinstall can verify
             # the delivered bytes before promoting them (governance ch-5).
             self.assertEqual((root / "hashes").read_text(),
                              f"{agent}  bin/yuzu-agent\n{core}  bin/libyuzu_agent_core.dylib\n"
-                             f"{expected}  plugins/echo.dylib\n")
+                             f"{helper}  bin/yuzu-session-helper\n{expected}  plugins/echo.dylib\n")
 
     @posix_shell
     def test_builder_rejects_a_plugin_name_with_whitespace(self) -> None:
@@ -337,7 +350,9 @@ shasum() { echo 'testdigest fixture'; }
                 ("*/echo.dylib", "echo.dylib", "cannot hash plugin|invalid SHA-256 for plugin"),
                 ("*/.yuzu-agent.incoming", "yuzu-agent", "cannot hash yuzu-agent|invalid SHA-256 for yuzu-agent"),
                 ("*/.libyuzu_agent_core.incoming.dylib", "libyuzu_agent_core.dylib",
-                 "cannot hash libyuzu_agent_core.dylib|invalid SHA-256 for libyuzu_agent_core.dylib")):
+                 "cannot hash libyuzu_agent_core.dylib|invalid SHA-256 for libyuzu_agent_core.dylib"),
+                ("*/.yuzu-session-helper.incoming", "yuzu-session-helper",
+                 "cannot hash yuzu-session-helper|invalid SHA-256 for yuzu-session-helper")):
             for label, bad in (("fails", "exit 1"), ("prints garbage", "echo 'not-a-digest  x'; exit 0")):
                 shasum = f'#!/bin/sh\ncase "$3" in {target}) {bad} ;; esac\n' + real
                 with self.subTest(target=name, shasum=label), \
@@ -615,7 +630,7 @@ class PackagingStructureTests(unittest.TestCase):
             stubs = "reject_untrusted_code_entries() { return 0; }\n" + stubs
         program = "\n".join(script_function(source, name) for name in names)
         program = (program.replace("/usr/local", str(root / "ul")).replace("/usr/bin/id", "id")
-                   .replace("/usr/sbin/pkgutil", "pkgutil"))
+                   .replace("/usr/sbin/pkgutil", "pkgutil").replace("/bin/ps", "ps"))
         if plist != "real":
             program = program.replace("/usr/libexec/PlistBuddy", "plist_buddy")
         plist_buddy = {
@@ -639,6 +654,8 @@ HASHES="$YUZU_LIB/package-files.sha256"; INCOMING_HASHES="$YUZU_LIB/.package-fil
 INCOMING_BUNDLE_ARCHIVE="$YUZU_LIB/.bundle-contents.incoming.zip"
 APP_ROOT="{root}/app"; APP="$APP_ROOT/YuzuAgent.app"; INCOMING_APP="$APP_ROOT/.YuzuAgent.incoming.app"
 PLIST="{root}/LaunchDaemons/com.yuzu.agent.plist"; INCOMING_PLIST="{root}/LaunchDaemons/.com.yuzu.agent.incoming.plist"
+LAUNCH_AGENT_DIR="{root}/LaunchAgents"; HELPER_PLIST="$LAUNCH_AGENT_DIR/com.yuzu.session-helper.plist"
+INCOMING_HELPER_PLIST="$LAUNCH_AGENT_DIR/.com.yuzu.session-helper.incoming.plist"
 DEFAULT_CA="{root}/etc/default-ca.pem"
 """
         # The installer only runs on macOS. Off macOS, GNU ls has no -e, so the real
@@ -812,6 +829,51 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
                 self.assertFalse((root / "ul/bin/yuzu-agent").exists())
                 self.assertEqual(self._launchctl_log(root), "")
                 self.assertTrue((root / "state/current-recovery").exists())
+
+    @posix_shell
+    def test_recovery_puts_back_the_previous_session_helper_and_launch_agent(self) -> None:
+        # A promotion that dies after laying down the new helper and its LaunchAgent
+        # plist restores the snapshot's pair, or removes the new pair when the snapshot
+        # held none (delete the restore lines and the new helper outlives the recovery).
+        for script in ("preinstall", "postinstall"):
+            for had_helper in (True, False):
+                with self.subTest(script=script, had_helper=had_helper), \
+                        tempfile.TemporaryDirectory(prefix="yuzu_test_helper_restore_") as temporary:
+                    root = Path(temporary)
+                    recovery = self._recovery_layout(root, loose=True)
+                    (root / "LaunchAgents").mkdir()
+                    (root / "ul/bin/yuzu-session-helper").write_text("new helper")
+                    (root / "LaunchAgents/com.yuzu.session-helper.plist").write_text("new plist")
+                    if had_helper:
+                        (recovery / "loose/yuzu-session-helper").write_text("previous helper")
+                        (recovery / "LaunchAgents").mkdir()
+                        (recovery / "LaunchAgents/com.yuzu.session-helper.plist").write_text("previous plist")
+                    result = self._restore(root, script, recovery)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("RESTORED", result.stdout)
+                    helper = root / "ul/bin/yuzu-session-helper"
+                    plist = root / "LaunchAgents/com.yuzu.session-helper.plist"
+                    if had_helper:
+                        self.assertEqual((helper.read_text(), plist.read_text()), ("previous helper", "previous plist"))
+                    else:
+                        self.assertFalse(helper.exists() or plist.exists())
+
+    @posix_shell
+    def test_recovery_refuses_an_untrusted_launch_agent_directory_before_writing(self) -> None:
+        # The helper's plist is restored into /Library/LaunchAgents, so a loose-lane
+        # snapshot over a group-writable one is refused like a group-writable bin.
+        for script in ("preinstall", "postinstall"):
+            with self.subTest(script=script), tempfile.TemporaryDirectory(prefix="yuzu_test_agents_recover_") as temporary:
+                root = Path(temporary)
+                recovery = self._recovery_layout(root, loose=True)
+                (root / "LaunchAgents").mkdir()
+                (root / "LaunchAgents/com.yuzu.session-helper.plist").write_text("new plist")
+                result = self._restore(root, script, recovery,
+                                       modes=self._recovery_modes(root, LaunchAgents=775))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("RESTORED", result.stdout)
+                self.assertIn(f"{root / 'LaunchAgents'} is not a real, root-owned directory", result.stderr)
+                self.assertEqual((root / "LaunchAgents/com.yuzu.session-helper.plist").read_text(), "new plist")
 
     @posix_shell
     def test_recovery_refuses_an_untrusted_package_directory_and_leaves_it_untouched(self) -> None:
@@ -1491,6 +1553,19 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
         # The recovery pointer is written through a temporary name (uh-1).
         self.assertLess(pre.index('> "$RECOVERY_FILE.new"'), pre.index('mv -f "$RECOVERY_FILE.new" "$RECOVERY_FILE"'))
 
+    def test_preinstall_snapshots_the_session_helper_and_its_launch_agent(self) -> None:
+        # ADR-3003, macOS Update: the helper and its LaunchAgent plist are snapshotted with the daemon's files
+        # and restored in the same recovery. The recovery tests above write the snapshot by hand, so they
+        # pass without these two lines; deleting either one fails here.
+        pre = (BUILD_PKG.parent / "preinstall").read_text()
+        cleanup = pre.index('rm -rf "$APP_ROOT/.YuzuAgent.incoming.app"')
+        daemon_plist = pre.index('copy_if_present "$PLIST" "$RECOVERY/LaunchDaemons/com.yuzu.agent.plist"')
+        for line in ('copy_if_present "$LOOSE_BIN/yuzu-session-helper" "$RECOVERY/loose/yuzu-session-helper"',
+                     'copy_if_present "$HELPER_PLIST" "$RECOVERY/LaunchAgents/com.yuzu.session-helper.plist"'):
+            self.assertIn(line, pre)
+            self.assertLess(daemon_plist, pre.index(line), line)
+            self.assertLess(pre.index(line), cleanup, line)
+
     # ── Governance ch-4: content a non-root account could have written ─────────
     @macos_userland
     def test_untrusted_code_entries_are_listed_and_refused(self) -> None:
@@ -1954,6 +2029,28 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertNotIn("unbound variable", result.stderr)
             self.assertTrue((output / "YuzuAgent-1.0-macos-arm64.pkg").is_file())
+
+    @macos_userland
+    def test_bundle_lane_payload_carries_no_session_helper_and_no_launch_agent(self) -> None:
+        # ADR-3003, macOS Update: only the loose lane delivers the helper and its LaunchAgent. The bundle
+        # lane's package holds neither, so a bundle install answers the interaction actions not_reachable.
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_macos_bundle_nohelper_") as temporary:
+            root = Path(temporary)
+            output, env = self._bundle_fixture(root, "#!/bin/sh\nfor last; do :; done\n: > \"$last\"\n")
+            pkgbuild = root / "tools/pkgbuild"
+            pkgbuild.write_text('#!/bin/sh\nset -eu\nroot=; last=\nwhile [ "$#" -gt 0 ]; do case "$1" in '
+                                '--root) root="$2"; shift 2 ;; *) last="$1"; shift ;; esac; done\n'
+                                '(cd "$root" && find . -print) > "$CAPTURED_PAYLOAD"\n: > "$last"\n')
+            result = subprocess.run([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(root / "bundle"),
+                                     "--version", "1.0", "--output", str(output)],
+                                    capture_output=True, text=True,
+                                    env={**env, "CAPTURED_PAYLOAD": str(root / "payload.txt")})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            payload = (root / "payload.txt").read_text()
+            # The capture saw the bundle lane's payload, and it names neither the helper nor its plist.
+            self.assertIn("./usr/local/lib/yuzu/.plugins.incoming/echo.dylib", payload)
+            self.assertNotIn("session-helper", payload)
+            self.assertNotIn("LaunchAgents", payload)
 
     @macos_userland
     def test_builder_fails_when_no_package_was_written(self) -> None:
@@ -3101,6 +3198,121 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
             self.assertIn("not retaining YUZU_DATA_DIR", result.stderr)
             self.assertEqual(merged["ProgramArguments"][-2:], ["--server", "s:50051"])
 
+    # ── The session helper: its LaunchAgent, the daemon's Mach service, the installers ──
+    @staticmethod
+    def _rules_constant(name: str) -> str:
+        header = (ROOT / "agents/core/src/session_bridge_mac_rules.hpp").read_text()
+        match = re.search(r"\b" + name + r'\s*=\s*"([^"]+)"', header)
+        assert match, name
+        return match.group(1)
+
+    def test_the_helper_embeds_an_info_plist_that_keeps_it_out_of_the_dock(self) -> None:
+        # ADR-3003, macOS Update: the helper is a plain Mach-O with an embedded Info.plist, not an .app.
+        # LSUIElement keeps it out of the Dock and the menu bar; the identifier is the code-signing
+        # identifier the daemon's peer requirement names.
+        plist = plistlib.loads((ROOT / "agents/core/src/session_helper_mac.plist").read_bytes())
+        self.assertIs(plist["LSUIElement"], True)
+        self.assertEqual(plist["CFBundleIdentifier"], self._rules_constant("kMacHelperSigningId"))
+        meson = (ROOT / "agents/core/meson.build").read_text()
+        self.assertIn("src' / 'session_helper_mac.plist'", meson)
+        self.assertIn("-sectcreate,__TEXT,__info_plist,", meson)
+
+    def test_session_helper_launch_agent_is_loaded_and_never_started_by_launchd(self) -> None:
+        # The agent starts the job itself (`launchctl kickstart -k`), so the plist
+        # carries no RunAtLoad, KeepAlive, MachServices, WatchPaths, QueueDirectories,
+        # StartInterval or Sockets: the key set is exact, and any addition fails here.
+        plist = plistlib.loads((BUILD_PKG.parent / "com.yuzu.session-helper.plist").read_bytes())
+        self.assertEqual(plist, {"Label": "com.yuzu.session-helper",
+                                 "ProgramArguments": ["/usr/local/bin/yuzu-session-helper"],
+                                 "LimitLoadToSessionType": "Aqua",
+                                 # Step 0: a replacing kickstart waits 10.03 s under launchd's
+                                 # default interval and 1.04 s under 1, and the agent's connect
+                                 # wait (kMacConnectBound) is sized for the second figure.
+                                 "ThrottleInterval": 1})
+        # The label, the helper path and the plist path are the ones the agent's rules header names.
+        self.assertEqual(plist["Label"], self._rules_constant("kMacHelperLabel"))
+        self.assertEqual(self._rules_constant("kMacHelperPlist"), "/Library/LaunchAgents/com.yuzu.session-helper.plist")
+        self.assertEqual(plist["Label"], self._rules_constant("kMacHelperSigningId"))
+
+    def test_the_daemon_plist_declares_the_session_bridge_mach_service(self) -> None:
+        # Without MachServices launchd gives the daemon no name to listen on, and every
+        # helper's connection is refused.
+        plist = plistlib.loads((BUILD_PKG.parent / "com.yuzu.agent.plist").read_bytes())
+        self.assertEqual(plist["MachServices"], {self._rules_constant("kMacBridgeService"): True})
+
+    @unittest.skipUnless(sys.platform == "darwin", "native macOS plist integration")
+    def test_plist_merge_keeps_the_mach_service_of_the_packaged_definition(self) -> None:
+        # The merge starts from the packaged definition and carries the operator's
+        # arguments over it, so the Mach service survives a definition the operator edited.
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_plist_mach_") as temporary:
+            root = Path(temporary)
+            previous, destination = root / "previous.plist", root / "new.plist"
+            previous.write_bytes(plistlib.dumps({
+                "ProgramArguments": ["/usr/local/bin/yuzu-agent", "--server", "s:50051"]}))
+            self._write_plist(destination)
+            result = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", str(MERGE_PLIST_HELPER),
+                                     "--previous", str(previous), "--destination", str(destination)],
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(plistlib.loads(destination.read_bytes())["MachServices"],
+                             {self._rules_constant("kMacBridgeService"): True})
+
+    def test_postinstall_verifies_the_helper_before_the_service_is_touched(self) -> None:
+        # The recorded hash of the helper is checked with the agent's, before the
+        # active service is stopped; a swapped helper never reaches promotion.
+        post = (BUILD_PKG.parent / "postinstall").read_text()
+        self.assertLess(post.index("verify_incoming_loose_code || exit 1"), post.index("\nrequire_stopped\n"))
+        self.assertLess(post.index('mv "$LOOSE_BIN/.yuzu-session-helper.incoming"'),
+                        post.index('mv "$INCOMING_PLIST" "$PLIST"'))
+
+    @posix_shell
+    def test_uninstall_boots_the_job_out_of_every_gui_session_it_finds(self) -> None:
+        # One bootout per uid that owns a loginwindow process: a local account and a
+        # directory account alike; uid 0 and any other program are left out.
+        loginwindow = "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"
+        ps = ("ps() { printf '%s\\n' "
+              f"'  501 {loginwindow}' '    0 {loginwindow}' ' 1234 {loginwindow}' "
+              "'  502 /usr/bin/not-a-loginwindow-process' '  503 /usr/sbin/cron'; }\n")
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_uninstall_boot_") as temporary:
+            root = Path(temporary)
+            result = self._installer_harness(root, "uninstall.sh", ("boot_out_session_helpers",),
+                                             "HELPER_LABEL=com.yuzu.session-helper\nboot_out_session_helpers\necho DONE\n",
+                                             stubs=ps)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("DONE", result.stdout)
+            self.assertEqual(self._launchctl_log(root).splitlines(),
+                             ["bootout gui/501/com.yuzu.session-helper", "bootout gui/1234/com.yuzu.session-helper"])
+        uninstall = (BUILD_PKG.parent / "uninstall.sh").read_text()
+        self.assertIn(f'HELPER_LABEL="{self._rules_constant("kMacHelperLabel")}"', uninstall)
+        # The jobs are booted out after the agent has stopped and before their files go.
+        self.assertLess(uninstall.index("\nstop_service || {\n"), uninstall.index("\nboot_out_session_helpers\n"))
+        self.assertLess(uninstall.index("\nboot_out_session_helpers\n"), uninstall.index('"$LOOSE_BIN/yuzu-session-helper"'))
+
+    @posix_shell
+    def test_uninstall_removes_the_session_helper_and_its_launch_agent(self) -> None:
+        uninstall = (BUILD_PKG.parent / "uninstall.sh").read_text()
+        start = uninstall.index('rm -f "$LOOSE_BIN/yuzu-agent"')
+        block = uninstall[start:uninstall.index('\n[[ "$RECEIPT_PRESENT"', start)]
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_uninstall_helper_") as temporary:
+            root = Path(temporary)
+            (root / "ul/bin").mkdir(parents=True)
+            (root / "ul/lib/yuzu").mkdir(parents=True)
+            (root / "LaunchAgents").mkdir()
+            (root / "LaunchDaemons").mkdir()
+            kept = root / "LaunchAgents/com.example.other.plist"
+            kept.write_text("another vendor's agent")
+            files = [root / "ul/bin/yuzu-session-helper", root / "ul/bin/.yuzu-session-helper.incoming",
+                     root / "LaunchAgents/com.yuzu.session-helper.plist",
+                     root / "LaunchAgents/.com.yuzu.session-helper.incoming.plist"]
+            for path in files:
+                path.write_text("x")
+            result = self._installer_harness(
+                root, "uninstall.sh", (), block.replace("/Library/LaunchDaemons", str(root / "LaunchDaemons"))
+                + "\necho DONE\n", stubs='HELPER_LABEL=com.yuzu.session-helper\n')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([path.exists() for path in files], [False] * 4)
+            self.assertTrue(kept.exists())
+
     # ── Governance ch-3: one transition at a time; uninstall clears recovery ───
     def test_installer_scripts_take_the_transition_lock_first(self) -> None:
         guard = ('if [[ "${YUZU_PKG_TRANSITION_LOCKED:-}" != 1 ]]; then\n')
@@ -3523,30 +3735,53 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
     @macos_userland
     def test_incoming_loose_code_must_match_the_recorded_hashes(self) -> None:
         import hashlib
-        agent, core = b"agent bytes", b"core bytes"
+        agent, core, helper = b"agent bytes", b"core bytes", b"helper bytes"
         record = {"agent": f"{hashlib.sha256(agent).hexdigest()}  bin/yuzu-agent\n",
-                  "core": f"{hashlib.sha256(core).hexdigest()}  bin/libyuzu_agent_core.dylib\n"}
+                  "core": f"{hashlib.sha256(core).hexdigest()}  bin/libyuzu_agent_core.dylib\n",
+                  "helper": f"{hashlib.sha256(helper).hexdigest()}  bin/yuzu-session-helper\n"}
+        # (agent, core, recorded, accepted, message, changes to the helper and its plist)
         cases = {
-            "agent and core match": (agent, core, "agent core", True, None),
-            # Both are required: yuzu-agent links the shared core (FortitudeEtc 2026-10-15).
-            "agent only, no core delivered or recorded": (agent, None, "agent", False,
-                                                          "recorded no hash for libyuzu_agent_core.dylib"),
-            "core recorded but not delivered": (agent, None, "agent core", False,
-                                                "incoming libyuzu_agent_core.dylib is missing or not a regular file"),
-            "swapped agent": (b"evil", core, "agent core", False, "incoming yuzu-agent does not match"),
-            "swapped core": (agent, b"evil", "agent core", False, "incoming libyuzu_agent_core.dylib does not match"),
-            "agent unrecorded": (agent, None, "", False, "recorded no hash for yuzu-agent"),
-            "core delivered but unrecorded": (agent, core, "agent", False,
-                                              "recorded no hash for libyuzu_agent_core.dylib"),
-            "agent symlinked": ("symlink", None, "agent", False, "incoming yuzu-agent is missing or not a regular file"),
-            "agent missing": (None, None, "agent", False, "incoming yuzu-agent is missing or not a regular file"),
+            "agent, core and helper match": (agent, core, "agent core helper", True, None, {}),
+            # All three are required: yuzu-agent links the shared core (FortitudeEtc
+            # 2026-10-15) and the agent starts the session helper for every user call.
+            "agent only, no core delivered or recorded": (agent, None, "agent helper", False,
+                                                          "recorded no hash for libyuzu_agent_core.dylib", {}),
+            "core recorded but not delivered": (agent, None, "agent core helper", False,
+                                                "incoming libyuzu_agent_core.dylib is missing or not a regular file", {}),
+            "swapped agent": (b"evil", core, "agent core helper", False, "incoming yuzu-agent does not match", {}),
+            "swapped core": (agent, b"evil", "agent core helper", False,
+                             "incoming libyuzu_agent_core.dylib does not match", {}),
+            "agent unrecorded": (agent, None, "helper", False, "recorded no hash for yuzu-agent", {}),
+            "core delivered but unrecorded": (agent, core, "agent helper", False,
+                                              "recorded no hash for libyuzu_agent_core.dylib", {}),
+            "agent symlinked": ("symlink", None, "agent core helper", False,
+                                "incoming yuzu-agent is missing or not a regular file", {}),
+            "agent missing": (None, None, "agent core helper", False,
+                              "incoming yuzu-agent is missing or not a regular file", {}),
+            # The session helper runs in a user's session as that user: its bytes are the recorded ones.
+            "helper swapped": (agent, core, "agent core helper", False,
+                               "incoming yuzu-session-helper does not match", {"helper": b"evil"}),
+            "helper delivered but unrecorded": (agent, core, "agent core", False,
+                                                "recorded no hash for yuzu-session-helper", {}),
+            "helper missing": (agent, core, "agent core helper", False,
+                               "incoming yuzu-session-helper is missing or not a regular file", {"helper": None}),
+            "helper symlinked": (agent, core, "agent core helper", False,
+                                 "incoming yuzu-session-helper is missing or not a regular file",
+                                 {"helper": "symlink"}),
+            "LaunchAgent plist missing": (agent, core, "agent core helper", False,
+                                          "incoming session helper LaunchAgent plist is missing or not a regular file",
+                                          {"plist": None}),
+            "LaunchAgent plist symlinked": (agent, core, "agent core helper", False,
+                                            "incoming session helper LaunchAgent plist is missing or not a regular file",
+                                            {"plist": "symlink"}),
         }
-        for name, (agent_bytes, core_bytes, recorded, accepted, message) in cases.items():
+        for name, (agent_bytes, core_bytes, recorded, accepted, message, changes) in cases.items():
             with self.subTest(case=name), tempfile.TemporaryDirectory(prefix="yuzu_test_loose_hash_") as temporary:
                 root = Path(temporary)
-                bin_dir, lib = root / "ul/bin", root / "ul/lib/yuzu"
+                bin_dir, lib, agents = root / "ul/bin", root / "ul/lib/yuzu", root / "LaunchAgents"
                 bin_dir.mkdir(parents=True)
                 lib.mkdir(parents=True)
+                agents.mkdir()
                 incoming = bin_dir / ".yuzu-agent.incoming"
                 if agent_bytes == "symlink":
                     (root / "real-agent").write_bytes(agent)
@@ -3555,6 +3790,18 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
                     incoming.write_bytes(agent_bytes)
                 if core_bytes is not None:
                     (bin_dir / ".libyuzu_agent_core.incoming.dylib").write_bytes(core_bytes)
+                helper_bytes = changes.get("helper", helper)
+                if helper_bytes == "symlink":
+                    (root / "real-helper").write_bytes(helper)
+                    (bin_dir / ".yuzu-session-helper.incoming").symlink_to(root / "real-helper")
+                elif helper_bytes is not None:
+                    (bin_dir / ".yuzu-session-helper.incoming").write_bytes(helper_bytes)
+                plist = agents / ".com.yuzu.session-helper.incoming.plist"
+                if changes.get("plist", "present") == "symlink":
+                    (root / "real.plist").write_text("plist")
+                    plist.symlink_to(root / "real.plist")
+                elif changes.get("plist", "present") is not None:
+                    plist.write_text("plist")
                 (lib / ".package-files.sha256.incoming").write_text(
                     "".join(record[key] for key in recorded.split()) + "0" * 64 + "  plugins/echo.dylib\n")
                 result = self._installer_harness(root, "postinstall", ("verify_incoming_loose_code",),

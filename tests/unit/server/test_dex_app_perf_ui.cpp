@@ -213,6 +213,15 @@ TEST_CASE("render_dex_app_perf_trend: floor pctile, suppression, scope selector"
 
     // No versions → honest placeholder, never an empty table.
     CHECK(has(render_dex_app_perf_trend("x", {}, "", groups, 10, 30), "No performance history"));
+
+    // A group list that could not be read says so; it is not silently left out as if no
+    // groups were defined. A list that was read and is empty adds no such note.
+    const auto unread = render_dex_app_perf_trend("chrome.exe", {v1, v2}, "", {}, 10, 30, "", {},
+                                                  "", {}, /*groups_unreadable=*/true);
+    CHECK(has(unread, "management groups could not be read just now"));
+    CHECK_FALSE(has(unread, "name=\"group\""));
+    CHECK_FALSE(has(render_dex_app_perf_trend("chrome.exe", {v1, v2}, "", {}, 10, 30),
+                    "could not be read"));
 }
 
 // Pins the exact-key contract for the crash/hang cross-link (Apps tab ↔

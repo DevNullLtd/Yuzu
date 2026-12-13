@@ -17,14 +17,23 @@
  *  - keyed adapter: `changed` read once more and then reported, a resume inside a run of identical
  *    certificates that re-reads a delivered copy, and a run longer than the page that loops fail the adapter
  *    cases.
+ *  - firmware: `firmware` missing from kSourceKinds, a request that refuses it, a source_kinds filter that keeps a
+ *    source of another kind or drops a firmware one, a firmware certificate that is not an occurrence of source kind
+ *    `firmware` with its variable and owner, or a leg whose firmware sources do not answer as they state (read on
+ *    Linux; unsupported with not_supported_here for the two sources of macOS and Windows and for the TPM on every
+ *    OS) fails [firmware].
  */
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <certificates_contained.hpp>
 #include <certificates_discover.hpp>
+#include <certificates_firmware.hpp>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
 #include <map>
 #include <new>
 #include <set>
@@ -35,6 +44,8 @@
 namespace cd = yuzu::certificates_discover;
 namespace sc = yuzu::shared::cert;
 namespace st = yuzu::shared::sealed_token;
+namespace fw = yuzu::certificates_firmware;
+namespace ya = yuzu::agent;
 
 namespace {
 
@@ -250,6 +261,135 @@ TEST_CASE("discover request: parameters, convenience filters and the closed refu
     CHECK(request_of({{"where", "occ.alias in a%2Cb"}}).query_hash != request_of({{"where", "occ.alias in a,b"}}).query_hash);
     CHECK(request_of({{"where", "occ.alias eq a%0Aocc.user eq b"}}).query_hash !=
           request_of({{"where", "occ.alias eq a;occ.user eq b"}}).query_hash);
+}
+
+namespace {
+
+/// A variable holding one EFI signature list of one X.509 entry (owner 77fa9abd-0359-4d32-bd60-28f4e78f784b) whose
+/// payload is `cert`: the framing is tested in test_cert_efi_siglist.cpp, the certificate is opaque here.
+std::vector<unsigned char> x509_variable_of(const std::vector<unsigned char>& cert) {
+    constexpr std::array<unsigned char, 16> kX509 = {0xa1, 0x59, 0xc0, 0xa5, 0xe4, 0x94, 0xa7, 0x4a,
+                                                     0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b, 0xf0, 0x72};
+    constexpr std::array<unsigned char, 16> kOwner = {0xbd, 0x9a, 0xfa, 0x77, 0x59, 0x03, 0x32, 0x4d,
+                                                      0xbd, 0x60, 0x28, 0xf4, 0xe7, 0x8f, 0x78, 0x4b};
+    std::vector<unsigned char> entry(kOwner.begin(), kOwner.end());
+    entry.insert(entry.end(), cert.begin(), cert.end());
+    std::vector<unsigned char> list(kX509.begin(), kX509.end());
+    const auto put32 = [&list](std::uint32_t v) {
+        for (int i = 0; i < 4; ++i)
+            list.push_back(static_cast<unsigned char>(v >> (8 * i)));
+    };
+    put32(static_cast<std::uint32_t>(28 + entry.size())); // the list's size
+    put32(0);                                             // no header
+    put32(static_cast<std::uint32_t>(entry.size()));      // the size of one signature
+    list.insert(list.end(), entry.begin(), entry.end());
+    return list;
+}
+
+/// {state, reason, objects} of each coverage row by source id.
+std::map<std::string, std::vector<std::string>> coverage_by_source(const Answer& a) {
+    std::map<std::string, std::vector<std::string>> out;
+    for (const auto& row : a.rows)
+        if (row.starts_with("coverage|")) {
+            const auto c = col(row);
+            out[c[1]] = {c[2], c[3], c[4], c[5]}; // kind, state, reason, objects=n
+        }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("discover firmware: the kind is a source kind, selects the firmware sources alone, and each leg's firmware sources answer as they state",
+          "[certificates_discover][firmware]") {
+    // the vocabulary: `firmware` is the seventh kind, and a name that only starts with it is no kind
+    constexpr std::array<std::string_view, 7> kExpected = {"machine", "user", "service", "policy", "enterprise", "trust", "firmware"};
+    CHECK(std::ranges::equal(cd::kSourceKinds, kExpected));
+    CHECK(request_of({{"source_kinds", "firmware"}}).error.empty());
+    CHECK(request_of({{"source_kinds", "trust, firmware"}}).source_kinds == std::vector<std::string>{"firmware", "trust"});
+    CHECK(request_of({{"source_kinds", "firmwares"}}).error == "bad_source_kinds");
+    CHECK(request_of({{"source_kinds", "firmware"}}).query_hash != request_of({{"source_kinds", "trust"}}).query_hash);
+
+    FakeStore store;
+    store.certs = {"machine-cert"};
+    const std::vector<unsigned char> pk_cert = {0x30, 0x03, 0x02, 0x01, 0x07};
+    const auto run_plan = [&](std::vector<cd::Source> plan, const char* kinds) {
+        const cd::Request req = request_of(*kinds ? std::map<std::string, std::string>{{"source_kinds", kinds}} : std::map<std::string, std::string>{});
+        return run(env_for(req, &plan), req);
+    };
+
+    SECTION("Linux: the variables are read, the TPM source says it is not read") {
+        const fw::EfiReadFn read = [&](ya::EfiVar var) {
+            if (var == ya::EfiVar::pk)
+                return ya::EfiVariableRead{ya::BoundedStatus::Completed, ya::EfiVariableStatus::ok, x509_variable_of(pk_cert)};
+            if (var == ya::EfiVar::kek)
+                return ya::EfiVariableRead{ya::BoundedStatus::Completed, ya::EfiVariableStatus::permission_denied, {}};
+            return ya::EfiVariableRead{ya::BoundedStatus::Completed, ya::EfiVariableStatus::absent, {}};
+        };
+        const auto make_plan = [&] {
+            std::vector<cd::Source> plan;
+            plan.push_back(keyed("machine:fake", "machine", store));
+            for (cd::Source& s : fw::firmware_sources(read))
+                plan.push_back(std::move(s));
+            plan.push_back(fw::tpm_source());
+            return plan;
+        };
+        const Answer all = run_plan(make_plan(), "");
+        const auto cov = coverage_by_source(all);
+        REQUIRE(cov.size() == 4);
+        CHECK(cov.at("machine:fake")[1] == "complete");
+        // the first gap a source meets is the state of its row, and the certificate it did read is delivered
+        CHECK(cov.at("firmware:secure_boot") == std::vector<std::string>{"firmware", "inaccessible", "permission_denied", "objects=1"});
+        CHECK(cov.at("firmware:mok") == std::vector<std::string>{"firmware", "complete", "absent", "objects=0"});
+        CHECK(cov.at("firmware:tpm_ek") == std::vector<std::string>{"firmware", "unsupported", "not_supported_here", "objects=0"});
+        CHECK(all.trailer().find("coverage=partial") != std::string::npos);
+        // the certificate of PK is an occurrence of source kind firmware, in the variable it came from, with its owner
+        const auto occ = std::ranges::find_if(all.rows, [](const std::string& r) { return r.starts_with("occ|") && r.find("|firmware|") != std::string::npos; });
+        REQUIRE(occ != all.rows.end());
+        const auto oc = col(*occ);
+        CHECK(oc[3] == "firmware");
+        CHECK(oc[4] == "firmware:secure_boot");
+        CHECK(oc[5] == "efi:PK");
+        CHECK(oc[6] == "efi:PK");
+        const auto has_prop = [&](const std::string& key, const std::string& value) {
+            return std::ranges::any_of(all.rows, [&](const std::string& r) {
+                const auto c = col(r);
+                return c[0] == "prop" && c.size() > 5 && c[3] == key && c[5] == value;
+            });
+        };
+        CHECK(has_prop("efi.variable", "PK"));
+        CHECK(has_prop("efi.owner", "77fa9abd-0359-4d32-bd60-28f4e78f784b"));
+        // source_kinds=firmware keeps the three firmware sources and drops the machine one; machine keeps the other
+        const auto only = coverage_by_source(run_plan(make_plan(), "firmware"));
+        CHECK(only.size() == 3);
+        CHECK_FALSE(only.contains("machine:fake"));
+        const auto other = coverage_by_source(run_plan(make_plan(), "machine"));
+        CHECK(other.size() == 1);
+        CHECK(other.contains("machine:fake"));
+    }
+
+    SECTION("macOS and Windows: the two firmware sources and the TPM source each say they are unsupported here") {
+        const auto make_plan = [&] {
+            std::vector<cd::Source> plan;
+            plan.push_back(keyed("machine:fake", "machine", store));
+            for (cd::Source& s : fw::unsupported_firmware_sources())
+                plan.push_back(std::move(s));
+            plan.push_back(fw::tpm_source());
+            return plan;
+        };
+        const Answer all = run_plan(make_plan(), "");
+        const auto cov = coverage_by_source(all);
+        REQUIRE(cov.size() == 4);
+        for (const char* id : {"firmware:secure_boot", "firmware:mok", "firmware:tpm_ek"}) {
+            INFO(id);
+            CHECK(cov.at(id) == std::vector<std::string>{"firmware", "unsupported", "not_supported_here", "objects=0"});
+        }
+        CHECK(all.trailer().find("coverage=partial") != std::string::npos);
+        CHECK(run_plan(make_plan(), "firmware").count("occ") == 0); // nothing of them is read
+        // the control: a request for the machine kind alone reads no firmware source, and is complete
+        const Answer machine = run_plan(make_plan(), "machine");
+        CHECK(coverage_by_source(machine).size() == 1);
+        CHECK(machine.trailer().find("coverage=complete") != std::string::npos);
+    }
 }
 
 TEST_CASE("discover cursor: a sealed token round-trips, and a flipped byte, another key or a long token is refused",
@@ -1702,4 +1842,175 @@ TEST_CASE("discover slices: an SSH blob its decoder refuses is not delivered and
     REQUIRE(coverage != answers[0].rows.end());
     CHECK(col(*coverage)[3] == "partial");
     CHECK(col(*coverage)[4] == "unreadable_file");
+}
+
+// ---- the per-directory rule of a file source (FileRoot::dir_rule) ----
+
+namespace {
+
+/// A file source over an injected tree: path -> bytes, each file's stamp owner and link count, each directory's listed owner.
+struct DirRuleTree {
+    std::map<std::string, std::string> files;
+    std::map<std::string, std::uint64_t> file_owner;
+    std::map<std::string, std::uint64_t> links;
+    std::map<std::string, std::uint64_t> dir_owner;
+    std::set<std::string> opened;
+
+    [[nodiscard]] cd::FileLeg leg() {
+        cd::FileLeg l;
+        l.fs.list = [this](const std::string& dir, std::size_t) {
+            cd::fsw::ListResult r;
+            std::set<std::string> dirs;
+            for (const auto& [path, bytes] : files) {
+                if (!path.starts_with(dir + "/"))
+                    continue;
+                const std::string rest = path.substr(dir.size() + 1);
+                cd::fsw::DirEntry e;
+                if (const auto slash = rest.find('/'); slash != std::string::npos) {
+                    if (!dirs.insert(rest.substr(0, slash)).second)
+                        continue;
+                    e.name = rest.substr(0, slash);
+                    e.type = cd::fsw::DirEntry::Type::dir;
+                } else {
+                    e.name = rest;
+                    e.type = cd::fsw::DirEntry::Type::file;
+                }
+                r.entries.push_back(std::move(e));
+            }
+            if (const auto o = dir_owner.find(dir); o != dir_owner.end())
+                r.owner = o->second;
+            return r;
+        };
+        l.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
+        l.read_chunk = [this](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
+            cd::rd::Chunk c;
+            const auto it = files.find(path);
+            if (it == files.end()) {
+                c.status = cd::rd::ReadStatus::not_found;
+                return c;
+            }
+            opened.insert(path);
+            const std::size_t at = static_cast<std::size_t>(std::min<std::uint64_t>(offset, it->second.size()));
+            const std::size_t n = std::min(max_bytes, it->second.size() - at);
+            c.status = cd::rd::ReadStatus::ok;
+            c.bytes = it->second.substr(at, n);
+            c.eof = n < max_bytes;
+            c.stamp.size = it->second.size();
+            c.stamp.mtime_s = 1;
+            if (const auto o = file_owner.find(path); o != file_owner.end())
+                c.stamp.owner = o->second;
+            if (const auto k = links.find(path); k != links.end())
+                c.stamp.links = k->second;
+            return c;
+        };
+        l.now = [] { return std::chrono::steady_clock::now(); };
+        l.fs.now = l.now;
+        return l;
+    }
+};
+
+/// A root whose parser delivers one object for every file it is handed, so a file that was opened and parsed is one item.
+cd::FileRoot one_object_root(const std::string& root) {
+    cd::FileRoot r;
+    r.id = "test:" + root;
+    r.kind = "file";
+    r.root = root;
+    r.store_id = root;
+    r.parse = [](const std::string&, std::string&) {
+        cd::ParsedFile parsed;
+        parsed.objects.push_back(cd::FileObject{{0x30, 0x00}});
+        return parsed;
+    };
+    return r;
+}
+
+struct DirRuleRun {
+    std::vector<std::string> paths;
+    std::vector<cd::SourceStatus> gaps;
+};
+
+DirRuleRun run_to_end(cd::FileRoot root, DirRuleTree& tree) {
+    DirRuleRun out;
+    const cd::ReadFn read = cd::file_reader(std::move(root), tree.leg());
+    std::string position;
+    for (int guard = 0; guard < 100; ++guard) {
+        cd::Chunk c = read(position, 256, 1u << 24);
+        REQUIRE(c.ok);
+        for (const auto& item : c.items)
+            out.paths.push_back(item.occ.store_or_path);
+        for (const auto& gap : c.gaps)
+            out.gaps.push_back(gap);
+        if (c.finished)
+            return out;
+        position = c.end_position;
+    }
+    FAIL("the walk did not finish");
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("file source dir_rule: a skipped directory is neither opened nor reported, its siblings are read",
+          "[certificates_discover][dir_rule]") {
+    DirRuleTree tree;
+    tree.files = {{"/r/a.pem", "a"}, {"/r/other/b.pem", "b"}, {"/r/other/deep/c.pem", "c"}, {"/r/kept/d.pem", "d"}};
+    cd::DirRule skip;
+    skip.skip = true;
+    cd::FileRoot root = one_object_root("/r");
+    root.depth = 4;
+    root.dir_rule = [&skip](std::string_view dir) { return dir.starts_with("/r/other") ? &skip : nullptr; };
+    const DirRuleRun run = run_to_end(root, tree);
+    CHECK(std::ranges::is_sorted(run.paths));
+    CHECK(run.paths == std::vector<std::string>{"/r/a.pem", "/r/kept/d.pem"});
+    CHECK(run.gaps.empty()); // a skipped directory is another source's, not a gap
+    CHECK_FALSE(tree.opened.contains("/r/other/b.pem"));
+    CHECK_FALSE(tree.opened.contains("/r/other/deep/c.pem"));
+    // the control: the same root with no rule reads all four
+    DirRuleTree open;
+    open.files = tree.files;
+    root.dir_rule = {};
+    CHECK(run_to_end(root, open).paths.size() == 4);
+}
+
+TEST_CASE("file source dir_rule: the rule's names, parser and owner rule replace the root's for its directory only",
+          "[certificates_discover][dir_rule]") {
+    DirRuleTree tree;
+    tree.files = {{"/r/plain.pem", "p"}, {"/r/k/ok.pem", "k"}, {"/r/k/foreign.pem", "k"}, {"/r/k/second_link.pem", "k"},
+                  {"/r/k/skipme.txt", "k"}};
+    tree.dir_owner["/r/k"] = 1000;
+    for (const char* path : {"/r/k/ok.pem", "/r/k/second_link.pem"})
+        tree.file_owner[path] = 1000;
+    tree.file_owner["/r/k/foreign.pem"] = 2000;
+    for (const char* path : {"/r/k/ok.pem", "/r/k/foreign.pem"})
+        tree.links[path] = 1;
+    tree.links["/r/k/second_link.pem"] = 2;
+    int rule_parses = 0;
+    cd::DirRule rule;
+    rule.dir_owner = true;
+    rule.admit = [](const std::string& name) { return name.ends_with(".pem") ? cd::Admit::read : cd::Admit::skip; };
+    rule.parse = [&rule_parses](const std::string&, std::string&) {
+        ++rule_parses;
+        cd::ParsedFile parsed;
+        parsed.objects.push_back(cd::FileObject{{0x30, 0x00}});
+        return parsed;
+    };
+    cd::FileRoot root = one_object_root("/r");
+    root.depth = 2;
+    root.dir_rule = [&rule](std::string_view dir) { return dir == "/r/k" ? &rule : nullptr; };
+    const DirRuleRun run = run_to_end(root, tree);
+    // root or the containing directory's owner, and one link: the foreign owner and the second link are refused, never parsed
+    CHECK(run.paths == std::vector<std::string>{"/r/k/ok.pem", "/r/plain.pem"});
+    CHECK(rule_parses == 1);
+    CHECK(std::ranges::count_if(run.gaps, [](const cd::SourceStatus& g) { return g.reason == "owner_or_link_refused"; }) == 2);
+    CHECK_FALSE(tree.opened.contains("/r/k/skipme.txt")); // the rule's admit, not the root's, judged the name
+    // a directory whose owner the listing does not say refuses every file in it before any read
+    DirRuleTree unknown;
+    unknown.files = {{"/r/k/ok.pem", "k"}};
+    unknown.file_owner["/r/k/ok.pem"] = 1000;
+    unknown.links["/r/k/ok.pem"] = 1;
+    const DirRuleRun refused = run_to_end(root, unknown);
+    CHECK(refused.paths.empty());
+    REQUIRE(refused.gaps.size() == 1);
+    CHECK(refused.gaps[0].reason == "owner_or_link_refused");
+    CHECK(unknown.opened.empty());
 }

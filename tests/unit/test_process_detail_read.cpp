@@ -1,0 +1,133 @@
+/**
+ * test_process_detail_read.cpp -- yuzu::agent::read_process_details (process_detail_read.hpp).
+ *
+ * TEST-EFFICIENCY JUSTIFICATION (runtime depends on the host's process table): no fixture stands in
+ * for the OS calls of a real listing, or for the count of this process's own open descriptors
+ * (three listings).
+ */
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <yuzu/agent/process_detail_read.hpp>
+#include <yuzu/agent/scoped_fd.hpp>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+
+#ifdef _WIN32
+#include <process.h> // _getpid
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+using namespace std::chrono_literals;
+using yuzu::agent::BoundedStatus;
+using yuzu::agent::kProcessDetailDeadline;
+using yuzu::agent::ProcessDetailRead;
+using yuzu::agent::read_process_details;
+namespace sh = yuzu::shared;
+
+namespace {
+
+[[maybe_unused]] constexpr sh::ProcArch kBuildArch =
+#if defined(__aarch64__) || defined(_M_ARM64)
+    sh::ProcArch::arm64;
+#elif defined(__x86_64__) || defined(_M_X64)
+    sh::ProcArch::x64;
+#else
+    sh::ProcArch::unknown;
+#endif
+
+std::uint32_t own_pid() {
+#ifdef _WIN32
+    return static_cast<std::uint32_t>(::_getpid());
+#else
+    return static_cast<std::uint32_t>(::getpid());
+#endif
+}
+
+/// This process's row of a real listing.
+sh::ProcessDetail own_row(const ProcessDetailRead& read) {
+    REQUIRE(read.status == BoundedStatus::Completed);
+    REQUIRE(read.list.listed);
+    const auto self = std::find_if(read.list.rows.begin(), read.list.rows.end(),
+                                   [](const sh::ProcessDetail& r) { return r.pid == own_pid(); });
+    REQUIRE(self != read.list.rows.end());
+    return *self;
+}
+
+} // namespace
+
+TEST_CASE("a default ProcessDetailRead is not a listing",
+          "[process_detail][bounded_os_call][agent]") {
+    const ProcessDetailRead read;
+    CHECK(read.status != BoundedStatus::Completed);
+    CHECK_FALSE(read.list.listed);
+    CHECK(read.list.rows.empty());
+}
+
+// The driver's spent-budget rule: no wait, no reader, and the production slot stays free.
+TEST_CASE("read_process_details with a spent deadline lists nothing and keeps its slot free",
+          "[process_detail][bounded_os_call][agent]") {
+    const auto spent = read_process_details(0ms);
+    CHECK(spent.status == BoundedStatus::TimedOut);
+    CHECK_FALSE(spent.list.listed);
+    CHECK(spent.list.rows.empty());
+    CHECK(read_process_details(kProcessDetailDeadline).status == BoundedStatus::Completed);
+}
+
+TEST_CASE("the real listing holds this process",
+          "[process_detail][process_detail_real][bounded_os_call][agent]") {
+    const auto self = own_row(read_process_details(kProcessDetailDeadline));
+    CHECK(self.start_token.has_value());
+    // This process started within the last day: a wrong unit or a missing boot offset is outside it.
+    REQUIRE(self.start_unix_ms.has_value());
+    const std::int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::system_clock::now().time_since_epoch())
+                                    .count();
+    CHECK(*self.start_unix_ms <= now_ms + 5'000);
+    CHECK(*self.start_unix_ms >= now_ms - std::chrono::milliseconds{24h}.count());
+    CHECK(self.threads.value_or(0) >= 1);
+    CHECK(self.resident_bytes.value_or(0) > 0);
+    CHECK(self.cpu_time_100ns.has_value());
+    CHECK(self.handles.has_value());
+#ifdef _WIN32
+    CHECK(self.integrity_rid.has_value());
+    CHECK(self.elevated.has_value());
+#else
+    CHECK(self.state.has_value());
+    REQUIRE(self.real_uid.has_value());
+    CHECK(*self.real_uid == ::getuid());
+#endif
+#if defined(_WIN32) || defined(__APPLE__)
+    REQUIRE(self.arch.has_value());
+    CHECK(*self.arch == kBuildArch);
+#endif
+}
+
+#ifndef _WIN32
+// An allocated table size, in place of a count of open descriptors, fails both comparisons.
+TEST_CASE("the handle count follows this process's real descriptors",
+          "[process_detail][process_detail_fd][bounded_os_call][agent]") {
+    const yuzu::agent::ScopedFd base{::open("/dev/null", O_RDONLY | O_CLOEXEC)};
+    REQUIRE(base.valid());
+    const auto handles = [] {
+        const auto self = own_row(read_process_details(kProcessDetailDeadline));
+        REQUIRE(self.handles.has_value());
+        return *self.handles;
+    };
+    const std::uint64_t before = handles();
+    {
+        std::array<yuzu::agent::ScopedFd, 8> extra;
+        for (auto& fd : extra) {
+            fd = yuzu::agent::ScopedFd{::dup(base.get())};
+            REQUIRE(fd.valid());
+        }
+        CHECK(handles() == before + 8);
+    }
+    CHECK(handles() == before);
+}
+#endif

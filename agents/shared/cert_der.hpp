@@ -992,6 +992,11 @@ struct Builder {
     return t;
 }
 
+/// A constructed universal SEQUENCE.
+[[nodiscard]] inline bool is_sequence(const std::optional<d::Tlv>& t) noexcept {
+    return t && t->is_universal(d::kSequence) && t->constructed;
+}
+
 struct GName {
     std::string type;
     std::string value;

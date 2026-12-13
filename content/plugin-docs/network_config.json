@@ -131,6 +131,32 @@
       }
     },
     {
+      "action": "mapped_drives",
+      "definition_ids": [
+        "device.network_config.mapped_drives"
+      ],
+      "legs": {
+        "linux": {
+          "fallback": "",
+          "mechanism": "",
+          "rung": "",
+          "support": "unsupported"
+        },
+        "macos": {
+          "fallback": "",
+          "mechanism": "",
+          "rung": "",
+          "support": "unsupported"
+        },
+        "windows": {
+          "fallback": "runs in each signed-in user's session; not_reachable when nobody is signed in or the installer task is absent; answers that user's setting",
+          "mechanism": "user_session_bridge+wnet_enum",
+          "rung": "1",
+          "support": "supported"
+        }
+      }
+    },
+    {
       "action": "proxy",
       "definition_ids": [
         "device.network_config.proxy"
@@ -149,8 +175,8 @@
           "support": "constrained"
         },
         "windows": {
-          "fallback": "",
-          "mechanism": "WinHttpGetIEProxyConfigForCurrentUser",
+          "fallback": "runs in each signed-in user's session; not_reachable when nobody is signed in or the installer task is absent; answers that user's setting",
+          "mechanism": "user_session_bridge+winhttp_ie_proxy_config",
           "rung": "1",
           "support": "supported"
         }
@@ -185,7 +211,7 @@
   ],
   "caveats": [
     "**Windows `speed_mbps` is not clamped for an unknown-speed adapter.** `TransmitLinkSpeed` is divided by 1,000,000 with no sentinel check (`windows_adapter_rows`); when the API reports its \"unknown speed\" value (`ULONG64_MAX`) the row shows `18446744073709` instead of `0`, as on three of the nine adapters in the Windows sample (`WiFi`, `Local Area Connection* 1`, `Local Area Connection* 2`). Any consumer treating `speed_mbps` as a real figure must guard against that value.",
-    "**Each action sees less than its name suggests.** On Windows `adapters`, `ip_addresses` and `dns_servers` skip loopback and tunnel-type adapters (other VPN adapter types, such as the Tailscale adapter in the sample, are listed), and `proxy` returns the agent account's settings, not a signed-in user's. On Linux `dns_servers` reads only `/etc/resolv.conf` and `proxy` only the agent's inherited environment, so a resolver or proxy managed elsewhere is not reported.",
+    "**Each action sees less than its name suggests.** On Windows `adapters`, `ip_addresses` and `dns_servers` skip loopback and tunnel-type adapters (other VPN adapter types, such as the Tailscale adapter in the sample, are listed), and `proxy` returns each signed-in user's own setting, not the agent account's. On Linux `dns_servers` reads only `/etc/resolv.conf` and `proxy` only the agent's inherited environment, so a resolver or proxy managed elsewhere is not reported. On Windows `proxy` and `mapped_drives` run in a signed-in user's session, so an unattended device (nobody signed in, or the installer-registered task or helper absent) answers `status|not_reachable` and no `proxy_*` or `drive` row exists: a policy or bundle step that reads them there reads `not_reachable`, which is unknown, not evidence of \"no proxy\" or \"no mapped drives\", and a compliance rule must treat it as unevaluated. Linux and macOS never answer `not_reachable` here: `proxy` reads the agent's own environment or the system store, and `mapped_drives` answers `drive|unsupported`.",
     "**Some row shapes differ by platform and are not normalised.** `dns_cache` has no shared shape (a structured `name|type|0|` row on Windows, one raw line under `cache_entry|` or a `dns_stats|` line on Linux, an `unsupported` row on macOS), so a consumer that parses `cache_entry|` as name, type and TTL everywhere will misparse Linux. Linux `proxy_type` is the raw environment-variable name (`http_proxy`, `HTTPS_PROXY`, ...) and can appear several times in one response, where Windows and macOS emit `none`, `http`, `pac` or `auto_detect` once. `ip_addresses.gateway` is per adapter on Windows but one host-wide value repeated on every row on macOS and Linux.",
     "**The `adapters` loopback asymmetry is deliberate; do not \"align\" it.** Linux leaves out `lo`, while macOS reports `lo0` as a real adapter. Changing either side silently alters what the fleet reports.",
     "**`routes` is the configured table, filtered differently on each OS.** Linux reports the main and custom tables but drops the local table, cloned entries and local, broadcast, anycast and multicast route types, shows only the first nexthop of a multipath route, and shows an `ip nexthop`-object route's gateway as `nhid:<n>` (the last two are flagged in the result status). macOS has no metric or table id (both `-`), calls a route `static` whenever the kernel sets `RTF_STATIC` (which includes connected-interface routes that Linux calls `kernel` and Windows `local`), lists interface-scoped routes like any other, and drops the entries the kernel flags as neighbour, cloned, multicast, broadcast or own-address (the filter is flag-based, so an ordinary host route such as `255.255.255.255/32` can still appear). Windows reports the route metric alone (the interface metric Windows adds when ranking routes is not shown) and drops the host's own, broadcast and multicast prefixes while keeping connected-subnet routes, so a cross-OS comparison must not assume the same filter or the same `origin` vocabulary."
@@ -301,7 +327,26 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Returns the system proxy configuration including proxy type, proxy address, and bypass list. On Windows reads WinHTTP IE proxy config and reports a normalized proxy_type (none, http, pac, auto_detect). On Linux checks the http_proxy/HTTP_PROXY/https_proxy/HTTPS_PROXY/all_proxy/ ALL_PROXY/no_proxy/NO_PROXY environment variables and reports the LITERAL variable name as proxy_type (not a normalized type), emitting one proxy_type/proxy_address row pair per variable that is set. On macOS reads SCDynamicStoreCopyProxies, checking the primary network service first and then each scoped per-interface service, so a proxy configured on a service that is not currently active is still reported; only the HTTP proxy and PAC URL are reported, so a host configured with only an HTTPS, SOCKS or FTP proxy reads as none. macOS and Linux (no_proxy) also emit a bypass row listing the proxy exception list.",
+      "description": "Lists the network drives connected for each signed-in user: the drive letter, the remote UNC path and the network provider. On Windows it runs in each signed-in user's session through the agent's user-session bridge (it needs the installer-registered task and helper), so each signed-in user answers with their own connections, in a user row and a session row before that user's rows, and it answers status|not_reachable when nobody is signed in or the task is absent. A user with no connected drive answers a single drive|none row. A read that failed answers drive|unavailable|windows:wnet:open_failed or drive|unavailable|windows:wnet:enum_failed with the typed status UNAVAILABLE/PARTIAL; more than 256 drives for one user answers the first 256 with the typed status CONSTRAINED/PARTIAL and provenance windows:wnet:row_cap. Linux and macOS answer a single drive|unsupported row. The remote paths are share names a user chose and can name internal servers; the rows name the user.",
+      "display_name": "Mapped Network Drives",
+      "execute_roles": [
+        "endpoint-admin",
+        "endpoint-operator"
+      ],
+      "gather": {
+        "ttlSeconds": 120
+      },
+      "id": "device.network_config.mapped_drives",
+      "platforms": [
+        "windows"
+      ]
+    },
+    {
+      "approval_mode": "auto",
+      "author_roles": [
+        "content-author"
+      ],
+      "description": "Returns the system proxy configuration including proxy type, proxy address, and bypass list. On Windows it runs in each signed-in user's session through the agent's user-session bridge (it needs the installer-registered task and helper) and reads that user's WinHTTP IE proxy config, so each signed-in user answers with their own setting, in a user row and a session row before that user's rows; it answers status|not_reachable when nobody is signed in or the task is absent. It reports a normalized proxy_type (none, http, pac, auto_detect), or unavailable when the read itself failed, which is not the same answer as none. On Linux checks the http_proxy/HTTP_PROXY/https_proxy/HTTPS_PROXY/all_proxy/ ALL_PROXY/no_proxy/NO_PROXY environment variables and reports the LITERAL variable name as proxy_type (not a normalized type), emitting one proxy_type/proxy_address row pair per variable that is set. On macOS reads SCDynamicStoreCopyProxies, checking the primary network service first and then each scoped per-interface service, so a proxy configured on a service that is not currently active is still reported; only the HTTP proxy and PAC URL are reported, so a host configured with only an HTTPS, SOCKS or FTP proxy reads as none. macOS and Linux (no_proxy) also emit a bypass row listing the proxy exception list.",
       "display_name": "Proxy Configuration",
       "execute_roles": [
         "endpoint-admin",
@@ -340,14 +385,33 @@
     }
   ],
   "description": "Reports network adapter configuration, IP addresses, DNS servers, proxy settings, and the routing table",
-  "how_it_works": "The plugin reports how a device is attached to its network: its adapters, addresses, resolvers, proxy, resolver cache, neighbour (ARP) table and routing table. Every action is one local read with no state, no network traffic and no background collection; the definitions' `gather.ttlSeconds` (30 to 120 seconds) is the time the agent has to answer, not a cache. Each OS answers through its own native interface rather than by parsing command output, with one exception: the Linux resolver cache runs `resolvectl`. Nothing here captures packets or tests connectivity: the plugin says what the host is configured to do, not what the network does.\n\n| Action | Windows | macOS | Linux |\n|---|---|---|---|\n| `adapters` | `GetAdaptersAddresses`; loopback and tunnel-type adapters are left out | `getifaddrs` and `SIOCGIFMEDIA`; `lo0` is listed | rtnetlink link dump; `lo` is left out |\n| `ip_addresses` | `GetAdaptersAddresses`; each adapter's own first gateway | `getifaddrs` plus the routing-socket default route; one host-wide gateway | rtnetlink address and route dump; one host-wide default gateway |\n| `dns_servers` | each adapter's DNS list | SystemConfiguration dynamic store | `nameserver` lines of `/etc/resolv.conf` |\n| `proxy` | WinHTTP Internet Explorer settings of the agent account | SystemConfiguration proxy settings (HTTP and PAC only) | `*_proxy` variables in the agent's own environment |\n| `dns_cache` | `DnsGetCacheDataTable` | not supported (returns an `unsupported` row) | `resolvectl cache`, else `systemd-resolve --statistics` |\n| `arp` | `GetIpNetTable2` | routing-socket neighbour dump | `/proc/net/arp` (IPv4 only) |\n| `routes` | `GetIpForwardTable2` | routing-socket `NET_RT_DUMP` | rtnetlink `RTM_GETROUTE` for IPv4 and IPv6 |\n\nOn Windows `adapters`, `ip_addresses` and `dns_servers` share one adapter-list read, made inside the agent core and bounded at 5 seconds (see Result status). `arp` and `routes` each stop at 20,000 rows so a very large or forged table cannot grow a response without bound. `routes` reports the configured table (IPv4 and IPv6 together, with destination prefix, gateway, interface, metric, table, route type and origin), not the host's own addresses, and only after per-OS filtering described under Caveat 5. A read that fails or is cut short is reported through the result status, never as an empty success.\n\n### What you can decide with it\n\n| Question | Action | How to read it, and what it cannot tell you |\n|---|---|---|\n| Is this device sending all its traffic through a VPN? | `routes` | Look at the default routes (`prefix_len` 0, destination `0.0.0.0` or `::`) and at the split-default pair `0.0.0.0/1` and `128.0.0.0/1` (IPv6 `::/1` and `8000::/1`) that many VPN clients install. A default or split-default route whose `interface` is the VPN adapter means a full tunnel; routes for specific networks via the VPN with a different default means a split tunnel. The table lists routes, it does not work out which route wins for a destination, and on Linux the policy rules that steer traffic between tables are not read. |\n| Is there an unexpected default route (a second gateway, a hijacked path)? | `routes` | Count the rows with `prefix_len` 0 per `family` and compare `gateway`, `interface` and `metric`. Windows and Linux give a metric; macOS has none and lists interface-scoped defaults (such as one per VPN tunnel) as ordinary rows. |\n| Which networks go via which gateway? | `routes` | Non-default rows with a `gateway` are routed hops; a `gateway` of `-` is directly attached. `origin` says who installed the route, with a different vocabulary per OS (Caveat 5). |\n| What are this device's addresses, MACs and link state? | `adapters`, `ip_addresses` | Per adapter. Tunnel-type adapters and loopback are skipped on Windows; see Caveat 2. |\n| Which resolvers does it use? | `dns_servers` | Windows: per adapter. macOS: the dynamic store. Linux: only what `/etc/resolv.conf` lists, which on a host that runs a local resolver stub is the stub address, not the upstream servers. |\n| Does it use a proxy? | `proxy` | Windows reports the agent account's settings (LocalSystem today), macOS reports HTTP and PAC only, Linux reports only variables the agent process inherited. A result of `none` is not a statement about any user's browser. |\n| Who is on the local subnet? | `arp` | A cache of recently seen neighbours, not a scan. Linux shows IPv4 only; macOS rows have no interface name. |\n| What names has the host resolved lately? | `dns_cache` | Windows and Linux only. An empty cache is not the same as \"no lookups\". |\n\n### Diagrams\n\n#### routes, by OS\n\nThe three OS legs end in the same decision. A table that was read but cut short or reduced (row cap, a malformed record, a multipath route shown by its first hop only) is `CONSTRAINED`; a table that could not be read, or whose dump failed before any route was decoded, is `UNAVAILABLE`; only a complete read is `OK`, and then zero rows is a genuinely empty table. An exception inside a leg is reported with return code 1.\n\n#### Gateway meaning in `ip_addresses`\n\n| OS | Where `gateway` comes from | Consequence |\n|---|---|---|\n| Windows | each adapter's own first gateway | a multi-homed host can show a different gateway on each adapter |\n| macOS | one system default gateway, resolved once | the same value is repeated on every row |\n| Linux | one main-table default gateway, resolved once | the same value is repeated on every row |\n\nOn macOS and Linux a host with several default routes still shows a single gateway here; `routes` is the action that shows all of them.",
-  "inputs": [],
+  "how_it_works": "The plugin reports how a device is attached to its network: its adapters, addresses, resolvers, proxy, resolver cache, neighbour (ARP) table and routing table. Every action is one local read with no state, no network traffic and no background collection; the definitions' `gather.ttlSeconds` (30 to 120 seconds) is the time the agent has to answer, not a cache. Each OS answers through its own native interface rather than by parsing command output, with one exception: the Linux resolver cache runs `resolvectl`. Nothing here captures packets or tests connectivity: the plugin says what the host is configured to do, not what the network does.\n\n| Action | Windows | macOS | Linux |\n|---|---|---|---|\n| `adapters` | `GetAdaptersAddresses`; loopback and tunnel-type adapters are left out | `getifaddrs` and `SIOCGIFMEDIA`; `lo0` is listed | rtnetlink link dump; `lo` is left out |\n| `ip_addresses` | `GetAdaptersAddresses`; each adapter's own first gateway | `getifaddrs` plus the routing-socket default route; one host-wide gateway | rtnetlink address and route dump; one host-wide default gateway |\n| `dns_servers` | each adapter's DNS list | SystemConfiguration dynamic store | `nameserver` lines of `/etc/resolv.conf` |\n| `proxy` | WinHTTP Internet Explorer settings of each signed-in user, read in that user's session | SystemConfiguration proxy settings (HTTP and PAC only) | `*_proxy` variables in the agent's own environment |\n| `dns_cache` | `DnsGetCacheDataTable` | not supported (returns an `unsupported` row) | `resolvectl cache`, else `systemd-resolve --statistics` |\n| `arp` | `GetIpNetTable2` | routing-socket neighbour dump | `/proc/net/arp` (IPv4 only) |\n| `routes` | `GetIpForwardTable2` | routing-socket `NET_RT_DUMP` | rtnetlink `RTM_GETROUTE` for IPv4 and IPv6 |\n| `mapped_drives` | WNet enumeration of each signed-in user's connected drives, read in that user's session | not supported (returns a `drive\\|unsupported` row) | not supported (returns a `drive\\|unsupported` row) |\n\nOn Windows `proxy` and `mapped_drives` answer one signed-in user's setting, so the agent runs them in each signed-in user's session through its user-session bridge (the installer-registered task and helper) with a 30-second limit, and the answer holds one `user` row, one `session` row and that user's rows per signed-in session; `session_user` limits the call to one account. When nobody is signed in, or the task is absent, the call is answered `status|not_reachable` (see Caveat 2). `mapped_drives` reads the user's connected drives with `WNetOpenEnumW` and `WNetEnumResourceW` and stops at 256 rows; the plugin reads no registry key for it. The WNet enumeration has no time limit of its own: a read that does not return is answered `status|timeout` and the helper then leaves. On Windows `adapters`, `ip_addresses` and `dns_servers` share one adapter-list read, made inside the agent core and bounded at 5 seconds (see Result status). `arp` and `routes` each stop at 20,000 rows so a very large or forged table cannot grow a response without bound. `routes` reports the configured table (IPv4 and IPv6 together, with destination prefix, gateway, interface, metric, table, route type and origin), not the host's own addresses, and only after per-OS filtering described under Caveat 5. A read that fails or is cut short is reported through the result status, never as an empty success.\n\n### What you can decide with it\n\n| Question | Action | How to read it, and what it cannot tell you |\n|---|---|---|\n| Is this device sending all its traffic through a VPN? | `routes` | Look at the default routes (`prefix_len` 0, destination `0.0.0.0` or `::`) and at the split-default pair `0.0.0.0/1` and `128.0.0.0/1` (IPv6 `::/1` and `8000::/1`) that many VPN clients install. A default or split-default route whose `interface` is the VPN adapter means a full tunnel; routes for specific networks via the VPN with a different default means a split tunnel. The table lists routes, it does not work out which route wins for a destination, and on Linux the policy rules that steer traffic between tables are not read. |\n| Is there an unexpected default route (a second gateway, a hijacked path)? | `routes` | Count the rows with `prefix_len` 0 per `family` and compare `gateway`, `interface` and `metric`. Windows and Linux give a metric; macOS has none and lists interface-scoped defaults (such as one per VPN tunnel) as ordinary rows. |\n| Which networks go via which gateway? | `routes` | Non-default rows with a `gateway` are routed hops; a `gateway` of `-` is directly attached. `origin` says who installed the route, with a different vocabulary per OS (Caveat 5). |\n| What are this device's addresses, MACs and link state? | `adapters`, `ip_addresses` | Per adapter. Tunnel-type adapters and loopback are skipped on Windows; see Caveat 2. |\n| Which resolvers does it use? | `dns_servers` | Windows: per adapter. macOS: the dynamic store. Linux: only what `/etc/resolv.conf` lists, which on a host that runs a local resolver stub is the stub address, not the upstream servers. |\n| Does it use a proxy? | `proxy` | Windows reports each signed-in user's own Internet Explorer setting, one set of rows per user; a user who is not signed in is not read. macOS reports HTTP and PAC only, Linux reports only variables the agent process inherited. A result of `none` is not a statement about any user's browser, and `unavailable` means the read itself failed. |\n| Which network drives does a user have connected? | `mapped_drives` | Windows only, for each signed-in user: the drive letter, the remote UNC path and the provider. `drive\\|none` means that user has no connected drive; a user who is not signed in answers `not_reachable`, which is not the same answer. |\n| Who is on the local subnet? | `arp` | A cache of recently seen neighbours, not a scan. Linux shows IPv4 only; macOS rows have no interface name. |\n| What names has the host resolved lately? | `dns_cache` | Windows and Linux only. An empty cache is not the same as \"no lookups\". |\n\n### Diagrams\n\n#### routes, by OS\n\nThe three OS legs end in the same decision. A table that was read but cut short or reduced (row cap, a malformed record, a multipath route shown by its first hop only) is `CONSTRAINED`; a table that could not be read, or whose dump failed before any route was decoded, is `UNAVAILABLE`; only a complete read is `OK`, and then zero rows is a genuinely empty table. An exception inside a leg is reported with return code 1.\n\n#### Gateway meaning in `ip_addresses`\n\n| OS | Where `gateway` comes from | Consequence |\n|---|---|---|\n| Windows | each adapter's own first gateway | a multi-homed host can show a different gateway on each adapter |\n| macOS | one system default gateway, resolved once | the same value is repeated on every row |\n| Linux | one main-table default gateway, resolved once | the same value is repeated on every row |\n\nOn macOS and Linux a host with several default routes still shows a single gateway here; `routes` is the action that shows all of them.",
+  "inputs": [
+    {
+      "constraints": null,
+      "default": null,
+      "definition_id": "device.network_config.mapped_drives",
+      "description": "Reach only the signed-in account with this name, as the device names it (usually DOMAIN\\name), compared without regard to ASCII case. Omit to reach every active session, so the answer holds one set of rows per signed-in user. An account that is not signed in is answered status|not_reachable.\n",
+      "name": "session_user",
+      "required": false,
+      "type": "string"
+    },
+    {
+      "constraints": null,
+      "default": null,
+      "definition_id": "device.network_config.proxy",
+      "description": "Windows only: reach only the signed-in account with this name, as the device names it (usually DOMAIN\\name), compared without regard to ASCII case. Omit to reach every active session, so the answer holds one set of rows per signed-in user. An account that is not signed in is answered status|not_reachable. Linux and macOS read the agent's own view and ignore it.\n",
+      "name": "session_user",
+      "required": false,
+      "type": "string"
+    }
+  ],
   "kind": {
     "collector": true,
     "gathered": true,
     "mutating": false
   },
-  "leg_hash": "440c7ee170cd",
+  "leg_hash": "7b82b6fe771d",
   "manifest_version": 1,
   "name": "network_config",
   "outputs": [
@@ -589,7 +653,102 @@
     {
       "columns": [
         {
-          "description": "Proxy mode. Windows and macOS emit a normalized type; Linux instead emits the literal environment-variable name it read (e.g. 'http_proxy', 'HTTPS_PROXY'), and can emit several proxy_type/proxy_address row pairs in one response if more than one variable is set — see Caveats. Values: none, http, pac, auto_detect (Windows); none, http, pac (macOS); none, or a literal *_proxy/ALL_PROXY variable name (Linux).",
+          "description": "The account of each session the call reached, one user row per session, written by the agent and never by the plugin; the session row after it names the session and the rows after that are that session's answer. Values: account name (usually DOMAIN\\name).",
+          "example": "CORP\\alice",
+          "name": "user",
+          "platforms": [
+            "windows"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "The id of the session named by the user row before it. Values: integer.",
+          "example": "2",
+          "name": "session",
+          "platforms": [
+            "windows"
+          ],
+          "type": "int64",
+          "values": null
+        },
+        {
+          "description": "The local drive name of a drive|<local>|<remote>|<provider> row, or '-' for a connection with no drive letter. The rows drive|none (no connected drive), drive|unavailable|<token> (the read failed; token is windows:wnet:open_failed or windows:wnet:enum_failed) and drive|unsupported|<reason> (Linux and macOS) carry no further columns. Values: a drive letter and colon such as Z:, or '-'.",
+          "example": "Z:",
+          "name": "local",
+          "platforms": [
+            "windows"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "The remote path the drive is connected to, as the user connected it; a pipe, CR or LF in it is escaped, and a trailing backslash is shown as '/'. Values: UNC path, free text.",
+          "example": "\\\\fileserver\\projects",
+          "name": "remote",
+          "platforms": [
+            "windows"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "The name of the network provider that holds the connection, or '-' when the OS gave none. Values: free text.",
+          "example": "Microsoft Windows Network",
+          "name": "provider",
+          "platforms": [
+            "windows"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "Present only when a session could not be answered: not_reachable (nobody signed in, or the installer task is absent), busy (four calls already run on that helper, try again later), or timeout (the call was sent and its time ran out). Values: not_reachable, busy, timeout.",
+          "example": "not_reachable",
+          "name": "status",
+          "platforms": [
+            "windows"
+          ],
+          "type": "string",
+          "values": null
+        }
+      ],
+      "definition_id": "device.network_config.mapped_drives"
+    },
+    {
+      "columns": [
+        {
+          "description": "The account of each session the call reached, one user row per session, written by the agent and never by the plugin; the session row after it names the session and the rows after that are that session's answer. Windows only. Values: account name (usually DOMAIN\\name).",
+          "example": "CORP\\alice",
+          "name": "user",
+          "platforms": [
+            "windows"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "The id of the session named by the user row before it. Windows only. Values: integer.",
+          "example": "2",
+          "name": "session",
+          "platforms": [
+            "windows"
+          ],
+          "type": "int64",
+          "values": null
+        },
+        {
+          "description": "Present only when a session could not be answered: not_reachable (nobody signed in, or the installer task is absent), busy (four calls already run on that helper, try again later), or timeout (the call was sent and its time ran out). Windows only. Values: not_reachable, busy, timeout.",
+          "example": "not_reachable",
+          "name": "status",
+          "platforms": [
+            "windows"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "Proxy mode. Windows and macOS emit a normalized type; Linux instead emits the literal environment-variable name it read (e.g. 'http_proxy', 'HTTPS_PROXY'), and can emit several proxy_type/proxy_address row pairs in one response if more than one variable is set — see Caveats. Values: none, http, pac, auto_detect, unavailable (Windows; unavailable means WinHttpGetIEProxyConfigForCurrentUser failed, with the typed status UNAVAILABLE/PARTIAL and provenance windows:winhttp:ie_proxy_config_failed); none, http, pac (macOS); none, or a literal *_proxy/ALL_PROXY variable name (Linux).",
           "example": "auto_detect",
           "name": "proxy_type",
           "platforms": [
@@ -741,7 +900,7 @@
       "definition_id": "device.network_config.routes"
     }
   ],
-  "outputs_note": "Pipe-delimited rows via `write_output()`. `adapters`/`ip_addresses`/`dns_servers`/`arp`/`routes` each emit one\nrow per record under a single literal-prefix discriminator. `proxy` and `dns_cache` do **not** — see\ntheir own notes below the field tables. `-` marks a value the leg could not resolve; it never means\nzero, and it is not used as a \"no rows\" sentinel (a leg that finds nothing on `adapters`/\n`ip_addresses`/`dns_servers`/`arp`/`routes` simply emits zero rows, which is itself a legitimate host state\ndistinguished from failure by the typed result status).\n\n\n\n**`proxy` — not one row per record.** Each configured value is its own row: `proxy_type|<value>`,\n`proxy_address|<value>` (omitted when there is no proxy), and `bypass|<value>` (omitted when the\nlist is empty). Windows/macOS emit at most one `proxy_type`/`proxy_address` pair; Linux can emit\nseveral — see Caveats.\n\n| Field | Type | Values | Available | Example |\n|---|---|---|---|---|\n| `proxy_type` | string | `none` `http` `pac` `auto_detect` (W); `none` `http` `pac` (M); `none`, or a literal `*_proxy`/`ALL_PROXY` variable name (L) | W, M, L | `auto_detect` |\n| `proxy_address` | string | `host:port`, a PAC URL, or the raw env-var value (L) | W, M, L | not observed in the captured samples — omitted whenever `proxy_type` is `none`/`auto_detect` |\n| `bypass` | string | comma-separated free text | W, M, L | `*.local,169.254/16` |\n\n**`dns_cache` — no shared row shape across platforms.** Windows: `cache_entry|name|record_type|0|` (the literal `0` is a hardcoded placeholder, not a real TTL, and the trailing field is always empty; `do_dns_cache`). Linux (`resolvectl` path): `cache_entry|<raw resolvectl line>`, one opaque field, not split into name, type and TTL. Linux (`systemd-resolve` fallback): `dns_stats|<raw statistics line>`, a different discriminator entirely. Every platform also has sentinel rows: `dns_cache|empty` (Windows, zero entries), `dns_cache|not_available|<reason>` (Windows and Linux, tool missing or query failed), `dns_cache|unsupported|<reason>` (macOS, always). The three schema-mapped fields below apply to the Windows structured row only.\n\n| Field | Type | Values | Available | Example |\n|---|---|---|---|---|\n| `name` | string | free text (FQDN or reverse-lookup name) | W only | `windowsupdate.microsoft.com` |\n| `record_type` | enum | `A` `AAAA` `CNAME` `PTR` `MX` `SRV` `unknown` | W only | `PTR` |\n| `ttl` | int | literal `0` | W only | `0` |",
+  "outputs_note": "Pipe-delimited rows via `write_output()`. `adapters`/`ip_addresses`/`dns_servers`/`arp`/`routes` each emit one\nrow per record under a single literal-prefix discriminator. `proxy` and `dns_cache` do **not** — see\ntheir own notes below the field tables. `-` marks a value the leg could not resolve; it never means\nzero, and it is not used as a \"no rows\" sentinel (a leg that finds nothing on `adapters`/\n`ip_addresses`/`dns_servers`/`arp`/`routes` simply emits zero rows, which is itself a legitimate host state\ndistinguished from failure by the typed result status).\n\n\n\n**`proxy` — not one row per record.** Each configured value is its own row: `proxy_type|<value>`,\n`proxy_address|<value>` (omitted when there is no proxy), and `bypass|<value>` (omitted when the\nlist is empty). Windows/macOS emit at most one `proxy_type`/`proxy_address` pair; Linux can emit\nseveral — see Caveats. On Windows each signed-in user's rows follow that user's `user` and `session`\nrows, and a failed `WinHttpGetIEProxyConfigForCurrentUser` call is the single row\n`proxy_type|unavailable` with the typed status below, never `proxy_type|none`.\n\n| Field | Type | Values | Available | Example |\n|---|---|---|---|---|\n| `proxy_type` | string | `none` `http` `pac` `auto_detect` `unavailable` (W); `none` `http` `pac` (M); `none`, or a literal `*_proxy`/`ALL_PROXY` variable name (L) | W, M, L | `auto_detect` |\n| `proxy_address` | string | `host:port`, a PAC URL, or the raw env-var value (L) | W, M, L | not observed in the captured samples — omitted whenever `proxy_type` is `none`/`auto_detect` |\n| `bypass` | string | comma-separated free text | W, M, L | `*.local,169.254/16` |\n\n**`mapped_drives` — one row per connected drive.** `drive|<local>|<remote>|<provider>`, preceded on Windows by\nthe agent's `user` and `session` rows for each signed-in user. A missing local name (a connection with no\ndrive letter) or provider is `-`; every field takes the shared row escape (`|` becomes `\\|`, CR and LF become\na space, interior backslashes are kept and a trailing backslash becomes `/`). Sentinel rows: `drive|none`\n(the user has no connected drive), `drive|unavailable|<token>` (the read failed; the token is\n`windows:wnet:open_failed` or `windows:wnet:enum_failed`) and `drive|unsupported|<reason>` (Linux and macOS).\n\n| Field | Type | Values | Available | Example |\n|---|---|---|---|---|\n| `local` | string | a drive letter and colon, or `-` | W only | `Z:` |\n| `remote` | string | the UNC path as the user connected it | W only | `\\\\fileserver\\projects` |\n| `provider` | string | the network provider's name, or `-` | W only | `Microsoft Windows Network` |\n\n**`dns_cache` — no shared row shape across platforms.** Windows: `cache_entry|name|record_type|0|` (the literal `0` is a hardcoded placeholder, not a real TTL, and the trailing field is always empty; `do_dns_cache`). Linux (`resolvectl` path): `cache_entry|<raw resolvectl line>`, one opaque field, not split into name, type and TTL. Linux (`systemd-resolve` fallback): `dns_stats|<raw statistics line>`, a different discriminator entirely. Every platform also has sentinel rows: `dns_cache|empty` (Windows, zero entries), `dns_cache|not_available|<reason>` (Windows and Linux, tool missing or query failed), `dns_cache|unsupported|<reason>` (macOS, always). The three schema-mapped fields below apply to the Windows structured row only.\n\n| Field | Type | Values | Available | Example |\n|---|---|---|---|---|\n| `name` | string | free text (FQDN or reverse-lookup name) | W only | `windowsupdate.microsoft.com` |\n| `record_type` | enum | `A` `AAAA` `CNAME` `PTR` `MX` `SRV` `unknown` | W only | `PTR` |\n| `ttl` | int | literal `0` | W only | `0` |",
   "platforms": {
     "linux": "supported",
     "macos": "supported",
@@ -819,6 +978,24 @@
       "provenance": "`network_config:proxy_copy_failed` / `network_config:no_systemconfiguration`",
       "status": "`UNAVAILABLE` / `PARTIAL`",
       "when": "macOS `proxy`, `SCDynamicStoreCopyProxies` failed, or built without SystemConfiguration"
+    },
+    {
+      "completeness": "partial",
+      "provenance": "`windows:winhttp:ie_proxy_config_failed`",
+      "status": "`UNAVAILABLE` / `PARTIAL` (rc 1)",
+      "when": "Windows `proxy`, `WinHttpGetIEProxyConfigForCurrentUser` failed for that user; the row is `proxy_type|unavailable`"
+    },
+    {
+      "completeness": "partial",
+      "provenance": "`windows:wnet:open_failed` / `windows:wnet:enum_failed`",
+      "status": "`UNAVAILABLE` / `PARTIAL` (rc 1)",
+      "when": "Windows `mapped_drives`, `WNetOpenEnumW` failed, or `WNetEnumResourceW` failed part-way (or one entry was larger than the 16 KiB buffer); the row is `drive|unavailable|<token>` and no drive row is written"
+    },
+    {
+      "completeness": "partial",
+      "provenance": "`windows:wnet:row_cap`",
+      "status": "`CONSTRAINED` / `PARTIAL`",
+      "when": "Windows `mapped_drives`, the user has more than 256 connected drives; the first 256 are reported"
     },
     {
       "completeness": "partial",
@@ -954,13 +1131,9 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 10,
+          "row_count": 1,
           "rows": [
-            "adapter|tunl0|-|0|down",
-            "adapter|gre0|-|0|down",
-            "adapter|gretap0|00:00:00:00:00:00|0|down",
-            "adapter|erspan0|00:00:00:00:00:00|0|down",
-            "adapter|ip_vti0|-|0|down"
+            "adapter|eth0|00:00:5e:00:53:01|0|up"
           ],
           "truncated": false
         },
@@ -974,9 +1147,10 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 1,
+          "row_count": 2,
           "rows": [
-            "ip|eth0|172.17.0.3|16|172.17.0.1"
+            "ip|eth0|192.0.2.10|30|192.0.2.1",
+            "ip|eth0|fe80::200:5eff:fe00:5301|64|192.0.2.1"
           ],
           "truncated": false
         },
@@ -992,7 +1166,7 @@
           },
           "row_count": 1,
           "rows": [
-            "dns|system|192.168.65.7|IPv4"
+            "dns|system|192.0.2.53|IPv4"
           ],
           "truncated": false
         },
@@ -1052,21 +1226,38 @@
             "provenance": "",
             "status": "OK"
           },
-          "row_count": 2,
+          "row_count": 3,
           "rows": [
-            "route|ipv4|0.0.0.0|0|172.17.0.1|eth0|0|main|unicast|boot",
-            "route|ipv4|172.17.0.0|16|-|eth0|0|main|unicast|kernel"
+            "route|ipv4|0.0.0.0|0|192.0.2.1|eth0|0|main|unicast|boot",
+            "route|ipv4|192.0.2.0|30|-|eth0|0|main|unicast|kernel",
+            "route|ipv6|fe80::|64|-|eth0|256|main|unicast|kernel"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "mapped_drives",
+          "not_captured": null,
+          "params": "",
+          "rc": 0,
+          "result_status": {
+            "completeness": "UNKNOWN",
+            "provenance": "",
+            "status": "UNDECLARED"
+          },
+          "row_count": 1,
+          "rows": [
+            "drive|unsupported|mapped drives are read on Windows only"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-10-03",
-        "host_class": "container",
-        "leg_hash": "440c7ee170cd",
+        "date": "2026-12-12",
+        "host_class": "vm",
+        "leg_hash": "7b82b6fe771d",
         "os": "linux",
-        "os_version": "Debian GNU/Linux 13 (trixie) aarch64",
-        "privilege": "euid 0"
+        "os_version": "Ubuntu 26.04 x86_64 (WSL2 VM)",
+        "privilege": "euid 0 (root; lane session in a WSL2 VM; addresses, names and MACs redacted)"
       }
     },
     "macos": {
@@ -1081,13 +1272,13 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 25,
+          "row_count": 31,
           "rows": [
             "adapter|lo0|-|0|up",
             "adapter|gif0|-|0|down",
             "adapter|stf0|-|0|down",
-            "adapter|anpi0|00:00:5e:00:53:01|0|up",
-            "adapter|anpi1|00:00:5e:00:53:02|0|up"
+            "adapter|anpi3|00:00:5e:00:53:01|0|up",
+            "adapter|anpi0|00:00:5e:00:53:02|0|up"
           ],
           "truncated": false
         },
@@ -1101,13 +1292,13 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 12,
+          "row_count": 21,
           "rows": [
-            "ip|en0|fe80::200:5eff:fe00:5381|64|203.0.113.1",
             "ip|en0|203.0.113.66|24|203.0.113.1",
-            "ip|llw0|fe80::200:5eff:fe00:5382|64|203.0.113.1",
-            "ip|utun0|fe80::200:5eff:fe00:5383|64|203.0.113.1",
-            "ip|utun1|fe80::200:5eff:fe00:5384|64|203.0.113.1"
+            "ip|en0|fe80::200:5eff:fe00:5380|64|203.0.113.1",
+            "ip|en1|fe80::200:5eff:fe00:5381|64|203.0.113.1",
+            "ip|en1|203.0.113.200|24|203.0.113.1",
+            "ip|awdl0|fe80::200:5eff:fe00:5382|64|203.0.113.1"
           ],
           "truncated": false
         },
@@ -1173,14 +1364,8 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 16,
-          "rows": [
-            "arp|-|203.0.113.1|00:00:5e:00:53:0e|-",
-            "arp|-|203.0.113.30|00:00:5e:00:53:0f|-",
-            "arp|-|203.0.113.60|00:00:5e:00:53:10|-",
-            "arp|-|203.0.113.61|00:00:5e:00:53:11|-",
-            "arp|-|203.0.113.66|00:00:5e:00:53:04|-"
-          ],
+          "row_count": 0,
+          "rows": [],
           "truncated": false
         },
         {
@@ -1193,23 +1378,23 @@
             "provenance": "",
             "status": "OK"
           },
-          "row_count": 29,
+          "row_count": 44,
           "rows": [
             "route|ipv4|0.0.0.0|0|203.0.113.1|en0|-|-|unicast|static",
-            "route|ipv4|0.0.0.0|0|-|utun6|-|-|unicast|static",
-            "route|ipv4|100.64.0.0|10|-|utun6|-|-|unicast|static",
-            "route|ipv4|100.100.100.100|32|-|utun6|-|-|unicast|static",
-            "route|ipv4|127.0.0.0|8|127.0.0.1|lo0|-|-|unicast|static"
+            "route|ipv4|0.0.0.0|0|203.0.113.1|en1|-|-|unicast|static",
+            "route|ipv4|0.0.0.0|0|-|bridge100|-|-|unicast|static",
+            "route|ipv4|0.0.0.0|0|-|bridge101|-|-|unicast|static",
+            "route|ipv4|0.0.0.0|0|-|utun4|-|-|unicast|static"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-10-03",
+        "date": "2026-12-12",
         "host_class": "bare-metal",
-        "leg_hash": "440c7ee170cd",
+        "leg_hash": "7b82b6fe771d",
         "os": "macos",
-        "os_version": "macOS 26.6.2 arm64",
+        "os_version": "macOS 27.2.1 arm64",
         "privilege": "euid 501 (addresses redacted)"
       }
     },
@@ -1225,13 +1410,13 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 9,
+          "row_count": 8,
           "rows": [
+            "adapter|Ethernet 4|00:00:5e:00:53:01|18446744073709|down",
             "adapter|Tailscale|-|100000|up",
-            "adapter|Ethernet|00:00:5e:00:53:01|1000|up",
-            "adapter|VPN Adapter|-|1000|down",
-            "adapter|Local Area Connection|00:00:5e:00:53:02|1000|down",
-            "adapter|WiFi|00:00:5e:00:53:03|18446744073709|down"
+            "adapter|Ethernet 3|00:00:5e:00:53:02|1000|up",
+            "adapter|Wi-Fi 2|00:00:5e:00:53:03|18446744073709|down",
+            "adapter|Local Area Connection* 3|00:00:5e:00:53:04|18446744073709|down"
           ],
           "truncated": false
         },
@@ -1245,13 +1430,13 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 19,
+          "row_count": 17,
           "rows": [
-            "ip|Tailscale|fd7a:115c:a1e0::77|128|-",
-            "ip|Tailscale|fe80::200:5eff:fe00:5381|64|-",
-            "ip|Tailscale|198.51.100.121|32|-",
-            "ip|Ethernet|fe80::200:5eff:fe00:5382|64|203.0.113.1",
-            "ip|Ethernet|203.0.113.131|24|203.0.113.1"
+            "ip|Ethernet 4|fe80::200:5eff:fe00:5301|64|-",
+            "ip|Ethernet 4|169.254.100.1|16|-",
+            "ip|Tailscale|fd7a:115c:a1e0::20|128|-",
+            "ip|Tailscale|fe80::200:5eff:fe00:5302|64|-",
+            "ip|Tailscale|198.51.100.11|32|-"
           ],
           "truncated": false
         },
@@ -1265,13 +1450,13 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 24,
+          "row_count": 22,
           "rows": [
+            "dns|Ethernet 4|192.0.2.109|IPv4",
+            "dns|Ethernet 4|192.0.2.110|IPv4",
             "dns|Tailscale|fec0:0:0:ffff::1|IPv6",
             "dns|Tailscale|fec0:0:0:ffff::2|IPv6",
-            "dns|Tailscale|fec0:0:0:ffff::3|IPv6",
-            "dns|Ethernet|192.0.2.100|IPv4",
-            "dns|Ethernet|192.0.2.101|IPv4"
+            "dns|Tailscale|fec0:0:0:ffff::3|IPv6"
           ],
           "truncated": false
         },
@@ -1279,15 +1464,15 @@
           "action": "proxy",
           "not_captured": null,
           "params": "",
-          "rc": 0,
+          "rc": 1,
           "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
+            "completeness": "PARTIAL",
+            "provenance": "bridge:no_backend",
+            "status": "UNAVAILABLE"
           },
           "row_count": 1,
           "rows": [
-            "proxy_type|auto_detect"
+            "status|not_reachable"
           ],
           "truncated": false
         },
@@ -1317,13 +1502,13 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 101,
+          "row_count": 124,
           "rows": [
             "arp|Loopback Pseudo-Interface 1|224.0.0.22|-|static",
-            "arp|Loopback Pseudo-Interface 1|224.0.0.252|-|static",
             "arp|Loopback Pseudo-Interface 1|239.255.255.250|-|static",
-            "arp|VPN Adapter|224.0.0.22|-|static",
-            "arp|VPN Adapter|224.0.0.252|-|static"
+            "arp|Tailscale|100.100.100.100|-|incomplete",
+            "arp|Tailscale|169.254.105.186|-|dynamic",
+            "arp|Tailscale|169.254.169.254|-|incomplete"
           ],
           "truncated": false
         },
@@ -1337,24 +1522,40 @@
             "provenance": "",
             "status": "OK"
           },
-          "row_count": 17,
+          "row_count": 18,
           "rows": [
-            "route|ipv4|0.0.0.0|0|203.0.113.1|Ethernet|0|-|unicast|netmgmt",
-            "route|ipv4|198.51.100.98|32|-|Tailscale|0|-|unicast|netmgmt",
+            "route|ipv4|0.0.0.0|0|203.0.113.1|Ethernet 3|0|-|unicast|netmgmt",
+            "route|ipv4|198.51.100.12|32|-|Tailscale|0|-|unicast|netmgmt",
             "route|ipv4|100.100.100.100|32|-|Tailscale|0|-|unicast|netmgmt",
-            "route|ipv4|198.51.100.77|32|-|Tailscale|0|-|unicast|netmgmt",
-            "route|ipv4|198.51.100.37|32|-|Tailscale|0|-|unicast|netmgmt"
+            "route|ipv4|198.51.100.13|32|-|Tailscale|0|-|unicast|netmgmt",
+            "route|ipv4|198.51.100.14|32|-|Tailscale|0|-|unicast|netmgmt"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "mapped_drives",
+          "not_captured": null,
+          "params": "",
+          "rc": 1,
+          "result_status": {
+            "completeness": "PARTIAL",
+            "provenance": "bridge:no_backend",
+            "status": "UNAVAILABLE"
+          },
+          "row_count": 1,
+          "rows": [
+            "status|not_reachable"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-10-03",
+        "date": "2026-12-12",
         "host_class": "bare-metal",
-        "leg_hash": "440c7ee170cd",
+        "leg_hash": "7b82b6fe771d",
         "os": "windows",
-        "os_version": "Windows 10.0.26200 x86_64",
-        "privilege": "LocalSystem (elevated; addresses redacted)"
+        "os_version": "Windows 10.0.26300 x86_64",
+        "privilege": "elevated administrator session (non-interactive scheduled task)"
       }
     }
   },
@@ -1421,6 +1622,15 @@
       "operation": "Read",
       "risk_tier": "Low",
       "securable": "Infrastructure"
+    },
+    {
+      "action": "mapped_drives",
+      "dispatch_class": "ReadOnly",
+      "execute_gate": "None",
+      "mutability": "None",
+      "operation": "Read",
+      "risk_tier": "Low",
+      "securable": "Infrastructure"
     }
   ],
   "source": {
@@ -1456,7 +1666,7 @@
     "**Device page \"Get live info\".** `ip_addresses`, `arp`, `dns_cache` and `adapters` back four of the live-snapshot cards (`device.live.netconfig` \"Adapters & IP\", `device.live.arp` \"ARP\", `device.live.dns_cache` \"DNS cache\", `device.live.adapters` \"Network adapters\"), dispatched through the shared \"Get live info\" chokepoint; the REST route and the MCP tool serve the same four (`kind=netconfig`, `arp`, `dns_cache`, `adapters`) behind a global `Infrastructure:Read` grant. This dispatch is deliberately untracked (no ExecutionTracker row, not in the executions drawer) because it fires one query per card on every click.",
     "**Daily-sync device_ci source (ADR-0016).** `adapters` is one of the four plugin reads (`hardware`, `device_identity`, `os_info`, `network_config`) the `device_ci` daily-sync source invokes in process to build the device's configuration-item record; its MAC addresses are deduped and sorted, and the first becomes the record's primary MAC. A MAC address is device-identifying data, so this source is in the GDPR personal-data and behavioural-PII tier of the daily-sync routed concern. A failed `adapters` read aborts the whole sync cycle rather than syncing a partial record.",
     "**Not consumed by** Echo, DEX or Prometheus metrics.",
-    "**Sensitivity.** `adapters` rows carry the host's own MAC addresses, and `arp` rows carry the MAC and IP address of every other device currently seen on the local subnet: device-identifying data by another route. `routes` rows carry the host's routing topology (internal networks, and the next-hop addresses and interface names of VPN and internal gateways), which is infrastructure detail rather than personal data. `ip_addresses` and `dns_servers` rows carry only this host's own address and resolver configuration. `dns_cache` entries can include hostnames of other devices the host has contacted (for example the names of phones or workstations on the LAN), which is potentially device-identifying. `proxy` rows carry network configuration only: the `proxy_address` value is credential-scrubbed on every OS and fails closed: when the value contains any `@`, everything up to the LAST `@` is replaced by `REDACTED@` (the scheme, the host of any earlier entry in a Windows proxy list, and a path `@` in a PAC URL are over-redacted on purpose), and a value with no `@` is otherwise reported with the shared row escape (`|` becomes `\\|`, CR and LF become a space, interior backslashes are kept and a trailing backslash becomes `/`); the proxy host and port themselves are reported as configured. A decoy `@` in a proxy path makes the whole value read `REDACTED@<tail>`. Only `user:password@` userinfo is scrubbed: a secret in a PAC URL query string or path, or in a `bypass` / `no_proxy` value, is NOT removed (`bypass` values get the row escape only).",
+    "**Sensitivity.** `adapters` rows carry the host's own MAC addresses, and `arp` rows carry the MAC and IP address of every other device currently seen on the local subnet: device-identifying data by another route. `routes` rows carry the host's routing topology (internal networks, and the next-hop addresses and interface names of VPN and internal gateways), which is infrastructure detail rather than personal data. `ip_addresses` and `dns_servers` rows carry only this host's own address and resolver configuration. `dns_cache` entries can include hostnames of other devices the host has contacted (for example the names of phones or workstations on the LAN), which is potentially device-identifying. `proxy` and `mapped_drives` rows on Windows name the user: each user's rows follow a `user` row carrying the account name, so a result is personal data about that user, held under the normal read permission. `mapped_drives` rows carry remote UNC paths, which are share names a user chose and can name internal servers and projects. `proxy` rows otherwise carry network configuration only: the `proxy_address` value is credential-scrubbed on every OS and fails closed: when the value contains any `@`, everything up to the LAST `@` is replaced by `REDACTED@` (the scheme, the host of any earlier entry in a Windows proxy list, and a path `@` in a PAC URL are over-redacted on purpose), and a value with no `@` is otherwise reported with the shared row escape (`|` becomes `\\|`, CR and LF become a space, interior backslashes are kept and a trailing backslash becomes `/`); the proxy host and port themselves are reported as configured. A decoy `@` in a proxy path makes the whole value read `REDACTED@<tail>`. Only `user:password@` userinfo is scrubbed: a secret in a PAC URL query string or path, or in a `bypass` / `no_proxy` value, is NOT removed (`bypass` values get the row escape only).",
     "**Siblings:** `echo` has its own ARP collector that enumerates Windows ARP independently for the Echo capture surface; it is not a consumer of this plugin's `arp` action. `network_diag` covers listening ports and active connections, a distinct surface from this plugin's adapter, address, DNS and ARP inventory.",
     "**MCP / REST.** Discover: `discover_plugins` (summary), then `yuzu://plugin-docs` (this page as data), then `discover_instructions` or `get_definition(\"device.network_config.arp\")`. Run: `execute_instruction {definition_id, parameters}`. Read: `/api/responses/{id}`, or the device page's \"Get live info\" snapshot for `ip_addresses`, `arp` and `dns_cache`."
   ]

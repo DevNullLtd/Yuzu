@@ -600,8 +600,8 @@ TEST_CASE("MCP get_rbac_enforcement: a degraded view with RBAC off is enabled:fa
 
 // ── Arguments ──────────────────────────────────────────────────────────────────────────────────
 
-TEST_CASE("MCP get_rbac_enforcement: any supplied argument is refused with invalid params and "
-          "writes no audit row",
+TEST_CASE("MCP get_rbac_enforcement: any supplied argument is refused with invalid params; "
+          "an unknown property writes no row, a non-object arguments one denied row",
           "[pg][rbac_enforcement_read][mcp]") {
     RbacRoleHarness h;
     h.make_caller_admin(/*rbac_on=*/false);
@@ -612,14 +612,19 @@ TEST_CASE("MCP get_rbac_enforcement: any supplied argument is refused with inval
         REQUIRE(body.contains("error"));
         CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
         CHECK_FALSE(body.contains("result"));
+        CHECK(rig.no_tool_rows());
     }
     SECTION("a non-object arguments value") {
+        // The ONE server-wide shape check (SG-5) answers before the tool runs and writes its one
+        // generic `denied` row; the domain row is never attempted.
         const auto body = rig.call_tool(kTool, nlohmann::json::array({1}));
         REQUIRE(body.contains("error"));
         CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+        CHECK(body["error"]["message"] == "arguments must be a JSON object");
         CHECK_FALSE(body.contains("result"));
+        CHECK(rig.rows_for("rbac.enforcement.read") == 0);
+        CHECK(rig.rows_for("mcp.get_rbac_enforcement") == 1);
     }
-    CHECK(rig.no_tool_rows());
 }
 
 // ── Store unavailable ──────────────────────────────────────────────────────────────────────────

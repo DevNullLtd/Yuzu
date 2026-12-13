@@ -45,10 +45,10 @@
           "support": "constrained"
         },
         "windows": {
-          "fallback": "",
+          "fallback": "per-user installs are read for users whose registry hive is loaded; signed-out profiles are counted and not read",
           "mechanism": "win32_registry",
           "rung": "1",
-          "support": "supported"
+          "support": "constrained"
         }
       }
     },
@@ -71,10 +71,10 @@
           "support": "constrained"
         },
         "windows": {
-          "fallback": "",
+          "fallback": "per-user installs are read for users whose registry hive is loaded; signed-out profiles are counted and not read",
           "mechanism": "win32_registry",
           "rung": "1",
-          "support": "supported"
+          "support": "constrained"
         }
       }
     },
@@ -97,10 +97,10 @@
           "support": "constrained"
         },
         "windows": {
-          "fallback": "",
+          "fallback": "per-user installs are read for users whose registry hive is loaded; signed-out profiles are counted and not read",
           "mechanism": "win32_registry",
           "rung": "1",
-          "support": "supported"
+          "support": "constrained"
         }
       }
     },
@@ -123,17 +123,17 @@
           "support": "constrained"
         },
         "windows": {
-          "fallback": "",
+          "fallback": "per-user installs are read for users whose registry hive is loaded; signed-out profiles are counted and not read",
           "mechanism": "win32_registry",
           "rung": "1",
-          "support": "supported"
+          "support": "constrained"
         }
       }
     }
   ],
   "caveats": [
     "**A clean scan is not \"patched\".** CVE matching uses a fixed, built-in table of 41 rules over 21 product names, and nothing outside it is reported: other products, CVEs after 2024, operating-system patches, kernels and distribution back-ports. Software the leg cannot list (other accounts' per-user installs on Windows, any host with none of the four Linux package managers) is not examined. On macOS, Homebrew formulae and casks are never matched, so a clean macOS result is not evidence about them; use pkg_inventory.packages (which lists, not matches); Homebrew CVE matching is tracked in #8256. Version ordering is a simple dotted-number comparison: a version with any non-numeric text in a segment (a pre-release or letter suffix such as `131.0b2`, `3.9rc1`, `1.9.9p1`, but also `0.9 (rc)`, `1e2`, `8,3,0` or a non-ASCII digit) is compared but may not be ordered correctly against a fixed version, so a vulnerable build can be missed; this is tracked in #8276. A NUL byte in a name or version is replaced with `?` and is not detected as a dropped line, and a name line lost together with other faults the parser cannot attribute can still hide an application. The parser counts a line at indent 5 or deeper after a name followed by two or more blank lines because, measured on macOS 27.0.1, every one of the 529 application name lines in a real report is followed by exactly one blank line; a lost name line that takes its adjacent blank line with it leaves a block byte-identical to a canonical one and is not detectable. `cve_scan` and `scan` end with an `INFO|scan|Coverage|...` row and `summary` with `summary|COVERAGE|...`, in the same output as the `CONSTRAINED` result status; `inventory` returns software rows only (its status is declared, but it emits no row). The status value travels with the response and appears in the execution transition event, but the response rows REST, MCP and the dashboard serve do not carry it, and the completeness and provenance token are in the agent log only, so the in-band row is what an operator sees.",
-    "**Substring matching produces false positives, and the version test is naive.** On macOS a backslash in an application name or version is shown as `/`: `vuln_scan` folds every backslash to `/`, while `installed_apps` preserves it. A rule fires on any installed name that contains its product text, so `python` matches `python3-wheel`, `git` matches `git-man`, `windows` matches .NET runtimes and Windows utilities, and `node` matches any application whose name contains it (the macOS sample shows it matching `NodeMCU PyFlasher` for two Node.js CVEs; that application's own version is unrelated to any Node.js it may bundle); the version is compared as dotted numbers, and a Debian epoch such as `1:2.47.3` is compared as text and reads as lower than `2.45.1`. The samples show all three, so some `cve` rows are not exposures, and the issue count in `summary` is inflated by them.",
+    "**Substring matching produces false positives, and the version test is naive.** On every OS a backslash in an application name or version is shown as `/`: `vuln_scan` folds every backslash to `/`, while `installed_apps` preserves it. A rule fires on any installed name that contains its product text, so `python` matches `python3-wheel`, `git` matches `git-man`, `windows` matches .NET runtimes and Windows utilities, and `node` matches any application whose name contains it (the macOS sample shows it matching `NodeMCU PyFlasher` for two Node.js CVEs; that application's own version is unrelated to any Node.js it may bundle); the version is compared as dotted numbers, and a Debian epoch such as `1:2.47.3` is compared as text and reads as lower than `2.45.1`. The samples show all three, so some `cve` rows are not exposures, and the issue count in `summary` is inflated by them.",
     "**A failed read usually becomes the check's default result, not an error.** Windows registry reads fall back to a default (a missing SMBv1 value reads as enabled; an unreadable UAC or firewall value reads as disabled), a failed Linux command returns empty output, and only the Linux file checks and the macOS status tools surface `UNREADABLE`. No Windows or Linux capture observed a real permission denial, so those legs are read from the code, not measured (the macOS sample shows one `UNREADABLE` read: Remote Login as euid 501); the World-Writable PATH walk also skips an entry whose `stat()` fails (#5515).",
     "**`summary` does not match its declared result columns.** It emits three pipe fields per row (`summary|<severity or TOTAL>|<count>`) against two declared columns, `severity` and `count`, and the `TOTAL` row's `count` cell is the string `<n> findings (<n> issues)` rather than the declared `int32`.",
     "**Configuration checks are single-signal heuristics, not effective policy.** On macOS the five status tools' lines were measured on ONE macOS 27.0.1 host: `assessments enabled` (spctl, exit 0), `FileVault is On.` (fdesetup, exit 0), `System Integrity Protection status: enabled.` (csrutil, exit 0), `Firewall is disabled. (State = 0)` (socketfilterfw, exit 0; the DISABLED state, so the enabled line and its digit are unmeasured), `Remote Login: Off` (systemsetup, exit 0, via `sudo`), the path-form `defaults` key-absent line (exit 1) and the bare-domain key-absent text (the sample's `Automatic update check: not set` row), all on macOS 27.0.1 as euid 501 only; unmeasured: a bare-domain value of 0 or 1, a system plist at 0, 1, absent or shadowed by a per-user or managed value as the LaunchDaemon account, bad-state exit codes, the enabled Firewall digit, `systemsetup` as a daemon, Full Disk Access or PPPC needs, and a non-English `system_profiler` (macOS 13 to 15 are not measured either). A Mac whose tool prints something else reports `UNREADABLE`, not a verdict. The macOS open-port check does not exist (`ss` is absent and `netstat -tlnp` is not valid), so every Mac reports one `UNREADABLE` Open Ports row; it is a standing unavailability and does not raise the `config_unreadable` status. Each reads one registry value, one command's text or one file, so a setting applied another way (an `Include`d SSH file, a managed firewall, a third-party antivirus) can read differently from the host's real state."
@@ -144,7 +144,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Run security configuration compliance checks on the endpoint. Verifies settings such as firewall state, password policy, remote desktop configuration, and other hardening baselines. Returns findings classified by severity. Does not include CVE matching; use the full \"scan\" action for combined results. On macOS a check whose system tool could not be read (missing, failed, no permission, unrecognised output) is reported as an UNREADABLE row with detail \"Unknown (read failed)\" and severity UNREADABLE, never as a finding (the standing Open Ports row is UNREADABLE with no Coverage row).",
+      "description": "Run security configuration compliance checks on the endpoint. Verifies settings such as firewall state, password policy, remote desktop configuration, and other hardening baselines. Returns findings classified by severity. Does not include CVE matching; use the full \"scan\" action for combined results. On macOS a check whose system tool could not be read (missing, failed, no permission, unrecognised output) is reported as an UNREADABLE row with detail \"Unknown (read failed)\" and severity UNREADABLE, never as a finding (the standing Open Ports row is UNREADABLE with no Coverage row). This action reads no software list, so it adds no Windows per-user Coverage row.",
       "display_name": "Configuration Compliance Scan",
       "execute_roles": [
         "endpoint-admin",
@@ -166,7 +166,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Scan installed software against known CVE rules. Enumerates installed applications (registry on Windows, dpkg/rpm/pacman on Linux, system_profiler on macOS; Homebrew formulae and casks are not scanned, use pkg_inventory.packages; tracked in #8256) and compares versions against the built-in CVE database. Returns only CVE findings, not configuration checks. A result with no CVE rows means only that no built-in rule matched the software enumerated above; on macOS the run ends with an INFO row titled \"Coverage\" saying so, or an UNREADABLE Coverage row (and no \"No vulnerabilities\" row) when system_profiler could not be read completely or an application matching a built-in rule has no usable version, or a profiler line was not recognised. Versions are compared as dotted numbers, so a version with a non-numeric text in a segment (a pre-release or letter suffix, \"0.9 (rc)\", \"1e2\") may not be ordered correctly (tracked in #8276); on macOS a numeric segment of more than 18 digits counts as an unusable version (Linux and Windows saturate such a segment silently). Use the full \"scan\" action for combined results.",
+      "description": "Scan installed software against known CVE rules. Enumerates installed applications (registry on Windows, dpkg/rpm/pacman on Linux, system_profiler on macOS; Homebrew formulae and casks are not scanned, use pkg_inventory.packages; tracked in #8256) and compares versions against the built-in CVE database. Returns only CVE findings, not configuration checks. A result with no CVE rows means only that no built-in rule matched the software enumerated above; on macOS the run ends with an INFO row titled \"Coverage\" saying so, or an UNREADABLE Coverage row (and no \"No vulnerabilities\" row) when system_profiler could not be read completely or an application matching a built-in rule has no usable version, or a profiler line was not recognised. On Windows the same Coverage row is UNREADABLE (and the placeholder is withheld) when the list of users or a loaded user's per-user installs could not be read completely, and INFO when signed-out profiles were not read. Versions are compared as dotted numbers, so a version with a non-numeric text in a segment (a pre-release or letter suffix, \"0.9 (rc)\", \"1e2\") may not be ordered correctly (tracked in #8276); on macOS a numeric segment of more than 18 digits counts as an unusable version (Linux and Windows saturate such a segment silently). Use the full \"scan\" action for combined results.",
       "display_name": "CVE Vulnerability Scan",
       "execute_roles": [
         "endpoint-admin",
@@ -188,7 +188,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Return the raw installed software inventory (name and version pairs) for server-side NVD matching. This is a lightweight alternative to client-side CVE scanning that enables the server to perform centralized vulnerability correlation against the full NVD database. On macOS the list is system_profiler applications only; Homebrew formulae and casks are not included (use pkg_inventory.packages; tracked in #8256), and a macOS run that read nothing returns no rows. The rows are pure name|version pairs with no coverage row, and the coverage status is not in the response rows REST, MCP or the dashboard serve, and its completeness and provenance token are in the agent log only: treat the list as \"system_profiler applications only, Homebrew excluded\", and never read an empty macOS list as \"no software installed\" (an empty list means the read failed or nothing was found). vuln_scan folds a backslash in an application name or version to \"/\" (installed_apps preserves it).",
+      "description": "Return the raw installed software inventory (name and version pairs) for server-side NVD matching. This is a lightweight alternative to client-side CVE scanning that enables the server to perform centralized vulnerability correlation against the full NVD database. On macOS the list is system_profiler applications only; Homebrew formulae and casks are not included (use pkg_inventory.packages; tracked in #8256), and a macOS run that read nothing returns no rows. The rows are pure name|version pairs with no coverage row, and the coverage status is not in the response rows REST, MCP or the dashboard serve, and its completeness and provenance token are in the agent log only: treat the list as \"system_profiler applications only, Homebrew excluded\", and never read an empty macOS list as \"no software installed\" (an empty list means the read failed or nothing was found). On Windows the list is the two machine-wide views plus the installs of users whose registry hive is loaded; signed-out profiles are not read, and a user list or hive that could not be read completely is in the agent log (token windows:vuln_scan:user_hives_unreadable), never an extra row. vuln_scan folds a backslash in an application name or version to \"/\" (installed_apps preserves it).",
       "display_name": "Software Inventory for NVD Matching",
       "execute_roles": [
         "endpoint-admin",
@@ -210,7 +210,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Run a full host vulnerability scan combining CVE matching and configuration compliance checks. CVE matching compares installed software versions against a built-in rule database. Configuration checks verify security hardening settings (firewall state, password policy, remote desktop config, etc.). Each finding is classified by severity (CRITICAL, HIGH, MEDIUM, LOW, INFO, or UNREADABLE when the check could not run; not an issue). On macOS, Homebrew formulae and casks are not scanned (use pkg_inventory.packages; Homebrew CVE matching is tracked in #8256); the run ends with a row titled \"Coverage\" saying so (INFO, or UNREADABLE when the software list could not be read completely, a profiler line was not recognised, an application matching a built-in rule had no usable version (on macOS: empty, not starting with a digit, or a numeric segment of more than 18 digits), or a configuration read failed), and a result with no CVE rows means only that no built-in rule matched the software enumerated. Reports progress at 0%, 50%, 90%, 100%.",
+      "description": "Run a full host vulnerability scan combining CVE matching and configuration compliance checks. CVE matching compares installed software versions against a built-in rule database. Configuration checks verify security hardening settings (firewall state, password policy, remote desktop config, etc.). Each finding is classified by severity (CRITICAL, HIGH, MEDIUM, LOW, INFO, or UNREADABLE when the check could not run; not an issue). On macOS, Homebrew formulae and casks are not scanned (use pkg_inventory.packages; Homebrew CVE matching is tracked in #8256); the run ends with a row titled \"Coverage\" saying so (INFO, or UNREADABLE when the software list could not be read completely, a profiler line was not recognised, an application matching a built-in rule had no usable version (on macOS: empty, not starting with a digit, or a numeric segment of more than 18 digits), or a configuration read failed). On Windows, per-user installs are read for every user whose registry hive is loaded: the run ends with an UNREADABLE \"Coverage\" row when the list of users or a user's installs could not be read completely, and with an INFO \"Coverage\" row naming the number of signed-out profiles, whose installs are not read. A result with no CVE rows means only that no built-in rule matched the software enumerated. Reports progress at 0%, 50%, 90%, 100%.",
       "display_name": "Full Vulnerability Scan",
       "execute_roles": [
         "endpoint-admin",
@@ -232,7 +232,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Run a full vulnerability scan (CVE + configuration) and return only the severity summary counts. Provides a quick overview of the endpoint's security posture without the full finding details. Returns total findings, total issues, and per-severity counts (CRITICAL, HIGH, MEDIUM, LOW, INFO, UNREADABLE; UNREADABLE means the check could not run, or on macOS that a configuration read failed, and is not counted as an issue). On macOS, Homebrew formulae and casks are not scanned (use pkg_inventory.packages), and the output ends with summary|COVERAGE|<text> rows saying so (one per cause: an unreadable software list, an unrecognised profiler line, an application matching a rule with no usable version, an unreadable configuration read, or the Homebrew gap). Monitor the COVERAGE rows other than the standing Homebrew text (which every healthy Mac emits), not the UNREADABLE count: the UNREADABLE count includes the standing Open Ports row and excludes the software-list and CVE-input causes. The counts cover only the software enumerated. On macOS the UNREADABLE count is 1 on a healthy host whose status tools all read, because of the standing \"Open Ports\" row (the open-port check does not exist there), and one more for each configuration read that failed.",
+      "description": "Run a full vulnerability scan (CVE + configuration) and return only the severity summary counts. Provides a quick overview of the endpoint's security posture without the full finding details. Returns total findings, total issues, and per-severity counts (CRITICAL, HIGH, MEDIUM, LOW, INFO, UNREADABLE; UNREADABLE means the check could not run, or on macOS that a configuration read failed, and is not counted as an issue). On macOS, Homebrew formulae and casks are not scanned (use pkg_inventory.packages), and the output ends with summary|COVERAGE|<text> rows saying so (one per cause: an unreadable software list, an unrecognised profiler line, an application matching a rule with no usable version, an unreadable configuration read, or the Homebrew gap). Monitor the COVERAGE rows other than the standing Homebrew text (which every healthy Mac emits), not the UNREADABLE count: the UNREADABLE count includes the standing Open Ports row and excludes the software-list and CVE-input causes. The counts cover only the software enumerated. On macOS the UNREADABLE count is 1 on a healthy host whose status tools all read, because of the standing \"Open Ports\" row (the open-port check does not exist there), and one more for each configuration read that failed. On Windows the COVERAGE rows say, one per cause, that the list of users could not be listed or that a signed-in user's per-user installs could not be read completely (not a clean result), or how many signed-out profiles were not read.",
       "display_name": "Vulnerability Scan Summary",
       "execute_roles": [
         "endpoint-admin",
@@ -251,14 +251,14 @@
     }
   ],
   "description": "Host vulnerability scanning — CVE matching and configuration compliance checks",
-  "how_it_works": "Every action is a read; nothing on the host is changed. `scan` first reads the installed-software list and matches it against a fixed table of 41 built-in CVE rules, then runs the fixed list of configuration checks for the operating system, and returns the CVE rows followed by the configuration rows (progress is reported at 0, 50, 90 and 100). `cve_scan` and `config_scan` are those two halves on their own. `summary` runs the same combined scan, throws the individual rows away and returns only a count per severity. `inventory` runs neither scan: it returns the raw installed-software `name|version` pairs and nothing else.\n\nThe CVE half is deliberately small and local. It is not a vulnerability feed: the rule table ships inside the plugin, each rule names a product by a short text (for example `openssl` or `git`), and a rule fires when an installed product's name contains that text, ignoring case, and its version compares lower than the rule's fixed version. The configuration half reads a handful of well-known hardening settings (registry values on Windows, command output and a few files on macOS and Linux) and reports every check it ran, passing ones as `INFO`. `inventory` exists so a caller can hand the raw software list to the server for a fuller match instead of relying on the built-in table.\n\n### What you can decide with it\n\n| Question | Action | What you get |\n|---|---|---|\n| Which known-bad versions of a short list of common products are installed? | `cve_scan` | Windows: from the registry Uninstall lists (machine-wide, 32-bit, and the agent account's own). macOS: apps from `system_profiler` only; Homebrew formulae and casks are not scanned (see `pkg_inventory.packages`). Linux: packages from the first package manager found (`dpkg-query`, else `rpm`, else `pacman`, else `apk`). |\n| Is this host's basic hardening in place? | `config_scan` | A fixed per-OS list of checks, listed below. Every check that ran is reported, passing ones as `INFO`. |\n| Both of the above in one call | `scan` | CVE rows, then configuration rows. |\n| How bad is it at a glance? | `summary` | `TOTAL` first, then a count for each of `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `INFO`, `UNREADABLE`. `UNREADABLE` and `INFO` are not issues. On macOS the output ends with one `summary\\|COVERAGE\\|<text>` row per coverage cause (see Result status), and `summary\\|UNREADABLE\\|1` (the standing `Open Ports` row) is the count on a Mac whose status tools all read; the macOS sample reads 2 because `systemsetup -getremotelogin` read `UNREADABLE` as euid 501, and the count as the root LaunchDaemon is unmeasured. Monitor the `summary\\|COVERAGE\\|` rows other than the standing Homebrew text (every healthy Mac emits that one), not the `UNREADABLE` count. |\n| What software is installed, for matching elsewhere? | `inventory` | Raw `name\\|version` pairs. No CVE or configuration logic. |\n\n**What a clean result means.** A scan with no `cve` rows says only that none of the 41 built-in rules matched the installed software. It does not say the host is patched. The table covers 21 product names (OpenSSL, curl, sudo, polkit, Log4j, Apache, OpenSSH, Python, Node.js, Chrome, Firefox, .NET, OpenJDK, Windows, nginx, PostgreSQL, Git, 7-Zip, WinRAR, PuTTY, PHP) with one to four rules each, and no rule is for a CVE newer than 2024. Software that is not in the software list the leg reads (per-user installs of other accounts on Windows, anything on Linux when none of the four package managers is present) is never examined. Operating-system patch level, kernel, firmware and distribution back-ports are not assessed at all. For a real patch-compliance answer use a patch-state source, not this plugin.\n\n**What a `cve` row means.** It is a lead to check, not a confirmed exposure. Matching is by substring of the product name and by a simple dotted-number version comparison, so some rows are false positives (see Caveat 2). The two Windows Print Spooler rules in particular compare an application's own version against a Windows build number and never read the real OS build or installed hotfixes, so they cannot tell you whether PrintNightmare is fixed; in the Windows sample every Print Spooler row names a .NET runtime, a Windows update package or a Windows utility, not the spooler itself.\n\n**Configuration checks by OS** (severity is fixed per check; a passing check is `INFO`):\n\n| OS | Checks that always report | Checks that report only in some cases | Known ways the answer can be wrong |\n|---|---|---|---|\n| Windows | UAC (`EnableLUA`), SMBv1 (`SMB1`), Auto-Logon, Defender real-time flag (`DisableRealtimeMonitoring`), Firewall for the Domain, Private and Public profiles | RDP Network Level Authentication, only when Remote Desktop is enabled | A missing SMBv1 value is read as enabled (`CRITICAL`); a missing Defender flag is read as enabled protection; the Defender row is one registry flag, not the live service state; an unreadable UAC or firewall value reads as disabled. |\n| macOS | Gatekeeper (`spctl`), FileVault (`fdesetup`), SIP (`csrutil`), Application Firewall (`socketfilterfw`), Remote Login (`systemsetup`), Automatic update check (`defaults`), and Open Ports (always one `UNREADABLE` row, detail `open-port check is not available on macOS`) | none | A GOOD verdict needs the tool to have exited 0 and its whole output to be exactly one non-empty line equal to the expected text (`FileVault is On.`, `assessments enabled`, `System Integrity Protection status: enabled.`, `Firewall is enabled. (State = 1)` or `2`, `Remote Login: Off`, `1`). A BAD line (`assessments disabled`, `FileVault is Off.`, `Firewall is disabled. (State = 0)`, `Remote Login: On`, `0`) is reported from any completed run and wins over any other line, whatever the exit code. Anything else (a missing tool, a refused call, a localized message, `enabled (Custom Configuration).`, a mismatched Firewall `State` digit, extra output lines) is an `UNREADABLE` row with detail `Unknown (read failed)`, not a finding and not a pass. Measured on ONE macOS 27.0.1 host: `spctl --status` printed `assessments enabled` (exit 0); `fdesetup status` printed `FileVault is On.` (exit 0); `csrutil status` printed `System Integrity Protection status: enabled.` (exit 0); `socketfilterfw --getglobalstate` printed `Firewall is disabled. (State = 0)` (exit 0; the DISABLED state, so the enabled line and its digit are unmeasured); `systemsetup -getremotelogin` printed `Remote Login: Off` (exit 0, run via `sudo`); the path-form `defaults read /Library/Preferences/com.apple.SoftwareUpdate AutomaticCheckEnabled` printed the key-absent line (exit 1), and the bare-domain read printed its key-absent text (the sample's `INFO` `Automatic update check: not set` row needs both reads absent and in agreement), all measured on macOS 27.0.1 as euid 501 only. UNMEASURED (a read whose text differs is `UNREADABLE`): a bare-domain value of 0 or 1, a system plist at 0, 1, absent or shadowed by a per-user or managed value as the LaunchDaemon account, each tool's exit code in its bad state, the enabled Firewall `State` digit, `systemsetup` as a launchd daemon, whether Full Disk Access or a PPPC grant is needed, and `system_profiler` under a non-English language. The bare `Firewall is enabled.` line (no `State` suffix) is accepted as good. The update-check row covers the update CHECK only and says nothing about installation. It is read TWICE, through the bare domain `com.apple.SoftwareUpdate` (CFPreferences, which may see a managed or per-user value) and through the `/Library/Preferences` path form (the system plist), and the worse answer wins: a bad `0` from either read is reported; `INFO` needs both reads good-or-absent and in agreement (a good read beside an absent read is a disagreement and reads `UNREADABLE`). With the key absent in both (the default install) it reports `INFO` \"Automatic update check: not set (macOS default applies)\"; `0` is the disabled value. |\n| Linux | ASLR (`randomize_va_space`), SUID core dumps (`suid_dumpable`), SSH Root Login, Firewall | SSH Password Authentication, only if `sshd_config` sets it (it also reports `INFO` \"not applicable\" when the file is absent and `UNREADABLE` when it cannot be read); `/tmp noexec`, only if `/tmp` is a separate mount; World-Writable PATH, only if the agent's own `PATH` has such a directory; Open Port rows for FTP 21, Telnet 23, SMB 445, RDP 3389, VNC 5900 bound on all interfaces | Only `/etc/ssh/sshd_config` is read (no `Include`d files, no `Match` blocks, no effective-config query); a plain `PermitRootLogin prohibit-password` reads as \"not explicitly set\". The firewall check reads `iptables`, `nft` and `ufw` output, which normally need root, so an unprivileged agent reports `No firewall rules detected` (`HIGH`) even on a protected host. |\n\nA Linux file the agent cannot read (SSH config, ASLR, `suid_dumpable`, the mount table) is reported as `UNREADABLE`, never as a weak setting. An absent `sshd_config` is `INFO`, \"not applicable\".\n\n### Diagrams\n\nThe CVE branch and the configuration branch are independent: neither can suppress the other, and `scan` simply concatenates them. A software entry with no version is skipped, so it can never match (on macOS such an entry that matches a rule is reported by an `UNREADABLE` Coverage row). The last two configuration branches are the important difference: a failed Linux file read is surfaced as `UNREADABLE`, while a failed Windows registry read or Linux command silently falls through to that check's default result. On macOS a failed or unrecognised tool read is `UNREADABLE` too. That holds for the macOS configuration checks only, and has exceptions: the standing `Open Ports` row is `UNREADABLE` with no Coverage row and no status (the check does not exist on macOS); `inventory` emits no Coverage row; a macOS `config_scan` that reads every status tool declares no status; and Windows and Linux are as Caveat 3 says.\n\n`summary` counts rows, not distinct problems. One installed product that matches two rules, or several installed products that match one rule, each add to the issue count, so the number is an upper bound on real exposures and is inflated by false-positive `cve` rows.",
+  "how_it_works": "Every action is a read; nothing on the host is changed. `scan` first reads the installed-software list and matches it against a fixed table of 41 built-in CVE rules, then runs the fixed list of configuration checks for the operating system, and returns the CVE rows followed by the configuration rows (progress is reported at 0, 50, 90 and 100). `cve_scan` and `config_scan` are those two halves on their own. `summary` runs the same combined scan, throws the individual rows away and returns only a count per severity. `inventory` runs neither scan: it returns the raw installed-software `name|version` pairs and nothing else.\n\nThe CVE half is deliberately small and local. It is not a vulnerability feed: the rule table ships inside the plugin, each rule names a product by a short text (for example `openssl` or `git`), and a rule fires when an installed product's name contains that text, ignoring case, and its version compares lower than the rule's fixed version. The configuration half reads a handful of well-known hardening settings (registry values on Windows, command output and a few files on macOS and Linux) and reports every check it ran, passing ones as `INFO`. `inventory` exists so a caller can hand the raw software list to the server for a fuller match instead of relying on the built-in table.\n\n### What you can decide with it\n\n| Question | Action | What you get |\n|---|---|---|\n| Which known-bad versions of a short list of common products are installed? | `cve_scan` | Windows: from the registry Uninstall lists (machine-wide 64-bit and 32-bit, plus the Uninstall key of every user whose registry hive is loaded; signed-out profiles are counted and not read). macOS: apps from `system_profiler` only; Homebrew formulae and casks are not scanned (see `pkg_inventory.packages`). Linux: packages from the first package manager found (`dpkg-query`, else `rpm`, else `pacman`, else `apk`). |\n| Is this host's basic hardening in place? | `config_scan` | A fixed per-OS list of checks, listed below. Every check that ran is reported, passing ones as `INFO`. |\n| Both of the above in one call | `scan` | CVE rows, then configuration rows. |\n| How bad is it at a glance? | `summary` | `TOTAL` first, then a count for each of `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `INFO`, `UNREADABLE`. `UNREADABLE` and `INFO` are not issues. On macOS and Windows the output ends with one `summary\\|COVERAGE\\|<text>` row per coverage cause (see Result status), and `summary\\|UNREADABLE\\|1` (the standing `Open Ports` row) is the count on a Mac whose status tools all read; the macOS sample reads 2 because `systemsetup -getremotelogin` read `UNREADABLE` as euid 501, and the count as the root LaunchDaemon is unmeasured. Monitor the `summary\\|COVERAGE\\|` rows other than the standing Homebrew text (every healthy Mac emits that one), not the `UNREADABLE` count. |\n| What software is installed, for matching elsewhere? | `inventory` | Raw `name\\|version` pairs. No CVE or configuration logic. |\n\n**What a clean result means.** A scan with no `cve` rows says only that none of the 41 built-in rules matched the installed software. It does not say the host is patched. The table covers 21 product names (OpenSSL, curl, sudo, polkit, Log4j, Apache, OpenSSH, Python, Node.js, Chrome, Firefox, .NET, OpenJDK, Windows, nginx, PostgreSQL, Git, 7-Zip, WinRAR, PuTTY, PHP) with one to four rules each, and no rule is for a CVE newer than 2024. Software that is not in the software list the leg reads (per-user installs of signed-out profiles on Windows, anything on Linux when none of the four package managers is present) is never examined. Operating-system patch level, kernel, firmware and distribution back-ports are not assessed at all. For a real patch-compliance answer use a patch-state source, not this plugin.\n\n**What a `cve` row means.** It is a lead to check, not a confirmed exposure. Matching is by substring of the product name and by a simple dotted-number version comparison, so some rows are false positives (see Caveat 2). The two Windows Print Spooler rules in particular compare an application's own version against a Windows build number and never read the real OS build or installed hotfixes, so they cannot tell you whether PrintNightmare is fixed; in the Windows sample every Print Spooler row names a .NET runtime, a Windows update package or a Windows utility, not the spooler itself.\n\n**Configuration checks by OS** (severity is fixed per check; a passing check is `INFO`):\n\n| OS | Checks that always report | Checks that report only in some cases | Known ways the answer can be wrong |\n|---|---|---|---|\n| Windows | UAC (`EnableLUA`), SMBv1 (`SMB1`), Auto-Logon, Defender real-time flag (`DisableRealtimeMonitoring`), Firewall for the Domain, Private and Public profiles | RDP Network Level Authentication, only when Remote Desktop is enabled | A missing SMBv1 value is read as enabled (`CRITICAL`); a missing Defender flag is read as enabled protection; the Defender row is one registry flag, not the live service state; an unreadable UAC or firewall value reads as disabled. |\n| macOS | Gatekeeper (`spctl`), FileVault (`fdesetup`), SIP (`csrutil`), Application Firewall (`socketfilterfw`), Remote Login (`systemsetup`), Automatic update check (`defaults`), and Open Ports (always one `UNREADABLE` row, detail `open-port check is not available on macOS`) | none | A GOOD verdict needs the tool to have exited 0 and its whole output to be exactly one non-empty line equal to the expected text (`FileVault is On.`, `assessments enabled`, `System Integrity Protection status: enabled.`, `Firewall is enabled. (State = 1)` or `2`, `Remote Login: Off`, `1`). A BAD line (`assessments disabled`, `FileVault is Off.`, `Firewall is disabled. (State = 0)`, `Remote Login: On`, `0`) is reported from any completed run and wins over any other line, whatever the exit code. Anything else (a missing tool, a refused call, a localized message, `enabled (Custom Configuration).`, a mismatched Firewall `State` digit, extra output lines) is an `UNREADABLE` row with detail `Unknown (read failed)`, not a finding and not a pass. Measured on ONE macOS 27.0.1 host: `spctl --status` printed `assessments enabled` (exit 0); `fdesetup status` printed `FileVault is On.` (exit 0); `csrutil status` printed `System Integrity Protection status: enabled.` (exit 0); `socketfilterfw --getglobalstate` printed `Firewall is disabled. (State = 0)` (exit 0; the DISABLED state, so the enabled line and its digit are unmeasured); `systemsetup -getremotelogin` printed `Remote Login: Off` (exit 0, run via `sudo`); the path-form `defaults read /Library/Preferences/com.apple.SoftwareUpdate AutomaticCheckEnabled` printed the key-absent line (exit 1), and the bare-domain read printed its key-absent text (the sample's `INFO` `Automatic update check: not set` row needs both reads absent and in agreement), all measured on macOS 27.0.1 as euid 501 only. UNMEASURED (a read whose text differs is `UNREADABLE`): a bare-domain value of 0 or 1, a system plist at 0, 1, absent or shadowed by a per-user or managed value as the LaunchDaemon account, each tool's exit code in its bad state, the enabled Firewall `State` digit, `systemsetup` as a launchd daemon, whether Full Disk Access or a PPPC grant is needed, and `system_profiler` under a non-English language. The bare `Firewall is enabled.` line (no `State` suffix) is accepted as good. The update-check row covers the update CHECK only and says nothing about installation. It is read TWICE, through the bare domain `com.apple.SoftwareUpdate` (CFPreferences, which may see a managed or per-user value) and through the `/Library/Preferences` path form (the system plist), and the worse answer wins: a bad `0` from either read is reported; `INFO` needs both reads good-or-absent and in agreement (a good read beside an absent read is a disagreement and reads `UNREADABLE`). With the key absent in both (the default install) it reports `INFO` \"Automatic update check: not set (macOS default applies)\"; `0` is the disabled value. |\n| Linux | ASLR (`randomize_va_space`), SUID core dumps (`suid_dumpable`), SSH Root Login, Firewall | SSH Password Authentication, only if `sshd_config` sets it (it also reports `INFO` \"not applicable\" when the file is absent and `UNREADABLE` when it cannot be read); `/tmp noexec`, only if `/tmp` is a separate mount; World-Writable PATH, only if the agent's own `PATH` has such a directory; Open Port rows for FTP 21, Telnet 23, SMB 445, RDP 3389, VNC 5900 bound on all interfaces | Only `/etc/ssh/sshd_config` is read (no `Include`d files, no `Match` blocks, no effective-config query); a plain `PermitRootLogin prohibit-password` reads as \"not explicitly set\". The firewall check reads `iptables`, `nft` and `ufw` output, which normally need root, so an unprivileged agent reports `No firewall rules detected` (`HIGH`) even on a protected host. |\n\nA Linux file the agent cannot read (SSH config, ASLR, `suid_dumpable`, the mount table) is reported as `UNREADABLE`, never as a weak setting. An absent `sshd_config` is `INFO`, \"not applicable\".\n\n### Diagrams\n\nThe CVE branch and the configuration branch are independent: neither can suppress the other, and `scan` simply concatenates them. A software entry with no version is skipped, so it can never match (on macOS such an entry that matches a rule is reported by an `UNREADABLE` Coverage row). The last two configuration branches are the important difference: a failed Linux file read is surfaced as `UNREADABLE`, while a failed Windows registry read or Linux command silently falls through to that check's default result. On macOS a failed or unrecognised tool read is `UNREADABLE` too. That holds for the macOS configuration checks only, and has exceptions: the standing `Open Ports` row is `UNREADABLE` with no Coverage row and no status (the check does not exist on macOS); `inventory` emits no Coverage row; a macOS `config_scan` that reads every status tool declares no status; and Windows and Linux are as Caveat 3 says.\n\n`summary` counts rows, not distinct problems. One installed product that matches two rules, or several installed products that match one rule, each add to the issue count, so the number is an upper bound on real exposures and is inflated by false-positive `cve` rows.",
   "inputs": [],
   "kind": {
     "collector": true,
     "gathered": true,
     "mutating": false
   },
-  "leg_hash": "e452c8f620c9",
+  "leg_hash": "2a66d9271297",
   "manifest_version": 1,
   "name": "vuln_scan",
   "outputs": [
@@ -284,7 +284,7 @@
           ]
         },
         {
-          "description": "Always \"config\" for a check; \"scan\" on the placeholder row emitted when there is nothing to report and on the macOS Coverage row.",
+          "description": "Always \"config\" for a check; \"scan\" on the placeholder row emitted when there is nothing to report and on the macOS Coverage row. This action adds no Windows Coverage row.",
           "example": "config",
           "name": "category",
           "platforms": [
@@ -299,7 +299,7 @@
           ]
         },
         {
-          "description": "The name of the compliance check, e.g. the setting it inspects, or \"Coverage\" on the macOS Coverage row. Values: free text.",
+          "description": "The name of the compliance check, e.g. the setting it inspects, or \"Coverage\" on the macOS Coverage row (a Windows run adds none here). Values: free text.",
           "example": "SMBv1 Protocol",
           "name": "title",
           "platforms": [
@@ -328,7 +328,7 @@
     {
       "columns": [
         {
-          "description": "Finding severity assigned by the CVE rule that matched; INFO on the macOS Homebrew Coverage row and UNREADABLE on a macOS Coverage row saying the software list could not be read completely, a profiler line was not recognised, or an application matching a built-in rule had no usable version (not an issue, not a clean result).",
+          "description": "Finding severity assigned by the CVE rule that matched; INFO on the macOS Homebrew Coverage row and the Windows signed-out-profiles Coverage row, and UNREADABLE on a Coverage row saying the software list could not be read completely, a profiler line was not recognised, an application matching a built-in rule had no usable version, or (Windows) the list of users or a loaded user's installs could not be read completely (not an issue, not a clean result).",
           "example": "HIGH",
           "name": "severity",
           "platforms": [
@@ -347,7 +347,7 @@
           ]
         },
         {
-          "description": "Always \"cve\" for a match; \"scan\" on the placeholder row emitted when nothing matches and on the macOS Coverage row.",
+          "description": "Always \"cve\" for a match; \"scan\" on the placeholder row emitted when nothing matches and on the macOS and Windows Coverage rows.",
           "example": "cve",
           "name": "category",
           "platforms": [
@@ -362,7 +362,7 @@
           ]
         },
         {
-          "description": "\"<CVE-ID>: <description>\" from the matched rule, \"No vulnerabilities\" on the placeholder row, or \"Coverage\" on the macOS coverage row. Values: free text.",
+          "description": "\"<CVE-ID>: <description>\" from the matched rule, \"No vulnerabilities\" on the placeholder row, or \"Coverage\" on the macOS and Windows coverage rows. Values: free text.",
           "example": "CVE-2023-24329: urllib.parse URL parsing bypass via leading whitespace",
           "name": "title",
           "platforms": [
@@ -420,7 +420,7 @@
     {
       "columns": [
         {
-          "description": "Finding severity assigned by the check that produced this row. UNREADABLE means the check could not run, or on macOS that a configuration check row's read failed or a Coverage row says part of the host could not be read; not an issue.",
+          "description": "Finding severity assigned by the check that produced this row. UNREADABLE means the check could not run, or on macOS that a configuration check row's read failed, or that a Coverage row (macOS or Windows) says part of the host could not be read; not an issue.",
           "example": "CRITICAL",
           "name": "severity",
           "platforms": [
@@ -455,7 +455,7 @@
           ]
         },
         {
-          "description": "For a cve row, \"<CVE-ID>: <description>\" from the matched rule; for a config row, the name of the compliance check; \"No vulnerabilities\" on the single placeholder row emitted when a run finds nothing; \"Coverage\" on the INFO or UNREADABLE row a macOS run adds when part of the host was not scanned or could not be read. Values: free text.",
+          "description": "For a cve row, \"<CVE-ID>: <description>\" from the matched rule; for a config row, the name of the compliance check; \"No vulnerabilities\" on the single placeholder row emitted when a run finds nothing; \"Coverage\" on the INFO or UNREADABLE row a macOS or Windows run adds when part of the host was not scanned or could not be read. Values: free text.",
           "example": "CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler",
           "name": "title",
           "platforms": [
@@ -484,7 +484,7 @@
     {
       "columns": [
         {
-          "description": "The severity this row counts, the literal \"TOTAL\" for the first row emitted by every run, or \"COVERAGE\" on the final rows a macOS run adds, one per coverage cause (its count cell holds text).\n",
+          "description": "The severity this row counts, the literal \"TOTAL\" for the first row emitted by every run, or \"COVERAGE\" on the final rows a macOS or Windows run adds, one per coverage cause (its count cell holds text).\n",
           "example": "CRITICAL",
           "name": "severity",
           "platforms": [
@@ -528,11 +528,11 @@
   },
   "privileges": [
     {
-      "grant": "None established; the plugin reads `HKLM` Uninstall and policy values and the agent account's own `HKCU` Uninstall list",
-      "if_refused": "not observed; a denied `RegOpenKeyExW` or `RegQueryValueExW` returns an empty string or the check's default, so a blocked read shows up as that check's default result, not an error",
+      "grant": "None established; the plugin reads `HKLM` Uninstall and policy values and the `HKEY_USERS` Uninstall key of every user whose hive is loaded (no offline hive mount, no privilege enabled; a profile with no loaded hive is counted and not read; the hives of LocalSystem, LocalService and NetworkService are not user profiles and their Uninstall keys are not read)",
+      "if_refused": "not observed for the checks: a denied `RegOpenKeyExW` or `RegQueryValueExW` returns an empty string or the check's default, so a blocked configuration read shows up as that check's default result, not an error. A refused read of the software list is reported: see `windows:vuln_scan:user_hives_unreadable` in Result status",
       "measured": "2026-09-07, bare metal, as SYSTEM",
       "os": "Windows",
-      "runs_as": "agent daemon identity (captured as `SYSTEM`)"
+      "runs_as": "agent daemon identity (captured from an elevated administrator session)"
     },
     {
       "grant": "`systemsetup -getremotelogin` needs administrator rights (expected as root; unmeasured as the daemon). Whether any of the tools needs Full Disk Access or a PPPC grant as the daemon is not measured",
@@ -555,7 +555,7 @@
       "completeness": "`UNKNOWN`",
       "provenance": "(empty)",
       "status": "`UNDECLARED`",
-      "when": "every action on Windows and Linux, and macOS `config_scan` when every status tool read cleanly (the standing `Open Ports` row does not count): the plugin does not set a typed result status, so a consumer must read the rows. A failed read is therefore never visible in the status; it shows only as an `UNREADABLE` row (Linux file checks) or as a default-branch finding"
+      "when": "Windows `config_scan` (and the four Windows software actions when every loaded user hive was read and no profile was signed out), every action on Linux, and macOS `config_scan` when every status tool read cleanly (the standing `Open Ports` row does not count): the plugin does not set a typed result status, so a consumer must read the rows. A failed read is therefore never visible in the status; it shows only as an `UNREADABLE` row (Linux file checks) or as a default-branch finding"
     },
     {
       "completeness": "`PARTIAL`",
@@ -586,6 +586,18 @@
       "provenance": "`macos:vuln_scan:config_unreadable`",
       "status": "`CONSTRAINED`",
       "when": "macOS `config_scan`, `scan` and `summary` when a configuration check's system tool could not be read (missing, non-zero exit, no output, permission message, or text that is not the tool's expected line, such as a localized message). That check emits `UNREADABLE|config|<check>|Unknown (read failed)` instead of a finding, counted in `summary`'s `UNREADABLE` bucket, and `config_scan`, `scan` and `summary` add `UNREADABLE|scan|Coverage|One or more macOS configuration checks could not be read; each is reported as an UNREADABLE row, not as a finding` (`summary|COVERAGE|...` for `summary`). The provenance is one token: the software-list token outranks `cve_input_incomplete`, which outranks `software_list_unrecognised`, which outranks this one, which outranks `homebrew_not_scanned`; the in-band rows list every cause"
+    },
+    {
+      "completeness": "`PARTIAL`",
+      "provenance": "`windows:vuln_scan:user_hives_unreadable`",
+      "status": "`CONSTRAINED`",
+      "when": "Windows `cve_scan`, `scan`, `summary` and `inventory` when the per-user read could not be completed: the list of loaded users could not be listed (the HKEY_USERS listing or the ProfileList walk failed or was cut at its cap, or a ProfileList record could not be read), a loaded user's hive could not be opened, or its Uninstall key could not be read completely (the open was denied, the enumeration stopped on an error, or an entry's key was denied). A user whose hive simply has no Uninstall key is a clean read. The applications already read are kept, the \"No vulnerabilities\" row is not printed, and `cve_scan` and `scan` end with `UNREADABLE|scan|Coverage|per-user installs could not be listed; not a clean result` and/or `UNREADABLE|scan|Coverage|per-user installs of <n> signed-in user(s) could not be read completely; not a clean result` (`summary|COVERAGE|...` for `summary`); `inventory` emits no such row. This token outranks `user_hives_signed_out_not_read`; the in-band rows list every cause. The warnings in the agent log carry Win32 codes and counts only. Troubleshooting: the agent log line begins `vuln_scan:` and names `hku_list_incomplete` (HKEY_USERS could not be listed) or the failing Win32 code; code 5 is access denied on a hive or key, so check what the agent service account may read under `HKEY_USERS`"
+    },
+    {
+      "completeness": "`PARTIAL`",
+      "provenance": "`windows:vuln_scan:user_hives_signed_out_not_read`",
+      "status": "`CONSTRAINED`",
+      "when": "the same four Windows actions when every loaded user was read but one or more profiles have no loaded hive (signed out). Their per-user installs are not read. `cve_scan` and `scan` end with `INFO|scan|Coverage|per-user installs of <n> signed-out profile(s) were not read` (`summary|COVERAGE|...` for `summary`), and `inventory` emits no such row. The placeholder is still printed, because everything that was readable was read. Troubleshooting: expected on a host where users are not signed in; sign the user in before the run if their per-user installs matter"
     }
   ],
   "samples": {
@@ -694,7 +706,7 @@
       "stamp": {
         "date": "2026-09-06",
         "host_class": "container",
-        "leg_hash": "e452c8f620c9",
+        "leg_hash": "2a66d9271297",
         "os": "linux",
         "os_version": "Debian GNU/Linux 13 (trixie) aarch64",
         "privilege": "euid 0"
@@ -806,7 +818,7 @@
       "stamp": {
         "date": "2026-11-18",
         "host_class": "bare-metal",
-        "leg_hash": "e452c8f620c9",
+        "leg_hash": "2a66d9271297",
         "os": "macos",
         "os_version": "macOS 27.0.1 arm64",
         "privilege": "euid 501 (interactive user)"
@@ -820,17 +832,17 @@
           "params": "",
           "rc": 0,
           "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
+            "completeness": "PARTIAL",
+            "provenance": "windows:vuln_scan:user_hives_signed_out_not_read",
+            "status": "CONSTRAINED"
           },
-          "row_count": 24,
+          "row_count": 10,
           "rows": [
-            "CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Microsoft Windows Desktop Runtime - 6.0.11 (x64) 6.0.11.31823 (fixed in KB5004945)",
-            "CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Microsoft Windows Desktop Runtime - 6.0.20 (x86) 6.0.20.32621 (fixed in KB5004945)",
-            "CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Microsoft Windows Desktop Runtime - 8.0.28 (x64) 8.0.28.36119 (fixed in KB5004945)",
-            "CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Microsoft Windows Desktop Runtime - 8.0.28 (x86) 8.0.28.36119 (fixed in KB5004945)",
-            "CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Update for x64-based Windows Systems (KB5001716) 8.94.0.0 (fixed in KB5004945)"
+            "CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Windows Subsystem for Linux 3.0.5.0 (fixed in KB5004945)",
+            "CRITICAL|cve|CVE-2021-1675: Print Spooler privilege escalation|Windows Subsystem for Linux 3.0.5.0 (fixed in KB5003637)",
+            "INFO|config|UAC (User Account Control)|Enabled",
+            "CRITICAL|config|SMBv1 Protocol|Enabled - vulnerable to EternalBlue/WannaCry (MS17-010)",
+            "INFO|config|Auto-Logon|Disabled"
           ],
           "truncated": false
         },
@@ -840,17 +852,15 @@
           "params": "",
           "rc": 0,
           "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
+            "completeness": "PARTIAL",
+            "provenance": "windows:vuln_scan:user_hives_signed_out_not_read",
+            "status": "CONSTRAINED"
           },
-          "row_count": 16,
+          "row_count": 3,
           "rows": [
-            "CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Microsoft Windows Desktop Runtime - 6.0.11 (x64) 6.0.11.31823 (fixed in KB5004945)",
-            "CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Microsoft Windows Desktop Runtime - 6.0.20 (x86) 6.0.20.32621 (fixed in KB5004945)",
-            "CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Microsoft Windows Desktop Runtime - 8.0.28 (x64) 8.0.28.36119 (fixed in KB5004945)",
-            "CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Microsoft Windows Desktop Runtime - 8.0.28 (x86) 8.0.28.36119 (fixed in KB5004945)",
-            "CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Update for x64-based Windows Systems (KB5001716) 8.94.0.0 (fixed in KB5004945)"
+            "CRITICAL|cve|CVE-2021-34527: PrintNightmare: RCE via Windows Print Spooler|Windows Subsystem for Linux 3.0.5.0 (fixed in KB5004945)",
+            "CRITICAL|cve|CVE-2021-1675: Print Spooler privilege escalation|Windows Subsystem for Linux 3.0.5.0 (fixed in KB5003637)",
+            "INFO|scan|Coverage|per-user installs of 11 signed-out profile(s) were not read"
           ],
           "truncated": false
         },
@@ -864,13 +874,13 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 8,
+          "row_count": 7,
           "rows": [
             "INFO|config|UAC (User Account Control)|Enabled",
             "CRITICAL|config|SMBv1 Protocol|Enabled - vulnerable to EternalBlue/WannaCry (MS17-010)",
             "INFO|config|Auto-Logon|Disabled",
-            "INFO|config|RDP Network Level Authentication|Enabled",
-            "INFO|config|Windows Defender Real-Time Protection|Enabled"
+            "INFO|config|Windows Defender Real-Time Protection|Enabled",
+            "INFO|config|Windows Firewall|Domain profile: Enabled"
           ],
           "truncated": false
         },
@@ -880,14 +890,14 @@
           "params": "",
           "rc": 0,
           "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
+            "completeness": "PARTIAL",
+            "provenance": "windows:vuln_scan:user_hives_signed_out_not_read",
+            "status": "CONSTRAINED"
           },
-          "row_count": 6,
+          "row_count": 8,
           "rows": [
-            "summary|TOTAL|24 findings (17 issues)",
-            "summary|CRITICAL|17",
+            "summary|TOTAL|9 findings (3 issues)",
+            "summary|CRITICAL|3",
             "summary|HIGH|0",
             "summary|MEDIUM|0",
             "summary|LOW|0"
@@ -900,28 +910,28 @@
           "params": "",
           "rc": 0,
           "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
+            "completeness": "PARTIAL",
+            "provenance": "windows:vuln_scan:user_hives_signed_out_not_read",
+            "status": "CONSTRAINED"
           },
-          "row_count": 226,
+          "row_count": 163,
           "rows": [
-            "7-Zip 26.02 (x64)|26.02",
-            "Age of Empires II: Definitive Edition|",
-            "Application Verifier x64 External Package (DesktopEditions)|10.1.26100.7705",
-            "Application Verifier x64 External Package (OnecoreUAP)|10.1.26100.7705",
-            "Baldur's Gate 3|"
+            "7-Zip 26.04 (x64 edition)|26.04.00.0",
+            "7-Zip 26.05 (x64)|26.05",
+            "AMD Chipset Software|5.11.14.2053",
+            "AMD DVR64|1.0.2",
+            "AMD GPIO2 Driver|2.2.0.130"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-09-07",
+        "date": "2026-12-12",
         "host_class": "bare-metal",
-        "leg_hash": "e452c8f620c9",
+        "leg_hash": "2a66d9271297",
         "os": "windows",
-        "os_version": "Microsoft Windows NT 10.0.26200.0 x64",
-        "privilege": "SYSTEM"
+        "os_version": "Windows 10.0.26300 x86_64",
+        "privilege": "elevated administrator session (non-interactive scheduled task)"
       }
     }
   },
@@ -985,7 +995,8 @@
       "agents/plugins/vuln_scan/src/cve_rules.hpp",
       "agents/plugins/vuln_scan/src/macos_software.hpp",
       "agents/plugins/vuln_scan/src/single_flight.hpp",
-      "agents/plugins/vuln_scan/src/vuln_scan_plugin.cpp"
+      "agents/plugins/vuln_scan/src/vuln_scan_plugin.cpp",
+      "agents/plugins/vuln_scan/src/windows_software.hpp"
     ],
     "privilege_row": true,
     "tests": [

@@ -1,9 +1,10 @@
-captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM · leg-hash c95c61957b6f
+captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-12 · elevated administrator session (non-interactive scheduled task) · leg-hash d43b5c76faa2
 == action=list_upgradable
-[result_status] UNAVAILABLE / PARTIAL / subprocess_runner:spawn_error
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
 [rc] 1
 
 == action=installed_count
-count|124
+count|65
 [result_status] UNDECLARED / UNKNOWN / 
 

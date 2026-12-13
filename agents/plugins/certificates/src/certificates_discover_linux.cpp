@@ -1,16 +1,21 @@
 // certificates_discover_linux.cpp -- the Linux shell of the certificates `discover` action (ADR-3010): the
 // plan of trust roots and p11-kit source directories, each a walk source over the shared ordered walker and the
-// bounded content reader. The loop, the walk, the parsers and the cursor are in certificates_discover.hpp.
+// bounded content reader, then the firmware sources (the UEFI Secure Boot variables and the shim's MOK lists, read
+// through agent core's bounded read of one variable) and the TPM source, which says it is not read. The loop, the
+// walk, the parsers and the cursor are in certificates_discover.hpp.
 
 #include "certificates_discover.hpp"
 
 #if defined(__linux__)
 
 #include "certificates_file_leg.hpp"
+#include "certificates_firmware.hpp"
 #include "certificates_ssh_openpgp.hpp"
 
 #include <network_fstype.hpp>
 #include <posix_secure_read.hpp>
+
+#include <yuzu/agent/efi_variable_read.hpp>
 
 #include <array>
 
@@ -45,6 +50,8 @@ constexpr std::array<std::string_view, 4> kP11KitRoots = {
 };
 
 constexpr std::size_t kMountTableCap = 16u * 1024 * 1024;
+
+namespace fw = ::yuzu::certificates_firmware;
 
 } // namespace
 
@@ -97,6 +104,13 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
     add_keys(std::string("linux:") + "ssh:" + std::string(ko::kLinuxSshRoot), "machine", ko::kLinuxSshRoot, ko::ssh_machine_dir_admit, true);
     for (const auto root : ko::kLinuxKeyringRoots)
         add_keys(std::string("linux:") + "openpgp:" + std::string(root), "trust", root, ko::keyring_dir_admit, false);
+
+    // The firmware: the Secure Boot variables and the shim's MOK lists, each read through agent core's bounded read of one
+    // variable (the only read of one there is: the plugin opens no firmware path itself), then the TPM endorsement
+    // certificate, which is not read on any OS (its source says so).
+    for (Source& s : fw::firmware_sources([](ya::EfiVar var) { return ya::read_efi_variable(var, ya::kEfiVariableDeadline); }))
+        plan.push_back(std::move(s));
+    plan.push_back(fw::tpm_source());
     return plan;
 }
 

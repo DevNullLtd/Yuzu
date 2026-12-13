@@ -90,7 +90,7 @@ struct PendingCall {
 
 struct Channel {
     Channel(std::string sid, std::unique_ptr<HelperChannel> pipe)
-        : user_sid{std::move(sid)}, io{std::move(pipe)} {}
+        : user_key{std::move(sid)}, io{std::move(pipe)} {}
     ~Channel() { shut(); }
     Channel(const Channel&) = delete;
     Channel& operator=(const Channel&) = delete;
@@ -103,7 +103,7 @@ struct Channel {
             reader.join();
     }
 
-    const std::string user_sid;
+    const std::string user_key;
     const std::unique_ptr<HelperChannel> io;
     std::vector<std::string> loaded; // the plugins the helper loaded (its HelloAck): set before the
                                      // channel is published, never changed after
@@ -267,8 +267,9 @@ void poke_session_bridge() noexcept {
         bridge->poke();
 }
 
-#ifndef _WIN32
-// Windows defines its own in session_bridge_win.cpp.
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(__linux__)
+// Windows defines its own in session_bridge_win.cpp, macOS in session_bridge_mac.mm, Linux in
+// session_bridge_linux.cpp.
 std::unique_ptr<SessionBackend> make_platform_session_backend() { return nullptr; }
 #endif
 
@@ -456,7 +457,8 @@ RouteReply SessionBridge::Impl::call(const RouteRequest& request) {
     if (listing.state == ListingState::unavailable)
         return not_reachable_reply(now() >= ctx.until ? "bridge:list_timeout"
                                                       : "bridge:sessions_unavailable");
-    const auto targets = select_targets(listing, session_user);
+    // A survey's ask-now leg reads the console targets only; it has a collector.
+    const auto targets = select_targets(listing, session_user, action->deferred_collector == nullptr);
     if (!targets)
         return error_reply(targets.error(), YUZU_RESULT_STATUS_CONSTRAINED,
                            YUZU_RESULT_COMPLETENESS_PARTIAL, "bridge:too_many_sessions");
@@ -489,7 +491,7 @@ TargetReport SessionBridge::Impl::run_target(const SessionTarget& target,
     TargetReport report;
     try {
         report.target = target;
-        if (target.user_sid.empty()) {
+        if (target.user_key.empty()) {
             // No SID, no pipe access rule: nothing is started, and the session is never left out.
             unreachable_target(report, "bridge:sid_unresolved");
             return report;
@@ -541,7 +543,7 @@ std::shared_ptr<Channel> SessionBridge::Impl::acquire(const SessionTarget& targe
             const auto& [session_id, channel] = entry;
             const std::lock_guard channel_lock(channel->mu);
             const bool another_user =
-                session_id == target.session_id && channel->user_sid != target.user_sid;
+                session_id == target.session_id && channel->user_key != target.user_key;
             if (!another_user && !channel->dead && !channel->idle_bye)
                 return false;
             channel->io->close();
@@ -559,7 +561,7 @@ std::shared_ptr<Channel> SessionBridge::Impl::acquire(const SessionTarget& targe
                                                   : started.error().provenance);
         return nullptr;
     }
-    auto channel = std::make_shared<Channel>(target.user_sid, std::move(*started));
+    auto channel = std::make_shared<Channel>(target.user_key, std::move(*started));
     HelperChannel& io = *channel->io;
     // On any refusal the channel goes out of scope, which closes the pipe.
     const auto refuse = [&](BridgeEvent event, std::string why) {
@@ -1371,8 +1373,8 @@ bool SessionBridge::Impl::start_member(const std::string& stream_id, const strea
         descriptor = known->second;
         stream::Record candidate = o.rec;
         stream::Member& cm = candidate.members[action.member];
-        if (!action.bind_sid.empty())
-            cm.user_sid = action.bind_sid; // bound at the first session seen for the account
+        if (!action.bind_key.empty())
+            cm.user_key = action.bind_key; // bound at the first session seen for the account
         stream::add_shown(cm, now_w);
         if (!write_record_locked(candidate)) {
             ++m.attempts; // fail closed: no form without its trail
@@ -1382,7 +1384,7 @@ bool SessionBridge::Impl::start_member(const std::string& stream_id, const strea
         o.rec = std::move(candidate);
         o.dirty = false;
         target = {action.session_id, o.rec.members[action.member].account,
-                  o.rec.members[action.member].user_sid};
+                  o.rec.members[action.member].user_key};
         plugin = o.rec.plugin;
         collector = o.rec.collector;
         params = o.rec.params;
@@ -1543,8 +1545,9 @@ void SessionBridge::Impl::step_streams(bool relist_now, SteadyTime& next) {
         last_list_w = env.wall();
         if (listing.state == ListingState::usable) {
             have_sessions = true;
+            // `.targets` only: a survey never reaches a background session (SessionListing::background).
             for (const auto& t : listing.targets)
-                sessions.push_back({t.session_id, t.account, t.user_sid});
+                sessions.push_back({t.session_id, t.account, t.user_key});
         }
         now_s = now();
         now_w = env.wall();
@@ -1664,6 +1667,7 @@ RouteReply SessionBridge::Impl::defer(const RouteRequest& request) {
     if (listing.state == ListingState::too_many)
         return error_reply("too many sessions (limit 32)", YUZU_RESULT_STATUS_CONSTRAINED,
                            YUZU_RESULT_COMPLETENESS_PARTIAL, "bridge:too_many_sessions");
+    // `.targets` only: a survey never reaches a background session (SessionListing::background).
     auto members = stream::plan_audience(listing.targets, session_user);
     if (!members)
         return error_reply(members.error(), YUZU_RESULT_STATUS_CONSTRAINED,

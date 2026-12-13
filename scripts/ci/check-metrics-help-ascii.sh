@@ -148,6 +148,7 @@ SCAN_TARGETS = {
         "server/core/src/guardian_backend_fleet_tags.hpp",
         "server/core/src/guardian_baseline_fleet_tags.hpp",
         "server/core/src/spark_file_verify_fleet_tags.hpp",
+        "server/core/src/spark_registry_verify_fleet_tags.hpp",
     ],
     # (c) roots whose apps' src/ and include/ *.erl/*.hrl are scanned for {help, ...} tuples.
     "erl_help_dirs": ["gateway/apps"],

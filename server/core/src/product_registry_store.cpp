@@ -62,9 +62,9 @@ const std::vector<pg::PgMigration>& migrations() {
          "  platform   TEXT NOT NULL DEFAULT '',"
          "  created_at BIGINT NOT NULL,"
          "  updated_at BIGINT NOT NULL);"
-         // Match links (ADR-0024 Decision 6): how each raw (source, name,
+         // Match links (ADR-3018 Decision 6): how each raw (source, name,
          // publisher) triple resolved onto a canonical row. Same-schema FK
-         // ON DELETE CASCADE (cross-schema FKs are banned — ADR-0024
+         // ON DELETE CASCADE (cross-schema FKs are banned — ADR-3018
          // Decision 4; within one store's schema they are the normal tool):
          // curating away a product row drops its stale links atomically.
          "CREATE TABLE product_aliases ("

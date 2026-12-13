@@ -146,7 +146,17 @@ public:
     /// lease timeout (`kReadTimeout`).
     [[nodiscard]] std::optional<std::vector<ManagementGroup>> list_groups_checked() const;
     std::vector<ManagementGroup> get_children(const std::string& parent_id) const;
-    std::expected<void, std::string> update_group(const ManagementGroup& group);
+    /// Write `group` over the stored row of the same id.
+    ///
+    /// `expected`, when given, is the row the caller read and built `group` from: the UPDATE then
+    /// lands only if the stored name, description, parent, membership type and scope expression
+    /// still equal it, and otherwise answers `kMgmtGroupModifiedSinceRead` with nothing written
+    /// (a missing row is still "group not found"). Without it the write is last-writer-wins. The
+    /// REST PUT and the MCP `update_management_group` tool read, merge and write, so a concurrent
+    /// partial update of the same group silently reverted the other change (#8952 B-up-2); both
+    /// pass `expected`. `updated_at` is not compared: it has one-second resolution.
+    std::expected<void, std::string> update_group(const ManagementGroup& group,
+                                                  const ManagementGroup* expected = nullptr);
     std::expected<void, std::string> delete_group(const std::string& id);
 
     /// Most passes the delete's subtree lock statement may take before the delete is refused.

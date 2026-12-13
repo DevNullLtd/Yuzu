@@ -212,7 +212,7 @@ const char* const kEchoPageTemplate = R"HTM(<!DOCTYPE html>
 // Literal split (MSVC C2026 16380-char cap) — adjacent raw-string literals concatenate
 // (still one continuous <style> block in the rendered HTML).
 R"HTM(
-    /* Device DNS/ARP panels (ADR-0015) — embedded below the process tree */
+    /* Device DNS/ARP panels (ADR-3016) — embedded below the process tree */
     .devnet-row { display: flex; gap: 16px; margin-top: 16px; padding-top: 16px;
       border-top: 1px solid var(--line); flex-wrap: wrap; }
     .devnet-panel { flex: 1 1 22rem; min-width: 18rem; overflow: hidden; background: var(--surface);
@@ -240,7 +240,7 @@ R"HTM(
     .devnet-caveat { padding: 8px 16px; font-size: 12.5px; color: var(--mut); border-top: 1px solid var(--line); }
     .devnet-empty { padding: 28px 16px; text-align: center; color: var(--mut); font-size: 14px; }
 
-    /* Capture-sources frame (ADR-0015) — toggles, category filter, push guardrail */
+    /* Capture-sources frame (ADR-3016) — toggles, category filter, push guardrail */
     .cat-filter { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     #capCards .src-name { font-family: var(--mds-font-family-mono); font-size: 12.5px; font-weight: 500; color: var(--ink); }
     #capCards .src-dollar { font-family: var(--mds-font-family-mono); font-size: 12px; color: var(--mut); }
@@ -326,7 +326,7 @@ R"HTM(</head>
 
 )HTM"
 // Literal split (MSVC C2026 16380-char cap) — adjacent raw-string literals concatenate.
-R"HTM(    <!-- ── Capture sources (ADR-0015) ───────────────────────────────── -->
+R"HTM(    <!-- ── Capture sources (ADR-3016) ───────────────────────────────── -->
     <div class="echo-frame panel" id="frame-capture-sources">
       <div class="echo-frame-header">
         <h2 class="echo-frame-title">Capture sources</h2>
@@ -349,7 +349,7 @@ R"HTM(    <!-- ── Capture sources (ADR-0015) ──────────�
       if(typed!==host){if(typeof showToast==='function')showToast('Hostname did not match — purge cancelled','error');return;}
       htmx.ajax('POST','/fragments/echo/retention-paused/purge',{values:{device_id:dev,source:source},target:btn.closest('td'),swap:'innerHTML'});
     }
-    // Capture-sources staged-then-push guardrail + category filter (ADR-0015). Plain
+    // Capture-sources staged-then-push guardrail + category filter (ADR-3016). Plain
     // onclick/onchange handlers (CSP-safe — no hx-on/eval). A toggle only STAGES a
     // change; nothing is dispatched until Push.
     function capDirtyRows(){return Array.prototype.slice.call(document.querySelectorAll('#capCards .card.pending'));}

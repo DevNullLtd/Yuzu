@@ -97,7 +97,10 @@
 /// `schedule.enable`/`schedule.disable`) and only then answers 2xx. A path id
 /// containing a NUL, control or DEL byte is refused with 400 and a `denied`
 /// row (`invalid_schedule_id`). A store failure answers 503 with a `failure`
-/// row (`store_error`). A nonexistent-or-wrong-owner id stays unaudited and
+/// row (`store_error`). A create whose parameters hold a malformed secret reference, or name a
+/// definition that does not exist, is refused 400 with a `denied` row; one whose parameters
+/// cannot be checked (a definition store fault, parameters that do not decode, an unwired lookup)
+/// is refused 503 with a `failure` row. A nonexistent-or-wrong-owner id stays unaudited and
 /// answers 404 for enable/disable and 200 `{"deleted":false}` for delete, so
 /// ids cannot be probed across owners. A body or parameter-validation 400 on
 /// create stays unaudited.
@@ -115,11 +118,15 @@
 /// pinned by this module's PG-backed test coverage, now produced by
 /// `perm_fn`/`require_permission` alone.
 
+#include "command_capability.hpp"
+#include "dispatch_denial.hpp"
+
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
 
 #include <httplib.h>
 
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -130,6 +137,48 @@ class ScheduleEngine;
 } // namespace yuzu::server
 
 namespace yuzu::server::schedule {
+
+/// What the server wiring found for the definition a schedule names: the definition itself, and the
+/// catalogue row of its (plugin, action).
+struct ScheduleDefinitionLookup {
+    enum class Result : std::uint8_t {
+        kFound,      ///< the definition exists
+        kAbsent,     ///< the store answered: no such definition
+        kStoreFault, ///< the store could not answer
+    };
+    Result result{Result::kStoreFault};
+    /// The row of the definition's (plugin, action); empty when the catalogue holds no such pair.
+    std::optional<CommandCapability> capability;
+};
+using DefinitionLookupFn = std::function<ScheduleDefinitionLookup(const std::string& definition_id)>;
+
+/// The decision `POST /api/schedules` takes on a schedule's canonical parameters before anything
+/// is stored (ADR-3011): a value typed into a secret-reference field is stored nowhere unless it
+/// is a well-formed reference.
+struct ScheduleReferenceDecision {
+    enum class Verdict : std::uint8_t {
+        kAdmit,       ///< nothing to refuse: store the schedule
+        kRefused,     ///< 400: `denial` names the reason; none = parameters that cannot be judged
+        kUnavailable, ///< 503: the parameters could not be checked
+    };
+    Verdict verdict{Verdict::kUnavailable};
+    std::optional<detail::DispatchDenial> denial;
+    std::string plugin, action; ///< the definition's pair, set with `denial`
+};
+
+/// The ONE copy of the schedule-create rule, over the lookup results:
+///   * no lookup wired                                 -> kUnavailable (fail closed);
+///   * parameters that do not decode (`decode_arming_parameters`, the conversion the runner uses
+///     before its arming check)                        -> kUnavailable;
+///   * no parameters                                   -> kAdmit (nothing to judge);
+///   * definition store cannot answer                  -> kUnavailable;
+///   * definition absent                               -> kRefused, no denial (parameters that
+///     cannot be judged are not stored);
+///   * the pair is not in the catalogue, or its row declares no `secret_param` -> kAdmit;
+///   * otherwise `secret_reference_refusal` decides    -> kRefused with its denial.
+[[nodiscard]] ScheduleReferenceDecision
+decide_schedule_reference(const std::string& parameter_values, const std::string& definition_id,
+                          const DefinitionLookupFn& lookup);
 
 /// Construction deps for `register_schedule_routes`. Every closure/pointer
 /// is bound once at start_web_server() time in server.cpp and never
@@ -157,6 +206,9 @@ struct Deps {
     /// `ServerImpl::schedule_engine_`. Null -> every route answers 503
     /// without touching it.
     ScheduleEngine* schedule_engine{nullptr};
+    /// Resolves the definition a new schedule names, for `decide_schedule_reference`. Unset ->
+    /// create answers 503 (fail closed, never "no check").
+    DefinitionLookupFn secret_ref_lookup_fn;
     /// Counts `yuzu_server_dispatch_target_rejected_total{route="schedule",reason="param_key_invalid"}`.
     /// Null -> not counted.
     yuzu::MetricsRegistry* metrics{nullptr};

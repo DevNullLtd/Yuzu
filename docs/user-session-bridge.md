@@ -9,8 +9,9 @@ what is stored and who can read it, what to check when it does not work), read
 and the review checklist; every bridge change updates both pages, or says in its pull request why
 not.
 
-Status: the bridge core, the wire, the helper loop and the Windows backend are built. Linux and macOS
-have no backend yet, so no plugin declares session work there and those legs do not use the bridge.
+Status: the bridge core, the wire, the helper loop and the Windows, macOS and Linux backends are built.
+A plugin that declares session work for an OS runs it in a helper on that OS; answer-later surveys are
+built on Windows and macOS only.
 Decision record: `docs/adr/3003-user-session-helper.md`, the Update of 2026-11-28 (it names the
 clauses this design supersedes). Bounded OS calls: `docs/adr/3008-bounded-os-calls-in-agent-core.md`.
 
@@ -20,8 +21,8 @@ The agent daemon runs outside every user's session (a Windows service in session
 login session elsewhere), so it cannot show a window to the person at the keyboard, read their login
 keychain or ask their desktop a question. A plugin that needs that declares an action as a **session
 action**. The daemon never runs a session action in its own process. It starts a short-lived
-**helper** in each target user's session, sends the call over a private pipe, and treats everything
-that comes back as untrusted data.
+**helper** in each target user's session, sends the call over a private channel (a pipe, an XPC
+connection or a Unix socket), and treats everything that comes back as untrusted data.
 
 Three verbs make the whole vocabulary:
 
@@ -38,8 +39,9 @@ What it is not:
 - It is not a sandbox. Flagged code runs as the signed-in user with everything that user may do. The
   flag is a reviewed grant, recorded in the plugin's descriptor and reviewed in the change that adds
   it.
-- It is not a privilege. The daemon takes no token, borrows no identity and impersonates nobody;
-  Task Scheduler places the helper in the user's session.
+- It is not a privilege. The daemon takes no token, borrows no identity and impersonates nobody; the
+  operating system's own manager (Task Scheduler, launchd, the user's systemd manager) places the helper
+  in the user's session.
 
 ## 2. Architecture
 
@@ -71,12 +73,22 @@ What it is not:
 | Windows backend | `session_bridge_win.cpp`, `session_bridge_win_rules.hpp` | The pipe, the session lookup, the helper's end of the pipe. The rules are pure and tested on every OS. |
 | Bounded OS calls | `win_account_sid.cpp`, `win_session_task.cpp` | Account-name to SID lookup and Task Scheduler calls, each on the ADR-3008 driver with its own slot and deadline. The session list is `read_wts_sessions`; the registry fallback is `read_hklm_values`. |
 | Helper executable | `session_helper_win_main.cpp` | `yuzu-session-helper.exe`: a windowless stub over `yuzu_agent_core.dll`, per-monitor-v2 DPI aware. |
+| macOS backend | `session_bridge_mac.mm`, `session_bridge_mac_rules.hpp`, `session_bridge_mac_state.hpp` | The XPC listener and channel, the start of the helper and its peer check (`.mm`, ARC); the pure rules and the channel state, tested on every OS. |
+| macOS sessions and start | `mac_gui_sessions.{hpp,cpp}`, `mac_session_trigger.{hpp,cpp}` | The graphical sessions (one bounded SystemConfiguration read) and the `launchctl` start of the helper, each on the ADR-3008 driver with its own deadline. |
+| macOS helper executable | `session_helper_mac_main.mm`, `session_helper_mac.plist` | `yuzu-session-helper`: owns NSApplication and its event loop on the main thread and the bridge loop on a thread of its own; the plist is embedded in the binary. |
+| Linux backend | `session_bridge_linux.{hpp,cpp}`, `session_bridge_linux_rules.hpp` | The per-start socket, the peer check and the start of the helper (`.cpp`, the one file that names the socket, peer-credential and `/proc` calls); the pure rules (paths, session choice and id encoding, the kernel gate, cgroup and peer classification, what the helper checks of the daemon, the closed provenance set), tested on every OS. |
+| Linux sessions | `linux_login_sessions.{hpp,cpp}` | The login sessions: one bounded read of sd-login and the passwd database on the ADR-3008 driver. |
+| Unix channel | `session_unix_channel.hpp` | A helper channel over one connected stream socket, shared by both ends of the Linux backend and its tests (POSIX). It names no address family. |
+| Linux helper executable and units | `session_helper_linux_main.cpp`, `deploy/systemd/user/yuzu-session-helper.{path,service}` | `yuzu-session-helper`: dials the daemon's socket and runs the bridge loop; the two user units start it. |
 
-The daemon constructs the bridge after plugins are loaded and stops it before plugins are shut down.
-With no backend (every OS except Windows today) a flagged action answers `status|not_reachable` with
-provenance `bridge:no_backend`.
+The diagram shows the Windows layout; the macOS and Linux layouts are in section 3. The daemon constructs
+the bridge after plugins are loaded and stops it before plugins are shut down. With no backend (a Linux
+agent built without libsystemd, which has no logind to ask) a flagged action answers
+`status|not_reachable` with provenance `bridge:no_backend`.
 
-## 3. Windows: how a helper is started and checked
+## 3. How a helper is started and checked
+
+### 3.1 Windows
 
 **Registration.** The installer registers the scheduled task `YuzuSessionHelper` after the service
 (`yuzu-agent --register-session-task`), and removes it on uninstall (`--unregister-session-task`; see
@@ -128,10 +140,287 @@ that.
 path or signature check of the peer. The agent therefore needs neither `SeImpersonatePrivilege` nor
 `SeTcbPrivilege` for this.
 
-**Other operating systems.** Linux and macOS declare no session work yet. Each gets its own backend
-on this seam in a later change (a different start and a different peer check; the Linux premise in
-ADR-3003 about `/run/user/<uid>` is stale and is restated there). Until then the legs of every plugin
-on those systems are exactly what they were.
+### 3.2 macOS
+
+```
+ agent daemon (root, system domain)                     user session (gui/<uid>, one per signed-in user)
+ +--------------------------------------+              +-----------------------------------------+
+ | MacSessionBackend                    |  XPC (Mach   | yuzu-session-helper                     |
+ |   listens on the Mach service        | <==========  |   main thread: NSApplication, [NSApp run]|
+ |   com.yuzu.agent.session-bridge      |   service)   |   loop thread: helper loop              |
+ |   code-signing requirement on peers  |              |   loads only the plugin files the       |
+ |   start: launchctl kickstart -k      |              |   daemon lists (path + SHA-256)         |
+ +--------------------------------------+              +-----------------------------------------+
+        | launchctl kickstart -k gui/<uid>/com.yuzu.session-helper                 ^
+        +-------------------------------- launchd starts the LaunchAgent --------+  the helper dials
+```
+
+**Why the helper dials.** No public call reaches another user's login session from a root daemon, so
+the daemon cannot connect to a service the helper owns. The daemon listens on a Mach service it
+registers in the system domain (its LaunchDaemon plist declares `com.yuzu.agent.session-bridge`),
+asks launchd to start the helper in the user's session, and the helper dials the service: the same
+shape as the Windows pipe and task. A system-domain process that dialled a service in a user's domain
+by name got `Connection_invalid` in a stand-in measurement on one Mac; the helper dialling the system
+service was accepted.
+
+**What is installed.** The loose-lane package (the macOS package the release ships) puts the helper at
+`/usr/local/bin/yuzu-session-helper` and its LaunchAgent at
+`/Library/LaunchAgents/com.yuzu.session-helper.plist`, both root-owned and not writable by another
+account. The plist holds four keys: `Label`, `ProgramArguments` (the helper, no argument),
+`LimitLoadToSessionType` `Aqua` and `ThrottleInterval` `1`. It has no `RunAtLoad`, no `KeepAlive`, no
+`MachServices`, no watch, queue or timer key and no socket: launchd loads the job in each graphical
+session and never starts it; only the agent starts it. `ThrottleInterval` is what bounds a start that
+replaces a running instance: 10.03 s under launchd's default interval and 1.04 s under 1 (stand-in
+measurement, `kickstart -k`, ten runs each, the same whether the old process exits at once or ignores
+its stop). The install and uninstall scripts treat both files like the agent's own (section 16).
+
+**One start.** For a target session the daemon:
+
+1. takes the uid from the session's account key (`uid:<decimal>`, section 4) and the code-signing
+   requirement from the build option `macos_session_peer_identity` (below). With no usable
+   requirement it answers `macos:peer_identity_unset` **before** it creates a listener or runs
+   anything, so a build without an identity never opens XPC and never starts a process;
+2. creates the listener once, on first use, with the requirement set before activation; an invalid
+   listener marks the backend `macos:mach_service_unavailable` and logs the Mach service name. launchd
+   binds a `MachServices` entry when the job is loaded, so a running agent cannot gain the name later:
+   restart the agent under a LaunchDaemon definition that declares the service;
+3. registers a wait slot for that uid, then runs `launchctl kickstart -k gui/<uid>/com.yuzu.session-helper`
+   through the bounded argv runner (5 s for every `launchctl` run of one start together). When
+   launchctl answers that the job is not loaded in that domain (exit 113, measured on kickstart in a
+   stand-in: a user who signed in before the install, or a job that was booted out) it runs `launchctl bootstrap gui/<uid>
+   /Library/LaunchAgents/com.yuzu.session-helper.plist` once and starts again; nothing is remembered
+   between calls. Exit 112, launchctl's own code for a missing domain (`launchctl error 112` prints "Could not find
+   specified domain"; a kickstart into a gui domain that does not exist was not run), is
+   `macos:no_gui_session`; a plist missing at its fixed path
+   (one `lstat`, before any `launchctl` run) is `macos:helper_not_installed`; a deadline is
+   `macos:trigger:deadline_exceeded`; a bootstrap that failed and a second start that still found no
+   job is `macos:bootstrap_failed`; anything else is `macos:trigger_failed`. A second start for a uid
+   whose start is still waiting is `macos:start_in_progress`;
+4. waits up to 10 s for the helper's first message (`macos:helper_connect_timeout` past it). XPC shows
+   the listener a peer only when its first message arrives, so the helper's first message is a
+   **knock**: a dictionary with no key. The accept handler reads the peer's effective user id and
+   audit session id from the public getters and hands the connection to the wait slot of that uid; a
+   different audit session id is delivered and refused by the portable check (`bridge:wrong_session`);
+   a peer no slot expects is dropped with one warning line;
+5. sends `Hello` and requires a `HelloAck`, as on Windows.
+
+**A session that is not on the console.** A background target (section 4) is started the same way: its
+uid names the `gui/<uid>` domain the `launchctl` run addresses, and the audit session id of that
+session is the one the helper's connection must carry (`bridge:wrong_session` otherwise). Nothing in
+the accept handler or in the portable check compares the peer with the console session. A user whose
+graphical session has ended has no `gui/<uid>` domain, and the start answers `macos:no_gui_session`.
+A form the helper draws in a session that is not on the console is not seen by anyone at the screen
+until that user switches back to it, so the call ends at its deadline.
+
+**Why a start replaces a running instance (`-k`).** A launchd job is one instance. The bridge asks for
+a start only when it holds no live channel to that session, and does so at once after an idle helper
+said goodbye, while the process that said it may still be exiting. A plain `kickstart` of a running
+job starts nothing: no helper would dial and the call would end `not_reachable`. With `-k` launchd
+ends that instance and starts one that dials. An instance the daemon holds no channel to serves
+nobody, so ending it costs no call.
+
+**The frames.** One XPC message carries one whole wire frame as one data value under one key; the one
+shared decoder reads it and no field of the message is read any other way (one fuzz target). A frame
+is sent with a reply expected, and the receiver answers with an empty reply once the frame is in its
+bounded inbox (two frames), waiting for room first, for at most 10 s: an inbox that stays full that long
+means the reader is wedged, and the channel is closed. `send` answers ok on that reply, closed on an error
+reply and timeout at the caller's deadline; one frame per direction is unacknowledged at a time, so a
+peer that stops reading costs its sender one frame and its deadline and never an unbounded queue in the
+XPC library. A reply that is neither empty nor an error, and a message of any other shape, closes the
+channel. Frames sent before a peer went away are read before the channel reports closed.
+
+**The peer check.** The listener carries a code-signing requirement and refuses every connection whose
+code does not meet it; the operating system decides, never a process id (`xpc_connection_get_pid` and
+`audit_token_to_pid` are forbidden under `agents/` by the route gate). The requirement comes from the
+build option `macos_session_peer_identity`:
+
+| Option value | Requirement | Use |
+|---|---|---|
+| empty (the default) | none: every helper is refused (`macos:peer_identity_unset`) | a build with no signing identity |
+| ten upper-case letters or digits (a Team ID) | `anchor apple generic and identifier "com.yuzu.session-helper"` and the Developer ID Application certificate chain markers and `certificate leaf[subject.OU]` equal to the Team ID | a release |
+| the lower-case word `adhoc` | `identifier "com.yuzu.session-helper"` | a development build only; a test pins that no workflow, script or packaging file passes it and that the option's default stays empty |
+
+`release.yml` passes the notarization Team ID as the option, signs the helper under its identifier
+(`codesign --identifier com.yuzu.session-helper`: the linker's default identifier is the file name and
+does not bind the embedded Info.plist) and proves the signed file against the same requirement with
+`codesign --verify -R`; the route gate pins that the two requirement texts are one. A build whose
+signing secrets are absent carries no Team ID, so its agent refuses every helper and the four
+interaction actions answer `not_reachable` (`macos:peer_identity_unset`) on macOS.
+
+**The helper's checks.** `yuzu-session-helper` takes no argument and refuses any (exit 2). It does not
+check the daemon's signature: only root can register the name in the system domain. The helper holds a
+connection to the daemon and nothing else; when the daemon goes away or the helper is idle it exits.
+
+**Which plugin files the helper loads.** As on Windows, only the files in the daemon's `Hello`, by
+the absolute path the agent loaded from and the SHA-256 it hashed. The load goes through the descriptor
+the hash was taken from (`/dev/fd/<n>`, which opens the held inode even if the path was renamed over
+another file in the meantime), makes no fallback to the path in the loader (when the held file is not a loadable image, dyld itself retries the descriptor's own path), and passes `RTLD_NODELETE`, so
+a plugin the helper loaded is never unmapped: a block the plugin queued to the main thread, or an
+AppKit object it owns, can run after the plugin's shutdown call without running unmapped code. The
+helper does not look a symbol up by address after a close.
+
+**What is deliberately not used.** No process id, no audit-token getter, no private launchd or XPC
+interface, no impersonation and no user token held by the daemon.
+
+### 3.3 Linux
+
+```
+ agent daemon (yuzu-agent.service, no login session)       a user's own systemd manager (one per signed-in user)
+ +--------------------------------------------+            +----------------------------------------------+
+ | LinuxSessionBackend                        |  appears   | yuzu-session-helper.path                     |
+ |   publishes one listening socket per start |  ------->  |   PathExists=/run/yuzu-agent-session/%U.sock |
+ |   /run/yuzu-agent-session/<uid>.sock       |            |      | starts                                |
+ |   (mode 0666, removed on every outcome)    |            |      v                                       |
+ |   proves the peer: SO_PEERCRED, then       |   dials    | yuzu-session-helper.service                  |
+ |   SO_PEERPIDFD, then its control group     |  <=======  |   /usr/libexec/yuzu/yuzu-session-helper      |
+ |   removes the socket on every outcome      |            |   loads only the plugin files the daemon     |
+ +--------------------------------------------+            |   lists (path + SHA-256)                     |
+                                                           +----------------------------------------------+
+```
+
+**Why the helper dials, and what the daemon never needs.** The daemon runs as the unprivileged
+`yuzu-agent` account under `NoNewPrivileges=true` and `ProtectSystem=strict`, so the only place it can
+create a socket is a directory systemd gives it (below). `/run/user/<uid>` is mode 0700 and owned by the
+login user: without a capability the daemon cannot traverse it, and the packaged unit holds
+`CAP_DAC_READ_SEARCH` (an operator can remove it), which gives traversal and nothing more. A stand-in
+measurement (a container with systemd 255 on a 7.0 kernel, the unit's sandbox, one run per row, the errno
+is deterministic) found: with the capability the daemon can `stat`, `chdir` into and list the directory
+and connect to a socket of mode 0666 in it, and cannot connect to a socket of mode 0600 (connect needs
+write permission on the socket file, which `CAP_DAC_READ_SEARCH` does not give); without the capability
+every row is `EACCES`, and another account with no capability is the same. A daemon that dialled the user's
+socket would therefore depend on a capability an operator can remove and on the mode of a socket the
+user's desktop makes. The helper dialling a socket the daemon owns needs neither, and it is the shape of
+the other two backends.
+
+**The runtime directory.** `yuzu-agent.service` carries `RuntimeDirectory=yuzu-agent-session` and
+`RuntimeDirectoryMode=0755`. systemd makes `/run/yuzu-agent-session` when the unit starts, owned by the
+agent's account, and removes it, with every socket in it, when the unit stops. The name is not
+`yuzu-agent`: `/run/yuzu-agent` is the root-owned directory of the container-runtime proxy contract
+(`docs/agent-privilege-model.md`), and a unit that named it as its runtime directory would take it over.
+
+**What the host needs.** A kernel of 6.5 or later (`SO_PEERPIDFD`), systemd 239 or later and the unified
+(cgroup v2) hierarchy: the peer check reads only the `0::` line of `/proc/<pid>/cgroup`, so on a host with no
+such line every start answers `linux:peer_not_helper_unit`.
+
+**One start.** For a target session the daemon:
+
+1. takes the uid from the session's account key (`uid:<decimal>`, section 4; `linux:no_user_key`
+   otherwise) and asks the **kernel gate**: `getsockopt(SO_PEERPIDFD)` on a socket pair. Anything but 0
+   (a kernel below 6.5) answers `linux:peer_pidfd_unavailable` **before** a socket is bound or a file made.
+   There is no fallback to the user id alone: no operation of the bridge is offered on such a kernel;
+2. requires the helper's path unit in `/usr/lib/systemd/user` or `/etc/systemd/user`
+   (`linux:helper_not_installed` when neither has it);
+3. takes the one place for that uid (a second start for a uid whose start is waiting is
+   `linux:start_in_progress`) and publishes the socket: bound under the staging name
+   `/run/yuzu-agent-session/.<uid>.sock.new`, made mode 0666 (the helper is the user's, not the agent's, and
+   a connect needs write permission on the socket), put to listen and only then renamed to `<uid>.sock`,
+   so the published name never refuses a connect. A path that does not fit a socket address and a
+   directory that cannot be written are `linux:rendezvous_unavailable`;
+4. waits up to 10 s, or the call's time left when that is less, for a connection
+   (`linux:helper_connect_timeout` past it); the user's manager starts the helper in the meantime (below).
+   While it waits, every 250 ms it renames the published name back to the staging name and 5 ms later
+   publishes it again, so that a manager that reacts only to a name appearing gets an appearance (below); a
+   rename that fails ends the start, `linux:rendezvous_unavailable`;
+5. runs the peer check (below) on each connection. A peer of another user is dropped, with one warning line
+   for the first, and the wait goes on until the bound of step 4; a peer of the expected user that is not
+   proved to be the helper ends the start;
+6. removes the socket on every outcome: one destructor does the unlink, before the listening descriptor
+   closes, so a name a helper can still see never refuses a connect and a start that ended leaves nothing
+   for a user's manager to start a helper for;
+7. binds the channel to the user's display session, read again through the filter of section 4, and sends
+   `Hello`, requiring a `HelloAck`, as on Windows.
+
+**The trigger: a path unit.** `yuzu-session-helper.path` is a user unit with one setting,
+`PathExists=/run/yuzu-agent-session/%U.sock`. `%U` is the manager's user id, so each user's manager
+watches only its own name, and one user's socket starts nothing in another user's manager (stand-in
+measurement, two real user managers: 0 starts in the other). When the name appears the manager starts
+`yuzu-session-helper.service`, which runs `/usr/libexec/yuzu/yuzu-session-helper` as that user. The
+service has `PartOf=graphical-session.target`, so the helper and a dialog it has on screen go when the
+graphical session ends. The daemon enters no `/run/user/<uid>`, runs no `systemctl`, `runuser` or `sudo`
+and holds no capability for the start: the socket it publishes is both the rendezvous and the trigger.
+The unit files are the reviewable artefact (ADR-3003, the Update of 2026-12-10). The packages link the
+path unit into `paths.target.wants`, so a user's manager watches from its next start.
+
+**The service's two keys.** `StartLimitIntervalSec=0` switches off the default limit of 5 starts in 10 s,
+which failed the path unit for a helper that exits before it dials and for five healthy starts in a row
+(stand-in measurement, systemd 255: 30 of 30 starts served with the limit off). `ExecStopPost=/bin/sleep 1`
+holds the service as deactivating for a second after every exit, however it ended, so a helper that dies
+before it dials is started at most once a second, never in a loop, and the loop ends when the daemon removes
+the socket at its bound: a failed call starts about ten helpers at most (stand-in: 8 to 11 starts for a
+socket left in place for 10 s). Systemd versions differ in what a path unit does when its service stops: with
+the socket published once, 255.4 started the helper again, and 239 did not look at the name again, so a call
+made while a helper was leaving was never served (1 of 30 healthy starts in a row). The re-publish of step 4
+covers that. With it, on 255.4, 249.11, 247.3, 245.4 and 239 (stand-in daemon and helper, the packaged unit
+files) 30 of 30 healthy starts in a row were served, and a start asked for while a helper was leaving
+connected 1,043 to 1,237 ms after that helper exited. That second is the cost (a helper's stop, a sign-out
+included, takes it too). There is no `Restart=` (the path unit does not act during an automatic restart, and
+a restart limit would fail it) and no limit key on the path unit (the key that limits a path unit's triggers
+is in a later systemd than the floor, by its documentation; with no hold, a helper that exits at once reached
+that limit after about 325 starts in 6 s in the stand-in). The daemon keeps no retry state, cooldown or
+per-user failure memory.
+
+**The peer check.** Process ids are never read from a frame. Each step reads the kernel, in this order
+(the route gate pins it):
+
+1. `SO_PEERCRED` gives the peer's user id. A user id other than the one the start is for is dropped
+   whatever else holds.
+2. `SO_PEERPIDFD` gives a descriptor that names the peer process (kernel 6.5 and later). A peer for which it
+   fails ends the start, `linux:peer_pidfd_unavailable`.
+3. The peer's `/proc/<pid>/cgroup` is read (at most 4 KiB), and the pidfd is polled afterwards: still not
+   readable means the process was alive for all of the read, so the pid was not reused and the text is its
+   own (`linux:peer_gone` otherwise; `linux:peer_unreadable` when the file cannot be read).
+4. The text must place the process in the helper's unit: exactly one line starting `0::`, whose path is
+   `<prefix>/user.slice/user-<uid>.slice/user@<uid>.service<middle>/yuzu-session-helper.service`. The uid is
+   decimal with no leading zero, the same text in both places and the peer's uid. The prefix is empty or
+   components that are not `user.slice` (a container's placement; the leftmost `user.slice` is the anchor, so
+   the manager matched is the outermost, which only root places); the middle is empty or components
+   (`app.slice` on a current systemd, none on the floor's); no component is empty, `.` or `..`; the unit
+   name is the last component and no other. Anything else is `linux:peer_not_helper_unit`: a login-session
+   scope, a manager's `init.scope`, another user's helper, a ` (deleted)` path, and a process in a container
+   nested under another user's manager (refused, which fails closed).
+
+**What the helper checks of the daemon.** The helper reads the socket directory with `lstat` (a link is not a
+directory): it must be a directory no group or other can write in. It connects (blocking, with a send timeout
+of 5 s that also bounds a full queue; a name that is not there is dialled again every 5 ms for 50 ms, because
+the daemon takes it away for 5 ms at a time) and reads the listener's user id with `SO_PEERCRED` on its own end, which
+must be the directory's owner. `/run` is root's, so only systemd making the unit's runtime directory can have
+made that directory under the agent's account: a socket anywhere else, or of another account, is refused.
+The helper takes no argument. Its exit codes are 0 (nobody is listening: no directory, no socket or a refused
+connect, which is how a path unit that fired for a start that has already ended finds things; or the loop
+ended: 60 s idle, or the channel closed), 2 (an argument), 3 (the listener was refused), 4 (a protocol error)
+and 5 (the loop was wedged), with at most one stderr line a run.
+
+**Which plugin files the helper loads.** As on the other two OSes: only the files in the daemon's `Hello`,
+by absolute path and SHA-256. The load goes through the descriptor the hash was taken from
+(`/proc/self/fd/<n>`, which opens the held inode even if the path was renamed over another file in the
+meantime) and makes no fallback to the path. Nothing is unloaded under a running call: `HelperLoop::run` calls the
+plugins' shutdown only when no worker remains, and the Linux helper ends its process while one does. A
+plugin starts no thread to bound a call of its own (ADR-3008 D1: a detached thread in an unloadable plugin is
+a use-after-unload).
+
+**What is deliberately not used.** No process id from a frame, and none read without a pidfd; no
+`SCM_CREDENTIALS` message; no impersonation and no user token; no capability for the start; no `sudo`,
+`runuser` or `systemctl` run by the daemon; no D-Bus activation; no activation token: nothing but the socket
+name reaches the helper, and what proves it is the kernel's answer for the peer.
+
+**What the packages do.** The agent `.deb` and `.rpm` install the helper at `/usr/libexec/yuzu/yuzu-session-helper`
+(root-owned, 0755), the two units in `/usr/lib/systemd/user` (0644) and the link
+`/usr/lib/systemd/user/paths.target.wants/yuzu-session-helper.path`; the server package carries none of them.
+The agent package's `postinst` (`%post`) reaches each signed-in user's own manager so a running one needs no
+sign-out: for each user `loginctl list-users` lists (not uid 0, and a name that does not start with `-`) it runs
+`runuser -u <name> -- env XDG_RUNTIME_DIR=/run/user/<uid> systemctl --user daemon-reload` and then the same with
+`start yuzu-session-helper.path`; `prerm` (`%preun`, on removal only) runs `stop yuzu-session-helper.path
+yuzu-session-helper.service` the same way. `runuser` with `XDG_RUNTIME_DIR` works on every systemd the agent
+supports (`systemctl --user -M <uid>@` needs systemd 248). Every step ends `|| true`: a manager the script
+cannot reach is not an install failure, and since the link puts the path unit in `paths.target.wants` that user's
+manager starts it at the user's next sign-in. The Linux release archive carries the helper in `bin/`. The
+packages suggest `zenity` and `notify-send` (`libnotify-bin` on Debian, `libnotify` on RPM): without a tool the
+dialog answers `status|unavailable` (section 8.3).
+
+**Turning the helper off.** `systemctl --global mask yuzu-session-helper.path`, run as root, masks the path unit
+for every user. It takes effect when a user's manager next starts (a reboot at the latest); what a manager
+already running does was not measured. A call for a user whose manager does not watch answers
+`linux:helper_connect_timeout`. `systemctl --global unmask` restores it the same way.
 
 ## 4. Which sessions a call reaches
 
@@ -164,6 +453,64 @@ Order of use:
 
 A user signed in in two sessions is asked in one session only for a survey (the lowest session id).
 A call reaches every active session.
+
+**macOS.** One bounded read, `read_gui_sessions` (5 s, ADR-3008), copies the SystemConfiguration
+dynamic-store value `State:/Users/ConsoleUser` and its `SessionInfo` array: per row the user id, the <!-- personal-data-ok: a SystemConfiguration key name, not a home path -->
+audit session id, the short account name, and whether the session is on the console and the login is
+done. A row that is missing a key or has a key of the wrong type, an account name in **any** row that is
+empty, over 256 bytes or not printable text (whether or not that session is on the console), a read
+that did not complete and an array over 256 rows each make the list **unknown**, never an empty list;
+an unknown list reaches nobody (`not_reachable`, fail closed). From a usable list:
+
+1. a session is a **target** only when it is on the console, its login is done and its user id is not
+   0. The login window and root are not targets. A session that is not on the console (a user in the
+   background under fast user switching) whose login is done, whose user id is not 0 and whose user id
+   has no target is a **background target**: one per user id, because launchd has one `gui/<uid>`
+   domain per user id. A call that names an account with `session_user` reaches the targets and the
+   background targets of that account; a call that names nobody, and every survey, read the targets
+   alone, so one signed-in console user is the one session they reach;
+2. the bridge's **session id** is the audit session id, and the account's identity in portable code is
+   one string, the account key `uid:<decimal>` (the stored survey record keeps its JSON key `user_sid`;
+   its value on macOS is the account key). `session_user` is the short account name, compared without
+   regard to ASCII case, and reaches no other key. The `user|` row of a stored result is the short
+   name and the `session|` row the audit session id;
+3. a user id seen in two audit sessions is one survey member, asked once;
+4. more than 32 on-console rows, or a call whose selected sessions number more than 32, answer
+   `status|error|too many sessions (limit 32)`, as on Windows. Background targets are not on-console
+   rows and do not count to the first limit.
+
+The five-minute relist that starts a waiting survey member is the only way a user who signs in later
+is reached: there is no session-change notification on macOS, so a survey for a user who is not signed
+in at the send time is shown at the next relist, at most five minutes after the user signs in. A
+survey for a user who is signed in off the console waits the same way and is shown at the first relist
+after that user's session is on the console.
+
+**Linux.** One bounded read, `read_login_sessions` (5 s, ADR-3008), asks logind (sd-login) for the sessions
+and resolves each account name through the passwd database. A session is a **target** only when its class
+is `user`, its type is `x11` or `wayland`, its state is `active`, its user id is not 0 and it is the one
+logind names as its user's display session (`sd_uid_get_display`): at most one per user. The type is what
+leaves out a user whose display session is a `tty` (a console or ssh login that logind made the display
+session): that user has no target (`bridge:no_session`). A read that did not complete, was cut at 4,096
+ids or 256 graphical rows, or has a target-shaped row whose id does not encode or whose account name is
+empty, over 256 bytes or not printable text makes the list **unknown**, never an empty list: an unknown list
+reaches nobody (`not_reachable`, fail closed). From a usable list:
+
+1. the bridge's **session id** is the logind id as a number: decimal digits (no leading zero, at most nine)
+   are the number, and the id logind gives a session it counts for itself, the letter `c` and digits, is
+   2^31 plus the number; any other text has no encoding. The `session|` row is that number, so its column is
+   64-bit;
+2. the account's identity in portable code is the account key `uid:<decimal>`. `session_user` is the login
+   name, never the key, compared without regard to ASCII case. Linux names are case-sensitive, so `alice`
+   also reaches a signed-in `Alice`; the `user|` row is the login name of each;
+3. at connect, the session the channel is bound to is the user's display session read again through the same
+   filter, so a user who signed out and in between the list and the connect is refused by the portable check
+   (`bridge:wrong_session`);
+4. more than 32 targets answer `status|error|too many sessions (limit 32)`, as on the other two OSes.
+
+Nobody who is not signed in to a graphical session is asked, and no call waits for one: answer-later
+surveys are not built on Linux, so `answer_window_minutes` is refused (`bridge:bad_request`),
+`survey_result` and `survey_cancel` are answered by the plugin as unavailable on this OS, and a user who
+signs in later is reached only by a later call.
 
 ## 5. Calls
 
@@ -209,7 +556,9 @@ A call is a flagged action run now, with no `answer_window_minutes`.
   |---|---|
   | Nothing to reach | `bridge:no_backend` (no backend on this OS; also the bridge did not start, or has stopped, on an OS that has one: the agent log says why, in a line `session bridge not started: ...`), `bridge:no_session`, `bridge:sessions_unavailable`, `bridge:list_timeout`, `bridge:too_many_sessions`, `bridge:sid_unresolved` |
   | Starting the helper | `windows:no_user_sid`, `windows:pipe_setup_failed`, `windows:start_timeout`, `windows:session_task:<deadline_exceeded, call_in_progress or abandoned_call_pending>`, `windows:session_task_missing` (the task is not registered), `windows:session_task_run_failed:<hresult>`, `windows:helper_connect_timeout`, `windows:wrong_session`, `bridge:start_timeout`, `bridge:lock_timeout`, `bridge:peer_timeout`, `bridge:wrong_session`, `bridge:hello_refused`, `bridge:hello_failed`, `bridge:hello_timeout`, `bridge:hello_ack_timeout`, `bridge:plugin_not_loaded` (the helper did not load the plugin the call is for: the plugin file is unreadable by the user, changed since the agent started, or blocked) |
-  | During the call | `bridge:send_timeout`, `bridge:call_timeout`, `bridge:released` (the command stream ended while the call waited), `bridge:channel_closed`, `bridge:helper_idle_exit`, `bridge:busy`, `bridge:store_unavailable` (the agent's store could not be read for the call), `bridge:bad_request`, `bridge:not_a_session_action`, `bridge:stopped`, `bridge:plugin_exception` (the plugin threw inside the helper: `status|error|plugin threw exception`), `bridge:error` |
+  | Starting the helper (macOS) | `macos:peer_identity_unset` (the build carries no usable signing identity), `macos:mach_service_unavailable` (the Mach service cannot be listened on), `macos:no_gui_session`, `macos:helper_not_installed`, `macos:bootstrap_failed`, `macos:trigger:deadline_exceeded`, `macos:trigger_failed`, `macos:helper_connect_timeout`, `macos:start_in_progress`, `macos:no_user_key` (the session's account key is not `uid:<decimal>`); the set is closed and a test pins it. The `bridge:` start and hello tokens above apply too. |
+  | Starting the helper (Linux) | `linux:no_user_key` (the session's account key is not `uid:<decimal>`), `linux:peer_pidfd_unavailable` (the kernel gives no `SO_PEERPIDFD`: below 6.5, or the call failed at accept), `linux:helper_not_installed` (the path unit is in neither user unit directory), `linux:start_in_progress`, `linux:rendezvous_unavailable` (the socket could not be published or waited on), `linux:helper_connect_timeout` (no helper dialled in 10 s), `linux:peer_not_helper_unit`, `linux:peer_gone`, `linux:peer_unreadable`; the set is closed and a test pins it. The `bridge:` start and hello tokens above apply too. |
+| During the call | `bridge:send_timeout`, `bridge:call_timeout`, `bridge:released` (the command stream ended while the call waited), `bridge:channel_closed`, `bridge:helper_idle_exit`, `bridge:busy`, `bridge:store_unavailable` (the agent's store could not be read for the call), `bridge:bad_request`, `bridge:not_a_session_action`, `bridge:stopped`, `bridge:plugin_exception` (the plugin threw inside the helper: `status|error|plugin threw exception`), `bridge:error` |
   | The merged answer | `bridge:mixed`, `bridge:output_dropped` |
   | Surveys | `bridge:store_full`, `bridge:capacity_deferred`, `bridge:answer_held` (the store has not yet taken the survey's answer, so it is held in memory), `bridge:store_reset` (the agent's store was moved aside at this start, so a read that finds no survey cannot tell it from one that went with the old store), `bridge:rows_limited`, `bridge:bad_route` |
 
@@ -366,7 +715,9 @@ The helper is a process of the signed-in user. Everything it sends is untrusted.
   keys (at most 16, each at most 4 KiB), the time left, and the plugin names and hashes. No secret of
   the agent's, no config (`get_config` answers null in a helper), no trigger engine.
 
-## 8. Native forms on Windows (the `interaction` plugin)
+## 8. Native forms (the `interaction` plugin)
+
+### 8.1 Windows
 
 `message_box`, `input` and `survey` are one native window, drawn by the helper in the user's session on
 the user's desktop; there is no PowerShell and no subprocess. `notify` is a tray balloon from the same
@@ -401,6 +752,115 @@ process.
   records `suppressed` and does not ask again.
 - **A two-session user** is asked in one session only for a survey (the lowest id); a call reaches
   every session.
+
+### 8.2 macOS
+
+`message_box`, `input` and `survey` are one native AppKit panel (`NSPanel`), drawn by the helper from
+the same pure form model as Windows (validation, layout, identifiers, default button, answer cleaning,
+outcomes, waits and limits are one copy). `notify` is a transient panel from the same process. The
+helper runs in the console user's session; for a `notify`, `message_box` or `input` call that names a
+user signed in off the console it runs in that user's session (section 3.2), and a survey is drawn in
+the console session only. There is no `osascript` and no subprocess in any of them.
+
+- **Event loop.** The helper's main thread runs `[NSApp run]` with the accessory activation policy
+  (no Dock icon, no menu bar). A bare CoreFoundation run loop services the main queue but dispatches no
+  mouse or keyboard event to a panel (stand-in measurement: an event posted to the application
+  reached `-sendEvent:` under `[NSApp run]` and never under a bare `CFRunLoopRun`), so the forms take
+  input only under `[NSApp run]`. The bridge loop runs on a thread of its own; the plugin queues
+  every AppKit call to the main queue and pumps nothing. AppKit links into the helper executable only.
+  When the loop ends, it stops the application from the main queue (`[NSApp stop:]` plus a posted event,
+  which returned `[NSApp run]` in 9.9 ms at worst over 20 runs) and waits 5 s for the main thread's
+  acknowledgement; past that the process ends itself.
+- **Appearance.** A titled, non-activating, floating panel in system colours, centred, shown without
+  taking the keyboard from the active application; several may be open at once. The layout is the
+  model's at 96 dpi in a flipped document view inside a scroll view (a form taller than the screen
+  scrolls, with the buttons below). Controls are text fields, check boxes and pop-up lists.
+- **Keyboard.** Tab reaches the buttons as the user's keyboard-navigation setting allows; Return is the
+  default button and Esc always declines (the key-equivalent of Cancel). Each label precedes its
+  control in the order a screen reader reads.
+- **Ending.** As on Windows, the model decides what each ending answers: a button answers; Cancel, Esc
+  or the close box is **declined**; a yes/no message box has no close item; a form that reaches its time
+  answers `status|unavailable|dialog timed out`; the daemon's cancel closes it. One `FormRun` per call
+  ties the worker, the queued main-queue blocks and the panel: the first ending wins, a block that runs
+  after the worker has returned still owns it, and one close block takes the panel down (the worker waits
+  for it 5 s).
+- **Time, limits, do-not-disturb.** The same as section 8.1: the fixed time of the kind or the call's
+  time left less 5 s, 20 questions, 32 choices, answer and default limits, and `set_dnd` read on every
+  call. Title, message and prompt text are bounded in the shared model (a title at most 256 UTF-16
+  units, a message or prompt at most 4,096), so a longer text is refused with `status|error|<limit>` on
+  both operating systems.
+- **Notify.** A borderless non-activating panel in the corner of the screen that takes no click and no
+  key and goes when its hold (5 s, or the call's time left) ends. It is not a Notification Center
+  banner: a plain Mach-O has no bundle to register one. The panel does not change with the
+  notification's level.
+- **Two ways it can answer `not_reachable` on macOS besides nobody being signed in on the console:** the
+  package did not install the helper and its LaunchAgent (`macos:helper_not_installed`), or the build
+  carries no signing identity (`macos:peer_identity_unset`, section 3.2).
+
+### 8.3 Linux
+
+`message_box`, `input` and `survey` run `zenity`, and `notify` runs `notify-send`, as child processes of the
+helper in the user's session, so the display and bus they open are the user's own. They are not native
+windows: the form model of section 8.1 (validation, answer cleaning, outcomes, waits and limits) is the same
+copy, and what is Linux's is `interaction_form_tools.hpp` (pure, tested on every OS) and
+`interaction_form_linux.cpp` (the shell: `getenv`, `lstat` and the bounded argv runner).
+
+- **How a tool is run.** Clean argv through the bounded runner, at rung 2 (no shell, no interpreter;
+  `interaction/linux_zenity_form#1` and `interaction/linux_notify_send#1` in
+  `docs/agent-spawn-sink-manifest.md`), found at `/usr/bin` or `/usr/local/bin`. Every value is its own
+  `--option=value` element, and a list's choices follow a `--`. The child gets the runner's clear
+  environment plus `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, `XAUTHORITY`, `DBUS_SESSION_BUS_ADDRESS`,
+  `HOME`, `XDG_SESSION_TYPE` and `XDG_CURRENT_DESKTOP` (each when the helper holds it and it is not empty)
+  and `LC_ALL=C.UTF-8`. The helper holds them only when its user's manager does: a desktop session that
+  does not import its display variables into the manager leaves the helper with none, and every dialog then
+  answers `interaction:no_display`. Whether a real X11 or Wayland login does import them was not run
+  (section 15).
+- **Whose display.** The environment is the one the user's systemd manager holds, not that of the session the
+  call targets. Where a user has two graphical sessions, or a manager outlived a sign-out, the dialog can open
+  on the other display or answer `interaction:no_display`.
+- **The display check.** Before a dialog runs the display must be reachable: the socket of the Wayland
+  display (`WAYLAND_DISPLAY`, or `wayland-0` when it is unset; a relative name is joined to an absolute
+  `XDG_RUNTIME_DIR`, an absolute name is the path) or of the local X11 display (`:N`, `:N.S`, `unix:N` and
+  `unix:N.S` name `/tmp/.X11-unix/X<N>`) is a socket, looked at without following a link. A display on
+  another host and any other spelling name nothing: the dialog answers `status|unavailable|dialog could not
+  be shown` with the cause `interaction:no_display`, and nothing is run.
+- **Which dialog is which.** A message is `zenity --info` (OK), or `--question` with `OK` and `Cancel`
+  labels, or `--question` (Yes and No). An input is `--entry`. A survey is one dialog per question, in turn
+  and in the one time of the whole survey: `--entry` for a text question, `--question` for a yes/no
+  question, `--list` for a choice question (one column, the choices after `--`). It stops at the first
+  decline or timeout.
+- **Reading an ending.** zenity's exit codes are 0 (the button), 1 (the other button, a close, or a display
+  it could not open) and 5 (its own `--timeout`). An entry and a list print their answer, so they run with
+  stdout alone, capped at 4 KiB: no diagnostic line can become an answer, and an exit 1 reads as a decline.
+  **A text or choice dialog therefore cannot tell a display it could not open from a decline**, and answers
+  `cancelled|true` for both (the display check above keeps this rare). A message and a yes/no question have
+  no answer but the button, so they run with stderr merged in, capped at 64 KiB: an exit 1 whose whole
+  output names a display failure (`cannot open display`, `failed to connect to wayland` and the other
+  toolkit spellings, case folded) is `interaction:no_display`; an output cut at the cap is
+  `interaction:zenity_failed`; any other exit 1 is a decline. A decline answers the close button:
+  `response|ok` on an OK dialog, `response|cancel` on an OK/Cancel dialog, and `response|no` on a Yes/No
+  dialog (zenity cannot tell a close from No, so a closed yes/no question is answered, never unavailable).
+  Exit 5 or the run's own deadline is `status|unavailable|dialog timed out`. A tool that could not start,
+  any other exit, and a list answer cut at the capture are `interaction:zenity_failed`; no `zenity` is
+  `interaction:zenity_not_installed` with nothing run.
+- **Limits and cleaning.** The shared limits of section 8.1 apply to every call before a tool runs, a longer
+  title, message or prompt is refused with `status|error|<limit>`, and an answer is cut at 500 characters (an
+  input at 1,024) when collected and cleaned again when it becomes a row.
+- **Time.** A dialog stays up for the fixed time of its kind (message box 270 s, input 120 s, survey 600 s,
+  notification 5 s) or the call's time left less 5 s, whichever is shorter. zenity is given the whole seconds
+  left as its own `--timeout` (never below 1: 0 means no limit there), and the runner ends a tool 5 s after
+  that.
+- **Notify.** `notify-send --urgency=<critical, normal or low for error, warning or info>
+  --expire-time=<the hold in ms> -- <title> <message>`. Exit 0 within 10 s is `status|ok`, which means the
+  tool accepted it, not that the desktop showed it. A tool that is not installed, or that does not exit 0,
+  is `status|error|notification could not be shown`, with the typed status UNAVAILABLE and the provenance
+  `interaction:notify_send_not_installed` or `interaction:notify_send_failed`.
+- **No collector.** Linux declares no deferred collector, so no form outlives its call: a form the daemon
+  withdraws ends with the helper, and the tool with it.
+- **Three ways it can answer `not_reachable` on Linux besides nobody being signed in to a graphical
+  session:** the package did not install the helper's units (`linux:helper_not_installed`), the kernel is
+  below 6.5 (`linux:peer_pidfd_unavailable`), and the user's manager did not start the helper in 10 s, which
+  includes a user who masked the path unit (`linux:helper_connect_timeout`).
 
 ## 9. Storage, capacity and retention
 
@@ -617,6 +1077,47 @@ Residual risks, stated plainly: a same-user impostor can intercept or forge one 
 answers; a form can be spoofed by a program that draws a look-alike; the helper's checks are only as
 strong as the Windows session and pipe-ownership guarantees.
 
+**macOS, stated separately.**
+
+| Question | Answer |
+|---|---|
+| Can another user's process connect to the Mach service? | Only code that meets the code-signing requirement, and then only for the uid and audit session the daemon is waiting for: the accept handler reads the peer's user id and audit session id from the public getters, a different user id finds no wait slot and is dropped with a warning, a different audit session id is refused as `bridge:wrong_session`. |
+| Can another process claim the service name first? | No: launchd registers the name for the daemon from its LaunchDaemon plist, in the system domain, which only root can load into. |
+| Can a process of that same user in that same session connect first? | Only if its code meets the requirement. In a release that means code signed by the release's Developer ID Team under the helper's identifier, so a script or other program of the user cannot. In a development build that passes `adhoc` it means any program that signs itself under the identifier: that value is for development and a test pins that no workflow, script or packaging file passes it. |
+| What does a build with no signing identity do? | It refuses every helper (`macos:peer_identity_unset`) before it opens XPC or runs anything: the four interaction actions answer `status|not_reachable` on macOS. A release built without the Team ID secret is such a build. |
+| Can a call reach a user who is not at the console? | Only a call whose `session_user` names that account's short name; a call that names nobody and every survey reach the console session. The reach changes who is asked, not how the peer is proved: the same code-signing requirement, the same user id and the same audit session id of that user's session. A form drawn in that session is not seen until the user switches back to it, so the call ends at its deadline (`status|timeout`, or `status|unavailable|dialog timed out` for a form). |
+| Can a user start or end the job in their own session? | Yes: `launchctl` lets a user kickstart or stop their own job. A helper started that way finds no wait slot and is refused; ending one ends the call that was using it (`not_reachable` or `timeout` by its phase). The user can already close any form they see. |
+| What can root do? | Root can replace the agent, the helper and the plist, so root is outside the model, as on Windows. Root cannot make a helper meet the Developer ID requirement without the Team's certificate. |
+| Does the helper check the daemon? | No. Only root can register the name in the system domain, and a helper has no secret to give a fake daemon beyond the calls the real one would send. |
+| Who can read the survey records stored on the device? | The agent's data directory permissions decide (it is root-owned). `Forensics:Read` has no part in it. That a second standard user cannot read it has **not been run** on a real host (section 15). |
+
+Residual risks on macOS: the trigger runs as root (`launchctl kickstart` into another user's login
+session needs root, `docs/agent-privilege-model.md`); a form can be spoofed by a program that draws a
+look-alike; whether `launchctl kickstart` starts the helper in the graphical session of a user who is
+not on the console, and whether the helper's Mach dial from there is accepted, are not measured:
+no real-Mac run with a second signed-in user has been taken, and the unit tests do not decide them
+(section 15).
+
+**Linux, stated separately.**
+
+| Question | Answer |
+|---|---|
+| Can another user's process connect to the socket? | It can connect (the socket is mode 0666 so the user's own helper can), and the daemon drops it: the kernel's user id decides before any other fact about the peer is weighed (the other facts are already read) and a peer of another user is never the helper, whatever else holds. It sees no call and sends nothing the daemon reads. Its connections are dropped until the wait ends, and no number of them ends it; a local user who keeps the socket's listen queue full can still delay the helper inside the 10 s bound (`linux:helper_connect_timeout`), which costs a call its answer, not a user their data. |
+| Can another process claim the socket's name first? | No: only the agent's account can write the runtime directory, which systemd makes under `/run`. The helper reads the directory (a link is not a directory, no group or other write bit) and the listener's user id on its own end of the connection, and refuses a listener that is not the directory's owner (exit 3). |
+| Can a process of the same user connect first? | Only if the kernel places it in the helper's unit of that user's manager: the daemon checks the user id, a pidfd that names a live process and the process's control group (section 3.3). A script or other program of the user whose control group is not that unit's is refused (`linux:peer_not_helper_unit`). The manager's control-group subtree is delegated to the user, so a program running under that manager can also create or join a control group of the unit's name; it then passes the check. **A process of that user can put a unit of that name in its own manager** (a unit file in the user's own configuration directory outranks the packaged one), and then it is in the helper's unit: the same-user impostor, **accepted**, as on Windows. It receives only that user's own calls. |
+| Who can start the helper? | The user's own manager, which acts on the packaged units, and root. The daemon runs nothing: it has no `sudo`, no `runuser` and no `systemctl`, and takes no privilege for the start. The helper's file is the one the package put in `/usr/libexec/yuzu`, root-owned. |
+| Can a user switch it off? | Yes: masking or stopping `yuzu-session-helper.path` in that user's manager stops any helper being started for them. A call then waits its bound and answers `status|not_reachable` (`linux:helper_connect_timeout`). The user can already close any dialog they see. |
+| What does a kernel below 6.5 do? | It refuses: no `SO_PEERPIDFD`, so the four actions answer `status|not_reachable` (`linux:peer_pidfd_unavailable`) before any socket is bound. There is no user-id-only fallback, because it would trust a peer for being a user's process. |
+| Does the daemon read another user's processes? | It reads `/proc/<pid>/cgroup` of a peer that dialled its socket, only while a start waits. A default `/proc` allows it; under `hidepid=2` the packaged unit's `CAP_SYS_PTRACE` kept the read working (stand-in measurement); without that capability the read fails and the start ends `linux:peer_unreadable` (unit-tested only). |
+
+Residual risks on Linux: the same-user impostor above; a form can be spoofed by a program that draws a
+look-alike; a local user who keeps the socket's listen queue full can delay the helper inside the 10 s
+bound; whether the helper sees the user's display variables depends on the desktop session putting them in
+the user's manager, and a session that does not leaves the dialogs unavailable, never fabricated (section
+8.3); and the control-group check proves a control group's name, which the user's own programs under that
+manager and root can set for that user, never for another user. Answer-later survey records are not kept on Linux, so no
+survey answer sits in the agent's store there.
+
 ## 12. How a plugin opts in
 
 ### 12.1 The declaration
@@ -761,7 +1262,8 @@ Outside the bridge's own files, a plugin may not name any of these (the lexical 
 `scripts/ci/check-plugin-spawn-lexical.sh` fails the build): `WTSQueryUserToken`,
 `ImpersonateNamedPipeClient`, `ImpersonateLoggedOnUser`, `DuplicateTokenEx`, `LogonUser` and its
 variants, `CreateNamedPipe`, `WTSSendMessage`, `RunEx`, `run_session_task`, `register_session_task`,
-the words `asuser` and `runuser` in a string literal, and the raw Unix-domain socket spellings
+`rendezvous_accept`, `dial_rendezvous`, the words `asuser` and `runuser` in a string literal, and the
+raw Unix-domain socket spellings
 `AF_UNIX`, `AF_LOCAL`, `PF_UNIX`, `PF_LOCAL` and `sockaddr_un`. The plugin clients of an OS-owned
 socket that existed before the bridge are frozen by file and token; a new one is a design decision.
 `sudo -u` and `su -` through a runner-sanctioned argv are not detectable lexically and are enforced in
@@ -794,7 +1296,7 @@ ends every other run in that helper.
 ### 12.6 Review checklist
 
 - The declaration is valid under 12.2 rule 2, and its `os_mask` names only OSes that have a bridge
-  backend (today Windows).
+  backend (today Windows, macOS and Linux).
 - The flagged action needs only what the signed-in user may do. It does not use the agent's identity,
   config, trigger engine or writable storage.
 - No thread, no detach, no forbidden primitive; no IPC of its own.
@@ -869,6 +1371,41 @@ settled build is the proof; the readings for this change are recorded in its pul
 The three bounded-call deadlines (`read_account_sids`, `run_session_task`, `register_session_task`) are
 sized by ADR-3008 D6 from the worst healthy time over ten runs each.
 
+**macOS.** The target is the same. The helper holds an initialised NSApplication while it runs, because
+forms take no input without it, so its idle reading is higher than a program with no event loop; it
+exists only while a call or an open survey keeps it and leaves after its idle time (60 s with no work).
+Measured with `footprint -p <pid>` and `top -stats pid,idlew` on the helper started through its job,
+once idle and once with a panel on screen. The only readings so far are **stand-ins**, from a program
+with the helper's real main-thread shape (accessory policy, `[NSApp run]`) built release `-O2` on one
+Mac: **7.4 MB idle and 16 MB with one panel shown**, so the panel reading is over the target. The
+reading of the shipped helper on a native release build is recorded in the pull request, with the host
+and the build type; a reading over the target is disclosed there and tracked. The deadlines of the
+macOS bounded calls are sized the same way, from stand-in measurements on one Mac: the session read
+answers in 18 to 70 µs and has 5 s; a start answers in about 1 s (a start that replaces a running
+instance, with the plist's throttle at 1 s) and 28 ms (a first start) and has 5 s, with 10 s for the
+helper to dial in; one 1 MiB frame is acknowledged in 45 µs (median of 100) and a send has the caller's
+deadline.
+
+**Linux.** The target is the same: at or under 10 MB of private memory and no periodic wake-ups, idle and
+with a dialog on screen. The dialog is a separate process (`zenity`), started by the helper and ended with
+it, so the helper's own figure leaves the tool out and the tool's is read separately. Measured on a real
+desktop session with the helper started through its user unit: the helper's private memory (the private
+clean and dirty pages of `smaps_rollup`), its thread count and the change in its voluntary and involuntary
+context switches over 60 s, idle and with a dialog showing. **No reading of the shipped helper has been
+taken**; the figure for this change is recorded in its pull request, with the host and the build type, and
+a reading over the target is disclosed there and tracked. The deadlines were sized from **stand-in**
+measurements (containers in a Docker VM on a local Mac host, kernel 7.0, a Python program for each end in place of the daemon and helper,
+the real unit files, user managers and logind; one run per row unless a count is given). With the re-publish
+and the one second hold of section 3.3, an idle start connected in a median 25 to 29 ms on systemd 255.4,
+249.11, 247.3 and 239 and 280 ms on 245.4 (20 runs each), the worst of 60 randomly spaced starts was 1,076 ms
+on any of the five, and a start asked for while a helper was leaving connected 1,043 to 1,237 ms after that
+helper exited; one read of the sessions through sd-login answered in a median 0.058 ms (255.4, 100 runs, two
+sessions). The 10 s bound for the helper to dial in is about eight times the worst of these and the 5 s bound
+of `read_login_sessions` is far above its reading. With the real `yuzu-session-helper` (a debug build), the
+agent library's own wait driven by a small program in place of the daemon, and a real user manager on systemd
+259, 80 of 80 starts were served (idle median 55 ms, back to back median 1,067 ms). A kernel below 6.5 was
+**not measured**: no host of that kind was available.
+
 ## 15. What is proven, and where
 
 - **Unit tests, every OS.** The wire and its decoders (with a fuzz target), routing and declaration
@@ -881,10 +1418,74 @@ sized by ADR-3008 D6 from the worst healthy time over ten runs each.
   the helper's end of the pipe and the form shell. The unit suites cover their decisions; the calls
   themselves are exercised by the Windows build and the real-host run.
 - **Real-host case, not yet run:** a second standard user cannot read `kv_store.db` (section 9).
+- **Windows per-user reads: `network_config.proxy`, `network_config.mapped_drives` and
+  `printing.printer_connections`.** `printer_connections` uses the plugin's frozen 5 s bounded call inside
+  the helper, so an unreachable print server is answered with a typed `unavailable` row in 5 s; a spooler call
+  that outlives that bound is still blocked when the helper unloads the plugin at idle exit, can return into
+  the unloaded `printing` library before the helper exits, and ends with the helper process. The call answers
+  `UNAVAILABLE` / `PARTIAL` as its result status and the `printer|unavailable` row names the cause. Their row parsers are unit-tested on every OS, and so is the daemon's
+  reduction of the `printing.printer_connections` rows to the bridge's row form; the
+  `network_config` rows are covered at the parser level only. The WinHTTP, WNet and winspool calls are compiled and exercised only
+  on Windows. The real-host results are in the real-host table of the pull request body, not in this
+  guide.
+- **`software_actions`, Windows `list_upgradable`.** Unit tests on every OS cover the winget path,
+  the forwarded variables, the child deadline (a fractional-second remainder stays exact, and 7 seconds
+  or less spawns nothing), the row keys and the failed-read paths, and read the session declaration
+  from the built plugin. The spawn itself is compiled and exercised only on Windows. No run of it in a
+  signed-in user's session has been taken: the worst healthy time of ten is not measured.
+- **macOS, unit tests on every OS.** The pure rules (account key, session resolution including the
+  background targets and their one-per-user-id rule, the named-call selection, the peer
+  requirement, message and reply classification, the `launchctl` command lines and exit codes, the
+  closed provenance set), the channel state (inbox, acknowledgement, wait slots, containment) with
+  bounded waits that fail on expiry, the bounded session read through its test seam, the listed load
+  through the held descriptor (a file renamed over the listed one after the hash check is not loaded)
+  and the form run's settle-once state. Route-gate rules pin the macOS primitives to their files, and the
+  packaging, release-requirement and deployment-target tests run on the macOS leg.
+- **macOS, compiled and exercised only on macOS.** The XPC listener and channel, the `launchctl` start,
+  the SystemConfiguration read, the AppKit shell and the helper's event loop; the unit suites cover
+  their decisions.
+- **macOS, real-host rows not run by the change's author:** the root topology (a root LaunchDaemon with
+  a system Mach service and a root `kickstart` into a graphical session) was measured with stand-in
+  programs only, never with the shipped helper; a panel taking mouse and keyboard input, VoiceOver, and
+  the real LaunchAgent install, each on a native release build; the Team requirement string and the
+  hardened runtime with notarization (no signing identity was available; `release.yml`'s verify step
+  is the first to evaluate them); fast user switching, one user id with two audit sessions, and XPC from
+  a second user's helper (unit-tested only); `kickstart` into the graphical session of a user who is
+  not on the console and that helper's Mach dial (the unit tests cover the listing, the target rule
+  and the routing; no real-Mac run with a second signed-in user has been taken); uninstall with a
+  directory account signed in (a stubbed process table only); the login-window state; and any macOS other than the one measured (the floor is 13.3: the three
+  Objective-C++ binaries are inspected for a 13.3 deployment target, none was run there).
 - **Proved by unit tests only, not on a real host:** several users signed in at once, sign-out and
   sign-in, a reboot with a survey open, and DPI scales other than the test host's (the layout
   function itself is checked at two scales).
-- **Not built:** a Linux or macOS backend; a scoped (per management group) `Forensics:Read` for
+- **Linux, unit tests on every OS.** The pure rules (account key and the logind id encoding, the session
+  filter and its limits, the kernel gate, the cgroup form and peer classification against a table of
+  paths, what the helper checks of the daemon, the socket paths and the closed provenance set), the
+  unix-socket channel over a socket pair (framing, bounded waits that fail on expiry, containment), the
+  bounded session read through its test seam, the tool-backed form model (argv builders, display check,
+  exit and stderr classification, limits and time, the closed token set), and the units and packaging
+  scripts (`tests/test_linux_session_units.py`, which also checks the two unit files key by key, the
+  `.deb` and `.rpm` scripts and the spec). The route gate pins the Linux primitives to their files and
+  the spawn gate pins the two tool sinks.
+- **Linux, compiled and exercised only on Linux.** The socket publish and accept, `SO_PEERCRED`,
+  `SO_PEERPIDFD` and the `/proc` read, the sd-login and passwd reads, the helper's `main`, and the shell
+  that runs `zenity` and `notify-send`. `test_session_bridge_linux.cpp` and `test_linux_login_sessions.cpp`
+  run the first four against real sockets, a real pidfd and the host's logind on the Linux leg; the
+  helper's `main` and the tool shell have no test that starts them. The author compiled these files, ran the
+  suites that cover them and the starts of section 14 in Linux containers; the CI legs run the whole suites.
+- **Linux, run with stand-in programs only** (containers, not a real host): the unit files, the global mask
+  and the package scripts' loops on systemd 255.4, 249.11, 247.3, 245.4 and 239, the floor (section 3.3).
+- **Linux, real-host rows not run by the change's author:** a desktop session on X11 and on Wayland
+  (whether the user's manager holds the display variables, and a dialog taking input); the shipped daemon on
+  any host and the shipped helper under a user manager older than systemd 259; a kernel below 6.5 (the refusal
+  is a unit test with an injected failing call); a cgroup v1 or hybrid host; SELinux enforcing, for the socket,
+  the unit and the tools; `hidepid=2` on `/proc` without `CAP_SYS_PTRACE`; the helper's memory and wake-ups
+  (section 14); and a user whose manager is not reachable at install (served at the next sign-in, unmeasured).
+- **Not built:** answer-later surveys on Linux (no stream collector, so `answer_window_minutes` is refused);
+  a macOS helper in the bundle-lane package (the release ships the
+  loose lane, and the bundle lane delivers no helper); a macOS session-change notification (a waiting
+  survey member is reached at the next five-minute relist); the daemon's own plugin scan on macOS
+  loads by path (only the helper loads by descriptor); a scoped (per management group) `Forensics:Read` for
   interaction results; any provision for a Windows agent whose files come only from self-update (which
   replaces only `yuzu-agent.exe` and places neither the task nor the helper, #8934; a supported agent
   runs the runtime and plugins of its own release's installer or archive); an enable or disable
@@ -899,7 +1500,11 @@ sized by ADR-3008 D6 from the worst healthy time over ten runs each.
 | Bridge, helper loop, stream state | `agents/core/src/session_bridge.{hpp,cpp}`, `session_helper.{hpp,cpp}`, `session_stream_state.hpp` |
 | Wire | `agents/shared/session_bridge_wire.hpp` |
 | Windows backend | `agents/core/src/session_bridge_win.cpp`, `session_bridge_win_rules.hpp`, `session_helper_win_main.cpp`, `win_session_task.{hpp,cpp}`, `agents/core/include/yuzu/agent/win_account_sid.hpp` |
-| Native forms | `agents/plugins/interaction/src/interaction_form_model.hpp`, `interaction_form_win.cpp` |
-| Installer and CLI | `deploy/packaging/windows/yuzu-agent.iss`, `agents/core/src/main.cpp` |
-| Server rows | `server/core/src/capability_decls/plugin_action_catalogue_interaction.hpp`, `enablement_units.hpp` |
-| Gates | `tests/test_session_route_wiring_lexical.py`, `scripts/ci/check-plugin-spawn-lexical.sh`, `tests/test_bounded_os_call_lexical.py`, `tests/test_file_search_read_tier_tripwire.py` |
+| Linux backend | `agents/core/src/session_bridge_linux.{hpp,cpp}`, `session_bridge_linux_rules.hpp`, `linux_login_sessions.{hpp,cpp}`, `session_unix_channel.hpp`, `session_helper_linux_main.cpp`, `deploy/systemd/user/yuzu-session-helper.{path,service}`, `deploy/systemd/yuzu-agent.service` (the runtime directory) |
+| macOS backend | `agents/core/src/session_bridge_mac.mm`, `session_bridge_mac_rules.hpp`, `session_bridge_mac_state.hpp`, `mac_gui_sessions.{hpp,cpp}`, `mac_session_trigger.{hpp,cpp}`, `session_helper_mac_main.mm`, `session_helper_mac.plist`; the listed load through the held descriptor is `plugin_loader.cpp` (`load_listed`) |
+| Native forms | `agents/plugins/interaction/src/interaction_form_model.hpp`, `interaction_form_win.cpp`, `interaction_form_mac.mm`, `interaction_form_tools.hpp` (the Linux tool argv, display check and classification, portable), `interaction_form_linux.cpp`, `interaction_form_run.hpp` (the settle-once state of one form, portable) |
+| Installers and CLI | `deploy/packaging/windows/yuzu-agent.iss`, `agents/core/src/main.cpp`, `deploy/packaging/macos/` (`com.yuzu.session-helper.plist`, `com.yuzu.agent.plist`, `build-pkg.sh`, `preinstall`, `postinstall`, `uninstall.sh`), `deploy/packaging/debian/` and `deploy/packaging/rpm/` (the helper, the user units and the sign-in reach scripts), `.github/workflows/release.yml` (signing, the requirement check, the Linux archive) and `pre-release.yml` (the install check) |
+| Windows per-user reads | `agents/plugins/network_config/src/network_config_plugin.cpp` (`proxy`, `mapped_drives`), `agents/plugins/printing/src/printing_plugin.cpp` (`printer_connections`); each declares its action in a Windows-only session-action table |
+| Server rows | `server/core/src/capability_decls/plugin_action_catalogue_interaction.hpp`, `plugin_action_catalogue_c.hpp` (`network_config`), `plugin_action_catalogue_printing.hpp`, `enablement_units.hpp` |
+| Other consumers | `agents/plugins/software_actions/src/software_actions_plugin.cpp` (`kSessionActions`, the Windows leg of `do_list_upgradable`), `software_actions_parsers.hpp` (`winget_path_from`, `winget_child_env`, `winget_child_deadline`) |
+| Gates | `tests/test_session_route_wiring_lexical.py` (including the macOS rules and the release requirement), `tests/test_macos_deployment_target.py`, `tests/test_macos_app_packaging.py`, `tests/test_linux_session_units.py`, `scripts/ci/check-plugin-spawn-lexical.sh`, `tests/test_bounded_os_call_lexical.py`, `tests/test_file_search_read_tier_tripwire.py` |

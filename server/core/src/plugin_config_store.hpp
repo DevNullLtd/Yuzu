@@ -243,10 +243,20 @@ public:
     /// The fail-closed decision with the per-OS layer: nullopt = killed for
     /// every OS OR degraded (closed store, lease timeout, query failure, bad
     /// scope); a value = allowed, holding the agent OS values whose per-OS
-    /// switch is OFF (empty = no OS withheld). ONE statement, one MVCC
-    /// snapshot. `action_allowed` is `kill_switch_decision(...).has_value()`.
+    /// switch is OFF (empty = no OS withheld). The fail-closed wrapper of
+    /// `kill_switch_decision_checked`. `action_allowed` is
+    /// `kill_switch_decision(...).has_value()`.
     [[nodiscard]] std::optional<std::unordered_set<std::string>>
     kill_switch_decision(std::string_view plugin, std::string_view action) const;
+
+    /// The three-state read behind `kill_switch_decision`: a value of nullopt =
+    /// off for every OS, by a row that was read; a set = allowed, as above;
+    /// unexpected = the switch could not be read (`Unavailable`: closed store,
+    /// lease timeout, query failure; `InvalidInput`: unparseable scope). ONE
+    /// statement, one MVCC snapshot. A dispatch gate never calls this: it takes
+    /// the fail-closed forms above.
+    [[nodiscard]] std::expected<std::optional<std::unordered_set<std::string>>, Error>
+    kill_switch_decision_checked(std::string_view plugin, std::string_view action) const;
 
     /// Wave 7: idempotent boot-time seed for a plugin that ships
     /// default-off (e.g. `execution_artifacts`, the forensics class). Writes

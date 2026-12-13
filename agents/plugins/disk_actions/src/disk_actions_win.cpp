@@ -48,20 +48,21 @@
  * Every OS call here is read-only: no write, format or delete right is ever
  * requested on a drive or volume handle.
  *
- * BOUNDING, and an honest statement of what is NOT bounded. Every
- * DeviceIoControl below is synchronous on a handle opened without
- * FILE_FLAG_OVERLAPPED, and there is no deadline on any of them. A wedged
- * device -- a failing USB drive, a disconnected SAN LUN, a removable in a
- * not-ready state -- therefore parks the dispatch-pool worker that called us,
- * and enough of them would exhaust the pool. Two things bound the ordinary
- * case: the probe stops at kMaxPhysicalDrives, and ThreadErrorModeGuard
- * suppresses the session-0 hard-error dialog that would otherwise block on a
- * not-ready volume. Neither bounds a driver that never returns.
+ * BOUNDING. `volumes` reads through agent-core's read_volumes
+ * (agents/core/include/yuzu/agent/win_volumes.hpp, ADR-3008): every blocking
+ * volume call runs on one bounded worker under a deadline, and this file holds
+ * none of them. `smart` issues synchronous DeviceIoControl calls on a handle
+ * opened without FILE_FLAG_OVERLAPPED, with no deadline, so a wedged device
+ * parks the dispatch-pool worker that called it, and enough of them would
+ * exhaust the pool. Two things bound the ordinary case: the probe stops at
+ * kMaxPhysicalDrives, and ThreadErrorModeGuard suppresses the session-0
+ * hard-error dialog that would otherwise block on a not-ready drive. Neither
+ * bounds a driver that never returns.
  *
  * Nothing in tree cancels an ioctl/DeviceIoControl/IOKit call. hardware.disks
- * bounds the WAIT on its identity read (agents/shared/bounded_wait.hpp, a
- * detached worker that owns its handle) because the daily sync calls it; this
- * leg does not yet (#3925).
+ * bounds the WAIT on its identity read (agents/core read_physical_drives, a
+ * detached worker that owns its handle) because the daily sync calls it; the
+ * `smart` leg does not (#3925).
  */
 
 #if defined(_WIN32)
@@ -84,12 +85,12 @@
 #endif
 
 #include <win_storage_identity.hpp>
-#include <win_str.hpp>
 #include <wmi_bounded.hpp>
 
 #include "disk_actions_legs.hpp"
 #include "disk_actions_parsers.hpp"
 #include "disk_actions_partitions.hpp"
+#include "disk_actions_volumes_win.hpp"
 #include <planned_leg.hpp>
 
 #include <array>
@@ -127,25 +128,6 @@ private:
     DWORD prev_ = 0;
 };
 
-/// RAII owner for a FindFirstVolumeW search handle (FindVolumeClose, a
-/// different API from CloseHandle).
-class ScopedVolumeFindHandle {
-public:
-    explicit ScopedVolumeFindHandle(HANDLE h) noexcept : h_(h) {}
-    ~ScopedVolumeFindHandle() {
-        if (valid()) ::FindVolumeClose(h_);
-    }
-    ScopedVolumeFindHandle(const ScopedVolumeFindHandle&) = delete;
-    ScopedVolumeFindHandle& operator=(const ScopedVolumeFindHandle&) = delete;
-    [[nodiscard]] HANDLE get() const noexcept { return h_; }
-    [[nodiscard]] bool valid() const noexcept {
-        return h_ != nullptr && h_ != INVALID_HANDLE_VALUE;
-    }
-
-private:
-    HANDLE h_ = INVALID_HANDLE_VALUE;
-};
-
 using yuzu::win::kMaxPhysicalDrives; // bounds the probe walk; see emit_smart
 
 // disk_actions_legs.hpp maps plain integers so every host can test it; these pin them to the SDK.
@@ -156,6 +138,11 @@ static_assert(bus_from_storage_type(BusTypeUsb) == Bus::Usb);
 static_assert(bus_from_storage_type(BusTypeSas) == Bus::Sas);
 static_assert(bus_from_storage_type(BusTypeVirtual) == Bus::Virtual);
 static_assert(bus_from_storage_type(BusTypeFileBackedVirtual) == Bus::Virtual);
+
+// The volumes leg's portable half carries the Windows error codes it reads as integers.
+static_assert(kErrAccessDenied == ERROR_ACCESS_DENIED);
+static_assert(kErrNotReady == ERROR_NOT_READY);
+static_assert(kErrUnrecognizedVolume == ERROR_UNRECOGNIZED_VOLUME);
 
 #if defined(YUZU_DISKACTIONS_HAVE_NVME)
 /// NVMe SMART / Health Information log page 0x02. Byte offsets are from the
@@ -461,277 +448,17 @@ int emit_smart(yuzu::CommandContext& ctx) {
     return 0;
 }
 
+// volumes: agent-core's bounded read_volumes (FindFirstVolumeW/FindNextVolumeW,
+// GetVolumePathNamesForVolumeNameW, GetVolumeInformationW and the extents ioctl) and the portable
+// half in disk_actions_volumes_win.hpp, which owns the rows and the typed status. This function
+// owns the call and the rule that no exception crosses the plugin ABI (the SDK trampoline has no
+// catch).
 int emit_volumes(yuzu::CommandContext& ctx) {
-    ThreadErrorModeGuard err_guard{SEM_FAILCRITICALERRORS};
-
-    wchar_t volume[MAX_PATH] = {};
-    const ScopedVolumeFindHandle find{::FindFirstVolumeW(volume, MAX_PATH)};
-    if (!find.valid()) {
-        // ONE read, used twice. Reading GetLastError() a second time after
-        // write_volume_row has run std::format, safe_output_field, several
-        // allocations and a cross-ABI write_output returns whatever THOSE left
-        // behind -- the row and the status would then disagree, both claiming
-        // to name the cause.
-        const DWORD err = ::GetLastError();
-        write_volume_row(ctx, "-", "-", "-", "-", std::nullopt,
-                         std::format("FindFirstVolumeW failed: {}", err));
-        // Qualified tokens, matching the summary block: a consumer alerting on
-        // windows:volume_enum:denied must see the TOTAL refusal too, which is
-        // the most severe case of all.
-        if (err == ERROR_ACCESS_DENIED)
-            mark_result_denied(ctx, "windows:volume_enum:denied",
-                               "volume enumeration was refused; this agent account cannot "
-                               "enumerate volumes");
-        else
-            mark_result_partial(ctx, "windows:volume_enum",
-                                std::format("FindFirstVolumeW failed: {}", err));
-        return 0;
-    }
-
-    bool any_extent_failure = false;
-    bool any_extent_truncated = false;
-    bool any_mounts_failure = false;
-    bool any_fstype_failure = false;
-    bool any_denied = false;
-    bool any_enum_failure = false;
-    DWORD first_enum_err = 0;
-    for (;;) {
-        std::wstring vol = volume;
-        const std::string vol_utf8 = yuzu::win::from_wide(vol.c_str());
-
-        // PER-ROW causes. The typed seam transmits only the short provenance
-        // token -- the `reason` text goes to spdlog on the endpoint and never
-        // reaches the server -- so an aggregate mark tells a consumer that
-        // SOMETHING degraded but never WHICH row's "-" is a failure rather than
-        // a genuine "none". On the mount-points column that is the join this
-        // action exists for, so the cause travels in the row as well.
-        std::vector<std::string> row_causes;
-
-        // Mount points served by this volume. A volume with no letter and no
-        // mount point is reported with "-" rather than omitted -- it still
-        // occupies a physical drive, which is what this action is about.
-        // Both failure arms below must reach the typed seam. "-" legitimately
-        // means "this volume serves no mount point", so a FAILED enumeration
-        // that silently produces the same "-" is indistinguishable from a
-        // genuinely unmounted volume -- and the mount-point column is the join
-        // this action exists for. The sibling filesystem_posture_win.cpp:275
-        // already draws exactly this distinction.
-        std::string mounts = "-";
-        DWORD needed = 0;
-        // Key the sizing outcome off the RETURN VALUE, not GetLastError: this
-        // call SUCCEEDS on a volume with no mount points (needed == 1, just the
-        // list terminator), and GetLastError is not set on success -- reading it
-        // there would surface a stale code from an earlier call and mark every
-        // healthy unmounted volume degraded.
-        ::SetLastError(ERROR_SUCCESS);
-        const BOOL sized = ::GetVolumePathNamesForVolumeNameW(vol.c_str(), nullptr, 0, &needed);
-        const DWORD size_err = sized ? ERROR_SUCCESS : ::GetLastError();
-        if (needed > 1) {
-            std::vector<wchar_t> buf(needed, L'\0');
-            if (::GetVolumePathNamesForVolumeNameW(vol.c_str(), buf.data(), needed, &needed)) {
-                std::string joined;
-                for (const wchar_t* p = buf.data(); *p; p += ::wcslen(p) + 1) {
-                    if (!joined.empty()) joined += ',';
-                    joined += yuzu::win::from_wide(p);
-                }
-                if (!joined.empty()) mounts = joined;
-            } else {
-                any_mounts_failure = true;
-                const DWORD e = ::GetLastError();
-                if (e == ERROR_ACCESS_DENIED) any_denied = true;
-                row_causes.push_back(std::format("mount-point enumeration failed: {}", e));
-            }
-        } else if (!sized && size_err != ERROR_MORE_DATA) {
-            // A FAILED sizing call, as distinct from a successful one reporting
-            // an empty mount list.
-            any_mounts_failure = true;
-            if (size_err == ERROR_ACCESS_DENIED) any_denied = true;
-            row_causes.push_back(std::format("mount-point enumeration failed: {}", size_err));
-        }
-
-        // THE JOIN: which physical drives back this volume. CreateFileW wants
-        // the volume path WITHOUT its trailing backslash.
-        // F6: fstype is a declared result column that no leg used to fill.
-        // GetVolumeInformationW answers it for a volume that is mounted and
-        // ready; one that is not simply keeps "-", which is the honest answer
-        // rather than a blank the consumer must interpret.
-        std::string fstype = "-";
-        {
-            wchar_t fs_name[MAX_PATH] = {};
-            ::SetLastError(ERROR_SUCCESS);
-            if (::GetVolumeInformationW(vol.c_str(), nullptr, 0, nullptr, nullptr, nullptr,
-                                        fs_name, MAX_PATH)) {
-                if (fs_name[0] != L'\0') fstype = yuzu::win::from_wide(fs_name);
-            } else {
-                // A REFUSED query, not a volume without a filesystem. Both
-                // produce "-", so without this the two are indistinguishable and
-                // a host where every volume is BitLocker-locked or not-ready
-                // still reports a clean, complete run.
-                const DWORD e = ::GetLastError();
-                // ERROR_NOT_READY is an empty optical or card slot and
-                // ERROR_UNRECOGNIZED_VOLUME an unformatted one: both are normal
-                // steady states, not refusals. Counting them would fire this
-                // token on every run on such a host, which is the 100%-firing-
-                // rate defect the macOS leg split its tokens to avoid. The row
-                // still carries the cause.
-                if (e != ERROR_NOT_READY && e != ERROR_UNRECOGNIZED_VOLUME) {
-                    any_fstype_failure = true;
-                    if (e == ERROR_ACCESS_DENIED) any_denied = true;
-                }
-                row_causes.push_back(std::format("filesystem type query failed: {}", e));
-            }
-        }
-
-        std::string devices = "-";
-        std::optional<std::uint64_t> total;
-        std::wstring root = vol;
-        if (!root.empty() && root.back() == L'\\') root.pop_back();
-        yuzu::win::ScopedFileHandle vh{::CreateFileW(root.c_str(), 0,
-                                                     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                                                     OPEN_EXISTING, 0, nullptr)};
-        if (vh.valid()) {
-            // A spanned or striped volume touches several drives, so the reply
-            // is variable-length; size it for a generous extent count rather
-            // than assuming one.
-            constexpr DWORD kMaxExtents = 32;
-            std::vector<BYTE> buf(sizeof(VOLUME_DISK_EXTENTS) +
-                                  (kMaxExtents - 1) * sizeof(DISK_EXTENT));
-            DWORD returned = 0;
-            ::SetLastError(ERROR_SUCCESS);
-            const BOOL ok = ::DeviceIoControl(vh.get(), IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
-                                              nullptr, 0, buf.data(),
-                                              static_cast<DWORD>(buf.size()), &returned, nullptr);
-            const DWORD ext_err = ok ? ERROR_SUCCESS : ::GetLastError();
-            if (ok && returned >= sizeof(VOLUME_DISK_EXTENTS)) {
-                const auto* ext = reinterpret_cast<const VOLUME_DISK_EXTENTS*>(buf.data());
-                const DWORD n = ext->NumberOfDiskExtents;
-                // NumberOfDiskExtents is device-supplied; bound it against what
-                // was actually returned before indexing.
-                const std::size_t max_fit =
-                    (returned - offsetof(VOLUME_DISK_EXTENTS, Extents)) / sizeof(DISK_EXTENT);
-                // The device claimed more extents than the reply could carry, so
-                // this volume's drive list is INCOMPLETE -- a spanned volume
-                // would name only some of the drives backing it, which is a
-                // wrong answer to this action's only question, not a slow one.
-                if (n > max_fit) any_extent_truncated = true;
-                std::string joined;
-                std::uint64_t bytes = 0;
-                for (DWORD e = 0; e < n && e < max_fit; ++e) {
-                    if (!joined.empty()) joined += ',';
-                    joined += "PhysicalDrive" + std::to_string(ext->Extents[e].DiskNumber);
-                    bytes += static_cast<std::uint64_t>(ext->Extents[e].ExtentLength.QuadPart);
-                }
-                if (!joined.empty()) {
-                    devices = joined;
-                    total = bytes;
-                }
-                if (n > max_fit)
-                    row_causes.push_back(std::format(
-                        "the device reported {} extents but only {} fit the reply; this drive "
-                        "list is incomplete",
-                        n, max_fit));
-            } else if (!ok) {
-                // The call FAILED: the error is meaningful.
-                any_extent_failure = true;
-                if (ext_err == ERROR_ACCESS_DENIED) any_denied = true;
-                row_causes.push_back(std::format("disk-extent query failed: {}", ext_err));
-            } else {
-                // The call SUCCEEDED but answered with less than its own header.
-                // Reading GetLastError here would report whatever an unrelated
-                // call left behind -- and worse, could escalate the whole
-                // command to PERMISSION_DENIED off a stale ACCESS_DENIED.
-                any_extent_failure = true;
-                row_causes.emplace_back("the disk-extent reply was shorter than its own header");
-            }
-        } else {
-            // U1: a REFUSED volume handle is a privilege fact, not a device
-            // fact. The file banner's zero-access-rights measurement covered
-            // \\.\PhysicalDriveN only -- the VOLUME handle was never measured
-            // under an unprivileged account, so if #1442 moves the agent off
-            // LocalSystem this is the arm that fires, and it must not be
-            // reported as "the device did not answer".
-            const DWORD e = ::GetLastError();
-            any_extent_failure = true;
-            if (e == ERROR_ACCESS_DENIED) any_denied = true;
-            row_causes.push_back(std::format("volume handle could not be opened: {}", e));
-        }
-
-        std::string detail = "-";
-        for (const auto& c : row_causes) {
-            if (detail == "-") detail.clear(); else detail += "; ";
-            detail += c;
-        }
-        write_volume_row(ctx, vol_utf8, mounts, devices, fstype, total, detail);
-
-        if (!::FindNextVolumeW(find.get(), volume, MAX_PATH)) {
-            const DWORD err = ::GetLastError();
-            if (err != ERROR_NO_MORE_FILES) {
-                // Recorded, NOT marked here. set_result_status assigns, so a
-                // mark emitted inside the loop is unconditionally overwritten by
-                // the summary block below -- and a truncated enumeration is the
-                // MOST material cause (the listing is incomplete), so it must be
-                // reported last, not first.
-                any_enum_failure = true;
-                first_enum_err = err;
-                if (err == ERROR_ACCESS_DENIED) any_denied = true;
-            }
-            break;
-        }
-    }
-
-    // PRECEDENCE IS NOT DECIDED HERE. The flags go to the pure
-    // summarise_degradation (disk_actions_parsers.hpp), which returns the ONE
-    // cause that must be reported; this switch only maps that cause to a token
-    // and a sentence. set_result_status assigns, so emitting a sequence of
-    // marks and relying on the last to win made every earlier one invisible
-    // and let the order drift silently — which is exactly what happened.
-    DegradationFlags flags;
-    flags.fstype_unread = any_fstype_failure;
-    flags.mounts_unread = any_mounts_failure;
-    flags.list_truncated = any_extent_truncated;
-    flags.list_unread = any_extent_failure;
-    flags.enumeration_incomplete = any_enum_failure;
-    flags.denied = any_denied;
-
-    if (const auto cause = summarise_degradation(flags)) {
-        switch (*cause) {
-        case DegradationKind::Denied:
-            mark_result_denied(ctx, "windows:volume_enum:denied",
-                               "at least one volume refused a zero-access open or query; this "
-                               "agent account cannot fully enumerate volumes");
-            break;
-        case DegradationKind::EnumerationIncomplete:
-            mark_result_partial(ctx, "windows:volume_enum",
-                                std::format("volume enumeration stopped early ({}); this listing "
-                                            "is incomplete", first_enum_err));
-            break;
-        case DegradationKind::ListUnread:
-            mark_result_partial(ctx, "windows:volume_extents:unread",
-                                "at least one volume did not report its disk extents; those rows "
-                                "name no backing drive");
-            break;
-        case DegradationKind::ListTruncated:
-            mark_result_partial(ctx, "windows:volume_extents:truncated",
-                                "at least one volume reported more disk extents than its reply "
-                                "could carry; those rows name only some of the drives backing "
-                                "them");
-            break;
-        case DegradationKind::MountsUnread:
-            mark_result_partial(ctx, "windows:volume_mount_paths",
-                                "at least one volume's mount-point enumeration failed; those rows "
-                                "show \"-\" for mount points without meaning the volume has none");
-            break;
-        case DegradationKind::FstypeUnread:
-            mark_result_partial(ctx, "windows:volume_information",
-                                "at least one volume refused its filesystem-type query; those "
-                                "rows show \"-\" for fstype without meaning the volume has no "
-                                "filesystem");
-            break;
-        case DegradationKind::EmptyResult:
-        case DegradationKind::IdentityUnread:
-        case DegradationKind::ItemDetailUnread:
-            break; // not produced by this leg
-        }
+    try {
+        report_volumes(ctx, yuzu::agent::win::read_volumes(yuzu::agent::win::kVolumesDeadline));
+    } catch (...) {
+        // Reached only by an allocation failure or a bug.
+        report_volumes_internal_error(ctx);
     }
     return 0;
 }
@@ -740,8 +467,7 @@ int emit_volumes(yuzu::CommandContext& ctx) {
 // Win32_LogicalDisk cross-check on those letters, all through the bounded WMI helper
 // (agents/shared/wmi_bounded.hpp). Each call has a deadline, so none can wedge the daily-sync
 // thread indefinitely (the sync-thread boundedness rule in
-// docs/adr/0016-agent-daily-sync-framework.md; the DeviceIoControl-based `volumes` leg is the one
-// still withheld there, #3925). The pure layer (disk_actions_partitions.hpp) owns the row grammar,
+// docs/adr/0016-agent-daily-sync-framework.md). The pure layer (disk_actions_partitions.hpp) owns the row grammar,
 // the outcome contract and the Level -> typed-status mapping; this function owns the queries,
 // applying that status, and the rule that no exception crosses the plugin ABI (the SDK trampoline
 // has no catch).

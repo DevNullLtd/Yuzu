@@ -20,6 +20,8 @@
 #include <utility>
 #include <vector>
 
+#include <yuzu/string_utils.hpp>
+
 #include "cve_rules.hpp"
 
 namespace yuzu::vuln {
@@ -69,7 +71,7 @@ inline constexpr std::size_t kMacosCommandMaxOutput = 8u * 1024u * 1024u;
 // for this long, so concurrent or repeated actions neither stack subprocesses nor retry a hang.
 inline constexpr long long kMacosProfilerCacheMs = 45'000;
 
-// Result-status provenance tokens (^macos:[a-z0-9_]+(:[a-z0-9_]+)*$).
+// Result-status provenance tokens (^(macos|windows):[a-z0-9_]+(:[a-z0-9_]+)*$).
 inline constexpr std::string_view kMacosHomebrewNotScanned = "macos:vuln_scan:homebrew_not_scanned";
 inline constexpr std::string_view kMacosSystemProfilerUnreadable =
     "macos:vuln_scan:system_profiler_unreadable";
@@ -77,6 +79,11 @@ inline constexpr std::string_view kMacosConfigUnreadable = "macos:vuln_scan:conf
 inline constexpr std::string_view kMacosCveInputIncomplete = "macos:vuln_scan:cve_input_incomplete";
 inline constexpr std::string_view kMacosSoftwareListUnrecognised =
     "macos:vuln_scan:software_list_unrecognised";
+// Windows per-user installs (windows_software.hpp). The two OS groups are never both set.
+inline constexpr std::string_view kWindowsUserHivesUnreadable =
+    "windows:vuln_scan:user_hives_unreadable";
+inline constexpr std::string_view kWindowsUserHivesSignedOut =
+    "windows:vuln_scan:user_hives_signed_out_not_read";
 
 // In-band coverage notes: the operator-visible half of the result status (the completeness and
 // provenance token are in the agent log only). Emitted as rows in the SAME output as the CONSTRAINED status.
@@ -303,19 +310,23 @@ inline MacosEnumeration parse_system_profiler_apps(std::string_view out, bool co
 }
 
 /// What one action run learned about the completeness of what it read. Default = nothing to
-/// declare (Windows, Linux, and a macOS config_scan whose reads all succeeded).
+/// declare (Linux, a Windows run that read every user hive, and a macOS config_scan whose reads all succeeded).
 struct CoverageState {
     bool macos_software = false;    // the action consumed the macOS software list
     bool sp_readable = true;        // ... and system_profiler ran cleanly and produced applications
     bool config_unreadable = false; // a macOS config check's read failed (UNREADABLE row emitted)
     std::size_t cve_inputs_unusable = 0; // apps matching a CVE rule that had no usable version
     std::size_t software_unrecognised = 0; // profiler lines not recognised in an otherwise read list
+    bool windows_user_hives_unlisted = false;      // the loaded-user listing itself was incomplete
+    std::size_t windows_user_hives_unreadable = 0; // loaded user hives whose Uninstall read was incomplete
+    std::size_t windows_user_hives_signed_out = 0; // profiles with no loaded hive: not read
 };
 
 /// Provenance token for the CONSTRAINED/PARTIAL status; empty = declare nothing. The provenance is
 /// ONE token, so when causes stack the precedence is: unreadable software list, then unusable CVE
 /// inputs, then unrecognised software-list lines, then an unreadable config read, then the standing
-/// Homebrew gap. EVERY cause is still reported in-band by coverage_notes().
+/// Homebrew gap. The Windows causes (never set with the macOS ones) follow: an unlisted or unreadable
+/// user hive outranks signed-out profiles. EVERY cause is still reported in-band by coverage_notes().
 inline std::string_view coverage_token(const CoverageState& c) {
     if (c.macos_software && !c.sp_readable)
         return kMacosSystemProfilerUnreadable;
@@ -327,6 +338,10 @@ inline std::string_view coverage_token(const CoverageState& c) {
         return kMacosConfigUnreadable;
     if (c.macos_software)
         return kMacosHomebrewNotScanned;
+    if (c.windows_user_hives_unlisted || c.windows_user_hives_unreadable > 0)
+        return kWindowsUserHivesUnreadable;
+    if (c.windows_user_hives_signed_out > 0)
+        return kWindowsUserHivesSignedOut;
     return {};
 }
 
@@ -344,10 +359,12 @@ inline bool skip_unusable_for_compare(bool macos_software, std::string_view vers
 }
 
 /// The "No vulnerabilities" placeholder is a claim of a clean scan: it is printed only when the
-/// software list was readable, no CVE input was unusable and no profiler line was unrecognised.
+/// software list was readable, no CVE input was unusable, no profiler line was unrecognised and
+/// every loaded user hive was listed and read.
 inline bool want_clean_placeholder(const CoverageState& c) {
     return !(c.macos_software && !c.sp_readable) && c.cve_inputs_unusable == 0 &&
-           c.software_unrecognised == 0;
+           c.software_unrecognised == 0 && !c.windows_user_hives_unlisted &&
+           c.windows_user_hives_unreadable == 0;
 }
 
 struct CoverageNote {
@@ -367,6 +384,21 @@ inline std::string software_unrecognised_note(std::size_t n) {
                                "be missing; not a clean result";
 }
 
+/// The note for the Windows user listing that could not be completed.
+inline constexpr std::string_view kCoverageNoteUserHivesUnlisted =
+    "per-user installs could not be listed; not a clean result";
+
+/// The note for loaded user hives whose Uninstall read was incomplete.
+inline std::string user_hives_unreadable_note(std::size_t n) {
+    return "per-user installs of " + std::to_string(n) +
+           " signed-in user(s) could not be read completely; not a clean result";
+}
+
+/// The note for profiles with no loaded hive (their per-user installs are not read).
+inline std::string user_hives_signed_out_note(std::size_t n) {
+    return "per-user installs of " + std::to_string(n) + " signed-out profile(s) were not read";
+}
+
 /// Every in-band coverage note for this run, in a stable order; empty = nothing to say.
 inline std::vector<CoverageNote> coverage_notes(const CoverageState& c) {
     std::vector<CoverageNote> n;
@@ -379,6 +411,12 @@ inline std::vector<CoverageNote> coverage_notes(const CoverageState& c) {
         n.push_back({"UNREADABLE", software_unrecognised_note(c.software_unrecognised)});
     if (c.config_unreadable)
         n.push_back({"UNREADABLE", std::string(kCoverageNoteConfig)});
+    if (c.windows_user_hives_unlisted)
+        n.push_back({"UNREADABLE", std::string(kCoverageNoteUserHivesUnlisted)});
+    if (c.windows_user_hives_unreadable > 0)
+        n.push_back({"UNREADABLE", user_hives_unreadable_note(c.windows_user_hives_unreadable)});
+    if (c.windows_user_hives_signed_out > 0)
+        n.push_back({"INFO", user_hives_signed_out_note(c.windows_user_hives_signed_out)});
     return n;
 }
 
@@ -390,6 +428,21 @@ inline std::string coverage_row(const CoverageNote& n) {
 /// `summary|<key>|<value>` row for summary (summary's own row shape; value is text, like TOTAL's).
 inline std::string coverage_summary_row(const CoverageNote& n) {
     return "summary|COVERAGE|" + n.text;
+}
+
+/// `name|version` inventory row. Names and versions come from keys a signed-in user can write, so
+/// every field goes through safe_output_field: a newline cannot start a row, a trailing backslash
+/// cannot swallow the separator, and a literal pipe is escaped.
+inline std::string inventory_row(std::string_view name, std::string_view version) {
+    return yuzu::util::safe_output_field(name) + "|" + yuzu::util::safe_output_field(version);
+}
+
+/// `severity|category|title|detail` finding row; same field escaping as inventory_row. The
+/// severity is a fixed token from the rules, never registry text.
+inline std::string finding_row(std::string_view severity, std::string_view category,
+                               std::string_view title, std::string_view detail) {
+    return std::string(severity) + "|" + yuzu::util::safe_output_field(category) + "|" +
+           yuzu::util::safe_output_field(title) + "|" + yuzu::util::safe_output_field(detail);
 }
 
 } // namespace yuzu::vuln

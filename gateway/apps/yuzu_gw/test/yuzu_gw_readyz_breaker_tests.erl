@@ -21,7 +21,7 @@
 %% what the check used to wait for.
 -define(READYZ_BUDGET_US, 2000000).
 
--define(ENV_KEYS, [health_port, grpc_listeners, allow_no_listeners,
+-define(ENV_KEYS, [health_port, grpc_listeners, allow_no_listeners, upstream_client,
                    circuit_breaker_failure_threshold,
                    circuit_breaker_reset_timeout_ms,
                    circuit_breaker_max_reset_timeout_ms,
@@ -36,7 +36,9 @@ readyz_breaker_test_() ->
      [{"readyz reports the closed breaker at once while proxied calls are slow and the upstream is busy",
        {timeout, 30, fun readyz_answers_while_the_upstream_is_in_a_slow_rpc/0}},
       {"the published breaker state equals the process's own through every transition",
-       {timeout, 60, fun published_state_follows_every_transition/0}}]}.
+       {timeout, 60, fun published_state_follows_every_transition/0}},
+      {"with two upstream endpoints readyz is ready while one is usable and lists each endpoint (#5648)",
+       {timeout, 30, fun readyz_mixed_pair/0}}]}.
 
 %%--------------------------------------------------------------------
 %% The tests
@@ -71,6 +73,57 @@ readyz_answers_while_the_upstream_is_in_a_slow_rpc() ->
     ?assertNotEqual(nomatch, binary:match(Body, <<"\"circuit_breaker\":true">>),
                     {Status, Body, Micros}),
     ?assert(Micros < ?READYZ_BUDGET_US).
+
+%% A pair of upstream endpoints (#5648), the client mocked to answer as a channel
+%% would: calls go to the first endpoint the call does not avoid, and the second
+%% endpoint hangs (its calls time out) while the first answers. The gateway is ready
+%% on the one usable endpoint, whatever the second's breaker does, and the body says
+%% which endpoint is open; when the first fails too nothing is usable and the
+%% breaker check turns false.
+readyz_mixed_pair() ->
+    {ok, Port} = yuzu_gw_health:port(),
+    application:set_env(yuzu_gw, upstream_client,
+                        #{channels => [{default_channel, [{http, "s1.example", 50051, []},
+                                                          {http, "s2.example", 50051, []}],
+                                        #{pool_size => 1}}]}),
+    stop_named(yuzu_gw_upstream),
+    _ = yuzu_gw_test_upstream:start_upstream(),
+    Counter = counters:new(1, []),
+    Endpoint = fun(Opts) ->
+                   Usable = [E || E <- [1, 2], not lists:member(E, maps:get(avoid, Opts, []))],
+                   ok = counters:add(Counter, 1, 1),
+                   lists:nth(counters:get(Counter, 1) rem length(Usable) + 1, Usable)
+               end,
+    ok = meck:expect(yuzu_grpc_client, unary,
+                     fun(_Meta, _Path, _Req, _Def, Opts) ->
+                             case Endpoint(Opts) of
+                                 2 -> {endpoint, 2, {error, timeout}};
+                                 1 -> {endpoint, 1, {ok, #{accepted => true}, #{}}}
+                             end
+                     end),
+    ?assertEqual([closed, closed], endpoint_states()),
+    ?assertEqual(ok, wait_until(fun() ->
+                                    _ = yuzu_gw_upstream:proxy_register(req(<<"pair">>)),
+                                    endpoint_states() =:= [closed, open]
+                                end)),
+    ?assertEqual(closed, yuzu_gw_upstream:circuit_state_now()),
+    {_, Body} = http_get(Port, "/readyz"),
+    ?assertNotEqual(nomatch, binary:match(Body, <<"\"circuit_breaker\":true">>), Body),
+    ?assertNotEqual(nomatch, binary:match(Body, <<"\"endpoint\":\"s2.example:50051\",\"state\":\"open\"">>), Body),
+    ?assertNotEqual(nomatch, binary:match(Body, <<"\"endpoint\":\"s1.example:50051\",\"state\":\"closed\"">>), Body),
+    %% The usable endpoint fails too: nothing is usable.
+    ok = meck:expect(yuzu_grpc_client, unary,
+                     fun(_, _, _, _, _) -> {endpoint, 1, {error, timeout}} end),
+    ?assertEqual(ok, wait_until(fun() ->
+                                    _ = yuzu_gw_upstream:proxy_register(req(<<"pair">>)),
+                                    endpoint_states() =:= [open, open]
+                                end)),
+    {_, Body2} = http_get(Port, "/readyz"),
+    ?assertNotEqual(nomatch, binary:match(Body2, <<"\"circuit_breaker\":false">>), Body2).
+
+endpoint_states() ->
+    _ = yuzu_gw_upstream:circuit_state(),
+    [S || #{state := S} <- yuzu_gw_upstream:endpoint_states()].
 
 %% Drive the breaker through every transition the code can make, by every path
 %% that makes it, and after each one compare the state read without a call

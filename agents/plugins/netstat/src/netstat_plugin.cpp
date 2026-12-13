@@ -66,6 +66,7 @@
 
 #include "netstat_parsers.hpp" // yuzu::netstat::escape_pipes -- pure, unit-tested (test_netstat_parsers.cpp)
 #include <proc_access.hpp>     // WP13 UP14: refusal tally (CAP_SYS_PTRACE-less /proc reads)
+#include <proc_net_sockets.hpp> // /proc/net address, port and TCP-state helpers (shared with agent core)
 
 namespace {
 
@@ -74,64 +75,10 @@ using yuzu::netstat::escape_pipes;
 // -- Linux implementation -----------------------------------------------------
 #ifdef __linux__
 
-constexpr std::string_view tcp_state_str(int st) noexcept {
-    switch (st) {
-    case 0x01:
-        return "ESTABLISHED";
-    case 0x02:
-        return "SYN_SENT";
-    case 0x03:
-        return "SYN_RECV";
-    case 0x04:
-        return "FIN_WAIT1";
-    case 0x05:
-        return "FIN_WAIT2";
-    case 0x06:
-        return "TIME_WAIT";
-    case 0x07:
-        return "CLOSE";
-    case 0x08:
-        return "CLOSE_WAIT";
-    case 0x09:
-        return "LAST_ACK";
-    case 0x0A:
-        return "LISTEN";
-    case 0x0B:
-        return "CLOSING";
-    default:
-        return "UNKNOWN";
-    }
-}
-
-std::string parse_ipv4(std::string_view hex_addr) {
-    uint32_t addr = 0;
-    std::from_chars(hex_addr.data(), hex_addr.data() + hex_addr.size(), addr, 16);
-    struct in_addr in{};
-    std::memcpy(&in, &addr, sizeof(addr));
-    char buf[INET_ADDRSTRLEN]{};
-    inet_ntop(AF_INET, &in, buf, sizeof(buf));
-    return buf;
-}
-
-std::string parse_ipv6(std::string_view hex_addr) {
-    struct in6_addr in6{};
-    // Kernel prints four 32-bit words in host byte order, 8 hex chars each
-    for (int i = 0; i < 4; ++i) {
-        auto chunk = hex_addr.substr(static_cast<size_t>(i) * 8, 8);
-        uint32_t word = 0;
-        std::from_chars(chunk.data(), chunk.data() + chunk.size(), word, 16);
-        std::memcpy(&in6.s6_addr[i * 4], &word, sizeof(word));
-    }
-    char buf[INET6_ADDRSTRLEN]{};
-    inet_ntop(AF_INET6, &in6, buf, sizeof(buf));
-    return buf;
-}
-
-uint16_t parse_hex_port(std::string_view hex) {
-    unsigned int port = 0;
-    std::from_chars(hex.data(), hex.data() + hex.size(), port, 16);
-    return static_cast<uint16_t>(port);
-}
+using yuzu::shared::proc_net::parse_hex_port;
+using yuzu::shared::proc_net::parse_ipv4;
+using yuzu::shared::proc_net::parse_ipv6;
+using yuzu::shared::proc_net::tcp_state_str;
 
 // Scan /proc/[pid]/fd/ symlinks to build inode → PID mapping.
 //

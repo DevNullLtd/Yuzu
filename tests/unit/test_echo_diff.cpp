@@ -680,7 +680,7 @@ TEST_CASE("Echo software diff: an unchanged entry is inert while a sibling chang
 }
 
 // =============================================================================
-// ARP diff tests (ADR-0015) — keyed on (iface, ip, mac); entry_type not keyed
+// ARP diff tests (ADR-3016) — keyed on (iface, ip, mac); entry_type not keyed
 // =============================================================================
 
 TEST_CASE("ARP diff: appeared and removed bindings", "[echo][diff][arp]") {
@@ -706,7 +706,7 @@ TEST_CASE("ARP diff: entry_type change on same binding is not churn", "[echo][di
 }
 
 // =============================================================================
-// DNS diff tests (ADR-0015) — keyed on (name, type, data); TTL not keyed
+// DNS diff tests (ADR-3016) — keyed on (name, type, data); TTL not keyed
 // =============================================================================
 
 TEST_CASE("DNS diff: appeared and removed resolutions", "[echo][diff][dns]") {

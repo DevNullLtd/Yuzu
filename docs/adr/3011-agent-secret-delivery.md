@@ -275,6 +275,43 @@ Filed issues: see "Deferred issues" below.
 The reference consumer is `example.secret_check`, which reports only `present|<length>` and
 whose secrets are scoped to the `example` plugin, so no real secret is reachable through it.
 
+## Update (2026-12-12) -- the reference is validated before any record, and a non-UTF-8 value has its own reason
+
+Two clauses of D6 are made exact. Both are owner-visible wording of this ADR and are listed at the hand-off.
+
+- **The reference is judged before anything stores the call.** The parameter a row declares as its
+  secret parameter holds a KEY (D6.1). A value that is not a well-formed key (`parse_plugin_key`) is
+  refused `secret_not_configured` BEFORE any record that can carry the call's parameters is written:
+  the execution row, the approval subject or ticket, the result-set row, the audit detail and, for a
+  schedule, the stored parameters. The one check is `secret_reference_refusal` in
+  `dispatch_secrets.hpp`; `attach_dispatch_secrets` calls the same function, so the two cannot
+  disagree. It runs on every surface that shares the parameter redactor: `POST /api/v1/commands`, the
+  instruction execute path shared by the REST and MCP definition twins, the legacy instruction
+  execute (`POST /api/instructions/{id}/execute`), the REST and MCP result-set producers, MCP
+  `execute_instruction` and `execute_bundle` (before the approval ticket is minted, because the
+  ticket's subject carries the arguments), the REST bundle create and schedule create. The refusal
+  names the reason, never the value. The check judges the grammar of the name and not whether a secret
+  is stored under it: a value that is a well-formed name is recorded as a reference, and the dispatch
+  is refused `secret_not_configured` when no secret is stored under it. A password is never to be
+  typed into the field: one that is not a well-formed name is refused and never masked, and one that
+  is a well-formed name is recorded as a reference.
+- **A stored secret that is not valid UTF-8 is `secret_not_utf8`.** D6.3 names a NUL byte as a value
+  that exists but cannot be delivered. A value that is not valid UTF-8 cannot be delivered either: a
+  secret is text (D6), the plugin receives it as text and the keystore code converts the password
+  from UTF-8, so such a value would be tried as a different password and read as a wrong one. It is
+  refused `secret_not_utf8`, in the invalid-parameters class (REST 400, permanent): the operator sets
+  the secret again as text. It is a reason of its own so that it is never read as "not configured" or
+  as a failed read.
+
+Schedules (D5, "Schedules and the outbox"): the parameters are judged once, at create. A schedule
+whose definition names a secret parameter is stored only when that parameter is a well-formed key;
+non-empty parameters for a definition that does not exist are refused (the parameters cannot be
+checked), and a definition lookup that fails is a retryable 503. The D5 sentence that the stored
+parameters hold only the reference therefore holds at create and not afterwards: when a definition
+is pointed at another plugin action after create, or when the stored value is itself a well-formed
+key with no secret stored under it, each fire copies the stored parameters into the execution row
+and the outbox occurrence, and the dispatch is refused.
+
 ## Deferred issues
 
 Filed when this ADR was written; each is the home of one extension point above or of a gap this work

@@ -84,6 +84,31 @@ TEST_CASE("matcher: echo_row_count trailer + fallback", "[result_set][matcher]")
     REQUIRE(echo_row_count("") == 0);
 }
 
+TEST_CASE("matcher: echo_row_count malformed __total__ trailer falls back to line count",
+          "[result_set][matcher]") {
+    // Trailing characters or a negative value must not be trusted as the authoritative count.
+    REQUIRE(echo_row_count("__schema__|a\nx\ny\n__total__|12abc") == 2);
+    REQUIRE(echo_row_count("__schema__|a\nx\ny\n__total__|-5") == 2);
+    REQUIRE(echo_row_count("__schema__|a\nx\ny\n__total__|") == 2);
+    // A well-formed trailer still wins over the line count.
+    REQUIRE(echo_row_count("__schema__|a\nx\ny\n__total__|7") == 7);
+    REQUIRE(echo_row_count("__schema__|a\nx\ny\n__total__|7\n") == 7);
+}
+
+TEST_CASE("matcher: echo_row_count __total__ trailer edge values", "[result_set][matcher]") {
+    // Out of int range: from_chars reports result_out_of_range, so the line count is used.
+    REQUIRE(echo_row_count("__schema__|a\nx\ny\n__total__|99999999999") == 2);
+    // INT_MAX is representable and accepted.
+    REQUIRE(echo_row_count("__schema__|a\nx\ny\n__total__|2147483647") == 2147483647);
+    // Zero is a valid count (`n >= 0` is inclusive): it wins over the two data lines.
+    REQUIRE(echo_row_count("__schema__|a\nx\ny\n__total__|0") == 0);
+    // A CRLF-terminated trailer is not fully consumed (the '\r' remains), so the line count is
+    // used. Accepted behaviour: agent core joins plugin output lines with '\n' only (agent.cpp flush_output_locked), so a real agent does not emit a CR.
+    REQUIRE(echo_row_count("__schema__|a\nx\ny\n__total__|7\r\n") == 2);
+    // Two trailers: rfind selects the last one.
+    REQUIRE(echo_row_count("__schema__|a\nx\n__total__|5\n__total__|7") == 7);
+}
+
 TEST_CASE("matcher: unknown kind excludes conservatively", "[result_set][matcher]") {
     REQUIRE_FALSE(response_matches(R"({"kind":"does_not_exist"})", kOk, echo_rows(9)));
 }
