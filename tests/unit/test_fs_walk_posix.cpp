@@ -1370,6 +1370,23 @@ TEST_CASE("fs_walk_posix: a refused mount is judged on one spelling before anyth
         CHECK(reason({"/home/nas"}, via_data + "/f") != ReadStatus::mount_refused);
 #endif
     }
+    SECTION("a refused entry spelled with \"..\" is judged as written and as the dots resolve") {
+        const std::string dotted = (t.root / "dir" / "outer.txt").string() + "/../inner"; // resolves to the mount
+        for (const std::string& entry : {dotted, (t.root / "dir" / "x" / ".." / "inner").string()}) {
+            INFO(entry);
+            CHECK(reason({entry}, deep) == ReadStatus::mount_refused);
+            CHECK(accessed.empty());
+        }
+        // A dot segment that resolves back into the same directory refuses what is below that directory.
+        CHECK(reason({(t.root / "dir").string() + "/../dir"}, outer) == ReadStatus::mount_refused);
+        // An entry whose dots climb above the root names no mount: it refuses every path.
+        for (const std::string& entry : {std::string{"/.."}, std::string{"/a/../.."}, std::string{"/../../x"}}) {
+            INFO(entry);
+            CHECK(reason({entry}, outer) == ReadStatus::mount_refused);
+            CHECK(accessed.empty());
+        }
+        CHECK(reason({(t.root / "dir").string() + "/inner/../nothing"}, deep) == ReadStatus::ok); // resolves above it
+    }
     SECTION("a \"..\" in the middle is refused before anything is opened, whatever it reaches") {
         // /root/dir/outer.txt/../inner/deep.txt names the refused mount's file through a component that is not a
         // directory; /root/dir/../dir/inner/deep.txt names it through a real one. Neither may open a hop.

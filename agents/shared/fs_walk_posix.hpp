@@ -255,15 +255,40 @@ inline constexpr int kMountHopRefused = EXDEV;
 #endif
 }
 
+// A refused entry with a ".." in it, resolved: a kernel folds the dots away before the path reaches the mount, so the
+// entry is judged as written AND in this form. An entry whose dots climb above the root names no mount at all, and
+// refuses every path ("/"). nullopt for an entry with no ".." segment. `kept` is the entry in posix_spelling's form.
+[[nodiscard]] inline std::optional<std::string> dotdot_resolved(const std::string& kept) {
+    int depth = 0;
+    bool any = false;
+    for (std::size_t start = 1; start <= kept.size();) {
+        const std::size_t slash = kept.find('/', start);
+        const std::string_view seg = std::string_view{kept}.substr(
+            start, slash == std::string::npos ? std::string_view::npos : slash - start);
+        if (seg == "..") {
+            any = true;
+            if (--depth < 0)
+                return std::string{"/"};
+        } else if (!seg.empty()) {
+            ++depth;
+        }
+        if (slash == std::string::npos)
+            break;
+        start = slash + 1;
+    }
+    return any ? std::optional<std::string>{local_path::posix_spelling(kept, {}, /*resolve_dotdot=*/true)}
+               : std::nullopt;
+}
+
 // The refused mounts as open_checked judges them: each absolute entry in the same collapsed spelling as the path
-// it is compared with (`//` and `.` collapse, a trailing slash goes, "/" stays), then folded as above. A relative
+// it is compared with (`//` and `.` collapse, a trailing slash goes, "/" stays), then folded as above, with the
+// spelling its ".." resolve to (dotdot_resolved) and, on macOS, the Data volume's other spelling of each. A relative
 // entry can match no absolute path and is kept as given.
 [[nodiscard]] inline std::vector<std::string> judged_mounts(const std::vector<std::string>& mounts) {
     std::vector<std::string> out;
     out.reserve(mounts.size());
-    for (const auto& m : mounts) {
-        std::string spelled = local_path::posix_spelling(m, {}, /*resolve_dotdot=*/false);
-        out.push_back(judged_spelling(spelled.empty() ? m : std::move(spelled)));
+    const auto add = [&out](const std::string& form) {
+        out.push_back(judged_spelling(form));
 #if defined(__APPLE__)
         // The Data volume's firmlink spelling of the same mount, both ways (`/System/Volumes/Data/home` and `/home`),
         // in the folded spelling the entries and the path share. The extra entry only ever widens the refusal.
@@ -274,6 +299,12 @@ inline constexpr int kMountHopRefused = EXDEV;
         else if (kept.starts_with('/'))
             out.push_back(kept == "/" ? data : data + kept);
 #endif
+    };
+    for (const auto& m : mounts) {
+        const std::string spelled = local_path::posix_spelling(m, {}, /*resolve_dotdot=*/false);
+        add(spelled.empty() ? m : spelled);
+        if (const auto resolved = spelled.empty() ? std::nullopt : dotdot_resolved(spelled))
+            add(*resolved);
     }
     return out;
 }
