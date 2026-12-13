@@ -104,6 +104,34 @@ read_mountinfo_stream(const ReadChunk& read_chunk, std::size_t max_total = kMaxM
     return out;
 }
 
+/// The entries a mount-table read has kept so far: the table, and the index of each mount point in it.
+struct KeptMounts {
+    shared::MountTable table;
+    std::unordered_map<std::string, std::size_t> at; // mount point -> its index in table.entries
+};
+
+/// THE keep-and-bound rule of a mount-table read, applied to one parsed batch: an entry `keep` accepts (an empty
+/// `keep` accepts all) is kept, the last entry of a mount point replacing an earlier one (an overmount shadows what it
+/// covers), and the malformed-line count is added up. false when the batch would make more than `max_kept` DISTINCT
+/// mount points: the read has then failed, and what `kept` holds is never to be used. Pure: no read, no OS call.
+[[nodiscard]] inline bool keep_mounts(KeptMounts& kept, shared::MountTable batch, const MountKeep& keep,
+                                      std::size_t max_kept) {
+    kept.table.malformed += batch.malformed;
+    for (auto& e : batch.entries) {
+        if (keep && !keep(e))
+            continue;
+        if (const auto it = kept.at.find(e.mount_point); it != kept.at.end()) {
+            kept.table.entries[it->second] = std::move(e);
+            continue;
+        }
+        if (kept.table.entries.size() >= max_kept)
+            return false;
+        kept.at.emplace(e.mount_point, kept.table.entries.size());
+        kept.table.entries.push_back(std::move(e));
+    }
+    return true;
+}
+
 /// Streams a /proc/<pid>/mountinfo-format table through `read_chunk` and returns the entries `keep`
 /// accepts (an empty `keep` accepts all), with the malformed-line count of the whole table. It shares
 /// one chunk and line loop with read_mountinfo_stream and hands every batch of complete lines to
@@ -113,28 +141,13 @@ read_mountinfo_stream(const ReadChunk& read_chunk, std::size_t max_total = kMaxM
 [[nodiscard]] inline std::optional<shared::MountTable>
 read_mount_entries_stream(const ReadChunk& read_chunk, const MountKeep& keep,
                           std::size_t max_total = kMaxMountTable, std::size_t max_kept = kMaxKeptMounts) {
-    shared::MountTable table;
-    std::unordered_map<std::string, std::size_t> at; // mount point -> its index in table.entries
+    KeptMounts kept;
     const bool ok = posix_detail::stream_mount_lines(read_chunk, max_total, [&](std::string_view lines) {
-        auto batch = shared::mount_entries(lines);
-        table.malformed += batch.malformed;
-        for (auto& e : batch.entries) {
-            if (keep && !keep(e))
-                continue;
-            if (const auto it = at.find(e.mount_point); it != at.end()) {
-                table.entries[it->second] = std::move(e); // a later mount of a point covers the earlier
-                continue;
-            }
-            if (table.entries.size() >= max_kept)
-                return false;
-            at.emplace(e.mount_point, table.entries.size());
-            table.entries.push_back(std::move(e));
-        }
-        return true;
+        return keep_mounts(kept, shared::mount_entries(lines), keep, max_kept);
     });
     if (!ok)
         return std::nullopt;
-    return table;
+    return std::move(kept.table);
 }
 
 } // namespace yuzu::shared::fs_walk
