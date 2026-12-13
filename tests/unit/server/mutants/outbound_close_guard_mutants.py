@@ -12,6 +12,8 @@ only ever read: its SHA-256 is checked before and after the run, and the script 
   * A "run" mutant is KILLED when the build succeeds and at least one case fails.
   * A "compile" mutant (it changes the API the test pins with STATIC_REQUIRE) is KILLED when the
     build fails; any other build failure of a "run" mutant is an ERROR, not a kill.
+  * A "tsan" mutant (a missing lock) is built with -fsanitize=thread and run on the A-G2 cases
+    only; it is KILLED when ThreadSanitizer reports a race. A TSan baseline row is run first.
   * A patch whose anchor text is not found exactly once is an ERROR (the header drifted).
 
 Not a meson test: it builds about 40 binaries (roughly a minute each), so it is run by hand, one C++
@@ -230,7 +232,22 @@ MUTANTS = [
         ("        if (!adopted_) {\n            // A-G1: nothing was adopted (the library's socket never reached `adopt`), so no reading\n"
          "            // of ours describes the connection. A release reason like the others, never a CLEAN.\n"
          "            d.reason = CleanReason::AbortNotAdopted;\n            return latch(d);\n        }\n", "")]),
+    ("cut-no-adopt-check", "A-G2", "run", [
+        ("        if (!adopted_ || fd_ < 0)\n            return false;\n        (void)::shutdown(fd_, SHUT_RDWR);",
+         "        if (fd_ < 0)\n            return false;\n        (void)::shutdown(fd_, SHUT_RDWR);")]),
+    ("cut-after-close", "A-G2", "run", [
+        ("        if (!adopted_ || fd_ < 0)\n            return false;\n        (void)::shutdown(fd_, SHUT_RDWR);",
+         "        if (!adopted_)\n            return false;\n        (void)::shutdown(fd_, SHUT_RDWR);")]),
+    # Needs ThreadSanitizer (a missing lock is a data race, not a wrong answer): built with
+    # -fsanitize=thread and run on the A-G2 cases only; killed when TSan reports a race.
+    ("cut-no-lock", "A-G2", "tsan", [
+        ("        const std::lock_guard<std::mutex> lock(mu_);\n        if (!adopted_ || fd_ < 0)",
+         "        if (!adopted_ || fd_ < 0)")]),
+    ("close-no-lock", "A-G2", "tsan", [
+        ("            const std::lock_guard<std::mutex> lock(mu_); // against cut(): no cut after the close\n",
+         "")]),
 ]
+TSAN_CASES = "close guard A-G2*"
 
 
 def sha256(path):
@@ -246,7 +263,7 @@ def patched_header(src, patches, name):
     return src
 
 
-def build_and_run(work, name, header_text, test_text, args):
+def build_and_run(work, name, header_text, test_text, args, tsan=False):
     d = work / name
     (d / HEADER_REL.parent).mkdir(parents=True)
     (d / TEST_REL.parent).mkdir(parents=True)
@@ -256,6 +273,7 @@ def build_and_run(work, name, header_text, test_text, args):
     v = Path(args.vcpkg)
     src_dir = (d / HEADER_REL.parent).as_posix()
     cmd = ["nice", "-n", "19", args.cxx, "-std=c++23", "-O1", "-Wall", "-pthread",
+           *(["-fsanitize=thread", "-g"] if tsan else []),
            "-isystem", str(v / "include"), f'-DYUZU_SERVER_SRC_DIR="{src_dir}"',
            str(d / TEST_REL), "-o", str(exe),
            str(v / "lib" / "manual-link" / "libCatch2Main.a"), str(v / "lib" / "libCatch2.a")]
@@ -263,12 +281,18 @@ def build_and_run(work, name, header_text, test_text, args):
     if b.returncode != 0:
         return "build_failed", [], b.stderr[-1500:]
     try:
-        p = subprocess.run(["nice", "-n", "19", str(exe), TAG, "--reporter", "xml"],
+        p = subprocess.run(["nice", "-n", "19", str(exe), TSAN_CASES if tsan else TAG,
+                            "--reporter", "xml"],
                            capture_output=True, text=True, encoding="utf-8", errors="replace",
                            timeout=600)
     except subprocess.TimeoutExpired:
         return "timeout", [], ""
     failing = []
+    if tsan:
+        # TSan prints its report on stderr and exits non-zero (66); the cases themselves pass.
+        if "ThreadSanitizer" in p.stderr:
+            return "fail", ["ThreadSanitizer: data race"], ""
+        return ("pass" if p.returncode == 0 else "crashed"), [], p.stderr[-800:]
     try:
         root = ET.fromstring(p.stdout)
         for tc in root.iter("TestCase"):
@@ -303,6 +327,14 @@ def main():
         ok = base_ok
         lines.append(f"| (none) | baseline | pass | {'all pass' if base_ok else st.upper()} | "
                      f"{', '.join(failing) or ' '.join(err.split())[-300:] or '-'} |")
+        if any(m[2] == "tsan" and (not args.only or args.only in m[0]) for m in MUTANTS):
+            tst, tfail, terr = build_and_run(work, "baseline_tsan", header, test, args, tsan=True)
+            tsan_ok = tst == "pass"
+            ok = ok and tsan_ok
+            lines.append(f"| (none) | baseline, ThreadSanitizer, {TSAN_CASES} | pass | "
+                         f"{'all pass' if tsan_ok else tst.upper()} | "
+                         f"{', '.join(tfail) or ' '.join(terr.split())[-300:] or '-'} |")
+            print(lines[-1], flush=True)
         for name, origin, expect, patches in MUTANTS:
             if args.only and args.only not in name:
                 continue
@@ -312,7 +344,7 @@ def main():
                 ok = False
                 lines.append(f"| {name} | {origin} | {expect} | **ERROR** | {e} |")
                 continue
-            st, failing, err = build_and_run(work, name, text, test, args)
+            st, failing, err = build_and_run(work, name, text, test, args, tsan=(expect == "tsan"))
             if expect == "compile":
                 killed = st == "build_failed"
                 note = "build refused (STATIC_REQUIRE / API pin)" if killed else ", ".join(failing) or st
