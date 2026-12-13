@@ -84,6 +84,7 @@ struct Actions : IFixActions {
             seen = w->value;
         }
         FixOutcome out;
+        out.read_latency_us = 7;
         out.registry_seen = read_known(RegistrySnapshot{.present = true, .value = seen});
         if (seen == a.expected_value) {
             out.already_compliant = true;
@@ -215,6 +216,7 @@ TEST_CASE("fix wiring: an event is fixed without waiting for the runtime's read,
     REQUIRE(sent.size() == 1);
     CHECK(sent[0].drift.remediation_success);
     CHECK(sent[0].drift.detected_value == "worse"); // what was there before the write
+    CHECK(sent[0].drift.detection_latency_us == 7);
     j.world->hold_read.store(false);
     j.settle();
     j.rt->set_fix_dispatcher({});

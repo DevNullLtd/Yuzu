@@ -268,8 +268,10 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             }
             // Only a written value is handed on: anything else is read again, under the
             // evaluation's lock. The first read is the one from before any write.
-            if (out.registry_seen)
+            if (out.registry_seen) {
                 pre.registry.try_emplace(t.assertion.value_name, *out.registry_seen);
+                pre.registry_latency_us = std::max(pre.registry_latency_us, out.read_latency_us);
+            }
             if (out.service_seen && !pre.service)
                 pre.service = out.service_seen;
             pass.done.push_back({job, t.rule_id, out});

@@ -136,6 +136,7 @@ FixOutcome apply_registry(const RegistrySparkParams& p, const RuleAssertion& a,
     // Read first, judged by the same evaluation as detection.
     const RegistryRead read = read_registry_unbounded(p, RegistryReadPlan{{a.value_name}});
     FixOutcome out;
+    out.read_latency_us = read.latency_us;
     FixObservation seen;
     if (const auto it = read.values.find(a.value_name); it != read.values.end()) {
         RuleEvalState scratch;

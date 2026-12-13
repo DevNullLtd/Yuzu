@@ -4593,6 +4593,7 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
         if (covered) {
             for (const std::string& name : rplan.value_names)
                 reg_read.values.emplace(name, pre->registry.at(name));
+            reg_read.latency_us = pre->registry_latency_us;
         } else {
             reg_read = reader_->read_registry(std::get<RegistrySparkParams>(spec.params), rplan);
             if (pre) // what was there before the write wins over what is there now

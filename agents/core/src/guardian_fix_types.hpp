@@ -49,6 +49,7 @@ struct FixOutcome {
     /// What the pre-write read saw, when it could tell.
     std::optional<ReadResult<RegistrySnapshot>> registry_seen;
     std::optional<ReadResult<ServiceRunState>> service_seen;
+    std::uint64_t read_latency_us{0}; ///< how long the registry read took
 };
 
 /// The pre-write reads of one fix pass. The evaluation that follows uses them in place
@@ -56,6 +57,7 @@ struct FixOutcome {
 struct FixPreRead {
     std::map<std::string, ReadResult<RegistrySnapshot>> registry; ///< by value name
     std::optional<ReadResult<ServiceRunState>> service;
+    std::uint64_t registry_latency_us{0}; ///< reported as the drift's detection latency
 };
 
 /// What the pre-write read found.
