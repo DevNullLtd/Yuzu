@@ -519,6 +519,9 @@
     var lastRefresh = 0;
     var gapMs = MIN_GAP_MS;
     var RETRY_MIN_MS = 1000, RETRY_MAX_MS = 60000; // doubling; reset only by a successful open
+    var CYCLE_MAX_MS = 300000; // repeated authority closes wait longer
+    var MAX_TRIES = 30;        // without a successful open; a lapsed session looks like an outage
+    var tries = 0;
     var retryTimer = 0;
     var retryDelay = 0;
     var closes = 0, openedAt = 0; // authority closes within a minute of each other back off
@@ -553,6 +556,7 @@
     function cancelRetry() {
       if (retryTimer) { clearTimeout(retryTimer); retryTimer = 0; }
       retryDelay = 0;
+      tries = 0;
     }
     function stopLive() {
       watchSeq++;
@@ -573,17 +577,20 @@
     }
     // The browser gives up on a refused EventSource, so reconnect here. The audited detail read
     // goes first: it tells a finished run (stop) from an outage (back off again).
-    function retryLater() {
+    // Each wait is shortened by up to a quarter so tabs do not reconnect together.
+    function retryLater(cap) {
+      if (!retryTimer && tries >= MAX_TRIES) { setChip('unavailable'); return; }
       setChip('reconnecting');
       if (retryTimer) return;
-      retryDelay = Math.min(retryDelay ? retryDelay * 2 : RETRY_MIN_MS, RETRY_MAX_MS);
-      retryTimer = setTimeout(retry, retryDelay);
+      tries++;
+      retryDelay = Math.min(retryDelay ? retryDelay * 2 : RETRY_MIN_MS, cap || RETRY_MAX_MS);
+      retryTimer = setTimeout(retry, retryDelay - Math.floor(Math.random() * retryDelay / 4));
     }
     function reattachLater() {
       if (Date.now() - openedAt >= RETRY_MAX_MS) closes = 0;
-      retryDelay = closes ? Math.min(RETRY_MIN_MS * Math.pow(2, closes - 1), RETRY_MAX_MS) : 0;
+      retryDelay = closes ? Math.min(RETRY_MIN_MS * Math.pow(2, closes - 1), CYCLE_MAX_MS) : 0;
       closes++;
-      retryLater();
+      retryLater(CYCLE_MAX_MS);
     }
     function retry() {
       retryTimer = 0;
@@ -652,6 +659,7 @@
         if (mine !== es) return;
         if (retryDelay) scheduleRefresh(); // a new source has no Last-Event-ID
         retryDelay = 0;
+        tries = 0;
         opened = true;
         openedAt = Date.now();
         setChip('live');

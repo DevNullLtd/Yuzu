@@ -34,7 +34,8 @@ DRIVER = r"""
 const js = require('fs').readFileSync(0, 'utf8');
 let timers = new Map(), nextTimer = 0, sources = [], reads = [];
 let delays = [], fetches = [], answer;
-globalThis.setTimeout = (f, ms) => { if (ms >= 1000) delays.push(ms); timers.set(++nextTimer, f); return nextTimer; };
+Math.random = () => 0; // the retry jitter is off except where it is the thing under test
+globalThis.setTimeout = (f, ms) => { if (ms > 500) delays.push(ms); timers.set(++nextTimer, f); return nextTimer; };
 globalThis.clearTimeout = id => { timers.delete(id); };
 const runTimers = () => { const due = [...timers]; timers = new Map(); due.forEach(([, f]) => f()); };
 globalThis.window = globalThis;
@@ -156,6 +157,29 @@ function openThenRefused() {
   ok(sources.length === 4 && delays.join() === '1000,2000,4000', 'reattach backs off: ' + delays);
   cur.emit('stream-closed', { reason: 'authority_changed' }); await attempt(refused(403));
   ok(sources.length === 4 && !execWatches.size && !execEventSources.size, 'no longer admitted: stop');
+
+  // A wait is shortened by up to a quarter, so tabs do not come back together.
+  Math.random = () => 0.999; openThenRefused(); Math.random = () => 0;
+  ok(delays.join() === '751', 'jitter: ' + delays);
+
+  // 30 tries without a successful open end the watch; an open starts the count again.
+  es = openThenRefused();
+  for (let i = 0; i < 29; i++) await attempt(signIn);
+  await attempt(page('running')); sources[1].onopen(); runTimers(); delays = []; fetches = [];
+  sources[1].fail(2);
+  for (let i = 0; i < 40; i++) await attempt(signIn);
+  ok(delays.length === 30 && fetches.length === 30, 'attempt cap: ' + delays.length + '/' + fetches.length);
+  ok(!execWatches.size && !timers.size, 'the capped watch is gone');
+
+  // Streams that keep being closed for authority wait up to 5 minutes.
+  es = open(); if (es.onopen) es.onopen(); delays = []; cur = es;
+  for (let i = 0; i < 12; i++) {
+    cur.emit('stream-closed', { reason: 'authority_changed' });
+    await attempt(page('running'));
+    cur = sources[sources.length - 1];
+    if (cur.onopen) cur.onopen();
+  }
+  ok(delays.slice(-4).join() === '256000,300000,300000,300000', 'cycle cap: ' + delays);
 
   if (fails.length) { console.log(fails.join('\n')); process.exit(1); }
   console.log('executions drawer behaviour ok');

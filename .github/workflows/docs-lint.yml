@@ -152,6 +152,7 @@ jobs:
           node --version
           YUZU_REQUIRE_NODE=1 python3 tests/test_exec_drawer_behaviour.py
           YUZU_REQUIRE_NODE=1 python3 tests/test_operate_live_retry_behaviour.py
+          YUZU_REQUIRE_NODE=1 python3 tests/test_dashboard_gap_reread_behaviour.py
 
       # OpenAPI authoring: a dev-side author adding an operation to rest_api_v1.cpp meets the C++
       # completeness tests one kind of mistake per full Linux build (no operationId, then the

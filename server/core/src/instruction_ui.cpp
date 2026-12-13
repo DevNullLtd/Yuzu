@@ -760,7 +760,8 @@ function execScheduleDrawerRefresh(drawerEl, execId) {
 function execStartLiveUpdates(drawerEl, execId) {
   if (!execId || execEventSources.has(execId)) return;
   execStopLiveUpdates(execId);
-  var watch = { drawer: drawerEl, opened: false, openedAt: 0, closes: 0, delay: 0, timer: 0 };
+  var watch = { drawer: drawerEl, opened: false, openedAt: 0, closes: 0, tries: 0, delay: 0,
+                timer: 0 };
   execWatches.set(execId, watch);
   execOpenStream(execId, watch);
 }
@@ -779,6 +780,7 @@ function execOpenStream(execId, watch) {
     if (watch.delay) execScheduleDrawerRefresh(drawerEl, execId);
     watch.opened = true;
     watch.openedAt = Date.now();
+    watch.tries = 0;
     watch.delay = 0;
   };
   es.addEventListener('agent-transition', function(ev) {
@@ -810,13 +812,13 @@ function execOpenStream(execId, watch) {
       return;
     }
     /* What the caller may see changed: probe, and reattach if still admitted.
-       The wait doubles while streams keep being closed within a minute. */
+       The wait doubles, up to 5 min, while streams keep closing within a minute. */
     es.close();
     execEventSources.delete(execId);
     if (Date.now() - watch.openedAt >= 60000) watch.closes = 0;
-    watch.delay = watch.closes ? Math.min(1000 * Math.pow(2, watch.closes - 1), 60000) : 0;
+    watch.delay = watch.closes ? Math.min(1000 * Math.pow(2, watch.closes - 1), 300000) : 0;
     watch.closes++;
-    execRetryLater(execId, watch);
+    execRetryLater(execId, watch, 300000);
   });
   es.onerror = function() {
     /* CONNECTING (0) is the auto-reconnect path, let it work. CLOSED (2) means
@@ -836,11 +838,15 @@ function execOpenStream(execId, watch) {
   };
 }
 
-/* 1 s doubling to 60 s; reset only by a successful open. */
-function execRetryLater(execId, watch) {
+/* 1 s doubling to `cap` (60 s), each wait shortened by up to a quarter so tabs
+   spread out. Reset only by a successful open; 30 tries without one end the watch
+   (a lapsed session looks like an outage here, and each probe can be audited). */
+function execRetryLater(execId, watch, cap) {
   clearTimeout(watch.timer);
-  watch.delay = Math.min(watch.delay ? watch.delay * 2 : 1000, 60000);
-  watch.timer = setTimeout(function() { execProbe(execId, watch); }, watch.delay);
+  if (++watch.tries > 30) { execStopLiveUpdates(execId); return; }
+  watch.delay = Math.min(watch.delay ? watch.delay * 2 : 1000, cap || 60000);
+  watch.timer = setTimeout(function() { execProbe(execId, watch); },
+                           watch.delay - Math.floor(Math.random() * watch.delay / 4));
 }
 
 /* EventSource hides the status, so ask with a plain fetch before reconnecting.

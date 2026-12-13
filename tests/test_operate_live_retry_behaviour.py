@@ -4,8 +4,8 @@
 The drawer twin is test_exec_drawer_behaviour.py. Here `fetchFragment` and the block from
 `panelNote` to the cancel section of server/core/static/yuzu-operate.js are cut out and run under
 node against a fake DOM, fake timers and clock, a fake EventSource and a fake fetch. It asserts:
-a stream that was open and is then refused is retried with 1 s doubling to 60 s, without touching
-the panel during an outage; a finished run or a 403 stops the retry; `stream-closed` stops for a
+a stream that was open and is then refused is retried with 1 s doubling to 60 s, jittered and at most
+30 times, without touching the panel during an outage; a finished run or a 403 stops the retry; `stream-closed` stops for a
 revoked credential and reattaches with backoff for `authority_changed`; a stopped watch opens
 nothing.
 
@@ -25,10 +25,11 @@ CUTS = (("function fetchFragment(url)", "// The copy for every non-200 answer"),
 DRIVER = r"""
 const js = require('fs').readFileSync(0, 'utf8');
 let timers = new Map(), nextTimer = 0, now = 1000000, delays = [];
-globalThis.setTimeout = (f, ms) => { if (ms >= 1000) delays.push(ms); timers.set(++nextTimer, f); return nextTimer; };
+globalThis.setTimeout = (f, ms) => { if (ms > 500) delays.push(ms); timers.set(++nextTimer, f); return nextTimer; };
 globalThis.clearTimeout = id => { timers.delete(id); };
 const runTimers = () => { const due = [...timers]; timers = new Map(); due.forEach(([, f]) => f()); };
 Date.now = () => now;
+Math.random = () => 0; // the retry jitter is off except where it is the thing under test
 globalThis.window = { addEventListener() {} };
 let sources = [];
 globalThis.EventSource = class {
@@ -122,6 +123,26 @@ const last = () => sources[sources.length - 1];
   ok(delays.join() === '1000', 'a stream that lasted a minute resets it: ' + delays);
   await attempt(res(404, ''));
   ok(sources.length === 4 && !timers.size && note().includes('not found'), 'not admitted: stop');
+
+  es = await watch(); Math.random = () => 0.999; es.fail(2); Math.random = () => 0;
+  ok(delays.join() === '751', 'jitter: ' + delays);
+
+  es = await watch(); es.fail(2);
+  for (let i = 0; i < 29; i++) await attempt(signIn);
+  await attempt(running); last().open(); runTimers(); await flush(); delays = []; fetches = 0;
+  last().fail(2);
+  for (let i = 0; i < 40; i++) await attempt(signIn);
+  delays = delays.filter(d => d !== 3000);
+  ok(delays.length === 30 && fetches === 30, 'attempt cap: ' + delays.length + '/' + fetches);
+  ok(!timers.size && chip() === 'Live updates unavailable.' && note() === '', 'capped: ' + chip());
+
+  es = await watch();
+  for (let i = 0; i < 12; i++) {
+    last().emit('stream-closed', { reason: 'authority_changed' });
+    await attempt(running); last().open(); runTimers(); await flush();
+    delays = delays.filter(d => d !== 3000);
+  }
+  ok(delays.slice(-4).join() === '256000,300000,300000,300000', 'cycle cap: ' + delays);
 
   if (fails.length) { console.log(fails.join('\n')); process.exit(1); }
   console.log('operate console live retry behaviour ok');
