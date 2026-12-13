@@ -1143,6 +1143,68 @@ TEST_CASE("fs_walk_posix: open_checked_detail carries the errno and the descript
 #endif
 }
 
+TEST_CASE("fs_walk_posix: open_checked path-only mode opens any leaf for its size and never reads or waits",
+          "[fs_walk][fs_posix]") {
+    using fs_read::ReadStatus;
+    Tree t;
+    write_file(t.root / "plain.txt", "12345");
+    REQUIRE(fs::create_directories(t.root / "dir"));
+    fs::create_symlink(t.root / "plain.txt", t.root / "link_leaf");
+    fs::create_directory_symlink(t.root / "dir", t.root / "link_dir");
+    write_file(t.root / "dir" / "inner.txt", "xyz");
+    const auto fifo = (t.root / "pipe").string();
+    REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
+    const PosixFs fs;
+    const OpenMode path_only{.path_only = true};
+    const auto open = [&](const std::string& path) { return fs.open_checked_detail(path, path_only); };
+
+    const auto file = open((t.root / "plain.txt").string());
+    REQUIRE(file.has_value());
+    CHECK(file->size == 5);
+    CHECK(open((t.root / "dir").string()).has_value());   // a directory leaf is a leaf here
+    CHECK(open(fifo).has_value());                        // a FIFO with no writer does not block
+    CHECK(open("/dev/null").has_value());                 // a device node is opened for its existence only
+    CHECK(open((t.root / "link_leaf").string()).error().status == ReadStatus::link);
+    CHECK(open((t.root / "link_dir" / "inner.txt").string()).error().status == ReadStatus::link); // a link hop
+    CHECK(open((t.root / "gone").string()).error().status == ReadStatus::not_found);
+    // The default mode is unchanged: the same leaves are not regular files.
+    CHECK(fs.open_checked_detail((t.root / "dir").string()).error().status == ReadStatus::not_regular);
+    CHECK(fs.open_checked_detail(fifo).error().status == ReadStatus::not_regular);
+}
+
+TEST_CASE("fs_walk_posix: open_checked refuses a dot segment, and a pseudo-filesystem spelling when asked, before any open",
+          "[fs_walk][fs_posix]") {
+    using fs_read::ReadStatus;
+    namespace lp = yuzu::shared::local_path;
+    Tree t;
+    write_file(t.root / "plain.txt", "p");
+    std::vector<std::string> accessed;
+    const PosixFs fs{{}, [&accessed](const std::string& p) { accessed.push_back(p); }};
+    const auto reason = [&](const std::string& path, OpenMode mode) {
+        accessed.clear();
+        return fs.open_checked_detail(path, mode).error();
+    };
+    for (const std::string dotted : {(t.root / "." / "plain.txt").string(), (t.root / "dir" / ".." / "plain.txt").string(),
+                                     t.root.string() + "/plain.txt/.", t.root.string() + "/plain.txt/.."}) {
+        INFO(dotted);
+        for (const bool path_only : {false, true}) {
+            CHECK(reason(dotted, OpenMode{.path_only = path_only}).status == ReadStatus::invalid);
+            CHECK(accessed.empty());
+        }
+    }
+    for (const char* pseudo : {"/proc/version", "/sys/kernel", "/dev/null", "/dev"}) {
+        INFO(pseudo);
+        const auto refused = reason(pseudo, OpenMode{.path_only = true, .refuse_pseudo_paths = true});
+        CHECK(refused.status == ReadStatus::mount_refused);
+        CHECK(refused.refusal == lp::Refusal::pseudo_filesystem);
+        CHECK(accessed.empty());
+    }
+    // Without the option the spelling is not judged: /dev/null is a device node, refused as not regular.
+    CHECK(reason("/dev/null", OpenMode{}).status == ReadStatus::not_regular);
+    // /devices is not under /dev: the boundary is a path segment.
+    CHECK(reason("/devices/x", OpenMode{.refuse_pseudo_paths = true}).status != ReadStatus::mount_refused);
+}
+
 TEST_CASE("fs_walk_posix: a refused mount is judged on one spelling before anything is opened (GOV-B1)",
           "[fs_walk][fs_posix]") {
     using fs_read::ReadStatus;

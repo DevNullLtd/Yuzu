@@ -427,6 +427,15 @@ template <class StatOf>
     return content_stamp_with(fd, [fd](struct stat& st) { return ::fstat(fd, &st); });
 }
 
+// What open_checked_detail opens the leaf for. The default is a content read: a regular file, anything else refused. `path_only`
+// opens the leaf of any type for its existence and size only (O_PATH where the OS has it, never read, never waited on):
+// a directory, FIFO or device node answers opened. `refuse_pseudo_paths` refuses a path spelled on or under /proc, /sys
+// or /dev before anything is opened (a lexical refusal, reported as the pseudo_filesystem refusal).
+struct OpenMode {
+    bool path_only{false};
+    bool refuse_pseudo_paths{false};
+};
+
 // Why open_checked_detail refused: the status a content read reports, the descriptor filesystem refusal when that
 // check is what refused (none otherwise), and the errno of the call that failed (0 when none did).
 struct OpenFailure {
@@ -501,7 +510,8 @@ public:
     // The leaf is then typed with fstatat(AT_SYMLINK_NOFOLLOW) and a link or a non-regular leaf (a device node,
     // FIFO or socket) is refused without being opened; a FIFO, device node or directory swapped in between the typing
     // and the open is opened non-blocking and refused on its descriptor, with no read (a socket's open fails: `io`).
-    [[nodiscard]] std::expected<shared::FileOpen, OpenFailure> open_checked_detail(const std::string& path) const {
+    [[nodiscard]] std::expected<shared::FileOpen, OpenFailure> open_checked_detail(const std::string& path,
+                                                                                  OpenMode mode = {}) const {
         using fs_read::ReadStatus;
         const auto fail = [](ReadStatus status, int err = 0, local_path::Refusal refusal = local_path::Refusal::none) {
             return std::unexpected(OpenFailure{status, refusal, err});
@@ -519,22 +529,25 @@ public:
         // "." or ".." hop with EINVAL), but only after opening the hops before it, and the mount judgement below
         // sees only the kept spelling; refusing here makes the answer deterministic and the access log empty.
         const auto parts = components_of(path);
-        if (!parts || std::ranges::find(*parts, "..") != parts->end())
+        if (!parts || std::ranges::find(*parts, "..") != parts->end() || std::ranges::find(*parts, ".") != parts->end())
             return fail(ReadStatus::invalid);
         if (local_path::posix_under_mount(posix_detail::judged_spelling(spelled), judged_))
             return fail(ReadStatus::mount_refused);
-        const Acquired parent = acquire(slash == 0 ? std::string{"/"} : path.substr(0, slash));
-        if (!parent.opened())
+        if (mode.refuse_pseudo_paths && local_path::posix_pseudo_fs_path(spelled))
+            return fail(ReadStatus::mount_refused, 0, local_path::Refusal::pseudo_filesystem);
+        const HopOpen parent = open_hops(std::vector<std::string>(parts->begin(), parts->end() - 1));
+        if (!parent.dir.valid())
             return fail(parent.link ? ReadStatus::link : posix_detail::read_status_of(parent.err), parent.err);
         posix_detail::note(log_, path);
         struct stat typed {};
-        if (::fstatat(parent.fd(), leaf.c_str(), &typed, AT_SYMLINK_NOFOLLOW) != 0)
+        if (::fstatat(parent.dir.fd(), leaf.c_str(), &typed, AT_SYMLINK_NOFOLLOW) != 0)
             return fail(posix_detail::read_status_of(errno), errno);
         if (S_ISLNK(typed.st_mode))
             return fail(ReadStatus::link);
-        if (!S_ISREG(typed.st_mode))
+        if (!mode.path_only && !S_ISREG(typed.st_mode))
             return fail(ReadStatus::not_regular);
-        shared::FileOpen f = shared::open_file_no_follow_at(parent.fd(), leaf.c_str());
+        shared::FileOpen f = mode.path_only ? open_leaf_path_only(parent.dir.fd(), leaf)
+                                            : shared::open_file_no_follow_at(parent.dir.fd(), leaf.c_str());
         if (!f.opened()) {
             if (f.error == shared::ReadError::symlink_refused)
                 return fail(ReadStatus::link);
@@ -697,6 +710,66 @@ private:
         posix_detail::note(log_, full);
         struct stat st {};
         return ::fstatat(parent_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode);
+    }
+
+    // The directory `parts` names, opened hop by hop from "/" with no link followed. Every hop is O_NOFOLLOW|O_DIRECTORY
+    // opened with kPathFlag (O_PATH where the OS has it), so a directory that may be searched but not read is passed
+    // through: the open of the leaf is the only one that needs a read right. `err` and `link` say why a hop did not open.
+    struct HopOpen {
+        shared::ScopedFile dir;
+        int err{0};
+        bool link{false};
+    };
+
+    [[nodiscard]] HopOpen open_hops(const std::vector<std::string>& parts) const {
+        HopOpen out;
+        guarded([&] {
+            posix_detail::note(log_, "/");
+            shared::ScopedFile cur{::open("/", local_path::kPathFlag | O_DIRECTORY | O_CLOEXEC)};
+            if (!cur.valid()) {
+                out.err = errno;
+                return;
+            }
+            std::string prefix;
+            for (const auto& comp : parts) {
+                prefix += '/';
+                prefix += comp;
+                posix_detail::note(log_, prefix);
+                shared::ScopedFile next{
+                    ::openat(cur.fd(), comp.c_str(), local_path::kPathFlag | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+                if (!next.valid()) {
+                    out.err = errno;
+                    out.link = (out.err == ENOTDIR || out.err == ELOOP) && is_link(cur.fd(), comp, prefix);
+                    return;
+                }
+                cur = std::move(next);
+            }
+            out.dir = std::move(cur);
+        });
+        return out;
+    }
+
+    // The leaf opened for its existence and size only: no link followed, never waited on, no read right needed
+    // where the OS has O_PATH. Size and modification time come from the opened descriptor.
+    [[nodiscard]] static shared::FileOpen open_leaf_path_only(int parent_fd, const std::string& leaf) {
+        shared::FileOpen out;
+        shared::ScopedFile file{::openat(parent_fd, leaf.c_str(),
+                                         local_path::kPathFlag | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY | O_NONBLOCK)};
+        if (!file.valid()) {
+            out.err = errno;
+            out.error = out.err == ELOOP ? shared::ReadError::symlink_refused : shared::ReadError::io;
+            return out;
+        }
+        struct stat st {};
+        if (::fstat(file.fd(), &st) != 0) {
+            out.err = errno;
+            out.error = shared::ReadError::io;
+            return out;
+        }
+        out.size = static_cast<std::uint64_t>(st.st_size);
+        out.mtime = shared::mtime_of(st);
+        out.file = std::move(file);
+        return out;
     }
 
     // Splits `path` into its components; nullopt for a path that is not absolute or holds a NUL.
