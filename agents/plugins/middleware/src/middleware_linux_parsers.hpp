@@ -35,7 +35,7 @@
  * `mountinfo:unreadable`).
  *
  * PRIVATE COPIES. These are copied from agents/plugins/runtimes/src/runtimes_linux_parsers.hpp
- * (adapted to this Fs): touches_network_mount, finish_dir_open, open_child, scan_mounts,
+ * (adapted to this Fs): finish_dir_open, open_child, scan_mounts,
  * production_config and the kMountinfo* constants. Follow-up OWED, no tracking issue yet: once the
  * in-flight runtimes work (SAM.1) has landed, hoist them into agents/shared so both plugins include
  * one copy. Until then a fix to one copy is a fix to the other. This copy alone carries the
@@ -130,19 +130,8 @@ struct WalkConfig {
     return true;
 }
 
-/// True iff `path` (absolute, plain) is on or under a listed mount point, or contains one: a walk of
-/// `path` then touches that mount. The root mount "/" contains everything.
-[[nodiscard]] inline bool touches_network_mount(std::string_view path,
-                                                std::span<const std::string> mounts) {
-    const auto under = [](std::string_view inner, std::string_view outer) {
-        if (outer == "/") return true;
-        if (outer.size() > inner.size() || inner.substr(0, outer.size()) != outer) return false;
-        return inner.size() == outer.size() || inner[outer.size()] == '/';
-    };
-    for (const auto& m : mounts)
-        if (under(path, m) || under(m, path)) return true;
-    return false;
-}
+// On, under or containing a listed mount point; "/" contains everything (agents/shared/network_fstype.hpp).
+using yuzu::shared::touches_network_mount;
 
 // -- outcomes ---------------------------------------------------------------------------------
 
