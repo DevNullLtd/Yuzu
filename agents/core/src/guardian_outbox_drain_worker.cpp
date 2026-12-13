@@ -12,6 +12,7 @@
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace yuzu::agent {
@@ -164,10 +165,11 @@ void GuardianOutboxDrainWorker::start() {
     // synchronous and therefore never leaves a send in flight across a cycle boundary -
     // is untouched.
     thread_ = std::thread([this] {
-        // TOP-LEVEL firewall. The inner passes are each firewalled, but the loop's own tail -
-        // the lifecycle_headroom() call (std::mutex::lock can throw system_error) and the
-        // cadence arithmetic - sits outside them, and this is a bare thread: an escape
-        // terminates the whole agent daemon (the #2037 class, #2345 Gate 3 cpp-safety).
+        // LAST-RESORT firewall. Since #2469 loop() catches a fault inside each iteration and
+        // keeps running, so nothing is expected to reach here; what could is a throw from the
+        // few statements loop() runs outside that try (the setup before the while loop and
+        // the iteration's own catch block). This is a bare thread: an escape would terminate
+        // the whole agent daemon (the #2037 class, #2345 Gate 3 cpp-safety).
         try {
             loop();
         } catch (...) {
@@ -550,9 +552,22 @@ void GuardianOutboxDrainWorker::loop() {
     // than the forced-page jitter below - agents boot at their own times - but it is free, and
     // it covers the case where they do not (a fleet-wide rollout or a mass restart).
     if (maint_.jitter) {
-        std::lock_guard<std::mutex> lk{sig_->mu}; // the RNG lives under this lock
-        last_prune -= guardian_jitter_offset(jitter_rng_, maint_.prune_interval);
-        last_page -= guardian_jitter_offset(jitter_rng_, maint_.page_interval);
+        // #2469: the lock can throw. Counted, and the loop runs without phase jitter rather
+        // than not at all (the timers are only moved after both draws succeed).
+        try {
+            std::lock_guard<std::mutex> lk{sig_->mu}; // the RNG lives under this lock
+            const auto prune_offset = guardian_jitter_offset(jitter_rng_, maint_.prune_interval);
+            const auto page_offset = guardian_jitter_offset(jitter_rng_, maint_.page_interval);
+            last_prune -= prune_offset;
+            last_page -= page_offset;
+        } catch (...) {
+            journal_maint_exceptions_.fetch_add(1, std::memory_order_relaxed);
+            try {
+                spdlog::error("Guardian drain worker: the start-up jitter draw threw (counted; "
+                              "the worker runs without phase jitter).");
+            } catch (...) {
+            }
+        }
     }
     std::uint64_t seen = 0;
     // The FIRST cycle runs WITHOUT waiting: force_page_ is seeded true for the boot journal
@@ -613,299 +628,371 @@ void GuardianOutboxDrainWorker::loop() {
         }
     };
 
-    while (true) {
-        if (!skip_wait) {
-            std::unique_lock<std::mutex> lk{sig_->mu};
-            // Wait no longer than the earlier of the periodic backstop and a pending forced
-            // page's release time. Without the second term a deferred force is only noticed at
-            // the next backstop wake, which for any deferral shorter than the backstop means
-            // every agent acts at the same backstop tick - the jitter would defer the work
-            // without spreading it, which is the whole point (Sol review).
-            auto wait_ms = std::chrono::milliseconds(periodic_bound_ms_);
-            if (force_page_not_before_ms_ != 0 && force_page_.load(std::memory_order_acquire)) {
-                const auto remaining =
-                    std::chrono::milliseconds{force_page_not_before_ms_ - steady_now_ms()};
-                if (remaining < wait_ms)
-                    // (std::max), not std::max: MSVC's max() macro would clobber it in a
-                    // windows.h TU - the same convention the journal and runtime headers
-                    // already document for (std::min). std:: qualification does not help;
-                    // the preprocessor expands on the identifier plus '('.
-                    wait_ms = (std::max)(remaining, std::chrono::milliseconds{0});
-            }
-            // #3953 item 3: a send known in flight on either lane at the end of the last
-            // pass is re-checked sooner than the full periodic bound - closes the
-            // throughput cliff a send finishing between kGuardianSendOfferWait (200ms)
-            // and the periodic backstop used to hit. #3980 bounds that clamp (see
-            // compute_wait_clamp): a send whose stall is already counted no longer
-            // clamps, and a compliance orphan on an emptied lane gets one wake at its
-            // stall threshold. Deliberately just a WAIT clamp, not
-            // a wake (no gen bump, no notify_all): R4 ("a refill re-arm does not wait out
-            // the periodic bound") discriminates entirely on nothing but its own re-arm
-            // being able to produce a page inside its spin_until window - an added wake
-            // SOURCE would let an unrelated event satisfy that assertion for the wrong
-            // reason, which is exactly the "hollow test" failure R4's own comment warns
-            // against. A shortened WAIT cannot do that: it only changes how long THIS
-            // loop's own cv.wait_for blocks before re-evaluating its own predicate, so R4
-            // (whose sink is fully synchronous - offer() never returns nullopt there, so
-            // send_clamp is always empty in that test) is untouched.
-            if (send_clamp)
-                wait_ms = (std::min)(wait_ms, *send_clamp);
-            if (baseline_recheck_pending)
-                wait_ms = (std::min)(wait_ms, kGuardianSendRecheckInterval);
-            last_computed_wait_ms_.store(static_cast<std::int64_t>(wait_ms.count()),
-                                         std::memory_order_relaxed);
-            sig_->cv.wait_for(lk, wait_ms, [this, seen] {
-                return sig_->stopping.load(std::memory_order_acquire) || sig_->gen != seen;
-            });
-            if (sig_->stopping.load(std::memory_order_acquire))
-                break;
-            seen = sig_->gen;
-        } else if (stop_requested()) {
-            break; // neither the boot cycle nor a truncated drain may outlive a stop request
-        }
-        // Re-armed below by a truncated drain or a refill; every other cycle waits.
-        skip_wait = false;
-
-        // MAINTENANCE FIRST, then ONE drain (C0 #2298 + governance f-1/f-3).
-        //
-        // Order matters: paging places entries in the send window, and try_page_batch
-        // does NOT fire the enqueue waker, so running maintenance ahead of the drain
-        // ships anything it paged in the SAME cycle. The previous shape (drain, then
-        // maintenance, then a second conditional drain) needed that extra drain and ran
-        // it un-gated after stop() was already blocked in join().
-        //
-        // Both passes are cadence-gated on steady_clock, NOT on wake count: this worker
-        // wakes on every outbox enqueue, so gating on wakes would tie a full-journal
-        // scan to the event rate. An enqueue wake therefore finds maintenance not due
-        // and proceeds straight to the drain, which is what keeps live-event latency at
-        // the pre-C0 level.
-        const auto now = std::chrono::steady_clock::now();
-        // Consume a pending force only once its jitter deadline has passed. A DEFERRAL, never
-        // a drop: the flag stays set, the wait above is bounded by the deadline, and the next
-        // cycle runs it. (With jitter off the deadline is 0 and this is the plain exchange it
-        // always was.)
-        bool forced_page = false;
-        {
-            std::lock_guard<std::mutex> lk{sig_->mu};
-            const bool deferred =
-                force_page_not_before_ms_ != 0 && steady_now_ms() < force_page_not_before_ms_;
-            if (!deferred) {
-                forced_page = force_page_.exchange(false, std::memory_order_acq_rel);
-                force_page_not_before_ms_ = 0;
-            }
-        }
-        const bool page_due = forced_page || now - last_page >= maint_.page_interval;
-        const bool prune_due = now - last_prune >= maint_.prune_interval;
-
-        // Prune and page are firewalled SEPARATELY. Sharing one try meant a prune throw
-        // skipped the page that was already marked due - and if that page was FORCED by a
-        // reconnect kick, the kick was silently swallowed for a whole cadence interval
-        // (#2298 Sol review).
-        const auto firewalled = [this](auto&& fn) {
+    // #2469: ONE fault in an iteration must not end the loop. Each pass above and below has its
+    // own firewall, but the wait, the force-page consumption and the refill re-arm take
+    // sig_->mu (std::mutex::lock can throw std::system_error), and the loop tail reads
+    // rt_.lifecycle_headroom() outside any of them. Before #2469 such a throw reached the thread
+    // lambda's catch and the worker stopped for good: no outbox delivery, no journal upkeep,
+    // until the agent restarted. The iteration's try below keeps the THREAD alive instead of
+    // starting a new one, so the locals above (cadence timers, `seen`, last_refill_page, the
+    // log-once latches) survive a fault; re-entering loop() would reset them on every fault and
+    // could starve the periodic page and prune.
+    bool logged_loop_fault = false; // log-once latch, local like logged_baseline_throw
+    const auto note_loop_fault = [this, &logged_loop_fault](const char* where) noexcept {
+        // Folded into the maintenance-exception tag, the same counter the last-resort catch in start() uses,
+        // so the operator signal is unchanged: a nonzero, climbing maint_exceptions means
+        // journal maintenance is being disturbed. The log line names which case it is.
+        journal_maint_exceptions_.fetch_add(1, std::memory_order_relaxed);
+        if (!logged_loop_fault) {
+            logged_loop_fault = true;
             try {
-                fn();
-                return true;
+                spdlog::error("Guardian drain worker: {} threw (caught; the worker keeps running "
+                              "and retries after a back-off). Further occurrences counted only.",
+                              where);
             } catch (...) {
-                const auto n = journal_maint_exceptions_.fetch_add(1, std::memory_order_relaxed) + 1;
-                if (n == 1) {
+            }
+        }
+    };
+    // The back-off after a caught iteration fault. It must not touch sig_->mu or sig_->cv: either
+    // may be what is throwing. Short sleeps, with the lock-free stop_requested() between them, so
+    // a stop() during the back-off is seen within one slice and join() is not held up for the
+    // full delay. Without a back-off a persistent fault is a hot loop (the next iteration skips
+    // the wait whenever skip_wait is set, and the wait itself may be what throws).
+    const auto loop_fault_backoff = [this]() noexcept {
+        const auto total = (std::min)(std::chrono::milliseconds(periodic_bound_ms_),
+                                      kLoopFaultBackoffMax);
+        const auto deadline = std::chrono::steady_clock::now() + total;
+        while (!stop_requested()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline)
+                break;
+            std::this_thread::sleep_for((std::min)(
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now) +
+                    std::chrono::milliseconds{1},
+                kLoopFaultBackoffSlice));
+        }
+    };
+    // A forced page taken from force_page_ but not yet run or re-armed. A fault in that window
+    // (the re-arm takes sig_->mu) would drop the kick: the catch restores the flag. A lock-free
+    // store, because the lock may be what failed. force_page_not_before_ms_ is left alone: the
+    // consumption cleared it, and a notify() since then has set the flag itself and drawn its
+    // own deadline, so the pair stays consistent.
+    bool forced_page_unsettled = false;
+
+    while (true) {
+        try {
+            if (!skip_wait) {
+                std::unique_lock<std::mutex> lk{sig_->mu};
+                // Wait no longer than the earlier of the periodic backstop and a pending forced
+                // page's release time. Without the second term a deferred force is only noticed at
+                // the next backstop wake, which for any deferral shorter than the backstop means
+                // every agent acts at the same backstop tick - the jitter would defer the work
+                // without spreading it, which is the whole point (Sol review).
+                auto wait_ms = std::chrono::milliseconds(periodic_bound_ms_);
+                if (force_page_not_before_ms_ != 0 && force_page_.load(std::memory_order_acquire)) {
+                    const auto remaining =
+                        std::chrono::milliseconds{force_page_not_before_ms_ - steady_now_ms()};
+                    if (remaining < wait_ms)
+                        // (std::max), not std::max: MSVC's max() macro would clobber it in a
+                        // windows.h TU - the same convention the journal and runtime headers
+                        // already document for (std::min). std:: qualification does not help;
+                        // the preprocessor expands on the identifier plus '('.
+                        wait_ms = (std::max)(remaining, std::chrono::milliseconds{0});
+                }
+                // #3953 item 3: a send known in flight on either lane at the end of the last
+                // pass is re-checked sooner than the full periodic bound - closes the
+                // throughput cliff a send finishing between kGuardianSendOfferWait (200ms)
+                // and the periodic backstop used to hit. #3980 bounds that clamp (see
+                // compute_wait_clamp): a send whose stall is already counted no longer
+                // clamps, and a compliance orphan on an emptied lane gets one wake at its
+                // stall threshold. Deliberately just a WAIT clamp, not
+                // a wake (no gen bump, no notify_all): R4 ("a refill re-arm does not wait out
+                // the periodic bound") discriminates entirely on nothing but its own re-arm
+                // being able to produce a page inside its spin_until window - an added wake
+                // SOURCE would let an unrelated event satisfy that assertion for the wrong
+                // reason, which is exactly the "hollow test" failure R4's own comment warns
+                // against. A shortened WAIT cannot do that: it only changes how long THIS
+                // loop's own cv.wait_for blocks before re-evaluating its own predicate, so R4
+                // (whose sink is fully synchronous - offer() never returns nullopt there, so
+                // send_clamp is always empty in that test) is untouched.
+                if (send_clamp)
+                    wait_ms = (std::min)(wait_ms, *send_clamp);
+                if (baseline_recheck_pending)
+                    wait_ms = (std::min)(wait_ms, kGuardianSendRecheckInterval);
+                last_computed_wait_ms_.store(static_cast<std::int64_t>(wait_ms.count()),
+                                             std::memory_order_relaxed);
+                sig_->cv.wait_for(lk, wait_ms, [this, seen] {
+                    return sig_->stopping.load(std::memory_order_acquire) || sig_->gen != seen;
+                });
+                if (sig_->stopping.load(std::memory_order_acquire))
+                    break;
+                seen = sig_->gen;
+            } else if (stop_requested()) {
+                break; // neither the boot cycle nor a truncated drain may outlive a stop request
+            }
+            // Re-armed below by a truncated drain or a refill; every other cycle waits.
+            skip_wait = false;
+
+            // MAINTENANCE FIRST, then ONE drain (C0 #2298 + governance f-1/f-3).
+            //
+            // Order matters: paging places entries in the send window, and try_page_batch
+            // does NOT fire the enqueue waker, so running maintenance ahead of the drain
+            // ships anything it paged in the SAME cycle. The previous shape (drain, then
+            // maintenance, then a second conditional drain) needed that extra drain and ran
+            // it un-gated after stop() was already blocked in join().
+            //
+            // Both passes are cadence-gated on steady_clock, NOT on wake count: this worker
+            // wakes on every outbox enqueue, so gating on wakes would tie a full-journal
+            // scan to the event rate. An enqueue wake therefore finds maintenance not due
+            // and proceeds straight to the drain, which is what keeps live-event latency at
+            // the pre-C0 level.
+            const auto now = std::chrono::steady_clock::now();
+            // Consume a pending force only once its jitter deadline has passed. A DEFERRAL, never
+            // a drop: the flag stays set, the wait above is bounded by the deadline, and the next
+            // cycle runs it. (With jitter off the deadline is 0 and this is the plain exchange it
+            // always was.)
+            bool forced_page = false;
+            {
+                std::lock_guard<std::mutex> lk{sig_->mu};
+                const bool deferred =
+                    force_page_not_before_ms_ != 0 && steady_now_ms() < force_page_not_before_ms_;
+                if (!deferred) {
+                    forced_page = force_page_.exchange(false, std::memory_order_acq_rel);
+                    force_page_not_before_ms_ = 0;
+                }
+            }
+            forced_page_unsettled = forced_page; // #2469: settled after the page pass below
+            const bool page_due = forced_page || now - last_page >= maint_.page_interval;
+            const bool prune_due = now - last_prune >= maint_.prune_interval;
+
+            // Prune and page are firewalled SEPARATELY. Sharing one try meant a prune throw
+            // skipped the page that was already marked due - and if that page was FORCED by a
+            // reconnect kick, the kick was silently swallowed for a whole cadence interval
+            // (#2298 Sol review).
+            const auto firewalled = [this](auto&& fn) {
+                try {
+                    fn();
+                    return true;
+                } catch (...) {
+                    const auto n = journal_maint_exceptions_.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (n == 1) {
+                        try {
+                            spdlog::error("Guardian drain worker: journal maintenance pass threw "
+                                          "(firewalled; agent survives, journal retained). Further "
+                                          "occurrences counted only.");
+                        } catch (...) {
+                        }
+                    }
+                    return false;
+                }
+            };
+
+            if (prune_due && !stop_requested()) {
+                GuardianMaintenanceResult prune_result;
+                const bool ok = firewalled([&] { prune_result = maintenance_once({.prune = true}); });
+                // Stamped AFTER the attempt, so the cadence is a minimum GAP rather than
+                // start-to-start. Start-to-start means a pass that runs longer than its own
+                // interval is due again the instant it finishes, which under KvStore contention
+                // degenerates back into continuous scanning (#2298 Sol review).
+                last_prune = std::chrono::steady_clock::now();
+                // The SUCCESS stamp moves only when retention genuinely RAN: the pass did not throw
+                // (ok), a stop did not abort it, and it either applied the delete or verified nothing
+                // was eligible (prune_progress_or_verified, the prune-side mirror of the page stamp's
+                // positive flag). A prune whose scan fails, whose DELETE fails, or that a stop aborts
+                // before the delete returns WITHOUT throwing, so gating on `ok` (or on scan-only
+                // read_ok, as the first cut did) would read a stalled retention loop as fresh - the
+                // same blindness #2452 closes on the page side (Gate 8 UP-7 / UP8-3). The cadence stamp
+                // above deliberately advances regardless (min-GAP pacing). A forward-clock-jump wipe
+                // that deletes the whole journal still advances here (the delete DID succeed) - that is
+                // the L5 clock-guard's job (#2360/#2361), not this gauge's.
+                if (ok && !stop_requested() && prune_result.prune_progress_or_verified)
+                    last_prune_success_steady_ms_.store(success_stamp_now_ms(),
+                                                        std::memory_order_relaxed);
+            }
+
+            GuardianMaintenanceResult page_result;
+            if (page_due && !stop_requested()) {
+                const bool ok = firewalled(
+                    [&] { page_result = maintenance_once({.replay_sent = forced_page, .page = true}); });
+                last_page = std::chrono::steady_clock::now();
+                // The page success stamp is the age gauge an on-call engineer trusts FIRST once the
+                // journal is live, so it must read fresh ONLY when this pass made real replay progress
+                // OR positively verified a clean idle backlog (#2452). page_into_window computes that
+                // as a SINGLE positive signal - progress_or_verified_idle - since only it has full
+                // visibility of every exit; the gate here just consumes it. An earlier per-cause
+                // NEGATIVE enumeration (advance unless deferred/sent-scan/read-failed) kept missing
+                // no-progress exits - boot-barrier, then headroom-blocked and quarantine-only found in
+                // review - because each new exit had to remember to opt out. The positive flag is false
+                // by construction on every early return, so those, plus a stop-aborted or throwing
+                // pass, all read as a growing age; a healthy pass (records placed, or a clean scan that
+                // found nothing to do) reads fresh. Mirrors the prune stamp's prune_progress_or_verified.
+                if (ok && !stop_requested() && page_result.progress_or_verified_idle)
+                    last_page_success_steady_ms_.store(success_stamp_now_ms(),
+                                                       std::memory_order_relaxed);
+                // A FORCED page that never ran must not be lost: re-arm so the next cycle
+                // retries it rather than waiting out a full cadence interval.
+                // ...and one that ran but did NO work because the paging rate-limiter had no
+                // token is equally lost: the pass returns clean, so `ok` alone would drop the
+                // kick and replay would wait out a full cadence interval after a reconnect.
+                if (forced_page && (!ok || page_result.deferred_no_token)) {
+                    // Under sig_->mu, and clearing the deadline with it: the flag and its
+                    // deadline are one piece of state and must be mutated as a pair. Set
+                    // outside the lock, a notify() landing in between would see a zero
+                    // deadline, draw a fresh one, and defer by up to 5 s a re-arm that exists
+                    // precisely because the forced page was LOST - the opposite of the intent.
+                    std::lock_guard<std::mutex> lk{sig_->mu};
+                    force_page_.store(true, std::memory_order_release);
+                    force_page_not_before_ms_ = 0;
+                }
+            }
+            // #2469: the forced page ran, or was re-armed, or a stop skipped it (the next stop
+            // check breaks out). Nothing after this point can lose it.
+            forced_page_unsettled = false;
+
+            if (stop_requested())
+                break;
+            // #4045: persist Spark's staged baseline captures ahead of the drain. Its own firewall
+            // and counter (the persister's, not firewalled_drain/journal_maint_exceptions_): a
+            // baseline write failing must neither skip this cycle's outbox drain nor blur the
+            // journal and delivery counters. Cheap when nothing is staged (one registry_mu_ take, no
+            // allocation) and a no-op while the retry backoff after a failed pass has not elapsed:
+            // it is wake-driven, so enqueue churn cannot drive a retry storm. A pass is budgeted
+            // (tuples, failures, wall), so it stalls the outbox drain for at most its wall budget
+            // plus one in-flight KV write. A pass that ran out of budget with captures still staged
+            // and no failure sets `baselines_more`: the loop then runs again without waiting
+            // (below, after the drain, which would otherwise overwrite skip_wait), so a backlog
+            // larger than one budget drains back to back instead of one pass per wake. A pass that
+            // yielded (to an apply_rules or a fence waiter) sets `baseline_recheck_pending`, which
+            // only clamps the next wait to kGuardianSendRecheckInterval (nothing wakes this thread
+            // when the apply finishes, and a clamp is not a wake source). A
+            // capture's compliant-edge enqueue normally wakes this very cycle, so the record
+            // usually lands within milliseconds; see guardian_baseline_persister.hpp LATENCY for
+            // the honest bound.
+            bool baselines_more = false;
+            baseline_recheck_pending = false;
+            try {
+                const auto baseline_pass = persist_staged_baselines_once();
+                baselines_more = baseline_pass.budget_exhausted;
+                baseline_recheck_pending = baseline_pass.yielded;
+            } catch (...) {
+                // Nothing is lost (staging is untouched by a throw); count it on the persister's
+                // aggregate and log only the first THIS WORKER sees: the latch is local, because the
+                // engine's own firewall shares the counter and must not be able to suppress the
+                // worker's only log line.
+                if (maint_.baselines)
+                    maint_.baselines->note_firewalled_exception();
+                if (!logged_baseline_throw) {
+                    logged_baseline_throw = true;
                     try {
-                        spdlog::error("Guardian drain worker: journal maintenance pass threw "
-                                      "(firewalled; agent survives, journal retained). Further "
-                                      "occurrences counted only.");
+                        spdlog::error("Guardian drain worker: baseline persist step threw "
+                                      "(firewalled; agent survives, staged captures are retried). "
+                                      "Further occurrences counted only.");
                     } catch (...) {
                     }
                 }
-                return false;
             }
-        };
+            const auto drained = firewalled_drain();
+            if (baselines_more && !stop_requested())
+                skip_wait = true; // staged captures remain and nothing failed: go again now
 
-        if (prune_due && !stop_requested()) {
-            GuardianMaintenanceResult prune_result;
-            const bool ok = firewalled([&] { prune_result = maintenance_once({.prune = true}); });
-            // Stamped AFTER the attempt, so the cadence is a minimum GAP rather than
-            // start-to-start. Start-to-start means a pass that runs longer than its own
-            // interval is due again the instant it finishes, which under KvStore contention
-            // degenerates back into continuous scanning (#2298 Sol review).
-            last_prune = std::chrono::steady_clock::now();
-            // The SUCCESS stamp moves only when retention genuinely RAN: the pass did not throw
-            // (ok), a stop did not abort it, and it either applied the delete or verified nothing
-            // was eligible (prune_progress_or_verified, the prune-side mirror of the page stamp's
-            // positive flag). A prune whose scan fails, whose DELETE fails, or that a stop aborts
-            // before the delete returns WITHOUT throwing, so gating on `ok` (or on scan-only
-            // read_ok, as the first cut did) would read a stalled retention loop as fresh - the
-            // same blindness #2452 closes on the page side (Gate 8 UP-7 / UP8-3). The cadence stamp
-            // above deliberately advances regardless (min-GAP pacing). A forward-clock-jump wipe
-            // that deletes the whole journal still advances here (the delete DID succeed) - that is
-            // the L5 clock-guard's job (#2360/#2361), not this gauge's.
-            if (ok && !stop_requested() && prune_result.prune_progress_or_verified)
-                last_prune_success_steady_ms_.store(success_stamp_now_ms(),
-                                                    std::memory_order_relaxed);
-        }
-
-        GuardianMaintenanceResult page_result;
-        if (page_due && !stop_requested()) {
-            const bool ok = firewalled(
-                [&] { page_result = maintenance_once({.replay_sent = forced_page, .page = true}); });
-            last_page = std::chrono::steady_clock::now();
-            // The page success stamp is the age gauge an on-call engineer trusts FIRST once the
-            // journal is live, so it must read fresh ONLY when this pass made real replay progress
-            // OR positively verified a clean idle backlog (#2452). page_into_window computes that
-            // as a SINGLE positive signal - progress_or_verified_idle - since only it has full
-            // visibility of every exit; the gate here just consumes it. An earlier per-cause
-            // NEGATIVE enumeration (advance unless deferred/sent-scan/read-failed) kept missing
-            // no-progress exits - boot-barrier, then headroom-blocked and quarantine-only found in
-            // review - because each new exit had to remember to opt out. The positive flag is false
-            // by construction on every early return, so those, plus a stop-aborted or throwing
-            // pass, all read as a growing age; a healthy pass (records placed, or a clean scan that
-            // found nothing to do) reads fresh. Mirrors the prune stamp's prune_progress_or_verified.
-            if (ok && !stop_requested() && page_result.progress_or_verified_idle)
-                last_page_success_steady_ms_.store(success_stamp_now_ms(),
-                                                   std::memory_order_relaxed);
-            // A FORCED page that never ran must not be lost: re-arm so the next cycle
-            // retries it rather than waiting out a full cadence interval.
-            // ...and one that ran but did NO work because the paging rate-limiter had no
-            // token is equally lost: the pass returns clean, so `ok` alone would drop the
-            // kick and replay would wait out a full cadence interval after a reconnect.
-            if (forced_page && (!ok || page_result.deferred_no_token)) {
-                // Under sig_->mu, and clearing the deadline with it: the flag and its
-                // deadline are one piece of state and must be mutated as a pair. Set
-                // outside the lock, a notify() landing in between would see a zero
-                // deadline, draw a fresh one, and defer by up to 5 s a re-arm that exists
-                // precisely because the forced page was LOST - the opposite of the intent.
-                std::lock_guard<std::mutex> lk{sig_->mu};
-                force_page_.store(true, std::memory_order_release);
-                force_page_not_before_ms_ = 0;
+            // #3953 item 3 / #3980: firewalled like every other read in this bare-thread tail (the
+            // item-13 seam below models exactly this class of exposure) - a std::system_error
+            // from outbox_size() or either executor's mutex lock must not escape this read: the
+            // iteration's catch (#2469) would survive it, but at the cost of the refill check and
+            // a back-off. Fails toward the periodic-bound cadence (no clamp), never a crash.
+            //
+            // COMPLIANCE lane: probe it once per cycle. Its queue can be emptied under a still-
+            // running send (detach_rule() drops the rule's verdict from the outbox), and then no
+            // offer() ever runs again to count that send's stall or notice its completion - the
+            // probe does both (counts the stall at the threshold; reclaims the slot once the send is
+            // done AND the lane is empty). A non-empty lane is left to offer(), which owns the
+            // reclaim/consume decision for its head. Lane-empty is outbox_size()==0 (compliance +
+            // health share that list and that lane).
+            //
+            // LIFECYCLE lane: deliberately NO probe, only a read-only snapshot. On the production
+            // path its head changes only via pop_front_if(event_id) after offer() returned Sent for
+            // that very head, and the page path only appends, so a lifecycle send cannot be in
+            // flight on an emptied lane. The invariant is voided only by concurrent use of the
+            // test-only drain_once() seam (it calls rt_.drain() directly, bypassing the executors).
+            loop_cycles_.fetch_add(1, std::memory_order_relaxed);
+            try {
+                const bool compliance_lane_empty = rt_.outbox_size() == 0;
+                const auto compliance = compliance_send_exec_.probe_orphan(compliance_lane_empty);
+                send_clamp = compute_wait_clamp(lifecycle_send_exec_.in_flight_snapshot(),
+                                                compliance.snapshot, compliance_lane_empty);
+                apply_cross_lane_tail(send_clamp, skip_wait); // #3972: composes by MINIMUM
+            } catch (...) {
+                send_clamp.reset();
             }
-        }
 
-        if (stop_requested())
-            break;
-        // #4045: persist Spark's staged baseline captures ahead of the drain. Its own firewall
-        // and counter (the persister's, not firewalled_drain/journal_maint_exceptions_): a
-        // baseline write failing must neither skip this cycle's outbox drain nor blur the
-        // journal and delivery counters. Cheap when nothing is staged (one registry_mu_ take, no
-        // allocation) and a no-op while the retry backoff after a failed pass has not elapsed:
-        // it is wake-driven, so enqueue churn cannot drive a retry storm. A pass is budgeted
-        // (tuples, failures, wall), so it stalls the outbox drain for at most its wall budget
-        // plus one in-flight KV write. A pass that ran out of budget with captures still staged
-        // and no failure sets `baselines_more`: the loop then runs again without waiting
-        // (below, after the drain, which would otherwise overwrite skip_wait), so a backlog
-        // larger than one budget drains back to back instead of one pass per wake. A pass that
-        // yielded (to an apply_rules or a fence waiter) sets `baseline_recheck_pending`, which
-        // only clamps the next wait to kGuardianSendRecheckInterval (nothing wakes this thread
-        // when the apply finishes, and a clamp is not a wake source). A
-        // capture's compliant-edge enqueue normally wakes this very cycle, so the record
-        // usually lands within milliseconds; see guardian_baseline_persister.hpp LATENCY for
-        // the honest bound.
-        bool baselines_more = false;
-        baseline_recheck_pending = false;
-        try {
-            const auto baseline_pass = persist_staged_baselines_once();
-            baselines_more = baseline_pass.budget_exhausted;
-            baseline_recheck_pending = baseline_pass.yielded;
-        } catch (...) {
-            // Nothing is lost (staging is untouched by a throw); count it on the persister's
-            // aggregate and log only the first THIS WORKER sees: the latch is local, because the
-            // engine's own firewall shares the counter and must not be able to suppress the
-            // worker's only log line.
-            if (maint_.baselines)
-                maint_.baselines->note_firewalled_exception();
-            if (!logged_baseline_throw) {
-                logged_baseline_throw = true;
-                try {
-                    spdlog::error("Guardian drain worker: baseline persist step threw "
-                                  "(firewalled; agent survives, staged captures are retried). "
-                                  "Further occurrences counted only.");
-                } catch (...) {
+            // TEST-ONLY item-13 seam: model a throw from the loop's OWN tail (the refill re-arm's
+            // rt_.lifecycle_headroom() - std::mutex::lock can throw - and the cadence arithmetic),
+            // which sits outside every inner firewall. It fires unconditionally when armed, whereas
+            // the real lifecycle_headroom() runs only inside the refill condition below; the point
+            // is only to reach the iteration's catch (#2469), so do not "tighten" this into the
+            // refill condition. Inert in production (default 0; one relaxed load per cycle). Each
+            // armed throw is consumed by one cycle; the worker thread is the only consumer, so the
+            // load-then-decrement needs no compare-exchange.
+            if (inject_loop_tail_throws_.load(std::memory_order_relaxed) > 0) {
+                inject_loop_tail_throws_.fetch_sub(1, std::memory_order_relaxed);
+                throw std::runtime_error{"injected loop-tail throw (item 13 seam)"};
+            }
+
+            // Reconnect refill: while disconnected the send window is normally FULL, so the
+            // kick's page finds no headroom and places nothing. The drain that follows empties
+            // the window - and without this the journal backlog would sit untouched until the
+            // next cadence tick, up to a full page_interval after the link came back
+            // (#2298 Sol review).
+            //
+            // The condition is deliberately narrow, because a loose one reintroduces the very
+            // scan amplification the cadence exists to prevent (#2298 Gate 4 UP-2, which is
+            // exactly what the first version of this re-arm did): "records_paged == 0" is ALSO
+            // true in the benign steady state where every candidate is already a window member,
+            // and "drained > 0" is true for any compliance/health send that has nothing to do
+            // with lifecycle window space. Together those made a routine event stream re-arm on
+            // every cycle. Requiring headroom_blocked - a candidate the window could not fit -
+            // plus headroom actually existing NOW means we only re-attempt when a real backlog
+            // is waiting and the drain genuinely made room for it.
+            // Re-arm only once there is room for the SMALLEST batch that was actually blocked.
+            // "any headroom > 0" fired when one slot opened for a batch needing up to 256, so
+            // force_page_ re-armed every cycle and each forced page is a full journal scan -
+            // UP-2's amplification back in the recovery regime (#2345 / Sol).
+            //
+            // skip_wait is set TOO. force_page_ alone only takes effect on the next wake, and an
+            // untruncated drain sleeps the whole periodic bound (5 s in production) before that
+            // happens - a latency the existing 20 ms-bound reconnect tests masked entirely.
+            // Order matters: the cheap local checks first, so a pass with nothing blocked does not
+            // take outbox_mu_ at all (#2345 Gate 2 sec-LOW).
+            const auto cycle_end = std::chrono::steady_clock::now();
+            if (page_result.headroom_blocked && page_result.min_blocked_headroom > 0 && drained > 0 &&
+                cycle_end - last_refill_page >= kGuardianMinRefillInterval &&
+                rt_.lifecycle_headroom() >= page_result.min_blocked_headroom) {
+                // Deliberately NOT jittered, and any inherited deadline is cleared: this re-arm is
+                // backlog RECOVERY on one agent that just made room for a batch it knows is
+                // waiting, already floored by kGuardianMinRefillInterval and gated on real
+                // headroom. Deferring it would fight the recovery loop rather than spread a fleet.
+                // Flag and deadline are set together under sig_->mu - they are one piece of state.
+                {
+                    std::lock_guard<std::mutex> lk{sig_->mu};
+                    force_page_.store(true, std::memory_order_release);
+                    force_page_not_before_ms_ = 0;
                 }
+                skip_wait = true; // act on it NOW, not after the backstop
+                last_refill_page = cycle_end;
             }
-        }
-        const auto drained = firewalled_drain();
-        if (baselines_more && !stop_requested())
-            skip_wait = true; // staged captures remain and nothing failed: go again now
-
-        // #3953 item 3 / #3980: firewalled like every other read in this bare-thread tail (the
-        // item-13 seam below models exactly this class of exposure) - a std::system_error
-        // from outbox_size() or either executor's mutex lock must not escape and kill the
-        // one-shot worker. Fails toward the periodic-bound cadence (no clamp), never a crash.
-        //
-        // COMPLIANCE lane: probe it once per cycle. Its queue can be emptied under a still-
-        // running send (detach_rule() drops the rule's verdict from the outbox), and then no
-        // offer() ever runs again to count that send's stall or notice its completion - the
-        // probe does both (counts the stall at the threshold; reclaims the slot once the send is
-        // done AND the lane is empty). A non-empty lane is left to offer(), which owns the
-        // reclaim/consume decision for its head. Lane-empty is outbox_size()==0 (compliance +
-        // health share that list and that lane).
-        //
-        // LIFECYCLE lane: deliberately NO probe, only a read-only snapshot. On the production
-        // path its head changes only via pop_front_if(event_id) after offer() returned Sent for
-        // that very head, and the page path only appends, so a lifecycle send cannot be in
-        // flight on an emptied lane. The invariant is voided only by concurrent use of the
-        // test-only drain_once() seam (it calls rt_.drain() directly, bypassing the executors).
-        loop_cycles_.fetch_add(1, std::memory_order_relaxed);
-        try {
-            const bool compliance_lane_empty = rt_.outbox_size() == 0;
-            const auto compliance = compliance_send_exec_.probe_orphan(compliance_lane_empty);
-            send_clamp = compute_wait_clamp(lifecycle_send_exec_.in_flight_snapshot(),
-                                            compliance.snapshot, compliance_lane_empty);
-            apply_cross_lane_tail(send_clamp, skip_wait); // #3972: composes by MINIMUM
         } catch (...) {
-            send_clamp.reset();
-        }
-
-        // TEST-ONLY item-13 seam: model a throw from the loop's OWN tail (the refill re-arm's
-        // rt_.lifecycle_headroom() - std::mutex::lock can throw - and the cadence arithmetic),
-        // which sits outside every inner firewall. It fires unconditionally when armed, whereas
-        // the real lifecycle_headroom() runs only inside the refill condition below; the point
-        // is only to reach the thread lambda's TOP-LEVEL catch, so do not "tighten" this into
-        // the refill condition. Inert in production (default false; one relaxed load per cycle).
-        // Placed after the top-of-cycle stop gate, so it cannot fire on a cycle where a stop was
-        // already observed; a stop landing mid-drain is only seen next cycle, but the throw kills
-        // this one-shot worker so no next cycle runs regardless.
-        if (inject_loop_tail_throw_.exchange(false, std::memory_order_relaxed))
-            throw std::runtime_error{"injected loop-tail throw (item 13 seam)"};
-
-        // Reconnect refill: while disconnected the send window is normally FULL, so the
-        // kick's page finds no headroom and places nothing. The drain that follows empties
-        // the window - and without this the journal backlog would sit untouched until the
-        // next cadence tick, up to a full page_interval after the link came back
-        // (#2298 Sol review).
-        //
-        // The condition is deliberately narrow, because a loose one reintroduces the very
-        // scan amplification the cadence exists to prevent (#2298 Gate 4 UP-2, which is
-        // exactly what the first version of this re-arm did): "records_paged == 0" is ALSO
-        // true in the benign steady state where every candidate is already a window member,
-        // and "drained > 0" is true for any compliance/health send that has nothing to do
-        // with lifecycle window space. Together those made a routine event stream re-arm on
-        // every cycle. Requiring headroom_blocked - a candidate the window could not fit -
-        // plus headroom actually existing NOW means we only re-attempt when a real backlog
-        // is waiting and the drain genuinely made room for it.
-        // Re-arm only once there is room for the SMALLEST batch that was actually blocked.
-        // "any headroom > 0" fired when one slot opened for a batch needing up to 256, so
-        // force_page_ re-armed every cycle and each forced page is a full journal scan -
-        // UP-2's amplification back in the recovery regime (#2345 / Sol).
-        //
-        // skip_wait is set TOO. force_page_ alone only takes effect on the next wake, and an
-        // untruncated drain sleeps the whole periodic bound (5 s in production) before that
-        // happens - a latency the existing 20 ms-bound reconnect tests masked entirely.
-        // Order matters: the cheap local checks first, so a pass with nothing blocked does not
-        // take outbox_mu_ at all (#2345 Gate 2 sec-LOW).
-        const auto cycle_end = std::chrono::steady_clock::now();
-        if (page_result.headroom_blocked && page_result.min_blocked_headroom > 0 && drained > 0 &&
-            cycle_end - last_refill_page >= kGuardianMinRefillInterval &&
-            rt_.lifecycle_headroom() >= page_result.min_blocked_headroom) {
-            // Deliberately NOT jittered, and any inherited deadline is cleared: this re-arm is
-            // backlog RECOVERY on one agent that just made room for a batch it knows is
-            // waiting, already floored by kGuardianMinRefillInterval and gated on real
-            // headroom. Deferring it would fight the recovery loop rather than spread a fleet.
-            // Flag and deadline are set together under sig_->mu - they are one piece of state.
-            {
-                std::lock_guard<std::mutex> lk{sig_->mu};
+            note_loop_fault("an iteration of the loop");
+            if (forced_page_unsettled) {
+                forced_page_unsettled = false;
                 force_page_.store(true, std::memory_order_release);
-                force_page_not_before_ms_ = 0;
             }
-            skip_wait = true; // act on it NOW, not after the backstop
-            last_refill_page = cycle_end;
+            loop_fault_backoff();
+            if (stop_requested())
+                break;
+            // The back-off replaced this cycle's wait, so the next one runs at once. A one-off
+            // fault then costs only the back-off; a persistent one runs at most one iteration
+            // per back-off.
+            skip_wait = true;
         }
     }
 }

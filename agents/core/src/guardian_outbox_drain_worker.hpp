@@ -158,6 +158,13 @@ inline constexpr std::size_t kGuardianDrainBudget = 512;
 /// condition-variable wait is no bound at all, because that wait returns immediately whenever
 /// an enqueue already moved the generation (#2345 Gate 4 UP-1).
 inline constexpr std::chrono::milliseconds kGuardianMinRefillInterval{1'000};
+/// #2469: the longest back-off loop() takes after catching a fault inside one iteration. The
+/// actual back-off is the smaller of this and the periodic bound, so a test worker with a
+/// few-millisecond bound recovers in a few milliseconds without a setting of its own.
+inline constexpr std::chrono::milliseconds kLoopFaultBackoffMax{1'000};
+/// #2469: the back-off sleeps in slices no longer than this, checking stop_requested() between
+/// them, so stop() never waits out the whole back-off before its join returns.
+inline constexpr std::chrono::milliseconds kLoopFaultBackoffSlice{10};
 
 /// How far a RECONNECT-forced page may be deferred when jitter is on (item 12). Small on
 /// purpose: the kick exists for promptness, and replay volume is bucket-paced anyway, so a
@@ -391,17 +398,17 @@ public:
         return force_page_not_before_ms_;
     }
 
-    /// TEST-ONLY: arm a ONE-SHOT throw in loop()'s own tail - the un-firewalled arithmetic and
+    /// TEST-ONLY: arm `count` throws in loop()'s own tail - the un-firewalled arithmetic and
     /// the refill re-arm's rt_.lifecycle_headroom() call (std::mutex::lock can throw
     /// std::system_error), which sit OUTSIDE every inner firewall. Nothing in production can
-    /// make that tail throw, so the thread lambda's top-level catch and its
-    /// journal_maint_exceptions_ increment are otherwise unexercised (flip item 13). The seam
-    /// fires exactly once and kills this one-shot worker, so it is a boolean, not a countdown -
-    /// a second cycle can never consume a second throw. Relaxed atomic, written before start()
-    /// (thread creation is the happens-before edge), read only on the worker thread; no lock,
-    /// no mtx_ contact. No production caller.
-    void inject_loop_tail_throw_for_test() noexcept {
-        inject_loop_tail_throw_.store(true, std::memory_order_relaxed);
+    /// make that tail throw, so the iteration's catch in loop() (#2469), its back-off and its
+    /// journal_maint_exceptions_ increment are otherwise unexercised (flip item 13). Each cycle
+    /// that reaches the tail consumes one armed throw, so a count models a persistent fault
+    /// that later clears. Replaces any count still pending. Relaxed atomic, written before
+    /// start() (thread creation is the happens-before edge), consumed only on the worker
+    /// thread; no lock, no mtx_ contact. No production caller.
+    void inject_loop_tail_throw_for_test(std::uint64_t count = 1) noexcept {
+        inject_loop_tail_throws_.store(count, std::memory_order_relaxed);
     }
 
     /// TEST-ONLY (#5766): arm a ONE-SHOT throw inside one of wrapped_send()'s three fail-open read
@@ -725,9 +732,9 @@ private:
     /// Seeded TRUE so the first cycle replays the journal at boot without waiting out
     /// kDefaultPageInterval.
     std::atomic<bool> force_page_{true};
-    /// TEST-ONLY one-shot: make loop()'s tail throw once (item 13). Consumed by exchange, so it
-    /// arms a single throw. Default false = inert in production (one relaxed load per cycle).
-    std::atomic<bool> inject_loop_tail_throw_{false};
+    /// TEST-ONLY: throws still to fire in loop()'s tail (item 13, #2469). One consumed per cycle
+    /// that reaches the tail. Default 0 = inert in production (one relaxed load per cycle).
+    std::atomic<std::uint64_t> inject_loop_tail_throws_{0};
     /// Seam body for set_hold_read_fault_point_for_test(): throws once if `point` is armed.
     /// Called only as the first statement inside wrapped_send()'s three try blocks. Out of line
     /// so the header needs no <stdexcept>.
