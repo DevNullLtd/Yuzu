@@ -9329,6 +9329,28 @@ Before upgrading any component:
     server first is advisable, but not required. Rolling the server back only removes the eight families. With several
     core replicas the gauges are per replica; sum them in a query, never in an alert.
   - See [Metrics](metrics.md#spark-file-verification-fleet-gauges-7658).
+- [ ] **New Spark Registry verification fleet gauges (auto-on; ten new `{os}` fleet gauge families on the server, one new alert rule, and eight new agent heartbeat tags, #7658):** on server upgrade, the server
+  publishes `yuzu_fleet_agents_spark_registry_verify_launched{os}`, `..._verify_admission_rejected{os}`, `..._verify_lost{os}`, `..._verify_undecided{os}`,
+  `..._verify_name_undecided{os}`, `yuzu_fleet_agents_spark_registry_commit_name_missing{os}`, `..._verify_strike_faults{os}`, the lane maximum
+  `yuzu_fleet_spark_registry_verify_workers_active_max{os}` and the two meta gauges `yuzu_fleet_agents_spark_registry_verify_reporting{os}` and
+  `yuzu_fleet_agents_spark_registry_verify_tag_rejected{os}`.
+  - **What you will see on every fleet, including an all-legacy one.** The two meta gauges publish **`0` for each `os` with an agent heard from in the last 90 s**: that `0`
+    means no agent reports the verification tags, which is neither a sign that anything is wrong nor a measurement of anything. The seven counts and the lane maximum stay
+    **absent**: absent means not measured, never clean. A `0` count is reassuring only where `..._verify_reporting` is above `0` and `..._verify_tag_rejected` is `0`;
+    do not write `or vector(0)` around a count or the maximum. `os="unknown"` has no match in `yuzu_fleet_agents_by_os`. When the last agent of an `os` ages out, all ten series
+    for it disappear at the next sweep. The family is a diagnostic, not evidence that Guardian or the Registry mechanism is enforcing.
+  - **No agent-upgrade effect today.** An agent ships the eight verification tags (the `yuzu.spark_registry_verify_*` tags and `yuzu.spark_registry_commit_name_missing`) only when the Registry path check is configured (interval above 0) and its Registry
+    mechanism has committed a watch, and no released agent arms a Registry watch, so upgrading agents changes nothing on the wire. The tags carry no user, process or key-path
+    identity.
+  - **One alert rule ships with them, and it is not calibrated.** `YuzuSparkRegistryVerifyLaneSaturated` (warning, in `docs/prometheus/yuzu-alerts.yml`) reads only the lane maximum and
+    fires when the largest verification-lane occupancy any one Windows agent reports stays at or above the lane cap (4) for 15 minutes. Its threshold and hold are not derived from fleet data and
+    must be re-derived before the Registry path check is enabled at scale; until then it can fire only on a forged heartbeat. No alert reads a count, and the alert reads only the lane maximum, so a stopped health sweep leaves it on a stale reading (the freshness gauge shows it; no shipped alert reads that gauge yet). No action is needed on upgrade.
+  - **Mixed versions.** An older server ignores the unknown tags and an older agent ships none, so either way the fleet reads as not measured. Upgrading the server first is advisable,
+    but not required. Rolling the server back only removes the ten families. With several core replicas the gauges are per replica; a sum of the counts in a query is a plain total with one replica, and a replica move can double count for up to 90 s;
+    never sum in an alert, and take the maximum, not the sum, of the lane gauge.
+  - **Heartbeat tag limit.** An engaged Windows agent carries eight more heartbeat tags. A heartbeat over the gateway's limit (more than 512 status tags) loses every status tag with no
+    `..._tag_rejected` increment; see [Metrics](metrics.md#spark-registry-verification-fleet-gauges-7658) and #10044.
+  - See [Metrics](metrics.md#spark-registry-verification-fleet-gauges-7658).
 - [ ] **Changed agent signal handling (Linux/macOS):** graceful shutdown now runs
   on a dedicated watcher thread (fixes an abort/hang class on `SIGTERM`), and a
   **second** `SIGTERM`/`SIGINT` immediately hard-exits the agent (exit 1) —

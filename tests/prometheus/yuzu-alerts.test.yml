@@ -9921,6 +9921,592 @@ tests:
           - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
             value: 1
 
+  # ── YuzuSparkRegistryVerifyLaneSaturated (#7658) ───────────────────────────────
+  #
+  # yuzu_fleet_spark_registry_verify_workers_active_max{os} is a server-owned MAX gauge (the largest
+  # Registry verification lane occupancy any one agent reported), cleared and rebuilt each sweep and
+  # exported PER core replica, so these cases feed it directly, one series per replica. The rule is
+  #   last_over_time((max by (job, os) (yuzu_fleet_spark_registry_verify_workers_active_max{os="windows"}))[5m:1m]) >= 4
+  #   for: 15m
+  # Gap policy: carry the last AGGREGATED fleet maximum across missing evaluations for under 5
+  # minutes, then require it at or above the cap for 15 minutes. A gap is a staleness marker
+  # (`stale`) in these inputs: a bare missing sample (`_`) would be carried by the default 5 minute
+  # lookback and prove nothing about the rule's own carry. Gaps of 3 and 7 minutes are tested, never
+  # one that sits on the 5 minute boundary (the range ends differ between Prometheus majors).
+  #
+  # Every boundary below was measured with promtool 3.13.1 (the digest-pinned image) at a 1m sample
+  # and evaluation interval, by running each case alone. Left-open ranges (Prometheus 3.x) set them.
+  # The cases do not cover a 15s or 30s rule interval.
+  #
+  # Mutation-checked: each mutation was applied to the rule's own text and every case was run alone
+  # against it (RED = the case fails, so the mutation is caught). Mutation -> cases RED:
+  #   `>= 4` -> `> 4`                  -> RV1 RV3 RV5 RV6 RV7 RV8 RV9a RV9b RV9c RV11 RV13 RV14
+  #   `>= 4` -> `>= 3`                 -> RV2 RV13
+  #   `for: 15m` -> `10m`              -> RV1 RV3 RV6 RV7 RV8 RV9a RV9b RV9c RV10 RV11 RV14
+  #   `for: 15m` -> `14m` or `16m`     -> RV1 RV6 RV7 RV8 RV9a RV9b RV9c RV10 RV11 RV14
+  #   `last_over_time` and its subquery
+  #     removed (instant form)         -> RV5 RV9a RV9b RV9c RV14
+  #   `[5m:1m]` -> `[10m:1m]`          -> RV5 RV9b
+  #   `[5m:1m]` -> `[4m:1m]`           -> RV9b
+  #   `[5m:1m]` -> `[1m:1m]`           -> RV5 RV9a RV9b RV9c RV14
+  #   `[5m:1m]` -> `[5m:2m]`           -> RV3 RV6 RV9a RV9b RV13
+  #   `last_over_time` -> `max_over_time` (the dedup family's temporal form)
+  #                                    -> RV3 RV13 RV14 RV15
+  #   `max by (job, os)` removed       -> RV1 RV3 RV5 RV6 RV7 RV8 RV9a RV9b RV9c RV10 RV11 RV13 RV14
+  #                                       (the alert then carries an instance label)
+  #   `max by` -> `sum by`             -> RV16
+  #   `{os="windows"}` removed         -> RV12
+  # NOT caught, and not expected to be: `[5m:1m]` -> `[6m:1m]` leaves every case green. RV9b asserts the
+  # alert is still pending at minute 13 (4 minutes into its gap, so a 4 minute carry is RED) and
+  # gone by minute 15 (a 7 minute gap), so a carry of 5 or 6 minutes both pass: the carry's exact length
+  # is pinned only to that range.
+  # RV11 and RV7 are CHARACTERISATIONS of limits, not endorsements: a fleet maximum cannot tell one stuck
+  # agent from several taking the cap in turn, and a server restart can resolve or restart the alert.
+  # RV16 is an addition to the plan's RV1 to RV15: without it `max by` -> `sum by` leaves every other
+  # case green, because every other case has a single reporting series or a 4/0 pair.
+  # RV17 is a characterisation of the known stale-hold limit (a frozen sweep keeps the alert firing); it
+  # kills no mutation of the rule and is not in the table above.
+
+  # CASE RV1 -- one agent at the cap from the first evaluation: pending at once, quiet at 14 minutes, firing at 15
+  # and still firing at 30. The label set is asserted exactly: job, os, mechanism, severity, no instance.
+  - interval: 1m
+    name: spark registry verify lane saturated - a lane at its cap fires after the 15 minute hold
+    input_series:
+      - series: 'yuzu_fleet_spark_registry_verify_workers_active_max{os="windows",job="yuzu",instance="s1"}'
+        values: "4x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 0m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 14m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE RV2 -- 3 is one below the cap: never pending and never firing, checked past the hold.
+  - interval: 1m
+    name: spark registry verify lane saturated - a lane one below the cap never starts
+    input_series:
+      - series: 'yuzu_fleet_spark_registry_verify_workers_active_max{os="windows",job="yuzu",instance="s1"}'
+        values: "3x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 0m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 0m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 15m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE RV3 -- at the cap on 11 samples (minutes 0 to 10), then 0: pending until the computed 0 at minute 11, never
+  # firing. RED under a 10 minute hold (it would fire at minute 10).
+  - interval: 1m
+    name: spark registry verify lane saturated - a cap held for 10 minutes then released never fires
+    input_series:
+      - series: 'yuzu_fleet_spark_registry_verify_workers_active_max{os="windows",job="yuzu",instance="s1"}'
+        values: "4x10 0x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 11m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 16m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE RV4 -- the lane gauge has no series (no Registry verification reporter): the other family members are
+  # present so the case is not vacuous. Absent is not 0 and not at the cap.
+  - interval: 1m
+    name: spark registry verify lane saturated - an absent gauge never starts
+    input_series:
+      - series: 'yuzu_fleet_agents_spark_registry_verify_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "4x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 0m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 15m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE RV5 -- a single sample at 4 and then a staleness marker: pending while the last computed value is
+  # carried (minute 3), inactive once the carry ends (minute 6), never firing.
+  - interval: 1m
+    name: spark registry verify lane saturated - one sample at the cap is carried under 5 minutes then dropped
+    input_series:
+      - series: 'yuzu_fleet_spark_registry_verify_workers_active_max{os="windows",job="yuzu",instance="s1"}'
+        values: "4 stale"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 0m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 3m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 3m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 6m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 6m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+
+  # CASE RV6 -- 0 for minutes 0 to 4, then 4 from minute 5: pending at 5, firing 15 minutes later (minute 20) and quiet
+  # one evaluation earlier (minute 19).
+  - interval: 1m
+    name: spark registry verify lane saturated - the hold is counted from the first computed 4
+    input_series:
+      - series: 'yuzu_fleet_spark_registry_verify_workers_active_max{os="windows",job="yuzu",instance="s1"}'
+        values: "0x4 4x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 19m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE RV7 -- replica s1 reports 4 for minutes 0 to 5 and then its series goes stale; replica s2 reports 4 from minute 6
+  # (a failover: the same value under a new instance label). One alert with no instance label, and the
+  # hold is not restarted: firing at minute 15 exactly as for a single series.
+  - interval: 1m
+    name: spark registry verify lane saturated - an agent seen on another replica keeps one alert and its hold
+    input_series:
+      - series: 'yuzu_fleet_spark_registry_verify_workers_active_max{os="windows",job="yuzu",instance="s1"}'
+        values: "4x5 stale"
+      - series: 'yuzu_fleet_spark_registry_verify_workers_active_max{os="windows",job="yuzu",instance="s2"}'
+        values: "_x6 4x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 14m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE RV8 -- replica s1 at 4 and replica s2 at 0 for the whole run: fires, as ONE alert without an instance label.
+  - interval: 1m
+    name: spark registry verify lane saturated - the larger replica value decides
+    input_series:
+      - series: 'yuzu_fleet_spark_registry_verify_workers_active_max{os="windows",job="yuzu",instance="s1"}'
+        values: "4x40"
+      - series: 'yuzu_fleet_spark_registry_verify_workers_active_max{os="windows",job="yuzu",instance="s2"}'
+        values: "0x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 14m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE RV9a -- at 4 for minutes 0 to 9, no sample for minutes 10 to 12 (3 minutes, under the 5 minute carry), 4 again
+  # from minute 13: the last computed value is carried, so the alert stays pending through the gap and fires
+  # at minute 15 exactly as it would have without the gap.
+  - interval: 1m
+    name: spark registry verify lane saturated - a 3 minute gap is bridged and the hold keeps its schedule
+    input_series:
+      - series: 'yuzu_fleet_spark_registry_verify_workers_active_max{os="windows",job="yuzu",instance="s1"}'
+        values: "4x9 stale _x2 4x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 11m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 14m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE RV9b -- at 4 for minutes 0 to 9, no sample for minutes 10 to 16 (7 minutes, past the 5 minute carry), 4 again from
+  # minute 17: the carry ends, the pending alert is dropped (minute 15 is quiet where it would have fired),
+  # and the hold restarts: pending at 17, quiet at 31, firing at 32.
+  - interval: 1m
+    name: spark registry verify lane saturated - a 7 minute gap restarts the hold
+    input_series:
+      - series: 'yuzu_fleet_spark_registry_verify_workers_active_max{os="windows",job="yuzu",instance="s1"}'
+        values: "4x9 stale _x6 4x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 13m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 15m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 16m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 17m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 31m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 32m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE RV9c -- at 4 with a lone staleness marker at minutes 4, 9 and 14 (an evaluation that sees no sample): each is
+  # covered by the carry, so the alert fires on its original schedule at minute 15 and is not restarted.
+  - interval: 1m
+    name: spark registry verify lane saturated - single missing evaluations do not restart the hold
+    input_series:
+      - series: 'yuzu_fleet_spark_registry_verify_workers_active_max{os="windows",job="yuzu",instance="s1"}'
+        values: "4x3 stale 4x4 stale 4x4 stale 4x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 4m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 9m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 14m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE RV10 -- 16 (the largest value the wire accepts) is at or above the cap: fires after the hold.
+  - interval: 1m
+    name: spark registry verify lane saturated - a value far above the cap fires
+    input_series:
+      - series: 'yuzu_fleet_spark_registry_verify_workers_active_max{os="windows",job="yuzu",instance="s1"}'
+        values: "16x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 14m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE RV11 -- CHARACTERISATION of a limit, not a defect: replica s1 and replica s2 alternate 4 and 0 out of phase, so no
+  # single series is ever at the cap for two samples in a row, yet the fleet maximum is 4 on every sample and
+  # the alert fires at minute 15. No lane need be pinned, and no form over a fleet maximum can tell the two
+  # apart.
+  - interval: 1m
+    name: spark registry verify lane saturated - two agents taking the cap in turn fire (the limit of a MAX)
+    input_series:
+      - series: 'yuzu_fleet_spark_registry_verify_workers_active_max{os="windows",job="yuzu",instance="s1"}'
+        values: "4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4"
+      - series: 'yuzu_fleet_spark_registry_verify_workers_active_max{os="windows",job="yuzu",instance="s2"}'
+        values: "0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0 4 0"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 14m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE RV12 -- os=linux at 4 for the whole run: never pending and never firing (the rule is Windows-only).
+  - interval: 1m
+    name: spark registry verify lane saturated - a lane gauge for another operating system is ignored
+    input_series:
+      - series: 'yuzu_fleet_spark_registry_verify_workers_active_max{os="linux",job="yuzu",instance="s1"}'
+        values: "4x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 0m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 15m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE RV13 -- at 4 for minutes 0 to 20 (firing from 15), then 3 from minute 21: the carry does not hold the alert, it
+  # resolves at the first evaluation after the step that computes 3 (minute 21) and does not return.
+  - interval: 1m
+    name: spark registry verify lane saturated - a computed 3 resolves a firing alert at once
+    input_series:
+      - series: 'yuzu_fleet_spark_registry_verify_workers_active_max{os="windows",job="yuzu",instance="s1"}'
+        values: "4x20 3x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 21m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 21m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 22m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples: []
+
+  # CASE RV14 -- CHARACTERISATION of a limit (the siblings' SM23a): firing, then the series is absent for minutes 20 and 21
+  # (the carry keeps it firing), then other agents report back first at 0 on minutes 22 and 23 (a computed 0
+  # resolves the alert), then the affected agent returns at 4 on minute 24: pending at 24, quiet at 38 and
+  # firing again at 39, 15 minutes after the 4 returns.
+  - interval: 1m
+    name: spark registry verify lane saturated - a server restart resolves a firing alert and the hold starts again
+    input_series:
+      - series: 'yuzu_fleet_spark_registry_verify_workers_active_max{os="windows",job="yuzu",instance="s1"}'
+        values: "4x19 stale _ 0 0 4x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 19m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 21m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 22m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 23m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 24m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 38m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 39m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE RV15 -- one minute at the cap every five minutes and 2 otherwise: each peak is replaced by the next computed 2, so
+  # the alert is never firing. This is the case a max_over_time form would fail (it keeps the latest peak in
+  # the window and fires at minute 15).
+  - interval: 1m
+    name: spark registry verify lane saturated - a peak that recovered is not carried
+    input_series:
+      - series: 'yuzu_fleet_spark_registry_verify_workers_active_max{os="windows",job="yuzu",instance="s1"}'
+        values: "4 2 2 2 2 4 2 2 2 2 4 2 2 2 2 4 2 2 2 2 4 2 2 2 2 4 2 2 2 2 4 2 2 2 2 4 2 2 2 2 4 2 2 2 2 4 2 2 2 2 4 2 2 2 2 4 2 2 2 2 4"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 16m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 41m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 50m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 60m
+        exp_samples: []
+
+  # CASE RV16 -- two replicas each at 2 (a lane half full): the sum would be 4, the maximum is 2. Never pending and never
+  # firing, because the cap is per agent and the rule takes a maximum, not a sum.
+  - interval: 1m
+    name: spark registry verify lane saturated - occupancies of different agents do not add
+    input_series:
+      - series: 'yuzu_fleet_spark_registry_verify_workers_active_max{os="windows",job="yuzu",instance="s1"}'
+        values: "2x40"
+      - series: 'yuzu_fleet_spark_registry_verify_workers_active_max{os="windows",job="yuzu",instance="s2"}'
+        values: "2x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 0m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="pending"}'
+        eval_time: 15m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE RV17 -- CHARACTERISATION of a known limit, not an endorsement: the lane maximum stays flat at 4 for 30 minutes
+  # while yuzu_fleet_health_sweep_last_success_timestamp_seconds is frozen at its first value (the sweep stopped
+  # succeeding, so the gauge is stale, not a live reading). The rule reads only the maximum, so it fires at minute 15
+  # and keeps firing: a stale gauge holds the alert exactly as a live one would. The second expression records
+  # how old the frozen timestamp is (1800 s at minute 30), the signal a freshness guard would read. A guard on
+  # that timestamp is a follow-up, NOT part of this rule; when it lands this case changes and RV17 must go
+  # with it, never be edited quietly to green. The author of a guard must also seed a FRESH last-success
+  # series into RV1-RV16, not only change RV17: those cases carry no such series, so a guard would
+  # silence every one of them.
+  - interval: 1m
+    name: spark registry verify lane saturated - a frozen sweep holds the alert (known limit)
+    input_series:
+      - series: 'yuzu_fleet_spark_registry_verify_workers_active_max{os="windows",job="yuzu",instance="s1"}'
+        values: "4x40"
+      - series: 'yuzu_fleet_health_sweep_last_success_timestamp_seconds{job="yuzu",instance="s1"}'
+        values: "0x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 14m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryVerifyLaneSaturated", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'time() - max(yuzu_fleet_health_sweep_last_success_timestamp_seconds)'
+        eval_time: 30m
+        exp_samples:
+          - labels: '{}'
+            value: 1800
+
   # -- Workflow-run saturation and integrity (group yuzu-dispatch, #2146) -----------------------
   #
   # Four rules, four metric families, every series pre-seeded to 0 at boot by
