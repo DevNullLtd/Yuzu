@@ -28,7 +28,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - A lower `errored_rules` when devices with errored rules are offline.
 - After a server restart `errored_rules` can read low, down to `0`, until agents have reconnected (a direct agent's retry delay can reach 5 minutes after a long outage).
 - "Online" means a live session on any server replica for REST and MCP, and this server's sessions for the dashboard.
-- A device whose disconnect no server recorded can count as online until the session timeout lapses (90 seconds by default; a changed `heartbeat_timeout` applies to sessions the serving server holds itself); a gateway-connected device whose session the serving server holds stays counted until it reconnects or that server restarts.
+- A device whose disconnect no server recorded can count as online until the session timeout lapses (90 seconds by default; a raised `heartbeat_timeout` applies to sessions the serving server holds itself). The dashboard's Guardian page still counts a gateway-connected device whose disconnect notice was lost until it reconnects or the server restarts.
 
 **What to do.** For the old meaning, use `errored_rules + offline_errored_rules`: it does not depend on which agents are online. The two are separate reads, so a write between them can skew the sum briefly. Retry on `503`.
 

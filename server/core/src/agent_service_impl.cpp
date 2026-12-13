@@ -1115,9 +1115,8 @@ grpc::Status AgentServiceImpl::Heartbeat(grpc::ServerContext* context,
 
     // #1000 / arch-S2: per-heartbeat work (health upsert, metrics,
     // fleet_snapshot push) lives in HeartbeatIngestion so the direct and
-    // gateway-batch paths cannot drift. `touch_activity` is direct-only
-    // — gateway-routed agents have their activity timestamp refreshed
-    // through ProxyRegister + the gateway's own bookkeeping.
+    // gateway-batch paths cannot drift. `touch_activity` stays at
+    // each call site: here, and in BatchHeartbeat for gateway-routed agents.
     registry_.touch_activity(agent_id);
     if (heartbeat_ingestion_) {
         // Gate 7 UP-10 — isolate ingest failures. An exception here would

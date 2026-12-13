@@ -5025,3 +5025,33 @@ TEST_CASE("#5649: a replay is a no-op (no leaf signed), but a replay that re-enr
     CHECK(h.metrics.counter("yuzu_server_gateway_route_desync_total",
                             {{"op", "proxy_register"}, {"outcome", "replay_noop"}}).value() == 1.0);
 }
+
+TEST_CASE("BatchHeartbeat refreshes a gateway session's activity (#7553)",
+          "[pg][gateway_route_wiring]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, gwroutewiring_tpl);
+    BatchHbFixture f(db.dsn());
+    const auto session_id = f.register_live("agent-quiet-1");
+
+    f.registry.reap_stale_sessions(std::chrono::seconds(-1));
+    REQUIRE(f.registry.online_ids().empty());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    (void)f.heartbeat({session_id});
+    CHECK(f.registry.online_ids() == std::vector<std::string>{"agent-quiet-1"});
+}
+
+TEST_CASE("BatchHeartbeat for a session this replica replaced does not refresh the new one (#7553)",
+          "[pg][gateway_route_wiring]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, gwroutewiring_tpl);
+    BatchHbFixture f(db.dsn());
+    const auto session_id = f.register_live("agent-quiet-2");
+    // A newer local session the route directory has not recorded: the old id still resolves.
+    auto req = make_gw_register(f.auth_mgr, "agent-quiet-2");
+    (void)f.registry.register_agent(req.info());
+
+    f.registry.reap_stale_sessions(std::chrono::seconds(-1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    const auto resp = f.heartbeat({session_id});
+    REQUIRE(resp.acknowledged_count() == 1); // it resolved, so the guard is what is under test
+    CHECK(f.registry.online_ids().empty());
+}

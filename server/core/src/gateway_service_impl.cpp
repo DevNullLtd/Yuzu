@@ -1765,6 +1765,10 @@ grpc::Status GatewayUpstreamServiceImpl::BatchHeartbeat(grpc::ServerContext* con
                           onbehalf::sanitize_for_log(hb.session_id(), kMaxGatewaySessionIdLen));
             continue;
         }
+        // #7553: a gateway agent's session is refreshed only here (the direct path does it in
+        // Heartbeat). Current session only, so a superseded one cannot keep its successor fresh.
+        if (registry_.session_is(agent_id, hb.session_id()))
+            registry_.touch_activity(agent_id);
         // #1000 / arch-S2: shared HeartbeatIngestion keeps the per-heartbeat
         // work (health upsert, metrics, fleet_snapshot push) identical to
         // the direct-heartbeat path so the two cannot drift.
