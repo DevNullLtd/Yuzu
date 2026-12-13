@@ -584,6 +584,77 @@ TEST_CASE("outbound_transport: a 2xx after the kernel ACKed an unread body is De
     CHECK(*cs[0].kernel_bytes_received_at_action >= cs[0].request_head.size() + 4096);
 }
 
+// ── A-NS2 rev 1: a reset socket is not "all acknowledged" ─────────────────────
+
+namespace {
+
+/// A config whose response handler waits `pause` before the transport takes its ack sample
+/// (the hook runs ahead of the sample), so a reset the server sent with the answer has been
+/// processed by then: the sample sees the socket as the kernel left it.
+ob::TransportConfig config_pausing_at_response_handler(Ms pause) {
+    auto c = test_config();
+    c.fault_hook = [pause](ob::TransportHook h) {
+        if (h == ob::TransportHook::ResponseHandler)
+            std::this_thread::sleep_for(pause);
+    };
+    return c;
+}
+
+} // namespace
+
+TEST_CASE("outbound_transport: an early 2xx answered and reset over an unread body is never "
+          "Definite (A-NS2 rev 1, O-0.2b B1)",
+          "[outbound_transport]") {
+    // The server reads the head only, answers 200 with Content-Length: 0 and resets (an RST goes
+    // out because the body is unread), so the body, larger than the server's window and smaller
+    // than the client's send buffer, was never read. The client's socket is in TCP_CLOSE when the
+    // ack sample is taken (the handler waits for the reset), and the guard's J.3 reading reports
+    // 0 unacked payload for such a socket whatever was queued. That must not read as
+    // "acknowledged": FinalMidBody (Ambiguous), never Complete.
+    fv::Script s = fv::Script::early_final(200);
+    s.response.body.clear(); // 200 with Content-Length: 0
+    s.after = fv::After::Reset;
+    fv::ListenerOptions o = scripted({s});
+    o.rcvbuf = 16384;
+    fv::Listener l{o};
+    REQUIRE(l.ok());
+    ob::HttplibOutboundTransport t(config_pausing_at_response_handler(300ms));
+    const auto d = deadline_in(3000ms);
+    const auto tr = timed_send(t, post(l.url(), body_of_size(256 * 1024)), d);
+    YUZU_CHECK_SEND(tr.r, O::Ambiguous, R::FinalMidBody);
+    CHECK(tr.r.core.status == 200);
+    CHECK(within_hard_end(tr, d));
+    const auto cs = settled(l, 1);
+    INFO(describe(cs));
+    REQUIRE(cs.size() == 1);
+    CHECK(cs[0].body_bytes_at_action == 0); // the application never read the body
+}
+
+TEST_CASE("outbound_transport: the same answer after the server read the whole body is Definite "
+          "(A-NS2 rev 1 control)",
+          "[outbound_transport]") {
+    // Control for the case above: same request, same slow handler, same listener window, but the
+    // server reads the whole body first and then answers 200 with Content-Length: 0 and a FIN
+    // (not a reset). The sample reads the socket in CLOSE_WAIT with nothing unacknowledged.
+    fv::Response r;
+    r.status = 200; // Content-Length: 0
+    fv::ListenerOptions o = scripted({fv::Script::respond(r)});
+    o.rcvbuf = 16384;
+    fv::Listener l{o};
+    REQUIRE(l.ok());
+    ob::HttplibOutboundTransport t(config_pausing_at_response_handler(300ms));
+    const auto d = deadline_in(3000ms);
+    const std::string body = body_of_size(256 * 1024);
+    const auto tr = timed_send(t, post(l.url(), body), d);
+    YUZU_CHECK_SEND(tr.r, O::Definite, R::Complete);
+    CHECK(tr.r.core.status == 200);
+    CHECK(within_hard_end(tr, d));
+    const auto cs = settled(l, 1);
+    INFO(describe(cs));
+    REQUIRE(cs.size() == 1);
+    CHECK(cs[0].body_complete);
+}
+
 // ── R7, R8, R5: the guard decides the release, never the outcome ─────────────
 
 TEST_CASE("outbound_transport: a success whose drain wait times out returns the CLEAN core (R7)",
