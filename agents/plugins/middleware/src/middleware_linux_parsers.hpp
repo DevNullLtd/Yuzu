@@ -29,16 +29,17 @@
  * WalkLimits (clamped there to the production ceilings kMaxRows, kMaxRowBytes), and handed to the
  * runner, which charges it per row. The walk keeps only its own entries-visited allowance
  * (WalkBudget): 65536 directory entries across every listing of the action; the runner turns its
- * exhaustion into `walk:row_cap` and ends the walk. /proc/self/mountinfo is read once per dispatch;
- * a path on, under or containing a network mount of that snapshot is skipped before any syscall
- * touches it (a mount made later is not seen, and an unreadable table is reported as
+ * exhaustion into `walk:row_cap` and ends the walk. /proc/self/mountinfo is read once per dispatch,
+ * through the shared bounded reader (yuzu::shared::fs_walk::read_network_mounts,
+ * agents/shared/mount_table_read.hpp); a path on, under or containing a network mount of that
+ * snapshot is skipped before any syscall touches it (a mount made later is not seen, and a table
+ * that cannot be read in full, or has a line that cannot be parsed, is reported as
  * `mountinfo:unreadable`).
  *
  * PRIVATE COPIES. These are copied from agents/plugins/runtimes/src/runtimes_linux_parsers.hpp
- * (adapted to this Fs): finish_dir_open, open_child, scan_mounts,
- * production_config and the kMountinfo* constants. Follow-up OWED, no tracking issue yet: once the
- * in-flight runtimes work (SAM.1) has landed, hoist them into agents/shared so both plugins include
- * one copy. Until then a fix to one copy is a fix to the other. This copy alone carries the
+ * (adapted to this Fs): finish_dir_open and open_child. Follow-up OWED, no tracking issue yet: once
+ * the in-flight runtimes work (SAM.1) has landed, hoist them into agents/shared so both plugins
+ * include one copy. Until then a fix to one copy is a fix to the other. This copy alone carries the
  * t_touch_log test seam (the runtimes copy has none); a hoist must keep it.
  */
 #pragma once
@@ -49,11 +50,10 @@
 
 #if !defined(_WIN32)
 
-#include <network_fstype.hpp>      // yuzu::shared::is_network_fstype, network_mount_points
+#include <mount_table_read.hpp>    // yuzu::shared::fs_walk::read_network_mounts
+#include <network_fstype.hpp>      // yuzu::shared::touches_network_mount
 #include <posix_dir_walk.hpp>      // yuzu::shared::walk_dir_capped
 #include <posix_secure_read.hpp>   // yuzu::shared::ScopedDir, read_file_no_follow_at
-
-#include <yuzu/agent/scoped_fd.hpp> // yuzu::agent::ScopedFd (agents/core; POSIX-only header)
 
 #include <spdlog/spdlog.h>
 
@@ -79,11 +79,6 @@ using yuzu::shared::ConstraintAccumulator;
 // -- bounds ---------------------------------------------------------------------------------
 
 inline constexpr std::size_t kMaxEntriesVisited = 65536;
-/// /proc/self/mountinfo is STREAMED (procfs reports st_size 0 and a container host's table runs to
-/// tens of megabytes); see runtimes_linux_parsers.hpp for the measurements behind these.
-inline constexpr std::size_t kMountinfoChunk = 64 * 1024;
-inline constexpr std::size_t kMaxMountinfoLine = 64 * 1024;
-inline constexpr std::size_t kMaxMountinfoBytes = 256 * 1024 * 1024;
 
 /// The bounds one action's walk runs under; a parameter so every bound is testable without
 /// thousands of files. `rows` and `row_bytes` default to the production ceilings and are clamped to
@@ -98,7 +93,8 @@ struct WalkLimits {
 
 /// The walk's bounds plus the absolute mount points of the network filesystems to keep away from
 /// (empty: no guard, the unit-suite default). `mountinfo_unreadable`: the mount table could not be
-/// read in full (the walk still runs, guarded only by the mounts read).
+/// read in full, or one of its lines could not be parsed (the walk still runs, guarded only by the
+/// mounts read).
 struct WalkConfig {
     WalkLimits limits{};
     std::vector<std::string> network_mounts{};
@@ -372,74 +368,16 @@ static_assert(MiddlewareFs<LinuxFs>, "LinuxFs must satisfy the runner's Fs conce
 
 // -- mount table ------------------------------------------------------------------------------
 
-/// The mount table at `path` (production: /proc/self/mountinfo) reduced to its network mount
-/// points, streamed line-wise. `ok` is false when it cannot be read in full (absent, refused, not
-/// a regular file, an I/O error, more than `max_total` bytes, or a line too long to keep, which is
-/// skipped and the scan goes on): the caller then records `mountinfo:unreadable`.
-struct MountScan {
-    std::vector<std::string> network_mounts;
-    bool ok = false;
-};
-
-/// scan_mounts is a DECLARED EXCEPTION to the hop-by-hop rule: `path` is opened by name, so only
-/// the leaf is O_NOFOLLOW and production's `/proc/self` magic link is followed. This is the same
-/// read the `runtimes` plugin makes; procfs is kernel-controlled and a swapped link cannot name
-/// another process's table.
-inline MountScan scan_mounts(const char* path, std::size_t max_total = kMaxMountinfoBytes) {
-    MountScan s;
-    const int fd = ::open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    if (fd < 0) return s;
-    const yuzu::agent::ScopedFd guard_fd{fd};
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return s;
-    const auto take = [&s](std::string_view lines) {
-        for (auto& m : yuzu::shared::network_mount_points(lines)) s.network_mounts.push_back(std::move(m));
-    };
-    std::string chunk(kMountinfoChunk, '\0');
-    std::string pending; // the unfinished last line of what has been read so far
-    std::size_t total = 0;
-    bool whole = true;     // false once a line was too long to keep
-    bool skipping = false; // inside such a line: drop bytes up to its newline
-    for (;;) {
-        const ssize_t n = ::read(fd, chunk.data(), chunk.size());
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return s;
-        }
-        if (n == 0) break;
-        total += static_cast<std::size_t>(n);
-        if (total > max_total) return s;
-        std::string_view in{chunk.data(), static_cast<std::size_t>(n)};
-        if (skipping) {
-            const auto nl = in.find('\n');
-            if (nl == std::string_view::npos) continue; // still inside the long line
-            in.remove_prefix(nl + 1);
-            skipping = false;
-        }
-        pending.append(in);
-        if (const auto nl = pending.rfind('\n'); nl != std::string::npos) {
-            take(std::string_view{pending}.substr(0, nl + 1));
-            pending.erase(0, nl + 1);
-        }
-        if (pending.size() > kMaxMountinfoLine) {
-            pending.clear();
-            skipping = true;
-            whole = false;
-        }
-    }
-    if (!skipping) take(pending);
-    s.ok = whole;
-    return s;
-}
-
-/// Production's WalkConfig: the default bounds plus the network mount points read from
-/// /proc/self/mountinfo (`mountinfo:unreadable` when it cannot be read in full).
+/// Production's WalkConfig: the default bounds plus the network mount points the shared reader found
+/// (`mountinfo:unreadable` when the table could not be read in full or a line of it could not be parsed; the
+/// mounts that were parsed still guard the walk). The reader is a parameter (the live read by default) so a test
+/// can feed a failed, a partial or a clean one.
 [[nodiscard]] inline WalkConfig production_config(
-    const char* mountinfo_path = "/proc/self/mountinfo") {
-    auto scan = scan_mounts(mountinfo_path);
+    yuzu::shared::fs_walk::NetworkMounts (*read_mounts)() = &yuzu::shared::fs_walk::read_network_mounts) {
+    auto read = read_mounts();
     WalkConfig cfg;
-    cfg.network_mounts = std::move(scan.network_mounts);
-    cfg.mountinfo_unreadable = !scan.ok;
+    cfg.network_mounts = std::move(read.mounts);
+    cfg.mountinfo_unreadable = !read.complete;
     return cfg;
 }
 
