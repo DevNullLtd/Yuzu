@@ -124,3 +124,64 @@ TEST_CASE("start token: a sealed body with a non-canonical number, a count of th
         st::seal(kStartTokenPrefix, kStartSealLabel, "1.5." + qh + "." + kBindingA + ".x", key), hash_of(1),
         kBindingA, key));
 }
+
+namespace {
+
+std::string binding_n(unsigned n) {
+    std::string b(64, '0');
+    const std::string digits = std::to_string(n);
+    b.replace(b.size() - digits.size(), digits.size(), digits);
+    return b;
+}
+
+} // namespace
+
+TEST_CASE("start ledger: begin is true once per binding", "[file_search][file_search_start]") {
+    StartLedger ledger;
+    CHECK(ledger.begin(kBindingA));
+    CHECK_FALSE(ledger.begin(kBindingA));
+    CHECK(ledger.begin(kBindingB));
+    CHECK_FALSE(ledger.begin(kBindingB));
+}
+
+TEST_CASE("start ledger: a token redeems once, for its own binding and serial only",
+          "[file_search][file_search_start]") {
+    StartLedger ledger;
+    CHECK(ledger.issue(kBindingA) == 0); // no entry yet
+    REQUIRE(ledger.begin(kBindingA));
+    REQUIRE(ledger.begin(kBindingB));
+
+    const auto first = ledger.issue(kBindingA);
+    REQUIRE(first != 0);
+    CHECK_FALSE(ledger.take(kBindingB, first)); // another binding
+    CHECK_FALSE(ledger.take(kBindingA, 0));
+    CHECK_FALSE(ledger.take(kBindingA, first + 1));
+    CHECK(ledger.take(kBindingA, first));
+    CHECK_FALSE(ledger.take(kBindingA, first)); // a second use
+
+    // a newer token replaces the outstanding one: the stale serial is refused
+    const auto second = ledger.issue(kBindingA);
+    const auto third = ledger.issue(kBindingA);
+    REQUIRE(second != 0);
+    REQUIRE(third != second);
+    CHECK_FALSE(ledger.take(kBindingA, second));
+    CHECK(ledger.take(kBindingA, third));
+}
+
+TEST_CASE("start ledger: the 257th binding evicts the oldest entry and only that one",
+          "[file_search][file_search_start]") {
+    StartLedger ledger;
+    for (unsigned i = 0; i < kMaxStartBindings; ++i)
+        REQUIRE(ledger.begin(binding_n(i)));
+    const auto oldest = ledger.issue(binding_n(0));
+    const auto newest = ledger.issue(binding_n(255));
+    REQUIRE(oldest != 0);
+    REQUIRE(newest != 0);
+
+    REQUIRE(ledger.begin(binding_n(256)));
+    CHECK_FALSE(ledger.take(binding_n(0), oldest)); // evicted: its token is refused
+    CHECK(ledger.issue(binding_n(0)) == 0);
+    CHECK(ledger.take(binding_n(255), newest)); // every other entry survives
+    CHECK_FALSE(ledger.begin(binding_n(1)));
+    CHECK(ledger.begin(binding_n(0))); // an evicted binding can begin again
+}

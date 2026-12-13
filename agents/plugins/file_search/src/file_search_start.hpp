@@ -22,9 +22,12 @@
 
 #include "file_search_volumes.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -117,5 +120,64 @@ template <class T> [[nodiscard]] std::optional<T> parse_decimal(std::string_view
         return std::nullopt;
     return token;
 }
+
+/// The most approval bindings the ledger remembers at once; the oldest is dropped for the 257th.
+inline constexpr std::size_t kMaxStartBindings = 256;
+
+/// One entry per approval binding: the binding has begun a chain, and holds at most one outstanding token.
+/// Entries are added only for first calls that carry a binding, and a binding is made only by the server
+/// for a call a human approved, so the ledger cannot be flooded. Nothing is durable: a restart forgets it,
+/// and every token with it (the token's own key is per process as well).
+///
+/// ponytail: a linear scan of at most 256 short strings. An evicted binding's token is refused and costs
+/// that caller a new approval; an evicted binding can begin again only if the agent is handed its first
+/// command a second time. Raise kMaxStartBindings if either is ever seen.
+class StartLedger {
+public:
+    /// True once per binding: the call that begins its chain. False for a binding that has begun.
+    [[nodiscard]] bool begin(std::string_view binding) {
+        const std::lock_guard<std::mutex> lock(mu_);
+        if (find(binding) != entries_.end())
+            return false;
+        if (entries_.size() >= kMaxStartBindings)
+            entries_.pop_front();
+        entries_.push_back({std::string(binding), 0});
+        return true;
+    }
+
+    /// The serial of a new outstanding token for a begun binding (replacing any other), 0 when it has none.
+    [[nodiscard]] std::uint64_t issue(std::string_view binding) {
+        const std::lock_guard<std::mutex> lock(mu_);
+        const auto it = find(binding);
+        if (it == entries_.end())
+            return 0;
+        it->serial = next_++;
+        return it->serial;
+    }
+
+    /// True only for the binding's outstanding serial, and clears it: a token redeems once.
+    [[nodiscard]] bool take(std::string_view binding, std::uint64_t serial) {
+        const std::lock_guard<std::mutex> lock(mu_);
+        const auto it = find(binding);
+        if (serial == 0 || it == entries_.end() || it->serial != serial)
+            return false;
+        it->serial = 0;
+        return true;
+    }
+
+private:
+    struct Entry {
+        std::string binding;
+        std::uint64_t serial; // 0: no token outstanding
+    };
+
+    [[nodiscard]] std::deque<Entry>::iterator find(std::string_view binding) {
+        return std::ranges::find_if(entries_, [&](const Entry& e) { return e.binding == binding; });
+    }
+
+    std::mutex mu_;
+    std::deque<Entry> entries_;
+    std::uint64_t next_{1};
+};
 
 } // namespace yuzu::file_search
