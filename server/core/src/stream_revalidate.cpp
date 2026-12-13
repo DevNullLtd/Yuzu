@@ -222,11 +222,21 @@ StreamAuthorityWatch::Decision StreamAuthorityWatch::judge(const StreamRecheck& 
             }
         }
         // A readable credential with an unreadable scope store is one unreadable spell: it
-        // rides the same grace, measured from the last full confirmation.
-        if (degraded)
+        // rides the same grace, measured from the last full confirmation. So does a credential
+        // answered from a cache the database has not freshly confirmed (kValidStale): a definitive
+        // answer above still closes at once, but nothing is credited.
+        if (degraded || verdict == auth::CredentialCheck::kValidStale)
             verdict = auth::CredentialCheck::kIndeterminate;
     }
-    switch (grace_.on_verdict(verdict)) {
+    // The grace is measured from when the database confirmed the answer, not from when this
+    // recheck read it. A fresh confirmation sets the mark first and is then moved back by its age.
+    const auto confirmed_at = now() - answer.confirmation_age;
+    if (verdict != auth::CredentialCheck::kValid)
+        grace_.confirmed_no_later_than(confirmed_at);
+    const auto outcome = grace_.on_verdict(verdict);
+    if (verdict == auth::CredentialCheck::kValid)
+        grace_.confirmed_no_later_than(confirmed_at);
+    switch (outcome) {
     case RevalidateGrace::Outcome::kContinue:
         return Decision{};
     case RevalidateGrace::Outcome::kCloseCredentialRevoked:

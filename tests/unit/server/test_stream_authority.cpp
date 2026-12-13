@@ -190,6 +190,135 @@ TEST_CASE("stream_authority: an unreadable session store is kIndeterminate, neve
     r.auth_mgr.set_session_store(nullptr);
 }
 
+// #7815 UP-7: a session served from a cache the database has not freshly confirmed must not reset
+// the outage grace, or the 30 s cache bound and the grace add up.
+TEST_CASE("stream_authority: a cookie served from an unrefreshed session cache rides the grace "
+          "from the last database confirmation",
+          "[pg][stream_authority][7815]") {
+    namespace sr = yuzu::server::stream_revalidate;
+    using namespace std::chrono_literals;
+    using Act = sr::StreamAuthorityWatch::Action;
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    ExecutionOwnerRig r{db.dsn()};
+    SessionStore sessions{r.pool};
+    REQUIRE(sessions.is_open());
+    r.auth_mgr.set_session_store(&sessions);
+
+    // An elevated session needs no store read for its scope; a plain one reads the grants.
+    const bool elevated = GENERATE(false, true);
+    CAPTURE(elevated);
+    const std::string user = elevated ? "dan" : "mina";
+    const auto token = r.cookie_session(user);
+    if (elevated)
+        REQUIRE(r.auth_mgr.elevate_session(token, 600s).has_value());
+    const auto cookie = ExecutionOwnerRig::cookie(token);
+    const auto req = std::make_shared<const httplib::Request>(request_with(cookie));
+
+    std::chrono::steady_clock::time_point now{std::chrono::steady_clock::time_point{} + 1h};
+    sr::StreamAuthorityWatch::Config cfg; // production tick, grace and lifetime
+    cfg.tick_jitter_max = 0ms;
+    cfg.grace_jitter_max = 0ms;
+    auto api = sr::make_stream_authority_api(
+        sr::recheck_via_auth_routes(*r.auth), {}, nullptr, [&now] { return now; }, cfg);
+    const auto watch_for = [&] {
+        return sr::make_stream_watch(api, req, user, {{"Execution", "Read"}}, {std::nullopt});
+    };
+    // Only the session store fails: the grant reads behind the gate keep answering.
+    yuzu::test::SqlFault no_generation{
+        r.pool, "ALTER TABLE session_store.session_meta RENAME TO session_meta_gone",
+        "ALTER TABLE session_store.session_meta_gone RENAME TO session_meta"};
+    yuzu::test::SqlFault no_sessions{r.pool,
+                                     "ALTER TABLE session_store.sessions RENAME TO sessions_gone",
+                                     "ALTER TABLE session_store.sessions_gone RENAME TO sessions"};
+    // Time passes for the watch and for the replica's session view alike.
+    const auto elapse = [&](std::chrono::milliseconds by) {
+        now += by;
+        r.auth_mgr.age_session_generation_refresh_for_test(by);
+        r.auth_mgr.expire_session_generation_poll_for_test();
+    };
+
+    SECTION("attached while healthy") {
+        auto watch = watch_for();
+        elapse(cfg.tick);
+        REQUIRE(watch.on_pass().action == Act::kContinue);
+        const auto confirmed = now;
+        no_generation.arm();
+        no_sessions.arm();
+
+        elapse(12s);
+        const auto stale = recheck(r, cookie, user);
+        CHECK(stale.credential == auth::CredentialCheck::kValidStale);
+        CHECK(stale.confirmation_age >= 12s);
+        REQUIRE(stale.scope.has_value());
+        const auto folded = api->recheck(*req, user, {{"Response", "Read"}, {"Execution", "Read"}});
+        CHECK(folded.credential == auth::CredentialCheck::kValidStale);
+        CHECK(folded.confirmation_age >= 12s);
+        // Ordinary requests and the other revalidation callers are unchanged.
+        CHECK(r.session_of(cookie).has_value());
+        CHECK(r.auth->revalidate_stream(*req, user, auth::CredentialReadMode::kAuthoritative) ==
+              auth::CredentialCheck::kValid);
+        CHECK(watch.on_pass().action == Act::kContinue);
+
+        // The view ages on the real clock too, so leave a second either side of the deadline.
+        elapse(std::chrono::duration_cast<std::chrono::milliseconds>(confirmed + 29s - now));
+        CHECK(watch.on_pass().action == Act::kContinue);
+        now += 2s; // no recheck is due: the deadline armed above closes it
+        const auto closed = watch.on_pass();
+        CHECK(closed.action == Act::kClose);
+        CHECK(closed.reason == sr::StreamCloseReason::kAuthUnavailable);
+    }
+    SECTION("attached on an already unrefreshed cache") {
+        // What the attach itself does: one validation, the last one the database answers.
+        REQUIRE(recheck(r, cookie, user).credential == auth::CredentialCheck::kValid);
+        no_generation.arm();
+        no_sessions.arm();
+        elapse(20s);
+        auto watch = watch_for();
+        elapse(11s); // past the 30 s cache bound: the first recheck cannot read the session
+        const auto closed = watch.on_pass();
+        CHECK(closed.action == Act::kClose);
+        CHECK(closed.reason == sr::StreamCloseReason::kAuthUnavailable);
+    }
+    r.auth_mgr.set_session_store(nullptr);
+}
+
+TEST_CASE("stream_authority: a healthy session store never looks unconfirmed",
+          "[pg][stream_authority][7815]") {
+    namespace sr = yuzu::server::stream_revalidate;
+    using namespace std::chrono_literals;
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    ExecutionOwnerRig r{db.dsn()};
+    SessionStore sessions{r.pool};
+    REQUIRE(sessions.is_open());
+    r.auth_mgr.set_session_store(&sessions);
+    const auto token = r.cookie_session("mina");
+    const auto cookie = ExecutionOwnerRig::cookie(token);
+    const auto req = std::make_shared<const httplib::Request>(request_with(cookie));
+    std::chrono::steady_clock::time_point now{std::chrono::steady_clock::time_point{} + 1h};
+    sr::StreamAuthorityWatch::Config cfg;
+    cfg.tick_jitter_max = 0ms;
+    cfg.grace_jitter_max = 0ms;
+    auto api = sr::make_stream_authority_api(
+        sr::recheck_via_auth_routes(*r.auth), {}, nullptr, [&now] { return now; }, cfg);
+    auto watch = sr::make_stream_watch(api, req, "mina", {{"Execution", "Read"}}, {std::nullopt});
+    for (int tick = 0; tick < 12; ++tick) { // two minutes, four grace windows
+        CAPTURE(tick);
+        now += cfg.tick;
+        // Ten seconds since the last poll: this recheck polls, and the poll answers.
+        r.auth_mgr.age_session_generation_refresh_for_test(cfg.tick);
+        r.auth_mgr.expire_session_generation_poll_for_test();
+        CHECK(watch.on_pass().action == sr::StreamAuthorityWatch::Action::kContinue);
+    }
+    CHECK(recheck(r, cookie, "mina").credential == auth::CredentialCheck::kValid);
+    // Another caller holds the poll slot: a view a few seconds old is still confirmed.
+    r.auth_mgr.suppress_session_generation_poll_for_test();
+    r.auth_mgr.age_session_generation_refresh_for_test(4s);
+    const auto lost = recheck(r, cookie, "mina");
+    CHECK(lost.credential == auth::CredentialCheck::kValid);
+    CHECK(lost.confirmation_age >= 4s);
+    r.auth_mgr.set_session_store(nullptr);
+}
+
 TEST_CASE("stream_authority: a grant that no longer exists is a Forbidden scope on a valid credential",
           "[pg][stream_authority][7815]") {
     YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);

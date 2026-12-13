@@ -136,6 +136,7 @@ StreamAuthorityApi::RecheckFn recheck_via_auth_routes(AuthRoutes& auth) {
         auth::CredentialCheck credential = auth::CredentialCheck::kValid;
         std::vector<ScopeRead> scopes;
         scopes.reserve(targets.size());
+        std::chrono::milliseconds confirmation_age{0};
         for (const auto& target : targets) {
             if (credential_rank(credential) >= credential_rank(auth::CredentialCheck::kRevoked)) {
                 // The credential is gone: the later reads cannot matter (the watch consults the
@@ -153,10 +154,13 @@ StreamAuthorityApi::RecheckFn recheck_via_auth_routes(AuthRoutes& auth) {
                                                       target.securable, target.operation);
             if (credential_rank(answer.credential) > credential_rank(credential))
                 credential = answer.credential;
+            confirmation_age = std::max(confirmation_age, answer.confirmation_age);
             scopes.push_back(answer.scope ? to_scope_read(*answer.scope)
                                           : to_scope_read(answer.scope.error()));
         }
-        return StreamRecheck{credential, std::move(scopes)};
+        StreamRecheck out{credential, std::move(scopes)};
+        out.confirmation_age = confirmation_age;
+        return out;
     };
 }
 

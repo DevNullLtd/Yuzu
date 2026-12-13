@@ -112,10 +112,17 @@ enum class CredentialCheck : int {
     /// PRODUCER INVARIANT: every site that returns this must be bounded by a
     /// staleness limit the consumer knows about. `McpStreamPump` clamps its
     /// authoritative floor forward by `Config::revalidate_max_staleness`, which
-    /// is wired from the ONE current producer's cache TTL
-    /// (`EnginePrincipalStore::kAuthCacheTtl`). A second producer with a longer
-    /// window, added without raising that config, would silently over-grant
-    /// grace — the clamp would credit a confirmation that never happened.
+    /// is wired from its ONE producer's cache TTL, the engine liveness cache
+    /// (`EnginePrincipalStore::kAuthCacheTtl`). A second producer reaching that
+    /// pump with a longer window, added without raising that config, would
+    /// silently over-grant grace — the clamp would credit a confirmation that
+    /// never happened.
+    ///
+    /// The other producer is `AuthRoutes::stream_authority`, for a session
+    /// cookie served from a cache that was not freshly confirmed
+    /// (`kSessionConfirmationFreshness`). It never reaches the pump
+    /// (`revalidate_stream` reports such a session as `kValid`); its consumer,
+    /// `StreamAuthorityWatch`, rides it like `kIndeterminate`.
     kValidStale,
 };
 
@@ -135,6 +142,12 @@ enum class CredentialReadMode : int {
     /// `AuthManager::validate_session` in both modes (see `revalidate_stream`).
     kAuthoritative,
 };
+
+/// How old the last successful session-generation poll may be for a cached session still to count
+/// as freshly confirmed by the database (#7815, stream rechecks only). Above the ~1 s poll
+/// interval, so that a validation which lost the single-flight poll to another caller is not called
+/// stale.
+inline constexpr std::chrono::milliseconds kSessionConfirmationFreshness{5000};
 
 /// Whether a session validation counts as ACTIVITY. Passed explicitly (no default) to
 /// `AuthManager::validate_session`, so each caller states whether the read may slide the idle
@@ -1205,8 +1218,14 @@ public:
     /// `unreadable`, when non-null, is set to true if the nullopt came from a session or account
     /// store read that could not be completed, and to false otherwise. The return value does not
     /// change: an unreadable store never yields a session.
-    std::optional<Session> validate_session(const std::string& token, SessionTouch touch,
-                                            bool* unreadable = nullptr) const;
+    ///
+    /// `confirmation_age`, when non-null, is set to how long ago the database confirmed the
+    /// answer: zero for a session just read from the store (and for the store-less deployment),
+    /// otherwise the age of the last successful session-generation poll, which is what a cache
+    /// hit or an unreadable answer rests on. Reading it costs no database round trip.
+    std::optional<Session>
+    validate_session(const std::string& token, SessionTouch touch, bool* unreadable = nullptr,
+                     std::chrono::milliseconds* confirmation_age = nullptr) const;
 
     /// Authoritative read of `token`'s durable MFA proof for the approver freshness gate
     /// (#6079). Always goes to `SessionStore::find` (never the validate cache), so a cached
@@ -1238,8 +1257,9 @@ private:
     /// the store-less deployment keeps the legacy body unchanged. A degraded
     /// authoritative read for an uncached token fails the request (401), never a
     /// silent grant.
-    std::optional<Session> validate_session_durable(const std::string& token, bool idle_enabled,
-                                                    SessionTouch touch, bool* unreadable) const;
+    std::optional<Session>
+    validate_session_durable(const std::string& token, bool idle_enabled, SessionTouch touch,
+                             bool* unreadable, std::chrono::milliseconds* confirmation_age) const;
 
     /// Account gate for a session built from a store row (the only way a session reaches the
     /// `validate_session_durable` cache). Closed three-way on `auth_source`: `local` is
@@ -2146,6 +2166,9 @@ private:
     /// rbac_store bounded-stale-serve pattern, ADR-2002 §4). No-op-false without
     /// a store. Takes `session_gen_mtx_`; caller must NOT hold it.
     [[nodiscard]] bool session_generation_view_stale() const;
+
+    /// Age of the last successful session-generation poll; nullopt if none ever succeeded.
+    [[nodiscard]] std::optional<std::chrono::milliseconds> session_generation_age() const;
 
     /// Shared body of every enrollment/pending store call: resolves the attached
     /// AuthDB (null => `StoreError::Unavailable`, fail closed) and counts a

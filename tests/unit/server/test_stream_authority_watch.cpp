@@ -266,6 +266,47 @@ TEST_CASE("an unreadable credential store rides the grace window, then closes", 
     CHECK(d.cause == Cause::kDegradedGraceExpired);
 }
 
+TEST_CASE("an answer from an unconfirmed cache rides the grace from the confirmation it names",
+          "[stream][watch][7815]") {
+    Fixture f;
+    f.answer.credential = CredentialCheck::kValidStale;
+    f.answer.confirmation_age = 8s; // confirmed 2 s after attach, seen at the 10 s tick
+    CHECK(f.pass_at_next_check().action == Act::kContinue);
+    f.answer.confirmation_age = 18s;
+    CHECK(f.pass_at_next_check().action == Act::kContinue);
+    f.advance(30s - 20s); // the deadline: 30 s after attach, the older of the two marks
+    CHECK(f.watch->on_pass().action == Act::kContinue);
+    f.advance(1ms);
+    const auto d = f.watch->on_pass();
+    CHECK(d.action == Act::kClose);
+    CHECK(d.reason == Reason::kAuthUnavailable);
+}
+
+TEST_CASE("an unconfirmed cache answer still closes on a definitive change",
+          "[stream][watch][7815]") {
+    Fixture f;
+    f.answer.credential = CredentialCheck::kValidStale;
+    f.answer.scopes = {admitted(set_of({"a1"}))};
+    const auto d = f.pass_at_next_check();
+    CHECK(d.action == Act::kClose);
+    CHECK(d.reason == Reason::kAuthorityChanged);
+}
+
+TEST_CASE("the grace after a confirmed answer is measured from when the database confirmed it",
+          "[stream][watch][7815]") {
+    Fixture f;
+    f.answer.confirmation_age = 4s;
+    REQUIRE(f.pass_at_next_check().action == Act::kContinue); // at 10 s: confirmed at 6 s
+    f.answer.credential = CredentialCheck::kIndeterminate;
+    f.answer.confirmation_age = 0ms;
+    CHECK(f.pass_at_next_check().action == Act::kContinue); // 20 s
+    CHECK(f.pass_at_next_check().action == Act::kContinue); // 30 s
+    f.advance(6s);                                          // 36 s: on the deadline
+    CHECK(f.watch->on_pass().action == Act::kContinue);
+    f.advance(1ms);
+    CHECK(f.watch->on_pass().action == Act::kClose);
+}
+
 TEST_CASE("the grace bound holds with tick and grace jitter enabled: the provider's wait lands "
           "just past the grace deadline",
           "[stream][watch][7815]") {

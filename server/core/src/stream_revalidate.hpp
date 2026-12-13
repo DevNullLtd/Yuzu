@@ -24,6 +24,7 @@
 /// lifetime cap (#7815). Neither class is thread safe: one instance per stream, driven from the
 /// stream's own provider thread.
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -87,6 +88,13 @@ public:
 
     /// Feed one tick's verdict; updates grace state and returns the wire outcome.
     Outcome on_verdict(auth::CredentialCheck verdict);
+
+    /// The last confirmation was older than the clock says: move it back to `at` (never forward),
+    /// so the next indeterminate spell is measured from there. A spell already armed keeps its
+    /// deadline.
+    void confirmed_no_later_than(std::chrono::steady_clock::time_point at) {
+        last_authoritative_ok_ = std::min(last_authoritative_ok_, at);
+    }
 
     /// When the current indeterminate spell's budget runs out, if one is armed. A caller that
     /// ticks less often than its grace can judge the deadline between ticks with the same
@@ -174,6 +182,8 @@ struct StreamRecheck {
 
     auth::CredentialCheck credential;
     std::vector<ScopeRead> scopes;
+    /// How long ago the database confirmed the credential verdict; zero for a fresh read.
+    std::chrono::milliseconds confirmation_age{0};
 };
 
 /// The closed set of reasons a server-initiated close names on the wire (the final frame's

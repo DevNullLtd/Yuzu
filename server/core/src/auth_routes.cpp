@@ -740,16 +740,17 @@ auth::CredentialCheck AuthRoutes::revalidate_stream(const httplib::Request& req,
     // The MCP stream pump and the workflow run's step boundary: a cookie read counts as activity
     // (the documented caveat in the header), and nobody wants the resolved session.
     return stream_credential_core(req, expected_principal, mode, auth::SessionTouch::kSlide,
-                                  UnreadableCookie::kRevokes, nullptr);
+                                  UnreadableCookie::kRevokes, nullptr, nullptr);
 }
 
-auth::CredentialCheck AuthRoutes::stream_credential_core(const httplib::Request& req,
-                                                         const std::string& expected_principal,
-                                                         auth::CredentialReadMode mode,
-                                                         auth::SessionTouch touch,
-                                                         UnreadableCookie unreadable_cookie,
-                                                         std::optional<auth::Session>* resolved) {
+auth::CredentialCheck AuthRoutes::stream_credential_core(
+    const httplib::Request& req, const std::string& expected_principal,
+    auth::CredentialReadMode mode, auth::SessionTouch touch, UnreadableCookie unreadable_cookie,
+    std::optional<auth::Session>* resolved, std::chrono::milliseconds* confirmation_age) {
     using R = auth::CredentialCheck;
+    std::chrono::milliseconds cookie_age{0};
+    if (confirmation_age)
+        *confirmation_age = cookie_age; // a token is read from its row: confirmed now
 
     // The invariant: a stream lives iff a FRESH request carrying these same headers
     // would still authenticate as `expected_principal`. So this must mirror
@@ -776,14 +777,19 @@ auth::CredentialCheck AuthRoutes::stream_credential_core(const httplib::Request&
     }
     bool cookie_unreadable = false;
     if (!cookie.empty()) {
-        if (auto session = auth_mgr_.validate_session(cookie, touch, &cookie_unreadable)) {
+        if (auto session =
+                auth_mgr_.validate_session(cookie, touch, &cookie_unreadable, &cookie_age)) {
             // A credential that now resolves to a DIFFERENT principal is a rebind, and
             // a rebind revokes the stream's authority: the stream carries the original
             // principal's messages and must not survive the change.
             if (session->username == expected_principal) {
                 if (resolved)
                     *resolved = std::move(session);
-                return R::kValid;
+                if (!confirmation_age)
+                    return R::kValid;
+                *confirmation_age = cookie_age;
+                return cookie_age > auth::kSessionConfirmationFreshness ? R::kValidStale
+                                                                        : R::kValid;
             }
             return R::kRevoked;
         }
@@ -857,6 +863,8 @@ auth::CredentialCheck AuthRoutes::stream_credential_core(const httplib::Request&
     // at the same instant (Decision 15(i), CH-4).
     const bool cookie_unknown =
         cookie_unreadable && unreadable_cookie == UnreadableCookie::kIndeterminate;
+    if (cookie_unknown && confirmation_age)
+        *confirmation_age = cookie_age;
     return (store_unavailable || cookie_unknown) ? R::kIndeterminate : R::kRevoked;
 }
 
@@ -1031,7 +1039,8 @@ StreamAuthority AuthRoutes::stream_authority(const httplib::Request& req,
         std::optional<auth::Session> session;
         out.credential = stream_credential_core(
             req, expected_principal, auth::CredentialReadMode::kAuthoritative,
-            auth::SessionTouch::kNone, UnreadableCookie::kIndeterminate, &session);
+            auth::SessionTouch::kNone, UnreadableCookie::kIndeterminate, &session,
+            &out.confirmation_age);
         if (out.credential == auth::CredentialCheck::kRevoked) {
             out.scope = std::unexpected(authz::GateFailure::Unauthenticated);
             return out;

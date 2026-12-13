@@ -302,6 +302,9 @@ struct StreamAuthority {
     auth::CredentialCheck credential = auth::CredentialCheck::kIndeterminate;
     std::expected<authz::VisibleSet, authz::GateFailure> scope =
         std::unexpected(authz::GateFailure::Degraded);
+    /// How long ago the database confirmed a session-cookie verdict (`validate_session`); zero
+    /// for a token. A cookie verdict older than `kSessionConfirmationFreshness` is `kValidStale`.
+    std::chrono::milliseconds confirmation_age{0};
 };
 
 /// Extracted auth helpers and route handlers (Phase 2 of god-object decomposition).
@@ -1228,11 +1231,14 @@ private:
     /// that went away between the two reads), the verdict is `kIndeterminate`: a fresh request
     /// would be refused, but the refusal is not evidence from a definitive read, so it rides the
     /// stream's bounded grace.
-    [[nodiscard]] auth::CredentialCheck
-    stream_credential_core(const httplib::Request& req, const std::string& expected_principal,
-                           auth::CredentialReadMode mode, auth::SessionTouch touch,
-                           UnreadableCookie unreadable_cookie,
-                           std::optional<auth::Session>* resolved);
+    ///
+    /// `confirmation_age`, when non-null, receives the age of the database confirmation behind a
+    /// cookie verdict, and a cookie older than `kSessionConfirmationFreshness` is reported as
+    /// `kValidStale`. When null (`revalidate_stream`) such a cookie stays `kValid`.
+    [[nodiscard]] auth::CredentialCheck stream_credential_core(
+        const httplib::Request& req, const std::string& expected_principal,
+        auth::CredentialReadMode mode, auth::SessionTouch touch, UnreadableCookie unreadable_cookie,
+        std::optional<auth::Session>* resolved, std::chrono::milliseconds* confirmation_age);
 
     /// `require_fleet_read` for a stream recheck: the gate runs unchanged against `session`,
     /// which it receives through the probe scope instead of resolving `req` itself, and every

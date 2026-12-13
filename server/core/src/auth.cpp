@@ -796,6 +796,13 @@ void AuthManager::maybe_refresh_session_generation() const {
     }
 }
 
+std::optional<std::chrono::milliseconds> AuthManager::session_generation_age() const {
+    std::lock_guard<std::mutex> g(session_gen_mtx_);
+    if (!session_gen_valid_)
+        return std::nullopt;
+    return std::chrono::milliseconds{steady_now_ms() - last_successful_session_gen_refresh_ms_};
+}
+
 bool AuthManager::session_generation_view_stale() const {
     if (!session_store_)
         return false; // legacy in-memory: no cross-replica coherence to bound
@@ -2005,10 +2012,13 @@ void AuthManager::drop_local_sessions_of_user(const std::string& username) noexc
     }
 }
 
-std::optional<Session> AuthManager::validate_session(const std::string& token, SessionTouch touch,
-                                                     bool* unreadable) const {
+std::optional<Session>
+AuthManager::validate_session(const std::string& token, SessionTouch touch, bool* unreadable,
+                              std::chrono::milliseconds* confirmation_age) const {
     if (unreadable)
         *unreadable = false;
+    if (confirmation_age)
+        *confirmation_age = std::chrono::milliseconds{0};
     // Reject overly-long tokens early to prevent DoS via map key exhaustion (#630).
     // This check intentionally fires BEFORE the mutex acquire below — rejecting
     // obviously invalid tokens without contention reduces lock contention under
@@ -2028,7 +2038,7 @@ std::optional<Session> AuthManager::validate_session(const std::string& token, S
     // A store-less deployment (config-file-only, most unit tests) keeps the
     // legacy in-memory body below, byte-for-byte.
     if (session_store_)
-        return validate_session_durable(token, idle_enabled, touch, unreadable);
+        return validate_session_durable(token, idle_enabled, touch, unreadable, confirmation_age);
 
     std::shared_lock lock(mu_);
 
@@ -2195,9 +2205,10 @@ bool AuthManager::stored_binding_read_confirmed(const DurableMfaProof& proof) co
     return false;
 }
 
-std::optional<Session> AuthManager::validate_session_durable(const std::string& token,
-                                                             bool idle_enabled, SessionTouch touch,
-                                                             bool* unreadable) const {
+std::optional<Session>
+AuthManager::validate_session_durable(const std::string& token, bool idle_enabled,
+                                      SessionTouch touch, bool* unreadable,
+                                      std::chrono::milliseconds* confirmation_age) const {
     // Refresh cross-replica cache coherence BEFORE consulting the cache: a
     // create/invalidate/elevate/mfa mutation on any replica advances the durable
     // generation (a restore or failover can also lower it); either change clears
@@ -2219,6 +2230,9 @@ std::optional<Session> AuthManager::validate_session_durable(const std::string& 
     // unique lock). The staleness check runs first, outside mu_: it takes
     // session_gen_mtx_, which is never held together with mu_.
     const bool cache_trusted = !session_generation_view_stale();
+    // What a cache hit or an unreadable answer rests on; zeroed below for a store read.
+    if (confirmation_age)
+        *confirmation_age = session_generation_age().value_or(std::chrono::milliseconds{0});
     std::optional<Session> session_copy;
     std::uint64_t cache_epoch = 0;
     {
@@ -2324,6 +2338,8 @@ std::optional<Session> AuthManager::validate_session_durable(const std::string& 
     // row never costs an account read, and before step 5 so nothing refused is cached.
     if (from_store && !session_account_admits(key, *session_copy, unreadable))
         return std::nullopt;
+    if (from_store && confirmation_age)
+        *confirmation_age = std::chrono::milliseconds{0};
 
     // 5. Slide the activity window (throttled, kSlide only), mirror it durably, and (re)cache.
     const auto touch_granularity =
