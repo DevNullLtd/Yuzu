@@ -539,3 +539,21 @@ TEST_CASE("component walk: the default policy is the Java scan's; a policy chang
         CHECK(r.stats.dirs_excluded == 1);
     }
 }
+
+TEST_CASE("component walk: every Stop token is the byte-identical token the walk has always reported",
+          "[runtime][component_walk][component_inventory]") {
+    const std::pair<Stop, std::string_view> table[] = {
+        {Stop::complete, "complete"},
+        {Stop::budget_entries, "budget_entries"},
+        {Stop::budget_time, "budget_time"},
+        {Stop::anchor_rows, "anchor_rows"},
+        {Stop::section_rows, "section_rows"},
+        {Stop::depth, "depth"},
+        {Stop::dir_unreadable, "dir_unreadable"},
+        {Stop::dir_truncated, "dir_truncated"},
+        {Stop::archive_unenumerated, "archive_unenumerated"},
+        {Stop::archive_changed, "archive_changed"},
+    };
+    for (const auto& [stop, token] : table)
+        CHECK(to_token(stop) == token);
+}
