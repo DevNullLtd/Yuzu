@@ -22,11 +22,24 @@
 #include <fs_walk_win.hpp>
 #include <sha256.hpp>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <limits>
 #include <memory>
@@ -734,3 +747,163 @@ TEST_CASE("the deadline is checked between chunks: a reader that never ends stop
     // The worker ended by itself, between two chunks: the slot is free again without anything opened.
     CHECK(slot_recovered(slot));
 }
+
+#ifdef _WIN32
+
+// ---- real files: the Windows body over handles the OS opened ----
+
+namespace {
+
+/// Owns a handle the test opened.
+struct TestHandle {
+    HANDLE h;
+    explicit TestHandle(HANDLE x) : h(x) {}
+    TestHandle(const TestHandle&) = delete;
+    TestHandle& operator=(const TestHandle&) = delete;
+    ~TestHandle() {
+        if (h != INVALID_HANDLE_VALUE)
+            CloseHandle(h);
+    }
+    [[nodiscard]] bool ok() const { return h != INVALID_HANDLE_VALUE; }
+};
+
+constexpr DWORD kAllShares = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+/// A new file `name` of `bytes` under the scratch directory `dir`, which is created here.
+std::filesystem::path make_file(const yuzu::test::TempDir& dir, const std::string& name, const std::string& bytes) {
+    std::filesystem::create_directories(dir.path);
+    const auto path = dir.path / name;
+    std::ofstream out(path, std::ios::binary);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    return path;
+}
+
+/// The call under test, over the handle the test holds.
+HandleHashResult hash_of(HANDLE h, HashIoMode mode = HashIoMode::normal) {
+    return hash_file_handle_bounded(h, 1024 * kMiB, 30s, nullptr, mode);
+}
+
+constexpr const char* kAbcDigest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+} // namespace
+
+TEST_CASE("a held file handle is hashed to the known vector and the caller's position and bytes do not move",
+          "[win_file_hash][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_hash_"};
+    const auto path = make_file(dir, "abc.bin", "abc");
+    const TestHandle file{CreateFileW(path.c_str(), GENERIC_READ, kAllShares, nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr)};
+    REQUIRE(file.ok());
+    LARGE_INTEGER one{};
+    one.QuadPart = 1;
+    REQUIRE(SetFilePointerEx(file.h, one, nullptr, FILE_BEGIN));
+
+    for (const HashIoMode mode : {HashIoMode::normal, HashIoMode::background}) {
+        const auto r = hash_of(file.h, mode);
+        CHECK(r.status == BoundedStatus::Completed);
+        CHECK(r.outcome == HandleHashOutcome::ok);
+        CHECK(r.hex == kAbcDigest);
+        CHECK(r.bytes_hashed == 3);
+        CHECK(r.stamp.size == 3);
+    }
+
+    LARGE_INTEGER zero{};
+    LARGE_INTEGER where{};
+    REQUIRE(SetFilePointerEx(file.h, zero, &where, FILE_CURRENT));
+    CHECK(where.QuadPart == 1); // the caller's file position is where the caller left it
+    char next = 0;
+    DWORD got = 0;
+    REQUIRE(ReadFile(file.h, &next, 1, &got, nullptr));
+    CHECK(got == 1);
+    CHECK(next == 'b'); // and its next read continues from there
+    std::ifstream again(path, std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(again)), std::istreambuf_iterator<char>());
+    CHECK(bytes == "abc");
+}
+
+TEST_CASE("an attribute-only handle is enough: the data right is the call's own open",
+          "[win_file_hash][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_hash_"};
+    const auto path = make_file(dir, "abc.bin", "abc");
+    const TestHandle file{CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, kAllShares, nullptr,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    REQUIRE(file.ok());
+    const auto r = hash_of(file.h);
+    CHECK(r.outcome == HandleHashOutcome::ok);
+    CHECK(r.hex == kAbcDigest);
+}
+
+TEST_CASE("a directory handle and a file with the offline attribute are refused",
+          "[win_file_hash][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_hash_"};
+    const auto path = make_file(dir, "offline.bin", "abc");
+    const TestHandle directory{CreateFileW(dir.path.c_str(), GENERIC_READ, kAllShares, nullptr, OPEN_EXISTING,
+                                           FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
+    REQUIRE(directory.ok());
+    check_ended(hash_of(directory.h), HandleHashOutcome::not_regular);
+
+    REQUIRE(SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_OFFLINE));
+    const TestHandle file{CreateFileW(path.c_str(), GENERIC_READ, kAllShares, nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr)};
+    REQUIRE(file.ok());
+    check_ended(hash_of(file.h), HandleHashOutcome::placeholder);
+}
+
+TEST_CASE("a file another handle holds against readers answers sharing_violation with its code",
+          "[win_file_hash][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_hash_"};
+    const auto path = make_file(dir, "held.bin", "abc");
+    // A writer that shares writes but not reads: only an attribute-only handle can still be opened.
+    const TestHandle writer{CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                        FILE_ATTRIBUTE_NORMAL, nullptr)};
+    REQUIRE(writer.ok());
+    const TestHandle file{CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, kAllShares, nullptr,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    REQUIRE(file.ok());
+    const auto r = hash_of(file.h);
+    check_ended(r, HandleHashOutcome::sharing_violation);
+    CHECK(r.os_error == ERROR_SHARING_VIOLATION);
+}
+
+TEST_CASE("a null or invalid handle is unknown with ERROR_INVALID_HANDLE, never a digest",
+          "[win_file_hash][bounded_os_call][agent]") {
+    for (void* handle : {static_cast<void*>(nullptr), static_cast<void*>(INVALID_HANDLE_VALUE)}) {
+        const auto r = hash_file_handle_bounded(handle, kMiB, 5s, nullptr, HashIoMode::normal);
+        check_ended(r, HandleHashOutcome::unknown);
+        CHECK(r.os_error == ERROR_INVALID_HANDLE);
+    }
+}
+
+// Real-host measurement for ADR-3008 D6: run by hand on a Windows host (`yuzu_agent_tests "[.win_file_hash_measure]"`),
+// once idle and once under a saturating load, on a path outside antivirus exclusions. It prints one line per size,
+// mode and pass; the deadline constants are set from the slowest healthy rate with at least 4x margin.
+TEST_CASE("hash rate of a held handle by size and I/O mode", "[.][.win_file_hash_measure]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_hash_rate_"};
+    std::filesystem::create_directories(dir.path);
+    const std::string block(static_cast<std::size_t>(kMiB), 'm');
+    for (const std::uint64_t mib : {1ull, 64ull, 1024ull, 4096ull}) {
+        const auto path = dir.path / ("rate_" + std::to_string(mib) + ".bin");
+        {
+            std::ofstream out(path, std::ios::binary);
+            for (std::uint64_t i = 0; i < mib; ++i)
+                out.write(block.data(), static_cast<std::streamsize>(block.size()));
+        }
+        const TestHandle file{CreateFileW(path.c_str(), GENERIC_READ, kAllShares, nullptr, OPEN_EXISTING,
+                                          FILE_ATTRIBUTE_NORMAL, nullptr)};
+        REQUIRE(file.ok());
+        for (const HashIoMode mode : {HashIoMode::normal, HashIoMode::background}) {
+            for (const char* pass : {"first", "second"}) {
+                const auto start = std::chrono::steady_clock::now();
+                const auto r = hash_file_handle_bounded(file.h, 8192 * kMiB, kHandleHashDeadlineCeiling, nullptr, mode);
+                const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                std::printf("file_hash_rate size_mib=%llu mode=%s pass=%s status=%d outcome=%d seconds=%.3f mib_per_s=%.1f\n",
+                            static_cast<unsigned long long>(mib),
+                            mode == HashIoMode::normal ? "normal" : "background", pass, static_cast<int>(r.status),
+                            static_cast<int>(r.outcome), seconds, static_cast<double>(mib) / (seconds > 0 ? seconds : 1e-9));
+                CHECK(r.outcome == HandleHashOutcome::ok);
+            }
+        }
+    }
+}
+
+#endif // _WIN32
