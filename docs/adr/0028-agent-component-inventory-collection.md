@@ -12,7 +12,7 @@ related: >-
   statement of that relationship). The CVE-matching engine that consumes this ADR's output
   is ADR-0023 (vuln correlation engine), `status: accepted` (merged via PR #1914).
   0018/0019 (server-authoritative vulnerability matching / tri-state findings — downstream
-  consumer, language-ecosystem regime). 3018-software-licensing-entitlements (PR 1920, open —
+  consumer, language-ecosystem regime). 3017-software-licensing-entitlements (PR 1920, open —
   downstream consumer for license/entitlement matching). docs/roadmap.md Issue 18.5 ("SBOM
   Ingest" — companion, import-side of the same capability) and Issue 18.7 (this capability,
   generation-side; added to `docs/roadmap.md` Phase 18, status: Proposed, 2026-07-08).
@@ -89,7 +89,7 @@ artifact a future feature could project this data into or out of (Decision 6).
 This was originally scoped as one piece of a larger monolithic CVE-matching ADR (0025, retired —
 see `supersedes`). It is split out into its own ADR because:
 
-1. **It has consumers beyond CVE matching.** License/entitlement tracking (the open ADR-3018
+1. **It has consumers beyond CVE matching.** License/entitlement tracking (the open ADR-3017
    Software Licensing & Entitlements proposal, PR #1920) needs exactly this per-component data;
    supply-chain/attack-surface visibility is a distinct, independently valuable use.
 2. **It is *mechanism*, not *interpretation*, under ADR-1005's own test**
@@ -1008,7 +1008,7 @@ of this schema — not designed here, and not the at-rest format.
 - **CycloneDX and SPDX serve different downstream consumers Yuzu already has.** CycloneDX is the
   security/VEX-oriented standard (matches this CVE-matching workstream); SPDX 3.0's
   Security/Licensing profiles are the license-compliance-oriented standard (matches the open
-  ADR-3018 SLE proposal). A future export feature likely wants to support **both**, for different
+  ADR-3017 SLE proposal). A future export feature likely wants to support **both**, for different
   audiences — this is a reason to keep the internal schema format-neutral, not a reason to pick one
   external format to store in.
 
@@ -1293,7 +1293,7 @@ principle, and shared-schema intent. It explicitly **does not** fully specify:
 non-CVE consumers actually materializing (per architect review, cross-referencing ADR-1005's own
 "a store whose sole consumer is an interpretation layer moves out with that layer" principle).**
 This ADR argues the store stays core-side because it names consumers beyond CVE matching (licensing/
-ADR-3018, supply-chain visibility, Context point 1). If those consumers never materialize and
+ADR-3017, supply-chain visibility, Context point 1). If those consumers never materialize and
 CVE-matching ends up the only real reader, the store's core placement is contingent on that fact,
 not permanently settled by this ADR — worth re-checking if and when ADR-1005 is accepted.
 
@@ -1372,7 +1372,7 @@ retirement PR itself.
   on-demand path alongside the passive schedule, not as a replacement for it.
 - **Build this as a private implementation detail of the CVE-matching engine, no shared schema, no
   roadmap linkage.** Rejected — throws away reusable value already anticipated by ADR-0018 and
-  needed by the open ADR-3018 SLE proposal.
+  needed by the open ADR-3017 SLE proposal.
 - **Wait for roadmap Issue 18.5 (import) and skip first-party generation.** Rejected as
   insufficient on its own — many endpoints have no CI-produced SBOM to import; generation is
   needed for those, and the two are complementary, not substitutes.

@@ -7,9 +7,9 @@ scope: capability §27 — agent licence discovery, the discovery stores and rea
 context-refs: capability §27 issues #264–#267; #266 (entitlement-register reversal); ADR-0017 flip-wave (#1634, #1715); superseded standalone ADR PR #1870 (rev 1–5 review history); deferred — #1921 (KEK operator surface), #1922 (oidc_client_secret gap), #1923 (round-3 review items)
 ---
 
-# 3018 — Software Licensing & Entitlements (SLE: agent-discovered licences + multi-source entitlements)
+# 3017 — Software Licensing & Entitlements (SLE: agent-discovered licences + multi-source entitlements)
 
-> **Implementation status (2026-09-07 ADR reconciliation):** Shipped — `ProductRegistryStore`/`SoftwareLicensingStore` (`server/core/src/product_registry_store.cpp`, `software_licensing_store.cpp` — not `license_store.cpp`, which is the dormant Yuzu product-licence store of ADR-0048), `sle_routes.cpp`, and the agent `license_scan` plugin all exist and are wired. Shipped: PR #1950 ("feat(sle): PR1a - Software Licensing & Entitlements discovery plane (ADR-3018)"), merged 2026-07-13. Scope note: this covers the in-server discovery plane per the frontmatter `scope:` split — the SAM use-case-engine-module portion (multi-source entitlement ingestion, compliance UI/MCP) remains re-scoped under ADR-1005, unaffected by this flip.
+> **Implementation status (2026-09-07 ADR reconciliation):** Shipped — `ProductRegistryStore`/`SoftwareLicensingStore` (`server/core/src/product_registry_store.cpp`, `software_licensing_store.cpp` — not `license_store.cpp`, which is the dormant Yuzu product-licence store of ADR-0048), `sle_routes.cpp`, and the agent `license_scan` plugin all exist and are wired. Shipped: PR #1950 ("feat(sle): PR1a - Software Licensing & Entitlements discovery plane (ADR-3017)"), merged 2026-07-13. Scope note: this covers the in-server discovery plane per the frontmatter `scope:` split — the SAM use-case-engine-module portion (multi-source entitlement ingestion, compliance UI/MCP) remains re-scoped under ADR-1005, unaffected by this flip.
 
 ## Summary
 
@@ -139,7 +139,7 @@ burden beyond preserving ADR-0016 wire stability across mixed-version fleets.
 
 **Added after ADR-1005 landed on `dev`; load-bearing — it draws the core-mechanism
 vs use-case-engine-interpretation line through every decision below and governs where
-each is built.** ADR-3018 was drafted 2026-07-06 in mutual ignorance of ADR-1005
+each is built.** ADR-3017 was drafted 2026-07-06 in mutual ignorance of ADR-1005
 (`docs/adr/1005-headless-platform-use-case-engines.md`, `proposed`, same date), which
 establishes that the Yuzu server owns **mechanism, not interpretation**: it collects,
 enforces, and transports facts about the estate (core), while *interpreting* those
@@ -153,7 +153,7 @@ attribution as needing a device-grain data-residency review as an explicit first
 component-by-component, §27 splits cleanly, and this ADR is re-scoped to that split
 rather than requesting an in-server exception:
 
-| §27 element | ADR-3018 decision | ADR-1005 class | Justification (Decision 2 + tiebreakers) |
+| §27 element | ADR-3017 decision | ADR-1005 class | Justification (Decision 2 + tiebreakers) |
 |---|---|---|---|
 | `license_scan` plugin | D2 | **core** | Collection of estate facts — parallel to the `vuln_scan` plugin ADR-1005 keeps core. |
 | `software_licensing` daily-sync | D3 | **core** | Transport of collected facts on the ADR-0016 framework. |
