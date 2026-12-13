@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""PR 0.2 lexical gate: the outbound transport's include boundaries and its response-cap tie.
+
+The transport is server/core/src/outbound_transport.{hpp,cpp} (interface spec draft 2 §1-§2 with
+the draft 2.1 amendments). What it checks (comments and string literals are blanked first, offsets
+preserved; an include is read only where the blanked text still holds the `#include` directive, so
+a commented-out include neither satisfies nor trips a rule):
+
+  1. N10 / A-NS6. outbound_transport.hpp does not include httplib.h, directly or through any
+     server/core/src header it includes (transitive closure over quoted includes), and does not
+     include outbound_send_classify.hpp.
+  2. A-NS6. outbound_send_classify.hpp is included only by outbound_transport.cpp and by its unit
+     test (tests/unit/server/test_outbound_send_classify.cpp or test_outbound_send_outcome.cpp).
+  3. R5.2 / EC6. outbound_transport.hpp and .cpp include no pack, vendor or store header, directly
+     or transitively through server/core/src.
+  4. R5.1 / EC5. No file under server/core/src other than outbound_transport.cpp includes
+     outbound_transport.hpp (no call site uses the new transport in PR 0.2); webhook_store.cpp and
+     offload_target_store.cpp are named in the message.
+  5. A-NS5. outbound_transport.cpp holds exactly one `harden_outbound_client(<var>,
+     OutboundBodyCap::<Name>)` call and exactly one `kTransportBodyCap = OutboundBodyCap::<Name>`
+     initialiser, with the same <Name>, and <Name> is a member of the closed enum in
+     outbound_http_client.hpp.
+  6. S3 / requirement 9. outbound_http_client.hpp contains no `set_logger(`: httplib has no
+     logger getter, so the transport must be the only logger installer on its client.
+
+Red until outbound_transport.cpp exists (rules 4 and 5 report it missing). The self-test mutates
+in-memory copies (of the real tree, plus a synthetic transport .cpp while the real one is absent)
+and requires each rule to fire, and a comment to satisfy nothing. The single-site gate count is
+the coordinator's (tests/test_server_http_no_decompress_lexical.py); this file does not repeat it.
+"""
+import functools
+import pathlib
+import re
+import sys
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SRC_DIR = ROOT / "server" / "core" / "src"
+UNIT_DIR = ROOT / "tests" / "unit"
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import test_agent_http_no_decompress_lexical as nd  # noqa: E402  (blank(): shared helper)
+
+SRC = "server/core/src/"
+HPP = SRC + "outbound_transport.hpp"
+CPP = SRC + "outbound_transport.cpp"
+CLASSIFY = "outbound_send_classify.hpp"
+HELPER = SRC + "outbound_http_client.hpp"
+CLASSIFY_ALLOWED = {
+    CPP,
+    "tests/unit/server/test_outbound_send_classify.cpp",
+    "tests/unit/server/test_outbound_send_outcome.cpp",
+}
+NAMED_CALLERS = (SRC + "webhook_store.cpp", SRC + "offload_target_store.cpp")
+# A pack, vendor or store header: the transport reports transport facts only (EC6).
+FORBIDDEN_DEP = re.compile(r"(^|/)(packs?|vendors?)(/|[^/]*\.h(pp)?$)|_store\.h(pp)?$|(^|/)store[^/]*\.h(pp)?$")
+
+INCLUDE = re.compile(r"^[ \t]*#[ \t]*include[ \t]*([<\"])([^>\"\n]*)[>\"]", re.M)
+DIRECTIVE = re.compile(r"^[ \t]*#[ \t]*include\b", re.M)
+HARDEN = re.compile(r"\bharden_outbound_client\s*\(\s*\*?\s*\w+\s*,\s*OutboundBodyCap\s*::\s*(\w+)\s*\)")
+HARDEN_ANY = re.compile(r"\bharden_outbound_client\s*\(")
+CAP_INIT = re.compile(r"\bkTransportBodyCap\s*(?:=|\{)\s*OutboundBodyCap\s*::\s*(\w+)")
+CAP_INIT_ANY = re.compile(r"\bkTransportBodyCap\s*(?:=|\{)")
+ENUM_BODY = re.compile(r"enum\s+class\s+OutboundBodyCap\b[^{]*\{(.*?)\};", re.S)
+
+
+@functools.lru_cache(maxsize=None)
+def blank(text):
+    return nd.blank(text)
+
+
+def sources():
+    out = {}
+    for base in (SRC_DIR, UNIT_DIR):
+        for ext in ("*.cpp", "*.hpp", "*.h"):
+            for p in base.rglob(ext):
+                out[str(p.relative_to(ROOT))] = p.read_text(encoding="utf-8", errors="replace")
+    return out
+
+
+def includes(text):
+    """(kind, target) of every live include directive: the directive must survive blanking (not a
+    comment); the target is read from the raw text at the same offset (blank() empties quotes)."""
+    b = blank(text)
+    live = {m.start() for m in DIRECTIVE.finditer(b)}
+    return [(m.group(1), m.group(2).strip()) for m in INCLUDE.finditer(text) if m.start() in live]
+
+
+def resolve(srcs, from_name, target):
+    """The tree path a quoted include names, when it is a file we hold."""
+    base = pathlib.PurePosixPath(from_name).parent
+    cand = str((base / target).as_posix())
+    parts = []
+    for p in cand.split("/"):
+        if p == "..":
+            if parts:
+                parts.pop()
+        elif p not in (".", ""):
+            parts.append(p)
+    cand = "/".join(parts)
+    if cand in srcs:
+        return cand
+    if (SRC + target) in srcs:
+        return SRC + target
+    return None
+
+
+def closure(srcs, start):
+    """Every include target reachable from `start` through quoted includes of files we hold:
+    returns (set of (file, target) edges, set of files visited)."""
+    edges, seen, todo = set(), {start}, [start]
+    while todo:
+        name = todo.pop()
+        for kind, target in includes(srcs[name]):
+            edges.add((name, target))
+            if kind != '"':
+                continue
+            nxt = resolve(srcs, name, target)
+            if nxt and nxt not in seen:
+                seen.add(nxt)
+                todo.append(nxt)
+    return edges, seen
+
+
+def basename(target):
+    return target.rsplit("/", 1)[-1]
+
+
+def problems(srcs):
+    found = []
+    if HPP not in srcs:
+        return [f"{HPP}: missing"]
+    # 1. no httplib, no classify header behind the interface header
+    edges, _ = closure(srcs, HPP)
+    for name, target in sorted(edges):
+        if basename(target) == "httplib.h":
+            found.append(f"{HPP}: reaches httplib.h through {name}")
+        if basename(target) == CLASSIFY:
+            found.append(f"{HPP}: reaches {CLASSIFY} through {name}")
+    # 2. classify header users
+    for name, text in sorted(srcs.items()):
+        if CLASSIFY not in text:  # raw prefilter: a file that never names it cannot include it
+            continue
+        for _, target in includes(text):
+            if basename(target) == CLASSIFY and name not in CLASSIFY_ALLOWED:
+                found.append(f"{name}: includes {CLASSIFY} (only {CPP} and its unit test may)")
+    # 3. no pack / vendor / store header behind the transport
+    for start in (HPP, CPP):
+        if start not in srcs:
+            continue
+        edges, _ = closure(srcs, start)
+        for name, target in sorted(edges):
+            if FORBIDDEN_DEP.search(target):
+                found.append(f"{start}: reaches pack/vendor/store header {target} through {name}")
+    # 4. no call site in server/core/src
+    for name, text in sorted(srcs.items()):
+        if not name.startswith(SRC) or name in (HPP, CPP) or "outbound_transport.hpp" not in text:
+            continue
+        for _, target in includes(text):
+            if basename(target) == "outbound_transport.hpp":
+                tag = " (a named delivery caller)" if name in NAMED_CALLERS else ""
+                found.append(f"{name}: includes outbound_transport.hpp{tag}; no call site in PR 0.2 (EC5)")
+    if CPP not in srcs:
+        found.append(f"{CPP}: missing (the transport is not implemented yet)")
+    else:
+        # 5. the cap tie
+        b = blank(srcs[CPP])
+        calls = HARDEN.findall(b)
+        any_calls = HARDEN_ANY.findall(b)
+        inits = CAP_INIT.findall(b)
+        any_inits = CAP_INIT_ANY.findall(b)
+        if len(any_calls) != 1 or len(calls) != 1:
+            found.append(f"{CPP}: expected exactly one harden_outbound_client(<var>, OutboundBodyCap::<Name>) "
+                         f"call, found {len(any_calls)} call(s), {len(calls)} in that form")
+        if len(any_inits) != 1 or len(inits) != 1:
+            found.append(f"{CPP}: expected exactly one kTransportBodyCap = OutboundBodyCap::<Name> "
+                         f"initialiser, found {len(any_inits)}")
+        if len(calls) == 1 and len(inits) == 1:
+            if calls[0] != inits[0]:
+                found.append(f"{CPP}: harden_outbound_client uses OutboundBodyCap::{calls[0]} but "
+                             f"kTransportBodyCap is OutboundBodyCap::{inits[0]}")
+            members = cap_members(srcs)
+            if calls[0] not in members:
+                found.append(f"{CPP}: OutboundBodyCap::{calls[0]} is not a member of the closed set {sorted(members)}")
+    # 6. the helper installs no logger
+    if HELPER not in srcs:
+        found.append(f"{HELPER}: missing")
+    elif re.search(r"\bset_logger\s*\(", blank(srcs[HELPER])):
+        found.append(f"{HELPER}: contains set_logger( (the transport must be the only logger installer)")
+    return found
+
+
+def cap_members(srcs):
+    m = ENUM_BODY.search(blank(srcs.get(HELPER, "")))
+    if not m:
+        return set()
+    return set(re.findall(r"^\s*(\w+)\s*=", m.group(1), re.M))
+
+
+# A minimal transport .cpp that satisfies every rule, for the self-test while the real one is absent.
+GOOD_CPP = """#include "outbound_transport.hpp"
+#include "outbound_send_classify.hpp"
+#include "outbound_http_client.hpp"
+#include <httplib.h>
+namespace yuzu::server::outbound {
+inline constexpr OutboundBodyCap kTransportBodyCap = OutboundBodyCap::StatusOnly;
+void attempt(const std::string& base) {
+    httplib::Client cli(base);
+    harden_outbound_client(cli, OutboundBodyCap::StatusOnly);
+}
+}
+"""
+
+
+class OutboundTransportLexical(unittest.TestCase):
+    def setUp(self):
+        self.srcs = sources()
+
+    def test_tree_has_no_problems(self):
+        self.assertEqual(problems(self.srcs), [])
+
+    def test_transport_header_exists(self):
+        self.assertIn(HPP, self.srcs)
+
+
+class SelfTest(unittest.TestCase):
+    def setUp(self):
+        self.srcs = dict(sources())
+        if CPP not in self.srcs:
+            self.srcs[CPP] = GOOD_CPP
+        self.base = problems(self.srcs)
+
+    def mutated(self, name, text):
+        m = dict(self.srcs)
+        m[name] = text
+        return problems(m)
+
+    def assertNew(self, found):
+        self.assertTrue([p for p in found if p not in self.base], found)
+
+    def test_baseline_with_a_good_cpp_is_clean_for_the_rules_it_covers(self):
+        m = dict(self.srcs)
+        m[CPP] = GOOD_CPP
+        self.assertEqual([p for p in problems(m) if CPP in p and "missing" not in p and HPP not in p], [])
+
+    def test_httplib_in_the_header_is_caught_direct_and_transitive(self):
+        hpp = self.srcs[HPP]
+        self.assertNew(self.mutated(HPP, "#include <httplib.h>\n" + hpp))
+        self.assertNew(self.mutated(HPP, '#include "outbound_http_client.hpp"\n' + hpp))
+        self.assertNew(self.mutated(HPP, '#include "outbound_send_classify.hpp"\n' + hpp))
+
+    def test_a_commented_include_satisfies_and_trips_nothing(self):
+        hpp = self.srcs[HPP]
+        self.assertEqual(self.mutated(HPP, "// #include <httplib.h>\n/* #include \"webhook_store.hpp\" */\n" + hpp),
+                         self.base)
+
+    def test_classify_header_elsewhere_is_caught(self):
+        name = SRC + "webhook_store.cpp"
+        self.assertNew(self.mutated(name, '#include "outbound_send_classify.hpp"\n' + self.srcs[name]))
+        self.assertNew(self.mutated("tests/unit/server/test_other.cpp", '#include "../../../server/core/src/outbound_send_classify.hpp"\n'))
+        # allowed users stay quiet
+        self.assertEqual(self.mutated("tests/unit/server/test_outbound_send_classify.cpp",
+                                      '#include "../../../server/core/src/outbound_send_classify.hpp"\n'), self.base)
+
+    def test_store_pack_vendor_headers_are_caught(self):
+        for inc in ('"webhook_store.hpp"', '"pack_registry.hpp"', '"vendor_catalog.hpp"', '"packs/servicenow.hpp"'):
+            self.assertNew(self.mutated(CPP, f"#include {inc}\n" + self.srcs[CPP]))
+            self.assertNew(self.mutated(HPP, f"#include {inc}\n" + self.srcs[HPP]))
+
+    def test_a_transitive_store_header_is_caught(self):
+        m = dict(self.srcs)
+        m[SRC + "yuzu_test_middle.hpp"] = '#include "offload_target_store.hpp"\n'
+        m[HPP] = '#include "yuzu_test_middle.hpp"\n' + self.srcs[HPP]
+        self.assertTrue([p for p in problems(m) if p not in self.base])
+
+    def test_a_call_site_is_caught(self):
+        for name in NAMED_CALLERS + (SRC + "server.cpp",):
+            if name not in self.srcs:
+                continue
+            found = self.mutated(name, '#include "outbound_transport.hpp"\n' + self.srcs[name])
+            self.assertNew(found)
+
+    def test_cap_tie(self):
+        good = GOOD_CPP
+        self.assertEqual([p for p in self.mutated(CPP, good) if p.startswith(CPP)], [])
+        # mismatched names
+        self.assertNew(self.mutated(CPP, good.replace("kTransportBodyCap = OutboundBodyCap::StatusOnly",
+                                                      "kTransportBodyCap = OutboundBodyCap::Token")))
+        # a second harden call
+        self.assertNew(self.mutated(CPP, good.replace("}\n}\n", "    harden_outbound_client(cli, OutboundBodyCap::StatusOnly);\n}\n}\n")))
+        # a second initialiser
+        self.assertNew(self.mutated(CPP, good + "constexpr OutboundBodyCap kTransportBodyCap = OutboundBodyCap::StatusOnly;\n"))
+        # no initialiser / no call
+        self.assertNew(self.mutated(CPP, good.replace("kTransportBodyCap = OutboundBodyCap::StatusOnly", "kOther = OutboundBodyCap::StatusOnly")))
+        self.assertNew(self.mutated(CPP, good.replace("harden_outbound_client(cli, OutboundBodyCap::StatusOnly);", "")))
+        # a name outside the closed set
+        self.assertNew(self.mutated(CPP, good.replace("OutboundBodyCap::StatusOnly", "OutboundBodyCap::Huge")))
+        # a call in a comment does not count
+        self.assertNew(self.mutated(CPP, good.replace("    harden_outbound_client(cli, OutboundBodyCap::StatusOnly);",
+                                                      "    // harden_outbound_client(cli, OutboundBodyCap::StatusOnly);")))
+
+    def test_set_logger_in_the_helper_is_caught_but_not_in_a_comment(self):
+        h = self.srcs[HELPER]
+        self.assertNew(self.mutated(HELPER, h.replace("client.set_decompress(false);",
+                                                      "client.set_decompress(false);\n    client.set_logger(nullptr);")))
+        self.assertEqual(self.mutated(HELPER, "// client.set_logger(x);\n" + h), self.base)
+
+    def test_missing_cpp_is_reported(self):
+        m = dict(self.srcs)
+        m.pop(CPP, None)
+        self.assertIn(f"{CPP}: missing (the transport is not implemented yet)", problems(m))
+
+
+if __name__ == "__main__":
+    unittest.main()

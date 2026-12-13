@@ -1,0 +1,180 @@
+#pragma once
+
+/// @file outbound_transport.hpp
+/// The server's outbound HTTP transport (PR 0.2): one call sends one prepared request to one
+/// operator-named destination, bounded by a total deadline, and reports what is known about
+/// whether the request reached the peer. Linux only (ADR-0035).
+///
+/// LAYERING (EC6). The transport reports transport facts only: no packs, vendors, outcome rules,
+/// guarantee classes or retry policy. `SendOutcome::Definite` means a complete response (status,
+/// headers, identity-encoded body within the cap) was received; it means "every byte reached the
+/// server host", not "the server acted on the body" (known limit, spike verdict requirement 12).
+/// Rule matching on the status is the sender's (Stage 1).
+///
+/// INTERFACE TYPES ARE PLAIN. No httplib type appears here and this header does not include
+/// httplib.h or outbound_send_classify.hpp (tests/test_outbound_transport_lexical.py). The
+/// implementation, its single client construction site and the classification are in
+/// outbound_transport.cpp.
+///
+/// DEADLINE. Every path of `send` returns by `Deadline::at + 500 ms` (EC2). The destination lookup,
+/// the connect, the exchange and the close guard's drain wait all count against the same deadline.
+///
+/// PRECONDITION. SIGPIPE is ignored process-wide (the server's httplib::Server constructor does
+/// it; every test binary does it too). The watchdog cuts a stalled call with
+/// `shutdown(SHUT_RDWR)`, and a later library write to that socket must fail with EPIPE.
+///
+/// THREADS. `HttplibOutboundTransport::send` may be called from several threads at once; all
+/// state is per call (A-NN9). Each call runs one watchdog thread of its own and joins it before
+/// it returns.
+
+#include "bounded_resolver.hpp"
+#include "outbound_close_guard.hpp"
+#include "outbound_destination_guard.hpp"
+#include "outbound_send_outcome.hpp"
+
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace yuzu {
+class MetricsRegistry;
+} // namespace yuzu
+
+namespace yuzu::server::outbound {
+
+/// Header lines in order, duplicates kept. Plain on purpose: no httplib type in the interface.
+using Headers = std::vector<std::pair<std::string, std::string>>;
+
+/// One request, fully prepared by the caller. There is no per-request response cap: the
+/// transport's cap is `OutboundBodyCap::StatusOnly`, fixed in outbound_transport.cpp (B1).
+///
+/// Validated at the start of `send` (NotSent `InvalidRequest`, before any lookup or client):
+///  - `url`: `http://` or `https://` with a host (`url_delivery_parts`); anything else is refused
+///    (httplib would otherwise fall back to plain HTTP on port 80, A-NN4).
+///  - `method`: GET, POST, PUT, PATCH, DELETE or HEAD, exactly (A-NN6).
+///  - `headers`: no Expect, Accept-Encoding, Host, Content-Length, Transfer-Encoding or
+///    Connection, compared case-insensitively; no CR, LF or NUL in a name or a value; no
+///    Content-Type when `content_type` is set (A-NN7).
+struct PreparedRequest {
+    std::string url;
+    std::string method;
+    Headers headers;
+    std::string body;
+    std::string content_type;
+    /// Which destination addresses the caller accepts. Required: `DestinationPolicy` has no
+    /// default, so a request cannot inherit another caller's tier by omission.
+    DestinationPolicy policy;
+};
+
+/// The total deadline of one call: an absolute point on the steady clock.
+struct Deadline {
+    std::chrono::steady_clock::time_point at;
+};
+
+/// What the call learned. Built once, after the watchdog is joined and before the close guard
+/// decides the release, so the guard's wait cannot change it (R7). The guard has no access to it.
+struct SendCore {
+    SendOutcome outcome = SendOutcome::NotSent;
+    OutcomeReason reason = OutcomeReason::InvalidRequest;
+    int status = 0; ///< HTTP status of the final response; 0 when none was read
+    Headers response_headers;
+    /// The response body, at most the transport cap. Empty when the body was not identity-encoded
+    /// (its bytes are discarded, A-NB2b). Complete only when `reason == Complete`.
+    std::string response_body;
+    bool body_not_identity = false; ///< the final response carried a non-identity Content-Encoding
+
+    friend bool operator==(const SendCore&, const SendCore&) = default;
+};
+
+/// The call's result. `core` is held by value and moved once (A-NN5).
+struct SendResult {
+    SendCore core;
+    /// The close guard's latched decision for the last attempt (reason code is logged as well).
+    /// `CleanReason::NotMarked` when the call never reached `mark_clean` (every outcome other than
+    /// `Complete`, and every call that constructed no client).
+    CleanDecision release;
+    /// Destination addresses tried (one per guarded attempt). 0 when no client was constructed.
+    std::uint8_t attempts = 0;
+};
+
+/// The transport interface the sender (Stage 1) depends on.
+class OutboundTransport {
+public:
+    virtual ~OutboundTransport() = default;
+    [[nodiscard]] virtual SendResult send(const PreparedRequest& request, Deadline deadline) = 0;
+};
+
+/// Points inside one attempt where `TransportConfig::fault_hook` is called (test seam).
+enum class TransportHook : std::uint8_t {
+    SocketOptions,   ///< set_socket_options, before the adopt / M4 check
+    HeaderWriter,    ///< on entry to the header writer, before any byte is written
+    UploadProgress,  ///< req.upload_progress
+    ResponseHandler, ///< req.response_handler
+    ContentReceiver, ///< the content receiver
+    Logger,          ///< the client logger
+};
+
+/// Construction-time configuration. Checked by `transport_config_error`; the constructor throws
+/// `std::invalid_argument` when it is not empty.
+struct TransportConfig {
+    /// Whole seconds, >= 1 s (spike surface rule S6, R3.4): a sub-second value turns httplib's
+    /// DNS timeout off and is refused, as is any value that is not a whole number of seconds.
+    std::chrono::milliseconds connect_timeout{std::chrono::seconds(5)};
+    std::chrono::milliseconds read_timeout{std::chrono::seconds(10)};  ///< > 0
+    std::chrono::milliseconds write_timeout{std::chrono::seconds(10)}; ///< > 0
+    /// The close guard's D_drain (expected RTT + 200 ms); clamped by the guard to
+    /// [kDrainFloor, kDrainCeiling] and cut to the call's D + 500 ms.
+    std::chrono::milliseconds d_drain{kDrainDefault};
+    /// `set_tcp_nodelay`. Provisional default: R11 asks for the Nagle / delayed-ACK stall to be
+    /// measured; the measurement decides it.
+    bool tcp_nodelay = true;
+    /// PEM CA bundle file for server verification; empty = the OS trust store.
+    std::string ca_cert_path;
+    /// TEST SEAM. Empty in production. When set, called at each `TransportHook` point of an
+    /// attempt; it may throw, which the transport must treat as `ExceptionDuringSend` once a client
+    /// exists.
+    std::function<void(TransportHook)> fault_hook;
+};
+
+/// Empty when `cfg` is valid; otherwise a fixed ASCII description of the first problem.
+[[nodiscard]] std::string_view transport_config_error(const TransportConfig& cfg) noexcept;
+
+/// The httplib 0.59.0 implementation (spike verdict GO, surface plan §2.1, requirements 1-13).
+class HttplibOutboundTransport final : public OutboundTransport {
+public:
+    /// `lookup` and `pool` default to the system resolver and `delivery_resolver_pool()` (the
+    /// shared delivery pool, as webhook / offload / ClickHouse); injectable for tests. `metrics`
+    /// may be null; when set, the constructor seeds the outcome family and every `send` counts
+    /// once in it.
+    explicit HttplibOutboundTransport(TransportConfig cfg, net::LookupFn lookup = {},
+                                      std::shared_ptr<net::ResolverPool> pool = {},
+                                      yuzu::MetricsRegistry* metrics = nullptr);
+    ~HttplibOutboundTransport() override;
+
+    HttplibOutboundTransport(const HttplibOutboundTransport&) = delete;
+    HttplibOutboundTransport& operator=(const HttplibOutboundTransport&) = delete;
+
+    [[nodiscard]] SendResult send(const PreparedRequest& request, Deadline deadline) override;
+
+private:
+    TransportConfig cfg_;
+    net::LookupFn lookup_;
+    std::shared_ptr<net::ResolverPool> pool_;
+    yuzu::MetricsRegistry* metrics_ = nullptr;
+};
+
+/// `yuzu_server_outbound_send_outcomes_total{outcome}`: one increment per `send`, labelled from
+/// `kSendOutcomeLabels`. The reason goes to logs only.
+inline constexpr const char* kSendOutcomesMetric = "yuzu_server_outbound_send_outcomes_total";
+/// The label key of `kSendOutcomesMetric`.
+inline constexpr const char* kSendOutcomesLabel = "outcome";
+
+/// Describes the family with an ASCII HELP and pre-seeds all four outcome series to 0.
+void seed_outbound_send_outcome_metrics(yuzu::MetricsRegistry& metrics);
+
+} // namespace yuzu::server::outbound
