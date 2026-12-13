@@ -2825,6 +2825,46 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        bytes (the route: 4 MiB), always holds its first entry, and one answer is
        at most 4 MiB, not counting the caller's request id.
      - Recorded by the change author; ADR-owner acceptance pending.
+   - **2026-12-13 - the execution target list route (`GET
+     /api/v1/executions/{id}/targets`) is REST only for now; its MCP twin is
+     owed and recorded as an exception.** The route serves one page of a run's
+     recorded target list, including the devices the dispatch never reached
+     (offline, not_sent, withheld, quarantined): they have no per-device status
+     row, so they never appear in the per-device expansion of `GET
+     /api/v1/executions/{id}`. It is audited: a served page writes one
+     `execution.targets.fetch` row, and a caller whose fleet-read scope is
+     engaged and who asks about a run it cannot see writes a denied row of the
+     same verb (`docs/user-manual/audit-log.md`). The routed invariant is "REST
+     and MCP, or a recorded ledger exception", so the absent tool is recorded
+     rather than left implicit. The owner ruled the exception for this change
+     on 2026-12-13, and this entry records that ruling; the revisit date is the
+     one the file search entries above use, and moves with the row.
+     - **A dated exception.** The v1-keyed row
+       `get.api-v1-executions-param-targets` in
+       `scripts/ci/api-parity/executions.json` reads
+       `exception:#8532 revisit:2027-01-31`, is pinned in
+       `STRICT_EXCEPTION_PINS`, and counts untwinned, which is why
+       `BASELINE_UNTWINNED` rose by one (192 to 193). The gate's strict row shape
+       needs an issue number and no issue tracks this tool yet: #8532 (the MCP
+       `list_pending_approvals` continuation marker) is named only to satisfy
+       that shape and does not track it. The tracker is filed once this change
+       is on dev; the row, its pin, the baseline comment in
+       `check-api-parity.py`, this entry and the parity ledger paragraph then
+       take its number in one docs-only change. The row is retired, and the
+       baseline lowered, when the tool lands. The tool calls
+       `ExecutionTracker::get_targets_checked` and `execution_targets_visible`,
+       so the admission rule and the audit row are specified once.
+     - **The exception relaxes no control.** The route requires the fleet-read
+       check (`Execution:Read`), applies the caller's scope in the query before
+       the page limit, answers a run that does not exist and a run the caller
+       cannot see with the same 404, never admits a service-scoped token because
+       its minting account dispatched the run, and answers 503 without rows when
+       the audit row of a served page cannot be saved. The parity ledger carries
+       the matching paragraph (`docs/api-parity-ledger.md`, "Execution target
+       list route with its MCP twin owed"). Wire reference:
+       `docs/user-manual/rest-api.md`; audit row:
+       `docs/user-manual/audit-log.md`.
+     - Recorded by the change author; ADR-owner acceptance pending.
 
 ## Interim rules (until the named follow-ups ship)
 
