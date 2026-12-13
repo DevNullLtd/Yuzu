@@ -141,10 +141,13 @@ TEST_CASE("dashboard page: the console's controls and their attributes survive t
         CHECK(count_of(html, std::string("id=\"") + id + "\"") == 1);
     }
     CHECK(count_of(html, "hx-post=\"/api/dashboard/execute\"") == 1);
-    CHECK(count_of(html, "hx-ext=\"sse\" sse-connect=\"/events\"") == 1);
     // The htmx SSE extension retries forever unless the element names the close event the
-    // server's final `stream-closed` frame (#7815) carries.
-    CHECK(count_of(html, "sse-connect=\"/events\" sse-close=\"stream-closed\"") == 1);
+    // server's final `stream-closed` frame (#7815) carries. `sse-connect` must come LAST: the
+    // heartbeat watchdog removes and re-adds it, htmx hashes the attributes in order, and a
+    // changed order opens a second EventSource without closing the first.
+    CHECK(count_of(html, "hx-ext=\"sse\" sse-close=\"stream-closed\" sse-connect=\"/events\">") ==
+          1);
+    CHECK(count_of(html, "sse-connect=\"") == 1);
     for (const char* ev : {"output", "command-status", "timing", "heartbeat", "agent-online",
                            "agent-offline"})
         CHECK(count_of(html, std::string("<div sse-swap=\"") + ev + "\" hx-swap=\"none\"") == 1);

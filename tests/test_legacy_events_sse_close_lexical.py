@@ -10,14 +10,17 @@ off to once a minute, UNLESS the element that carries `sse-connect` also carries
 `sse-close="<event>"` and that event arrives: it then calls `source.close()`. So every server-rendered
 element with `sse-connect="/events"` must carry `sse-close="stream-closed"` in the same tag.
 
-This scans the product UI sources (`server/core/src/*.cpp`) for the markup and fails on a tag that
+This scans every server source (`server/core/src/**/*.{cpp,hpp}`) and `server/core/static/*.js` for
+the markup, including backslash-escaped quotes and a `/events?...` URL, and fails on a tag that
 has the first attribute without the second. It also requires at least the three known sites, so a
 rename of the attribute cannot turn the gate into a no-op. Unit tests pin the rendered pages
 (test_dashboard_ui.cpp, test_groups_page.cpp, test_settings_page_ui.cpp); this catches a new page.
 
 WHAT THIS DOES NOT PROVE: markup assembled at runtime from pieces (a JS `setAttribute('sse-connect',
 ...)` call, as the dashboard heartbeat watchdog does, re-arms an element that already carries the
-attribute in its static tag), or a `/events` URL built with a query string.
+attribute in its static tag), or a tag split across adjacent C++ literals in the middle of an
+attribute. Attribute ORDER (the dashboard watchdog needs `sse-connect` last) is pinned by
+test_dashboard_ui.cpp, not here.
 
 Usage: python3 -I tests/test_legacy_events_sse_close_lexical.py
 Self-test: python3 -I tests/test_legacy_events_sse_close_lexical.py --selftest
@@ -28,10 +31,12 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = ROOT / "server" / "core" / "src"
+STATIC = ROOT / "server" / "core" / "static"
 
-CONNECT = re.compile(r"""sse-connect\s*=\s*["']/events["']""")
-CLOSE = re.compile(r"""sse-close\s*=\s*["']stream-closed["']""")
-RENEW = re.compile(r"""sse-close\s*=\s*["']stream-renew["']""")
+QUOTE = r"""\\?["']"""  # a quote, optionally backslash-escaped (markup inside a C++ or JS string)
+CONNECT = re.compile(r"sse-connect\s*=\s*" + QUOTE + r"""/events(?:\?[^"'\\<>]*)?""" + QUOTE)
+CLOSE = re.compile(r"sse-close\s*=\s*" + QUOTE + "stream-closed" + QUOTE)
+RENEW = re.compile(r"sse-close\s*=\s*" + QUOTE + "stream-renew" + QUOTE)
 MIN_SITES = 3  # dashboard_ui.cpp, groups_ui.cpp, settings_ui.cpp
 
 
@@ -62,7 +67,9 @@ def scan(files: dict):
 
 
 def load():
-    return {p.name: p.read_text(encoding="utf-8", errors="replace") for p in SRC.glob("*_ui.cpp")}
+    paths = [*SRC.rglob("*.cpp"), *SRC.rglob("*.hpp"), *STATIC.glob("*.js")]
+    return {p.relative_to(ROOT).as_posix(): p.read_text(encoding="utf-8", errors="replace")
+            for p in paths}
 
 
 def check(files: dict):
@@ -82,6 +89,11 @@ def selftest():
     assert len(scan({"a": '<div sse-close="other" sse-connect="/events">'})[1]) == 1, "wrong event must fail"
     assert check({"a": ok}) != [], "fewer than the known sites must fail"
     assert scan({"a": '<div sse-connect="/other">'})[0] == 0, "other URLs are not sites"
+    assert scan({"a": '<div sse-connect="/eventsx">'})[0] == 0, "a longer path is not a site"
+    escaped = r'"<div sse-connect=\"/events\">"'
+    assert len(scan({"a": escaped})[1]) == 1, "escaped-quote markup must be seen"
+    assert scan({"a": r'"<div sse-connect=\"/events\" sse-close=\"stream-closed\">"'}) == (1, [])
+    assert len(scan({"a": '<div sse-connect="/events?x=1">'})[1]) == 1, "a query string is a site"
     assert len(scan({"a": ok + '<div sse-close="stream-renew">'})[1]) == 1, "naming stream-renew must fail"
     print("selftest ok")
     return 0

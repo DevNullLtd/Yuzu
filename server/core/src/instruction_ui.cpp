@@ -640,7 +640,15 @@ function execCssEsc(s) {
   return String(s).replace(/(["\\])/g, '\\$1');
 }
 
+/* execId -> the one live watch of an open drawer: its pending retry and backoff. */
+var execWatches = (window.execWatches = window.execWatches || new Map());
+
 function execStopLiveUpdates(execId) {
+  var watch = execWatches.get(execId);
+  if (watch) {
+    clearTimeout(watch.timer);
+    execWatches.delete(execId);
+  }
   var es = execEventSources.get(execId);
   if (es) {
     try { es.close(); } catch (e) {}
@@ -751,14 +759,27 @@ function execScheduleDrawerRefresh(drawerEl, execId) {
 
 function execStartLiveUpdates(drawerEl, execId) {
   if (!execId || execEventSources.has(execId)) return;
-  /* `EventSource` is reused across reconnects via Last-Event-ID; the
-     server ring buffer replays anything we missed. The handler returns
-     410 Gone when the execution is already terminal — the browser
-     surfaces that as `error` and `readyState=CLOSED`. */
+  execStopLiveUpdates(execId);
+  var watch = { drawer: drawerEl, opened: false, delay: 0, timer: 0 };
+  execWatches.set(execId, watch);
+  execOpenStream(execId, watch);
+}
+
+function execOpenStream(execId, watch) {
+  var drawerEl = watch.drawer;
+  /* The browser's own reconnect (after a drop or `stream-renew`) keeps
+     Last-Event-ID, so the server ring buffer replays what was missed. A
+     refused one ends the EventSource; execProbe then opens a new one. */
   var url = '/sse/executions/' + encodeURIComponent(execId);
   var es;
   try { es = new EventSource(url); } catch (e) { return; }
   execEventSources.set(execId, es);
+  es.onopen = function() {
+    /* After a retry the new source has no Last-Event-ID: re-read the run. */
+    if (watch.delay) execScheduleDrawerRefresh(drawerEl, execId);
+    watch.opened = true;
+    watch.delay = 0;
+  };
   es.addEventListener('agent-transition', function(ev) {
     try { execApplyAgentTransition(drawerEl, execId, JSON.parse(ev.data)); }
     catch (err) {}
@@ -778,16 +799,64 @@ function execStartLiveUpdates(drawerEl, execId) {
     execScheduleDrawerRefresh(drawerEl, execId);
   });
   es.addEventListener('heartbeat', function() {});
-  es.onerror = function() {
-    /* CONNECTING (0) is the auto-reconnect path — let it work. CLOSED (2)
-       means a connect or reconnect was refused (410 for a finished run, a
-       stream limit, lapsed auth); a stream that merely ends reconnects. Drop
-       the source, then re-read the run once: it may have finished while
-       nothing was listening (#3844). */
-    if (es.readyState !== 2 /* CLOSED */) return;
+  es.addEventListener('stream-closed', function() {
+    /* The server ended this caller's access (#7815): no reconnect. */
     execStopLiveUpdates(execId);
     execScheduleDrawerRefresh(drawerEl, execId);
+  });
+  es.onerror = function() {
+    /* CONNECTING (0) is the auto-reconnect path, let it work. CLOSED (2) means
+       a connect or reconnect was refused (410 for a finished run, a stream
+       limit, lapsed auth, or an outage). A stream that was open is retried
+       with backoff; one that never opened is dropped and the run re-read once:
+       it may have finished while nothing was listening (#3844). */
+    if (es.readyState !== 2 /* CLOSED */) return;
+    if (!watch.opened) {
+      execStopLiveUpdates(execId);
+      execScheduleDrawerRefresh(drawerEl, execId);
+      return;
+    }
+    es.close();
+    execEventSources.delete(execId);
+    execRetryLater(execId, watch);
   };
+}
+
+/* 1 s doubling to 60 s; reset only by a successful open. */
+function execRetryLater(execId, watch) {
+  clearTimeout(watch.timer);
+  watch.delay = Math.min(watch.delay ? watch.delay * 2 : 1000, 60000);
+  watch.timer = setTimeout(function() { execProbe(execId, watch); }, watch.delay);
+}
+
+/* EventSource hides the status, so ask with a plain fetch before reconnecting.
+   Not htmx: an htmx request during an outage gets HX-Redirect and leaves the
+   page. An outage or lapsed session reads as a sign-in redirect, 401 or 5xx
+   (retry); 403/404 is a real answer (stop). */
+function execProbe(execId, watch) {
+  if (execWatches.get(execId) !== watch) return;
+  if (watch.drawer.isConnected === false) { execStopLiveUpdates(execId); return; }
+  var init = { credentials: 'same-origin', cache: 'no-store' };
+  try { init.signal = AbortSignal.timeout(10000); } catch (e) {}
+  fetch('/fragments/executions/' + encodeURIComponent(execId) + '/detail?view=page', init)
+    .then(function(r) {
+      if (!r.redirected && (r.status === 403 || r.status === 404)) return null;
+      return r.ok && !r.redirected ? r.text() : '';
+    })
+    .catch(function() { return ''; })
+    .then(function(html) {
+      if (execWatches.get(execId) !== watch) return;
+      if (html === null) { execStopLiveUpdates(execId); return; }
+      var m = /data-slot="selected"[^>]*data-execution-status="([a-z_]+)"/.exec(html);
+      if (!m) {
+        execRetryLater(execId, watch);
+      } else if (m[1] === 'running' || m[1] === 'pending') {
+        execOpenStream(execId, watch);
+      } else {
+        execStopLiveUpdates(execId);
+        execScheduleDrawerRefresh(watch.drawer, execId);
+      }
+    });
 }
 
 function toggleExecDetail(row) {
@@ -831,6 +900,8 @@ function toggleExecDetail(row) {
    server holds the per-connection sink_state until httplib's keep-alive
    timeout (~5s) expires. */
 window.addEventListener('beforeunload', function() {
+  execWatches.forEach(function(watch) { clearTimeout(watch.timer); });
+  execWatches.clear();
   execEventSources.forEach(function(es) { try { es.close(); } catch (e) {} });
   execEventSources.clear();
 });

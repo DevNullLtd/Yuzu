@@ -38,7 +38,9 @@
     var sig = timeoutSignal(FETCH_TIMEOUT_MS);
     if (sig) init.signal = sig;
     return fetch(url, init).then(function (r) {
-      return r.text().then(function (t) { return { status: r.status, html: t }; });
+      return r.text().then(function (t) {
+        return { status: r.status, html: t, redirected: r.redirected };
+      });
     }).catch(function () { return { status: 0, html: '' }; });
   }
 
@@ -503,8 +505,9 @@
 
     // ---- Live updates (OpsLive) for the selected running|pending execution ----
     // One EventSource per tab. Started only after a FRESH detail response says the
-    // execution is running|pending; closed by selecting another row, completion, a CLOSED
-    // source, or pagehide. Counters of the Selected panel are not patched from events (a
+    // execution is running|pending; closed by selecting another row, completion,
+    // `stream-closed` (access ended), a refused first connect, or pagehide. A stream that was
+    // open and is then refused (an outage, a stream limit) is retried with backoff. Counters of the Selected panel are not patched from events (a
     // confined caller's stream is sanitised); they arrive with the throttled refresh.
     var MIN_GAP_MS = 3000;     // trailing refresh gap; every refresh is an audited read
     var LARGE_GAP_MS = 15000;  // used when the execution targets more than 2000 devices
@@ -514,6 +517,10 @@
     var refreshTimer = 0;
     var lastRefresh = 0;
     var gapMs = MIN_GAP_MS;
+    var RETRY_MIN_MS = 1000, RETRY_MAX_MS = 60000; // doubling; reset only by a successful open
+    var retryTimer = 0;
+    var retryDelay = 0;
+    var watchSeq = 0; // bumped by stopLive: a late retry answer belongs to no watch
     var liveChip = doc.createElement('span');
     liveChip.className = 'ops-live';
     liveChip.setAttribute('role', 'status');
@@ -537,21 +544,45 @@
     }
     function closeStream() {
       if (es) { try { es.close(); } catch (e) { /* already closed */ } es = null; }
-      opened = false;
     }
     function cancelRefresh() {
       if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = 0; }
     }
+    function cancelRetry() {
+      if (retryTimer) { clearTimeout(retryTimer); retryTimer = 0; }
+      retryDelay = 0;
+    }
     function stopLive() {
+      watchSeq++;
       closeStream();
+      cancelRetry();
       cancelRefresh();
       liveId = '';
+      opened = false;
       setChip('');
     }
-    function refreshNow() {
+    // finalRead: the server ended access, so a refusal is shown instead of being retried.
+    function refreshNow(finalRead) {
       cancelRefresh();
       lastRefresh = Date.now();
-      if (liveId) showDetail(liveId, true);
+      if (liveId) return showDetail(liveId, true, finalRead);
+      return Promise.resolve();
+    }
+    // The browser gives up on a refused EventSource, so reconnect here. The audited detail read
+    // goes first: it tells a finished run (stop) from an outage (back off again).
+    function retryLater() {
+      setChip('reconnecting');
+      if (retryTimer) return;
+      retryDelay = Math.min(retryDelay ? retryDelay * 2 : RETRY_MIN_MS, RETRY_MAX_MS);
+      retryTimer = setTimeout(retry, retryDelay);
+    }
+    function retry() {
+      retryTimer = 0;
+      var id = liveId, seq = watchSeq;
+      refreshNow().then(function (r) {
+        if (seq !== watchSeq) return;
+        if (r && r.running) openStream(id); else retryLater();
+      });
     }
     function scheduleRefresh() {
       if (refreshTimer || !liveId) return;
@@ -603,9 +634,18 @@
       liveId = id;
       gapMs = targeted > 2000 ? LARGE_GAP_MS : MIN_GAP_MS;
       lastRefresh = Date.now();
+      openStream(id);
+    }
+    function openStream(id) {
       try { es = new EventSource('/sse/executions/' + encodeURIComponent(id)); } catch (e) { es = null; liveId = ''; return; }
       var mine = es;
-      mine.addEventListener('open', function () { opened = true; setChip('live'); });
+      mine.addEventListener('open', function () {
+        if (mine !== es) return;
+        if (retryDelay) scheduleRefresh(); // a new source has no Last-Event-ID
+        retryDelay = 0;
+        opened = true;
+        setChip('live');
+      });
       mine.addEventListener('agent-transition', function (ev) {
         if (mine !== es) return;
         try { applyAgentTransition(id, JSON.parse(ev.data)); } catch (e) { /* bad frame */ }
@@ -622,14 +662,21 @@
         refreshNow(); // exactly one final read for the terminal state
       });
       mine.addEventListener('heartbeat', function () {});
+      mine.addEventListener('stream-closed', function () {
+        if (mine !== es) return;
+        closeStream(); // no reconnect: the server ended this caller's access (#7815)
+        setChip('unavailable');
+        refreshNow(true);
+      });
       mine.onerror = function () {
         if (mine !== es) return;
         if (mine.readyState === 2) {
-          // CLOSED: before open it was refused (410 or the stream budget; the browser cannot
-          // read which), after open the server ended it, so read the final state once.
+          // CLOSED: refused (the browser cannot read why). A watch that never opened stops;
+          // one that was open retries, and each retry reads the run first.
           var wasOpen = opened;
-          closeStream();
-          if (wasOpen) { setChip(''); refreshNow(); } else { setChip('unavailable'); }
+          es.close();
+          es = null;
+          if (wasOpen) retryLater(); else setChip('unavailable');
         } else {
           setChip('reconnecting');
         }
@@ -656,7 +703,7 @@
 
     // One audited detail read per call. Never run on load without an explicit ?id=.
     // fromLive: a refresh of the already-selected execution; the stream stays as it is.
-    function showDetail(id, fromLive) {
+    function showDetail(id, fromLive, finalRead) {
       var mine = ++dseq;
       if (!fromLive) {
         stopLive();
@@ -667,6 +714,17 @@
       return fetchFragment('/fragments/executions/' + encodeURIComponent(id) +
                            '/detail?view=page').then(function (res) {
         if (mine !== dseq) return;
+        if (fromLive && liveId && (res.redirected || res.status !== 200)) {
+          // An outage answers a sign-in redirect, 401 or 5xx: do not overwrite the panel with
+          // "session expired" while watching. 403 and 404 are real answers.
+          var code = res.redirected ? 401 : res.status;
+          if (!finalRead && (code === 0 || code === 401 || code >= 500)) {
+            if (!es) retryLater();
+            return;
+          }
+          panelNote(detailCopy(code));
+          return;
+        }
         if (res.status !== 200) { panelNote(detailCopy(res.status)); return; }
         applySlots(res.html); // server-rendered and escaped
         var sel = $('[data-slot="selected"]', panel);
@@ -683,6 +741,7 @@
           startLive(id, Number(sel.getAttribute('data-targeted')) || 0);
         }
         seatChip();
+        return { running: running };
       });
     }
 

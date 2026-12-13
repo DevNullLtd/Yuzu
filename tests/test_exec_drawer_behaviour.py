@@ -5,8 +5,9 @@ test_instruction_extras_ui.cpp pins the script's text; this runs it. The functio
 `execCssEsc` to `toggleExecDetail` are cut out of server/core/src/instruction_ui.cpp and
 executed under node against a fake DOM, fake timers, a fake EventSource and a recording
 htmx, then asserts what an operator would see: one final re-read after the run completes
-(also with a refresh already pending), one after a stream connect or reconnect is refused,
-none while the browser is reconnecting, and none once the drawer is closed. The re-read is
+(also with a refresh already pending), one after a first connect is refused, a backed-off retry
+after a stream that was open is refused (#7815), none while the browser is reconnecting, a stop on
+`stream-closed`, and nothing once the drawer is closed. The re-read is
 issued from the run's row so that htmx orders it after the row's first-load request.
 
 The row's own keydown handler (the attribute in server/core/src/workflow_routes.cpp) is run the
@@ -31,7 +32,8 @@ AFTER = "/* Tear down all sources on browser navigation away"
 DRIVER = r"""
 const js = require('fs').readFileSync(0, 'utf8');
 let timers = new Map(), nextTimer = 0, sources = [], reads = [];
-globalThis.setTimeout = f => { timers.set(++nextTimer, f); return nextTimer; };
+let delays = [], fetches = [], answer;
+globalThis.setTimeout = (f, ms) => { if (ms >= 1000) delays.push(ms); timers.set(++nextTimer, f); return nextTimer; };
 globalThis.clearTimeout = id => { timers.delete(id); };
 const runTimers = () => { const due = [...timers]; timers = new Map(); due.forEach(([, f]) => f()); };
 globalThis.window = globalThis;
@@ -50,6 +52,7 @@ const classes = (...c) => { const s = new Set(c); return {
 let content, detail, row;
 globalThis.document = { querySelectorAll: () => [] };
 globalThis.execEventSources = new Map();
+globalThis.execWatches = new Map();
 (0, eval)(js);
 
 const fails = [];
@@ -94,8 +97,54 @@ expect(0, 'browser reconnecting');
 es = open(); toggleExecDetail(row); ok(es.closed, 'closing the drawer closes the stream');
 expect(0, 'drawer closed while running');
 
-if (fails.length) { console.log(fails.join('\n')); process.exit(1); }
-console.log('executions drawer behaviour ok');
+// #7815: a stream that was open and is then refused is retried, probing the run first.
+globalThis.fetch = url => { fetches.push(url); return Promise.resolve(answer); };
+const fragment = st => '<div data-slot="selected" data-execution-id="e1" data-execution-status="' + st + '">';
+const page = st => ({ ok: true, redirected: false, status: 200, text: () => Promise.resolve(fragment(st)) });
+const signIn = { ok: true, redirected: true, status: 200, text: () => Promise.resolve('<html>sign in</html>') };
+const refused = code => ({ ok: false, redirected: false, status: code, text: () => Promise.resolve('') });
+const flush = () => new Promise(r => setImmediate(r));
+async function attempt(a) { answer = a; runTimers(); await flush(); await flush(); }
+function openThenRefused() {
+  const s = open(); if (s.onopen) s.onopen(); delays = []; fetches = []; s.fail(2); return s;
+}
+(async () => {
+  es = openThenRefused();
+  ok(es.closed && reads.length === 0 && delays.join() === '1000', 'refused after open: wait 1 s');
+  for (const a of [signIn, refused(401), refused(503), signIn, signIn, signIn, signIn]) await attempt(a);
+  ok(delays.join() === '1000,2000,4000,8000,16000,32000,60000,60000', 'backoff doubles to 60 s: ' + delays);
+  ok(sources.length === 1 && reads.length === 0, 'no new stream and no htmx read while refused');
+  ok(fetches[0] === '/fragments/executions/e1/detail?view=page', 'probe url');
+  await attempt(page('running'));
+  ok(sources.length === 2 && sources[1].url === '/sse/executions/e1', 'a running run is reconnected');
+  delays = []; sources[1].fail(2);
+  ok(delays.join() === '60000', 'a refused reconnect does not reset the backoff: ' + delays);
+  await attempt(page('running'));
+  sources[2].onopen(); runTimers();
+  ok(reads.length === 1, 'a stream resumed by a retry re-reads the run once');
+  reads = []; delays = []; sources[2].fail(2);
+  ok(delays.join() === '1000', 'a successful open resets the backoff: ' + delays);
+  await attempt(page('succeeded'));
+  ok(sources.length === 3 && !execEventSources.size && !execWatches.size, 'a finished run stops');
+  expect(1, 'finished run read once');
+
+  es = openThenRefused(); await attempt(refused(404));
+  ok(sources.length === 1 && !execWatches.size && delays.length === 1, '404 stops the retry');
+
+  es = openThenRefused(); toggleExecDetail(row); await attempt(page('running'));
+  ok(fetches.length === 0 && sources.length === 1, 'closing the drawer cancels the retry');
+
+  es = openThenRefused(); answer = page('running'); runTimers(); toggleExecDetail(row);
+  await flush(); await flush();
+  ok(sources.length === 1, 'a probe answered after the drawer closed opens nothing');
+
+  es = open(); if (es.onopen) es.onopen(); delays = []; es.emit('stream-closed');
+  ok(es.closed && !execEventSources.size && !execWatches.size && !delays.length, 'stream-closed stops');
+  expect(1, 'stream-closed read once');
+
+  if (fails.length) { console.log(fails.join('\n')); process.exit(1); }
+  console.log('executions drawer behaviour ok');
+})();
 """
 
 # The handler body, run as the browser would (`this` = the row, `event` = the key event).
