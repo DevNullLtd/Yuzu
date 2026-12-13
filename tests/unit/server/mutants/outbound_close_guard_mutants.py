@@ -59,12 +59,12 @@ LOOP_TRACK = """        long rv_first = -2, rv_last = -2;
                 break;"""
 TIMEOUT_BREAK = """            if (Clock::now() >= deadline_)
                 break;
-            if (fd_ < 0)"""
+            waited = true;"""
 TIMEOUT_FLAG = """            if (Clock::now() >= deadline_) {
                 timed_out = true;
                 break;
             }
-            if (fd_ < 0)"""
+            waited = true;"""
 WAITED = "        bool waited = false;\n"
 WAITED_FLAG = "        bool waited = false;\n        bool timed_out = false;\n"
 UNACKED_OK = "        const bool unacked_ok = d.at_mark.settled && d.at_mark.value == 0;\n"
