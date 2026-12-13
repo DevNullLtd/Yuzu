@@ -1371,10 +1371,10 @@ TEST_CASE("fs_walk_win: list_page reports the identity of the opened directory, 
     CHECK(joined == names_of(whole)); // the pages together equal list()
 
     // The stop hook through the real seam: a hook that is already true is asked before the first batch, so the page
-    // is interrupted with no entries, no error and no identity.
+    // is an interrupted one: an error with that cause, no entries and no identity.
     const ListResult cut = ops.list_page(dir, {}, 8, [] { return true; });
-    CHECK(cut.interrupted);
-    CHECK_FALSE(cut.error);
+    CHECK(cut.cause == ListError::interrupted);
+    CHECK(cut.error);
     CHECK(cut.entries.empty());
     CHECK(cut.dev == 0);
     CHECK(cut.file_id == 0);
