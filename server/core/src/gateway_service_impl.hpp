@@ -142,7 +142,7 @@ public:
     void set_device_inventory_store(DeviceInventoryStore* store) {
         device_inventory_store_ = store;
     }
-    /// Typed detected-licence projection (ADR-3017) — receives the
+    /// Typed detected-licence projection (ADR-3018) — receives the
     /// software_licensing daily-sync source via ProxyInventory.
     void set_software_licensing_store(SoftwareLicensingStore* store) {
         software_licensing_store_ = store;

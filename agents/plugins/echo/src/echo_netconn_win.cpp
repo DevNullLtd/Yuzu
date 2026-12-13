@@ -1,5 +1,5 @@
 /**
- * echo_netconn_win.cpp — Windows reader for the `netconn` source (ADR-3016).
+ * echo_netconn_win.cpp — Windows reader for the `netconn` source (ADR-3017).
  *
  * EvtQuery over the OS-RETAINED NetworkProfile / NCSI / WLAN-AutoConfig
  * operational channels: the OS was logging these transitions before Echo — or
@@ -108,7 +108,7 @@ void read_channel(const ChannelSpec& ch, std::size_t ch_index, std::int64_t from
     // diagnose — not the oldest quiet period. The high-water mark still advances
     // to the window's upper bound, so the dropped OLDEST tail is not re-read;
     // that is the documented "upper bound on intent, not a promise of depth"
-    // (echo_netconn.hpp) and matches ADR-3016's newest-first recovery.
+    // (echo_netconn.hpp) and matches ADR-3017's newest-first recovery.
     EvtGuard q{::EvtQuery(nullptr, ch.path, query.c_str(),
                           EvtQueryChannelPath | EvtQueryReverseDirection)};
     if (!q) {

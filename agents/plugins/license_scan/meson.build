@@ -1,4 +1,4 @@
-# license_scan — software licence detection plugin (SLE, ADR-3017 D2).
+# license_scan — software licence detection plugin (SLE, ADR-3018 D2).
 # Per-OS translation units are #ifdef-gated internally (the echo-plugin
 # pattern): licensing_win.cpp compiles empty off Windows, licensing_linux.cpp
 # / licensing_macos.cpp likewise on their platforms. The bounded WMI

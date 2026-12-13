@@ -1,12 +1,12 @@
 #pragma once
 
 /// @file product_normalize.hpp
-/// Pure product-normalisation library for the SLE catalog matcher (ADR-3017
+/// Pure product-normalisation library for the SLE catalog matcher (ADR-3018
 /// Decision 6): deterministic title/vendor normalisation, the canonical
 /// `norm_key` that becomes the `products.norm_key` UNIQUE value, the strictly
 /// ordered match tiers (`exact_norm` → `title_vendor` → `token_set` → `birth`
 /// — no fuzzy/Levenshtein matching, every decision reproducible in unit
-/// tests), and the server-side effective-licence-state derivation (ADR-3017
+/// tests), and the server-side effective-licence-state derivation (ADR-3018
 /// Decision 7 lapse rule over the closed §3.2 vocabularies).
 ///
 /// This library has no store, database, or network dependencies — it is pure
@@ -26,7 +26,7 @@ namespace yuzu::server {
 inline constexpr int kExpiryWarnDays = 30;
 
 /// Escalation buckets (days to expiry/renewal) for the deduplicated
-/// `software_license.expiring` machinery (ADR-3017 Decision 8): an alert
+/// `software_license.expiring` machinery (ADR-3018 Decision 8): an alert
 /// fires only on a worsening bucket transition or on persistence past the
 /// re-arm window.
 inline constexpr std::array<int, 4> kExpiryAlertBuckets{30, 14, 7, 1};
@@ -126,7 +126,7 @@ std::string norm_key(std::string_view title, std::string_view vendor);
 std::string make_norm_key(std::string_view norm_vendor, std::string_view norm_title,
                           std::string_view edition);
 
-/// Strictly ordered deterministic match tiers (ADR-3017 Decision 6). Lower
+/// Strictly ordered deterministic match tiers (ADR-3018 Decision 6). Lower
 /// enumerators are stronger matches; the matcher returns the first tier that
 /// yields a candidate.
 enum class MatchTier {
@@ -160,13 +160,13 @@ struct MatchResult {
 /// rows. Tiers are evaluated strictly in order; within a tier, ties break to
 /// the lexicographically smallest candidate norm_key, so the same input set
 /// always yields the same result regardless of candidate order. No
-/// fuzzy/Levenshtein matching (ADR-3017 Decision 6). An empty normalised
+/// fuzzy/Levenshtein matching (ADR-3018 Decision 6). An empty normalised
 /// title never matches by token_set (an empty token multiset would be a
 /// subset of everything).
 MatchResult match_product(std::string_view raw_title, std::string_view raw_vendor,
                           const std::vector<ProductCandidate>& candidates);
 
-/// Derive the effective licence state against server-now (ADR-3017
+/// Derive the effective licence state against server-now (ADR-3018
 /// Decision 7): a device that stopped syncing before its licence lapsed must
 /// still show `expired`. Total, unknown-preserving function over arbitrary
 /// strings — never throws.

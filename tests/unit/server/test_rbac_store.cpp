@@ -318,7 +318,7 @@ TEST_CASE("RbacStore: seed data — system roles exist", "[rbac_store][pg]") {
 TEST_CASE("RbacStore: seed data — securable types", "[rbac_store][pg]") {
     RBAC_STORE(store);
     auto types = store.list_securable_types();
-    // +SoftwareLicensing (ADR-3017) +AccessReview (SOC 2 CC6.2) +EnginePrincipal
+    // +SoftwareLicensing (ADR-3018) +AccessReview (SOC 2 CC6.2) +EnginePrincipal
     // (#2376, cut away from Security:Read) +PluginConfig +PluginSecret
     // +UploadGrant (PR1.9a, peer finding PLAN-001) +PowerManagement (Wave 6 W1B) = 27,
     // +Workflow (#4030/#4032 — previously gated but never seeded) = 28,
@@ -350,7 +350,7 @@ TEST_CASE("RbacStore: seed data — securable types", "[rbac_store][pg]") {
     CHECK(has("FileRetrieval"));
     CHECK(has("GuaranteedState"));
     CHECK(has("Inventory"));
-    CHECK(has("SoftwareLicensing")); // SLE securable (ADR-3017 Decision 9) — NOT `License`
+    CHECK(has("SoftwareLicensing")); // SLE securable (ADR-3018 Decision 9) — NOT `License`
     CHECK(has("AccessReview")); // Periodic Access Reviews (SOC 2 CC6.2), dedicated + narrow
     CHECK(has("PluginConfig")); // PR1.9a: plugin kill-switch config
     CHECK(has("PluginSecret")); // PR1.9a: plugin secret material
@@ -436,7 +436,7 @@ TEST_CASE("RbacStore: seed data — Administrator has all permissions", "[rbac_s
     // power_health set_power_plan; 26th-24th: UploadGrant/PluginSecret/
     // PluginConfig, PR1.9a peer finding PLAN-001; 23rd: EnginePrincipal,
     // #2376; 22nd: AccessReview, SOC 2 CC6.2; 21st: SoftwareLicensing,
-    // ADR-3017.)
+    // ADR-3018.)
     CHECK(perms.size() == 198);
     for (auto& p : perms)
         CHECK(p.effect == "allow");
@@ -468,7 +468,7 @@ TEST_CASE("RbacStore: seed data — Viewer has read-only", "[rbac_store][pg]") {
     RBAC_STORE(store);
     auto perms = store.get_role_permissions("Viewer");
     // 24 types * Read only (everything except Infrastructure; incl. Inventory +
-    // SoftwareLicensing, ADR-3017, + EnginePrincipal, #2376, + Workflow,
+    // SoftwareLicensing, ADR-3018, + EnginePrincipal, #2376, + Workflow,
     // #4030/#4032, + ProductPack, #4029, + Directory, #4031 — AD/Entra
     // directory-sync PII, same precedent as UserManagement). Enrollment/
     // OidcConfig deliberately do NOT join Viewer's list — see the seeding
@@ -2613,7 +2613,7 @@ TEST_CASE("RbacStore: ITServiceOwner role seeded with correct permissions", "[rb
     // conjunction and still can) = 93 permissions total. Push, the Workflow
     // grant, and the Decommission grant are deliberately NOT cross-seeded on
     // other securables — see the rationale in
-    // rbac_store.cpp seed_defaults(). (18th type: SoftwareLicensing, ADR-3017 —
+    // rbac_store.cpp seed_defaults(). (18th type: SoftwareLicensing, ADR-3018 —
     // ITServiceOwner full CRUD per the D-9 matrix.)
     CHECK(perms.size() == 93);
     size_t push_count = 0;

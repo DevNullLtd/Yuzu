@@ -66,7 +66,7 @@ __declspec(allocate(".CRT$XCB"))
 #include "sync_source_installed_software.hpp" // ADR-0016 source #1
 #include "sync_source_app_perf.hpp"           // DEX app-perf-over-time B1 source
 #include "sync_source_device_ci.hpp"          // ADR-0016 device-CI inventory source
-#include "sync_source_software_licensing.hpp" // SLE (ADR-3017) software_licensing source
+#include "sync_source_software_licensing.hpp" // SLE (ADR-3018) software_licensing source
 #include "sync_source_app_usage.hpp"          // Wave 7 PR7.2 app_usage (last_used) source
 #include "dex_event.hpp" // SignalObservation -> GuaranteedStateEvent mapping (proto-aware)
 #include "dex_linux_proc.hpp" // A4 Linux heartbeat perf reads (parse_proc_stat / parse_commit_pct)
@@ -2932,7 +2932,7 @@ public:
                     // Optional sixth device_ci plugin: san_inventory (fc_hba / iscsi
                     // sections). Absent -> those sections report plugin_not_loaded.
                     const YuzuPluginDescriptor* san_descriptor = nullptr;
-                    // SLE (ADR-3017): the software_licensing source's backing plugin.
+                    // SLE (ADR-3018): the software_licensing source's backing plugin.
                     const YuzuPluginDescriptor* license_descriptor = nullptr;
                     // Wave 7 PR7.2: the app_usage source's backing plugin (last-used
                     // state, read-only over Echo's usage_daily fold).
@@ -3071,7 +3071,7 @@ public:
                                                                    diskact_descriptor,
                                                                    san_descriptor,
                                                                    collector_workers_));
-                        // SLE (ADR-3017): detected software licences. Idles when the
+                        // SLE (ADR-3018): detected software licences. Idles when the
                         // license_scan plugin isn't loaded (null descriptor). The
                         // per-user user_ref knob (Decision 11) and its persisted
                         // k_agent (roadmap R16, `license_scan` KvStore namespace) are

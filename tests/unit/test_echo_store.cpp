@@ -1857,7 +1857,7 @@ TEST_CASE("EchoDatabase: a v6 database with is_kthread-less procperf tables upgr
     fs::remove(fs::path{tmp.string() + "-journal"}, ec);
 }
 
-TEST_CASE("EchoDatabase: insert and query arp events (ADR-3015)", "[echo][store][crud][arp]") {
+TEST_CASE("EchoDatabase: insert and query arp events (ADR-3016)", "[echo][store][crud][arp]") {
     auto t = make_test_db();
     ArpEvent ev;
     ev.ts = 3000;
@@ -1881,7 +1881,7 @@ TEST_CASE("EchoDatabase: insert and query arp events (ADR-3015)", "[echo][store]
     CHECK(r->rows[0][4] == "0");
 }
 
-TEST_CASE("EchoDatabase: insert and query dns events (ADR-3015)", "[echo][store][crud][dns]") {
+TEST_CASE("EchoDatabase: insert and query dns events (ADR-3016)", "[echo][store][crud][dns]") {
     auto t = make_test_db();
     DnsEvent ev;
     ev.ts = 3100;

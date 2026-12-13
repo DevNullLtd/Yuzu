@@ -669,7 +669,7 @@ void RbacStore::seed_defaults() {
         // shell_history/yara_scan. Administrator CRUD via the loop below;
         // deliberately ABSENT from the Viewer read-list.
         "Forensics",
-        // Wave 7 PR7.2: the device-level securable ADR-3017 Decision 9
+        // Wave 7 PR7.2: the device-level securable ADR-3018 Decision 9
         // promoted when the erasure gate's conjunction reached a fourth
         // securable (app_usage_store, Forensics). `Decommission:Delete` is
         // the ONLY consumed operation (the DELETE /sle/agents/{id} cascade,
@@ -691,7 +691,7 @@ void RbacStore::seed_defaults() {
         exec("INSERT INTO rbac_store.securable_types (name, is_system) VALUES ($1, TRUE) "
              "ON CONFLICT (name) DO NOTHING",
              {std::string(t)});
-    // R18 (ADR-3017 Decision 9): defuse the SoftwareLicensing name (does NOT
+    // R18 (ADR-3018 Decision 9): defuse the SoftwareLicensing name (does NOT
     // gate the /inventory catalog). Set only when empty — never clobber an
     // operator-set value.
     exec("UPDATE rbac_store.securable_types SET description = "

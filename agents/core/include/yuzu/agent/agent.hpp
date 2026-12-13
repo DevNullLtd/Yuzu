@@ -170,7 +170,7 @@ struct Config {
     // Operator text: docs/user-manual/guaranteed-state.md.
     int spark_registry_path_verify_interval_s{0};
 
-    // Software Licensing & Entitlements (SLE, ADR-3017) — the per-user `user_ref`
+    // Software Licensing & Entitlements (SLE, ADR-3018) — the per-user `user_ref`
     // knob for the `software_licensing` daily-sync source (Decision 11). One of
     // "collect" | "hash" | "omit"; default "hash" (a per-agent keyed pseudonym).
     // --license-scan-user-ref / YUZU_AGENT_LICENSE_SCAN_USER_REF. Validated to

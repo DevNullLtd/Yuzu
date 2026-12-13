@@ -1,7 +1,7 @@
 #pragma once
 
 /**
- * echo_netqual_boot.hpp — the netqual RETROSPECTIVE boot baseline (ADR-3016).
+ * echo_netqual_boot.hpp — the netqual RETROSPECTIVE boot baseline (ADR-3017).
  *
  * One NetQualBootRow per boot, collected at EchoPlugin::init() from
  * cumulative-since-boot OS counters, so an operator can ask "what was network

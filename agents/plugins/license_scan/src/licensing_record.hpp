@@ -1,6 +1,6 @@
 /**
  * licensing_record.hpp — the `lic|` wire record for the license_scan plugin
- * (SLE roadmap §3.1; ADR-3017 Decision 2).
+ * (SLE roadmap §3.1; ADR-3018 Decision 2).
  *
  * One record per detected licence, rendered as a single pipe-delimited line:
  *
@@ -17,11 +17,11 @@
  *     ("" / "0" = no expiry / perpetual / unknown). Countdowns (e.g. KMS
  *     grace minutes) are converted to an absolute midnight-epoch BEFORE
  *     emission so a ticking counter cannot change the record day-to-day and
- *     defeat the blob hash-skip (ADR-3017 Decision 3 blob-stability rule).
+ *     defeat the blob hash-skip (ADR-3018 Decision 3 blob-stability rule).
  *   - key_hint is an OS-provided partial key verbatim, or a 12-hex SHA-256
- *     prefix of key material — NEVER raw key bytes (ADR-3017 Decision 2).
+ *     prefix of key material — NEVER raw key bytes (ADR-3018 Decision 2).
  *   - user_ref is a local profile name or EMPTY — never a SID, email, or
- *     directory identity (ADR-3017 Decision 11; the D11 ban binds emission).
+ *     directory identity (ADR-3018 Decision 11; the D11 ban binds emission).
  *
  * Sanitisation layer 1 of 3 (roadmap §3.3): every field strips
  * `|` CR LF 0x1F 0x1E NUL and clamps to 1024 bytes, here at the plugin; the
@@ -164,7 +164,7 @@ inline std::string render_lic_line(const LicRecord& r) {
 }
 
 /// Per-surface diagnostic (roadmap §3.1). LIVE PATH ONLY — the sync source
-/// consumes these for the empty-vs-error structural guard (ADR-3017 D3) and
+/// consumes these for the empty-vs-error structural guard (ADR-3018 D3) and
 /// for the live `surfaces` dispatch (D-10); they never enter the canonical blob.
 struct ProbeOutcome {
     std::string surface;

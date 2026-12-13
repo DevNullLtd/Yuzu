@@ -42,7 +42,7 @@
 namespace yuzu::echo {
 
 // ── Retrospective backfill default (echo_cursor.hpp rule 5) ─────────────────
-// Same shape as netconn_lookback_seconds (ADR-3016): 7 days, 0 = forward-only.
+// Same shape as netconn_lookback_seconds (ADR-3017): 7 days, 0 = forward-only.
 inline constexpr std::int64_t kDefaultRemovableLookbackSeconds = 604800;
 
 namespace removable_detail {

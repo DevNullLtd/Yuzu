@@ -1,5 +1,5 @@
 /// @file test_sle_routes.cpp
-/// Tests for the /api/v1/sle/* in-server SLE surface (ADR-3017; the discovery
+/// Tests for the /api/v1/sle/* in-server SLE surface (ADR-3018; the discovery
 /// half kept in-server per "Placement under ADR-1005") — driven in-process
 /// through TestRouteSink (no httplib acceptor, #438). Two routes:
 ///   * GET  /sle/agents/{id} — the raw per-agent detected-licence DRILL: scoped
@@ -7,7 +7,7 @@
 ///     (sle.agent.view) that FAILS CLOSED (503 + Sec-Audit-Failed) on a persist
 ///     failure (G-2), and 503-on-degrade (never an empty 200, Decision 4).
 ///   * DELETE /sle/agents/{id} — the audited durable-erasure trigger: ONE scoped
-///     `Decommission:Delete` securable (ADR-3017 Decision 9, amended Wave 7 PR7.2 —
+///     `Decommission:Delete` securable (ADR-3018 Decision 9, amended Wave 7 PR7.2 —
 ///     replacing the old SoftwareLicensing:Delete AND Inventory:Delete AND
 ///     GuaranteedState:Delete conjunction, which stopped scaling once a fourth
 ///     securable, Forensics, joined the cascade), AUDIT-BEFORE-ERASE fail-closed, and
@@ -416,7 +416,7 @@ TEST_CASE("sle erase: scoped Decommission:Delete gate — out-of-scope 403, no e
 // it was FIVE, spanning THREE securables' READ: SoftwareLicensing/software_licensing, Inventory/
 // inventory+software_inventory+device_inventory, GuaranteedState/app_perf_daily; the later stores
 // and ManagementGroup/management_group_memberships joined it). Rather than a
-// hand-maintained conjunction over all three — the shape ADR-3017 Decision 9 REVERSED
+// hand-maintained conjunction over all three — the shape ADR-3018 Decision 9 REVERSED
 // once a fourth securable was set to join (PLAN-01 ruling (b)) — the gate is now ONE
 // scoped securable, `Decommission:Delete`, that authorizes for the whole blast radius
 // regardless of how many stores it grows to cover.
@@ -691,7 +691,7 @@ TEST_CASE("sle erase: a real cascade writes the groups the device left into the 
     CHECK(mg.get_agent_groups("agent-2").value() == std::vector<std::string>{*edge});
 }
 
-// Governance S1 ROUTE pin (ADR-3017 Decision 9, owner ruling 2026-11-17). A service-scoped API
+// Governance S1 ROUTE pin (ADR-3018 Decision 9, owner ruling 2026-11-17). A service-scoped API
 // token passes `DELETE /api/v1/sle/agents/{id}` for a device carrying its service tag (the seeded
 // ITServiceOwner ceiling admits Decommission:Delete), and the cascade then removes that device's
 // memberships in EVERY group, including groups the token holds no authority over. The test drives
@@ -952,7 +952,7 @@ TEST_CASE("SoftwareLicensing securable seeds the D-9 matrix EXACTLY", "[sle][rba
     CHECK(role_can(s, "Operator", "License", "Read"));
     CHECK_FALSE(role_can(s, "Operator", "License", "Write")); // License stays Operator-Read-only
 
-    // Decommission (ADR-3017 Decision 9, amended Wave 7 PR7.2): the device-level
+    // Decommission (ADR-3018 Decision 9, amended Wave 7 PR7.2): the device-level
     // erasure securable the DELETE route now gates on, in place of the old
     // per-store conjunction. Administrator + ITServiceOwner hold it by default
     // (the unchanged seeded population — see the changelog compat story);

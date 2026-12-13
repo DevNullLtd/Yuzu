@@ -11,7 +11,7 @@
  * that plain data, so the whole decision layer is unit-tested on every host
  * (test_user_profile_model.cpp) without linking advapi32.
  *
- * ADR-3017 D11 invariant (binds this header, not just license_scan's per-user
+ * ADR-3018 D11 invariant (binds this header, not just license_scan's per-user
  * records): when a profile's display name cannot be resolved,
  * ProfileInfo::profile_name stays EMPTY — it must NEVER fall back to the SID.
  * installed_apps_plugin.cpp's do_list_per_user originally carried a
@@ -70,7 +70,7 @@ struct RawProfileRecord {
 struct ProfileInfo {
     std::string sid;
     std::string profile_name; // last path component of profile_image_path;
-                              // EMPTY when unresolvable — NEVER the sid (ADR-3017 D11)
+                              // EMPTY when unresolvable — NEVER the sid (ADR-3018 D11)
     std::string profile_path; // == the raw record's profile_image_path (already expanded)
     HiveState state{HiveState::not_loaded};
     bool profile_path_unreadable{false}; // carried from RawProfileRecord (#2771 up-S2)
@@ -120,7 +120,7 @@ inline void remove_backup_entries(std::vector<ProfileInfo>& list) {
 /// trailing separators stripped first (so "C:\Users\jsmith\" yields "jsmith",
 /// matching basename-style semantics). Returns "" only when the path is
 /// empty or consists entirely of separators — the caller must never
-/// substitute the sid for that empty result (ADR-3017 D11).
+/// substitute the sid for that empty result (ADR-3018 D11).
 [[nodiscard]] inline std::string profile_name_from_path(std::string_view profile_image_path) {
     std::string_view p = profile_image_path;
     while (!p.empty() && (p.back() == '\\' || p.back() == '/'))

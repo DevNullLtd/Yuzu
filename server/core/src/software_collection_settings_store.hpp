@@ -27,7 +27,7 @@
 /// History is count-bounded, not time-bounded: the newest `kHistoryKeep` rows per group by id,
 /// trimmed inside the write transaction (no wall-clock cutoff; see docs/clock-guarded-retention.md).
 ///
-/// Group ids carry no foreign key (cross-schema foreign keys are banned, ADR-3017 D4): a deleted
+/// Group ids carry no foreign key (cross-schema foreign keys are banned, ADR-3018 D4): a deleted
 /// group's row is orphaned until `CollectionSettingsOrphanOwner` removes it (#7274: its settings
 /// row and its history, after a group delete, after a settings write that may have raced one, and
 /// at boot). Until then `list_all` returns it and it counts toward `kListRowCap`; the resolver

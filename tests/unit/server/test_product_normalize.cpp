@@ -1,4 +1,4 @@
-// product_normalize tests (ADR-3017 Decisions 6/7): deterministic title and
+// product_normalize tests (ADR-3018 Decisions 6/7): deterministic title and
 // vendor normalisation, the canonical norm_key shape, the strictly ordered
 // match tiers (exact_norm → title_vendor → token_set → birth — no fuzzy
 // matching), the effective-licence-state lapse derivation over the closed

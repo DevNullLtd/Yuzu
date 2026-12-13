@@ -1,6 +1,6 @@
 /**
  * license_scan_plugin.cpp — software licence detection plugin for Yuzu
- * (SLE capability §27; ADR-3017 Decision 2; roadmap §5 PR1 file-table row 5).
+ * (SLE capability §27; ADR-3018 Decision 2; roadmap §5 PR1 file-table row 5).
  *
  * Actions:
  *   "list"     — Run every detection surface for this OS and emit the §3.1
@@ -8,13 +8,13 @@
  *                attempted. The software_licensing sync source (PR1a step 6)
  *                consumes this via LocalDispatcher: records feed the
  *                canonical blob; the probe_status lines feed the
- *                empty-vs-error structural guard (ADR-3017 D3) and NEVER
+ *                empty-vs-error structural guard (ADR-3018 D3) and NEVER
  *                enter the blob.
  *   "surfaces" — Emit ONLY the `probe_status|` diagnostics, including
  *                availability reasons (e.g. `privilege_missing` when
  *                SeBackup/SeRestore are stripped — roadmap R15). This is the
  *                live diagnostics path for the /sle/agents/{id} drill
- *                (ADR-3017 D-10); flappy surface state stays live-only.
+ *                (ADR-3018 D-10); flappy surface state stays live-only.
  *
  * Output is pipe-delimited, one record per line via write_output():
  *   lic|product|vendor|version|license_type|channel|status|expires_at|source|
@@ -26,11 +26,11 @@
  * NUL, clamp 1024 B) in licensing_record.hpp before emission. Vocabularies
  * are closed and unknown-preserving (§3.2) — the plugin never fabricates.
  * Licence key material is never persisted or transmitted: key_hint is an
- * OS-provided partial key or a hash prefix (ADR-3017 D2). user_ref is a
- * local profile name or empty — never a SID (ADR-3017 D11).
+ * OS-provided partial key or a hash prefix (ADR-3018 D2). user_ref is a
+ * local profile name or empty — never a SID (ADR-3018 D11).
  *
  * `ent|` entitlement records (FlexLM seat counts, KMS activation counts) are
- * deliberately NOT emitted here — they are PR2 scope (ADR-3017 D12).
+ * deliberately NOT emitted here — they are PR2 scope (ADR-3018 D12).
  */
 
 #include <yuzu/plugin.hpp>
@@ -61,14 +61,14 @@ yuzu::license_scan::SurfaceRun collect_surfaces() {
 // This is LESS severe than it first looks: the daily-sync consumer
 // (sync_source_software_licensing.cpp) deliberately does NOT read the ABI4
 // seam for this plugin -- it parses the probe_status| TEXT lines directly
-// (ADR-3017 D3's "empty-vs-error structural guard"), and entitlement_certs is
+// (ADR-3018 D3's "empty-vs-error structural guard"), and entitlement_certs is
 // on its kAuthoritativeSurfaces list, so a genuine failure there already
 // correctly blocks a full-replace-to-empty via that path, unaffected by this
 // fix. What was missing is the OTHER, machine-readable channel: any consumer
 // that reads rc/status directly (a live "Get info" dispatch, a future
 // integration) rather than parsing text would see a false-clean result. Added
 // for consistency with software_actions' use of the same seam in this same
-// PR -- rc intentionally stays 0 either way (ADR-3017 D3: "success" is
+// PR -- rc intentionally stays 0 either way (ADR-3018 D3: "success" is
 // structural, the enumeration sweep itself completed; the existing
 // test_license_scan_actions.cpp test already pins rc==0 as part of the
 // documented contract, unaffected by this change).
@@ -89,7 +89,7 @@ int do_list(yuzu::CommandContext& ctx) {
     const auto run = collect_surfaces();
     // §3.1 emission order: all lic| records first, then one probe_status|
     // line per surface attempted. No sentinel row on an empty result — zero
-    // records with ok statuses IS the legitimate empty state (ADR-3017 D3).
+    // records with ok statuses IS the legitimate empty state (ADR-3018 D3).
     for (const auto& record : run.records)
         ctx.write_output(yuzu::license_scan::render_lic_line(record));
     for (const auto& outcome : run.outcomes)

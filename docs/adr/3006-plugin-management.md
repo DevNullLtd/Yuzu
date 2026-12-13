@@ -37,13 +37,13 @@ builds-on: >-
   ADR-0021 (Spark), the Guardian rule distribution design, the scope language
 amends: >-
   ADR-3005 (the kill switch becomes one layer of this model). Supersedes the default-state parts
-  of ADR-3015 Amendment 1 and of ADR-3016 (which capture sources ship off). Amends ADR-0016
+  of ADR-3016 Amendment 1 and of ADR-3017 (which capture sources ship off). Amends ADR-0016
   (the start-up flag stops being the collection toggle) and ADR-0021 Decision 11 with the Spark
   rollback ruling (the start-up flag stops being the only rollback lever). Departs from the
   2026-09-04 ruling in two ways: a default-on change no longer applies at upgrade (D9), and the
   look-back control, to which that ruling moved the opt-in reasoning, runs by default for
   the sources that ship off today (D3).
-related: ["3005-plugin-config-store", "3015-echo-arp-dns-capture-sources", "3016-echo-netqual-windows-retrospective", "0016-agent-daily-sync-framework", "0021-spark-reflex-architecture"]
+related: ["3005-plugin-config-store", "3016-echo-arp-dns-capture-sources", "3017-echo-netqual-windows-retrospective", "0016-agent-daily-sync-framework", "0021-spark-reflex-architecture"]
 context-refs: ["#5294", "#5355", "#5371", "#5372", "#5373", "#5374", "#5375", "#4867", "#4915", "#4975", "#5057", "docs/yuzu-guardian-design-v1.1.md", "docs/asset-tagging-guide.md", "docs/echo-implementer.md"]
 ---
 
@@ -105,7 +105,7 @@ Four facts about this arrangement drive the decision.
    endpoint should be collecting. An instruction sent today does not reach an endpoint that is
    offline, or one that enrols tomorrow. Nothing reconciles.
 3. **Defaults are inconsistent.** Three plugins that read forensic data are seeded off
-   on every server. Eight of the recorder's sixteen capture sources ship off (ADR-3015, ADR-3016)
+   on every server. Eight of the recorder's sixteen capture sources ship off (ADR-3016, ADR-3017)
    and eight ship on, three of them by a ruling on 2026-09-04 that pointed towards default-on.
    One Forensics-class plugin already ships on. A customer cannot learn the rule, because there
    is not one.
@@ -799,7 +799,7 @@ plugins (#5057) is closed first.
 ### Default posture for the sources that record what users do
 
 Under this ADR the sources that ship off today, which include the usage class, ship on. That is a
-deliberate departure from the opt-in posture of ADR-3015, ADR-3016 and the 2026-09-04 ruling. A
+deliberate departure from the opt-in posture of ADR-3016, ADR-3017 and the 2026-09-04 ruling. A
 customer can keep them off from the first second by deploying with the preset (D8), and at any
 time afterwards. Look-back is its own switch (D3), an upgrade changes nothing that already exists
 (D9), and every release states what it adds (D10). An install that carries no starting state

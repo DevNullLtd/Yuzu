@@ -1,6 +1,6 @@
 /**
  * licensing_macos.cpp — macOS detection surfaces for the license_scan plugin
- * (SLE roadmap §5 PR1 detection-surface table; ADR-3017 Decision 2).
+ * (SLE roadmap §5 PR1 detection-surface table; ADR-3018 Decision 2).
  *
  * Surfaces (probe_status tokens):
  *   mas_receipt   — /Applications/*.app/Contents/_MASReceipt/receipt presence

@@ -2,7 +2,7 @@
 
 /// @file app_usage_ingestion.hpp
 /// Shared app_usage ingest seam (wave 7 PR7.2, mirrors
-/// software_licensing_ingestion.hpp / ADR-3017 Decisions 3/5). BOTH server
+/// software_licensing_ingestion.hpp / ADR-3018 Decisions 3/5). BOTH server
 /// entry points — the direct `AgentServiceImpl::ReportInventory` and the
 /// gateway `GatewayUpstreamServiceImpl::ProxyInventory` — call this one
 /// function so the two paths persist identically.

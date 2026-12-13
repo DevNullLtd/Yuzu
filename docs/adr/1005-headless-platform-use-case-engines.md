@@ -174,7 +174,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        across the five registered per-agent stores, erasing the device's
        inventory, installed-software, device-CI, app-perf and
        detected-licence rows, including the
-       ADR-3017 Decision-11 pseudonymous `user_ref` personal data (this is
+       ADR-3018 Decision-11 pseudonymous `user_ref` personal data (this is
        the wired GDPR Art. 17 whole-device erasure path). Publishing a
        fleet-data destructor as an MCP tool hands an autonomous worker a
        one-call, unrecoverable data-loss primitive. The twin is withheld
@@ -187,7 +187,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        ledgered as `exception:#2102 revisit:2027-01-13`.
      - **Scoped to the destructive verb only — the capability's read half
        has its twin from day one.** `GET /api/v1/sle/agents/{id}` ships
-       alongside the MCP twin `query_software_licenses` (ADR-3017
+       alongside the MCP twin `query_software_licenses` (ADR-3018
        Decision 9), so SLE *discovery* is fully reachable on both surfaces.
        Only the erasure verb is REST-only; this is not a capability-wide
        twin gap.
@@ -200,7 +200,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        erasure would destroy its own evidence), and truthful per-store
        committed-delete status (a rolled-back store reports `Failed` → 500,
        never a false `decommissioned:true`).
-     - Design record: `docs/adr/3017-software-licensing-entitlements.md`
+     - Design record: `docs/adr/3018-software-licensing-entitlements.md`
        (Decisions 9 and 11); operator-facing behavior:
        `docs/user-manual/software-licensing.md`; wire reference: the
        OpenAPI document (`/sle/agents/{agent_id}`).

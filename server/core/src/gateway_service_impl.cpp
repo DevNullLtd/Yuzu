@@ -2170,7 +2170,7 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyInventory(grpc::ServerContext* con
                          agent_id);
         }
     }
-    // Typed software_licensing via its shared seam (ADR-3017 Decision 5) —
+    // Typed software_licensing via its shared seam (ADR-3018 Decision 5) —
     // byte-identical to the direct ReportInventory path, independently guarded
     // + isolated.
     if (software_licensing_store_ && software_licensing_store_->is_open()) {

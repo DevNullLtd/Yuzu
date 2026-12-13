@@ -1,4 +1,4 @@
-// software_licensing ingest seam tests (ADR-3017 Decisions 3/5, roadmap R5/
+// software_licensing ingest seam tests (ADR-3018 Decisions 3/5, roadmap R5/
 // D-2/C-7/G-8): the §3.1 lic|/cfg| wire parse (field order, trailing/extra
 // tolerance, empty-product drop), skip-unknown-record-kinds, the closed §3.2
 // whitelists at projection, the expires_at plausibility clamp, the §3.3 field
@@ -172,7 +172,7 @@ TEST_CASE("parse: lic| records project the §3.1 field order", "[sle_ingest][par
     CHECK(r.state == "subscription_active");
     CHECK(r.expiry_at == 1893456000);
     CHECK(r.detector == "os_licensing_api"); // wire `source` → store `detector`
-    CHECK(r.confidence == "authoritative");  // field 9 of lic| — projected (ADR-3017 D1/2/7)
+    CHECK(r.confidence == "authoritative");  // field 9 of lic| — projected (ADR-3018 D1/2/7)
     CHECK(r.key_hint == "XXXXX-B7GJQ");
     CHECK(r.exe_hints == "winword.exe;excel.exe");
     CHECK(r.user_scope == "user");
@@ -217,7 +217,7 @@ TEST_CASE("parse: empty-product rows are dropped", "[sle_ingest][parse]") {
     CHECK(p.rows[0].product == "Office 365 ProPlus");
 }
 
-TEST_CASE("parse: unknown record kinds are skipped without error (forward-compat, ADR-3017 D3)",
+TEST_CASE("parse: unknown record kinds are skipped without error (forward-compat, ADR-3018 D3)",
           "[sle_ingest][parse]") {
     // ent| (PR2), probe_status| (live-only — never legitimately in a blob, but
     // the seam must still skip it gracefully), and arbitrary future kinds.
@@ -405,7 +405,7 @@ TEST_CASE("ingest: interleaved unknown record kinds store fine; the hash covers 
     // A mixed-version blob: the lic record bracketed by kinds this server
     // doesn't know. Rows project identically to the plain blob, but the hash
     // is over the RAW bytes — unknown kinds are IN it, which is exactly what
-    // keeps a mixed-version fleet loop-free (ADR-3017 Decision 3).
+    // keeps a mixed-version fleet loop-free (ADR-3018 Decision 3).
     const std::string mixed =
         rec({"ent", "P", "V", "feat", "10", "3", "subscription", "0", "flexlm", "srv:27000"}) +
         sample_lic() + rec({"future_kind", "x"});
@@ -432,7 +432,7 @@ TEST_CASE("ingest: interleaved unknown record kinds store fine; the hash covers 
     CHECK(ack2.need_full_size() == 0);
 }
 
-TEST_CASE("ingest: an empty blob is a VALID full replace-to-empty (ADR-3017 D3)",
+TEST_CASE("ingest: an empty blob is a VALID full replace-to-empty (ADR-3018 D3)",
           "[pg][sle_ingest]") {
     SLEING_SHARED(store, pool);
 

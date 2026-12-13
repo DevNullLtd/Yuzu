@@ -101,10 +101,10 @@ The line, drawn with ADR-1005 Decision 2's boundary test:
   - the CVE join over library versions (already the vulnerability module's scope).
 
   None of this is built until a use-case engine exists and the ADR-0032 interlock opens.
-  "UCE" is the execution plan's shorthand (Decision 12 there), also used by ADR-3017 and
+  "UCE" is the execution plan's shorthand (Decision 12 there), also used by ADR-3018 and
   ADR-0032; ADR-1005 itself spells it out.
 
-Slices 2 and 3 have not shipped, so the outcome is ADR-3017's: a **re-scope, not a
+Slices 2 and 3 have not shipped, so the outcome is ADR-3018's: a **re-scope, not a
 carve-out, except the D5 (as amended, R1) and closed D13 maintainer exceptions**. Apart
 from those two exceptions, the interpretation half is not built in-server, so nothing here
 is grandfathered. The exceptions do put a small amount of interpretation in core
@@ -133,7 +133,7 @@ daily-sync inventory; it adds no agent collection.
 
 Slice 1 was built on the premise that it is mechanism, and its code says so
 (`crypto_library_model.hpp:10-14` at PR #6056): "MECHANISM, not interpretation (ADR-1005
-D2, like ADR-3017's `product_normalize`) ... It never labels a library or version good,
+D2, like ADR-3018's `product_normalize`) ... It never labels a library or version good,
 bad, current or out of date; that is engine territory behind the ADR-0032 interlock".
 
 That premise was an **inference**. The slice-1 governance run recorded it as finding
@@ -251,7 +251,7 @@ by #6143): library components only, no `purl`.
 | Domain 41 element | Slice | ADR-1005 class | Justification (Decision 2 + tiebreakers) |
 |---|---|---|---|
 | `installed_software` daily-sync source (existing) | 1 | **core** | Collection and transport of estate facts on the ADR-0016 framework. |
-| Library-family table `crypto_library_model` (12 families, versioned) | 1 | **core**, conditional — D2 (maintainer ruling) | Deterministic identity resolution ("which library is this package?") over fleet-internal data, with no external data. Same class as ADR-3017's `product_normalize`, ruled core at `0024:162`. The conditions in D2 keep it there. |
+| Library-family table `crypto_library_model` (12 families, versioned) | 1 | **core**, conditional — D2 (maintainer ruling) | Deterministic identity resolution ("which library is this package?") over fleet-internal data, with no external data. Same class as ADR-3018's `product_normalize`, ruled core at `0024:162`. The conditions in D2 keep it there. |
 | Per-family / per-version distinct-device rollups, coverage pair | 1 | **core** | "pure aggregation of fleet-internal facts" (ADR-1005:47). |
 | `/api/v1/crypto/*` reads + MCP twins + `/crypto` page | 1 | **core** | Raw-fact reads, admit-then-filter confined. The REST+MCP twin satisfies Decision 1. |
 | Bundled (vendored, app-shipped) shared libraries such as `libcrypto.so` / `OpenSSL.dll`, identified by file identity | 1 gap | **core** (collection) — via ADR-0028 | ADR-0028 is "agent-side collection mechanism ... stays core" (ADR-1005:707). It identifies a component by declared file identity (soname, VERSIONINFO, `LC_ID_DYLIB`; `0028:112-122`), which D2 condition 2 admits. Domain 41 consumes that output and does not build a second collector. |
@@ -263,7 +263,7 @@ by #6143): library components only, no `purl`.
 | Certificate read surface (REST + MCP + dashboard), raw-value rollups, paged per-certificate read | 2 | **core** — D12 | Raw-fact reads under existing confinement and audit. These are also the core capability an engine reads through (ADR-0031 seam B6, D9). |
 | Caller-parameterised filters (e.g. `not_after < T`, `key_bits < N`) and distinct-device counts by raw value | 2 | **core** — D4 | A generic query primitive. The caller supplies the threshold, so the semantics are the caller's, not code-baked. |
 | Fixed dashboard windows: active; expiring within 3/7/14/21/30/60 days; expired, revoked within the last 7/30/60/90 days; issued within the last 7 days; issued and revoked per ISO week over 52 weeks, the current, partial week included; registered CRLs past their `nextUpdate` (`crl_past_next_update`) | 2, except the Yuzu-CA counts | **core** — D13 (maintainer ruling) | Counts over raw dates against Postgres `now()` at read time, each response carrying the `as_of` time it used (R4), with the window edges of R5. A closed, versioned window set ruled into core by the maintainer. Fleet-certificate revoked windows count only revocations stated under D5's revocation-statement rule (R1) and are fleet rows under D12's dedicated certificate securable and confinement. The Yuzu-CA active, expiring, expired, issued and revoked counts are CA-population counts through a `CaStore` count method, revocations in three reason buckets (`superseded`, `unpublished`, other), gated by `Inventory:Read`, withheld from a confined caller and never joined to fleet rows (D13, R2, R6). They need no slice-2 data and can ship before slice 2 once that count method exists. `crl_past_next_update` has the registered-CRL list's audience (R9). |
-| Expiry risk scores, "at risk" labels, Yuzu-chosen expiry notifications (roadmap Issue 18.3 "expiry alerts") | 2 | **UCE** — D4 | Derived against "now" with a threshold Yuzu chooses, beyond D13's closed set. Same class as ADR-3017's *effective licence state* (`0024:126-128`), which that ADR sends to the engine. |
+| Expiry risk scores, "at risk" labels, Yuzu-chosen expiry notifications (roadmap Issue 18.3 "expiry alerts") | 2 | **UCE** — D4 | Derived against "now" with a threshold Yuzu chooses, beyond D13's closed set. Same class as ADR-3018's *effective licence state* (`0024:126-128`), which that ADR sends to the engine. |
 | Operator-authored policy over certificate facts (e.g. an operator's rule "fail if `not_after` < now + 30d") | 2 | **core** | "operator-authored content evaluated by a generic engine" (ADR-1005:47). The operator owns the semantics. Not available until slice 2 exists (D4). |
 | Chain-to-local-trust-store result computed on the device, with no network retrieval and no revocation check | 2 | **core**, only under D5's conditions; optional, not committed | A deterministic fact about the device's own configuration. A chain build that fetches, or consults revocation data, is a join with third-party data, so engine territory (D5). |
 | Revocation status of fleet certificates from operator-registered CRLs | 2 | **core** — D5 as amended (maintainer ruling, R1) | A maintainer exception to ADR-1005's join-with-external-data tiebreaker, resting on a CRL entry being the CA's own signed statement of fact, matched by issuer and serial; operator registration of the source is a condition of it. Statements follow D5's revocation-statement rule; anything else reads "revocation not checked", with the cause. |
@@ -301,7 +301,7 @@ module, not an immediately buildable target. Three things stand in the way:
 
 No in-server crypto verdict is ever built as an interim measure. That differs from the
 vulnerability vertical, which shipped in-server first and was grandfathered (ADR-1005
-grandfathered surface #2). The difference is timing. In ADR-3017's words, re-scoping is
+grandfathered surface #2). The difference is timing. In ADR-3018's words, re-scoping is
 "the cleaner outcome Decision 2 [ADR-1005] points to when the work has not yet shipped"
 (`0024:203-205`).
 
@@ -310,7 +310,7 @@ grandfathered surface #2). The difference is timing. In ADR-3017's words, re-sco
 The slice-1 table answers "which library is this package?". The same question is
 answered elsewhere:
 
-- ADR-3017's `product_normalize` answers it for licences, described there as
+- ADR-3018's `product_normalize` answers it for licences, described there as
   "deterministic identity resolution over pure fleet-internal aggregation (a generic
   engine, no external data)" (`0024:162`).
 - The software-catalogue rollup answers it for names.
@@ -372,7 +372,7 @@ process:
 - Removing the `/crypto` page also needs ADR-1005 Decision 7's dashboard deprecation
   cycle. Removal of a depended-on dashboard surface "is a breaking change requiring a full
   deprecation cycle".
-- These are the same terms ADR-3017's re-home note records for `/api/v1/sle/*`.
+- These are the same terms ADR-3018's re-home note records for `/api/v1/sle/*`.
 
 **Maintainer ruling requested:** confirm that D2's identity-resolution reading, with the
 four conditions, is the binding classification.
@@ -450,7 +450,7 @@ those windows only):
   Yuzu picks the threshold).
 
 These are derived against "now" under a policy Yuzu would choose. That is the same class
-as ADR-3017's *effective licence state*, which is derived against "now" and assigned to
+as ADR-3018's *effective licence state*, which is derived against "now" and assigned to
 the engine (`0024:126-128`). An expiry check the *operator* writes, with their own
 threshold, is operator-authored content, so it is core.
 
@@ -744,7 +744,7 @@ must decide privacy before any slice-3 code is written. It must at least settle 
   - `authorized_keys` options: `from=` carries addresses and host names, and `command=` /
     `environment=` can carry secrets.
 
-  Precedents: ADR-3017 D11's pseudonymised `user_ref`, and `browser_inventory`'s
+  Precedents: ADR-3018 D11's pseudonymised `user_ref`, and `browser_inventory`'s
   Forensics-class, default-off, single-target posture.
 - **Host keys are machine-scope, but only the `.pub` halves are read.** The private host
   keys sit beside them and are never opened, and neither are users' private keys
@@ -785,7 +785,7 @@ must decide privacy before any slice-3 code is written. It must at least settle 
   - a retention decision for SSH key rows and login evidence, following the
     clock-guarded-retention routed concern for any prune;
   - the data-processor obligations an engine takes on when it consumes this data (the
-    ADR-3017 re-home note is the precedent).
+    ADR-3018 re-home note is the precedent).
 - **Collection mechanism.** Login evidence comes from logs: the sshd journal and auth logs,
   and the Windows OpenSSH event log. That makes an Echo cursor source the likely collector,
   with its no-silent-replay contract. An `app_usage`-style daily-sync hand-off follows if
@@ -966,12 +966,12 @@ Its design doc must also cover:
   UPNs and names, on user, client, S/MIME and smart-card certificates.
 - Per-user stores (a person's Windows certificate store, a macOS login keychain) are
   per-user data. Including them is a privacy decision the design doc makes, following the
-  ADR-3017 D11 (`user_ref`) and `browser_inventory` precedents.
+  ADR-3018 D11 (`user_ref`) and `browser_inventory` precedents.
 - The design doc also records three things for what it collects:
   - the DPIA, works-council and retention position;
   - the RBAC-off posture above;
   - the data-processor obligations an engine takes on when it consumes certificate
-    subjects and SANs. The ADR-3017 re-home note is the precedent: the engine becomes a
+    subjects and SANs. The ADR-3018 re-home note is the precedent: the engine becomes a
     data processor with its own retention and deletion duties, and ADR-1005 Decision 5's
     review applies to any bulk transfer of that personal data.
 
@@ -1106,10 +1106,10 @@ per-certificate bounds on SAN and EKU counts. Collection is deadline-bounded.
 - **Per-user rows** do not take part in the machine-scope replace. They have their own
   replace scope.
   - The scope is keyed by device and a per-user identifier that is stable on that device
-    and never leaves it in the clear. By default this is the ADR-3017 D11 `user_ref`
+    and never leaves it in the clear. By default this is the ADR-3018 D11 `user_ref`
     (`HMAC-SHA256(k_agent, profile)`): a per-agent keyed pseudonym of the local profile
     name, which does not correlate across devices. It is never a raw SID, uid or
-    username. ADR-3017 also bars a SID as the HMAC input, so a design that needs a
+    username. ADR-3018 also bars a SID as the HMAC input, so a design that needs a
     different input records that divergence and gets privacy review.
   - The per-user identifier is part of every per-user row's key, so two users holding
     the same certificate in their own stores are two rows and never overwrite each other.

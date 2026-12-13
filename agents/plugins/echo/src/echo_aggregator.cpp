@@ -214,7 +214,7 @@ std::string_view diff_state_key(std::string_view source) {
     // install/remove/upgrade events for everything that changed while paused (#538).
     if (source == "software")
         return "software";
-    // ADR-3015 — arp/dns are snapshot-diff sources too: the collect legs keep a
+    // ADR-3016 — arp/dns are snapshot-diff sources too: the collect legs keep a
     // baseline under these exact keys (get_state/set_state "arp"/"dns"), so the
     // on-disable clear must reach them or a re-enable would emit ghost
     // removed/added neighbour + cache deltas for the paused window (#538).

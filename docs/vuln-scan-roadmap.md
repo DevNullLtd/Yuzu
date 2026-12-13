@@ -46,7 +46,7 @@ still cites "Epic N", read the milestone here instead.
    NVD-fallback on the full EVR; **Lane 2** language ecosystems (pypi/npm/gem/cargo/…) →
    OSV.dev by a server-derived PURL (deterministic, no CPE guessing); **Lane 3** OS-native GUI
    apps (Windows/macOS) → **not-assessed** in v1 (no curated detection content authored;
-   federation deferred to ADR-3016). CPE itself is only derived for Lane 1's NVD-fallback and
+   federation deferred to ADR-3017). CPE itself is only derived for Lane 1's NVD-fallback and
    Lane 3's future federation — see memory `vuln-scan-agent-emits-purl` and capability-map
    V1.3/V2.
 3. **Server substrate is Postgres** (ADR-0006/0012). New server stores are born-on-PG.
@@ -90,7 +90,7 @@ not CPE/PURL; CPE/PURL are both server-side derivations off it.) This milestone 
   - **Wire format** — structured identity record on the inventory payload; `agent_pb`+`gateway_pb` regen. → V1.3
   - **NVD store reshape** to `cpeMatch` + `versionStart/EndIncluding/Excluding` (born-on-PG); re-ingest parsing the cpeMatch arrays; drop keyword scoping. → V2.2
   - **Identity→CPE map** — curated/exact for the pilot set (pgvector fuzzy deferred to Lane 3
-    federation, ADR-0018/ADR-3016). → V2.3
+    federation, ADR-0018/ADR-3017). → V2.3
   - **Range-aware comparator** (recover #1206: epoch / rpmvercmp / semver). → V2.1
   - **Correlation engine** + born-on-PG **findings store** (current-state, dedup, per-device,
     **tri-state status** vulnerable/assessed-clean/not-assessed per ADR-0019). → V2.3, V4.4, V4.5
@@ -114,7 +114,7 @@ Maps to North Star **Phase 2** (backport correctness) and **ADR-0018 Lane 1**
 - **Your decisions:** which distro(s); OVAL feed sources + freshness SLOs (R4).
 - **Open tension (flagging, not resolving):** the pre-reconciliation roadmap listed "pgvector
   fuzzy PURL→CPE for the long tail" as an M1b deliverable, but ADR-0018 Lane 3 places pgvector
-  fuzzy CPE matching in the **deferred GUI-app federation** track (its own future ADR-3016), not
+  fuzzy CPE matching in the **deferred GUI-app federation** track (its own future ADR-3017), not
   in distro/OVAL work. Removed from M1b here; Andy to confirm there's no separate long-tail
   fuzzy-match need for distro packages *outside* Lane 3 before this is fully closed.
 

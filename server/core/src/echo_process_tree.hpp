@@ -126,7 +126,7 @@ inline constexpr int kEchoRenderDepthCap = 256;
 inline constexpr std::size_t kMaxEchoProcOutputBytes = 16ull * 1024 * 1024; // 16 MiB
 inline constexpr std::size_t kMaxEchoTcpOutputBytes = 4ull * 1024 * 1024;   //  4 MiB
 /// Same 4 MiB ceiling as the TCP path, but a distinct name for the DNS/ARP device-net
-/// fragment so a future change to either cap can't silently move the other (ADR-3015
+/// fragment so a future change to either cap can't silently move the other (ADR-3016
 /// review LOW-E).
 inline constexpr std::size_t kMaxEchoDeviceNetOutputBytes = 4ull * 1024 * 1024; //  4 MiB
 /// Byte cap for the capture-sources `echo status` reply (same 4 MiB family as the device-net
@@ -195,13 +195,13 @@ std::vector<EchoTcpHourRow> parse_echo_tcp_hourly_output(const std::string& outp
                                                          std::size_t max_rows = 20000,
                                                          EchoParseStats* stats = nullptr);
 
-/// Parse `$DNS_Hourly` rows (ADR-3015). Required columns: hour_ts, name, record_type
+/// Parse `$DNS_Hourly` rows (ADR-3016). Required columns: hour_ts, name, record_type
 /// (data, appear_count, remove_count optional). Bounded to `max_rows`.
 std::vector<EchoDnsHourRow> parse_echo_dns_hourly_output(const std::string& output,
                                                          std::size_t max_rows = 20000,
                                                          EchoParseStats* stats = nullptr);
 
-/// Parse `$ARP_Hourly` rows (ADR-3015). Required columns: hour_ts, ip_address,
+/// Parse `$ARP_Hourly` rows (ADR-3016). Required columns: hour_ts, ip_address,
 /// mac_address (interface, appear_count, remove_count optional). Bounded to `max_rows`.
 std::vector<EchoArpHourRow> parse_echo_arp_hourly_output(const std::string& output,
                                                          std::size_t max_rows = 20000,
@@ -313,7 +313,7 @@ std::string render_echo_tree_fragment(const EchoProcTree& tree, const std::vecto
 /// name (`conns` is already filtered to this node's name and hour).
 std::string render_echo_proc_detail(const EchoProcNode& node, const std::vector<EchoTcpHourRow>& conns);
 
-/// Render the device DNS-cache activity panel (ADR-3015) for `hour_ts` — a collapsible
+/// Render the device DNS-cache activity panel (ADR-3016) for `hour_ts` — a collapsible
 /// `<details>` with a compact table of the rows of that hour (appeared / removed counts).
 /// Device-level, NOT per process. Agent fields are HTML-escaped. `notes.error` replaces the
 /// table with an in-panel error (a failed read is never shown as "nothing recorded");
@@ -322,12 +322,12 @@ std::string render_echo_proc_detail(const EchoProcNode& node, const std::vector<
 std::string render_echo_dns_panel(const std::vector<EchoDnsHourRow>& rows, std::int64_t hour_ts,
                                   const EchoReadNotes& notes = {});
 
-/// Render the device ARP-table activity panel (ADR-3015) for `hour_ts`: appeared /
+/// Render the device ARP-table activity panel (ADR-3016) for `hour_ts`: appeared /
 /// removed counts per interface, IP and MAC. Notes as for the DNS panel.
 std::string render_echo_arp_panel(const std::vector<EchoArpHourRow>& rows, std::int64_t hour_ts,
                                   const EchoReadNotes& notes = {});
 
-/// Render the Capture-sources cards (ADR-3015) from a device's `echo status` output
+/// Render the Capture-sources cards (ADR-3016) from a device's `echo status` output
 /// (per-source `<src>_enabled` / `<src>_rows` / `<src>_oldest_ts`; a source with no `<src>_rows`
 /// shows a dash). Produces the filter chips + one card per
 /// reported source with staged (not-yet-pushed) toggles + the push/discard bar — the

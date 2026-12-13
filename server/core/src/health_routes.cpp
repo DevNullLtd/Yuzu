@@ -794,7 +794,7 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
             // software_inventory_store row above (silent no-ingest ack if dead).
             {"device_inventory_store",
              deps.device_inventory_store && deps.device_inventory_store->is_open()},
-            // ADR-3017 SLE born-on-Pg stores (roadmap G-10, HC-1 Pattern E). Same
+            // ADR-3018 SLE born-on-Pg stores (roadmap G-10, HC-1 Pattern E). Same
             // rationale as the inventory stores: fail-closed at boot; a store that
             // failed to open would make ReportInventory silently ack the licensing
             // blob with no ingest (software_licensing_store) and the /api/v1/sle/*

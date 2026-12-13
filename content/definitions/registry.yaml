@@ -134,7 +134,7 @@ spec:
       - name: username
         type: string
         description: >-
-          The resolved profile display name the value was read from — falls back to the caller's own username/sid input, then the resolved sid, but is never fabricated and never empty (ADR-3017 D11). Values: free text.
+          The resolved profile display name the value was read from — falls back to the caller's own username/sid input, then the resolved sid, but is never fabricated and never empty (ADR-3018 D11). Values: free text.
         example: "jsmith"
         platforms: [windows]
       - name: value
@@ -195,7 +195,7 @@ spec:
       - name: profile_name
         type: string
         description: >-
-          The resolved profile folder name (the last path component of ProfileImagePath); rendered "-" when it cannot be resolved — never falls back to the sid (ADR-3017 D11). Values: free text or "-".
+          The resolved profile folder name (the last path component of ProfileImagePath); rendered "-" when it cannot be resolved — never falls back to the sid (ADR-3018 D11). Values: free text or "-".
         example: "jsmith"
         platforms: [windows]
       - name: profile_path

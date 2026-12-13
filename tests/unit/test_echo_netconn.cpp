@@ -1,4 +1,4 @@
-// Unit tests for the netconn pure parser (ADR-3016) — fixture XML captured
+// Unit tests for the netconn pure parser (ADR-3017) — fixture XML captured
 // from a live Windows 11 box (wevtutil /f:xml, same rendering EvtRender
 // produces), so the parser is pinned against real event shapes, not the docs.
 // Cross-platform: echo_netconn.hpp is header-pure.
@@ -208,7 +208,7 @@ TEST_CASE("netconn: nq_netconn_plan — a persisted lookback of 0 skips the retr
     using yuzu::echo::nq_netconn_plan;
     const std::int64_t now = 1'700'000'000;
 
-    // The HIGH regression (ADR-3016 forward-only control): first read (no hwm)
+    // The HIGH regression (ADR-3017 forward-only control): first read (no hwm)
     // with netconn_lookback_seconds == 0 reads NOTHING and seeds the hwm to now,
     // so no pre-enablement history is ever ingested — the works-council/DPO
     // mitigation is real, not fiction.
