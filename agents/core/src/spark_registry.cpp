@@ -84,7 +84,7 @@
  *     the agent can no longer open; it faults the watch like the Ancestor verdict
  *     and recovers on the same backend retry. An undecided result (open refused,
  *     probe threw, a name that could not be read) leaves the live handle in place: it
- *     is counted (test-only counters until #7658), warned once per watch per blind
+ *     is counted (exported as stats().registry_verify, #7658), warned once per watch per blind
  *     episode in the agent log, which says the watch is not protected until a check
  *     decides, and, since R2 item 32, is a strike: the third consecutive one faults the
  *     watch (see resolve_verify_locked). A name past the buffer (the 4096-byte stack buffer
@@ -1735,7 +1735,8 @@ public:
     ///
     /// `path_verify` seeds the periodic path verification interval (zero = OFF, the
     /// default every factory passes unless the operator opted in). Stored in the body,
-    /// not the initializer list: path_verify_ms_ is declared last among the members.
+    /// not the initializer list: path_verify_ms_ is declared after the lanes (registry_engaged_
+    /// and chain_enabled_ follow it), so it is not among the initialisers.
     WindowsRegistryMechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter,
                              std::chrono::milliseconds path_verify)
         : probe_lane_(f3_counter, kProbeLaneCap),
@@ -2168,6 +2169,31 @@ public:
     [[nodiscard]] SparkMechanismStats stats() const override {
         const bool boot = boot_inert_.load(std::memory_order_acquire);
         const bool degraded = degraded_.load(std::memory_order_acquire);
+        // #7658: engaged when the path check is configured (an interval above 0) AND a watch
+        // registration has committed (registry_engaged_); nullopt means "not measured", never
+        // zero. Eight more loads (seven relaxed, one acquire inside active_workers()), not one
+        // coherent snapshot. Lock-free like every other line here: no mu_, no allocation, no OS
+        // call, no debug_counters() (which takes mu_). SparkEngine::stats_by_type() holds the
+        // engine's mu_ across this call, so a lock here would close an ABBA cycle. This body is
+        // LIVE on every Windows agent (the engine runs its mechanisms whether or not
+        // prefer_spark_ is set); it returns nullopt there while the interval is 0.
+        std::optional<SparkRegistryVerifyStats> rv;
+        if (path_verify_ms_.load(std::memory_order_relaxed) > 0 &&
+            registry_engaged_.load(std::memory_order_relaxed)) {
+            rv = SparkRegistryVerifyStats{
+                .verify_launched_total = verify_launched_.load(std::memory_order_relaxed),
+                .verify_admission_rejected_total =
+                    verify_admission_rejected_.load(std::memory_order_relaxed),
+                .verify_lost_total = verify_lost_.load(std::memory_order_relaxed),
+                .verify_undecided_total = verify_undecided_.load(std::memory_order_relaxed),
+                .verify_name_undecided_total =
+                    verify_name_undecided_.load(std::memory_order_relaxed),
+                .commit_name_missing_total = commit_name_missing_.load(std::memory_order_relaxed),
+                .verify_strike_faults_total = verify_strike_faults_.load(std::memory_order_relaxed),
+                .verify_workers_active =
+                    static_cast<std::uint64_t>(verify_lane_.active_workers()),
+            };
+        }
         return {
             .retiring = retiring_gauge_.load(std::memory_order_relaxed),
             .retiring_cap = retiring_cap(),
@@ -2176,6 +2202,7 @@ public:
             .slow_op_total = slow_op_.load(std::memory_order_relaxed),
             .inert = boot || degraded,
             .boot_inert = boot,
+            .registry_verify = rv,
         };
     }
 
@@ -3049,6 +3076,16 @@ private:
             fail_backend_locked(w, "no TP_WAIT to arm");
             return;
         }
+        // #7658: a watch has now COMMITTED (the one commit chokepoint: watch(), the sweeper's
+        // retry, the sweeper's re-arm and the ancestor re-commit on the verification path all
+        // reach it), so stats().registry_verify engages once the path check is also configured.
+        // Under mu_, one relaxed atomic store: no OS call, no emit(), no fault(), no allocation.
+        // commit_locked runs on whichever thread holds mu_: watch()'s caller, or the sweeper
+        // thread for its retry, its re-arm and the ancestor re-commit on the verification path
+        // (resolve_ancestor_verify_locked). A fresh establishment that failed returned above and
+        // never reaches this line. Never reset: not by the last unwatch(), not by stop() (which
+        // is sticky).
+        registry_engaged_.store(true, std::memory_order_relaxed);
         // Retire the superseded key/event (closing a real key signals the OLD event, which is
         // exactly why each probe brings its own) - off-lock. A superseded or retired
         // predefined root is never closed (RegKeyHandle::reset, guard 1): that close would
@@ -4481,7 +4518,8 @@ private:
             // the window, not from before it. A watch parked Deferred because the saturated
             // verification lane refused its launch also ends the episode here, so the starvation
             // line cannot report a refusal loop; that is visible only through
-            // chain_verify_refused and verify_admission_rejected (test-only until #7658).
+            // chain_verify_refused (test-only) and verify_admission_rejected (exported as
+            // stats().registry_verify, #7658).
             if (w.probe != ProbeState::Idle)
                 clear_chain_starvation_locked(w);
             switch (w.probe) {
@@ -5344,13 +5382,18 @@ private:
     std::atomic<std::uint64_t> established_failed_{0}; ///< an established() call threw
     std::atomic<std::uint64_t> fault_failed_{0};     ///< a fault() submit threw (sweeper path)
     std::atomic<std::uint64_t> sweep_pass_failed_{0}; ///< sweeper passes that threw (sg-7/sre6-1)
-    std::atomic<std::uint64_t> verify_launched_{0};  ///< verification probes actually launched
-    std::atomic<std::uint64_t> verify_admission_rejected_{0}; ///< verification launches refused (lane cap or launch failure)
-    std::atomic<std::uint64_t> verify_lost_{0};      ///< path verifications that found the path lost
-    std::atomic<std::uint64_t> verify_undecided_{0}; ///< path verifications that could not decide
-    // #7877 item 31, R1 (test-only): name verdicts (moved, re-pointed, hive unloaded), a name
-    // query attempted without a comparable pair, commits that recorded a canonical name,
-    // Target commits of a non-root watch that recorded none, DuplicateHandle failures.
+    // #7658: verify_launched_, verify_admission_rejected_, verify_lost_, verify_undecided_,
+    // verify_name_undecided_, commit_name_missing_ and verify_strike_faults_ are exported on
+    // stats().registry_verify (with verify_lane_.active_workers()); the rest stay test-only.
+    std::atomic<std::uint64_t> verify_launched_{0};  ///< periodic verification probes actually launched (exported, #7658)
+    std::atomic<std::uint64_t> verify_admission_rejected_{0}; ///< verification launches refused, lane cap or launch failure (exported, #7658)
+    std::atomic<std::uint64_t> verify_lost_{0};      ///< path verifications (periodic or event) that found the path lost (exported, #7658)
+    std::atomic<std::uint64_t> verify_undecided_{0}; ///< path verifications (periodic or event) that could not decide (exported, #7658)
+    // #7877 item 31, R1: name verdicts (moved, re-pointed, hive unloaded), a name
+    // query attempted without a comparable pair (verify_name_undecided_, exported, #7658),
+    // commits that recorded a canonical name, Target commits of a non-root watch that recorded
+    // none (commit_name_missing_, exported, #7658), DuplicateHandle failures. The others are
+    // test-only.
     std::atomic<std::uint64_t> verify_name_lost_{0};
     std::atomic<std::uint64_t> verify_name_undecided_{0};
     std::atomic<std::uint64_t> commit_name_recorded_{0};
@@ -5364,8 +5407,9 @@ private:
     std::atomic<std::uint64_t> warns_claimed_undecided_{0};
     std::atomic<std::uint64_t> warns_claimed_dup_failed_{0};
     std::atomic<std::uint64_t> warns_claimed_commit_unconfirmed_{0};
-    // #7877 item 32, Registry R2 (test-only): threshold-triggered strike faults, deleted-key
-    // results excused once, and fire callbacks that consumed a notification.
+    // #7877 item 32, Registry R2: threshold-triggered strike faults (verify_strike_faults_,
+    // exported, #7658), deleted-key results excused once (test-only), and fire callbacks that
+    // consumed a notification (test-only).
     std::atomic<std::uint64_t> verify_strike_faults_{0};
     std::atomic<std::uint64_t> verify_deleted_excused_{0};
     std::atomic<std::uint64_t> notifications_consumed_{0};
@@ -5415,6 +5459,11 @@ private:
     /// OFF (0) until the constructor seeds it from the factory argument or a test
     /// control sets a non-zero value; every use is guarded by `count() > 0`.
     std::atomic<std::int64_t> path_verify_ms_{0};
+    /// A watch registration has been COMMITTED (#7658). Stored (true, idempotent) under mu_ at
+    /// every commit_locked that gets past the no-wait refusal; never reset, so it outlives the
+    /// last unwatch() and stop(). With a configured path check (path_verify_ms_ > 0) it gates
+    /// stats().registry_verify only. Read lock-free.
+    std::atomic<bool> registry_engaged_{false};
     /// The SEED of the chain switch (#7877 R3 PR-A), read by chain_enabled(). TRUE (A-6c): a
     /// watch with a positive verification interval arms the ancestor event chain, so it is live
     /// for any Spark-enabled agent that sets an interval; the factory default interval stays 0,
