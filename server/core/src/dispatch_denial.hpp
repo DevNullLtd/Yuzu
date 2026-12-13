@@ -65,6 +65,11 @@ enum class DispatchDenialReason : uint8_t {
                          ///< empty sealed value, an unwired opener, a malformed
                          ///< row, or the evidence row could not be stored). A
                          ///< failed read is never reported as "not configured".
+    SecretNotUtf8,       ///< ADR-3011: the stored secret was read but is not valid
+                         ///< UTF-8, so it cannot be delivered as text: the keystore
+                         ///< code would try it as a different password. Its own
+                         ///< reason, so an operator is told to set the secret
+                         ///< again as text rather than to retry.
 };
 
 /// A refused dispatch. `securable`/`operation` are populated only once
@@ -106,6 +111,7 @@ struct DispatchDenial {
         case DispatchDenialReason::KillSwitched: return "kill_switched";
         case DispatchDenialReason::SecretNotConfigured: return "secret_not_configured";
         case DispatchDenialReason::SecretUnavailable: return "secret_unavailable";
+        case DispatchDenialReason::SecretNotUtf8: return "secret_not_utf8";
     }
     return "";
 }
@@ -114,11 +120,12 @@ struct DispatchDenial {
 /// per reason cannot miss a reason added later. The two assertions below fail the build when an
 /// enumerator is added without a row here (its `to_string` is then not empty past the list), or when
 /// the list is reordered or holds a duplicate.
-inline constexpr std::array<DispatchDenialReason, 8> kAllDispatchDenialReasons{
+inline constexpr std::array<DispatchDenialReason, 9> kAllDispatchDenialReasons{
     DispatchDenialReason::Unclassified,       DispatchDenialReason::Ambiguous,
     DispatchDenialReason::AnonymousOperator,  DispatchDenialReason::Forbidden,
     DispatchDenialReason::ApprovalRequired,   DispatchDenialReason::KillSwitched,
     DispatchDenialReason::SecretNotConfigured, DispatchDenialReason::SecretUnavailable,
+    DispatchDenialReason::SecretNotUtf8,
 };
 static_assert(
     [] {
@@ -154,6 +161,7 @@ dispatch_denial_class(detail::DispatchDenialReason reason) noexcept {
     case Reason::Unclassified:
     case Reason::Ambiguous:
     case Reason::SecretNotConfigured:
+    case Reason::SecretNotUtf8:
         return DispatchDenialClass::kInvalidParams;
     case Reason::AnonymousOperator:
     case Reason::Forbidden:

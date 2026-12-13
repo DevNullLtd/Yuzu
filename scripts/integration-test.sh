@@ -1044,14 +1044,44 @@ poll_metric_at_least() {
 # every directory the run created, removed at the end of the block and again on any exit.
 KS_SEEDED_FILES=()
 KS_CREATED_DIRS=()
+# Files, directories and one account that only root can create (a machine directory under /opt, a service account whose
+# home is below /srv): made by ks_priv, removed by it, newest first. A directory is made without `-p`, so a missing
+# /opt or /srv is never created here and left behind.
+KS_PRIV_FILES=()
+KS_PRIV_DIRS=()
+KS_PRIV_ACCOUNTS=()
+ks_priv() {   # run a command as root: directly for root, through a passwordless sudo otherwise; 1 when neither exists
+    if [[ "$(id -u)" == "0" ]]; then
+        "$@"
+    elif command -v sudo > /dev/null 2>&1 && sudo -n true > /dev/null 2>&1; then
+        sudo -n "$@"
+    else
+        return 1
+    fi
+}
 remove_ks_seed() {
     local item
     for item in ${KS_SEEDED_FILES[@]+"${KS_SEEDED_FILES[@]}"}; do rm -f -- "$item"; done
     KS_SEEDED_FILES=()
+    for item in ${KS_PRIV_FILES[@]+"${KS_PRIV_FILES[@]}"}; do ks_priv rm -f -- "$item" > /dev/null 2>&1 || true; done
+    KS_PRIV_FILES=()
+    for item in ${KS_PRIV_DIRS[@]+"${KS_PRIV_DIRS[@]}"}; do ks_priv rmdir -- "$item" > /dev/null 2>&1 || true; done
+    KS_PRIV_DIRS=()
+    for item in ${KS_PRIV_ACCOUNTS[@]+"${KS_PRIV_ACCOUNTS[@]}"}; do ks_priv userdel -- "$item" > /dev/null 2>&1 || true; done
+    KS_PRIV_ACCOUNTS=()
     # newest first: a directory this run created is removed only when it is empty again
     local idx
     for ((idx = ${#KS_CREATED_DIRS[@]} - 1; idx >= 0; idx--)); do rmdir -- "${KS_CREATED_DIRS[$idx]}" 2>/dev/null || true; done
     KS_CREATED_DIRS=()
+}
+# The two secrets the same phase stores under the certificates plugin: deleted when the block ends and on any exit,
+# so a reused stack does not keep them. `sd` is defined where the phase runs; the flag is "yes" only after the PUTs.
+KS_SECRETS_STORED=no
+remove_ks_secrets() {
+    [[ "$KS_SECRETS_STORED" == "yes" ]] || return 0
+    KS_SECRETS_STORED=no
+    local key
+    for key in it_ks it_ks_other; do sd delete certificates "$key" > /dev/null || true; done
 }
 
 # ── Cleanup on exit ──────────────────────────────────────────────────
@@ -1065,6 +1095,7 @@ cleanup() {
     # script's.
     [[ "$BASHPID" == "$$" ]] || return 0
     remove_ks_seed
+    remove_ks_secrets
     # A second signal must not cut the teardown short (it would skip the KILL stage and the
     # DROP DATABASE): ignore them from here, the exit is already under way (#7538 G8-N20).
     trap '' TERM INT HUP
@@ -2526,10 +2557,12 @@ if $USE_TLS && ! $REUSE_STACK; then
 #   secret_driver.py <web-port> <user> <password> delete <plugin> <key>
 #   secret_driver.py <web-port> <user> <password> wait-agent <agent-id> <seconds>
 #   secret_driver.py <web-port> <user> <password> dispatch <agent-id> <plugin> <action> [<secret_ref> | <k>=<v>]...
+#   secret_driver.py <web-port> <user> <password> dispatch_v1 <agent-id> <plugin> <action> [<secret_ref> | <k>=<v>]...
+#       (the same call through POST /api/v1/commands, the route that records an execution row)
 #   secret_driver.py <web-port> <user> <password> scan <agent-id> <fingerprint> [<keystore_secret_ref>]
 # `scan` runs certificates.scan with a fingerprint filter and follows its cursor to the end (or to the deadline in
 # YUZU_IT_SCAN_DEADLINE seconds, default 600), then prints SLICES, STATUS, DONE, BUSY_ONLY, one OCC line per occurrence
-# (tab separated: place, container.format, ks.opened_with, joined per occ_id) and one COV line per coverage row.
+# (tab separated: place, container.format, ks.opened_with, joined per occ_id) and one COV line per coverage row (source id, state, reason).
 # Prints KEY=value lines (STATUS, REASON, MESSAGE, OUTPUT, AGENTS_REACHED); exits 0 whenever it
 # got an HTTP answer, 1 when it could not (login, connect).
 import http.client, json, os, sys, time, urllib.parse
@@ -2596,13 +2629,13 @@ elif cmd == "wait-agent":
         if not found:
             time.sleep(1)
     print("FOUND=%s" % ("yes" if found else "no"))
-elif cmd == "dispatch":
+elif cmd in ("dispatch", "dispatch_v1"):
     agent, plugin, action = args[0], args[1], args[2]
     body = {"plugin": plugin, "action": action, "agent_ids": [agent]}
     if len(args) > 3:
         # a bare word is the secret_ref of example.secret_check; k=v is any other parameter
         body["params"] = dict(a.split("=", 1) if "=" in a else ("secret_ref", a) for a in args[3:])
-    status, resp, raw = call("POST", "/api/command", json.dumps(body))
+    status, resp, raw = call("POST", "/api/v1/commands" if cmd == "dispatch_v1" else "/api/command", json.dumps(body))
     print("STATUS=%d" % status)
     err = resp.get("error", {}) if isinstance(resp, dict) else {}
     print("REASON=%s" % flat(err.get("reason", "")))
@@ -2684,7 +2717,7 @@ elif cmd == "scan":
     for r in rows:
         c = r.split("|")
         if c[0] == "coverage" and len(c) > 4:
-            print("COV\t%s\t%s" % (flat(c[3]), flat(c[4])))
+            print("COV\t%s\t%s\t%s" % (flat(c[1]), flat(c[3]), flat(c[4])))
 SECRETPY
 
     sd() { python3 "$SECRET_DRIVER" "$SERVER_WEB_PORT" admin adminpassword1 "$@" 2>&1 || true; }
@@ -2797,6 +2830,21 @@ SECRETPY
         pass "An unknown key is never worded as 'permission denied'"
     fi
 
+    # A literal typed into the reference field (spaces and upper case, so not a key) is refused before anything is
+    # stored; the data-only dump of the run database below proves no execution or audit row holds it.
+    KS_LITERAL="It Ks Literal-$(openssl rand -hex 4)"
+    RESULT="$(sd dispatch_v1 "$SECRET_AGENT_ID" example secret_check "$KS_LITERAL")"
+    assert_eq "A literal typed into the reference field is refused with 400 on POST /api/v1/commands" "400" \
+        "$(sd_field STATUS "$RESULT")"
+    assert_eq "A literal typed into the reference field carries reason secret_not_configured" "secret_not_configured" \
+        "$(sd_field REASON "$RESULT")"
+    TESTS=$((TESTS + 1))
+    if grep -qaF -- "$KS_LITERAL" <<< "$RESULT"; then
+        fail "The refusal of a literal in the reference field echoes the literal"
+    else
+        pass "The refusal of a literal in the reference field does not echo it"
+    fi
+
     RESULT="$(sd dispatch "$SECRET_AGENT_ID" example secret_check)"
     assert_eq "A dispatch with no secret_ref runs without a secret (absent|0)" \
         "secret_check||absent|0" "$(sd_field OUTPUT "$RESULT")"
@@ -2881,11 +2929,12 @@ SECRETPY
     # Two secrets under the certificates plugin: it_ks (the password of the seeded keystores) and it_ks_other (a
     # different value). A PKCS#12 (and a JKS when a real keytool exists) is seeded under the run account's NSS
     # directory, a per-user root, with a random non-default password and a throwaway certificate; no private key is
-    # written under the home. A per-user root is never given the delivered password (ADR-3010 D10c), so the file
-    # there stays locked in every scan, provided the run account's home is not itself below a machine root (a home
-    # under /srv, /opt, /usr/local/etc or /etc is also walked as that root, ADR-3010 D10c). When the run account is root, a second PKCS#12 is seeded under /opt, a
-    # machine root, where the delivered password opens it. Three scans, each followed to its end and judged per
-    # occurrence: A names it_ks, B names nothing, C names it_ks_other.
+    # written under the home. A home is a user directory wherever it sits (ADR-3010 D10c), so the file there stays
+    # locked in every scan. A second PKCS#12 is seeded under /opt, a machine directory, where the delivered password
+    # opens it, by root or through a passwordless sudo; a third sits in the home of a service account below /srv
+    # (a machine root), which is also a user directory, so it stays locked too, and the throwaway certificate sits beside it
+    # as a PEM, whose occurrence shows the home was read. Three scans, each followed to its end
+    # and judged per occurrence: A names it_ks, B names nothing, C names it_ks_other.
     KS_PW="$(openssl rand -hex 12)"
     KS_PW_OTHER="$(openssl rand -hex 12)"
     KS_A=not-asserted
@@ -2936,17 +2985,53 @@ SECRETPY
         KS_MACHINE_SEEDED=0
         KS_MACHINE_DIR="/opt/yuzu_test_${KS_SALT}"
         KS_P12_MACHINE_NAME="yuzu_test_${KS_SALT}_machine.p12"
-        if [[ "$KS_SEEDED" -eq 1 && "$KS_UID" == "0" ]]; then
-            if mkdir -p "$KS_MACHINE_DIR" 2> /dev/null; then
-                KS_CREATED_DIRS+=("$KS_MACHINE_DIR")
-                if KS_SEED_PW="$KS_PW" openssl pkcs12 -export -nokeys -in "$KS_PEM" -out "$KS_MACHINE_DIR/$KS_P12_MACHINE_NAME" \
-                       -passout env:KS_SEED_PW > /dev/null 2>&1; then
-                    KS_SEEDED_FILES+=("$KS_MACHINE_DIR/$KS_P12_MACHINE_NAME")
-                    KS_MACHINE_SEEDED=1
+        KS_SRV_SEEDED=0
+        KS_SRV_ACCOUNT="yuzu_test_${KS_SALT}"
+        KS_SRV_HOME="/srv/yuzu_test_${KS_SALT}"
+        KS_P12_SRV_NAME="yuzu_test_${KS_SALT}_srv.p12"
+        KS_PEM_SRV_NAME="yuzu_test_${KS_SALT}_srv.pem"
+        if [[ "$KS_SEEDED" -eq 1 ]]; then
+            # the certificate only, once, in the work directory: the privileged copies below are world readable
+            KS_P12_SRC="$WORK_DIR/ks_machine_seed.p12"
+            if KS_SEED_PW="$KS_PW" openssl pkcs12 -export -nokeys -in "$KS_PEM" -out "$KS_P12_SRC" \
+                   -passout env:KS_SEED_PW > /dev/null 2>&1; then
+                if ks_priv mkdir "$KS_MACHINE_DIR" 2> /dev/null; then
+                    KS_PRIV_DIRS+=("$KS_MACHINE_DIR")
+                    if ks_priv install -m 0644 "$KS_P12_SRC" "$KS_MACHINE_DIR/$KS_P12_MACHINE_NAME" 2> /dev/null; then
+                        KS_PRIV_FILES+=("$KS_MACHINE_DIR/$KS_P12_MACHINE_NAME")
+                        KS_MACHINE_SEEDED=1
+                    fi
                 fi
+                # the home of a service account below /srv: a user directory inside a machine root
+                if command -v useradd > /dev/null 2>&1 \
+                   && ks_priv useradd --system --no-create-home --home-dir "$KS_SRV_HOME" --shell /usr/sbin/nologin \
+                          "$KS_SRV_ACCOUNT" > /dev/null 2>&1; then
+                    KS_PRIV_ACCOUNTS+=("$KS_SRV_ACCOUNT")
+                    if ks_priv mkdir "$KS_SRV_HOME" 2> /dev/null; then
+                        KS_PRIV_DIRS+=("$KS_SRV_HOME")
+                        # the throwaway certificate in the clear beside the sealed one (the certificate only, as in the
+                        # work directory): its occurrence shows the directory was read, so a missing PKCS#12 occurrence
+                        # means locked and not a directory that was never walked
+                        if ks_priv install -m 0644 "$KS_PEM" "$KS_SRV_HOME/$KS_PEM_SRV_NAME" 2> /dev/null; then
+                            KS_PRIV_FILES+=("$KS_SRV_HOME/$KS_PEM_SRV_NAME")
+                            if ks_priv install -m 0644 "$KS_P12_SRC" "$KS_SRV_HOME/$KS_P12_SRV_NAME" 2> /dev/null; then
+                                KS_PRIV_FILES+=("$KS_SRV_HOME/$KS_P12_SRV_NAME")
+                                KS_SRV_SEEDED=1
+                            fi
+                        fi
+                    fi
+                fi
+                rm -f -- "$KS_P12_SRC"
             fi
         fi
-        [[ "$KS_MACHINE_SEEDED" -eq 1 ]] || log "  No machine-root PKCS#12 seeded (it needs a run account that is root and a writable /opt): the delivered password is asserted refused on the per-user root only"
+        if [[ "$KS_MACHINE_SEEDED" -ne 1 ]]; then
+            log "  No machine-directory PKCS#12 seeded (it needs root or a passwordless sudo and a writable /opt): the delivered password is asserted refused in the home only"
+            if [[ -n "${CI:-}${GITHUB_ACTIONS:-}" ]]; then   # a CI run account can always seed it: its absence there is a failure
+                TESTS=$((TESTS + 1))
+                fail "the machine-directory PKCS#12 could not be seeded on a CI run account (root or a passwordless sudo is required)"
+            fi
+        fi
+        [[ "$KS_SRV_SEEDED" -eq 1 ]] || log "  No home-below-/srv PKCS#12 seeded (it needs root or a passwordless sudo, useradd and an existing /srv): the user-directory rule is asserted on the run account's home only"
         if [[ "$KS_SEEDED" -ne 1 ]]; then
             log "  certificates operator password: the seeded PKCS#12 could not be written under $KS_DIR: not asserted"
             remove_ks_seed
@@ -2954,6 +3039,7 @@ SECRETPY
             assert_eq "PUT secret certificates/it_ks answers 200" "200" "$(sd_field STATUS "$(sd put certificates it_ks "$KS_PW")")"
             assert_eq "PUT secret certificates/it_ks_other answers 200" "200" \
                 "$(sd_field STATUS "$(sd put certificates it_ks_other "$KS_PW_OTHER")")"
+            KS_SECRETS_STORED=yes
             KS_SCANS_RAN=yes
             # The tab-separated OCC line of the seeded file whose place ends with $1 (name, format, ks.opened_with).
             ks_occ() { awk -F'\t' -v n="$1" '$1 == "OCC" && substr($2, length($2) - length(n) + 1) == n { print $3 " " $4; exit }' <<< "$2"; }
@@ -2977,19 +3063,20 @@ SECRETPY
                 grep -aE '^COV' <<< "${!scan_result}" | sort | uniq -c | while read -r cov_line; do log "    coverage $cov_line"; done || true
             done
             # The seeded file under the per-user root stays locked in every scan, judged by two signals: no occurrence
-            # of it (a locked PKCS#12 yields no certificate) and a keystore_locked coverage line. A JKS there reads
-            # not_verified. The machine-root file, when seeded, opens with the delivered password in A only.
+            # of it (a locked PKCS#12 yields no certificate) and a keystore_locked coverage line of THE source that
+            # holds it (scan:$KS_DIR, partial), so an unread directory or a walk that stopped early cannot pass as
+            # "locked". A JKS there reads not_verified. The machine-root file, when seeded, opens with the delivered password in A only.
             for scan_label in A B C; do
                 scan_result="RESULT_$scan_label"
                 ks_done "$scan_label" "${!scan_result}" || { [[ "$(sd_field BUSY_ONLY "${!scan_result}")" == "yes" ]] || eval "KS_$scan_label=fail"; continue; }
                 P12_X="$(ks_occ "$KS_P12_NAME" "${!scan_result}")"
                 TESTS=$((TESTS + 1))
-                if [[ -z "$P12_X" ]] && grep -qaF keystore_locked <<< "${!scan_result}"; then
+                if [[ -z "$P12_X" ]] && grep -qaxF -- "$(printf 'COV\tscan:%s\tpartial\tkeystore_locked' "$KS_DIR")" <<< "${!scan_result}"; then
                     eval "KS_$scan_label=pass"
                     pass "scan $scan_label: the per-user PKCS#12 stays locked (keystore_locked, no occurrence), the delivered password is not used there"
                 else
                     eval "KS_$scan_label=fail"
-                    fail "scan $scan_label: the per-user PKCS#12 reads '${P12_X:-no occurrence}' or no keystore_locked coverage line is present"
+                    fail "scan $scan_label: the per-user PKCS#12 reads '${P12_X:-no occurrence}' or no keystore_locked coverage line for scan:$KS_DIR is present"
                 fi
                 if [[ "$KS_JKS_SEEDED" -eq 1 ]]; then
                     JKS_X="$(ks_occ "$KS_JKS_NAME" "${!scan_result}")"
@@ -2999,6 +3086,17 @@ SECRETPY
                     else
                         eval "KS_$scan_label=fail"
                         fail "scan $scan_label: the per-user JKS reads '${JKS_X:-no occurrence}', not 'jks not_verified'"
+                    fi
+                fi
+                if [[ "$KS_SRV_SEEDED" -eq 1 ]]; then
+                    P12_S="$(ks_occ "$KS_P12_SRV_NAME" "${!scan_result}")"
+                    PEM_S="$(ks_occ "$KS_PEM_SRV_NAME" "${!scan_result}")"
+                    TESTS=$((TESTS + 1))
+                    if [[ -n "$PEM_S" && -z "$P12_S" ]]; then
+                        pass "scan $scan_label: the home below /srv was read (its PEM is reported) and its PKCS#12 stays locked (a home is a user directory inside the machine root)"
+                    else
+                        eval "KS_$scan_label=fail"
+                        fail "scan $scan_label: the home below /srv reads PEM '${PEM_S:-no occurrence}' and PKCS#12 '${P12_S:-no occurrence}', not 'PEM reported, PKCS#12 locked'"
                     fi
                 fi
                 if [[ "$KS_MACHINE_SEEDED" -eq 1 ]]; then
@@ -3020,6 +3118,7 @@ SECRETPY
                 fi
             done
             remove_ks_seed
+            remove_ks_secrets
             [[ -e "$KS_DIR/$KS_P12_NAME" ]] && fail "the seeded PKCS#12 is still under $KS_DIR after removal"
         fi
     fi
@@ -3029,7 +3128,7 @@ SECRETPY
     # audit table holds a plugin_secret.deliver row that names the key.
     stop_secret_agent
     LEAKS=0
-    for v in "$SEC_A" "$SEC_B" "$SEC_S" "$SEC_A2" "$KS_PW" "$KS_PW_OTHER"; do
+    for v in "$SEC_A" "$SEC_B" "$SEC_S" "$SEC_A2" "$KS_PW" "$KS_PW_OTHER" "$KS_LITERAL"; do
         if grep -rqF -- "$v" "$WORK_DIR"/*.log 2>/dev/null; then LEAKS=$((LEAKS + 1)); fi
     done
     assert_eq "No secret value appears in the server, agent or gateway logs" "0" "$LEAKS"
@@ -3052,7 +3151,7 @@ SECRETPY
         fail "COPY of the run database table(s) failed:$DUMP_FAILED (the data-only non-disclosure check is incomplete)"
     else
         DB_LEAKS=0
-        for v in "$SEC_A" "$SEC_B" "$SEC_S" "$SEC_A2" "$KS_PW" "$KS_PW_OTHER"; do
+        for v in "$SEC_A" "$SEC_B" "$SEC_S" "$SEC_A2" "$KS_PW" "$KS_PW_OTHER" "$KS_LITERAL"; do
             if grep -qF -- "$v" "$DUMP"; then DB_LEAKS=$((DB_LEAKS + 1)); fi
         done
         if [[ "$DB_LEAKS" -eq 0 && -s "$DUMP" ]]; then

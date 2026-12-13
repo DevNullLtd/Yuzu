@@ -19,6 +19,7 @@
                          // rather than re-declared, so the two error-prefix constants stay one copy.
 #include "ca_store.hpp"
 #include "instruction_execute.hpp" // #2146: Ports for execute_instruction_definition
+#include "mcp_file_search_job.hpp" // Deps of the four file search job tools
 #include "live_service_ceiling.hpp" // ServiceCeilingFn: the service-token ceiling over a live kind's pairs
 #include "command_capability.hpp" // #3685: CommandCapability / ClassificationError — ClassifyFn's return type
 #include "config_write.hpp" // config::Backing: get/set_runtime_config's backing pointers
@@ -112,7 +113,7 @@ class HttpRouteSink; // #2542 PR-6: register_routes(HttpRouteSink&, ...) overloa
 class SoftwareInventoryStore; // typed daily-sync software store (ADR-0016)
 class SoftwareLifecycleStore; // SAM-29: lifecycle-rule twins (list/import/delete_software_lifecycle_rules)
 class ProductRegistryStore;  // SAM-29: normalisation curation twins
-class SoftwareLicensingStore; // ADR-0024 discovery store (query_software_licenses)
+class SoftwareLicensingStore; // ADR-3018 discovery store (query_software_licenses)
 class AppUsageStore; // wave 7 PR7.2 app-usage projection (get_agent_app_usage)
 // EnginePrincipalStore backs BOTH the PR 4.2 role-assignment MCP twins
 // (assign_engine_role/unassign_engine_role/list_engine_roles) AND the PR 4.3
@@ -519,6 +520,12 @@ public:
     /// running anything. Same setter idiom as `set_capability_classify_fn`.
     void set_instruction_execute_ports(instruction_execute::Ports ports) {
         instr_exec_ports_ = std::move(ports);
+    }
+
+    /// The four file search job tools (mcp_file_search_job.hpp): the SAME ports the REST routes
+    /// bind. Left unset, every dependency is empty and each tool answers an internal error.
+    void set_file_search_job_deps(file_search_job_tools::Deps deps) {
+        file_search_job_deps_ = std::move(deps);
     }
 
     /// Progress bridge (2f PR 3a). Same setter idiom + lifetime argument as
@@ -1141,7 +1148,7 @@ public:
                             // caller has not wired the flag in, not the production posture.
                             const bool* mcp_streamed_post_enabled = nullptr,
                             std::vector<std::string> allowed_origins = {},
-                            // ADR-0024: backs the query_software_licenses discovery read
+                            // ADR-3018: backs the query_software_licenses discovery read
                             // (the MCP twin of GET /api/v1/sle/agents/{id}).
                             SoftwareLicensingStore* software_licensing_store = nullptr,
                             // PR 4.2 (design §4.1): backs assign_engine_role /
@@ -1488,6 +1495,8 @@ private:
     AuthorizeDispatchFn authorize_dispatch_fn_;
     // #2146: see set_instruction_execute_ports. Default-constructed = every seam unwired.
     instruction_execute::Ports instr_exec_ports_;
+    // See set_file_search_job_deps. Default-constructed = every dependency unwired.
+    file_search_job_tools::Deps file_search_job_deps_;
     // Posture cache shared across httplib worker threads (the POST handler lambda
     // is captured by value, so every worker shares this one object). Reads and
     // writes of the string fields MUST be serialised — an unsynchronised

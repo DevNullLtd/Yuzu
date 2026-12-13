@@ -409,7 +409,7 @@ The field grammar of every row is in the generated table below and in the integr
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `username` | string | - | Windows | `jsmith` | The resolved profile display name the value was read from — falls back to the caller's own username/sid input, then the resolved sid, but is never fabricated and never empty (ADR-0024 D11). Values: free text. |
+| `username` | string | - | Windows | `jsmith` | The resolved profile display name the value was read from — falls back to the caller's own username/sid input, then the resolved sid, but is never fabricated and never empty (ADR-3018 D11). Values: free text. |
 | `value` | string | - | Windows | `1` | The value's data as a display string: a REG_SZ, REG_EXPAND_SZ or REG_LINK value is read up to its first NUL (as Windows reads it; get_value shows an interior NUL as `_`), REG_MULTI_SZ records are semicolon-joined and REG_LINK gives its target (get_value leaves those two hex-encoded). Display text, not exact: the characters get_value's value column folds become `_` here too (registry 2.0.1 and later). Values: free text. |
 | `type` | string | - | Windows | `REG_DWORD` | The registry value type, named via the shared type table. Values: REG_SZ, REG_EXPAND_SZ, REG_DWORD, REG_QWORD, REG_BINARY, REG_MULTI_SZ, REG_NONE, REG_LINK, REG_DWORD_BIG_ENDIAN, REG_UNKNOWN. |
 
@@ -431,7 +431,7 @@ The field grammar of every row is in the generated table below and in the integr
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
 | `sid` | string | - | Windows | `S-1-5-21-1111111111-2222222222-3333333333-1001` | The profile's Windows security identifier. Values: free text (a Windows SID string). |
-| `profile_name` | string | - | Windows | `jsmith` | The resolved profile folder name (the last path component of ProfileImagePath); rendered "-" when it cannot be resolved — never falls back to the sid (ADR-0024 D11). Values: free text or "-". |
+| `profile_name` | string | - | Windows | `jsmith` | The resolved profile folder name (the last path component of ProfileImagePath); rendered "-" when it cannot be resolved — never falls back to the sid (ADR-3018 D11). Values: free text or "-". |
 | `profile_path` | string | - | Windows | `C:\Users\jsmith` | The profile's ProfileImagePath, environment-expanded; rendered "-" when it is absent or unreadable. Values: free text or "-". |
 | `hive_state` | string | - | Windows | `loaded` | Whether the profile's registry hive is reachable right now. Values: loaded, loaded_classes_only, not_loaded. |
 
@@ -780,5 +780,5 @@ registry|unsupported|Windows registry is not available on this platform
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_a.hpp`
 - Tests: `tests/test_registry_definition.py` · `tests/test_registry_root_guard_lexical.py` · `tests/test_registry_verify_default_wiring_lexical.py` · `tests/unit/test_registry_core.cpp` · `tests/unit/test_registry_local_dispatcher.cpp` · `tests/unit/test_registry_parsers.cpp` · `tests/unit/test_registry_plan.cpp` · `tests/unit/test_registry_win_internals.cpp` · `tests/unit/test_registry_write_local_dispatcher.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
-- Changelog: `changelog.d/10013-registry-sweeper-spin.fixed.md` · `changelog.d/7877-registry-ancestor-chain.security.md` · `changelog.d/7877-registry-emit-delivery-outcome.fixed.md` · `changelog.d/8188-registry-verify-lane.changed.md` · `changelog.d/9019-registry-verify-undecided-and-ancestor.security.md`
+- Changelog: `changelog.d/10013-registry-sweeper-spin.fixed.md` · `changelog.d/7658-spark-registry-verify-counters.added.md` · `changelog.d/7877-registry-ancestor-chain.security.md` · `changelog.d/7877-registry-emit-delivery-outcome.fixed.md` · `changelog.d/8188-registry-verify-lane.changed.md` · `changelog.d/8421-guard-registry-from-chars.fixed.md` · `changelog.d/9019-registry-verify-undecided-and-ancestor.security.md`
 <!-- END GENERATED -->

@@ -60,115 +60,41 @@
  * Windows shells.
  */
 
+#include <proc_perf.hpp> // the shared types, parser, sanitiser and derivation
+
 #include <cstdint>
-#include <optional>
 #include <string>
-#include <string_view>
 #include <unordered_map>
 #include <vector>
 
+namespace yuzu::shared {
+struct SysProcRow; // process_detail_win.hpp; this header stays windows.h-free
+}
+
 namespace yuzu::echo {
 
-/// One process's raw counters at an instant. `cpu_100ns` is CUMULATIVE
-/// kernel+user time since process start; `ws_bytes` is instantaneous.
-/// (pid, create_time_100ns) is the identity key — PID alone is reused.
-/// `create_time_100ns` is IDENTITY-ONLY and platform-relative: FILETIME
-/// (epoch 1601) on Windows, boot-relative on Linux — nothing interprets the
-/// unit; a reused PID gets a different value, which is all it must guarantee.
-struct ProcCounter {
-    std::uint32_t pid{0};
-    std::int64_t create_time_100ns{0};
-    std::uint64_t cpu_100ns{0};
-    std::uint64_t ws_bytes{0};
-    std::string name; ///< image name, UTF-8 (no path, no cmdline)
-    /// True for a Linux kernel thread (PF_KTHREAD, stat field 9) or the
-    /// Windows "System" process (pid 4). Metadata only — see the header
-    /// banner's "Kernel-thread marker" note for why this is flag-derived,
-    /// not name-matched, and what consumes it.
-    bool is_kthread{false};
-};
+using yuzu::shared::proc_perf::kLinuxCommWidth;
+using yuzu::shared::proc_perf::kProcTopN;
+using yuzu::shared::proc_perf::parse_linux_pid_stat;
+using yuzu::shared::proc_perf::proc_identity;
+using yuzu::shared::proc_perf::ProcCounter;
+using yuzu::shared::proc_perf::ProcPerfSample;
+using yuzu::shared::proc_perf::ProcSnapshot;
 
-/// One system-wide snapshot.
-struct ProcSnapshot {
-    bool valid{false};
-    std::int64_t ts_epoch{0};
-    int ncores{0}; ///< logical processors — the CPU%% denominator
-    std::vector<ProcCounter> procs;
-};
-
-/// One derived per-APPLICATION sample (aggregated across same-name
-/// processes). `cpu_pct` is the app's share of TOTAL machine capacity
-/// (all cores — one saturated core on an 8-core box reads 12.5, matching
-/// the device sampler's denominator and Task Manager).
-struct ProcPerfSample {
-    std::string name;
-    std::string version; ///< on-disk file version "a.b.c.d"; "" until resolved / off-Windows
-    int instances{0};
-    double cpu_pct{0.0};
-    std::int64_t ws_bytes{0}; ///< summed working set across instances
-    /// The largest-working-set instance, used as the representative for version
-    /// resolution. create_time guards against PID reuse between snapshot and
-    /// resolution. Set by derive_proc_samples; read by resolve_proc_versions.
-    std::uint32_t rep_pid{0};
-    std::int64_t rep_create_time_100ns{0};
-    /// True iff ANY aggregated instance is a kernel thread / Windows System
-    /// process (ProcCounter::is_kthread, OR'd across instances — a name
-    /// group sharing an exact kernel-thread comm is, in practice, only ever
-    /// kernel threads). Recorded into procperf_live/_hourly unfiltered (this
-    /// tier keeps kernel threads, see the header banner); the daily app-perf
-    /// rollup filters on it.
-    bool is_kthread{false};
-};
-
-/// Top-N size per dimension. The recorded set is the UNION of the top N by
-/// CPU and the top N by working set (<= 2N rows per tick) — a memory hog
-/// that's CPU-idle stays visible and vice versa.
-inline constexpr int kProcTopN = 10;
-
-/// Kernel comm width on Linux (TASK_COMM_LEN − 1): names from the Linux
-/// collector are at most this many bytes. derive_proc_samples keys its
-/// comm-width redaction fallback to this — a pattern core longer than a comm
-/// could otherwise never substring-match, silently defeating an operator's
-/// redaction of a long-named app on Linux fleets.
-inline constexpr std::size_t kLinuxCommWidth = 15;
-
-/// PURE: derive the per-app top-N from two snapshots. Empty when either
-/// snapshot is invalid, elapsed <= 0, or ncores <= 0. A process absent from
-/// `prev` (new, or PID reused — different create_time) contributes 0 CPU
-/// this interval (it baselines; its working set still counts). A CPU
-/// counter regression saturates to 0, never wraps. Names matching a
-/// redaction pattern are skipped entirely.
+/// PURE: the shared per-app top-N derivation (proc_perf.hpp) with Echo's
+/// redaction rule, should_redact.
 std::vector<ProcPerfSample> derive_proc_samples(const ProcSnapshot& prev,
                                                 const ProcSnapshot& cur,
                                                 const std::vector<std::string>& redaction);
+
+/// PURE: one Windows snapshot entry as a counter; `utf8_name` is the entry's image name. pid 4 is
+/// the kernel ("System" when it carries no name) and is marked is_kthread.
+ProcCounter counter_from_sysproc(const yuzu::shared::SysProcRow& row, std::string utf8_name);
 
 /// Impure shell: snapshot the current per-process counters. Windows
 /// (NtQuerySystemInformation) and Linux (/proc/[pid]/stat walk) are wired;
 /// valid=false on macOS until its collector lands (registry: kPlanned).
 ProcSnapshot read_proc_counters();
-
-/// PURE: parse one /proc/[pid]/stat payload into a ProcCounter. clk_tck
-/// (sysconf(_SC_CLK_TCK)) and page_size (sysconf(_SC_PAGESIZE)) are injected
-/// so the field handling is deterministic and unit-tested on every host.
-/// comm is taken between the first '(' and the LAST ')' of the whole content
-/// (comm may contain spaces and parens; never line-split first) — the
-/// kernel's 15-char comm. The stored name is SANITIZED: '\' and '\n' are
-/// escaped exactly as the kernel escapes /proc/[pid]/status Name: (which the
-/// Linux process source records), so procperf rows join process tier rows by
-/// name; every other control byte and '|' becomes '_' (comm is
-/// attacker-settable raw bytes via prctl(PR_SET_NAME) — a '|' would inject
-/// separators into the pipe-delimited sql/export/app_perf wire formats).
-/// cpu_100ns = (utime+stime)·1e7/clk_tck; ws_bytes = rss·page_size;
-/// create_time_100ns = starttime·1e7/clk_tck (boot-relative, identity-only).
-/// is_kthread = (flags & PF_KTHREAD) != 0, from the field-9 kernel flags word
-/// (proc(5)) — see the header banner's "Kernel-thread marker" note.
-/// nullopt on malformed content or non-positive clk_tck/page_size.
-std::optional<ProcCounter> parse_linux_pid_stat(std::uint32_t pid, std::string_view stat_content,
-                                                long clk_tck, long page_size);
-
-/// PURE: the (pid, create_time) identity key — PID alone is reused by the OS.
-/// Shared by the CPU-baseline lookup and the version cache so both agree.
-std::uint64_t proc_identity(std::uint32_t pid, std::int64_t create_time_100ns);
 
 // Version formatting/normalization is shared with the crash-side extractor and
 // the server projection — see <yuzu/version_string.hpp> (format_file_version /

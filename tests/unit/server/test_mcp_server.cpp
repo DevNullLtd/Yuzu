@@ -909,7 +909,7 @@ TEST_CASE("MCP AuditStore: query with mcp_tool field", "[pg][mcp][audit]") {
 #include "pg/pg_raii.hpp"               // PgResult
 #include "dex_app_perf_model.hpp"      // the app-perf read types
 #include "software_inventory_store.hpp"  // typed daily-sync store (ADR-0016)
-#include "software_licensing_store.hpp"  // SLE discovery store (query_software_licenses, ADR-0024)
+#include "software_licensing_store.hpp"  // SLE discovery store (query_software_licenses, ADR-3018)
 #include "app_usage_store.hpp"           // app-usage projection (get_agent_app_usage, wave 7 PR7.2)
 
 #include "guardian_schema_registry.hpp" // guardian_schema_catalog (REST↔MCP parity)
@@ -1477,7 +1477,7 @@ struct McpTestServer {
     /// Empty (the default) means no agent has reported one, so every row reads null.
     std::map<std::string, std::string> guardian_backend_for_test;
 
-    /// ADR-0024 (SLE discovery): optionally wire a typed SoftwareLicensingStore so
+    /// ADR-3018 (SLE discovery): optionally wire a typed SoftwareLicensingStore so
     /// query_software_licenses (the MCP twin of the GET /sle/agents/{id} drill) is
     /// exercised end-to-end — success shape, the deliberate user_scope/user_ref PII
     /// omission (Decision 11), and the store-degrade A4 path. Default nullptr keeps
@@ -1610,6 +1610,8 @@ struct McpTestServer {
     /// #2146: the shared pipeline's ports for execute_instruction_definition. Default-constructed
     /// = every seam unwired, which the tool must treat as UNAVAILABLE, never as "no check".
     yuzu::server::instruction_execute::Ports instr_exec_ports_for_test{};
+    /// The four file search job tools' dependencies; default-constructed = unwired.
+    yuzu::server::mcp::file_search_job_tools::Deps file_search_job_deps_for_test{};
     /// 2f PR 3b: explicit-principal sink for mcp.stream.close. Empty = the
     /// streamed releaser falls back to the generic audit_fn, which is what the
     /// tests that only care THAT a close row was written rely on.
@@ -1978,6 +1980,7 @@ private:
         // the new fail-closed-when-unwired gate.
         mcp.set_authorize_dispatch_fn(authorize_dispatch_fn_for_test);
         mcp.set_instruction_execute_ports(instr_exec_ports_for_test);
+        mcp.set_file_search_job_deps(file_search_job_deps_for_test);
         mcp.set_emit_event_fn(emit_event_fn_for_test);
 
         // M5 remediation: the plugin-config/upload-grant stores ALSO ride
@@ -38817,7 +38820,7 @@ TEST_CASE("MCP assign_management_group_role: RBAC denial (ManagementGroup:Write,
     CHECK(store.get_group_roles(*created).empty());
 }
 
-// ── query_software_licenses (ADR-0024 SLE discovery — the MCP twin of the ──────
+// ── query_software_licenses (ADR-3018 SLE discovery — the MCP twin of the ──────
 //    GET /api/v1/sle/agents/{id} drill). Same per-device SCOPED SoftwareLicensing:
 //    Read gate (ADR-0017 confinement) as the REST drill, the same #1717 fail-closed
 //    guard, and — crucially — MACHINE-SCOPE FACTS ONLY: the per-user user_ref /
@@ -56919,14 +56922,18 @@ TEST_CASE("MCP cancel_execution: at the SUPERVISED tier it needs no approval tic
     CHECK(fs.rerun_calls == 0);
 }
 
-TEST_CASE("MCP cancel_execution: the exemption is exactly one tool, in the metric seeding set and "
+TEST_CASE("MCP cancel_execution: the exempt list is closed, in the metric seeding set and "
           "the policy derivations alike",
           "[mcp][execution][approval][2146]") {
     using namespace yuzu::server::mcp;
     CHECK(tool_exempt_from_approval("cancel_execution"));
     CHECK_FALSE(tool_exempt_from_approval("record_execution_rerun"));
     CHECK_FALSE(tool_exempt_from_approval("execute_instruction"));
-    CHECK(kApprovalExemptTools.size() == 1);
+    // The other two names are the file search job create and cancel (owner ruling 2026-12-11);
+    // the closed list is exactly these three.
+    CHECK(tool_exempt_from_approval("create_file_search_job"));
+    CHECK(tool_exempt_from_approval("cancel_file_search_job"));
+    CHECK(kApprovalExemptTools.size() == 3);
     // The pair itself is still approval-gated for every other tool; only the named tool is exempt.
     CHECK(requires_approval("supervised", "Execution", "Execute"));
     CHECK_FALSE(requires_approval_for_tool("supervised", "cancel_execution", "Execution", "Execute"));
@@ -70936,5 +70943,769 @@ TEST_CASE("MCP get_dex_device_perf_live / procperf_live: the served registration
             CHECK(desc.find("device_error") != std::string::npos);
             CHECK(desc.find(t.verb) != std::string::npos);
         }
+    }
+}
+
+// ── A literal typed into a secret-reference field is stored nowhere (ADR-3011) ─────────────────
+//
+// Two MCP sites, one case each so that removing either check fails exactly one of them:
+//   * execute_instruction: refused before the approval ticket (supervised tier), the progress
+//     bridge, the execution row and the dispatch;
+//   * the result-set producer (create_result_set_from_instruction_result): refused before the
+//     execution row, the result-set row and the dispatch.
+namespace {
+constexpr yuzu::server::CommandCapability kMcpSecretRefRow{
+    .plugin = "filehash",
+    .action = "check",
+    .dispatch_class = yuzu::server::DispatchClass::ReadOnly,
+    .mutability = yuzu::server::Mutability::None,
+    .securable = "Infrastructure",
+    .operation = yuzu::server::authz::Operation::Read,
+    .risk_tier = yuzu::server::authz::RiskTier::Medium,
+    .system_reserved = false,
+    .execute_gate = yuzu::server::ExecuteGate::AdminOrApproval,
+    .param_escalation_key = "secret_ref",
+    .param_escalation_securable = "PluginSecret",
+    .secret_param = "secret_ref",
+};
+constexpr const char* kMcpSecretLiteral = "Hunter2 Sentinel-LITERAL";
+
+void wire_secret_ref_row(McpTestServer& ts) {
+    ts.classify_fn_for_test = [](std::string_view, std::string_view)
+        -> std::expected<yuzu::server::CommandCapability, yuzu::server::ClassificationError> {
+        return kMcpSecretRefRow;
+    };
+    ts.authorize_dispatch_fn_for_test =
+        [](const yuzu::server::DispatchCaller&, std::string_view, std::string_view)
+        -> std::expected<yuzu::server::CommandCapability, yuzu::server::detail::DispatchDenial> {
+        return kMcpSecretRefRow;
+    };
+}
+
+bool mcp_audit_holds_literal(const McpTestServer& ts) {
+    for (const auto& d : ts.audit_details)
+        if (d.find("Hunter2") != std::string::npos || d.find("Sentinel-LITERAL") != std::string::npos)
+            return true;
+    return false;
+}
+} // namespace
+
+TEST_CASE("MCP execute_instruction: a malformed secret reference is refused before the approval "
+          "ticket, the execution row and the dispatch, and the literal is stored nowhere",
+          "[mcp][pg][integration][execute][security][dispatch_secrets]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    int dispatched = 0;
+    McpTestServer ts;
+    ts.execution_tracker_for_test = tracker_bundle.get();
+    ts.approval_manager_for_test = &appr;
+    wire_secret_ref_row(ts);
+    const auto dispatch = [&](const std::string&, const std::string&,
+                              const std::vector<std::string>&, const std::string&,
+                              const std::unordered_map<std::string, std::string>&,
+                              const std::string&, const yuzu::server::DispatchCaller&)
+        -> yuzu::server::ConfinedDispatchOutcome {
+        ++dispatched;
+        return {.sent = 1, .command_id = "cmd-1"};
+    };
+    const nlohmann::json call = {
+        {"jsonrpc", "2.0"},
+        {"method", "tools/call"},
+        {"id", 1},
+        {"params",
+         {{"name", "execute_instruction"},
+          {"arguments",
+           {{"plugin", "filehash"},
+            {"action", "check"},
+            {"agent_ids", nlohmann::json::array({"dev-1"})},
+            {"params", {{"secret_ref", kMcpSecretLiteral}}}}}}}};
+
+    SECTION("operator tier: the check at the handler, before the execution row") {
+        ts.start_with_dispatch(dispatch, "operator");
+    }
+    SECTION("supervised tier: the check before the ticket is minted") {
+        ts.start_with_dispatch(dispatch, "supervised");
+    }
+    auto res = ts.call(call.dump());
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInvalidParams);
+    CHECK(body["error"]["data"]["reason"] == "secret_not_configured");
+    CHECK(res->body.find("Hunter2") == std::string::npos);
+    CHECK(res->body.find("Sentinel-LITERAL") == std::string::npos);
+    CHECK(dispatched == 0);
+    CHECK(tracker_bundle.get()->query_executions({}).empty()); // the execution port was never written
+    CHECK(appr.pending_count() == 0); // no approval subject or arguments were stored
+    CHECK_FALSE(mcp_audit_holds_literal(ts));
+}
+
+TEST_CASE("MCP result-set producer: a malformed secret reference is refused before the execution "
+          "row, the result-set row and the dispatch, and the literal is stored nowhere",
+          "[mcp][pg][integration][result-sets][security][dispatch_secrets]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    yuzu::test::ResultSetStorePg rs_bundle;
+    YUZU_REQUIRE_PG_DB_TPL(instr_db, mcp_instr_tpl);
+    pg::PgPool instr_pool{{.conninfo = instr_db.dsn(), .size = 2}};
+    yuzu::server::InstructionStore instr(instr_pool);
+    REQUIRE(instr.is_open());
+    yuzu::server::InstructionDefinition def;
+    def.name = "Hash check";
+    def.version = "1.0";
+    def.plugin = "filehash";
+    def.action = "check";
+    def.type = "action";
+    def.description = "hash check";
+    def.enabled = true;
+    const auto created = instr.create_definition(def);
+    REQUIRE(created.has_value());
+
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    int dispatched = 0;
+    McpTestServer ts;
+    ts.execution_tracker_for_test = tracker_bundle.get();
+    ts.result_set_store_for_test = rs_bundle.get();
+    ts.instruction_store_for_test = &instr;
+    ts.approval_manager_for_test = &appr;
+    wire_secret_ref_row(ts);
+    const auto dispatch = [&](const std::string&, const std::string&,
+                              const std::vector<std::string>&, const std::string&,
+                              const std::unordered_map<std::string, std::string>&,
+                              const std::string&, const yuzu::server::DispatchCaller&)
+        -> yuzu::server::ConfinedDispatchOutcome {
+        ++dispatched;
+        return {.sent = 1, .command_id = "cmd-1"};
+    };
+    SECTION("operator tier: the check at the producer") {
+        ts.start_with_dispatch(dispatch, "operator");
+    }
+    SECTION("supervised tier: the check before the ticket is minted") {
+        ts.start_with_dispatch(dispatch, "supervised");
+    }
+    const nlohmann::json call = {
+        {"jsonrpc", "2.0"},
+        {"method", "tools/call"},
+        {"id", 1},
+        {"params",
+         {{"name", "create_result_set_from_instruction_result"},
+          {"arguments",
+           {{"instruction_id", *created}, {"params", {{"secret_ref", kMcpSecretLiteral}}}}}}}};
+    auto res = ts.call(call.dump());
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInvalidParams);
+    CHECK(body["error"]["data"]["reason"] == "secret_not_configured");
+    CHECK(res->body.find("Hunter2") == std::string::npos);
+    CHECK(res->body.find("Sentinel-LITERAL") == std::string::npos);
+    CHECK(dispatched == 0);
+    CHECK(tracker_bundle.get()->query_executions({}).empty());
+    CHECK(rs_bundle.get()->count_for_owner("test-user") == 0);
+    CHECK(appr.pending_count() == 0); // no approval subject or arguments were stored
+    CHECK_FALSE(mcp_audit_holds_literal(ts));
+}
+
+TEST_CASE("MCP execute_bundle: a malformed secret reference in any step is refused before the "
+          "approval ticket and the dispatch, and the literal is stored nowhere",
+          "[mcp][pg][integration][bundle][security][dispatch_secrets]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    yuzu::server::ResponseStore store(pool);
+    REQUIRE(store.is_open());
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    int dispatched = 0;
+    McpTestServer ts;
+    ts.response_store_for_test = &store;
+    ts.approval_manager_for_test = &appr;
+    wire_secret_ref_row(ts);
+    const auto dispatch = [&](const std::string&, const std::string&,
+                              const std::vector<std::string>&, const std::string&,
+                              const std::unordered_map<std::string, std::string>&,
+                              const std::string&, const yuzu::server::DispatchCaller&)
+        -> yuzu::server::ConfinedDispatchOutcome {
+        ++dispatched;
+        return {.sent = 1, .command_id = "cmd-1"};
+    };
+    SECTION("operator tier: the check at the handler") {
+        ts.start_with_dispatch(dispatch, "operator");
+    }
+    SECTION("supervised tier: the check before the ticket is minted") {
+        ts.start_with_dispatch(dispatch, "supervised");
+    }
+    const nlohmann::json call = {
+        {"jsonrpc", "2.0"},
+        {"method", "tools/call"},
+        {"id", 1},
+        {"params",
+         {{"name", "execute_bundle"},
+          {"arguments",
+           {{"agent_id", "agent-A"},
+            {"steps",
+             nlohmann::json::array(
+                 {{{"plugin", "filehash"},
+                   {"action", "check"},
+                   {"params", {{"secret_ref", kMcpSecretLiteral}}}}})}}}}}};
+    auto res = ts.call(call.dump());
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInvalidParams);
+    CHECK(body["error"]["data"]["reason"] == "secret_not_configured");
+    CHECK(res->body.find("Hunter2") == std::string::npos);
+    CHECK(res->body.find("Sentinel-LITERAL") == std::string::npos);
+    CHECK(dispatched == 0);
+    CHECK(appr.pending_count() == 0); // no approval subject or arguments were stored
+    CHECK_FALSE(mcp_audit_holds_literal(ts));
+}
+
+// A bundle whose steps do not validate is refused before any ticket is minted: the ticket's subject
+// carries every step's parameters, and a step that is not parsed cannot have its reference judged.
+TEST_CASE("MCP execute_bundle: steps that do not validate mint no approval ticket, so a malformed "
+          "reference beside an invalid sibling step is stored nowhere",
+          "[mcp][pg][integration][bundle][security][dispatch_secrets]") {
+    // Both ways the steps fail to validate: a valid step carrying the literal beside a sibling that
+    // names an invalid plugin, and no `steps` at all.
+    const bool steps_absent = GENERATE(false, true);
+    CAPTURE(steps_absent);
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    yuzu::server::ResponseStore store(pool);
+    REQUIRE(store.is_open());
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    int dispatched = 0;
+    McpTestServer ts;
+    ts.response_store_for_test = &store;
+    ts.approval_manager_for_test = &appr;
+    wire_secret_ref_row(ts);
+    const auto dispatch = [&](const std::string&, const std::string&,
+                              const std::vector<std::string>&, const std::string&,
+                              const std::unordered_map<std::string, std::string>&,
+                              const std::string&, const yuzu::server::DispatchCaller&)
+        -> yuzu::server::ConfinedDispatchOutcome {
+        ++dispatched;
+        return {.sent = 1, .command_id = "cmd-1"};
+    };
+    SECTION("operator tier") {
+        ts.start_with_dispatch(dispatch, "operator");
+    }
+    SECTION("supervised tier: refused before the ticket is minted") {
+        ts.start_with_dispatch(dispatch, "supervised");
+    }
+    nlohmann::json arguments = {{"agent_id", "agent-A"}};
+    if (!steps_absent) {
+        arguments["steps"] = nlohmann::json::array(
+            {{{"plugin", "filehash"},
+              {"action", "check"},
+              {"params", {{"secret_ref", kMcpSecretLiteral}}}},
+             {{"plugin", "bad plugin"}, {"action", "check"}}});
+    }
+    const nlohmann::json call = {{"jsonrpc", "2.0"},
+                                 {"method", "tools/call"},
+                                 {"id", 1},
+                                 {"params", {{"name", "execute_bundle"}, {"arguments", arguments}}}};
+    auto res = ts.call(call.dump());
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInvalidParams);
+    // The answer names `steps`: the handler's own text on the operator tier, and on the supervised
+    // tier the same text for an invalid step or the input-schema refusal for an absent one.
+    CHECK(body["error"]["message"].get<std::string>().find("steps") != std::string::npos);
+    CHECK(res->body.find("Hunter2") == std::string::npos);
+    CHECK(res->body.find("Sentinel-LITERAL") == std::string::npos);
+    CHECK(dispatched == 0);
+    CHECK(appr.pending_count() == 0); // no ticket, so no subject or arguments were stored
+    CHECK_FALSE(mcp_audit_holds_literal(ts));
+}
+
+// A call that carries parameters and cannot be judged mints no ticket: the classifier is unwired, or
+// the parameters name no stored definition (schedule create refuses the same case).
+TEST_CASE("MCP supervised tier: parameters that cannot be judged mint no approval ticket",
+          "[mcp][pg][integration][result-sets][bundle][security][dispatch_secrets]") {
+    YUZU_REQUIRE_PG_DB_TPL(instr_db, mcp_instr_tpl);
+    pg::PgPool instr_pool{{.conninfo = instr_db.dsn(), .size = 2}};
+    yuzu::server::InstructionStore instr(instr_pool);
+    REQUIRE(instr.is_open());
+    yuzu::server::InstructionDefinition def;
+    def.name = "Hash check";
+    def.version = "1.0";
+    def.plugin = "filehash";
+    def.action = "check";
+    def.type = "action";
+    def.description = "hash check";
+    def.enabled = true;
+    const auto created = instr.create_definition(def);
+    REQUIRE(created.has_value());
+
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    yuzu::server::ResponseStore store(pool);
+    REQUIRE(store.is_open());
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    yuzu::test::ResultSetStorePg rs_bundle;
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    int dispatched = 0;
+    McpTestServer ts;
+    ts.response_store_for_test = &store;
+    ts.execution_tracker_for_test = tracker_bundle.get();
+    ts.result_set_store_for_test = rs_bundle.get();
+    ts.instruction_store_for_test = &instr;
+    ts.approval_manager_for_test = &appr;
+    wire_secret_ref_row(ts);
+    const auto dispatch = [&](const std::string&, const std::string&,
+                              const std::vector<std::string>&, const std::string&,
+                              const std::unordered_map<std::string, std::string>&,
+                              const std::string&, const yuzu::server::DispatchCaller&)
+        -> yuzu::server::ConfinedDispatchOutcome {
+        ++dispatched;
+        return {.sent = 1, .command_id = "cmd-1"};
+    };
+    std::string tool;
+    nlohmann::json arguments;
+    int expected_code = kInvalidParams;
+    std::string expected_message;
+    const nlohmann::json params = {{"secret_ref", kMcpSecretLiteral}};
+    SECTION("result-set producer: an instruction_id that names no definition") {
+        tool = "create_result_set_from_instruction_result";
+        arguments = {{"instruction_id", "ghost-instruction"}, {"params", params}};
+        expected_message = "the parameters cannot be checked";
+    }
+    SECTION("result-set producer: the classifier is unwired") {
+        ts.classify_fn_for_test = {};
+        tool = "create_result_set_from_instruction_result";
+        arguments = {{"instruction_id", *created}, {"params", params}};
+        expected_code = yuzu::server::mcp::kInternalError;
+        expected_message = "capability classification is unavailable";
+    }
+    SECTION("execute_bundle: the classifier is unwired") {
+        ts.classify_fn_for_test = {};
+        tool = "execute_bundle";
+        arguments = {{"agent_id", "agent-A"},
+                     {"steps", nlohmann::json::array({{{"plugin", "filehash"},
+                                                       {"action", "check"},
+                                                       {"params", params}}})}};
+        expected_code = yuzu::server::mcp::kInternalError;
+        expected_message = "capability classification is unavailable";
+    }
+    ts.start_with_dispatch(dispatch, "supervised");
+    const nlohmann::json call = {{"jsonrpc", "2.0"},
+                                 {"method", "tools/call"},
+                                 {"id", 1},
+                                 {"params", {{"name", tool}, {"arguments", arguments}}}};
+    auto res = ts.call(call.dump());
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == expected_code);
+    CHECK(body["error"]["message"].get<std::string>().find(expected_message) != std::string::npos);
+    CHECK(res->body.find("Hunter2") == std::string::npos);
+    CHECK(res->body.find("Sentinel-LITERAL") == std::string::npos);
+    CHECK(dispatched == 0);
+    CHECK(tracker_bundle.get()->query_executions({}).empty());
+    CHECK(appr.pending_count() == 0); // no ticket, so no subject or arguments were stored
+    CHECK_FALSE(mcp_audit_holds_literal(ts));
+}
+
+// ── File search job tools: the MCP twins of the four REST routes ─────────────
+// The call sequences are covered over fake ports in test_mcp_file_search_job.cpp; these cases are
+// what only the served surface shows: the dispatch chain, the advertised schemas and the envelope.
+
+namespace {
+
+namespace fsj_rules = yuzu::server::file_search_job;
+
+/// Recording fake ports.
+struct FileSearchJobFakes {
+    std::vector<std::string> calls;
+    std::string create_refusal; ///< non-empty: `create` answers it
+    std::optional<yuzu::server::FileSearchJobStore::JobRow> started;
+    bool cancel_changes{true};
+    int pending{0}; ///< what the per-account pending count answers
+    std::optional<yuzu::server::SubmitFailure> mint_failure; ///< set: `mint` fails with it
+    yuzu::server::FileSearchJobStore::ResultsPage page;
+
+    yuzu::server::mcp::file_search_job_tools::Deps deps() {
+        using Runner = yuzu::server::FileSearchJobRunner;
+        using Store = yuzu::server::FileSearchJobStore;
+        yuzu::server::mcp::file_search_job_tools::Deps d;
+        d.audit_as_session = [](const httplib::Request&, const yuzu::server::auth::Session&,
+                                const std::string&, const std::string&, const std::string&,
+                                const std::string&, const std::string&,
+                                const std::string&) { return true; };
+        d.event_for_session = [](const httplib::Request&, const yuzu::server::auth::Session&,
+                                 const std::string&, const std::string&, const std::string&,
+                                 const std::string&, const std::string&) {
+            return yuzu::server::AuditEvent{};
+        };
+        d.ports.precheck = [this](const Runner::JobSpec& spec, const std::vector<std::string>& ids,
+                                  bool, const std::string&)
+            -> std::expected<std::string, std::string> {
+            calls.push_back("precheck");
+            return fsj_rules::approval_subject(spec.root, spec.pattern, spec.kinds, ids.size(), "");
+        };
+        d.ports.create = [this](const Runner::JobSpec&, const std::vector<std::string>&, bool,
+                                const std::string&, const std::string&, const Runner::Origin&)
+            -> std::expected<std::string, std::string> {
+            calls.push_back("create");
+            if (!create_refusal.empty())
+                return std::unexpected(create_refusal);
+            return std::string("job-1");
+        };
+        d.ports.find_started = [this](const std::string&, const std::string&)
+            -> std::expected<std::optional<Store::JobRow>, std::string> {
+            calls.push_back("find_started");
+            return started;
+        };
+        d.ports.spend = [this](const std::string&, const std::string&,
+                               const yuzu::server::ConsumePrecondition&)
+            -> std::expected<void, yuzu::server::ConsumeError> {
+            calls.push_back("spend");
+            return {};
+        };
+        d.ports.pending_count_for =
+            [this](const std::string&) -> std::expected<int, yuzu::server::StoreReadError> {
+            calls.push_back("pending_count_for");
+            return pending;
+        };
+        d.ports.mint = [this](const std::string&, const std::string&)
+            -> std::expected<std::string, yuzu::server::SubmitError> {
+            calls.push_back("mint");
+            if (mint_failure)
+                return std::unexpected(yuzu::server::SubmitError{.kind = *mint_failure});
+            return std::string("A1B2C3D4E5F6G7H8");
+        };
+        d.ports.view = [this](const std::string& id, const std::string&)
+            -> std::expected<Store::JobView, std::string> {
+            calls.push_back("view");
+            Store::JobView view;
+            view.job.job_id = id;
+            view.job.status = "running";
+            return view;
+        };
+        d.ports.cancel = [this](const std::string&, const std::string&, const Runner::Origin&)
+            -> std::expected<Runner::CancelResult, std::string> {
+            calls.push_back("cancel");
+            return Runner::CancelResult{"cancelled", "cancelled", cancel_changes};
+        };
+        d.ports.results = [this](const std::string&, const std::string&,
+                                 const yuzu::server::ForensicsVisibility&,
+                                 const yuzu::server::ResultsRequest&, yuzu::server::ForensicsSurface,
+                                 const Runner::Origin&)
+            -> std::expected<Store::ResultsPage, std::string> {
+            calls.push_back("results");
+            return page;
+        };
+        return d;
+    }
+};
+
+struct FileSearchJobTool {
+    const char* name;
+    nlohmann::json args;
+    const char* path;   ///< the twin route in the OpenAPI document
+    const char* method;
+    const char* status;
+};
+
+std::vector<FileSearchJobTool> file_search_job_tool_list() {
+    const nlohmann::json job{{"job_id", "job-1"}};
+    return {{"create_file_search_job",
+             {{"root", "/srv"}, {"pattern", "*.log"}, {"agent_ids", {"a1"}}},
+             "/file-search/jobs", "post", "202"},
+            {"get_file_search_job", job, "/file-search/jobs/{id}", "get", "200"},
+            {"cancel_file_search_job", job, "/file-search/jobs/{id}/cancel", "post", "200"},
+            {"get_file_search_job_results", job, "/file-search/jobs/{id}/results", "get", "200"}};
+}
+
+nlohmann::json call_file_search_tool(McpTestServer& ts, const std::string& name,
+                                     const nlohmann::json& args) {
+    const nlohmann::json request{{"jsonrpc", "2.0"},
+                                 {"method", "tools/call"},
+                                 {"id", 10065},
+                                 {"params", {{"name", name}, {"arguments", args}}}};
+    auto res = ts.call(request.dump());
+    REQUIRE(res);
+    return nlohmann::json::parse(res->body);
+}
+
+/// name -> outputSchema, as tools/list publishes it.
+std::map<std::string, nlohmann::json> file_search_output_schemas(McpTestServer& ts) {
+    auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":10066})");
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    std::map<std::string, nlohmann::json> out;
+    for (const auto& tool : body["result"]["tools"])
+        for (const auto& wanted : file_search_job_tool_list())
+            if (tool["name"] == wanted.name) {
+                REQUIRE(tool["outputSchema"].is_object());
+                out[wanted.name] = tool["outputSchema"];
+            }
+    REQUIRE(out.size() == 4);
+    return out;
+}
+
+std::set<std::string> property_names(const nlohmann::json& schema) {
+    std::set<std::string> out;
+    for (const auto& item : schema.at("properties").items())
+        out.insert(item.key());
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("MCP file search job: the tier decides, and no read or cancel needs a ticket",
+          "[mcp][file_search_job]") {
+    // No approval manager is wired, so a call that needed a ticket could not succeed.
+    for (const char* tier : {"readonly", "operator", "supervised"}) {
+        for (const auto& tool : file_search_job_tool_list()) {
+            INFO(tier << " " << tool.name);
+            FileSearchJobFakes fakes;
+            McpTestServer ts;
+            ts.file_search_job_deps_for_test = fakes.deps();
+            ts.start(tier);
+            const auto body = call_file_search_tool(ts, tool.name, tool.args);
+            if (std::string_view(tier) == "readonly") {
+                REQUIRE(body.contains("error"));
+                CHECK(body["error"]["code"] == yuzu::server::mcp::kTierDenied);
+                CHECK(fakes.calls.empty());
+                CHECK(std::ranges::count(ts.audit_log,
+                                         "mcp." + std::string(tool.name) + "|denied") >= 1);
+            } else {
+                REQUIRE_FALSE(body.contains("error"));
+                CHECK(ts.audit_log.back() == "mcp." + std::string(tool.name) + "|success");
+            }
+        }
+    }
+    // At the supervised tier the create's one approval is the job's own.
+    FileSearchJobFakes fakes;
+    McpTestServer ts;
+    ts.file_search_job_deps_for_test = fakes.deps();
+    ts.start("supervised");
+    const auto body = call_file_search_tool(ts, "create_file_search_job",
+                                            file_search_job_tool_list().front().args);
+    CHECK(body["result"]["structuredContent"]["status"] == "pending_approval");
+    CHECK(fakes.calls == std::vector<std::string>{"precheck", "pending_count_for", "mint"});
+}
+
+TEST_CASE("MCP file search job: a refusal is audited denied unless it is a server fault, and the "
+          "full approval bound answers -32004 as every approval-minting tool does",
+          "[mcp][file_search_job]") {
+    namespace mcp = yuzu::server::mcp;
+    using yuzu::server::SubmitFailure;
+    struct Refused {
+        const char* tier;
+        std::function<void(FileSearchJobFakes&)> arrange;
+        int code;
+        const char* reason;
+        const char* row;
+    };
+    const std::vector<Refused> cases{
+        {"supervised",
+         [](FileSearchJobFakes& f) {
+             f.pending = yuzu::server::instruction_execute::kSubmitterPendingCap;
+         },
+         mcp::kTierDenied, "approval_cap_reached", "denied"},
+        {"supervised", [](FileSearchJobFakes& f) { f.mint_failure = SubmitFailure::kQueueFull; },
+         mcp::kInternalError, "approval_queue_full", "denied"},
+        {"supervised", [](FileSearchJobFakes& f) { f.mint_failure = SubmitFailure::kStoreError; },
+         mcp::kInternalError, "approval_submit_failed", "failure"},
+        {"operator", [](FileSearchJobFakes& f) { f.create_refusal = "invalid_root"; },
+         mcp::kInvalidParams, "invalid_root", "denied"},
+        {"operator", [](FileSearchJobFakes& f) { f.create_refusal = "unavailable"; },
+         mcp::kInternalError, "unavailable", "failure"}};
+    for (const auto& c : cases) {
+        INFO(c.tier << " " << c.reason);
+        FileSearchJobFakes fakes;
+        c.arrange(fakes);
+        McpTestServer ts;
+        ts.file_search_job_deps_for_test = fakes.deps();
+        ts.start(c.tier);
+        const auto body = call_file_search_tool(ts, "create_file_search_job",
+                                                file_search_job_tool_list().front().args);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == c.code);
+        CHECK(body["error"]["data"]["reason"] == c.reason);
+        CHECK(ts.audit_log.back() == std::string("mcp.create_file_search_job|") + c.row);
+        // Only the tier refusal, which has no reason token, is told to change tier.
+        CHECK(body["error"]["data"]["remediation"].is_null());
+        if (std::string_view(c.reason) == "approval_cap_reached") {
+            CHECK(body["error"]["data"]["retry_after_ms"].is_null());
+            CHECK(fakes.calls == std::vector<std::string>{"precheck", "pending_count_for"});
+        }
+    }
+}
+
+TEST_CASE("MCP file search job: --mcp-read-only serves the reads and refuses create and cancel",
+          "[mcp][file_search_job]") {
+    for (const auto& tool : file_search_job_tool_list()) {
+        INFO(tool.name);
+        FileSearchJobFakes fakes;
+        McpTestServer ts;
+        ts.read_only_mode_ = true;
+        ts.file_search_job_deps_for_test = fakes.deps();
+        ts.start("operator");
+        const auto body = call_file_search_tool(ts, tool.name, tool.args);
+        const std::string_view name = tool.name;
+        const bool writes = name == "create_file_search_job" || name == "cancel_file_search_job";
+        CHECK(body.contains("error") == writes);
+        CHECK(fakes.calls.empty() == writes);
+    }
+}
+
+TEST_CASE("MCP file search job: every served success conforms to the schema tools/list publishes",
+          "[mcp][file_search_job]") {
+    FileSearchJobFakes fakes;
+    McpTestServer ts;
+    ts.file_search_job_deps_for_test = fakes.deps();
+    ts.start("operator");
+    const auto schemas = file_search_output_schemas(ts);
+    const auto tools = file_search_job_tool_list();
+    const auto served = [&](const std::string& name, const nlohmann::json& args) {
+        const auto body = call_file_search_tool(ts, name, args);
+        INFO(name << " " << body.dump());
+        REQUIRE(body.contains("result"));
+        const auto content = body["result"]["structuredContent"];
+        CHECK(content ==
+              nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>()));
+        CHECK(yuzu::test::schema_violation(schemas.at(name), content) == "");
+        return content;
+    };
+    const auto& create = tools[0].args;
+    const auto& job = tools[1].args;
+
+    CHECK(served("create_file_search_job", create)["status"] == "started");
+    fakes.create_refusal = "creator_not_administrator";
+    CHECK(served("create_file_search_job", create)["status"] == "pending_approval");
+    fakes.create_refusal.clear();
+    yuzu::server::FileSearchJobStore::JobRow row;
+    row.job_id = "job-9";
+    row.root = "/srv";
+    row.pattern = "*.log";
+    row.total = 1;
+    fakes.started = row;
+    auto recall = create;
+    recall["approval_id"] = "A1B2C3D4E5F6G7H8";
+    CHECK(served("create_file_search_job", recall)["status"] == "joined");
+
+    served("get_file_search_job", job);
+    CHECK(served("cancel_file_search_job", job)["changed"] == true);
+    fakes.cancel_changes = false;
+    CHECK(served("cancel_file_search_job", job)["changed"] == false);
+
+    const auto empty = served("get_file_search_job_results", job);
+    CHECK(empty["devices"].empty());
+    CHECK(empty["next_cursor"].is_null());
+    yuzu::server::FileSearchJobStore::ResultsEntry entry;
+    entry.agent_id = "a1";
+    entry.state = "done";
+    entry.coverage = "complete";
+    entry.matches = 1;
+    entry.seq = 0;
+    entry.row = "match|/srv/a.log";
+    fakes.page = {{entry}, true};
+    const auto rows = served("get_file_search_job_results", job);
+    CHECK(rows["devices"].size() == 1);
+    CHECK(rows["next_cursor"].is_string());
+
+    // A lost tool row is carried on the served body, which still conforms.
+    ts.audit_fail_result_ = "success";
+    for (const auto& tool : tools)
+        CHECK(served(tool.name, tool.args)["audit_persisted"] == false);
+
+    // The annotations: create and cancel are Execute-class and so destructive, and neither is
+    // idempotent; the two reads are read-only.
+    const auto listed = nlohmann::json::parse(
+        ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":10067})")->body)["result"]["tools"];
+    for (const auto& tool : listed) {
+        const std::string name = tool["name"];
+        const auto& ann = tool["annotations"];
+        if (name == "create_file_search_job" || name == "cancel_file_search_job") {
+            CHECK(ann["readOnlyHint"] == false);
+            CHECK(ann["destructiveHint"] == true);
+            CHECK(ann["idempotentHint"] == false);
+        } else if (name == "get_file_search_job" || name == "get_file_search_job_results") {
+            CHECK(ann["readOnlyHint"] == true);
+            CHECK(ann["destructiveHint"] == false);
+            CHECK(ann["idempotentHint"] == true);
+        }
+    }
+
+    // The check bites: the schemas are typed, and a served body with one undeclared key fails its
+    // own tool's schema, naming that key.
+    for (const auto& tool : tools) {
+        INFO(tool.name);
+        const auto& schema = schemas.at(tool.name);
+        CHECK_FALSE(schema.at("properties").empty());
+        CHECK(schema.value("additionalProperties", false) == false);
+        auto body = served(tool.name, tool.args);
+        body["undeclared"] = 1;
+        CHECK(yuzu::test::schema_violation(schema, body) ==
+              "/undeclared: key not declared in the schema");
+    }
+
+    // Field parity with the twin route's declared `data` object.
+    const auto spec = nlohmann::json::parse(yuzu::server::openapi_spec_json());
+    for (const auto& tool : tools) {
+        INFO(tool.name);
+        const auto& data = spec.at("paths").at(tool.path).at(tool.method).at("responses").at(
+            tool.status).at("content").at("application/json").at("schema").at("properties").at(
+            "data");
+        auto declared = property_names(schemas.at(tool.name));
+        declared.erase("audit_persisted");
+        CHECK(declared == property_names(data));
+        if (data.at("properties").contains("devices") &&
+            data.at("properties").at("devices").contains("items"))
+            CHECK(property_names(schemas.at(tool.name).at("properties").at("devices").at("items")) ==
+                  property_names(data.at("properties").at("devices").at("items")));
+    }
+}
+
+TEST_CASE("MCP file search job: the create schema's bounds equal the constants the sequence "
+          "enforces",
+          "[mcp][bounds][file_search_job]") {
+    namespace api = yuzu::server::file_search_job_api;
+    const auto& tools = yuzu::server::mcp::input_schemas_for_test();
+    const auto row = std::ranges::find(tools, "create_file_search_job",
+                                       &yuzu::server::mcp::ToolSchemaRowOwned::name);
+    REQUIRE(row != tools.end());
+    const auto schema = nlohmann::json::parse(row->schema_json);
+    const auto& props = schema.at("properties");
+    CHECK(props.at("agent_ids").at("maxItems").get<std::size_t>() == api::kMaxJobTargets);
+    CHECK(props.at("agent_ids").at("items").at("maxLength").get<std::size_t>() ==
+          yuzu::server::auth::kMaxAgentIdLength);
+    CHECK(props.at("root").at("maxLength").get<std::size_t>() == fsj_rules::kMaxRootBytes);
+    CHECK(props.at("pattern").at("maxLength").get<std::size_t>() == fsj_rules::kMaxPatternBytes);
+    CHECK(props.at("approval_id").at("maxLength").get<std::size_t>() ==
+          fsj_rules::kMaxApprovalIdBytes);
+}
+
+TEST_CASE("MCP file search job: a service-scoped token is refused on all four tools",
+          "[pg][mcp][file_search_job]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    yuzu::test::ExecutionOwnerRig r{db.dsn()};
+    const auto token = r.mint("mina", "A", "operator");
+    for (const auto& tool : file_search_job_tool_list()) {
+        INFO(tool.name);
+        FileSearchJobFakes fakes;
+        McpTestServer ts;
+        r.wire_mcp(ts);
+        ts.file_search_job_deps_for_test = fakes.deps();
+        ts.start("operator"); // ignored by the seam: the tier comes from the real credential
+        const nlohmann::json request{
+            {"jsonrpc", "2.0"},
+            {"method", "tools/call"},
+            {"id", 10067},
+            {"params", {{"name", tool.name}, {"arguments", tool.args}}}};
+        auto res = ts.call_raw("POST", request.dump(), {{"Authorization", "Bearer " + token}});
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
+        CHECK(fakes.calls.empty());
     }
 }
