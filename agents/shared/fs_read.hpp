@@ -13,7 +13,9 @@
  * placeholder (a cloud placeholder or offline file, or a macOS dataless file), mount_refused (a refused mount,
  * a network, FUSE or pseudo filesystem under an opened POSIX file, or a Windows volume that is not a fixed
  * local disk), permission_denied, refused (the leg refused it for a reason it cannot tell apart: see the
- * Windows table in fs_walk_win.hpp, or a macOS read whose dataless guard could not be set), io, unanswered
+ * Windows table in fs_walk_win.hpp, or a macOS read whose dataless guard could not be set), io, busy (the OS had
+ * no descriptor, memory or answer to give this call right now, or the file was held: a later try may succeed;
+ * the POSIX table is posix_detail::kReadStatusRows in fs_walk_posix.hpp), unanswered
  * (the bounded call did not complete), changed (the file's stamp moved while this chunk was read) and invalid
  * (the request, or the chunk function's answer, broke the contract).
  *
@@ -74,6 +76,7 @@ enum class ReadStatus {
     permission_denied,
     refused,
     io,
+    busy, // no resource or answer for this call right now (descriptors, memory, a stale handle, a held file): retryable
     unanswered,
     changed, // the file's stamp moved while this chunk was read
     invalid, // the request, or the chunk function's answer, broke the contract
@@ -90,6 +93,7 @@ enum class ReadStatus {
     case ReadStatus::permission_denied: return "permission_denied";
     case ReadStatus::refused: return "refused";
     case ReadStatus::io: return "io";
+    case ReadStatus::busy: return "busy";
     case ReadStatus::unanswered: return "unanswered";
     case ReadStatus::changed: return "changed";
     case ReadStatus::invalid: return "invalid";

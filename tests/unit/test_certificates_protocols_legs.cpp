@@ -1890,6 +1890,7 @@ TEST_CASE("protocols legs: a file read maps every reader answer to one leg statu
         {S::link, ReadStatus::link},                {S::permission_denied, ReadStatus::permission_denied},
         {S::placeholder, ReadStatus::unreadable},   {S::refused, ReadStatus::unreadable},
         {S::io, ReadStatus::unreadable},            {S::not_regular, ReadStatus::unreadable},
+        {S::busy, ReadStatus::unreadable},
         {S::changed, ReadStatus::changed},          {S::invalid, ReadStatus::invalid},
     };
     for (const auto& [chunk, leg] : rows) {
@@ -2003,6 +2004,7 @@ TEST_CASE("protocols legs: a directory is typed by one bounded reader call befor
         {S::permission_denied, ListStatus::permission_denied, false},
         {S::placeholder, ListStatus::unreadable, false},
         {S::io, ListStatus::unreadable, false},
+        {S::busy, ListStatus::unreadable, false},
         {S::changed, ListStatus::unreadable, false},
         {S::not_regular, ListStatus::ok, true},             // POSIX: a directory
         {S::refused, ListStatus::ok, true},                 // Windows: a directory leaf, or a denial the listing then shows

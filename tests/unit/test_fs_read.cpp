@@ -194,7 +194,7 @@ TEST_CASE("fs_read: a hook wired to LoadTracker over a busy LoadReader ends the 
 TEST_CASE("fs_read: each non-ok chunk status ends failed with that status and no bytes", "[fs_read]") {
     using S = fr::ReadStatus;
     for (const S s : {S::not_regular, S::placeholder, S::link, S::mount_refused, S::permission_denied, S::not_found,
-                      S::refused, S::io, S::unanswered, S::changed, S::invalid}) {
+                      S::refused, S::io, S::busy, S::unanswered, S::changed, S::invalid}) {
         INFO(fr::to_token(s));
         for (const std::size_t good : {std::size_t{0}, std::size_t{2}}) { // the failing chunk is first, or follows good ones
             Source src{pattern(2 * kMiB), {}, {}, {}};
@@ -613,4 +613,5 @@ TEST_CASE("fs_read: every status has its own token", "[fs_read]") {
     CHECK(fr::to_token(S::invalid) == "invalid");
     CHECK(fr::to_token(S::placeholder) == "placeholder");
     CHECK(fr::to_token(S::mount_refused) == "mount_refused");
+    CHECK(fr::to_token(S::busy) == "busy");
 }

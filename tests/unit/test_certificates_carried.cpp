@@ -2131,9 +2131,11 @@ TEST_CASE("carried layers: a metadata file of several chunk calls is read twice 
             return offset == 0 && before == 1 ? std::optional{answer} : std::nullopt;
         };
         CHECK(fs.read_small(file, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes).state == layers::ReadState::permission_denied);
-        tree.per_offset.clear();
-        answer = cd::rd::ReadStatus::io;
-        CHECK(fs.read_small(file, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes).state == layers::ReadState::failed);
+        for (const auto other : {cd::rd::ReadStatus::io, cd::rd::ReadStatus::busy}) {
+            answer = other;
+            tree.per_offset.clear();
+            CHECK(fs.read_small(file, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes).state == layers::ReadState::failed);
+        }
     }
     SECTION("a second read the stop cuts is stopped, never a change") {
         Tree tree;
@@ -2176,7 +2178,8 @@ TEST_CASE("carried layers: a metadata file of several chunk calls is read twice 
     }
     SECTION("a read that fails after a chunk counts that chunk, and the failed chunk call is charged what it asked") {
         // the failed call delivers no byte but may have read them (ADR-3010 D10a): it is charged its asked size
-        for (const auto status : {cd::rd::ReadStatus::io, cd::rd::ReadStatus::changed, cd::rd::ReadStatus::unanswered}) {
+        for (const auto status : {cd::rd::ReadStatus::io, cd::rd::ReadStatus::busy, cd::rd::ReadStatus::changed,
+                                  cd::rd::ReadStatus::unanswered}) {
             Tree tree;
             const layers::StoreFs fs = make(tree);
             tree.fail = [status](std::uint64_t offset, std::size_t) -> std::optional<cd::rd::ReadStatus> {

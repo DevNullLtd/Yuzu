@@ -221,32 +221,73 @@ inline constexpr int kMountHopRefused = EXDEV;
     return static_cast<std::uint64_t>(static_cast<std::make_unsigned_t<decltype(st.st_dev)>>(st.st_dev));
 }
 
-[[nodiscard]] inline ListError list_cause_of(int err) noexcept {
-    if (err == EACCES || err == EPERM)
-        return ListError::permission_denied;
-#if defined(__APPLE__)
-    if (err == EDEADLK)
-        return ListError::dataless;
-#endif
-    return ListError::unreadable;
+// One row of an errno table: the errno and what the leg calls it. A lookup that finds no row answers the table's own
+// default; a table never holds one errno twice (static_assert below), so a row is the whole rule for its errno.
+template <class V>
+struct ErrnoRow {
+    int err;
+    V value;
+};
+
+template <class V, std::size_t N>
+[[nodiscard]] constexpr V errno_lookup(const ErrnoRow<V> (&rows)[N], int err, V otherwise) noexcept {
+    for (const auto& row : rows)
+        if (row.err == err)
+            return row.value;
+    return otherwise;
 }
 
-// Why an open failed, for a content read (PosixFs::open_checked). See the reason table in the banner.
-[[nodiscard]] inline fs_read::ReadStatus read_status_of(int err) noexcept {
-    using fs_read::ReadStatus;
-    if (err == kMountHopRefused)
-        return ReadStatus::mount_refused;
-    if (err == ENOENT || err == ENOTDIR)
-        return ReadStatus::not_found;
-    if (err == EACCES || err == EPERM)
-        return ReadStatus::permission_denied;
+template <class V, std::size_t N>
+[[nodiscard]] constexpr bool errno_rows_unique(const ErrnoRow<V> (&rows)[N]) noexcept {
+    for (std::size_t i = 0; i < N; ++i)
+        for (std::size_t j = i + 1; j < N; ++j)
+            if (rows[i].err == rows[j].err)
+                return false;
+    return true;
+}
+
+// Why a directory could not be listed (any other errno is `unreadable`). A transient errno is `unreadable` here too:
+// a listing has no retry class.
+inline constexpr ErrnoRow<ListError> kListCauseRows[] = {
+    {EACCES, ListError::permission_denied},
+    {EPERM, ListError::permission_denied},
 #if defined(__APPLE__)
-    if (err == EDEADLK)
-        return ReadStatus::placeholder;
+    {EDEADLK, ListError::dataless},
 #endif
-    if (err == EINVAL)
-        return ReadStatus::invalid;
-    return ReadStatus::io;
+};
+static_assert(errno_rows_unique(kListCauseRows));
+
+// Why an open or a read failed, for a content read (PosixFs::open_checked); any other errno is `io`. See the reason
+// table in the banner. `busy` is a call the OS could not serve right now and may serve later; ENAMETOOLONG is a
+// spelling the OS refuses, so `invalid`, as EINVAL is.
+inline constexpr ErrnoRow<fs_read::ReadStatus> kReadStatusRows[] = {
+    {kMountHopRefused, fs_read::ReadStatus::mount_refused},
+    {ENOENT, fs_read::ReadStatus::not_found},
+    {ENOTDIR, fs_read::ReadStatus::not_found},
+    {EACCES, fs_read::ReadStatus::permission_denied},
+    {EPERM, fs_read::ReadStatus::permission_denied},
+#if defined(__APPLE__)
+    {EDEADLK, fs_read::ReadStatus::placeholder},
+#endif
+    {EINVAL, fs_read::ReadStatus::invalid},
+    {ENAMETOOLONG, fs_read::ReadStatus::invalid},
+    {EMFILE, fs_read::ReadStatus::busy},
+    {ENFILE, fs_read::ReadStatus::busy},
+    {ENOMEM, fs_read::ReadStatus::busy},
+    {ESTALE, fs_read::ReadStatus::busy},
+    {ETIMEDOUT, fs_read::ReadStatus::busy},
+    {EBUSY, fs_read::ReadStatus::busy},
+    {EAGAIN, fs_read::ReadStatus::busy},
+    {EINTR, fs_read::ReadStatus::busy},
+};
+static_assert(errno_rows_unique(kReadStatusRows));
+
+[[nodiscard]] constexpr ListError list_cause_of(int err) noexcept {
+    return errno_lookup(kListCauseRows, err, ListError::unreadable);
+}
+
+[[nodiscard]] constexpr fs_read::ReadStatus read_status_of(int err) noexcept {
+    return errno_lookup(kReadStatusRows, err, fs_read::ReadStatus::io);
 }
 
 // The one spelling a refused-mount judgement compares: on macOS the NFC-plus-case-fold name rule of the file search

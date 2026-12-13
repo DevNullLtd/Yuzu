@@ -1122,6 +1122,66 @@ TEST_CASE("fs_walk_posix: open_checked says why a file did not open, and open_fi
     CHECK_FALSE(fs_mounts.open_file(refused_mount + "/deep.txt").has_value());
 }
 
+TEST_CASE("fs_walk_posix: every errno row of read_status_of answers what the table says, and an unlisted one is io",
+          "[fs_walk][fs_posix]") {
+    using S = fs_read::ReadStatus;
+    namespace pd = yuzu::shared::fs_walk::posix_detail;
+    struct Row {
+        int err;
+        S want;
+    };
+    // Written out here, not read back from the table: dropping or changing a row of kReadStatusRows fails its case.
+    std::vector<Row> rows = {
+        {pd::kMountHopRefused, S::mount_refused},
+        {ENOENT, S::not_found},        {ENOTDIR, S::not_found},
+        {EACCES, S::permission_denied}, {EPERM, S::permission_denied},
+        {EINVAL, S::invalid},          {ENAMETOOLONG, S::invalid},
+        {EMFILE, S::busy},             {ENFILE, S::busy},
+        {ENOMEM, S::busy},             {ESTALE, S::busy},
+        {ETIMEDOUT, S::busy},          {EBUSY, S::busy},
+        {EAGAIN, S::busy},             {EINTR, S::busy},
+        {EIO, S::io},                  {EROFS, S::io}, // not in the table: the default
+        {ELOOP, S::io},                {0, S::io},
+    };
+#if defined(__APPLE__)
+    rows.push_back({EDEADLK, S::placeholder});
+#else
+    rows.push_back({EDEADLK, S::io}); // a dataless read is a macOS answer only
+#endif
+    for (const auto& row : rows) {
+        INFO("errno " << row.err);
+        CHECK(pd::read_status_of(row.err) == row.want);
+    }
+    static_assert(pd::read_status_of(EMFILE) == S::busy); // the lookup is a constant expression
+}
+
+TEST_CASE("fs_walk_posix: every errno row of list_cause_of answers what the table says, and an unlisted one is unreadable",
+          "[fs_walk][fs_posix]") {
+    namespace pd = yuzu::shared::fs_walk::posix_detail;
+    struct Row {
+        int err;
+        ListError want;
+    };
+    std::vector<Row> rows = {
+        {EACCES, ListError::permission_denied},
+        {EPERM, ListError::permission_denied},
+        {ENOENT, ListError::unreadable}, // not in the table: the default
+        {EIO, ListError::unreadable},
+        {EMFILE, ListError::unreadable}, // a transient errno has no retry class in a listing
+        {ETIMEDOUT, ListError::unreadable},
+        {0, ListError::unreadable},
+    };
+#if defined(__APPLE__)
+    rows.push_back({EDEADLK, ListError::dataless});
+#else
+    rows.push_back({EDEADLK, ListError::unreadable});
+#endif
+    for (const auto& row : rows) {
+        INFO("errno " << row.err);
+        CHECK(pd::list_cause_of(row.err) == row.want);
+    }
+}
+
 TEST_CASE("fs_walk_posix: open_checked_detail carries the errno and the descriptor refusal behind each reason",
           "[fs_walk][fs_posix]") {
     using fs_read::ReadStatus;

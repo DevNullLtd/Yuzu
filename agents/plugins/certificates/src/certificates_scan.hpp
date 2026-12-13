@@ -1218,10 +1218,11 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
                     if (c.status == cd::rd::ReadStatus::ok && !c.bytes.empty())
                         ++chunk_calls;
                     // counted here: a failed read hands back none of its bytes. A chunk call that itself failed in a
-                    // way the OS may already have read (`changed`, `io`, `unanswered`) delivers none, so it is charged
+                    // way the OS may already have read (`changed`, `io`, `busy`, `unanswered`) delivers none, so it is charged
                     // the size it asked for (ADR-3010 D10a: each byte read is charged).
                     const bool may_have_read = c.status == cd::rd::ReadStatus::changed ||
                                                c.status == cd::rd::ReadStatus::io ||
+                                               c.status == cd::rd::ReadStatus::busy ||
                                                c.status == cd::rd::ReadStatus::unanswered;
                     out.read_bytes += may_have_read ? (std::max)(n, c.bytes.size()) : c.bytes.size();
                     return c;
