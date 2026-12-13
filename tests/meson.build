@@ -445,6 +445,7 @@ agent_test_exe = executable(
     'unit/test_ioc_parsers.cpp',  # #7710: exact hostname-column match of /etc/hosts (pure)
     'unit/test_disk_actions_local_dispatcher.cpp', # Wave 6 PR6.1-a-1: real disk_actions dylib/.so/.dll
     'unit/test_disk_actions_partitions.cpp', # H.5b: pure layer of the Windows partitions leg (runs on every host)
+    'unit/test_disk_actions_linux_parsers.cpp', # pure layer of the Linux volumes, partitions and topology legs (runs on every host)
     'unit/test_disk_actions_macos_parsers.cpp', # pure layer of the macOS partitions and topology answers; plist bridge on Apple
     'unit/test_subprocess_degradation.cpp', # shared run-failure cause (agents/shared/subprocess_degradation.hpp), pure
     'unit/test_disk_actions_volumes_win.cpp', # portable half of the Windows volumes leg: rows, cause texts, typed status and token, denial precedence (runs on every host)
@@ -5755,6 +5756,22 @@ test('file mechanism verification stats surface drift gate (#7658)',
   args: [files('test_spark_file_verify_lexical.py')],
   suite: 'docs',
   timeout: 30,
+)
+
+# Registry mechanism verification stats surface and fleet export (#7658 PR 3): the same kind of
+# lexical pins for spark_registry.cpp (Windows-only): the stats() fill (seven counts from their own
+# atomics plus the lane read, behind the interval AND the engagement latch, no lock), the latch store
+# (once, in commit_locked after the no-wait return, never reset), the heartbeat emitter (its own
+# contained call after File's, the presence row last, the frozen value domains), the server table,
+# accumulate step and ordered publisher, the HELP ASCII list, and the lane cap against the server's
+# MAX ceiling and the alert threshold (R15). Carries its own in-memory mutation self-tests (130,
+# about 26 s in total on the author's machine). No build required. Suite 'docs', for the same reason
+# as the File gate above.
+test('registry mechanism verification export drift gate (#7658)',
+  _python3_test,
+  args: [files('test_spark_registry_export_lexical.py')],
+  suite: 'docs',
+  timeout: 120,
 )
 
 # guardian_backend reader wiring (#2240): lexical pins for what no unit test can see. Every

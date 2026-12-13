@@ -409,7 +409,9 @@ Who may do what through Yuzu:
 - **Built on macOS:** the same set, through the macOS package: it installs `yuzu-session-helper` and
   its LaunchAgent, and the uninstaller removes them and stops the job in every signed-in person's
   session. The person reached is the one signed in on the console (the screen in front of the
-  keyboard); a person whose session is in the background under fast user switching is not asked.
+  keyboard). A person whose session is in the background under fast user switching is asked only by
+  a call that names that person with `session_user`, and then sees the form only after switching back
+  to their own session; a call that names nobody, and every survey, ask the console person only.
   The agent only accepts a helper signed with Yuzu's release identity: a build made without that
   identity refuses every helper, so the four actions answer `status|not_reachable` on macOS until the
   release carries it (`macos:peer_identity_unset`). The macOS package that ships as the bundle lane
@@ -447,7 +449,7 @@ Common ones:
 
 | Token | What it means | Check first |
 |---|---|---|
-| `bridge:no_session` | Nobody is signed in with an active session. | Is someone signed in? A disconnected session (a closed remote-desktop window, say) is not asked. On macOS: is a person signed in at the console, with the login finished? On Linux: is the person signed in to an active X11 or Wayland session that logind names as their display session (`loginctl list-sessions`)? A console or ssh login is not asked. |
+| `bridge:no_session` | Nobody is signed in with an active session. | Is someone signed in? A disconnected session (a closed remote-desktop window, say) is not asked. On macOS: is a person signed in at the console, with the login finished (or, for a call that names a person, is that person signed in with the login finished)? On Linux: is the person signed in to an active X11 or Wayland session that logind names as their display session (`loginctl list-sessions`)? A console or ssh login is not asked. |
 | `macos:peer_identity_unset` | The agent was built without Yuzu's signing identity, so it refuses every helper. | Is this a release build made with the signing secrets? A development build passes its own identity (a build option). |
 | `macos:helper_not_installed` | The helper's LaunchAgent file is not in `/Library/LaunchAgents`. | Install the macOS package again; check `ls -l /Library/LaunchAgents/com.yuzu.session-helper.plist`. |
 | `macos:no_gui_session`, `macos:bootstrap_failed`, `macos:trigger_failed`, `macos:trigger:deadline_exceeded` | launchd did not start the helper in that person's session. | `launchctl print gui/<uid>/com.yuzu.session-helper` for the signed-in user; the agent log names the failing step. |
@@ -521,7 +523,7 @@ Known gaps, each tracked:
 | Term | Meaning |
 |---|---|
 | Agent (agent daemon) | The Yuzu background program on each managed device. |
-| Session | One signed-in person's desktop on a Windows, macOS or Linux device. Two people signed in at once are in two sessions (on macOS, only the one on the console is asked; on Linux, one session per person, the one logind names as their display session). |
+| Session | One signed-in person's desktop on a Windows, macOS or Linux device. Two people signed in at once are in two sessions (on macOS, the one on the console is asked, and a person in the background only by a call that names them; on Linux, one session per person, the one logind names as their display session). |
 | Service | A program Windows runs in the background with no desktop. The agent is one. |
 | Helper | `yuzu-session-helper.exe` (Windows) or `yuzu-session-helper` (macOS and Linux): a small program the agent starts inside a person's session to show a form. |
 | Scheduled task | A Windows Task Scheduler entry. `YuzuSessionHelper` has no schedule; the agent runs it on demand. |

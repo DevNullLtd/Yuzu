@@ -2202,10 +2202,11 @@ and levels the agent sends.
   machine-id, each with its source, plus typed per-device rows for CPUs, DIMMs, disks,
   swap, volumes, partitions, storage topology, Fibre Channel adapters and iSCSI sessions, each section with its own
   status.
-  Partitions are read on Windows and macOS, storage topology on macOS (APFS containers on
-  internal physical disks); Linux reports `linux:planned` for both, and Windows
-  `windows:planned` for topology, meaning not read; Fibre Channel adapters and iSCSI sessions are
-  planned everywhere. A Mac reports chassis, baseboard and
+  Volumes and partitions are read on Linux from the mount table and sysfs (partitions also on
+  Windows and macOS), storage topology on macOS (APFS containers on internal physical disks) and
+  on Linux from sysfs, where it reads `constrained` whenever it lists a layer or meets an LVM
+  layer it cannot list; Windows reports `windows:planned` for topology, meaning not read; Fibre
+  Channel adapters and iSCSI sessions are planned everywhere. A Mac reports chassis, baseboard and
   machine-id as unsupported (`macos:public_smbios_api:absent`, `macos:os_machine_id:absent`),
   and its one DIMM row is the memory total, constrained `macos:per_dimm_api:absent`; its swap
   row is what macOS has allocated at collection time, so the total moves. The stored sections are served by
