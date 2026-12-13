@@ -96,25 +96,6 @@ template <typename Take>
 
 } // namespace posix_detail
 
-/// Streams a /proc/<pid>/mountinfo-format table through `read_chunk` and returns the mount points of
-/// the network filesystems in it. nullopt when the table cannot be had in full: a read fails (EINTR is
-/// retried), the table runs past `max_total` bytes (kMaxMountTable; a parameter so a test can use a
-/// tiny one), or one line is longer than 1 MiB. A failure after some of the table was parsed is
-/// nullopt too, never the part read so far: a mount the guard did not see is not "no mount".
-/// Platform-independent (it is also what the tests drive); only Linux feeds it a file.
-[[nodiscard]] inline std::optional<std::vector<std::string>>
-read_mountinfo_stream(const ReadChunk& read_chunk, std::size_t max_total = kMaxMountTable) {
-    std::vector<std::string> out;
-    const bool ok = posix_detail::stream_mount_lines(read_chunk, max_total, [&out](std::string_view lines) {
-        for (auto& m : shared::network_mount_points(lines))
-            out.push_back(std::move(m));
-        return true;
-    });
-    if (!ok)
-        return std::nullopt;
-    return out;
-}
-
 /// The entries a mount-table read has kept so far: the table, and the index of each mount point in it.
 struct KeptMounts {
     shared::MountTable table;
@@ -146,10 +127,10 @@ struct KeptMounts {
 
 /// Streams a /proc/<pid>/mountinfo-format table through `read_chunk` and returns the entries `keep`
 /// accepts (an empty `keep` accepts all), with the malformed-line count of the whole table. It shares
-/// one chunk and line loop with read_mountinfo_stream and hands every batch of complete lines to
-/// shared::mount_entries(), so the table is never held whole. nullopt in the same cases as
-/// read_mountinfo_stream (a failed read, a table over `max_total`, a line over 1 MiB) and when more
-/// than `max_kept` distinct mount points are kept: a mount the caller did not see is not "no mount".
+/// one chunk and line loop with read_strict_network_mounts_stream and hands every batch of complete lines to
+/// shared::mount_entries(), so the table is never held whole. nullopt when the table cannot be had in full (a failed
+/// read, a table over `max_total`, a line over 1 MiB) and when more than `max_kept` distinct mount points are kept: a
+/// mount the caller did not see is not "no mount".
 [[nodiscard]] inline std::optional<shared::MountTable>
 read_mount_entries_stream(const ReadChunk& read_chunk, const MountKeep& keep,
                           std::size_t max_total = kMaxMountTable, std::size_t max_kept = kMaxKeptMounts) {
@@ -193,6 +174,11 @@ struct NetworkMounts {
     std::vector<std::string> mounts;
     bool complete{false};
 };
+
+/// The keep rule of the network-mount reads: an entry of a listed network filesystem type (shared::is_network_fstype).
+[[nodiscard]] inline bool keeps_network_mount(const shared::MountEntry& e) {
+    return shared::is_network_fstype(e.fstype);
+}
 
 /// A mount-table read already kept to the network entries, as the one reduction every consumer shares. Pure: no read,
 /// no OS call. A failed read (nullopt) is an incomplete answer with no mounts; a line the parser refused leaves the
@@ -262,8 +248,7 @@ read_strict_network_mounts(std::size_t max_total = kMaxMountTable) {
 
 /// The host's network mounts: /proc/<pid>/mountinfo through read_mount_table, keeping the listed network types.
 [[nodiscard]] inline NetworkMounts read_network_mounts() {
-    return network_mounts_of(
-        read_mount_table([](const shared::MountEntry& e) { return shared::is_network_fstype(e.fstype); }));
+    return network_mounts_of(read_mount_table(keeps_network_mount));
 }
 
 #elif defined(__APPLE__)

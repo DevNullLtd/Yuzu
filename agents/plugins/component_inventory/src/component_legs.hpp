@@ -84,7 +84,6 @@ using yuzu::shared::fs_walk::kMaxKeptMounts;
 using yuzu::shared::fs_walk::kMaxMountTable;
 using yuzu::shared::fs_walk::make_search_leg;
 using yuzu::shared::fs_walk::read_mount_entries_stream;
-using yuzu::shared::fs_walk::read_mountinfo_stream;
 
 /// The machine roots worth walking on this OS, all inside the machine allowlist of
 /// installed_software_v3.cpp (kMachineRoots), in walk order: cheap roots first, because the walk has

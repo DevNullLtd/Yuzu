@@ -9,14 +9,14 @@
  * directory is itself reached through a link on macOS (/var -> /private/var), and a leg that follows
  * no link would otherwise refuse the test's own root.
  *
- * The mount table is driven through read_mountinfo_stream and read_mount_entries_stream with scripted
- * reads, so a read that fails part-way (EIO after a chunk of local mounts) is exercised through the same
- * code the live /proc reader runs.
+ * The mount table is driven through read_mount_entries_stream with scripted reads, so a read that fails
+ * part-way (EIO after a chunk of local mounts) is exercised through the same code the live /proc reader runs
+ * (the strict stream form is tested in test_mount_table_read.cpp).
  *
  * MUTATION NOTES (each assertion below FAILS if the named wiring is removed):
- *  - returning what read_mountinfo_stream has accumulated when a read fails (instead of nullopt) fails
- *    the part-way-failure cases: a caller would plan against a table missing the network mounts.
- *  - dropping the total-size guard in read_mountinfo_stream (or checking it with >= instead of >) fails the
+ *  - returning what read_mount_entries_stream has accumulated when a read fails (instead of nullopt) fails
+ *    the part-way-failure case: a caller would plan against a table missing the network mounts.
+ *  - dropping the total-size guard in read_mount_entries_stream (or checking it with >= instead of >) fails the
  *    boundary case: a table of exactly max_total passes, one byte more is nullopt, never the part read.
  *  - length-checking only the unfinished tail of the stream (not each completed line) fails the
  *    over-limit-line case whose newline arrives in the same read as its last bytes.
@@ -106,8 +106,6 @@ struct Tree {
 }
 
 constexpr std::size_t kMiB = 1024 * 1024;
-const std::string kLocalMount = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n";
-const std::string kNfsMount = "40 22 0:40 / /opt/share rw,relatime shared:5 - nfs4 srv:/x rw\n";
 
 // A mount table served in reads of at most `slice` bytes, then end of table (err == 0) or a failed
 // read with errno = err.
@@ -145,82 +143,6 @@ struct Fd {
 }
 
 } // namespace
-
-TEST_CASE("fs_walk_posix mounts: read_mountinfo_stream finds the network mounts however the table is cut into reads",
-          "[runtime][fs_walk][fs_posix][legs]") {
-    const std::string table = kLocalMount + kNfsMount;
-    const std::vector<std::string> want{"/opt/share"};
-    CHECK(read_mountinfo_stream(serve(table, 4096)) == want);
-    // A line split across reads, one byte at a time.
-    CHECK(read_mountinfo_stream(serve(table, 1)) == want);
-    // No trailing newline on the last line.
-    CHECK(read_mountinfo_stream(serve(kLocalMount + kNfsMount.substr(0, kNfsMount.size() - 1), 7)) == want);
-    // Only local mounts: readable, and nothing to guard.
-    const auto local = read_mountinfo_stream(serve(kLocalMount, 4096));
-    REQUIRE(local.has_value());
-    CHECK(local->empty());
-
-    // An interrupted read is retried, not a failure.
-    auto inner = serve(table, 4096);
-    bool interrupted = false;
-    const auto eintr_once = [&](char* buf, std::size_t len) -> ssize_t {
-        if (!interrupted) {
-            interrupted = true;
-            errno = EINTR;
-            return -1;
-        }
-        return inner(buf, len);
-    };
-    CHECK(read_mountinfo_stream(eintr_once) == want);
-}
-
-TEST_CASE("fs_walk_posix mounts: a mount table that fails part-way is unreadable, never the part read so far",
-          "[runtime][fs_walk][fs_posix][legs]") {
-    // MUTATION: returning the accumulated vector on a failed read hands back a table missing the
-    // network mounts that follow, and the scan would walk into them.
-    SECTION("a chunk of local mounts, then EIO, with an NFS mount still unread") {
-        CHECK_FALSE(read_mountinfo_stream(serve(kLocalMount, 4096, EIO)).has_value());
-    }
-    SECTION("a chunk that already named a network mount, then EIO") {
-        CHECK_FALSE(read_mountinfo_stream(serve(kNfsMount + kLocalMount, 4096, EIO)).has_value());
-    }
-    SECTION("a failure on the very first read") {
-        CHECK_FALSE(read_mountinfo_stream(serve("", 4096, EIO)).has_value());
-    }
-}
-
-TEST_CASE("fs_walk_posix mounts: a mount-table line over 1 MiB is a failure however it arrives",
-          "[runtime][fs_walk][fs_posix][legs]") {
-    // MUTATION: checking only the unfinished tail accepts the second case (the newline arrives in the
-    // same read as the last bytes, so the line is complete before any tail check sees it).
-    SECTION("exactly 1 MiB is accepted, and a mount after it is still read") {
-        const auto got = read_mountinfo_stream(serve(std::string(kMiB, 'x') + "\n" + kNfsMount, 64 * 1024));
-        REQUIRE(got.has_value());
-        CHECK(*got == std::vector<std::string>{"/opt/share"});
-    }
-    SECTION("1 MiB + 1 completed by a short final read") {
-        CHECK_FALSE(read_mountinfo_stream(serve(std::string(kMiB + 1, 'x') + "\n", 64 * 1024)).has_value());
-    }
-    SECTION("1 MiB + 1 completed in the middle of a read that carries further lines") {
-        CHECK_FALSE(
-            read_mountinfo_stream(serve(std::string(kMiB + 1, 'x') + "\n" + kLocalMount, 64 * 1024)).has_value());
-    }
-    SECTION("1 MiB + 1 with no newline at all") {
-        CHECK_FALSE(read_mountinfo_stream(serve(std::string(kMiB + 1, 'x'), 64 * 1024)).has_value());
-    }
-}
-
-TEST_CASE("fs_walk_posix mounts: a mount table past the total ceiling is a failure, never the part read so far",
-          "[runtime][fs_walk][fs_posix][legs]") {
-    // The ceiling is a defaulted parameter so the boundary is tested at the table's own size.
-    const std::string table = kNfsMount + kLocalMount;
-    // The NFS line is parsed before the last read, so a nullopt here also proves the part read so far
-    // is never returned.
-    const auto at = read_mountinfo_stream(serve(table, 7), table.size());
-    REQUIRE(at.has_value());
-    CHECK(*at == std::vector<std::string>{"/opt/share"});
-    CHECK_FALSE(read_mountinfo_stream(serve(table, 7), table.size() - 1).has_value());
-}
 
 TEST_CASE("fs_walk_posix leg: list types every entry from d_type", "[runtime][fs_walk][fs_posix]") {
     Tree t;
