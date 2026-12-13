@@ -527,7 +527,7 @@ public:
                                                    const std::string& principal_id,
                                                    const std::string& role_name);
     /// LISTING read: every row of the group, INCLUDING a row of a role `assign_role` refuses (one
-    /// an earlier build or a direct write left behind). It is never filtered, so such a row stays
+    /// one written straight to the database). It is never filtered, so such a row stays
     /// visible to the role routes, the access review export and the group delete's audit rows, and
     /// stays removable. A row listed here is not therefore a live grant: such a row grants
     /// nothing, though a deny on its role still applies. Do NOT add the authority filter to this

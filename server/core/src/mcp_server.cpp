@@ -1234,7 +1234,7 @@ static const ToolDef kTools[] = {
      "gate (the caller must be allowed to see the group at all), AND the fleet-wide "
      "UserManagement:Read permission. A role held on this group does not admit the caller. "
      "Every stored row is listed, including a leftover group-scoped row of a built-in role other "
-     "than Operator or Viewer from an earlier build, which confers no authority. A group with no "
+     "than Operator or Viewer written straight to the database, which confers no authority. A group with no "
      "roles answers an empty list; a "
      "store that cannot be read is a retryable internal error, never an empty list.",
      R"j({"type":"object","properties":{)j"
