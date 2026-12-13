@@ -4,9 +4,9 @@
  *
  * One named case per row of the spec review R-a2 §2 walk table (spike rows T1-T10, Stage 3 rows
  * EF-*), each asserting the reason AND the outcome label; then an exhaustive walk over every
- * boolean fact combination x every httplib::Error x statuses {-1, 0, 99, 100, 199, 200, 299, 301,
- * 413, 503} checking the safety properties of spike-plan §0 C5, C6 and K (spec d2.1 A-NS7b). Pure:
- * no socket, no PG.
+ * boolean fact combination x every httplib::Error x statuses {-1, 0, 99, 100, 101, 102, 103, 199,
+ * 200, 299, 301, 413, 503} checking the safety properties of spike-plan §0 C5, C6 and K (spec d2.1
+ * A-NS7b). Pure: no socket, no PG.
  */
 
 #include "../../../server/core/src/outbound_send_classify.hpp"
@@ -379,6 +379,20 @@ TEST_CASE("outcome: inconsistent inputs never give not_sent (A-NS7)", "[outbound
     SendFacts rr = pre_write(E::Connection);
     rr.reconnect_refused = true;
     expect(rr, "ambiguous", R::ReconnectRefused);
+    // A-S5: a handed body or an ack sample means request bytes were written, so the facts
+    // contradict "nothing can have left". They fall through to the later fail-closed steps.
+    SendFacts handed = pre_write(E::Connection);
+    handed.body_handed = true;
+    expect(handed, "ambiguous", R::ErrorAfterHeaderWriter);
+    SendFacts acked = pre_write(E::Connection);
+    acked.ack_sampled = true;
+    expect(acked, "ambiguous", R::ErrorAfterHeaderWriter);
+    SendFacts handed_late = handed;
+    handed_late.deadline_fired = true;
+    expect(handed_late, "ambiguous", R::DeadlineExceeded);
+    SendFacts acked_late = acked;
+    acked_late.watchdog_cut = true;
+    expect(acked_late, "ambiguous", R::DeadlineExceeded);
     // The writer condition is not part of K.1: a 2xx with no body handed is final_before_body.
     SendFacts no_writer;
     no_writer.send_ok = true;
@@ -466,6 +480,31 @@ TEST_CASE("outcome: A-S4 rev 2 a send that returned true with status below 100 i
     expect(failed, "ambiguous", R::ErrorAfterHeaderWriter);
 }
 
+TEST_CASE("outcome: A-S4 rev 3 a send that returned true with a final 1xx is not definite",
+          "[outbound_send_outcome]") {
+    // A 1xx is interim: a final status of 100..199 (101, 102, 103, ...) is no final response, so
+    // it is never complete and never definite. 200 is the smallest complete status.
+    for (const int status : {100, 101, 102, 103, 199}) {
+        INFO("status=" << status);
+        CHECK_FALSE(response_complete(done(status)));
+        expect(done(status), "ambiguous", R::ErrorNotAllowListed);
+        SendFacts bodyless = done(status);
+        bodyless.request_body_empty = true;
+        bodyless.body_handed = false;
+        bodyless.ack_sampled = false;
+        expect(bodyless, "ambiguous", R::ErrorNotAllowListed);
+        SendFacts late = done(status);
+        late.deadline_fired = true;
+        expect(late, "ambiguous", R::DeadlineExceeded);
+        SendFacts refused = done(status);
+        refused.reconnect_refused = true;
+        expect(refused, "ambiguous", R::ReconnectRefused);
+    }
+    CHECK(response_complete(done(200)));
+    expect(done(200), "definite", R::Complete);
+    expect(done(204), "definite", R::Complete);
+}
+
 TEST_CASE("outcome: A-S4 a 2xx that returned true with a body flag set is effect_assumed",
           "[outbound_send_outcome]") {
     // The body flags say the body was not delivered whole; send() returning true does not undo
@@ -540,11 +579,11 @@ namespace {
 
 constexpr int kFactBits = 15;
 
-/// Facts that agree with a "complete response" (spec A-S4 rev 2): a status was read (httplib's
-/// "none" is -1, the transport's is 0, so anything below 100 is none) and no body flag says the
-/// body was not delivered whole.
+/// Facts that agree with a "complete response" (spec A-S4 rev 3): a final status was read
+/// (httplib's "none" is -1, the transport's is 0; a 1xx is interim, so anything below 200 is no
+/// final status) and no body flag says the body was not delivered whole.
 bool consistent_facts(const SendFacts& f) {
-    return f.status >= 100 && !f.body_over_cap && !f.body_truncated && !f.body_read_failed;
+    return f.status >= 200 && !f.body_over_cap && !f.body_truncated && !f.body_read_failed;
 }
 
 SendFacts facts_from(unsigned bits, E error, int status) {
@@ -581,7 +620,7 @@ std::string describe(unsigned bits, E error, int status, R got) {
 
 TEST_CASE("outcome: exhaustive walk keeps the C5, C6 and K safety properties",
           "[outbound_send_outcome]") {
-    constexpr std::array kStatuses{-1, 0, 99, 100, 199, 200, 299, 301, 413, 503};
+    constexpr std::array kStatuses{-1, 0, 99, 100, 101, 102, 103, 199, 200, 299, 301, 413, 503};
     std::size_t combos = 0;
     std::size_t violations = 0;
     std::string first;
@@ -610,6 +649,7 @@ TEST_CASE("outcome: exhaustive walk keeps the C5, C6 and K safety properties",
                                 (!f.body_handed || !f.ack_sampled || !f.unacked_zero_at_final);
                 const bool pre_write = !f.send_ok && !f.header_writer_fired && status == 0 &&
                                        !f.upload_progress_fired && !f.reconnect_refused &&
+                                       !f.body_handed && !f.ack_sampled &&
                                        pre_write_allow_listed(e);
 
                 // (a) NotSent only (and always) in the tightened C5 state.
