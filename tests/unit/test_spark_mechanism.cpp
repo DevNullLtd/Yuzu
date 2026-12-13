@@ -20877,14 +20877,27 @@ TEST_CASE("File spark (real mechanism): escalation of a stuck read is bounded, o
 TEST_CASE("File spark (real mechanism): a retired watch whose cancelled read never drains is "
           "moved out of retiring_ after the stuck deadline (#7875, #8187 item 17)",
           "[spark][mechanism][windows][7875]") {
+    // An IDLE worker: path verification and the parent watch are off, so nothing but the
+    // retired read's own stuck deadline schedules a pass. The unwatch runs on this thread,
+    // after the worker computed its wait; it must be nudged to recompute it (found on the
+    // rig, where a Samba share has no directory identity and so no verification).
     DeafWatchTree tree("stuck_retired");
     auto blk = block_for(tree);
     Collector got;
     SparkEngine engine;
-    auto mech = make_file_mechanism();
+    auto mech = make_file_mechanism(nullptr, 0ms);
     ISparkMechanism* raw = mech.get();
     REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
-    REQUIRE(set_file_test_controls_for_test(*raw, stuck_controls(blk, 1000ms)));
+    {
+        FileMechanismTestControls ctl;
+        ctl.health_grace = 100ms;
+        ctl.backend_retry_base = 1500ms;
+        ctl.sweep_cadence = 20ms;
+        ctl.parent_sentinel_off = true;
+        ctl.path_lost_stuck_deadline = 1000ms;
+        ctl.cancel_block_hook = cancel_block_hook(blk);
+        REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+    }
     auto c = engine.register_consumer("c", got.handler());
     REQUIRE(c.has_value());
     const auto spec = file_spec(tree.file.string());
@@ -20893,6 +20906,7 @@ TEST_CASE("File spark (real mechanism): a retired watch whose cancelled read nev
     engine.start();
     REQUIRE(eventually(
         [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
+    std::this_thread::sleep_for(300ms); // let the worker settle into its idle wait
     // Disarm while the read is held: the unwatch's own cancel is blocked, so the watch goes to
     // retiring_ with its read still outstanding.
     engine.disarm(*sub);

@@ -5832,6 +5832,10 @@ private:
         if (w && w->retired_at == Clock::time_point{})
             w->retired_at = Clock::now(); // #7875: the stuck-deadline anchor (sweep_stuck_reads_locked)
         retiring_.back() = std::move(w); // noexcept: unique_ptr move-assign
+        // #7875: the worker's wait must be recomputed to include this entry's stuck deadline
+        // (wait_timeout_locked); a caller-thread unwatch otherwise leaves an idle worker in a
+        // wait computed before the entry existed, possibly unbounded.
+        nudge_locked();
         const auto prev = retiring_gauge_.fetch_add(1, std::memory_order_relaxed);
         if (prev + 1 == retiring_cap() / 2) {
             try {
