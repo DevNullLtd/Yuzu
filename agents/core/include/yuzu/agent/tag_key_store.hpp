@@ -43,7 +43,9 @@
  *    A lost, damaged or foreign file means no key, every tag a lead and rehashing.
  *
  * RESIDUAL. Key I/O is local data-directory I/O, like kv_store and identity_store; it is not routed
- * through the ADR-3008 driver, so a read on a hung mount can hold the calling thread.
+ * through the ADR-3008 driver, so a read on a hung mount can hold the calling thread. A kill between
+ * the temporary file's creation and its publish leaves `tag.key.tmp.<suffix>` behind: nothing sweeps
+ * it and a load deletes nothing (atomic_file_write.hpp states the same residual for its temps).
  *
  * A TagKey is move-only. Its bytes are wiped when it is destroyed and when it is moved from.
  */
