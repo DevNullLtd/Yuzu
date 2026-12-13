@@ -261,6 +261,7 @@ public:
                          Clock clock, RecheckFn recheck);
 
     /// One provider pass. Runs the recheck only when it is due, never more than once per pass.
+    /// The next one is due a jittered tick after this one RETURNS.
     [[nodiscard]] Decision on_pass();
 
     /// How long the provider may wait before it must call `on_pass()` again: `cap`, shortened

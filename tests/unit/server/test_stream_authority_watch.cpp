@@ -12,6 +12,7 @@
 #include <yuzu/server/auth.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <chrono>
 #include <initializer_list>
@@ -52,6 +53,7 @@ struct Fixture {
     sr::StreamRecheck answer;
     int calls = 0;
     bool throw_next = false;
+    std::chrono::milliseconds recheck_takes{0}; // how far the clock moves inside a recheck
     Watch::Config cfg;
     std::unique_ptr<Watch> watch;
 
@@ -72,6 +74,7 @@ struct Fixture {
             "alice", std::move(attach), cfg, [this] { return now; },
             [this]() -> sr::StreamRecheck {
                 ++calls;
+                now += recheck_takes;
                 if (throw_next)
                     throw std::runtime_error("store exploded");
                 return answer;
@@ -126,6 +129,22 @@ TEST_CASE("a recheck runs once per tick, not once per pass", "[stream][watch][78
     f.advance(1ms);
     CHECK(f.watch->on_pass().action == Act::kContinue);
     CHECK(f.calls == 2);
+}
+
+TEST_CASE("a recheck slower than the tick is not due again as soon as it returns",
+          "[stream][watch][7815]") {
+    const bool throws = GENERATE(false, true);
+    CAPTURE(throws);
+    Fixture f;
+    f.recheck_takes = f.cfg.tick + 5s;
+    f.throw_next = throws;
+    CHECK(f.pass_at_next_check().action == Act::kContinue);
+    REQUIRE(f.calls == 1);
+    CHECK_FALSE(f.watch->authority_due()); // what a provider asks between two frames
+    CHECK(f.watch->on_pass().action == Act::kContinue);
+    CHECK(f.calls == 1);
+    f.advance(f.cfg.tick); // one tick after it returned
+    CHECK(f.watch->authority_due());
 }
 
 TEST_CASE("a valid credential with an unchanged scope keeps the stream", "[stream][watch][7815]") {

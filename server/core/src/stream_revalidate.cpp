@@ -243,7 +243,6 @@ StreamAuthorityWatch::Decision StreamAuthorityWatch::on_pass() {
         return *closed_;
     const auto t = now();
     if (t >= next_check_) {
-        next_check_ = next_interval_after(t);
         StreamRecheck answer;
         try {
             answer = recheck_ ? recheck_() : StreamRecheck{};
@@ -252,6 +251,9 @@ StreamAuthorityWatch::Decision StreamAuthorityWatch::on_pass() {
             // unreadable store, never a revocation and never a pass.
             answer = StreamRecheck{};
         }
+        // Scheduled from when the recheck RETURNED, thrown or not: timed from its start, a
+        // recheck slower than the tick would be due again between every two frames.
+        next_check_ = next_interval_after(now());
         const auto decision = judge(answer);
         if (decision.action == Action::kClose)
             return decision;
