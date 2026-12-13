@@ -44,6 +44,7 @@
 #include <iterator>
 #include <latch>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -56,6 +57,14 @@
 #include <windows.h>
 
 #include <aclapi.h>
+#endif
+
+#ifdef __APPLE__
+#include <posix_secure_read.hpp>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace tk = yuzu::shared::tag_key;
@@ -744,21 +753,57 @@ namespace {
 
 } // namespace
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
 
-TEST_CASE("tag key store (Windows): the key is created wrapped under a protected DACL and loads again",
-          "[tag_key][store][windows]") {
+namespace {
+
+std::size_t entries_in(const std::filesystem::path& dir) {
+    std::size_t entries = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        (void)entry;
+        ++entries;
+    }
+    return entries;
+}
+
+std::filesystem::path key_file_in(const std::filesystem::path& dir) {
+    return dir / std::filesystem::path(ag::kTagKeyFileName);
+}
+
+#ifdef __APPLE__
+// What the store itself judges: facts read from an open descriptor, never from the name.
+struct OpenFacts {
+    mode_t mode = 0;
+    uid_t owner = 0;
+    nlink_t links = 0;
+};
+
+std::optional<OpenFacts> open_facts(const std::filesystem::path& file) {
+    const yuzu::shared::ScopedFile fd{::open(file.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC)};
+    struct stat st {};
+    if (!fd.valid() || ::fstat(fd.fd(), &st) != 0)
+        return std::nullopt;
+    return OpenFacts{static_cast<mode_t>(st.st_mode & 07777), st.st_uid, st.st_nlink};
+}
+#endif
+
+} // namespace
+
+TEST_CASE("tag key store (real files): the key is created under the platform protection and loads again",
+          "[tag_key][store][real]") {
     const yuzu::test::TempDir dir("yuzu_test_tagkey_");
     std::filesystem::create_directories(dir.path);
     const auto first = ag::TagKey::open_or_create(dir.path);
     REQUIRE(first.status == ag::TagKeyStatus::ready);
     REQUIRE(first.key.has_value());
     CHECK(first.created);
-    const auto file = dir.path / std::filesystem::path(ag::kTagKeyFileName);
+    CHECK(first.key->generation() == 0);
+    const auto file = key_file_in(dir.path);
     REQUIRE(std::filesystem::is_regular_file(file));
-
-    // The file is the envelope around a DPAPI blob: its own magic once, never the payload's in the clear.
     const std::string stored = read_all(file);
+
+#ifdef _WIN32
+    // The file is the envelope around a DPAPI blob: its own magic once, never the payload's in the clear.
     REQUIRE(tk::decode_envelope(stored).has_value());
     std::size_t magics = 0;
     for (std::size_t at = stored.find(tk::kMagic); at != std::string::npos;
@@ -775,6 +820,19 @@ TEST_CASE("tag key store (Windows): the key is created wrapped under a protected
     DWORD revision = 0;
     REQUIRE(::GetSecurityDescriptorControl(descriptor, &control, &revision));
     CHECK((control & SE_DACL_PROTECTED) != 0);
+#else
+    // The file is the payload itself, on one link, owned by this user, mode exactly 0600.
+    CHECK(stored.size() == tk::kPayloadBytes);
+    const auto payload = tk::decode_payload(stored);
+    REQUIRE(payload.has_value());
+    CHECK(first.key->mac(bytes_of("m")) == tk::mac16(payload->key, "m"));
+    const auto facts = open_facts(file);
+    REQUIRE(facts.has_value());
+    CHECK(facts->mode == 0600);
+    CHECK(facts->owner == ::geteuid());
+    CHECK(facts->links == 1);
+#endif
+    CHECK(entries_in(dir.path) == 1); // no temporary file is left
 
     const auto second = ag::TagKey::open_or_create(dir.path);
     REQUIRE(second.key.has_value());
@@ -783,19 +841,20 @@ TEST_CASE("tag key store (Windows): the key is created wrapped under a protected
     CHECK(read_all(file) == stored);
 }
 
-TEST_CASE("tag key store (Windows): a hard-linked or corrupt key file is refused and left as it was",
-          "[tag_key][store][windows]") {
+TEST_CASE("tag key store (real files): a hard-linked or corrupt key file is refused and left as it was",
+          "[tag_key][store][real]") {
     const yuzu::test::TempDir dir("yuzu_test_tagkey_");
     std::filesystem::create_directories(dir.path);
     REQUIRE(ag::TagKey::open_or_create(dir.path).key.has_value());
-    const auto file = dir.path / std::filesystem::path(ag::kTagKeyFileName);
+    const auto file = key_file_in(dir.path);
     const std::string stored = read_all(file);
 
     const auto link = dir.path / "yuzu_test_hard_link";
-    REQUIRE(::CreateHardLinkW(link.c_str(), file.c_str(), nullptr));
+    std::filesystem::create_hard_link(file, link);
     const auto linked = ag::TagKey::open_or_create(dir.path);
     CHECK(linked.status == ag::TagKeyStatus::unavailable);
     CHECK(linked.reason == TagKeyReason::extra_links);
+    CHECK_FALSE(linked.key.has_value());
     CHECK(read_all(file) == stored);
     std::filesystem::remove(link);
 
@@ -804,9 +863,10 @@ TEST_CASE("tag key store (Windows): a hard-linked or corrupt key file is refused
     CHECK(corrupt.status == ag::TagKeyStatus::unavailable);
     CHECK(corrupt.reason == TagKeyReason::short_file);
     CHECK(read_all(file) == "short");
+    CHECK(entries_in(dir.path) == 1);
 }
 
-TEST_CASE("tag key store (Windows): two first-boot writers end with one key", "[tag_key][store][windows]") {
+TEST_CASE("tag key store (real files): two first-boot writers end with one key", "[tag_key][store][real]") {
     const yuzu::test::TempDir dir("yuzu_test_tagkey_");
     std::filesystem::create_directories(dir.path);
     std::latch start{2};
@@ -826,12 +886,7 @@ TEST_CASE("tag key store (Windows): two first-boot writers end with one key", "[
     REQUIRE(two->key.has_value());
     CHECK(one->key->mac(bytes_of("m")) == two->key->mac(bytes_of("m")));
     CHECK((one->created ? 1 : 0) + (two->created ? 1 : 0) == 1);
-    std::size_t entries = 0;
-    for (const auto& entry : std::filesystem::directory_iterator(dir.path)) {
-        (void)entry;
-        ++entries;
-    }
-    CHECK(entries == 1); // the loser's temporary file is gone
+    CHECK(entries_in(dir.path) == 1); // the loser's temporary file is gone
 }
 
-#endif // _WIN32
+#endif // _WIN32 || __APPLE__

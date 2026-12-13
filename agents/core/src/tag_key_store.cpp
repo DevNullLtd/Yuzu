@@ -243,7 +243,7 @@ namespace {
 /// The operations of this platform, or none where no key is kept. The draw and the removal of a temporary
 /// file are the same on every platform that keeps a key; the rest is the operating system's.
 std::optional<TagKeyOps> platform_ops() {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     TagKeyOps ops = detail::os_ops();
     ops.random = [](unsigned char* out, std::size_t n) {
         try {
