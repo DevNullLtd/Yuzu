@@ -87,8 +87,8 @@ argument does not justify here).
   this store ships the guard and clamp together. The one-time SQLite backfill does clamp legacy
   future-skewed timestamps to migration receipt time, preventing a pre-cutover row from pinning
   later honest reports; this deliberately changes only invalid future ordering values.
-- **Reads (`list_tables`, `get`, `query`, `get_agent_inventory`, `count`): AUTHORITATIVE.** A
-  store/pool/query failure is reported as a degrade — `std::nullopt` for the list/count reads,
+- **Reads (`list_tables`, `get`, `query`, `get_agent_inventory`): AUTHORITATIVE.** A
+  store/pool/query failure is reported as a degrade — `std::nullopt` for the list reads,
   `std::unexpected(InventoryReadError::kDegraded)` for the single-record `get` (mirroring
   `DeviceInventoryStore::CiReadError`'s three-state `get_device_ci` exactly, since `get` has a
   genuine found/absent/degraded three-state contract that a plain `std::optional` cannot

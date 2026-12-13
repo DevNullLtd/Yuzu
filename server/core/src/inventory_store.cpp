@@ -896,6 +896,4 @@ InventoryStore::drain_typed_sources(const TypedPurgeOptions& opt,
     }
 }
 
-// ── Count (authoritative read) ───────────────────────────────────────────────
-
 } // namespace yuzu::server

@@ -14,7 +14,7 @@
 /// skipped by the generic gateway ingest loop (`is_typed_inventory_source`)
 /// precisely so their rows never land here; every OTHER plugin's blob still
 /// lands in this store. Every read (`list_tables`, `get`, `query`,
-/// `get_agent_inventory`, `count`) also excludes every typed source in SQL, so
+/// `get_agent_inventory`) also excludes every typed source in SQL, so
 /// a stray typed row written by an older server is never readable here
 /// (ADR-0070 D12). See
 /// `docs/postgres-migration-ladder.md` and ADR-0037.
@@ -35,9 +35,9 @@
 ///    self-heals (mirrors `SoftwareInventoryStore`'s ingest posture). A REFUSED
 ///    write (an over-bound or blank key, or a new source past `kMaxSourcesPerAgent`; see `upsert`)
 ///    is not of that kind: it is refused again while the entry is unchanged.
-///  - **Reads (`list_tables`, `get`, `query`, `get_agent_inventory`,
-///    `count`)**: AUTHORITATIVE. A store/pool/query failure is reported as a
-///    degrade — `std::nullopt` for the list/count reads, `std::unexpected(
+///  - **Reads (`list_tables`, `get`, `query`, `get_agent_inventory`)**:
+///    AUTHORITATIVE. A store/pool/query failure is reported as a
+///    degrade — `std::nullopt` for the list reads, `std::unexpected(
 ///    InventoryReadError::kDegraded)` for the single-record `get` — NEVER a
 ///    silent empty. An empty *value* is a genuine zero-row result; a degrade
 ///    means the store could not be read at all. Callers MUST surface a

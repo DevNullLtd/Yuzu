@@ -214,7 +214,7 @@ TEST_CASE("InventoryStore degrades (not empty) on a broken pool", "[inventory]")
     store.upsert("a", "p", "{}", 1);            // fail-soft: does not throw
 }
 
-TEST_CASE("InventoryStore upsert/get/query/list_tables/count round-trip", "[pg][inventory]") {
+TEST_CASE("InventoryStore upsert/get/query/list_tables round-trip", "[pg][inventory]") {
     INVENTORY_SHARED(store, pool);
 
     store.upsert("agent-1", "hardware_info", R"({"n":1})", 1000);

@@ -21,7 +21,7 @@
 /// - the gateway skip, through `is_typed_inventory_source`;
 /// - the background purge (`InventoryStore::drain_typed_sources`, started in run()'s own
 ///   body in server.cpp after the startup_failed_ recheck), which deletes each source's stray generic rows;
-/// - the read filter in `InventoryStore::list_tables`/`get`/`query`/`count`, which excludes
+/// - the read filter in `InventoryStore::list_tables`/`get`/`query`, which excludes
 ///   every source here in SQL, so a stray row (an older server, or a server rolled
 ///   back below the change that added the source) is never readable through the
 ///   generic store's `Inventory:Read` surface.
