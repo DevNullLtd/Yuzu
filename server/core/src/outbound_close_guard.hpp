@@ -329,6 +329,10 @@ struct CleanDecision {
     int wait_polls = 0;
     UnackedReading at_mark{};
     long recvq_at_mark = -1;
+    /// When mark_clean started, and the deadline it left armed (marked_at + budget unless
+    /// something re-armed it). For logs, and for tests that check values instead of wall clocks.
+    std::chrono::steady_clock::time_point marked_at{};
+    std::chrono::steady_clock::time_point deadline{};
     [[nodiscard]] constexpr bool clean() const noexcept { return is_clean(reason); }
 };
 
@@ -346,6 +350,8 @@ struct ReleaseRecord {
     UnackedReading at_release{}; ///< J.7: recorded only
     long drained = 0;
     std::chrono::microseconds drain_time{0};
+    std::chrono::steady_clock::time_point drain_deadline{}; ///< the deadline the drain used
+    std::chrono::steady_clock::time_point drain_ended{};    ///< when the drain stopped
     DrainEnd drain_end = DrainEnd::None;
     ReleaseAnnotation annotation = ReleaseAnnotation::None;
 };
@@ -407,6 +413,7 @@ public:
         using Clock = std::chrono::steady_clock;
         const auto t0 = Clock::now();
         CleanDecision d;
+        d.marked_at = t0;
         d.d_drain_clamped = clamp_drain(p.d_drain);
         d.budget = bounded_drain(p.d_drain, t0, p.hard_end);
         deadline_ = t0 + d.budget;
@@ -463,7 +470,8 @@ public:
     }
 
 private:
-    CleanDecision latch(const CleanDecision& d) noexcept {
+    CleanDecision latch(CleanDecision d) noexcept {
+        d.deadline = deadline_;
         decision_ = d;
         record_.decision = d;
         return d;
@@ -495,6 +503,7 @@ private:
         using Clock = std::chrono::steady_clock;
         const auto t0 = Clock::now();
         const auto dl = deadline_; // J.2-A1: the one deadline mark_clean armed
+        record_.drain_deadline = dl;
         char buf[4096];
         bool rst = false;
         const auto pass = [&] {
@@ -546,8 +555,9 @@ private:
         record_.drain_end = end;
         if (end == DrainEnd::RstObserved)
             record_.annotation = ReleaseAnnotation::RstAfterClean; // the decision stays CLEAN
+        record_.drain_ended = Clock::now();
         record_.drain_time =
-            std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0);
+            std::chrono::duration_cast<std::chrono::microseconds>(record_.drain_ended - t0);
     }
 
     ReleaseRecord& record_;
