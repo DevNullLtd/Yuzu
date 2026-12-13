@@ -21,7 +21,7 @@ scope: >-
   their own ADR
 builds-on: >-
   1005 (headless platform — Decision 2's boundary test and tiebreakers govern every row
-  below); 0024 (software licensing — its "Placement under ADR-1005" section is the
+  below); 3018 (software licensing — its "Placement under ADR-1005" section is the
   template); 0016-agent-daily-sync-framework (the collection vehicle); 0028 (component
   inventory — a collection path for bundled crypto)
 related: >-
@@ -251,7 +251,7 @@ by #6143): library components only, no `purl`.
 | Domain 41 element | Slice | ADR-1005 class | Justification (Decision 2 + tiebreakers) |
 |---|---|---|---|
 | `installed_software` daily-sync source (existing) | 1 | **core** | Collection and transport of estate facts on the ADR-0016 framework. |
-| Library-family table `crypto_library_model` (12 families, versioned) | 1 | **core**, conditional — D2 (maintainer ruling) | Deterministic identity resolution ("which library is this package?") over fleet-internal data, with no external data. Same class as ADR-3018's `product_normalize`, ruled core at `0024:162`. The conditions in D2 keep it there. |
+| Library-family table `crypto_library_model` (12 families, versioned) | 1 | **core**, conditional — D2 (maintainer ruling) | Deterministic identity resolution ("which library is this package?") over fleet-internal data, with no external data. Same class as ADR-3018's `product_normalize`, ruled core at `3018:162`. The conditions in D2 keep it there. |
 | Per-family / per-version distinct-device rollups, coverage pair | 1 | **core** | "pure aggregation of fleet-internal facts" (ADR-1005:47). |
 | `/api/v1/crypto/*` reads + MCP twins + `/crypto` page | 1 | **core** | Raw-fact reads, admit-then-filter confined. The REST+MCP twin satisfies Decision 1. |
 | Bundled (vendored, app-shipped) shared libraries such as `libcrypto.so` / `OpenSSL.dll`, identified by file identity | 1 gap | **core** (collection) — via ADR-0028 | ADR-0028 is "agent-side collection mechanism ... stays core" (ADR-1005:707). It identifies a component by declared file identity (soname, VERSIONINFO, `LC_ID_DYLIB`; `0028:112-122`), which D2 condition 2 admits. Domain 41 consumes that output and does not build a second collector. |
@@ -263,7 +263,7 @@ by #6143): library components only, no `purl`.
 | Certificate read surface (REST + MCP + dashboard), raw-value rollups, paged per-certificate read | 2 | **core** — D12 | Raw-fact reads under existing confinement and audit. These are also the core capability an engine reads through (ADR-0031 seam B6, D9). |
 | Caller-parameterised filters (e.g. `not_after < T`, `key_bits < N`) and distinct-device counts by raw value | 2 | **core** — D4 | A generic query primitive. The caller supplies the threshold, so the semantics are the caller's, not code-baked. |
 | Fixed dashboard windows: active; expiring within 3/7/14/21/30/60 days; expired, revoked within the last 7/30/60/90 days; issued within the last 7 days; issued and revoked per ISO week over 52 weeks, the current, partial week included; registered CRLs past their `nextUpdate` (`crl_past_next_update`) | 2, except the Yuzu-CA counts | **core** — D13 (maintainer ruling) | Counts over raw dates against Postgres `now()` at read time, each response carrying the `as_of` time it used (R4), with the window edges of R5. A closed, versioned window set ruled into core by the maintainer. Fleet-certificate revoked windows count only revocations stated under D5's revocation-statement rule (R1) and are fleet rows under D12's dedicated certificate securable and confinement. The Yuzu-CA active, expiring, expired, issued and revoked counts are CA-population counts through a `CaStore` count method, revocations in three reason buckets (`superseded`, `unpublished`, other), gated by `Inventory:Read`, withheld from a confined caller and never joined to fleet rows (D13, R2, R6). They need no slice-2 data and can ship before slice 2 once that count method exists. `crl_past_next_update` has the registered-CRL list's audience (R9). |
-| Expiry risk scores, "at risk" labels, Yuzu-chosen expiry notifications (roadmap Issue 18.3 "expiry alerts") | 2 | **UCE** — D4 | Derived against "now" with a threshold Yuzu chooses, beyond D13's closed set. Same class as ADR-3018's *effective licence state* (`0024:126-128`), which that ADR sends to the engine. |
+| Expiry risk scores, "at risk" labels, Yuzu-chosen expiry notifications (roadmap Issue 18.3 "expiry alerts") | 2 | **UCE** — D4 | Derived against "now" with a threshold Yuzu chooses, beyond D13's closed set. Same class as ADR-3018's *effective licence state* (`3018:126-128`), which that ADR sends to the engine. |
 | Operator-authored policy over certificate facts (e.g. an operator's rule "fail if `not_after` < now + 30d") | 2 | **core** | "operator-authored content evaluated by a generic engine" (ADR-1005:47). The operator owns the semantics. Not available until slice 2 exists (D4). |
 | Chain-to-local-trust-store result computed on the device, with no network retrieval and no revocation check | 2 | **core**, only under D5's conditions; optional, not committed | A deterministic fact about the device's own configuration. A chain build that fetches, or consults revocation data, is a join with third-party data, so engine territory (D5). |
 | Revocation status of fleet certificates from operator-registered CRLs | 2 | **core** — D5 as amended (maintainer ruling, R1) | A maintainer exception to ADR-1005's join-with-external-data tiebreaker, resting on a CRL entry being the CA's own signed statement of fact, matched by issuer and serial; operator registration of the source is a condition of it. Statements follow D5's revocation-statement rule; anything else reads "revocation not checked", with the cause. |
@@ -303,7 +303,7 @@ No in-server crypto verdict is ever built as an interim measure. That differs fr
 vulnerability vertical, which shipped in-server first and was grandfathered (ADR-1005
 grandfathered surface #2). The difference is timing. In ADR-3018's words, re-scoping is
 "the cleaner outcome Decision 2 [ADR-1005] points to when the work has not yet shipped"
-(`0024:203-205`).
+(`3018:203-205`).
 
 ### D2 — The library-family table is identity resolution, under four conditions [core]
 
@@ -312,7 +312,7 @@ answered elsewhere:
 
 - ADR-3018's `product_normalize` answers it for licences, described there as
   "deterministic identity resolution over pure fleet-internal aggregation (a generic
-  engine, no external data)" (`0024:162`).
+  engine, no external data)" (`3018:162`).
 - The software-catalogue rollup answers it for names.
 
 It is mechanism.
@@ -451,7 +451,7 @@ those windows only):
 
 These are derived against "now" under a policy Yuzu would choose. That is the same class
 as ADR-3018's *effective licence state*, which is derived against "now" and assigned to
-the engine (`0024:126-128`). An expiry check the *operator* writes, with their own
+the engine (`3018:126-128`). An expiry check the *operator* writes, with their own
 threshold, is operator-authored content, so it is core.
 
 ### D5 — Revocation and trust: device-local facts core (they carry no revocation dates); revocation of fleet certificates core only from operator-registered CRLs [split]
