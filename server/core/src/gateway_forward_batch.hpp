@@ -213,6 +213,11 @@ void plan_gateway_forward(const std::vector<Item>& pending, Resolve&& resolve,
 }
 
 /// How a batch's stream ended, as the executor saw it.
+/// The gateway management listener's default request limit (`max_message_bytes`,
+/// gateway/config/sys.config and `?YUZU_GRPC_MAX_MESSAGE_BYTES`). Used only to tell a request the
+/// gateway refused unread (UP-10) from a response the server could not receive.
+inline constexpr std::size_t kGatewayMaxRequestBytes = std::size_t{4} << 20;
+
 enum class GatewayBatchEnd {
     kOk,              ///< Finish() OK: the gateway completed the fan-out (or its timeout fired)
     kUnauthenticated, ///< the gateway's mgmt-plane peer check refused this server
@@ -221,6 +226,16 @@ enum class GatewayBatchEnd {
     kNeverSent,       ///< the connection never became ready: nothing was sent
     kShutdownNotSent, ///< the server stopped before the batch was sent
     kNotStarted,      ///< no forwarding worker could take the batch (resource exhaustion)
+    /// Gate 4 UP-1: the cluster's connection failed its last pre-send wait less than
+    /// `unreachable_hold` ago, so this batch was not made to wait again: nothing was sent.
+    kUnreachableHeld,
+    /// Gate 4 UP-2: the command's execution was cancelled while the batch was queued.
+    kCancelled,
+    /// Gate 4 UP-2: the command's `expires_at` passed while the batch was queued.
+    kExpired,
+    /// Gate 4 UP-10: the gateway refused the request itself as too large (RESOURCE_EXHAUSTED
+    /// before any frame, request over the gateway's 4 MiB request limit): nothing was dispatched.
+    kTooLarge,
 };
 
 /// The per-agent bookkeeping of one batch's response stream.
@@ -385,6 +400,30 @@ public:
                 r.detail = "The server stopped before this command was forwarded to the gateway — "
                            "command not delivered";
                 r.metric_status = "shutdown";
+                break;
+            case GatewayBatchEnd::kUnreachableHeld:
+                r.reason_code = "gateway_unreachable";
+                r.detail = "Gateway unreachable at the last connection attempt, a few seconds "
+                           "ago; not attempted again for this command — command not delivered";
+                r.metric_status = "unavailable";
+                break;
+            case GatewayBatchEnd::kCancelled:
+                r.reason_code = "gateway_forward_cancelled";
+                r.detail = "The execution was cancelled before this command was forwarded to the "
+                           "gateway — command not delivered";
+                r.metric_status = "cancelled";
+                break;
+            case GatewayBatchEnd::kExpired:
+                r.reason_code = "gateway_forward_expired";
+                r.detail = "The command expired before it was forwarded to the gateway — command "
+                           "not delivered";
+                r.metric_status = "expired";
+                break;
+            case GatewayBatchEnd::kTooLarge:
+                r.reason_code = "gateway_command_too_large";
+                r.detail = "The gateway refused the request as larger than its request limit "
+                           "before dispatching it — command not delivered";
+                r.metric_status = "too_large";
                 break;
             case GatewayBatchEnd::kNotStarted:
                 // The pre-batching spawn-failure code and text; as before, no forward status is

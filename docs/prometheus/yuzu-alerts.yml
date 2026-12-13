@@ -1393,14 +1393,16 @@ groups:
         annotations:
           summary: "Commands to gateway-connected agents are not being delivered ({{ $value }} in 10m, cluster {{ $labels.cluster_id }}, server {{ $labels.instance }})"
           description: >-
-            SendCommand to the gateway management plane failed UNAVAILABLE on
-            every one of its 3 attempts, or the forwarding pool is configured
-            but unusable (cluster_id="unknown"). The command was not confirmed
-            delivered (its outcome is recorded as undetermined) and is not
-            retried by the outbox: its execution row ends
-            `gateway_unavailable`, a missed scheduled occurrence does not run
-            again, and a protective command (quarantine, release) is among
-            them. The quarantine reconciler runs only on the current leader
+            Counted per agent, three causes: the management connection never
+            became ready in its pre-send attempts (3 by default), or the
+            connection's last attempt failed under 15 s ago so the batch was
+            resolved at once without waiting (the execution row ends
+            `gateway_unreachable`, not delivered); the connection failed after
+            the batch was sent (`gateway_unavailable`, undetermined: the
+            command may have run); or the forwarding pool is configured but
+            unusable (cluster_id="unknown"). None is re-sent by the outbox, a
+            missed scheduled occurrence does not run again, and a protective
+            command (quarantine, release) is among them. The quarantine reconciler runs only on the current leader
             server and re-drives a stored quarantine once that server's
             management address reaches a live node (it may not be able to
             while the address is unreachable), and also re-drives a pending

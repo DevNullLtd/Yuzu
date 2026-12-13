@@ -2263,7 +2263,7 @@ public:
                 for (const char* st :
                      {"ok", "unauthenticated", "unavailable", "other", "unknown_cluster",
                       "not_connected", "agent_mismatch", "command_mismatch", "duplicate",
-                      "no_response", "shutdown"}) {
+                      "no_response", "shutdown", "cancelled", "expired", "too_large"}) {
                     metrics_.counter("yuzu_server_gateway_forward_total",
                                      {{"cluster_id", cl}, {"status", st}});
                 }
@@ -2909,7 +2909,7 @@ public:
                           "Response result rows that did not persist (fail-soft ingest, ADR-0039), "
                           "by reason (store_not_open/pool_acquire_timeout/query_error/"
                           "malformed_identity_field/per_agent_cap/unverified_registry_overflow/"
-                          "ingest_gate_timeout) "
+                          "ingest_gate_timeout/stop_budget) "
                           "- the executions ladder still tracks the "
                           "command; a sustained non-zero rate means drawer/Echo result history is "
                           "silently lossy. malformed_identity_field is distinct: an "
@@ -2931,7 +2931,10 @@ public:
                           "affected answers are reported as not fully stored instead"
                           ". ingest_gate_timeout: a frame that got no response ingest permit "
                           "within its 10 s wait budget (the database is saturated), dropped "
-                          "before any database work and reported as not fully stored",
+                          "before any database work and reported as not fully stored"
+                          ". stop_budget: a gateway forwarding outcome made up at shutdown and "
+                          "not recorded because the shared 20 s shutdown apply budget was spent "
+                          "(its execution can stay running)",
                           "counter");
         metrics_.describe("yuzu_server_response_read_degrade_total",
                           "Response reads that returned a degrade (nullopt, not empty) rather than "
@@ -2957,7 +2960,8 @@ public:
         // spurious always-zero series for a reason it can never emit.
         for (const auto reason :
              {"store_not_open", "pool_acquire_timeout", "query_error", "malformed_identity_field",
-              "per_agent_cap", "unverified_registry_overflow", "ingest_gate_timeout"})
+              "per_agent_cap", "unverified_registry_overflow", "ingest_gate_timeout",
+              "stop_budget"})
             metrics_.counter("yuzu_server_response_ingest_dropped_total", {{"reason", reason}});
         // response_frame_budget.hpp: frames over an agent's frame budget that carry no answer
         // data (the output frames it drops count on ingest_dropped_total{reason=per_agent_cap}).
@@ -10587,6 +10591,22 @@ public:
                                                     yuzu::server::FrameCapVerdict v,
                                                     yuzu::server::PairFrameBudget& budget) {
                                 (void)svc->note_capped_frame(agent_id, r, v, budget);
+                            },
+                        // Gate 4 UP-2 (executor invariant 9): a batch queued behind others is
+                        // not sent once its execution is cancelled. Two reads (the dispatch
+                        // record, then the execution); an unknown command, a missing record or
+                        // a degraded read answers false and the batch is sent. Called only by
+                        // the executor's workers, which stop() joins before the tracker goes.
+                        .cancelled =
+                            [this](const std::string& command_id) {
+                                auto* tracker = execution_tracker_.get();
+                                if (tracker == nullptr)
+                                    return false;
+                                const auto rec = tracker->lookup_command_record(command_id);
+                                if (!rec || rec->execution_id.empty())
+                                    return false;
+                                const auto exec = tracker->get_execution(rec->execution_id);
+                                return exec && exec->status == "cancelled";
                             }},
                     yuzu::server::GatewayForwardTiming{},
                     yuzu::server::GatewayForwardPolicy{
@@ -16866,6 +16886,55 @@ private:
         auto gw_pending = registry_.drain_gateway_pending();
         if (gw_pending.empty())
             return;
+        // Gate 4 UP-6: the entries this function resolves itself (an unusable pool, a planning
+        // failure, an unconfigured cluster) are collected and applied through the SAME path as
+        // the executor's batch ends: `process_gateway_synthetic_outcomes`, one ingest permit
+        // per 32 outcomes, waited for until admitted, so none is dropped by the per-frame
+        // deadline and the caller waits for one admission per 32 outcomes, not up to a 10 s
+        // budget per outcome. Protective commands take the protective route.
+        std::vector<yuzu::server::GatewaySyntheticOutcome> resolved_protective;
+        std::vector<yuzu::server::GatewaySyntheticOutcome> resolved_ordinary;
+        const auto resolve_later = [&](const auto& gp, const std::string& code,
+                                       const std::string& detail_msg) {
+            try {
+                (yuzu::server::is_protective_forward(gp.cmd) ? resolved_protective
+                                                             : resolved_ordinary)
+                    .push_back({gp.agent_id, yuzu::server::build_gateway_forward_terminal_failure(
+                                                 gp.cmd.command_id(), code, detail_msg)});
+            } catch (...) {
+                try {
+                    spdlog::error("Gateway SendCommand for agent {} command {}: could not build "
+                                  "its terminal outcome; the execution can stay running until "
+                                  "an operator cancels it",
+                                  ::yuzu::log_id_token(gp.agent_id),
+                                  ::yuzu::log_id_token(gp.cmd.command_id()));
+                } catch (...) { // NOLINT(bugprone-empty-catch): last resort
+                }
+            }
+        };
+        struct ApplyResolved {
+            detail::AgentServiceImpl* svc;
+            std::vector<yuzu::server::GatewaySyntheticOutcome>& protective;
+            std::vector<yuzu::server::GatewaySyntheticOutcome>& ordinary;
+            const std::atomic<bool>& abandon;
+            ~ApplyResolved() {
+                for (auto* v : {&protective, &ordinary}) {
+                    if (v->empty())
+                        continue;
+                    try {
+                        svc->process_gateway_synthetic_outcomes(*v, v == &protective, abandon);
+                    } catch (...) {
+                        try {
+                            spdlog::error("Gateway forwarding: applying {} terminal outcome(s) "
+                                          "threw; not retried (not idempotent)",
+                                          v->size());
+                        } catch (...) { // NOLINT(bugprone-empty-catch): last resort
+                        }
+                    }
+                }
+            }
+        } const apply_resolved{&agent_service_, resolved_protective, resolved_ordinary,
+                               stop_requested_};
         if (!gw_mgmt_pool_ || gw_mgmt_pool_->empty() || !gw_forward_executor_) {
             // Forwarding unconfigured (no flag set) is the silent-by-design case. Configured but
             // unusable means mutual-TLS credential construction failed at boot (the "Gateway
@@ -16889,29 +16958,13 @@ private:
                 } catch (...) { // NOLINT(bugprone-empty-catch): a lost increment only
                 }
                 // `gateway_unreachable`, not `gateway_unavailable`: nothing was sent, so the
-                // outcome is "not delivered" (gateway_delivery_failure.hpp). Each resolution runs
-                // under its own guard so one throw cannot leave the later commands unresolved; a
-                // failed one is logged and not retried (process_gateway_response is not
-                // idempotent).
-                yuzu::server::for_each_resolution_guarded(
-                    gw_pending,
-                    [&](auto& gp) {
-                        apply_gateway_forward_terminal_failure(
-                            &agent_service_, gp.agent_id, gp.cmd.command_id(),
-                            "gateway_unreachable",
-                            "Gateway command forwarding is configured but not usable "
-                            "(mutual-TLS credential construction likely failed at boot) "
-                            "— command not delivered");
-                    },
-                    [&](auto& gp) {
-                        spdlog::error(
-                            "Gateway SendCommand for agent {} command {}: the unusable-pool "
-                            "terminal write threw; not retried (process_gateway_response is "
-                            "not idempotent), so the command may be left unresolved and its "
-                            "execution can stay running until an operator cancels it",
-                            ::yuzu::log_id_token(gp.agent_id),
-                            ::yuzu::log_id_token(gp.cmd.command_id()));
-                    });
+                // outcome is "not delivered" (gateway_delivery_failure.hpp). Applied on return
+                // (`apply_resolved`).
+                for (const auto& gp : gw_pending)
+                    resolve_later(gp, "gateway_unreachable",
+                                  "Gateway command forwarding is configured but not usable "
+                                  "(mutual-TLS credential construction likely failed at boot) "
+                                  "— command not delivered");
             }
             return;
         }
@@ -16942,21 +16995,9 @@ private:
             spdlog::error("Gateway forwarding: planning {} queued command(s) failed (allocation "
                           "failure); each is resolved as not delivered",
                           gw_pending.size());
-            yuzu::server::for_each_resolution_guarded(
-                gw_pending,
-                [&](auto& gp) {
-                    apply_gateway_forward_terminal_failure(
-                        &agent_service_, gp.agent_id, gp.cmd.command_id(),
-                        std::string(yuzu::server::kGatewayForwardSpawnFailedReason),
-                        std::string(yuzu::server::kGatewayForwardSpawnFailedDetail));
-                },
-                [&](auto& gp) {
-                    spdlog::error("Gateway SendCommand for agent {} command {}: the terminal "
-                                  "write threw; not retried, so the execution can stay running "
-                                  "until an operator cancels it",
-                                  ::yuzu::log_id_token(gp.agent_id),
-                                  ::yuzu::log_id_token(gp.cmd.command_id()));
-                });
+            for (const auto& gp : gw_pending)
+                resolve_later(gp, std::string(yuzu::server::kGatewayForwardSpawnFailedReason),
+                              std::string(yuzu::server::kGatewayForwardSpawnFailedDetail));
             return;
         }
 
@@ -16979,22 +17020,11 @@ private:
             } catch (...) { // NOLINT(bugprone-empty-catch): observability must not block the write
             }
             try {
-                apply_gateway_forward_terminal_response(
-                    &agent_service_, gp.agent_id,
-                    yuzu::server::build_gateway_forward_terminal_failure(
-                        gp.cmd.command_id(), "gateway_unknown_cluster",
-                        "No configured mgmt address for cluster '" +
-                            gp.cluster_id.value_or("<none>") + "' — command not delivered"));
-            } catch (...) {
-                try {
-                    spdlog::error("Gateway SendCommand for command {}: the unknown-cluster "
-                                  "terminal write threw; not retried (process_gateway_response "
-                                  "is not idempotent), so the command may be left unresolved "
-                                  "and its execution can stay running until an operator "
-                                  "cancels it",
-                                  ::yuzu::log_id_token(gp.cmd.command_id()));
-                } catch (...) { // NOLINT(bugprone-empty-catch): last resort
-                }
+                resolve_later(gp, "gateway_unknown_cluster",
+                              "No configured mgmt address for cluster '" +
+                                  gp.cluster_id.value_or("<none>") + "' — command not delivered");
+            } catch (...) { // NOLINT(bugprone-empty-catch): the message concatenation; logged
+                            // by nothing, as before (resolve_later logs its own failures)
             }
         }
 

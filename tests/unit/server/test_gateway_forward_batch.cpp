@@ -1390,3 +1390,233 @@ TEST_CASE("GatewayForwardExecutor: a concurrent second stop() returns only after
     second.join();
     CHECK(second_saw_resolved.load());
 }
+
+// ── Gate 4 ──────────────────────────────────────────────────────────────────────────────────────
+
+namespace {
+
+// A port nothing listens on: bind an ephemeral port, then close it.
+int closed_port() {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(fd >= 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    REQUIRE(::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    socklen_t len = sizeof(addr);
+    REQUIRE(::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    const int port = ntohs(addr.sin_port);
+    ::close(fd);
+    return port;
+}
+
+// A channel whose reconnect backoff is short, so a gateway that comes back is seen at once.
+std::shared_ptr<grpc::Channel> quick_channel(int port) {
+    grpc::ChannelArguments args;
+    args.SetInt(GRPC_ARG_INITIAL_RECONNECT_BACKOFF_MS, 50);
+    args.SetInt(GRPC_ARG_MIN_RECONNECT_BACKOFF_MS, 50);
+    args.SetInt(GRPC_ARG_MAX_RECONNECT_BACKOFF_MS, 100);
+    return grpc::CreateCustomChannel("127.0.0.1:" + std::to_string(port),
+                                     grpc::InsecureChannelCredentials(), args);
+}
+
+bool resolved_with(Harness& h, const std::string& agent, const std::string& code) {
+    std::lock_guard lock(h.mu);
+    const auto it = h.applied.find(agent);
+    if (it == h.applied.end())
+        return false;
+    for (const auto& r : it->second) {
+        if (r.status() != apb::CommandResponse::RUNNING && r.error().code() == code)
+            return true;
+    }
+    return false;
+}
+
+bool answered(Harness& h, const std::string& agent) {
+    std::lock_guard lock(h.mu);
+    const auto it = h.applied.find(agent);
+    return it != h.applied.end() && !it->second.empty() &&
+           it->second.back().status() == apb::CommandResponse::SUCCESS;
+}
+
+} // namespace
+
+TEST_CASE("GatewayForwardExecutor: an unreachable cluster costs one probing worker; containment "
+          "and ordinary batches on a healthy cluster go at once (Gate 4 UP-1)",
+          "[gateway_forward_batch][grpc][g4]") {
+    Harness h;
+    h.gw.script = answer_all;
+    auto dead_ch = grpc::CreateChannel("127.0.0.1:" + std::to_string(closed_port()),
+                                       grpc::InsecureChannelCredentials());
+    auto dead_stub = mgmt::ManagementService::NewStub(dead_ch);
+    auto t = fast_timing();
+    t.connect_attempts = 2;
+    t.connect_wait = 2s; // each probe holds its worker about 4 s
+    t.unreachable_hold = 30s;
+    // 4 workers, no overflow: before UP-1 the dead cluster's batches took all four for 4 s.
+    GatewayForwardExecutor ex(4, h.io(), t, GatewayForwardPolicy{.reserved_protective = 2,
+                                                                .protective_overflow = 0});
+    auto dead = [&](const std::string& id, const std::string& agent, bool containment) {
+        auto b = h.batch(id, 1, agent);
+        b.route = {dead_stub.get(), dead_ch.get(), "dead"};
+        if (containment) {
+            b.cmd.set_plugin("firewall");
+            b.cmd.set_action("quarantine");
+        }
+        return b;
+    };
+    for (int i = 0; i < 6; ++i) {
+        REQUIRE(ex.submit(dead("dq" + std::to_string(i), "dq" + std::to_string(i) + "-", true)));
+        REQUIRE(ex.submit(dead("do" + std::to_string(i), "do" + std::to_string(i) + "-", false)));
+    }
+    const auto start = std::chrono::steady_clock::now();
+    auto q = h.batch("healthy-q", 1, "hq");
+    q.cmd.set_plugin("firewall");
+    q.cmd.set_action("quarantine");
+    REQUIRE(ex.submit(std::move(q)));
+    REQUIRE(ex.submit(h.batch("healthy-o", 1, "ho")));
+    REQUIRE(eventually([&] { return answered(h, "hq0") && answered(h, "ho0"); }, 1500ms));
+    CHECK(std::chrono::steady_clock::now() - start < 1500ms);
+    // The dead cluster: one probe fails (about 4 s), then every queued batch fails fast.
+    REQUIRE(ex.wait_idle(15s));
+    for (int i = 0; i < 6; ++i) {
+        CHECK(resolved_with(h, "dq" + std::to_string(i) + "-0", "gateway_unreachable"));
+        CHECK(resolved_with(h, "do" + std::to_string(i) + "-0", "gateway_unreachable"));
+    }
+    CHECK(std::chrono::steady_clock::now() - start < 9s); // one probe, not six rounds of waits
+    CHECK(h.gw.calls == 2);
+}
+
+TEST_CASE("GatewayForwardExecutor: an open circuit fails fast, and the probe after the hold "
+          "reconnects (Gate 4 UP-1)",
+          "[gateway_forward_batch][grpc][g4]") {
+    Harness h;
+    const int port = closed_port();
+    auto ch = quick_channel(port);
+    auto stub = mgmt::ManagementService::NewStub(ch);
+    auto t = fast_timing();
+    t.connect_attempts = 1;
+    t.connect_wait = 1s;
+    t.unreachable_hold = 1500ms;
+    GatewayForwardExecutor ex(2, h.io(), t);
+    auto on_dead = [&](const std::string& id) {
+        auto b = h.batch(id, 1, id + "-");
+        b.route = {stub.get(), ch.get(), "flaky"};
+        return b;
+    };
+    REQUIRE(ex.submit(on_dead("p1")));
+    REQUIRE(ex.wait_idle(10s));
+    CHECK(resolved_with(h, "p1-0", "gateway_unreachable"));
+    // Within the hold: no wait at all.
+    const auto t0 = std::chrono::steady_clock::now();
+    REQUIRE(ex.submit(on_dead("p2")));
+    REQUIRE(ex.wait_idle(10s));
+    CHECK(std::chrono::steady_clock::now() - t0 < 500ms);
+    CHECK(resolved_with(h, "p2-0", "gateway_unreachable"));
+    // The gateway comes back on the same port; after the hold the next batch probes and sends.
+    FakeGateway gw2;
+    gw2.script = answer_all;
+    grpc::ServerBuilder b;
+    b.AddListeningPort("127.0.0.1:" + std::to_string(port), grpc::InsecureServerCredentials());
+    b.RegisterService(&gw2);
+    auto server = b.BuildAndStart();
+    REQUIRE(server != nullptr);
+    std::this_thread::sleep_for(1600ms); // the hold, on purpose: the circuit's own clock
+    REQUIRE(ex.submit(on_dead("p3")));
+    REQUIRE(ex.wait_idle(10s));
+    CHECK(answered(h, "p3-0"));
+    CHECK(gw2.calls == 1);
+    server->Shutdown(std::chrono::system_clock::now() + 2s);
+}
+
+TEST_CASE("GatewayForwardExecutor: a batch whose execution was cancelled, or whose command "
+          "expired, while queued is not sent (Gate 4 UP-2)",
+          "[gateway_forward_batch][grpc][g4]") {
+    Harness h;
+    h.gw.script = answer_all;
+    auto io = h.io();
+    io.cancelled = [](const std::string& cmd) { return cmd == "c-cancelled"; };
+    GatewayForwardExecutor ex(2, io, fast_timing());
+    REQUIRE(ex.submit(h.batch("c-cancelled", 2, "x")));
+    auto expired = h.batch("c-expired", 2, "y");
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    expired.cmd.mutable_expires_at()->set_millis_epoch(now_ms - 1000);
+    REQUIRE(ex.submit(std::move(expired)));
+    auto live = h.batch("c-live", 1, "z");
+    live.cmd.mutable_expires_at()->set_millis_epoch(now_ms + 60000);
+    REQUIRE(ex.submit(std::move(live)));
+    REQUIRE(ex.wait_idle(10s));
+    for (const auto& [a, r] : h.one_terminal_each(2, "x"))
+        CHECK(r.error().code() == "gateway_forward_cancelled");
+    for (const auto& [a, r] : h.one_terminal_each(2, "y"))
+        CHECK(r.error().code() == "gateway_forward_expired");
+    CHECK(answered(h, "z0"));
+    CHECK(h.gw.calls == 1);
+    CHECK(h.counted["cancelled"] == 2);
+    CHECK(h.counted["expired"] == 2);
+    // Both are "not delivered".
+    ::yuzu::agent::v1::CommandResponse r;
+    {
+        std::lock_guard lock(h.mu);
+        r = h.applied.at("x0").back();
+    }
+    CHECK(gateway_delivery_outcome(r) == "not_delivered");
+}
+
+TEST_CASE("GatewayForwardExecutor: a request the gateway refuses as too large is not delivered; "
+          "another RESOURCE_EXHAUSTED may have run (Gate 4 UP-10)",
+          "[gateway_forward_batch][grpc][g4]") {
+    Harness h; // the in-process server keeps gRPC's default 4 MiB receive limit
+    h.gw.script = answer_all;
+    GatewayForwardExecutor ex(1, h.io(), fast_timing());
+    auto big = h.batch("c-big", 1, "big");
+    (*big.cmd.mutable_parameters())["k"] = std::string(kGatewayMaxRequestBytes + 1024, 'x');
+    REQUIRE(ex.submit(std::move(big)));
+    REQUIRE(ex.wait_idle(20s));
+    CHECK(h.gw.calls == 0);
+    const auto t1 = h.one_terminal_each(1, "big");
+    CHECK(t1.at("big0").error().code() == "gateway_command_too_large");
+    CHECK(gateway_delivery_outcome(t1.at("big0")) == "not_delivered");
+    // A small request the gateway answers RESOURCE_EXHAUSTED: it may have run.
+    h.gw.script = [](grpc::ServerContext*, const mgmt::SendCommandRequest&,
+                     grpc::ServerWriter<mgmt::SendCommandResponse>*) {
+        return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "busy");
+    };
+    REQUIRE(ex.submit(h.batch("c-small", 1, "small")));
+    REQUIRE(ex.wait_idle(20s));
+    CHECK(h.one_terminal_each(1, "small").at("small0").error().code() == "gateway_forward_failed");
+}
+
+TEST_CASE("GatewayForwardExecutor: idle overflow threads end; the pool returns to max_workers "
+          "(Gate 4 UP-11)",
+          "[gateway_forward_batch][grpc][g4]") {
+    Harness h;
+    std::atomic<bool> release{false};
+    h.gw.script = [&](grpc::ServerContext* ctx, const mgmt::SendCommandRequest& req,
+                      grpc::ServerWriter<mgmt::SendCommandResponse>* w) {
+        hold(ctx, release);
+        return answer_all(ctx, req, w);
+    };
+    auto t = fast_timing();
+    t.overflow_idle_retire = 200ms;
+    GatewayForwardExecutor ex(2, h.io(), t, GatewayForwardPolicy{.reserved_protective = 1,
+                                                                .protective_overflow = 2});
+    for (int i = 0; i < 4; ++i) {
+        auto q = h.batch("q" + std::to_string(i), 1, "q" + std::to_string(i) + "-");
+        q.cmd.set_plugin("firewall");
+        q.cmd.set_action("quarantine");
+        REQUIRE(ex.submit(std::move(q)));
+    }
+    REQUIRE(eventually([&] { return h.gw.concurrent.load() == 4; }));
+    CHECK(ex.workers() == 4);
+    release = true;
+    REQUIRE(ex.wait_idle(10s));
+    REQUIRE(eventually([&] { return ex.workers() == 2; }, 5s));
+    // The retired threads are joined by the next submit (and by stop()).
+    REQUIRE(ex.submit(h.batch("after", 1, "after")));
+    REQUIRE(ex.wait_idle(10s));
+    CHECK(answered(h, "after0"));
+}

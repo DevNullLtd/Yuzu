@@ -2401,6 +2401,29 @@ void AgentServiceImpl::process_gateway_synthetic_outcomes(
     std::optional<ResponseIngestGate::Permit> permit;
     for (std::size_t i = 0; i < outcomes.size(); ++i) {
         const auto& o = outcomes[i];
+        // Gate 4 UP-4: once shutdown begins (`abandon`), every call shares ONE apply budget,
+        // started by the first call to see it. Past it the rest are dropped on the counted path
+        // (`reason="stop_budget"`) instead of one database write each against a store that may be
+        // down, which made stop() take tens of minutes in a database outage.
+        if (abandon.load() && stop_budget_spent()) {
+            const std::size_t dropped = outcomes.size() - i;
+            for (std::size_t j = i; j < outcomes.size(); ++j) {
+                try {
+                    note_stop_budget_drop(outcomes[j].response.command_id(),
+                                          outcomes[j].agent_id);
+                } catch (...) { // NOLINT(bugprone-empty-catch): counted best effort
+                }
+            }
+            try {
+                spdlog::error("Gateway forwarding: shutdown apply budget spent; {} synthetic "
+                              "outcome(s) not recorded (counted on "
+                              "yuzu_server_response_ingest_dropped_total{{reason=\"stop_budget\"}}); "
+                              "their executions can stay running until an operator cancels them",
+                              dropped);
+            } catch (...) { // NOLINT(bugprone-empty-catch): last resort
+            }
+            return;
+        }
         // Gate 3 F5: the permit is given back every kSyntheticOutcomesPerPermit outcomes and
         // taken again (FIFO, behind whoever waits), so one batch end of up to 1000 agents never
         // holds a permit (on the protective route, one of its few) for the whole set. Still
@@ -2788,6 +2811,30 @@ void AgentServiceImpl::note_ingest_gate_timeout(const std::string& command_id,
                      "within the wait budget (the database is saturated; the frame is counted on "
                      "ingest_dropped_total{{reason=ingest_gate_timeout}})",
                      yuzu::log_id_token(command_id), yuzu::log_id_token(agent_id));
+}
+
+bool AgentServiceImpl::stop_budget_spent() noexcept {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    auto deadline = stop_apply_deadline_.load(std::memory_order_acquire);
+    if (deadline == 0) {
+        const auto mine =
+            now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(kStopApplyBudget)
+                      .count();
+        // The first call to see shutdown sets the deadline; every later call reads it.
+        if (stop_apply_deadline_.compare_exchange_strong(deadline, mine, std::memory_order_acq_rel))
+            deadline = mine;
+    }
+    return now >= deadline;
+}
+
+void AgentServiceImpl::note_stop_budget_drop(const std::string& command_id,
+                                             const std::string& agent_id) {
+    metrics_.counter("yuzu_server_response_ingest_dropped_total", {{"reason", "stop_budget"}})
+        .increment();
+    // No database: the answer is reported as not fully stored by every later read in this
+    // process (none, at shutdown; the record is what a test or a late reader sees).
+    if (!command_id.empty())
+        note_unverified_frame(command_id, agent_id);
 }
 
 bool AgentServiceImpl::unverified_frame_seen(const std::string& command_id,

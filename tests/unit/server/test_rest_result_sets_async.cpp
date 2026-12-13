@@ -5334,12 +5334,15 @@ TEST_CASE("ingest: a failed provenance lookup is carried to the terminal answer 
     CHECK(count_in(src, "unverified_frame_seen(command_id, agent_id)") == 0);
     CHECK(count_in(src, "unverified_frames_.forget(") == 1);
     CHECK(count_in(src, "update_agent_status(") == 1);
-    // Six note sites (two failed lookups, one failed tracker write, the two response ingest gate
+    // Seven note sites (two failed lookups, one failed tracker write, the two response ingest gate
     // drops: a frame past its permit wait budget, and a frame that lost its permit in a store
-    // retry yield, and the frame budget's output drop, all three of which do no database work)
+    // retry yield, the frame budget's output drop, and (Gate 4 UP-4) a made-up gateway outcome
+    // dropped once the shared shutdown apply budget is spent, none of which do database work)
     // plus the definition.
-    CHECK(count_in(src, "note_unverified_frame(") == 7);
-    CHECK(count_in(src, "note_unverified_frame(command_id, agent_id);") == 3);
+    CHECK(count_in(src, "note_unverified_frame(") == 8);
+    CHECK(count_in(src, "note_unverified_frame(command_id, agent_id);") == 4);
+    CHECK(count_in(src, "\"stop_budget\"}}) .increment(); if (!command_id.empty()) "
+                        "note_unverified_frame(command_id, agent_id);") == 1);
     CHECK(count_in(src, "if (ingest_gate_.this_thread_lost_slot()) { if (!command_id.empty()) "
                         "note_unverified_frame(command_id, agent_id); return; }") == 1);
     CHECK(count_in(src, "if (!command_id.empty()) note_unverified_frame(command_id, agent_id); "

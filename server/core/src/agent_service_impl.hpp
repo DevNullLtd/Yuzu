@@ -529,6 +529,11 @@ public:
     /// left unadmitted then take the counted drop path. Each outcome is applied under its own
     /// guard.
     static constexpr std::size_t kSyntheticOutcomesPerPermit = 32;
+    /// Gate 4 UP-4: once `abandon` is first seen, all calls together apply outcomes for at most
+    /// this long; the rest are counted (`reason="stop_budget"`) and not recorded.
+    static constexpr std::chrono::seconds kStopApplyBudget{20};
+    /// Tests: as if the shutdown apply budget had already run out.
+    void spend_stop_budget_for_test() noexcept { stop_apply_deadline_.store(1); }
     void process_gateway_synthetic_outcomes(const std::vector<GatewaySyntheticOutcome>& outcomes,
                                             bool protective, const std::atomic<bool>& abandon);
 
@@ -764,6 +769,11 @@ private:
     ResponseIngestGate ingest_gate_; // see set_response_ingest_capacity
     // A frame whose permit wait ran out: counted drop + in-memory unverified record, no DB work.
     void note_ingest_gate_timeout(const std::string& command_id, const std::string& agent_id);
+    /// Gate 4 UP-4: the shared shutdown apply budget (see kStopApplyBudget).
+    [[nodiscard]] bool stop_budget_spent() noexcept;
+    void note_stop_budget_drop(const std::string& command_id, const std::string& agent_id);
+    /// steady_clock ticks; 0 until shutdown is first seen by process_gateway_synthetic_outcomes.
+    std::atomic<std::chrono::steady_clock::rep> stop_apply_deadline_{0};
     FrameCapLimits frame_cap_{}; // see set_response_frame_cap
     const ForensicsPluginSet* forensics_plugins_{nullptr}; // #4990, borrowed
     TagStore* tag_store_{nullptr};

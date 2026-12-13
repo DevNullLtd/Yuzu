@@ -37,9 +37,12 @@ struct GatewaySyntheticOutcome {
 // `gateway_forward_shutdown` (the server stopped before sending) come from the batched forwarder
 // (gateway_forward_batch.hpp), as does `gateway_no_response` (the gateway ended the fan-out with
 // no terminal answer from the agent: its time limit ran out).
-inline constexpr std::array<std::string_view, 5> kGatewayNotDeliveredCodes{
+// Gate 4: `gateway_forward_cancelled` / `gateway_forward_expired` (checked just before sending,
+// nothing sent) and `gateway_command_too_large` (the gateway refused the request itself).
+inline constexpr std::array<std::string_view, 8> kGatewayNotDeliveredCodes{
     "gateway_forward_spawn_failed", "gateway_unauthenticated", "gateway_unknown_cluster",
-    "gateway_unreachable", "gateway_forward_shutdown"};
+    "gateway_unreachable",          "gateway_forward_shutdown", "gateway_forward_cancelled",
+    "gateway_forward_expired",      "gateway_command_too_large"};
 inline constexpr std::array<std::string_view, 4> kGatewayUndeterminedCodes{
     "gateway_agent_mismatch", "gateway_forward_failed", "gateway_unavailable",
     "gateway_no_response"};

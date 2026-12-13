@@ -560,6 +560,38 @@ TEST_CASE("process_gateway_synthetic_outcomes: gives its permit back part-way, d
     CHECK(gate.in_use(yuzu::server::IngestPath::kProtective) == 0);
 }
 
+TEST_CASE("process_gateway_synthetic_outcomes: at shutdown past the shared apply budget, the "
+          "rest are counted and not written (Gate 4 UP-4)",
+          "[pg][agent_service][ingest_gate][g4]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    TrackerScope ts{h.svc, pool};
+    h.svc.record_command_dispatch("cmd-stop", "firewall", "", "exec-stop");
+    std::vector<yuzu::server::GatewaySyntheticOutcome> outcomes;
+    for (int i = 0; i < 50; ++i)
+        outcomes.push_back({"agent-" + std::to_string(i),
+                            yuzu::server::build_gateway_forward_terminal_failure(
+                                "cmd-stop", "gateway_forward_shutdown", "stopped")});
+    std::atomic<bool> abandon{false};
+    // Not stopping: the budget does not apply, everything is written.
+    h.svc.process_gateway_synthetic_outcomes({outcomes.begin(), outcomes.begin() + 10}, true,
+                                             abandon);
+    // Stopping, budget spent: the rest are dropped at once, none written, each counted.
+    abandon = true;
+    h.svc.spend_stop_budget_for_test();
+    const auto t0 = std::chrono::steady_clock::now();
+    h.svc.process_gateway_synthetic_outcomes({outcomes.begin() + 10, outcomes.end()}, true,
+                                             abandon);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds{2});
+    auto rows = h.responses.query_by_execution("exec-stop", kAllRows);
+    REQUIRE(rows.has_value());
+    CHECK(rows->size() == 10);
+    CHECK(h.svc.response_recorded_unverified("cmd-stop", "agent-10"));
+    CHECK(h.svc.response_recorded_unverified("cmd-stop", "agent-49"));
+    CHECK_FALSE(h.svc.response_recorded_unverified("cmd-stop", "agent-0"));
+}
+
 // ── #4672 — gateway-forward terminal-failure synthesis resolves the
 //    command_id exactly like a real gateway response would ────────────────
 //

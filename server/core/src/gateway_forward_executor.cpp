@@ -40,15 +40,49 @@ bool GatewayForwardExecutor::guard_may_start_locked() const noexcept {
            (ordinary_may_start_locked() && guard_spill_ < guard_spill_cap_);
 }
 
+GatewayForwardExecutor::ConnKey GatewayForwardExecutor::conn_key(const GatewayForwardBatch& b) {
+    return {b.route.label, is_protective_forward(b.cmd) && b.route.protective_stub != nullptr};
+}
+
+grpc::Channel* GatewayForwardExecutor::conn_channel(const GatewayForwardBatch& b) {
+    const bool own = is_protective_forward(b.cmd) && b.route.protective_stub != nullptr;
+    return own ? b.route.protective_channel : b.route.channel;
+}
+
+bool GatewayForwardExecutor::conn_admits_locked(const GatewayForwardBatch& b,
+                                                Ticket& ticket) const {
+    grpc::Channel* const ch = conn_channel(b);
+    if (ch == nullptr) {
+        ticket = Ticket::kSend;
+        return true;
+    }
+    const auto it = conn_gates_.find(conn_key(b));
+    if (it != conn_gates_.end()) {
+        if (std::chrono::steady_clock::now() < it->second.open_until) {
+            ticket = Ticket::kFailFast;
+            return true;
+        }
+        if (it->second.probing)
+            return false; // invariant 8: one worker waits for this connection, the batch stays
+    }
+    // GetState(false) neither connects nor blocks.
+    ticket = ch->GetState(false) == GRPC_CHANNEL_READY ? Ticket::kSend : Ticket::kProbe;
+    return true;
+}
+
 bool GatewayForwardExecutor::runnable_locked(const std::deque<GatewayForwardBatch>& q,
                                              bool& dirty) const {
     if (q.empty() || !dirty)
         return false;
     // Invariant 7b: runnable only if some queued batch names an agent with nothing protective in
-    // flight. Re-checked only after a push or a release (`dirty`), so idle workers woken for
-    // other reasons do not rescan a queue that cannot have changed. The scan stops at the first
-    // runnable batch: with distinct agents (a fleet rule push) that is the front.
+    // flight, and (invariant 8) its connection is not being probed by another worker. Re-checked
+    // only after a push, a release or a probe result (`dirty`), so idle workers woken for other
+    // reasons do not rescan a queue that cannot have changed. The scan stops at the first
+    // runnable batch: with distinct agents (a fleet rule push) that is usually the front.
     for (const auto& b : q) {
+        Ticket t{};
+        if (!conn_admits_locked(b, t))
+            continue;
         for (const auto& id : b.agent_ids) {
             if (!protective_agents_.contains(id))
                 return true;
@@ -63,14 +97,87 @@ bool GatewayForwardExecutor::work_ready_locked() {
         return true;
     if (guard_may_start_locked() && runnable_locked(guard_, guard_dirty_))
         return true;
-    return !queue_.empty() && ordinary_may_start_locked();
+    if (queue_.empty() || !ordinary_may_start_locked() || !ordinary_dirty_)
+        return false;
+    for (const auto& b : queue_) {
+        Ticket t{};
+        if (conn_admits_locked(b, t))
+            return true;
+    }
+    ordinary_dirty_ = false; // every queued ordinary batch waits for a probe (invariant 8)
+    return false;
+}
+
+bool GatewayForwardExecutor::take_ordinary_locked(GatewayForwardBatch& out, Ticket& ticket) {
+    for (auto it = queue_.begin(); it != queue_.end(); ++it) {
+        if (!conn_admits_locked(*it, ticket))
+            continue;
+        if (ticket == Ticket::kProbe)
+            conn_gates_[conn_key(*it)].probing = true; // may throw: nothing moved yet
+        out = std::move(*it);
+        queue_.erase(it);
+        return true;
+    }
+    ordinary_dirty_ = false;
+    return false;
+}
+
+void GatewayForwardExecutor::conn_result(const ConnKey& key, Ticket ticket, bool ready,
+                                         bool stopping) {
+    {
+        std::lock_guard lock(mu_);
+        auto it = conn_gates_.find(key);
+        if (ready) {
+            if (it != conn_gates_.end()) {
+                it->second.probing = false;
+                it->second.open_until = {};
+            }
+        } else {
+            try {
+                if (it == conn_gates_.end())
+                    it = conn_gates_.try_emplace(key).first;
+                it->second.probing = false;
+                if (!stopping)
+                    it->second.open_until =
+                        std::chrono::steady_clock::now() + timing_.unreachable_hold;
+            } catch (...) {
+                // An allocation failure: no circuit for this connection (the next batch probes
+                // again), and a probe flag that exists was cleared above or does not exist.
+                if (it != conn_gates_.end())
+                    it->second.probing = false;
+            }
+        }
+        if (ticket == Ticket::kProbe || !ready) {
+            // The batches that waited for this probe, or may now fail fast, are runnable.
+            containment_dirty_ = true;
+            guard_dirty_ = true;
+            ordinary_dirty_ = true;
+        }
+    }
+    cv_.notify_all();
+}
+
+void GatewayForwardExecutor::reap_retired() {
+    std::vector<std::thread> done;
+    {
+        std::lock_guard lock(mu_);
+        done.swap(retired_);
+    }
+    // Each has moved itself here and returns without taking mu_ again, so the join is short.
+    for (auto& t : done) {
+        if (t.joinable())
+            t.join();
+    }
 }
 
 bool GatewayForwardExecutor::take_protective_locked(std::deque<GatewayForwardBatch>& q,
-                                                    bool& dirty, GatewayForwardBatch& out) {
+                                                    bool& dirty, GatewayForwardBatch& out,
+                                                    Ticket& ticket) {
     if (q.empty() || !dirty)
         return false;
     for (auto it = q.begin(); it != q.end(); ++it) {
+        if (!conn_admits_locked(*it, ticket))
+            continue; // invariant 8: another worker probes this batch's connection
         std::vector<std::string> free_ids;
         std::vector<std::string> busy_ids;
         for (const auto& id : it->agent_ids)
@@ -87,6 +194,8 @@ bool GatewayForwardExecutor::take_protective_locked(std::deque<GatewayForwardBat
             part.agent_ids = std::move(free_ids);
         }
         const auto& marking = split ? part.agent_ids : it->agent_ids;
+        if (ticket == Ticket::kProbe)
+            conn_gates_[conn_key(*it)].probing = true; // may throw: nothing marked yet
         std::size_t inserted = 0;
         try {
             for (; inserted < marking.size(); ++inserted)
@@ -94,6 +203,8 @@ bool GatewayForwardExecutor::take_protective_locked(std::deque<GatewayForwardBat
         } catch (...) {
             for (std::size_t i = 0; i < inserted; ++i)
                 protective_agents_.erase(marking[i]);
+            if (ticket == Ticket::kProbe)
+                conn_gates_[conn_key(*it)].probing = false; // the entry exists: no allocation
             throw;
         }
         if (split) {
@@ -123,6 +234,7 @@ GatewayForwardExecutor::~GatewayForwardExecutor() {
 bool GatewayForwardExecutor::submit(GatewayForwardBatch batch) {
     if (batch.agent_ids.empty() || batch.route.stub == nullptr)
         return false; // an empty agent_ids is a broadcast to the whole gateway: never sent
+    reap_retired();
     const GatewayForwardLane lane = gateway_forward_lane(batch.cmd);
     const bool containment = lane == GatewayForwardLane::kContainment;
     std::unique_lock lock(mu_);
@@ -164,6 +276,7 @@ bool GatewayForwardExecutor::submit(GatewayForwardBatch batch) {
         break;
     case GatewayForwardLane::kOrdinary:
         queue_.push_back(std::move(batch));
+        ordinary_dirty_ = true;
         break;
     }
     publish_depth_locked();
@@ -178,38 +291,58 @@ void GatewayForwardExecutor::worker_loop() {
     std::unique_lock lock(mu_);
     for (;;) {
         ++idle_workers_;
-        cv_.wait(lock, [this] { return stopping_ || work_ready_locked(); });
+        const bool woke = cv_.wait_for(lock, timing_.overflow_idle_retire,
+                                       [this] { return stopping_ || work_ready_locked(); });
         --idle_workers_;
         if (stopping_)
             return; // stop() resolves what is still queued
+        if (!woke) {
+            // UP-11: idle for the whole retire period. An overflow thread (the pool is above
+            // max_workers) moves itself to `retired_`, joined by the next submit() or stop().
+            if (threads_.size() <= max_workers_)
+                continue;
+            const auto self = std::this_thread::get_id();
+            const auto it = std::ranges::find_if(
+                threads_, [&](const std::thread& t) { return t.get_id() == self; });
+            if (it == threads_.end())
+                continue;
+            try {
+                retired_.push_back(std::move(*it));
+            } catch (...) {
+                continue; // stays a member; tried again after the next idle period
+            }
+            threads_.erase(it);
+            return;
+        }
         // Invariant 6/7: a containment batch first, on any worker; then a Guardian rule push
         // within its own bound (7d); an ordinary batch only under the ordinary bound
         // (work_ready_locked held, so one of the three is available). Invariant 7b: only the
         // protective agents with nothing protective in flight.
         GatewayForwardBatch batch;
         Slot slot = Slot::kOrdinary;
+        Ticket ticket = Ticket::kSend;
         bool taken = false;
         try {
-            if (take_protective_locked(containment_, containment_dirty_, batch)) {
+            if (take_protective_locked(containment_, containment_dirty_, batch, ticket)) {
                 slot = Slot::kContainment;
                 taken = true;
             } else if (guard_may_start_locked() &&
-                       take_protective_locked(guard_, guard_dirty_, batch)) {
+                       take_protective_locked(guard_, guard_dirty_, batch, ticket)) {
                 slot = guard_in_flight_ < guard_reserve_ ? Slot::kGuardReserve : Slot::kGuardSpill;
+                taken = true;
+            } else if (ordinary_may_start_locked() && take_ordinary_locked(batch, ticket)) {
                 taken = true;
             }
         } catch (...) {
             // An allocation failure while splitting or marking: nothing was taken. Wait for the
-            // next push or release before scanning again, so this worker does not spin.
+            // next push, release or probe result before scanning again, so this worker does not
+            // spin.
             containment_dirty_ = false;
             guard_dirty_ = false;
+            ordinary_dirty_ = false;
         }
-        if (!taken) {
-            if (queue_.empty() || !ordinary_may_start_locked())
-                continue; // the runnable work was taken by another worker
-            batch = std::move(queue_.front());
-            queue_.pop_front();
-        }
+        if (!taken)
+            continue; // the runnable work was taken by another worker
         ++in_flight_;
         switch (slot) {
         case Slot::kContainment:
@@ -228,7 +361,7 @@ void GatewayForwardExecutor::worker_loop() {
         publish_depth_locked();
         lock.unlock();
         try {
-            run_batch(batch);
+            run_batch(batch, ticket);
         } catch (...) {
             // run_batch resolves every agent on its own exits; an escape here is an allocation
             // failure in its bookkeeping. Logged, not re-resolved (some agents may already be).
@@ -410,7 +543,7 @@ void GatewayForwardExecutor::resolve_all(const GatewayForwardBatch& batch, Gatew
     }
 }
 
-void GatewayForwardExecutor::run_batch(const GatewayForwardBatch& batch) {
+void GatewayForwardExecutor::run_batch(const GatewayForwardBatch& batch, Ticket ticket) {
     const std::string& cmd_id = batch.cmd.command_id();
     const std::string& label = batch.route.label;
     if (batch.agent_ids.empty())
@@ -430,6 +563,30 @@ void GatewayForwardExecutor::run_batch(const GatewayForwardBatch& batch) {
     grpc::Channel* const channel =
         own_connection ? batch.route.protective_channel : batch.route.channel;
 
+    if (ticket == Ticket::kFailFast) {
+        // Invariant 8: this connection's last probe failed under `unreachable_hold` ago.
+        spdlog::debug("Gateway SendCommand for {} ({} agents, cluster '{}'): gateway unreachable "
+                      "at the last attempt; not sent",
+                      ::yuzu::log_id_token(cmd_id), batch.agent_ids.size(), label);
+        resolve_all(batch, GatewayBatchEnd::kUnreachableHeld);
+        return;
+    }
+    // A probe's flag is cleared on every exit (conn_result runs below; this covers a throw).
+    struct ProbeGuard {
+        GatewayForwardExecutor* self;
+        ConnKey key;
+        bool armed;
+        ~ProbeGuard() {
+            if (!armed)
+                return;
+            std::lock_guard lock(self->mu_);
+            if (auto it = self->conn_gates_.find(key); it != self->conn_gates_.end())
+                it->second.probing = false;
+            self->containment_dirty_ = self->guard_dirty_ = self->ordinary_dirty_ = true;
+            self->cv_.notify_all();
+        }
+    } probe_guard{this, ticket == Ticket::kProbe ? conn_key(batch) : ConnKey{},
+                  ticket == Ticket::kProbe};
     // Pre-send: wait for a READY connection. Nothing has been sent, so this is the one place a
     // retry is safe (invariant 1).
     if (channel != nullptr) {
@@ -451,12 +608,16 @@ void GatewayForwardExecutor::run_batch(const GatewayForwardBatch& batch) {
                          "reachable (attempt {})",
                          ::yuzu::log_id_token(cmd_id), batch.agent_ids.size(), label, attempt + 1);
         }
+        bool stopping = false;
+        {
+            std::lock_guard lock(mu_);
+            stopping = stopping_;
+        }
+        if (ticket == Ticket::kProbe || !ready) {
+            probe_guard.armed = false;
+            conn_result(conn_key(batch), ticket, ready, stopping);
+        }
         if (!ready) {
-            bool stopping = false;
-            {
-                std::lock_guard lock(mu_);
-                stopping = stopping_;
-            }
             if (!stopping)
                 spdlog::error("Gateway SendCommand for {} ({} agents, cluster '{}') failed: the "
                               "gateway was not reachable after {} attempts; nothing was sent",
@@ -464,6 +625,32 @@ void GatewayForwardExecutor::run_batch(const GatewayForwardBatch& batch) {
                               timing_.connect_attempts);
             resolve_all(batch,
                         stopping ? GatewayBatchEnd::kShutdownNotSent : GatewayBatchEnd::kNeverSent);
+            return;
+        }
+    }
+
+    probe_guard.armed = false; // no channel: nothing was probed
+
+    // Invariant 9: the last point before sending. Expiry is the command's own field; the
+    // cancel read is the server's (best effort: unreadable means send).
+    if (batch.cmd.has_expires_at() && batch.cmd.expires_at().millis_epoch() > 0 &&
+        std::chrono::system_clock::now() >=
+            std::chrono::system_clock::time_point{
+                std::chrono::milliseconds{batch.cmd.expires_at().millis_epoch()}}) {
+        resolve_all(batch, GatewayBatchEnd::kExpired);
+        return;
+    }
+    if (io_.cancelled) {
+        bool cancelled = false;
+        try {
+            cancelled = io_.cancelled(cmd_id);
+        } catch (...) { // NOLINT(bugprone-empty-catch): unreadable reads as not cancelled
+        }
+        if (cancelled) {
+            spdlog::info("Gateway SendCommand for {} ({} agents): the execution was cancelled "
+                         "while queued; not sent",
+                         ::yuzu::log_id_token(cmd_id), batch.agent_ids.size());
+            resolve_all(batch, GatewayBatchEnd::kCancelled);
             return;
         }
     }
@@ -593,6 +780,14 @@ void GatewayForwardExecutor::run_batch(const GatewayForwardBatch& batch) {
                      ::yuzu::log_id_token(cmd_id), batch.agent_ids.size(),
                      ::yuzu::log_key_token(status.error_message()));
         end = GatewayBatchEnd::kUnavailableSent;
+    } else if (status.error_code() == grpc::StatusCode::RESOURCE_EXHAUSTED && frames == 0 &&
+               req.ByteSizeLong() > kGatewayMaxRequestBytes) {
+        // UP-10: the gateway reads the whole request before it dispatches anything and refuses
+        // one over its request limit, so no agent got this command.
+        spdlog::error("Gateway SendCommand for {} ({} agents): the gateway refused the {}-byte "
+                      "request as too large; nothing was dispatched",
+                      ::yuzu::log_id_token(cmd_id), batch.agent_ids.size(), req.ByteSizeLong());
+        end = GatewayBatchEnd::kTooLarge;
     } else {
         spdlog::warn("Gateway SendCommand RPC for {} failed: {} ({})", ::yuzu::log_id_token(cmd_id),
                      ::yuzu::log_key_token(status.error_message()),
@@ -631,6 +826,7 @@ void GatewayForwardExecutor::stop() noexcept {
         if (t.joinable())
             t.join();
     }
+    reap_retired();
     // Governance F3: every queued batch's outcomes are applied in ONE call per lane (three:
     // containment, rule push, ordinary), so stop() waits for at most one ingest admission per
     // lane (`apply_synthetic` waits one wait budget

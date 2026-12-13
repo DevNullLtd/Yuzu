@@ -71,7 +71,23 @@
 ///      protective command waits behind its own first one. Rule pushes queue behind each other
 ///      and behind containment, never the other way round. The overflow threads are ordinary
 ///      members of the pool (joined by stop(); idle ones wait on `cv_`) and never raise the
-///      ordinary bound.
+///      ordinary bound. An overflow thread idle for `overflow_idle_retire` ends (Gate 4 UP-11);
+///      the pool is never shrunk below `max_workers` this way.
+///   8. One unreachable cluster never holds the pool (Gate 4 UP-1). Per connection (a cluster's
+///      label, and whether the batch uses its protective connection), at most ONE worker waits
+///      for a connection that is not READY: it is the probe. Every other batch for that
+///      connection stays queued, and every worker takes other clusters' batches meanwhile (each
+///      queue is scanned past them). A probe that fails holds the connection's circuit open for
+///      `unreachable_hold` (15 s): a batch for it taken in that time is resolved at once as
+///      `gateway_unreachable`, not delivered, without waiting. The first batch taken after the
+///      hold is the next probe; a probe that connects closes the circuit and releases the queued
+///      batches. A batch whose connection is READY is never held back. So an unreachable cluster
+///      costs at most one worker per connection, for one probe at a time, whatever its backlog.
+///   9. Checked just before sending (Gate 4 UP-2), after the connection wait: a batch whose
+///      command's `expires_at` has passed is resolved as `gateway_forward_expired`, and one whose
+///      execution was cancelled (`GatewayForwardIo::cancelled`) as `gateway_forward_cancelled`;
+///      both not delivered, nothing sent. The cancel read is best effort: if it cannot be read,
+///      the batch is sent (as the direct path would have sent it at once).
 ///
 /// The I/O is injected (`GatewayForwardIo`), so the unit tests drive a real in-process gRPC
 /// ManagementService and record what is applied and counted.
@@ -82,11 +98,13 @@
 #include <cstddef>
 #include <deque>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <grpcpp/grpcpp.h>
@@ -134,6 +152,10 @@ struct GatewayForwardIo {
     std::function<void(const std::string& agent_id, const ::yuzu::agent::v1::CommandResponse&,
                        FrameCapVerdict, PairFrameBudget& budget)>
         capped;
+    /// Invariant 9: true when the execution of `command_id` was cancelled. Called once per batch
+    /// just before sending. Optional; must not throw for a missing or unreadable record (answer
+    /// false), but a throw is contained and read as false.
+    std::function<bool(const std::string& command_id)> cancelled;
 };
 
 struct GatewayForwardTiming {
@@ -150,6 +172,10 @@ struct GatewayForwardTiming {
     /// Invariant 7a: the router time limit and deadline slack of a PROTECTIVE batch.
     int protective_timeout_seconds = 60;
     std::chrono::seconds protective_deadline_slack{15};
+    /// Invariant 8: how long a failed probe keeps a connection's circuit open.
+    std::chrono::milliseconds unreachable_hold{15000};
+    /// Invariant 7 (UP-11): an overflow thread idle this long ends.
+    std::chrono::milliseconds overflow_idle_retire{30000};
 };
 
 /// Invariant 7c: threads a protective batch may start past `max_workers` when no worker is idle.
@@ -226,7 +252,7 @@ public:
 
     /// Sends one batch on the calling thread and resolves every agent (the worker body; public
     /// for the tests). `cancel_slot` registration lets `stop()` cancel it.
-    void run_batch(const GatewayForwardBatch& batch);
+    void run_batch(const GatewayForwardBatch& batch) { run_batch(batch, Ticket::kSend); }
 
     /// Resolves every agent of `batch` with a synthetic terminal FAILURE for `end`, counting it.
     /// Never throws; a failed apply is logged and not retried.
@@ -236,6 +262,26 @@ public:
     [[nodiscard]] std::size_t protective_agents_in_flight() const;
 
 private:
+    /// Invariant 8: how a taken batch treats its connection. kSend: READY (or no channel), send
+    /// as usual. kProbe: not READY and nobody else waiting for it: this worker waits. kFailFast:
+    /// the circuit is open, resolve without waiting.
+    enum class Ticket { kSend, kProbe, kFailFast };
+    using ConnKey = std::pair<std::string, bool>; // cluster label, protective connection
+    struct ConnGate {
+        bool probing = false;
+        std::chrono::steady_clock::time_point open_until{};
+    };
+    void run_batch(const GatewayForwardBatch& batch, Ticket ticket);
+    [[nodiscard]] static ConnKey conn_key(const GatewayForwardBatch& b);
+    [[nodiscard]] static grpc::Channel* conn_channel(const GatewayForwardBatch& b);
+    /// Invariant 8: false when another worker is probing this batch's connection; else sets
+    /// `ticket`. Does not mark anything.
+    [[nodiscard]] bool conn_admits_locked(const GatewayForwardBatch& b, Ticket& ticket) const;
+    /// Records the result of a pre-send wait and re-arms the queue scans.
+    void conn_result(const ConnKey& key, Ticket ticket, bool ready, bool stopping);
+    /// Overflow threads that ended (UP-11); joined by `submit` and `stop()`.
+    void reap_retired();
+
     void worker_loop();
     void publish_depth_locked();
     /// Invariant 6's one admission rule for an ordinary batch.
@@ -248,7 +294,9 @@ private:
     /// protective batch in flight, into `out` and marks those agents busy. False when every
     /// queued batch names only busy agents (then clears `dirty`).
     bool take_protective_locked(std::deque<GatewayForwardBatch>& q, bool& dirty,
-                                GatewayForwardBatch& out);
+                                GatewayForwardBatch& out, Ticket& ticket);
+    /// Invariant 8: moves the first ordinary batch whose connection admits it into `out`.
+    bool take_ordinary_locked(GatewayForwardBatch& out, Ticket& ticket);
     /// What a running batch counts against (invariants 6 and 7d).
     enum class Slot { kContainment, kGuardReserve, kGuardSpill, kOrdinary };
     bool sleep_unless_stopping(std::chrono::milliseconds d);
@@ -291,6 +339,9 @@ private:
     std::unordered_set<std::string> protective_agents_; // invariant 7b
     bool containment_dirty_ = false; // a queued containment batch may have become runnable
     bool guard_dirty_ = false;       // a queued rule push may have become runnable
+    bool ordinary_dirty_ = false;    // a queued ordinary batch may have become runnable (8)
+    std::map<ConnKey, ConnGate> conn_gates_; // invariant 8; one entry per cluster connection
+    std::vector<std::thread> retired_;       // overflow threads that ended (UP-11)
 };
 
 } // namespace yuzu::server

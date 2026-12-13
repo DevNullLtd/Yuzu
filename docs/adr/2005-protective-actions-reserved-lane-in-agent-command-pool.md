@@ -114,6 +114,10 @@ flight is then taken at once, whatever the rule-push backlog, unless 68 or more 
 each hold an unanswered containment call; it then waits for one of those to end, each held at
 most 75 s once sent, plus, before sending, the connection wait and backoff on an unreachable
 gateway (about 21 s by default) and, after the stream ends, the ingest of that call's outcomes.
+Gate 4 (same day, invariant 8) bounds that connection wait across clusters: at most one worker per
+gateway connection waits for one that is not ready, and for 15 s after a failed wait that
+connection's calls are resolved not delivered at once, so an unreachable cluster cannot occupy the
+reserve or the overflow while another cluster's containment waits.
 
 ## Invariants (catastrophic-if-violated)
 
