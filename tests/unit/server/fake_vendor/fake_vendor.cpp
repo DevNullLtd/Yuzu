@@ -1112,31 +1112,41 @@ private:
         return h;
     }
 
-    /// Writes `n` bytes, dripped when `drip`; between drip steps the client's close is watched.
+    /// Writes `n` bytes, dripped when `drip`: `drip_chunk` bytes per step, and `drip_interval`
+    /// between one step and the next. The gap is waited out BEFORE a step (`drip_next_`), never
+    /// after the last one, so a body that has been written whole is recorded as complete at once
+    /// instead of racing the client's close. The client's close is watched during the gap.
     bool emit(const char* d, std::size_t n, const Response& r, bool drip) {
         if (!drip || n == 0)
             return write_all(d, n);
         const std::size_t step = std::max<std::size_t>(r.drip_chunk, 1);
         for (std::size_t i = 0; i < n; i += step) {
+            if (!wait_drip_gap())
+                return false;
             if (!write_all(d + i, std::min(step, n - i)))
                 return false;
-            const auto until = std::min(Clock::now() + r.drip_interval, cap_);
-            while (Clock::now() < until) {
-                if (stopping()) {
-                    end("stop");
-                    return false;
-                }
-                if (peer_gone()) {
-                    rec_.peer_closed = true;
-                    end("peer-closed");
-                    return false;
-                }
-                std::this_thread::sleep_for(Ms(std::min(slice_ms(until), 10)));
-            }
-            if (Clock::now() >= cap_) {
-                end("cap");
+            drip_next_ = std::min(Clock::now() + r.drip_interval, cap_);
+        }
+        return true;
+    }
+
+    /// Waits until `drip_next_` (the previous step's gap), watching stop, the cap and the client.
+    bool wait_drip_gap() {
+        while (Clock::now() < drip_next_) {
+            if (stopping()) {
+                end("stop");
                 return false;
             }
+            if (peer_gone()) {
+                rec_.peer_closed = true;
+                end("peer-closed");
+                return false;
+            }
+            std::this_thread::sleep_for(Ms(std::min(slice_ms(drip_next_), 10)));
+        }
+        if (Clock::now() >= cap_) {
+            end("cap");
+            return false;
         }
         return true;
     }
@@ -1461,6 +1471,7 @@ private:
     std::string head_buf_;
     std::string tail_;
     std::uint64_t chunk_got_ = 0;
+    Clock::time_point drip_next_{}; ///< the earliest time of the next dripped write
 };
 
 // ── Accept loop ──────────────────────────────────────────────────────────────
