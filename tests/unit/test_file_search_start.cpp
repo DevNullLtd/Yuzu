@@ -421,27 +421,30 @@ TEST_CASE("start wrapper: a start token for another search is refused", "[file_s
     CHECK(slice.seen[1].cursor == first.cursor); // passed through, not rewritten into a first step
 }
 
-TEST_CASE("start wrapper: a command run twice under one binding starts one chain",
+TEST_CASE("start wrapper: a first command handed over again is refused without running and issues no token",
           "[file_search][file_search_start]") {
-    for (const auto& [status, why] : {std::pair{Status::busy, "device_busy"}, std::pair{Status::failed, "timed_out"},
-                                      std::pair{Status::ok, "none"}}) {
+    for (const auto& [status, why] : {std::pair{Status::busy, "device_busy"}, std::pair{Status::failed, "timed_out"}}) {
         StartLedger ledger;
         FakeSlice slice;
+        slice.answer(status, why);
         const auto first = run_search_call(request_of(kBindingA), key_of(), ledger, slice.fn());
         REQUIRE_FALSE(first.cursor.empty());
 
-        slice.answer(status, why);
-        const auto second = run_search_call(request_of(kBindingA), key_of(), ledger, slice.fn());
-        CHECK(second.cursor.empty());
-        CHECK(second.rows.size() == 1);
+        const auto again = run_search_call(request_of(kBindingA), key_of(), ledger, slice.fn());
+        CHECK(slice.seen.size() == 1); // not run: a failed slice here would escape the count
+        CHECK(again.status == Status::invalid);
+        CHECK(again.reason == "bad_cursor");
+        CHECK(again.cursor.empty());
+        REQUIRE(again.rows.size() == 1);
+        CHECK(again.rows.back() == format_search_row({.status = Status::invalid, .reason = "bad_cursor"}));
 
         // the first run's token still redeems, once
         slice.answer(Status::ok, "none");
         run_search_call(request_of(kBindingA, first.cursor), key_of(), ledger, slice.fn());
-        REQUIRE(slice.seen.size() == 3);
-        CHECK(slice.seen[2].cursor.empty());
+        REQUIRE(slice.seen.size() == 2);
+        CHECK(slice.seen[1].cursor.empty());
         run_search_call(request_of(kBindingA, first.cursor), key_of(), ledger, slice.fn());
-        CHECK(slice.seen[3].cursor == first.cursor);
+        CHECK(slice.seen[2].cursor == first.cursor);
     }
 }
 
@@ -453,6 +456,8 @@ TEST_CASE("start wrapper: a first step that answered ok leaves its binding begun
     CHECK(run_search_call(request_of(kBindingA), key_of(), ledger, slice.fn()).cursor.empty());
     slice.answer(Status::busy, "device_busy");
     const auto second = run_search_call(request_of(kBindingA), key_of(), ledger, slice.fn());
+    CHECK(slice.seen.size() == 1);
+    CHECK(second.status == Status::invalid);
     CHECK(second.cursor.empty());
     CHECK(second.rows.size() == 1);
 }
@@ -496,7 +501,9 @@ TEST_CASE("start wrapper: a slice that throws outside a chain propagates and lea
                     std::runtime_error);
     CHECK(ledger.begin(kBindingA)); // neither call began a chain
 
-    // a second no-cursor call under a begun binding is outside the chain
-    CHECK_THROWS_AS(run_search_call(request_of(kBindingA), key_of(), ledger, throwing), std::runtime_error);
+    // a second no-cursor call under a begun binding is refused before the slice runs, so nothing throws
+    const auto again = run_search_call(request_of(kBindingA), key_of(), ledger, throwing);
+    CHECK(again.status == Status::invalid);
+    CHECK(again.reason == "bad_cursor");
     CHECK(ledger.issue(kBindingA) != 0); // the entry is intact and holds no outstanding token to disturb
 }

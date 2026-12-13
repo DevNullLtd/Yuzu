@@ -36,6 +36,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 
 namespace yuzu::file_search {
 
@@ -184,21 +185,33 @@ private:
     std::uint64_t next_{1};
 };
 
+/// The one-row answer this wrapper writes itself: the trailer row alone, as the execute seam writes it.
+[[nodiscard]] inline SliceResult wrapper_answer(Status status, std::string reason) {
+    SliceResult out;
+    out.status = status;
+    out.reason = std::move(reason);
+    out.rows = {format_search_row({.status = out.status, .reason = out.reason})};
+    return out;
+}
+
 /// One call of the search, with the start-token rule around the untouched `run` (run_slice in production).
 ///
 /// A CHAIN is the run of calls one approval binding spends on its first step:
 ///   * no cursor and a well-formed binding: `begin` is true once per binding, and that call starts the chain;
 ///   * a cursor that opens as a start token for THIS query and THIS binding and is the binding's outstanding
 ///     serial: it is redeemed (once) and runs as a first step, with its failed count carried on;
-///   * anything else, a second no-cursor call under a begun binding included, is passed through unchanged
-///     and is outside a chain: `run` refuses a start token it was handed as a cursor with bad_cursor,
-///     before the slot.
+///   * no cursor under a binding that has begun: the first command handed over again. It is not run and
+///     answers invalid/bad_cursor with no token, so it cannot add a failed first step the count would
+///     miss; the binding's own token still redeems;
+///   * anything else is passed through unchanged and is outside a chain: `run` refuses a start token it was
+///     handed as a cursor with bad_cursor, before the slot.
 /// A chain call that answered no cursor of its own gets a token: busy keeps the count (it is free), failed
 /// adds one, and none is issued once the count reaches kMaxFailedFirstSteps, or for ok and invalid. The token
 /// is one `cursor` row before the trailer. A chain call whose `run` throws is answered as failed/internal_error
-/// (the one trailer row the execute seam writes) and counted as failed; a throw outside a chain propagates.
-/// A throw while that answer or the token is being built is not caught: the seam answers, with no token. The
-/// slot and the search state are never touched here.
+/// (the trailer row the execute seam writes; the typed status provenance is `file_search:internal_error`, not
+/// the per-OS exception literal, and the after hook runs) and counted as failed; a throw outside a chain
+/// propagates. A throw while that answer or the token is being built is not caught: the seam answers, with no
+/// token. The slot and the search state are never touched here.
 [[nodiscard]] inline SliceResult run_search_call(const Request& req, const CursorKey& key, StartLedger& ledger,
                                                  const std::function<SliceResult(const Request&)>& run) {
     const std::string_view binding =
@@ -211,6 +224,8 @@ private:
     if (!binding.empty()) {
         if (req.cursor.empty()) {
             chain = ledger.begin(binding);
+            if (!chain)
+                return wrapper_answer(Status::invalid, to_token(RequestError::bad_cursor));
         } else if (req.cursor.starts_with(kStartTokenPrefix)) {
             const auto token = decode_start_token(req.cursor, qh, binding, key);
             if (token && ledger.take(binding, token->serial)) {
@@ -228,10 +243,9 @@ private:
     } catch (...) {
         if (!chain)
             throw; // the execute seam answers exactly as for any throw
-        // A first step that throws is a failed one: the seam's own `internal_error` trailer, counted, with its token.
-        out.status = Status::failed;
-        out.reason = to_token(Fault::internal_error);
-        out.rows = {format_search_row({.status = Status::failed, .reason = out.reason})};
+        // A first step that throws is a failed one: the seam's `internal_error` trailer row, counted, with its token
+        // (its typed status provenance is `file_search:internal_error`, as for any answer this wrapper writes).
+        out = wrapper_answer(Status::failed, to_token(Fault::internal_error));
     }
     if (!chain || !out.cursor.empty() || out.rows.empty())
         return out;
