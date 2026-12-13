@@ -30,6 +30,19 @@ a commented-out include neither satisfies nor trips a rule):
      The behavioural proof is the "request target goes on the wire byte for byte" case in
      test_outbound_transport.cpp.
 
+  8. A-G2 / A-G5. The Watchdog class calls `cut()` and nothing else on the guard: no `shutdown(`
+     anywhere in outbound_transport.cpp, and no `fd()` call inside the Watchdog class.
+  9. A-G4 rev 1. The transport has no refusal path of its own (no `refuse_connect`, `dup2(`,
+     `dup3(`); the `set_header_writer` lambda calls `<guard>.mark_request_written()` as its first
+     statement, before `header_writer_fired` is set and before any `.write(`.
+ 10. A-G6 / A-NN10. Exactly one `mark_clean(` call; it passes `.response_complete =
+     response_complete(...)`; a `<wd>.stop()` precedes it in the same function.
+ 11. A-G3 / S4. Every call of `exchange(` (the function that constructs the client) lies inside an
+     `if (<guard>.reserved()) {` block: an unready guard builds no client.
+ 12. A-NS0. `status_fact(` is defined once and called once, and httplib's `res.status` is read
+     only as its argument: "no status" becomes 0 in exactly one place.
+ 13. EC1. Exactly one `set_follow_location(` call in outbound_transport.cpp, with `false`.
+
 Red until outbound_transport.cpp exists (rules 4, 5 and 7 report it missing). The self-test mutates
 in-memory copies (of the real tree, plus a synthetic transport .cpp while the real one is absent)
 and requires each rule to fire, and a comment to satisfy nothing. The single-site gate count is
@@ -110,6 +123,122 @@ def path_encode_problems(b):
     if len(PATH_ENCODE_ANY.findall(b)) != 1:
         found.append(f"{CPP}: expected exactly one set_path_encode( call, found {len(PATH_ENCODE_ANY.findall(b))}")
     return found
+
+
+def brace_scope(b, open_pos):
+    """(start, end) of the {...} whose '{' is at `open_pos` of blanked text `b`."""
+    depth = 0
+    for j in range(open_pos, len(b)):
+        if b[j] == "{":
+            depth += 1
+        elif b[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return open_pos, j + 1
+    return open_pos, len(b)
+
+
+def function_scope(b, pos):
+    """The outermost {...} around `pos` that is not a namespace body (a function or class body)."""
+    best = None
+    while True:
+        start, end = enclosing_scope(b, pos)
+        if start == 0 and end == len(b):
+            return best
+        if re.search(r"\bnamespace\b[^{;]*$", b[max(0, start - 200):start]):
+            return best
+        best = (start, end)
+        pos = start
+
+
+def interface_problems(b):
+    """Rules 8-13 over the blanked transport .cpp."""
+    found = []
+    # 8. watchdog: cut() only
+    if re.search(r"\bshutdown\s*\(", b):
+        found.append(f"{CPP}: calls shutdown( (the watchdog calls CloseGuard::cut() only, A-G2)")
+    m = re.search(r"\bclass\s+Watchdog\b[^{;]*\{", b)
+    if not m:
+        found.append(f"{CPP}: no Watchdog class")
+    else:
+        s0, e0 = brace_scope(b, m.end() - 1)
+        body = b[s0:e0]
+        if not re.search(r"\.\s*cut\s*\(\s*\)", body):
+            found.append(f"{CPP}: the Watchdog does not call <guard>.cut() (A-G2)")
+        if re.search(r"\bfd\s*\(|\bfd_\b|\bguard_fd\b", body):
+            found.append(f"{CPP}: the Watchdog uses the guard's descriptor number (A-G2)")
+    # 9. no refusal of its own; mark_request_written first in the header writer
+    for pat in (r"\brefuse_connect\b", r"\bdup2\s*\(", r"\bdup3\s*\("):
+        if re.search(pat, b):
+            found.append(f"{CPP}: has its own refusal path ({pat}): the close guard refuses (A-G4 rev 1)")
+    hw = re.search(r"\bset_header_writer\s*\(", b)
+    if not hw:
+        found.append(f"{CPP}: no set_header_writer( call")
+    else:
+        brace = b.find("{", b.find("->", hw.end()) if "->" in b[hw.end():hw.end() + 200] else hw.end())
+        s1, e1 = brace_scope(b, brace)
+        body = b[s1 + 1:e1 - 1]
+        first = re.match(r"\s*\w+\s*\.\s*mark_request_written\s*\(\s*\)\s*;", body)
+        if not first:
+            found.append(f"{CPP}: the set_header_writer lambda must call <guard>.mark_request_written() "
+                         "as its first statement, before any byte (A-G4 rev 1)")
+        else:
+            flag = re.search(r"header_writer_fired\s*=\s*true", body)
+            wr = re.search(r"\.\s*write\s*\(", body)
+            if not flag or flag.start() < first.end():
+                found.append(f"{CPP}: header_writer_fired must be set after mark_request_written()")
+            if not wr or wr.start() < first.end():
+                found.append(f"{CPP}: the header writer must write after mark_request_written()")
+    # 10. mark_clean: one call, the real response_complete, the watchdog already stopped
+    mcs = list(re.finditer(r"\bmark_clean\s*\(", b))
+    if len(mcs) != 1:
+        found.append(f"{CPP}: expected exactly one mark_clean( call, found {len(mcs)}")
+    else:
+        pos = mcs[0].start()
+        depth, j = 0, mcs[0].end() - 1
+        while j < len(b):
+            if b[j] == "(":
+                depth += 1
+            elif b[j] == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        args = b[mcs[0].end():j]
+        if not re.search(r"\.\s*response_complete\s*=\s*response_complete\s*\(", args):
+            found.append(f"{CPP}: mark_clean must pass .response_complete = response_complete(<facts>) (A-G6)")
+        fs = function_scope(b, pos)
+        before = b[fs[0]:pos] if fs else ""
+        if not re.search(r"\b\w+\s*\.\s*stop\s*\(\s*\)", before):
+            found.append(f"{CPP}: the watchdog must be stopped before mark_clean in the same function (A-G5)")
+    # 11. an unready guard builds no client
+    rs = re.search(r"\bif\s*\(\s*\w+\s*\.\s*reserved\s*\(\s*\)\s*\)\s*\{", b)
+    calls = [m for m in re.finditer(r"\bexchange\s*\(", b)
+             if not re.search(r"\bvoid\s+$", b[max(0, m.start() - 8):m.start()])]
+    if not rs:
+        found.append(f"{CPP}: no `if (<guard>.reserved()) {{` block (A-G3)")
+    elif not calls:
+        found.append(f"{CPP}: no call of exchange(")
+    else:
+        s2, e2 = brace_scope(b, rs.end() - 1)
+        for c in calls:
+            if not (s2 < c.start() < e2):
+                found.append(f"{CPP}: exchange( is called outside the reserved() block (A-G3)")
+    # 12. one place for "no status"
+    sf_calls = re.findall(r"\bstatus_fact\s*\(", b)
+    if len(sf_calls) != 2:  # the definition and exactly one call
+        found.append(f"{CPP}: status_fact( must be defined once and called once, found {len(sf_calls)} (A-NS0)")
+    res_reads = re.findall(r"\bres\s*\.\s*status\b", b)
+    in_arg = re.findall(r"\bstatus_fact\s*\([^;]*\bres\s*\.\s*status\b", b)
+    if len(res_reads) != len(in_arg) or len(res_reads) != 1:
+        found.append(f"{CPP}: httplib's res.status must be read once, as the argument of status_fact (A-NS0)")
+    # 13. no redirect
+    fl = re.findall(r"\bset_follow_location\s*\(\s*(\w*)\s*\)", b)
+    if fl != ["false"] or len(re.findall(r"\bset_follow_location\s*\(", b)) != 1:
+        found.append(f"{CPP}: expected exactly one set_follow_location(false) (EC1)")
+    return found
+
+
 ENUM_BODY = re.compile(r"enum\s+class\s+OutboundBodyCap\b[^{]*\{(.*?)\};", re.S)
 
 
@@ -233,6 +362,8 @@ def problems(srcs):
                 found.append(f"{CPP}: OutboundBodyCap::{calls[0]} is not a member of the closed set {sorted(members)}")
         # 7. the target is sent as given
         found.extend(path_encode_problems(b))
+        # 8-13. the 0.2a interface
+        found.extend(interface_problems(b))
     # 6. the helper installs no logger
     if HELPER not in srcs:
         found.append(f"{HELPER}: missing")
@@ -255,11 +386,36 @@ GOOD_CPP = """#include "outbound_transport.hpp"
 #include <httplib.h>
 namespace yuzu::server::outbound {
 inline constexpr OutboundBodyCap kTransportBodyCap = OutboundBodyCap::StatusOnly;
-void attempt(const std::string& base) {
+class Watchdog {
+public:
+    explicit Watchdog(CloseGuard& g) : guard_(g) {}
+    void run() { if (guard_.cut()) cut_ = true; }
+private:
+    CloseGuard& guard_;
+    bool cut_ = false;
+};
+constexpr int status_fact(int s) noexcept { return s < 100 ? 0 : s; }
+void exchange(CloseGuard& guard, Watchdog& wd, const std::string& base) {
     httplib::Client cli(base);
     harden_outbound_client(cli, OutboundBodyCap::StatusOnly);
     cli.set_path_encode(false);
-    configure(cli);
+    cli.set_follow_location(false);
+    cli.set_header_writer([&guard](httplib::Stream& s, httplib::Headers& h) -> ssize_t {
+        guard.mark_request_written();
+        st.header_writer_fired = true;
+        return s.write("x", 1);
+    });
+    httplib::Response res;
+    const int status = status_fact(res.status);
+    wd.stop();
+    if (ok) {
+        (void)guard.mark_clean(DrainParams{.response_complete = response_complete(f)});
+    }
+}
+void attempt(CloseGuard& guard, Watchdog& wd, const std::string& base) {
+    if (guard.reserved()) {
+        exchange(guard, wd, base);
+    }
 }
 }
 """
@@ -380,6 +536,44 @@ class SelfTest(unittest.TestCase):
         self.assertNew(self.mutated(CPP, good.replace(line, line + "    cli.set_path_encode(true);\n")))
         # a second construction site
         self.assertNew(self.mutated(CPP, good + "void g() { httplib::Client c2(\"x\"); c2.set_path_encode(false); }\n"))
+
+    def test_interface_rules_8_to_13_each_fire(self):
+        # Mutations of the transport (the real one, or GOOD_CPP while it is absent).
+        src = self.srcs[CPP]
+        def probs(text):
+            return [p for p in self.mutated(CPP, text) if p.startswith(CPP) and p not in self.base]
+        def sub(old, new, count=1):
+            self.assertIn(old, src)
+            return src.replace(old, new, count)
+        # 8. a raw shutdown, or the descriptor number, in the watchdog
+        self.assertTrue(probs(src + "\nvoid f(int fd) { ::shutdown(fd, 2); }\n"))
+        self.assertTrue(probs(sub("guard_.cut()", "guard_.fd()")))
+        # 9. an own refusal path; mark_request_written missing or late (in the header writer, the
+        # last of the transport's calls; the first is the test seam's refusal)
+        self.assertTrue(probs(src + "\nvoid g(int a, int b) { dup3(a, b, 0); }\n"))
+        call = "guard.mark_request_written();"
+        i = src.rindex(call)
+        self.assertTrue(probs(src[:i] + src[i + len(call):]))
+        self.assertTrue(probs(src[:i] + "// " + call + src[i + len(call):]))
+        flag = "st.header_writer_fired = true;"
+        j = src.index(flag, i)
+        self.assertTrue(probs(src[:i] + src[i + len(call):j + len(flag)] + "\n" + call + src[j + len(flag):]))
+        # 10. a constant instead of the real value, a second call, a late stop
+        self.assertTrue(probs(src.replace("response_complete(f)", "true", 1)
+                              if "response_complete(f)" in src else src))
+        self.assertTrue(probs(src + "\nvoid h(CloseGuard& g) { g.mark_clean({}); }\n"))
+        self.assertTrue(probs(sub("wd.stop();", "")) )
+        # 11. exchange called outside the reserved() block
+        self.assertTrue(probs(src + "\nvoid k(CloseGuard& g, Watchdog& w) { exchange(g, w, \"x\"); }\n"))
+        self.assertTrue(probs(sub("guard.reserved()", "true")))
+        # 12. a second place reading httplib's status; the single place removed
+        self.assertTrue(probs(src + "\nint z(const httplib::Response& res) { return std::max(res.status, 0); }\n"))
+        self.assertTrue(probs(sub("status_fact(", "status_fac2(", 1)))
+        # 13. redirects
+        self.assertTrue(probs(sub("set_follow_location(false)", "set_follow_location(true)")))
+        self.assertTrue(probs(sub("set_follow_location(false);", "")))
+        # a comment satisfies nothing
+        self.assertTrue(probs(sub("cli.set_follow_location(false);", "// cli.set_follow_location(false);")))
 
     def test_missing_cpp_is_reported(self):
         m = dict(self.srcs)
