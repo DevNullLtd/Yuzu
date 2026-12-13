@@ -13,7 +13,8 @@
  *  - wipe: a guard that does not zero its buffer at scope exit fails the wipe case.
  *  - payload copies: a Payload that does not wipe its key when destroyed fails the Payload wipe case, which
  *    looks for the key bytes in the storage of a copy that was destroyed.
- *  - types: a copyable TagKey, a throwing move or a third verify answer fails the static_asserts.
+ *  - types: a copyable TagKey or a throwing move fails the static_asserts. A third verify answer fails lexical
+ *    check 5 (tests/test_tag_key_custody_lexical.py), which counts the enumerators of TagMacCheck.
  *  - real platform (Windows, macOS): a key file that is not created through the operating system's
  *    exclusive create and no-replace publish, a second writer that does not read the winner's key back,
  *    or a refusal path that writes, fails the real-filesystem cases (a two-thread first-boot race, a
@@ -37,9 +38,9 @@
  *  - logging: a reason string that carries the key in any spelling (raw, hex, base64) fails the log case,
  *    as does a log line where the capture reaches agent-core; the lexical gate pins the log calls on every
  *    toolchain.
- *  - verify: answering authentic for a flipped byte, for another key, or answering anything but the two
- *    enumerators fails the verify case. A TagKey that keeps bytes after a move or a destroy fails the
- *    wipe case, which looks for the key bytes in the storage of the object that held them.
+ *  - verify: answering authentic_needs_continuity for a flipped byte or for another key fails the verify
+ *    case. A TagKey that keeps bytes after a move or a destroy fails the wipe case, which looks for the key
+ *    bytes in the storage of the object that held them.
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -342,8 +343,9 @@ TEST_CASE("tag key format: WipeOnExit zeroes its buffer when the scope ends", "[
     CHECK(text.find_first_not_of('\0') == std::string::npos);
 }
 
-// verify has two answers and neither means "trusted": a third enumerator is a decision for the owner, and
-// tests/test_tag_key_custody_lexical.py counts the enumerators too.
+// verify has two answers and neither means "trusted": a third enumerator is a decision for the owner. The
+// static_asserts pin the two values; lexical check 5 in tests/test_tag_key_custody_lexical.py counts the
+// enumerators.
 static_assert(static_cast<int>(ag::TagMacCheck::mismatch) == 0);
 static_assert(static_cast<int>(ag::TagMacCheck::authentic_needs_continuity) == 1);
 static_assert(!std::is_copy_constructible_v<ag::TagKey> && !std::is_copy_assignable_v<ag::TagKey>);
