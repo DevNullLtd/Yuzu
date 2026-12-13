@@ -1,0 +1,1132 @@
+/**
+ * test_outbound_close_guard.cpp: the outbound transport's close guard
+ * (server/core/src/outbound_close_guard.hpp, PR 0.2, spike rule S13).
+ *
+ * Ported from the spike's run-0.59.0/harness/src/s13_guard_test.cpp (spike-plan §0 J.8, J.2-A1,
+ * review 3), plus the PR 0.2 requirements: the mark_clean latch, the bounded wait, the J.5 release
+ * order, RST_AFTER_CLEAN, the reserved descriptor and the structural "no access to the outcome".
+ *
+ * Real loopback TCP sockets on ephemeral ports (no fixed port), plain HTTP only: the guard does not
+ * depend on TLS. "The library" is played by the test, which closes its own fd the way httplib does,
+ * except in the httplib cases at the end. Every case's mutant is listed in
+ * tests/unit/server/mutants/outbound_close_guard_mutants.py, which builds this file against
+ * patched COPIES of the header.
+ */
+
+#include "../../../server/core/src/outbound_close_guard.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <httplib.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <fstream>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <type_traits>
+#include <utility>
+
+#include <arpa/inet.h>
+#include <signal.h>
+#include <sys/resource.h>
+
+using namespace yuzu::server::outbound;
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+
+namespace {
+
+/// Scheduling slack for upper time bounds on a loaded shared runner. Every bound below still
+/// separates the guard from its mutant by more than this.
+constexpr auto kSlack = 60ms;
+
+/// A hard end far enough away that only D_drain bounds the wait.
+Clock::time_point far_end() {
+    return Clock::now() + 10s;
+}
+
+DrainParams ok_params(std::chrono::milliseconds d) {
+    return DrainParams{true, true, d, far_end()};
+}
+
+long ms(std::chrono::microseconds us) {
+    return static_cast<long>(us.count() / 1000);
+}
+
+void ignore_sigpipe() {
+    static const bool once = [] {
+        ::signal(SIGPIPE, SIG_IGN);
+        return true;
+    }();
+    (void)once;
+}
+
+int bound_port(int fd) {
+    sockaddr_in a{};
+    socklen_t len = sizeof a;
+    REQUIRE(::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len) == 0);
+    return ntohs(a.sin_port);
+}
+
+sockaddr_in loopback(int port) {
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(static_cast<uint16_t>(port));
+    ::inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    return a;
+}
+
+/// A listener on 127.0.0.1, ephemeral port. `rcvbuf` > 0 shrinks the accepted socket's buffer.
+int make_listener(int rcvbuf, int& port) {
+    const int l = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    REQUIRE(l >= 0);
+    if (rcvbuf > 0)
+        ::setsockopt(l, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
+    const sockaddr_in a = loopback(0);
+    REQUIRE(::bind(l, reinterpret_cast<const sockaddr*>(&a), sizeof a) == 0);
+    REQUIRE(::listen(l, 4) == 0);
+    port = bound_port(l);
+    return l;
+}
+
+int connect_to(int port) {
+    const int c = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    REQUIRE(c >= 0);
+    const int one = 1;
+    ::setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    const sockaddr_in a = loopback(port);
+    REQUIRE(::connect(c, reinterpret_cast<const sockaddr*>(&a), sizeof a) == 0);
+    return c;
+}
+
+/// One connection: `c` is "the library's" client fd, `s` the server's end.
+struct Conn {
+    int l = -1;
+    int c = -1;
+    int s = -1;
+    explicit Conn(int rcvbuf = 0) {
+        ignore_sigpipe();
+        int port = 0;
+        l = make_listener(rcvbuf, port);
+        c = connect_to(port);
+        s = ::accept(l, nullptr, nullptr);
+        REQUIRE(s >= 0);
+    }
+    Conn(const Conn&) = delete;
+    Conn& operator=(const Conn&) = delete;
+    /// The library closes its own fd.
+    void close_client() noexcept {
+        if (c >= 0)
+            ::close(c);
+        c = -1;
+    }
+    ~Conn() {
+        close_client();
+        if (s >= 0)
+            ::close(s);
+        if (l >= 0)
+            ::close(l);
+    }
+};
+
+/// How the peer saw the end within `ms`: "RST", "FIN" (EOF), or "open".
+std::string peer_end(int s, std::chrono::milliseconds within) {
+    const auto dl = Clock::now() + within;
+    char b[65536];
+    for (;;) {
+        int e = 0;
+        socklen_t el = sizeof e;
+        ::getsockopt(s, SOL_SOCKET, SO_ERROR, &e, &el);
+        if (e == ECONNRESET || e == EPIPE)
+            return "RST";
+        const ssize_t n = ::recv(s, b, sizeof b, MSG_DONTWAIT);
+        if (n == 0)
+            return "FIN";
+        if (n < 0 && (errno == ECONNRESET || errno == EPIPE))
+            return "RST";
+        if (Clock::now() >= dl)
+            return "open";
+        if (n < 0)
+            std::this_thread::sleep_for(1ms);
+    }
+}
+
+long outq(int fd) {
+    int v = 0;
+    ::ioctl(fd, SIOCOUTQ, &v);
+    return v;
+}
+
+/// A send queue that stays unacknowledged: small send buffer filled against a receiver that never
+/// reads (window shut), past the peer's delayed ACK, so what remains is durable.
+long fill_durable(int c, int sndbuf = 4096) {
+    ::setsockopt(c, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof sndbuf);
+    const int fl = ::fcntl(c, F_GETFL);
+    ::fcntl(c, F_SETFL, fl | O_NONBLOCK);
+    char blk[1024];
+    std::memset(blk, 'z', sizeof blk);
+    for (int round = 0; round < 3; ++round) {
+        while (::send(c, blk, sizeof blk, MSG_NOSIGNAL) > 0) {
+        }
+        std::this_thread::sleep_for(100ms);
+    }
+    ::fcntl(c, F_SETFL, fl);
+    return outq(c);
+}
+
+/// A peer thread that reads (and discards) after `delay`, every `period`, `chunk` bytes at a time,
+/// until destroyed. Joined in the destructor, so a failing REQUIRE cannot leave it running.
+class PeerReader {
+public:
+    PeerReader(int s, std::chrono::milliseconds delay, std::chrono::milliseconds period = 1ms,
+               std::size_t chunk = 65536)
+        : th_([this, s, delay, period, chunk] {
+              const auto start = Clock::now() + delay;
+              while (!stop_ && Clock::now() < start)
+                  std::this_thread::sleep_for(1ms);
+              std::string b(chunk, '\0');
+              while (!stop_) {
+                  ::recv(s, b.data(), b.size(), MSG_DONTWAIT);
+                  std::this_thread::sleep_for(period);
+              }
+          }) {}
+    PeerReader(const PeerReader&) = delete;
+    PeerReader& operator=(const PeerReader&) = delete;
+    void stop() {
+        stop_ = true;
+        if (th_.joinable())
+            th_.join();
+    }
+    ~PeerReader() { stop(); }
+
+private:
+    std::atomic<bool> stop_{false};
+    std::thread th_;
+};
+
+/// Lowers RLIMIT_NOFILE so the next open() fails with EMFILE; restored on destruction.
+class NoFreeDescriptors {
+public:
+    NoFreeDescriptors() {
+        REQUIRE(::getrlimit(RLIMIT_NOFILE, &saved_) == 0);
+        const int probe = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+        REQUIRE(probe >= 0);
+        ::close(probe); // `probe` is the lowest free number: a limit of it leaves none free
+        rlimit lim = saved_;
+        lim.rlim_cur = static_cast<rlim_t>(probe);
+        REQUIRE(::setrlimit(RLIMIT_NOFILE, &lim) == 0);
+    }
+    NoFreeDescriptors(const NoFreeDescriptors&) = delete;
+    NoFreeDescriptors& operator=(const NoFreeDescriptors&) = delete;
+    ~NoFreeDescriptors() { ::setrlimit(RLIMIT_NOFILE, &saved_); }
+
+private:
+    rlimit saved_{};
+};
+
+std::string header_code_without_comments() {
+    std::ifstream in(std::string(YUZU_SERVER_SRC_DIR) + "/outbound_close_guard.hpp");
+    REQUIRE(in.good());
+    std::string out, line;
+    while (std::getline(in, line)) {
+        const auto cut = line.find("//");
+        out += line.substr(0, cut);
+        out += '\n';
+    }
+    return out;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------------------------
+// J.3: the FIN-aware unacked measure.
+
+TEST_CASE("close guard J.3: fin_outstanding is 1 only in FIN_WAIT1, CLOSING and LAST_ACK",
+          "[outbound_close_guard]") {
+    struct Row {
+        int st;
+        int want;
+    };
+    const Row rows[] = {{TCP_ESTABLISHED, 0}, {TCP_SYN_SENT, 0}, {TCP_SYN_RECV, 0},
+                        {TCP_FIN_WAIT1, 1},   {TCP_FIN_WAIT2, 0}, {TCP_TIME_WAIT, 0},
+                        {TCP_CLOSE, 0},       {TCP_CLOSE_WAIT, 0}, {TCP_LAST_ACK, 1},
+                        {TCP_LISTEN, 0},      {TCP_CLOSING, 1}};
+    for (const auto& r : rows) {
+        INFO("tcp state " << r.st);
+        CHECK(fin_outstanding(r.st) == r.want);
+    }
+}
+
+TEST_CASE("close guard J.3: before our FIN every queued byte is payload (no FIN subtracted)",
+          "[outbound_close_guard]") {
+    // The unconditional -1 undercounts here by one byte, the unsafe direction: with one byte
+    // queued it would read 0 and release CLEAN.
+    Conn p(2048);
+    const long q = fill_durable(p.c);
+    const UnackedReading u = read_unacked_payload(p.c);
+    INFO("queued " << q << " outq " << u.outq << " unacked " << u.value);
+    REQUIRE(q > 0);
+    CHECK(u.settled);
+    CHECK(u.state == TCP_ESTABLISHED);
+    CHECK(u.outq > 0);
+    CHECK(u.value == u.outq);
+}
+
+TEST_CASE("close guard J.3: in FIN_WAIT1 only the FIN is subtracted", "[outbound_close_guard]") {
+    Conn p(2048);
+    const int fl = ::fcntl(p.c, F_GETFL);
+    ::fcntl(p.c, F_SETFL, fl | O_NONBLOCK);
+    char blk[4096];
+    std::memset(blk, 'x', sizeof blk);
+    while (::send(p.c, blk, sizeof blk, MSG_NOSIGNAL) > 0) {
+    }
+    ::fcntl(p.c, F_SETFL, fl);
+    std::this_thread::sleep_for(5ms);
+    const long before = outq(p.c);
+    ::shutdown(p.c, SHUT_WR);
+    std::this_thread::sleep_for(5ms);
+    const UnackedReading u = read_unacked_payload(p.c);
+    INFO("before FIN " << before << " state " << u.state << " outq " << u.outq);
+    REQUIRE(before > 0);
+    CHECK(u.state == TCP_FIN_WAIT1);
+    CHECK(u.outq == before + 1);
+    CHECK(u.value == before);
+}
+
+TEST_CASE("close guard J.3: FIN acknowledged and nothing queued reads 0", "[outbound_close_guard]") {
+    Conn p;
+    ::shutdown(p.c, SHUT_WR);
+    std::this_thread::sleep_for(5ms);
+    const UnackedReading u = read_unacked_payload(p.c);
+    CHECK(u.state == TCP_FIN_WAIT2);
+    CHECK(u.value == 0);
+}
+
+TEST_CASE("close guard J.3: never connected (not a socket, refused) reads 0",
+          "[outbound_close_guard]") {
+    const int dn = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    REQUIRE(dn >= 0);
+    const UnackedReading u1 = read_unacked_payload(dn);
+    ::close(dn);
+    CHECK(u1.settled);
+    CHECK(u1.no_socket);
+    CHECK(u1.value == 0);
+
+    // Bound, not listening: the connect is refused and the socket reads CLOSE.
+    const int holder = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    const sockaddr_in any = loopback(0);
+    REQUIRE(::bind(holder, reinterpret_cast<const sockaddr*>(&any), sizeof any) == 0);
+    const sockaddr_in a = loopback(bound_port(holder));
+    const int c = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(::connect(c, reinterpret_cast<const sockaddr*>(&a), sizeof a) != 0);
+    const UnackedReading u2 = read_unacked_payload(c);
+    ::close(c);
+    ::close(holder);
+    CHECK(u2.settled);
+    CHECK(u2.state == TCP_CLOSE);
+    CHECK(u2.value == 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Behaviour 1: starts not-CLEAN; every unmarked path is RST.
+
+TEST_CASE("close guard B1: an exception unwinding through an unmarked guard releases with RST",
+          "[outbound_close_guard]") {
+    Conn p;
+    ReleaseRecord r;
+    try {
+        CloseGuard g(r);
+        REQUIRE(g.adopt(p.c));
+        p.close_client(); // the library closes its own fd
+        throw std::runtime_error("send threw");
+    } catch (const std::runtime_error&) {
+    }
+    const std::string e = peer_end(p.s, 200ms);
+    CHECK(e == "RST");
+    CHECK(r.released);
+    CHECK(r.abortive);
+    CHECK(r.decision.reason == CleanReason::NotMarked);
+}
+
+TEST_CASE("close guard B1: an early return without mark_clean releases with RST, ABORT_NOT_MARKED",
+          "[outbound_close_guard]") {
+    Conn p;
+    ReleaseRecord r;
+    const auto f = [&]() -> int {
+        CloseGuard g(r);
+        REQUIRE(g.adopt(p.c));
+        p.close_client();
+        return 7;
+    };
+    CHECK(f() == 7);
+    const std::string e = peer_end(p.s, 200ms);
+    CHECK(e == "RST");
+    CHECK(r.abortive);
+    CHECK(clean_reason_name(r.decision.reason) == "ABORT_NOT_MARKED");
+    CHECK_FALSE(r.decision.clean());
+}
+
+TEST_CASE("close guard B1: payload queued before our FIN is never CLEAN",
+          "[outbound_close_guard]") {
+    Conn p(2048);
+    const long q = fill_durable(p.c);
+    REQUIRE(q > 0);
+    ReleaseRecord r;
+    CleanDecision d;
+    {
+        CloseGuard g(r);
+        REQUIRE(g.adopt(p.c));
+        p.close_client();
+        d = g.mark_clean(ok_params(kDrainFloor));
+    }
+    const std::string e = peer_end(p.s, 300ms);
+    INFO("unacked at mark " << d.at_mark.value << " reason " << clean_reason_name(d.reason));
+    CHECK_FALSE(d.clean());
+    CHECK(d.reason == CleanReason::AbortUnackedTimeout);
+    CHECK(r.abortive);
+    CHECK(e == "RST");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Behaviour 3: wait, settle, judge once (J.2-A1); the drain (J.6); bounds; RST_AFTER_CLEAN.
+
+TEST_CASE("close guard J.6: a CLEAN release drains unread data and ends with FIN",
+          "[outbound_close_guard]") {
+    Conn p;
+    const char hello[] = "server bytes the client never read, e.g. a close_notify";
+    ::send(p.s, hello, sizeof hello, 0);
+    ::shutdown(p.s, SHUT_WR);
+    std::this_thread::sleep_for(5ms);
+    ReleaseRecord r;
+    CleanDecision d;
+    {
+        CloseGuard g(r);
+        REQUIRE(g.adopt(p.c));
+        ::shutdown(p.c, SHUT_RDWR); // as httplib 0.59.0 does before its close
+        p.close_client();
+        d = g.mark_clean(ok_params(kDrainFloor));
+    }
+    const std::string e = peer_end(p.s, 200ms);
+    INFO("drained " << r.drained << " end " << drain_end_name(r.drain_end));
+    CHECK(d.clean());
+    CHECK_FALSE(r.abortive);
+    CHECK(r.drained == static_cast<long>(sizeof hello));
+    CHECK(r.drain_end == DrainEnd::PeerClosed);
+    CHECK(r.annotation == ReleaseAnnotation::None);
+    CHECK(e == "FIN");
+}
+
+TEST_CASE("close guard J.6 control: without the drain, unread data draws a kernel RST",
+          "[outbound_close_guard]") {
+    Conn p;
+    ::send(p.s, "unread", 6, 0);
+    std::this_thread::sleep_for(5ms);
+    p.close_client();
+    CHECK(peer_end(p.s, 200ms) == "RST");
+}
+
+TEST_CASE("close guard J.2-A1: bytes acked during the wait give CLEAN_AFTER_WAIT and a FIN",
+          "[outbound_close_guard]") {
+    Conn p(2048);
+    const long q = fill_durable(p.c);
+    REQUIRE(q > 0);
+    ReleaseRecord r;
+    CleanDecision d;
+    const auto dd = 200ms;
+    {
+        PeerReader rd(p.s, 15ms);
+        {
+            CloseGuard g(r);
+            REQUIRE(g.adopt(p.c));
+            p.close_client();
+            d = g.mark_clean(ok_params(dd));
+        }
+        rd.stop();
+    }
+    const std::string e = peer_end(p.s, 300ms);
+    INFO("wait " << ms(d.wait) << " ms, polls " << d.wait_polls << ", drain " << ms(r.drain_time)
+                 << " ms, end " << drain_end_name(r.drain_end) << ", peer " << e);
+    CHECK(d.reason == CleanReason::CleanAfterWait);
+    CHECK(clean_reason_name(d.reason) == "CLEAN_AFTER_WAIT");
+    CHECK(d.wait >= 10ms);
+    CHECK(d.wait < dd);
+    CHECK_FALSE(r.abortive);
+    CHECK(d.wait + r.drain_time <= dd + kSlack); // one shared deadline
+    CHECK(e == "FIN");
+}
+
+TEST_CASE("close guard J.2-A1: still unacked at D_drain gives ABORT_UNACKED_TIMEOUT, no later",
+          "[outbound_close_guard]") {
+    Conn p(2048);
+    const long q = fill_durable(p.c);
+    REQUIRE(q > 0);
+    ReleaseRecord r;
+    CleanDecision d;
+    const auto dd = 60ms;
+    {
+        CloseGuard g(r);
+        REQUIRE(g.adopt(p.c));
+        p.close_client();
+        d = g.mark_clean(ok_params(dd));
+    }
+    const std::string e = peer_end(p.s, 300ms);
+    INFO("wait " << ms(d.wait) << " ms, unacked at mark " << d.at_mark.value);
+    CHECK_FALSE(d.clean());
+    CHECK(clean_reason_name(d.reason) == "ABORT_UNACKED_TIMEOUT");
+    CHECK(d.wait >= dd);
+    CHECK(d.wait <= dd + kSlack); // ends at D_drain (a 10 x D_drain wait is 600 ms)
+    CHECK(r.abortive);
+    CHECK(e == "RST");
+}
+
+TEST_CASE("close guard J.7: decided ABORT, the queue then drains before release: still RST",
+          "[outbound_close_guard]") {
+    Conn p(2048);
+    const long q = fill_durable(p.c);
+    REQUIRE(q > 0);
+    ReleaseRecord r;
+    CleanDecision d;
+    long outq_before_release = -1;
+    {
+        CloseGuard g(r);
+        REQUIRE(g.adopt(p.c));
+        p.close_client();
+        d = g.mark_clean(ok_params(kDrainFloor));
+        PeerReader rd(p.s, 0ms); // the peer reads: the queue is acknowledged now
+        for (int i = 0; i < 2000; ++i) {
+            outq_before_release = outq(g.fd());
+            if (outq_before_release == 0)
+                break;
+            std::this_thread::sleep_for(1ms);
+        }
+        rd.stop();
+    }
+    const std::string e = peer_end(p.s, 300ms);
+    CHECK(d.reason == CleanReason::AbortUnackedTimeout);
+    CHECK(outq_before_release == 0);
+    CHECK(r.at_release.value == 0);
+    CHECK(r.decision.reason == CleanReason::AbortUnackedTimeout);
+    CHECK(r.abortive);
+    CHECK(e == "RST");
+}
+
+TEST_CASE("close guard J.2-A1: a receive queue over 64 KiB gives ABORT_RECVQ_OVER_CAP",
+          "[outbound_close_guard]") {
+    Conn p;
+    const std::string big(80 * 1024, 'y');
+    ::send(p.s, big.data(), big.size(), MSG_NOSIGNAL);
+    long inq = 0;
+    for (int i = 0; i < 500 && inq < static_cast<long>(big.size()); ++i) {
+        inq = recv_queue_bytes(p.c);
+        std::this_thread::sleep_for(1ms);
+    }
+    REQUIRE(inq == static_cast<long>(big.size()));
+    ReleaseRecord r;
+    CleanDecision d;
+    {
+        CloseGuard g(r);
+        REQUIRE(g.adopt(p.c));
+        p.close_client();
+        d = g.mark_clean(ok_params(kDrainFloor));
+    }
+    const std::string e = peer_end(p.s, 300ms);
+    CHECK(d.reason == CleanReason::AbortRecvqOverCap);
+    CHECK(clean_reason_name(d.reason) == "ABORT_RECVQ_OVER_CAP");
+    CHECK(d.recvq_at_mark == inq);
+    CHECK(d.at_mark.value == 0);
+    CHECK(r.abortive);
+    CHECK(e == "RST");
+}
+
+TEST_CASE("close guard J.2: send failed and body not handed are refused at once, with RST",
+          "[outbound_close_guard]") {
+    ReleaseRecord r1, r2;
+    std::string e1, e2;
+    {
+        Conn p;
+        {
+            CloseGuard g(r1);
+            REQUIRE(g.adopt(p.c));
+            p.close_client();
+            (void)g.mark_clean(DrainParams{false, true, kDrainFloor, far_end()});
+        }
+        e1 = peer_end(p.s, 200ms);
+    }
+    {
+        Conn p;
+        {
+            CloseGuard g(r2);
+            REQUIRE(g.adopt(p.c));
+            p.close_client();
+            (void)g.mark_clean(DrainParams{true, false, kDrainFloor, far_end()});
+        }
+        e2 = peer_end(p.s, 200ms);
+    }
+    CHECK(clean_reason_name(r1.decision.reason) == "ABORT_SEND_FAILED");
+    CHECK(r1.decision.wait_polls == 0);
+    CHECK(r1.abortive);
+    CHECK(e1 == "RST");
+    CHECK(clean_reason_name(r2.decision.reason) == "ABORT_BODY_NOT_HANDED");
+    CHECK(r2.decision.wait_polls == 0);
+    CHECK(r2.abortive);
+    CHECK(e2 == "RST");
+}
+
+TEST_CASE("close guard J.2-A1: a queue that shrinks but is not empty at D_drain is ABORT then",
+          "[outbound_close_guard]") {
+    // Review 3: neither "progress re-arms the deadline" nor "progress counts as CLEAN".
+    Conn p(2048);
+    const long q = fill_durable(p.c, 65536);
+    REQUIRE(q > 0);
+    ReleaseRecord r;
+    CleanDecision d;
+    const auto dd = 60ms;
+    {
+        PeerReader rd(p.s, 0ms, 4ms, 1024); // slow: about 1 KiB every 4 ms
+        {
+            CloseGuard g(r);
+            REQUIRE(g.adopt(p.c));
+            p.close_client();
+            d = g.mark_clean(ok_params(dd));
+        }
+        rd.stop();
+    }
+    const std::string e = peer_end(p.s, 300ms);
+    INFO("queued " << q << " at mark " << d.at_mark.value << " wait " << ms(d.wait) << " ms");
+    CHECK(d.at_mark.value > 0);
+    CHECK(d.at_mark.value < q);
+    CHECK(d.reason == CleanReason::AbortUnackedTimeout);
+    CHECK(d.wait >= dd);
+    CHECK(d.wait <= dd + kSlack);
+    CHECK(r.abortive);
+    CHECK(e == "RST");
+}
+
+TEST_CASE("close guard J.2-A1: the wait and the drain share one D_drain deadline",
+          "[outbound_close_guard]") {
+    // The peer starts reading late and never closes: the drain runs to the deadline the wait
+    // started. A fresh drain deadline would end about 120 ms later.
+    Conn p(2048);
+    const long q = fill_durable(p.c);
+    REQUIRE(q > 0);
+    ReleaseRecord r;
+    CleanDecision d;
+    const auto dd = 200ms;
+    {
+        PeerReader rd(p.s, 120ms);
+        {
+            CloseGuard g(r);
+            REQUIRE(g.adopt(p.c));
+            p.close_client();
+            d = g.mark_clean(ok_params(dd));
+        }
+        rd.stop();
+    }
+    INFO("wait " << ms(d.wait) << " ms, drain " << ms(r.drain_time) << " ms, end "
+                 << drain_end_name(r.drain_end));
+    CHECK(d.clean());
+    CHECK(d.wait >= 100ms);
+    CHECK(r.drain_end == DrainEnd::Deadline);
+    CHECK(d.wait + r.drain_time <= dd + kSlack);
+    CHECK_FALSE(r.abortive);
+}
+
+TEST_CASE("close guard: D_drain is floored and capped, then bounded by the hard end",
+          "[outbound_close_guard]") {
+    STATIC_REQUIRE(kDrainFloor == 50ms);
+    STATIC_REQUIRE(kDrainDefault == 250ms);
+    STATIC_REQUIRE(kDrainCeiling == 1000ms);
+    STATIC_REQUIRE(kReturnMargin == 50ms);
+    CHECK(clamp_drain(0ms) == kDrainFloor);
+    CHECK(clamp_drain(-5ms) == kDrainFloor);
+    CHECK(clamp_drain(300ms) == 300ms);
+    CHECK(clamp_drain(std::chrono::hours(1)) == kDrainCeiling);
+    const auto t = Clock::now();
+    CHECK(bounded_drain(300ms, t, t + 10s) == 300ms);
+    CHECK(bounded_drain(1000ms, t, t + 501ms) == 451ms);
+    CHECK(bounded_drain(300ms, t, t + 20ms) == 0ms);  // inside the margin: no budget
+    CHECK(bounded_drain(300ms, t, t - 1s) == 0ms);    // already past: never negative
+    CHECK(bounded_drain(0ms, t, t + 10s) == kDrainFloor);
+
+    // A 0 ms request against an unacked peer still waits the floor.
+    Conn p(2048);
+    REQUIRE(fill_durable(p.c) > 0);
+    ReleaseRecord r;
+    CleanDecision d;
+    {
+        CloseGuard g(r);
+        REQUIRE(g.adopt(p.c));
+        p.close_client();
+        d = g.mark_clean(ok_params(0ms));
+    }
+    CHECK(d.d_drain_clamped == kDrainFloor);
+    CHECK(d.budget == kDrainFloor);
+    CHECK(d.wait >= kDrainFloor);
+    CHECK(d.reason == CleanReason::AbortUnackedTimeout);
+}
+
+TEST_CASE("close guard: a CLEAN request 1 ms before D with an unacked peer returns by D + 500 ms",
+          "[outbound_close_guard]") {
+    Conn p(2048);
+    REQUIRE(fill_durable(p.c) > 0);
+    const auto D = Clock::now() + 1ms;
+    const auto hard_end = D + 500ms;
+    ReleaseRecord r;
+    CleanDecision d;
+    {
+        CloseGuard g(r);
+        REQUIRE(g.adopt(p.c));
+        p.close_client();
+        d = g.mark_clean(DrainParams{true, true, kDrainCeiling, hard_end});
+    }
+    const auto done = Clock::now();
+    INFO("budget " << d.budget.count() << " ms, wait " << ms(d.wait) << " ms");
+    CHECK(done <= hard_end);
+    CHECK(d.budget < kDrainCeiling);
+    CHECK(d.budget <= 500ms - kReturnMargin);
+    CHECK(d.reason == CleanReason::AbortUnackedTimeout);
+    CHECK(r.abortive);
+}
+
+TEST_CASE("close guard: past the hard end nothing is waited for", "[outbound_close_guard]") {
+    Conn p(2048);
+    REQUIRE(fill_durable(p.c) > 0);
+    ReleaseRecord r;
+    CleanDecision d;
+    const auto t0 = Clock::now();
+    {
+        CloseGuard g(r);
+        REQUIRE(g.adopt(p.c));
+        p.close_client();
+        d = g.mark_clean(DrainParams{true, true, kDrainDefault, t0 - 1ms});
+    }
+    CHECK(d.budget == 0ms);
+    CHECK(Clock::now() - t0 < kDrainFloor);
+    CHECK(d.reason == CleanReason::AbortUnackedTimeout);
+    CHECK(r.abortive);
+}
+
+TEST_CASE("close guard: an RST after a CLEAN decision (SHUT_RDWR limit) is RST_AFTER_CLEAN, still "
+          "CLEAN",
+          "[outbound_close_guard]") {
+    // httplib 0.59.0 shuts the socket down with SHUT_RDWR before closing it; peer data arriving
+    // after that resets the connection in the kernel. Accepted and classified, never an error.
+    Conn p;
+    ReleaseRecord r;
+    CleanDecision d;
+    {
+        CloseGuard g(r);
+        REQUIRE(g.adopt(p.c));
+        ::shutdown(p.c, SHUT_RDWR);
+        p.close_client();
+        d = g.mark_clean(ok_params(200ms));
+        REQUIRE(d.clean());
+        ::send(p.s, "late close_notify", 17, MSG_NOSIGNAL); // the peer answers late
+        std::this_thread::sleep_for(20ms);
+    }
+    INFO("drain end " << drain_end_name(r.drain_end));
+    CHECK(r.drain_end == DrainEnd::RstObserved);
+    CHECK(r.annotation == ReleaseAnnotation::RstAfterClean);
+    CHECK(annotation_name(r.annotation) == "RST_AFTER_CLEAN");
+    CHECK(r.decision.clean()); // the decision is unchanged
+    CHECK(r.decision.reason == d.reason);
+    CHECK_FALSE(r.abortive);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Behaviour 2: mark_clean is latched.
+
+TEST_CASE("close guard B2: ABORT first, the peer then reads, a second call still returns ABORT "
+          "and the release is RST",
+          "[outbound_close_guard]") {
+    // Review 3 S2, the reviewer's case.
+    Conn p(2048);
+    REQUIRE(fill_durable(p.c) > 0);
+    ReleaseRecord r;
+    CleanDecision first, second;
+    {
+        CloseGuard g(r);
+        REQUIRE(g.adopt(p.c));
+        p.close_client();
+        first = g.mark_clean(ok_params(kDrainFloor));
+        {
+            PeerReader rd(p.s, 0ms);
+            for (int i = 0; i < 2000 && outq(g.fd()) != 0; ++i)
+                std::this_thread::sleep_for(1ms);
+            rd.stop();
+        }
+        REQUIRE(outq(g.fd()) == 0);
+        const auto t = Clock::now();
+        second = g.mark_clean(ok_params(kDrainFloor));
+        CHECK(Clock::now() - t < kDrainFloor); // no second wait
+    }
+    const std::string e = peer_end(p.s, 300ms);
+    CHECK(first.reason == CleanReason::AbortUnackedTimeout);
+    CHECK(second.reason == CleanReason::AbortUnackedTimeout);
+    CHECK(second.wait == first.wait);
+    CHECK(second.wait_polls == first.wait_polls);
+    CHECK(r.decision.reason == CleanReason::AbortUnackedTimeout);
+    CHECK(r.abortive);
+    CHECK(e == "RST");
+}
+
+TEST_CASE("close guard B2: CLEAN first, a second call changes nothing and re-arms no deadline",
+          "[outbound_close_guard]") {
+    Conn p;
+    ReleaseRecord r;
+    CleanDecision first, second;
+    const auto dd = 150ms;
+    Clock::time_point t_first;
+    {
+        CloseGuard g(r);
+        REQUIRE(g.adopt(p.c));
+        p.close_client();
+        t_first = Clock::now();
+        first = g.mark_clean(ok_params(dd));
+        std::this_thread::sleep_for(120ms);
+        second = g.mark_clean(DrainParams{false, false, dd, far_end()});
+    } // the peer never closes: the drain runs to the FIRST call's deadline
+    const auto total = Clock::now() - t_first;
+    const std::string e = peer_end(p.s, 300ms);
+    INFO("first mark to end of release: "
+         << std::chrono::duration_cast<std::chrono::milliseconds>(total).count() << " ms");
+    CHECK(first.reason == CleanReason::CleanImmediate);
+    CHECK(second.reason == CleanReason::CleanImmediate);
+    CHECK(r.decision.reason == CleanReason::CleanImmediate);
+    CHECK(r.drain_end == DrainEnd::Deadline);
+    CHECK(total <= dd + kSlack); // a re-armed deadline ends about 270 ms after the first call
+    CHECK_FALSE(r.abortive);
+    CHECK(e == "FIN");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Behaviour 4: the library's fd is closed before the guard's dup (J.5).
+
+TEST_CASE("close guard B4: release runs the library close first, then releases the dup",
+          "[outbound_close_guard]") {
+    Conn p;
+    ReleaseRecord r;
+    bool dup_open_during_library_close = false;
+    bool dup_was_same_socket = false;
+    {
+        CloseGuard g(r);
+        REQUIRE(g.adopt(p.c));
+        const int dup_no = g.fd();
+        struct stat sc {};
+        REQUIRE(::fstat(p.c, &sc) == 0);
+        g.release([&]() noexcept {
+            struct stat sd {};
+            dup_open_during_library_close = ::fstat(dup_no, &sd) == 0;
+            dup_was_same_socket = dup_open_during_library_close && sd.st_ino == sc.st_ino;
+            p.close_client();
+        });
+        CHECK(g.fd() == -1);
+    }
+    const std::string e = peer_end(p.s, 200ms);
+    CHECK(dup_open_during_library_close);
+    CHECK(dup_was_same_socket);
+    CHECK(r.library_close_called);
+    CHECK(r.lib_fd == LibFdState::Closed);
+    CHECK(p.c == -1);
+    CHECK(r.abortive);
+    CHECK(e == "RST"); // the dup's close was the last one, so the RST went at once
+}
+
+TEST_CASE("close guard B4: released while the library still holds the fd: recorded, RST waits",
+          "[outbound_close_guard]") {
+    Conn p1;
+    ReleaseRecord r1;
+    {
+        CloseGuard g(r1);
+        REQUIRE(g.adopt(p1.c));
+        p1.close_client();
+    }
+    Conn p2;
+    ReleaseRecord r2;
+    {
+        CloseGuard g(r2);
+        REQUIRE(g.adopt(p2.c));
+    } // the library fd is still open: the contract is broken
+    const std::string before = peer_end(p2.s, 100ms);
+    p2.close_client(); // the RST comes only now, at a close the guard does not control
+    const std::string after = peer_end(p2.s, 200ms);
+    CHECK(r1.lib_fd == LibFdState::Closed);
+    CHECK_FALSE(r1.library_close_called);
+    CHECK(r2.lib_fd == LibFdState::StillOpen);
+    CHECK(before == "open");
+    CHECK(after == "RST");
+}
+
+// ---------------------------------------------------------------------------------------------
+// R-a additions: the reserved descriptor, adopt failure, the second adopt.
+
+TEST_CASE("close guard R-a: the descriptor is reserved at construction", "[outbound_close_guard]") {
+    ReleaseRecord r;
+    CloseGuard g(r);
+    CHECK(g.reserved());
+    CHECK(r.reserved);
+    CHECK(g.fd() >= 0);
+}
+
+TEST_CASE("close guard R-a: no descriptor to reserve: reserved() is false and adopt refuses the "
+          "connect",
+          "[outbound_close_guard]") {
+    ignore_sigpipe();
+    int port = 0;
+    const int l = make_listener(0, port);
+    const int sock = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0); // made before the limit
+    REQUIRE(sock >= 0);
+    ReleaseRecord r;
+    std::optional<CloseGuard> g;
+    {
+        NoFreeDescriptors limit;
+        g.emplace(r);
+    }
+    CHECK_FALSE(g->reserved());
+    CHECK_FALSE(r.reserved);
+    CHECK_FALSE(g->adopt(sock)); // fails closed
+    CHECK(r.adopt_failed);
+    const sockaddr_in a = loopback(port);
+    CHECK(::connect(sock, reinterpret_cast<const sockaddr*>(&a), sizeof a) != 0);
+    const CleanDecision d = g->mark_clean(ok_params(kDrainFloor));
+    CHECK(d.reason == CleanReason::AbortAdoptFailed);
+    CHECK(clean_reason_name(d.reason) == "ABORT_ADOPT_FAILED");
+    g.reset();
+    ::close(sock);
+    ::close(l);
+}
+
+TEST_CASE("close guard R-a: adopting a second socket releases the earlier attempt's dup with RST",
+          "[outbound_close_guard]") {
+    // Review 3: never drained out by the kernel after the return.
+    Conn a(2048);
+    Conn b;
+    REQUIRE(fill_durable(a.c) > 0);
+    ReleaseRecord r;
+    std::string ea;
+    {
+        CloseGuard g(r);
+        REQUIRE(g.adopt(a.c));
+        a.close_client();
+        REQUIRE(g.adopt(b.c));
+        b.close_client();
+        ea = peer_end(a.s, 200ms);
+    }
+    const std::string eb = peer_end(b.s, 200ms);
+    CHECK(r.replaced_abortive == 1);
+    CHECK(ea == "RST");
+    CHECK(eb == "RST");
+}
+
+TEST_CASE("close guard: a guard that never adopted closes only its reserved descriptor",
+          "[outbound_close_guard]") {
+    ReleaseRecord r;
+    int reserved_no = -1;
+    {
+        CloseGuard g(r);
+        reserved_no = g.fd();
+        const CleanDecision d = g.mark_clean(ok_params(kDrainFloor));
+        CHECK(d.at_mark.no_socket);
+        CHECK(d.recvq_at_mark == 0);
+    }
+    CHECK(r.released);
+    CHECK_FALSE(r.adopted);
+    CHECK_FALSE(r.abortive);
+    CHECK(r.lib_fd == LibFdState::NotAdopted);
+    CHECK(reserved_no >= 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Behaviour 5: no way to read or change the call's outcome.
+
+TEST_CASE("close guard B5: the API carries only the guard's own values", "[outbound_close_guard]") {
+    STATIC_REQUIRE(std::is_same_v<decltype(&CloseGuard::mark_clean),
+                                  CleanDecision (CloseGuard::*)(const DrainParams&) noexcept>);
+    STATIC_REQUIRE(std::is_trivially_copyable_v<DrainParams>);
+    STATIC_REQUIRE(std::is_trivially_copyable_v<CleanDecision>);
+    STATIC_REQUIRE(std::is_trivially_copyable_v<ReleaseRecord>);
+    STATIC_REQUIRE_FALSE(std::is_copy_constructible_v<CloseGuard>);
+    STATIC_REQUIRE_FALSE(std::is_move_constructible_v<CloseGuard>);
+    STATIC_REQUIRE(std::is_nothrow_destructible_v<CloseGuard>);
+    // The only constructor takes the guard's own record.
+    STATIC_REQUIRE(std::is_constructible_v<CloseGuard, ReleaseRecord&>);
+    STATIC_REQUIRE_FALSE(std::is_default_constructible_v<CloseGuard>);
+    // DrainParams is exactly the two facts send() fixed and the two times.
+    const DrainParams p{true, false, 7ms, Clock::time_point{}};
+    CHECK(p.send_ok);
+    CHECK_FALSE(p.body_handed);
+}
+
+TEST_CASE("close guard B5: the header names no outcome or library type", "[outbound_close_guard]") {
+    const std::string code = header_code_without_comments();
+    for (const char* banned : {"outbound_send_outcome", "outbound_transport", "httplib", "SendFacts",
+                               "SendResult", "SendOutcome", "OutcomeReason"}) {
+        INFO("banned token: " << banned);
+        CHECK(code.find(banned) == std::string::npos);
+    }
+}
+
+TEST_CASE("close guard: reason codes keep the spike's names", "[outbound_close_guard]") {
+    CHECK(clean_reason_name(CleanReason::CleanImmediate) == "CLEAN_IMMEDIATE");
+    CHECK(clean_reason_name(CleanReason::CleanAfterWait) == "CLEAN_AFTER_WAIT");
+    CHECK(clean_reason_name(CleanReason::AbortUnackedTimeout) == "ABORT_UNACKED_TIMEOUT");
+    CHECK(clean_reason_name(CleanReason::AbortUnsettled) == "ABORT_UNSETTLED");
+    CHECK(clean_reason_name(CleanReason::AbortRecvqOverCap) == "ABORT_RECVQ_OVER_CAP");
+    CHECK(clean_reason_name(CleanReason::AbortSendFailed) == "ABORT_SEND_FAILED");
+    CHECK(clean_reason_name(CleanReason::AbortBodyNotHanded) == "ABORT_BODY_NOT_HANDED");
+    CHECK(clean_reason_name(CleanReason::NotMarked) == "ABORT_NOT_MARKED");
+    CHECK(clean_reason_name(CleanReason::AbortAdoptFailed) == "ABORT_ADOPT_FAILED");
+    CHECK(annotation_name(ReleaseAnnotation::None) == "NONE");
+    CHECK(is_clean(CleanReason::CleanImmediate));
+    CHECK(is_clean(CleanReason::CleanAfterWait));
+    for (int i = 0; i < static_cast<int>(CleanReason::kCount); ++i) {
+        const auto rr = static_cast<CleanReason>(i);
+        if (rr != CleanReason::CleanImmediate && rr != CleanReason::CleanAfterWait) {
+            INFO("reason " << i);
+            CHECK_FALSE(is_clean(rr));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// J.8 through httplib: 204 and HEAD (response_handler is not called for either).
+
+namespace {
+
+struct HttpOutcome {
+    bool ret = false;
+    bool handler_called = false;
+    bool body_handed = false;
+    std::string peer;
+    ReleaseRecord rec;
+};
+
+/// One request through httplib with the guard adopted in set_socket_options and released with
+/// `release([&] { client.reset(); })`, the transport's shape. The fake server answers 204 (POST)
+/// or 200 with Content-Length 5 (HEAD); `early` answers before reading the body and keeps the
+/// connection open.
+HttpOutcome http_case(const char* method, std::size_t body, bool early) {
+    ignore_sigpipe();
+    int port = 0;
+    const int l = make_listener(early ? 4096 : 0, port);
+    std::atomic<int> srv_fd{-1};
+    std::thread st([&] {
+        const int s = ::accept(l, nullptr, nullptr);
+        srv_fd = s;
+        if (s < 0)
+            return;
+        std::string buf;
+        char b[4096];
+        while (buf.find("\r\n\r\n") == std::string::npos) {
+            const ssize_t n = ::recv(s, b, sizeof b, 0);
+            if (n <= 0)
+                return;
+            buf.append(b, static_cast<std::size_t>(n));
+        }
+        std::size_t cl = 0;
+        const auto at = buf.find("Content-Length: ");
+        if (at != std::string::npos)
+            cl = std::strtoull(buf.c_str() + at + 16, nullptr, 10);
+        std::size_t got = buf.size() - (buf.find("\r\n\r\n") + 4);
+        if (!early)
+            while (got < cl) {
+                const ssize_t n = ::recv(s, b, sizeof b, 0);
+                if (n <= 0)
+                    break;
+                got += static_cast<std::size_t>(n);
+            }
+        const std::string resp =
+            std::strcmp(method, "HEAD") == 0
+                ? "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"
+                : "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+        ::send(s, resp.data(), resp.size(), MSG_NOSIGNAL);
+        if (!early)
+            ::shutdown(s, SHUT_WR);
+    });
+    HttpOutcome out;
+    {
+        CloseGuard g(out.rec);
+        std::optional<httplib::Client> cli;
+        cli.emplace("127.0.0.1", port);
+        cli->set_keep_alive(false);
+        cli->set_read_timeout(2, 0);
+        cli->set_write_timeout(2, 0);
+        cli->set_socket_options([&](socket_t sock) {
+            if (early) {
+                const int v = 1 << 20;
+                ::setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &v, sizeof v);
+            }
+            (void)g.adopt(sock);
+        });
+        httplib::Request req;
+        req.method = method;
+        req.path = "/close-guard";
+        req.body.assign(body, 'x');
+        req.set_header("Expect", ""); // S8 (E2): Expect off, as PR 0.2 sends
+        std::size_t up_max = 0;
+        req.upload_progress = [&](std::size_t w, std::size_t) {
+            up_max = w;
+            return true;
+        };
+        req.response_handler = [&](const httplib::Response&) {
+            out.handler_called = true;
+            return true;
+        };
+        httplib::Response res;
+        httplib::Error err = httplib::Error::Success;
+        out.ret = cli->send(req, res, err);
+        out.body_handed = up_max == body;
+        if (out.ret)
+            (void)g.mark_clean(DrainParams{out.ret, out.body_handed, kDrainFloor, far_end()});
+        g.release([&]() noexcept { cli.reset(); });
+    }
+    st.join();
+    out.peer = srv_fd >= 0 ? peer_end(srv_fd, 300ms) : "none";
+    if (srv_fd >= 0)
+        ::close(srv_fd);
+    ::close(l);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("close guard J.8: 204 after the whole request is CLEAN and ends with FIN",
+          "[outbound_close_guard]") {
+    const HttpOutcome o = http_case("POST", 512, false);
+    INFO("reason " << clean_reason_name(o.rec.decision.reason) << " peer " << o.peer);
+    CHECK(o.ret);
+    CHECK_FALSE(o.handler_called);
+    CHECK(o.body_handed);
+    CHECK(o.rec.decision.at_mark.value == 0);
+    CHECK(o.rec.decision.clean());
+    CHECK(o.rec.lib_fd == LibFdState::Closed);
+    CHECK(o.peer == "FIN");
+}
+
+TEST_CASE("close guard J.8: HEAD is CLEAN and ends with FIN", "[outbound_close_guard]") {
+    const HttpOutcome o = http_case("HEAD", 0, false);
+    INFO("reason " << clean_reason_name(o.rec.decision.reason) << " peer " << o.peer);
+    CHECK(o.ret);
+    CHECK_FALSE(o.handler_called);
+    CHECK(o.rec.decision.clean());
+    CHECK(o.rec.lib_fd == LibFdState::Closed);
+    CHECK(o.peer == "FIN");
+}
+
+TEST_CASE("close guard J.8: an early 204 with body bytes unacknowledged is RST",
+          "[outbound_close_guard]") {
+    const HttpOutcome o = http_case("POST", 256 * 1024, true);
+    INFO("reason " << clean_reason_name(o.rec.decision.reason) << " unacked at mark "
+                   << o.rec.decision.at_mark.value << " peer " << o.peer);
+    CHECK(o.ret);
+    CHECK(o.body_handed);
+    CHECK(o.rec.decision.at_mark.value > 0);
+    CHECK(o.rec.decision.reason == CleanReason::AbortUnackedTimeout);
+    CHECK(o.rec.abortive);
+    CHECK(o.rec.lib_fd == LibFdState::Closed);
+    CHECK(o.peer == "RST");
+}

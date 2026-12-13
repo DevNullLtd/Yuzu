@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""Mutation suite for server/core/src/outbound_close_guard.hpp (PR 0.2 close guard, spike rule S13).
+
+Adapted from the spike's run-0.59.0/harness/mutate_s13.py. Each mutant is a text patch applied to a
+COPY of the header in a fresh temporary directory, with a copy of
+tests/unit/server/test_outbound_close_guard.cpp beside it in the same relative layout. The copy is
+built standalone (Catch2Main, plain-HTTP httplib from the vcpkg tree) and run. The real header is
+only ever read: its SHA-256 is checked before and after the run, and the script fails if it moved.
+
+  * The unmodified copy (baseline) must pass every case.
+  * A "run" mutant is KILLED when the build succeeds and at least one case fails.
+  * A "compile" mutant (it changes the API the test pins with STATIC_REQUIRE) is KILLED when the
+    build fails; any other build failure of a "run" mutant is an ERROR, not a kill.
+  * A patch whose anchor text is not found exactly once is an ERROR (the header drifted).
+
+Not a meson test: it builds about 30 binaries (roughly a minute each), so it is run by hand, one C++
+build at a time, at nice 19.
+
+usage: outbound_close_guard_mutants.py [--vcpkg DIR] [--cxx CXX] [--only SUBSTR] [--keep]
+                                       [--report FILE]
+  --vcpkg  vcpkg installed triplet dir (default: <repo>/vcpkg_installed/x64-linux); needs
+           include/catch2, include/httplib.h, lib/libCatch2.a, lib/manual-link/libCatch2Main.a
+Exit 0 only when the baseline passes and every mutant is killed.
+"""
+import argparse
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[4]
+HEADER_REL = Path("server/core/src/outbound_close_guard.hpp")
+TEST_REL = Path("tests/unit/server/test_outbound_close_guard.cpp")
+TAG = "[outbound_close_guard]"
+
+# ---- shared anchors ---------------------------------------------------------------------------
+LOOP = """        for (;;) {
+            const UnackedReading u = read_unacked_payload(fd_);
+            ++d.wait_polls;
+            if (u.settled && u.value == 0)
+                break;"""
+LOOP_TRACK = """        long rv_first = -2, rv_last = -2;
+        for (;;) {
+            const UnackedReading u = read_unacked_payload(fd_);
+            ++d.wait_polls;
+            if (rv_first == -2)
+                rv_first = u.value;
+            %s
+            rv_last = u.value;
+            if (u.settled && u.value == 0)
+                break;"""
+TIMEOUT_BREAK = """            if (Clock::now() >= deadline_)
+                break;
+            waited = true;"""
+TIMEOUT_FLAG = """            if (Clock::now() >= deadline_) {
+                timed_out = true;
+                break;
+            }
+            waited = true;"""
+WAITED = "        bool waited = false;\n"
+WAITED_FLAG = "        bool waited = false;\n        bool timed_out = false;\n"
+UNACKED_OK = "        const bool unacked_ok = d.at_mark.settled && d.at_mark.value == 0;\n"
+
+# name, origin, expect ("run" | "compile"), [(old, new), ...]
+MUTANTS = [
+    # ---- the spike's builder five (S13_MUTANT_* defines in s13_guard.hpp), as text patches
+    ("uncond-fin", "spike S13_MUTANT_UNCONDITIONAL_FIN", "run", [
+        ("        const long v = static_cast<long>(q) - fin_outstanding(s1);",
+         "        const long v = std::max(0L, static_cast<long>(q) - 1);")]),
+    ("nonraii", "spike S13_MUTANT_NONRAII", "run", [
+        ("    ~CloseGuard() { release_impl(); }",
+         "    ~CloseGuard() {\n        if (fd_ >= 0)\n            ::close(fd_);\n        fd_ = -1;\n    }")]),
+    ("redecide", "spike S13_MUTANT_REDECIDE", "run", [
+        ("                record_.at_release = read_unacked_payload(fd_); // J.7: recorded only\n",
+         "                record_.at_release = read_unacked_payload(fd_); // J.7: recorded only\n"
+         "                if (marked_ && !decision_.clean() && record_.at_release.settled &&\n"
+         "                    record_.at_release.value == 0)\n"
+         "                    decision_.reason = CleanReason::CleanImmediate;\n")]),
+    ("timeout-clean", "spike S13_MUTANT_TIMEOUT_CLEAN", "run", [
+        (WAITED, WAITED_FLAG),
+        (TIMEOUT_BREAK, TIMEOUT_FLAG),
+        (UNACKED_OK,
+         "        bool unacked_ok = d.at_mark.settled && d.at_mark.value == 0;\n"
+         "        if (timed_out)\n            unacked_ok = true;\n")]),
+    ("skip-recvq", "spike S13_MUTANT_SKIP_RECVQ", "run", [
+        ("        const bool recvq_ok = d.recvq_at_mark >= 0 && d.recvq_at_mark <= kRecvDrainCap;",
+         "        const bool recvq_ok = true;")]),
+    # ---- the spike's review-3 six
+    ("rv-adopt-no-linger", "spike review 3", "run", [
+        ("        if (adopted_ && fd_ >= 0) {\n            close_guard_detail::set_linger_abort(fd_);\n",
+         "        if (adopted_ && fd_ >= 0) {\n")]),
+    ("rv-rearm-on-progress", "spike review 3", "run", [
+        (LOOP, LOOP_TRACK % "if (rv_last != -2 && u.settled && u.value < rv_last)\n"
+                            "                deadline_ = Clock::now() + d.budget;")]),
+    ("rv-wait-10x", "spike review 3", "run", [
+        (TIMEOUT_BREAK, TIMEOUT_BREAK.replace("deadline_)", "deadline_ + 9 * d.budget)"))]),
+    ("rv-progress-clean", "spike review 3", "run", [
+        (WAITED, WAITED_FLAG),
+        (LOOP, LOOP_TRACK % ""),
+        (TIMEOUT_BREAK, TIMEOUT_FLAG),
+        (UNACKED_OK,
+         "        bool unacked_ok = d.at_mark.settled && d.at_mark.value == 0;\n"
+         "        if (timed_out && rv_last >= 0 && rv_last < rv_first)\n"
+         "            unacked_ok = true;\n")]),
+    ("rv-drain-redecide", "spike review 3", "run", [
+        ("                if (decision_.clean()) {\n                    drain();\n                } else {",
+         "                if (decision_.clean()) {\n                    drain();\n"
+         "                    if (record_.drain_end != DrainEnd::PeerClosed) {\n"
+         "                        close_guard_detail::set_linger_abort(fd_);\n"
+         "                        record_.abortive = true;\n"
+         "                    }\n                } else {")]),
+    ("rv-drain-fresh", "spike review 3", "run", [
+        ("        const auto dl = deadline_; // J.2-A1: the one deadline mark_clean armed",
+         "        const auto dl = t0 + decision_.budget;")]),
+    # ---- PR 0.2: behaviour 1 (starts not-CLEAN)
+    ("starts-clean", "PR 0.2 B1", "run", [
+        ("    CleanReason reason = CleanReason::NotMarked;",
+         "    CleanReason reason = CleanReason::CleanImmediate;")]),
+    # ---- PR 0.2: behaviour 2 (latch)
+    ("no-latch", "PR 0.2 B2 (review 3 S2)", "run", [
+        ("        if (marked_ || released_)\n            return decision_;\n        marked_ = true;",
+         "        marked_ = true;")]),
+    ("latch-rearm", "PR 0.2 B2 (review 3 S2)", "run", [
+        ("        if (marked_ || released_)\n            return decision_;\n",
+         "        if (marked_ || released_) {\n"
+         "            const auto now = std::chrono::steady_clock::now();\n"
+         "            deadline_ = now + bounded_drain(p.d_drain, now, p.hard_end);\n"
+         "            return decision_;\n        }\n")]),
+    # ---- PR 0.2: behaviour 3 (bounds, RST_AFTER_CLEAN)
+    ("no-floor", "PR 0.2 B3", "run", [
+        ("    return std::clamp(requested, kDrainFloor, kDrainCeiling);",
+         "    return std::min(requested, kDrainCeiling);")]),
+    ("no-ceiling", "PR 0.2 B3", "run", [
+        ("    return std::clamp(requested, kDrainFloor, kDrainCeiling);",
+         "    return std::max(requested, kDrainFloor);")]),
+    ("no-hard-end", "PR 0.2 R-a 4", "run", [
+        ("    return std::max(std::chrono::milliseconds{0}, std::min(clamp_drain(requested), left));",
+         "    (void)left;\n    return clamp_drain(requested);")]),
+    ("negative-budget", "PR 0.2 R-a 4", "run", [
+        ("    return std::max(std::chrono::milliseconds{0}, std::min(clamp_drain(requested), left));",
+         "    return std::min(clamp_drain(requested), left);")]),
+    ("rst-not-annotated", "PR 0.2 B3 (review 3 N1)", "run", [
+        ("                if (n < 0 && (errno == ECONNRESET || errno == EPIPE))\n                    rst = true;\n",
+         ""),
+        ("                end = (rst || close_guard_detail::pending_reset(fd_)) ? DrainEnd::RstObserved\n"
+         "                                                                      : DrainEnd::PeerClosed;",
+         "                end = DrainEnd::PeerClosed;")]),
+    ("rst-redecides", "PR 0.2 B3 (review 3 N1)", "run", [
+        ("        if (end == DrainEnd::RstObserved)\n"
+         "            record_.annotation = ReleaseAnnotation::RstAfterClean; // the decision stays CLEAN",
+         "        if (end == DrainEnd::RstObserved) {\n"
+         "            record_.annotation = ReleaseAnnotation::RstAfterClean;\n"
+         "            decision_.reason = CleanReason::AbortUnsettled;\n"
+         "            record_.decision = decision_;\n"
+         "            record_.abortive = true;\n        }")]),
+    # ---- PR 0.2: behaviour 4 (J.5 order)
+    ("lib-close-after-dup", "PR 0.2 B4 (J.5)", "run", [
+        ("        record_.library_close_called = true;\n        close_library();\n        release_impl();",
+         "        record_.library_close_called = true;\n        release_impl();\n        close_library();")]),
+    ("lib-close-skipped", "PR 0.2 B4 (J.5)", "run", [
+        ("        record_.library_close_called = true;\n        close_library();\n        release_impl();",
+         "        record_.library_close_called = true;\n        (void)close_library;\n        release_impl();")]),
+    # ---- PR 0.2: behaviour 5 (no access to the outcome)
+    ("outcome-access", "PR 0.2 B5", "run", [
+        ("\nclass CloseGuard {\n",
+         "\nstruct SendFacts;\ninline void observe_outcome(const SendFacts*) noexcept {}\n\nclass CloseGuard {\n")]),
+    ("mark-clean-overload", "PR 0.2 B5", "compile", [
+        ("    /// J.2 / J.2-A1, success path only.",
+         "    CleanDecision mark_clean(const DrainParams& p, int& status) noexcept {\n"
+         "        status = 0;\n        return mark_clean(p);\n    }\n"
+         "    /// J.2 / J.2-A1, success path only.")]),
+    # ---- R-a additions: reserved descriptor, fail-closed adopt
+    ("no-reservation", "PR 0.2 R-a 1", "run", [
+        ('        : record_(record), fd_(::open("/dev/null", O_RDONLY | O_CLOEXEC)) {',
+         "        : record_(record), fd_(-1) {")]),
+    ("adopt-fail-open", "PR 0.2 R-a 1", "run", [
+        ("            close_guard_detail::refuse_connect(library_socket);\n", "")]),
+    ("adopt-fail-judged", "PR 0.2 R-a 1", "run", [
+        ("        if (adopt_failed_) {\n            d.reason = CleanReason::AbortAdoptFailed;\n"
+         "            return latch(d);\n        }\n", "")]),
+]
+
+
+def sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def patched_header(src, patches, name):
+    for old, new in patches:
+        n = src.count(old)
+        if n != 1:
+            raise ValueError(f"{name}: anchor found {n} times: {old[:70]!r}")
+        src = src.replace(old, new)
+    return src
+
+
+def build_and_run(work, name, header_text, test_text, args):
+    d = work / name
+    (d / HEADER_REL.parent).mkdir(parents=True)
+    (d / TEST_REL.parent).mkdir(parents=True)
+    (d / HEADER_REL).write_text(header_text)
+    (d / TEST_REL).write_text(test_text)
+    exe = d / "t"
+    v = Path(args.vcpkg)
+    src_dir = (d / HEADER_REL.parent).as_posix()
+    cmd = ["nice", "-n", "19", args.cxx, "-std=c++23", "-O1", "-Wall", "-pthread",
+           "-isystem", str(v / "include"), f'-DYUZU_SERVER_SRC_DIR="{src_dir}"',
+           str(d / TEST_REL), "-o", str(exe),
+           str(v / "lib" / "manual-link" / "libCatch2Main.a"), str(v / "lib" / "libCatch2.a")]
+    b = subprocess.run(cmd, capture_output=True, text=True)
+    if b.returncode != 0:
+        return "build_failed", [], b.stderr[-1500:]
+    try:
+        p = subprocess.run(["nice", "-n", "19", str(exe), TAG, "--reporter", "xml"],
+                           capture_output=True, text=True, timeout=600)
+    except subprocess.TimeoutExpired:
+        return "timeout", [], ""
+    failing = []
+    try:
+        root = ET.fromstring(p.stdout)
+        for tc in root.iter("TestCase"):
+            res = tc.find("OverallResult")
+            if res is not None and res.get("success") != "true":
+                failing.append(tc.get("name"))
+    except ET.ParseError:
+        return ("crashed" if p.returncode != 0 else "unparsed"), [], p.stderr[-800:]
+    return ("pass" if p.returncode == 0 and not failing else "fail"), failing, ""
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--vcpkg", default=str(REPO / "vcpkg_installed" / "x64-linux"))
+    ap.add_argument("--cxx", default="g++")
+    ap.add_argument("--only")
+    ap.add_argument("--keep", action="store_true", help="keep the temporary directory")
+    ap.add_argument("--report", help="also write the markdown table here")
+    args = ap.parse_args()
+
+    header_path = REPO / HEADER_REL
+    test_path = REPO / TEST_REL
+    before = sha256(header_path)
+    header = header_path.read_text()
+    test = test_path.read_text()
+    work = Path(tempfile.mkdtemp(prefix="yuzu_test_close_guard_mutants_"))
+    lines = ["| Mutant | Origin | Expect | Result | Failing cases / note |", "|---|---|---|---|---|"]
+    ok = True
+    try:
+        st, failing, err = build_and_run(work, "baseline", header, test, args)
+        base_ok = st == "pass"
+        ok = base_ok
+        lines.append(f"| (none) | baseline | pass | {'all pass' if base_ok else st.upper()} | "
+                     f"{', '.join(failing) or ' '.join(err.split())[-300:] or '-'} |")
+        for name, origin, expect, patches in MUTANTS:
+            if args.only and args.only not in name:
+                continue
+            try:
+                text = patched_header(header, patches, name)
+            except ValueError as e:
+                ok = False
+                lines.append(f"| {name} | {origin} | {expect} | **ERROR** | {e} |")
+                continue
+            st, failing, err = build_and_run(work, name, text, test, args)
+            if expect == "compile":
+                killed = st == "build_failed"
+                note = "build refused (STATIC_REQUIRE / API pin)" if killed else ", ".join(failing) or st
+            else:
+                killed = st in ("fail", "crashed", "timeout") and (bool(failing) or st != "fail")
+                note = ", ".join(failing) or st
+                if st == "build_failed":
+                    note = "BUILD FAILED (not a kill): " + " ".join(err.split())[-300:]
+            ok = ok and killed
+            lines.append(f"| {name} | {origin} | {expect} | {'killed' if killed else '**SURVIVED**'} | {note} |")
+            print(lines[-1], flush=True)
+    finally:
+        after = sha256(header_path)
+        if not args.keep:
+            shutil.rmtree(work, ignore_errors=True)
+    if after != before:
+        print("FATAL: the real header changed during the run", file=sys.stderr)
+        sys.exit(2)
+    txt = "\n".join(lines) + "\n\n" + ("ALL MUTANTS KILLED, baseline passes" if ok else "**NOT OK**") + "\n"
+    print(txt)
+    if args.keep:
+        print("kept", work)
+    if args.report:
+        Path(args.report).write_text(f"# close guard mutation run {time.strftime('%Y-%m-%dT%H:%M:%S')}\n\n"
+                                     f"header sha256 {before}\n\n" + txt)
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    main()
