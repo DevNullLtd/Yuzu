@@ -384,7 +384,7 @@ Migration debt); the reader consequence, stated so that it amends neither ADR-30
 Consequences); admission across plugins (D5); the confirmation above a set device count as the sender's own
 step beside the core-owned approval (D10); and a confirmation item for the restricted stored tier.
 
-The owner then ruled on the open points: D7 governs cross-tree search only, with the reasons above; the
+The owner then ruled on the open points on 2026-12-13: D7 governs cross-tree search only, with the reasons above; the
 plugin names `files`, `components` and `certificates` (D13); the volume rule, with a macOS disk container as
 one unit and the overlay root filesystem of a container searched (D6); the target set and the confirmation
 above 100 devices (D10); and the retained page of matches, with coverage and retained-result completeness
