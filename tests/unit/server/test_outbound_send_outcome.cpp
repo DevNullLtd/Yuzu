@@ -414,6 +414,18 @@ TEST_CASE("outcome: effect_assumed reasons follow the A-NS3 priority", "[outboun
     expect(f, "effect_assumed", R::SuccessBodyReadFailed);
 }
 
+TEST_CASE("outcome: a 2xx read before a refused reconnect is effect_assumed",
+          "[outbound_send_outcome]") {
+    // Step 5 precedes step 6 (Q1 / C6): a 2xx status line was read with the body fully written, so
+    // the effect is assumed, whatever M4 refused afterwards. ReconnectRefused is for the case
+    // where no 2xx was read.
+    SendFacts f = failed_after_2xx(E::Connection);
+    f.reconnect_refused = true;
+    expect(f, "effect_assumed", R::SuccessBodyReadFailed);
+    f.deadline_fired = true;
+    expect(f, "effect_assumed", R::SuccessDeadline);
+}
+
 TEST_CASE("outcome: is_2xx bounds", "[outbound_send_outcome]") {
     CHECK_FALSE(is_2xx(0));
     CHECK_FALSE(is_2xx(199));
