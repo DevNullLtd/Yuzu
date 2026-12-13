@@ -42,7 +42,7 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       privilege (no FILE_FLAG_BACKUP_SEMANTICS, AdjustTokenPrivileges, SeBackupPrivilege or its
       relatives), moves no file pointer (no SetFilePointer(Ex): reads are positioned), spells no
       spdlog (a failure is a typed outcome, never a log line per file), and the production signature
-      of hash_file_handle_bounded takes no std::function and no default argument (ADR-3008 D4).
+      of hash_file_handle_bounded takes no std::function and no default argument (ADR-3008 D5).
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
@@ -262,7 +262,7 @@ def core_problems(core_srcs):
                          "and logs nothing per file (ADR-3008)")
         for m in HANDLE_HASH_SIGNATURE.finditer(code):
             found.append(f"{rel}: hash_file_handle_bounded takes {m[1]!r}: an exported production function "
-                         "takes no std::function and no default argument (ADR-3008 D4)")
+                         "takes no std::function and no default argument (ADR-3008 D5)")
     return found
 
 
