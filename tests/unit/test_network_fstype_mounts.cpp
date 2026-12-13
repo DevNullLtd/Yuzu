@@ -239,7 +239,7 @@ TEST_CASE("under_network_mount: a trailing separator on an entry is not part of 
 }
 
 TEST_CASE("under_network_mount: an empty entry covers every absolute path", "[network_fstype]") {
-    // No reader emits one; a list that holds one fails closed, as shared has always read it.
+    // No reader emits one; a list that holds one fails closed.
     const std::vector<std::string> empty_entry{""};
     CHECK(under_network_mount("/Users/test", empty_entry));
     CHECK_FALSE(under_network_mount("/Users/test", std::vector<std::string>{}));

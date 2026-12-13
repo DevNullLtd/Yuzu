@@ -75,7 +75,7 @@ namespace yuzu::file_search::win_rules {
 
 namespace cfs = yuzu::agent::confined_fs;
 
-// ---- the values and the rules that moved to the one Windows leg (agents/shared/fs_walk_win_rules.hpp), by name ----
+// ---- the values and the rules of the one Windows leg (agents/shared/fs_walk_win_rules.hpp), by name ----
 
 using yuzu::shared::fs_walk::win_rules::kAttrCompressed;
 using yuzu::shared::fs_walk::win_rules::kAttrEncrypted;

@@ -559,7 +559,7 @@ TEST_CASE("component walk: the default policy is the Java scan's; a policy chang
     }
 }
 
-TEST_CASE("component walk: every Stop token is the byte-identical token the walk has always reported",
+TEST_CASE("component walk: every Stop reports its one fixed token",
           "[runtime][component_walk][component_inventory]") {
     const std::pair<Stop, std::string_view> table[] = {
         {Stop::complete, "complete"},

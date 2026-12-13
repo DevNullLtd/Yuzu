@@ -242,7 +242,7 @@ namespace detail {
     return {};
 }
 
-/// One mountinfo line as the lenient reading sees it (the reading network_mount_points has always made): the raw
+/// One mountinfo line as the lenient reading sees it (the reading network_mount_points makes): the raw
 /// mount point (field 5 of the head before ` - `), the filesystem type, and what follows the type
 /// (`<source> <super_options>`; `has_rest` says whether any text follows). A line with no ` - ` or an empty mount
 /// point names no mount this reading can name; one whose device number does not parse still does.
