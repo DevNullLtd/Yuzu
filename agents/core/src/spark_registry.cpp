@@ -765,7 +765,8 @@ struct ChainNode {
 
 /// An installed ancestor chain: the shared event and the armed nodes, c1 first.
 struct ChainSet {
-    detail::EventHandle event; ///< the one auto-reset event every node's second registration signals
+    detail::EventHandle
+        event; ///< the one auto-reset event every node's second registration signals
     std::vector<std::shared_ptr<ChainNode>> nodes; ///< destroyed before `event`
 };
 
@@ -1112,15 +1113,15 @@ struct ProbeJob {
                     nrc = static_cast<LONG>(*inj); // injected: no real registration
                 } else {
                     // The node's own event FIRST, then the shared one (ChainNode).
-                    nrc = ::RegNotifyChangeKeyValue(
-                        armed->key.get(), FALSE,
-                        REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_THREAD_AGNOSTIC, armed->fired.get(),
-                        TRUE /*async*/);
+                    nrc = ::RegNotifyChangeKeyValue(armed->key.get(), FALSE,
+                                                    REG_NOTIFY_CHANGE_NAME |
+                                                        REG_NOTIFY_THREAD_AGNOSTIC,
+                                                    armed->fired.get(), TRUE /*async*/);
                     if (nrc == ERROR_SUCCESS)
-                        nrc = ::RegNotifyChangeKeyValue(
-                            armed->key.get(), FALSE,
-                            REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_THREAD_AGNOSTIC,
-                            r.chain_set->event.get(), TRUE /*async*/);
+                        nrc = ::RegNotifyChangeKeyValue(armed->key.get(), FALSE,
+                                                        REG_NOTIFY_CHANGE_NAME |
+                                                            REG_NOTIFY_THREAD_AGNOSTIC,
+                                                        r.chain_set->event.get(), TRUE /*async*/);
                 }
                 if (nrc != ERROR_SUCCESS) { // the node closes again, never kept
                     const bool resources =
@@ -1145,8 +1146,8 @@ struct ProbeJob {
                     r.chain_cause = obs.cause;
             }
         } catch (...) { // bad_alloc, a throwing hook: some nodes may be armed, the rest are not
-            r.chain_nodes =
-                r.chain_set ? static_cast<std::uint8_t>(r.chain_set->nodes.size()) : std::uint8_t{0};
+            r.chain_nodes = r.chain_set ? static_cast<std::uint8_t>(r.chain_set->nodes.size())
+                                        : std::uint8_t{0};
             // A throw is a degrade like any other: the FIRST cause recorded stays, with its own
             // status. A wait that could not be created (no_wait) followed by a throw at the path
             // copy keeps no_wait and its error code; only an arm with no cause yet becomes
@@ -1182,7 +1183,8 @@ struct ProbeJob {
         // will hold for its life, so, with the check on, the name just read must be right.
         // See confirm_fresh_name. With the check off (or for a verification, with or without
         // a held reference) this read is not made.
-        if (confirm_commit && !is_verification && !held && name_worth_confirming(r, !subkey.empty()))
+        if (confirm_commit && !is_verification && !held &&
+            name_worth_confirming(r, !subkey.empty()))
             r.commit_unconfirmed = !confirm_fresh_name(r.key_name);
         // An armed result's handle and event become the set the commit installs, allocated here
         // so that nothing is allocated under mu_ for it. A throw leaves `r` owning both.
@@ -1430,8 +1432,8 @@ struct HeldVerifyJob {
         if (own != ERROR_SUCCESS)
             return own;
         return ::RegNotifyChangeKeyValue(node.key.get(), FALSE,
-                                         REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_THREAD_AGNOSTIC, shared,
-                                         TRUE /*async*/);
+                                         REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_THREAD_AGNOSTIC,
+                                         shared, TRUE /*async*/);
     }
 
     ProbeResult operator()() noexcept {
@@ -2536,10 +2538,8 @@ public:
         d.chain_held_launched = chain_held_launched_.load(std::memory_order_relaxed);
         d.chain_held_same = chain_held_same_.load(std::memory_order_relaxed);
         d.chain_held_fallthrough = chain_held_fallthrough_.load(std::memory_order_relaxed);
-        d.chain_held_no_fired_node =
-            chain_held_no_fired_node_.load(std::memory_order_relaxed);
-        d.chain_event_path_launched =
-            chain_event_path_launched_.load(std::memory_order_relaxed);
+        d.chain_held_no_fired_node = chain_held_no_fired_node_.load(std::memory_order_relaxed);
+        d.chain_event_path_launched = chain_event_path_launched_.load(std::memory_order_relaxed);
         d.path_verify_ms = path_verify_ms_.load(std::memory_order_relaxed);
         return d;
     }
@@ -2615,15 +2615,15 @@ public:
                 // chain too, since every commit that attempted a chain replaces it.
                 const bool chain_wanted = want_chain_locked(w, w.verify_probe);
                 try {
-                    job.emplace(ProbeJob{w.root, w.subkey_w, w.subkey, core_, &w,
-                                         /*create_wait=*/w.wait == nullptr, probe_hook_,
-                                         traversal_budget(), name_hook_, nullptr,
-                                         /*confirm_commit=*/path_verify_interval().count() > 0 &&
-                                             !w.verify_probe,
-                                         /*is_verification=*/w.verify_probe,
-                                         /*want_chain=*/chain_wanted,
-                                         /*create_chain_wait=*/chain_wanted && w.chain_wait == nullptr,
-                                         chain_traversal_budget(), chain_hook_});
+                    job.emplace(ProbeJob{
+                        w.root, w.subkey_w, w.subkey, core_, &w,
+                        /*create_wait=*/w.wait == nullptr, probe_hook_, traversal_budget(),
+                        name_hook_, nullptr,
+                        /*confirm_commit=*/path_verify_interval().count() > 0 && !w.verify_probe,
+                        /*is_verification=*/w.verify_probe,
+                        /*want_chain=*/chain_wanted,
+                        /*create_chain_wait=*/chain_wanted && w.chain_wait == nullptr,
+                        chain_traversal_budget(), chain_hook_});
                 } catch (...) {
                     w.armed = false;
                     if (old_mode == WatchMode::Target) {
@@ -3352,7 +3352,8 @@ private:
                                   static_cast<LONG>(res.walk_refused_err), /*win32=*/true,
                                   "an ancestor of the path refused the walk's open");
         }
-        ::SetThreadpoolWait(w.wait, w.target->event.get(), nullptr); // the ONLY place the TARGET wait is armed
+        ::SetThreadpoolWait(w.wait, w.target->event.get(),
+                            nullptr); // the ONLY place the TARGET wait is armed
         // (the chain's wait is armed only in install_chain_locked)
         w.armed = true;
         w.backend_attempts = 0;
@@ -3791,13 +3792,13 @@ private:
         using registry_chain::HeldAnswer;
         w.call.reset();
         const bool named = r.has_value() && r->held_queried && r->held_name_status == 0;
-        const HeldAnswer answer = registry_chain::held_answer(
-            r.has_value(), r.has_value() ? r->held_fired : 0,
-            r.has_value() ? r->held_registered : 0, named,
-            named && r->held_name == w.committed_name);
+        const HeldAnswer answer =
+            registry_chain::held_answer(r.has_value(), r.has_value() ? r->held_fired : 0,
+                                        r.has_value() ? r->held_registered : 0, named,
+                                        named && r->held_name == w.committed_name);
         if (r.has_value())
             work.dead_results.push_back(std::move(*r)); // reserved per visit: nothrow
-        w.verify_admission_attempts = 0; // this launch answered
+        w.verify_admission_attempts = 0;                // this launch answered
         if (answer != HeldAnswer::Same) {
             chain_held_fallthrough_.fetch_add(1, std::memory_order_relaxed);
             if (answer == HeldAnswer::NoFiredNode)
@@ -4009,8 +4010,7 @@ private:
         return chain_enabled(w) && w.chain_wait != nullptr && w.target && w.chain_set &&
                !w.chain_set->nodes.empty() &&
                registry_chain::held_check_eligible(w.mode == WatchMode::Target, w.chain_cause,
-                                                   !w.committed_name.empty(),
-                                                   !w.chain_held_barred);
+                                                   !w.committed_name.empty(), !w.chain_held_barred);
     }
 
     /// The per-watch flag a warn kind claims. Under mu_.
@@ -4581,8 +4581,8 @@ private:
         work.emit_bookkeeping_hook = emit_bookkeeping_hook_; // shared_ptr copy: nothrow
         work.log_hook = log_hook_;                           // same rule, the warn log-failure seam
         // RESERVE BEFORE MUTATE (governance sg-7/cs-3): every container this pass
-        // can push into is sized here, before any state changes (including the lost-list unlink below), so a
-        // std::bad_alloc surfaces with nothing half-done - the pass-level catch in
+        // can push into is sized here, before any state changes (including the lost-list unlink
+        // below), so a std::bad_alloc surfaces with nothing half-done - the pass-level catch in
         // sweeper_main() then retries with the state exactly as it was. Bounds: at
         // most `cap` watches are visited per pass; each visit stages <= 2 actions
         // (one Emit, one Fault edge), <= 1 launch, <= 1 superseded target set, <= 1
@@ -4745,20 +4745,19 @@ private:
                     std::optional<ProbeJob> job;
                     std::optional<HeldVerifyJob> held_job;
                     if (held)
-                        held_job.emplace(HeldVerifyJob{w.target, w.chain_set, w.subkey,
-                                                       name_hook_, chain_hook_});
+                        held_job.emplace(HeldVerifyJob{w.target, w.chain_set, w.subkey, name_hook_,
+                                                       chain_hook_});
                     else
-                        job.emplace(ProbeJob{w.root, w.subkey_w, w.subkey, core_, &w,
-                                             /*create_wait=*/w.wait == nullptr, probe_hook_,
-                                             traversal_budget(), name_hook_,
-                                             held_name_ref_locked(w),
-                                             /*confirm_commit=*/path_verify_interval().count() > 0 &&
-                                                 !w.verify_probe,
-                                             /*is_verification=*/w.verify_probe,
-                                             /*want_chain=*/chain_wanted,
-                                             /*create_chain_wait=*/chain_wanted &&
-                                                 w.chain_wait == nullptr,
-                                             chain_traversal_budget(), chain_hook_});
+                        job.emplace(
+                            ProbeJob{w.root, w.subkey_w, w.subkey, core_, &w,
+                                     /*create_wait=*/w.wait == nullptr, probe_hook_,
+                                     traversal_budget(), name_hook_, held_name_ref_locked(w),
+                                     /*confirm_commit=*/path_verify_interval().count() > 0 &&
+                                         !w.verify_probe,
+                                     /*is_verification=*/w.verify_probe,
+                                     /*want_chain=*/chain_wanted,
+                                     /*create_chain_wait=*/chain_wanted && w.chain_wait == nullptr,
+                                     chain_traversal_budget(), chain_hook_});
                     work.probe_launches.push_back(
                         {w.spark_key, gen_ + 1, std::move(job), DetachedLaunch::LaunchFailed,
                          std::nullopt, /*verify=*/w.verify_probe,

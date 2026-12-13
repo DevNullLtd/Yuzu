@@ -2046,6 +2046,7 @@ TEST_CASE("Registry held check: only a complete re-registration and the same nam
     for (const Row& r : rows) {
         INFO("fired " << r.fired << " registered " << r.registered << " read " << r.name_read
                       << " equal " << r.name_equal);
-        CHECK(held_answer(r.has_result, r.fired, r.registered, r.name_read, r.name_equal) == r.want);
+        CHECK(held_answer(r.has_result, r.fired, r.registered, r.name_read, r.name_equal) ==
+              r.want);
     }
 }

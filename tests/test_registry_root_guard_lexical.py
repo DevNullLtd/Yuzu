@@ -2369,7 +2369,7 @@ class RegistryRootGuardPin(unittest.TestCase):
         repoint_call = "::SetThreadpoolWait(w.chain_wait, res.chain_set->event.get(), nullptr);"
         # The real arm's two registrations, told apart from the held job's by the handle.
         own = "armed->key.get(), FALSE,"
-        arm_filter = own + "\n                        REG_NOTIFY_CHANGE_NAME |"
+        arm_filter = own + "\n" + " " * 52 + "REG_NOTIFY_CHANGE_NAME |"
         cases = {
             "the predefined guard removed from arm_chain (M20)":
                 (mutate(src, "if (is_predefined_hkey(node.get())) {", "if (false) {"),
@@ -2387,8 +2387,8 @@ class RegistryRootGuardPin(unittest.TestCase):
             "the subtree flag TRUE (M23)":
                 (mutate(src, own, "armed->key.get(), TRUE,"), "chain pin 5"),
             "the node's own event dropped for the shared one":
-                (mutate(src, "armed->fired.get(),\n                        TRUE /*async*/",
-                        "r.chain_set->event.get(),\n                        TRUE /*async*/"),
+                (mutate(src, "armed->fired.get(), TRUE /*async*/",
+                        "r.chain_set->event.get(), TRUE /*async*/"),
                  "chain pin 2"),
             "the node loop starting at zero":
                 (mutate(src, "for (std::uint8_t k = 1;", "for (std::uint8_t k = 0;"),

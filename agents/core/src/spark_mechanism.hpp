@@ -1254,8 +1254,8 @@ struct RegistryMechanismTestControls {
     /// status is 0 and the name equals the first read); `nullopt` runs the real open and
     /// query. A by-path verification makes the fresh read, then the held read
     /// (`held == true`) when the watch has a held name to read, and no confirming read; a held
-    /// check makes the held read only. Because the first read follows the probe's own open, parking the
-    /// FIRST `held == false` call is how a test lands a rename between the open and the read
+    /// check makes the held read only. Because the first read follows the probe's own open, parking
+    /// the FIRST `held == false` call is how a test lands a rename between the open and the read
     /// that a confirmed commit must survive.
     std::function<std::optional<std::pair<long, std::wstring>>(std::string_view subkey, bool held)>
         name_hook;

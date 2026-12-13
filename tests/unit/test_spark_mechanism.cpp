@@ -24785,12 +24785,12 @@ struct KeyOpenCounter {
 // ── #7877 item 31 (R1): the Registry watch's NAME verdicts ───────────────────────────────────
 //
 // A verification now also reads the canonical NT name of the HELD key (NtQueryKey through the
-// worker's own reference to the watch's target set, #9604) and of the fresh key the probe armed, and faults the watch when the
-// held key has moved (primary compare: held name vs the name recorded at commit) or the path
-// names a different key (secondary compare: fresh vs held). The helpers below drive that
-// through RegistryMechanismTestControls::name_hook, which runs on the detached probe worker
-// IMMEDIATELY BEFORE each NtQueryKey: `held == false` is the fresh key (also called on every
-// establishment and re-arm), `held == true` the held key (verifications only).
+// worker's own reference to the watch's target set, #9604) and of the fresh key the probe armed,
+// and faults the watch when the held key has moved (primary compare: held name vs the name recorded
+// at commit) or the path names a different key (secondary compare: fresh vs held). The helpers
+// below drive that through RegistryMechanismTestControls::name_hook, which runs on the detached
+// probe worker IMMEDIATELY BEFORE each NtQueryKey: `held == false` is the fresh key (also called on
+// every establishment and re-arm), `held == true` the held key (verifications only).
 //
 // Every hook state is owned by a shared_ptr that the hook captures BY VALUE: the hook runs on
 // detached workers nothing joins (the rule of VerifyHookState and ProbeGate above).
@@ -25049,16 +25049,15 @@ struct NameHookGate {
         o << (n->empty() ? std::string("(empty)") : yuzu::win::from_wide(n->c_str()));
     else
         o << "(no watch)";
-    o << "; engine coverage: " << deaf_coverage_text(h.engine, h.subs.at(0))
-      << "; armed_faulted " << h.engine.stats().armed_faulted << "; fired " << h.fired()
-      << ", synthetic " << c.synthetic_fires << ", faulted events " << faulted_events(h)
-      << ", recovered events " << recovered_events(h) << "; commit_name_recorded "
-      << c.commit_name_recorded << ", commit_name_missing " << c.commit_name_missing
-      << ", commit_capture_retry " << c.commit_capture_retry << ", verify_launched "
-      << c.verify_launched << ", verify_name_lost " << c.verify_name_lost
-      << ", verify_name_undecided " << c.verify_name_undecided << ", verify_lost "
-      << c.verify_lost << ", verify_undecided " << c.verify_undecided
-      << ", warns_claimed_commit_unconfirmed "
+    o << "; engine coverage: " << deaf_coverage_text(h.engine, h.subs.at(0)) << "; armed_faulted "
+      << h.engine.stats().armed_faulted << "; fired " << h.fired() << ", synthetic "
+      << c.synthetic_fires << ", faulted events " << faulted_events(h) << ", recovered events "
+      << recovered_events(h) << "; commit_name_recorded " << c.commit_name_recorded
+      << ", commit_name_missing " << c.commit_name_missing << ", commit_capture_retry "
+      << c.commit_capture_retry << ", verify_launched " << c.verify_launched
+      << ", verify_name_lost " << c.verify_name_lost << ", verify_name_undecided "
+      << c.verify_name_undecided << ", verify_lost " << c.verify_lost << ", verify_undecided "
+      << c.verify_undecided << ", warns_claimed_commit_unconfirmed "
       << c.warns_claimed_commit_unconfirmed << ", warns_claimed_name_missing "
       << c.warns_claimed_name_missing << ", warns_claimed_undecided " << c.warns_claimed_undecided;
     return o.str();
@@ -27487,7 +27486,8 @@ TEST_CASE("Registry spark (real mechanism): a verification leaves no handle behi
         REQUIRE(quiesced(h));
         const DWORD after = process_handle_count();
         INFO("process handles before " << before << ", after " << after);
-        CHECK(h.counters().verify_name_undecided == 0); // every verification really read the held key
+        CHECK(h.counters().verify_name_undecided ==
+              0); // every verification really read the held key
         // Positive control: the held key was read through a reference of the worker's own (the
         // count is of those queries).
         CHECK(names->held_calls.load() >= held0 + 50);
@@ -29133,7 +29133,8 @@ TEST_CASE("Registry spark (real mechanism): repeated root-sheltered watch and un
 // case relies on an `== 0` of them alone.
 //
 // The one log assertion (N9c-open): the ShelterConstrained warn contains
-// the text "shelter is constrained" and the code as "Win32 error 5", never a canonical NT name (`\REGISTRY\...`).
+// the text "shelter is constrained" and the code as "Win32 error 5", never a canonical NT name
+// (`\REGISTRY\...`).
 //
 // Conventions as the item 32 cases above: salted keys removed by RAII, hook state held by
 // shared_ptr-fixtures declared before the harness, a deny scope declared AFTER the rig and the
@@ -30849,10 +30850,10 @@ TEST_CASE("Registry spark (real mechanism): with the check off an Ancestor watch
 // Part 2: a watch sheltering on the hive ROOT (its top-level key is absent) IS verified, by path:
 // every result is the root outcome with no key (a forced discard), so it never faults, reads no
 // held name (a predefined root has none) and has no name to be missing (neither the commit count
-// nor the warn). Creating the top re-arms it onto the top, creating the target fires it. Eventually-positive assertions only
-// (HKCU is shared by every job of the host).
-// Mutations pinned: the exclusion dropped -> part 1's verify_launched grows; pseudo-handle
-// watches excluded from verification -> part 2's verify_launched stays 0.
+// nor the warn). Creating the top re-arms it onto the top, creating the target fires it.
+// Eventually-positive assertions only (HKCU is shared by every job of the host). Mutations pinned:
+// the exclusion dropped -> part 1's verify_launched grows; pseudo-handle watches excluded from
+// verification -> part 2's verify_launched stays 0.
 TEST_CASE("Registry spark (real mechanism): the empty-subkey root-key watch is never verified and "
           "a root-sheltered Ancestor watch is (#7877 item 33, D4)",
           "[spark][mechanism][windows][5719][7877]") {
@@ -34830,7 +34831,7 @@ void fail_next_held_read(ScriptedNameHook& names, const std::string& sub) {
 /// `first`'s answer when it gives one, else `second`'s.
 [[nodiscard]] NameHookFn name_hooks(NameHookFn first, NameHookFn second) {
     return [first = std::move(first), second = std::move(second)](std::string_view sub,
-                                                                   bool held) -> NameResult {
+                                                                  bool held) -> NameResult {
         NameResult r = first(sub, held);
         return r ? r : second(sub, held);
     };
@@ -38243,9 +38244,9 @@ TEST_CASE("Registry sweeper (real mechanism): one nudge earns a full rotation ab
 
 namespace {
 /// chain_controls with a short floor, so an owed event check runs soon after its signal.
-[[nodiscard]] RegistryMechanismTestControls
-held_controls(std::chrono::milliseconds verify, const std::shared_ptr<ChainHookState>& st,
-              std::chrono::milliseconds floor = 50ms) {
+[[nodiscard]] RegistryMechanismTestControls held_controls(std::chrono::milliseconds verify,
+                                                          const std::shared_ptr<ChainHookState>& st,
+                                                          std::chrono::milliseconds floor = 50ms) {
     auto c = chain_controls(verify, st);
     c.chain_floor = floor;
     return c;
@@ -38305,7 +38306,8 @@ TEST_CASE("Registry held check (real mechanism): a sibling change is answered on
     CHECK(c.verify_name_lost == 0);
     const auto fired1 = h.fired();
     REQUIRE(rig.write_target(1));
-    CHECK(eventually([&] { return h.fired() > fired1; }, kDeafBound)); // the target is still watched
+    CHECK(
+        eventually([&] { return h.fired() > fired1; }, kDeafBound)); // the target is still watched
     REQUIRE(eventually([&] { return h.all_notification(); }, kDeafBound)); // re-armed after it
     check_establishment_stands(h);
     h.engine.stop();
@@ -38344,8 +38346,8 @@ TEST_CASE("Registry held check (real mechanism): a periodic check due with an ev
         REQUIRE(eventually([&] { return gate.parked.load() > parked0; }, kDeafBound));
         const auto c0 = h.counters();
         REQUIRE(rig.make("A\\B\\sib" + std::to_string(i)));
-        REQUIRE(eventually([&] { return h.counters().chain_signals > c0.chain_signals; },
-                           kDeafBound));
+        REQUIRE(
+            eventually([&] { return h.counters().chain_signals > c0.chain_signals; }, kDeafBound));
         std::this_thread::sleep_for(kInterval + 200ms); // the next periodic check is due too
         gate.release();
         REQUIRE(eventually(
@@ -38415,8 +38417,8 @@ TEST_CASE("Registry held check (real mechanism): a check that finds no fired nod
     REQUIRE(rig.make("A\\B\\sib1")); // debt owed, not due for the floor
     REQUIRE(eventually([&] { return h.counters().chain_signals > c0.chain_signals; }, kDeafBound));
     REQUIRE(rig.write_target(1)); // the re-arm installs a fresh chain
-    REQUIRE(eventually([&] { return h.counters().chain_installed_total > c0.chain_installed_total; },
-                       kDeafBound));
+    REQUIRE(eventually(
+        [&] { return h.counters().chain_installed_total > c0.chain_installed_total; }, kDeafBound));
     REQUIRE(h.counters().chain_debt_owed_now == 1); // the premise: still owed on the new chain
     REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound * 2));
     const auto c = h.counters();
@@ -38490,12 +38492,12 @@ TEST_CASE("Registry held check (real mechanism): an unreadable held name or a re
     if (leg == 2)
         st->inject_code(RegistryChainStage::notify, ChainRig::kNodes, ERROR_ACCESS_DENIED);
     else
-        names.push(rig.path, /*held=*/true,
-                   nt_status(leg == 0 ? kNtUnsuccessful : kNtKeyDeleted), 1);
+        names.push(rig.path, /*held=*/true, nt_status(leg == 0 ? kNtUnsuccessful : kNtKeyDeleted),
+                   1);
     REQUIRE(rig.make("A\\B\\sib0"));
-    REQUIRE(eventually(
-        [&] { return h.counters().chain_held_fallthrough > c0.chain_held_fallthrough; },
-        kDeafBound));
+    REQUIRE(
+        eventually([&] { return h.counters().chain_held_fallthrough > c0.chain_held_fallthrough; },
+                   kDeafBound));
     REQUIRE(eventually(
         [&] { return h.counters().chain_event_path_launched > c0.chain_event_path_launched; },
         kDeafBound));
