@@ -234,9 +234,9 @@ MUTANTS = [
         ("            if (refusal_fd_ < 0) { // not ready: hold nothing (A-G3)\n                ::close(fd_);\n"
          "                fd_ = -1;\n            }\n", "")]),
     ("refusal-needs-new-fd", "A-G3", "run", [
-        ("    if (refusal_socket < 0)\n        return 0;\n",
+        ("    if (refusal_socket < 0)\n        return {};\n",
          "    refusal_socket = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0); // a new descriptor each time\n"
-         "    if (refusal_socket < 0)\n        return 0;\n")]),
+         "    if (refusal_socket < 0)\n        return {};\n")]),
     # A-G7: the refusal's last resort. A failed dup3 falls back to shutdown(library, SHUT_RDWR) and
     # is recorded (flag and errno).
     ("refusal-fallback-removed", "A-G7", "run", [
@@ -247,15 +247,17 @@ MUTANTS = [
     ("refusal-flag-not-set", "A-G7", "run", [
         ("            record_.refusal_failed = true;\n", "")]),
     ("refusal-errno-not-recorded", "A-G7", "run", [
-        ("            record_.refusal_errno = err;\n", "")]),
+        ("            record_.refusal_errno = r.error();\n", "")]),
     ("refusal-flag-always", "A-G7", "run", [
-        ("        if (err != 0) { // dup3 failed, the shutdown fallback ran (A-G7)\n",
-         "        if (true) {\n")]),
+        ("        if (!r) { // dup3 failed, the shutdown fallback ran (A-G7)\n",
+         "        if (true) {\n"),
+        ("            record_.refusal_errno = r.error();\n",
+         "            record_.refusal_errno = r ? 0 : r.error();\n")]),
     ("refusal-failed-on-unready", "A-G7", "run", [
-        ("    if (refusal_socket < 0)\n        return 0;\n",
-         "    if (refusal_socket < 0)\n        return EBADF;\n")]),
+        ("    if (refusal_socket < 0)\n        return {};\n",
+         "    if (refusal_socket < 0)\n        return std::unexpected(EBADF);\n")]),
     ("refusal-dup3-unchecked", "A-G7", "run", [
-        ("    if (rc >= 0)\n        return 0;\n", "    if (true)\n        return 0;\n")]),
+        ("    if (rc >= 0)\n        return {};\n", "    if (true)\n        return {};\n")]),
     ("cut-no-adopt-check", "A-G2", "run", [
         ("        if (!adopted_ || fd_ < 0)\n            return false;\n        (void)::shutdown(fd_, SHUT_RDWR);",
          "        if (fd_ < 0)\n            return false;\n        (void)::shutdown(fd_, SHUT_RDWR);")]),

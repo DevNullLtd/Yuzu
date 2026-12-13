@@ -306,13 +306,15 @@ inline void set_linger_abort(int fd) noexcept {
 /// `shutdown(library_socket, SHUT_RDWR)`, whose result is not checked: it returns ENOTCONN on an
 /// unconnected socket, which is the expected case, but still marks the socket shut down. Observed
 /// on the kernel this was written on (Linux 7.0): the library's connect then can still complete,
-/// and its first send fails with EPIPE, so no byte reaches the peer. Returns 0 when the refusal
-/// socket is in place, or when nothing was tried (no refusal socket: the guard is not ready, so
-/// nothing is refused and the caller must have built no client); otherwise the errno of the
-/// failed dup3.
-[[nodiscard]] inline int refuse_connect(int refusal_socket, int library_socket) noexcept {
+/// and its first send fails with EPIPE, so no byte reaches the peer. Returns the expected value
+/// (void) when the refusal socket is in place, or when nothing was tried (no refusal socket: the
+/// guard is not ready, so nothing is refused and the caller must have built no client);
+/// otherwise the unexpected value is the errno of the failed dup3 (the shutdown fallback has
+/// run).
+[[nodiscard]] inline std::expected<void, int> refuse_connect(int refusal_socket,
+                                                             int library_socket) noexcept {
     if (refusal_socket < 0)
-        return 0;
+        return {};
     int rc = -1;
     int err = 0;
     do {
@@ -321,9 +323,9 @@ inline void set_linger_abort(int fd) noexcept {
         err = errno; // read before anything else can change it
     } while (rc < 0 && err == EINTR);
     if (rc >= 0)
-        return 0;
+        return {};
     (void)::shutdown(library_socket, SHUT_RDWR);
-    return err;
+    return std::unexpected(err);
 }
 
 } // namespace close_guard_detail
@@ -415,8 +417,8 @@ struct ReleaseRecord {
     bool adopted = false;
     /// An adopt failed closed. On a ready guard the refusal was attempted: see `refusal_failed`.
     bool adopt_failed = false;
-    /// A socket was refused as a resend: the request may have left (A-G4). The refusal was
-    /// attempted: see `refusal_failed`.
+    /// A socket was refused as a resend: the request may have left (A-G4). On a ready guard the
+    /// refusal was attempted: see `refusal_failed`.
     bool resend_refused = false;
     /// The dup3 of the refusal socket over the library's socket failed (A-G7), so the guard fell
     /// back to `shutdown(SHUT_RDWR)` on it. Set on a ready guard only (a guard that is not ready
@@ -641,10 +643,10 @@ private:
     }
 
     void refuse(int library_socket) noexcept {
-        const int err = close_guard_detail::refuse_connect(refusal_fd_, library_socket);
-        if (err != 0) { // dup3 failed, the shutdown fallback ran (A-G7)
+        const auto r = close_guard_detail::refuse_connect(refusal_fd_, library_socket);
+        if (!r) { // dup3 failed, the shutdown fallback ran (A-G7)
             record_.refusal_failed = true;
-            record_.refusal_errno = err;
+            record_.refusal_errno = r.error();
         }
     }
 
