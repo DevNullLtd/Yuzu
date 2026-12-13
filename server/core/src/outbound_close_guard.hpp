@@ -61,8 +61,13 @@
 ///    refused_by_shutdown` records that this refusal ran.
 /// A failed adopt is sticky: every later adopt on the guard is refused too (spec A-S2).
 ///
-/// THREADS. One request thread calls every member. The watchdog may call `::shutdown(fd(), ...)`
-/// from its own thread while `send()` runs and must be joined before `mark_clean`.
+/// THREADS (A-G2). The request thread calls every member except `cut()`. The watchdog calls
+/// `cut()` from its own thread and never `fd()`: the descriptor number is not lent to other
+/// threads. `cut()`, `adopt()` and the close in `release_impl()` take one mutex, so a cut never
+/// reaches a closed or reused number: after the close, or before an adopt, `cut()` does nothing.
+/// The watchdog should still be joined before `mark_clean` (a cut during the wait would make the
+/// reading meaningless), but the guard's memory safety no longer depends on it, so destroying the
+/// guard on an exception path with the watchdog still running is safe.
 
 #include <algorithm>
 #include <cerrno>
@@ -70,6 +75,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <mutex>
 #include <string_view>
 #include <thread>
 #include <type_traits>
@@ -412,8 +418,22 @@ public:
     /// False when no descriptor could be reserved: construct no client, the call is not sent.
     [[nodiscard]] bool reserved() const noexcept { return fd_ >= 0; }
 
-    /// The dup, for the watchdog's `shutdown(SHUT_RDWR)` only. -1 after the release.
+    /// The dup's number, for the request thread only (tests, logs). -1 after the release. Other
+    /// threads use `cut()`: this number is not lent to them (A-G2).
     [[nodiscard]] int fd() const noexcept { return fd_; }
+
+    /// The watchdog's cut (A-G2): `shutdown(SHUT_RDWR)` on the adopted socket, under the mutex
+    /// shared with `adopt` and the close. Returns true when a shutdown was issued; false (a no-op)
+    /// before an adopt and after the release. Safe from any thread at any time. Needs SIGPIPE
+    /// ignored process-wide, as the server's `httplib::Server` does: the next TLS write after the
+    /// cut would otherwise kill the process.
+    bool cut() noexcept {
+        const std::lock_guard<std::mutex> lock(mu_);
+        if (!adopted_ || fd_ < 0)
+            return false;
+        (void)::shutdown(fd_, SHUT_RDWR);
+        return true;
+    }
 
     /// httplib's `set_socket_options` callback: after socket(), before connect(). A second adopt
     /// (another address) releases the earlier attempt's dup abortively first (J.1). On failure the
@@ -421,6 +441,7 @@ public:
     /// ABORT. A failed adopt is STICKY (spec A-S2): every later adopt on this guard is refused too,
     /// so no connection can carry the request while `adopt_failed` is set.
     [[nodiscard]] bool adopt(int library_socket) noexcept {
+        const std::lock_guard<std::mutex> lock(mu_); // against cut(): adopted_ and the dup target
         if (adopt_failed_) {
             refuse(library_socket);
             return false;
@@ -550,6 +571,7 @@ private:
                     record_.abortive = true;
                 }
             }
+            const std::lock_guard<std::mutex> lock(mu_); // against cut(): no cut after the close
             ::close(fd_);
             fd_ = -1;
         }
@@ -624,6 +646,7 @@ private:
     bool adopt_failed_ = false;
     bool marked_ = false;
     bool released_ = false;
+    std::mutex mu_; ///< cut() against adopt() and the close (A-G2)
     CleanDecision decision_{};
     std::chrono::steady_clock::time_point deadline_{};
 };
