@@ -98,6 +98,7 @@ struct Ident {
 struct Rig {
     MemTree fs;
     std::map<std::string, Ident> ids;          // directory or entry path -> identity stamped on listings
+    std::map<std::string, std::uint64_t> births; // directory path -> the creation time (microseconds) stamped on listings
     std::map<std::string, ListError> causes;   // directory path -> the cause stamped on its failed listing
     std::vector<std::string> visits;           // dir_path/name of every visit, in order
     std::map<std::string, std::uint64_t> dev_at;   // visit path -> the dir_dev the visitor was given
@@ -118,6 +119,8 @@ struct Rig {
                 r.dev = it->second.dev;
                 r.file_id = it->second.id;
             }
+            if (const auto it = births.find(d); it != births.end())
+                r.birth = it->second;
             for (auto& e : r.entries)
                 if (const auto it = ids.find(walk_detail::join(d, e.name)); it != ids.end())
                     e.file_id = it->second.id;
@@ -135,6 +138,8 @@ struct Rig {
                 r.dev = it->second.dev;
                 r.file_id = it->second.id;
             }
+            if (const auto it = births.find(d); it != births.end())
+                r.birth = it->second;
             for (auto& e : r.entries)
                 if (const auto it = ids.find(walk_detail::join(d, e.name)); it != ids.end())
                     e.file_id = it->second.id;
@@ -1628,6 +1633,62 @@ TEST_CASE("walk_ordered paged: an identity that changes between two pages restar
     REQUIRE(r.fs.page_calls.size() >= 3);
     CHECK(r.fs.page_calls[1].floor.name == "f000006"); // the page that showed the new identity
     CHECK(r.fs.page_calls[2].floor.name.empty());      // and the directory started again from its first entry
+}
+
+TEST_CASE("walk_ordered paged: the same device and file id with another creation time is a restart, never an omission",
+          "[fs_walk][paged][birth]") {
+    Rig r;
+    paged_root(r, 20);
+    r.births["/r"] = 1'700'000'000'000'000;
+    r.hook = [&](const std::string& path) {
+        if (path == "/r/f000006")
+            r.births["/r"] = 1'700'000'000'000'001; // made again under the recycled inode, one microsecond later
+    };
+    const auto res = slice(r, {}, paged(7));
+    CHECK(res.stop == Stop::complete);
+    CHECK(res.restarted);
+    const auto all = paths_of("/r", r.fs.dirs["/r"]);
+    CHECK(std::set<std::string>(r.visits.begin(), r.visits.end()) == std::set<std::string>(all.begin(), all.end()));
+    CHECK(r.visits.size() == all.size() + 7);
+    REQUIRE(r.fs.page_calls.size() >= 3);
+    CHECK(r.fs.page_calls[2].floor.name.empty()); // started again from the first entry
+}
+
+TEST_CASE("walk_ordered paged: a creation time known on one page only never restarts the directory",
+          "[fs_walk][paged][birth]") {
+    for (const bool known_first : {true, false}) {
+        CAPTURE(known_first);
+        Rig r;
+        paged_root(r, 20);
+        if (known_first)
+            r.births["/r"] = 1'700'000'000'000'000;
+        r.hook = [&](const std::string& path) {
+            if (path == "/r/f000006") { // the reading changes between pages: known to unknown, or unknown to known
+                if (known_first)
+                    r.births.erase("/r");
+                else
+                    r.births["/r"] = 1'700'000'000'000'000;
+            }
+        };
+        const auto res = slice(r, {}, paged(7));
+        CHECK(res.stop == Stop::complete);
+        CHECK_FALSE(res.restarted);
+        CHECK(r.visits == paths_of("/r", r.fs.dirs["/r"])); // each name once
+    }
+}
+
+TEST_CASE("identity_changed: the creation time is compared only when both readings know it",
+          "[fs_walk][paged][birth]") {
+    using fsr::identity_changed;
+    constexpr std::uint64_t t = 1'700'000'000'000'000;
+    CHECK_FALSE(identity_changed(1, 5, 1, 5, t, t));
+    CHECK(identity_changed(1, 5, 1, 5, t, t + 1));  // a difference below one second is a difference
+    CHECK_FALSE(identity_changed(1, 5, 1, 5, 0, t)); // unknown to known: refinement
+    CHECK_FALSE(identity_changed(1, 5, 1, 5, t, 0)); // known to unknown: the reading, not the directory, changed
+    CHECK_FALSE(identity_changed(1, 5, 1, 5));       // the two-half form is the creation time unknown on both
+    CHECK(identity_changed(1, 5, 1, 6, t, t));       // the halves still decide on their own
+    CHECK(identity_changed(1, 5, 2, 5, 0, 0));
+    CHECK(identity_changed(1, 5, 1, 0, t, t));       // a file id that went back to unknown is still a change
 }
 
 TEST_CASE("walk_ordered paged: an identity that changed against the resume frame discards the floored page and lists "

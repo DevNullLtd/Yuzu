@@ -31,6 +31,9 @@ namespace yuzu::shared::file_search {
 // POSIX NAME_MAX of 255. A longer name is never placed in a Position: the walker reports it as a
 // `name_too_long` gap instead.
 inline constexpr std::size_t kMaxNameBytes = 765;
+// The largest creation time a Position can carry, in microseconds since the epoch: 56 bits, which is a little over 2,284
+// years. A creation time that does not fit is unknown (0), never a clamp.
+inline constexpr std::uint64_t kBirthMicrosMax = (std::uint64_t{1} << 56) - 1;
 // The deepest directory a Position names (a deeper one is a `depth` gap). 61 is the deepest position of
 // kMaxNameBytes names that fits kMaxCursorTokenBytes (62 needs 65,824 against 65,408): file_search_cursor.hpp.
 inline constexpr std::size_t kMaxPositionDepth = 61;
@@ -118,10 +121,15 @@ struct Position {
     return now != 0 ? now : recorded;
 }
 /// True when a half the EARLIER identity knows is not the same in the LATER one: another value, or
-/// back to unknown. Unknown-to-known is refinement, never a change.
+/// back to unknown. Unknown-to-known is refinement, never a change. The creation time (`birth`, microseconds, 0 =
+/// unknown) is the one exception to "back to unknown": it is compared only when both readings know it, since a
+/// volume that records none answers 0 on every reading and a leg that cannot read it on one reading is not a
+/// replaced directory. A directory made again under the same device and file id (a recycled inode) is told apart by it.
 [[nodiscard]] constexpr bool identity_changed(std::uint64_t dev, std::uint64_t id, std::uint64_t later_dev,
-                                              std::uint64_t later_id) noexcept {
-    return (dev != 0 && dev != later_dev) || (id != 0 && id != later_id);
+                                              std::uint64_t later_id, std::uint64_t birth = 0,
+                                              std::uint64_t later_birth = 0) noexcept {
+    return (dev != 0 && dev != later_dev) || (id != 0 && id != later_id) ||
+           (birth != 0 && later_birth != 0 && birth != later_birth);
 }
 
 /// One directory-entry name: 1..kMaxNameBytes bytes, no NUL, no '/', not "." or "..".

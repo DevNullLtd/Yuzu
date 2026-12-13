@@ -1909,6 +1909,46 @@ TEST_CASE("fs_walk_posix: a directory replaced by another of the same path is re
     CHECK_FALSE(replaced.entries.empty());
 }
 
+TEST_CASE("fs_walk_posix: a creation time is whole microseconds, and one that does not fit is unknown",
+          "[fs_walk][fs_posix][birth]") {
+    constexpr std::uint64_t kMax = yuzu::shared::file_search::kBirthMicrosMax;
+    CHECK(birth_micros_of(1'700'000'000, 123'456'789) == 1'700'000'000'123'456ULL); // rounded down to a microsecond
+    CHECK(birth_micros_of(1, 0) == 1'000'000ULL);
+    CHECK(birth_micros_of(1, 999'999'999) == 1'999'999ULL);
+    CHECK(birth_micros_of(0, 500) == 0);  // the epoch or earlier is the OS saying it does not know
+    CHECK(birth_micros_of(-1, 0) == 0);
+    CHECK(birth_micros_of(1, -1) == 0);   // a fraction that is not a count of nanoseconds
+    CHECK(birth_micros_of(1, 1'000'000'000) == 0);
+    constexpr std::int64_t kLastSec = static_cast<std::int64_t>(kMax / 1'000'000);
+    CHECK(birth_micros_of(kLastSec, 0) == static_cast<std::uint64_t>(kLastSec) * 1'000'000);
+    CHECK(birth_micros_of(kLastSec, 927'935'000) == kMax); // the last microsecond that fits
+    CHECK(birth_micros_of(kLastSec, 927'936'000) == 0);    // one more does not
+    CHECK(birth_micros_of(kLastSec + 1, 0) == 0); // past 56 bits: unknown, never clamped
+    CHECK(birth_micros_of((std::numeric_limits<std::int64_t>::max)(), 0) == 0);
+}
+
+TEST_CASE("fs_walk_posix: every page of one unchanged directory reports the identity of the opened directory",
+          "[fs_walk][fs_posix][birth]") {
+    Tree t;
+    make_files(t.root / "d", 20);
+    const std::string dir = (t.root / "d").string();
+    const PosixFs fs{std::vector<std::string>{}};
+    const ListResult first = fs.list_page(dir, {}, 8, {});
+    REQUIRE_FALSE(first.error);
+    REQUIRE(first.truncated);
+    const ListResult second = fs.list_page(dir, {names_of(first).back(), false}, 8, {}); // from the kept set
+    const ListResult whole = fs.list(dir, 100);
+    for (const ListResult* r : {&second, &whole}) {
+        CHECK(r->dev == first.dev);
+        CHECK(r->file_id == first.file_id);
+        CHECK(r->birth == first.birth);
+    }
+#if defined(__APPLE__)
+    CHECK(first.birth != 0); // macOS keeps a creation time on every volume the tests run on
+#endif
+    CHECK(first.birth <= yuzu::shared::file_search::kBirthMicrosMax);
+}
+
 TEST_CASE("fs_walk_posix: the search leg pages nothing: its ops carry no list_page, the generic ops do",
           "[fs_walk][fs_posix]") {
     // file_search stays off the paged mode (its limits leave paged_dirs false); a leg that never offers list_page

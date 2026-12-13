@@ -481,24 +481,51 @@ struct PosixFsOptions {
     std::size_t page_set_bytes{kPageSetBytes};
 };
 
-/// The creation time of an open descriptor in whole seconds, where the OS reports one: macOS always does;
-/// Linux does through statx when the filesystem records it (struct stat has no such field there). A zero is the
-/// OS saying it does not know, and nothing else is ever put in its place.
-[[nodiscard]] inline std::optional<std::int64_t> birth_seconds(int fd, const struct stat& st) noexcept {
+/// The creation time of an open descriptor, where the OS reports one: macOS always does; Linux does through statx
+/// when the filesystem records it (struct stat has no such field there). A time at or before the epoch is the OS
+/// saying it does not know, and nothing else is ever put in its place.
+struct BirthTime {
+    std::int64_t sec{0};
+    std::int64_t nsec{0};
+};
+[[nodiscard]] inline std::optional<BirthTime> birth_time(int fd, const struct stat& st) noexcept {
 #if defined(__APPLE__)
     (void)fd;
     if (st.st_birthtimespec.tv_sec > 0)
-        return static_cast<std::int64_t>(st.st_birthtimespec.tv_sec);
+        return BirthTime{static_cast<std::int64_t>(st.st_birthtimespec.tv_sec),
+                         static_cast<std::int64_t>(st.st_birthtimespec.tv_nsec)};
 #elif defined(__linux__)
     (void)st;
     struct statx sx {};
     if (::statx(fd, "", AT_EMPTY_PATH, STATX_BTIME, &sx) == 0 && (sx.stx_mask & STATX_BTIME) != 0 && sx.stx_btime.tv_sec > 0)
-        return static_cast<std::int64_t>(sx.stx_btime.tv_sec);
+        return BirthTime{static_cast<std::int64_t>(sx.stx_btime.tv_sec), static_cast<std::int64_t>(sx.stx_btime.tv_nsec)};
 #else
     (void)fd;
     (void)st;
 #endif
     return std::nullopt;
+}
+
+/// The creation time in whole seconds (the stamp of a file read keeps this resolution).
+[[nodiscard]] inline std::optional<std::int64_t> birth_seconds(int fd, const struct stat& st) noexcept {
+    if (const auto t = birth_time(fd, st))
+        return t->sec;
+    return std::nullopt;
+}
+
+/// A creation time as the microseconds a directory identity carries: 0 (unknown) for a time at or before the epoch, for
+/// a fraction that is not a valid count of nanoseconds, and for one that does not fit kBirthMicrosMax.
+[[nodiscard]] constexpr std::uint64_t birth_micros_of(std::int64_t sec, std::int64_t nsec) noexcept {
+    constexpr std::int64_t kMaxSec = static_cast<std::int64_t>(yuzu::shared::file_search::kBirthMicrosMax / 1'000'000);
+    if (sec <= 0 || sec > kMaxSec || nsec < 0 || nsec >= 1'000'000'000)
+        return 0;
+    const auto micros = static_cast<std::uint64_t>(sec) * 1'000'000 + static_cast<std::uint64_t>(nsec) / 1'000;
+    return micros <= yuzu::shared::file_search::kBirthMicrosMax ? micros : 0;
+}
+
+[[nodiscard]] inline std::uint64_t birth_micros(int fd, const struct stat& st) noexcept {
+    const auto t = birth_time(fd, st);
+    return t ? birth_micros_of(t->sec, t->nsec) : 0;
 }
 
 /// The stamp of an open descriptor, for fs_read::stamped_chunk: device, inode, size, modification time and
@@ -776,6 +803,7 @@ private:
         }
         out.dev = dev;
         out.file_id = static_cast<std::uint64_t>(st.st_ino);
+        out.birth = birth_micros(a.fd(), st);
         out.owner = static_cast<std::uint64_t>(st.st_uid);
         return a;
     }

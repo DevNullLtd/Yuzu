@@ -71,6 +71,10 @@ struct ListResult {
     // Identity of the LISTED directory (0 = unknown): the device and the inode or file reference number.
     std::uint64_t dev{0};
     std::uint64_t file_id{0};
+    // The creation time of the LISTED directory in microseconds since the epoch, from the same open as its identity
+    // (0 = unknown: the volume records none, the leg cannot read it, or it does not fit kBirthMicrosMax). It joins the
+    // identity (identity_changed) so a directory made again under a recycled inode is not taken for the old one.
+    std::uint64_t birth{0};
     // The POSIX uid of the LISTED directory, from the same fstat as its identity. Information only: absent where the
     // leg reports none (the Windows leg, an injected test leg) and when the listing failed, so a caller that needs
     // it must treat an absent value as unknown.
@@ -645,6 +649,7 @@ private:
         bool on_path = false;        // only the first page can still be on the resume path
         std::uint64_t dev0 = 0;      // the identity the first page reported
         std::uint64_t id0 = 0;
+        std::uint64_t birth0 = 0;
         bool listed = false;         // a page has been asked for: every pass after that is a further page
         for (;;) {
             // Before every page: the entry budget, so a directory entered with the budget already spent (its own
@@ -684,7 +689,7 @@ private:
                 lr.entries.size() > limits_.max_dir_entries)
                 return skip_dir(path, Cause::dir_truncated);
 
-            if (!first && identity_changed(dev0, id0, lr.dev, lr.file_id)) {
+            if (!first && identity_changed(dev0, id0, lr.dev, lr.file_id, birth0, lr.birth)) {
                 // Replaced between two pages: this page is another directory's. Start the directory again
                 // (duplicates are possible; replacement never causes an omission).
                 restart();
@@ -725,6 +730,7 @@ private:
                 }
                 dev0 = lr.dev;
                 id0 = lr.file_id;
+                birth0 = lr.birth;
                 first = false;
             }
 
