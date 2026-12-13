@@ -32,6 +32,7 @@ struct FixSignal {
     GuardDrift drift;         ///< identity and detected/expected values of this pass
     SparkSpec spec;           ///< the watch target: hive and key, or service name
     RuleAssertion assertion;  ///< the desired state and the retry policy
+    std::int64_t detected_wall_ns{0}; ///< wall clock at this pass's verdict
 };
 
 /// What one fix attempt did.
@@ -61,10 +62,11 @@ public:
                                              std::uint64_t generation) const = 0;
     /// Ask for a fresh evaluation of `key`.
     virtual void request_recheck(const std::string& key) = 0;
-    /// Store a fix result record. False = not stored, the caller retries. A
-    /// stale generation returns true: the record is dropped.
+    /// Store a fix result or drift record, stamped with the time the drift was
+    /// detected. False = not stored, the caller retries. A stale generation
+    /// returns true: the record is dropped.
     [[nodiscard]] virtual bool report(const std::string& rule_id, std::uint64_t generation,
-                                      const GuardDrift& record) = 0;
+                                      const GuardDrift& record, std::int64_t detected_wall_ns) = 0;
 };
 
 } // namespace yuzu::agent

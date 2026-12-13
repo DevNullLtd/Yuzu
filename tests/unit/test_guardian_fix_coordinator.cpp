@@ -1,0 +1,431 @@
+// test_guardian_fix_coordinator.cpp - the fix policy (when to write, what to report),
+// driven with a fake port, fake actions and a settable clock.
+
+#include "guardian_fix_coordinator.hpp"
+
+#include "test_helpers.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+using namespace yuzu::agent;
+using namespace std::chrono_literals;
+
+namespace {
+
+struct Actions : IFixActions {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool hold{false};
+    FixOutcome result{.attempted = true, .success = true, .action = "registry-write"};
+    std::vector<std::string> wrote; ///< value_name of every apply
+
+    FixOutcome apply(const SparkSpec&, const RuleAssertion& a) noexcept override {
+        std::unique_lock<std::mutex> lk{mu};
+        wrote.push_back(a.value_name);
+        cv.wait_for(lk, 30s, [this] { return !hold; });
+        return result;
+    }
+    std::size_t count() {
+        std::lock_guard<std::mutex> lk{mu};
+        return wrote.size();
+    }
+    std::string last() {
+        std::lock_guard<std::mutex> lk{mu};
+        return wrote.empty() ? std::string{} : wrote.back();
+    }
+    void set_hold(bool h) {
+        {
+            std::lock_guard<std::mutex> lk{mu};
+            hold = h;
+        }
+        cv.notify_all();
+    }
+};
+
+struct Port : IFixPort {
+    mutable std::mutex mu;
+    std::map<std::string, std::uint64_t> current; ///< rule_id -> armed generation
+    std::vector<std::string> rechecks;
+    std::vector<GuardDrift> records;
+    std::vector<std::int64_t> detected;
+    bool refuse{false};
+    mutable int stale_after{-1}; ///< still_current answers true this many more times
+
+    bool still_current(const std::string& id, std::uint64_t gen) const override {
+        std::lock_guard<std::mutex> lk{mu};
+        if (stale_after == 0)
+            return false;
+        if (stale_after > 0)
+            --stale_after;
+        const auto it = current.find(id);
+        return it != current.end() && it->second == gen;
+    }
+    void request_recheck(const std::string& key) override {
+        std::lock_guard<std::mutex> lk{mu};
+        rechecks.push_back(key);
+    }
+    bool report(const std::string&, std::uint64_t, const GuardDrift& d,
+                std::int64_t detected_wall_ns) override {
+        std::lock_guard<std::mutex> lk{mu};
+        if (refuse)
+            return false;
+        records.push_back(d);
+        detected.push_back(detected_wall_ns);
+        return true;
+    }
+    std::size_t record_count() const {
+        std::lock_guard<std::mutex> lk{mu};
+        return records.size();
+    }
+    GuardDrift record(std::size_t i) const {
+        std::lock_guard<std::mutex> lk{mu};
+        return records.at(i);
+    }
+    std::size_t recheck_count() const {
+        std::lock_guard<std::mutex> lk{mu};
+        return rechecks.size();
+    }
+};
+
+struct Rig {
+    std::shared_ptr<Actions> actions{std::make_shared<Actions>()};
+    std::shared_ptr<Port> port{std::make_shared<Port>()};
+    std::shared_ptr<std::atomic<std::int64_t>> ms{
+        std::make_shared<std::atomic<std::int64_t>>(1'000'000)};
+    std::unique_ptr<GuardianFixCoordinator> co;
+    std::function<void(const std::vector<FixSignal>&)> feed;
+    // Releases held writes before the coordinator goes, on every exit path.
+    struct Release {
+        std::shared_ptr<Actions> a;
+        ~Release() { a->set_hold(false); }
+    } release{actions};
+
+    explicit Rig(GuardianFixCoordinator::Config cfg = {}) {
+        auto m = ms;
+        co = std::make_unique<GuardianFixCoordinator>(actions, port, cfg, [m] {
+            return std::chrono::steady_clock::time_point{} + std::chrono::milliseconds{m->load()};
+        });
+        feed = co->observer();
+    }
+    void settle() {
+        REQUIRE(yuzu::test::spin_until([this] { return co->idle_for_test(); }));
+    }
+    void advance(std::chrono::milliseconds d) {
+        ms->fetch_add(d.count());
+        co->wake_for_test();
+        settle();
+    }
+    void send(const FixSignal& s) {
+        feed({s});
+        settle();
+    }
+    /// Wait for `writes` applies and `records` records, then for the threads to rest.
+    void expect(std::size_t writes, std::size_t records) {
+        REQUIRE(yuzu::test::spin_until([&] {
+            return actions->count() >= writes && port->record_count() >= records &&
+                   co->idle_for_test();
+        }));
+        CHECK(actions->count() == writes);
+        CHECK(port->record_count() == records);
+    }
+};
+
+FixSignal drift(Rig& rig, const std::string& id, EvalReason reason = EvalReason::Event,
+                bool would_report = true) {
+    FixSignal s;
+    s.key = "key";
+    s.rule_id = id;
+    s.generation = 1;
+    s.reason = reason;
+    s.verdict = ComplianceVerdict::Drifted;
+    s.would_report = would_report;
+    s.drift.rule_id = id;
+    s.drift.detected_value = "bad";
+    s.spec = SparkSpec{SparkType::Registry, RegistrySparkParams{"HKLM", "k"}};
+    s.assertion.kind = AssertionKind::RegistryEquals;
+    s.assertion.rule_id = id;
+    s.assertion.value_name = id;
+    s.assertion.enforce = true;
+    s.detected_wall_ns = 42;
+    std::lock_guard<std::mutex> lk{rig.port->mu};
+    rig.port->current.emplace(id, 1);
+    return s;
+}
+FixSignal sweep(Rig& rig, const std::string& id, bool would_report = false) {
+    return drift(rig, id, EvalReason::Convergence, would_report);
+}
+
+} // namespace
+
+TEST_CASE("fix coordinator: a drift is written once and reported with its result",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.send(drift(rig, "a", EvalReason::Initial));
+    rig.expect(1, 1);
+    const GuardDrift rec = rig.port->record(0);
+    CHECK(rec.remediation_attempted);
+    CHECK(rec.remediation_success);
+    CHECK(rec.remediation_action == "registry-write");
+    CHECK(rec.detected_value == "bad");
+    CHECK(rig.port->detected.at(0) == 42);
+
+    rig.advance(1min);
+    rig.send(sweep(rig, "a"));
+    rig.expect(1, 1); // a repeat sweep of the same drift does not write
+    rig.send(sweep(rig, "a", /*would_report=*/true));
+    rig.expect(1, 2); // but its alert is not lost
+    CHECK_FALSE(rig.port->record(1).remediation_attempted);
+}
+
+TEST_CASE("fix coordinator: a write triggered by a debounced event still yields its record",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.send(drift(rig, "a", EvalReason::Event, /*would_report=*/false));
+    rig.expect(1, 1);
+    CHECK(rig.port->record(0).remediation_attempted);
+}
+
+TEST_CASE("fix coordinator: writes of one rule are spaced, and the wake rechecks",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    rig.send(drift(rig, "a")); // inside the 5 s spacing
+    rig.expect(1, 2);
+    CHECK(rig.port->recheck_count() == 0);
+    rig.advance(5s);
+    CHECK(rig.port->recheck_count() == 1);
+    rig.send(sweep(rig, "a")); // the recheck's pass: a sweep reason, owed a write
+    rig.expect(2, 3);
+}
+
+TEST_CASE("fix coordinator: backoff refuses inside its window and wakes itself",
+          "[guardian][fix]") {
+    Rig rig{{.min_write_spacing = 0ms}};
+    auto s = drift(rig, "a");
+    s.assertion.resilience.mode = ResilienceMode::Backoff;
+    s.assertion.resilience.backoff_initial_ms = 2000;
+    rig.send(s);
+    rig.expect(1, 1);
+    rig.advance(1s);
+    rig.send(s);
+    rig.expect(1, 2);
+    CHECK_FALSE(rig.port->record(1).remediation_attempted);
+    rig.advance(1s);
+    CHECK(rig.port->recheck_count() == 1);
+    s.reason = EvalReason::Convergence;
+    s.would_report = false;
+    rig.send(s);
+    rig.expect(2, 3);
+}
+
+TEST_CASE("fix coordinator: bounded gives up, sweeps do not reset it, and resume retries",
+          "[guardian][fix]") {
+    Rig rig{{.min_write_spacing = 0ms}};
+    auto s = drift(rig, "a");
+    s.assertion.resilience.mode = ResilienceMode::Bounded;
+    s.assertion.resilience.max_attempts = 2;
+    s.assertion.resilience.resume_after_ms = 600'000;
+    rig.send(s);
+    rig.expect(1, 1);
+    rig.advance(1s);
+    rig.send(s);
+    rig.expect(2, 2);
+    rig.advance(1s);
+    rig.send(s); // third cycle of the same fight
+    rig.expect(2, 3);
+    CHECK_FALSE(rig.port->record(2).remediation_attempted);
+
+    auto quiet = s;
+    quiet.reason = EvalReason::Convergence;
+    quiet.would_report = false;
+    for (int i = 0; i < 5; ++i) {
+        rig.advance(70s);
+        rig.send(quiet);
+    }
+    rig.expect(2, 3);
+
+    rig.advance(10min);
+    CHECK(rig.port->recheck_count() == 1);
+    rig.send(quiet);
+    rig.expect(3, 4);
+}
+
+TEST_CASE("fix coordinator: the off switch reports without writing, and lifts on a sweep",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.co->set_enabled(false);
+    rig.send(drift(rig, "a"));
+    rig.expect(0, 1);
+    CHECK_FALSE(rig.port->record(0).remediation_attempted);
+    rig.co->set_enabled(true);
+    rig.send(sweep(rig, "a"));
+    rig.expect(1, 2);
+}
+
+TEST_CASE("fix coordinator: an unreadable pass neither writes nor forgets the verdict",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    auto unknown = drift(rig, "a", EvalReason::Event, false);
+    unknown.verdict = ComplianceVerdict::Unknown;
+    rig.advance(1min);
+    rig.send(unknown);
+    rig.send(sweep(rig, "a"));
+    rig.expect(1, 1);
+}
+
+TEST_CASE("fix coordinator: drift during a write is rechecked after it, not written twice",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.send(drift(rig, "a"));
+    CHECK(rig.actions->count() == 1);
+    rig.actions->set_hold(false);
+    rig.expect(1, 1);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->recheck_count() == 1; }));
+    rig.settle();
+    rig.advance(5s);
+    rig.send(sweep(rig, "a"));
+    rig.expect(2, 2);
+}
+
+TEST_CASE("fix coordinator: a second rule on a busy key is written when the key frees",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    rig.send(drift(rig, "b"));
+    rig.expect(1, 1); // b's alert goes out while it waits
+    CHECK_FALSE(rig.port->record(0).remediation_attempted);
+    rig.actions->set_hold(false);
+    rig.expect(1, 2);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->recheck_count() == 1; }));
+    rig.settle();
+    rig.send(sweep(rig, "b"));
+    rig.expect(2, 3);
+    CHECK(rig.actions->last() == "b");
+}
+
+TEST_CASE("fix coordinator: a hung write alerts at its deadline, and the result follows",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    CHECK(rig.port->record_count() == 0);
+    rig.advance(10s);
+    rig.expect(1, 1);
+    CHECK_FALSE(rig.port->record(0).remediation_attempted);
+    rig.actions->set_hold(false);
+    rig.expect(1, 2);
+    CHECK(rig.port->record(1).remediation_attempted);
+}
+
+TEST_CASE("fix coordinator: a failed write is reported as attempted and not successful",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.actions->result = {.attempted = true, .success = false, .action = "registry-create"};
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    CHECK(rig.port->record(0).remediation_attempted);
+    CHECK_FALSE(rig.port->record(0).remediation_success);
+    CHECK(rig.port->record(0).remediation_action == "registry-create");
+}
+
+TEST_CASE("fix coordinator: a write that finds the value right still alerts the drift",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.actions->result = {.already_compliant = true};
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    CHECK_FALSE(rig.port->record(0).remediation_attempted);
+}
+
+TEST_CASE("fix coordinator: a stale generation is neither written nor reported",
+          "[guardian][fix]") {
+    Rig rig;
+    auto s = drift(rig, "a");
+    s.generation = 2; // the port holds generation 1
+    rig.send(s);
+    rig.expect(0, 0);
+}
+
+TEST_CASE("fix coordinator: a generation that goes stale before the worker is not written",
+          "[guardian][fix]") {
+    Rig rig;
+    auto s = drift(rig, "a");
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->stale_after = 1; // the policy thread sees it current, the worker does not
+    }
+    rig.send(s);
+    rig.expect(0, 1); // the alert survives; nothing was written
+    CHECK_FALSE(rig.port->record(0).remediation_attempted);
+}
+
+TEST_CASE("fix coordinator: a write that cannot launch alerts and is tried again",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.co->fail_launch_for_test(true);
+    rig.send(drift(rig, "a"));
+    rig.expect(0, 1);
+    CHECK_FALSE(rig.port->record(0).remediation_attempted);
+    rig.co->fail_launch_for_test(false);
+    rig.advance(1s);
+    CHECK(rig.port->recheck_count() == 1);
+    rig.send(sweep(rig, "a"));
+    rig.expect(1, 2);
+}
+
+TEST_CASE("fix coordinator: a refused record is kept and retried in order", "[guardian][fix]") {
+    Rig rig;
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse = true;
+    }
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.settle();
+    rig.send(sweep(rig, "a", true));
+    CHECK(rig.port->record_count() == 0);
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse = false;
+    }
+    rig.advance(1s);
+    rig.expect(1, 2);
+    CHECK(rig.port->record(0).remediation_attempted);
+    CHECK_FALSE(rig.port->record(1).remediation_attempted);
+    CHECK(rig.co->dropped_records() == 0);
+}
+
+TEST_CASE("fix coordinator: stop returns with a write hung, and drops what comes after",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.co->stop();
+    CHECK(rig.co->active_workers() == 1);
+    rig.actions->set_hold(false);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.co->active_workers() == 0; }));
+    rig.feed({drift(rig, "b")});
+    CHECK(rig.actions->count() == 1);
+    CHECK(rig.port->record_count() == 0);
+    rig.co.reset();
+    rig.feed({drift(rig, "c")}); // the observer outlives the coordinator
+}

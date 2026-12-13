@@ -428,6 +428,7 @@ agent_test_exe = executable(
     'unit/test_guardian_boot_epoch.cpp',
     'unit/test_guardian_spark_runtime.cpp',
     'unit/test_guardian_fix_signal.cpp',
+    'unit/test_guardian_fix_coordinator.cpp',
     'unit/test_guardian_state_reader.cpp',
     'unit/test_guardian_convergence_scheduler.cpp',
     'unit/test_guardian_io_executor.cpp',

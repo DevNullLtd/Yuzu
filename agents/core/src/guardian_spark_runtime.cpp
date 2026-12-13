@@ -4639,6 +4639,9 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
                     sig.drift = out.drift;
                     sig.spec = spec;
                     sig.assertion = rg->assertion;
+                    sig.detected_wall_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                               detect_wall.time_since_epoch())
+                                               .count();
                     fix_signals.push_back(std::move(sig));
                 } catch (...) {}
             }

@@ -1,0 +1,97 @@
+#pragma once
+
+/**
+ * guardian_fix_coordinator.hpp - decides WHEN to fix a drifted enforce rule.
+ *
+ * Input is FixSignal batches from GuardianSparkRuntime's evaluations (observer()).
+ * Writes run through IFixActions on this object's own GuardianIoExecutor. Results
+ * and drift alerts go back through IFixPort. Nothing here reads or writes endpoint
+ * state itself, and nothing arms or disarms a rule.
+ *
+ * THREADS. observer() only appends to an inbox. One owned policy thread holds all
+ * per-rule state and makes every IFixPort::report call. A second owned thread makes
+ * every IFixPort::request_recheck call, because a recheck performs a blocking read.
+ * Executor workers run the pre-write checks and IFixActions::apply, then post the
+ * outcome to the inbox. The inbox mutex is a leaf: no port or action call is made
+ * with it held.
+ *
+ * WHEN IT ACTS. A Drifted signal is acted on when its reason is Event, when the
+ * previous verdict for that generation was not Drifted, or when the coordinator
+ * asked for it (a timed wake, a finished write that had to recheck, the off switch
+ * having refused it). A repeat sweep of an unchanged drift does not reach the
+ * ResilienceStrategy, so sweeps cannot reset a Bounded count.
+ *
+ * ALERTS. Every signal with would_report set ends in a record: the result of a
+ * write, or the plain drift when nothing is written for it now. Every attempted
+ * write yields a result record. A record the port refuses is kept and retried.
+ */
+
+#include "guardian_fix_types.hpp"
+
+#include <yuzu/plugin.h> // YUZU_EXPORT
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <thread>
+#include <vector>
+
+namespace yuzu::agent {
+
+class YUZU_EXPORT GuardianFixCoordinator {
+public:
+    struct Config {
+        std::chrono::milliseconds min_write_spacing{5000}; ///< between writes of one rule
+        std::chrono::milliseconds write_deadline{10000};   ///< after it, alert without the result
+        std::chrono::milliseconds retry_delay{1000};       ///< refused record, failed launch
+        int registry_quota{3};
+        int service_quota{3};
+        std::size_t max_pending_records{256}; ///< refused records kept; oldest dropped beyond it
+    };
+    using Clock = std::function<std::chrono::steady_clock::time_point()>;
+
+    /// `actions` and `port` are shared because a write still running after stop()
+    /// keeps using them.
+    GuardianFixCoordinator(std::shared_ptr<IFixActions> actions, std::shared_ptr<IFixPort> port);
+    GuardianFixCoordinator(std::shared_ptr<IFixActions> actions, std::shared_ptr<IFixPort> port,
+                           Config cfg, Clock clock);
+    ~GuardianFixCoordinator();
+    GuardianFixCoordinator(const GuardianFixCoordinator&) = delete;
+    GuardianFixCoordinator& operator=(const GuardianFixCoordinator&) = delete;
+
+    /// For GuardianSparkRuntime::set_fix_observer. Never blocks on a port call. It
+    /// shares ownership of the coordinator's state, so calling it after stop() or
+    /// after destruction is safe and does nothing.
+    [[nodiscard]] std::function<void(const std::vector<FixSignal>&)> observer();
+
+    /// The off switch. While false nothing is written; drifts are still reported.
+    void set_enabled(bool enabled) noexcept;
+
+    /// Refuse further signals and writes and wake the owned threads. Does not block.
+    void request_stop() noexcept;
+    /// request_stop() then join the owned threads. A recheck already reading is
+    /// waited for; a write already running is not.
+    void stop() noexcept;
+
+    /// Executor workers still alive, for GuardianEngine::active_io_workers().
+    [[nodiscard]] std::size_t active_workers() const;
+    /// Records dropped because max_pending_records was exceeded.
+    [[nodiscard]] std::uint64_t dropped_records() const noexcept;
+
+    /// Test seam: make every write launch fail until reset.
+    void fail_launch_for_test(bool fail);
+    /// Test seam: make the policy thread re-read the clock.
+    void wake_for_test();
+    /// Test seam: nothing queued and both owned threads waiting.
+    [[nodiscard]] bool idle_for_test() const;
+
+private:
+    struct Core;
+    std::shared_ptr<Core> core_;
+    std::thread policy_thread_;
+    std::thread recheck_thread_;
+};
+
+} // namespace yuzu::agent

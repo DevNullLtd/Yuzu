@@ -129,6 +129,7 @@ TEST_CASE("fix signal: an enforce registry rule signals on every pass, folded dr
     CHECK(got[0].spec == reg_spec());
     CHECK(got[0].assertion.enforce);
     CHECK(got[0].assertion.value_type == "REG_SZ");
+    CHECK(got[0].detected_wall_ns > 0);
     // Second pass: the drift is inside the debounce window, so nothing is emitted.
     CHECK(got[1].reason == EvalReason::Convergence);
     CHECK(got[1].verdict == ComplianceVerdict::Drifted);
