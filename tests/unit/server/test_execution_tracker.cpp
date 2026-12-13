@@ -6098,7 +6098,10 @@ std::vector<DegradeReader> degrade_readers() {
          }},
         {"get_targets",
          [](ExecutionTracker& t) {
-             (void)t.get_targets_checked("exec-1", ExecutionTargetQuery{}, std::nullopt);
+             // A degraded read is nullopt, never an empty page: every case that drives this
+             // table degrades the read.
+             CHECK_FALSE(t.get_targets_checked("exec-1", ExecutionTargetQuery{}, std::nullopt)
+                             .has_value());
          }},
     };
 }
