@@ -5335,6 +5335,17 @@ test('plugin bounded OS call lexical gate (ADR-3008)',
   timeout: 30,
 )
 
+# The device tag key's custody rules (tag_key_store.hpp): no accessor returns the key bytes, every log
+# call in its files is a frozen bare literal, no privilege is named or enabled, no file outside the key's
+# own names the store, and TagMacCheck has exactly two answers. Lexical; carries its own planted-violation
+# self-test.
+test('agent tag key custody lexical gate',
+  _python3_test,
+  args: [files('test_tag_key_custody_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
 # The full-listing process detail reader looks at every process: one limited open, a token query,
 # a libproc flavour allow-list, the no-follow /proc route and no plugin include are pinned in source
 # text. Lexical; carries its own mutation self-test.
