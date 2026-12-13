@@ -288,3 +288,11 @@ choosing a root is an authorisation decision to be made for every plugin that ac
 a match must not rebuild its path (D8); that a job reports a step by the devices' answers, not by the
 dispatch (D10, D11); and that the stored result of a job separates how far a search got from how much was
 kept (D10).
+
+A two-reviewer adversarial pass at strategy level then adopted: that a search resumed across slices is not a
+snapshot, so a complete negative is relative to what the walk observed (D3); that only equivalent views of
+one tree are searched once, not every volume on one disk (D6); that the held-directory read is a property to
+meet, not a fixed mechanism (D8); the filesystem plugin's actual baseline (Context); and three consequences
+(plugin-wide stored tier, the content-reader model, the daily inventory sync). One reviewer rated the D7 and
+D8 points as blocking and the other as non-blocking; they were resolved by wording, because neither
+mandated an implementation choice the ADR does not make.
