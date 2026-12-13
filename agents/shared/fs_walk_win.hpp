@@ -117,6 +117,7 @@
 
 #include <algorithm>
 #include <array>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -132,36 +133,48 @@ namespace yuzu::shared::fs_walk {
 
 // ---- names: UTF-16 <-> WTF-8 (lossless) ----
 
+/// One code point as WTF-8 (a unit in D800..DFFF is an unpaired surrogate: the three-byte form) into `buf`; the byte
+/// count, 1 to 4.
+[[nodiscard]] constexpr std::size_t wtf8_encode(std::uint32_t cp, char (&buf)[4]) noexcept {
+    if (cp < 0x80) {
+        buf[0] = static_cast<char>(cp);
+        return 1;
+    }
+    if (cp < 0x800) {
+        buf[0] = static_cast<char>(0xC0 | (cp >> 6));
+        buf[1] = static_cast<char>(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        buf[0] = static_cast<char>(0xE0 | (cp >> 12));
+        buf[1] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        buf[2] = static_cast<char>(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    buf[0] = static_cast<char>(0xF0 | (cp >> 18));
+    buf[1] = static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+    buf[2] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+    buf[3] = static_cast<char>(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+/// The code point at `in[i]` (a valid surrogate pair is one), advancing `i` past it; an unpaired surrogate is its own.
+[[nodiscard]] constexpr std::uint32_t next_code_point(std::u16string_view in, std::size_t& i) noexcept {
+    const std::uint32_t u = in[i++];
+    if (u >= 0xD800 && u <= 0xDBFF && i < in.size() && in[i] >= 0xDC00 && in[i] <= 0xDFFF)
+        return 0x10000 + ((u - 0xD800) << 10) + (static_cast<std::uint32_t>(in[i++]) - 0xDC00);
+    return u;
+}
+
 /// UTF-16 to WTF-8: well-formed UTF-8, except that an unpaired surrogate is written as its own
 /// three-byte sequence (ED A0..BF xx) instead of being replaced.
 [[nodiscard]] inline std::string wtf8_from_utf16(std::u16string_view in) {
     std::string out;
     out.reserve(in.size());
-    const auto put = [&out](std::uint32_t cp) {
-        if (cp < 0x80) {
-            out += static_cast<char>(cp);
-        } else if (cp < 0x800) {
-            out += static_cast<char>(0xC0 | (cp >> 6));
-            out += static_cast<char>(0x80 | (cp & 0x3F));
-        } else if (cp < 0x10000) {
-            out += static_cast<char>(0xE0 | (cp >> 12));
-            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-            out += static_cast<char>(0x80 | (cp & 0x3F));
-        } else {
-            out += static_cast<char>(0xF0 | (cp >> 18));
-            out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
-            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-            out += static_cast<char>(0x80 | (cp & 0x3F));
-        }
-    };
-    for (std::size_t i = 0; i < in.size(); ++i) {
-        const std::uint32_t u = in[i];
-        if (u >= 0xD800 && u <= 0xDBFF && i + 1 < in.size() && in[i + 1] >= 0xDC00 && in[i + 1] <= 0xDFFF) {
-            put(0x10000 + ((u - 0xD800) << 10) + (static_cast<std::uint32_t>(in[i + 1]) - 0xDC00));
-            ++i;
-        } else {
-            put(u); // a unit in D800..DFFF here is unpaired: the three-byte form
-        }
+    for (std::size_t i = 0; i < in.size();) {
+        char enc[4];
+        const std::uint32_t cp = next_code_point(in, i);
+        out.append(enc, wtf8_encode(cp, enc));
     }
     return out;
 }
@@ -219,6 +232,35 @@ namespace yuzu::shared::fs_walk {
         i += n;
     }
     return out;
+}
+
+/// Pure. The byte order of the WTF-8 spelling of `units` against `bytes`, with no string built: each code point is
+/// encoded into four bytes of stack and compared in place (as unsigned bytes, the order std::string_view uses).
+[[nodiscard]] constexpr std::strong_ordering compare_utf16_to_wtf8(std::u16string_view units,
+                                                                  std::string_view bytes) noexcept {
+    std::size_t at = 0;
+    for (std::size_t i = 0; i < units.size();) {
+        char enc[4];
+        const std::size_t n = wtf8_encode(next_code_point(units, i), enc);
+        for (std::size_t k = 0; k < n; ++k, ++at) {
+            if (at == bytes.size())
+                return std::strong_ordering::greater; // `bytes` is a proper prefix of the name
+            const auto a = static_cast<unsigned char>(enc[k]);
+            const auto b = static_cast<unsigned char>(bytes[at]);
+            if (a != b)
+                return a < b ? std::strong_ordering::less : std::strong_ordering::greater;
+        }
+    }
+    return at == bytes.size() ? std::strong_ordering::equal : std::strong_ordering::less;
+}
+
+/// Pure. Whether a listed name, still UTF-16, can be on a page above `floor`: exactly PageSelector's floor test on
+/// the converted name, answered without converting it.
+[[nodiscard]] constexpr bool utf16_clears_floor(std::u16string_view units, const ListFloor& floor) noexcept {
+    if (floor.name.empty())
+        return true;
+    const auto order = compare_utf16_to_wtf8(units, floor.name);
+    return order > 0 || (order == 0 && floor.inclusive);
 }
 
 // ---- paths ----
@@ -464,15 +506,22 @@ enum class BatchResult {
     malformed, ///< a record is not a record (runs past the batch, odd or empty name): refuse the listing
 };
 
+/// The default `units_wanted` of decode_dir_batch: every name.
+struct AllUnits {
+    constexpr bool operator()(std::u16string_view) const noexcept { return true; }
+};
+
 /// Decodes the records of one batch and hands each to `sink` (a DirEntry: a record's name as WTF-8, its type from
 /// the attributes, its file reference number); `.` and `..` are skipped. Records are chained by NextEntryOffset
 /// and the chain ends at a record whose offset is 0, so bytes after the last record are never read; every field is
 /// checked against `batch` first (the OS is trusted for the shape, never for the bound). `sink` answers false to
 /// stop: the result is then `truncated`. `wanted` is asked with each record's WTF-8 name before the entry is
 /// built: a name it refuses is skipped (its attributes and file id are not read into an entry, `sink` is not
-/// called) but the chain is still followed and validated; the name itself is always decoded.
-template <class Sink, class Wanted>
-[[nodiscard]] BatchResult decode_dir_batch(std::span<const std::byte> batch, Sink&& sink, Wanted&& wanted) {
+/// called) but the chain is still followed and validated. `units_wanted` is asked first, with the name's UTF-16
+/// units, before any string is built: a name it refuses (one below the page floor) costs no allocation.
+template <class Sink, class Wanted, class UnitsWanted = AllUnits>
+[[nodiscard]] BatchResult decode_dir_batch(std::span<const std::byte> batch, Sink&& sink, Wanted&& wanted,
+                                           UnitsWanted&& units_wanted = {}) {
     const auto load32 = [&batch](std::size_t at) {
         std::uint32_t v = 0;
         std::memcpy(&v, batch.data() + at, sizeof(v));
@@ -496,7 +545,7 @@ template <class Sink, class Wanted>
 
         std::u16string units(name_bytes / 2, u'\0');
         std::memcpy(units.data(), batch.data() + at + kDirInfoFileName, name_bytes);
-        if (units != u"." && units != u"..") {
+        if (units != u"." && units != u".." && units_wanted(std::u16string_view{units})) {
             std::string name = wtf8_from_utf16(units);
             if (wanted(std::string_view{name})) {
                 DirEntry e;
@@ -592,7 +641,9 @@ using DirBatchSource = std::function<std::optional<std::span<const std::byte>>()
                     page.add(std::move(e));
                     return true;
                 },
-                [&page](std::string_view name) { return page.wants(name); }) == BatchResult::malformed) {
+                [&page](std::string_view name) { return page.wants(name); },
+                [&page](std::u16string_view units) { return utf16_clears_floor(units, page.floor()); }) ==
+            BatchResult::malformed) {
             out.error = true;
             break;
         }

@@ -617,6 +617,67 @@ TEST_CASE("fs_walk_win: list_page_from_batches selects a sorted page above a flo
           std::vector<std::string>{wtf8_from_utf16(std::u16string{u'x', char16_t{0xD800}})});
 }
 
+namespace {
+// A UTF-16 string from raw units: a surrogate cannot be spelled in a literal.
+[[nodiscard]] std::u16string units16(std::initializer_list<char16_t> list) {
+    return std::u16string(list);
+}
+} // namespace
+
+TEST_CASE("fs_walk_win: the UTF-16 floor compare is the byte order of the WTF-8 spelling", "[fs_walk][fs_win]") {
+    const std::vector<std::u16string> names{
+        u"",
+        u"a",
+        u"ab",
+        u"b",
+        u"\u00e9",
+        u"\uffff",
+        units16({0xD83D, 0xDE00}),         // a supplementary character: one four-byte code point
+        units16({0xD83D}),                 // a lone high surrogate: the three-byte form ED A0 BD
+        units16({0xDE00}),                 // a lone low surrogate
+        units16({u'a', 0xD800}),
+        units16({u'a', 0xD800, u'b'}),
+        units16({0xDE00, 0xD83D}),         // low before high: two lone surrogates, never a pair
+        u"\ud7ff",
+        u"\ue000"};
+    for (const auto& a : names) {
+        for (const auto& b : names) {
+            const std::string wa = wtf8_from_utf16(a);
+            const std::string wb = wtf8_from_utf16(b);
+            INFO("a=" << wa.size() << " bytes, b=" << wb.size() << " bytes");
+            CHECK(compare_utf16_to_wtf8(a, wb) == (std::string_view{wa} <=> std::string_view{wb}));
+            for (const bool inclusive : {false, true}) {
+                const ListFloor floor{wb, inclusive};
+                const bool by_string = wb.empty() || !(wa < wb || (wa == wb && !inclusive));
+                CHECK(utf16_clears_floor(a, floor) == by_string);
+            }
+        }
+    }
+}
+
+TEST_CASE("fs_walk_win: the decoder skips a name below the floor before it builds any string", "[fs_walk][fs_win]") {
+    const std::u16string pair = units16({0xD83D, 0xDE00});
+    const std::u16string lone = units16({u'b', 0xD800});
+    const std::string b = batch({Rec{u"a"}, Rec{u"b"}, Rec{pair}, Rec{lone}});
+    const ListFloor floor{"b", false};
+    std::vector<std::string> asked;
+    std::vector<std::string> built;
+    CHECK(decode_dir_batch(
+              bytes_of(b),
+              [&built](DirEntry&& e) {
+                  built.push_back(e.name);
+                  return true;
+              },
+              [&asked](std::string_view name) {
+                  asked.emplace_back(name);
+                  return true;
+              },
+              [&floor](std::u16string_view units) { return utf16_clears_floor(units, floor); }) == BatchResult::more);
+    // "a" and "b" never reach the string predicate: the floor refused them on their UTF-16 units alone.
+    CHECK(asked == std::vector<std::string>{wtf8_from_utf16(pair), wtf8_from_utf16(lone)});
+    CHECK(built == asked);
+}
+
 TEST_CASE("fs_walk_win: a name a page cannot take is not built into an entry; a name it can take is",
           "[fs_walk][fs_win][interrupted]") {
     const std::string b = batch({Rec{u"a"}, dot(u"."), Rec{u"b"}, Rec{u"c"}, Rec{u"d"}, Rec{u"e"}});

@@ -261,6 +261,9 @@ public:
         return heap_.size() <= cap_ || name <= heap_.front().name;
     }
 
+    /// The floor this page starts above, for a leg that tests it before it has a string.
+    [[nodiscard]] const ListFloor& floor() const noexcept { return floor_; }
+
     void add(DirEntry entry) {
         if (!wants(entry.name))
             return;
