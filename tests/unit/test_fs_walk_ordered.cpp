@@ -2270,3 +2270,18 @@ TEST_CASE("walk_ordered paged: the row cap that turns true between two pages end
     CHECK(pages == 3);
     CHECK(visited == 25);
 }
+
+namespace {
+template <class T> concept HasRowsPerAnchor = requires(T t) { t.max_rows_per_anchor; };
+template <class T> concept HasDirsExcluded = requires(T t) { t.dirs_excluded; };
+} // namespace
+
+TEST_CASE("walk types: the shared Stop, WalkLimits and WalkStats carry no component-only member",
+          "[fs_walk][types]") {
+    STATIC_REQUIRE(!HasRowsPerAnchor<WalkLimits>);
+    STATIC_REQUIRE(!HasDirsExcluded<WalkStats>);
+    // Every Stop the shared walk names has a token; the component-only causes are not among them.
+    for (const Stop s : {Stop::complete, Stop::budget_entries, Stop::budget_time, Stop::section_rows, Stop::depth,
+                         Stop::dir_unreadable, Stop::dir_truncated})
+        CHECK(to_token(s) != std::string_view{});
+}

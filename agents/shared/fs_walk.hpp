@@ -11,13 +11,12 @@
  * It depends on agents/shared only (file_search_position.hpp for the resume Position) and on no plugin.
  * The OS legs that fill FsOps are fs_walk_posix.hpp and fs_walk_win.hpp; the Java-specific breadth-first
  * walk and its candidate rules stay in the component_inventory plugin (component_walk.hpp), which
- * re-exports these names so its code is unchanged.
+ * re-exports the seam types and owns its own Stop, WalkLimits and WalkStats.
  *
  * COMPLETENESS RULE. Nothing that hides rows may read as complete. Every directory the ordered walk
  * could not search (a bound, a read failure, a mount, a device change) is an OrderedGap, never a silent
  * cut; links are skipped and counted, not followed, and what a resume cannot see is listed under NOT
- * DETECTED on walk_ordered(). Stop is the vocabulary of both walks; archive_unenumerated and
- * archive_changed are set by the component scan, never by a walk.
+ * DETECTED on walk_ordered().
  *
  * Paths are joined with '/' on every leg; the Windows leg converts at its own seam (fs_walk_win.hpp).
  * Links and network mounts are never listed; each is counted in its own stat. Any other entry type is
@@ -174,7 +173,6 @@ FsOps deadline_bounded(const FsOps&&, std::chrono::steady_clock::time_point) = d
 struct WalkLimits {
     std::size_t max_entries{400000};
     std::chrono::seconds max_wall{45}; // the scan turns this into the deadline it passes to walk()
-    std::size_t max_rows_per_anchor{3000};
     std::size_t max_rows{20000};
     std::size_t max_depth{32};
     std::size_t max_dir_entries{50000};
@@ -188,22 +186,16 @@ struct WalkStats {
     std::size_t entries{0};
     std::size_t links_skipped{0};
     std::size_t mounts_skipped{0};
-    std::size_t dirs_excluded{0}; // directories a WalkPolicy::skip_dir kept the walk out of
 };
 
-// archive_unenumerated and archive_changed are set by the scan, never by the walk; the enum lives
-// here so both share one vocabulary.
 enum class Stop {
     complete,
     budget_entries,
     budget_time,
-    anchor_rows,
     section_rows,
     depth,
     dir_unreadable,
     dir_truncated,
-    archive_unenumerated,
-    archive_changed,
 };
 
 [[nodiscard]] constexpr std::string_view to_token(Stop s) noexcept {
@@ -211,13 +203,10 @@ enum class Stop {
     case Stop::complete: return "complete";
     case Stop::budget_entries: return "budget_entries";
     case Stop::budget_time: return "budget_time";
-    case Stop::anchor_rows: return "anchor_rows";
     case Stop::section_rows: return "section_rows";
     case Stop::depth: return "depth";
     case Stop::dir_unreadable: return "dir_unreadable";
     case Stop::dir_truncated: return "dir_truncated";
-    case Stop::archive_unenumerated: return "archive_unenumerated";
-    case Stop::archive_changed: return "archive_changed";
     }
     return "complete"; // unreachable for a valid enumerator
 }
