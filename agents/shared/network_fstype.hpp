@@ -181,6 +181,46 @@ namespace detail {
     return {};
 }
 
+/// One mountinfo line as the lenient reading sees it (the reading network_mount_points has always made): the raw
+/// mount point (field 5 of the head before ` - `), the filesystem type, and what follows the type
+/// (`<source> <super_options>`; `has_rest` says whether any text follows). A line with no ` - ` or an empty mount
+/// point names no mount this reading can name; one whose device number does not parse still does.
+struct LenientMount {
+    std::string_view mount_point;
+    std::string_view fstype;
+    std::string_view rest;
+    bool has_rest{false};
+};
+
+/// `fn(LenientMount)` for every line of `mountinfo` text that names a mount, in table order.
+template <typename Fn>
+inline void for_each_lenient_mount(std::string_view mountinfo, Fn&& fn) {
+    std::size_t pos = 0;
+    while (pos < mountinfo.size()) {
+        const auto nl = mountinfo.find('\n', pos);
+        const std::string_view line =
+            mountinfo.substr(pos, nl == std::string_view::npos ? std::string_view::npos : nl - pos);
+        pos = nl == std::string_view::npos ? mountinfo.size() : nl + 1;
+        const auto sep = line.find(" - ");
+        if (sep == std::string_view::npos) continue;
+        const std::string_view head = line.substr(0, sep);
+        std::string_view mount_point; // the 5th space-separated field of the head
+        std::size_t start = 0;
+        for (int field = 0; field <= 4 && start <= head.size(); ++field) {
+            const auto sp = head.find(' ', start);
+            const auto end = sp == std::string_view::npos ? head.size() : sp;
+            if (field == 4) mount_point = head.substr(start, end - start);
+            start = end + 1;
+        }
+        if (mount_point.empty()) continue;
+        const auto after = line.substr(sep + 3);
+        const auto fstype_end = after.find(' ');
+        LenientMount m{mount_point, after.substr(0, fstype_end), {}, fstype_end != std::string_view::npos};
+        if (m.has_rest) m.rest = after.substr(fstype_end + 1);
+        fn(m);
+    }
+}
+
 } // namespace detail
 
 /// One mount from /proc/self/mountinfo. `dev_major:dev_minor` labels the mount; it is not the
@@ -224,6 +264,23 @@ public:
         }
         if (network)
             out_.push_back(m.mount_point);
+    }
+
+    /// Every line of mountinfo `text` under the lenient reading network_mount_points makes (a line with no ` - ` or
+    /// no mount point names no mount; one whose device number does not parse still does: a guard must not read it
+    /// as "no mount"), in table order. Complete lines only: the caller of a stream hands it whole batches.
+    void add_text(std::string_view text) {
+        detail::for_each_lenient_mount(text, [this](const detail::LenientMount& l) {
+            MountEntry e;
+            e.mount_point = unescape_mountinfo(l.mount_point);
+            e.fstype = std::string(l.fstype);
+            if (e.fstype == "overlay" && l.has_rest) { // <source> <super_options>
+                const auto src_end = l.rest.find(' ');
+                if (src_end != std::string_view::npos)
+                    e.super_options = std::string(l.rest.substr(src_end + 1));
+            }
+            add(e);
+        });
     }
 
     /// The mount points in table order, then the overlays over a network mount. Ends the rule: call it once.
@@ -273,47 +330,16 @@ private:
 /// StrictNetworkMounts over every line.
 [[nodiscard]] inline std::vector<std::string> network_mount_points(std::string_view mountinfo,
                                                                    bool strict = false) {
-    std::vector<std::string> out;
-    StrictNetworkMounts strict_mounts;
-    std::size_t pos = 0;
-    while (pos < mountinfo.size()) {
-        const auto nl = mountinfo.find('\n', pos);
-        const std::string_view line =
-            mountinfo.substr(pos, nl == std::string_view::npos ? std::string_view::npos : nl - pos);
-        pos = nl == std::string_view::npos ? mountinfo.size() : nl + 1;
-        const auto sep = line.find(" - ");
-        if (sep == std::string_view::npos) continue;
-        const std::string_view head = line.substr(0, sep);
-        std::string_view mount_point; // the 5th space-separated field of the head
-        std::size_t start = 0;
-        for (int field = 0; field <= 4 && start <= head.size(); ++field) {
-            const auto sp = head.find(' ', start);
-            const auto end = sp == std::string_view::npos ? head.size() : sp;
-            if (field == 4) mount_point = head.substr(start, end - start);
-            start = end + 1;
-        }
-        if (mount_point.empty()) continue;
-        const auto after = line.substr(sep + 3);
-        const auto fstype_end = after.find(' ');
-        const auto fstype = after.substr(0, fstype_end);
-        if (!strict) {
-            if (is_network_fstype(fstype))
-                out.push_back(unescape_mountinfo(mount_point));
-            continue;
-        }
-        MountEntry e;
-        e.mount_point = unescape_mountinfo(mount_point);
-        e.fstype = std::string(fstype);
-        if (fstype == "overlay" && fstype_end != std::string_view::npos) {
-            // <source> <super_options>
-            const auto rest = after.substr(fstype_end + 1);
-            const auto src_end = rest.find(' ');
-            if (src_end != std::string_view::npos)
-                e.super_options = std::string(rest.substr(src_end + 1));
-        }
-        strict_mounts.add(e);
+    if (strict) {
+        StrictNetworkMounts rule;
+        rule.add_text(mountinfo);
+        return rule.finish();
     }
-    return strict ? strict_mounts.finish() : out;
+    std::vector<std::string> out;
+    detail::for_each_lenient_mount(mountinfo, [&out](const detail::LenientMount& l) {
+        if (is_network_fstype(l.fstype)) out.push_back(unescape_mountinfo(l.mount_point));
+    });
+    return out;
 }
 
 namespace detail {

@@ -291,3 +291,23 @@ TEST_CASE("StrictNetworkMounts: the text function is the rule over the same tabl
     CHECK(strict_of(text) == std::vector<std::string>{"/mnt/nfs", "/mnt/gcs", "/mnt/unknown", "/mnt/plain",
                                                       "/var/lib/ctr", "/srv/uponfs"});
 }
+
+TEST_CASE("StrictNetworkMounts: add_text is the text function, whole or in batches of complete lines",
+          "[network_fstype][strict]") {
+    const std::string overlay =
+        "35 22 0:30 / /var/lib/ctr rw - overlay overlay rw,lowerdir=/mnt/nfs/lower:/ro,upperdir=/u,workdir=/w\n";
+    const std::string nfs = "30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw\n";
+    const std::string text = overlay + nfs + "40 22 8:x / /mnt/odd rw - nfs4 srv:/e rw\n" + "no separator here\n" +
+                             "41 22 0:9 / rw - ext4 /dev/sda1 rw\n";
+    StrictNetworkMounts whole;
+    whole.add_text(text);
+    const auto want = whole.finish();
+    CHECK(want == network_mount_points(text, /*strict=*/true));
+    // the overlay is listed before its backing mount and in an earlier batch: it is decided at finish()
+    CHECK(want == std::vector<std::string>{"/mnt/nfs", "/mnt/odd", "/var/lib/ctr"});
+    StrictNetworkMounts batches;
+    batches.add_text(overlay);
+    batches.add_text(nfs);
+    batches.add_text(text.substr(overlay.size() + nfs.size()));
+    CHECK(batches.finish() == want);
+}
