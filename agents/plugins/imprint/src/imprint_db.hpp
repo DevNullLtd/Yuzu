@@ -178,7 +178,7 @@ struct FileInfo {
 
 /// Result of one eviction batch.
 struct EvictResult {
-    bool evicted{false}; ///< false when no directory holds an indexed entry, or `blocked`
+    bool evicted{false}; ///< false when no directory below the volume root holds an entry, or `blocked`
     /// The coverage ceiling is reached and no sibling group can be merged without a row for the
     /// whole volume: nothing was evicted, the volume reads capped.
     bool blocked{false};
@@ -186,11 +186,14 @@ struct EvictResult {
     int64_t entries{0};  ///< names removed in this batch
 };
 
-/// The selections eviction runs. Both are index scans in order, so they need no temporary b-tree
-/// (the unit suite pins that with EXPLAIN QUERY PLAN): the coldest directory that still holds an
-/// entry, and a bounded batch of one directory's entries.
+/// The selections eviction runs. Each is an index scan in order, so it needs no temporary b-tree
+/// (the unit suite pins that with EXPLAIN QUERY PLAN): the coldest directory below the volume root
+/// that still holds an entry, and a bounded batch of one directory's entries. The root row (no
+/// parent) is never selected: a coverage row for it would name the whole volume (ADR-3019 D8 item 3),
+/// so a name directly in a volume's root is never evicted.
 inline constexpr const char* kColdestDirSql =
-    "SELECT d.dir_row, d.newest_change_at FROM dirs d WHERE d.volume_id = ?1 AND EXISTS "
+    "SELECT d.dir_row, d.newest_change_at FROM dirs d WHERE d.volume_id = ?1 AND "
+    "d.parent_dir_row IS NOT NULL AND EXISTS "
     "(SELECT 1 FROM paths p WHERE p.dir_row = d.dir_row) "
     "ORDER BY d.newest_change_at, d.dir_row LIMIT 1";
 inline constexpr const char* kEvictBatchSql =

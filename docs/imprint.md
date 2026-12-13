@@ -109,7 +109,9 @@ The hard ceiling is the budget less a 16 MiB write-ahead-log allowance, in whole
 change is oldest, ties broken by the order the directory was recorded. Each eviction writes a coverage row
 naming the scope, so what was dropped is always reported. When the coverage rows of a volume reach their
 ceiling (4096), a group of sibling rows is replaced by one row naming their parent; a volume root is never
-named by a coverage row, and a volume that cannot be coalesced further reads `capped`.
+named by a coverage row, and a volume that cannot be coalesced further reads `capped`. For the same reason
+a name directly in a volume's root is never evicted: a store over its budget that holds nothing else is
+left as it is, and the worker logs that there is nothing left to evict.
 
 **Low disk.** A volume under the free-disk floor pauses admission only. Eviction and trimming carry on, so
 a full disk never stops the store from shrinking.

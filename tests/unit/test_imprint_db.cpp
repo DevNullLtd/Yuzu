@@ -773,6 +773,53 @@ TEST_CASE("imprint db: evicting one directory keeps a hard-linked file named els
     CHECK_FALSE(none->evicted);
 }
 
+TEST_CASE("imprint db: a name directly in a volume root is never evicted and no row names the volume",
+          "[imprint][db][eviction]") {
+    // ADR-3019 D8 item 3: a volume root is never named by a coverage row. The root directory row is
+    // the coldest by time here, so a selection that did not exclude it would evict its names under
+    // a row naming the mount path.
+    Store s{"yuzu_test_imprint_root_names_"};
+    for (int i = 0; i < 2; ++i) {
+        FileInfo f;
+        f.volume_id = s.volume;
+        f.file_id[0] = static_cast<std::uint8_t>(0x90 + i);
+        f.incarnation_known = true;
+        REQUIRE(s.db->add_path(*s.db->put_file(f), s.root, "rootfile" + std::to_string(i)).has_value());
+    }
+    const auto sub = *s.db->ensure_dir(s.volume, s.root, "sub", 1, 50);
+    FileInfo g;
+    g.volume_id = s.volume;
+    g.file_id[0] = 0xA0;
+    g.incarnation_known = true;
+    REQUIRE(s.db->add_path(*s.db->put_file(g), sub, "inside").has_value());
+
+    const auto first = s.db->evict_coldest(s.volume, 100, 1);
+    REQUIRE(first.has_value());
+    CHECK(first->evicted);
+    CHECK(first->scope == scope_of("sub")); // the directory below the root goes first
+    const auto second = s.db->evict_coldest(s.volume, 100, 2);
+    REQUIRE(second.has_value());
+    CHECK_FALSE(second->evicted); // only the root's own names are left, and they stay
+    CHECK_FALSE(second->blocked);
+    CHECK(count_of(s, "SELECT count(*) FROM paths WHERE dir_row = " + std::to_string(s.root)) == "2");
+
+    const auto cov = s.db->coverage(s.volume);
+    REQUIRE(cov.has_value());
+    REQUIRE(cov->size() == 1);
+    CHECK((*cov)[0].scope_path == scope_of("sub"));
+    CHECK((*cov)[0].scope_path != "/vol/a");
+
+    // A store over its budget with nothing but root names reads stuck: it keeps what it holds.
+    Settings tiny;
+    tiny.budget_bytes = 1;
+    const auto step = s.db->enforce_budget(tiny, 100, 100, 3);
+    REQUIRE(step.has_value());
+    CHECK(step->pending);
+    CHECK(step->stuck);
+    CHECK(count_of(s, "SELECT count(*) FROM paths") == "2");
+    CHECK(s.db->coverage(s.volume)->size() == 1);
+}
+
 TEST_CASE("imprint db: the eviction selections use no temporary b-tree", "[imprint][db][eviction]") {
     // temp_store=MEMORY keeps a temp structure off the disk; the statements are also written to
     // need none, so temporary space is zero by construction. The plan is the proof.
