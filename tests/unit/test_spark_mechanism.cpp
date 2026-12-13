@@ -34460,23 +34460,35 @@ TEST_CASE("Registry chain (real mechanism): a throw while logging a failed re-ar
     h.engine.stop();
 }
 
-// Periodic harvest install, Ancestor mode. The watch shelters on `B` (three chain nodes). Every
-// periodic verification of an Ancestor-mode watch carries a chain (the verdict can move the
-// shelter), and its decided harvest now INSTALLS it: each harvest makes one install visit (the
-// `install` stage), one REPLACE (a repoint then a retire), one more `complete` count, and the
-// installed chain is the same size. No resync is staged (the periodic harvest owes nothing: no
-// synthetic fire, no resync count) and nothing is counted as an event verification.
+// Periodic harvest, Ancestor mode. The watch shelters on `B` (three chain nodes). A periodic
+// verification of a COMPLETE Ancestor chain carries none (#9604), so its decided harvest KEEPS:
+// one install visit, no arm, no REPLACE, no install counter. A PARTIAL chain (the level-2 node
+// refused, two nodes live) is repaired by its periodic verification, so each harvest INSTALLS:
+// one install visit, one REPLACE (a repoint then a retire), one more `denied` count. In both, no
+// resync is staged (the periodic harvest owes nothing: no synthetic fire, no resync count) and
+// nothing is counted as an event verification.
 // Positive control: with `chain = false` the same intervals install nothing.
-// Mutations pinned: M13 (an Ancestor periodic harvest stages a resync) and the periodic harvest
-// that disposes its chain instead of installing it (the pre-A-6a behaviour).
+// Mutations pinned: M13 (an Ancestor periodic harvest stages a resync), the periodic harvest that
+// disposes its chain instead of installing it (partial), and periodic_wants_chain true for a
+// complete chain (complete: arms and replaces per interval).
 TEST_CASE("Registry chain (real mechanism): a decided periodic verification of an Ancestor-mode "
-          "watch replaces its chain and stages no resync (#7877 R3 A-6a, harvest install)",
+          "watch repairs only a partial chain and stages no resync (#7877 R3 A-6a, harvest, "
+          "#9604)",
           "[spark][mechanism][windows][5719][7877][r3chain]") {
-    const bool chain_on = GENERATE(true, false);
-    INFO((chain_on ? "chain = true" : "positive control: chain = false"));
-    RegShelterRig rig(chain_on ? "chain_a6_anc" : "chain_a6_anc_off", 0);
+    const int variant = GENERATE(0, 1, 2);
+    const bool chain_on = variant != 2;
+    const bool partial = variant == 1;
+    INFO((variant == 0   ? "complete chain"
+          : variant == 1 ? "partial chain"
+                         : "positive control: chain = false"));
+    RegShelterRig rig(variant == 0   ? "chain_a6_anc"
+                      : variant == 1 ? "chain_a6_anc_part"
+                                     : "chain_a6_anc_off",
+                      0);
     REQUIRE(rig.ok);
     auto st = std::make_shared<ChainHookState>();
+    if (partial)
+        st->inject_code(RegistryChainStage::open, 2, ERROR_ACCESS_DENIED);
     const auto ctl = [&](std::chrono::milliseconds verify) {
         return chain_controls(verify, st, chain_on, /*strike=*/true);
     };
@@ -34513,18 +34525,29 @@ TEST_CASE("Registry chain (real mechanism): a decided periodic verification of a
         CHECK(c.chain_verify_same == 0);
         CHECK(c.chain_verify_unverifiable == 0);
     }
-    if (chain_on) {
+    if (partial) {
         CHECK(c.chain_installed_total >= c0.chain_installed_total + harvests);
         CHECK(st->count(RegistryChainStage::install) >= harvests);
         CHECK(st->count(RegistryChainStage::repoint) >= harvests);
         CHECK(st->count(RegistryChainStage::retire) >= harvests);
-        CHECK(c.chain_nodes_live == 3);
-        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) >=
-              chain_partial_of(c0, registry_chain::ChainCause::complete) + harvests);
+        CHECK(c.chain_nodes_live == 2);
+        CHECK(c.chain_partial_now == 1);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) >=
+              chain_partial_of(c0, registry_chain::ChainCause::denied) + harvests);
         if (quiet) {
             CHECK(c.chain_installed_total == c0.chain_installed_total + harvests);
             CHECK(st->count(RegistryChainStage::install) == harvests);
             CHECK(chain_partial_sum(c) == chain_partial_sum(c0) + harvests);
+        }
+        CHECK(c.chain_kept_stale == 0);
+    } else if (chain_on) {
+        CHECK(c.chain_nodes_live == 3);
+        CHECK(c.chain_partial_now == 0);
+        if (quiet) {
+            CHECK(c.chain_installed_total == c0.chain_installed_total); // nothing replaced
+            CHECK(st->count(RegistryChainStage::install) == harvests);  // one KEEP visit each
+            CHECK(st->count(RegistryChainStage::reserve) == 0);         // and no arm
+            CHECK(st->count(RegistryChainStage::repoint) == 0);
         }
         CHECK(c.chain_kept_stale == 0);
     } else {
@@ -34584,8 +34607,9 @@ TEST_CASE("Registry chain (real mechanism): a decided periodic verification of a
 
 // A strike's harvest (row 7) installs only a chain the verification actually attempted. Two held-
 // name reads are blind, so two verifications strike (the streak is two, short of the fault).
-// Section 1, an Ancestor-mode watch (its periodic job carries a chain): every harvest, the two
-// strikes included, installs, so the install count is the establishment plus every verification.
+// Section 1, an Ancestor-mode watch with a PARTIAL chain (its periodic job carries one): every
+// harvest, the two strikes included, installs, so the install count is the establishment plus
+// every verification.
 // Section 2, a Target watch with a complete chain (its periodic job carries none): the two strikes
 // make no install visit at all, the decided harvests keep.
 // Mutation pinned (beyond the plan's list): a strike that installs nothing -> section 1 comes up
@@ -34595,9 +34619,10 @@ TEST_CASE("Registry chain (real mechanism): a strike installs a chain it attempt
           "[spark][mechanism][windows][5719][7877][r3chain]") {
     ScriptedNameHook names; // before the harness: the hook runs on detached workers
     auto st = std::make_shared<ChainHookState>();
-    SECTION("an Ancestor-mode watch: strikes install") {
+    SECTION("an Ancestor-mode watch with a partial chain: strikes install") {
         RegShelterRig rig("chain_a6_strike_a", 0);
         REQUIRE(rig.ok);
+        st->inject_code(RegistryChainStage::open, 2, ERROR_ACCESS_DENIED); // partial
         const auto ctl = [&](std::chrono::milliseconds verify) {
             auto c = chain_controls(verify, st, true, /*strike=*/true);
             c.name_hook = names.hook();
@@ -34629,7 +34654,7 @@ TEST_CASE("Registry chain (real mechanism): a strike installs a chain it attempt
             chain_exact_counts_skipped("strike harvest (Ancestor): a shared-node signal arrived");
         CHECK(c.chain_installed_total >= c0.chain_installed_total + harvests); // the strikes installed too
         CHECK(st->count(RegistryChainStage::install) >= harvests);
-        CHECK(c.chain_nodes_live == 3);
+        CHECK(c.chain_nodes_live == 2);
         CHECK(c.chain_kept_stale == 0);
         CHECK(c.chain_same_resync == 0);
         if (quiet) {
@@ -35816,14 +35841,13 @@ TEST_CASE("Registry chain (real mechanism): stop and unwatch with an event verif
     }
 }
 
-// W35, the install counts (the arm counts are A-5's): a root-sheltered Ancestor watch arms no node,
-// but each of its periodic verifications installs a fresh zero-node chain (one chain event per
-// interval, cause root, no open), so the installs grow by exactly one per verification while no
-// worker stage ever runs. Positive control: after the establishment the install count is exactly
-// one.
-// Mutation pinned: a periodic harvest that disposes its chain (the install count stays at one).
-TEST_CASE("Registry chain (real mechanism): a root-sheltered watch installs a zero-node chain at every "
-          "periodic verification (#7877 R3 A-6b, W35 install counts)",
+// W35, the install counts (the arm counts are A-5's): a root-sheltered Ancestor watch arms no
+// node, and `root` is not a partial cause, so since #9604 its periodic verifications carry no chain:
+// each harvest is one KEEP visit and the install count stays at the establishment's one, while no
+// worker stage ever runs.
+// Mutation pinned: periodic_wants_chain true for `root` (the install count grows per interval).
+TEST_CASE("Registry chain (real mechanism): a root-sheltered watch keeps its zero-node chain across "
+          "periodic verifications (#7877 R3 A-6b, W35 install counts, #9604)",
           "[spark][mechanism][windows][5719][7877][r3chain]") {
     RegRootShelterRig rig("chain_w35c", 1);
     auto st = std::make_shared<ChainHookState>();
@@ -35843,8 +35867,9 @@ TEST_CASE("Registry chain (real mechanism): a root-sheltered watch installs a ze
     h.apply(ctl(60s));
     REQUIRE(quiesced(h));
     const auto c = h.counters();
-    CHECK(c.chain_installed_total == 1 + c.verify_launched); // one install per verification
-    CHECK(chain_partial_of(c, registry_chain::ChainCause::root) == c.chain_installed_total);
+    CHECK(c.chain_installed_total == 1); // no periodic verification installed another
+    CHECK(st->count(RegistryChainStage::install) == 1 + c.verify_launched); // one visit each
+    CHECK(chain_partial_of(c, registry_chain::ChainCause::root) == 1);
     CHECK(st->worker_stage_calls() == 0);
     CHECK(c.chain_nodes_live == 0);
     CHECK(c.chain_partial_now == 0);
@@ -35860,11 +35885,12 @@ TEST_CASE("Registry chain (real mechanism): a root-sheltered watch installs a ze
 // chain: it carries no chain), the tree is deleted (b) or T alone is renamed away (c) during the
 // park, the case waits until the target's own notification was consumed, then releases, waits for
 // the released worker to finish (it must read the changed path first) and only then undoes the
-// change. The keep check then trips EXACTLY once (the fire-converted periodic job carries no
-// chain, so its commit keeps the old one at a different held depth), and the chain is made
-// complete again; the positive control (the same park with no change) leaves the count untouched.
+// change. The converted verification is retried as an ordinary re-arm, which carries a chain
+// (#9604), so a fresh chain is installed and the keep check does not trip; the watch converges with
+// a complete chain. The positive control (the same park with no change) does not trip it either.
 TEST_CASE("Registry chain (real mechanism): deleting and re-creating the tree above the watches "
-          "converges, and a forced change trips the keep check once (#7877 R3 A-6b, W6)",
+          "converges, and a change during a parked verification re-arms the chain (#7877 R3 "
+          "A-6b, W6, #9604)",
           "[spark][mechanism][windows][5719][7877][r3chain]") {
     SECTION("(a) the unforced delete, two dependents") {
         EvRig rig("chain_w6a");
@@ -35920,10 +35946,6 @@ TEST_CASE("Registry chain (real mechanism): deleting and re-creating the tree ab
         gate.close();
         h.apply(ctl(50ms)); // a periodic verification launches and parks on its worker
         REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
-        // #9972: the signal count AT THE PARK, before this case's own change (which signals the
-        // chain by design, so a count taken afterwards is never 0): a signal counted before the
-        // park is what can make the parked job an event verification.
-        const auto signals_at_park = h.counters().chain_signals;
         h.apply(ctl(86400s)); // no further one while the case settles
         if (change) {
             if (forced_rename)
@@ -35953,25 +35975,9 @@ TEST_CASE("Registry chain (real mechanism): deleting and re-creating the tree ab
         REQUIRE(quiesced(h));
         const auto c = h.counters();
         INFO("chain_kept_stale " << c.chain_kept_stale - c0.chain_kept_stale);
-        if (change) {
-            // #9972: the exact count of 1 needs the parked job to be the PERIODIC verification (it
-            // carries no chain, so its commit keeps the old one). A shared-node signal
-            // (HKCU\Software, node 1) counted before the park can make the parked job an EVENT
-            // verification (it re-arms the chain, so nothing is kept) and absorb the periodic one.
-            // The baseline is the count AT THE PARK: this case's own change signals the chain by
-            // design.
-            const auto kept_stale = c.chain_kept_stale - c0.chain_kept_stale;
-            if (signals_at_park != 0) {
-                chain_exact_counts_skipped(
-                    "W6 forced: a shared-node signal arrived before the park");
-                // The keep check counts once per episode and nothing here admits a second periodic
-                // verification, so a double count is a regression on any run.
-                CHECK(kept_stale <= 1);
-            } else
-                CHECK(kept_stale == 1);
-        } else {
-            CHECK(c.chain_kept_stale == c0.chain_kept_stale); // the positive control: untouched
-        }
+        CHECK(c.chain_kept_stale == c0.chain_kept_stale); // no commit kept a chain
+        if (change)
+            CHECK(c.chain_installed_total > c0.chain_installed_total); // the re-arm's fresh chain
         CHECK(c.chain_nodes_live == ChainRig::kNodes);
         h.engine.stop();
     }
