@@ -337,3 +337,18 @@ TEST_CASE("windows coverage: the Windows tokens fit the provenance form", "[vuln
             CHECK(((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == ':'));
     }
 }
+
+TEST_CASE("vuln rows: a registry name cannot start a row, merge columns or add a column",
+          "[vuln][windows][output]") {
+    // DisplayName and DisplayVersion are written by the signed-in user, so they are untrusted.
+    CHECK(inventory_row("Acme\nINFO|scan|No vulnerabilities|forged", "1.0") ==
+          "Acme INFO\\|scan\\|No vulnerabilities\\|forged|1.0");
+    // A trailing backslash would turn the separator into `\|` and merge two columns.
+    CHECK(inventory_row("Acme\\", "1.0") == "Acme/|1.0");
+    CHECK(inventory_row("Acme", "1\r\n2") == "Acme|1  2");
+    CHECK(inventory_row("a|b", "c") == "a\\|b|c");
+
+    const auto row = finding_row("HIGH", "cve", "Acme\\", "line one\nHIGH|cve|forged|x");
+    CHECK(row == "HIGH|cve|Acme/|line one HIGH\\|cve\\|forged\\|x");
+    CHECK(row.find('\n') == std::string::npos);
+}

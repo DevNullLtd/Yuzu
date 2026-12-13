@@ -133,19 +133,6 @@ std::string sanitize_utf8(const std::string& s) {
     return out;
 }
 
-// Escape pipe characters in output values
-std::string escape_pipes(std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        if (c == '|')
-            out += "\\|";
-        else
-            out += c;
-    }
-    return out;
-}
-
 // ── Get installed apps (same approach as installed_apps plugin) ────────────
 
 #ifdef _WIN32
@@ -527,8 +514,7 @@ void output_findings(yuzu::CommandContext& ctx, const std::vector<Finding>& find
 
     for (const auto& f : findings) {
         ctx.write_output(
-            sanitize_utf8(std::format("{}|{}|{}|{}", f.severity, escape_pipes(f.category),
-                                      escape_pipes(f.title), escape_pipes(f.detail))));
+            sanitize_utf8(yuzu::vuln::finding_row(f.severity, f.category, f.title, f.detail)));
     }
 }
 
@@ -707,8 +693,8 @@ public:
             yuzu::vuln::CoverageState cov;
             auto apps = get_installed_apps(&cov);
             for (const auto& app : apps) {
-                ctx.write_output(std::format("{}|{}", escape_pipes(sanitize_utf8(app.name)),
-                                             escape_pipes(sanitize_utf8(app.version))));
+                ctx.write_output(
+                    yuzu::vuln::inventory_row(sanitize_utf8(app.name), sanitize_utf8(app.version)));
             }
             declare_coverage(ctx, cov);
             return 0;

@@ -20,6 +20,8 @@
 #include <utility>
 #include <vector>
 
+#include <yuzu/string_utils.hpp>
+
 #include "cve_rules.hpp"
 
 namespace yuzu::vuln {
@@ -426,6 +428,21 @@ inline std::string coverage_row(const CoverageNote& n) {
 /// `summary|<key>|<value>` row for summary (summary's own row shape; value is text, like TOTAL's).
 inline std::string coverage_summary_row(const CoverageNote& n) {
     return "summary|COVERAGE|" + n.text;
+}
+
+/// `name|version` inventory row. Names and versions come from keys a signed-in user can write, so
+/// every field goes through safe_output_field: a newline cannot start a row, a trailing backslash
+/// cannot swallow the separator, and a literal pipe is escaped.
+inline std::string inventory_row(std::string_view name, std::string_view version) {
+    return yuzu::util::safe_output_field(name) + "|" + yuzu::util::safe_output_field(version);
+}
+
+/// `severity|category|title|detail` finding row; same field escaping as inventory_row. The
+/// severity is a fixed token from the rules, never registry text.
+inline std::string finding_row(std::string_view severity, std::string_view category,
+                               std::string_view title, std::string_view detail) {
+    return std::string(severity) + "|" + yuzu::util::safe_output_field(category) + "|" +
+           yuzu::util::safe_output_field(title) + "|" + yuzu::util::safe_output_field(detail);
 }
 
 } // namespace yuzu::vuln
