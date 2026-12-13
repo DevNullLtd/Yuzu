@@ -1391,8 +1391,9 @@ metadata:
     the approval's own seven-day lifetime ends, whichever comes first: a cursor is one device's, so a call
     that continues a walk names the same targets, and a call narrowed to one device is another approval
     subject. The REST API, the UI and definition runs give a non-administrator no way to redeem an approval
-    and refuse the call; an administrator needs none. A non-administrator without a global Forensics:Read
-    can start a walk over raw MCP and cannot continue it. What it stores is readable only with a global
+    and refuse the call; an administrator needs none. The MCP instruction-execution tool refuses to launch a walk
+    under an approval for a non-administrator without a global Forensics:Read, before any approval
+    ticket is created or consumed. What it stores is readable only with a global
     Forensics:Read, as is every certificates action's stored result. File paths, aliases and certificate
     subjects, SSH principals and OpenPGP user ids can name people and machines; the answer is personal data
     to the extent they do.
