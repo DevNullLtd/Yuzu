@@ -13,7 +13,8 @@
  *   every kind that still had work; section_rows closes its kind, and the walk ends when no kind is open.
  *   The other causes are recorded and the walk goes on, so an operator still sees what was reachable:
  *     depth           a directory deeper than max_depth was not listed
- *     dir_unreadable  a directory could not be listed
+ *     dir_unreadable  a directory could not be listed, or an entry's name is one the leg cannot spell
+ *                     (DirEntry::gap): never searched, so never read as absent
  *     dir_truncated   a listing was cut at max_dir_entries
  *     anchor_rows     an anchor produced more than max_rows_per_anchor candidates
  *   The FIRST cause recorded is the one reported.
@@ -405,6 +406,10 @@ struct Root {
                     }
                     ++out.entries;
                     each_live([&](std::size_t k) { ++out.kinds[k].stats.entries; });
+                    if (e.gap) { // a name the leg cannot spell: not entered, not a candidate, and the kind says so
+                        each_live([&](std::size_t k) { record(k, Stop::dir_unreadable); });
+                        continue;
+                    }
 
                     switch (e.type) {
                     case Type::link:
