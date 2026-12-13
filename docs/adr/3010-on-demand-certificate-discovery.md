@@ -611,7 +611,9 @@ A directory is a **user directory** when it is, or lies below, a home:
 on Linux the home of any account `/etc/passwd` names (a service account's too, whatever its uid; an account whose home is
 `/`, `/nonexistent` or empty has no home), on macOS a path under `/Users/<name>` or `/private/var/root` (the same
 below a `/Volumes/<name>` volume), on Windows a path under `<volume>:\Users\<name>` or a profile directory the
-ProfileList names, wherever it is kept and whether or not it exists when the list is read. A directory is a **key
+ProfileList names, wherever it is kept and whether or not it exists when the list is read, except the profile
+directories of the three system accounts (LocalSystem, LocalService and NetworkService: S-1-5-18, S-1-5-19 and
+S-1-5-20), which are not user directories. A directory is a **key
 directory** when it is, or lies below, a directory named `.ssh` or `.gnupg` (the outermost such component decides, in
 ASCII lower case): it is read by file name only, under the owner and one-link rule (D4), and never with the delivered
 secret. The two tests run in an order that depends on the OS. On Windows and macOS the user test comes first: a user
@@ -652,7 +654,10 @@ list: an account the operating system resolves by a name service and `/etc/passw
 has no enumeration call that avoids a lookup, ADR-3008 D7) has no home in the list, and a home of such an account below a
 machine root is a machine directory; a macOS home kept outside `/Users`, a volume's `/Users` and `/private/var/root`
 is a machine directory (the rule is a path rule); a Windows profile the ProfileList does not name and that is not under a
-`Users` directory is a machine directory. In a machine directory the guess oracle remains. Whoever
+`Users` directory is a machine directory; and so is the profile directory of LocalSystem, LocalService or NetworkService,
+which the ProfileList names and the one judgement shared with the walk's drive plan leaves out of the user directories
+(all three default under the Windows directory, which no scan root reaches, so it is a machine directory only where an
+administrator kept one below a scan root). In a machine directory the guess oracle remains. Whoever
 can place a keystore file in a machine directory of a root of the machine table learns, for each planted file, whether its password equals
 the configured secret, and needs no row to do it. On Linux (`/etc`, `/opt`, `/srv`, `/usr/local/etc`, `/usr/lib/jvm`
 and `/usr/java`) an ordinary account cannot write there on a default install, and an operator or a service may have
