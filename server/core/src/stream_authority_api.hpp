@@ -175,7 +175,7 @@ struct StreamCloseInfo {
 /// caller's authority is gone or different (`credential_revoked`, `authority_changed`). The htmx
 /// SSE extension's `sse-close="stream-closed"` stops its reconnect on it; a client that reads the
 /// reason may attach again after `authority_changed` (the execution drawer does), which is a fresh
-/// request, authorised again. `stream-renew` is sent for the 30 minute lifetime close and for
+/// request, authorised again. `stream-renew` is sent for the lifetime close and for
 /// `auth_unavailable` (authority could not be confirmed, which is not a finding about the
 /// caller): no markup names it and the client reconnects (a fresh request is authenticated and
 /// authorised again, and may be refused while the outage lasts).
