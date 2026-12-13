@@ -267,10 +267,11 @@ HandleHashResult run(SingleFlightSlot& slot, HandleHashOps ops, std::uint64_t ma
 
 } // namespace
 
-HandleHashResult hash_file_handle_bounded(void* file_handle, std::uint64_t max_bytes,
-                                          std::chrono::milliseconds deadline,
-                                          std::shared_ptr<const std::atomic<bool>> cancel,
-                                          HashIoMode io_mode) {
+HandleHashResult hash_file_handle_bounded([[maybe_unused]] void* file_handle,
+                                          [[maybe_unused]] std::uint64_t max_bytes,
+                                          [[maybe_unused]] std::chrono::milliseconds deadline,
+                                          [[maybe_unused]] std::shared_ptr<const std::atomic<bool>> cancel,
+                                          [[maybe_unused]] HashIoMode io_mode) {
     HandleHashResult out;
     out.status = BoundedStatus::Completed;
 #ifdef _WIN32
@@ -295,11 +296,6 @@ HandleHashResult hash_file_handle_bounded(void* file_handle, std::uint64_t max_b
     return run(g_hash_slot, os_ops(os), max_bytes, deadline, std::move(cancel), io_mode);
 #else
     // This build has no handle to hash: answered before any worker starts.
-    static_cast<void>(file_handle);
-    static_cast<void>(max_bytes);
-    static_cast<void>(deadline);
-    static_cast<void>(cancel);
-    static_cast<void>(io_mode);
     out.outcome = Outcome::unsupported;
     return out;
 #endif
