@@ -283,6 +283,7 @@ TEST_CASE("GET /api/v1/executions/:id/targets: filters narrow the list and unkno
     CHECK(bad_outcome["error"]["message"].get<std::string>().find("none") != std::string::npos);
     h.get_json(base + "?disposition=", 400); // present but empty is malformed, not "no filter"
     h.get_json(base + "?limit=abc", 400);
+    h.get_json(base + "?limit=99999999999", 400); // too large for a 32-bit integer
     h.get_json(base + "?cursor=" + std::string(kMaxTargetIdBytes + 1, 'x'), 400);
     h.get_json(base + "?cursor=%00", 400); // a NUL byte
     h.get_json(base + "?cursor=%FF", 400); // not valid UTF-8

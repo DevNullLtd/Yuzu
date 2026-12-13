@@ -8783,10 +8783,10 @@ token is never admitted to a run because its minting account dispatched it.
 |---|---|
 | `disposition` | Comma-separated tokens to keep: `contacted`, `offline`, `not_sent`, `quarantined`, `plugin_absent`, `os_kill_switched`, `concurrency_skipped`, `withheld`. |
 | `outcome` | Comma-separated tokens to keep: `success`, `failure`, `timeout`, `rejected`, `timed_out`, `unknown`, `not_delivered`, `undetermined`, and `none` for a device with no decided outcome. |
-| `limit` | Rows per page, 1 to 1000, default 100. A number outside the range is clamped. |
+| `limit` | Rows per page, 1 to 1000, default 100. A whole number outside the range is clamped; text that is not a whole number, or one too large for a 32-bit integer, is a `400`. |
 | `cursor` | The `next_cursor` of the previous page. An empty value is a valid cursor: a stored device id can be empty. |
 
-An unknown or empty filter token, a `limit` that is not an integer, and a `cursor` over 512 bytes,
+An unknown or empty filter token, a `limit` that is not a whole number, and a `cursor` over 512 bytes,
 holding a NUL byte or not valid UTF-8 each answer `400` (the filter message names the valid tokens).
 
 **Response:**
