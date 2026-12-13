@@ -187,8 +187,16 @@ queue.
 ### 4.5 Analytics
 
 `approval.approved` and `approval.rejected` carry the reviewer only
-(`approval_routes.cpp:373`, `:379`). The comment and the approval id are gone. Audit rows keep
-both.
+(`approval_routes.cpp`). The comment and the approval id are gone. Audit rows keep both.
+
+Events stored before this change still hold `attributes.comment` (the old `approval.rejected`
+emitter) and `payload.approval_id` (both old emitters), and the analytics buffer is kept
+indefinitely. Those rows are not rewritten. `withhold_approval_review_fields`
+(`server/core/src/analytics_event_redaction.hpp`) drops `review_comment`, `approval_id` and
+`comment` from the attributes and payload of any `approval.*` event when it is read back, at the
+one decode seam `parse_event` in `analytics_event_store.cpp`, so it covers `GET
+/api/analytics/recent` and every analytics sink drain (JSONL, ClickHouse). Copies a sink received
+before the upgrade keep the text; this change cannot remove them.
 
 ## 5. Residual exposure, stated plainly
 
@@ -199,6 +207,9 @@ both.
   `Approval:Read` no longer sees these callers.
 - **A global approver still sees every row in full.** No option on the table narrows a global
   approver: it would need a group-scoped approver, which does not exist and is out of scope.
+- **Stored analytics events keep the comment and the id in storage** (section 4.5). They are
+  withheld on read, not rewritten, and sink copies exported before the upgrade are outside this
+  change's reach.
 - **Row metadata stays visible to every admitted reader**: id, definition id, status, submitter,
   reviewer and timestamps, and for a bound ticket `request_digest` and `target_count` (R2). The tier hides content, not the existence of a ticket (R2).
 - **Audit rows still carry approval ids** under `AuditLog:Read` (floored to administrator when RBAC
