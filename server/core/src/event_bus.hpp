@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <condition_variable>
 #include <deque>
+#include <format>
 #include <functional>
 #include <iterator>
 #include <memory>
@@ -137,9 +138,13 @@ struct SseSinkState {
     /// returned event directly to the sink before the queue drain.
     std::optional<SseEvent> take_pre_emit() {
         std::lock_guard<std::mutex> lk(mu);
-        if (!pre_emit.has_value())
-            return std::nullopt;
-        SseEvent ev = std::move(*pre_emit);
+        return take_pre_emit_locked();
+    }
+
+    /// `take_pre_emit` for a caller that already holds `mu` (a provider that takes the slot and
+    /// swaps the queue in one critical section).
+    std::optional<SseEvent> take_pre_emit_locked() {
+        std::optional<SseEvent> ev = std::move(pre_emit);
         pre_emit.reset();
         return ev;
     }
@@ -216,7 +221,8 @@ format_dropped_marker(std::uint64_t dropped, std::string_view execution_id = {},
     std::string out = "event: events-dropped\ndata: {";
     if (!execution_id.empty())
         out.append("\"execution_id\":\"").append(execution_id).append("\",");
-    out += "\"type\":\"events-dropped\",\"dropped_count\":" + std::to_string(dropped);
+    std::format_to(std::back_inserter(out), "\"type\":\"events-dropped\",\"dropped_count\":{}",
+                   dropped);
     out.append(",\"reason\":\"").append(reason).append("\"}\n\n");
     return out;
 }
@@ -257,7 +263,7 @@ struct SseBatchWrite {
 /// pass always makes progress however often the check is due.
 template <class Format>
 SseBatchWrite write_sse_batch(httplib::DataSink& sink, const std::deque<SseEvent>& batch,
-                              const Format& format, const std::function<bool()>& stop) {
+                              Format format, const std::function<bool()>& stop) {
     for (std::size_t i = 0; i < batch.size(); ++i) {
         if (i > 0 && stop && stop())
             return {true, i};
@@ -323,6 +329,9 @@ struct SseProviderWatch {
     /// Asked between frames: true stops this pass's writing, and the unwritten frames go back to
     /// the queue for the next one.
     std::function<bool()> frames_due;
+    /// Called with the number of frames the queue cap discarded since the last pass, when it is
+    /// not zero, with no mutex held.
+    std::function<void(std::uint64_t dropped)> on_dropped;
     /// A sink write failed: the client left. Called once, with no mutex held, just before the
     /// provider returns false. NOT called on a close the hook itself ended.
     std::function<void()> on_client_gone;
@@ -335,14 +344,15 @@ struct SseProviderWatch {
 // (the keep-alive tick) closes an idle stream within one tick on server
 // shutdown, with no new cv-plumbing.
 //
-// `watch` is nullable too (#7815). With it, the wait is shortened to the time to the watch's
-// next check, and every pass offers the watch the chance to end the stream BEFORE anything is
-// written. The queue is swapped out under the mutex and written with it released, so a slow
-// socket never holds a publisher (which calls the listener under the bus mutex, then takes this
-// mutex) and the watch's recheck never runs under either mutex.
+// `watch` is nullable too (#7815), and has no default: a new caller has to say it passes none. With
+// it, the wait is shortened to the time to the watch's next check, and every pass offers the watch
+// the chance to end the stream BEFORE anything is written. The queue is swapped out under the mutex
+// and written with it released, so a slow socket never holds a publisher (which calls the listener
+// under the bus mutex, then takes this mutex) and the watch's recheck never runs under either
+// mutex.
 inline bool sse_content_provider(const std::shared_ptr<SseSinkState>& state, size_t /*offset*/,
-                                 httplib::DataSink& sink, const StreamBudget* budget = nullptr,
-                                 const SseProviderWatch* watch = nullptr) {
+                                 httplib::DataSink& sink, const StreamBudget* budget,
+                                 const SseProviderWatch* watch) {
     std::deque<SseEvent> batch;
     std::uint64_t dropped = 0;
     {
@@ -364,6 +374,8 @@ inline bool sse_content_provider(const std::shared_ptr<SseSinkState>& state, siz
         batch.swap(state->queue);
         dropped = state->dropped_total.exchange(0);
     }
+    if (dropped > 0 && watch && watch->on_dropped)
+        watch->on_dropped(dropped);
 
     // httplib's chunked provider assembles each sink.write() into a single HTTP chunk frame
     // (hex-size + CRLF + data + CRLF) and flushes it in one send() call, so the browser
