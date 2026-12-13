@@ -64,13 +64,15 @@
 /// on the guard is refused too (spec A-S2). Residual: `dup3` itself can fail only on an invalid
 /// library socket (it could not connect either) or the kernel's EBUSY race in dup3(2).
 ///
-/// THREADS (A-G2). The request thread calls every member except `cut()`. The watchdog calls
+/// THREADS (A-G2, A-G5). The request thread calls every member except `cut()`. The watchdog calls
 /// `cut()` from its own thread and never `fd()`: the descriptor number is not lent to other
-/// threads. `cut()`, `adopt()` and the close in `release_impl()` take one mutex, so a cut never
-/// reaches a closed or reused number: after the close, or before an adopt, `cut()` does nothing.
-/// The watchdog should still be joined before `mark_clean` (a cut during the wait would make the
-/// reading meaningless), but the guard's memory safety no longer depends on it, so destroying the
-/// guard on an exception path with the watchdog still running is safe.
+/// threads. `cut()`, `adopt()` and the close in `release_impl()` take one mutex, so while the guard
+/// is alive a cut never reaches a closed or reused number: after the close, or before an adopt,
+/// `cut()` does nothing. That is all the mutex guarantees. It does NOT make a cut safe against the
+/// guard's destruction (the mutex dies with the guard), and a cut during the wait would make
+/// `mark_clean`'s reading meaningless. THE RULE: the caller stops and JOINS the watchdog before
+/// `mark_clean` and before the guard is destroyed (and so before `release`). A `cut()` that is
+/// still running, or starts, during or after the guard's destruction is undefined behaviour.
 
 #include <algorithm>
 #include <cerrno>
