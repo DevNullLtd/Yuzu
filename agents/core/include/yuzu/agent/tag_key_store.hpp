@@ -52,8 +52,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 
 namespace yuzu::agent {
@@ -99,6 +101,30 @@ enum class TagMacCheck { mismatch, authentic_needs_continuity };
     return "unknown";
 }
 
+/// The file of the tag key inside the agent's data directory.
+inline constexpr std::string_view kTagKeyFileName = "tag.key";
+
+/// What the read operation found at the key file's name.
+struct TagKeyFileRead {
+    TagKeyReason reason = TagKeyReason::none; ///< why the file was refused, else none
+    bool absent = false;                      ///< nothing exists at the name (reason is none)
+    std::string bytes;                        ///< the file's bytes, at most kMaxFileBytes, when read
+};
+
+/// The operating-system operations behind the key file. The real set is built per OS (Windows,
+/// macOS); the unit tests inject a set over an in-memory file table through `open_or_create_for_test`.
+/// A field left empty means "that step does not exist on this platform".
+struct TagKeyOps {
+    /// Judges the data directory before any file operation: none, or why no key may rest on it.
+    std::function<TagKeyReason(const std::filesystem::path& data_dir)> check_volume;
+    /// Opens `file` without following a link, judges the OPEN handle (regular file, exactly one link,
+    /// owner and mode) and reads at most kMaxFileBytes. Writes, moves and deletes nothing.
+    std::function<TagKeyFileRead(const std::filesystem::path& file)> read_file;
+    /// Windows: the DPAPI blob's plaintext, or nullopt when it does not unwrap on this machine.
+    /// Empty when the file holds the payload as it is (macOS).
+    std::function<std::optional<std::string>(std::string_view blob)> unwrap;
+};
+
 struct TagKeyOpen;
 
 class YUZU_EXPORT TagKey {
@@ -115,6 +141,10 @@ public:
 
     /// Replaces the key of `data_dir` with a new one at the next generation (see CONTRACT).
     [[nodiscard]] static TagKeyOpen rotate(const std::filesystem::path& data_dir);
+
+    /// open_or_create over the operations in `ops` (the unit tests' seam; production calls the form above).
+    [[nodiscard]] static TagKeyOpen open_or_create_for_test(const std::filesystem::path& data_dir,
+                                                            const TagKeyOps& ops);
 
     /// The first 16 bytes of HMAC-SHA-256 of `message` under the key.
     [[nodiscard]] std::array<unsigned char, 16> mac(std::span<const std::byte> message) const;

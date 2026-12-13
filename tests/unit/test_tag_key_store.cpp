@@ -14,6 +14,13 @@
  *  - types: a copyable TagKey, a throwing move or a third verify answer fails the static_asserts.
  *  - linux: an open_or_create or rotate that answers anything but unsupported, or that creates a file,
  *    fails the Linux case.
+ *  - load: a refusal that does not reach the caller with its own reason, a load that answers ready for a
+ *    file that is short, long, of another magic, version or generation, or that does not unwrap, or a
+ *    load that touches the file table (every refusal case compares the table before and after), fails the
+ *    matching case. Skipping the volume check fails the volume case (the read must not run).
+ *  - verify: answering authentic for a flipped byte, for another key, or answering anything but the two
+ *    enumerators fails the verify case. A TagKey that keeps bytes after a move or a destroy fails the
+ *    wipe case, which looks for the key bytes in the storage of the object that held them.
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -24,24 +31,101 @@
 
 #include <tag_key_format.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <filesystem>
+#include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 namespace tk = yuzu::shared::tag_key;
 namespace ag = yuzu::agent;
 
 namespace {
 
+using ag::TagKeyReason;
+
 tk::Key key_of(unsigned char start) {
     tk::Key k{};
     for (std::size_t i = 0; i < k.size(); ++i)
         k[i] = static_cast<unsigned char>(start + i);
     return k;
+}
+
+// A file table in memory: the key store sees only these operations. Every counter that could move
+// something stays zero across a load.
+struct FakeFiles {
+    struct Entry {
+        TagKeyReason refuse = TagKeyReason::none; ///< the reason the read operation answers for this file
+        std::string bytes;
+    };
+    std::map<std::string, Entry> files;
+    TagKeyReason volume = TagKeyReason::none;
+    bool wrapped = false; ///< the file carries the envelope and `unwrap` undoes a one-byte XOR
+    bool unwrap_fails = false;
+    int reads = 0;
+    int volume_checks = 0;
+    int writes = 0;
+    int removes = 0;
+    int publishes = 0;
+
+    static std::string xor_all(std::string_view in) {
+        std::string out(in);
+        for (char& c : out)
+            c = static_cast<char>(c ^ 0x5A);
+        return out;
+    }
+
+    ag::TagKeyOps ops() {
+        ag::TagKeyOps o;
+        o.check_volume = [this](const std::filesystem::path&) {
+            ++volume_checks;
+            return volume;
+        };
+        o.read_file = [this](const std::filesystem::path& file) {
+            ++reads;
+            ag::TagKeyFileRead out;
+            const auto it = files.find(file.filename().string());
+            if (it == files.end()) {
+                out.absent = true;
+                return out;
+            }
+            out.reason = it->second.refuse;
+            if (out.reason == TagKeyReason::none)
+                out.bytes = it->second.bytes;
+            return out;
+        };
+        if (wrapped) {
+            o.unwrap = [this](std::string_view blob) -> std::optional<std::string> {
+                if (unwrap_fails)
+                    return std::nullopt;
+                return xor_all(blob);
+            };
+        }
+        return o;
+    }
+
+    void put(std::string bytes, TagKeyReason refuse = TagKeyReason::none) {
+        files[std::string(ag::kTagKeyFileName)] = Entry{refuse, std::move(bytes)};
+    }
+    [[nodiscard]] std::map<std::string, std::string> snapshot() const {
+        std::map<std::string, std::string> out;
+        for (const auto& [name, entry] : files)
+            out[name] = entry.bytes;
+        return out;
+    }
+};
+
+const std::filesystem::path kDir = "fake-data-dir";
+
+std::span<const std::byte> bytes_of(std::string_view s) {
+    return std::as_bytes(std::span{s.data(), s.size()});
 }
 
 } // namespace
@@ -186,3 +270,182 @@ TEST_CASE("tag key store: Linux answers unsupported for open_or_create and rotat
     CHECK(std::filesystem::is_empty(dir.path));
 }
 #endif
+
+TEST_CASE("tag key store: an existing key loads, created is false, and the mac is stable across opens",
+          "[tag_key][store]") {
+    FakeFiles fs;
+    fs.put(tk::encode_payload(2, key_of(0)));
+    const auto expected = tk::mac16(key_of(0), "yuzu tag mac vector");
+    for (int open = 0; open < 2; ++open) {
+        const auto opened = ag::TagKey::open_or_create_for_test(kDir, fs.ops());
+        REQUIRE(opened.status == ag::TagKeyStatus::ready);
+        REQUIRE(opened.key.has_value());
+        CHECK(opened.reason == TagKeyReason::none);
+        CHECK_FALSE(opened.created);
+        CHECK(opened.key->generation() == 2);
+        CHECK(opened.key->mac(bytes_of("yuzu tag mac vector")) == expected);
+    }
+}
+
+TEST_CASE("tag key store: a file the operating system refuses is unavailable with its own reason and is untouched",
+          "[tag_key][store]") {
+    for (const TagKeyReason reason :
+         {TagKeyReason::not_regular, TagKeyReason::extra_links, TagKeyReason::foreign_owner,
+          TagKeyReason::insecure_mode, TagKeyReason::io_error}) {
+        FakeFiles fs;
+        fs.put(tk::encode_payload(0, key_of(1)), reason);
+        const auto before = fs.snapshot();
+        const auto opened = ag::TagKey::open_or_create_for_test(kDir, fs.ops());
+        CAPTURE(ag::to_string(reason));
+        CHECK(opened.status == ag::TagKeyStatus::unavailable);
+        CHECK(opened.reason == reason);
+        CHECK_FALSE(opened.key.has_value());
+        CHECK_FALSE(opened.created);
+        CHECK(fs.snapshot() == before);
+        CHECK(fs.writes == 0);
+        CHECK(fs.removes == 0);
+        CHECK(fs.publishes == 0);
+    }
+}
+
+TEST_CASE("tag key store: a short, long, corrupt or mis-versioned file is unavailable and byte-identical afterwards",
+          "[tag_key][store]") {
+    const std::string good = tk::encode_payload(1, key_of(2));
+    struct Case {
+        std::string bytes;
+        TagKeyReason reason;
+    };
+    std::string bad_magic = good;
+    bad_magic[0] = 'Z';
+    std::string bad_version = good;
+    bad_version[tk::kMagic.size()] = 7;
+    std::string bad_generation = good;
+    bad_generation[tk::kMagic.size() + 1] = 4;
+    const std::vector<Case> cases = {
+        {"", TagKeyReason::short_file},
+        {good.substr(0, tk::kPayloadBytes - 1), TagKeyReason::short_file},
+        {good + 'x', TagKeyReason::oversize},
+        {std::string(tk::kMaxFileBytes + 1, 'a'), TagKeyReason::oversize},
+        {bad_magic, TagKeyReason::bad_magic},
+        {bad_version, TagKeyReason::bad_version},
+        {bad_generation, TagKeyReason::bad_generation},
+    };
+    for (const auto& c : cases) {
+        FakeFiles fs;
+        fs.put(c.bytes);
+        const auto before = fs.snapshot();
+        const auto opened = ag::TagKey::open_or_create_for_test(kDir, fs.ops());
+        CAPTURE(ag::to_string(c.reason), c.bytes.size());
+        CHECK(opened.status == ag::TagKeyStatus::unavailable);
+        CHECK(opened.reason == c.reason);
+        CHECK_FALSE(opened.key.has_value());
+        CHECK(fs.snapshot() == before);
+        CHECK(fs.writes + fs.removes + fs.publishes == 0);
+    }
+}
+
+TEST_CASE("tag key store: a wrapped file unwraps through the injected operation and refuses what does not",
+          "[tag_key][store]") {
+    FakeFiles fs;
+    fs.wrapped = true;
+    const std::string payload = tk::encode_payload(3, key_of(4));
+    fs.put(tk::encode_envelope(FakeFiles::xor_all(payload)));
+    const auto opened = ag::TagKey::open_or_create_for_test(kDir, fs.ops());
+    REQUIRE(opened.status == ag::TagKeyStatus::ready);
+    CHECK(opened.key->generation() == 3);
+    CHECK(opened.key->mac(bytes_of("m")) == tk::mac16(key_of(4), "m"));
+
+    // The wrapped blob does not unwrap on this machine.
+    fs.unwrap_fails = true;
+    const auto before = fs.snapshot();
+    const auto failed = ag::TagKey::open_or_create_for_test(kDir, fs.ops());
+    CHECK(failed.status == ag::TagKeyStatus::unavailable);
+    CHECK(failed.reason == TagKeyReason::unwrap_failed);
+    CHECK(fs.snapshot() == before);
+    fs.unwrap_fails = false;
+
+    // A cut or mis-tagged envelope is refused before the unwrap runs.
+    const std::string envelope = tk::encode_envelope(FakeFiles::xor_all(payload));
+    fs.put(envelope.substr(0, envelope.size() - 1));
+    CHECK(ag::TagKey::open_or_create_for_test(kDir, fs.ops()).reason == TagKeyReason::short_file);
+    fs.put(envelope + 'x');
+    CHECK(ag::TagKey::open_or_create_for_test(kDir, fs.ops()).reason == TagKeyReason::oversize);
+    std::string bad_magic = envelope;
+    bad_magic[0] = 'Q';
+    fs.put(bad_magic);
+    CHECK(ag::TagKey::open_or_create_for_test(kDir, fs.ops()).reason == TagKeyReason::bad_magic);
+
+    // The generation inside the unwrapped payload is checked after the unwrap.
+    std::string bad_generation = payload;
+    bad_generation[tk::kMagic.size() + 1] = 9;
+    fs.put(tk::encode_envelope(FakeFiles::xor_all(bad_generation)));
+    CHECK(ag::TagKey::open_or_create_for_test(kDir, fs.ops()).reason == TagKeyReason::bad_generation);
+}
+
+TEST_CASE("tag key store: a volume that cannot hold the protection answers before any file is read",
+          "[tag_key][store]") {
+    FakeFiles fs;
+    fs.volume = TagKeyReason::acl_unsupported_volume;
+    fs.put(tk::encode_payload(0, key_of(1)));
+    const auto opened = ag::TagKey::open_or_create_for_test(kDir, fs.ops());
+    CHECK(opened.status == ag::TagKeyStatus::unavailable);
+    CHECK(opened.reason == TagKeyReason::acl_unsupported_volume);
+    CHECK(fs.volume_checks == 1);
+    CHECK(fs.reads == 0);
+    CHECK(fs.writes == 0);
+}
+
+TEST_CASE("tag key store: verify never answers trusted, and answers mismatch for any other mac or key",
+          "[tag_key][store]") {
+    FakeFiles fs;
+    fs.put(tk::encode_payload(0, key_of(0)));
+    const auto opened = ag::TagKey::open_or_create_for_test(kDir, fs.ops());
+    REQUIRE(opened.key.has_value());
+    const auto message = bytes_of("yuzu tag mac vector");
+    const auto good = opened.key->mac(message);
+    CHECK(opened.key->verify(message, good) == ag::TagMacCheck::authentic_needs_continuity);
+    for (std::size_t i = 0; i < good.size(); ++i) {
+        auto bad = good;
+        bad[i] = static_cast<unsigned char>(bad[i] ^ 0x80);
+        CHECK(opened.key->verify(message, bad) == ag::TagMacCheck::mismatch);
+    }
+    CHECK(opened.key->verify(bytes_of("another message"), good) == ag::TagMacCheck::mismatch);
+
+    FakeFiles other;
+    other.put(tk::encode_payload(0, key_of(1)));
+    const auto other_open = ag::TagKey::open_or_create_for_test(kDir, other.ops());
+    REQUIRE(other_open.key.has_value());
+    CHECK(other_open.key->verify(message, good) == ag::TagMacCheck::mismatch);
+}
+
+namespace {
+// How many times the 32 key bytes appear in the storage of `object`.
+template <typename T>
+int key_copies_in(const T& object, const tk::Key& key) {
+    const auto* begin = reinterpret_cast<const unsigned char*>(&object);
+    const auto* end = begin + sizeof(T);
+    int found = 0;
+    for (const auto* at = begin; (at = std::search(at, end, key.begin(), key.end())) != end; ++at)
+        ++found;
+    return found;
+}
+} // namespace
+
+TEST_CASE("tag key store: a destroyed or moved-from TagKey holds no key bytes", "[tag_key][store]") {
+    const tk::Key key = key_of(0x40);
+    FakeFiles fs;
+    fs.put(tk::encode_payload(1, key));
+    auto opened = ag::TagKey::open_or_create_for_test(kDir, fs.ops());
+    REQUIRE(opened.key.has_value());
+    REQUIRE(key_copies_in(opened, key) == 1);
+
+    // Moved from: the new owner holds the key and the old storage holds none.
+    std::optional<ag::TagKey> moved(std::move(*opened.key));
+    CHECK(key_copies_in(opened, key) == 0);
+    CHECK(key_copies_in(moved, key) == 1);
+    CHECK(moved->mac(bytes_of("m")) == tk::mac16(key, "m"));
+
+    // Destroyed: the storage that held the key holds none.
+    moved.reset();
+    CHECK(key_copies_in(moved, key) == 0);
+}
