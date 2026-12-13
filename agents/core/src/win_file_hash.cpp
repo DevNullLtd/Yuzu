@@ -75,7 +75,23 @@ HandleHashResult hash_open_file(const HandleHashOps& ops, std::uint64_t max_byte
         return stop(*why);
     if (held->stamp.size > max_bytes)
         return stop(Outcome::oversize);
-    return out; // the data open and the hash follow
+
+    // The ONE data-right open, then the same judgment on the handle the reads will use: a file can gain
+    // a recall attribute between the first judgment and the open.
+    err = ops.reopen();
+    if (err != 0)
+        return stop(outcome_of(err, Outcome::reopen_failed), err);
+    const auto data = ops.data_facts(err);
+    if (!data)
+        return stop(outcome_of(err, Outcome::unknown), err);
+    if (const auto why = refusal_of(*data))
+        return stop(*why);
+    // The reopened handle must be the file the caller holds.
+    if (data->stamp.dev != held->stamp.dev || data->stamp.id != held->stamp.id)
+        return stop(Outcome::changed);
+    if (data->stamp.size > max_bytes)
+        return stop(Outcome::oversize);
+    return out; // the hash follows
 }
 
 /// The one flow behind the exported function and the test seam. The driver is instantiated here so every

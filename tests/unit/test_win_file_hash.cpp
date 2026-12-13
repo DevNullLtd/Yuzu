@@ -401,3 +401,100 @@ TEST_CASE("a call refused by the outstanding-call ceiling is Rejected, runs no o
     }
     CHECK(refused);
 }
+
+TEST_CASE("the data-right open is made once, after the judgment, and its failure keeps its own cause",
+          "[win_file_hash][bounded_os_call][agent]") {
+    struct Failure {
+        std::uint32_t os_error;
+        HandleHashOutcome why;
+    };
+    for (const Failure f : {Failure{5, HandleHashOutcome::access_denied},
+                            Failure{32, HandleHashOutcome::sharing_violation},
+                            Failure{33, HandleHashOutcome::sharing_violation},
+                            Failure{1117, HandleHashOutcome::reopen_failed}}) {
+        INFO(f.os_error);
+        auto calls = std::make_shared<Calls>();
+        HandleHashOps ops = counted_ops(calls, regular_file(10));
+        ops.reopen = [calls, f]() -> std::uint32_t {
+            ++calls->reopen;
+            return f.os_error;
+        };
+        const auto r = hash_file_handle_for_test(fresh_slot(), std::move(ops), 100, kNeverHit, nullptr);
+        check_ended(r, f.why);
+        CHECK(r.os_error == f.os_error);
+        CHECK(calls->reopen == 1);
+        CHECK(calls->data == 0);
+        CHECK(calls->read == 0);
+    }
+}
+
+TEST_CASE("the data handle is judged again before the first read",
+          "[win_file_hash][bounded_os_call][agent]") {
+    // The held handle was plain; the reopened one shows what the file became in between.
+    struct Change {
+        const char* name;
+        std::uint32_t attributes;
+        HandleHashOutcome why;
+    };
+    for (const Change& c : {Change{"recall on open", fsw::kAttrRecallOnOpen, HandleHashOutcome::placeholder},
+                            Change{"offline", fsw::kAttrOffline, HandleHashOutcome::placeholder},
+                            Change{"reparse point", fsw::kAttrReparsePoint, HandleHashOutcome::link},
+                            Change{"directory", fsw::kAttrDirectory, HandleHashOutcome::not_regular}}) {
+        INFO(c.name);
+        auto calls = std::make_shared<Calls>();
+        HandleHashFacts later = regular_file(10);
+        later.attributes = c.attributes;
+        HandleHashOps ops = counted_ops(calls, regular_file(10));
+        ops.data_facts = [calls, later](std::uint32_t&) -> std::optional<HandleHashFacts> {
+            ++calls->data;
+            return later;
+        };
+        const auto r = hash_file_handle_for_test(fresh_slot(), std::move(ops), 100, kNeverHit, nullptr);
+        check_ended(r, c.why);
+        CHECK(calls->reopen == 1);
+        CHECK(calls->read == 0);
+    }
+}
+
+TEST_CASE("a data handle on another file, or one that grew past the cap, is refused before the first read",
+          "[win_file_hash][bounded_os_call][agent]") {
+    struct Moved {
+        const char* name;
+        std::uint64_t dev;
+        std::uint64_t id;
+        std::uint64_t size;
+        HandleHashOutcome why;
+    };
+    for (const Moved& m : {Moved{"another file id", 7, 43, 10, HandleHashOutcome::changed},
+                           Moved{"another volume", 8, 42, 10, HandleHashOutcome::changed},
+                           Moved{"grew past the cap", 7, 42, 101, HandleHashOutcome::oversize}}) {
+        INFO(m.name);
+        auto calls = std::make_shared<Calls>();
+        HandleHashFacts later = regular_file(m.size);
+        later.stamp.dev = m.dev;
+        later.stamp.id = m.id;
+        HandleHashOps ops = counted_ops(calls, regular_file(10));
+        ops.data_facts = [calls, later](std::uint32_t&) -> std::optional<HandleHashFacts> {
+            ++calls->data;
+            return later;
+        };
+        const auto r = hash_file_handle_for_test(fresh_slot(), std::move(ops), 100, kNeverHit, nullptr);
+        check_ended(r, m.why);
+        CHECK(calls->read == 0);
+    }
+}
+
+TEST_CASE("a failed query of the data handle keeps its own cause and its OS code",
+          "[win_file_hash][bounded_os_call][agent]") {
+    auto calls = std::make_shared<Calls>();
+    HandleHashOps ops = counted_ops(calls, regular_file(10));
+    ops.data_facts = [calls](std::uint32_t& os_error) -> std::optional<HandleHashFacts> {
+        ++calls->data;
+        os_error = 1117;
+        return std::nullopt;
+    };
+    const auto r = hash_file_handle_for_test(fresh_slot(), std::move(ops), 100, kNeverHit, nullptr);
+    check_ended(r, HandleHashOutcome::unknown);
+    CHECK(r.os_error == 1117);
+    CHECK(calls->read == 0);
+}
