@@ -23,7 +23,8 @@ usage: outbound_close_guard_mutants.py [--vcpkg DIR] [--cxx CXX] [--only SUBSTR]
                                        [--report FILE]
   --vcpkg  vcpkg installed triplet dir (default: <repo>/vcpkg_installed/x64-linux); needs
            include/catch2, include/httplib.h, lib/libCatch2.a, lib/manual-link/libCatch2Main.a
-Exit 0 only when the baseline passes and every mutant is killed.
+Exit 0 only when the baseline passes and every mutant is killed. `--only` that matches no mutant
+exits 2 with a message (nothing is built, nothing reported as killed).
 """
 import argparse
 import hashlib
@@ -185,12 +186,12 @@ MUTANTS = [
         ("            record_.adopt_failed = true;\n            refuse(library_socket);\n",
          "            record_.adopt_failed = true;\n")]),
     ("adopt-fail-judged", "transport R-a 1", "run", [
-        ("        if (adopt_failed_) {\n            d.reason = CleanReason::AbortAdoptFailed;\n"
+        ("        if (adopt_failed_ || resend_refused_) {\n            d.reason = CleanReason::AbortAdoptFailed;\n"
          "            return latch(d);\n        }\n", "")]),
     # ---- review R-c-0.2a: sticky adopt failure (S2), refusal and CLOEXEC (S3, S8), counts (N4)
     ("adopt-after-fail-ok", "R-c-0.2a S2 (spec A-S2)", "run", [
-        ("        if (adopt_failed_) {\n            refuse(library_socket);\n            return false;\n        }\n",
-         "")]),
+        ("        if (adopt_failed_ || resend_refused_) {\n            refuse(library_socket);\n            return false;\n        }\n",
+         "        if (resend_refused_) {\n            refuse(library_socket);\n            return false;\n        }\n")]),
     ("dup-inheritable", "R-c-0.2a S8", "run", [
         ("                rc = ::dup3(library_socket, fd_, O_CLOEXEC);",
          "                rc = ::dup3(library_socket, fd_, 0);")]),
@@ -242,6 +243,63 @@ MUTANTS = [
     ("cut-after-close", "A-G2", "run", [
         ("        if (!adopted_ || fd_ < 0)\n            return false;\n        (void)::shutdown(fd_, SHUT_RDWR);",
          "        if (!adopted_)\n            return false;\n        (void)::shutdown(fd_, SHUT_RDWR);")]),
+    # ---- review of #10328: A-G4 (resend refusal), A-G6 (a CLEAN close needs a complete response)
+    ("resend-check-removed", "A-G4", "run", [
+        ("        if (request_written_ || (replacing && !earlier_never_connected())) {",
+         "        if (request_written_) {")]),
+    ("resend-any-getpeername-failure-ok", "A-G4", "run", [
+        ("        return rc != 0 && errno == ENOTCONN;", "        return rc != 0;")]),
+    ("resend-not-recorded", "A-G4", "run", [
+        ("            record_.resend_refused = true;\n", "")]),
+    ("resend-not-sticky", "A-G4", "run", [
+        ("        if (adopt_failed_ || resend_refused_) {\n            refuse(library_socket);",
+         "        if (adopt_failed_) {\n            refuse(library_socket);")]),
+    ("resend-sets-adopt-failed", "A-G4", "run", [
+        ("            record_.resend_refused = true;\n",
+         "            record_.resend_refused = true;\n            record_.adopt_failed = true;\n")]),
+    ("resend-socket-left-open", "A-G4", "run", [
+        ("            record_.resend_refused = true;\n            refuse(library_socket);\n",
+         "            record_.resend_refused = true;\n")]),
+    ("resend-decision-not-abort", "A-G4", "run", [
+        ("        if (adopt_failed_ || resend_refused_) {\n            d.reason = CleanReason::AbortAdoptFailed;",
+         "        if (adopt_failed_) {\n            d.reason = CleanReason::AbortAdoptFailed;")]),
+    ("mark-written-noop", "A-G4", "run", [
+        ("        request_written_ = true;\n    }", "    }")]),
+    ("mark-written-first-adopt-ok", "A-G4", "run", [
+        ("        if (request_written_ || (replacing && !earlier_never_connected())) {",
+         "        if (replacing && (request_written_ || !earlier_never_connected())) {")]),
+    ("mark-written-not-noexcept", "A-G4", "compile", [
+        ("    void mark_request_written() noexcept {", "    void mark_request_written() {")]),
+    ("response-incomplete-unchecked", "A-G6", "run", [
+        ("        if (!p.response_complete) { // A-G6: a CLEAN close needs a complete response\n"
+         "            d.reason = CleanReason::AbortResponseIncomplete;\n            return latch(d);\n        }\n",
+         "")]),
+    ("response-default-true", "A-G6", "run", [
+        ("    bool response_complete = false;", "    bool response_complete = true;")]),
+    ("response-checked-after-body", "A-G6", "run", [
+        ("        if (!p.response_complete) { // A-G6: a CLEAN close needs a complete response\n"
+         "            d.reason = CleanReason::AbortResponseIncomplete;\n            return latch(d);\n        }\n",
+         ""),
+        ("        if (!p.body_handed) {\n            d.reason = CleanReason::AbortBodyNotHanded;\n"
+         "            return latch(d);\n        }\n",
+         "        if (!p.body_handed) {\n            d.reason = CleanReason::AbortBodyNotHanded;\n"
+         "            return latch(d);\n        }\n"
+         "        if (!p.response_complete) {\n            d.reason = CleanReason::AbortResponseIncomplete;\n"
+         "            return latch(d);\n        }\n")]),
+    ("response-checked-before-send-ok", "A-G6", "run", [
+        ("        if (!p.response_complete) { // A-G6: a CLEAN close needs a complete response\n"
+         "            d.reason = CleanReason::AbortResponseIncomplete;\n            return latch(d);\n        }\n",
+         ""),
+        ("        if (!p.send_ok) {\n",
+         "        if (!p.response_complete) {\n            d.reason = CleanReason::AbortResponseIncomplete;\n"
+         "            return latch(d);\n        }\n        if (!p.send_ok) {\n")]),
+    ("response-wrong-reason", "A-G6", "run", [
+        ("            d.reason = CleanReason::AbortResponseIncomplete;\n",
+         "            d.reason = CleanReason::AbortBodyNotHanded;\n")]),
+    # The concurrent cut() case must exercise the race: with no cut ever reaching the socket it
+    # fails on its own assertion, not only through the single-thread A-G2 cases.
+    ("cut-never-lands", "A-G2 (test strength)", "run", [
+        ("        (void)::shutdown(fd_, SHUT_RDWR);\n        return true;", "        return false;")]),
     # Needs ThreadSanitizer (a missing lock is a data race, not a wrong answer): built with
     # -fsanitize=thread and run on the A-G2 cases only; killed when TSan reports a race.
     ("cut-no-lock", "A-G2", "tsan", [
@@ -316,6 +374,11 @@ def main():
     ap.add_argument("--keep", action="store_true", help="keep the temporary directory")
     ap.add_argument("--report", help="also write the markdown table here")
     args = ap.parse_args()
+
+    if args.only and not any(args.only in m[0] for m in MUTANTS):
+        print(f"error: --only {args.only!r} matches no mutant; names are: "
+              + ", ".join(m[0] for m in MUTANTS), file=sys.stderr)
+        sys.exit(2)
 
     header_path = REPO / HEADER_REL
     test_path = REPO / TEST_REL

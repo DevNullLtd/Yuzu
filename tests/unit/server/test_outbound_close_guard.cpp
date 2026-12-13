@@ -1491,6 +1491,42 @@ TEST_CASE("close guard A-G4: a replacement for a connected socket is refused, an
     CHECK(peer_end(a.s, kPeerWait) == "RST"); // the connected socket is released with RST
 }
 
+TEST_CASE("close guard A-G4: the refusal is a latch: a first connection that is reset later does "
+          "not reopen the door",
+          "[outbound_close_guard]") {
+    // A reset connection reads CLOSE and has no peer, which `getpeername` answers like a socket
+    // that never connected. Once a replacement was refused the refusal is sticky, so the answer is
+    // not asked again.
+    Conn a;
+    OwnedFd later{make_tcp_socket()};
+    OwnedFd third{make_tcp_socket()};
+    ReleaseRecord r;
+    bool second = true;
+    bool third_ok = true;
+    int state = -1;
+    {
+        CloseGuard g(r);
+        REQUIRE(g.adopt(a.c));
+        a.close_client();
+        second = g.adopt(later.fd);
+        const linger rst{1, 0};
+        ::setsockopt(a.s, SOL_SOCKET, SO_LINGER, &rst, sizeof rst);
+        ::close(a.s); // the peer resets the connection
+        a.s = -1;
+        for (int i = 0; i < 5000 && state != TCP_CLOSE; ++i) {
+            state = read_unacked_payload(g.fd()).state;
+            if (state != TCP_CLOSE)
+                std::this_thread::sleep_for(1ms);
+        }
+        third_ok = g.adopt(third.fd);
+    }
+    CHECK_FALSE(second);
+    CHECK(state == TCP_CLOSE); // the case did create the reset connection
+    CHECK_FALSE(third_ok);
+    CHECK(r.resend_refused);
+    CHECK(r.replaced_abortive == 0);
+}
+
 TEST_CASE("close guard A-G4: when the earlier socket cannot be asked, the replacement is refused",
           "[outbound_close_guard]") {
     // Fail closed: any getpeername failure other than ENOTCONN refuses. A descriptor that is not a
