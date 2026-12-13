@@ -25,6 +25,7 @@
 #include "remote_access_audit_keys_parsers.hpp"
 
 #include <constraint_accumulator.hpp>
+#include <network_fstype.hpp> // yuzu::shared::under_network_mount
 #include <yuzu/agent/runner_status.hpp>
 #include <yuzu/agent/subprocess_runner.hpp>
 #include <yuzu/plugin.hpp>
@@ -341,39 +342,11 @@ struct ConfigOutcome {
     std::size_t files_read = 0;
 };
 
-/// macOS firmlinked volume: a mount listed as `/System/Volumes/Data/<path>` is the same object
-/// as `/<path>`, and a firmlink is not a symlink, so neither a prefix compare nor a no-follow
-/// open tells the spellings apart.
-inline constexpr std::string_view kDataVolume = "/System/Volumes/Data";
-
-/// Adds the other spelling of every mount prefix (stripped / Data-volume form; not "/") so a
-/// home or key path matches under either. Pure: no stat, no realpath.
-inline void add_data_volume_aliases(std::vector<std::string>& prefixes) {
-    std::vector<std::string> aliases;
-    for (const std::string_view p : prefixes) {
-        if (p.size() <= kDataVolume.size() && p.starts_with(kDataVolume))
-            continue; // the Data volume's own root: no alias
-        if (p.starts_with(kDataVolume) && p[kDataVolume.size()] == '/')
-            aliases.emplace_back(p.substr(kDataVolume.size()));
-        else if (p.size() > 1 && p.front() == '/')
-            aliases.push_back(std::string{kDataVolume} + std::string{p});
-    }
-    prefixes.insert(prefixes.end(), aliases.begin(), aliases.end());
-}
-
 namespace detail {
 
-/// True when `path` is on or under a listed mount point (segment-boundary match; "/" covers all).
-inline bool under_prefix(std::string_view path, const std::vector<std::string>& prefixes) {
-    for (const auto& m : prefixes) {
-        if (m == "/")
-            return true;
-        if (path.size() >= m.size() && path.compare(0, m.size(), m) == 0 &&
-            (path.size() == m.size() || path[m.size()] == '/'))
-            return true;
-    }
-    return false;
-}
+/// True when `path` is on or under a listed mount point: the one matcher, shared with every plugin that judges a
+/// path against the mount table (agents/shared/network_fstype.hpp).
+using yuzu::shared::under_network_mount;
 
 /// `path` with empty and `.` components dropped and `..` folded (never above "/"): the one
 /// spelling the prefix compare sees, so `//`, `/./` and `/x/../` cannot slip past a byte compare.
@@ -415,8 +388,8 @@ inline std::string one_hop(const PosixFs& fs, const std::string& path) {
 inline bool configured_path_on_network(const PosixFs& fs, const std::vector<std::string>& prefixes,
                                        const std::string& path) {
     const std::string norm = lexical_normal(path);
-    return under_prefix(norm, prefixes) ||
-           (fs.resolve_root && under_prefix(one_hop(fs, norm), prefixes));
+    return under_network_mount(norm, prefixes) ||
+           (fs.resolve_root && under_network_mount(one_hop(fs, norm), prefixes));
 }
 
 /// True when the entry `name` of a directory is on a mount, judged by name under the lexically
@@ -424,9 +397,9 @@ inline bool configured_path_on_network(const PosixFs& fs, const std::vector<std:
 /// spelling. Each joined path is normalised, so a directory resolving to "/" cannot yield "//name".
 inline bool entry_on_network(const std::vector<std::string>& prefixes, const std::string& dir_norm,
                              const std::string& dir_resolved, const std::string& name) {
-    return under_prefix(lexical_normal(dir_norm + "/" + name), prefixes) ||
+    return under_network_mount(lexical_normal(dir_norm + "/" + name), prefixes) ||
            (dir_resolved != dir_norm &&
-            under_prefix(lexical_normal(dir_resolved + "/" + name), prefixes));
+            under_network_mount(lexical_normal(dir_resolved + "/" + name), prefixes));
 }
 
 struct IncludeCtx {
@@ -482,13 +455,13 @@ inline void walk_include(IncludeCtx& c, const IncludeDirective& d, std::size_t d
     // A directory already under a mount is not lstat'ed at all (the lstat would traverse it):
     // dir_resolved then equals dir_norm, so the directory compare (glob) or the entry compare
     // (single file) below fires on the configured spelling.
-    const bool lstat_dir = c.fs.resolve_root && !under_prefix(dir_norm, c.prefixes);
+    const bool lstat_dir = c.fs.resolve_root && !under_network_mount(dir_norm, c.prefixes);
     const std::string dir_resolved = lstat_dir ? one_hop(c.fs, dir_norm) : dir_norm;
     const bool single = spec.kind == IncludeSpec::Kind::single;
     const bool on_network =
         single ? (entry_on_network(c.prefixes, dir_norm, dir_resolved, spec.leaf) ||
                   configured_path_on_network(c.fs, c.prefixes, spec.path))
-               : under_prefix(dir_resolved, c.prefixes);
+               : under_network_mount(dir_resolved, c.prefixes);
     if (on_network) {
         c.t.acc.add_failure(src_token(os, "include", "network_mount_skipped"));
         return;
@@ -757,10 +730,10 @@ inline KeysOutcome audit_keys(const PosixFs& fs, const SshdConfigState& cfg, Tal
     std::vector<std::string> roots;
     for (const auto& r : fs.home_roots) {
         std::string resolved = r;
-        bool network = detail::under_prefix(r, prefixes);
+        bool network = detail::under_network_mount(r, prefixes);
         if (!network && fs.resolve_root) {
             resolved = detail::one_hop(fs, r);
-            network = detail::under_prefix(resolved, prefixes);
+            network = detail::under_network_mount(resolved, prefixes);
         }
         if (network)
             t.acc.add_failure(token("network_mount_skipped"));
@@ -810,7 +783,7 @@ inline KeysOutcome audit_keys(const PosixFs& fs, const SshdConfigState& cfg, Tal
         // never stat'ed or opened (it is reported failed below); on any other home the
         // eligibility probe runs before anything opens it, and a home that is positively not an
         // account has no row and is counted in the homes row's skipped field.
-        const bool on_network = detail::under_prefix(home.path, prefixes);
+        const bool on_network = detail::under_network_mount(home.path, prefixes);
         if (!on_network && fs.is_account_home && !fs.is_account_home(home)) {
             ++*out.skipped_homes;
             continue;
@@ -897,7 +870,7 @@ inline KeysOutcome audit_keys(const PosixFs& fs, const SshdConfigState& cfg, Tal
             if (s.where == KeyFileSpec::Where::absolute) {
                 if (!take_attempt())
                     break;
-                if (detail::under_prefix(s.path, prefixes))
+                if (detail::under_network_mount(s.path, prefixes))
                     record_failed(s, SourceState::failed, token("network_mount_skipped"));
                 else
                     record(s, fs.read_key_file_abs(s.path));
@@ -917,7 +890,7 @@ inline KeysOutcome audit_keys(const PosixFs& fs, const SshdConfigState& cfg, Tal
             if (!take_attempt())
                 break;
             const std::string full = detail::join_path(home.path, s.components);
-            if (detail::under_prefix(full, prefixes))
+            if (detail::under_network_mount(full, prefixes))
                 record_failed(s, SourceState::failed, token("network_mount_skipped"));
             else
                 record(s, fs.read_key_file(s.components));
@@ -940,9 +913,6 @@ inline Listing list_posix(const PosixFs& fs) {
     std::vector<std::string> prefixes;
     if (auto p = fs.network_mount_prefixes()) {
         prefixes = std::move(*p);
-        // a mount the system creates is listed under /System/Volumes/Data (macOS firmlink)
-        if (fs.os == "macos")
-            add_data_volume_aliases(prefixes);
     } else
         t.acc.add_failure(src_token(fs.os, "keys", "mounts_unreadable"));
 
