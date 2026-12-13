@@ -1,10 +1,9 @@
 /**
  * fs_walk_win.hpp -- the Windows no-reparse leg of the filesystem seam (FsOps in fs_walk.hpp): the shared
- * Windows leg, beside fs_walk_posix.hpp. The component_inventory and certificates plugins bind it;
- * file_search does not use it. TWO Windows legs remain in the tree: this one reads file content through a
- * handle it opened and refuses every reparse point, and file_search's own leg (file_search_win.cpp) binds
- * agent-core confined_fs, opens nothing for data and carries the cloud rules. One leg for every consumer
- * is #9311.
+ * Windows leg, beside fs_walk_posix.hpp. The component_inventory, certificates and file_search plugins
+ * list through its WinDirLeg (one per volume, over agent-core confined_fs; `ReparseDirs` is the one policy
+ * a consumer chooses: refuse every reparse point, or list a populated cloud folder). Reading file content
+ * is the second half of this header, through a handle it opened and checked.
  *
  * PURE ABOVE THE GUARD, so every OS tests it: no Windows header, no I/O. Everything below `#if
  * defined(_WIN32)` is a thin shell that feeds the pure functions what the OS answers (a drive type, one

@@ -230,6 +230,13 @@ SRC_REQUIRED: list[tuple[str, str, str, str]] = [
      "b.header_read_limit = yuzu::agent::kBinaryVersionDeadline;",
      "a filtered slice's bound must add the limit both shells give the header read, or a slow healthy filtered "
      "slice answers timed_out and counts toward stalled"),
+    # The Windows leg lists through the ONE shared directory leg, under the populated-cloud policy.
+    ("win-shared-leg", WIN_CPP, "fsw::WinDirLeg leg_;",
+     "the Windows search lists through the shared directory leg, which opens every directory parent-handle-relative: "
+     "this TU holds no directory open or enumeration of its own"),
+    ("win-cloud-policy", WIN_CPP, "options.reparse = cfs::ReparseDirs::allow_populated_cloud;",
+     "the leg is built under the populated-cloud policy, the only reparse family confined_fs admits, as the "
+     "reader opens each directory"),
     # The reader's thread environment: each name is the one use that sets it up.
     ("reader-cap-raise", READER_CPP,
      "Opened open_posix(const std::vector<std::string>& parts) {\n#if defined(__linux__)\n"
