@@ -6,7 +6,8 @@
  *
  * Linux reads /proc/<pid>/mountinfo hop by hop from "/", streamed, never held whole. macOS reads
  * getmntinfo_r_np(MNT_NOWAIT), the kernel's cache. Every parsed mount goes to a rule before anything is dropped:
- * keep_mounts for a table, StrictNetworkMounts for the path guard's strict reading.
+ * keep_mounts for a table, StrictNetworkMounts for the strict reading (the path guard's, and the certificates discover,
+ * scan and protocols reads on Linux), which refuses a table with a row the parser cannot take.
  *
  * Read-only, no process, no network. Header-only (agents/shared is header-only by rule): every function is inline.
  * The whole body is compiled out on Windows, which has no mount table.
@@ -146,10 +147,10 @@ read_mount_entries_stream(const ReadChunk& read_chunk, const MountKeep& keep,
 /// The mount points of the strict network mounts (shared::StrictNetworkMounts) in a /proc/<pid>/mountinfo-format
 /// table streamed through `read_chunk`: every batch of complete lines is parsed (shared::mount_entries) and its entries
 /// go to the rule, and the answer is asked for once, after the whole table, so an overlay listed before its backing
-/// mount is decided against it. The same reading as network_mount_points(text, /*strict=*/true) for a table whose every
-/// line parses, whatever the chunking. nullopt when the table cannot be had in full (a failed read, a table over
-/// `max_total`, a line over 1 MiB) and when a line yields no entry (mount_entries counts it malformed, an unterminated
-/// last line included): the guard never reads past a row it cannot parse, and never answers with the part read so far.
+/// mount is decided against it, whatever the chunking. nullopt when the table cannot be had in full (a failed read, a
+/// table over `max_total`, a line over 1 MiB) and when a line yields no entry (mount_entries counts it malformed, an
+/// unterminated last line included): a caller never reads past a row it cannot parse, and never gets the part read so
+/// far.
 [[nodiscard]] inline std::optional<std::vector<std::string>>
 read_strict_network_mounts_stream(const ReadChunk& read_chunk, std::size_t max_total = kMaxMountTable) {
     shared::StrictNetworkMounts rule;
@@ -238,7 +239,7 @@ template <typename Use>
 }
 
 /// The host's strict network mounts (read_strict_network_mounts_stream over its mount table); nullopt when the table
-/// cannot be had in full or a line of it cannot be parsed, which a guard must treat as a refusal, never as "no network
+/// cannot be had in full or a line of it cannot be parsed, which a caller must treat as a refusal, never as "no network
 /// mounts".
 [[nodiscard]] inline std::optional<std::vector<std::string>>
 read_strict_network_mounts(std::size_t max_total = kMaxMountTable) {

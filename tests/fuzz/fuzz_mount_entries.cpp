@@ -72,8 +72,12 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
 
     // the strict rule decides an overlay after the whole table, whichever batch each line came in
     sh::StrictNetworkMounts batches;
-    batches.add_text(first);
-    batches.add_text(rest);
-    require(batches.finish() == sh::network_mount_points(text, /*strict=*/true));
+    for (const auto* part : {&a, &b})
+        for (const auto& e : part->entries)
+            batches.add(e);
+    sh::StrictNetworkMounts one;
+    for (const auto& e : whole.entries)
+        one.add(e);
+    require(batches.finish() == one.finish());
     return 0;
 }

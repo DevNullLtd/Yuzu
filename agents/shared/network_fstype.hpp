@@ -243,14 +243,11 @@ namespace detail {
 }
 
 /// One mountinfo line as the lenient reading sees it (the reading network_mount_points makes): the raw
-/// mount point (field 5 of the head before ` - `), the filesystem type, and what follows the type
-/// (`<source> <super_options>`; `has_rest` says whether any text follows). A line with no ` - ` or an empty mount
+/// mount point (field 5 of the head before ` - `) and the filesystem type. A line with no ` - ` or an empty mount
 /// point names no mount this reading can name; one whose device number does not parse still does.
 struct LenientMount {
     std::string_view mount_point;
     std::string_view fstype;
-    std::string_view rest;
-    bool has_rest{false};
 };
 
 /// `fn(LenientMount)` for every line of `mountinfo` text that names a mount, in table order.
@@ -275,10 +272,7 @@ inline void for_each_lenient_mount(std::string_view mountinfo, Fn&& fn) {
         }
         if (mount_point.empty()) continue;
         const auto after = line.substr(sep + 3);
-        const auto fstype_end = after.find(' ');
-        LenientMount m{mount_point, after.substr(0, fstype_end), {}, fstype_end != std::string_view::npos};
-        if (m.has_rest) m.rest = after.substr(fstype_end + 1);
-        fn(m);
+        fn(LenientMount{mount_point, after.substr(0, after.find(' '))});
     }
 }
 
@@ -303,7 +297,8 @@ struct MountTable {
     std::size_t malformed{0}; ///< non-blank lines that yielded no entry
 };
 
-/// The strict reading of a mount table (the path guard's and the certificates walk's), as a rule over parsed mounts.
+/// The strict reading of a mount table (the path guard's, and the certificates discover, scan and protocols reads on
+/// Linux), as a rule over parsed mounts.
 /// It reports (1) every mount of a listed network type (is_network_fstype), (2) every `fuse` / `fuse.<suffix>` mount
 /// whose suffix is not a known-local one (an unlisted FUSE client can be network-backed and a stopped daemon wedges a
 /// reader in D state) and (3) an `overlay` mount whose lowerdir, upperdir or workdir lies on or under a network mount
@@ -325,24 +320,6 @@ public:
         }
         if (network)
             out_.push_back(m.mount_point);
-    }
-
-    /// Every line of mountinfo `text` under the lenient reading network_mount_points makes (a line with no ` - ` or
-    /// no mount point names no mount; one whose device number does not parse still does), in table order. The
-    /// certificates reads of a text table use it; the path guard's stream reader parses every line instead
-    /// (shared::mount_entries) and refuses the table on one it cannot parse.
-    void add_text(std::string_view text) {
-        detail::for_each_lenient_mount(text, [this](const detail::LenientMount& l) {
-            MountEntry e;
-            e.mount_point = unescape_mountinfo(l.mount_point);
-            e.fstype = std::string(l.fstype);
-            if (e.fstype == "overlay" && l.has_rest) { // <source> <super_options>
-                const auto src_end = l.rest.find(' ');
-                if (src_end != std::string_view::npos)
-                    e.super_options = std::string(l.rest.substr(src_end + 1));
-            }
-            add(e);
-        });
     }
 
     /// The mount points in table order, then the overlays over a network mount. Ends the rule: call it once.
@@ -386,17 +363,9 @@ private:
 /// `id parent maj:min root mount_point options [optional...] - fstype source super_options`;
 /// the mount point is field 5 and the filesystem type follows the ` - ` separator. A malformed
 /// line is skipped (it names no mount we can avoid); a well-formed line of a local type is not
-/// reported.
-///
-/// `strict` is StrictNetworkMounts over every line, under the lenient line reading of add_text; the default is the
-/// network-type reading above.
-[[nodiscard]] inline std::vector<std::string> network_mount_points(std::string_view mountinfo,
-                                                                   bool strict = false) {
-    if (strict) {
-        StrictNetworkMounts rule;
-        rule.add_text(mountinfo);
-        return rule.finish();
-    }
+/// reported. A reader that must not miss a mount reads the strict reading (StrictNetworkMounts) through
+/// fs_walk::read_strict_network_mounts (mount_table_read.hpp), which refuses a table with a row the parser cannot take.
+[[nodiscard]] inline std::vector<std::string> network_mount_points(std::string_view mountinfo) {
     std::vector<std::string> out;
     detail::for_each_lenient_mount(mountinfo, [&out](const detail::LenientMount& l) {
         if (is_network_fstype(l.fstype)) out.push_back(unescape_mountinfo(l.mount_point));

@@ -211,13 +211,18 @@ TEST_CASE("network_fstype: every listed network FUSE suffix and every known-loca
         CHECK(yuzu::shared::is_known_local_fuse_suffix(l));
         text += std::to_string(id++) + " 22 0:9 / /mnt/" + l + " rw - fuse." + l + " src rw\n";
     }
-    CHECK(yuzu::shared::network_mount_points(text, /*strict=*/true).empty());
-    CHECK(yuzu::shared::network_mount_points(text, /*strict=*/false).empty());
+    const auto table = yuzu::shared::mount_entries(text);
+    CHECK(table.malformed == 0);
+    yuzu::shared::StrictNetworkMounts rule;
+    for (const auto& e : table.entries)
+        rule.add(e);
+    CHECK(rule.finish().empty());
+    CHECK(yuzu::shared::network_mount_points(text).empty());
     CHECK_FALSE(yuzu::shared::is_known_local_fuse_suffix("sshfs"));
     CHECK_FALSE(yuzu::shared::is_known_local_fuse_suffix(""));
 }
 
-TEST_CASE("network_fstype: the strict reading adds unlisted FUSE and overlays over network mounts",
+TEST_CASE("network_fstype: the default reading lists the network types and leaves unlisted FUSE and overlays out",
           "[shared][network_fstype]") {
     const std::string text =
         "30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw\n"
@@ -233,16 +238,6 @@ TEST_CASE("network_fstype: the strict reading adds unlisted FUSE and overlays ov
     CHECK(std::find(lax.begin(), lax.end(), "/mnt/gcs") != lax.end());       // listed suffix
     CHECK(std::find(lax.begin(), lax.end(), "/mnt/unknown") == lax.end());   // unchanged for others
     CHECK(std::find(lax.begin(), lax.end(), "/var/lib/ctr") == lax.end());
-    const auto strict = yuzu::shared::network_mount_points(text, /*strict=*/true);
-    const auto has = [&](const char* m) { return std::find(strict.begin(), strict.end(), m) != strict.end(); };
-    CHECK(has("/mnt/nfs"));
-    CHECK(has("/mnt/gcs"));
-    CHECK(has("/mnt/unknown"));   // unlisted FUSE subtype
-    CHECK(has("/mnt/plain"));     // bare fuse
-    CHECK_FALSE(has("/run/portal")); // known-local FUSE
-    CHECK(has("/var/lib/ctr"));   // overlay lowerdir on NFS
-    CHECK(has("/srv/uponfs"));    // overlay upperdir/workdir on NFS
-    CHECK_FALSE(has("/var/lib/ok")); // overlay over local dirs
 }
 
 TEST_CASE("local_path: a leading control character or space is refused rather than guessed at",

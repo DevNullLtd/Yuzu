@@ -63,6 +63,15 @@ MountEntry mount(const std::string& point, const std::string& fstype = "ext4") {
     };
 }
 
+// The strict rule over the parsed table of `text`, entry for entry and asked once at the end: the answer a stream reader
+// gives on a table whose every line parses, whatever the chunking.
+[[nodiscard]] std::vector<std::string> strict_of(const std::string& text) {
+    StrictNetworkMounts rule;
+    for (const auto& e : mount_entries(text).entries)
+        rule.add(e);
+    return rule.finish();
+}
+
 const std::string kOverlayOverNfs =
     "35 22 0:30 / /var/lib/ctr rw - overlay overlay rw,lowerdir=/mnt/nfs/lower:/ro,upperdir=/var/up,workdir=/var/w\n";
 const std::string kNfs = "30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw\n";
@@ -214,8 +223,8 @@ TEST_CASE("read_strict_network_mounts_stream: a row the parser refuses is a refu
     CHECK(read_strict_network_mounts_stream(serve(kLocal + "\n" + kNfs, 4096)) == std::vector<std::string>{"/mnt/nfs"});
 }
 
-TEST_CASE("read_strict_network_mounts_stream: the text function's answer on every well-formed mountinfo fixture, however "
-          "it is read",
+TEST_CASE("read_strict_network_mounts_stream: the rule over the parsed table on every well-formed mountinfo fixture, "
+          "however it is read",
           "[mount_table_read][strict]") {
     const std::vector<std::string> fixtures{
         // the real-shape table of the mount_entries tests
@@ -247,7 +256,7 @@ TEST_CASE("read_strict_network_mounts_stream: the text function's answer on ever
     };
     for (const auto& text : fixtures) {
         INFO(text);
-        const auto want = network_mount_points(text, /*strict=*/true);
+        const auto want = strict_of(text);
         CHECK(read_strict_network_mounts_stream(serve(text, 4096)) == want);
         CHECK(read_strict_network_mounts_stream(serve(text, 1)) == want);
         CHECK(read_strict_network_mounts_stream(serve(text, 7)) == want);
