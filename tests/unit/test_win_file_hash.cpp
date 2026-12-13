@@ -31,6 +31,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+
+#include <malloc.h> // _aligned_malloc: a page-aligned buffer for the unbuffered write of the measurement
 #endif
 
 #include <algorithm>
@@ -44,7 +46,6 @@
 #include <fstream>
 #include <future>
 #include <limits>
-#include <malloc.h> // _aligned_malloc: a page-aligned buffer for the unbuffered write of the measurement
 #include <memory>
 #include <optional>
 #include <string>
