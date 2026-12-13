@@ -99,10 +99,9 @@ guardian_agent_status_rollup(GuaranteedStateStore& store, const std::string& age
 ///
 /// Deliberately does NOT apply the dashboard fragment's own
 /// online-folds-to-unknown rollup (an offline agent's LAST reported state
-/// forced to "unknown") or its not-implemented-platform augmentation — same
-/// "raw census, not the dashboard's offline-agent-folds-to-unknown rollup"
-/// posture `GET /guaranteed-state/status` already established
-/// (rest_api_v1.cpp) for the identical class of data. A caller wanting
+/// forced to "unknown") or its not-implemented-platform augmentation: this is
+/// the raw census, unlike the fleet `errored_rules` of
+/// `guardian_status_rollup`, which counts online agents only (#7553). A caller wanting
 /// online/offline or hostname context correlates `agent_id` against
 /// `list_agents`/`GET /api/v1/agents` separately.
 ///

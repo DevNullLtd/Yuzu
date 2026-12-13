@@ -107,7 +107,9 @@ void warn_if_snapshot_unreadable(const BaselineSummary& s) {
 /// SAME `std::optional`/`std::expected`/plain-vector shape to its pre-seam
 /// REST v1/MCP/dashboard callers, so this seam introduces no new
 /// honest-empty-vs-failure distinction anywhere — it only removes the
-/// direct presentation -> store reach.
+/// direct presentation -> store reach. #7553 later added the online-agent
+/// list to `status`/`agent_status`, which therefore also degrade when that
+/// list cannot be read.
 ///
 /// `store_`/`baseline_store_` are NULLABLE (see `guardian_api_local.hpp`'s
 /// factory doc comment for why) — every method null-guards its OWN

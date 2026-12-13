@@ -39,7 +39,8 @@
 ///
 /// Method-to-function mapping (each wraps the SAME shared pure function
 /// `guardian_model.hpp` already exposed to REST/MCP, so this seam changes
-/// WHO calls them, never WHAT they compute):
+/// WHO calls them; the one addition is that `status`/`agent_status` also apply
+/// the online-agent list (#7553)):
 ///   - `list_rules`/`get_rule` wrap `GuaranteedStateStore::list_rules`/
 ///     `get_rule` directly (no separate model function existed for these —
 ///     REST/MCP/dashboard each called the store method inline).

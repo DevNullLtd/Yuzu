@@ -62,7 +62,9 @@ using GuardianOnlineAgentsFn = std::function<std::optional<std::vector<std::stri
 /// `.reset()` call), implicitly via member-declaration order for
 /// `baseline_store_` (torn down after `stop()` returns, in `~ServerImpl`).
 /// Either way, no in-flight REST/MCP handler can be mid-call into a store
-/// by the time it is destroyed.
+/// by the time it is destroyed. `online_agents_fn` is called from the same
+/// handlers, so what it captures is bound by the same rule. `status` and
+/// `agent_status` need it as well as `store`.
 [[nodiscard]] std::shared_ptr<GuardianApi>
 make_local_guardian_api(GuaranteedStateStore* store, BaselineStore* baseline_store,
                         GuardianOnlineAgentsFn online_agents_fn);
