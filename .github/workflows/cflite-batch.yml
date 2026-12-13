@@ -88,6 +88,8 @@ on:
       - 'agents/plugins/certificates/src/certificates_keystore_*'
       - 'agents/shared/cert_jwk*'
       - 'agents/shared/network_fstype*'
+      - 'agents/shared/mount_table_read*'
+      - 'agents/shared/posix_secure_read*'
       - 'agents/shared/device_load_reading*'
       - 'agents/shared/battery_parsers*'
       - 'agents/plugins/component_inventory/src/component_java_parsers*'
