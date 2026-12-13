@@ -1412,7 +1412,11 @@ other tool or action nothing below applies: one approval, one call.
   token works once, only for the approved caller, and only for that search. An approval is given
   three failed first steps per device, the first included; a busy answer is not counted and
   answers a new start token. The limits are held in the agent's memory, so an agent restart ends
-  every start token; a first step the device never answers, or whose rows are lost on the way
+  every start token, and the agent remembers the newest 256 approvals: the start token of an older
+  one answers `bad_cursor` and needs a new approval. A first command the agent is handed again while
+  it remembers its approval is not run a second time and answers `bad_cursor` with no token (the
+  first run's token still works); after a restart or that displacement it runs and starts a new
+  count. A first step the device never answers, or whose rows are lost on the way
   back, and a first step that fails so badly the agent cannot build the token (`internal_error`
   with no token), need a new approval. `certificates.walk` issues no start token.
 - **The agent decides whether a token is real.** The server only sees that a non-empty token is
