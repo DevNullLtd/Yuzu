@@ -928,7 +928,9 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      source text, so the first gate call in a handler is taken as its gate (a call to a
      helper on the closed `_FIXED_PAIR_GATES` list, pinned by `_FIXED_PAIR_GATES_MAX`, is read
      as the gate the helper's body makes and as a further gate the twin must match by calling
-     the same helper; `admit_approval_read` is its one entry, owner ruling 2026-12-13, #4654;
+     the same helper; its entries are `admit_approval_read`, owner ruling 2026-12-13, and
+     `refuse_owner_request`, which refuses an owner-mode request through the same
+     `Approval:Read` gate and never admits, owner ruling 2026-12-14, both #4654;
      raising the pin needs a ruling recorded here) and
      each further gate call must agree or be matched, one to one, by a gate call the MCP
      handler makes, and, for a row with a REST object twin whose MCP handler body can be

@@ -113,7 +113,7 @@ WHAT IT CHECKS
      `require_scoped_permission(`, with any `deps.`/`deps_.` receiver and an optional
      trailing `_`), taking its `"Securable", "Operation"` literals; plain perm vs
      scoped vs fleet-read is the gate kind. A helper on the closed _FIXED_PAIR_GATES list
-     (`admit_approval_read(`, #4654) carries no pair literal and is read as the gate its body
+     (`admit_approval_read(` and `refuse_owner_request(`, #4654) carries no pair literal and is read as the gate its body
      makes, checked against that body by fixed_pair_gate_errors(). The FIRST call is the route's gate; a plain
      gate that comes after an unconditional service-scope refusal (`if (deny_fleet_wide_
      service_scoped(...)) return;` or `deny_service_scoped_schedule_list`, directly in the
@@ -2042,10 +2042,14 @@ _GATE_KIND = {"perm_fn": "plain", "require_permission": "plain",
 # helper's definition no longer makes exactly the mapped gate. all_gate_calls also reads each such
 # call as a further gate ("helper", name, "fixed"), so a twin that does not call the same helper
 # is a check 6 mismatch.
+# `refuse_owner_request` (same header) runs that gate to refuse an owner-mode request and never
+# admits the caller; it is on the list so that refusal reads as a gate and is matched the same way.
 # The table is pinned to an exact size like the check 6 allowlists: it was introduced with one entry
-# by owner ruling 2026-12-13 (PR #10355), and raising the pin needs a ruling recorded in ADR-1005.
-_FIXED_PAIR_GATES = {"admit_approval_read": ("plain", "Approval", "Read")}
-_FIXED_PAIR_GATES_MAX = 1
+# by owner ruling 2026-12-13 (PR #10355) and took its second by owner ruling 2026-12-14; raising the
+# pin needs a ruling recorded in ADR-1005.
+_FIXED_PAIR_GATES = {"admit_approval_read": ("plain", "Approval", "Read"),
+                     "refuse_owner_request": ("plain", "Approval", "Read")}
+_FIXED_PAIR_GATES_MAX = 2
 _FIXED_GATE_CALL = re.compile(r"(?<![\w])(?:\w+(?:\.|->))*(" + "|".join(_FIXED_PAIR_GATES) + r")\s*\(")
 _GATE_ARGS = re.compile(r'\s*[\w.>-]+\s*,\s*[\w.>-]+\s*,\s*"(\w+)"\s*,\s*"(\w+)"')
 
@@ -2840,7 +2844,8 @@ def registry_floor_errors(count):
             f"a new mcp_tool*.hpp header needs kToolHeaderFiles there, not this constant"]
 
 
-FIXED_PAIR_GATE_SOURCES = {"admit_approval_read": ROOT / "server/core/src/approval_read_admission.hpp"}
+FIXED_PAIR_GATE_SOURCES = {"admit_approval_read": ROOT / "server/core/src/approval_read_admission.hpp",
+                           "refuse_owner_request": ROOT / "server/core/src/approval_read_admission.hpp"}
 
 
 def fixed_pair_gate_errors(sources=None):
@@ -3951,7 +3956,9 @@ def _selftest_body():
     hm, hn, he = gate_parity_findings(hp_rows, set(hp_sec), hp_rest, hp_sec, {}, hp_gates, {})
     check(set(hm) == {("GET", "/api/v1/h2", "t_h2"), ("GET", "/api/v1/h3", "t_h3")} and not hn and not he,
           f"gate parity: the helper on one side only is a mismatch, on both sides a match, got {hm} {hn} {he}")
-    with tempfile.TemporaryDirectory() as fx:
+    # The body fixtures below exercise one helper, so the table is narrowed to it for them.
+    one_entry = {"admit_approval_read": ("plain", "Approval", "Read")}
+    with _patched(_FIXED_PAIR_GATES=one_entry, _FIXED_PAIR_GATES_MAX=1), tempfile.TemporaryDirectory() as fx:
         good, stale = Path(fx, "good.hpp"), Path(fx, "stale.hpp")
         decoy = Path(fx, "decoy.hpp")
         decoy.write_text('// calls perm_fn(req, res, "Approval", "Read") first\n'
@@ -3985,7 +3992,16 @@ def _selftest_body():
         check(len(e) == 1 and "cannot read" in e[0], f"fixed_pair_gate_errors: an unreadable source is an error, got {e}")
         e = fixed_pair_gate_errors({})
         check(len(e) == 1 and "no source file" in e[0], f"fixed_pair_gate_errors: an unmapped helper is an error, got {e}")
-    with _patched(_FIXED_PAIR_GATES_MAX=2):
+    with tempfile.TemporaryDirectory() as fx:
+        # The second entry is checked against its own body: a changed refusal gate is stale.
+        real = FIXED_PAIR_GATE_SOURCES["admit_approval_read"]
+        stale = Path(fx, "stale_refuse.hpp")
+        stale.write_text('inline void refuse_owner_request(R& req, S& res) {\n'
+                         '    if (perm_fn(req, res, "Approval", "Approve")) res.status = 403; }\n', encoding="utf-8")
+        e = fixed_pair_gate_errors({"admit_approval_read": real, "refuse_owner_request": stale})
+        check(len(e) == 1 and "refuse_owner_request" in e[0] and "not exactly" in e[0],
+              f"fixed_pair_gate_errors: a changed refusal helper is stale, got {e}")
+    with _patched(_FIXED_PAIR_GATES_MAX=1):
         e = fixed_pair_gate_errors()
         check(len(e) == 1 and "_FIXED_PAIR_GATES_MAX" in e[0], f"fixed_pair_gate_errors: a table off its pin is an error, got {e}")
     check(fixed_pair_gate_errors() == [], f"fixed_pair_gate_errors: the real tree's helper matches its mapping, got {fixed_pair_gate_errors()}")
