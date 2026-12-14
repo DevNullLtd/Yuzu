@@ -2043,15 +2043,25 @@ _GATE_KIND = {"perm_fn": "plain", "require_permission": "plain",
 # call as a further gate ("helper", name, "fixed"), so a twin that does not call the same helper
 # is a check 6 mismatch.
 # `refuse_owner_request` (same header) runs that gate to refuse an owner-mode request and never
-# admits the caller; it is on the list so that refusal reads as a gate and is matched the same way.
+# admits the caller; it is on the list so that the refusal is matched between twins the same way,
+# and it is in _REFUSAL_ONLY_GATES so that on its own it does not count as a route's gate.
 # The table is pinned to an exact size like the check 6 allowlists: it was introduced with one entry
 # by owner ruling 2026-12-13 (PR #10355) and took its second by owner ruling 2026-12-14; raising the
 # pin needs a ruling recorded in ADR-1005.
 _FIXED_PAIR_GATES = {"admit_approval_read": ("plain", "Approval", "Read"),
                      "refuse_owner_request": ("plain", "Approval", "Read")}
 _FIXED_PAIR_GATES_MAX = 2
+_REFUSAL_ONLY_GATES = frozenset({"refuse_owner_request"})
 _FIXED_GATE_CALL = re.compile(r"(?<![\w])(?:\w+(?:\.|->))*(" + "|".join(_FIXED_PAIR_GATES) + r")\s*\(")
 _GATE_ARGS = re.compile(r'\s*[\w.>-]+\s*,\s*[\w.>-]+\s*,\s*"(\w+)"\s*,\s*"(\w+)"')
+
+
+def _refusal_only(span_text):
+    """True when every gate-like call in the span is a helper that only refuses: nothing there
+    admits a caller, so the span has no gate."""
+    helpers = [f.group(1) for f in _FIXED_GATE_CALL.finditer(span_text)]
+    return (bool(helpers) and all(h in _REFUSAL_ONLY_GATES for h in helpers)
+            and not _GATE_CALL.search(span_text))
 
 
 def first_gate(span_text):
@@ -2059,6 +2069,8 @@ def first_gate(span_text):
     (None, why) when there is none or its arguments are not `req, res, "Securable", "Operation"`
     literals. First means first in the text, not the strictest on any path: a handler that gates
     a branch before its main gate reports the branch gate. `span_text` is comment-blanked."""
+    if _refusal_only(span_text):
+        return None, "no recognised gate call in the handler"
     m = _GATE_CALL.search(span_text)
     f = _FIXED_GATE_CALL.search(span_text)
     if f and (not m or f.start() < m.start()):
@@ -2190,9 +2202,10 @@ def all_gate_calls(span_text):
             calls.append((m.start(), _GATE_KIND[m.group(1).rstrip("_")], a.group(1), a.group(2)))
     for f in _FIXED_GATE_CALL.finditer(span_text):
         calls.append((f.start(),) + _FIXED_PAIR_GATES[f.group(1)])
-        # The helper is WIDER than its mapped gate (it can admit a caller who fails it), so its
-        # call is also a further gate of its own, ("helper", name, "fixed"): check 6 then
-        # requires the twin to call the same helper, one call per call, in both directions.
+        # A helper call is also a further gate of its own, ("helper", name, "fixed"), because a
+        # helper is not its mapped gate (`admit_approval_read` can admit a caller who fails it;
+        # `refuse_owner_request` never admits): check 6 then requires the twin to call the same
+        # helper, one call per call, in both directions.
         calls.append((f.start(), "helper", f.group(1), "fixed"))
     calls.sort(key=lambda c: c[0])
     return calls
@@ -2210,7 +2223,7 @@ def handler_gate(span_text):
     so a second gate is never silently dropped. `span_text` is
     comment-blanked."""
     calls = all_gate_calls(span_text)
-    if not calls:
+    if not calls or _refusal_only(span_text):
         return None, "no recognised gate call in the handler"
     if calls[0][1] is None:
         return None, calls[0][3]
@@ -4005,6 +4018,14 @@ def _selftest_body():
         e = fixed_pair_gate_errors()
         check(len(e) == 1 and "_FIXED_PAIR_GATES_MAX" in e[0], f"fixed_pair_gate_errors: a table off its pin is an error, got {e}")
     check(fixed_pair_gate_errors() == [], f"fixed_pair_gate_errors: the real tree's helper matches its mapping, got {fixed_pair_gate_errors()}")
+
+    # -- a refusal-only helper is not a route's gate on its own ----------------------------------
+    lone = 'if (x) { refuse_owner_request(req, res, perm_fn, w); return; }'
+    for label, got in (("first_gate", first_gate(lone)), ("handler_gate", handler_gate(lone))):
+        check(got[0] is None and isinstance(got[1], str), f"{label}: a lone refusal helper is no gate, got {got}")
+    both = 'auto a = admit_approval_read(req, res, s, perm_fn, p, w); ' + lone
+    check(handler_gate(both)[:3] == ("plain", "Approval", "Read"),
+          f"handler_gate: admit then refuse reads as the admitting gate, got {handler_gate(both)}")
 
     # -- handler_gate: every gate call, and the refusal-then-gate shape --------------------------
     def _span(body):

@@ -30,11 +30,16 @@ globalThis.fetch = (url, o) => { sent.push({ url, body: JSON.parse(o.body) }); r
 (0, eval)(js);
 
 const field = (name, value, opts = {}) => ({ name, value, validity: { badInput: !!opts.badInput },
-  hasAttribute: a => (opts.attrs || []).includes(a) });
+  tag: opts.tag || 'input', hasAttribute: a => (opts.attrs || []).includes(a) });
+// Honour the selector: a helper that stops selecting a field must stop seeing it here too.
+const select = (fields, selector) => fields.filter(f => selector.split(',').some(s => {
+  const m = s.match(/^(input|select)\[name\^="p_"\]$/);
+  return !!m && m[1] === f.tag && f.name.startsWith('p_');
+}));
 const run = fields => {
   toasts = []; confirms = 0; sent = [];
   const attrs = { 'data-plugin': 'p', 'data-action': 'a', 'data-agent': 'agent-1', 'data-class': 'Read-only' };
-  const form = { getAttribute: k => attrs[k] || null, querySelectorAll: () => fields,
+  const form = { getAttribute: k => attrs[k] || null, querySelectorAll: sel => select(fields, sel),
     querySelector: s => s === '.hw-result' ? {} : null };
   hwRunAction({ closest: () => form, disabled: false });
 };
@@ -46,12 +51,13 @@ const refused = (label, message) => {
   ok(sent.length === 0, label + ': nothing sent, got ' + JSON.stringify(sent));
 };
 const required = { attrs: ['data-required'] };
+const dropdown = { attrs: ['data-required'], tag: 'select' };
 
 // A number input the browser cannot read reports '' with validity.badInput set.
-run([field('p_count', '', { badInput: true }), field('p_mode', 'x', required)]);
+run([field('p_count', '', { badInput: true }), field('p_mode', 'x', dropdown)]);
 refused('bad number', 'count is not a number');
 
-run([field('p_count', '7'), field('p_mode', '', required)]);
+run([field('p_count', '7'), field('p_mode', '', dropdown)]);
 refused('blank required dropdown', 'A value is required for mode');
 
 run([field('p_targets', '', required), field('p_opt', '')]);
@@ -63,7 +69,7 @@ refused('blank required number', 'A value is required for count');
 run([field('p_count', '', { badInput: true, attrs: ['data-required'] })]);
 refused('unreadable required number', 'count is not a number');
 
-run([field('p_count', '7'), field('p_mode', 'x', required), field('p_opt', '')]);
+run([field('p_count', '7'), field('p_mode', 'x', dropdown), field('p_opt', '')]);
 ok(confirms === 1, 'good values: one confirm prompt');
 ok(sent.length === 1 && sent[0].url === '/api/command', 'good values: one POST to /api/command');
 ok(sent.length === 1 && JSON.stringify(sent[0].body) ===
