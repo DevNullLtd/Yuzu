@@ -49,8 +49,8 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      file_reader every buffer a read returns (the sniff, the read, the second read, and each read of a signed image's
      header or signature region) is followed, as the next statement, by its WipeOnExit guard, each signature region's
      two buffers are declared with their guard before they are filled, run_slice declares its per-object WipeBytesOnExit before the per-object
-     try, and parse_profile_file holds the unwrapped property list in SecretBytes and owns the parsed profile by a guard that is the
-     next statement after it, WipeProfileOnExit cleansing every payload buffer of the profile in its destructor; the six shells that build a file leg for discover or scan (discover and scan on Linux, macOS and Windows)
+     try, and a profile's plaintext is held in SecretBytes from its first byte (the unwrapped property list, each payload, the
+     text gathered for a payload, the Decode alias and the decoder parse_profile passes), with no WipeProfileOnExit; the six shells that build a file leg for discover or scan (discover and scan on Linux, macOS and Windows)
      build it through `paced(..., ctx.pace)`; run_walk spells the one-walk slot, the stop, the pace hook taken
      from the governor, the busy answer and the walk's cursor label, and walk_stages applies the leg wrappers and the
      source pacing (no unit test links the plugin file);
@@ -680,40 +680,40 @@ def holder_type_findings(name: str, src: str) -> list[str]:
 
 
 PROFILE_SCAN_FILE = "certificates_scan.hpp"
+PROFILE_READER_FILE = "certificates_profiles.hpp"
 PARSE_PROFILE_FILE = re.compile(r"\bparse_profile_file\s*\([^)]*\)\s*\{")
-WIPE_PROFILE_STRUCT = re.compile(r"\bstruct\s+WipeProfileOnExit\s*\{")
-PROFILE_CLEANSE = re.compile(r"~WipeProfileOnExit\s*\(\s*\)\s*\{\s*for\s*\([^)]*?(\w+)\s*:\s*profile\.certs\s*\)\s*"
-                             r"OPENSSL_cleanse\s*\(\s*\1\.bytes\.data\s*\(\s*\)\s*,\s*\1\.bytes\.size\s*\(\s*\)\s*\)\s*;\s*\}")
-PROFILE_BUFFERS = (  # (what it is, its declaration, the guard that must be the next statement)
-    ("the parsed profile (every payload buffer)", r"\bprofiles::Profile\s+profile\s*=[^;]*;",
-     r"const\s+WipeProfileOnExit\s+\w+\s*\{\s*profile\s*\}\s*;"),
+PROFILE_GUARDS = re.compile(r"\bWipeProfileOnExit\b")
+PROFILE_ROWS = (  # (what it is, the scope it sits in (None: the file), the spelling it must have)
+    ("the unwrapped property list of a signed profile", PARSE_PROFILE_FILE, re.compile(r"(?<![\w:])yuzu::shared::SecretBytes\s+unwrapped\s*;")),
+    ("ProfileCert::bytes", re.compile(r"\bstruct\s+ProfileCert\s*\{"), re.compile(r"(?<![\w:])yuzu::shared::SecretBytes\s+bytes\s*;")),
+    ("the Decode alias", None, re.compile(r"\busing\s+Decode\s*=\s*std::optional\s*<\s*yuzu::shared::SecretBytes\s*>\s*\(\s*\*\s*\)")),
+    ("the base64 text gathered by take_data", re.compile(r"\binline\s+void\s+take_data\s*\([^)]*\)\s*\{"),
+     re.compile(r"(?<![\w:])yuzu::shared::SecretBytes\s+b64\s*;")),
+    ("the decoder parse_profile passes", re.compile(r"\binline\s+Profile\s+parse_profile\s*\([^)]*\)\s*\{"),
+     re.compile(r"&\s*yuzu::shared::base64_decode\s*<\s*yuzu::shared::SecretBytes\s*>")),
 )
+PROFILE_ROW_FILES = {PROFILE_SCAN_FILE: (0,), PROFILE_READER_FILE: (1, 2, 3, 4)}
 
 
 def profile_wipe_findings(name: str, src: str) -> list[str]:
-    """ADR-3010 D10c: the plaintext of a profile is wiped on every exit. In parse_profile_file the unwrapped property
-    list and the parsed profile are each owned, as the very next statement after the declaration, by a guard, so a return
-    or a throw after the buffer exists cannot skip the wipe; WipeProfileOnExit's destructor cleanses every payload buffer
-    to its own size. No test can read a buffer a function frees at its own exit, so the text is the pin."""
-    if name != PROFILE_SCAN_FILE:
+    """ADR-3010 D10c: the plaintext of a profile is held in the wiping type from its first byte. In
+    certificates_scan.hpp parse_profile_file declares `yuzu::shared::SecretBytes unwrapped;`; in
+    certificates_profiles.hpp ProfileCert::bytes, the text take_data gathers, the Decode alias and the decoder
+    parse_profile passes all spell SecretBytes. Neither file names WipeProfileOnExit."""
+    if name not in PROFILE_ROW_FILES:
         return []
     ident = lexh.lex(src, keep_strings=False)
-    body = _function_body(ident, PARSE_PROFILE_FILE)
-    if not body:
-        return [f"{name}: parse_profile_file is not found (renamed? update this gate)"]
     out = []
-    if not re.search(r"(?<![\w:])yuzu::shared::SecretBytes\s+unwrapped\s*;", body):
-        out.append(f"{name}: the unwrapped property list of a signed profile is not declared as yuzu::shared::SecretBytes "
-                   "(the wiping type owns it from its first byte)")
-    for what, declaration, guard in PROFILE_BUFFERS:
-        decl = re.search(declaration, body)
-        if not decl or not re.match(guard, body[decl.end():].lstrip()):
-            out.append(f"{name}: {what} is not owned, as the next statement after its declaration, by its wipe guard "
-                       "(a return or a throw between them leaves the plaintext unwiped)")
-    struct = _function_body(ident, WIPE_PROFILE_STRUCT)
-    if not PROFILE_CLEANSE.search(struct):
-        out.append(f"{name}: WipeProfileOnExit's destructor does not OPENSSL_cleanse(c.bytes.data(), c.bytes.size()) for "
-                   "every c in profile.certs")
+    if PROFILE_GUARDS.search(ident):
+        out.append(f"{name}: names WipeProfileOnExit (a profile's payloads are owned by the wiping type)")
+    for at in PROFILE_ROW_FILES[name]:
+        what, scope, need = PROFILE_ROWS[at]
+        body = ident if scope is None else _function_body(ident, scope)
+        if not body:
+            out.append(f"{name}: holds no {what} (renamed? update this gate)")
+        elif not need.search(body):
+            out.append(f"{name}: {what} is not held in yuzu::shared::SecretBytes (the plaintext of a profile is owned by the "
+                       "wiping type from its first byte)")
     return out
 
 
@@ -1075,10 +1075,9 @@ def fs_read_type_findings(src: str) -> list[str]:
 # Every base64 decode on the certificate path lands in the wiping type: a call to base64_decode names its SecretBytes
 # instantiation. A site that decodes something that is no secret is named here with its reason.
 BASE64_DECODE = re.compile(r"\bbase64_decode\b")
-BASE64_SECRET_DECODE = re.compile(r"\bbase64_decode\s*<\s*(?:yuzu::shared::)?SecretBytes\s*>\s*\(")
+BASE64_SECRET_DECODE = re.compile(r"\bbase64_decode\s*<\s*(?:yuzu::shared::)?SecretBytes\s*>")
 BASE64_ALLOWED = {
     "sealed_token.hpp": "the sealed cursor is a signed state value handed to the caller in clear, not a secret",
-    "certificates_profiles.hpp": "the profile decode is passed by pointer until the profile step",
 }
 
 
@@ -1841,49 +1840,47 @@ def self_check() -> list[str]:
     for bad in (small_good.replace("yuzu::shared::SecretBytes bytes", "std::string bytes"), "struct Other {};\n"):
         if not holder_type_findings(LAYER_HEADER, bad):
             errs.append(f"self-check: did not flag a mutated ReadSmall: {bad!r}")
-    # a profile's plaintext: the property list a signed profile unwraps to and the parsed payloads are owned by a guard as
-    # the next statement, and the payload guard's destructor cleanses each buffer to its size
-    profile_good = ("struct WipeProfileOnExit {\n"
-                    "  profiles::Profile& profile;\n"
-                    "  ~WipeProfileOnExit() {\n"
-                    "    for (profiles::ProfileCert& c : profile.certs)\n"
-                    "      OPENSSL_cleanse(c.bytes.data(), c.bytes.size());\n"
-                    "  }\n"
-                    "};\n"
-                    "inline cd::ParsedFile parse_profile_file(const std::string& name, std::string& bytes, KdfBudget& budget,\n"
-                    "                                         std::string& scratch) {\n"
-                    "  cd::ParsedFile out;\n"
-                    "  yuzu::shared::SecretBytes unwrapped;\n"
-                    "  unwrapped.assign(a);\n"
-                    "  profiles::Profile profile = profiles::parse_profile(plist);\n"
-                    "  const WipeProfileOnExit wipe_profile{profile};\n"
-                    "  if (profile.binary_plist) return out;\n"
-                    "  return out;\n"
-                    "}\n")
-    if profile_wipe_findings(PROFILE_SCAN_FILE, profile_good):
-        errs.append(f"self-check: flagged the good profile guards: {profile_wipe_findings(PROFILE_SCAN_FILE, profile_good)}")
-    if profile_wipe_findings("elsewhere.hpp", "int x;\n"):
+    # a profile's plaintext: the unwrapped property list, each payload, the text gathered for a payload, the Decode alias
+    # and the decoder parse_profile passes are all SecretBytes, and no guard of the earlier kind is named
+    profile_good = {
+        PROFILE_SCAN_FILE: ("inline cd::ParsedFile parse_profile_file(const std::string& name, std::string_view bytes, KdfBudget& budget,\n"
+                            "                                         yuzu::shared::SecretBytes& scratch) {\n"
+                            "  cd::ParsedFile out;\n"
+                            "  yuzu::shared::SecretBytes unwrapped;\n"
+                            "  unwrapped.assign(a);\n"
+                            "  return out;\n"
+                            "}\n"),
+        PROFILE_READER_FILE: ("struct ProfileCert {\n  Payload payload = Payload::root;\n  yuzu::shared::SecretBytes bytes;\n};\n"
+                              "using Decode = std::optional<yuzu::shared::SecretBytes> (*)(std::string_view);\n"
+                              "inline void take_data(xmlNodePtr data, Payload payload, Walk& w) {\n"
+                              "  yuzu::shared::SecretBytes b64;\n"
+                              "}\n"
+                              "[[nodiscard]] inline Profile parse_profile(std::string_view bytes) {\n"
+                              "  return detail::parse_with(bytes, &yuzu::shared::base64_decode<yuzu::shared::SecretBytes>);\n"
+                              "}\n"),
+    }
+    for file, good in profile_good.items():
+        if profile_wipe_findings(file, good):
+            errs.append(f"self-check: flagged the good profile shape of {file}: {profile_wipe_findings(file, good)}")
+    if profile_wipe_findings("elsewhere.hpp", "std::string unwrapped;\n"):
         errs.append("self-check: the profile wipe rule was applied to a file it is not about")
+    scan_good, reader_good = profile_good[PROFILE_SCAN_FILE], profile_good[PROFILE_READER_FILE]
     profile_bad = (
-        profile_good.replace("yuzu::shared::SecretBytes unwrapped;", "std::string unwrapped;"),                          # a plain string
-        profile_good.replace("yuzu::shared::SecretBytes unwrapped;", "yuzu::shared::SecretBytes other;"),               # renamed
-        profile_good.replace("  const WipeProfileOnExit wipe_profile{profile};\n", ""),
-        profile_good.replace("  yuzu::shared::SecretBytes unwrapped;\n", "  // yuzu::shared::SecretBytes unwrapped;\n"),          # a comment only
-        profile_good.replace("  const WipeProfileOnExit wipe_profile{profile};\n", '  auto s = "const WipeProfileOnExit wipe_profile{profile};";\n'),  # a string only
-        profile_good.replace("wipe_profile{profile}", "wipe_profile{out}"),
-        profile_good.replace("  profiles::Profile profile = profiles::parse_profile(plist);\n  const WipeProfileOnExit wipe_profile{profile};\n",
-                             "  profiles::Profile profile = profiles::parse_profile(plist);\n  if (a) return out;\n  const WipeProfileOnExit wipe_profile{profile};\n"),
-        profile_good.replace("    for (profiles::ProfileCert& c : profile.certs)\n      OPENSSL_cleanse(c.bytes.data(), c.bytes.size());\n", ""),  # the cleanse removed
-        profile_good.replace("OPENSSL_cleanse(c.bytes.data(), c.bytes.size())", "OPENSSL_cleanse(c.bytes.data(), 0)"),   # another length
-        profile_good.replace("OPENSSL_cleanse(c.bytes.data(), c.bytes.size())", "OPENSSL_cleanse(c.bytes.data(), c.bytes.size() - 1)"),
-        profile_good.replace("OPENSSL_cleanse(c.bytes.data(), c.bytes.size());", "// OPENSSL_cleanse(c.bytes.data(), c.bytes.size());"),  # a comment only
-        profile_good.replace("for (profiles::ProfileCert& c : profile.certs)", "for (profiles::ProfileCert& c : other)"),  # another range
-        profile_good.replace("parse_profile_file", "parse_profile_text"),                                          # the function renamed
-        profile_good.replace("struct WipeProfileOnExit", "struct WipeProfile"),                                      # the guard renamed
+        (PROFILE_SCAN_FILE, scan_good.replace("yuzu::shared::SecretBytes unwrapped;", "std::string unwrapped;")),     # a plain string
+        (PROFILE_SCAN_FILE, scan_good.replace("  yuzu::shared::SecretBytes unwrapped;\n", "  // yuzu::shared::SecretBytes unwrapped;\n")),  # a comment only
+        (PROFILE_SCAN_FILE, scan_good.replace("SecretBytes unwrapped;", "SecretBytes other;")),                         # renamed
+        (PROFILE_SCAN_FILE, scan_good + "struct WipeProfileOnExit { profiles::Profile& profile; };\n"),             # the guard named
+        (PROFILE_SCAN_FILE, scan_good.replace("parse_profile_file", "parse_profile_text")),                           # the function renamed
+        (PROFILE_READER_FILE, reader_good.replace("yuzu::shared::SecretBytes bytes;", "std::string bytes;")),         # the payload a string
+        (PROFILE_READER_FILE, reader_good.replace("std::optional<yuzu::shared::SecretBytes> (*)", "std::optional<std::string> (*)")),  # the alias
+        (PROFILE_READER_FILE, reader_good.replace("yuzu::shared::SecretBytes b64;", "std::string b64;")),             # the gathered text
+        (PROFILE_READER_FILE, reader_good.replace("base64_decode<yuzu::shared::SecretBytes>", "base64_decode")),      # a plain decoder
+        (PROFILE_READER_FILE, reader_good.replace("struct ProfileCert", "struct ProfilePart")),                       # the struct renamed
+        (PROFILE_READER_FILE, reader_good + "struct WipeProfileOnExit {};\n"),
     )
-    for bad in profile_bad:
-        if not profile_wipe_findings(PROFILE_SCAN_FILE, bad):
-            errs.append(f"self-check: did not flag mutated profile guards: {bad!r}")
+    for file, bad in profile_bad:
+        if not profile_wipe_findings(file, bad):
+            errs.append(f"self-check: did not flag a mutated profile shape of {file}: {bad!r}")
     # no object is fetched: each spelling is named in a plugin source and in a shared header (a later object type's
     # header is read by name, so a new header must be listed in SHARED_NAMES: the non-vacuity check names a missing one)
     fetch_plants = ("curl_easy_perform(h);", "CURLcode rc = curl_global_init(0);", "yuzu::http_client c;", "HttpClient c;",

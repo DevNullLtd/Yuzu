@@ -8,11 +8,11 @@
 // other key and value (names, identifiers, organisation, descriptions, account settings and above all a `Password`)
 // is skipped by element: the only text compared is the key names the walk matches and the PayloadType value, and
 // both are compared in place against literals, never copied into a string. The one text copied is an accepted data
-// element, and a pkcs12 payload's password is a sibling key this parser never looks at. The decoded bytes belong
-// to the caller, who wipes them.
+// element, and a pkcs12 payload's password is a sibling key this parser never looks at. Each accepted element's
+// base64 text and its decoded bytes are held in SecretBytes, wiped when the text returns and when the profile goes.
 //
 // LIMIT. libxml2 holds the document's text as a tree, a skipped value included, until the document guard frees
-// it, and take_data holds an accepted element's base64 text until it returns. Both are freed, not wiped.
+// it: the tree is freed, not wiped.
 //
 // BOUNDS. The document is at most kMaxProfileBytes, 1 MiB; a longer one is not parsed and says so (`over_bound`). That bounds the sum of every payload and, because libxml2
 // builds a tree whose size follows the count of nodes, attributes and text runs of the document, which no count taken
@@ -44,6 +44,7 @@
 #include "protocols_parsers_servers.hpp"
 
 #include <base64.hpp>
+#include <secret_bytes.hpp>
 
 #include <libxml/parser.h>
 #include <libxml/tree.h>
@@ -61,7 +62,7 @@ enum class Payload { root, pkcs1, pem, pkcs12, developer };
 
 struct ProfileCert {
     Payload payload = Payload::root;
-    std::string bytes; ///< the decoded data element; the caller wipes it
+    yuzu::shared::SecretBytes bytes; ///< the decoded data element, in the wiping type
 };
 
 struct Profile {
@@ -89,8 +90,8 @@ inline constexpr std::size_t kMaxObjectBytes = yuzu::shared::cert::kMaxObjectByt
 inline constexpr std::size_t kMaxBase64Chars = kMaxObjectBytes / 3 * 4;
 static_assert(kMaxBase64Chars / 4 * 3 <= kMaxObjectBytes);
 
-/// The decoder a data element is handed to; parse_profile passes yuzu::shared::base64_decode.
-using Decode = std::optional<std::string> (*)(std::string_view);
+/// The decoder a data element is handed to; parse_profile passes yuzu::shared::base64_decode<SecretBytes>.
+using Decode = std::optional<yuzu::shared::SecretBytes> (*)(std::string_view);
 
 [[nodiscard]] inline bool name_is(xmlNodePtr n, const char* name) {
     return n != nullptr && n->name != nullptr && xmlStrEqual(n->name, reinterpret_cast<const xmlChar*>(name)) != 0;
@@ -145,7 +146,7 @@ inline void take_data(xmlNodePtr data, Payload payload, Walk& w) {
         w.stop = true;
         return;
     }
-    std::string b64;
+    yuzu::shared::SecretBytes b64; // the element's base64 text, wiped on every return below
     for (const xmlNode* t = data->children; t != nullptr; t = t->next) {
         if (!is_text(t)) {
             w.complete = false;
@@ -158,10 +159,10 @@ inline void take_data(xmlNodePtr data, Payload payload, Walk& w) {
                 w.complete = false;
                 return;
             }
-            b64 += static_cast<char>(*p);
+            b64.push_back(static_cast<char>(*p));
         }
     }
-    auto der = w.decode(b64);
+    auto der = w.decode(b64.view());
     if (!der || der->empty() || der->size() > kMaxObjectBytes) {
         w.complete = false;
         return;
@@ -294,7 +295,7 @@ inline void walk_payloads(xmlNodePtr array, int depth, Walk& w) {
 
 /// Reads the certificate payloads of one property list; see the header comment for what is and is not taken.
 [[nodiscard]] inline Profile parse_profile(std::string_view bytes) {
-    return detail::parse_with(bytes, &yuzu::shared::base64_decode);
+    return detail::parse_with(bytes, &yuzu::shared::base64_decode<yuzu::shared::SecretBytes>);
 }
 
 } // namespace yuzu::certificates_profiles

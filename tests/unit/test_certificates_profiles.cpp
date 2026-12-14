@@ -7,6 +7,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "certificates_profiles.hpp"
+#include "secret_wipe_probe.hpp"
 
 #include <libxml/parser.h>
 
@@ -15,6 +16,7 @@
 #include <fstream>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -92,10 +94,10 @@ std::string raw_data(std::string_view base64_text) {
 std::size_t g_decode_calls = 0;
 std::size_t g_decode_max_chars = 0;
 
-std::optional<std::string> counting_decode(std::string_view in) {
+std::optional<yuzu::shared::SecretBytes> counting_decode(std::string_view in) {
     ++g_decode_calls;
     g_decode_max_chars = std::max(g_decode_max_chars, in.size());
-    return yuzu::shared::base64_decode(in);
+    return yuzu::shared::base64_decode<yuzu::shared::SecretBytes>(in);
 }
 
 // An external-entity loader that records every request and loads nothing. libxml2 consults it only when a
@@ -170,7 +172,7 @@ bool mentions(const Profile& p, std::string_view needle) {
     if (p.kind.find(needle) != std::string::npos)
         return true;
     for (const auto& c : p.certs)
-        if (c.bytes.find(needle) != std::string::npos)
+        if (c.bytes.view().find(needle) != std::string_view::npos)
             return true;
     return false;
 }
@@ -376,7 +378,7 @@ TEST_CASE("profiles: a data element over the object bound is not taken and the r
     std::string p = payload("com.apple.security.root", data_el(std::string(6u * 1024 * 1024, 'x')));
     p += payload("com.apple.security.pem", data_el("SMALL"));
     Profile out;
-    const auto w = take_every_data_element(configuration(p), out, &yuzu::shared::base64_decode);
+    const auto w = take_every_data_element(configuration(p), out, &yuzu::shared::base64_decode<yuzu::shared::SecretBytes>);
     CHECK_FALSE(w.complete);
     REQUIRE(out.certs.size() == 1);
     CHECK(out.certs[0].bytes == "SMALL");
@@ -577,5 +579,62 @@ TEST_CASE("profiles: every prefix of a profile and every changed byte is read wi
                 CHECK(clean(changed, unchanged_certs));
             }
         }
+    }
+}
+
+namespace {
+
+// A decoder that answers the first data element and throws on the second, keeping where the first answer sits.
+int g_throwing_calls = 0;
+const void* g_first_block = nullptr;
+
+std::optional<yuzu::shared::SecretBytes> throwing_decode(std::string_view in) {
+    if (++g_throwing_calls == 2)
+        throw std::runtime_error("decode failed");
+    auto out = yuzu::shared::base64_decode<yuzu::shared::SecretBytes>(in);
+    if (out) {
+        g_first_block = out->data();
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("profiles: a decoder that throws on the second payload leaves the first payload's block wiped",
+          "[certificates][profiles][wipe]") {
+    const std::string doc = configuration(payload("com.apple.security.root", data_el("FIRST")) +
+                                          payload("com.apple.security.pem", data_el("SECOND")));
+    g_throwing_calls = 0;
+    const yuzu::test::WipeProbe probe;
+    CHECK_THROWS_AS(detail::parse_with(doc, &throwing_decode), std::runtime_error);
+    REQUIRE(g_first_block != nullptr);
+    // the gathered text grows by swapping blocks, so an address can come round again: every record of it is zero
+    CHECK(yuzu::test::WipeProbe::wiped(g_first_block));
+    CHECK(yuzu::test::WipeProbe::every_record_zero());
+}
+
+TEST_CASE("profiles: a data element with a child that is no text, and one past the text bound, leave the gathered text wiped",
+          "[certificates][profiles][wipe]") {
+    {
+        // the text before the child element is gathered, then the element is refused
+        const yuzu::test::WipeProbe probe;
+        Profile out;
+        const auto w = take_every_data_element(
+            configuration(payload("com.apple.security.root", "<data>QUJD<b/>REVG</data>\n")), out, &counting_decode);
+        CHECK_FALSE(w.complete);
+        CHECK(out.certs.empty());
+        CHECK(yuzu::test::WipeProbe::count() >= 1);
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
+    }
+    {
+        const yuzu::test::WipeProbe probe;
+        Profile out;
+        const auto w = take_every_data_element(
+            configuration(payload("com.apple.security.root", raw_data(std::string(detail::kMaxBase64Chars + 1, 'A')))), out,
+            &counting_decode);
+        CHECK_FALSE(w.complete);
+        CHECK(out.certs.empty());
+        CHECK(yuzu::test::WipeProbe::count() >= 1);
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
     }
 }
