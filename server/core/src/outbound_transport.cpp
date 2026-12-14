@@ -66,7 +66,7 @@ using std::chrono::milliseconds;
 inline constexpr OutboundBodyCap kTransportBodyCap = OutboundBodyCap::StatusOnly;
 inline constexpr std::size_t kCapBytes = static_cast<std::size_t>(kTransportBodyCap);
 
-/// EC2: every path returns by D + 500 ms; the close guard's wait is cut to it (S6).
+/// EC2: the design is that a call returns by D + 500 ms; the close guard's wait is cut to it (S6).
 inline constexpr milliseconds kHardEndAfterDeadline{500};
 /// The lookup bound of the existing delivery sites, cut to what is left of D (spec step 2).
 inline constexpr milliseconds kMaxResolveTimeout{3000};
@@ -122,7 +122,7 @@ struct Target {
     std::string scheme; ///< "http" or "https"
     std::string base;   ///< scheme://host_port: the client's argument
     std::string host;   ///< bare host: the addr-map key and the vetted name
-    std::string path;   ///< request target, sent byte for byte
+    std::string path;   ///< request target: path and query as the URL policy returns them
 };
 
 /// A-NN4: `http://` or `https://`, a host, an optional port in 1..65535, no userinfo. httplib's

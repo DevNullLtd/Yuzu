@@ -77,7 +77,8 @@ inline const bool kSigpipeIgnored = ignore_sigpipe();
 
 // ── Bounds ───────────────────────────────────────────────────────────────────
 
-/// EC2: every path returns by D + 500 ms.
+/// EC2: the design is that a call returns by D + 500 ms; the tests assert that bound plus
+/// `kSchedSlack` on the paths they time.
 inline constexpr Ms kReturnBound{500};
 /// Scheduling slack on top of a bound, for a loaded CI host. Bounds are asserted, never exact
 /// times; a run that needs more than this is a finding, not noise.

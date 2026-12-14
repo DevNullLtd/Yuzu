@@ -7,14 +7,18 @@
  * connections accepted, application bytes read and the kernel's tcpi_bytes_received per
  * connection. The transport's own report is what is judged, never the evidence.
  *
- * Most cases assert the outcome AND the reason (YUZU_CHECK_SEND). A few assert less on purpose:
- * a case that only rules an outcome out checks `!= Definite` or `!= NotSent` (the partly handed
- * body case and the descriptor-leak case); the "no status is stored as 0" case checks the outcome
- * and the status in its first section; and the second-socket refusal case checks the reason only
- * in the rows where httplib opens a second socket. Wall-clock bounds are
- * asserted as bounds (D + 500 ms plus kSchedSlack, never exact times). The waits that decide a
- * case's timing carry a "TIMING:" comment; a few cheap elapsed-time checks (under 200 ms, 500 ms
- * or 1 s) and some `within_hard_end` checks inside other cases are not marked.
+ * Most cases assert the outcome AND the reason (YUZU_CHECK_SEND). Some assert less, or something
+ * else, on purpose; this is not a complete list. A case that only rules an outcome out checks
+ * `!= Definite` or `!= NotSent` (the partly handed body case and the descriptor-leak case); the
+ * "no status is stored as 0" case checks the outcome and the status in its first section; the
+ * second-socket refusal case checks the reason only in the rows where httplib opens a second
+ * socket; the outcome counter case checks metric labels and counts, not reasons; and the
+ * interface-shape and connect-timeout cases send nothing. Wall-clock bounds are asserted as bounds
+ * (D + 500 ms plus kSchedSlack, never exact times). Some of the waits that decide a case's timing
+ * carry a "TIMING:" comment; others do not (for example the short pauses in a response handler
+ * that let a reset arrive before the acknowledgement is sampled), and neither do the cheap
+ * elapsed-time checks (under 200 ms, 500 ms or 1 s) or the `within_hard_end` checks inside other
+ * cases.
  *
  */
 

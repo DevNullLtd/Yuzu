@@ -53,7 +53,8 @@ are all the reasons the transport reports it for:
   object is built;
 - `local_resource_unavailable`: the close guard could not reserve its descriptors, the watchdog
   thread could not start, the guard could not adopt the socket before the header writer fired, or
-  an exception was thrown before the transport began building the client. No request byte left;
+  an exception was caught while no client had yet been counted for the call (see
+  `exception_during_send` below for when it is counted). No request byte left;
 - `pre_write_error`: the call failed with an allow-listed pre-write error **and** the request's
   header writer never fired (and no status was read, no progress hook ran, no body was handed and
   no acknowledgement was sampled);
@@ -85,19 +86,21 @@ transport has no refusal path of its own. That refused connect reads as `ambiguo
 
 ### `ambiguous`
 
-These are all the reasons. The classifier tries its rules in this order and the first match wins;
-`exception_during_send` is set by the attempt boundary, not by the classifier.
+These are all the reasons. The classifier tries its rules in order and the first match wins: the
+single `pre_write_error` rule, then the three `final_*` rules below, then the `effect_assumed` rules
+(next section), then the remaining rules below. `exception_during_send` is set where an exception
+is caught, not by the classifier.
 
 | Reason | When |
 |---|---|
 | `final_before_body` | A 2xx final answer arrived before the request body was handed to the library, with no progress callback run and no write error (see below) |
 | `final_mid_body` | A 2xx final answer arrived while the request body was only partly handed, or handed but not all acknowledged |
 | `final_ack_unsampled` | A 2xx final answer arrived with the body handed, but no acknowledgement sample was taken, so "fully written" is unknown |
-| `reconnect_refused` | The close guard refused a reconnect after the header writer fired (M4), and no rule above matched |
-| `deadline_exceeded` | The deadline or the watchdog cut the call, the response was not complete, and no rule above matched |
-| `error_after_header_writer` | The response was not complete, nothing above matched, and the error is on the allow-list (so it did not qualify as `pre_write_error`, for example because the header writer fired) |
-| `error_not_allow_listed` | The response was not complete, nothing above matched, and the error is not on the allow-list: a read, write or cancel error, a `send` that reported success with no usable final status (below 200: an interim 1xx is never final), or a non-2xx response over the cap, truncated or unreadable |
-| `exception_during_send` | An exception was caught at the attempt boundary after the transport had begun building a client, including a throw from a test hook |
+| `reconnect_refused` | The close guard refused a reconnect after the header writer fired (M4), and no earlier rule (the `effect_assumed` ones included) matched |
+| `deadline_exceeded` | The deadline or the watchdog cut the call, the response was not complete, and no earlier rule (the `effect_assumed` ones included) matched |
+| `error_after_header_writer` | The response was not complete, no earlier rule (the `effect_assumed` ones included) matched, and the error is on the allow-list (so it did not qualify as `pre_write_error`, for example because the header writer fired) |
+| `error_not_allow_listed` | The response was not complete, no earlier rule (the `effect_assumed` ones included) matched, and the error is not on the allow-list: a read, write or cancel error, a `send` that reported success with no usable final status (below 200: an interim 1xx is never final), or a non-2xx response over the cap, truncated or unreadable |
+| `exception_during_send` | An exception was caught after a client had been counted: at the attempt boundary for a throw out of the attempt's exchange once the client was begun, or at the `send` boundary for a throw anywhere else when an earlier attempt of the same call had begun a client. Includes a throw from a test hook |
 
 ### `effect_assumed`
 
@@ -130,8 +133,9 @@ come from the destination's response, for example a returned record id, read by 
 ### A 2xx before the body was fully written is `ambiguous` (T9e)
 
 A 2xx final answer that arrives before the request body was fully written and acknowledged gives
-`ambiguous`, never `definite`. The reason is `final_before_body` when 0 body bytes had been
-written, and `final_mid_body` otherwise.
+`ambiguous`, never `definite`. The reason is `final_before_body` when the body had not been handed to
+the library (no progress callback and no write error), `final_ack_unsampled` when it was handed but
+no acknowledgement sample was taken, and `final_mid_body` otherwise.
 
 - "Fully written" means the whole body was handed to the library **and** the unacknowledged
   payload was 0 when the final answer arrived.
@@ -161,8 +165,9 @@ Two cases where the guard's own reading would mislead are handled by the transpo
   it counts as not acknowledged, so an early 2xx answered and then reset over an unread body stays
   `ambiguous` (`final_mid_body`), never `definite`. If that sample found the socket in `TCP_CLOSE`
   (or in `SYN_SENT`, or not a TCP socket), the socket is not offered to the guard as a clean close:
-  a complete response on such a socket stays `definite`, and the release is abortive with the
-  reason `ABORT_NOT_MARKED`. The state used is the one the sample read, before the library closed
+  the release is abortive with the reason `ABORT_NOT_MARKED`, and the outcome is classified as
+  usual from that sample (a complete response with an empty request body, or a non-2xx one, stays
+  `definite`; a 2xx over a non-empty request body is `final_mid_body`, as above). The state used is the one the sample read, before the library closed
   its socket. A reading taken after that close cannot be used: `TCP_CLOSE` is also where an
   orderly close ends once the peer has acknowledged our FIN. A reset that arrives after the sample
   is not seen by this check.
@@ -188,8 +193,8 @@ deadline plus 500 ms. The design is that `send` returns by the deadline plus 500
 assert the deadline plus 750 ms (the 500 ms plus 250 ms of scheduling slack) on the paths they
 time, which are the lookup, connect, response, upload and drain cases in
 `tests/unit/server/test_outbound_transport.cpp` and `test_outbound_transport_partb.cpp`; the bound
-is not asserted for every path. Work the watchdog cannot cut, such as httplib loading a CA file
-before any socket exists, is not covered by it.
+is not asserted for every path. Local work that cutting the socket cannot interrupt, such as
+httplib loading the CA bundle during the TLS setup after the connect, is not covered by it.
 
 If the deadline has already passed when `send` is called, the outcome is `not_sent`
 (`deadline_before_connect`).

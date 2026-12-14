@@ -24,8 +24,9 @@
 /// lookup, the connect, the exchange and the close guard's drain wait all count against the same
 /// deadline, a watchdog cuts each attempt's socket at D (and every 50 ms after), and the guard's
 /// wait is cut to D + 500 ms. The tests assert D + 750 ms (the 500 ms plus 250 ms of scheduling
-/// slack) on the paths they time; it is not asserted for every path. Work the watchdog cannot cut,
-/// such as httplib loading a CA file before any socket exists, is not bounded by it.
+/// slack) on the paths they time; it is not asserted for every path. Local work that cutting the
+/// socket cannot interrupt, such as httplib loading the CA bundle during the TLS setup after the
+/// connect, is not bounded by it.
 ///
 /// PRECONDITION. SIGPIPE is ignored process-wide. The transport does not set it: the server's
 /// httplib::Server constructor does, and so do the test fixtures that load
@@ -33,9 +34,10 @@
 /// with `shutdown(SHUT_RDWR)`, and a later library write to that socket must fail with EPIPE.
 ///
 /// THREADS. `HttplibOutboundTransport::send` may be called from several threads at once; the
-/// transport keeps no per-call state in the object (A-NN9). Each guarded attempt (up to
-/// `kMaxDeliveryConnectAddresses` in one call, one after another) runs one watchdog thread of its
-/// own and joins it before the attempt ends; a call that builds no guard-ready attempt runs none.
+/// transport keeps no per-call state in the object (A-NN9). Each attempt whose close
+/// guard is ready (up to `kMaxDeliveryConnectAddresses` attempts in one call, one after another)
+/// runs one watchdog thread of its own and joins it before the attempt ends; an attempt whose
+/// guard is not ready, or whose thread cannot start, runs none.
 ///
 /// CALLER OBLIGATIONS. The transport must outlive every `send` in flight: destroying it while a
 /// `send` runs is not supported. The `MetricsRegistry` passed to the constructor, and every
