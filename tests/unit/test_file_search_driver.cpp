@@ -1133,6 +1133,28 @@ TEST_CASE("file_search driver: a table with no verified firmlinks searches '/', 
     CHECK(sorted(found(again)) == sorted(found(run)));
 }
 
+TEST_CASE("file_search driver: a container's overlay root is searched from '/' and the answer is partial, never an empty complete one",
+          "[file_search][file_search_driver][overlay]") {
+    Rig rig;
+    rig.mounts = Mounts{};
+    rig.mounts.text += "1 0 0:50 / / rw - overlay overlay rw,lowerdir=/var/lib/c/l/A:/var/lib/c/l/B,upperdir=/var/lib/c/u,workdir=/var/lib/c/w\n";
+    rig.mounts.id = 2;
+    rig.mounts.add("/proc", "proc", "0:51", "/", "proc").add("/sys", "sysfs", "0:52", "/", "sysfs");
+    rig.fs.dirs["/"] = {{"srv", Type::dir}, {"proc", Type::dir}};
+    rig.fs.add_dir("/srv");
+    rig.fs.add_file("/srv/yuzu-fs-control-1.bin", "");
+    rig.fs.add_dir("/proc");
+    rig.fs.add_file("/proc/yuzu-fs-control-2.bin", ""); // a pseudo filesystem is pruned: never listed
+    const Run run = search(rig, kCtl, "/");
+    REQUIRE(run.slices.size() == 1);
+    CHECK(run.last().status == Status::ok);
+    CHECK(found(run) == Strs{"/srv/yuzu-fs-control-1.bin"});
+    CHECK(count_rows(run, "volume|/|overlay|complete|none|") == 1);
+    CHECK(count_rows(run, "volume|/proc|proc|not_searched|fstype_not_allowed|") == 1);
+    CHECK_FALSE(complete(run)); // the pseudo mounts are in the verdict
+    CHECK(starts(row_of(run.last(), "coverage|"), "coverage|partial|"));
+}
+
 // ---- single flight, stall and abandonment ----
 
 TEST_CASE("file_search driver: a second concurrent slice answers busy without calling the runner or touching state",

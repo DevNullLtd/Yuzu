@@ -397,6 +397,35 @@ TEST_CASE("walk plan: every reason a plan refuses a mount is one note, its token
         CHECK(cd::known_reason(token));
 }
 
+TEST_CASE("walk plan: the overlay root of a container is walked, one over a network mount or one that cannot be judged is a note",
+          "[certificates_walk][plan][overlay]") {
+    const auto overlay_root = [](const std::string& options) {
+        auto root = mount("/", "overlay", 9);
+        root.super_options = options;
+        return root;
+    };
+    const auto local = volumes_over({overlay_root("rw,lowerdir=/var/lib/c/l/A:/var/lib/c/l/B,upperdir=/var/lib/c/u,workdir=/var/lib/c/w"),
+                                     mount("/proc", "proc", 4)},
+                                    fsr::Os::linux_os);
+    CHECK(unit_paths(local) == std::vector<std::string>{"/"});
+    CHECK(local.units[0].prune == std::vector<std::string>{"/proc"});
+    REQUIRE(note_named(local, "walk:/proc") != nullptr);
+
+    const auto over_nfs = volumes_over({overlay_root("rw,lowerdir=/mnt/nfs/l,upperdir=/u,workdir=/w"), mount("/mnt/nfs", "nfs4", 5)},
+                                       fsr::Os::linux_os);
+    CHECK(unit_paths(over_nfs).empty());
+    const auto* net = note_named(over_nfs, "walk:/");
+    REQUIRE(net != nullptr);
+    CHECK(net->status.state == "not_attempted");
+    CHECK(net->status.reason == "network_mount");
+
+    const auto unjudged = volumes_over({overlay_root("rw")}, fsr::Os::linux_os);
+    CHECK(unit_paths(unjudged).empty());
+    const auto* why = note_named(unjudged, "walk:/");
+    REQUIRE(why != nullptr);
+    CHECK(why->status.reason == "fstype_not_allowed");
+}
+
 TEST_CASE("walk plan: a Linux /home is its own unit and is not pruned from itself; its mount point is pruned from /",
           "[certificates_walk][plan]") {
     const auto v = volumes_over({mount("/", "ext4", 1), mount("/home", "ext4", 2)}, fsr::Os::linux_os);
