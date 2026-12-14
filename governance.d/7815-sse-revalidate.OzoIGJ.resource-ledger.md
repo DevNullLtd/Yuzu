@@ -1,6 +1,6 @@
 # Resource ledger: #7815 (SSE stream revalidation)
 
-Base: Gate 1 table at 485b02f0e7, updated for the fix commits up to 52538d8609.
+Base: Gate 1 table at 485b02f0e7, updated for the fix commits up to 3c994c5f73.
 cpp-safety judged the ledger complete at 485b02f0e7 and reported no new raw resources in its later passes (a472aae6c3, 2c31dbfe01, and at 954dd971bb: no new raw resource boundary; at 551e580772: ledger unchanged, session copies and credential ids owned by value).
 
 | Resource | Owner | Acquire | Release |
@@ -18,9 +18,8 @@ cpp-safety judged the ledger complete at 485b02f0e7 and reported no new raw reso
 | Session confirmation age (0b573a6d41): optional `std::chrono::milliseconds*` out-parameter of `validate_session`, plus value fields and time points in the watch | caller's stack, watch state | per recheck | scope exit; borrowed pointer not retained (cpp-safety: no new state beyond plain values) |
 | Dropped-frame counter pointer and `on_dropped` watch hook (9a7db40386, 809d7fe0b8) | metrics registry owns the counter; the watch holds the hook | attach | with the registry and the provider |
 | `request_pin::Pin` (one credential per request): a `Session` copy and its credential id, `thread_local` | the httplib worker thread | first successful resolution inside a request scope | `end_request` from `finish_step_up_pass` (post-routing), the next `begin_request` (pre-routing), or `RequestScope` in `TestRouteSink`; `first_actor()` lends a pointer that callers copy at once |
+| Request credential pin (373c181c30): thread_local scope holding an owned `Session` copy | request credential pin | pre-routing, or `bind` | post-routing, or the next pre-routing (a non-server `bind` caller leaves it: saf-9, open) |
 
 No new thread, file descriptor, handle, SQLite or OpenSSL object, or subprocess.
 
-Sanitizers: cpp-safety asked for ASan/UBSan and TSan on the stream suites at head. The sanitizer runs ran at or before e55917512e, not on 551e580772 or 52538d8609; no result is recorded here.
-
-The request-pin row was added after 52538d8609; cpp-safety has not reviewed it and no sanitizer ran on it.
+Sanitizers: at 3c994c5f73 the coordinating session reports TSan and ASan/UBSan clean on the stream, session, pin and step-up tags, and server plus docs suites 259/259 with 0 PG skips. Not re-run for this ledger.
