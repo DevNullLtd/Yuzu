@@ -612,6 +612,7 @@ if build_agent
   subdir('agents/plugins/rdp_control')
   subdir('agents/plugins/wmi')
   subdir('agents/plugins/echo')
+  subdir('agents/plugins/imprint')  # retained file identity index (ADR-3019)
   subdir('agents/plugins/wifi')
   subdir('agents/plugins/wol')
   subdir('agents/plugins/discovery')

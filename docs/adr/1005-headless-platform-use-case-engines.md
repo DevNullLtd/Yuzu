@@ -925,7 +925,11 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      tripwires, not proofs: the check compares gate labels, not effect (REST
      reads the management-group axis, MCP the service-scope axis), a row whose
      `rest_v1_twin` or `mcp_twin` is null compares nothing, and the checks read
-     source text, so the first gate call in a handler is taken as its gate and
+     source text, so the first gate call in a handler is taken as its gate (a call to a
+     helper on the closed `_FIXED_PAIR_GATES` list, pinned by `_FIXED_PAIR_GATES_MAX`, is read
+     as the gate the helper's body makes and as a further gate the twin must match by calling
+     the same helper; `admit_approval_read` is its one entry, owner ruling 2026-12-13, #4654;
+     raising the pin needs a ruling recorded here) and
      each further gate call must agree or be matched, one to one, by a gate call the MCP
      handler makes, and, for a row with a REST object twin whose MCP handler body can be
      derived, that handler's gate call for a pair other than the tool's declared
@@ -2824,6 +2828,27 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      - **MCP page budget.** An MCP results page is cut at 1 MiB of stored row
        bytes (the route: 4 MiB), always holds its first entry, and one answer is
        at most 4 MiB, not counting the caller's request id.
+     - Recorded by the change author; ADR-owner acceptance pending.
+   - **2026-12-13 - Guardian fleet status `errored_rules` changes meaning in
+     place (#7553).** `GET /api/v1/guaranteed-state/status` and MCP
+     `get_guardian_status` count a rule in `errored_rules` only when an online
+     agent reports it errored; `offline_errored_rules` is new. The per-agent
+     route and tool keep their counts and add `agent_online`. All four answer a
+     retryable `503` (MCP: an error) when agent presence cannot be read.
+     - **Owner rulings 2026-12-13.** Online-only `errored_rules` with a separate
+       offline figure on REST, MCP and the dashboard; per-agent counts kept;
+       "online" means a session on any replica for REST and MCP, while the
+       dashboard stays on its own server's sessions.
+     - **Versioning basis.** A change to a field's semantics is breaking under
+       `docs/api-versioning-policy.md`. It ships in place, on `/api/v1` and
+       under the same tool name, without a deprecation window. Owner ruling
+       2026-12-13: the product is pre-production with no external consumer yet,
+       so the version increment is waived for this change. The announcement is
+       the `Breaking` changelog fragment and the upgrade note in
+       `docs/user-manual/upgrading.md`.
+     - **Earlier statement superseded.** The 2026-08-15 entry says no MCP tool
+       reads `errored_rules`; `get_guardian_status` does. That entry is not
+       edited.
      - Recorded by the change author; ADR-owner acceptance pending.
 
    - **2026-12-13 - the file search start-token retry (#8890) is answered only

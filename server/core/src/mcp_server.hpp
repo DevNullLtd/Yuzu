@@ -8,6 +8,8 @@
 #include "api_token_model.hpp" // #2146 Batch B4: shared REST+MCP API-token JSON builders
 #include "api_token_store.hpp"
 #include "approval_manager.hpp"
+#include "approval_read_admission.hpp" // ApprovalReadProbeFn (#4654 R8)
+#include "approval_read_tier.hpp" // ApprovalTierFn (#4654)
 #include "audit_store.hpp"
 #include "auth_routes.hpp" // #4037: ListReadGate — get_guardian_status's require_list_read confinement seam
 #include "authz_gates.hpp" // #3290 Phase 2: authz::FleetReadGate — query_installed_software's real confinement seam
@@ -702,6 +704,20 @@ public:
     /// present-empty at the use site.
     void set_forensics_visibility_fn(ForensicsVisibilityFn fn) {
         forensics_visibility_fn_ = std::move(fn);
+    }
+
+    /// #4654 - the request-level `Approval:Approve` answer behind the approval READ TIER of
+    /// `list_pending_approvals` (`approval_read_tier.hpp`); read live per request. Unset is NOT
+    /// permissive and NOT restrictive: the tool answers an internal error with no rows, never a
+    /// silently full or reduced list.
+    void set_approval_tier_fn(ApprovalTierFn fn) { approval_tier_fn_ = std::move(fn); }
+
+    /// #4654 R8/R8a - the non-auditing `Approval:Read` answer behind OWNER ADMISSION on
+    /// `list_pending_approvals` and `get_pending_approval_count` (`approval_read_admission.hpp`);
+    /// read live per request. Unset turns owner admission OFF: both tools behave as they did before
+    /// it existed, and it never admits anyone.
+    void set_approval_read_probe_fn(ApprovalReadProbeFn fn) {
+        approval_read_probe_fn_ = std::move(fn);
     }
 
     /// The provider closures a registry tool handler may reach (mcp_tool_deps.hpp),
@@ -1552,6 +1568,8 @@ private:
     FleetReadFn fleet_read_fn_;
     const ForensicsPluginSet* forensics_plugins_{nullptr}; // #4990 - see set_forensics_plugin_set
     ForensicsVisibilityFn forensics_visibility_fn_;         // #4990 - see set_forensics_visibility_fn
+    ApprovalTierFn approval_tier_fn_;                       // #4654 - see set_approval_tier_fn
+    ApprovalReadProbeFn approval_read_probe_fn_;            // #4654 R8 - see set_approval_read_probe_fn
     // See set_tool_deps above; `&tool_deps_` is ToolCallContext::deps.
     ToolDeps tool_deps_;
     // See set_hardware_action_sources above.

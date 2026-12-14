@@ -4493,7 +4493,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     // POST /api/product-packs -- install product pack from YAML bundle
     sink.Post("/api/product-packs", [auth_fn, perm_fn, audit_fn, emit_fn, product_pack_store,
                                      instruction_store, policy_store, workflow_engine,
-                                     authorize_instruction_fn = deps.authorize_instruction_fn](
+                                     authorize_instruction_fn = deps.authorize_instruction_fn,
+                                     policy_binding_refusal_fn = deps.policy_binding_refusal_fn](
                                         const httplib::Request& req, httplib::Response& res) {
         if (!perm_fn(req, res, "ProductPack", "Write"))
             return;
@@ -4547,8 +4548,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 return; // auth_fn answered 401
         }
         auto install_fn =
-            [instruction_store, policy_store, workflow_engine, authorize_instruction_fn, &audit_fn,
-             &installer, &req](
+            [instruction_store, policy_store, workflow_engine, authorize_instruction_fn,
+             policy_binding_refusal_fn, &audit_fn, &installer, &req](
                 const std::string& kind,
                 const std::string& yaml_source) -> std::expected<std::string, std::string> {
             if (kind == "InstructionDefinition") {
@@ -4654,6 +4655,53 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             } else if (kind == "Policy") {
                 if (!policy_store || !policy_store->is_open())
                     return std::unexpected("policy store not available");
+                // #9402: a Policy document is asked the same Forensics:Read decision as
+                // POST /api/policies, over its fragment's stored pair snapshot, before it is stored.
+                // An unreadable fragment and an unwired function refuse, and an unknown fragment
+                // is refused as the store would answer it, never left to create_policy (a fragment
+                // committed after this lookup would be bound with no decision asked). Each refusal
+                // but the unknown fragment leaves one `policy.create` audit row with the route's
+                // result and reason tokens.
+                if (const auto fragment_ref = PolicyStore::peek_policy_fragment(yaml_source);
+                    !fragment_ref.empty()) {
+                    const auto name = PolicyStore::peek_fragment_name(yaml_source);
+                    const auto audit_refused = [&](std::string_view result, const std::string& detail) {
+                        if (audit_fn)
+                            audit_fn(req, "policy.create", std::string(result), "policy", name,
+                                     detail + " source=product_pack");
+                    };
+                    const auto frag = policy_store->get_fragment(fragment_ref);
+                    if (!frag) {
+                        audit_refused("error", "reason=authorization_unavailable");
+                        return std::unexpected(std::string(kProductPackDbErrorPrefix) +
+                                               "policy " + name + ": its fragment could not be read");
+                    }
+                    if (!*frag)
+                        return std::unexpected("fragment '" + fragment_ref + "' not found");
+                    if (!(*frag)->instruction_pairs.empty()) {
+                        if (!policy_binding_refusal_fn) {
+                            audit_refused("error", "reason=authorize_unwired");
+                            return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
+                                                   "policy authorization is not available");
+                        }
+                        if (const auto refusal =
+                                policy_binding_refusal_fn(req, (*frag)->instruction_pairs)) {
+                            const auto cls = classify_authority_refusal(refusal->status);
+                            std::string detail = "reason=" + std::string(cls.reason);
+                            if (!refusal->denial_reason.empty())
+                                detail += " dispatch_reason=" + audit_token(refusal->denial_reason);
+                            audit_refused(cls.result, detail);
+                            if (refusal->status == 503)
+                                return std::unexpected(std::string(kProductPackAuthzUnavailablePrefix) +
+                                                       "policy " + name + " could not be authorized: " +
+                                                       refusal->message);
+                            return std::unexpected(std::string(kProductPackAuthzDeniedPrefix) +
+                                                   "policy " + name +
+                                                   " is not authorized for the installing principal: " +
+                                                   refusal->message);
+                        }
+                    }
+                }
                 return policy_store->create_policy(yaml_source);
             } else if (kind == "Workflow") {
                 // kProductPackDbErrorPrefix-tagged (ADR-0064 governance fix): a null/unopen

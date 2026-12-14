@@ -86,6 +86,11 @@ build_target fuzz_file_search_volume_cursor \
 build_target fuzz_ntfs_usn \
   "$SRC_DIR/tests/fuzz/fuzz_ntfs_usn.cpp"
 
+# The mount-table parsers of agents/shared/network_fstype.hpp and the strict stream reader of agents/shared/mount_table_read.hpp
+# (with posix_secure_read.hpp on Linux), already on the include path above.
+build_target fuzz_mount_entries \
+  "$SRC_DIR/tests/fuzz/fuzz_mount_entries.cpp"
+
 # The pure closure of the certificate extractor (cert_der.hpp, cert_object.hpp under agents/shared, already
 # on the include path above). No libcrypto: this container has no OpenSSL.
 build_target fuzz_cert_der \
