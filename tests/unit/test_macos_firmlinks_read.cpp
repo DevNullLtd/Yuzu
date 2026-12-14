@@ -56,7 +56,10 @@ public:
                     return std::vector<Firmlink>{};
                 });
         });
-        REQUIRE(running_.wait_for(5s) == std::future_status::ready);
+        const bool entered_in_time = running_.wait_for(5s) == std::future_status::ready;
+        if (!entered_in_time)
+            release(); // a throwing constructor never runs the destructor, and a joinable thread member would terminate
+        REQUIRE(entered_in_time);
     }
     ~HeldRead() { release(); }
     HeldRead(const HeldRead&) = delete;
