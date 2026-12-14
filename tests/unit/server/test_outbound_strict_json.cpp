@@ -261,6 +261,44 @@ TEST_CASE("strict json: a surrogate pair escape is accepted", "[outbound_strict_
     CHECK((*text)[0] == "\\ud800");
 }
 
+TEST_CASE("strict json: an escaped NUL in a string is refused", "[outbound_strict_json]") {
+    // In a value.
+    CHECK(outcome(R"(["\u0000"])") == "malformed");
+    CHECK(outcome(R"(["a\u0000b"])") == "malformed");
+    CHECK(outcome(R"(["\u0000x"])") == "malformed");
+    CHECK(outcome(R"(["x\u0000"])") == "malformed");
+    CHECK(outcome(R"({"a":"x\u0000y"})") == "malformed");
+    // In a key.
+    CHECK(outcome(R"({"\u0000":1})") == "malformed");
+    CHECK(outcome(R"({"a\u0000b":1})") == "malformed");
+    // At depth, in a key and in a value.
+    CHECK(outcome(R"({"a":[{"b":["\u0000"]}]})") == "malformed");
+    CHECK(outcome(R"({"a":{"b":{"c\u0000":1}}})") == "malformed");
+    CHECK(outcome(R"([[[{"k":"v\u0000"}]]])") == "malformed");
+    // After a valid surrogate pair or another escape.
+    CHECK(outcome(R"(["\ud83d\ude00\u0000"])") == "malformed");
+    CHECK(outcome(R"(["\n\u0000"])") == "malformed");
+    // Two escaped NULs, and an escaped NUL beside a raw NUL.
+    CHECK(outcome(R"(["\u0000\u0000"])") == "malformed");
+    CHECK(outcome(std::string("[\"\\u0000\0\"]", 11)) == "malformed");
+    // A bad sequence wins over an escaped NUL wherever each sits.
+    CHECK(outcome(R"(["\u0000\ud800"])") == "not_utf8");
+    CHECK(outcome(R"(["\ud800\u0000"])") == "not_utf8");
+    CHECK(outcome("[\"\\u0000\xff\"]") == "not_utf8");
+    // Only \u0000 is refused: other escapes, including other control escapes, are accepted.
+    CHECK(outcome(R"(["\u0041"])") == "accepted");
+    CHECK(outcome(R"(["\u0001","\u001f","\u007f"])") == "accepted");
+    CHECK(outcome(R"(["\n\t\r\b\f\/\"\\"])") == "accepted");
+    CHECK(outcome(R"(["\u00e9\uD83D\uDE00"])") == "accepted");
+    CHECK(outcome(R"({"k\u0041":"v\u0042"})") == "accepted");
+    // An escaped backslash followed by "u0000" is text, not an escape.
+    const auto text = parse_strict(R"(["\\u0000"])", kTestCap);
+    REQUIRE(text.has_value());
+    CHECK((*text)[0] == "\\u0000");
+    // A "u0000" outside any escape is text.
+    CHECK(outcome(R"(["u0000"])") == "accepted");
+}
+
 // ── Framing ─────────────────────────────────────────────────────────────────
 
 TEST_CASE("strict json: trailing garbage is refused", "[outbound_strict_json]") {
