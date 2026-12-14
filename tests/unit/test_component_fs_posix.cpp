@@ -1,5 +1,5 @@
 /**
- * test_component_fs_posix.cpp -- tests for what the POSIX leg of the component_inventory plugin walks
+ * test_component_fs_posix.cpp -- tests for what the POSIX leg of the components plugin walks
  * (agents/plugins/components/src/component_fs_posix.cpp, component_legs.hpp): the candidate roots,
  * the mount-table planning, the link refusal on a root and the scan and sweep targets. The filesystem
  * itself (PosixFs, the mount-table streams, classify_dirent, the search leg) is tested in
@@ -114,7 +114,7 @@ const std::string kLocalMount = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n";
 } // namespace
 
 TEST_CASE("component_legs: candidate_roots are absolute, unslashed machine roots",
-          "[runtime][component_inventory][legs]") {
+          "[runtime][components][legs]") {
     // The machine allowlist of installed_software_v3.cpp keeps /opt, /usr, /Applications, /Library.
     const auto roots = candidate_roots();
     CHECK_FALSE(roots.empty());
@@ -130,7 +130,7 @@ TEST_CASE("component_legs: candidate_roots are absolute, unslashed machine roots
 }
 
 TEST_CASE("component_legs: candidate_roots is exactly the documented machine-root set for this OS",
-          "[runtime][component_inventory][legs]") {
+          "[runtime][components][legs]") {
     // The machine-scope boundary of ADR-0028 Decision 1, copied by hand into the README, the user
     // manual, the privilege model, the definition and the descriptor: a root added or dropped here
     // must change this list and those documents together.
@@ -146,7 +146,7 @@ TEST_CASE("component_legs: candidate_roots is exactly the documented machine-roo
 }
 
 TEST_CASE("component_legs: plan_targets drops a root on or under a network mount",
-          "[runtime][component_inventory][legs]") {
+          "[runtime][components][legs]") {
     SECTION("a root ON a network mount is dropped and counted") {
         const auto t = plan_targets({"/opt", "/usr/lib/jvm"}, {"/opt"}, true);
         CHECK(t.roots == std::vector<std::string>{"/usr/lib/jvm"});
@@ -194,7 +194,7 @@ TEST_CASE("component_legs: plan_targets drops a root on or under a network mount
 }
 
 TEST_CASE("component_legs: an unreadable mount table yields no roots and says so",
-          "[runtime][component_inventory][legs]") {
+          "[runtime][components][legs]") {
     // MUTATION: treating table_ok == false as "no mounts" would walk with no guard at all.
     const auto t = plan_targets({"/opt", "/usr/lib/jvm"}, {"/opt"}, false);
     CHECK(t.mount_table_unreadable);
@@ -205,7 +205,7 @@ TEST_CASE("component_legs: an unreadable mount table yields no roots and says so
 }
 
 TEST_CASE("component_legs: scan_targets over a table that fails part-way yields no roots and touches nothing",
-          "[runtime][component_inventory][legs]") {
+          "[runtime][components][legs]") {
     Tree tree;
     REQUIRE(fs::create_directories(tree.root / "app"));
     const std::vector<std::string> cands{(tree.root / "app").string()};
@@ -236,7 +236,7 @@ TEST_CASE("component_legs: scan_targets over a table that fails part-way yields 
 }
 
 TEST_CASE("component_legs: scan_targets drops a candidate root on a mount named by the stream, unopened",
-          "[runtime][component_inventory][legs]") {
+          "[runtime][components][legs]") {
     Tree tree;
     REQUIRE(fs::create_directories(tree.root / "local"));
     REQUIRE(fs::create_directories(tree.root / "shared" / "sub"));
@@ -255,7 +255,7 @@ TEST_CASE("component_legs: scan_targets drops a candidate root on a mount named 
 }
 
 TEST_CASE("component_legs: a root reached through a link at any component is dropped and counted",
-          "[runtime][component_inventory][legs]") {
+          "[runtime][components][legs]") {
     Tree t;
     REQUIRE(fs::create_directories(t.root / "real" / "lib"));
     fs::create_directory_symlink(t.root / "real", t.root / "linked");           // intermediate component
@@ -276,7 +276,7 @@ TEST_CASE("component_legs: a root reached through a link at any component is dro
 }
 
 TEST_CASE("component_legs: a root that cannot be opened for another reason stays, so the walk reports it",
-          "[runtime][component_inventory][legs]") {
+          "[runtime][components][legs]") {
     if (::geteuid() == 0)
         SKIP("root bypasses mode bits");
     Tree t;
@@ -296,7 +296,7 @@ TEST_CASE("component_legs: a root that cannot be opened for another reason stays
 }
 
 TEST_CASE("component_fs_posix: the walk over the real leg skips links and mounts and reaches the jars",
-          "[runtime][component_inventory][fs_posix]") {
+          "[runtime][components][fs_posix]") {
     Tree t;
     REQUIRE(fs::create_directories(t.root / "app" / "lib"));
     REQUIRE(fs::create_directories(t.root / "app" / "mnt"));
@@ -320,7 +320,7 @@ TEST_CASE("component_fs_posix: the walk over the real leg skips links and mounts
 }
 
 TEST_CASE("component_legs: sweep_targets reads the mount table once and plans each kind as scan_targets would alone",
-          "[runtime][component_inventory][legs]") {
+          "[runtime][components][legs]") {
     Tree tree;
     for (const char* d : {"shared/nfs_a", "own/nfs_b", "py"})
         REQUIRE(fs::create_directories(tree.root / d));
@@ -356,7 +356,7 @@ TEST_CASE("component_legs: sweep_targets reads the mount table once and plans ea
 }
 
 TEST_CASE("component_legs: a sweep root on a network mount or behind a link is counted for its own kinds only",
-          "[runtime][component_inventory][legs]") {
+          "[runtime][components][legs]") {
     Tree tree;
     REQUIRE(fs::create_directories(tree.root / "real"));
     REQUIRE(fs::create_directories(tree.root / "remote"));
@@ -380,7 +380,7 @@ TEST_CASE("component_legs: a sweep root on a network mount or behind a link is c
 }
 
 TEST_CASE("component_legs: an unreadable mount table gives the sweep no roots for any kind and says so",
-          "[runtime][component_inventory][legs]") {
+          "[runtime][components][legs]") {
     Tree tree;
     const std::vector<std::string> roots{tree.root.string()};
     std::vector<std::string> log;
@@ -397,7 +397,7 @@ TEST_CASE("component_legs: an unreadable mount table gives the sweep no roots fo
 }
 
 TEST_CASE("component_legs: no kind's root list nests, and the sweep order names every top-level root",
-          "[runtime][component_inventory][legs]") {
+          "[runtime][components][legs]") {
     // A lister that answers every parent with two interpreter directories.
     const ChildLister pythons = [](const std::string&) -> std::optional<std::vector<std::string>> {
         return std::vector<std::string>{"python3", "python3.12"};

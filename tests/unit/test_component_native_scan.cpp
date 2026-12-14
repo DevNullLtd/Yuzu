@@ -1,5 +1,5 @@
 /**
- * test_component_native_scan.cpp -- tests for the component_inventory `native` scan
+ * test_component_native_scan.cpp -- tests for the components `native` scan
  * (agents/plugins/components/src/component_native_scan.hpp). The scan is driven over an
  * in-memory tree and a fake clock (component_fixture_tree.hpp); nothing here touches the host except
  * the one POSIX-only case at the end, which materialises a small tree under a yuzu_test_ temporary
@@ -99,7 +99,7 @@ struct FakeKv {
 } // namespace
 
 TEST_CASE("native scan: rows carry kind native and the documented fields over an in-memory tree",
-          "[runtime][component_native_scan][component_inventory]") {
+          "[runtime][component_native_scan][components]") {
     MemTree tree;
     tree.add_file("/opt/acme/lib/libwidget.so.1.2", "x");
     tree.mtimes["/opt/acme/lib/libwidget.so.1.2"] = 1700000123;
@@ -125,7 +125,7 @@ TEST_CASE("native scan: rows carry kind native and the documented fields over an
 }
 
 TEST_CASE("native scan: the section cap, the anchor cap and the deadline end the scan with their own cause",
-          "[runtime][component_native_scan][component_inventory]") {
+          "[runtime][component_native_scan][components]") {
     int calls = 0;
     SECTION("section_rows") {
         MemTree tree;
@@ -170,7 +170,7 @@ TEST_CASE("native scan: the section cap, the anchor cap and the deadline end the
 }
 
 TEST_CASE("native scan: an excluded directory is not listed, is counted, and is reported on a complete scan",
-          "[runtime][component_native_scan][component_inventory]") {
+          "[runtime][component_native_scan][components]") {
     MemTree tree;
     tree.add_file("/opt/app/libkeep.so.1", "x");
     tree.add_file("/opt/Cellar/pkg/libhidden.so.1", "x");
@@ -201,7 +201,7 @@ TEST_CASE("native scan: an excluded directory is not listed, is counted, and is 
 }
 
 TEST_CASE("native scan: not a library gives no row; an unreadable library an item-level gap; a changed file a cause",
-          "[runtime][component_native_scan][component_inventory]") {
+          "[runtime][component_native_scan][components]") {
     const auto linux_parse = [](std::string_view leaf, const ReadAt& rd, std::uint64_t size) {
         return describe_linux_file(leaf, rd, size);
     };
@@ -260,7 +260,7 @@ TEST_CASE("native scan: not a library gives no row; an unreadable library an ite
 }
 
 TEST_CASE("native answer: the status row names `native`, an unreadable mount table walks nothing, the catch-all answers one row",
-          "[runtime][component_native_scan][answer][component_inventory]") {
+          "[runtime][component_native_scan][answer][components]") {
     int calls = 0;
     SECTION("a populated answer: the status row first, then the comp rows") {
         MemTree tree;
@@ -406,7 +406,7 @@ bool either_candidate(std::string_view leaf) {
 } // namespace
 
 TEST_CASE("native scan: through the real POSIX leg and the real parsers over a materialised tree",
-          "[runtime][component_native_scan][posix][component_inventory]") {
+          "[runtime][component_native_scan][posix][components]") {
     TempTree tmp;
     tmp.write("app/lib/libssl.so.3.0.13", minimal_elf64("libssl.so.3"));
     tmp.write("app/lib/libplain.so", minimal_elf64("libplain.so.7"));
@@ -455,7 +455,7 @@ TEST_CASE("native scan: through the real POSIX leg and the real parsers over a m
 }
 
 TEST_CASE("native scan: the deadline holds inside a parse, and a hostile SONAME reaches a row sanitised",
-          "[runtime][component_native_scan][posix][component_inventory]") {
+          "[runtime][component_native_scan][posix][components]") {
     SECTION("a read after the deadline answers nullopt: the library is a name-only row, unreadable") {
         MemTree tree;
         tree.add_file("/opt/app/libx.so", minimal_elf64("libx.so.7"));
@@ -514,7 +514,7 @@ TEST_CASE("native scan: the deadline holds inside a parse, and a hostile SONAME 
     }
 }
 
-TEST_CASE("native legs: the roots and the excluded trees per OS", "[runtime][component_native_scan][posix][component_inventory]") {
+TEST_CASE("native legs: the roots and the excluded trees per OS", "[runtime][component_native_scan][posix][components]") {
 #if defined(__APPLE__)
     CHECK(native_candidate_roots() == std::vector<std::string>{"/Applications", "/usr/local", "/opt/homebrew"});
     CHECK(native_excluded_dirs() == std::vector<std::string>{"/usr/local/Cellar", "/opt/homebrew/Cellar"});

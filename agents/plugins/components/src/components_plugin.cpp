@@ -298,7 +298,7 @@ yuzu::components::WalkPolicy native_policy([[maybe_unused]] const yuzu::componen
 
 } // namespace
 
-class ComponentInventoryPlugin final : public yuzu::Plugin {
+class ComponentsPlugin final : public yuzu::Plugin {
 public:
     std::string_view name() const noexcept override { return "components"; }
     std::string_view version() const noexcept override { return "1.3.0"; }
@@ -407,4 +407,4 @@ private:
     YuzuPluginContext* plugin_ctx_{nullptr};
 };
 
-YUZU_PLUGIN_EXPORT(ComponentInventoryPlugin)
+YUZU_PLUGIN_EXPORT(ComponentsPlugin)

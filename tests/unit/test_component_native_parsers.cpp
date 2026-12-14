@@ -1,6 +1,6 @@
 /**
  * test_component_native_parsers.cpp -- tests for the adapter over the shared binary_header readers
- * and the name and version rules of the component_inventory `native` action
+ * and the name and version rules of the components `native` action
  * (agents/plugins/components/src/component_native_parsers.hpp).
  *
  * The readers' own parsing, bounds and fuzz fixtures live with the shared readers; these cases pin
@@ -259,7 +259,7 @@ std::expected<std::optional<DylibId>, NativeError> run_macho(const std::string& 
 // ---- ELF outcome mapping ----
 
 TEST_CASE("native_elf: ELF64 and ELF32, both byte orders, give the SONAME",
-          "[component_native][component_inventory]") {
+          "[component_native][components]") {
     for (const bool is64 : {true, false})
         for (const bool big : {false, true}) {
             const auto e = make_elf(is64, big, "libfoo.so.1");
@@ -272,7 +272,7 @@ TEST_CASE("native_elf: ELF64 and ELF32, both byte orders, give the SONAME",
 }
 
 TEST_CASE("native_elf: no SONAME is a value of nothing; a non-ET_DYN file and a wrong magic are not libraries",
-          "[component_native][component_inventory]") {
+          "[component_native][components]") {
     const auto none = run_elf(make_elf(true, false, std::nullopt).b);
     REQUIRE(none.has_value());
     CHECK_FALSE(none->has_value());
@@ -289,7 +289,7 @@ TEST_CASE("native_elf: no SONAME is a value of nothing; a non-ET_DYN file and a 
 }
 
 TEST_CASE("native_elf: a reader fault, a bound and an unreadable dynamic section are unreadable, never a value",
-          "[component_native][component_inventory]") {
+          "[component_native][components]") {
     auto cls = make_elf(true, false, "libfoo.so.1");
     cls.b[4] = 3; // right magic, impossible class: malformed
     expect_error(run_elf(cls.b), NativeError::unreadable);
@@ -312,7 +312,7 @@ TEST_CASE("native_elf: a reader fault, a bound and an unreadable dynamic section
 }
 
 TEST_CASE("native_elf: the ELF magic on 4 to 15 bytes is unreadable (a file-name row); under 4 bytes is not a library",
-          "[component_native][component_inventory]") {
+          "[component_native][components]") {
     const auto full = make_elf(true, false, "libfoo.so.1").b;
     for (std::size_t n = 4; n <= 15; ++n) {
         INFO("length " << n);
@@ -349,7 +349,7 @@ TEST_CASE("native_elf: the ELF magic on 4 to 15 bytes is unreadable (a file-name
 }
 
 TEST_CASE("native_elf: a SONAME is sanitised before it leaves the adapter",
-          "[component_native][component_inventory]") {
+          "[component_native][components]") {
     const auto e = make_elf(true, false, std::string("lib\x01\xff|x.so.1"));
     const auto r = run_elf(e.b);
     REQUIRE(r.has_value());
@@ -360,7 +360,7 @@ TEST_CASE("native_elf: a SONAME is sanitised before it leaves the adapter",
 // ---- Mach-O outcome mapping ----
 
 TEST_CASE("native_macho: thin 64 and 32 bit, either byte order, give the install name and version",
-          "[component_native][component_inventory]") {
+          "[component_native][components]") {
     for (const bool is64 : {true, false})
         for (const bool big : {false, true}) {
             MachoSpec s;
@@ -376,7 +376,7 @@ TEST_CASE("native_macho: thin 64 and 32 bit, either byte order, give the install
 }
 
 TEST_CASE("native_macho: no LC_ID_DYLIB is a value of nothing; other file types and magics are not libraries",
-          "[component_native][component_inventory]") {
+          "[component_native][components]") {
     MachoSpec none;
     none.with_id = false;
     const auto r = run_macho(make_macho(none));
@@ -390,7 +390,7 @@ TEST_CASE("native_macho: no LC_ID_DYLIB is a value of nothing; other file types 
     expect_error(run_macho(std::string("ab")), NativeError::not_library);
 }
 
-TEST_CASE("native_macho: a damaged thin file is unreadable", "[component_native][component_inventory]") {
+TEST_CASE("native_macho: a damaged thin file is unreadable", "[component_native][components]") {
     MachoSpec s;
     auto cut = make_macho(s);
     cut.resize(cut.size() - 8); // load commands run past the end
@@ -402,7 +402,7 @@ TEST_CASE("native_macho: a damaged thin file is unreadable", "[component_native]
 }
 
 TEST_CASE("native_macho: a universal file uses the first good dylib slice; a slice error is never a value",
-          "[component_native][component_inventory]") {
+          "[component_native][components]") {
     for (const bool fat64 : {false, true}) {
         INFO("fat64=" << fat64);
         MachoSpec a, b;
@@ -451,7 +451,7 @@ TEST_CASE("native_macho: a universal file uses the first good dylib slice; a sli
 }
 
 TEST_CASE("native_macho: an install name is sanitised and capped before it leaves the adapter",
-          "[component_native][component_inventory]") {
+          "[component_native][components]") {
     MachoSpec s;
     s.name = std::string("/usr/lib/lib\x01\xff.dylib");
     const auto r = run_macho(make_macho(s));
@@ -467,7 +467,7 @@ TEST_CASE("native_macho: an install name is sanitised and capped before it leave
 // ---- obligations on every read ----
 
 TEST_CASE("a read_at that fails or comes up short at any call is unreadable, never a crash",
-          "[component_native][component_inventory]") {
+          "[component_native][components]") {
     MachoSpec ms;
     const std::vector<std::pair<const char*, std::string>> files = {
         {"elf64", make_elf(true, false, "libfoo.so.1").b},
@@ -500,7 +500,7 @@ TEST_CASE("a read_at that fails or comes up short at any call is unreadable, nev
 }
 
 TEST_CASE("an exception out of a read never crosses the adapter: it is unreadable",
-          "[component_native][component_inventory]") {
+          "[component_native][components]") {
     const auto elf = make_elf(true, false, "libfoo.so.1").b;
     const auto macho = make_macho(MachoSpec{});
     for (const auto* bytes : {&elf, &macho}) {
@@ -523,7 +523,7 @@ TEST_CASE("an exception out of a read never crosses the adapter: it is unreadabl
 
 // ---- names, versions, candidates ----
 
-TEST_CASE("candidate predicates: .so, .so.<n>, .dylib and near misses", "[component_native][component_inventory]") {
+TEST_CASE("candidate predicates: .so, .so.<n>, .dylib and near misses", "[component_native][components]") {
     for (const char* ok : {"libfoo.so", "libfoo.so.1", "libfoo.so.1.2.3", "libssl.so.3.0.13", "a.so"})
         CHECK(is_linux_native_candidate(ok));
     for (const char* no : {".so", "so", "libfoo.so.", "libfoo.so.x", "libfoo.so.1a", "libfoo.so.1.", "libfoo.so..1",
@@ -536,7 +536,7 @@ TEST_CASE("candidate predicates: .so, .so.<n>, .dylib and near misses", "[compon
 }
 
 TEST_CASE("describe_linux: name from the SONAME stem, version from the file name, else the SONAME",
-          "[component_native][component_inventory]") {
+          "[component_native][components]") {
     {
         const auto d = describe_linux("libssl.so.3.0.13", "libssl.so.3");
         CHECK(d.name == "libssl");
@@ -573,7 +573,7 @@ TEST_CASE("describe_linux: name from the SONAME stem, version from the file name
 }
 
 TEST_CASE("describe_macos: install-name leaf, current_version unless 0.0.0, else the file name",
-          "[component_native][component_inventory]") {
+          "[component_native][components]") {
     {
         const auto d = describe_macos("libfoo.1.dylib", DylibId{"@rpath/libfoo.1.dylib", 0x00010203});
         CHECK(d.name == "libfoo");
@@ -603,7 +603,7 @@ TEST_CASE("describe_macos: install-name leaf, current_version unless 0.0.0, else
 }
 
 TEST_CASE("describe_*_file: not a library gives no row; an unreadable library is named by its file",
-          "[component_native][component_inventory]") {
+          "[component_native][components]") {
     const auto good = make_elf(true, false, "libfoo.so.1").b;
     Rd rd(good);
     const auto d = describe_linux_file("libfoo.so.1", rd.fn(), good.size());
@@ -631,7 +631,7 @@ TEST_CASE("describe_*_file: not a library gives no row; an unreadable library is
 // ---- Windows: PE candidates, names and the fixed file version ----
 
 TEST_CASE("candidate predicate: .DLL and .dll are both candidates, .dll.mui and near misses are not",
-          "[component_native][component_inventory]") {
+          "[component_native][components]") {
     for (const char* ok : {"a.dll", "kernel32.dll", "KERNEL32.DLL", "Lib.Dll", "lib.dLL", "a.b.dll", "x y.dll"})
         CHECK(is_windows_native_candidate(ok));
     for (const char* no : {".dll", "dll", "a.dll.mui", "a.dll.bak", "a.dl", "adll", "a.dll ", "a.dll.", "a.dlls",
@@ -640,7 +640,7 @@ TEST_CASE("candidate predicate: .DLL and .dll are both candidates, .dll.mui and 
 }
 
 TEST_CASE("describe_windows: the file name without its extension, the fixed file version when one is declared",
-          "[component_native][component_inventory]") {
+          "[component_native][components]") {
     {
         const auto d = describe_windows("libfoo.dll", std::optional<std::string>{"1.2.3.4"});
         CHECK(d.name == "libfoo");
@@ -668,7 +668,7 @@ TEST_CASE("describe_windows: the file name without its extension, the fixed file
     CHECK(to_token(NativeVersionSource::pe) == "pe");
 }
 
-TEST_CASE("native_pe: the real capture gives the fixed file version", "[component_native][component_inventory]") {
+TEST_CASE("native_pe: the real capture gives the fixed file version", "[component_native][components]") {
     const std::string capture = bhtest::load_fixture("pe_version.bin");
     Rd rd(capture);
     const auto r = native_pe(rd.fn(), capture.size());
@@ -707,7 +707,7 @@ std::string pe_without_resources() {
 } // namespace
 
 TEST_CASE("native_pe: a PE with no version resource, or a 0.0.0.0 one, is a library that declares no version",
-          "[component_native][component_inventory]") {
+          "[component_native][components]") {
     {
         const auto img = pe_without_resources();
         Rd rd(img);
@@ -742,7 +742,7 @@ TEST_CASE("native_pe: a PE with no version resource, or a 0.0.0.0 one, is a libr
 }
 
 TEST_CASE("native_pe: a PE that is not a DLL (a renamed executable) is not a library",
-          "[component_native][component_inventory]") {
+          "[component_native][components]") {
     std::string exe = bhtest::load_fixture("pe_version.bin");
     std::uint32_t e_lfanew = 0;
     std::memcpy(&e_lfanew, exe.data() + 0x3C, sizeof(e_lfanew)); // little-endian host, as the format is
@@ -766,7 +766,7 @@ TEST_CASE("native_pe: a PE that is not a DLL (a renamed executable) is not a lib
 }
 
 TEST_CASE("native: a header that states a non-library type gives no library even when later reads fail or throw",
-          "[component_native][component_inventory]") {
+          "[component_native][components]") {
     // The read with index `bad` throws: the header naming the type has already been read.
     const auto throwing_at = [](const std::string& image, std::size_t bad) -> ReadAt {
         return [&image, bad, n = std::size_t{0}](std::uint64_t off, std::size_t len) mutable
@@ -838,7 +838,7 @@ TEST_CASE("native: a header that states a non-library type gives no library even
 }
 
 TEST_CASE("native_pe: not a PE is not a library; a truncated or malformed PE is unreadable and never throws",
-          "[component_native][component_inventory]") {
+          "[component_native][components]") {
     const std::string capture = bhtest::load_fixture("pe_version.bin");
 
     // No MZ, no PE signature, or under two bytes: not a library, no row.
@@ -909,7 +909,7 @@ TEST_CASE("native_pe: not a PE is not a library; a truncated or malformed PE is 
 }
 
 TEST_CASE("sweep: every truncation and damaged header byte of a PE is an outcome, never an outside read",
-          "[component_native][component_inventory][sweep]") {
+          "[component_native][components][sweep]") {
     const std::vector<std::pair<const char*, std::string>> fixtures = {
         {"real", bhtest::load_fixture("pe_version.bin")},
         {"no_resources", pe_without_resources()},
@@ -937,7 +937,7 @@ TEST_CASE("sweep: every truncation and damaged header byte of a PE is an outcome
 // ---- fuzz-style sweep over the adapter ----
 
 TEST_CASE("sweep: every truncation and damaged header byte is an outcome, never an outside read",
-          "[component_native][component_inventory][sweep]") {
+          "[component_native][components][sweep]") {
     MachoSpec thin;
     MachoSpec thin32;
     thin32.is64 = false;

@@ -1,5 +1,5 @@
 /**
- * test_component_fs_win.cpp -- tests for the Windows binding of the component_inventory plugin
+ * test_component_fs_win.cpp -- tests for the Windows binding of the components plugin
  * (agents/plugins/components/src/component_fs_win.cpp, component_legs_win.hpp): the Program Files
  * roots, the WindowsApps exclusion, the planning of the targets and the scan that uses them. The shared
  * Windows leg itself (names, paths, the volume rule, records, ranged reads, the no-reparse listing and
@@ -78,7 +78,7 @@ using namespace yuzu::components;
 using Type = DirEntry::Type;
 
 TEST_CASE("component_legs_win: the roots are both Program Files trees in walk order and never a drive root",
-          "[component_inventory][fs_win]") {
+          "[components][fs_win]") {
     CHECK(windows_candidate_roots("C:\\Program Files", "C:\\Program Files (x86)").roots ==
           std::vector<std::string>{"C:/Program Files", "C:/Program Files (x86)"});
     // A trailing separator is dropped; a second drive is a second root.
@@ -99,7 +99,7 @@ TEST_CASE("component_legs_win: the roots are both Program Files trees in walk or
 }
 
 TEST_CASE("component_legs_win: every candidate that is not walked is counted or constrains the answer",
-          "[component_inventory][fs_win]") {
+          "[components][fs_win]") {
     using Kind = KnownFolderPath;
     // The classification: a UNC path is network; a drive path is a root; everything else cannot be walked.
     CHECK(classify_known_folder_path("C:\\Program Files") == Kind::root);
@@ -137,7 +137,7 @@ TEST_CASE("component_legs_win: every candidate that is not walked is counted or 
 }
 
 TEST_CASE("component_legs_win: WindowsApps is excluded by exact path, case-insensitively, and counted",
-          "[component_inventory][fs_win]") {
+          "[components][fs_win]") {
     const std::vector<std::string> roots = {"C:/Program Files", "C:/Program Files (x86)"};
     const auto excluded = windows_excluded_dirs(roots);
     REQUIRE(excluded.size() == 2);
@@ -192,7 +192,7 @@ TEST_CASE("component_legs_win: WindowsApps is excluded by exact path, case-insen
 }
 
 TEST_CASE("component_legs_win: the scan keeps out of WindowsApps too and says so on a supported row",
-          "[component_inventory][fs_win]") {
+          "[components][fs_win]") {
     namespace fx = yuzu::components::fixture;
     // Three Java archives: one in an application, one under WindowsApps (any case), one under a
     // sibling that only shares the prefix.
@@ -238,7 +238,7 @@ TEST_CASE("component_legs_win: the scan keeps out of WindowsApps too and says so
 }
 
 TEST_CASE("component_legs_win: a failed known-folder lookup walks nothing and says so, never an empty host",
-          "[component_inventory][fs_win]") {
+          "[components][fs_win]") {
     int asked = 0;
     const DriveClassTest fixed = [&asked](char) {
         ++asked;
@@ -286,7 +286,7 @@ TEST_CASE("component_legs_win: a failed known-folder lookup walks nothing and sa
 }
 
 TEST_CASE("component_legs_win: the sweep asks one root lookup for java and native; python and node have no leg",
-          "[component_inventory][fs_win]") {
+          "[components][fs_win]") {
     int asked = 0;
     const std::function<Targets()> lookup = [&asked] {
         ++asked;
@@ -330,7 +330,7 @@ TEST_CASE("component_legs_win: the sweep asks one root lookup for java and nativ
 }
 
 TEST_CASE("component_legs_win: plan_windows_targets keeps fixed-drive roots in order and counts the others",
-          "[component_inventory][fs_win]") {
+          "[components][fs_win]") {
     std::vector<char> asked;
     const DriveClassTest by_drive = [&asked](char drive) {
         asked.push_back(drive);
@@ -399,7 +399,7 @@ TEST_CASE("component_legs_win: plan_windows_targets keeps fixed-drive roots in o
 }
 
 TEST_CASE("component_legs_win: a host whose every candidate was dropped never answers supported with nothing said",
-          "[component_inventory][fs_win]") {
+          "[components][fs_win]") {
     namespace fx = yuzu::components::fixture;
     using Folder = std::optional<std::string>;
     const auto answer_for = [](const Folder& pf, const Folder& pf86, DriveClass drive, bool& walked) {
@@ -493,7 +493,7 @@ struct WinTree {
 } // namespace
 
 TEST_CASE("component_fs_win: a junction inside the tree is reported as a link and never listed through",
-          "[runtime][component_inventory][fs_win]") {
+          "[runtime][components][fs_win]") {
     WinTree t;
     const fs::path target = t.root / "target";
     REQUIRE(fs::create_directory(target));
@@ -529,7 +529,7 @@ TEST_CASE("component_fs_win: a junction inside the tree is reported as a link an
 }
 
 TEST_CASE("component_fs_win: the walk over the real leg reaches the files and counts what it passes over",
-          "[runtime][component_inventory][fs_win]") {
+          "[runtime][components][fs_win]") {
     WinTree t;
     REQUIRE(fs::create_directories(t.root / "app" / "lib"));
     write_file(t.root / "app" / "lib" / "one.dll", "one");
@@ -557,7 +557,7 @@ TEST_CASE("component_fs_win: the walk over the real leg reaches the files and co
 }
 
 TEST_CASE("component_fs_win: the live roots are the Program Files trees on fixed drives",
-          "[runtime][component_inventory][fs_win]") {
+          "[runtime][components][fs_win]") {
     // The shell's known-folder lookup, not the environment: a read of the host's own configuration.
     for (const Targets& t : {scan_targets(), scan_native_targets()}) {
         CHECK_FALSE(t.mount_table_unreadable);

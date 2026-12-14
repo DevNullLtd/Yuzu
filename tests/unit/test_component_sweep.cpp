@@ -1,5 +1,5 @@
 /**
- * test_component_sweep.cpp -- tests for the component_inventory shared walk (walk_shared in
+ * test_component_sweep.cpp -- tests for the components shared walk (walk_shared in
  * component_walk.hpp) and the `sweep` action built on it (component_sweep.hpp). Everything is
  * driven over an in-memory tree and a fake clock (component_fixture_tree.hpp); nothing here touches
  * the host.
@@ -163,7 +163,7 @@ void shared_root(MemTree& tree) {
 // ---- the engine ----
 
 TEST_CASE("sweep: each directory is listed once and each entry counted once",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     shared_root(tree);
     const auto r = run(tree, all_kinds("/r"));
@@ -190,7 +190,7 @@ TEST_CASE("sweep: each directory is listed once and each entry counted once",
 }
 
 TEST_CASE("walk: the one-kind wrapper gives the candidates, stats and stop of the shared fixture",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     shared_root(tree);
     const FsOps fs = tree.ops();
@@ -206,7 +206,7 @@ TEST_CASE("walk: the one-kind wrapper gives the candidates, stats and stop of th
 }
 
 TEST_CASE("sweep: inside every bound each kind's rows are the rows its own action gives",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     tree.add_file("/usr/share/java/guava-31.1.jar", fat_jar(2));
     tree.add_file("/usr/local/lib/libfoo.so.2", "x");
@@ -249,7 +249,7 @@ TEST_CASE("sweep: inside every bound each kind's rows are the rows its own actio
 }
 
 TEST_CASE("sweep: one entry budget for all kinds, never passed; a finished kind stays complete",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     tree.add_file("/a/p-1.0.dist-info/METADATA", kPyMeta); // /a: 1 entry, its child 1
     for (int i = 0; i < 50; ++i)
@@ -267,7 +267,7 @@ TEST_CASE("sweep: one entry budget for all kinds, never passed; a finished kind 
 }
 
 TEST_CASE("sweep: a budget that ends the walk marks a kind whose only root was never started",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     for (int i = 0; i < 5; ++i)
         tree.add_file("/a/f" + std::to_string(i), "x");
@@ -283,7 +283,7 @@ TEST_CASE("sweep: a budget that ends the walk marks a kind whose only root was n
 }
 
 TEST_CASE("sweep: a kind whose nested root was walked before a budget ran out stays complete",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     tree.add_file("/r/a/p-1.0.dist-info/METADATA", kPyMeta); // python's root is /r/a
     for (int i = 0; i < 50; ++i)
@@ -299,7 +299,7 @@ TEST_CASE("sweep: a kind whose nested root was walked before a budget ran out st
 }
 
 TEST_CASE("walk_shared: nothing is listed or timed for a kind that has closed",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     tree.add_dir("/a/sub"); // queued before the file that closes the first kind
     tree.add_file("/a/x.jar", "x");
@@ -337,7 +337,7 @@ TEST_CASE("walk_shared: nothing is listed or timed for a kind that has closed",
 }
 
 TEST_CASE("sweep: one deadline; the rows read before it are kept",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     tree.list_step = 20s; // /r at 20 s, /r/a at 40 s, /r/b at 60 s: past the 45 s deadline
     tree.add_file("/r/a/a-1.0.jar", jar());
@@ -357,7 +357,7 @@ TEST_CASE("sweep: one deadline; the rows read before it are kept",
 }
 
 TEST_CASE("sweep: a deadline already passed lists nothing and every kind answers budget_time",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     shared_root(tree);
     SweepLimits limits;
@@ -378,7 +378,7 @@ TEST_CASE("sweep: a deadline already passed lists nothing and every kind answers
 }
 
 TEST_CASE("sweep: a deadline inside one archive stops its reads and drops its row",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     tree.add_file("/r/a-1.0.jar", jar());
     tree.add_file("/r/b.jar", fat_jar(1)); // no version in the name: the archive is asked
@@ -400,7 +400,7 @@ TEST_CASE("sweep: a deadline inside one archive stops its reads and drops its ro
 
 TEST_CASE("sweep: a candidate whose read the deadline refused gives no row; the on-demand scans "
           "are unchanged",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     struct One {
         std::size_t kind;
         std::string path;
@@ -445,7 +445,7 @@ TEST_CASE("sweep: a candidate whose read the deadline refused gives no row; the 
 }
 
 TEST_CASE("sweep: the call's stop is reported whatever a kind recorded first",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     tree.dangling_dir("/r/bad");
     for (const char* f : {"/r/big/1", "/r/big/2", "/r/big/3"})
@@ -471,7 +471,7 @@ TEST_CASE("sweep: the call's stop is reported whatever a kind recorded first",
 }
 
 TEST_CASE("sweep: every listing is asked at the per-directory cap, whatever the entry budget holds",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     tree.add_dir("/r/big");
     tree.add_dir("/r/next");
@@ -505,7 +505,7 @@ TEST_CASE("sweep: every listing is asked at the per-directory cap, whatever the 
 }
 
 TEST_CASE("sweep: a cut at the per-directory cap is dir_truncated",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     for (int i = 0; i < 5; ++i)
         tree.add_file("/r/f" + std::to_string(i), "x");
@@ -517,7 +517,7 @@ TEST_CASE("sweep: a cut at the per-directory cap is dir_truncated",
 }
 
 TEST_CASE("sweep: depth is per kind from its own root, and so is the anchor",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     const std::string a7 = "/r/venv/a1/a2/a3/a4/a5/a6/a7";
     tree.add_file(a7 + "/p-1.0.dist-info/METADATA", kPyMeta); // the dist-info is at python depth 8
@@ -533,7 +533,7 @@ TEST_CASE("sweep: depth is per kind from its own root, and so is the anchor",
 }
 
 TEST_CASE("sweep: a nested root the walk above did not enter is started on its own, once",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     const std::string venv =
         "/r/node_modules/pkg/vendor/py"; // inside a package: node prunes vendor
@@ -548,7 +548,7 @@ TEST_CASE("sweep: a nested root the walk above did not enter is started on its o
 }
 
 TEST_CASE("sweep: a tree pruned for node is still walked for java, and listed once",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     tree.add_file("/r/node_modules/pkg/lib/x-1.0.jar", jar());
     const auto r = run(tree, {{{"/r"}, {}, {"/r"}, {}}});
@@ -560,7 +560,7 @@ TEST_CASE("sweep: a tree pruned for node is still walked for java, and listed on
 }
 
 TEST_CASE("sweep: native closes at its 5,000 rows while the other kinds go on",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     for (int i = 0; i < 5001; ++i)
         tree.add_file(
@@ -580,7 +580,7 @@ TEST_CASE("sweep: native closes at its 5,000 rows while the other kinds go on",
 }
 
 TEST_CASE("sweep: the folder quota is per kind, root and anchor",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     SECTION("3,001 candidates of one kind in one folder") {
         MemTree tree;
         for (int i = 0; i < 3001; ++i)
@@ -606,7 +606,7 @@ TEST_CASE("sweep: the folder quota is per kind, root and anchor",
 }
 
 TEST_CASE("sweep: a part of the cycle's rows is kept for every walked kind while the others go on",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     tree.add_file("/j/a/fat-1.0.jar", fat_jar(99)); // 100 rows
     for (int i = 0; i < 10; ++i)
@@ -627,7 +627,7 @@ TEST_CASE("sweep: a part of the cycle's rows is kept for every walked kind while
 
 TEST_CASE("sweep: row text never passes the byte budget, a part of which is kept for every walked "
           "kind",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     for (int i = 10; i < 50; ++i) // 40 rows of one length
         tree.add_file("/j/a" + std::to_string(i) + "-1.0.jar", jar());
@@ -657,7 +657,7 @@ TEST_CASE("sweep: row text never passes the byte budget, a part of which is kept
 }
 
 TEST_CASE("sweep: one walked kind gets the whole of both row budgets",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     tree.add_file("/j/a/fat-1.0.jar", fat_jar(39)); // 40 rows
     const Roots roots{{{"/j"}, {}, {}, {}}};
@@ -680,7 +680,7 @@ TEST_CASE("sweep: one walked kind gets the whole of both row budgets",
 }
 
 TEST_CASE("sweep: a walk cause outranks a reader cause recorded earlier",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     tree.add_file("/r/a-1.0.jar", jar());
     tree.changed.insert("/r/a-1.0.jar");
@@ -693,7 +693,7 @@ TEST_CASE("sweep: a walk cause outranks a reader cause recorded earlier",
 }
 
 TEST_CASE("sweep: a file that changes while python, node or native reads it is archive_changed",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     shared_root(tree);
     tree.changed = {"/r/app/lib/libz.so.1.2", "/r/app/venv/requests-2.31.0.dist-info/METADATA",
@@ -709,7 +709,7 @@ TEST_CASE("sweep: a file that changes while python, node or native reads it is a
 }
 
 TEST_CASE("sweep: listing errors and cuts are recorded for the kinds active there and no other",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     tree.add_dir("/n");
     SweepLimits limits;
@@ -732,7 +732,7 @@ TEST_CASE("sweep: listing errors and cuts are recorded for the kinds active ther
 }
 
 TEST_CASE("sweep: root order, and a kind's own nested root is not started again",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     tree.add_dir("/a");
     tree.add_file("/b/sub/x/y-1.0.jar", jar());
@@ -748,7 +748,7 @@ TEST_CASE("sweep: root order, and a kind's own nested root is not started again"
 // ---- the answer ----
 
 TEST_CASE("sweep answer: only the requested kinds are walked and answered",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     tree.add_file("/p/p-1.0.dist-info/METADATA", kPyMeta);
     tree.add_dir("/other");
@@ -769,7 +769,7 @@ TEST_CASE("sweep answer: only the requested kinds are walked and answered",
 }
 
 TEST_CASE("sweep answer: the status rows, then the comp rows kind by kind",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     shared_root(tree); // the walk finds the native file before the python and node files
     const auto a = answer(tree, targets_of(all_kinds("/r"))).answer;
@@ -786,7 +786,7 @@ TEST_CASE("sweep answer: the status rows, then the comp rows kind by kind",
 }
 
 TEST_CASE("sweep answer: a kind's status row names its own skipped roots and no other kind's",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     SweepTargets t = targets_of({});
     t.kinds[kNode]->roots_link_skipped = 1;
@@ -799,7 +799,7 @@ TEST_CASE("sweep answer: a kind's status row names its own skipped roots and no 
 }
 
 TEST_CASE("sweep answer: a kind with no leg is planned and not walked",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     shared_root(tree);
     SweepTargets t = targets_of(all_kinds("/r"));
@@ -824,7 +824,7 @@ TEST_CASE("sweep answer: a kind with no leg is planned and not walked",
 }
 
 TEST_CASE("sweep answer: an unreadable mount table walks nothing and never builds a filesystem",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     const auto a = answer(tree, unreadable_table(), {true, true, false, true});
     CHECK(a.factory_calls == 0);
@@ -840,7 +840,7 @@ TEST_CASE("sweep answer: an unreadable mount table walks nothing and never build
 
 TEST_CASE("sweep answer: the sweep row is the shared budgets'; pruned package trees never reach "
           "python or node",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     MemTree tree;
     tree.dangling_dir("/r/bad");
     tree.add_file("/r/node_modules/pkg/lib/x", "x");
@@ -870,7 +870,7 @@ TEST_CASE("sweep answer: the sweep row is the shared budgets'; pruned package tr
 }
 
 TEST_CASE("sweep answer: rows, then the typed result, then the two cycle keys",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     std::vector<std::string> events; // every write of both fakes, in order
     struct Ctx {
         std::vector<std::string>& events;
@@ -913,7 +913,7 @@ TEST_CASE("sweep answer: rows, then the typed result, then the two cycle keys",
 // ---- the request and the limits ----
 
 TEST_CASE("sweep: parse_kinds takes a list of kind names and nothing else",
-          "[runtime][component_sweep][component_inventory]") {
+          "[runtime][component_sweep][components]") {
     CHECK(parse_kinds(std::nullopt) == KindSet{true, true, true, true});
     CHECK(parse_kinds("java,native") == KindSet{true, false, false, true});
     CHECK(parse_kinds("node,python") == KindSet{false, true, true, false});
@@ -927,7 +927,7 @@ TEST_CASE("sweep: parse_kinds takes a list of kind names and nothing else",
 
 TEST_CASE(
     "sweep: the default limits are the walk's, and the row cap is the daily report's component cap",
-    "[runtime][component_sweep][component_inventory]") {
+    "[runtime][component_sweep][components]") {
     const SweepLimits l;
     CHECK(l.max_wall == WalkLimits{}.max_wall);
     CHECK(l.max_entries == WalkLimits{}.max_entries);

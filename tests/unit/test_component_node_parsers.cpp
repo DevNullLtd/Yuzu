@@ -44,7 +44,7 @@ std::string nested(const char open, const char close, int n) {
 
 } // namespace
 
-TEST_CASE("node: real package.json captures give their name and version", "[runtime][component_inventory][node]") {
+TEST_CASE("node: real package.json captures give their name and version", "[runtime][components][node]") {
     struct Row {
         const char* file;
         const char* path;
@@ -85,7 +85,7 @@ TEST_CASE("node: real package.json captures give their name and version", "[runt
     }
 }
 
-TEST_CASE("node: package paths", "[runtime][component_inventory][node]") {
+TEST_CASE("node: package paths", "[runtime][components][node]") {
     SECTION("scoped and unscoped") {
         const auto a = node_package_from_path("/srv/app/node_modules/@scope/name/package.json");
         REQUIRE(a.has_value());
@@ -127,7 +127,7 @@ TEST_CASE("node: package paths", "[runtime][component_inventory][node]") {
     }
 }
 
-TEST_CASE("node: walk pruning", "[runtime][component_inventory][node]") {
+TEST_CASE("node: walk pruning", "[runtime][components][node]") {
     // Inside a package: never listed.
     CHECK(node_dir_prunable("x/node_modules/pkg/src"));
     CHECK(node_dir_prunable("x/node_modules/pkg/lib"));
@@ -159,7 +159,7 @@ TEST_CASE("node: walk pruning", "[runtime][component_inventory][node]") {
     CHECK_FALSE(node_dir_prunable(at(7) + "/node_modules"));
 }
 
-TEST_CASE("node: package.json defects", "[runtime][component_inventory][node]") {
+TEST_CASE("node: package.json defects", "[runtime][components][node]") {
     const auto defect = [](std::string_view t) {
         const auto r = parse_package_json(t);
         REQUIRE_FALSE(r.has_value());
@@ -221,7 +221,7 @@ TEST_CASE("node: package.json defects", "[runtime][component_inventory][node]") 
     }
 }
 
-TEST_CASE("node: name and version rules", "[runtime][component_inventory][node]") {
+TEST_CASE("node: name and version rules", "[runtime][components][node]") {
     const auto meta = [](std::string_view t) {
         const auto r = parse_package_json(t);
         REQUIRE(r.has_value());
@@ -254,7 +254,7 @@ TEST_CASE("node: name and version rules", "[runtime][component_inventory][node]"
     CHECK(meta(R"({"name":"first","name":"second"})").name == "second");
 }
 
-TEST_CASE("node: component outcome", "[runtime][component_inventory][node]") {
+TEST_CASE("node: component outcome", "[runtime][components][node]") {
     const std::string path = "app/node_modules/@scope/dir-name/package.json";
     SECTION("declared name wins") {
         const auto c = node_component(path, std::string{R"({"name":"declared","version":"2.0.0"})"});
@@ -293,7 +293,7 @@ TEST_CASE("node: component outcome", "[runtime][component_inventory][node]") {
     CHECK(to_token(NodeVersionSource::unreadable) == "unreadable");
 }
 
-TEST_CASE("node: no input throws", "[runtime][component_inventory][node]") {
+TEST_CASE("node: no input throws", "[runtime][components][node]") {
     std::vector<std::string> corpus = {
         "",
         "{",
