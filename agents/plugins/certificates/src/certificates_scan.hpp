@@ -58,7 +58,6 @@
 #include <cert_cms.hpp>
 #include <cert_jwk.hpp>
 #include <file_search_volume_plan.hpp>
-#include <network_fstype.hpp>
 
 #include <user_profile_model.hpp>
 
@@ -1385,8 +1384,8 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
 /// file_reader classifies its own second read (the first read before the second, the second before the compare), and a
 /// difference is `changed`: nothing of the file is delivered. The second read is asked for one byte past the first, and
 /// is made only when both fit in `room`; when they do not, the file is `over`. `read_bytes` is every byte a chunk call
-/// delivered, a read that then failed included, plus the size asked by a chunk call that failed `changed`, `io` or
-/// `unanswered` (it may have read bytes it did not hand back).
+/// delivered, a read that then failed included, plus the size asked by a chunk call that failed `changed`, `io`,
+/// `busy` or `unanswered` (it may have read bytes it did not hand back).
 [[nodiscard]] inline layers::StoreFs layer_store_fs(const cd::FileLeg& leg, std::function<bool()> stop) {
     layers::StoreFs fs;
     fs.stop = stop;
@@ -1405,10 +1404,11 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
                     if (c.status == cd::rd::ReadStatus::ok && !c.bytes.empty())
                         ++chunk_calls;
                     // counted here: a failed read hands back none of its bytes. A chunk call that itself failed in a
-                    // way the OS may already have read (`changed`, `io`, `unanswered`) delivers none, so it is charged
+                    // way the OS may already have read (`changed`, `io`, `busy`, `unanswered`) delivers none, so it is charged
                     // the size it asked for (ADR-3010 D10a: each byte read is charged).
                     const bool may_have_read = c.status == cd::rd::ReadStatus::changed ||
                                                c.status == cd::rd::ReadStatus::io ||
+                                               c.status == cd::rd::ReadStatus::busy ||
                                                c.status == cd::rd::ReadStatus::unanswered;
                     out.read_bytes += may_have_read ? (std::max)(n, c.bytes.size()) : c.bytes.size();
                     return c;
@@ -1754,10 +1754,10 @@ struct ScanInputs {
     /// may name the shell's own context: `scan_plan` calls it while the shell's call is still running, and the leg it
     /// returns is what the sources keep.
     std::function<cd::FileLeg(std::vector<std::string>)> make_leg;
-    /// Linux: /proc/self/mountinfo and /etc/passwd as text, each `nullopt` for a read that failed.
-    std::optional<std::string> mountinfo;
+    /// Linux: /etc/passwd as text, `nullopt` for a read that failed.
     std::optional<std::string> passwd;
-    /// macOS: the network mount points the OS reports, `nullopt` for a table that could not be read.
+    /// Linux and macOS: the network mount points the OS reports (on Linux the strict reading), `nullopt` for a table
+    /// that could not be had in full or, on Linux, has a row the parser cannot take.
     std::optional<std::vector<std::string>> network_mounts;
     /// Windows: the known folders, each `nullopt` for a lookup that failed.
     std::optional<std::string> program_data;
@@ -1778,20 +1778,18 @@ inline void push_root_sources(std::vector<cd::Source>& plan, const std::vector<S
         plan.push_back(refusal ? status_source("scan:" + root.path, *refusal) : scan_source(root, leg, operator_password, accounts));
 }
 
-/// The Linux plan over the two tables its shell read, each as text or `nullopt` for a read that failed (ADR-3010 D10a).
-/// Platform-neutral: the shell owns every OS read and `make_leg` builds the leg from the network mounts. A mount table
-/// that cannot be had in full refuses every root and both container stores (`inaccessible` / `read_failed`) rather than
-/// read as "no network mounts"; a passwd that cannot be read is one failed `scan:users` source.
+/// The Linux plan over the network mounts and the passwd its shell read, each `nullopt` for a read that failed (ADR-3010
+/// D10a). Platform-neutral: the shell owns every OS read and `make_leg` builds the leg from the network mounts. A mount
+/// table that cannot be had in full, or has a row the parser cannot take (`nullopt`), refuses every root and both
+/// container stores (`inaccessible` / `read_failed`) rather than read as "no network mounts"; a passwd that cannot be
+/// read is one failed `scan:users` source.
 [[nodiscard]] inline std::vector<cd::Source>
-linux_scan_plan(const std::optional<std::string>& mountinfo, const std::optional<std::string>& passwd,
+linux_scan_plan(const std::optional<std::vector<std::string>>& network_mounts, const std::optional<std::string>& passwd,
                 const std::function<cd::FileLeg(std::vector<std::string>)>& make_leg, const char* operator_password) {
     std::vector<cd::Source> plan;
 
-    const bool table_ok = mountinfo.has_value();
-    std::vector<std::string> mounts;
-    if (table_ok)
-        mounts = yuzu::shared::network_mount_points(*mountinfo, /*strict=*/true);
-    const cd::FileLeg leg = make_leg(std::move(mounts));
+    const bool table_ok = network_mounts.has_value();
+    const cd::FileLeg leg = make_leg(table_ok ? *network_mounts : std::vector<std::string>{});
 
     // The local users (uid 0 and from 1000, at most kMaxScanUsers), and the accounts every root is classified against: every
     // passwd account, a service account's home included. A passwd that is not whole makes no directory machine, so the delivered
@@ -1870,7 +1868,7 @@ windows_scan_plan(const ScanInputs& in, const std::function<cd::FileLeg(std::vec
     case fsr::Os::windows: return windows_scan_plan(in, in.make_leg, operator_password);
     case fsr::Os::linux_os: break;
     }
-    return linux_scan_plan(in.mountinfo, in.passwd, in.make_leg, operator_password);
+    return linux_scan_plan(in.network_mounts, in.passwd, in.make_leg, operator_password);
 }
 
 /// The drives and the ProfileList of this device, read once: the ONE Windows shell function the walk (read_walk_volumes) and the

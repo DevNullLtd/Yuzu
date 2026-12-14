@@ -49,7 +49,8 @@ prefix, so the plugin's own `write_output(` and `read_file_extents(` do not coun
     requests exactly `FILE_READ_ATTRIBUTES | SYNCHRONIZE`, so a handle the leg holds on a matched file has no
     data right and can neither read nor hydrate it, and `FILE_READ_DATA` occurs exactly once in that file,
     in `open_file_read_at`, the one data-right open (its one caller is the agent-core reader below);
-  - exactly one `read(` call, the `::read(` of the mount table reader in file_search_posix.cpp;
+  - no `read(` call at all: the mount table is read by read_mount_table (agents/shared/mount_table_read.hpp), which
+    the plugin only calls, and a matched file is read by nothing but the agent-core `read_binary_version(`;
   - exactly one `read_binary_version(` call in file_search_posix.cpp, one in file_search_win.cpp and none in
     any other file in scope (not the driver, not a shared file_search_ header): the one bounded header read
     is made where a leg reaches a matched file, once per OS shell;
@@ -110,7 +111,7 @@ syscall reached by number (the plugin's own `syscall(SYS_ioprio_set)` is one), a
 (`memset`, `std::fill`, a struct assignment): the request buffer is value-initialised in
 file_search_extents_linux.cpp, written by the one counted statement, and the builder's value is pinned by
 the unit test of `fiemap_request()`. `--selftest` appends each forbidden spelling, deletes each required
-statement and adds a second `::read(`, a second `fm_flags` write, a second `covers_continuation(` call, a
+statement and adds a `::read(`, a second `fm_flags` write, a second `covers_continuation(` call, a
 member pointer to it and a second `= true` in memory, and requires the gate to name each.
 
 Usage: python3 -I tests/test_file_search_source_tripwire.py [--selftest]
@@ -242,6 +243,13 @@ SRC_REQUIRED: list[tuple[str, str, str, str]] = [
      "b.header_read_limit = yuzu::agent::kBinaryVersionDeadline;",
      "a filtered slice's bound must add the limit both shells give the header read, or a slow healthy filtered "
      "slice answers timed_out and counts toward stalled"),
+    # The Windows leg lists through the ONE shared directory leg, under the populated-cloud policy.
+    ("win-shared-leg", WIN_CPP, "fsw::WinDirLeg leg_;",
+     "the Windows search lists through the shared directory leg, which opens every directory parent-handle-relative: "
+     "this TU holds no directory open or enumeration of its own"),
+    ("win-cloud-policy", WIN_CPP, "options.reparse = cfs::ReparseDirs::allow_populated_cloud;",
+     "the leg is built under the populated-cloud policy, the only reparse family confined_fs admits, as the "
+     "reader opens each directory"),
     # The reader's thread environment: each name is the one use that sets it up.
     ("reader-cap-raise", READER_CPP,
      "Opened open_posix(const std::vector<std::string>& parts) {\n#if defined(__linux__)\n"
@@ -321,10 +329,10 @@ def source_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
                 found.append((rid, f"{path} spells a forbidden form: {why}{SRC_HINT}"))
     sites = [(path, text[max(0, m.start() - 2):m.start()])
              for path, text in sorted(texts.items()) for m in READ_CALL.finditer(text)]
-    if sites != [(POSIX_CPP, "::")]:
-        found.append(("read-call", f"expected exactly one read( call, the `::read(` of the mount table "
-                      f"reader in {POSIX_CPP}; found {sites or 'none'}: the plugin spells no read of a "
-                      f"matched file (read_binary_version( is its one bounded read){SRC_HINT}"))
+    if sites:
+        found.append(("read-call", f"expected no read( call, found {sites}: the plugin spells no read of a "
+                      f"matched file (read_binary_version( is its one bounded read) and reads the mount table "
+                      f"through read_mount_table (agents/shared/mount_table_read.hpp){SRC_HINT}"))
     calls = {path: n for path, text in sorted(texts.items()) if (n := len(IOCTL_CALL.findall(text)))}
     if calls and calls != {WIN_CPP: 2}:
         found.append(("ioctl-count", f"expected DeviceIoControl( nowhere, or exactly twice and only in {WIN_CPP}; "
@@ -704,13 +712,11 @@ def selftest() -> int:
                           ("link-text-once", "auto n = ::readlinkat(d, p, b, 4);")):
         expect(rid in src_ids(driver, spelling), f"{rid}: `{spelling}` was NOT detected")
 
-    # The one allowed read( call: moving it, or adding one beside it, is named.
+    # No read( call is allowed: one added to the POSIX shell, or to the driver, is named.
     posix_text = src.get(POSIX_CPP, "")
-    expect("::read(" in posix_text, "read-call: the real mount table reader no longer holds `::read(` (stale gate)")
-    expect("read-call" in {r for r, _ in source_problems(dict(src, **{POSIX_CPP: posix_text.replace("::read(", "::recv(", 1)}))},
-           "read-call: removing the mount table reader's read call was NOT detected")
+    expect("::read(" not in posix_text, "read-call: the POSIX shell spells `::read(` (the mount table is read by read_mount_table)")
     expect("read-call" in {r for r, _ in source_problems(dict(src, **{POSIX_CPP: posix_text + canonical("auto n = ::read(fd, b, 4);")}))},
-           "read-call: a second ::read( in the same file was NOT detected")
+           "read-call: a ::read( in the POSIX shell was NOT detected")
 
     # Names that merely contain `read(` are not calls.
     benign = canonical("std::thread t; t = std::thread(f); read_mounts(x); auto r = pthread_create(&t, 0, f, 0); "

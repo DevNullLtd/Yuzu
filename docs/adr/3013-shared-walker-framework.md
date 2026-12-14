@@ -248,8 +248,22 @@ The framework is layered, so that most of it can be tested without a disk.
 ```
 
 - **The walker is pure.** It does no I/O of its own: every directory listing and clock read comes through
-  a seam, so its rules are tested over an in-memory tree. The OS legs fill the seam for Linux, macOS and
-  Windows; on an NTFS volume a faster source of file names can stand behind the same answer.
+  a seam, so its rules are tested over an in-memory tree. The OS legs fill the seam: one for Linux and
+  macOS (`PosixFs`) and one for Windows (`WinDirLeg`, one per volume, over agent core's handle-relative
+  directory opens). Every consumer of the walker lists through that one leg for its OS; a consumer chooses
+  only how a reparse point is treated (refused outright, or a populated cloud folder listed) and never
+  carries a listing of its own. On an NTFS volume a faster source of file names can stand behind the same
+  answer.
+- **The mount table is read through one bounded reader by the consumers named here.** `read_mount_table`
+  (`agents/shared/mount_table_read.hpp`) is the bounded read of the host's table per OS for the file search, the
+  component inventory, the certificates walk (its volumes) and the runtimes and middleware inventories, the
+  filesystem plugin's `find_by_hash` and `search_dir` and the remote_access_audit plugin on Linux, and the
+  virtualization plugin's `runtime_posture` (their network mounts, through `read_network_mounts`; each of them takes
+  a table it cannot have in full, or has a row it cannot parse, as unreadable, never "no network mounts"). The path guard and the Linux certificates `discover`, `scan` and
+  `protocols` reads take its strict form, `read_strict_network_mounts` (a table they cannot take in full or a row
+  they cannot parse is a refusal, never "no network mounts"). The runtimes, middleware, filesystem,
+  remote_access_audit, pkg_inventory and privacy_permissions plugins judge a path against the table with the
+  matcher of `network_fstype.hpp` (`under_network_mount`, `touches_network_mount`) and keep none of their own.
 - **A walk is planned before it starts.** The plan fixes the volumes and the order; the position names its
   place in that plan, which is how a continuation is refused if the question changed.
 - **A plugin is a thin consumer.** Its code is a matcher, an optional reader and the shape of its rows.

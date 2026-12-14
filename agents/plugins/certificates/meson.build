@@ -20,6 +20,12 @@ endif
 # elsewhere) so every one is listed unconditionally; protocols_reader.cpp (every OS) holds the bounded
 # content read every shell binds. libxml2 (the one global declaration) parses IIS and WLAN profile XML.
 cert_deps += libxml2_dep
+
+if host_machine.system() == 'darwin'
+  # CoreFoundation: the walker's refused-mount judgement folds names by the macOS NFC-plus-case-fold rule
+  # (agents/shared/macos_name_fold.hpp, through fs_walk_posix.hpp).
+  cert_deps += dependency('appleframeworks', modules: ['CoreFoundation'], include_type: 'system')
+endif
 protocols_sources = files('src/protocols_linux.cpp', 'src/protocols_macos.cpp', 'src/protocols_reader.cpp', 'src/protocols_win.cpp')
 
 certificates_plugin_lib = shared_library(

@@ -1339,6 +1339,9 @@ struct McpTestServer {
     /// nullptr keeps existing tests on the "Guaranteed State store
     /// unavailable" path (mirrors production's own null-check).
     yuzu::server::BaselineStore* baseline_store_for_test{nullptr};
+    // #7553: what the GuardianApi's online-agent provider answers; nullopt = presence unreadable.
+    std::optional<std::vector<std::string>> guardian_online_agents_for_test{
+        std::vector<std::string>{}};
 
     /// ADR-0031 WS-A4 (ninth family), seam-bypass tripwire (mirrors
     /// workflow_api_for_test's own doc comment above): optionally inject a
@@ -2168,7 +2171,8 @@ private:
             mcp.set_guardian_api(guardian_api_for_test);
         } else {
             mcp.set_guardian_api(yuzu::server::make_local_guardian_api(
-                guaranteed_state_store_for_test, baseline_store_for_test));
+                guaranteed_state_store_for_test, baseline_store_for_test,
+                [this] { return guardian_online_agents_for_test; }));
         }
 
         if (crypto_api_for_test)
@@ -7523,6 +7527,7 @@ TEST_CASE("MCP Guardian: get_guardian_status matches the REST fleet rollup shape
     mcp_seed_status(store, "e1", "WS-1", "r1", "guard.unhealthy", "2026-06-20T10:00:00Z");
     McpTestServer ts;
     ts.guaranteed_state_store_for_test = &store;
+    ts.guardian_online_agents_for_test = {"WS-1"};
     ts.start("readonly"); // GuaranteedState:Read is allowed on every MCP tier
 
     auto res = ts.call(
@@ -7771,6 +7776,7 @@ TEST_CASE("MCP Guardian: get_guardian_status scopes errored_rules to gate.scope'
                                   const std::string&) -> yuzu::server::ListReadGate {
         return {true, std::vector<std::string>{"WS-1"}, std::nullopt};
     };
+    ts.guardian_online_agents_for_test = {"WS-1", "WS-2"};
     ts.start("readonly");
 
     auto res = ts.call(
@@ -10399,6 +10405,7 @@ TEST_CASE("MCP Guardian: get_guardian_agent_status matches the REST per-agent "
     CHECK(data["agent_id"] == "WS-1");
     CHECK(data["total_rules"].get<int>() == 2);
     CHECK(data["errored_rules"].get<int>() == 1); // only e1's guard.unhealthy
+    CHECK_FALSE(data["agent_online"].get<bool>()); // #7553: counts kept while offline
     CHECK(data["compliant_rules"].get<int>() == 0);
     CHECK(data["drifted_rules"].get<int>() == 0);
     CHECK(ts.audit_log.back() == "guardian.device.view|success");
@@ -57044,7 +57051,8 @@ struct GuardianRestTwin {
                             /*response_visible_set_fn=*/{}, /*verify_api=*/nullptr,
                             /*device_api=*/nullptr, /*dex_api=*/nullptr,
                             /*dex_perf_api=*/nullptr,
-                            yuzu::server::make_local_guardian_api(gs, bl));
+                            yuzu::server::make_local_guardian_api(
+                                gs, bl, [] { return std::optional{std::vector<std::string>{}}; }));
     }
 };
 
@@ -73541,5 +73549,58 @@ TEST_CASE("MCP file search job: a service-scoped token is refused on all four to
         REQUIRE(body.contains("error"));
         CHECK(body["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
         CHECK(fakes.calls.empty());
+    }
+}
+
+// ── #7553: errored_rules counts online agents only ──
+
+TEST_CASE("MCP Guardian: status tools split online from offline errored rules and fail on "
+          "unreadable presence",
+          "[pg][mcp][integration][guardian]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    mcp_seed_status(store, "e1", "WS-1", "r1", "guard.unhealthy", "2026-06-20T10:00:00Z");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    // The per-device tool refuses without a scope gate, which would read as a degraded presence.
+    ts.scoped_perm_fn_for_test = [](const httplib::Request&, httplib::Response&,
+                                    const std::string&, const std::string&,
+                                    const std::string&) { return true; };
+    ts.start("readonly");
+
+    const auto call = [&](const char* request) {
+        auto res = ts.call(request);
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        return nlohmann::json::parse(res->body);
+    };
+    const auto payload = [](const nlohmann::json& body) {
+        return nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
+    };
+    const char* kFleet =
+        R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"get_guardian_status"}})";
+    const char* kDevice =
+        R"({"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"get_guardian_agent_status","arguments":{"agent_id":"WS-1"}}})";
+
+    auto fleet = payload(call(kFleet));
+    CHECK(fleet["errored_rules"].get<int>() == 0);
+    CHECK(fleet["offline_errored_rules"].get<int>() == 1);
+
+    ts.guardian_online_agents_for_test = {"WS-1"};
+    fleet = payload(call(kFleet));
+    CHECK(fleet["errored_rules"].get<int>() == 1);
+    CHECK(fleet["offline_errored_rules"].get<int>() == 0);
+    CHECK(payload(call(kDevice))["agent_online"].get<bool>());
+
+    ts.guardian_online_agents_for_test = std::nullopt;
+    for (const char* request : {kFleet, kDevice}) {
+        const auto body = call(request);
+        REQUIRE(body.contains("error"));
+        CHECK_FALSE(body.contains("result"));
+        CHECK(body["error"]["message"] == "guaranteed-state or agent presence read degraded");
+        INFO(body.dump());
+        CHECK(body["error"]["data"]["retry_after_ms"] == 5000);
     }
 }

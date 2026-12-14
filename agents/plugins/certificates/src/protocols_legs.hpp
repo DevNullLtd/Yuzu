@@ -59,7 +59,6 @@
 #include <cert_rows.hpp>
 #include <fs_read.hpp>
 #include <fs_walk.hpp>
-#include <network_fstype.hpp>
 
 #include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/agent/win_cert_store_read.hpp>
@@ -367,14 +366,6 @@ using Clock = std::function<std::chrono::steady_clock::time_point()>;
 /// be read in full. An unreadable table is NOT an empty host: nothing is read or listed without one.
 using RefusedMounts = std::optional<std::vector<std::string>>;
 
-/// Linux: the strict reading of /proc/self/mountinfo `text` (every FUSE client the list does not know to be
-/// local, and an overlay over a network mount, are refused too); nullopt when the table was not read in full.
-[[nodiscard]] inline RefusedMounts linux_refused_mounts(bool table_read, std::string_view text) {
-    if (!table_read)
-        return std::nullopt;
-    return yuzu::shared::network_mount_points(text, /*strict=*/true);
-}
-
 /// One regular file, read whole through `reader` up to `max_bytes` (kMaxConfigBytes for a config file), every chunk against `deadline`;
 /// the assembled bytes of a read that did not complete are wiped, never returned (the reader's per-chunk
 /// copies are not wiped here). Answers
@@ -490,6 +481,8 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
         return out;
     case fr::ReadStatus::placeholder:
     case fr::ReadStatus::io:
+    case fr::ReadStatus::busy: // a transient lack reads as its io answer here
+    case fr::ReadStatus::partial: // never a chunk's answer (read_bounded refuses it as invalid)
     case fr::ReadStatus::unanswered:
     case fr::ReadStatus::changed:
         out.status = ListStatus::unreadable;

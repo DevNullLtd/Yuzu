@@ -8611,8 +8611,8 @@ groups:
   #     #  3. Slow-but-alive: a fleet under moderate KV contention (passes ~minutes,
   #     #     phase-staggered) can hold the MAX above threshold continuously while
   #     #     every worker is healthy. Confirm via maint_exceptions (flat = hung or
-  #     #     died-earlier; climbing = throwing) AND agent uptime/restart state before
-  #     #     paging.
+  #     #     loop ended at the last-resort catch; climbing = throwing, ~1/s = a caught
+  #     #     loop fault every cycle) AND agent uptime/restart state before paging.
   #     # FLIP-DAY BOOTSTRAP: this is a hard cutover - the family goes from absent
   #     # everywhere to present everywhere in one release. Pre-provisioned dashboard
   #     # panels referencing these series show "No Data" pre-flip (expected, not an
@@ -8631,9 +8631,10 @@ groups:
   #           The worst endpoint's time since its last replay page pass that made
   #           progress or verified a clean idle backlog exceeds 10x the 30 s cadence
   #           (#2452). The worker there is dead/hung/throwing (climbing maint_exceptions
-  #           means throwing NOW; a flat value means hung, OR the loop died earlier -
-  #           loop death increments that counter once and logs a `critical` line, check
-  #           the agent log) - OR its passes are stalling short of progress:
+  #           means throwing NOW - about 1/s is a caught loop fault every cycle, #2469; a
+  #           flat value means hung, OR the loop ended at its last-resort catch - one
+  #           increment and a `critical` line, check the agent log) - OR its passes are
+  #           stalling short of progress:
   #           token-starved, read-failing, boot-barrier-stalled, window-blocked
   #           (headroom), or quarantining every candidate. Correlate with
   #           page_read_failures / headroom_blocked_seconds / quarantined to tell which;
