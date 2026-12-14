@@ -5395,6 +5395,16 @@ test('HKEY_USERS listing callers refuse a failed listing lexical gate (#7035)',
   timeout: 30,
 )
 
+# Row-12 mount-table consumers: source-text gate that remote_access_audit, virtualization and
+# filesystem each read the mount table through the shared reader composition and hold no reader of
+# their own (the unit tests rebuild the composition, so only this gate fails when a binding changes).
+test('mount-table consumers read through the shared reader lexical gate (ADR-3013)',
+  _python3_test,
+  args: [files('test_mount_guard_sibling_pin_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # #7877 Registry R2 (D17): the two hive pseudo-handle guards of the Registry mechanism -- the
 # ancestor walk (`probe_once`) never opens the hive root with a null subkey, and RegKeyHandle::reset
 # never closes a predefined HKEY (opening or closing the shared root handle signals every pending
