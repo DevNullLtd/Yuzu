@@ -3,7 +3,8 @@
 /// @file outbound_registry.hpp
 /// The closed, versioned vocabulary of the outbound REST engine (PR 1.1b): the enums a request
 /// definition may use, their stable names, the numeric bounds the validator, the renderer and the
-/// Retry-After reader read from here, and the reserved header list. Pure and header-only: no I/O, no store, no transport, no secret type.
+/// Retry-After reader read from here, and the reserved header list. Pure and header-only: no I/O,
+/// no store, no transport, no secret type.
 ///
 /// Closed means closed. Each enum below has a fixed number of enumerators, ending in `kCount`
 /// (the count, not a value), and `name()` is the spelling a pack uses for each. The rule for
