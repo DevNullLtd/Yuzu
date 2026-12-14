@@ -376,6 +376,11 @@ Check check_rule(const OutcomeRule& r, bool mutation, const std::string& where) 
         return fail(Code::LiteralWithoutPointer, where);
     if (r.pointer.has_value() && !pointer_ok(*r.pointer))
         return fail(Code::BadPointer, where + ".pointer");
+    if (r.literal.has_value()) {
+        const auto* text = std::get_if<std::string>(&*r.literal);
+        if (text != nullptr && (text->size() > kMaxConstantBytes || !is_clean_text(*text)))
+            return fail(Code::BadConstant, where + ".literal");
+    }
     if (r.outcome >= RuleOutcome::kCount)
         return fail(Code::RuleOutcomeNotAllowed, where);
     const bool meets_2xx = meets(r, 200, 299);
