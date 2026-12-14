@@ -479,7 +479,7 @@ TEST_CASE("file_search request: the all-volumes root is accepted alike by both n
             INFO(near);
             const auto r = parse_request(near, "abc*", "", "", fsr::byte_exact(), normalise);
             REQUIRE_FALSE(r.has_value());
-            CHECK((r.error() == RequestError::root_not_absolute || r.error() == RequestError::root_bad_component));
+            CHECK(r.error() == RequestError::root_not_absolute);
         }
     }
     // a search of every volume is not a search of `/`: a cursor of one is refused by the other
