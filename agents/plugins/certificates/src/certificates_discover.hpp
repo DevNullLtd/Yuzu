@@ -624,17 +624,6 @@ struct WipeBytesOnExit {
     ~WipeBytesOnExit() { OPENSSL_cleanse(buffer.data(), buffer.size()); }
 };
 
-/// The same for the decoded body of every block of a PEM scan (a certification request's body can hold a challenge
-/// password): wiped when the scan is done with, whichever way the loop over its blocks leaves it.
-struct WipePemBodiesOnExit {
-    sc::PemScan& scan;
-    ~WipePemBodiesOnExit() {
-        for (sc::PemBlock& block : scan.blocks)
-            if (block.der)
-                OPENSSL_cleanse(block.der->data(), block.der->size());
-    }
-};
-
 struct FileLeg {
     fsw::FsOps fs;
     std::function<fsw::RootState(const std::string&)> root_state;
@@ -1503,7 +1492,8 @@ struct Located {
                 continue;
             }
             FileObject object;
-            object.der.assign(o.der.begin(), o.der.end());
+            object.der.assign(reinterpret_cast<const unsigned char*>(o.der.data()),
+                              reinterpret_cast<const unsigned char*>(o.der.data()) + o.der.size());
             object.offset = o.offset;
             object.props = std::move(o.props);
             out.objects.push_back(std::move(object));
@@ -1523,8 +1513,9 @@ struct Located {
             }
             FileObject o;
             o.offset = block.offset;
+            const auto body_of = as_span(block.der->view());
             if (block.label == "TRUSTED CERTIFICATE") {
-                const auto body = as_span(*block.der);
+                const auto body = body_of;
                 const auto len = sc::der_object_length(body);
                 if (!len) {
                     detail::push_unique(out.gaps, {"partial", "unreadable_file"});
@@ -1533,7 +1524,7 @@ struct Located {
                 o.der.assign(body.begin(), body.begin() + static_cast<std::ptrdiff_t>(*len));
                 o.props = yuzu::certificates_x509::decode_trust_aux(body);
             } else {
-                o.der.assign(block.der->begin(), block.der->end());
+                o.der.assign(body_of.begin(), body_of.end());
             }
             out.objects.push_back(std::move(o));
         }

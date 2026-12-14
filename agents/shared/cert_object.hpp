@@ -15,8 +15,8 @@
  * `scan_pem_relatives` is the same framing for the four labels of the relatives of the certificate (X509 CRL,
  * CERTIFICATE REQUEST, NEW CERTIFICATE REQUEST, ATTRIBUTE CERTIFICATE, named by `relative_pem_kind`): it frames
  * those blocks and counts every other label, certificate labels included, in `other_blocks`; `scan_pem` itself
- * frames no label but its three. A throw that ends a scan zeroes every decoded body the scan holds; a scan that
- * returns hands its bodies to the caller, which wipes them when it is done.
+ * frames no label but its three. Each decoded body, and the base64 text it was decoded from, is held in
+ * SecretBytes (secret_bytes.hpp), so a refusal, a throw and the end of the scan each wipe it.
  *
  * IDENTITY. `object_id` is the SHA-256 of an object's exact bytes, 64 lowercase hex digits. The identity
  * of one place an object sits is `occ_id`: the first 16 bytes of SHA-256 over the object id and the fields
@@ -29,13 +29,13 @@
 
 #include <base64.hpp>
 #include <cert_der.hpp>
+#include <secret_bytes.hpp>
 #include <sha256.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <optional>
 #include <span>
 #include <string>
@@ -174,7 +174,7 @@ struct PemBlock {
     std::string label;
     std::size_t offset{0}; // of the BEGIN line, in the text scanned
     std::size_t length{0}; // from there to the end of the END line (or to where a malformed block stopped)
-    std::optional<std::string> der; // the decoded body; empty for a malformed block
+    std::optional<SecretBytes> der; // the decoded body; empty for a malformed block
 };
 
 struct PemScan {
@@ -183,33 +183,6 @@ struct PemScan {
 };
 
 namespace detail {
-
-/// Zeroes a text when it goes out of scope, a throw included. No libcrypto here, so the loop writes through a volatile
-/// pointer, which the compiler may not drop.
-struct WipeTextOnExit {
-    std::string& text;
-    ~WipeTextOnExit() {
-        volatile char* p = text.data();
-        for (std::size_t i = 0; i < text.size(); ++i)
-            p[i] = 0;
-    }
-};
-
-/// Zeroes the decoded body of every block of a scan when a throw ends the scan that fills it (a certification request's
-/// body can hold a challenge password). A scan that returns hands its bodies to the caller, which wipes them when it is
-/// done: the destructor then does nothing.
-struct WipePemBodiesOnThrow {
-    PemScan& scan;
-    int in_flight{std::uncaught_exceptions()};
-    ~WipePemBodiesOnThrow() {
-        if (std::uncaught_exceptions() == in_flight)
-            return;
-        for (PemBlock& block : scan.blocks)
-            if (block.der) {
-                const WipeTextOnExit wipe_body{*block.der};
-            }
-    }
-};
 
 inline constexpr std::string_view kPemBegin = "-----BEGIN ";
 inline constexpr std::string_view kPemEnd = "-----END ";
@@ -231,10 +204,9 @@ inline constexpr std::size_t kMaxPemLabel = 64;
 }
 
 /// The framing of `scan_pem`, for the labels `accept` names, into `scan`: every other label is counted in `other_blocks`.
-/// A block is framed in place, so a decoded body is only ever held by `scan`, which the guard covers.
+/// A block is framed in place, so a decoded body is only ever held by `scan`, whose blocks wipe their own bodies.
 template <class Accept>
 void scan_pem_labelled_into(PemScan& scan, std::string_view text, Accept accept) {
-    const WipePemBodiesOnThrow wipe_bodies{scan}; // the decoded bodies: a throw from anything below
     std::size_t at = detail::next_begin(text, 0);
     while (at != std::string_view::npos) {
         const std::size_t after_begin = at + detail::kPemBegin.size();
@@ -263,15 +235,14 @@ void scan_pem_labelled_into(PemScan& scan, std::string_view text, Accept accept)
             continue;
         }
         block.length = end + end_marker.size() - at;
-        std::string stripped;
-        const WipeTextOnExit wipe_stripped{stripped}; // the body's base64 text; reserved once, so it never moves
+        SecretBytes stripped; // the body's base64 text
         stripped.reserve(end - body_start);
         for (std::size_t i = body_start; i < end; ++i) {
             const char c = text[i];
             if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
-                stripped += c;
+                stripped.push_back(c);
         }
-        if (auto decoded = base64_decode(stripped); decoded && !decoded->empty())
+        if (auto decoded = base64_decode<SecretBytes>(stripped.view()); decoded && !decoded->empty())
             block.der = std::move(*decoded);
         at = detail::next_begin(text, end + end_marker.size());
     }

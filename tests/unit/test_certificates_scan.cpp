@@ -4618,56 +4618,54 @@ TEST_CASE("scan relatives: a request, bare or in a PEM block, has no bytes rows 
     CHECK(any_row_has(slice, "bytes|" + crl_id + "|0|" + std::to_string(crl.size()) + "|" + yuzu::shared::base64_encode(crl)));
 }
 
-TEST_CASE("scan relatives: the decoded body of a PEM relative block is zero at its original length once its guard is gone",
+TEST_CASE("scan relatives: the decoded body of a PEM relative block is wiped, at its original size, when its scan ends",
           "[certificates_scan][relatives][wipe]") {
     const std::string csr = str_of(rq::from_hex(rq::kRealCsrHex));
     REQUIRE(csr.find(rq::kChallengeSentinel) != std::string::npos); // the body holds the challenge password in clear
-    // a request block and a block whose body is not base64 (it has no decoded body, and the guard passes it by)
+    // a request block and a block whose body is not base64 (it has no decoded body)
     const std::string text = pem_labelled("CERTIFICATE REQUEST", csr) + "-----BEGIN X509 CRL-----\n@@@@\n-----END X509 CRL-----\n";
-    const auto all_zero = [](const std::string& s) {
-        return std::ranges::all_of(s, [](char c) { return c == '\0'; });
-    };
-    sc::PemScan normal = sc::scan_pem_relatives(text);
-    REQUIRE(normal.blocks.size() == 2);
-    REQUIRE(normal.blocks[0].der.has_value());
-    REQUIRE_FALSE(normal.blocks[1].der.has_value());
-    CHECK(*normal.blocks[0].der == csr); // the control: until the guard leaves, the body is there
+    const yuzu::test::WipeProbe probe;
+    const void* block = nullptr;
+    std::size_t cap = 0;
     {
-        const cd::WipePemBodiesOnExit guard{normal};
+        const sc::PemScan scan = sc::scan_pem_relatives(text);
+        REQUIRE(scan.blocks.size() == 2);
+        REQUIRE(scan.blocks[0].der.has_value());
+        REQUIRE_FALSE(scan.blocks[1].der.has_value());
+        CHECK(*scan.blocks[0].der == std::string_view(csr)); // the control: until the scan ends, the body is there
+        block = scan.blocks[0].der->data();
+        cap = scan.blocks[0].der->capacity();
     }
-    CHECK(normal.blocks[0].der->size() == csr.size()); // wiped in place, never released
-    CHECK(all_zero(*normal.blocks[0].der));
-    // a throw leaves the same way
-    sc::PemScan thrown = sc::scan_pem_relatives(text);
-    REQUIRE(thrown.blocks[0].der.has_value());
-    try {
-        const cd::WipePemBodiesOnExit guard{thrown};
-        throw std::runtime_error("x");
-    } catch (const std::runtime_error&) {
-    }
-    CHECK(thrown.blocks[0].der->size() == csr.size());
-    CHECK(all_zero(*thrown.blocks[0].der));
+    CHECK(yuzu::test::WipeProbe::wiped_once(block, cap));
+    CHECK(yuzu::test::WipeProbe::every_record_zero()); // the base64 texts of both blocks, wiped inside the scan, included
 }
 
-TEST_CASE("scan relatives: a throw inside the scan zeroes the decoded request body at its original length, with no caller guard",
+TEST_CASE("scan relatives: a throw inside the scan leaves the decoded request body in a block that is wiped when the scan dies",
           "[certificates_scan][relatives][wipe]") {
     const std::string csr = str_of(rq::from_hex(rq::kRealCsrHex));
     REQUIRE(csr.find(rq::kChallengeSentinel) != std::string::npos); // the body holds the challenge password in clear
     const std::string text = pem_labelled("CERTIFICATE REQUEST", csr) + pem_labelled("X509 CRL", str_of(rv::from_hex(rv::kCrlHex)));
-    sc::PemScan scan;
-    int calls = 0;
-    // the relative-label rule of scan_pem_relatives, throwing on the second block: the request is decoded and held by the scan
-    CHECK_THROWS_AS(sc::detail::scan_pem_labelled_into(scan, text,
-                                                       [&](std::string_view label) {
-                                                           if (++calls == 2)
-                                                               throw std::bad_alloc();
-                                                           return sc::relative_pem_kind(label).has_value();
-                                                       }),
-                    std::bad_alloc);
-    REQUIRE(scan.blocks.size() == 1);
-    REQUIRE(scan.blocks[0].der.has_value());
-    CHECK(scan.blocks[0].der->size() == csr.size()); // zeroed in place, never released
-    CHECK(std::ranges::all_of(*scan.blocks[0].der, [](char c) { return c == '\0'; }));
+    const yuzu::test::WipeProbe probe;
+    const void* block = nullptr;
+    std::size_t cap = 0;
+    {
+        sc::PemScan scan;
+        int calls = 0;
+        // the relative-label rule of scan_pem_relatives, throwing on the second block: the request is decoded and held by the scan
+        CHECK_THROWS_AS(sc::detail::scan_pem_labelled_into(scan, text,
+                                                           [&](std::string_view label) {
+                                                               if (++calls == 2)
+                                                                   throw std::bad_alloc();
+                                                               return sc::relative_pem_kind(label).has_value();
+                                                           }),
+                        std::bad_alloc);
+        REQUIRE(scan.blocks.size() == 1);
+        REQUIRE(scan.blocks[0].der.has_value());
+        CHECK(scan.blocks[0].der->size() == csr.size());
+        block = scan.blocks[0].der->data();
+        cap = scan.blocks[0].der->capacity();
+    }
+    CHECK(yuzu::test::WipeProbe::wiped_once(block, cap));
 }
 
 TEST_CASE("scan relatives: a PEM file with a certificate, a CRL block and a request block gives three objects of three kinds; another label is only counted",

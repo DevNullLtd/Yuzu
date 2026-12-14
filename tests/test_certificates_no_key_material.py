@@ -66,14 +66,11 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      wipe_read{read.bytes}` after the whole read and before `stamp_refused(f.stamp)`. The buffers are locals of
      `process`, so no behavioural test can read them after the return: the order is pinned on the text;
   7b. the decoded body of a PEM relative block (a request's can hold a challenge password) and the base64 text it
-     was decoded from are wiped on every exit (ADR-3010 D10c): in add_pem_relatives (certificates_scan.hpp) the
-     scan `shc::PemScan scan = shc::scan_pem_relatives(...)` is followed, as the next statement, by a
-     cd::WipePemBodiesOnExit bound to it; in scan_pem_labelled_into (cert_object.hpp) `std::string stripped;` is
-     followed, as the next statement, by a WipeTextOnExit bound to it, the first statement is a
-     WipePemBodiesOnThrow bound to the `PemScan&` parameter (a throw anywhere below zeroes the bodies the scan
-     holds), and every block is framed in place, `PemBlock& b = scan.blocks.emplace_back();` exactly once and no
-     by-value PemBlock local (a body is never held outside the scan the guard covers). The locals are ones no test
-     can read once the function has returned: the order is pinned on the text;
+     was decoded from are held in the wiping type (ADR-3010 D10c): in cert_object.hpp `PemBlock::der` is
+     `std::optional<SecretBytes>`, scan_pem_labelled_into declares `SecretBytes stripped;`, decodes with
+     `base64_decode<SecretBytes>(` and frames every block in place (`PemBlock& b = scan.blocks.emplace_back();` exactly
+     once), and neither cert_object.hpp nor certificates_scan.hpp names WipePemBodiesOnExit, WipePemBodiesOnThrow or
+     WipeTextOnExit;
   7c. no runtime socket (ADR-3010 container source): no file under the plugin source names `docker.sock`,
      `containerd.sock`, `podman.sock`, `sockaddr_un` or `AF_UNIX`, in code or in a string. A container store is read from
      its own metadata files (certificates_container_layers.hpp), never by asking a daemon.
@@ -720,53 +717,51 @@ def profile_wipe_findings(name: str, src: str) -> list[str]:
 
 PEM_SCAN_FILE = "certificates_scan.hpp"
 PEM_STRIP_FILE = "cert_object.hpp"
-PEM_SCAN_DECL = re.compile(r"\bshc::PemScan\s+(\w+)\s*=(?=\s*shc::scan_pem_relatives\s*\()")
-PEM_STRIPPED_DECL = re.compile(r"\bstd::string\s+(stripped)(?=\s*;)")
 PEM_INTO_HEADER = re.compile(r"\bvoid\s+scan_pem_labelled_into\s*\(\s*PemScan\s*&\s*(\w+)\s*,[^)]*\)\s*\{")
-PEM_BLOCK_LOCAL = re.compile(r"\bPemBlock\s+\w+\s*[;{=(]")
+PEM_BLOCK_STRUCT = re.compile(r"\bstruct\s+PemBlock\s*\{")
+PEM_GUARDS = re.compile(r"\b(?:WipePemBodiesOnExit|WipePemBodiesOnThrow|WipeTextOnExit)\b")
 
 
 def pem_wipe_guard_findings(name: str, src: str) -> list[str]:
-    """ADR-3010 D10c: the decoded body of a PEM relative block and the base64 text it was decoded from are wiped on
-    every exit. add_pem_relatives holds the scan of its blocks and declares its WipePemBodiesOnExit as the very next
-    statement; scan_pem_labelled_into declares its WipeTextOnExit as the very next statement after `std::string
-    stripped;`, opens with a WipePemBodiesOnThrow bound to its `PemScan&` parameter, and frames every block in place
-    (exactly one `PemBlock& b = <scan>.blocks.emplace_back();`, no by-value PemBlock local), so a decoded body is only
-    ever held by the scan the guard covers. So a return, a cut, a refusal or a throw after the acquire cannot skip the
-    wipe. No test can read a buffer a function frees at its own exit, so the text is the pin."""
+    """ADR-3010 D10c: the decoded body of a PEM relative block and the base64 text it was decoded from are held in the
+    wiping type, so a return, a cut, a refusal or a throw wipes them. cert_object.hpp: `PemBlock::der` is
+    `std::optional<SecretBytes>`, scan_pem_labelled_into declares `SecretBytes stripped;` and decodes with
+    `base64_decode<SecretBytes>(`, and frames every block in place (exactly one `PemBlock& b = <scan>.blocks.
+    emplace_back();`). Neither file names a wipe guard of the earlier kind."""
     if name not in (PEM_SCAN_FILE, PEM_STRIP_FILE):
         return []
     ident = lexh.lex(src, keep_strings=False)
-    decl, guard = (PEM_SCAN_DECL, "cd::WipePemBodiesOnExit") if name == PEM_SCAN_FILE else (PEM_STRIPPED_DECL, "WipeTextOnExit")
-    decls = list(decl.finditer(ident))
-    if len(decls) != 1:
-        return [f"{name}: expected 1 declaration for the {guard} pin, found {len(decls)} (update this gate)"]
-    rest = ident[_statement_end(ident, decls[0].end()):].lstrip()
     out = []
-    if not re.match(rf"const\s+{re.escape(guard)}\s+\w+\s*\{{\s*{decls[0].group(1)}\s*\}}\s*;", rest):
-        out.append(f"{name}: `{decls[0].group(1)}` is not followed, as the next statement, by its {guard} guard (a cut or a "
-                   "throw before the guard leaves the decoded PEM body unwiped)")
+    if PEM_GUARDS.search(ident):
+        out.append(f"{name}: names a PEM wipe guard (the decoded body and its text are owned by the wiping type)")
     if name == PEM_STRIP_FILE:
         out.extend(pem_scan_into_findings(name, ident))
     return out
 
 
 def pem_scan_into_findings(name: str, ident: str) -> list[str]:
-    """scan_pem_labelled_into (cert_object.hpp): its first statement is the WipePemBodiesOnThrow bound to its PemScan&
-    parameter, and every block is framed in place, so no decoded body is held outside the scan the guard covers."""
+    """cert_object.hpp: PemBlock::der and the stripped text of scan_pem_labelled_into are SecretBytes, the decode names
+    the SecretBytes instantiation, and every block is framed in place."""
+    out = []
+    struct = _function_body(ident, PEM_BLOCK_STRUCT)
+    if not re.search(r"\bstd::optional\s*<\s*SecretBytes\s*>\s+der\s*;", struct):
+        out.append(f"{name}: PemBlock::der is not `std::optional<SecretBytes>` (the decoded body of a PEM block is held in "
+                   "the wiping type)")
     header = PEM_INTO_HEADER.search(ident)
     if not header:
-        return [f"{name}: scan_pem_labelled_into is not found (renamed? update this gate)"]
+        return out + [f"{name}: scan_pem_labelled_into is not found (renamed? update this gate)"]
     scan_param = header.group(1)
     body = _function_body(ident, PEM_INTO_HEADER)
-    out = []
-    if not re.match(rf"\s*const\s+WipePemBodiesOnThrow\s+\w+\s*\{{\s*{scan_param}\s*\}}\s*;", body):
-        out.append(f"{name}: the first statement of scan_pem_labelled_into is not its WipePemBodiesOnThrow guard bound to "
-                   f"`{scan_param}` (a throw while the scan fills would leave the decoded bodies unwiped)")
+    if not re.search(r"(?<![\w:])SecretBytes\s+stripped\s*;", body):
+        out.append(f"{name}: scan_pem_labelled_into does not declare `SecretBytes stripped;` (the base64 text of a body is "
+                   "held in the wiping type)")
+    if not re.search(r"\bbase64_decode\s*<\s*SecretBytes\s*>\s*\(", body) or re.search(r"\bbase64_decode\s*\(", body):
+        out.append(f"{name}: scan_pem_labelled_into decodes with something other than base64_decode<SecretBytes>( (a "
+                   "plain decode leaves the body in a string no wipe covers)")
     in_place = re.findall(rf"\bPemBlock\s*&\s*\w+\s*=\s*{scan_param}\.blocks\.emplace_back\s*\(\s*\)\s*;", body)
-    if len(in_place) != 1 or PEM_BLOCK_LOCAL.search(body):
-        out.append(f"{name}: scan_pem_labelled_into must frame its blocks with exactly one `PemBlock& b = {scan_param}.blocks."
-                   "emplace_back();` and no by-value PemBlock local (a decoded body held outside the scan escapes the guard)")
+    if len(in_place) != 1:
+        out.append(f"{name}: scan_pem_labelled_into must frame its blocks with exactly one `PemBlock& b = {scan_param}."
+                   "blocks.emplace_back();`")
     return out
 
 
@@ -1513,18 +1508,19 @@ def self_check() -> list[str]:
     for bad in wipe_bad:
         if not read_wipe_guard_findings(DISCOVER_FILE, bad):
             errs.append(f"self-check: did not flag a mutated read shape: {bad!r}")
-    # 4c. the decoded body of a PEM relative block and its base64 text: each is followed, as the next statement, by its guard
+    # 4c. the decoded body of a PEM relative block and its base64 text are held in the wiping type
     scan_good = ("inline void add_pem_relatives(const std::string& text, cd::ParsedFile& out) {\n"
-                 "  shc::PemScan scan = shc::scan_pem_relatives(text);\n"
-                 "  const cd::WipePemBodiesOnExit wipe_bodies{scan};\n"
+                 "  const shc::PemScan scan = shc::scan_pem_relatives(text);\n"
                  "  for (const shc::PemBlock& block : scan.blocks) { out.objects.push_back(x); }\n"
                  "}\n")
-    strip_good = ("template <class Accept>\nvoid scan_pem_labelled_into(PemScan& scan, std::string_view text, Accept accept) {\n"
-                  "  const WipePemBodiesOnThrow wipe_bodies{scan};\n"
+    strip_good = ("struct PemBlock {\n"
+                  "  std::optional<SecretBytes> der;\n"
+                  "};\n"
+                  "template <class Accept>\nvoid scan_pem_labelled_into(PemScan& scan, std::string_view text, Accept accept) {\n"
                   "  PemBlock& block = scan.blocks.emplace_back();\n"
-                  "  std::string stripped;\n"
-                  "  const WipeTextOnExit wipe_stripped{stripped};\n"
+                  "  SecretBytes stripped;\n"
                   "  stripped.reserve(end - body_start);\n"
+                  "  if (auto decoded = base64_decode<SecretBytes>(stripped.view()); decoded) block.der = std::move(*decoded);\n"
                   "}\n")
     for file, good in ((PEM_SCAN_FILE, scan_good), (PEM_STRIP_FILE, strip_good)):
         if pem_wipe_guard_findings(file, good):
@@ -1532,36 +1528,22 @@ def self_check() -> list[str]:
     if pem_wipe_guard_findings("certificates_discover.hpp", "int x;\n"):
         errs.append("self-check: applied the PEM wipe rule to another file")
     pem_bad = (
-        (PEM_SCAN_FILE, scan_good.replace("  const cd::WipePemBodiesOnExit wipe_bodies{scan};\n", "")),                 # guard removed
-        (PEM_SCAN_FILE, scan_good.replace("  const cd::WipePemBodiesOnExit wipe_bodies{scan};\n",
-                                          "  // const cd::WipePemBodiesOnExit wipe_bodies{scan};\n")),                   # a comment only
-        (PEM_SCAN_FILE, scan_good.replace("  const cd::WipePemBodiesOnExit wipe_bodies{scan};\n",
-                                          '  auto s = "const cd::WipePemBodiesOnExit wipe_bodies{scan};";\n')),         # a string only
-        (PEM_SCAN_FILE, scan_good.replace("  const cd::WipePemBodiesOnExit wipe_bodies{scan};\n",
-                                          "  if (text.empty()) return;\n  const cd::WipePemBodiesOnExit wipe_bodies{scan};\n")),  # a return first
-        (PEM_SCAN_FILE, scan_good.replace("wipe_bodies{scan}", "wipe_bodies{other}")),                                   # a guard of another scan
-        (PEM_SCAN_FILE, scan_good + "inline void again(const std::string& t) {\n  shc::PemScan second = shc::scan_pem_relatives(t);\n}\n"),  # a second scan, unguarded
-        (PEM_STRIP_FILE, strip_good.replace("  const WipeTextOnExit wipe_stripped{stripped};\n", "")),
-        (PEM_STRIP_FILE, strip_good.replace("  const WipeTextOnExit wipe_stripped{stripped};\n",
-                                            "  // const WipeTextOnExit wipe_stripped{stripped};\n")),
-        (PEM_STRIP_FILE, strip_good.replace("  const WipeTextOnExit wipe_stripped{stripped};\n  stripped.reserve(end - body_start);\n",
-                                            "  stripped.reserve(end - body_start);\n  const WipeTextOnExit wipe_stripped{stripped};\n")),  # after the reserve
-        (PEM_STRIP_FILE, strip_good.replace("wipe_stripped{stripped}", "wipe_stripped{other}")),
-        (PEM_STRIP_FILE, strip_good.replace("std::string stripped;", "std::string text;")),                              # the declaration gone
-        (PEM_STRIP_FILE, strip_good.replace("  const WipePemBodiesOnThrow wipe_bodies{scan};\n", "")),                    # the scan guard removed
-        (PEM_STRIP_FILE, strip_good.replace("  const WipePemBodiesOnThrow wipe_bodies{scan};\n",
-                                            "  // const WipePemBodiesOnThrow wipe_bodies{scan};\n")),                  # a comment only
-        (PEM_STRIP_FILE, strip_good.replace("  const WipePemBodiesOnThrow wipe_bodies{scan};\n",
-                                            '  auto s = "const WipePemBodiesOnThrow wipe_bodies{scan};";\n')),        # a string only
-        (PEM_STRIP_FILE, strip_good.replace("  const WipePemBodiesOnThrow wipe_bodies{scan};\n",
-                                            "  std::size_t at = 0;\n  const WipePemBodiesOnThrow wipe_bodies{scan};\n")),  # not the first statement
-        (PEM_STRIP_FILE, strip_good.replace("wipe_bodies{scan}", "wipe_bodies{other}")),                                # a guard of another name
+        (PEM_SCAN_FILE, scan_good.replace("  const shc::PemScan scan", "  const cd::WipePemBodiesOnExit wipe_bodies{scan};\n  const shc::PemScan scan")),  # a guard named
+        (PEM_STRIP_FILE, strip_good.replace("std::optional<SecretBytes> der;", "std::optional<std::string> der;")),         # the body a string
+        (PEM_STRIP_FILE, strip_good.replace("std::optional<SecretBytes> der;", "std::string der;")),
+        (PEM_STRIP_FILE, strip_good.replace("  SecretBytes stripped;\n", "  std::string stripped;\n")),                  # the text a string
+        (PEM_STRIP_FILE, strip_good.replace("  SecretBytes stripped;\n", "  // SecretBytes stripped;\n")),                # a comment only
+        (PEM_STRIP_FILE, strip_good.replace("  SecretBytes stripped;\n", '  auto s = "SecretBytes stripped;";\n')),         # a string only
+        (PEM_STRIP_FILE, strip_good.replace("base64_decode<SecretBytes>(", "base64_decode(")),                               # a plain decode
+        (PEM_STRIP_FILE, strip_good.replace("base64_decode<SecretBytes>(", "base64_decode<std::string>(")),
+        (PEM_STRIP_FILE, strip_good.replace("  stripped.reserve(end - body_start);\n", "  stripped.reserve(end - body_start);\n  auto again = base64_decode(x);\n")),  # a second, plain decode
+        (PEM_STRIP_FILE, strip_good.replace("  SecretBytes stripped;\n", "  SecretBytes stripped;\n  const WipeTextOnExit wipe_stripped{stripped};\n")),  # a guard named
         (PEM_STRIP_FILE, strip_good.replace("  PemBlock& block = scan.blocks.emplace_back();\n",
-                                            "  PemBlock block;\n  block.der = std::move(*decoded);\n"
-                                            "  scan.blocks.push_back(std::move(block));\n")),                            # a by-value block, decoded then pushed
+                                            "  PemBlock block;\n  scan.blocks.push_back(std::move(block));\n")),                # a by-value block
         (PEM_STRIP_FILE, strip_good.replace("  PemBlock& block = scan.blocks.emplace_back();\n",
                                             "  PemBlock& block = scan.blocks.emplace_back();\n  PemBlock& again = scan.blocks.emplace_back();\n")),  # a second one
         (PEM_STRIP_FILE, strip_good.replace("scan_pem_labelled_into", "scan_pem_labelled")),                             # the function renamed
+        (PEM_STRIP_FILE, strip_good.replace("struct PemBlock", "struct PemPiece")),                                    # the struct renamed
     )
     for file, bad in pem_bad:
         if not pem_wipe_guard_findings(file, bad):

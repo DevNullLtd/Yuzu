@@ -338,19 +338,18 @@ inline constexpr std::array<shc::Kind, 6> kRelativeKinds = {shc::Kind::crl,     
 /// and no object. Every other label is counted by the framing and never decoded. The decoded bodies are wiped on every
 /// exit; each object holds its own copy of its body (object_of), which the driver wipes when it is done with the item.
 inline void add_pem_relatives(std::string_view text, cd::ParsedFile& out) {
-    shc::PemScan scan = shc::scan_pem_relatives(text);
-    const cd::WipePemBodiesOnExit wipe_bodies{scan}; // the decoded bodies: every exit below, a throw included
+    const shc::PemScan scan = shc::scan_pem_relatives(text); // each decoded body is a SecretBytes: wiped when the scan ends
     for (const shc::PemBlock& block : scan.blocks) {
         if (out.objects.size() >= cd::kMaxCertsPerContainer) {
             cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
             break;
         }
         const shc::Kind kind = *shc::relative_pem_kind(block.label); // scan_pem_relatives frames no other label
-        if (!block.der || !first_accepting(*block.der, std::span<const shc::Kind>(&kind, 1))) {
+        if (!block.der || !first_accepting(block.der->view(), std::span<const shc::Kind>(&kind, 1))) {
             cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
             continue;
         }
-        out.objects.push_back(ssh::detail::object_of(*block.der, kind, block.offset, std::nullopt, "pem", false));
+        out.objects.push_back(ssh::detail::object_of(block.der->view(), kind, block.offset, std::nullopt, "pem", false));
     }
 }
 
