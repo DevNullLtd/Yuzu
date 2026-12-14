@@ -1157,6 +1157,10 @@ TEST_CASE("protocols legs: a UTF-8 mark is stripped, UTF-16 or binary text is re
     CHECK(g.rows[1].find("|server|explicit|") != std::string::npos); // the first directive was not mangled
     CHECK(g.rows[1].find("|tls-version-min|1.3") != std::string::npos);
     CHECK(g.end.state == CoverageState::complete);
+    // The mark is skipped by view, so what follows it is still judged: a mark and then a NUL byte is binary.
+    Fake bn;
+    bn.files["/etc/ssh/sshd_config"] = std::string("\xEF\xBB\xBF" "Ciphers a\0b\n", 15);
+    CHECK(collect(find(plan_linux(), "linux.sshd"), bn).end.reason == reason::unsupported_encoding);
 
     // A UTF-16 sshd_config is not parsed: partial, no rows and no default rows.
     Fake u;

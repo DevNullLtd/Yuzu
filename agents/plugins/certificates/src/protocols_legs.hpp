@@ -662,19 +662,20 @@ public:
         }
         present_ = true;
         const detail::WipeOnExit wipe_text{fr.text}; // wiped when `use` returns or throws
+        std::string_view text = fr.text;
         if (decode == Decode::text) {
-            if (fr.text.starts_with("\xEF\xBB\xBF")) // a UTF-8 byte-order mark is not part of the first line
-                fr.text.erase(0, 3);
-            const bool utf16_mark = fr.text.starts_with("\xFF\xFE") || fr.text.starts_with("\xFE\xFF");
-            if (utf16_mark || fr.text.find('\0') != std::string::npos) { // UTF-16 or binary: no line walker reads it
+            if (text.starts_with("\xEF\xBB\xBF")) // a UTF-8 byte-order mark is not part of the first line
+                text.remove_prefix(3);
+            const bool utf16_mark = text.starts_with("\xFF\xFE") || text.starts_with("\xFE\xFF");
+            if (utf16_mark || text.find('\0') != std::string_view::npos) { // UTF-16 or binary: no line walker reads it
                 end_.partial(reason::unsupported_encoding);
                 return true;
             }
         }
-        live_ += fr.text.size();
+        live_ += text.size();
         peak_ = (std::max)(peak_, live_); // parenthesised: a Windows header may define the max macro
-        const bool more = use(std::as_const(path), std::string_view(fr.text));
-        live_ -= fr.text.size();
+        const bool more = use(std::as_const(path), text);
+        live_ -= text.size();
         return more && !end_.interrupted;
     }
 
