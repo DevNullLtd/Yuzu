@@ -37,10 +37,14 @@ namespace {
     return p;
 }
 
-// The shared reader's network mounts. A table it could not read in full, or a line it could not parse, is a mount this
-// plan did not see, so the plan refuses the table instead of walking with part of a guard.
+// The shared reader's network mounts, normalised once so the root plan and every leg built from the list agree. A table it
+// could not read in full, or a line it could not parse, is a mount this plan did not see, so the plan refuses the table
+// instead of walking with part of a guard.
 [[nodiscard]] std::optional<std::vector<std::string>> read_network_mounts() {
-    return shared::fs_walk::whole_mounts(shared::fs_walk::read_network_mounts());
+    auto whole = shared::fs_walk::whole_mounts(shared::fs_walk::read_network_mounts());
+    if (!whole)
+        return std::nullopt;
+    return normalise_mounts(*whole);
 }
 
 } // namespace
@@ -129,6 +133,14 @@ std::vector<std::string> node_candidate_roots() {
 #endif
 }
 
+std::vector<std::string> normalise_mounts(const std::vector<std::string>& mount_points) {
+    std::vector<std::string> out;
+    for (const auto& m : mount_points)
+        if (!m.empty())
+            out.push_back(strip_trailing_slash(m));
+    return out;
+}
+
 Targets plan_targets(const std::vector<std::string>& candidates, const std::vector<std::string>& network_mount_points,
                      bool table_ok) {
     Targets t;
@@ -136,10 +148,7 @@ Targets plan_targets(const std::vector<std::string>& candidates, const std::vect
         t.mount_table_unreadable = true;
         return t;
     }
-    std::vector<std::string> mounts;
-    for (const auto& m : network_mount_points)
-        if (!m.empty())
-            mounts.push_back(strip_trailing_slash(m));
+    const std::vector<std::string> mounts = normalise_mounts(network_mount_points);
 
     for (const auto& root : candidates) {
         if (std::ranges::any_of(mounts, [&](const std::string& m) { return within(root, m); })) {

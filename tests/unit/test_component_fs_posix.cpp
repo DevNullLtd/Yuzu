@@ -180,6 +180,15 @@ TEST_CASE("component_legs: plan_targets drops a root on or under a network mount
         CHECK(t.roots == std::vector<std::string>{"/opt"});
         CHECK(t.network_mounts == std::vector<std::string>{"/opt/share"});
     }
+    SECTION("normalise_mounts strips trailing slashes, keeps / and order, drops the empty (#8484)") {
+        CHECK(normalise_mounts({"/mnt/nfs/", "", "/", "//", "/opt/share", "/mnt/nfs"}) ==
+              std::vector<std::string>{"/mnt/nfs", "/", "/", "/opt/share", "/mnt/nfs"});
+        CHECK(normalise_mounts({}).empty());
+        // The planned list is what the listing leg is built from, so a slashed mount guards its subtree there too.
+        const auto t = plan_targets({"/mnt"}, normalise_mounts({"/mnt/nfs/"}), true);
+        CHECK(t.network_mounts == std::vector<std::string>{"/mnt/nfs"});
+        CHECK(plan_targets({"/mnt/nfs/java"}, {"/mnt/nfs/"}, true).roots_network_skipped == 1);
+    }
     SECTION("a network-mounted / drops every root") {
         const auto t = plan_targets({"/opt", "/usr/lib/jvm"}, {"/"}, true);
         CHECK(t.roots.empty());

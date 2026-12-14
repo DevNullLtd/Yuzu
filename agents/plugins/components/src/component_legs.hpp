@@ -136,6 +136,11 @@ using ChildLister = std::function<std::optional<std::vector<std::string>>(const 
 /// reported, never skipped silently.
 [[nodiscard]] std::vector<std::string> native_excluded_dirs();
 
+/// Pure. The mount points every consumer of one run's table must be built from: each with its trailing
+/// slashes removed (`/` stays) and the empty ones dropped, so a mount `/mnt/nfs/` guards `/mnt/nfs/x` in the
+/// listing leg exactly as it does in the root plan (#8484). Order and duplicates are kept.
+[[nodiscard]] std::vector<std::string> normalise_mounts(const std::vector<std::string>& mount_points);
+
 /// Pure. Keeps the `candidates` that are not on or under one of `network_mount_points` (a segment
 /// match: /opt/java2 is not under /opt/java), counting the rest; every mount strictly below a kept
 /// root goes into network_mounts. `table_ok` false: no roots, mount_table_unreadable set.
