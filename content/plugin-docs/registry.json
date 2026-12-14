@@ -653,7 +653,7 @@
       },
       "default": null,
       "definition_id": "windows.registry.delete_user_value",
-      "description": "The registry value name to delete. Empty deletes the key's default value.",
+      "description": "The registry value name to delete. Empty deletes the key's default value. The Actions tab does not send an empty name: use POST /api/command and leave name out.\n",
       "name": "name",
       "required": true,
       "type": "string"
@@ -884,7 +884,7 @@
       },
       "default": null,
       "definition_id": "windows.registry.set_user_value",
-      "description": "The registry value name to write. Empty writes the key's default value. At most 16,383 bytes.",
+      "description": "The registry value name to write. Empty writes the key's default value. The Actions tab does not send an empty name: use POST /api/command and leave name out. At most 16,383 bytes.\n",
       "name": "name",
       "required": true,
       "type": "string"
@@ -956,7 +956,7 @@
       "constraints": null,
       "default": null,
       "definition_id": "windows.registry.set_value",
-      "description": "The value name to write, e.g. \"InstallPath\". Empty writes the key's default value. At most 16,383 bytes.\n",
+      "description": "The value name to write, e.g. \"InstallPath\". Empty writes the key's default value. The Actions tab does not send an empty name: use POST /api/command and leave name out. At most 16,383 bytes.\n",
       "name": "name",
       "required": true,
       "type": "string"

@@ -258,8 +258,8 @@ class RegistryDefinitionPins(unittest.TestCase):
                 self.assertGreaterEqual(_version(_spec(action)["compatibility"]["minAgentVersion"]), (0, 15, 0))
 
     def test_definition_versions_and_the_plugin_doc_version(self):
-        want = {"get_value": "1.2.0", "set_value": "1.1.0", "delete_value": "1.1.0", "delete_key": "1.2.0",
-                "set_user_value": "1.0.0", "delete_user_value": "1.0.0", "apply": "1.0.0"}
+        want = {"get_value": "1.2.0", "set_value": "1.2.0", "delete_value": "1.1.0", "delete_key": "1.2.0",
+                "set_user_value": "1.1.0", "delete_user_value": "1.1.0", "apply": "1.0.0"}
         got = {d["spec"]["execution"]["action"]: d["metadata"]["version"] for d in _definitions().values()}
         for action, version in want.items():
             with self.subTest(action=action):
