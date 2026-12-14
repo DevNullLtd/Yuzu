@@ -207,6 +207,23 @@ struct WriteFence {
 /// The answer of a fenced write that has one outcome beside `stale`.
 enum class FencedWrite { stored, stale };
 
+/// A SHA-256 digest: 32 raw bytes.
+using Sha256Digest = std::array<std::uint8_t, 32>;
+
+/// Where the digest pass stands: the next pending file is the first after (after_size, after_row).
+struct DigestPosition {
+    int64_t after_size{0};
+    int64_t after_row{0};
+};
+
+/// What record_digest did. `not_matching`: the row does not read pending with the size and time
+/// that were hashed (a refresh re-armed it), so the digest describes other bytes and is not kept.
+enum class DigestRecord { recorded, not_matching, stale };
+
+/// A hash outcome that stores no digest: the file waits (`pending`, with the reason it could not be
+/// read yet), is passed over for good (`skipped`) or could not be read (`unreadable`).
+enum class DigestState { pending, skipped, unreadable };
+
 /// A file's 16-byte identity on its volume. Sixteen zero bytes is a valid identity.
 using FileId = std::array<std::uint8_t, 16>;
 
@@ -404,6 +421,20 @@ public:
     /// several names answers one path. A pending row with no name is passed over.
     [[nodiscard]] std::expected<std::vector<PendingFile>, std::string>
     pending_batch(int64_t after_size, int64_t after_row, int64_t limit);
+    /// Keeps the digest of the file as it was hashed, and moves the digest position, in one
+    /// transaction. Only a row that still reads pending with this `size` and `mtime_ns` takes it
+    /// (`not_matching` otherwise, and the position moves all the same so the pass goes on); a stale
+    /// fence stores nothing and leaves the position.
+    [[nodiscard]] std::expected<DigestRecord, std::string>
+    record_digest(const WriteFence& fence, int64_t file_row, int64_t size, int64_t mtime_ns,
+                  const Sha256Digest& sha256, std::span<const std::uint8_t> continuity,
+                  const DigestPosition& next, int64_t now);
+    /// Records why a pending file stored no digest and moves the digest position, in one
+    /// transaction. `reason` is a token, never empty text for a skipped or unreadable file; sha256
+    /// stays NULL. Only a row that still reads pending changes; a stale fence stores nothing.
+    [[nodiscard]] std::expected<FencedWrite, std::string>
+    set_hash_state(const WriteFence& fence, int64_t file_row, DigestState state,
+                   std::string_view reason, const DigestPosition& next);
     /// The store-wide digest position. A missing or negative key is an error, never a default.
     [[nodiscard]] std::expected<DigestCursor, std::string> digest_cursor();
 
@@ -452,6 +483,7 @@ private:
     /// `reason`; pending, it becomes skipped; any other state (a digest included) is left alone.
     std::expected<int64_t, std::string> put_placeholder_locked(const FileInfo& f,
                                                                std::string_view reason);
+    std::expected<void, std::string> write_digest_position_locked(const DigestPosition& next);
     std::expected<void, std::string> write_progress_locked(int64_t volume_id,
                                                            const BaselineProgress& progress,
                                                            int64_t now);

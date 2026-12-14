@@ -74,6 +74,11 @@ int bind_one(sqlite3_stmt* s, int i, int64_t v) { return sqlite3_bind_int64(s, i
 int bind_one(sqlite3_stmt* s, int i, const FileId& v) {
     return sqlite3_bind_blob(s, i, v.data(), static_cast<int>(v.size()), SQLITE_TRANSIENT);
 }
+int bind_one(sqlite3_stmt* s, int i, std::span<const std::uint8_t> v) {
+    // An empty span binds SQL NULL: no continuity, never an empty blob.
+    return v.empty() ? sqlite3_bind_null(s, i)
+                     : sqlite3_bind_blob(s, i, v.data(), static_cast<int>(v.size()), SQLITE_TRANSIENT);
+}
 int bind_one(sqlite3_stmt* s, int i, std::string_view v) {
     // A null data pointer would bind SQL NULL, which no text column here accepts.
     return sqlite3_bind_text(s, i, v.data() ? v.data() : "", static_cast<int>(v.size()),
@@ -1207,6 +1212,73 @@ ImprintDb::reset_progress(const WriteFence& fence, int64_t volume_id,
         fresh.policy = fence.policy;
         fresh.volume_identity = std::string{volume_identity};
         if (auto r = write_progress_locked(volume_id, fresh, now); !r)
+            return std::unexpected(std::move(r.error()));
+        return FencedWrite::stored;
+    });
+}
+
+std::expected<void, std::string> ImprintDb::write_digest_position_locked(const DigestPosition& next) {
+    for (const auto& [key, value] : {std::pair<std::string_view, int64_t>{"digest_after_size", next.after_size},
+                                     std::pair<std::string_view, int64_t>{"digest_after_row", next.after_row}}) {
+        if (auto r = run_write(db_.get(), "INSERT OR REPLACE INTO config(key, value) VALUES (?1, ?2)",
+                               key, std::to_string(value));
+            !r)
+            return r;
+    }
+    return {};
+}
+
+std::expected<DigestRecord, std::string>
+ImprintDb::record_digest(const WriteFence& fence, int64_t file_row, int64_t size, int64_t mtime_ns,
+                         const Sha256Digest& sha256, std::span<const std::uint8_t> continuity,
+                         const DigestPosition& next, int64_t now) {
+    return in_write_txn([&]() -> std::expected<DigestRecord, std::string> {
+        const auto holds = fence_holds_locked(fence);
+        if (!holds)
+            return std::unexpected(std::move(holds.error()));
+        if (!*holds)
+            return DigestRecord::stale;
+        // RETURNING, never sqlite3_changes(): the answer is the row this statement updated.
+        auto stmt = prepare(db_.get(),
+                            "UPDATE files SET sha256 = ?2, continuity = ?3, hash_state = 'hashed', "
+                            "hash_reason = '', hashed_at = ?4 WHERE file_row = ?1 AND size = ?5 AND "
+                            "mtime_ns = ?6 AND hash_state = 'pending' RETURNING file_row");
+        if (!stmt)
+            return std::unexpected(std::move(stmt.error()));
+        if (!bind_all(stmt->get(), file_row, std::span<const std::uint8_t>{sha256}, continuity, now, size,
+                      mtime_ns))
+            return std::unexpected(std::format("record digest: bind: {}", sqlite3_errmsg(db_.get())));
+        int rc = sqlite3_step(stmt->get());
+        const bool matched = rc == SQLITE_ROW;
+        if (matched)
+            rc = sqlite3_step(stmt->get());
+        if (rc != SQLITE_DONE)
+            return std::unexpected(std::format("record digest: {}", sqlite3_errmsg(db_.get())));
+        if (auto r = write_digest_position_locked(next); !r)
+            return std::unexpected(std::move(r.error()));
+        return matched ? DigestRecord::recorded : DigestRecord::not_matching;
+    });
+}
+
+std::expected<FencedWrite, std::string>
+ImprintDb::set_hash_state(const WriteFence& fence, int64_t file_row, DigestState state,
+                          std::string_view reason, const DigestPosition& next) {
+    return in_write_txn([&]() -> std::expected<FencedWrite, std::string> {
+        const auto holds = fence_holds_locked(fence);
+        if (!holds)
+            return std::unexpected(std::move(holds.error()));
+        if (!*holds)
+            return FencedWrite::stale;
+        const char* name = state == DigestState::skipped      ? "skipped"
+                           : state == DigestState::unreadable ? "unreadable"
+                                                              : "pending";
+        if (auto r = run_write(db_.get(),
+                               "UPDATE files SET hash_state = ?2, hash_reason = ?3, sha256 = NULL, "
+                               "continuity = NULL WHERE file_row = ?1 AND hash_state = 'pending'",
+                               file_row, std::string_view{name}, reason);
+            !r)
+            return std::unexpected(std::move(r.error()));
+        if (auto r = write_digest_position_locked(next); !r)
             return std::unexpected(std::move(r.error()));
         return FencedWrite::stored;
     });

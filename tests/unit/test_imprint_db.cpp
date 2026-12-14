@@ -1646,6 +1646,104 @@ TEST_CASE("imprint db: the pending selections use no temporary b-tree", "[imprin
               .find("files_pending_by_size") != std::string::npos);
 }
 
+TEST_CASE("imprint db: a digest is recorded only on the row that was hashed", "[imprint][db][digest]") {
+    Store s{"yuzu_test_imprint_record_digest_"};
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume,
+                                     std::vector{enumerated("d", "a", 1, 10), enumerated("d", "b", 2, 20)}, {},
+                                     position(fence, "c"), 1) == EnumerationStore::stored);
+    const auto pending = *s.db->pending_batch(-1, 0, 10);
+    REQUIRE(pending.size() == 2);
+    Sha256Digest sha{};
+    sha.fill(0xab);
+    const std::vector<std::uint8_t> continuity{1, 2, 3};
+    const auto row_of = [&](const char* name) {
+        return std::stoll(count_of(s, std::string{"SELECT file_row FROM paths WHERE name = '"} + name + "'"));
+    };
+
+    // A matching row takes the digest, an empty reason and the time; the position moves with it.
+    const auto a = pending[0];
+    CHECK(*s.db->record_digest(fence, a.file_row, a.size, a.mtime_ns, sha, continuity, {a.size, a.file_row}, 77) ==
+          DigestRecord::recorded);
+    CHECK(count_of(s, "SELECT hash_state || '/' || hex(sha256) || '/' || hex(continuity) || '/' || hashed_at || "
+                      "'/[' || hash_reason || ']' FROM files WHERE file_row = " + std::to_string(a.file_row)) ==
+          "hashed/" + [] {
+              std::string hex;
+              for (int i = 0; i < 32; ++i)
+                  hex += "AB";
+              return hex;
+          }() + "/010203/77/[]");
+    CHECK(*s.db->digest_cursor() == DigestCursor{a.size, a.file_row, 0, 0});
+    CHECK(s.db->pending_batch(a.size, a.file_row, 10)->size() == 1);
+    CHECK(row_of("a") == a.file_row);
+
+    // A row a refresh re-armed (another size) is not recorded; the digest would describe other bytes.
+    const auto b = pending[1];
+    auto changed = enumerated("d", "b", 2, 21);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{changed}, {}, position(fence, "c"), 2) ==
+            EnumerationStore::stored);
+    CHECK(*s.db->record_digest(fence, b.file_row, b.size, b.mtime_ns, sha, continuity, {b.size, b.file_row}, 78) ==
+          DigestRecord::not_matching);
+    CHECK(count_of(s, "SELECT hash_state || '/' || (sha256 IS NULL) FROM files WHERE file_row = " +
+                          std::to_string(b.file_row)) == "pending/1");
+    CHECK(s.db->digest_cursor()->after_size == b.size); // the pass still moves on
+    // A row that is not pending is not recorded either.
+    CHECK(*s.db->record_digest(fence, a.file_row, a.size, a.mtime_ns, sha, continuity, {a.size, a.file_row}, 79) ==
+          DigestRecord::not_matching);
+    CHECK(count_of(s, "SELECT hashed_at FROM files WHERE file_row = " + std::to_string(a.file_row)) == "77");
+}
+
+TEST_CASE("imprint db: a file that stored no digest keeps a reason and sha256 stays NULL",
+          "[imprint][db][digest]") {
+    Store s{"yuzu_test_imprint_hash_state_"};
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(
+                fence, s.volume,
+                std::vector{enumerated("d", "a", 1, 1), enumerated("d", "b", 2, 2), enumerated("d", "c", 3, 3)}, {},
+                position(fence, "c"), 1) == EnumerationStore::stored);
+    const auto rows = *s.db->pending_batch(-1, 0, 10);
+    REQUIRE(rows.size() == 3);
+    const auto state_of = [&](const PendingFile& f) {
+        return count_of(s, "SELECT hash_state || '/' || hash_reason || '/' || (sha256 IS NULL) FROM files WHERE "
+                           "file_row = " + std::to_string(f.file_row));
+    };
+    REQUIRE(*s.db->set_hash_state(fence, rows[0].file_row, DigestState::pending, "changed", {rows[0].size, rows[0].file_row}) ==
+            FencedWrite::stored);
+    REQUIRE(*s.db->set_hash_state(fence, rows[1].file_row, DigestState::skipped, "link", {rows[1].size, rows[1].file_row}) ==
+            FencedWrite::stored);
+    REQUIRE(*s.db->set_hash_state(fence, rows[2].file_row, DigestState::unreadable, "access_denied",
+                                  {rows[2].size, rows[2].file_row}) == FencedWrite::stored);
+    CHECK(state_of(rows[0]) == "pending/changed/1");
+    CHECK(state_of(rows[1]) == "skipped/link/1");
+    CHECK(state_of(rows[2]) == "unreadable/access_denied/1");
+    CHECK(*s.db->digest_cursor() == DigestCursor{rows[2].size, rows[2].file_row, 0, 0});
+    // Only the pending one is offered again, and a skipped row is never returned.
+    CHECK(s.db->pending_batch(-1, 0, 10)->size() == 1);
+    // A row that is not pending is not rewritten.
+    REQUIRE(*s.db->set_hash_state(fence, rows[1].file_row, DigestState::unreadable, "x", {0, 0}) ==
+            FencedWrite::stored);
+    CHECK(state_of(rows[1]) == "skipped/link/1");
+}
+
+TEST_CASE("imprint db: a digest planned under settings that are gone is not recorded",
+          "[imprint][db][digest]") {
+    Store s{"yuzu_test_imprint_digest_stale_"};
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{enumerated("d", "a", 1, 10)}, {},
+                                     position(fence, "c"), 1) == EnumerationStore::stored);
+    const auto f = (*s.db->pending_batch(-1, 0, 10))[0];
+    SettingsChange list;
+    list.excluded_dirs = std::vector<std::string>{"/srv/x"};
+    REQUIRE(s.db->update_settings(list).has_value());
+    Sha256Digest sha{};
+    CHECK(*s.db->record_digest(fence, f.file_row, f.size, f.mtime_ns, sha, {}, {f.size, f.file_row}, 5) ==
+          DigestRecord::stale);
+    CHECK(*s.db->set_hash_state(fence, f.file_row, DigestState::skipped, "link", {f.size, f.file_row}) ==
+          FencedWrite::stale);
+    CHECK(count_of(s, "SELECT hash_state FROM files") == "pending");
+    CHECK(*s.db->digest_cursor() == DigestCursor{});
+}
+
 namespace {
 
 /// One directory `name` under `parent` holding `files` names; coldest first by `when`.
