@@ -394,6 +394,19 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
             return dir;
         };
 
+        // The folder the walk's depth gap would name for a name in `dir`: the ancestor of `dir` one level deeper than the
+        // walk enters (a walk of the volume stops at the first folder past kMaxPositionDepth and names it), or `dir`
+        // itself when it is that folder. Every name beneath one such folder gives the same gap, whatever its depth.
+        const auto boundary_folder = [&](const std::string& dir) {
+            std::size_t at = in.unit.mount_point.size();
+            for (std::size_t level = 0; level <= fsr::kMaxPositionDepth; ++level) {
+                at = dir.find('/', at + 1);
+                if (at == std::string::npos)
+                    return dir;
+            }
+            return dir.substr(0, at);
+        };
+
         // One matched name to its rows, the one code both sources use, in the two steps NtfsEmit names so that a
         // file's names are counted all or none. `make_name` reads the name's facts and builds its rows and counts
         // nothing: what counting it does (the folder's tally, a gap) waits in `made_per_dir` and `effects`, and its
@@ -428,7 +441,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
             if (from_records && static_cast<std::size_t>(std::count(
                                     dir.begin() + static_cast<std::ptrdiff_t>(in.unit.mount_point.size()), dir.end(),
                                     '/')) > fsr::kMaxPositionDepth)
-                return refuse_folder(dir, fsr::GapCause::depth);
+                return refuse_folder(boundary_folder(dir), fsr::GapCause::depth);
             const std::string full = fsw::walk_detail::join(dir, e.name);
             if (per_dir[dir].matches + made_per_dir[dir] >= kMaxMatchesPerDirectory) {
                 effects.push_back([&, dir] {

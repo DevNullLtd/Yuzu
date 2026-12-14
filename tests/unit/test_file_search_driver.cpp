@@ -4090,6 +4090,23 @@ TEST_CASE("file_search driver: an NTFS match deeper than the walk enters is a de
     CHECK(rows_of_kind(Run{{r}}, "gap|") == Strs{"gap|/C:" + deep + "/e|depth"});
 }
 
+TEST_CASE("file_search driver: an NTFS depth gap names the folder at the boundary, however far below it the match lies",
+          "[file_search][file_search_driver][ntfs]") {
+    std::string deep;
+    for (std::size_t i = 0; i < fsr::kMaxPositionDepth; ++i)
+        deep += "/d";
+    NtfsRig n;
+    n.record(0, 100, 20, deep + "/e/yuzu-fs-control-1.bin");         // one level past the limit: the folder itself
+    n.record(0, 100, 21, deep + "/e/f/yuzu-fs-control-2.bin");       // two past it
+    n.record(0, 100, 22, deep + "/e/f/g/h/yuzu-fs-control-3.bin");   // four past it
+    n.record(0, 100, 23, deep + "/other/x/yuzu-fs-control-4.bin");   // a second boundary folder
+    const SliceResult r = checked_slice(make_request(kCtl, "/C:"), n.rig.b);
+    CHECK(found(Run{{r}}).empty());
+    // one gap per boundary folder, named the way a walk of the volume names it, sorted by the gap list
+    CHECK(sorted(rows_of_kind(Run{{r}}, "gap|")) ==
+          Strs{"gap|/C:" + deep + "/e|depth", "gap|/C:" + deep + "/other|depth"});
+}
+
 TEST_CASE("file_search driver: the NTFS source shares the walk's kinds, pattern and per-directory rules",
           "[file_search][file_search_driver][ntfs]") {
     NtfsRig n;
