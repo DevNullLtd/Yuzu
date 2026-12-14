@@ -1558,6 +1558,11 @@ TEST_CASE("fs_walk_win: list and list_page report the identity of the held direc
 TEST_CASE("fs_walk_win: a directory replaced between two slices of a paged walk is walked again from its start (P2)",
           "[fs_walk][fs_win]") {
     WinTree t;
+    // The walker pages only a directory whose volume reports stable ids (NTFS: win_rules::fs_has_stable_ids); on any
+    // other filesystem a truncated page is skipped as dir_truncated and the slice ends complete, so there is no
+    // row-cap stop to observe.
+    if (!volume_says(t.root).stable)
+        SKIP("the temporary directory is not on a volume with stable listing ids (not NTFS)");
     const auto make = [&](const char* prefix) {
         REQUIRE(fs::create_directory(t.root / "d"));
         for (int i = 0; i < 30; ++i) {
