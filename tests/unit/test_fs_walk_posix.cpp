@@ -1487,7 +1487,7 @@ TEST_CASE("fs_walk_posix: content_stamp under stamped_chunk shows a file that mo
     REQUIRE(opened.has_value());
     const int fd = opened->file.fd();
     const auto stamp = [fd] { return content_stamp(fd); };
-    const auto read = [fd](std::size_t asked) { return [fd, asked] { return pread_range(fd, 0, asked); }; };
+    const auto read = [fd](std::size_t asked) { return [fd, asked] { return pread_range<yuzu::shared::SecretBytes>(fd, 0, asked); }; };
 
     SECTION("an untouched file is ok, with eof on a short read") {
         const fs_read::Chunk short_read = fs_read::stamped_chunk(stamp, read(4096), 4096);
@@ -1513,8 +1513,8 @@ TEST_CASE("fs_walk_posix: content_stamp under stamped_chunk shows a file that mo
     }
     SECTION("a file appended to inside the read is changed with no bytes, also when the read reached the end") {
         for (const std::size_t asked : {std::size_t{100}, std::size_t{4096}}) {
-            const auto append_during_read = [&]() -> std::optional<std::string> {
-                auto bytes = pread_range(fd, 0, asked);
+            const auto append_during_read = [&]() -> std::optional<yuzu::shared::SecretBytes> {
+                auto bytes = pread_range<yuzu::shared::SecretBytes>(fd, 0, asked);
                 std::ofstream(file, std::ios::binary | std::ios::app) << "more";
                 return bytes;
             };

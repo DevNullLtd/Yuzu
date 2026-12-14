@@ -55,6 +55,8 @@
  */
 #pragma once
 
+#include <secret_bytes.hpp>
+
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
@@ -137,7 +139,7 @@ struct FileStamp {
 /// before and after the read, which stamped_chunk proves equal.
 struct Chunk {
     ReadStatus status{ReadStatus::unanswered};
-    std::string bytes;
+    yuzu::shared::SecretBytes bytes; // wiped when the chunk is destroyed
     FileStamp stamp;
     bool eof{false}; // a short read: fewer bytes than asked
 };
@@ -190,7 +192,7 @@ template <class StampFn, class ReadFn>
         c.status = ReadStatus::io;
         return c;
     }
-    std::optional<std::string> bytes = read();
+    std::optional<yuzu::shared::SecretBytes> bytes = read();
     if (!bytes) {
         c.status = ReadStatus::io;
         return c;
@@ -270,7 +272,7 @@ template <class StampFn, class ReadFn>
         else if (c.stamp != *out.stamp)
             return fail(ReadStatus::changed);
 
-        out.bytes += c.bytes;
+        out.bytes.append(c.bytes.view());
         out.next_offset += c.bytes.size();
         left -= c.bytes.size();
         if (c.eof) {

@@ -32,6 +32,7 @@
 #include <vector>
 
 namespace fr = yuzu::shared::fs_read;
+namespace ys = yuzu::shared;
 namespace fsl = yuzu::shared::file_search;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
@@ -62,7 +63,7 @@ struct Source {
         c.status = fr::ReadStatus::ok;
         c.stamp = stamp();
         if (off < data.size())
-            c.bytes = data.substr(static_cast<std::size_t>(off), asked);
+            c.bytes = ys::SecretBytes(std::string_view(data).substr(static_cast<std::size_t>(off), asked));
         c.eof = c.bytes.size() < asked;
         return c;
     }
@@ -315,9 +316,9 @@ TEST_CASE("fs_read: stamped_chunk stamps before and after the read, in that orde
         order += 's';
         return a;
     };
-    const auto read_ok = [&]() -> std::optional<std::string> {
+    const auto read_ok = [&]() -> std::optional<ys::SecretBytes> {
         order += 'r';
-        return std::string("abcd");
+        return ys::SecretBytes(std::string_view("abcd"));
     };
 
     SECTION("an untouched file is ok, with eof on a short read") {
@@ -374,7 +375,7 @@ TEST_CASE("fs_read: stamped_chunk stamps before and after the read, in that orde
         CHECK(order == "s"); // nothing was read
 
         order.clear();
-        const auto no_read = [&]() -> std::optional<std::string> {
+        const auto no_read = [&]() -> std::optional<ys::SecretBytes> {
             order += 'r';
             return std::nullopt;
         };
@@ -416,7 +417,7 @@ TEST_CASE("fs_read: the creation time is carried by a stamp but is no part of it
     // the torn-read check does not see it, and the chunk hands it on
     int n = 0;
     const auto stamp = [&]() -> std::optional<fr::FileStamp> { return ++n == 1 ? a : with_birth; };
-    const fr::Chunk c = fr::stamped_chunk(stamp, [] { return std::optional<std::string>("abcd"); }, 4);
+    const fr::Chunk c = fr::stamped_chunk(stamp, [] { return std::optional<ys::SecretBytes>(ys::SecretBytes(std::string_view("abcd"))); }, 4);
     CHECK(c.status == fr::ReadStatus::ok);
     REQUIRE(c.stamp.birth_s.has_value());
     CHECK(*c.stamp.birth_s == 1600000000);
@@ -452,7 +453,7 @@ TEST_CASE("fs_read: the owner and the link count are information: stamps that di
     // the torn-read check does not see them, and the chunk hands them on
     int n = 0;
     const auto stamp = [&]() -> std::optional<fr::FileStamp> { return ++n == 1 ? a : with_both; };
-    const fr::Chunk c = fr::stamped_chunk(stamp, [] { return std::optional<std::string>("abcd"); }, 4);
+    const fr::Chunk c = fr::stamped_chunk(stamp, [] { return std::optional<ys::SecretBytes>(ys::SecretBytes(std::string_view("abcd"))); }, 4);
     CHECK(c.status == fr::ReadStatus::ok);
     CHECK(c.stamp.owner == 0);
     CHECK(c.stamp.links == 1);

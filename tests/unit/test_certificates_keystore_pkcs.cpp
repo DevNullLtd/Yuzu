@@ -512,7 +512,7 @@ TEST_CASE("pkcs12 resume: a resume inside a file parses it again with a fresh bu
         c.status = cd::rd::ReadStatus::ok;
         const std::size_t at = static_cast<std::size_t>(std::min<std::uint64_t>(offset, bytes.size()));
         const std::size_t n = std::min(max_bytes, bytes.size() - at);
-        c.bytes = bytes.substr(at, n);
+        c.bytes = yuzu::shared::SecretBytes(std::string_view(bytes.substr(at, n)));
         c.eof = n < max_bytes;
         c.stamp.size = bytes.size();
         c.stamp.mtime_s = 1;

@@ -453,7 +453,6 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
         return out;
     }
     auto typed = reader(dir, *refused_mounts, 0, 1);
-    detail::wipe(typed.chunk.bytes); // a regular file's byte is never kept
     if (typed.call != yuzu::agent::BoundedStatus::Completed) {
         out.status = ListStatus::unanswered;
         out.answer = typed.call;

@@ -85,6 +85,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace yuzu::agent {
@@ -109,9 +110,10 @@ struct FileContentRead {
                                                                   std::chrono::milliseconds deadline);
 
 /// The chunk a caller hands fs_read::read_bounded: the answer when the call completed, else an `unanswered` chunk.
-[[nodiscard]] inline yuzu::shared::fs_read::Chunk chunk_of(const FileContentRead& read) {
+/// The chunk moves out of `read`: its bytes have one owner at a time.
+[[nodiscard]] inline yuzu::shared::fs_read::Chunk chunk_of(FileContentRead&& read) {
     if (read.status == BoundedStatus::Completed)
-        return read.chunk;
+        return std::move(read.chunk);
     yuzu::shared::fs_read::Chunk none;
     none.status = yuzu::shared::fs_read::ReadStatus::unanswered;
     return none;

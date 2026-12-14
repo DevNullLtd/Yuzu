@@ -92,6 +92,8 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      check, its copy operations are deleted, `zero_fill` is named only in the two destructors (anywhere under
      agents/), and the test hook `wiped_hook` is loaded only in SecretBuffer's destructor and stored nowhere under
      agents/ (a decoy inside `#if 0` does not count: the rule reads the live text);
+  9b. the bounded reader holds what it reads in that type (fs_read.hpp): `Chunk::bytes` and the buffer of
+     `stamped_chunk` spell SecretBytes, so a chunk cannot be a plain string;
 
   8. no object is ever fetched (a certificate, a revocation list, a signed relative and a firmware variable all
      carry URLs: an issuer, a distribution point, an OCSP responder, a timestamp authority): no file the gate reads
@@ -1080,6 +1082,27 @@ def secret_tree_findings() -> list[str]:
     return out
 
 
+FS_READ_FILE = ROOT / "agents/shared/fs_read.hpp"
+FS_READ_ROWS = (  # (what, where it sits, the spelling it must have)
+    ("Chunk::bytes", re.compile(r"\bstruct\s+Chunk\s*\{"), re.compile(r"\bSecretBytes\s+bytes\s*;")),
+    ("the buffer stamped_chunk reads into", re.compile(r"\bstamped_chunk\s*\([^)]*\)\s*\{"),
+     re.compile(r"std::optional<\s*(?:yuzu::shared::)?SecretBytes\s*>\s*bytes\b")),
+)
+
+
+def fs_read_type_findings(src: str) -> list[str]:
+    """The bounded reader owns what it reads in the wiping type: each row of FS_READ_ROWS spells SecretBytes."""
+    code = lexh.live_text(src)
+    out = []
+    for what, header, need in FS_READ_ROWS:
+        body = _function_body(code, header)
+        if not body:
+            out.append(f"{FS_READ_FILE.name}: no longer holds {what} (renamed? update this gate)")
+        elif not need.search(body):
+            out.append(f"{FS_READ_FILE.name}: {what} is not a SecretBytes")
+    return out
+
+
 def scanned_files() -> list[pathlib.Path]:
     plugin = sorted(p for p in PLUGIN_DIR.rglob("*") if p.is_file())
     return plugin + [WIN_READ_CPP, WIN_READ_HPP, KEYCHAIN_CPP, KEYCHAIN_HPP] + [ROOT / "agents/shared" / n for n in SHARED_NAMES]
@@ -1104,6 +1127,10 @@ def scan() -> list[str]:
         out.append(f"{REFUSAL_FILE}: no longer holds names_secret (the exemption would cover nothing: update "
                    "this gate)")
     out.extend(secret_tree_findings())
+    if FS_READ_FILE.is_file():
+        out.extend(fs_read_type_findings(FS_READ_FILE.read_text(encoding="utf-8")))
+    else:
+        out.append(f"{FS_READ_FILE.name}: not found")
     for path in files:
         if not path.is_file():
             out.append(f"{path.name}: not found")
@@ -1975,6 +2002,20 @@ def self_check() -> list[str]:
             errs.append(f"self-check: did not flag fixture text {bad!r}")
     if not fixture_findings("// nothing recorded\n"):
         errs.append("self-check: did not flag fixtures with no provenance")
+    # the reader's types (a positive control, then a plain string, then a decoy)
+    fs_read_good = (
+        "struct Chunk {\n  ReadStatus status{};\n  yuzu::shared::SecretBytes bytes;\n};\n"
+        "template <class A, class B>\nChunk stamped_chunk(A&& stamp, B&& read, std::size_t asked) {\n"
+        "  std::optional<yuzu::shared::SecretBytes> bytes = read();\n  return {};\n}\n")
+    if fs_read_type_findings(fs_read_good):
+        errs.append(f"self-check: flagged the good reader types: {fs_read_type_findings(fs_read_good)}")
+    for what, bad in (
+            ("a plain Chunk::bytes", fs_read_good.replace("yuzu::shared::SecretBytes bytes;", "std::string bytes;")),
+            ("a plain stamped_chunk buffer", fs_read_good.replace("std::optional<yuzu::shared::SecretBytes> bytes", "std::optional<std::string> bytes")),
+            ("the type only inside #if 0", fs_read_good.replace("yuzu::shared::SecretBytes bytes;", "#if 0\n  yuzu::shared::SecretBytes bytes;\n#endif\n  std::string bytes;")),
+            ("a renamed stamped_chunk", fs_read_good.replace("stamped_chunk", "stamped_chunk_x"))):
+        if not fs_read_type_findings(bad):
+            errs.append(f"self-check: did not flag the reader types with {what}")
     return errs
 
 

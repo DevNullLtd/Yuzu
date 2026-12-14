@@ -511,7 +511,7 @@ TEST_CASE("protocols resolver: every read status has one token, one coverage eff
             c.call = Bounded::Completed;
             c.chunk.status = yuzu::shared::fs_read::ReadStatus::ok;
             c.chunk.stamp.size = content.size();
-            c.chunk.bytes = content.substr((std::min)(static_cast<std::size_t>(offset), content.size()), max);
+            c.chunk.bytes = yuzu::shared::SecretBytes(std::string_view(content.substr((std::min)(static_cast<std::size_t>(offset), content.size()), max)));
             c.chunk.eof = c.chunk.bytes.size() < max;
             return c;
         };

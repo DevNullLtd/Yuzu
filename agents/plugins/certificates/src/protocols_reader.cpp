@@ -42,9 +42,10 @@ namespace yuzu::certificates_protocols {
 
 ReaderCall read_chunk_call(const std::string& path, const std::vector<std::string>& refused_mounts, std::uint64_t offset,
                            std::size_t max_bytes) {
-    const auto r = yuzu::agent::read_file_content_chunk(path, refused_mounts, offset, max_bytes,
-                                                        yuzu::agent::kFileContentDeadline);
-    return ReaderCall{yuzu::agent::chunk_of(r), r.status};
+    auto r = yuzu::agent::read_file_content_chunk(path, refused_mounts, offset, max_bytes,
+                                                  yuzu::agent::kFileContentDeadline);
+    const auto call = r.status; // read before the chunk moves out
+    return ReaderCall{yuzu::agent::chunk_of(std::move(r)), call};
 }
 
 ReadCertFileFn make_cert_file_reader(const RefusedMounts& refused_mounts, std::chrono::steady_clock::time_point deadline) {

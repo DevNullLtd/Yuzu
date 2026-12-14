@@ -270,7 +270,7 @@ struct Tree {
     std::set<std::string> deny;                      ///< paths whose every read answers permission_denied
     std::set<std::string> links;                     ///< file paths a listing types as a link
     /// Called before a chunk is served: its offset, how many chunk calls at that offset came before, the bytes and the stamp.
-    std::function<void(std::uint64_t offset, std::size_t before, std::string& bytes, cd::rd::FileStamp& stamp)> change;
+    std::function<void(std::uint64_t offset, std::size_t before, yuzu::shared::SecretBytes& bytes, cd::rd::FileStamp& stamp)> change;
     /// Called before a chunk is served: a status to answer in place of the bytes (a file gone, a refusal).
     std::function<std::optional<cd::rd::ReadStatus>(std::uint64_t offset, std::size_t before)> fail;
     /// Added to the leg's clock: a test moves time on by setting it, so no case sleeps or reads a real deadline.
@@ -373,7 +373,7 @@ struct Tree {
             const std::size_t at = static_cast<std::size_t>(std::min<std::uint64_t>(offset, whole.size()));
             const std::size_t n = std::min({max_bytes, std::size_t{1} << 20, whole.size() - at});
             c.status = cd::rd::ReadStatus::ok;
-            c.bytes = whole.substr(at, n);
+            c.bytes = yuzu::shared::SecretBytes(std::string_view(whole.substr(at, n)));
             c.eof = n < max_bytes; // a short read: fewer bytes than asked
             c.stamp.size = whole.size();
             c.stamp.mtime_s = 1;
@@ -775,7 +775,7 @@ TEST_CASE("carried ranged: a blob that differs between the two reads is store_ch
     Tree tree;
     tree.files["/r/app.exe"] = img.bytes;
     SECTION("the bytes of the second read differ") {
-        tree.change = [&](std::uint64_t offset, std::size_t before, std::string& bytes, cd::rd::FileStamp&) {
+        tree.change = [&](std::uint64_t offset, std::size_t before, yuzu::shared::SecretBytes& bytes, cd::rd::FileStamp&) {
             if (offset == img.blob_off && before == 1)
                 bytes[bytes.size() / 2] ^= 0x01;
         };
@@ -785,7 +785,7 @@ TEST_CASE("carried ranged: a blob that differs between the two reads is store_ch
         CHECK(tree.reads_at(img.blob_off) == 2);
     }
     SECTION("the file's stamp moved after the sniff") {
-        tree.change = [&](std::uint64_t offset, std::size_t, std::string&, cd::rd::FileStamp& stamp) {
+        tree.change = [&](std::uint64_t offset, std::size_t, yuzu::shared::SecretBytes&, cd::rd::FileStamp& stamp) {
             if (offset == img.blob_off)
                 stamp.mtime_s = 2;
         };
@@ -844,7 +844,7 @@ TEST_CASE("carried ranged: a first ranged read cut by the file deadline is deadl
     tree.files["/r/app.exe"] = img.bytes;
     const std::size_t late_read = GENERATE(std::size_t{0}, std::size_t{1}); // the read of the region the clock runs out in
     INFO("the clock runs out in read " << late_read);
-    tree.change = [&](std::uint64_t offset, std::size_t before, std::string& bytes, cd::rd::FileStamp&) {
+    tree.change = [&](std::uint64_t offset, std::size_t before, yuzu::shared::SecretBytes& bytes, cd::rd::FileStamp&) {
         if (offset != img.blob_off)
             return;
         if (before == 1)
@@ -937,7 +937,7 @@ TEST_CASE("carried ranged: one image's reads share a running budget of 16 MiB an
     leg.read_chunk = [](const std::string&, std::uint64_t, std::size_t n) {
         cd::rd::Chunk c;
         c.status = cd::rd::ReadStatus::ok;
-        c.bytes.assign(n, 'x');
+        c.bytes = yuzu::shared::SecretBytes(n, 'x');
         return c;
     };
     leg.now = [] { return std::chrono::steady_clock::time_point{}; };
@@ -2099,7 +2099,7 @@ TEST_CASE("carried layers: a metadata file of several chunk calls is read twice 
     SECTION("a byte the stamps do not show differing the second time is changed, and nothing is delivered") {
         Tree tree;
         const layers::StoreFs fs = make(tree);
-        tree.change = [](std::uint64_t offset, std::size_t before, std::string& bytes, cd::rd::FileStamp&) {
+        tree.change = [](std::uint64_t offset, std::size_t before, yuzu::shared::SecretBytes& bytes, cd::rd::FileStamp&) {
             if (offset == 0 && before == 1) // the second read's first chunk: same size and times, one byte spliced
                 bytes[3] = 'X';
         };
@@ -2111,9 +2111,9 @@ TEST_CASE("carried layers: a metadata file of several chunk calls is read twice 
     SECTION("a splice in the second read's last chunk is changed too") {
         Tree tree;
         const layers::StoreFs fs = make(tree);
-        tree.change = [](std::uint64_t offset, std::size_t before, std::string& bytes, cd::rd::FileStamp&) {
+        tree.change = [](std::uint64_t offset, std::size_t before, yuzu::shared::SecretBytes& bytes, cd::rd::FileStamp&) {
             if (offset != 0 && before == 1)
-                bytes.back() = 'X';
+                bytes[bytes.size() - 1] = 'X';
         };
         CHECK(fs.read_small(file, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes).state == layers::ReadState::changed);
     }
@@ -2146,7 +2146,7 @@ TEST_CASE("carried layers: a metadata file of several chunk calls is read twice 
         Tree tree;
         bool cut = false;
         const layers::StoreFs fs = make(tree, [&cut] { return cut; });
-        tree.change = [&cut](std::uint64_t offset, std::size_t before, std::string& bytes, cd::rd::FileStamp&) {
+        tree.change = [&cut](std::uint64_t offset, std::size_t before, yuzu::shared::SecretBytes& bytes, cd::rd::FileStamp&) {
             if (offset == 0 && before == 1) {
                 bytes[3] = 'X'; // it would differ, but the read is cut before it can be compared
                 cut = true;
@@ -2231,7 +2231,7 @@ TEST_CASE("carried layers: a metadata file that changed between its two reads is
           std::ranges::find_if(control.items.front().occ.props, [](const auto& p) { return p.key == "image.name"; }));
     // the one file of more than a chunk: its first chunk is the only full-size chunk at offset 0, once per read
     std::size_t first_chunks = 0;
-    tree.change = [&first_chunks](std::uint64_t offset, std::size_t, std::string& bytes, cd::rd::FileStamp&) {
+    tree.change = [&first_chunks](std::uint64_t offset, std::size_t, yuzu::shared::SecretBytes& bytes, cd::rd::FileStamp&) {
         if (offset == 0 && bytes.size() == cd::kFileChunkBytes && ++first_chunks == 2)
             bytes[2] = 'Z'; // the second read of the file, one byte spliced, the stamps unchanged
     };
@@ -2486,7 +2486,7 @@ TEST_CASE("carried layers: the composed position of the deepest layer path fits 
     const std::string second_name = std::string(251, 'b') + ".pem";
     docker_image(tree, 1, {{below + first_name, layer_pem()}, {below + second_name, layer_pem() + pem_of(raw_of(corpus::kRsaCaHex))}});
     // every stamp as long as the position's text lets it be
-    tree.change = [](std::uint64_t, std::size_t, std::string&, cd::rd::FileStamp& stamp) {
+    tree.change = [](std::uint64_t, std::size_t, yuzu::shared::SecretBytes&, cd::rd::FileStamp& stamp) {
         stamp.dev = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
         stamp.id = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
         stamp.mtime_s = 9'999'999'999;

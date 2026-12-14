@@ -673,7 +673,7 @@ TEST_CASE("discover file leg: file.birth comes from the creation time the read s
         leg.read_chunk = [&](const std::string&, std::uint64_t, std::size_t) {
             cd::rd::Chunk c;
             c.status = cd::rd::ReadStatus::ok;
-            c.bytes = text;
+            c.bytes = yuzu::shared::SecretBytes(std::string_view(text));
             c.eof = true;
             c.stamp.size = text.size();
             c.stamp.birth_s = reported;

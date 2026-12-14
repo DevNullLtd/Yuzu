@@ -63,6 +63,8 @@
 #include <future>
 #include <limits>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -121,7 +123,7 @@ std::shared_future<void> g_gate;
 [[nodiscard]] fr::Chunk fixed_chunk(const std::string&, std::uint64_t, std::size_t) {
     fr::Chunk c;
     c.status = fr::ReadStatus::ok;
-    c.bytes = "seam";
+    c.bytes = yuzu::shared::SecretBytes(std::string_view("seam"));
     c.eof = true;
     c.stamp = {7, 8, 4, 1, 0, 1, 0};
     return c;
@@ -138,18 +140,18 @@ std::shared_future<void> g_gate;
 TEST_CASE("file content read: an installed function's chunk is returned with status Completed", "[fs_read][file_content_read]") {
     yuzu::test::ScopeExit restore{[] { agent::detail::set_file_content_for_test(nullptr, false); }};
     agent::detail::set_file_content_for_test(&fixed_chunk, true);
-    const agent::FileContentRead r = agent::read_file_content_chunk("/anything", {}, 0, 16, kPatient);
+    agent::FileContentRead r = agent::read_file_content_chunk("/anything", {}, 0, 16, kPatient);
     CHECK(r.status == BoundedStatus::Completed);
     CHECK(r.chunk.status == fr::ReadStatus::ok);
     CHECK(r.chunk.bytes == "seam");
-    CHECK(agent::chunk_of(r).bytes == "seam");
+    CHECK(agent::chunk_of(std::move(r)).bytes == "seam");
 
     // A call that did not complete is an unanswered chunk with nothing in it, whatever the chunk held.
     for (const BoundedStatus status : {BoundedStatus::TimedOut, BoundedStatus::Busy, BoundedStatus::Abandoned,
                                        BoundedStatus::Rejected}) {
         INFO("status " << static_cast<int>(status));
         agent::FileContentRead none{status, fixed_chunk({}, 0, 0)};
-        const fr::Chunk c = agent::chunk_of(none);
+        const fr::Chunk c = agent::chunk_of(std::move(none));
         CHECK(c.status == fr::ReadStatus::unanswered);
         CHECK(c.bytes.empty());
     }

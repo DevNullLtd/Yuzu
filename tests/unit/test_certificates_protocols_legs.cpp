@@ -216,10 +216,10 @@ struct FakeReader {
                 return c;
             c.chunk.stamp.size = bytes.size();
             if (endless) {
-                c.chunk.bytes.assign(max, 'x');
+                c.chunk.bytes = yuzu::shared::SecretBytes(max, 'x');
                 return c;
             }
-            c.chunk.bytes = bytes.substr((std::min)(static_cast<std::size_t>(offset), bytes.size()), max);
+            c.chunk.bytes = yuzu::shared::SecretBytes(std::string_view(bytes.substr((std::min)(static_cast<std::size_t>(offset), bytes.size()), max)));
             c.chunk.eof = c.chunk.bytes.size() < max;
             return c;
         };

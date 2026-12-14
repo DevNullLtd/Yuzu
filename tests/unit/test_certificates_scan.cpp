@@ -195,7 +195,7 @@ struct FakeTree {
             const std::size_t at = static_cast<std::size_t>(std::min<std::uint64_t>(offset, served.size()));
             const std::size_t n = std::min({max_bytes, chunk_limit, served.size() - at});
             c.status = cd::rd::ReadStatus::ok;
-            c.bytes = served.substr(at, n);
+            c.bytes = yuzu::shared::SecretBytes(std::string_view(served.substr(at, n)));
             c.eof = n < max_bytes; // a short read: fewer bytes than asked
             c.stamp.size = it->second.size(); // the stamp never moves: only the content does
             c.stamp.mtime_s = 1;

@@ -177,7 +177,7 @@ struct Rig {
             c.status = cd::rd::ReadStatus::ok;
             const std::size_t at = static_cast<std::size_t>(std::min<std::uint64_t>(offset, it->second.size()));
             const std::size_t n = std::min({max_bytes, chunk_limit, it->second.size() - at});
-            c.bytes = it->second.substr(at, n);
+            c.bytes = yuzu::shared::SecretBytes(std::string_view(it->second.substr(at, n)));
             c.eof = n < max_bytes;
             c.stamp.size = it->second.size();
             c.stamp.mtime_s = 1;
