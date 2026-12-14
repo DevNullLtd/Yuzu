@@ -300,13 +300,31 @@ TEST_CASE("imprint fs win: a stop ends a hash before any call is made", "[imprin
     CHECK(hex_of(a.sha256) == std::string(64, '0'));
 }
 
-TEST_CASE("imprint fs win: a link or a missing name is refused with no digest", "[imprint][fs][hash]") {
+TEST_CASE("imprint fs win: a directory junction at a file's name, and a missing name, are refused with no digest",
+          "[imprint][fs][hash]") {
     WinTree t;
     t.write("target/inner.txt");
     REQUIRE(yuzu::test::create_junction(t.root / "junction", t.root / "target"));
     const UnitFs fs = make_unit_fs(t.unit(), nullptr);
-    CHECK(fs.hash(WinTree::walk(t.root / "junction"), std::chrono::seconds{10}, kAlways).kind == HashKind::link);
+    // The one open is attribute-only and refuses a directory reparse point, so the junction is a refused open
+    // (access_denied: the shell does not tell a refused open from a link there) and nothing is read.
+    const HashAnswer junction = fs.hash(WinTree::walk(t.root / "junction"), std::chrono::seconds{10}, kAlways);
+    CHECK(junction.kind == HashKind::access_denied);
+    CHECK(hex_of(junction.sha256) == std::string(64, '0'));
     CHECK(fs.hash(WinTree::walk(t.root / "gone"), std::chrono::seconds{10}, kAlways).kind == HashKind::read_failure);
+}
+
+TEST_CASE("imprint fs win: a file symbolic link is a link and is never read", "[imprint][fs][hash]") {
+    WinTree t;
+    t.write("target.txt", "abc");
+    std::error_code ec;
+    stdfs::create_symlink(t.root / "target.txt", t.root / "link", ec);
+    if (ec)
+        SKIP("a symbolic link needs the create-symbolic-link privilege or developer mode: " << ec.message());
+    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const HashAnswer a = fs.hash(WinTree::walk(t.root / "link"), std::chrono::seconds{10}, kAlways);
+    CHECK(a.kind == HashKind::link);
+    CHECK(hex_of(a.sha256) == std::string(64, '0'));
 }
 
 #endif // _WIN32
