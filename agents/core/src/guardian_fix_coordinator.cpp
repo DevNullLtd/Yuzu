@@ -45,6 +45,7 @@ struct Job {
     bool overdue{false};
     bool returned{false}; ///< its write call is back; only the completion is still to come
     bool counted{false};  ///< in `stalled`
+    bool stall_owed{false}; ///< the stall report is not queued yet
     FixOutcome result;    ///< set with `returned`
     bool recorded{false}; ///< its result record is already queued
     bool owes_alert{false}; ///< a would_report signal is waiting for this write's record
@@ -133,6 +134,13 @@ constexpr std::size_t kMaxAbandonedFixers = 8;
 
 /// The local record of a write, made where it happens: the outbox record can be folded,
 /// dropped or lost at stop.
+void log_withheld(const std::string& rule_id, bool gave_up) noexcept {
+    try {
+        spdlog::info("Guardian: drift for rule '{}' not fixed: {}", yuzu::log_id_token(rule_id),
+                     gave_up ? "given up (alert)" : "backing off");
+    } catch (...) {}
+}
+
 void log_write(const std::string& rule_id, const FixOutcome& out) noexcept {
     if (!out.attempted)
         return;
@@ -158,6 +166,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
     std::atomic<bool> stopping{false};
     std::atomic<bool> fail_launch{false};
     std::atomic<bool> fail_open{false};
+    std::atomic<bool> fail_stall{false};
     std::atomic<bool> enabled{true};
     std::atomic<std::uint64_t> dropped{0};
     std::atomic<std::uint64_t> stalled{0}; ///< `jobs` marked `counted`: overdue, not back
@@ -295,10 +304,20 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             return;
         try {
             if (!port->report(s.rule_id, s.generation, s.drift, s.detected_wall_ns))
-                dropped.fetch_add(1);
+                count_lost(s.rule_id);
         } catch (...) {
-            dropped.fetch_add(1);
+            count_lost(s.rule_id);
         }
+    }
+
+    /// A lost report is an audit gap: counted, and logged for the first and every 100th.
+    void count_lost(const std::string& rule_id) noexcept {
+        if (dropped.fetch_add(1) % 100 != 0)
+            return;
+        try {
+            spdlog::warn("Guardian: a drift report for rule '{}' could not be stored",
+                         yuzu::log_id_token(rule_id));
+        } catch (...) {}
     }
 
     // ── the fix pass ────────────────────────────────────────────────────────
@@ -470,7 +489,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             }
             const TimePoint now = clock();
             const auto strategy_before = r.strategy;
-            if (!admit(r, now))
+            if (!admit(rule_id, r, now))
                 return 0;
             // Anything that throws from here to the job hands the attempt back.
             struct Refund {
@@ -845,7 +864,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         }
         const auto strategy_before = r.strategy;
         const auto write_before = r.last_write;
-        if (!admit(r, now)) {
+        if (!admit(s.rule_id, r, now)) {
             alert_if_due(s);
             return;
         }
@@ -861,7 +880,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
     }
 
     /// May this rule write now? Sets the wake a refusal needs.
-    bool admit(Rule& r, TimePoint now) {
+    bool admit(const std::string& rule_id, Rule& r, TimePoint now) {
         if (!enabled.load()) {
             r.act_on_next_drift = true;
             return false;
@@ -875,6 +894,8 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         r.act_on_next_drift = false;
         r.waiting = false;
         r.wake_at.reset();
+        if (!dec.remediate)
+            log_withheld(rule_id, dec.gave_up);
         if (dec.next_wake_ms)
             r.wake_at =
                 now + std::chrono::milliseconds{static_cast<std::int64_t>(std::min(
@@ -1065,6 +1086,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                 continue;
             j.overdue = true;
             if (!j.returned) {
+                j.stall_owed = true;
                 j.counted = true;
                 stalled.fetch_add(1);
             }
@@ -1081,13 +1103,20 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                 j.owes_alert = false;
             } else if (std::exchange(j.owes_alert, false))
                 queue_record(j.rule_id, j.generation, j.drift, j.detected_wall_ns);
-            // After the drift record, so "errored" replaces it. A later verdict of the rule
-            // replaces "errored" in turn; the stalled count stays until the call returns.
-            if (!j.returned)
-                pending.push_back(Record{.rule_id = j.rule_id,
-                                     .generation = j.generation,
-                                     .drift = {},
-                                     .stalled = true});
+        }
+        // After the drift records, so "errored" replaces them. A later verdict of the rule
+        // replaces "errored" in turn; the stalled count stays until the call returns. Still
+        // owed if it could not be queued, so the next tick tries again.
+        for (auto& [id, j] : jobs) {
+            if (!j.stall_owed || j.returned)
+                continue;
+            if (fail_stall.exchange(false))
+                throw std::bad_alloc{}; // test seam
+            pending.push_back(Record{.rule_id = j.rule_id,
+                                 .generation = j.generation,
+                                 .drift = {},
+                                 .stalled = true});
+            j.stall_owed = false;
         }
         for (auto& [rule_id, r] : rules) {
             if (!r.wake_at || now < *r.wake_at)
@@ -1383,6 +1412,14 @@ std::uint64_t GuardianFixCoordinator::stalled_writes() const noexcept {
 
 std::uint64_t GuardianFixCoordinator::dropped_records() const noexcept {
     return core_->dropped.load();
+}
+
+void GuardianFixCoordinator::fail_next_stall_report_for_test() {
+    core_->fail_stall.store(true);
+}
+
+void GuardianFixCoordinator::add_stalled_for_test() {
+    core_->stalled.fetch_add(1);
 }
 
 void GuardianFixCoordinator::fail_next_job_for_test() {

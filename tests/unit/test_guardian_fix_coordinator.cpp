@@ -39,6 +39,7 @@ struct Actions : IFixActions {
     FixOutcome result{.attempted = true, .success = true, .action = "registry-write"};
     std::vector<std::string> wrote; ///< value_name of every apply
     std::thread::id wrote_on;       ///< thread of the latest apply
+    int on_that_thread{0};          ///< applies that thread has made, its latest included
 
     FixOutcome apply(const SparkSpec&, const RuleAssertion& a,
                      const FixGate& may_write) noexcept override {
@@ -59,6 +60,8 @@ struct Actions : IFixActions {
         std::unique_lock<std::mutex> lk{mu};
         wrote.push_back(a.value_name);
         wrote_on = std::this_thread::get_id();
+        static thread_local int here = 0; // a thread id can be reused; this cannot
+        on_that_thread = ++here;
         cv.wait_for(lk, 300s, [this, &a] { // outlasts a scaled spin_until
             return !hold || (!hold_only.empty() && hold_only != a.value_name);
         });
@@ -93,6 +96,7 @@ struct Port : IFixPort {
     mutable bool throw_once{false}; ///< still_current throws the next time it is asked
     mutable int stale_after{-1}; ///< still_current answers true this many more times
     std::vector<std::string> marked; ///< rule ids marked fixed, in order
+    std::vector<std::vector<std::string>> fixed_at_recheck; ///< results stored by then
     void mark_fixed(const std::string& id, std::uint64_t) override {
         std::lock_guard<std::mutex> lk{mu};
         marked.push_back(id);
@@ -114,6 +118,10 @@ struct Port : IFixPort {
     void request_recheck(const std::string& key) override {
         std::lock_guard<std::mutex> lk{mu};
         rechecks.push_back(key);
+        auto& stored = fixed_at_recheck.emplace_back();
+        for (const GuardDrift& d : records)
+            if (d.remediation_attempted)
+                stored.push_back(d.rule_id);
     }
     bool report(const std::string&, std::uint64_t, const GuardDrift& d,
                 std::int64_t detected_wall_ns) override {
@@ -540,6 +548,11 @@ TEST_CASE("fix coordinator: a key that left the overflow thread is not written w
     rig.actions->set_hold(false);
     REQUIRE(yuzu::test::spin_until(
         [&] { return rig.co->stalled_writes() == 0 && rig.co->idle_for_test(); }));
+    rig.rest();
+    rig.send(c); // the refused rule is still owed its write
+    rig.rest();
+    CHECK(rig.actions->count() == 4);
+    CHECK(rig.actions->last() == "c");
 }
 
 TEST_CASE("fix coordinator: a drift does not fold into an unstored stall report",
@@ -642,6 +655,10 @@ TEST_CASE("fix coordinator: an early result not yet stored holds back its rule's
     }
     rig.advance(10s); // past the retry delay
     REQUIRE(yuzu::test::spin_until([&] { return rig.port->recheck_count() > rechecks; }));
+    // The first re-read asked for comes after a's result (the second of a) is stored.
+    std::lock_guard<std::mutex> lk{rig.port->mu};
+    const auto& stored = rig.port->fixed_at_recheck.at(rechecks);
+    CHECK(std::count(stored.begin(), stored.end(), "a") == 2);
 }
 
 TEST_CASE("fix coordinator: a record dropped from a full backlog still gets its recheck",
@@ -1225,8 +1242,14 @@ TEST_CASE("fix coordinator: a rule edited under a long write is spaced from its 
         rig.send(edited);
         CHECK(rig.actions->count() == writes);
     }
+    const std::size_t rechecks = rig.port->recheck_count();
     rig.actions->set_hold(false);
     rig.rest();
+    if (moved) { // the old write's return asks for the refused rule's own key
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        CHECK(std::count(rig.port->rechecks.begin() + static_cast<std::ptrdiff_t>(rechecks),
+                         rig.port->rechecks.end(), "key2") == 1);
+    }
     rig.send(edited);
     rig.rest();
     CHECK(rig.actions->count() == writes);
@@ -1276,4 +1299,94 @@ TEST_CASE("fix coordinator: a job that cannot be made costs no bounded attempt",
     attempt();
     rig.rest();
     CHECK(rig.actions->count() == 1);
+}
+
+TEST_CASE("fix coordinator: a second write queued on a key refuses the next rule",
+          "[guardian][fix]") {
+    Rig rig;
+    for (const char* id : {"a", "b"})
+        rig.send(drift(rig, id));
+    rig.expect(2, 2);
+    rig.advance(10s);
+    const auto second = [&](const char* id) { return sweep(rig, id); };
+    // Inside one evaluation: a's job ends, c's write is queued, then b's job ends while c's
+    // is still queued. d must not be queued behind it.
+    const std::vector<FixSignal> batch{second("a"), second("c"), second("b"), second("d")};
+    auto feed = rig.feed;
+    REQUIRE(rig.co->dispatcher()("key", [feed, batch](const FixPreRead&) { feed(batch); }));
+    rig.rest();
+    rig.rest();
+    CHECK(rig.actions->count() == 5); // a, b, then a, b and c
+    CHECK(rig.actions->last() == "c");
+}
+
+TEST_CASE("fix coordinator: an overdue write that fails does not restate", "[guardian][fix]") {
+    Rig rig;
+    rig.actions->result = {.attempted = true, .success = false, .action = "registry-write"};
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.advance(10s);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->stall_count() == 1; }));
+    const std::size_t rechecks = rig.port->recheck_count();
+    rig.actions->set_hold(false);
+    rig.rest();
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->recheck_count() > rechecks; }));
+    const GuardDrift result = rig.port->record(rig.port->record_count() - 1);
+    CHECK(result.remediation_attempted);
+    CHECK_FALSE(result.remediation_success);
+    CHECK(rig.port->restated_ids().empty()); // "errored" is not the success to say again
+}
+
+TEST_CASE("fix coordinator: two writes stalled at once are both counted", "[guardian][fix]") {
+    Rig rig;
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    auto b = drift(rig, "b");
+    b.key = "key2";
+    rig.send(b);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 2; }));
+    rig.ms->fetch_add(10'000);
+    rig.co->wake_for_test();
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->stall_count() == 2; }));
+    CHECK(rig.co->stalled_writes() == 2);
+    rig.actions->set_hold(false);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.co->stalled_writes() == 0; }));
+    rig.rest();
+}
+
+TEST_CASE("fix coordinator: a stall report that cannot be queued is queued later",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.co->fail_next_stall_report_for_test();
+    rig.ms->fetch_add(10'000);
+    rig.co->wake_for_test();
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->stall_count() == 1; }));
+    CHECK(rig.co->stalled_writes() == 1);
+    rig.actions->set_hold(false);
+    rig.rest();
+}
+
+TEST_CASE("fix coordinator: pruning keeps the overflow thread its rules use", "[guardian][fix]") {
+    Rig rig{GuardianFixCoordinator::Config{.max_fixers = 1}};
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    auto b = drift(rig, "b");
+    b.key = "key2";
+    rig.send(b); // the overflow thread
+    rig.expect(2, 2);
+    rig.rest();
+    auto c = drift(rig, "c"); // a new rule: withdrawn rules and idle threads are pruned
+    c.key = "key3";
+    rig.send(c);
+    rig.expect(3, 3);
+    rig.rest();
+    rig.advance(5s);
+    rig.send(b);
+    rig.expect(4, 4);
+    std::lock_guard<std::mutex> lk{rig.actions->mu};
+    CHECK(rig.actions->on_that_thread == 3); // b, c and b again
 }

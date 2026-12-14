@@ -6492,6 +6492,45 @@ TEST_CASE("File spark (real mechanism): a live file write fires the spark",
     fs::remove(target, ec);
 }
 
+TEST_CASE("Registry spark (real mechanism): a change is emitted before the re-arm is launched",
+          "[spark][mechanism][windows]") {
+    const std::string sub =
+        "Software\\Yuzu\\SparkOrder_" + std::to_string(::GetCurrentProcessId());
+    HKEY h = nullptr;
+    REQUIRE(::RegCreateKeyExA(HKEY_CURRENT_USER, sub.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr,
+                              &h, nullptr) == ERROR_SUCCESS);
+
+    std::atomic<std::int64_t> at_emit{-1}; // before `mech`, whose threads write it
+    auto mech = make_registry_mechanism();
+    ISparkMechanism* raw = mech.get();
+    const auto launched = [raw] {
+        return static_cast<std::int64_t>(registry_debug_counters_for_test(*raw)->probe_launched);
+    };
+    mech->start(
+        [&](const std::string&, SparkData) {
+            std::int64_t unset = -1;
+            at_emit.compare_exchange_strong(unset, launched());
+        },
+        [](const std::string&, bool, std::string_view) {});
+    const auto spec = registry_spec("HKCU", sub);
+    REQUIRE(mech->watch(spark_key(spec), spec.params).has_value());
+    REQUIRE(eventually(
+        [&] { return registry_debug_counters_for_test(*raw)->probe_workers_active == 0; },
+        5000ms));
+    REQUIRE(stable_for(launched, 100ms, 5000ms));
+    const std::int64_t before = launched();
+    at_emit.store(-1); // only the change's own emit counts
+    const DWORD val = 1;
+    ::RegSetValueExA(h, "v", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
+
+    CHECK(eventually([&] { return at_emit.load() >= 0; }, 8000ms));
+    CHECK(at_emit.load() == before);
+    CHECK(eventually([&] { return launched() > before; }, 8000ms)); // then it is re-armed
+    mech->stop();
+    ::RegCloseKey(h);
+    ::RegDeleteKeyA(HKEY_CURRENT_USER, sub.c_str());
+}
+
 TEST_CASE("Registry spark (real mechanism): a live value write fires the spark",
           "[spark][mechanism][windows]") {
     // PID-unique subkey under HKCU so parallel CI runners can't collide.

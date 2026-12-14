@@ -4,6 +4,7 @@
 
 #include "guardian_fix_coordinator.hpp"
 #include "guardian_fix_port.hpp"
+#include "guardian_health_heartbeat.hpp" // GuardianHealthStats
 #include "guardian_outbox.hpp"
 #include "guardian_spark_runtime.hpp"
 #include "spark_engine.hpp"
@@ -75,6 +76,17 @@ struct Backend : ISparkBackend {
         return next.fetch_add(1);
     }
     void disarm(std::uint64_t) override {}
+};
+
+/// Takes a watch and never fires: enough for a registry rule to arm on any platform.
+struct QuietMechanism : ISparkMechanism {
+    void start(SparkEmitFn, SparkFaultFn) override {}
+    std::expected<void, std::string> watch(const std::string&, const SparkParams&) override {
+        return {};
+    }
+    void unwatch(const std::string&) override {}
+    void stop() override {}
+    [[nodiscard]] SparkMechanismStats stats() const override { return {}; }
 };
 
 struct Actions : IFixActions {
@@ -753,4 +765,47 @@ TEST_CASE("fix wiring: a compliant read after a successful write is not a change
     CHECK(first[0].drift.detected_value == "worse");
     j.rt->evaluate_key(j.key, EvalReason::Convergence); // reads the written value
     CHECK(drain_all(*j.rt).empty());
+}
+
+TEST_CASE("fix wiring: the engine reports stalled writes and stops with a write in flight",
+          "[guardian][fix]") {
+    yuzu::test::TempDbFile db{"yuzu_test_fixstop_"};
+    auto opened = KvStore::open(db.path);
+    REQUIRE(opened.has_value());
+    KvStore kv{std::move(*opened)};
+    SparkEngine spark;
+    // Refused where the platform has its own registry mechanism; either way the rule arms.
+    (void)spark.register_mechanism(SparkType::Registry, std::make_unique<QuietMechanism>());
+    spark.start();
+    auto world = std::make_shared<World>();
+    world->hold_write.store(true);
+    {
+        GuardianEngine engine{&kv, "agent-test", true};
+        engine.set_fix_actions_for_test(std::make_shared<Actions>(world));
+        engine.wire_spark_engine(&spark, /*spark_disabled_by_config=*/false,
+                                 [](const OutboxEntry&) { return SendResult::Sent; });
+        auto* rt = engine.spark_runtime_for_test();
+        auto* co = engine.fix_coordinator_for_test();
+        REQUIRE(rt);
+        REQUIRE(co);
+        // The platform's reader may not read a registry here: the signal is made Drifted.
+        rt->set_fix_observer([send = co->observer()](const std::vector<FixSignal>& batch) {
+            auto drifted = batch;
+            for (auto& sig : drifted)
+                sig.verdict = ComplianceVerdict::Drifted;
+            send(drifted);
+        });
+        REQUIRE(rt->attach_rule("r1", reg_spec(), reg_rule(), true).has_value());
+        rt->evaluate_key(spark_key(reg_spec()), EvalReason::Initial);
+        const bool held = yuzu::test::spin_until([&] { return world->write_held.load(); });
+        CHECK(engine.spark_claim_health_stats().fix_writes_stalled == 0);
+        co->add_stalled_for_test();
+        CHECK(engine.spark_claim_health_stats().fix_writes_stalled == 1);
+        engine.stop();
+        CHECK(engine.active_io_workers() > 0); // the write is still out; stop did not wait
+        world->hold_write.store(false);
+        CHECK(held);
+        CHECK(yuzu::test::spin_until([&] { return engine.active_io_workers() == 0; }));
+    }
+    spark.stop();
 }

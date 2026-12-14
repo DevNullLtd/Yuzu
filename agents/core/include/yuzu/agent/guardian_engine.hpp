@@ -893,6 +893,10 @@ public:
     }
     /// TEST-ONLY: the fix path was constructed (prefer_spark and actions exist).
     [[nodiscard]] bool fix_path_wired_for_test() const { return fix_coordinator_ != nullptr; }
+    /// TEST-ONLY: null when the fix path was not constructed.
+    [[nodiscard]] GuardianFixCoordinator* fix_coordinator_for_test() {
+        return fix_coordinator_.get();
+    }
 
     /// TEST-ONLY (#5718): set GuardianSparkRuntime::Config::outbox_capacity (production 4096; the
     /// runtime floors it at its own minimum of 2) so a case can fill the Spark outbox with a

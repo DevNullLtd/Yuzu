@@ -826,6 +826,32 @@ TEST_CASE("fix path: a push restarts a rule's fix policy, the server's retry of 
     CHECK(r.engine->last_fix_repush_marks_for_test() == R);
 }
 
+TEST_CASE("spark re-apply skip: a push cut short and retried does not mark its rules again",
+          "[guardian][spark][reapply_skip][fix]") {
+    constexpr int R = 3;
+    Rig r;
+    r.open();
+    std::vector<gpb::GuaranteedStateRule> rules;
+    for (int i = 0; i < R; ++i)
+        rules.push_back(file_rule("r" + std::to_string(i), r.make_file("t" + std::to_string(i))));
+    r.dispatch(push_bytes(rules, kGen));
+    REQUIRE(r.wait_armed(R));
+    REQUIRE(r.wait_generation(kGen));
+
+    // Cut the next push short before its rule loop.
+    r.engine->set_apply_post_drain_hook_for_test(
+        [] { throw std::runtime_error("injected: push cut short"); });
+    try {
+        (void)yuzu::agent::guardian_dispatch_push_bytes_for_test(*r.engine,
+                                                                 push_bytes(rules, kGen + 1));
+    } catch (const std::runtime_error&) {
+    }
+    r.engine->set_apply_post_drain_hook_for_test(nullptr);
+
+    r.dispatch(push_bytes(rules, kGen + 1)); // the server's retry
+    CHECK(r.engine->last_fix_repush_marks_for_test() == 0);
+}
+
 // =================================================================================================
 // 2. full_sync OMITTING a rule detaches exactly that rule's key, including the shared-key case.
 //    RED-BY-DESIGN. Mutations: delete the scoped full_sync filter (re-introduces the global

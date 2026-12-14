@@ -13,6 +13,8 @@
 
 #include <string>
 
+#include <sddl.h> // after windows.h, which the headers above bring in
+
 using namespace yuzu::agent;
 
 namespace {
@@ -128,6 +130,32 @@ TEST_CASE("fix actions: a value that cannot be written creates no key", "[guardi
     CHECK(out.attempted);
     CHECK_FALSE(out.success);
     CHECK_FALSE(key.exists());
+}
+
+TEST_CASE("fix actions: a key that refuses the write is a failed write, not a create",
+          "[guardian][fix]") {
+    ScratchKey key;
+    const auto actions = make_platform_fix_actions();
+    REQUIRE(actions->apply(key.spec(), reg_rule("REG_SZ", "good")).success);
+    HKEY h = nullptr;
+    REQUIRE(RegOpenKeyExW(HKEY_CURRENT_USER, key.wide().c_str(), 0, WRITE_DAC | READ_CONTROL,
+                          &h) == ERROR_SUCCESS);
+    const auto set_dacl = [h](const wchar_t* sddl) {
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd,
+                                                                  nullptr))
+            return false;
+        const bool ok = RegSetKeySecurity(h, DACL_SECURITY_INFORMATION, sd) == ERROR_SUCCESS;
+        LocalFree(sd);
+        return ok;
+    };
+    REQUIRE(set_dacl(L"D:P(A;;KR;;;WD)")); // everyone may only read
+    const FixOutcome refused = actions->apply(key.spec(), reg_rule("REG_SZ", "other"));
+    CHECK(set_dacl(L"D:P(A;;KA;;;WD)")); // so the scratch key can be deleted
+    RegCloseKey(h);
+    CHECK(refused.attempted);
+    CHECK_FALSE(refused.success);
+    CHECK(refused.action == "registry-write");
 }
 
 TEST_CASE("fix actions: an absent service is stopped and cannot be started", "[guardian][fix]") {
