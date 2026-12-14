@@ -16,6 +16,7 @@
  */
 
 #include <yuzu/plugin.h>  // YUZU_EXPORT
+#include <yuzu/registry_expected.hpp>      // the one strict REG_DWORD/QWORD parse
 #include <yuzu/agent/guard.hpp>                 // IGuard, GuardDrift, GuardSink
 #include <yuzu/agent/resilience_strategy.hpp>  // ResilienceConfig (C3 retry policy)
 
@@ -47,43 +48,15 @@ inline constexpr std::string_view kHives[] = {"HKLM", "HKCU", "HKCR", "HKU"};
 inline constexpr std::string_view kValueTypes[] = {"REG_DWORD", "REG_QWORD", "REG_SZ",
                                                    "REG_EXPAND_SZ"};
 
-/// Strict decimal parse of a rule's `expected` for REG_DWORD / REG_QWORD. The whole
-/// string must be consumed: no sign, no space, no `0x` prefix, no trailing text,
-/// no empty input, no leading zero (the read-back is canonical decimal, so `007`
-/// would never compare equal to its own write), and the value must fit the type.
-/// nullopt means refuse the write.
-/// Header-only and OS-neutral so the parse is unit-testable off Windows.
-template <typename T>
-inline std::optional<T> parse_registry_uint(std::string_view s) {
-    static_assert(std::is_unsigned_v<T>);
-    if (s.empty() || (s.size() > 1 && s.front() == '0'))
-        return std::nullopt;
-    T v{};
-    const char* end = s.data() + s.size();
-    auto [ptr, ec] = std::from_chars(s.data(), end, v, 10);
-    if (ec != std::errc{} || ptr != end)
-        return std::nullopt;
-    return v;
-}
-inline std::optional<std::uint32_t> parse_registry_dword(std::string_view s) {
-    return parse_registry_uint<std::uint32_t>(s);
-}
-inline std::optional<std::uint64_t> parse_registry_qword(std::string_view s) {
-    return parse_registry_uint<std::uint64_t>(s);
-}
-
-/// True when write_value() can encode `expected` for `value_type`: a numeric type needs a
-/// plain unsigned decimal in range (the strict parse above), REG_SZ and REG_EXPAND_SZ take
-/// any text, and any other type string is not writable. This is the exact predicate of
-/// write_value(), so the remediation path calls it BEFORE creating an absent key and an
-/// unwritable value never leaves an empty key behind.
-inline bool expected_is_writable(std::string_view value_type, std::string_view expected) {
-    if (value_type == "REG_DWORD")
-        return parse_registry_dword(expected).has_value();
-    if (value_type == "REG_QWORD")
-        return parse_registry_qword(expected).has_value();
-    return value_type == "REG_SZ" || value_type == "REG_EXPAND_SZ";
-}
+/// Strict decimal parse of a rule's `expected` for REG_DWORD / REG_QWORD and the exact
+/// predicate of write_value() (the remediation path calls expected_is_writable BEFORE creating
+/// an absent key, so an unwritable value never leaves an empty key behind). The one
+/// implementation lives in common/include/yuzu/registry_expected.hpp, shared with the server's
+/// authoring validator; these names are kept for the agent's call sites.
+using yuzu::registry_expected::expected_is_writable;
+using yuzu::registry_expected::parse_registry_dword;
+using yuzu::registry_expected::parse_registry_qword;
+using yuzu::registry_expected::parse_registry_uint;
 } // namespace registry_support
 
 /// Registry drift report alias — the common GuardDrift, kept as a name for the
