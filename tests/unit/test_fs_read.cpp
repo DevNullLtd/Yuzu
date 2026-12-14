@@ -135,7 +135,7 @@ TEST_CASE("fs_read: a byte budget ends budget_bytes at next_offset and a resume 
     const fr::ReadResult rest =
         fr::read_bounded(src.fn(), first.next_offset, budget(8 * kMiB, clock), clock.fn(), {}, first.stamp);
     CHECK(rest.stop == fr::ReadStop::complete);
-    CHECK(first.bytes + rest.bytes == src.data);
+    CHECK(std::string(first.bytes.view()) + std::string(rest.bytes.view()) == src.data);
     CHECK(rest.next_offset == src.data.size());
 }
 

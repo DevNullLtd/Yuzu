@@ -615,11 +615,10 @@ def _statement_end(ident: str, at: int) -> int:
 
 
 def read_wipe_guard_findings(name: str, src: str) -> list[str]:
-    """ADR-3010 D10c: every buffer a read returns is wiped on every exit after it. In file_reader each read result
-    (the sniff, the read, the second read and the range read of a signed image) is followed, as the very next
-    statement, by its WipeOnExit guard, so a
-    return, a cut or a throw between the read and the guard cannot exist; run_slice declares the per-object guard
-    before the per-object try. No test can read a buffer a function frees at its own exit, so the text is the pin."""
+    """ADR-3010 D10c: file_reader holds the four read results (the sniff, the read, the second read and the range
+    read of a signed image); the bytes of each are owned by the wiping type, which FS_READ_ROWS pins in fs_read.hpp, so
+    no guard is looked for. run_slice declares the per-object guard before the per-object try. No test can read a
+    buffer a function frees at its own exit, so the text is the pin."""
     if name != DISCOVER_FILE:
         return []
     ident = lexh.lex(src, keep_strings=False)
@@ -628,11 +627,6 @@ def read_wipe_guard_findings(name: str, src: str) -> list[str]:
     if len(decls) != 4:
         out.append(f"{name}: expected 4 read results in file_reader (the sniff, the read, the second read and the "
                    f"range read of a signed image), found {len(decls)} (update this gate)")
-    for m in decls:
-        rest = ident[_statement_end(ident, m.end()):].lstrip()
-        if not re.match(rf"const\s+WipeOnExit\s+\w+\s*\{{\s*{m.group(1)}\.bytes\s*\}}\s*;", rest):
-            out.append(f"{name}: the read result `{m.group(1)}` is not followed, as the next statement, by its "
-                       f"WipeOnExit guard (a cut or a throw before the guard leaves the bytes unwiped)")
     item = re.search(r"\bItem&\s+item\s*=\s*chunk\.items\[", ident)
     if not item:
         out.append(f"{name}: run_slice's per-object loop is not found (update this gate)")
@@ -674,30 +668,6 @@ def holder_type_findings(name: str, src: str) -> list[str]:
             out.append(f"{name}: holds no {what} (renamed? update this gate)")
         elif not need.search(body):
             out.append(f"{name}: {what} is not a SecretBytes")
-    return out
-
-
-LAYER_READS_FILE = "certificates_scan.hpp"
-
-
-def layer_read_wipe_findings(name: str, src: str) -> list[str]:
-    """ADR-3010 D10f and D10c: layer_store_fs.read_small reads a metadata file once and, when it came from more than
-    one chunk call, a second time to compare. Each of the two results (`read`, `again`) is followed, as the very next
-    statement, by its WipeOnExit guard, so a stop, a change or a throw between the reads leaves nothing unwiped. The
-    text is the pin: no test can read a local after the function returns."""
-    if name != LAYER_READS_FILE:
-        return []
-    ident = lexh.lex(src, keep_strings=False)
-    decls = list(re.finditer(r"\brd::ReadResult\s+(\w+)\s*=", ident))
-    out = []
-    if sorted(m.group(1) for m in decls) != ["again", "read"]:
-        out.append(f"{name}: expected the two read results `read` and `again` in layer_store_fs, found "
-                   f"{[m.group(1) for m in decls]} (update this gate)")
-    for m in decls:
-        rest = ident[_statement_end(ident, m.end()):].lstrip()
-        if not re.match(rf"const\s+(?:cd::)?WipeOnExit\s+\w+\s*\{{\s*{m.group(1)}\.bytes\s*\}}\s*;", rest):
-            out.append(f"{name}: the layer read result `{m.group(1)}` is not followed, as the next statement, by its "
-                       "WipeOnExit guard (a cut or a throw before the guard leaves the metadata unwiped)")
     return out
 
 
@@ -981,35 +951,6 @@ def sniff_findings(name: str, src: str) -> list[str]:
             for m in banned.finditer(body)]
 
 
-# ---- 7. the bytes of a refused file are wiped ----
-PROCESS_START = re.compile(r"const auto process = \[&\]\(")
-PROCESS_END = re.compile(r"const auto visit = \[&\]\(")
-WIPE_ORDER = (  # (the read, its guard, the refusal that returns before the parser)
-    ("rd::ReadResult sniff =", "const WipeOnExit wipe_sniff{sniff.bytes};", "stamp_refused(sniff.stamp)"),
-    ("rd::ReadResult read = read_whole();", "const WipeOnExit wipe_read{read.bytes};", "stamp_refused(f.stamp)"),
-)
-
-
-def wipe_findings(name: str, src: str) -> list[str]:
-    """In process(): each read is followed by its wipe guard, and the guard by the refusal that returns early."""
-    if name != DISCOVER_FILE:
-        return []
-    code = re.sub(r"\s+", " ", lexh.lex(src, keep_strings=False))
-    start, end = PROCESS_START.search(code), PROCESS_END.search(code)
-    if not start or not end or end.start() < start.end():
-        return [f"{name}: file_reader's process is missing (the gate would pass over nothing: update it)"]
-    body = code[start.end():end.start()]
-    out = []
-    for read, guard, refusal in WIPE_ORDER:
-        r, g, f = body.find(read), body.find(guard), body.find(refusal)
-        if r < 0 or g < 0 or f < 0:
-            out.append(f"{name}: process does not hold `{read}`, `{guard}` and `{refusal}` (update this gate)")
-        elif body.count(guard) != 1 or not r < g < f:
-            out.append(f"{name}: `{guard}` must be declared after `{read}` and before the refusal `{refusal}`, "
-                       "so a refused file's bytes are wiped on that return")
-    return out
-
-
 # ---- 8. no URL in an object is ever fetched ----
 FETCH_BANNED = re.compile(
     r"\b(?:curl\w*|CURL\w*|\w*[Hh]ttp_?[Cc]lient\w*|getaddrinfo|gethostbyname\w*|WinHttp\w*|WinInet\w*|InternetOpen\w*|"
@@ -1107,6 +1048,7 @@ FS_READ_ROWS = (  # (what, where it sits, the spelling it must have)
     ("Chunk::bytes", re.compile(r"\bstruct\s+Chunk\s*\{"), re.compile(r"\bSecretBytes\s+bytes\s*;")),
     ("the buffer stamped_chunk reads into", re.compile(r"\bstamped_chunk\s*\([^)]*\)\s*\{"),
      re.compile(r"std::optional<\s*(?:yuzu::shared::)?SecretBytes\s*>\s*bytes\b")),
+    ("ReadResult::bytes", re.compile(r"\bstruct\s+ReadResult\s*\{"), re.compile(r"\bSecretBytes\s+bytes\s*;")),
 )
 
 
@@ -1162,13 +1104,11 @@ def scan() -> list[str]:
         out.extend(walk_file_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(read_wipe_guard_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(holder_type_findings(path.name, path.read_text(encoding="utf-8")))
-        out.extend(layer_read_wipe_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(profile_wipe_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(pem_wipe_guard_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(shell_pace_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(wiring_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(sniff_findings(path.name, path.read_text(encoding="utf-8")))
-        out.extend(wipe_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(fetch_findings(path.name, path.read_text(encoding="utf-8")))
         if path.name == KEYSTORE_FILE:
             out.extend(password_constant_findings(path.read_text(encoding="utf-8")))
@@ -1523,25 +1463,21 @@ def self_check() -> list[str]:
             errs.append(f"self-check: did not flag the walk header without a code setting of paged_dirs: {absent!r}")
     if paged_dirs_pin_findings("certificates_scan.hpp", "void f() {}\n"):
         errs.append("self-check: required the paged_dirs setting in a file that is not the walk header")
-    # 4c. the wipe guards of file_reader and run_slice: each read result is followed, as the next statement, by its guard
+    # 4c. file_reader holds its four read results and run_slice guards each object before its try
     wipe_good = (
         "ReadFn file_reader(FileRoot root, FileLeg leg) {\n"
         "  const auto process = [&](int admit) -> bool {\n"
         "    rd::ReadResult sniff = rd::read_bounded([&](std::uint64_t off, std::size_t n) { return leg.read_chunk(p, off, n); },\n"
         "                                            0, budget_of(1, 1), leg.now, leg.stop);\n"
-        "    const WipeOnExit wipe_sniff{sniff.bytes};\n"
         "    if (sniff.stop == 1) return cut(path);\n"
         "    rd::ReadResult read = read_whole();\n"
-        "    const WipeOnExit wipe_read{read.bytes};\n"
         "    rd::ReadResult again = read_whole();\n"
-        "    const WipeOnExit wipe_again{again.bytes};\n"
         "    return true;\n"
         "  };\n"
         "}\n"
         "class RangeReader {\n"
-        "  bool read_into(std::uint64_t offset, std::size_t len, std::string& out) {\n"
+        "  bool read_into(std::uint64_t offset, std::size_t len, yuzu::shared::SecretBytes& out) {\n"
         "    rd::ReadResult r = rd::read_bounded(a, offset, b, leg_.now, leg_.stop, stamp_);\n"
-        "    const WipeOnExit wipe{r.bytes};\n"
         "    return true;\n"
         "  }\n"
         "};\n"
@@ -1554,32 +1490,19 @@ def self_check() -> list[str]:
         "  }\n"
         "}\n")
     if read_wipe_guard_findings(DISCOVER_FILE, wipe_good):
-        errs.append(f"self-check: flagged the good wipe-guard shape: {read_wipe_guard_findings(DISCOVER_FILE, wipe_good)}")
+        errs.append(f"self-check: flagged the good read shape: {read_wipe_guard_findings(DISCOVER_FILE, wipe_good)}")
     if read_wipe_guard_findings("certificates_scan.hpp", "int x;\n"):
-        errs.append("self-check: applied the wipe-guard rule to another file")
+        errs.append("self-check: applied the read rule to another file")
     wipe_bad = (
-        wipe_good.replace("    const WipeOnExit wipe_sniff{sniff.bytes};\n", ""),                       # a guard removed
-        wipe_good.replace("    const WipeOnExit wipe_read{read.bytes};\n", ""),
-        wipe_good.replace("    const WipeOnExit wipe_again{again.bytes};\n", ""),
-        wipe_good.replace("    const WipeOnExit wipe_read{read.bytes};\n", "    // const WipeOnExit wipe_read{read.bytes};\n"),  # a comment only
-        wipe_good.replace("    const WipeOnExit wipe_again{again.bytes};\n",
-                          '    auto s = "const WipeOnExit wipe_again{again.bytes};";\n'),                  # a string only
-        wipe_good.replace("    rd::ReadResult read = read_whole();\n    const WipeOnExit wipe_read{read.bytes};\n",
-                          "    rd::ReadResult read = read_whole();\n    if (read.stop == 2) return cut(path);\n"
-                          "    const WipeOnExit wipe_read{read.bytes};\n"),                              # a return between read and guard
-        wipe_good.replace("wipe_read{read.bytes}", "wipe_read{sniff.bytes}"),                           # a guard of another buffer
         wipe_good.replace("    const WipeBytesOnExit wipe_item{item.bytes};\n    try", "    try"),             # the object guard removed
         wipe_good.replace("    const WipeBytesOnExit wipe_item{item.bytes};\n    try { decode(item); } catch (...) {}\n",
                           "    try { decode(item); } catch (...) {}\n    const WipeBytesOnExit wipe_item{item.bytes};\n"),  # after the try
-        wipe_good.replace("    rd::ReadResult again = read_whole();\n    const WipeOnExit wipe_again{again.bytes};\n", ""),  # a read result gone
-        wipe_good.replace("    const WipeOnExit wipe{r.bytes};\n", ""),                                 # the range read's guard removed
-        wipe_good.replace("    const WipeOnExit wipe{r.bytes};\n    return true;", "    return true;"),       # the same, spelled differently
-        wipe_good.replace("    const WipeOnExit wipe{r.bytes};\n", "    if (r.stop == 1) return false;\n    const WipeOnExit wipe{r.bytes};\n"),  # a return between
-        wipe_good.replace("    rd::ReadResult r = rd::read_bounded(a, offset, b, leg_.now, leg_.stop, stamp_);\n    const WipeOnExit wipe{r.bytes};\n", ""),  # the range read gone
+        wipe_good.replace("    rd::ReadResult again = read_whole();\n", ""),                                    # a read result gone
+        wipe_good.replace("    rd::ReadResult r = rd::read_bounded(a, offset, b, leg_.now, leg_.stop, stamp_);\n", ""),  # the range read gone
     )
     for bad in wipe_bad:
         if not read_wipe_guard_findings(DISCOVER_FILE, bad):
-            errs.append(f"self-check: did not flag a mutated wipe-guard shape: {bad!r}")
+            errs.append(f"self-check: did not flag a mutated read shape: {bad!r}")
     # 4c. the decoded body of a PEM relative block and its base64 text: each is followed, as the next statement, by its guard
     scan_good = ("inline void add_pem_relatives(const std::string& text, cd::ParsedFile& out) {\n"
                  "  shc::PemScan scan = shc::scan_pem_relatives(text);\n"
@@ -1860,35 +1783,6 @@ def self_check() -> list[str]:
                 errs.append(f"self-check: did not flag {bad!r} planted in {header}")
         if findings(header, "// EVP_DigestVerifyFinal is never called here\nvoid f() {}\n"):
             errs.append(f"self-check: flagged a comment in {header}")
-    # the wipe order: the real shape is clean; a guard removed, declared after its refusal or declared twice is named
-    wipe_good = ("const auto process = [&](const std::string& name) -> bool {\n"
-                 "  rd::ReadResult sniff = rd::read_bounded(a, 0, b);\n"
-                 "  const WipeOnExit wipe_sniff{sniff.bytes};\n"
-                 "  if (stamp_refused(sniff.stamp)) return emit_gap(p, g);\n"
-                 "  rd::ReadResult read = read_whole();\n"
-                 "  const WipeOnExit wipe_read{read.bytes};\n"
-                 "  if (stamp_refused(f.stamp)) return emit_gap(p, g);\n"
-                 "};\nconst auto visit = [&](const std::string& dir) {};\n")
-    if wipe_findings(DISCOVER_FILE, wipe_good):
-        errs.append(f"self-check: flagged the good wipe order: {wipe_findings(DISCOVER_FILE, wipe_good)}")
-    if wipe_findings("elsewhere.hpp", "int x;"):
-        errs.append("self-check: wipe pin applied to a file it is not about")
-    if not wipe_findings(DISCOVER_FILE, "int unrelated;\n"):
-        errs.append("self-check: did not flag a missing process()")
-    wipe_bad = (
-        wipe_good.replace("  const WipeOnExit wipe_sniff{sniff.bytes};\n", ""),
-        wipe_good.replace("  const WipeOnExit wipe_read{read.bytes};\n", ""),
-        wipe_good.replace("  const WipeOnExit wipe_sniff{sniff.bytes};\n  if (stamp_refused(sniff.stamp)) return emit_gap(p, g);\n",
-                          "  if (stamp_refused(sniff.stamp)) return emit_gap(p, g);\n  const WipeOnExit wipe_sniff{sniff.bytes};\n"),
-        wipe_good.replace("  const WipeOnExit wipe_read{read.bytes};\n  if (stamp_refused(f.stamp)) return emit_gap(p, g);\n",
-                          "  if (stamp_refused(f.stamp)) return emit_gap(p, g);\n  const WipeOnExit wipe_read{read.bytes};\n"),
-        wipe_good.replace("  const WipeOnExit wipe_read{read.bytes};\n", "  const WipeOnExit wipe_read{read.bytes};\n  const WipeOnExit wipe_read{read.bytes};\n"),
-        wipe_good.replace("  const WipeOnExit wipe_sniff{sniff.bytes};", "  // const WipeOnExit wipe_sniff{sniff.bytes};"),
-        wipe_good.replace("rd::ReadResult sniff = ", "rd::ReadResult sniff2 = "),
-    )
-    for bad in wipe_bad:
-        if not wipe_findings(DISCOVER_FILE, bad):
-            errs.append(f"self-check: did not flag a mutated wipe order: {bad!r}")
     # the plugin's holders spell the wiping type: a plain std::string in any row is named
     holder_good = ("[[nodiscard]] bool read_into(std::uint64_t offset, std::size_t len, yuzu::shared::SecretBytes& out) {\n"
                    "  yuzu::shared::SecretBytes first;\n"
@@ -1915,36 +1809,6 @@ def self_check() -> list[str]:
     for bad in (small_good.replace("yuzu::shared::SecretBytes bytes", "std::string bytes"), "struct Other {};\n"):
         if not holder_type_findings(LAYER_HEADER, bad):
             errs.append(f"self-check: did not flag a mutated ReadSmall: {bad!r}")
-    # the layer metadata reads: each of the two results is followed, as the next statement, by its guard
-    layer_good = (
-        "inline layers::StoreFs layer_store_fs(const cd::FileLeg& leg, std::function<bool()> stop) {\n"
-        "  fs.read_small = [leg](std::string_view path, std::size_t cap) {\n"
-        "    cd::rd::ReadResult read = read_whole();\n"
-        "    const cd::WipeOnExit wipe{read.bytes};\n"
-        "    if (chunk_calls > 1) {\n"
-        "      cd::rd::ReadResult again = read_whole();\n"
-        "      const cd::WipeOnExit wipe_again{again.bytes};\n"
-        "    }\n"
-        "  };\n"
-        "}\n")
-    if layer_read_wipe_findings(LAYER_READS_FILE, layer_good):
-        errs.append(f"self-check: flagged the good layer read guards: {layer_read_wipe_findings(LAYER_READS_FILE, layer_good)}")
-    if layer_read_wipe_findings("elsewhere.hpp", "int x;\n"):
-        errs.append("self-check: applied the layer read rule to another file")
-    layer_bad = (
-        layer_good.replace("      const cd::WipeOnExit wipe_again{again.bytes};\n", ""),                      # the second guard gone
-        layer_good.replace("    const cd::WipeOnExit wipe{read.bytes};\n", ""),                               # the first guard gone
-        layer_good.replace("      const cd::WipeOnExit wipe_again{again.bytes};\n",
-                           "      // const cd::WipeOnExit wipe_again{again.bytes};\n"),                       # a comment only
-        layer_good.replace("      const cd::WipeOnExit wipe_again{again.bytes};\n",
-                           "      if (again.stop == 1) return out;\n      const cd::WipeOnExit wipe_again{again.bytes};\n"),  # a return between
-        layer_good.replace("wipe_again{again.bytes}", "wipe_again{read.bytes}"),                              # a guard of the other buffer
-        layer_good.replace("      cd::rd::ReadResult again = read_whole();\n      const cd::WipeOnExit wipe_again{again.bytes};\n", ""),  # the second read gone
-        layer_good + "  cd::rd::ReadResult third = read_whole();\n",                                         # a third, unguarded read
-    )
-    for bad in layer_bad:
-        if not layer_read_wipe_findings(LAYER_READS_FILE, bad):
-            errs.append(f"self-check: did not flag mutated layer read guards: {bad!r}")
     # a profile's plaintext: the property list a signed profile unwraps to and the parsed payloads are owned by a guard as
     # the next statement, and the payload guard's destructor cleanses each buffer to its size
     profile_good = ("struct WipeProfileOnExit {\n"
@@ -2069,13 +1933,15 @@ def self_check() -> list[str]:
     fs_read_good = (
         "struct Chunk {\n  ReadStatus status{};\n  yuzu::shared::SecretBytes bytes;\n};\n"
         "template <class A, class B>\nChunk stamped_chunk(A&& stamp, B&& read, std::size_t asked) {\n"
-        "  std::optional<yuzu::shared::SecretBytes> bytes = read();\n  return {};\n}\n")
+        "  std::optional<yuzu::shared::SecretBytes> bytes = read();\n  return {};\n}\n"
+        "struct ReadResult {\n  ReadStop stop{};\n  SecretBytes bytes;\n};\n")
     if fs_read_type_findings(fs_read_good):
         errs.append(f"self-check: flagged the good reader types: {fs_read_type_findings(fs_read_good)}")
     for what, bad in (
             ("a plain Chunk::bytes", fs_read_good.replace("yuzu::shared::SecretBytes bytes;", "std::string bytes;")),
             ("a plain stamped_chunk buffer", fs_read_good.replace("std::optional<yuzu::shared::SecretBytes> bytes", "std::optional<std::string> bytes")),
             ("the type only inside #if 0", fs_read_good.replace("yuzu::shared::SecretBytes bytes;", "#if 0\n  yuzu::shared::SecretBytes bytes;\n#endif\n  std::string bytes;")),
+            ("a std::string reader result", fs_read_good.replace("  SecretBytes bytes;\n};\n", "  std::string bytes;\n};\n")),
             ("a renamed stamped_chunk", fs_read_good.replace("stamped_chunk", "stamped_chunk_x"))):
         if not fs_read_type_findings(bad):
             errs.append(f"self-check: did not flag the reader types with {what}")

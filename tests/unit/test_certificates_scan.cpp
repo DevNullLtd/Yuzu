@@ -1353,28 +1353,6 @@ TEST_CASE("scan parser: an unknown or unreadable format is format_unsupported, n
     CHECK_FALSE(unsupported(pem_of(raw_of(corpus::kRsaLeafHex))));
 }
 
-TEST_CASE("scan parser: the file buffer is zero after the parse, and after a throw", "[certificates_scan][wipe]") {
-    const std::string text = pem_of(raw_of(corpus::kRsaLeafHex));
-    const auto all_zero = [](const std::string& s) {
-        return std::ranges::all_of(s, [](char c) { return c == '\0'; });
-    };
-    // returns: read the buffer AFTER parse_and_wipe came back
-    std::string bytes = text;
-    REQUIRE_FALSE(all_zero(bytes)); // the control: it held something
-    const auto parsed = cd::parse_and_wipe(
-        [](const std::string& name, std::string_view b) { return scan::parse_scan_file(name, b); }, "c.pem", bytes);
-    CHECK(parsed.objects.size() == 1);
-    CHECK(bytes.size() == text.size());
-    CHECK(all_zero(bytes));
-    // throws: the same, observed in the buffer after the exception left the function
-    std::string thrown = text;
-    CHECK_THROWS_AS(cd::parse_and_wipe([](const std::string&, std::string_view) -> cd::ParsedFile { throw std::runtime_error("x"); },
-                                       "c.pem", thrown),
-                    std::runtime_error);
-    CHECK(thrown.size() == text.size());
-    CHECK(all_zero(thrown));
-}
-
 TEST_CASE("scan wipe: the object guard zeroes its bytes on a normal exit, on a continue and on a throw", "[certificates_scan][wipe]") {
     // the driver declares one WipeBytesOnExit per object (run_slice): the guard is the whole contract of that exit, and
     // the buffers it wipes are the item's own (a test cannot read a driver local after the driver returns)
@@ -2895,20 +2873,13 @@ TEST_CASE("scan parser: an OpenPGP signature hash outside the table is format_un
     CHECK(has_gap(padded_n, "partial", "unreadable_file"));
 }
 
-TEST_CASE("scan parser: the de-armor buffer and the file buffer are zero after an OpenPGP parse", "[certificates_scan][wipe][openpgp]") {
+TEST_CASE("scan parser: the de-armor buffer is zero after an OpenPGP parse", "[certificates_scan][wipe][openpgp]") {
     const auto all_zero = [](const std::string& s) { return std::ranges::all_of(s, [](char c) { return c == '\0'; }); };
-    std::string bytes(sfx::kAlice.armored);
-    REQUIRE_FALSE(all_zero(bytes));
     std::string scratch;
-    const auto parsed = cd::parse_and_wipe(
-        [&scratch](const std::string&, std::string_view b) {
-            return yuzu::certificates_ssh_openpgp::parse_openpgp_file(b, false, scratch);
-        },
-        "k.asc", bytes);
+    const auto parsed = yuzu::certificates_ssh_openpgp::parse_openpgp_file(sfx::kAlice.armored, false, scratch);
     CHECK(parsed.objects.size() == 1);
     CHECK_FALSE(scratch.empty());
     CHECK(all_zero(scratch));
-    CHECK(all_zero(bytes));
 }
 
 TEST_CASE("scan parser: an armored block that opens with a marker packet is read, and a private key under an admitted name emits nothing",

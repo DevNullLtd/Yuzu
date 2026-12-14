@@ -607,13 +607,12 @@ struct ParsedFile {
     return d;
 }
 
-/// Reads `bytes`; the caller wipes them (parse_and_wipe), so a parser has nothing to remember.
+/// Reads `bytes`, a view of the buffer that holds the file: the parser keeps no copy of it.
 using FileParser = std::function<ParsedFile(const std::string& name, std::string_view bytes)>;
 
 /// Zeroes a buffer when it goes out of scope, a throw included: THE wipe guard of the file path. Every buffer a read
 /// returns, every decrypted safe and every derived key is wiped through one of these, declared where the buffer is, so
-/// no exit after the read returned (a return, a refusal, a throw from a push_back) skips the wipe. It cannot reach what
-/// the shared reader held before it returned: see parse_and_wipe.
+/// no exit after the read returned (a return, a refusal, a throw from a push_back) skips the wipe.
 struct WipeOnExit {
     std::string& buffer;
     ~WipeOnExit() { OPENSSL_cleanse(buffer.data(), buffer.size()); }
@@ -635,15 +634,6 @@ struct WipePemBodiesOnExit {
                 OPENSSL_cleanse(block.der->data(), block.der->size());
     }
 };
-
-/// Parses `bytes` and wipes them, whatever the file held and however the parser ends (a throw included): the buffer a
-/// read returned does not outlive the parse, whether it held a key file, a key block among certificates or only
-/// certificates. Freed and not wiped: the chunk copies the reader makes while it reads, and what it had assembled when
-/// a read failed or a chunk call threw (fs_read.hpp, where a root fix is its own change).
-[[nodiscard]] inline ParsedFile parse_and_wipe(const FileParser& parse, const std::string& name, std::string& bytes) {
-    const WipeOnExit wipe{bytes};
-    return parse(name, bytes);
-}
 
 struct FileLeg {
     fsw::FsOps fs;
@@ -952,10 +942,9 @@ public:
         rd::ReadResult r = rd::read_bounded(
             [&](std::uint64_t off, std::size_t n) { return leg_.read_chunk(path_, off, n); }, offset, b, leg_.now, leg_.stop,
             stamp_);
-        const WipeOnExit wipe{r.bytes}; // what is not handed on is wiped here
         switch (r.stop) {
         case rd::ReadStop::complete: // the file ended inside the range: the locator reads a short answer as truncated
-        case rd::ReadStop::budget_bytes: out = yuzu::shared::SecretBytes(std::string_view(r.bytes)); return true; // exactly `len` bytes
+        case rd::ReadStop::budget_bytes: out = std::move(r.bytes); return true; // exactly `len` bytes
         case rd::ReadStop::stopped: stop_ = RangeStop::stopped; break;
         case rd::ReadStop::budget_time: stop_ = RangeStop::deadline; break;
         case rd::ReadStop::failed:
@@ -1254,7 +1243,6 @@ struct Located {
                 rd::ReadResult sniff = rd::read_bounded(
                     [&](std::uint64_t off, std::size_t n) { return leg.read_chunk(path, off, n); }, 0,
                     budget_of(kSniffBytes, kSniffBytes), leg.now, leg.stop);
-                const WipeOnExit wipe_sniff{sniff.bytes};
                 if (sniff.stop == rd::ReadStop::failed) { // a file that could not be sniffed is a gap, never a clean miss
                     if (const auto gap = detail::read_gap(sniff.status))
                         return emit_gap(path, *gap);
@@ -1268,10 +1256,10 @@ struct Located {
                     return emit_gap(path, {"partial", "deadline_exceeded"});
                 if (stamp_refused(sniff.stamp))
                     return emit_gap(path, {"partial", "owner_or_link_refused"});
-                image = binary_format_of(sniff.bytes);
+                image = binary_format_of(sniff.bytes.view());
                 if (image != BinaryFormat::none)
                     image_stamp = sniff.stamp;
-                else if (!(root.sniff_hit && root.sniff_hit(sniff.bytes)))
+                else if (!(root.sniff_hit && root.sniff_hit(sniff.bytes.view())))
                     return false;
             }
             if (image != BinaryFormat::none) { // an image is read by range or not at all, never whole
@@ -1293,7 +1281,6 @@ struct Located {
                     0, budget_of(kFileWindowBytes, kFileChunkBytes), leg.now, leg.stop);
             };
             rd::ReadResult read = read_whole();
-            const WipeOnExit wipe_read{read.bytes};
             Found f;
             f.path = path;
             if (read.stop == rd::ReadStop::stopped) // what a cut read held is read again, never parsed in part
@@ -1304,7 +1291,6 @@ struct Located {
                     return emit_gap(path, {"partial", "deadline_exceeded"});
                 chunk_calls = 0;
                 rd::ReadResult again = read_whole();
-                const WipeOnExit wipe_again{again.bytes};
                 // The second read is classified BEFORE its content is compared: one that failed or was cut is that,
                 // never a content change. In every case nothing from the file is parsed or emitted.
                 if (again.stop == rd::ReadStop::failed && again.status != rd::ReadStatus::changed) {
@@ -1328,7 +1314,7 @@ struct Located {
                     return emit_gap(path, {"partial", "owner_or_link_refused"});
                 if (read.stop != rd::ReadStop::complete) // a file over the window, or out of time: what was read is parsed
                     f.parsed.gaps.push_back({"partial", read.stop == rd::ReadStop::budget_bytes ? "walk_budget" : "deadline_exceeded"});
-                ParsedFile parsed = parse_and_wipe(rule != nullptr && rule->parse ? rule->parse : root.parse, name, read.bytes);
+                ParsedFile parsed = (rule != nullptr && rule->parse ? rule->parse : root.parse)(name, read.bytes.view());
                 // a parser answers deadline_exceeded only when the action's stop cut it (a key derivation): the file
                 // is parsed whole by a later slice, not in part now
                 if (tries_remain() &&
@@ -1503,8 +1489,7 @@ struct Located {
 /// `openssl.aux.*` properties) and `X509 CERTIFICATE` blocks, every block of a file, and a file with no PEM
 /// marker that frames as one DER certificate. A `.p11-kit` file goes through the p11-kit parser. A block with
 /// any other label is counted by scan_pem and never decoded. A DER file is accepted only when its opening walks
-/// as a certificate (CertWalk::certificate_shaped), so a DER key, request or CRL is not one. The caller wipes
-/// `bytes` (parse_and_wipe).
+/// as a certificate (CertWalk::certificate_shaped), so a DER key, request or CRL is not one.
 [[nodiscard]] inline ParsedFile parse_cert_file(const std::string& name, std::string_view bytes, bool p11kit_only = false) {
     ParsedFile out;
     const auto as_span = [](std::string_view s) {

@@ -641,7 +641,7 @@ struct WipeProfileOnExit {
 /// PKCS#7 or PKCS#12, a JKS or JCEKS file, or (by name, as it has no magic) a BKS file. Every other format, and a
 /// file that is none of these, is `unsupported|format_unsupported`, never a silent clean answer. One call reads one
 /// file: `budget` is that file's key-derivation budget. `scratch` holds a decrypted PKCS#12 safe and is zero on return.
-/// The caller wipes `bytes` (cd::parse_and_wipe). `operator_password` is the one keystore password the action
+/// `operator_password` is the one keystore password the action
 /// delivered (null when none was named, and for a per-user root): a pointer for this call only, handed to the three keystore readers and kept
 /// by nothing.
 [[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string_view bytes, KdfBudget& budget,
@@ -1416,7 +1416,6 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
                 0, budget, leg.now, stop);
         };
         cd::rd::ReadResult read = read_whole(cap + 1); // one byte past the cap says the file is over it
-        const cd::WipeOnExit wipe{read.bytes};
         switch (read.stop) {
         case cd::rd::ReadStop::complete:
         case cd::rd::ReadStop::budget_bytes: break;
@@ -1440,7 +1439,6 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
             }
             chunk_calls = 0;
             cd::rd::ReadResult again = read_whole(read.bytes.size() + 1); // a byte more than the first is a change
-            const cd::WipeOnExit wipe_again{again.bytes};
             // The second read is classified BEFORE its content is compared: one that failed (a file gone, or not a
             // regular file when read again, is a change) or was cut is that, never a content change.
             switch (again.stop) {
@@ -1461,7 +1459,7 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
                 return out;
             }
         }
-        out.bytes = yuzu::shared::SecretBytes(std::string_view(read.bytes));
+        out.bytes = std::move(read.bytes);
         if (read.stamp) {
             out.owner = read.stamp->owner;
             out.links = read.stamp->links;

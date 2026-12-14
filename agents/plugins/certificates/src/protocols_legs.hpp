@@ -396,7 +396,7 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
             out.status = ReadStatus::over_bound;
         } else {
             out.status = ReadStatus::ok;
-            out.text = yuzu::shared::SecretBytes(std::string_view(r.bytes));
+            out.text = std::move(r.bytes);
         }
         break;
     case fr::ReadStop::budget_bytes:
@@ -420,7 +420,6 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
         out.status = ReadStatus::out_of_time;
         break;
     }
-    detail::wipe(r.bytes); // the assembled buffer of a read that did not complete; the chunk copies are the reader's
     return out;
 }
 

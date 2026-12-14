@@ -173,7 +173,7 @@ struct ReadResult {
     ReadStop stop{ReadStop::failed};
     // ok only for `complete`; partial for a stopped, budget_time or budget_bytes end; else why the read failed
     ReadStatus status{ReadStatus::unanswered};
-    std::string bytes;                         // only for complete, budget_bytes, budget_time and stopped
+    SecretBytes bytes;                         // only for complete, budget_bytes, budget_time and stopped
     std::uint64_t next_offset{0};              // the first byte not yet read; a failed read: `offset`
     /// The file's stamp: pass it back as `expect` to resume. Empty until a chunk was read or `expect` was given
     /// (a read that ended before its first chunk has seen no file), and `expect` again after a failed end, so the
@@ -229,7 +229,7 @@ template <class StampFn, class ReadFn>
     const auto fail = [&](ReadStatus status) {
         out.stop = ReadStop::failed;
         out.status = status;
-        out.bytes.clear();
+        out.bytes = SecretBytes{}; // the held block leaves through the temporary's destructor, wiped
         out.next_offset = offset;
         out.stamp = expect;
         return std::move(out);
