@@ -128,6 +128,8 @@ TEST_CASE("in-handler step-up with no auth store still consumes a pass the choke
     // Order is part of the contract: the consume comes first (it replaces a store read, so it has
     // no use for the store). A pass can only exist if the chokepoint evaluated against a store, so
     // this is not a way past an unwired store; it pins that the 503 is the SECOND step.
+    // The chokepoint pins the request's credential on this thread; end that scope on every exit.
+    const yuzu::server::request_pin::RequestScope request_scope;
     httplib::Request req;
     req.method = "POST";
     req.matched_route = "/api/v1/tokens";
