@@ -27,8 +27,8 @@ a commented-out include neither satisfies nor trips a rule):
      innermost brace scope holding that construction calls `<var>.set_path_encode(false)` after
      it. The file has no other `set_path_encode(` call. httplib 0.59.0 defaults path_encode_ =
      true (httplib.h:3000) and would re-encode the already-encoded target (httplib.h:9069-9098).
-     The behavioural proof is the "request target goes on the wire byte for byte" case in
-     test_outbound_transport.cpp.
+     The behavioural proof is the "an encoded path and a non-empty query go on the wire
+     unchanged" case in test_outbound_transport.cpp.
 
   8. A-G2 / A-G5. The Watchdog class calls `cut()` and nothing else on the guard: no `shutdown(`
      anywhere in outbound_transport.cpp, and no `fd()` call inside the Watchdog class.

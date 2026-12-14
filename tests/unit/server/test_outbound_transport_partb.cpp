@@ -18,6 +18,21 @@
  * `yuzu_server_tests "[outbound_transport_partb]"`, with YUZU_TEST_OUTBOUND_PARTB_N=1 first.
  */
 
+// Whole file compiled out under TSan: every case below drives the real transport, whose httplib
+// client hits the glibc getaddrinfo_a crash under this repo's TSan build (#2504); the same
+// exclusion as test_webhook_store.cpp and the other loopback-httplib tests. The watchdog and
+// the fake vendor's threads therefore have no TSan coverage from these cases.
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define YUZU_TSAN_BUILD 1
+#endif
+#endif
+#if defined(__SANITIZE_THREAD__)
+#define YUZU_TSAN_BUILD 1
+#endif
+
+#ifndef YUZU_TSAN_BUILD
+
 #include "../../../server/core/src/outbound_transport.hpp"
 
 #include "outbound_test_support.hpp"
@@ -35,6 +50,7 @@
 #include <chrono>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -45,13 +61,6 @@ using R = ob::OutcomeReason;
 using O = ob::SendOutcome;
 
 namespace {
-
-fv::ListenerOptions scripted(std::vector<fv::Script> scripts, bool tls = false) {
-    fv::ListenerOptions o;
-    o.tls = tls;
-    o.scripts = std::move(scripts);
-    return o;
-}
 
 fv::ListenerOptions every_connection(fv::Script s, bool tls = false) {
     fv::ListenerOptions o;
@@ -67,7 +76,10 @@ std::string body_of_size(std::size_t n, char c = 'b') {
 
 /// Brotli of `n` zero bytes, streamed (the 1 GiB input never exists in memory). T7f.
 std::string brotli_of_zeros(std::uint64_t n) {
-    BrotliEncoderState* s = BrotliEncoderCreateInstance(nullptr, nullptr, nullptr);
+    // Owned by a unique_ptr so a failing REQUIRE or a throwing append cannot leak the state.
+    const std::unique_ptr<BrotliEncoderState, decltype(&BrotliEncoderDestroyInstance)> owner(
+        BrotliEncoderCreateInstance(nullptr, nullptr, nullptr), &BrotliEncoderDestroyInstance);
+    BrotliEncoderState* const s = owner.get();
     REQUIRE(s != nullptr);
     BrotliEncoderSetParameter(s, BROTLI_PARAM_QUALITY, 1);
     const std::string zeros(1 << 20, '\0');
@@ -92,7 +104,6 @@ std::string brotli_of_zeros(std::uint64_t n) {
         if (last && BrotliEncoderIsFinished(s))
             break;
     }
-    BrotliEncoderDestroyInstance(s);
     return out;
 }
 
@@ -714,3 +725,5 @@ TEST_CASE("partb EF-200-big: 200 on the head of an 8 MiB upload is Ambiguous Fin
     for (const auto& snap : at_return)
         check_no_payload_after_return(snap, l.records());
 }
+
+#endif // !YUZU_TSAN_BUILD

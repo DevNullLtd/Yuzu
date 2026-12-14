@@ -5356,9 +5356,10 @@ test('server outbound destination guard wiring lexical gate (#8277)',
 )
 
 # #9380: the outbound transport (outbound_transport.{hpp,cpp}) keeps httplib out of its header,
-# is the only includer of outbound_send_classify.hpp and of the transport header, has one hardened
-# client site with set_path_encode(false), cuts only through the close guard and never follows a
-# redirect. Lexical; carries its own mutation self-test.
+# lets only outbound_transport.cpp and the outcome unit test include outbound_send_classify.hpp,
+# lets no other file under server/core/src include the transport header (unit tests include it
+# too), has one hardened client site with set_path_encode(false), cuts only through the close
+# guard and never follows a redirect. Lexical; carries its own mutation self-test.
 test('outbound transport lexical gate (#9380)',
   _python3_test,
   args: [files('test_outbound_transport_lexical.py')],

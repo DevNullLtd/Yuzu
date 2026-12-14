@@ -8,13 +8,31 @@
  * connections accepted, application bytes read and the kernel's tcpi_bytes_received per
  * connection. The transport's own report is what is judged, never the evidence.
  *
- * Every case asserts the outcome AND the reason. Wall-clock bounds are asserted as bounds (D +
- * 500 ms plus kSchedSlack), never as exact times; each case that depends on wall-clock time is
- * marked "TIMING:".
+ * Most cases assert the outcome AND the reason (YUZU_CHECK_SEND). A few assert less on purpose:
+ * a case that only rules an outcome out checks `!= Definite` or `!= NotSent` (the partly handed
+ * body case and the descriptor-leak case); the "no status is stored as 0" case checks the outcome
+ * and the status in its first section; and the second-socket refusal case checks the reason only
+ * in the rows where httplib opens a second socket. Wall-clock bounds are
+ * asserted as bounds (D + 500 ms plus kSchedSlack, never exact times). The waits that decide a
+ * case's timing carry a "TIMING:" comment; a few cheap elapsed-time checks (under 200 ms, 500 ms
+ * or 1 s) and some `within_hard_end` checks inside other cases are not marked.
  *
- * RED until outbound_transport.cpp exists (link error on HttplibOutboundTransport and
- * transport_config_error), and until workstream A's outbound_send_outcome.hpp exists.
  */
+
+// Whole file compiled out under TSan: the cases drive the real transport (a loopback httplib
+// client) or the fake vendor's threads, and httplib's connect hits the glibc getaddrinfo_a crash
+// under this repo's TSan build (#2504), as in test_webhook_store.cpp and the other loopback-httplib
+// tests. The watchdog and the fixture's threads therefore have no TSan coverage from this file.
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define YUZU_TSAN_BUILD 1
+#endif
+#endif
+#if defined(__SANITIZE_THREAD__)
+#define YUZU_TSAN_BUILD 1
+#endif
+
+#ifndef YUZU_TSAN_BUILD
 
 #include "../../../server/core/src/outbound_transport.hpp"
 
@@ -40,6 +58,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -160,7 +179,7 @@ TEST_CASE("outbound_transport: an invalid request is NotSent InvalidRequest, no 
         auto r = request(l.url(), m);
         bad.emplace_back(std::string("method '") + m + "'", r);
     }
-    for (const std::string u :
+    for (const std::string& u :
          {std::string(""), std::string("ftp://127.0.0.1/"), std::string("file:///etc/passwd"),
           std::string("http://"), std::string("https://"),
           "127.0.0.1:" + std::to_string(l.port()) + "/", std::string("not a url")}) {
@@ -313,17 +332,22 @@ TEST_CASE("outbound_transport: no descriptor to reserve is NotSent LocalResource
     const auto req = request("http://127.0.0.1:" + std::to_string(rp.port()) + "/");
 
     int highest = 0;
-    if (DIR* d = ::opendir("/proc/self/fd")) {
-        while (const dirent* e = ::readdir(d))
+    if (const std::unique_ptr<DIR, int (*)(DIR*)> d{::opendir("/proc/self/fd"), &::closedir}) {
+        while (const dirent* e = ::readdir(d.get()))
             highest = std::max(highest, std::atoi(e->d_name));
-        ::closedir(d);
     }
     struct Restore {
         rlimit old;
         std::vector<int> fds;
-        ~Restore() {
+        /// Closes and forgets every held descriptor; the destructor does the same, so a path that
+        /// leaves early closes each one exactly once.
+        void close_fds() {
             for (const int fd : fds)
                 ::close(fd);
+            fds.clear();
+        }
+        ~Restore() {
+            close_fds();
             (void)::setrlimit(RLIMIT_NOFILE, &old);
         }
     } restore{old, {}};
@@ -339,9 +363,7 @@ TEST_CASE("outbound_transport: no descriptor to reserve is NotSent LocalResource
 
     const auto r = t.send(req, deadline_in(2s));
 
-    for (const int fd : restore.fds)
-        ::close(fd);
-    restore.fds.clear();
+    restore.close_fds();
     REQUIRE(::setrlimit(RLIMIT_NOFILE, &old) == 0);
 
     YUZU_CHECK_SEND(r, O::NotSent, R::LocalResourceUnavailable);
@@ -804,7 +826,8 @@ TEST_CASE("outbound_transport: no Expect on the wire, identity, one connection (
     CHECK(*cs[0].kernel_bytes_received >= cs[0].request_head.size() + body.size());
 }
 
-TEST_CASE("outbound_transport: the request target goes on the wire byte for byte (A-PE1)",
+TEST_CASE("outbound_transport: an encoded path and a non-empty query go on the wire unchanged "
+          "(A-PE1)",
           "[outbound_transport]") {
     // The transport sends targets that are already encoded and checked, so httplib must not
     // re-encode them. httplib 0.59.0 defaults path_encode_ = true (httplib.h:3000), and
@@ -1358,14 +1381,16 @@ TEST_CASE("outbound_transport: concurrent sends share no state (A-NN9)", "[outbo
     ob::HttplibOutboundTransport t(test_config());
     constexpr int kThreads = 4;
     std::vector<ob::SendResult> results(kThreads);
-    std::vector<std::thread> th;
+    // std::jthread joins in its destructor, so a throw while starting the later threads (or a
+    // failing REQUIRE) cannot destroy a joinable thread whose lambda references the locals above.
+    std::vector<std::jthread> th;
+    th.reserve(kThreads);
     for (int i = 0; i < kThreads; ++i)
         th.emplace_back([&, i] {
             results[static_cast<std::size_t>(i)] =
                 t.send(post(l.url("/c" + std::to_string(i)), "{}"), deadline_in(5s));
         });
-    for (auto& x : th)
-        x.join();
+    th.clear(); // joins every thread before the results are read
     for (const auto& r : results)
         YUZU_CHECK_SEND(r, O::Definite, R::Complete);
     const auto cs = settled(l, kThreads);
@@ -1427,3 +1452,5 @@ TEST_CASE("outbound_transport: the outcome counter is seeded and counted once pe
         }
     }
 }
+
+#endif // !YUZU_TSAN_BUILD

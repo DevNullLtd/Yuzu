@@ -12,6 +12,21 @@
  * Loopback only, ephemeral ports; no fixed port, no fixed path. Every wait is bounded.
  */
 
+// Whole file compiled out under TSan: seven cases drive a stock httplib::Client or SSLClient, whose
+// connect hits the glibc getaddrinfo_a crash under this repo's TSan build (#2504), as in
+// test_webhook_store.cpp and the other loopback-httplib tests; the raw-socket cases go with them,
+// so the fixture's threads have no TSan coverage from this file.
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define YUZU_TSAN_BUILD 1
+#endif
+#endif
+#if defined(__SANITIZE_THREAD__)
+#define YUZU_TSAN_BUILD 1
+#endif
+
+#ifndef YUZU_TSAN_BUILD
+
 #include "fake_vendor.hpp"
 
 #include "../../tls_probe.hpp"
@@ -1506,3 +1521,5 @@ TEST_CASE("fake_vendor: snapshot_now detects bytes that arrive after the snapsho
     CHECK_FALSE(after[0].live);
     CHECK(after[0].kernel_bytes_received == fin[0].kernel_bytes_received);
 }
+
+#endif // !YUZU_TSAN_BUILD
