@@ -109,8 +109,9 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "controls are permission-denied gaps; a search rooted at / or * reaches the data volume through its "
          "firmlinks and searches the part of that volume no firmlink names, each file once, and when the "
          "verified firmlinks are not read in time the data volume reads firmlinks_only and the verdict "
-         "partial; the volumes of one APFS container are one unit, and an APFS snapshot of a volume that "
-         "does not hold the root is refused (snapshot); a version filter matches the version a file declares (a Mach-O's dylib "
+         "partial; the volumes of one APFS container are one unit, an APFS snapshot of a volume that "
+         "does not hold the root is refused (snapshot), and so is a removable volume or attached disk image "
+         "and a hidden volume of another APFS container (fstype_not_allowed); a version filter matches the version a file declares (a Mach-O's dylib "
          "current version, else its source version, or a PE's file version), and a product filter is refused "
          "(product_unsupported); the verdict reads partial when any mount, directory or name was not "
          "searched"},

@@ -69,7 +69,10 @@ metadata:
     the data volume that no firmlink names (every file once), reading firmlinks_only for the data volume
     when the verified firmlinks were not read in time, and an APFS snapshot mounted away from the root is
     named by its volume row with the reason snapshot (name the snapshot's mount point as the root to
-    search it). A search of more than
+    search it). A removable volume or attached disk image, and a hidden (nobrowse) volume of an APFS
+    container other than the one that holds the root, is named by its volume row with the reason
+    fstype_not_allowed and its type read removable or nobrowse (name its mount point as the root to search
+    it). A search of more than
     one slice is not a snapshot. On by default on every OS (an operator can switch it off with
     the plugin kill switch); a non-administrator needs an approval, and
     over the MCP execute_instruction tool one approval covers the whole search (the first slice
