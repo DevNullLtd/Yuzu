@@ -394,8 +394,8 @@ public:
 
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
 
-    /// The directory the store was opened through: the data directory with every link in it resolved
-    /// (as given, on Windows, where the open does not resolve it). The walk reaches the store's files
+    /// The data directory with every link in it resolved. POSIX opens the store through it; Windows
+    /// opens the store as given and uses it for the exclusion. The walk reaches the store's files
     /// under this spelling, not the configured one.
     [[nodiscard]] const std::filesystem::path& resolved_dir() const noexcept { return resolved_dir_; }
 

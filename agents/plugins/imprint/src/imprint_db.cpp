@@ -368,7 +368,10 @@ ImprintDb::open(const std::filesystem::path& path, const OpenSeams& seams) {
     if (auto refusal = secure())
         return std::unexpected(*refusal);
     const std::string open_name = path.string();
-    const fs::path resolved_dir = fs::absolute(path, ec).parent_path();
+    // The store is opened as given; the directory's spelling is resolved for the exclusion, so a data
+    // directory behind a junction or a directory symbolic link is excluded under its real spelling.
+    const fs::path absolute_dir = fs::absolute(path, ec).parent_path();
+    const fs::path resolved_dir = ec ? fs::path{} : fs::canonical(absolute_dir, ec);
     if (ec) {
         return std::unexpected(std::format("cannot resolve the directory of {}: {}",
                                            path.string(), ec.message()));
