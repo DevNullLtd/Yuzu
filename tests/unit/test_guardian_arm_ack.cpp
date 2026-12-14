@@ -1468,6 +1468,17 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): safety valve - a push kWedgeSup
     REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
     CHECK(f.retry() == RD::Suppress);
 
+    // A full-sync application is stamped too: young means Suppress, old means Reapply.
+    Rig5459 h;
+    h.ledger.set_clock_for_test([&now] { return now; });
+    auto hw = h.wedge("r1", "/a");
+    h.open_full();
+    h.ledger.add_pending("r1", hw);
+    REQUIRE(h.ledger.drain_locked(*h.rt, 10) == 1);
+    CHECK(h.retry_full() == RD::Suppress);
+    now += kWedgeSuppressMaxAge;
+    CHECK(h.retry_full() == RD::Reapply);
+
     // Pending-only suppression is not bounded by age either.
     Rig5459 g;
     g.ledger.set_clock_for_test([&now] { return now; });
