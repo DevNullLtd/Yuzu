@@ -60,6 +60,13 @@ bool within(const OutcomeRule& r, unsigned lo, unsigned hi) noexcept {
     return r.status_lo >= lo && r.status_hi <= hi;
 }
 
+/// Does the status range `lo` to `hi` (inclusive) hold a status that, on a mutation, can only be
+/// read as ambiguous: 100-199, 408 or 500-599? A rule that meets one must be `Ambiguous`, and the
+/// not-processed list may not hold one. The one definition both checks use.
+constexpr bool meets_ambiguous_only(unsigned lo, unsigned hi) noexcept {
+    return (lo <= 199 && hi >= 100) || (lo <= 408 && hi >= 408) || (lo <= 599 && hi >= 500);
+}
+
 /// The variables of a definition by name.
 using VarTable = std::unordered_map<std::string_view, const VariableSpec*>;
 
@@ -434,13 +441,12 @@ Check check_rule(const OutcomeRule& r, bool mutation, const std::string& where) 
     }
     if (!mutation)
         return std::nullopt;
-    // On a mutation, 408, 502-504 and 3xx are never read as "it did not happen" (500, 501, 505
-    // and 1xx are not guarded).
+    // On a mutation, 1xx, 408, 5xx and 3xx are never read as "it did not happen".
     const bool maybe_effect =
         r.outcome == RuleOutcome::Ambiguous || r.outcome == RuleOutcome::EffectAssumed;
     if (meets(r, 300, 399) && !maybe_effect)
         return fail(Code::RuleOnRedirect, where);
-    if ((meets(r, 408, 408) || meets(r, 502, 504)) && r.outcome != RuleOutcome::Ambiguous)
+    if (meets_ambiguous_only(r.status_lo, r.status_hi) && r.outcome != RuleOutcome::Ambiguous)
         return fail(Code::RuleOnAmbiguousOnlyStatus, where);
     if (r.outcome == RuleOutcome::EffectAssumed && !within(r, 300, 399))
         return fail(Code::EffectAssumedRange, where);
@@ -463,7 +469,7 @@ Check check_rules(const RequestDefinition& d) {
         return fail(Code::TooManyNotProcessed, "not_processed");
     for (std::size_t i = 0; i < d.not_processed.size(); ++i) {
         const auto s = d.not_processed[i];
-        if (s < 400 || s > 599 || s == 408 || (s >= 502 && s <= 504))
+        if (s < 400 || s > 599 || meets_ambiguous_only(s, s))
             return fail(Code::NotProcessedNotAllowed, std::format("not_processed[{}]", i));
     }
     return std::nullopt;

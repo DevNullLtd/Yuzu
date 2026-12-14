@@ -15,9 +15,9 @@
 ///     needs no encoding and cannot spell a dot segment.
 ///   - none of the reserved headers can be set, no header name repeats (ignoring case) and no
 ///     query name repeats.
-///   - on a mutation, an outcome rule cannot read 408, 502 to 504 or a redirect as a no-effect
-///     verdict: 408 and 502 to 504 can only be ambiguous and a redirect only ambiguous or an
-///     assumed effect. Other statuses (500, 501, 505, 1xx) are not guarded. A "rejected" verdict
+///   - on a mutation, an outcome rule cannot read 100 to 199, 408, 500 to 599 or a redirect as a
+///     no-effect verdict: those statuses can only be ambiguous and a redirect only ambiguous or an
+///     assumed effect. The not-processed list may not hold any such status. A "rejected" verdict
 ///     on a success status needs a pointer into the body to justify it.
 ///   - the wire key (the key a receiver-dedup mutation sends so the vendor can recognise a
 ///     repeat) appears only in a receiver-dedup mutation whose key is carried in the body: as a
@@ -86,7 +86,7 @@ enum class DefinitionFaultCode : std::uint8_t {
     RepeatSafeOnRead,       ///< repeat_safe on a read
     LiteralWithoutPointer,  ///< a rule compares a literal but names no pointer
     RejectedOn2xxNeedsPointer, ///< a "rejected" verdict on a success status with no pointer
-    RuleOnAmbiguousOnlyStatus, ///< a mutation rule on 408 or 502-504 that is not ambiguous
+    RuleOnAmbiguousOnlyStatus, ///< a mutation rule on 100-199, 408 or 500-599 that is not ambiguous
     RuleOnRedirect,            ///< a mutation rule on 3xx that is neither ambiguous nor assumed
     EffectAssumedRange,        ///< "effect assumed" outside 300-399 or off a mutation
     TooManyEntries,            ///< more than kMaxTemplateEntries path segments, params or headers
