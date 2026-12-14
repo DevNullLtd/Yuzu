@@ -433,6 +433,17 @@ TEST_CASE("outbound_transport: connect refused is NotSent; reset after the reque
         CHECK(tr.r.attempts == 1);
         CHECK(tr.elapsed() < 1000ms); // well inside D
     }
+    SECTION("refused, a request without a body") {
+        // An empty body has nothing to hand over; it must not make a refused connect look like a
+        // request that may have left (classify step 1 needs !body_handed).
+        fv::RefusedPort rp;
+        REQUIRE(rp.ok());
+        ob::HttplibOutboundTransport t(test_config());
+        const auto tr = timed_send(
+            t, request("http://127.0.0.1:" + std::to_string(rp.port()) + "/"), deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::NotSent, R::PreWriteError);
+        CHECK(tr.r.attempts == 1);
+    }
     SECTION("RST after the request line") {
         auto s = fv::Script::reset_after(fv::Read::Bytes);
         s.read_bytes = 16;
