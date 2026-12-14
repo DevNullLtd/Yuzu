@@ -286,8 +286,33 @@ TEST_CASE("T-SHP variables: names, count, type bounds and use", "[outbound_defin
              Code::BadVariable},
             {"data class out of range",
              [](auto& d) { d.variables[0].data_class = DataClass::kCount; }, Code::BadVariable},
-            {"personal data class",
-             [](auto& d) { d.variables[0].data_class = DataClass::Personal; }, std::nullopt},
+            {"personal in a header value and the body only",
+             [](auto& d) {
+                 d.variables[0].data_class = DataClass::Personal;
+                 d.path_segments = {Constant{"records"}};
+             },
+             std::nullopt},
+            {"personal in a path segment",
+             [](auto& d) { d.variables[0].data_class = DataClass::Personal; }, Code::BadVariable},
+            {"personal in a query value",
+             [](auto& d) {
+                 d.variables[0].data_class = DataClass::Personal;
+                 d.path_segments = {Constant{"records"}};
+                 d.query.push_back(QueryParam{"who", VariableRef{"item"}});
+             },
+             Code::BadVariable},
+            {"operational in a path segment and a query value",
+             [](auto& d) {
+                 d.query.push_back(QueryParam{"who", VariableRef{"item"}});
+             },
+             std::nullopt},
+            {"a personal variable declared but unused in path or query",
+             [](auto& d) {
+                 d.variables.push_back(string_var("who"));
+                 d.variables.back().data_class = DataClass::Personal;
+                 d.body_template = json::parse(R"({"name":{"$var":"who"}})");
+             },
+             std::nullopt},
             {"integer with min <= max",
              [](auto& d) {
                  d.variables[0].type = VariableType::Integer;
