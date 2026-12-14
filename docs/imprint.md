@@ -266,6 +266,10 @@ gate, and it is separate from the server's plugin kill switch (section 7).
   deadline and holds the worker, budget eviction included, until then (section 4). The
   store file and its contents stay on disk and are inert while it is off. Switching it on again resumes
   maintenance and the baseline from its last committed position.
+- **Retention.** An entry stays in the store until it is evicted under the byte budget, removed because its
+  directory was excluded, or overwritten by a later walk or digest pass. `enabled=false` keeps the index, a
+  budget of 0 still keeps the names directly in a volume's root, and this build has no action that erases the
+  index.
 - `tags_enabled` is the separate switch for the tag Imprint may write on a file (ADR-3019 D10). This build
   writes no tag, so the value is stored and reported and changes nothing else.
 
