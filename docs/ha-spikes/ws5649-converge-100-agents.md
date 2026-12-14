@@ -91,6 +91,6 @@ Build the gateway from the commit under test with `Dockerfile.gateway`, tag the 
 `yuzu-spike-{server,gateway,agent}` images alike, then `up --tag <tag> --agents 100 --upstream pair`,
 `converge`, `down`. Prerequisites and the lock rules are in
 [ws13-6-two-replica-probe.md](ws13-6-two-replica-probe.md) "Reproducing". The rig binds ports 8080 and
-50051, so run it only where no other rig or UAT stack is up. With the defaults the run takes about two and a
-half hours or more in the foreground. `down` discards the live counters, so read them before it. The two
-`replay_noop` and `replay_no_delivery_path` outcomes are described in `docs/user-manual/metrics.md`.
+50051, so run it only where no other rig or UAT stack is up. With the defaults the run takes, by estimate from the
+settle and window times, two and a half hours or more in the foreground. `down` discards the live counters, so read them before it. Both
+outcomes, `replay_noop` and `replay_no_delivery_path`, are described in `docs/user-manual/metrics.md`.
