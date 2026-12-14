@@ -244,6 +244,23 @@ TEST_CASE("node scan: nested and scoped packages are rows, and a package's sourc
                                                    "|1700000999|node_modules");
 }
 
+TEST_CASE("node scan: node_modules/.cache is never listed, however many files it holds (#8490)",
+          "[runtime][component_pkg_scan][components]") {
+    MemTree tree;
+    tree.add_file("/r/node_modules/left-pad/package.json", pkg_json("left-pad", "1.3.0"));
+    for (int i = 0; i < 20; ++i)
+        tree.add_file("/r/node_modules/.cache/babel-loader/" + std::to_string(i) + ".json", "{}");
+    const auto r = nd(tree);
+
+    CHECK(r.stop == Stop::complete);
+    CHECK(paths_of(r) == std::vector<std::string>{"/r/node_modules/left-pad/package.json"});
+    CHECK_FALSE(was_listed(tree, "/r/node_modules/.cache"));
+    CHECK_FALSE(was_listed(tree, "/r/node_modules/.cache/babel-loader"));
+    CHECK(r.stats.dirs_excluded == 1);
+    // /r: node_modules; node_modules: left-pad, .cache; left-pad: package.json.
+    CHECK(r.stats.entries == 4);
+}
+
 TEST_CASE("node scan: a package.json outside node_modules/<pkg> is no row", "[runtime][component_pkg_scan][components]") {
     MemTree tree;
     tree.add_file("/r/app/package.json", pkg_json("app", "1.0.0"));

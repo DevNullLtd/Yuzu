@@ -135,6 +135,10 @@ TEST_CASE("node: walk pruning", "[runtime][components][node]") {
     CHECK(node_dir_prunable("x/node_modules/@scope/name/src"));
     CHECK(node_dir_prunable("x/node_modules/.bin"));
     CHECK(node_dir_prunable("x/node_modules/pkg/.bin"));
+    // Tool caches under a node_modules hold no package (#8490); a .cache anywhere else is not one.
+    CHECK(node_dir_prunable("x/node_modules/.cache"));
+    CHECK_FALSE(node_dir_prunable("x/.cache"));
+    CHECK_FALSE(node_dir_prunable("x/app/.cache"));
     // The walk must still reach these.
     CHECK_FALSE(node_dir_prunable("x/node_modules/pkg/node_modules"));
     CHECK_FALSE(node_dir_prunable("x/node_modules/@scope/name/node_modules"));

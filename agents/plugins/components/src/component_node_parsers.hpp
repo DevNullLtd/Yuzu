@@ -139,14 +139,17 @@ inline constexpr std::string_view kNodeModules = "node_modules";
 }
 
 /// True when the walk must not descend into `dir_path`: a directory inside a package directory other
-/// than a nested node_modules (src, lib, dist are never listed), `.bin`, and anything deeper than
-/// kMaxNodeNesting node_modules.
+/// than a nested node_modules (src, lib, dist are never listed), `.bin`, a `.cache` directly under a
+/// node_modules, and anything deeper than kMaxNodeNesting node_modules.
 [[nodiscard]] inline bool node_dir_prunable(std::string_view dir_path) {
     using namespace node_detail;
     const auto c = split(dir_path);
     if (c.empty())
         return false;
     if (count_node_modules(c) > kMaxNodeNesting || c.back() == ".bin")
+        return true;
+    // Tool caches (bundler, compiler, test runner) sit in node_modules/.cache: thousands of files, no package (#8490).
+    if (c.back() == ".cache" && c.size() >= 2 && c[c.size() - 2] == kNodeModules)
         return true;
     if (c.back() == kNodeModules)
         return false;
