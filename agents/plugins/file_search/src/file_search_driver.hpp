@@ -11,7 +11,7 @@
  *   3. drop abandoned workers that have returned; two still blocked in a volume answer `busy`;
  *   4. read the mount table (unreadable or malformed answers `failed`, mount_table_unreadable; none read
  *      while the stop flag is set answers `failed`, cancelled), plan the
- *      volumes and check the cursor against the plan (a changed unit set ends the search with
+ *      volumes (the trees of the plan, in order: the cursor index counts them) and check the cursor against the plan (a changed unit set ends the search with
  *      mount_table_changed, and the same mounts under the other source with the retryable
  *      source_changed);
  *   5. the current volume is stalled (an abandoned worker is still blocked in it): emit it as stalled,
@@ -665,7 +665,8 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                                                                        : fsr::Reason::mount_table_changed;
         return conclude(seed_envelope(inner, plan), {}, Status::failed, fsr::to_token(why), {}, 0);
     }
-    if (outer && outer->index >= plan.units.size())
+    const std::vector<const Unit*> tree_list = trees(plan); // what the cursor index counts
+    if (outer && outer->index >= tree_list.size())
         return bare(Status::invalid, to_token(RequestError::bad_cursor));
 
     const std::size_t index = outer ? outer->index : 0;
@@ -680,12 +681,12 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     };
 
     // Nothing to walk: every mount in scope was refused (or none could be planned). Never complete.
-    if (plan.units.empty()) {
+    if (tree_list.empty()) {
         add_refused_rows();
         return conclude(env, {}, Status::ok, fsr::to_token(fsr::Reason::none), {}, 0);
     }
-    const Unit& unit = plan.units[index];
-    const bool last_unit = index + 1 >= plan.units.size();
+    const Unit& unit = *tree_list[index];
+    const bool last_unit = index + 1 >= tree_list.size();
     const Lineage lineage{qh, inner.sequence, inner.generation};
 
     fsr::VolumeCoverage vol;
@@ -729,10 +730,10 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     // unstable): said, never silent, each with the reason on the `search` row. An end whose previous cursor
     // stands, a cancel, a changed mount table and a refused cursor do not call it.
     const auto not_searched_rest = [&](std::size_t from, fsr::Reason why) {
-        for (std::size_t i = from; i < plan.units.size(); ++i) {
+        for (std::size_t i = from; i < tree_list.size(); ++i) {
             fsr::VolumeCoverage v;
-            v.mount_point = plan.units[i].mount_point;
-            v.fstype = plan.units[i].fstype;
+            v.mount_point = tree_list[i]->mount_point;
+            v.fstype = tree_list[i]->fstype;
             v.state = fsr::VolumeState::not_searched;
             v.reason = why;
             env.volumes.push_back(std::move(v));
