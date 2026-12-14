@@ -408,3 +408,109 @@ TEST_CASE("hw actions model: the bundled actions whose definitions disagree have
     apply_manifest_hints(form, manifest->json, action, "linux");
     CHECK_FALSE(form.fields.empty());
 }
+
+namespace {
+
+// One input `p` declared by several definitions of action `x`; each row is a JSON object body.
+ActionFormSpec merged_form(const std::vector<std::string>& rows) {
+    std::string ids;
+    std::string inputs;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const std::string id = "d" + std::to_string(i);
+        ids += (i ? "," : "") + ("\"" + id + "\"");
+        inputs += std::string(i ? "," : "") + R"({"definition_id":")" + id + R"(","name":"p",)" +
+                  rows[i] + "}";
+    }
+    ActionFormSpec form;
+    apply_manifest_hints(form,
+                         R"({"actions":[{"action":"x","definition_ids":[)" + ids +
+                             R"(]}],"inputs":[)" + inputs + "]}",
+                         "x", "linux");
+    REQUIRE(form.inputs.size() == 1);
+    REQUIRE(form.fields.size() == 1);
+    return form;
+}
+
+const ActionFormField& field_named(const ActionFormSpec& form, const std::string& name) {
+    for (const auto& f : form.fields)
+        if (f.name == name)
+            return f;
+    FAIL("no field " << name);
+    return form.fields.front();
+}
+
+ActionFormSpec bundled_manifest_form(const std::string& plugin, const std::string& action) {
+    const auto* manifest = plugin_docs_manifest(plugin);
+    REQUIRE(manifest != nullptr);
+    ActionFormSpec form;
+    apply_manifest_hints(form, manifest->json, action, "linux");
+    return form;
+}
+
+} // namespace
+
+TEST_CASE("hw actions model: manifest rows that agree keep default, required and enum",
+          "[hardware][actions]") {
+    const std::string row =
+        R"("type":"string","required":true,"default":"a","constraints":{"enum":["a","b"]})";
+    const auto form = merged_form({row, row});
+    CHECK(form.fields[0].default_value == "a");
+    CHECK(form.fields[0].required);
+    CHECK(form.fields[0].kind == ActionFormField::Kind::Enum);
+    CHECK(form.fields[0].enum_values == std::vector<std::string>{"a", "b"});
+}
+
+TEST_CASE("hw actions model: manifest rows that differ give no default, required or enum",
+          "[hardware][actions]") {
+    const std::string base =
+        R"("type":"string","required":true,"default":"a","constraints":{"enum":["a","b"],"maxLength":4})";
+    const std::string other = GENERATE(
+        as<std::string>{},
+        R"("type":"string","required":false,"default":"b","constraints":{"enum":["a","c"],"maxLength":4})",
+        R"("type":"string","required":false,"default":null,"constraints":null)",
+        R"("type":"string")");
+    INFO(other);
+    for (const auto& rows : {std::vector{base, other}, std::vector{other, base}}) {
+        const auto form = merged_form(rows);
+        CHECK(form.fields[0].default_value.empty());
+        CHECK(form.inputs[0].default_value.empty());
+        CHECK_FALSE(form.fields[0].required);
+        CHECK(form.fields[0].kind == ActionFormField::Kind::Text);
+        CHECK(form.fields[0].enum_values.empty());
+        CHECK(form.inputs[0].constraints.find("enum") == std::string::npos);
+    }
+}
+
+TEST_CASE("hw actions model: a manifest enum that is not a list of strings stays a text field",
+          "[hardware][actions]") {
+    const std::string row =
+        GENERATE(as<std::string>{}, R"("type":"string","constraints":{"enum":[]})",
+                 R"("type":"string","constraints":{"enum":["a",1]})",
+                 R"("type":"string","constraints":{"enum":"a,b"})",
+                 R"("type":"int32","constraints":{"enum":["1","2"]})");
+    INFO(row);
+    CHECK(merged_form({row}).fields[0].kind != ActionFormField::Kind::Enum);
+}
+
+TEST_CASE("hw actions model: the bundled echo manifest gives sql no default",
+          "[hardware][actions]") {
+    const auto form = bundled_manifest_form("echo", "sql");
+    CHECK(field_named(form, "sql").default_value.empty());
+    CHECK(field_named(form, "sql").required);
+    REQUIRE(form.inputs.size() == 1);
+    CHECK(form.inputs[0].default_value.empty());
+}
+
+TEST_CASE("hw actions model: the bundled filesystem.replace fallback keeps its dropdowns",
+          "[hardware][actions]") {
+    const auto form = bundled_manifest_form("filesystem", "replace");
+    for (const auto& [name, fallback] : std::vector<std::pair<std::string, std::string>>{
+             {"regex", "false"}, {"case_sensitive", "true"}, {"dry_run", "false"}}) {
+        INFO(name);
+        const auto& f = field_named(form, name);
+        CHECK(f.kind == ActionFormField::Kind::Enum);
+        CHECK(f.enum_values == std::vector<std::string>{"true", "false"});
+        CHECK(f.default_value == fallback);
+    }
+    CHECK_FALSE(field_named(form, "replacement").required);
+}

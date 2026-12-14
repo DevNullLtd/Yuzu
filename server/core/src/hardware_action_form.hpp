@@ -14,8 +14,10 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <iterator>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace yuzu::server {
@@ -40,6 +42,7 @@ struct HintInput {
     std::string default_value; // "" = none
     std::string constraints;   // compact rendering of the YAML `validation` object, "" = none
     std::string description;
+    std::vector<std::string> enum_values; // empty = no list of strings every row agrees on
 };
 
 struct ActionFormSpec {
@@ -52,7 +55,12 @@ struct ActionFormSpec {
 
 /// Fold the plugin-docs manifest's knowledge of ONE action into `spec`:
 ///   * `inputs[]` rows whose `definition_id` is listed in this action's
-///     `actions[].definition_ids` become `spec.inputs`;
+///     `actions[].definition_ids` become `spec.inputs`, one per name. Where rows of one name
+///     differ, nothing one definition says is shown as the action's: no default, not required,
+///     and no type or constraint (`enum` included) that they do not all share. The description
+///     is the first row's;
+///   * a string input whose agreed `enum` is a non-empty list of strings becomes a dropdown
+///     field; any other shape of `enum` stays a text field;
 ///   * when the store schema produced no fields (`!schema_usable`) but the
 ///     manifest documents inputs, those inputs ALSO become typed form fields
 ///     (the manifest is generated from the same definition YAML — it just also
@@ -80,6 +88,8 @@ inline void apply_manifest_hints(ActionFormSpec& spec, std::string_view manifest
                         if (id.is_string())
                             def_ids.push_back(id.get<std::string>());
 
+    // The rows of each input name across the definition family, names in first-seen order.
+    std::vector<std::pair<std::string, std::vector<const nlohmann::json*>>> named;
     if (!def_ids.empty())
         if (auto inputs = m.find("inputs"); inputs != m.end() && inputs->is_array())
             for (const auto& in : *inputs) {
@@ -88,26 +98,64 @@ inline void apply_manifest_hints(ActionFormSpec& spec, std::string_view manifest
                 const std::string did = in.value("definition_id", "");
                 if (std::find(def_ids.begin(), def_ids.end(), did) == def_ids.end())
                     continue;
-                HintInput h;
-                h.name = in.value("name", "");
-                if (h.name.empty())
+                const std::string name = in.value("name", "");
+                if (name.empty())
                     continue;
-                h.type = in.value("type", "");
-                h.required = in.value("required", false);
-                if (auto d = in.find("default"); d != in.end() && !d->is_null())
-                    h.default_value = d->is_string() ? d->get<std::string>() : d->dump();
-                if (auto c = in.find("constraints"); c != in.end() && c->is_object() && !c->empty())
-                    h.constraints = c->dump();
-                h.description = in.value("description", "");
-                while (!h.description.empty() && (h.description.back() == '\n' || h.description.back() == ' '))
-                    h.description.pop_back();
-                // Deduplicate by name across a definition family (same action, N definitions).
-                bool dup = false;
-                for (const auto& e : spec.inputs)
-                    if (e.name == h.name) { dup = true; break; }
-                if (!dup)
-                    spec.inputs.push_back(std::move(h));
+                auto it = std::find_if(named.begin(), named.end(),
+                                       [&name](const auto& e) { return e.first == name; });
+                if (it == named.end())
+                    it = named.insert(named.end(), {name, {}});
+                it->second.push_back(&in);
             }
+
+    const auto member = [](const nlohmann::json& object, const char* key) -> nlohmann::json {
+        const auto it = object.find(key);
+        return it == object.end() ? nlohmann::json(nullptr) : *it;
+    };
+    for (const auto& [name, rows] : named) {
+        const nlohmann::json& first = *rows.front();
+        // The value of `key` when every row has the same one, else null.
+        const auto agreed = [&rows, &member](const char* key) -> nlohmann::json {
+            const nlohmann::json value = member(*rows.front(), key);
+            for (const auto* row : rows)
+                if (member(*row, key) != value)
+                    return nullptr;
+            return value;
+        };
+        HintInput h;
+        h.name = name;
+        if (const auto type = agreed("type"); type.is_string())
+            h.type = type.get<std::string>();
+        h.required = std::all_of(rows.begin(), rows.end(), [](const nlohmann::json* row) {
+            return row->value("required", false);
+        });
+        if (const auto d = agreed("default"); !d.is_null())
+            h.default_value = d.is_string() ? d.get<std::string>() : d.dump();
+
+        nlohmann::json constraints = member(first, "constraints");
+        if (!constraints.is_object())
+            constraints = nlohmann::json::object();
+        for (auto it = constraints.begin(); it != constraints.end();) {
+            const bool shared =
+                std::all_of(rows.begin(), rows.end(), [&](const nlohmann::json* row) {
+                    const nlohmann::json other = member(*row, "constraints");
+                    return other.is_object() && member(other, it.key().c_str()) == it.value();
+                });
+            it = shared ? std::next(it) : constraints.erase(it);
+        }
+        if (!constraints.empty())
+            h.constraints = constraints.dump();
+        if (const auto e = member(constraints, "enum");
+            h.type == "string" && e.is_array() &&
+            std::all_of(e.begin(), e.end(), [](const auto& v) { return v.is_string(); }))
+            h.enum_values = e.get<std::vector<std::string>>();
+
+        h.description = first.value("description", "");
+        while (!h.description.empty() &&
+               (h.description.back() == '\n' || h.description.back() == ' '))
+            h.description.pop_back();
+        spec.inputs.push_back(std::move(h));
+    }
 
     if (!spec.schema_usable && !spec.inputs.empty()) {
         for (const auto& h : spec.inputs) {
@@ -123,7 +171,10 @@ inline void apply_manifest_hints(ActionFormSpec& spec, std::string_view manifest
                 f.kind = ActionFormField::Kind::Number;
             else if (h.type == "bool" || h.type == "boolean")
                 f.kind = ActionFormField::Kind::Boolean;
-            else
+            else if (!h.enum_values.empty()) {
+                f.kind = ActionFormField::Kind::Enum;
+                f.enum_values = h.enum_values;
+            } else
                 f.kind = ActionFormField::Kind::Text;
             spec.fields.push_back(std::move(f));
         }

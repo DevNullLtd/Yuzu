@@ -14,6 +14,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -63,8 +64,15 @@ std::string field_html(const ActionFormField& f) {
     const std::string input_name = "p_" + f.name;
     if (f.kind == ActionFormField::Kind::Enum) {
         h += "<select name=\"" + esc(input_name) + "\">";
-        if (!f.required) h += "<option value=\"\"></option>";
+        // A select with no blank choice submits its first value, so only a required field whose
+        // default is one of the values goes without one.
+        const bool blank = !f.required || std::find(f.enum_values.begin(), f.enum_values.end(),
+                                                    f.default_value) == f.enum_values.end();
+        if (blank)
+            h += "<option value=\"\"></option>";
         for (const auto& v : f.enum_values) {
+            if (blank && v.empty())
+                continue;
             const bool sel = v == f.default_value;
             h += "<option value=\"" + esc(v) + "\"" + (sel ? " selected" : "") + ">" + esc(v) +
                  "</option>";

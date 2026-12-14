@@ -1317,3 +1317,39 @@ TEST_CASE("hardware overview: goldens", "[hardware][ui][golden]") {
     lin_detail.identity->os = "linux";
     check_golden("record_overview__linux_unavailable", render(lin_detail));
 }
+
+// A select with no blank choice submits its first value, so a required enum without a usable
+// default starts blank (the Run helper leaves an empty value out of the request).
+TEST_CASE("hardware actions lens: a dropdown never preselects a value nobody declared",
+          "[hardware][ui]") {
+    HwActionRow row;
+    row.plugin = "p";
+    row.action = "a";
+    row.cap = CommandCapability{.plugin = "p", .action = "a"};
+    ActionFormField f;
+    f.name = "mode";
+    f.kind = ActionFormField::Kind::Enum;
+    f.enum_values = {"x", "y"};
+    row.form.schema_usable = true;
+
+    const std::string open = "<select name=\"p_mode\">";
+    const std::string blank = "<option value=\"\"></option>";
+    const auto render = [&](const ActionFormField& field) {
+        row.form.fields = {field};
+        return render_hardware_actions_lens("agent-1", "host", {row}, HwActionsState::Ready);
+    };
+
+    f.required = true;
+    CHECK(render(f).find(open + blank) != std::string::npos);
+    f.default_value = "z"; // not one of the values
+    CHECK(render(f).find(open + blank) != std::string::npos);
+    f.default_value = "y";
+    CHECK(render(f).find(open + "<option value=\"x\">") != std::string::npos);
+    CHECK(render(f).find("<option value=\"y\" selected>") != std::string::npos);
+
+    f.required = false;
+    f.default_value.clear();
+    f.enum_values = {"x", ""}; // an empty member is the blank choice, not a second one
+    const std::string html = render(f);
+    CHECK(html.find(open + blank + "<option value=\"x\">x</option></select>") != std::string::npos);
+}
