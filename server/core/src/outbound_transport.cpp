@@ -362,12 +362,13 @@ void install_request_hooks(const Call& call, httplib::Request& req, AttemptState
         const bool chunked = httplib::detail::is_chunked_transfer_encoding(r.headers);
         st.declared_length = chunked ? std::nullopt : content_length(r);
         st.close_delimited = !r.has_header("Content-Length") && !chunked;
-        // M1: httplib 0.59.0 refuses a Transfer-Encoding with a Content-Length above 0 (Error::Read
-        // from has_conflicting_content_length, httplib.h:8472-8481 and 16356-16363) before this
-        // handler runs, but lets a Content-Length of 0 through and then reads no body byte
-        // (read_content takes the length branch, httplib.h:8573-8580). Under RFC 9112 6.3 a
-        // response whose final coding is not chunked runs to the close, so what httplib read as an
-        // empty body is not known to be one: the response is not complete (`gather_facts`).
+        // M1: httplib 0.59.0 refuses a Transfer-Encoding with a Content-Length above 0, except for
+        // a 304 (Error::Read from has_conflicting_content_length, httplib.h:8472-8481 and
+        // 16356-16363), before this handler runs, but lets a Content-Length of 0 through and then
+        // reads no body byte (read_content takes the length branch, httplib.h:8573-8580). Under
+        // RFC 9112 6.3 a response whose final coding is not chunked runs to the close, so what
+        // httplib read as an empty body is not known to be one: the response is not complete
+        // (`gather_facts`).
         st.framing_untrusted =
             !chunked && r.has_header("Transfer-Encoding") && r.has_header("Content-Length");
         if (st.declared_length && !st.body_not_identity)
