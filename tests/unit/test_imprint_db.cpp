@@ -700,6 +700,52 @@ TEST_CASE("imprint db: a zero file id and a zero incarnation are known values, n
                        nullptr, nullptr, nullptr) == SQLITE_CONSTRAINT);
 }
 
+TEST_CASE("imprint db: a changed refresh re-arms pending, an unchanged one keeps the digest",
+          "[imprint][db][files]") {
+    // Class 3: a refresh that changes the size or the time drops the digest, its continuity and
+    // its reason; one that changes nothing keeps them.
+    Store s{"yuzu_test_imprint_rearm_"};
+    FileInfo f;
+    f.volume_id = s.volume;
+    f.file_id[0] = 9;
+    f.incarnation_known = true;
+    f.incarnation = 4;
+    f.size = 100;
+    f.mtime_ns = 5000;
+    const auto row = s.db->put_file(f);
+    REQUIRE(row.has_value());
+    const std::string where = " FROM files WHERE file_row = " + std::to_string(*row);
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), ("UPDATE files SET hash_state = 'hashed', sha256 = zeroblob(32), "
+                             "continuity = x'01', hashed_at = 77, hash_reason = 'kept' WHERE file_row = " +
+                             std::to_string(*row))
+                                .c_str());
+    }
+    // The same stamp again: nothing about the content changed.
+    f.changed_at = 9;
+    REQUIRE(*s.db->put_file(f) == *row);
+    CHECK(count_of(s, "SELECT hash_state || '/' || (sha256 IS NOT NULL) || '/' || hashed_at" + where) ==
+          "hashed/1/77");
+
+    for (const bool size_changed : {true, false}) {
+        INFO(std::string{size_changed ? "size" : "mtime"});
+        if (size_changed)
+            f.size = 101;
+        else
+            f.mtime_ns = 5001;
+        REQUIRE(*s.db->put_file(f) == *row);
+        CHECK(count_of(s, "SELECT hash_state || '/' || (sha256 IS NULL) || '/' || (continuity IS NULL) "
+                          "|| '/' || hashed_at || '/' || '[' || hash_reason || ']'" + where) ==
+              "pending/1/1/0/[]");
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), ("UPDATE files SET hash_state = 'hashed', sha256 = zeroblob(32), "
+                             "continuity = x'01', hashed_at = 77, hash_reason = 'kept' WHERE file_row = " +
+                             std::to_string(*row))
+                                .c_str());
+    }
+}
+
 TEST_CASE("imprint db: a hard-linked file has several names and keeps the file until the last",
           "[imprint][db][schema]") {
     Store s{"yuzu_test_imprint_links_"};

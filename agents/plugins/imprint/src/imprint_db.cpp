@@ -832,7 +832,20 @@ std::expected<int64_t, std::string> ImprintDb::put_file(const FileInfo& f) {
         "INSERT INTO files(volume_id, file_id, incarnation, incarnation_known, stream, size, "
         "mtime_ns, hash_state, changed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8) "
         "ON CONFLICT(volume_id, file_id, incarnation, stream) DO UPDATE SET size = excluded.size, "
-        "mtime_ns = excluded.mtime_ns, changed_at = excluded.changed_at RETURNING file_row");
+        "mtime_ns = excluded.mtime_ns, changed_at = excluded.changed_at, "
+        // A refresh that changes the size or the time drops the digest and its continuity: the
+        // stored digest describes other bytes. An unchanged refresh keeps them.
+        // Every right-hand side reads the row as it was before this update.
+        "hash_state = CASE WHEN files.size <> excluded.size OR files.mtime_ns <> excluded.mtime_ns "
+        "THEN 'pending' ELSE files.hash_state END, "
+        "sha256 = CASE WHEN files.size <> excluded.size OR files.mtime_ns <> excluded.mtime_ns "
+        "THEN NULL ELSE files.sha256 END, "
+        "continuity = CASE WHEN files.size <> excluded.size OR files.mtime_ns <> excluded.mtime_ns "
+        "THEN NULL ELSE files.continuity END, "
+        "hashed_at = CASE WHEN files.size <> excluded.size OR files.mtime_ns <> excluded.mtime_ns "
+        "THEN 0 ELSE files.hashed_at END, "
+        "hash_reason = CASE WHEN files.size <> excluded.size OR files.mtime_ns <> excluded.mtime_ns "
+        "THEN '' ELSE files.hash_reason END RETURNING file_row");
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
     if (!bind_all(stmt->get(), f.volume_id, f.file_id, f.incarnation,
