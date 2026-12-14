@@ -452,8 +452,7 @@ TEST_CASE("strict json: pointer_get returns nullptr for an out-of-range or non-c
     CHECK(at(empty, "/0") == nullptr);
 }
 
-TEST_CASE("strict json: pointer_get is not noexcept, an allocation failure propagates",
-          "[outbound_strict_json]") {
+TEST_CASE("strict json: pointer_get is not declared noexcept", "[outbound_strict_json]") {
     const json doc = json::object();
     const json::json_pointer ptr("/a");
     STATIC_REQUIRE(!noexcept(pointer_get(doc, ptr)));
