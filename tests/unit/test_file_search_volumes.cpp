@@ -470,6 +470,98 @@ TEST_CASE("file_search volumes: the firmlink set is part of the macOS plan's has
     CHECK(build_plan(with_firmlinks(m, kLinks), "/", Os::macos).refused_hash != build_plan(m.table(), "/", Os::macos).refused_hash);
 }
 
+namespace {
+
+/// `m` with an overlay mounted at `mount_point`, carrying `options` as its super-options.
+Mounts& add_overlay(Mounts& m, const std::string& mount_point, const std::string& options, const std::string& label = "0:50") {
+    m.text += std::to_string(m.id++) + " 1 " + label + " / " + mount_point + " rw - overlay overlay " + options + "\n";
+    return m;
+}
+
+const std::string kLocalLayers =
+    "rw,lowerdir=/var/lib/docker/overlay2/l/A:/var/lib/docker/overlay2/l/B,upperdir=/var/lib/docker/overlay2/x/diff,"
+    "workdir=/var/lib/docker/overlay2/x/work";
+
+/// What a container sees: the overlay root, the pseudo filesystems and three single-file binds.
+Mounts container_table(const std::string& root_options) {
+    Mounts m;
+    add_overlay(m, "/", root_options);
+    m.add("/proc", "proc", "0:51", "/", "proc")
+        .add("/sys", "sysfs", "0:52", "/", "sysfs")
+        .add("/dev", "tmpfs", "0:53", "/", "tmpfs")
+        .add("/etc/resolv.conf", "ext4", "8:1", "/var/lib/docker/containers/c/resolv.conf", "/dev/sda1")
+        .add("/etc/hostname", "ext4", "8:1", "/var/lib/docker/containers/c/hostname", "/dev/sda1")
+        .add("/etc/hosts", "ext4", "8:1", "/var/lib/docker/containers/c/hosts", "/dev/sda1");
+    return m;
+}
+
+} // namespace
+
+TEST_CASE("file_search volumes: the overlay root of a container is a unit when its layers are local",
+          "[file_search][file_search_volumes][overlay]") {
+    for (const char* root : {"/", "*"}) {
+        CAPTURE(root);
+        const VolumePlan p = build_plan(container_table(kLocalLayers).table(), root, Os::linux_os);
+        REQUIRE(p.valid);
+        REQUIRE_FALSE(p.units.empty());
+        CHECK(p.units[0].mount_point == "/");
+        CHECK(p.units[0].fstype == "overlay");
+        CHECK(p.units[0].walk_root == "/");
+        CHECK(reason_at(p, "/proc") == fsr::Reason::fstype_not_allowed);
+        CHECK(reason_at(p, "/sys") == fsr::Reason::fstype_not_allowed);
+        CHECK(reason_at(p, "/dev") == fsr::Reason::fstype_not_allowed);
+        // every other mount is pruned from the walk of `/`, units and refused rows alike
+        CHECK(unit_at(p, "/").prune == Strs{"/dev", "/etc/hostname", "/etc/hosts", "/etc/resolv.conf", "/proc", "/sys"});
+    }
+    // a read-only root has a lowerdir and nothing else
+    const VolumePlan ro = build_plan(container_table("ro,lowerdir=/var/lib/c/rootfs").table(), "/", Os::linux_os);
+    REQUIRE_FALSE(ro.units.empty());
+    CHECK(ro.units[0].mount_point == "/");
+}
+
+TEST_CASE("file_search volumes: an overlay root over a network mount is network_mount, one that cannot be judged is fstype_not_allowed",
+          "[file_search][file_search_volumes][overlay]") {
+    Mounts nfs = container_table("rw,lowerdir=/mnt/nfs/lower:/ro,upperdir=/u,workdir=/w");
+    nfs.add("/mnt/nfs", "nfs4", "0:60", "/", "srv:/e");
+    const VolumePlan over = build_plan(nfs.table(), "/", Os::linux_os);
+    REQUIRE(over.valid);
+    CHECK(reason_at(over, "/") == fsr::Reason::network_mount);
+    CHECK(std::ranges::none_of(mount_points(over), [](const std::string& mp) { return mp == "/"; }));
+
+    for (const char* options : {"rw", "rw,upperdir=/u,workdir=/w", "rw,lowerdir=lower", "rw,lowerdir=/a/../b"}) {
+        CAPTURE(options);
+        const VolumePlan unjudged = build_plan(container_table(options).table(), "/", Os::linux_os);
+        REQUIRE(unjudged.valid);
+        CHECK(reason_at(unjudged, "/") == fsr::Reason::fstype_not_allowed);
+    }
+    // a kept entry whose options a reader dropped is unjudged, never local
+    auto bare = container_table(kLocalLayers).table();
+    bare.entries.front().super_options.clear();
+    CHECK(reason_at(build_plan(bare, "/", Os::linux_os), "/") == fsr::Reason::fstype_not_allowed);
+}
+
+TEST_CASE("file_search volumes: an overlay that is not the root, and the overlay root on another OS, stay fstype_not_allowed",
+          "[file_search][file_search_volumes][overlay]") {
+    // a host with its own ext4 root and a container's merged directory under /var/lib/docker, bound twice
+    Mounts host;
+    host.add("/", "ext4", "8:1");
+    add_overlay(host, "/var/lib/docker/overlay2/x/merged", kLocalLayers, "0:70");
+    add_overlay(host, "/mnt/bind-of-the-merged-dir", kLocalLayers, "0:70");
+    const VolumePlan p = build_plan(host.table(), "/", Os::linux_os);
+    REQUIRE(p.valid);
+    CHECK(mount_points(p) == Strs{"/"});
+    CHECK(reason_at(p, "/var/lib/docker/overlay2/x/merged") == fsr::Reason::fstype_not_allowed);
+    CHECK(reason_at(p, "/mnt/bind-of-the-merged-dir") == fsr::Reason::fstype_not_allowed);
+
+    // the same overlay at `/` is not searched on macOS and Windows tables
+    for (const Os os : {Os::macos, Os::windows}) {
+        const VolumePlan other = build_plan(container_table(kLocalLayers).table(), "/", os);
+        for (const Unit* t : trees(other))
+            CHECK(t->mount_point != "/");
+    }
+    CHECK_FALSE(yuzu::shared::is_searchable_local_fstype("overlay")); // the allow-list itself is unchanged
+}
+
 TEST_CASE("file_search volumes: an APFS snapshot away from the root is declined and its base volume is searched once",
           "[file_search][file_search_volumes]") {
     // the system snapshot at `/`, its base volume mounted elsewhere under another device label, and a named snapshot

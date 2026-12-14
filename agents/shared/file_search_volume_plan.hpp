@@ -35,8 +35,9 @@
  * used: a walk cannot cross a btrfs subvolume boundary (other_device in fs_walk.hpp), so a mount
  * contained in another is not reachable through it.
  *
- * WHICH MOUNTS ARE SEARCHED. The allow-list (is_searchable_local_fstype). Every other in-scope mount is a
- * refused row with its own reason, decided in this order: network type -> network_mount; a /tmp or
+ * WHICH MOUNTS ARE SEARCHED. The allow-list (is_searchable_local_fstype), and on Linux the one overlay mount at `/`
+ * when its layers are local (OVERLAY ROOT below). Every other in-scope mount is a refused row with its own reason,
+ * decided in this order: network type, or the overlay root over a network mount -> network_mount; a /tmp or
  * /var/tmp bind from a private namespace -> private_namespace; a Windows volume that could not be read
  * (kUnreadableVolume) -> volume_unreadable; not on the allow-list -> fstype_not_allowed; an APFS snapshot that does
  * not contain the root -> snapshot; macOS data volume under a root of "/" and no verified firmlinks in the table ->
@@ -45,6 +46,14 @@
  * mount -> behind_network_mount (reaching it would open a directory on that mount); equal identity to a
  * kept mount -> duplicate_mount. A mount that is only an ANCESTOR of a unit and is of another refused type
  * (tmpfs, overlay) never blocks it: it is crossed by one no-follow open per hop and never listed.
+ *
+ * OVERLAY ROOT (Linux). A container's root filesystem is an overlay mounted at `/`, and overlay is not on the
+ * allow-list, so without a rule a search of `/` in a container would plan nothing and read as nothing found. The
+ * overlay mounted at `/` is searched when overlay_backing(entry, table) is local: every layer a plain absolute directory
+ * and none on or under a network-type mount of the table. Over a network mount it is network_mount; when a layer
+ * cannot be judged from its spelling, or the kept entry holds no options, it is fstype_not_allowed. Every other
+ * overlay mount stays fstype_not_allowed (the merged directory of a container on its host is not a volume of the
+ * host), and is_searchable_local_fstype is unchanged.
  *
  * PRUNING. A unit's prune set is every in-scope mount point strictly BELOW its walk root, refused and
  * dropped mounts included, never an ancestor. The walk never lists them and reports nothing for them: the
@@ -468,14 +477,17 @@ inline constexpr std::string_view kUnreadableVolume = "unreadable";
         const auto refuse = [&refused, &mp, e](Reason why) {
             refused.push_back({mp, e->fstype.substr(0, kMaxFstypeBytes), why});
         };
-        if (yuzu::shared::is_network_mount_fstype(e->fstype) ||
-            (os == Os::windows && e->fstype == kWindowsRemoteDrive))
+        const bool overlay_root = os == Os::linux_os && e->fstype == "overlay" && mp == "/";
+        const auto backing = overlay_root ? yuzu::shared::overlay_backing(*e, table) : yuzu::shared::OverlayBacking::unjudged;
+        if (yuzu::shared::is_network_mount_fstype(e->fstype) || (os == Os::windows && e->fstype == kWindowsRemoteDrive) ||
+            backing == yuzu::shared::OverlayBacking::network)
             refuse(Reason::network_mount);
         else if (detail::is_private_tmp_bind(*e))
             refuse(Reason::private_namespace);
         else if (os == Os::windows && e->fstype == kUnreadableVolume)
             refuse(Reason::volume_unreadable);
-        else if (!yuzu::shared::is_searchable_local_fstype(e->fstype))
+        else if (!yuzu::shared::is_searchable_local_fstype(e->fstype) &&
+                 !(overlay_root && backing == yuzu::shared::OverlayBacking::local))
             refuse(Reason::fstype_not_allowed);
         else if (!is_containing && detail::apfs_source_of(*e, os).value_or(yuzu::shared::ApfsSource{}).snapshot)
             refuse(Reason::snapshot);
