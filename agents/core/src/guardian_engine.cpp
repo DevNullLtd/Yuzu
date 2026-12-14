@@ -33,6 +33,7 @@
 #include "guardian_arm_ack.hpp" // rung 9c PR-2 Unit 5/6: GuardianArmAckLedger, guardian_push_content_id
 #include "guardian_arm_heartbeat.hpp" // GuardianArmStats (rung 9c PR-3)
 #include "guardian_baseline_persister.hpp" // #4045
+#include "guardian_boot_epoch.hpp" // parse_guardian_decimal
 #include "guardian_backend.hpp" // GuardianBackend, guardian_backend_from_state/label (F7)
 #include "guardian_convergence_scheduler.hpp"
 #include "guardian_drift_event.hpp" // apply_drift_to_event (shared with the spark path)
@@ -1041,12 +1042,25 @@ std::expected<void, std::string> GuardianEngine::start_local() {
 
     refresh_count_locked();
 
+    // A stored generation is accepted only as a whole unsigned decimal in uint64 range. Trailing
+    // text ("5abc"), an empty value, a sign or an out-of-range value is REJECTED and handled
+    // exactly as an absent key: policy_generation_ stays 0 (the KV read stops at an embedded NUL,
+    // so the engine sees only the part before it; parse_guardian_decimal itself rejects a NUL).
+    // The generation is re-established by the server's next full_sync (the heartbeat reconcile
+    // sends one to an agent reporting behind) or by a delta push at a higher generation, and the
+    // persist after a full_sync overwrites the bad key. Rejecting (rather than failing the load) keeps cached
+    // rules armed; the cost is the same one an absent key already has - until that push arrives
+    // the stale-full_sync refusal compares against 0, so it cannot protect against an older push
+    // in that window. A prefix of a damaged value cannot be shown to be the value the server
+    // raised, so reading "5abc" as 5 is no safer than reading nothing. Leading zeros are
+    // accepted ("007" is 7), as parse_guardian_decimal does for the boot epoch.
     if (auto raw = kv_->get(kKvNamespace, kKeyGen); raw.has_value()) {
-        std::uint64_t parsed = 0;
-        const auto& s = *raw;
-        [[maybe_unused]] auto [_, ec] = std::from_chars(s.data(), s.data() + s.size(), parsed);
-        if (ec == std::errc{})
-            policy_generation_ = parsed;
+        if (const auto parsed = parse_guardian_decimal(*raw))
+            policy_generation_ = *parsed;
+        else
+            spdlog::warn("Guardian: stored {} is not a whole unsigned decimal (length {}); "
+                         "treating the generation as absent",
+                         kKeyGen, raw->size());
     }
 
     // rung 9c PR-2 Unit 6 (§R5.3's own boot note: "start_local() also receives
