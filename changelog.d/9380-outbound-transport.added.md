@@ -6,7 +6,9 @@
   request byte was acknowledged by the server host, while a non-2xx answer can come with request
   bytes still unacknowledged. It never means the server acted on the body. A 2xx answer that arrives before
   the request body was fully written and acknowledged is `ambiguous`. Each call has one total
-  deadline, which includes the destination check and its name lookup. The transport vets the
+  deadline, which includes the destination check and its name lookup; no request byte is written
+  once it has been reached. A response whose `Transfer-Encoding` and `Content-Length` disagree
+  about where the body ends is never reported as complete. The transport vets the
   destination with the existing outbound destination guard, connects only to the vetted
   address, never follows a redirect, and verifies the server certificate with TLS 1.2 as the
   lowest version. It is Linux only, like the rest of the server (ADR-0035). No existing

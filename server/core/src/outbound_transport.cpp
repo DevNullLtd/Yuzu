@@ -15,7 +15,10 @@
 ///     the client, the hooks, `send()`, join the watchdog, the facts, `classify`, `mark_clean` (a
 ///     `Complete` call only, with the classifier's `response_complete`), then the release. Every
 ///     adopt after the header writer fired is refused by the guard itself (A-G4 rev 1): the
-///     transport calls `mark_request_written()` on entry to the writer and has no refusal path.
+///     transport calls `mark_request_written()` on entry to the writer and has no refusal path
+///     of its own for a socket. The one thing the writer does before that call is a deadline
+///     check (M2): with D reached it writes nothing, never calls `mark_request_written()` and
+///     the attempt ends NotSent `DeadlineDuringConnect`.
 ///  4. The loop advances only on `PreWriteError` that is not a local failure (R4, N6).
 ///  5. The result is logged (outcome, reason, guard code) and counted once.
 ///
@@ -263,6 +266,12 @@ struct AttemptState {
     bool sample_closed = false;
     bool body_not_identity = false;
     bool close_delimited = false;
+    /// M1: a Transfer-Encoding whose final coding is not chunked came with a Content-Length
+    /// header. httplib reads the length (0: it tolerates that value) and no body byte, but under
+    /// RFC 9112 6.3 the body runs to the close, so the framing is not trusted.
+    bool framing_untrusted = false;
+    /// M2: the header writer found D reached and wrote nothing (no `mark_request_written()`).
+    bool header_refused_at_deadline = false;
     std::optional<std::uint64_t> declared_length;
     std::size_t received = 0; ///< body bytes httplib handed to the receiver
     std::string body;         ///< at most kCapBytes, identity bodies only
@@ -348,9 +357,19 @@ void install_request_hooks(const Call& call, httplib::Request& req, AttemptState
         st.handler_ran = true;
         st.handler_status = r.status;
         st.body_not_identity = !response_is_identity_encoded(r); // S8, on every status
-        st.declared_length = content_length(r);
-        st.close_delimited = !r.has_header("Content-Length") &&
-                             !httplib::detail::is_chunked_transfer_encoding(r.headers);
+        // httplib frames a chunked body by its chunks and ignores Content-Length (it tolerates a
+        // `Content-Length: 0` beside chunked), so no length is declared for it (L1).
+        const bool chunked = httplib::detail::is_chunked_transfer_encoding(r.headers);
+        st.declared_length = chunked ? std::nullopt : content_length(r);
+        st.close_delimited = !r.has_header("Content-Length") && !chunked;
+        // M1: httplib 0.59.0 refuses a Transfer-Encoding with a Content-Length above 0 (Error::Read
+        // from has_conflicting_content_length, httplib.h:8472-8481 and 16356-16363) before this
+        // handler runs, but lets a Content-Length of 0 through and then reads no body byte
+        // (read_content takes the length branch, httplib.h:8573-8580). Under RFC 9112 6.3 a
+        // response whose final coding is not chunked runs to the close, so what httplib read as an
+        // empty body is not known to be one: the response is not complete (`gather_facts`).
+        st.framing_untrusted =
+            !chunked && r.has_header("Transfer-Encoding") && r.has_header("Content-Length");
         if (st.declared_length && !st.body_not_identity)
             st.body.reserve(
                 static_cast<std::size_t>(std::min<std::uint64_t>(*st.declared_length, kCapBytes)));
@@ -418,27 +437,39 @@ void configure(httplib::Client& cli, const Call& call, const std::string& ip, At
         (void)guard.adopt(sock); // false: refused or failed; the record says which (see exchange)
     });
 
-    // C5: the flag is set on ENTRY, before a byte is written (A-NN8: the writer writes the head),
-    // and so is the guard's note that the request may now be on the wire (A-G4 rev 1).
-    cli.set_header_writer(
-        [&cfg, &st, &guard](httplib::Stream& s, httplib::Headers& headers) -> ssize_t {
-            guard.mark_request_written();
-            st.header_writer_fired = true;
-            call_hook(cfg, st, TransportHook::HeaderWriter);
-            ssize_t n = 0;
-            std::string line;
-            for (const auto& [name, value] : headers) {
-                line.assign(name).append(": ").append(value).append("\r\n");
-                const auto w = s.write(line.data(), line.size());
-                if (w < 0)
-                    return w;
-                n += w;
-            }
-            const auto w = s.write("\r\n", 2);
+    // M2: with D reached the head is not written. The writer fills httplib's buffer and httplib
+    // flushes it to the socket right after the writer returns, so this check is the last one before
+    // the first request byte; the watchdog covers the rest. Returning -1 makes httplib fail the
+    // request locally with Error::Write, writing no request byte and reading no response
+    // (httplib.h:12639-12652, 15996-16004, 16271-16280). `exchange` then reports NotSent
+    // `DeadlineDuringConnect`. The check comes before `mark_request_written()` and the flag below,
+    // so a refused write leaves `header_writer_fired` false and the guard unmarked.
+    //
+    // C5: otherwise the flag is set on ENTRY, before a byte is written (A-NN8: the writer writes
+    // the head), and so is the guard's note that the request may now be on the wire (A-G4 rev 1).
+    cli.set_header_writer([&cfg, &st, &guard, deadline = call.deadline](
+                              httplib::Stream& s, httplib::Headers& headers) -> ssize_t {
+        if (Clock::now() >= deadline) {
+            st.header_refused_at_deadline = true;
+            return -1;
+        }
+        guard.mark_request_written();
+        st.header_writer_fired = true;
+        call_hook(cfg, st, TransportHook::HeaderWriter);
+        ssize_t n = 0;
+        std::string line;
+        for (const auto& [name, value] : headers) {
+            line.assign(name).append(": ").append(value).append("\r\n");
+            const auto w = s.write(line.data(), line.size());
             if (w < 0)
                 return w;
-            return n + w;
-        });
+            n += w;
+        }
+        const auto w = s.write("\r\n", 2);
+        if (w < 0)
+            return w;
+        return n + w;
+    });
 
     // S3 / requirement 9: the transport is the only logger installer on a client it just built
     // (harden_outbound_client installs none). httplib logs a completed response, 204 and HEAD
@@ -487,15 +518,25 @@ void configure(httplib::Client& cli, const Call& call, const std::string& ip, At
     f.ack_sampled = st.ack_sampled;
     f.unacked_zero_at_final = st.unacked_zero;
     if (!send_ok && st.handler_ran) {
-        // A-NN2: a declared length over the cap, or the read refused within one receive buffer of
-        // the cap (httplib refuses the read that would pass it).
+        // A-NN2: a declared length over the cap, or, only when no length was declared (chunked or
+        // close-delimited), the read refused within one receive buffer of the cap (httplib refuses
+        // the read that would pass it). A length at or under the cap promises no byte past it, so
+        // a failure near the cap is a truncation or a read failure there (L1).
         const std::size_t got = std::min(st.received, kCapBytes);
         f.body_over_cap = (st.declared_length && *st.declared_length > kCapBytes) ||
-                          (err == httplib::Error::Read && kCapBytes - got < CPPHTTPLIB_RECV_BUFSIZ);
+                          (!st.declared_length && err == httplib::Error::Read &&
+                           kCapBytes - got < CPPHTTPLIB_RECV_BUFSIZ);
         f.body_truncated =
             !f.body_over_cap && st.declared_length && st.received < *st.declared_length;
         f.body_read_failed = !f.body_over_cap && !f.body_truncated;
     }
+    // M1: the length and the coding disagree about where the body ends, so even a `true` from
+    // send() does not make the response complete. The facts read as an unreadable body, so the
+    // outcome matches what httplib's own refusal of a conflicting length gives (after a 2xx on a
+    // request with no body to hand over: SuccessBodyReadFailed; any other status:
+    // ErrorNotAllowListed).
+    if (st.framing_untrusted)
+        f.body_read_failed = true;
     f.body_not_identity = st.body_not_identity;
     return f;
 }
@@ -539,6 +580,13 @@ void exchange(const Call& call, const std::string& ip, CloseGuard& guard, Watchd
     // `reconnect_refused` and is never NotSent.
     if (rec.adopt_failed && !st.header_writer_fired) {
         out.core = core_of(OutcomeReason::LocalResourceUnavailable);
+        return;
+    }
+    // M2: the header writer found D reached and wrote nothing. httplib failed the request locally
+    // (Error::Write, no response read), so this is not a classifier case: no request byte was
+    // written and `mark_request_written()` was never called.
+    if (st.header_refused_at_deadline) {
+        out.core = core_of(OutcomeReason::DeadlineDuringConnect);
         return;
     }
     const SendFacts f = gather_facts(call, st, rec, send_ok, err, res, out.watchdog_cut);

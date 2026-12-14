@@ -1484,4 +1484,116 @@ TEST_CASE("outbound_transport: the outcome counter is seeded and counted once pe
     }
 }
 
+// ── M1: a Transfer-Encoding that does not end in chunked, with Content-Length: 0 ──────────────
+
+TEST_CASE("outbound_transport: a non-chunked Transfer-Encoding with Content-Length: 0 is never a "
+          "complete response (M1)",
+          "[outbound_transport]") {
+    // httplib 0.59.0 tolerates Content-Length: 0 next to a Transfer-Encoding (has_conflicting_
+    // content_length, httplib.h:8472) and, with that length, reads no body byte, so send() returns
+    // true with an empty body. Under RFC 9112 6.3 a response whose final coding is not chunked
+    // runs to the close, so the real body is unread and where the response ends is not known.
+    // The transport must not call that complete. It reads as the conflicting-length case does
+    // (the body read failed after a 2xx; any other status: not allow-listed, ambiguous).
+    struct Case {
+        int status;
+        const char* coding;
+        O outcome;
+        R reason;
+    };
+    const auto c = GENERATE(Case{200, "gzip", O::EffectAssumed, R::SuccessBodyReadFailed},
+                            Case{201, "chunked, gzip", O::EffectAssumed, R::SuccessBodyReadFailed},
+                            Case{500, "gzip", O::Ambiguous, R::ErrorNotAllowListed});
+    CAPTURE(c.status, c.coding);
+    fv::Response r;
+    r.status = c.status;
+    r.headers = {{"Transfer-Encoding", c.coding}, {"Content-Length", "0"}};
+    r.framing = fv::Framing::CloseDelimited; // adds no length header: the body runs to the close
+    r.body = "bytes after the head that a Content-Length of 0 hides";
+    fv::Listener l{scripted({fv::Script::respond(r)})};
+    REQUIRE(l.ok());
+    ob::HttplibOutboundTransport t(test_config());
+    const auto tr = timed_send(t, request(l.url()), deadline_in(3s));
+    YUZU_CHECK_SEND(tr.r, c.outcome, c.reason);
+    CHECK(tr.r.core.outcome != O::Definite);
+    CHECK(tr.r.core.status == c.status);
+    CHECK(tr.r.core.response_body.empty());
+    CHECK_FALSE(tr.r.release.decision.clean()); // never offered to the guard as a CLEAN close
+}
+
+TEST_CASE("outbound_transport: a chunked response with Content-Length: 0 is still read as chunked "
+          "(M1 control)",
+          "[outbound_transport]") {
+    // The same header pair with chunked as the final coding is not the M1 case: httplib frames the
+    // body by the chunks and ignores the length.
+    fv::Response r;
+    r.headers = {{"Content-Length", "0"}};
+    r.framing = fv::Framing::Chunked;
+    r.body = "ok";
+    fv::Listener l{scripted({fv::Script::respond(r)})};
+    REQUIRE(l.ok());
+    ob::HttplibOutboundTransport t(test_config());
+    const auto tr = timed_send(t, request(l.url()), deadline_in(3s));
+    YUZU_CHECK_SEND(tr.r, O::Definite, R::Complete);
+    CHECK(tr.r.core.response_body == "ok");
+}
+
+// ── M2: no request header is written once D has been reached ──────────────────────────────────
+
+TEST_CASE("outbound_transport: a header write after D is refused: NotSent DeadlineDuringConnect, "
+          "no byte at the vendor (M2)",
+          "[outbound_transport]") {
+    // TIMING: the SocketOptions hook runs before the guard's adopt, so a watchdog cut at D finds
+    // no socket (a no-op). The hook waits until 20 ms past D; the connect then completes on
+    // loopback and httplib calls the header writer, which must find D reached and refuse. If the
+    // watchdog's next cut (50 ms after D) lands first, the call ends the same way, so the result
+    // is the same on both orders.
+    fv::Listener l;
+    REQUIRE(l.ok());
+    const auto d = deadline_in(500ms);
+    auto cfg = test_config();
+    cfg.fault_hook = [at = d.at](ob::TransportHook h) {
+        if (h == ob::TransportHook::SocketOptions)
+            std::this_thread::sleep_until(at + 20ms);
+    };
+    ob::HttplibOutboundTransport t(cfg, fixed_lookup({"127.0.0.1"}),
+                                   std::make_shared<net::ResolverPool>());
+    const auto tr = timed_send(t, post(l.host_url(), body_of_size(256)), d);
+    INFO("returned " << ms_after_deadline(tr, d) << " ms after D");
+    YUZU_CHECK_SEND(tr.r, O::NotSent, R::DeadlineDuringConnect);
+    CHECK(tr.r.attempts == 1);
+    CHECK(within_hard_end(tr, d));
+    if (l.accepted() > 0)
+        (void)l.wait_for_finished(l.accepted(), kSettle);
+    std::this_thread::sleep_for(kQuiet);
+    for (const auto& c : l.connections()) {
+        INFO(describe(l.connections()));
+        CHECK(c.app_bytes_received == 0);
+        CHECK(c.request_head.empty());
+    }
+}
+
+// ── L1: a declared length within the cap is never over the cap ─────────────────────────────────
+
+TEST_CASE("outbound_transport: a declared length within the cap that fails near the cap is "
+          "SuccessTruncated, not SuccessOverCap (L1)",
+          "[outbound_transport]") {
+    constexpr std::size_t kCap = 1024 * 1024; // OutboundBodyCap::StatusOnly
+    // The server promises exactly the cap, sends 100 bytes fewer and closes. The read fails 100
+    // bytes short of the cap, within one receive buffer of it. No byte past the cap was promised,
+    // so the body is truncated, not over the cap.
+    fv::Response r;
+    r.declared_length = kCap;
+    r.filler_bytes = kCap - 100;
+    auto s = fv::Script::respond(r);
+    s.after = fv::After::Fin;
+    fv::Listener l{scripted({s})};
+    REQUIRE(l.ok());
+    ob::HttplibOutboundTransport t(test_config());
+    const auto tr = timed_send(t, request(l.url()), deadline_in(5s));
+    CHECK(tr.r.core.status == 200);
+    CHECK(tr.r.core.reason != R::SuccessOverCap);
+    YUZU_CHECK_SEND(tr.r, O::EffectAssumed, R::SuccessTruncated);
+}
+
 #endif // !YUZU_TSAN_BUILD
