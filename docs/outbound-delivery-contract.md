@@ -75,7 +75,7 @@ raises the version and gives it an implementation and a contract row in the PR t
 | `DataClass` | `operational`, `personal` |
 
 `AuthScheme`, `BodyEncoding`, `EncoderPosition` and `ThrottleSource` are declarations only in
-PR 1.1b: the renderer and the response evaluator that act on them arrive in PR 1.1c.
+PR 1.1b: no code acts on them yet; the renderer and the response evaluator are later code.
 
 Left out of the registry on purpose, because nothing in the first release calls them: a lookup
 or probe read role, an equality filter dialect, a response-cardinality check, and the two
@@ -98,14 +98,17 @@ as `rules[3]` and never a value from the pack.
   header value, or a whole JSON leaf of the body (`{"$var":"<name>"}`). Everything else
   (method, header names, query names, JSON keys, JSON structure) is a constant. Every variable
   is required.
-- A constant is at most 256 bytes of well-formed UTF-8 without control bytes. A path constant is
-  also unreserved bytes only, non-empty, and neither `.` nor `..`, so it needs no encoding.
+- A constant is at most 256 bytes of text without control bytes: well-formed UTF-8 in a query
+  value, the body or a rule's string literal, ASCII only in a header value. A path constant is
+  unreserved bytes only, non-empty, and neither `.` nor `..`, so it needs no encoding. A
+  constant is pack text and is not scanned for a secret; a definition has no credential field,
+  and `Authorization` and `Cookie` are reserved.
 - Headers: a token name, at most 256 bytes; not on the reserved list (below); no repeat,
   ignoring case; no wire key. A header value's worst-case length, counting a String variable at
   its `max_len`, an Integer at 20 bytes and a Boolean at 5, is at most 4096 bytes, and a
   constant may not start or end the value with a space.
-- Body template: JSON; depth at most 32 and at most 100,000 values (as for strict JSON); strings
-  and keys are constants; no non-finite number; at most 256 KiB when serialised. A key beginning
+- Body template: JSON; depth at most 32 (counted as for strict JSON) and at most 100,000 nodes
+  (`kMaxJsonValues`; every value counts once); strings and keys are constants; no non-finite number; at most 256 KiB when serialised. A key beginning
   `$` is allowed only as a placeholder object with exactly that one key.
 - Bounds: 32 variables, 32 rules, 32 path segments, 32 query parameters, 32 headers, 16
   not-processed statuses, 16 extraction specs; a String variable's own bound is 1 to 4096 bytes.

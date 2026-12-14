@@ -10,21 +10,24 @@
 ///   - a variable can land only where a position encoder handles it: a whole path segment, a
 ///     query value, part of a header value, or a whole JSON leaf of the body. It cannot reach the
 ///     method, a header name, a query name, a JSON key or any structure; those are constants.
-///   - every constant is short, well-formed UTF-8 text, and a path constant is plain unreserved
-///     bytes, so it needs no encoding and cannot spell a dot segment.
-///   - no header the engine or transport owns can be set (the reserved list), and no header or
+///   - every constant is at most 256 bytes of text without control bytes (UTF-8 in a query value
+///     or the body, ASCII in a header), and a path constant is plain unreserved bytes, so it
+///     needs no encoding and cannot spell a dot segment.
+///   - none of the reserved headers can be set, no header name repeats (ignoring case) and no
 ///     query name repeats.
-///   - an outcome rule can never read a response that might mean "it happened" as "it did not":
-///     a 5xx gateway status, a request timeout and any redirect on a mutation can only be
-///     ambiguous (or, for a redirect, an assumed effect), and a "rejected" verdict on a success
-///     status needs a pointer into the body to justify it.
+///   - an outcome rule cannot map the statuses that most often mean "the vendor may have acted"
+///     to a no-effect verdict: on a mutation, 408, 502 to 504 and any redirect can only be
+///     ambiguous (a redirect may also be an assumed effect), and a "rejected" verdict on a
+///     success status needs a pointer into the body to justify it.
 ///   - the wire key (the key a receiver-dedup mutation sends so the vendor can recognise a
-///     repeat) appears only where a receiver-dedup mutation carries it, in exactly the declared
-///     place.
+///     repeat) appears only in a receiver-dedup mutation: as a whole path segment, and, when the
+///     key is carried in the body, once in the body at the declared pointer.
 ///   - a fault names the place that failed ("headers[2].name") and never a value from the pack.
 ///
-/// Header-only model, validation in outbound_request_definition.cpp. Pure: no I/O, no store, no
-/// transport, no secret type. Names a credential nowhere: the connection supplies it.
+/// Model here, validation in outbound_request_definition.cpp. Pure: no I/O, no store, no
+/// transport, no secret type. A definition has no field for a credential (the connection supplies
+/// it) and Authorization and Cookie are reserved. A constant is pack text and is not scanned for
+/// a secret.
 
 #include <nlohmann/json.hpp>
 
@@ -114,9 +117,9 @@ struct VariableRef {
 struct WireKeyRef {};
 using TemplatePart = std::variant<Constant, VariableRef, WireKeyRef>;
 
-/// One variable a definition declares. A value is always supplied (there are no optional
-/// variables). `max_len` bounds a String's bytes; `min` and `max` bound an Integer; a Boolean has
-/// no bound. Each ignores the fields of the other types.
+/// One variable a definition declares. The model has no optional variables. `max_len` bounds a
+/// String's bytes; `min` and `max` bound an Integer; a Boolean has no bound. Each ignores the
+/// fields of the other types.
 struct VariableSpec {
     std::string name;
     VariableType type = VariableType::String;
@@ -220,8 +223,8 @@ struct DefinitionFault {
 /// The first fault in `def`, or nullopt when it is valid. Never throws a JSON error.
 [[nodiscard]] std::optional<DefinitionFault> validate_definition(const RequestDefinition& def);
 
-/// validate_definition over every member in order, then ids unique across the set (`DuplicateId`,
-/// reported on the first member whose id repeats an earlier one).
+/// Each member in order: valid (validate_definition), then its id not already seen
+/// (`DuplicateId`, reported on the first member whose id repeats an earlier one).
 [[nodiscard]] std::optional<DefinitionFault>
 validate_definitions(std::span<const RequestDefinition> defs);
 

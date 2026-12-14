@@ -38,8 +38,8 @@ bool is_identifier(std::string_view s) noexcept {
         s, [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; });
 }
 
-/// Well-formed UTF-8 with no control byte: the text rule for every constant. It is the query
-/// value encoder's own acceptance rule, so a constant that passes can be encoded in any position.
+/// Well-formed UTF-8 with no control byte: the text rule for a constant in a query value, the
+/// body or a rule literal. It is the query value encoder's own acceptance rule.
 bool is_clean_text(std::string_view s) {
     return encode_query_value(s).has_value();
 }

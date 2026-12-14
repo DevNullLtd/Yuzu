@@ -6,20 +6,21 @@
 /// the reserved header list. Pure and header-only: no I/O, no store, no transport, no secret type.
 ///
 /// Closed means closed. Each enum below has a fixed number of enumerators, ending in `kCount`
-/// (the count, not a value). A pack names an enumerator by its `name()` text, so adding one is a
-/// registry change that raises `kOutboundRegistryVersion` and gives the new enumerator an
-/// implementation and a contract row in the PR that adds it. Nothing outside this file defines
-/// another spelling of an enumerator or another copy of a bound.
+/// (the count, not a value), and `name()` is the spelling a pack uses for each. The rule for
+/// change: adding an enumerator raises `kOutboundRegistryVersion`, and the same change gives it
+/// an implementation and a contract row. Other files include this one; none defines another
+/// spelling of an enumerator or another copy of a bound.
 ///
 /// What this registry leaves out on purpose: a lookup or probe read role, an equality filter
 /// dialect, a response-cardinality check and the two guarantee classes that need a lookup or a
 /// probe to resolve an uncertain send (a unique-key class and a probe-and-reconcile class). None
-/// has a caller in the first release; each arrives with its caller, as new enumerators, under a
-/// new registry version.
+/// has a caller yet; each would arrive with its caller, as new enumerators, under a new registry
+/// version.
 ///
 /// Used so far by the definition model (outbound_request_definition.hpp). `AuthScheme`,
-/// `BodyEncoding`, `EncoderPosition` and `ThrottleSource` are declarations only in this PR: the
-/// renderer and the response evaluator that act on them arrive in the next one.
+/// `BodyEncoding`, `EncoderPosition` and `ThrottleSource` are declarations only so far: no code
+/// in this header or the definition model acts on them; the renderer and the response evaluator
+/// are separate, later code.
 
 #include <array>
 #include <chrono>
@@ -191,11 +192,12 @@ template <class E>
 // --- bounds ------------------------------------------------------------------------------------
 // Every number a definition is held to. The contract doc lists the same numbers.
 
-/// Largest request body a rendered definition may produce, and so the largest body template.
+/// Largest request body, in bytes. So far it bounds the serialised body template.
 inline constexpr std::size_t kMaxRequestBodyBytes = 256 * 1024;
 /// Longest value a String variable may declare as its own bound.
 inline constexpr std::size_t kMaxStringVariableBytes = 4096;
-/// Longest constant: one pack-authored text in a path, query, header or body template.
+/// Longest constant, in bytes: one pack-authored text in a path, query, header or body template.
+/// Also the longest query name, JSON pointer text and rule string literal.
 inline constexpr std::size_t kMaxConstantBytes = 256;
 /// Longest header value a definition may build, at worst case.
 inline constexpr std::size_t kMaxHeaderValueBytes = 4096;
@@ -212,9 +214,9 @@ inline constexpr std::chrono::seconds kMaxDedupWindow{30 * 24 * 3600};
 
 // --- reserved headers --------------------------------------------------------------------------
 
-/// Header names a definition may never set, compared without regard to case. The engine or the
-/// transport owns each: framing, connection management, the credential, the body's content type.
-/// Any name starting "Proxy-" is reserved as well (see header_reserved).
+/// Header names a definition may never set, compared without regard to case: framing, connection
+/// management, the credential, cookies and the body's content type. Any name starting "Proxy-" is
+/// reserved as well (see header_reserved).
 inline constexpr std::array<std::string_view, 13> kReservedHeaders{"Host",
                                                                    "Content-Length",
                                                                    "Transfer-Encoding",
