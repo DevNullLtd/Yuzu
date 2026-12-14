@@ -736,6 +736,7 @@ yuzu_server_core_lib = static_library(
     'src/auto_approve.cpp',
     'src/cidr_match.cpp',
     'src/outbound_strict_json.cpp', # outbound REST engine (PR 1.1a): strict JSON parser for vendor responses and pack data (pure leaf, no caller yet)
+    'src/outbound_request_definition.cpp', # outbound REST engine (PR 1.1b): request definition validation (pure leaf, no caller yet)
     'src/app_shell.cpp',
     'src/enrolment_render.cpp', # Groups and enrolment page: pure enrolment fragment renderers
     'src/groups_render.cpp', # Groups and enrolment page: pure group tree / detail / members renderers
