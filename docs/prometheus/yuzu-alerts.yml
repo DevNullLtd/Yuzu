@@ -6144,6 +6144,55 @@ groups:
             once the store recovers.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#4-push-to-agents"
 
+      # #5612. Both thresholds are first guesses with no fleet data behind them: after a large
+      # policy bump shed is expected while the replica budget drains, so the shed alert needs
+      # more than 30 sheds per 10 minutes (a lone shed every few minutes is noise) for 30.
+      # observability-conventions.md asks for an expected transient to be suppressed by a metric
+      # of the event that explains it. No metric here tells a slow healthy drain from a stall, so
+      # a long drain fires this: about 23 minutes of shedding is enough, because the 10m window
+      # keeps the condition true after it stops. In a model (not a measurement) at 8 ms per push and
+      # the default budget, a replica's drain lasts that long from about 12,000 agents when every
+      # heartbeat arrives at once, and from about 86,000 when heartbeats are evenly spread.
+      - alert: YuzuGuardianReconcileShedding
+        expr: sum(increase(yuzu_server_guardian_reconciles_total{result="shed"}[10m])) > 30
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Guardian reconcile shed condition has held for 30 minutes"
+          description: >-
+            For 30 minutes, more than 30 heartbeat reconciles had been shed in the previous 10
+            (yuzu_server_guardian_reconciles_total{result="shed"}: admission budget or
+            per-second ceiling exhausted, or in-flight cap reached), so agents that are behind
+            the policy generation stay behind longer. A long, healthy drain after a policy
+            change on a large fleet also fires this: if result="sent" is still rising and the
+            shedding ends with the drain, no action is needed. Otherwise compare yuzu_server_guardian_reconcile_budget_balance_ms (negative: the budget is
+            in debt) and yuzu_server_guardian_reconcile_in_flight (near 256: pushes are stuck
+            in a store call or a send). Add replicas, or raise the budget only if push duration
+            is flat and Postgres has headroom.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/server-admin.md#sizing-the-guardian-reconcile-budget"
+
+      - alert: YuzuGuardianAgentsPersistentlyBehind
+        expr: sum by (job) (max_over_time(yuzu_server_guardian_agents_persistently_behind[5m])) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Agents are not catching up with the Guardian policy generation"
+          description: >-
+            About {{ $value }} agent(s) (summed across core replicas, so one agent can be
+            counted more than once) were re-pushed until the server slowed them to one push every
+            300 s and have not acknowledged the current rule set since. The usual cause is a
+            rule that fails to arm on the endpoint; if many gateway agents are counted at once,
+            check that the server can reach the gateway. Find agents in the server log
+            ("is persistently behind") or in the guaranteed_state.reconcile audit rows that
+            repeat for one agent, then read that agent's log and fix the rule or endpoint.
+            Restarting the agent or editing policy without fixing the cause does not by itself
+            clear this count; a server restart clears it until the agent is counted again. A
+            disconnected agent leaves the count after about 11 minutes (longer on a very large
+            fleet), and this alert clears about 5 minutes after the count does.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#agents-that-stay-behind"
+
       # A Guardian push the server WITHHELD because the rule set in scope for an agent serializes
       # to more than the push size limit (guardian::serialize_push_bounded). The push is never
       # truncated, so the agent keeps the rules it has and nothing converges until the set is
@@ -8296,12 +8345,13 @@ groups:
   #           sweep stopped. Correlate with yuzu_fleet_net_*/agent-online gauges before
   #           reading this as a spark problem.
 
-  # ── yuzu-fleet-spark-mechanism: ACTIVE, Windows File and Registry only (#2084) ──
+  # ── yuzu-fleet-spark-mechanism: ACTIVE, Windows File and Registry (#2084), Windows and Linux Service (#8988) ──
   # A fleet CAPABILITY DEFICIT: agents reporting the Spark engine running, minus agents listing
   # the mechanism in yuzu.spark_mechs (an agent leaves out a mechanism that is inert or was
   # never registered). Both are server gauges rebuilt each sweep on each core replica.
   #
-  # WHY THIS QUERY SHAPE (cases SM1 to SM23b in tests/prometheus/yuzu-alerts.test.yml):
+  # WHY THIS QUERY SHAPE (cases SM1 to SM23b in tests/prometheus/yuzu-alerts.test.yml; the
+  # Service rules copy the shape and carry their own cases, SV1 to SV14):
   #  - The deficit is computed from one evaluation instant, THEN carried. A max_over_time on
   #    each operand instead subtracts peaks taken at different times: while one inert agent's
   #    counts move between two replicas it reads 0 and the alert does not fire (SM10).
@@ -8325,6 +8375,18 @@ groups:
   #
   # severity=warning: both inputs are agent-self-reported inside the heartbeat trust boundary.
   # The threshold, window and hold are not derived from fleet data.
+  #
+  # The Service rules (#8988) are two rules, one per OS, so that the Linux one can be silenced
+  # on its own. Service is registered on Windows and Linux (macOS has no mechanism: never select
+  # it, the rule would fire for as long as macOS agents report). The Linux rule also counts every
+  # agent that never offers `service`: an agent with no systemd system bus (typically a
+  # container), a host with a bus but no systemd owner, and an agent built with
+  # -Dsystemd_guard=auto or disabled where libsystemd was absent. Where such agents report, the
+  # Linux rule stays firing, and silencing it also hides real Linux Service failures. A bus or
+  # worker that flaps produces healthy samples that restart the hold, so a flapping fleet may
+  # never fire (SV9 pins this; hysteresis is #9508). A worker that wedges in its idle wait, or a
+  # Windows thread that another component terminates while parked there, is not reported inert; a
+  # failed wait or an exception is (worker_dead).
   #
   # YuzuSparkRegistryVerifyLaneSaturated (#7658, cases RV1 to RV17) is a different shape: it reads
   # ONE MAX gauge, yuzu_fleet_spark_registry_verify_workers_active_max (the largest verification
@@ -8406,6 +8468,60 @@ groups:
             by this (prefer_spark is off). A resolved alert is not proof of repair: a server restart, even
             with only one server, can reset the 10 minute hold or resolve the alert.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows"
+      - alert: YuzuSparkServiceMechanismInertWindows
+        expr: |
+          last_over_time((
+            sum by (job, os) (yuzu_fleet_spark_reporting{os="windows"})
+            - (
+              sum by (job, os) (yuzu_fleet_spark_mechanisms{os="windows",mechanism="service"})
+              or sum by (job, os) (yuzu_fleet_spark_reporting{os="windows"}) * 0
+            )
+          )[5m:1m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+          mechanism: service
+        annotations:
+          summary: "SparkEngine service mechanism missing on about {{ $value }} {{ $labels.os }} agent(s) in job {{ $labels.job }} (last computed)"
+          description: >-
+            As last computed, about {{ $value }} agent(s) reported SparkEngine running without listing
+            the service mechanism. That can include a double count or a value carried after reporting
+            stops. No endpoint and no cause are named: check the {{ $labels.os }} agent logs (the
+            runbook lists the log lines and the limits). Legacy Guardian does not enforce through
+            Spark (prefer_spark is off) and its service guard runs its own worker, but it needs the
+            same service manager access: an agent refused that access at start is degraded in both.
+            A resolved alert is not proof of repair: a server restart, even with only one server,
+            can reset the 10 minute hold or resolve the alert, and a worker that flaps can keep
+            restarting the hold.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#a-dead-bus-less-or-stalled-service-worker-linux-and-windows"
+      - alert: YuzuSparkServiceMechanismInertLinux
+        expr: |
+          last_over_time((
+            sum by (job, os) (yuzu_fleet_spark_reporting{os="linux"})
+            - (
+              sum by (job, os) (yuzu_fleet_spark_mechanisms{os="linux",mechanism="service"})
+              or sum by (job, os) (yuzu_fleet_spark_reporting{os="linux"}) * 0
+            )
+          )[5m:1m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+          mechanism: service
+        annotations:
+          summary: "SparkEngine service mechanism missing on about {{ $value }} {{ $labels.os }} agent(s) in job {{ $labels.job }} (last computed)"
+          description: >-
+            As last computed, about {{ $value }} agent(s) reported SparkEngine running without listing
+            the service mechanism. That can include a double count or a value carried after reporting
+            stops. Every agent that never lists the service mechanism is counted too: one with no
+            systemd system bus (typically a container), a bus without systemd, or a build without
+            libsystemd. This stays firing while such agents report, and silencing it also hides real
+            Linux Service failures. No endpoint and no cause are named: check the {{ $labels.os }}
+            agent logs (the runbook lists the log lines and the limits). Legacy Guardian does not
+            enforce through Spark (prefer_spark is off), but its Linux service guard uses the same
+            bus and libsystemd, so it cannot watch units on those agents either. A resolved alert is
+            not proof of repair: a server restart, even with only one server, can reset the 10
+            minute hold or resolve the alert, and a worker that flaps can keep restarting the hold.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#a-dead-bus-less-or-stalled-service-worker-linux-and-windows"
       - alert: YuzuSparkRegistryVerifyLaneSaturated
         expr: |
           last_over_time((
