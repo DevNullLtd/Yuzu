@@ -226,6 +226,9 @@ struct DigestPosition {
 /// that were hashed (a refresh re-armed it), so the digest describes other bytes and is not kept.
 enum class DigestRecord { recorded, not_matching, stale };
 
+/// The two stamps of a digest pass: when it began and when it ran off the end of the pending files.
+enum class DigestPass { started, completed };
+
 /// A hash outcome that stores no digest: the file waits (`pending`, with the reason it could not be
 /// read yet), is passed over for good (`skipped`) or could not be read (`unreadable`).
 enum class DigestState { pending, skipped, unreadable };
@@ -470,6 +473,15 @@ public:
     [[nodiscard]] std::expected<FencedWrite, std::string>
     set_hash_state(const WriteFence& fence, int64_t file_row, DigestState state,
                    std::string_view reason, const DigestPosition& next);
+    /// Stores the stamp a pending file holds now, because its row described other bytes than the ones
+    /// that were hashed (what put_file does for a file seen again), and moves the digest position, in
+    /// one transaction. A stale fence stores nothing and leaves the position.
+    [[nodiscard]] std::expected<FencedWrite, std::string>
+    refresh_file(const WriteFence& fence, const FileInfo& file, const DigestPosition& next);
+    /// Stamps the digest pass with `now` (epoch seconds), behind the fence. `completed` also returns
+    /// the position to the start, so the next pass begins at the smallest pending file.
+    [[nodiscard]] std::expected<FencedWrite, std::string>
+    mark_digest_pass(const WriteFence& fence, DigestPass which, int64_t now);
     /// Up to `limit` stored directories directly below `parent_dir_row` whose names sort after
     /// `after_name`, in name order. Names are stored byte for byte: a caller that matches under a
     /// folding rule pages through them and compares folded names itself.

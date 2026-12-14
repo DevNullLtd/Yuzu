@@ -1745,6 +1745,52 @@ TEST_CASE("imprint db: a digest planned under settings that are gone is not reco
     CHECK(*s.db->digest_cursor() == DigestCursor{});
 }
 
+TEST_CASE("imprint db: a refreshed file keeps the stamp it holds and the pass moves on",
+          "[imprint][db][digest]") {
+    Store s{"yuzu_test_imprint_refresh_file_"};
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{enumerated("d", "a", 1, 10)}, {},
+                                     position(fence, "c"), 1) == EnumerationStore::stored);
+    const auto f = (*s.db->pending_batch(-1, 0, 10))[0];
+    FileInfo seen = enumerated("d", "a", 1, 25).file;
+    seen.volume_id = s.volume;
+    REQUIRE(*s.db->refresh_file(fence, seen, {f.size, f.file_row}) == FencedWrite::stored);
+    CHECK(count_of(s, "SELECT size || '/' || hash_state || '/' || (sha256 IS NULL) FROM files") == "25/pending/1");
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "1");
+    CHECK(*s.db->digest_cursor() == DigestCursor{f.size, f.file_row, 0, 0});
+
+    SettingsChange list;
+    list.excluded_dirs = std::vector<std::string>{"/srv/x"};
+    REQUIRE(s.db->update_settings(list).has_value());
+    seen.size = 99;
+    CHECK(*s.db->refresh_file(fence, seen, {99, 7}) == FencedWrite::stale);
+    CHECK(count_of(s, "SELECT size FROM files") == "25");
+    CHECK(*s.db->digest_cursor() == DigestCursor{f.size, f.file_row, 0, 0});
+}
+
+TEST_CASE("imprint db: a digest pass is stamped when it starts and when it ends", "[imprint][db][digest]") {
+    Store s{"yuzu_test_imprint_digest_pass_"};
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{enumerated("d", "a", 1, 10)}, {},
+                                     position(fence, "c"), 1) == EnumerationStore::stored);
+    const auto f = (*s.db->pending_batch(-1, 0, 10))[0];
+    REQUIRE(*s.db->mark_digest_pass(fence, DigestPass::started, 100) == FencedWrite::stored);
+    CHECK(*s.db->digest_cursor() == DigestCursor{0, 0, 100, 0});
+    REQUIRE(*s.db->set_hash_state(fence, f.file_row, DigestState::pending, "busy", {f.size, f.file_row}) ==
+            FencedWrite::stored);
+    // The end of the pass returns the position to the start and keeps the start stamp.
+    REQUIRE(*s.db->mark_digest_pass(fence, DigestPass::completed, 160) == FencedWrite::stored);
+    CHECK(*s.db->digest_cursor() == DigestCursor{0, 0, 100, 160});
+    CHECK(s.db->pending_batch(0, 0, 10)->size() == 1);
+
+    SettingsChange list;
+    list.excluded_dirs = std::vector<std::string>{"/srv/x"};
+    REQUIRE(s.db->update_settings(list).has_value());
+    CHECK(*s.db->mark_digest_pass(fence, DigestPass::started, 200) == FencedWrite::stale);
+    CHECK(*s.db->mark_digest_pass(fence, DigestPass::completed, 200) == FencedWrite::stale);
+    CHECK(*s.db->digest_cursor() == DigestCursor{0, 0, 100, 160});
+}
+
 TEST_CASE("imprint db: a stored directory is purged by row in bounded batches", "[imprint][db][purge]") {
     Store s{"yuzu_test_imprint_purge_"};
     const auto fence = fence_now(*s.db);

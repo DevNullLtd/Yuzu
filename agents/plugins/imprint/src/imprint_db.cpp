@@ -1298,6 +1298,44 @@ ImprintDb::set_hash_state(const WriteFence& fence, int64_t file_row, DigestState
     });
 }
 
+std::expected<FencedWrite, std::string> ImprintDb::refresh_file(const WriteFence& fence, const FileInfo& file,
+                                                                 const DigestPosition& next) {
+    return in_write_txn([&]() -> std::expected<FencedWrite, std::string> {
+        const auto holds = fence_holds_locked(fence);
+        if (!holds)
+            return std::unexpected(std::move(holds.error()));
+        if (!*holds)
+            return FencedWrite::stale;
+        if (auto r = put_file_locked(file); !r)
+            return std::unexpected(std::move(r.error()));
+        if (auto r = write_digest_position_locked(next); !r)
+            return std::unexpected(std::move(r.error()));
+        return FencedWrite::stored;
+    });
+}
+
+std::expected<FencedWrite, std::string> ImprintDb::mark_digest_pass(const WriteFence& fence, DigestPass which,
+                                                                    int64_t now) {
+    return in_write_txn([&]() -> std::expected<FencedWrite, std::string> {
+        const auto holds = fence_holds_locked(fence);
+        if (!holds)
+            return std::unexpected(std::move(holds.error()));
+        if (!*holds)
+            return FencedWrite::stale;
+        const bool completed = which == DigestPass::completed;
+        if (auto r = run_write(db_.get(), "INSERT OR REPLACE INTO config(key, value) VALUES (?1, ?2)",
+                               std::string_view{completed ? "digest_pass_completed_at" : "digest_pass_started_at"},
+                               std::to_string(now));
+            !r)
+            return std::unexpected(std::move(r.error()));
+        if (completed) {
+            if (auto r = write_digest_position_locked({}); !r)
+                return std::unexpected(std::move(r.error()));
+        }
+        return FencedWrite::stored;
+    });
+}
+
 std::expected<int64_t, std::string> ImprintDb::put_placeholder_locked(const FileInfo& f,
                                                                       std::string_view reason) {
     const auto seen = resolve_sighting_locked(f);
