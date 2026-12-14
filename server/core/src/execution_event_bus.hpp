@@ -244,6 +244,10 @@ public:
     /// durable event_outbox.event_id is deliberately NOT the live bus id — see
     /// the publish body). The HA cross-replica poll re-publishes foreign events
     /// through this same path, so they too get a monotonic local counter id.
+    /// A listener runs on the publisher's thread under the channel mutex. It must not block,
+    /// and it must not publish at all: a re-entrant `publish` for the same run takes a mutex
+    /// this thread already owns, and one for another run reaches that run's sweep with this
+    /// run's channel mutex still held.
     void publish(const std::string& execution_id, const std::string& event_type,
                  const std::string& data, bool is_terminal = false);
 
