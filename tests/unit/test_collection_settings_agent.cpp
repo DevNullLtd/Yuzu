@@ -334,9 +334,8 @@ TEST_CASE("settings: the component switches are optional lines and an absent one
     // as sent: the whole facet off, and one kind off beside kinds that are on.
     const std::string doc =
         "v1\ninterval=86400\nwindow=none\ntz=\n"
-        "plugin.components=0\nplugin.components_native=0\n"
+        "plugin.components=0\nplugin.components_java=1\nplugin.components_native=0\n"
         "plugin.components_node=1\nplugin.components_python=1\n"
-        "plugin.components_scan=1\n"
         "plugin.installed_apps=1\nplugin.middleware=1\nplugin.msi_packages=1\n"
         "plugin.pkg_inventory=1\nplugin.runtimes=1\nplugin.windows_optional_features=1\n";
     const auto r = parse_settings_command(self_consistent(doc));
@@ -345,7 +344,7 @@ TEST_CASE("settings: the component switches are optional lines and an absent one
     set.set(r->plugins);
     CHECK_FALSE(set.enabled("components"));
     CHECK_FALSE(set.enabled("components_native"));
-    CHECK(set.enabled("components_scan"));
+    CHECK(set.enabled("components_java"));
     CHECK(set.enabled("components_python"));
     CHECK(set.enabled("components_node"));
 }
@@ -358,7 +357,7 @@ TEST_CASE("settings: a snapshot of the switches is one copy that a later set doe
     set.set({{"components_native", false}}); // the next document
     CHECK_FALSE(CollectorEnabledSet::is_on(held, "components"));
     CHECK(CollectorEnabledSet::is_on(held, "components_native"));
-    CHECK(CollectorEnabledSet::is_on(held, "components_scan")); // no entry: on
+    CHECK(CollectorEnabledSet::is_on(held, "components_java")); // no entry: on
     CHECK(CollectorEnabledSet::is_on(set.snapshot(), "components"));
     CHECK_FALSE(CollectorEnabledSet::is_on(set.snapshot(), "components_native"));
 }

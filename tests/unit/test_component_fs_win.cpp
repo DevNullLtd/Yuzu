@@ -225,7 +225,7 @@ TEST_CASE("component_legs_win: the scan keeps out of WindowsApps too and says so
     CHECK(a.verdict.complete);
     CHECK(a.verdict.level == yuzu::shared::StatusLevel::supported);
     REQUIRE_FALSE(a.lines.empty());
-    CHECK(a.lines[0] == "status|scan|supported|windows:components:package_tree_skipped");
+    CHECK(a.lines[0] == "status|java|supported|windows:components:package_tree_skipped");
     CHECK(row_paths(a) == std::vector<std::string>{"C:/Program Files/App/lib-1.0.jar",
                                                    "C:/Program Files/WindowsApps2/other-3.0.jar"});
 
@@ -233,7 +233,7 @@ TEST_CASE("component_legs_win: the scan keeps out of WindowsApps too and says so
     fx::MemTree open_tree = build();
     const Answer b = answer_scan("windows", t, [&](const Targets&) { return open_tree.ops(); }, WalkLimits{});
     CHECK(b.res.stats.dirs_excluded == 0);
-    CHECK(b.lines[0] == "status|scan|supported|-");
+    CHECK(b.lines[0] == "status|java|supported|-");
     CHECK(row_paths(b).size() == 3);
 }
 
@@ -410,8 +410,8 @@ TEST_CASE("component_legs_win: a host whose every candidate was dropped never an
             return tree.ops();
         }, WalkLimits{});
     };
-    constexpr const char* kUnreadable = "status|scan|constrained|windows:components:mount_table_unreadable";
-    constexpr const char* kNetwork = "status|scan|supported|windows:components:network_fs_skipped";
+    constexpr const char* kUnreadable = "status|java|constrained|windows:components:mount_table_unreadable";
+    constexpr const char* kNetwork = "status|java|supported|windows:components:network_fs_skipped";
 
     struct Case {
         const char* what;

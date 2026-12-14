@@ -309,7 +309,7 @@ TEST_CASE("native answer: the status row names `native`, an unreadable mount tab
         FakeCtx scan_ctx;
         answer_internal_error(scan_ctx, token, false);
         REQUIRE(scan_ctx.out.size() == 1);
-        CHECK(scan_ctx.out[0] == "status|scan|constrained|linux:components:internal_error");
+        CHECK(scan_ctx.out[0] == "status|java|constrained|linux:components:internal_error");
     }
     SECTION("emit_answer with no heartbeat context writes the rows and the typed result only") {
         MemTree tree;

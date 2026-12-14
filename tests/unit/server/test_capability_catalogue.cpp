@@ -1257,7 +1257,7 @@ TEST_CASE("capability catalogue: runtimes.dotnet, runtimes.jvm and runtimes.pyth
     }
 }
 
-/// Exact-row pin for `components.scan`, `.native`, `.python` and `.node`, the four rows of
+/// Exact-row pin for `components.java`, `.native`, `.python` and `.node`, the four rows of
 /// its fragment. `Inventory` (a software-inventory fact), not `Infrastructure`: all four are seeded
 /// securables, so the generic invariants accept either and only this pin catches a silent
 /// re-typing. `native` is on by default and switched off by the action-level kill switch, so its gate
@@ -1266,7 +1266,7 @@ TEST_CASE("capability catalogue: components's four rows pin their exact classifi
           "[server][dispatch][capability]") {
     const auto rows = capdecls::plugin_action_catalogue_components();
     REQUIRE(rows.size() == 4);
-    const char* const kActions[] = {"scan", "native", "python", "node"};
+    const char* const kActions[] = {"java", "native", "python", "node"};
     for (std::size_t i = 0; i < 4; ++i) {
         const auto& row = rows[i];
         INFO("action " << kActions[i]);

@@ -392,21 +392,21 @@ TEST_CASE("collection settings resolve: carried component kill switches",
     }
     SECTION("the collector key and all four kind keys add exactly those five lines") {
         CHECK(text({{"components", true},
+                    {"components_java", true},
                     {"components_native", true},
                     {"components_node", true},
-                    {"components_python", true},
-                    {"components_scan", true}}) ==
-              with_lines(line("components") + line("components_native") +
-                         line("components_node") + line("components_python") +
-                         line("components_scan")));
+                    {"components_python", true}}) ==
+              with_lines(line("components") + line("components_java") +
+                         line("components_native") + line("components_node") +
+                         line("components_python")));
     }
     SECTION("the collector key and three kind keys add exactly those four lines") {
         CHECK(text({{"components", true},
+                    {"components_java", true},
                     {"components_node", true},
-                    {"components_python", true},
-                    {"components_scan", true}}) ==
-              with_lines(line("components") + line("components_node") +
-                         line("components_python") + line("components_scan")));
+                    {"components_python", true}}) ==
+              with_lines(line("components") + line("components_java") +
+                         line("components_node") + line("components_python")));
     }
     SECTION("an action=native kill adds exactly the native line") {
         CHECK(text({{"components_native", true}}) ==

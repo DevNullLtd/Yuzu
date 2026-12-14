@@ -741,7 +741,7 @@ TEST_CASE("component kill switches: precedence of the plugin row and the action 
                     .has_value());
         const auto killed = component_killed(w.store);
         CHECK(killed.at("components"));
-        CHECK(killed.at("components_scan"));
+        CHECK(killed.at("components_java"));
         CHECK(killed.at("components_python"));
         CHECK(killed.at("components_node"));
         CHECK_FALSE(killed.at("components_native"));

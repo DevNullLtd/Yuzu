@@ -1505,7 +1505,7 @@ struct FakeComponent {
 FakeComponent g_comp;
 
 constexpr std::pair<const char*, const char*> kCompKinds[] = {
-    {"java", "scan"}, {"python", "python"}, {"node", "node"}, {"native", "native"}};
+    {"java", "java"}, {"python", "python"}, {"node", "node"}, {"native", "native"}};
 
 int fake_component_execute(YuzuCommandContext* ctx, const char* action, const YuzuParam* params,
                            std::size_t param_count) {
@@ -1560,7 +1560,7 @@ int fake_component_execute(YuzuCommandContext* ctx, const char* action, const Yu
     return g_comp.rc;
 }
 
-const char* const kFakeComponentActions[] = {"scan", "native", "python", "node", "sweep", nullptr};
+const char* const kFakeComponentActions[] = {"java", "native", "python", "node", "sweep", nullptr};
 const YuzuPluginDescriptor kFakeComponentDesc = {YUZU_PLUGIN_ABI_VERSION,
                                                  "components",
                                                  "1.0.0",
@@ -7279,7 +7279,7 @@ std::string sweep_text(std::initializer_list<std::string> lines) {
     return nl(lines);
 }
 const std::string kOkRow = "status|sweep|supported|-";
-const std::string kScanOk = "status|scan|supported|-";
+const std::string kScanOk = "status|java|supported|-";
 const std::string kPyOk = "status|python|supported|-";
 const std::string kNodeOk = "status|node|supported|-";
 const std::string kNativeOk = "status|native|supported|-";
@@ -7319,7 +7319,7 @@ TEST_CASE("component facet: every answer that is not a usable read is status-onl
          [] { g_comp.raw = sweep_text({kOkRow, kScanOk, kPyOk, kNodeOk, kNativeOk}); }, "constrained",
          "malformed", std::nullopt, false, true},
         {"an unknown level",
-         [] { g_comp.raw = sweep_text({kOkRow, "status|scan|weird|-", kPyOk, kNodeOk, kNativeOk}); },
+         [] { g_comp.raw = sweep_text({kOkRow, "status|java|weird|-", kPyOk, kNodeOk, kNativeOk}); },
          "constrained", "malformed", std::nullopt},
     };
     for (const auto& k : cases) {
@@ -7579,7 +7579,7 @@ TEST_CASE("component facet: the plugin-wide switch, the kind switches and the ca
     }
     SECTION("all four kinds off is disabled") {
         Collector c(component_plugins(), must_complete_tuning());
-        c.enabled->set({{"components_scan", false},
+        c.enabled->set({{"components_java", false},
                         {"components_python", false},
                         {"components_node", false},
                         {"components_native", false}});
@@ -8012,7 +8012,7 @@ TEST_CASE("component sweep: the parser reads ten tokens, unescapes text and read
     const yuzu::agent::ComponentKindSet all{true, true, true, true};
     const std::string text = nl({
         "status|sweep|supported|-",
-        "status|scan|supported|-",
+        "status|java|supported|-",
         "status|python|supported|-",
         "status|node|supported|-",
         "status|native|supported|-",
@@ -8056,13 +8056,13 @@ TEST_CASE("component sweep: the classification runs in its declared order", "[sy
         r.result_completeness = comp;
         return r;
     };
-    const std::string ok = nl({"status|sweep|supported|-", "status|scan|supported|-",
+    const std::string ok = nl({"status|sweep|supported|-", "status|java|supported|-",
                                "status|python|supported|-", "status|node|supported|-",
                                "status|native|supported|-"});
     const std::string mount = nl({"status|sweep|constrained|linux:components:mount_table_unreadable",
-                                  "status|scan|constrained|x", "status|python|constrained|x",
+                                  "status|java|constrained|x", "status|python|constrained|x",
                                   "status|node|constrained|x", "status|native|constrained|x"});
-    const std::string planned = nl({"status|sweep|supported|-", "status|scan|unsupported|linux:planned",
+    const std::string planned = nl({"status|sweep|supported|-", "status|java|unsupported|linux:planned",
                                     "status|python|unsupported|linux:planned",
                                     "status|node|unsupported|linux:planned",
                                     "status|native|unsupported|linux:planned"});
@@ -8077,7 +8077,7 @@ TEST_CASE("component sweep: the classification runs in its declared order", "[sy
               .token == "malformed");
     // (c) a kind answered unsupported with a row, or a dropped line, that names it contradicts
     // itself; a line that names no kind is not counted against it.
-    const std::string one_na = nl({"status|sweep|supported|-", "status|scan|supported|-",
+    const std::string one_na = nl({"status|sweep|supported|-", "status|java|supported|-",
                                    "status|python|unsupported|linux:planned",
                                    "status|node|supported|-", "status|native|supported|-"});
     for (const char* line : {"comp|python|p|1|metadata|/opt/p|1|2|acme", "comp|python|x"}) {
@@ -8096,7 +8096,7 @@ TEST_CASE("component sweep: the classification runs in its declared order", "[sy
     // (d) a budget cause beside no constrained kind row contradicts itself.
     const auto no_kind = classify_component_sweep(
         call(nl({"status|sweep|constrained|linux:components:budget_time",
-                 "status|scan|supported|-", "status|python|supported|-", "status|node|supported|-",
+                 "status|java|supported|-", "status|python|supported|-", "status|node|supported|-",
                  "status|native|supported|-", "comp|java|a|1.0|manifest|/opt/a|1|2|acme"}),
              0, false, kOk, kFull),
         all);
@@ -8114,7 +8114,7 @@ TEST_CASE("component sweep: the classification runs in its declared order", "[sy
     CHECK(u.completeness_unknown);
     // (g) beside a constrained row only CONSTRAINED and PARTIAL is believed.
     const std::string part =
-        nl({"status|sweep|supported|-", "status|scan|constrained|x", "status|python|supported|-",
+        nl({"status|sweep|supported|-", "status|java|constrained|x", "status|python|supported|-",
             "status|node|supported|-", "status|native|supported|-",
             "comp|java|a|1.0|manifest|/opt/a|1|2|acme"});
     for (const auto& [st, completeness] :

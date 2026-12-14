@@ -1,10 +1,10 @@
 ## Component Inventory Definitions
-## Reports Java archives and the libraries nested inside them (action scan), versioned shared
+## Reports Java archives and the libraries nested inside them (action java), versioned shared
 ## libraries (action native), installed Python distributions (action python) and Node packages
 ## (action node), found by reading application trees. Read-only, zero subprocess.
-## Plugin: components | Actions: scan, native, python, node (one definition each, in that order)
+## Plugin: components | Actions: java, native, python, node (one definition each, in that order)
 ##
-## ---- scan ----
+## ---- java ----
 ##
 ## SHIPPED LEGS: Linux, macOS and Windows, machine-wide roots only (the root list holds no per-user
 ## location). The Windows leg is declared supported on the measured scope (one host, Windows 11 build 26200,
@@ -42,7 +42,7 @@
 ## entries per directory listing, 3,000 rows per top-level application folder, 20,000 rows in all,
 ## a 16 MiB archive directory, 64 KiB per version entry read.
 ##
-## Output: one `status|scan|<level>|<tokens>` row FIRST, then zero or more
+## Output: one `status|java|<level>|<tokens>` row FIRST, then zero or more
 ## `comp|java|<name>|<version>|<version_source>|<path>|<size>|<mtime>|<anchor_app>` rows.
 ## A `supported` status means the scan finished with no bound reached and every directory and
 ## archive it opened read in full; it does not mean nothing is installed outside the roots above.
@@ -58,7 +58,7 @@
 apiVersion: yuzu.io/v1alpha1
 kind: InstructionDefinition
 metadata:
-  id: crossplatform.components.scan
+  id: crossplatform.components.java
   displayName: Component Inventory
   version: 1.0.0
   description: >
@@ -90,7 +90,7 @@ spec:
 
   execution:
     plugin: components
-    action: scan
+    action: java
     concurrency: per-device
 
   parameters:
@@ -98,7 +98,7 @@ spec:
     properties: {}
 
   result:
-    # status|scan|<level>|<tokens or ->   (always first)
+    # status|java|<level>|<tokens or ->   (always first)
     # comp|java|<name>|<version>|<version_source>|<path>|<size>|<mtime>|<anchor_app>
     columns:
       - name: row_kind
@@ -109,7 +109,7 @@ spec:
         platforms: [darwin, linux, windows]
       - name: kind
         type: string
-        description: 'Component kind. Values: java. Status rows: the action name (scan).'
+        description: 'Component kind. Values: java. Status rows: the action name (java).'
         example: java
         platforms: [darwin, linux, windows]
       - name: name
@@ -172,7 +172,7 @@ status:
 ## Versioned shared libraries shipped inside applications: ELF .so files on Linux, Mach-O .dylib
 ## files on macOS, PE .dll files on Windows. Read-only, no subprocess. ON BY DEFAULT: an operator
 ## switches it off with PUT /api/v1/plugin-config/components/kill-switch and action=native
-## (an action-level row; components.scan is unaffected).
+## (an action-level row; components.java is unaffected).
 ##
 ## SHIPPED LEGS: Linux, macOS and Windows, machine-wide roots only. The Windows leg is declared
 ## supported on the measured scope (one host, Windows 11 build 26200, elevated administrator session)
@@ -249,7 +249,7 @@ metadata:
     gets a row from its file name. `supported` with no rows means none was found at those roots,
     not that none is installed. The result is a live read made when the instruction runs, not a
     stored snapshot, at a cost of up to 45 seconds and 400,000 directory entries, and it cannot be
-    cancelled once started. For Java archives use crossplatform.components.scan, and for packaged
+    cancelled once started. For Java archives use crossplatform.components.java, and for packaged
     applications crossplatform.software.inventory. Terminal causes (a repeat gives the same
     answer): budget_entries, section_rows, anchor_rows, depth, dir_truncated. Retryable causes:
     budget_time, dir_unreadable, archive_changed (a library changed or vanished while read),

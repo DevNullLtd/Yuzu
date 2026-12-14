@@ -857,7 +857,7 @@ TEST_CASE("collection settings host route: effective settings over the pure reso
                     .has_value());
         const auto b = rig.parse(*rig.call("GET", host1, boss));
         CHECK(b["data"]["effective"]["plugins"]["components"] == false);
-        CHECK(b["data"]["effective"]["plugins"]["components_scan"] == false);
+        CHECK(b["data"]["effective"]["plugins"]["components_java"] == false);
         CHECK(b["data"]["effective"]["plugins"]["components_native"] == false);
         // The plugin-wide row also reads off for every kind: the collector once, then the four.
         REQUIRE(b["data"]["kill_switched"].size() == 5);

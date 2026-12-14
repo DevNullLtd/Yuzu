@@ -155,7 +155,7 @@ TEST_CASE("components plugin: exactly five actions, `scan`, `native`, `python`, 
     for (const char* const* a = plugin->descriptor->actions; a && *a; ++a)
         actions.emplace_back(*a);
     REQUIRE(actions.size() == 5);
-    CHECK(actions[0] == "scan");
+    CHECK(actions[0] == "java");
     CHECK(actions[1] == "native");
     CHECK(actions[2] == "python");
     CHECK(actions[3] == "node");
@@ -267,7 +267,7 @@ TEST_CASE("components plugin: on Windows scan, native and sweep answer a real st
     }
     yuzu::agent::LocalDispatcher dispatcher;
     const std::string program_files = program_files_walk_form();
-    for (const char* action : {"scan", "native"}) {
+    for (const char* action : {"java", "native"}) {
         INFO(action);
         const auto result = dispatcher.run(plugin->descriptor, action);
         CHECK(result.rc == 0); // a degraded read is not a failed command; an exception out of the leg is
@@ -281,7 +281,7 @@ TEST_CASE("components plugin: on Windows scan, native and sweep answer a real st
         CHECK(rows[0].find("internal_error") == std::string::npos);
         CHECK((result.result_status == YUZU_RESULT_STATUS_OK || result.result_status == YUZU_RESULT_STATUS_CONSTRAINED));
         // Only the status row first, then component rows of this action's kind.
-        const std::string kind = std::string{"comp|"} + (std::string_view{action} == "scan" ? "java" : "native") + "|";
+        const std::string kind = std::string{"comp|"} + (std::string_view{action} == "java" ? "java" : "native") + "|";
         for (std::size_t i = 1; i < rows.size(); ++i)
             CHECK(rows[i].starts_with(kind));
 
@@ -328,7 +328,7 @@ TEST_CASE("components plugin: on Windows scan, native and sweep answer a real st
                rows[i].starts_with("status|" + action + "|constrained|");
     };
     CHECK(status_of(0, "sweep"));
-    CHECK(status_of(1, "scan"));
+    CHECK(status_of(1, "java"));
     CHECK(rows[2] == "status|python|unsupported|windows:planned");
     CHECK(rows[3] == "status|node|unsupported|windows:planned");
     CHECK(status_of(4, "native"));

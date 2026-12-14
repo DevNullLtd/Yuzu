@@ -66,7 +66,7 @@ static_assert(kKinds == kMaxWalkKinds);
 /// Which kinds a request asks for, indexed by Kind.
 using KindSet = std::array<bool, kKinds>;
 
-inline constexpr std::array kKindActions{kScanAction, kPythonAction, kNodeAction,
+inline constexpr std::array kKindActions{kJavaAction, kPythonAction, kNodeAction,
                                          kNativeAction}; // Kind order
 static_assert(kKindActions.size() == kKinds);
 

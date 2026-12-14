@@ -368,7 +368,7 @@ TEST_CASE("sweep: a deadline already passed lists nothing and every kind answers
     CHECK(tree.listed.empty());
     CHECK(a.lines == std::vector<std::string>{
                          "status|sweep|constrained|linux:components:budget_time",
-                         "status|scan|constrained|linux:components:budget_time",
+                         "status|java|constrained|linux:components:budget_time",
                          "status|python|constrained|linux:components:budget_time",
                          "status|node|constrained|linux:components:budget_time",
                          "status|native|constrained|linux:components:budget_time"});
@@ -394,7 +394,7 @@ TEST_CASE("sweep: a deadline inside one archive stops its reads and drops its ro
                                 [](const MemTree::Read& x) { return x.path == "/r/b.jar"; }) == 1);
     REQUIRE(a.lines.size() == 3);
     CHECK(a.lines[0] == "status|sweep|constrained|linux:components:budget_time");
-    CHECK(a.lines[1] == "status|scan|constrained|linux:components:budget_time");
+    CHECK(a.lines[1] == "status|java|constrained|linux:components:budget_time");
     CHECK(a.lines[2].starts_with("comp|java|a|1.0|"));
 }
 
@@ -465,7 +465,7 @@ TEST_CASE("sweep: the call's stop is reported whatever a kind recorded first",
             .answer;
     REQUIRE(a.lines.size() == 2);
     CHECK(a.lines[0] == "status|sweep|constrained|linux:components:" + cause);
-    CHECK(a.lines[1] == "status|scan|constrained|linux:components:dir_unreadable");
+    CHECK(a.lines[1] == "status|java|constrained|linux:components:dir_unreadable");
     CHECK(a.provenance ==
           "linux:components:" + cause + ",linux:components:dir_unreadable");
 }
@@ -776,7 +776,7 @@ TEST_CASE("sweep answer: the status rows, then the comp rows kind by kind",
 
     REQUIRE(a.lines.size() == 9);
     CHECK(std::vector<std::string>(a.lines.begin(), a.lines.begin() + 5) ==
-          std::vector<std::string>{"status|sweep|supported|-", "status|scan|supported|-",
+          std::vector<std::string>{"status|sweep|supported|-", "status|java|supported|-",
                                    "status|python|supported|-", "status|node|supported|-",
                                    "status|native|supported|-"});
     CHECK(a.lines[5].starts_with("comp|java|"));
@@ -792,7 +792,7 @@ TEST_CASE("sweep answer: a kind's status row names its own skipped roots and no 
     t.kinds[kNode]->roots_link_skipped = 1;
     const auto a = answer(tree, t).answer;
     CHECK(a.lines == std::vector<std::string>{
-                         "status|sweep|supported|-", "status|scan|supported|-",
+                         "status|sweep|supported|-", "status|java|supported|-",
                          "status|python|supported|-",
                          "status|node|supported|linux:components:root_link_skipped",
                          "status|native|supported|-"});
@@ -831,7 +831,7 @@ TEST_CASE("sweep answer: an unreadable mount table walks nothing and never build
     CHECK(a.answer.lines ==
           std::vector<std::string>{
               "status|sweep|constrained|linux:components:mount_table_unreadable",
-              "status|scan|constrained|linux:components:mount_table_unreadable",
+              "status|java|constrained|linux:components:mount_table_unreadable",
               "status|python|constrained|linux:components:mount_table_unreadable",
               "status|native|constrained|linux:components:mount_table_unreadable"});
     CHECK(a.answer.status == YUZU_RESULT_STATUS_CONSTRAINED);
@@ -889,7 +889,7 @@ TEST_CASE("sweep answer: rows, then the typed result, then the two cycle keys",
     } kv{events};
     SweepAnswer a;
     a.lines = {"status|sweep|constrained|linux:components:budget_time",
-               "status|scan|constrained|linux:components:budget_time"};
+               "status|java|constrained|linux:components:budget_time"};
     a.status = YUZU_RESULT_STATUS_CONSTRAINED;
     a.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
     a.provenance = "linux:components:budget_time";
@@ -921,7 +921,7 @@ TEST_CASE("sweep: parse_kinds takes a list of kind names and nothing else",
         INFO("kinds=" << bad);
         CHECK_FALSE(parse_kinds(bad).has_value());
     }
-    CHECK(kind_action(Kind::java) == "scan");
+    CHECK(kind_action(Kind::java) == "java");
     CHECK(kind_action(Kind::native) == "native");
 }
 

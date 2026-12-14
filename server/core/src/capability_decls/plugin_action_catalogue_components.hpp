@@ -39,7 +39,7 @@ namespace detail {
 inline constexpr std::array<CommandCapability, 4> kPluginActionCatalogueComponents{{
     {
         .plugin = "components",
-        .action = "scan",
+        .action = "java",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
         .securable = "Inventory",

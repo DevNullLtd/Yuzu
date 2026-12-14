@@ -7,12 +7,12 @@
  *
  * Actions (only `sweep` takes a parameter, the kinds to read; the roots come from the OS leg and from
  * nothing a request can supply):
- *   "scan"   -- Java archives. Roots: scan_targets(); on Windows the WindowsApps tree under each root is
+ *   "java"   -- Java archives. Roots: scan_targets(); on Windows the WindowsApps tree under each root is
  *               excluded and counted.
  *   "native" -- shared libraries (ELF .so, Mach-O .dylib, PE .dll), capped at 5,000 rows. Roots:
  *               scan_native_targets(); package-owned trees are excluded and counted. On by default;
  *               the kill switch with action=native switches it off. Publishes no heartbeat keys:
- *               scan and sweep use all 8 keys a plugin may publish.
+ *               java and sweep use all 8 keys a plugin may publish.
  *   "python" -- Python distributions: the METADATA of a `.dist-info`, the PKG-INFO of an `.egg-info`,
  *               first 16 KiB only. Roots: scan_python_targets(). Package source trees are pruned by
  *               design (component_pkg_scan.hpp); the count is logged, never a status token. Not on
@@ -25,7 +25,7 @@
  *               comma-separated list of java, python, node, native (default all four). The server never
  *               dispatches it and refuses an operator who does (a system-reserved capability row); it
  *               is for the agent's own daily software sync, which calls it once per collection.
- *               Publishes the two cycle heartbeat keys, which with scan's six are the 8 a plugin
+ *               Publishes the two cycle heartbeat keys, which with java's six are the 8 a plugin
  *               may publish. On Windows python and node answer planned.
  *
  * Wire rows (component_scan.hpp): exactly one leading `status|<action>|<level>|<tokens or ->` row,
@@ -40,7 +40,7 @@
  * archive that changed while read answers constrained and CONSTRAINED/PARTIAL with the cause as a
  * `<os>:components:<cause>` token. The rows that were reachable are written at both levels.
  *
- * SHIPPED LEGS. Linux and macOS (machine roots only), and Windows for `scan` and `native` (the two
+ * SHIPPED LEGS. Linux and macOS (machine roots only), and Windows for `java` and `native` (the two
  * Program Files trees on fixed drives, through a filesystem binding that follows no reparse point;
  * component_fs_win.cpp). The Windows leg is declared SUPPORTED on the measured scope (one host,
  * Windows 11 build 26200, elevated administrator session; docs/samples/windows.txt) and answers
@@ -50,7 +50,7 @@
  * stable shape.
  *
  * ZERO SUBPROCESS, READ-ONLY. Nothing here mutates the host; the only write is the plugin's own
- * heartbeat KV keys (the cost of the last `scan` and of the last `sweep`).
+ * heartbeat KV keys (the cost of the last `java` and of the last `sweep`).
  */
 
 #include <yuzu/plugin.hpp>
@@ -107,9 +107,9 @@ constexpr std::string_view answered_action(std::string_view action) noexcept {
            : action == ci::kPythonAction ? ci::kPythonAction
            : action == ci::kNodeAction   ? ci::kNodeAction
            : action == ci::kSweepAction  ? ci::kSweepAction
-                                         : ci::kScanAction;
+                                         : ci::kJavaAction;
 }
-static_assert(answered_action("sweep") == "sweep" && answered_action("bogus") == "scan");
+static_assert(answered_action("sweep") == "sweep" && answered_action("bogus") == "java");
 
 // The OS legs fill SweepTargets' slots in this order (component_legs.hpp); the sweep indexes them by Kind.
 static_assert(static_cast<int>(yuzu::components::Kind::java) == 0 &&
@@ -119,7 +119,7 @@ static_assert(static_cast<int>(yuzu::components::Kind::java) == 0 &&
 
 const YuzuActionDescriptor kActionDescriptors[] = {
     {
-        /* .action      = */ "scan",
+        /* .action      = */ "java",
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
          "bounded read-only walk of /opt, /usr/share/java, /usr/lib/jvm, /usr/local/lib, "
@@ -233,7 +233,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .action      = */ "sweep",
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
-         "one bounded read-only walk of the roots of scan, python, node and native, each directory "
+         "one bounded read-only walk of the roots of java, python, node and native, each directory "
          "listed once, every file read in-process as that action reads it; no link followed at any path "
          "component; network mounts skipped via /proc/<pid>/mountinfo",
          "one 45 second and 400,000 directory entry budget for all kinds, at most 20,000 rows and 3 MiB "
@@ -241,7 +241,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "budget, unreadable directory or changed file answers constrained"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
-         "one bounded read-only walk of the roots of scan, python, node and native, each directory "
+         "one bounded read-only walk of the roots of java, python, node and native, each directory "
          "listed once, every file read in-process as that action reads it; no link followed at any path "
          "component; network mounts skipped via getmntinfo_r_np",
          "one 45 second and 400,000 directory entry budget for all kinds, at most 20,000 rows and 3 MiB "
@@ -250,7 +250,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1,
          "one bounded read-only walk of the Program Files and Program Files (x86) directories for Java "
-         "archives and .dll files, each directory listed once, every file read in-process as scan and "
+         "archives and .dll files, each directory listed once, every file read in-process as java and "
          "native read it; no reparse point followed at any path component (NtCreateFile, "
          "OBJ_DONT_REPARSE); WindowsApps under each root excluded and counted",
          "Java archives and native libraries only: python and node answer a planned status row; one 45 "
@@ -308,7 +308,7 @@ public:
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"scan", "native", "python", "node", "sweep", nullptr};
+        static const char* acts[] = {"java", "native", "python", "node", "sweep", nullptr};
         return acts;
     }
 
@@ -333,7 +333,7 @@ public:
         bool wrote = false;
         const std::string_view answered = answered_action(action);
         try {
-            if (action != ci::kScanAction && action != ci::kNativeAction && action != ci::kPythonAction &&
+            if (action != ci::kJavaAction && action != ci::kNativeAction && action != ci::kPythonAction &&
                 action != ci::kNodeAction && action != ci::kSweepAction) {
                 // `action` is request-supplied and lands in a pipe-delimited stream, so it goes
                 // through the shared escaper. Deliberately NOT a row.
@@ -384,7 +384,7 @@ public:
             }
 #endif
             if (action == ci::kNativeAction) {
-                // No heartbeat keys: scan and sweep use all 8 keys a plugin may publish.
+                // No heartbeat keys: java and sweep use all 8 keys a plugin may publish.
                 const ci::Targets nt = ci::scan_native_targets();
                 const ci::Answer a = ci::answer_native(kOs, nt, make_fs, ci::native_limits(), native_policy(nt),
                                                        kNativeParse);

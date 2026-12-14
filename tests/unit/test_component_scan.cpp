@@ -964,7 +964,7 @@ TEST_CASE("answer: an unreadable mount table walks nothing and says so", "[runti
     CHECK(made == 0);    // not even the factory is reached
     CHECK(touched == 0); // no list, no open, no clock read
     REQUIRE(a.lines.size() == 1);
-    CHECK(a.lines[0] == "status|scan|constrained|macos:components:mount_table_unreadable");
+    CHECK(a.lines[0] == "status|java|constrained|macos:components:mount_table_unreadable");
     CHECK_FALSE(a.verdict.complete);
     CHECK(a.verdict.tokens == "macos:components:mount_table_unreadable");
     CHECK(a.res.rows.empty());
@@ -987,7 +987,7 @@ TEST_CASE("answer: a readable table scans through the factory and carries what t
     CHECK(a.verdict.complete);
     CHECK(a.roots_skipped == 3);
     REQUIRE(a.lines.size() == 2);
-    CHECK(a.lines[0] == "status|scan|supported|linux:components:root_link_skipped,"
+    CHECK(a.lines[0] == "status|java|supported|linux:components:root_link_skipped,"
                         "linux:components:network_fs_skipped");
     CHECK(a.lines[1] == "comp|java|lib|1.0|filename|/opt/a/lib-1.0.jar|" +
                             std::to_string(tree.files["/opt/a/lib-1.0.jar"].size()) + "|1700000000|a");
@@ -1005,7 +1005,7 @@ TEST_CASE("answer: a link inside the tree is reported, never a bare supported", 
         CHECK(a.verdict.complete);
         CHECK(a.verdict.level == StatusLevel::supported);
         REQUIRE(a.lines.size() == 2); // the status row and the one real archive
-        CHECK(a.lines[0] == "status|scan|supported|linux:components:link_skipped");
+        CHECK(a.lines[0] == "status|java|supported|linux:components:link_skipped");
     }
     SECTION("a link to a directory: it is not entered") {
         MemTree tree;
@@ -1013,7 +1013,7 @@ TEST_CASE("answer: a link inside the tree is reported, never a bare supported", 
         tree.add_link("/opt/app/current");
         const auto a = answer_over(tree);
         CHECK(a.verdict.complete);
-        CHECK(a.lines[0] == "status|scan|supported|linux:components:link_skipped");
+        CHECK(a.lines[0] == "status|java|supported|linux:components:link_skipped");
         CHECK(tree.listed == std::vector<std::string>{"/opt", "/opt/app", "/opt/app/real"});
     }
     SECTION("beside the other informational tokens, in the verdict's order") {
@@ -1023,7 +1023,7 @@ TEST_CASE("answer: a link inside the tree is reported, never a bare supported", 
         FakeTargets t;
         t.roots_link_skipped = 1;
         const auto a = answer_over(tree, t);
-        CHECK(a.lines[0] == "status|scan|supported|linux:components:root_link_skipped,"
+        CHECK(a.lines[0] == "status|java|supported|linux:components:root_link_skipped,"
                             "linux:components:link_skipped,linux:components:version_unreadable");
     }
     SECTION("a scan that stopped for a cause reports that cause alone") {
@@ -1034,13 +1034,13 @@ TEST_CASE("answer: a link inside the tree is reported, never a bare supported", 
         const auto a = answer_over(tree);
         CHECK(a.res.stats.links_skipped == 1);
         CHECK_FALSE(a.verdict.complete);
-        CHECK(a.lines[0] == "status|scan|constrained|linux:components:dir_unreadable");
+        CHECK(a.lines[0] == "status|java|constrained|linux:components:dir_unreadable");
     }
     SECTION("no link, no token") {
         MemTree tree;
         tree.add_file("/opt/app/a-1.0.jar", build_zip({stored("x", "y")}).bytes);
         const auto a = answer_over(tree);
-        CHECK(a.lines[0] == "status|scan|supported|-");
+        CHECK(a.lines[0] == "status|java|supported|-");
     }
 }
 
@@ -1088,7 +1088,7 @@ TEST_CASE("emit: rows first, the typed result, then all six heartbeat keys with 
     CHECK(wrote);
     CHECK(ctx.out == a.lines);
     REQUIRE(ctx.out.size() == 3);
-    CHECK(ctx.out[0].starts_with("status|scan|supported|"));
+    CHECK(ctx.out[0].starts_with("status|java|supported|"));
     CHECK(ctx.status == YUZU_RESULT_STATUS_OK);
     CHECK(ctx.completeness == YUZU_RESULT_COMPLETENESS_FULL);
 
@@ -1115,7 +1115,7 @@ TEST_CASE("emit: an incomplete scan still writes its rows and answers CONSTRAINE
 
     const std::string token = "linux:components:" + std::string(to_token(Stop::dir_unreadable));
     REQUIRE(ctx.out.size() == 2); // the status row and the one reachable component
-    CHECK(ctx.out[0] == "status|scan|constrained|" + token);
+    CHECK(ctx.out[0] == "status|java|constrained|" + token);
     CHECK(ctx.status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(ctx.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
     CHECK(ctx.provenance == token);
@@ -1150,7 +1150,7 @@ TEST_CASE("emit and catch-all: the status row is owed exactly when no row was wr
 
         answer_internal_error(ctx, kInternalErrorToken, wrote);
         REQUIRE(ctx.out.size() == 1);
-        CHECK(ctx.out[0] == "status|scan|constrained|" + std::string(kInternalErrorToken));
+        CHECK(ctx.out[0] == "status|java|constrained|" + std::string(kInternalErrorToken));
         CHECK(ctx.status == YUZU_RESULT_STATUS_CONSTRAINED);
         CHECK(ctx.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
         CHECK(ctx.provenance == kInternalErrorToken);
@@ -1229,7 +1229,7 @@ TEST_CASE("catch-all: the action name defaults to scan and is the one given", "[
     FakeCtx dflt;
     answer_internal_error(dflt, kInternalErrorToken, false);
     REQUIRE(dflt.out.size() == 1);
-    CHECK(dflt.out[0] == "status|scan|constrained|linux:components:internal_error");
+    CHECK(dflt.out[0] == "status|java|constrained|linux:components:internal_error");
     FakeCtx named;
     answer_internal_error(named, kInternalErrorToken, false, "native");
     REQUIRE(named.out.size() == 1);

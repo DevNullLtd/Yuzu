@@ -1480,7 +1480,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         // firmware_posture
         {"firmware_posture.firmware", "Report BIOS/firmware vendor, version, release date and update-pending posture"},
         // components
-        {"components.scan",
+        {"components.java",
          "List Java archives (.jar/.war/.ear) and the libraries nested one level inside them "
          "under the machine-wide application roots, with name, version, version source, path, "
          "size and anchor application (Linux, macOS and Windows; read-only, no "

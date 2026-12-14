@@ -15,9 +15,9 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFINITION = REPO_ROOT / "content" / "definitions" / "components.yaml"
 
-# The status row (`status|scan|<level>|<tokens>`) reuses the first four columns. The server decoder
+# The status row (`status|java|<level>|<tokens>`) reuses the first four columns. The server decoder
 # keeps field 0 as the row's discriminator (row_kind), so it must lead.
-ACTIONS = ("scan", "native", "python", "node")
+ACTIONS = ("java", "native", "python", "node")
 EXPECTED_COLUMNS = [
     "row_kind", "kind", "name", "version", "version_source", "path", "size", "mtime", "anchor_app",
 ]
@@ -42,7 +42,7 @@ class ComponentInventoryDefinitionColumns(unittest.TestCase):
             self.assertEqual(d["spec"]["execution"]["plugin"], "components")
             self.assertEqual(d["spec"]["parameters"]["properties"], {})
             # python and node have no Windows leg yet (planned, #8440): their definitions stay off Windows.
-            want = ["darwin", "linux", "windows"] if action in ("scan", "native") else ["darwin", "linux"]
+            want = ["darwin", "linux", "windows"] if action in ("java", "native") else ["darwin", "linux"]
             self.assertEqual(d["spec"]["platforms"], want, action)
 
     def test_row_kind_leads_and_the_columns_match_the_wire_row(self):
@@ -60,7 +60,7 @@ class ComponentInventoryDefinitionColumns(unittest.TestCase):
         # The server's closed version_source set (installed_software_v3.hpp) already holds all five.
         self.assertEqual(cols["version_source"]["values"], ["filename", "elf", "macho", "pe", "unreadable"])
         self.assertEqual(cols["version_source"]["example"], "filename")
-        self.assertEqual(_definition("scan")["spec"]["result"]["columns"][4]["values"],
+        self.assertEqual(_definition("java")["spec"]["result"]["columns"][4]["values"],
                          ["filename", "pom", "manifest", "unreadable"])
 
     def test_python_and_node_closed_version_sources(self):
@@ -83,7 +83,7 @@ class ComponentInventoryDefinitionColumns(unittest.TestCase):
             self.assertIn("ships enabled", text, action)
 
     def test_scan_carries_no_kill_switch_text(self):
-        text = " ".join(_definition("scan")["metadata"]["description"].split())
+        text = " ".join(_definition("java")["metadata"]["description"].split())
         self.assertNotIn("kill-switch", text)
         self.assertNotIn("switched off", text)
 

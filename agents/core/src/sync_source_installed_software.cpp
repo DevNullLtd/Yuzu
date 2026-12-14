@@ -732,7 +732,7 @@ struct ComponentKind {
     std::string_view action;
 };
 constexpr ComponentKind kComponentKinds[] = {
-    {"java", "scan"}, {"python", "python"}, {"node", "node"}, {"native", "native"}};
+    {"java", "java"}, {"python", "python"}, {"node", "node"}, {"native", "native"}};
 static_assert(std::size(kComponentKinds) == kComponentKindCount);
 
 // A size or mtime: digits only, else 0 (`-` and a negative number included).

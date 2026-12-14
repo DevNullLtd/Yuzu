@@ -72,10 +72,10 @@ struct KillCarried {
 inline constexpr std::array<KillCarried, 6> kKillCarried = {{
     {"components", "components", ""},
     {"components", "components", "sweep"},
+    {"components_java", "components", "java"},
     {"components_native", "components", "native"},
     {"components_node", "components", "node"},
     {"components_python", "components", "python"},
-    {"components_scan", "components", "scan"},
 }};
 
 /// The kill map both readers build (the settings push and the effective-settings route): key ->

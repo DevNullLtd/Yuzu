@@ -545,11 +545,11 @@ inline void write_heartbeat(Kv& kv, const ScanResult& r, std::size_t roots_skipp
     kv.storage_set("heartbeat.mounts_skipped", std::to_string(r.stats.mounts_skipped));
 }
 
-// ---- the `scan` action around the scan: answer, emit, and the catch-all's answer ----
+// ---- the `java` action around the scan: answer, emit, and the catch-all's answer ----
 
-inline constexpr std::string_view kScanAction = "scan";
+inline constexpr std::string_view kJavaAction = "java";
 
-/// Everything one `scan` says, built in full before the first write, so a failure while building
+/// Everything one `java` says, built in full before the first write, so a failure while building
 /// can still answer with its own single status row.
 struct Answer {
     ScanResult res;
@@ -593,7 +593,7 @@ template <class Targets, class MakeFs>
         const FsOps fs = make_fs(t);
         res = scan(t.roots, limits, fs, policy);
     }
-    return assemble_answer(kScanAction, os, t, std::move(res));
+    return assemble_answer(kJavaAction, os, t, std::move(res));
 }
 
 /**
@@ -627,7 +627,7 @@ inline void emit_answer(Ctx& ctx, Kv* kv, const Answer& a, bool& wrote) {
  */
 template <class Ctx>
 inline void answer_internal_error(Ctx& ctx, std::string_view token, bool wrote,
-                                  std::string_view action = kScanAction) noexcept {
+                                  std::string_view action = kJavaAction) noexcept {
     if (!wrote) {
         try {
             ctx.write_output(yuzu::shared::format_status_row(
