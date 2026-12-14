@@ -24927,9 +24927,12 @@ private:
         // approving keeps the stored fragment live. The approver is stored
         // (`approved_by`/`approved_at`, readable by SQL only; no API surface shows it), and nothing
         // re-checks them on demotion; a re-approve that changes the pairs replaces the record.
+        // #9402: a check on a Forensics-tier action stores a verdict over a restricted answer, so
+        // the principal also needs the global Forensics:Read permission
+        // (`restricted_verdict_refusal`, given the one production resolver unmapped).
         const AuthorizeInstructionFn authorize_instruction =
-            [this, authorize_dispatch](const httplib::Request& req,
-                                       const std::string& instruction_id) -> InstructionAuthority {
+            [this, authorize_dispatch, forensics_visibility_fn](
+                const httplib::Request& req, const std::string& instruction_id) -> InstructionAuthority {
             InstructionAuthority out;
             auto sess = auth_routes_ ? auth_routes_->resolve_session(req) : std::nullopt;
             if (!sess) {
@@ -24981,6 +24984,10 @@ private:
                               (*def)->plugin + "." + (*def)->action + "): " + text.message;
                 return out;
             }
+            if (auto refusal = yuzu::server::restricted_verdict_refusal(
+                    forensics_plugins(), (*def)->plugin, (*def)->action,
+                    [&] { return forensics_visibility_fn(req); }))
+                return *refusal;
             out.ok = true;
             out.status = 200;
             out.plugin = (*def)->plugin;

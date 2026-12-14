@@ -45,6 +45,10 @@ REQUIRED = [
      "the re-approve route authorises the caller for every instruction before it stores"),
     ("policy_admin_routes.cpp", "reapprove_fragment(id, ",
      "the re-approve route is the writer of a snapshot after creation"),
+    ("server.cpp", "restricted_verdict_refusal(",
+     "the authoriser asks the Forensics:Read decision for a check on a restricted action"),
+    ("server.cpp", "[&] { return forensics_visibility_fn(req); }",
+     "the decision is given the one production resolver, unmapped"),
 ]
 
 # `PolicyStore::reapprove_fragment` replaces a stored snapshot. It runs from the authorised

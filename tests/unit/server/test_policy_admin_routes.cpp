@@ -22,6 +22,8 @@
 #include "policy_admin_routes.hpp"
 #include "policy_evaluator.hpp"
 #include "policy_store.hpp"
+#include "instruction_authority.hpp"
+#include "test_forensics_tier_fixture.hpp"
 #include "test_mgmt_group_pg_helper.hpp"
 #include "test_route_sink.hpp"
 
@@ -1892,6 +1894,104 @@ TEST_CASE("POST /api/policy-fragments/:id/reapprove (D4): a caller the authorise
     auto unwired = r.sink.Post("/api/policy-fragments/" + fid + "/reapprove", "");
     REQUIRE(unwired);
     CHECK(unwired->status == 503);
+    CHECK(stored_snapshot(r, fid).empty());
+}
+
+// ── #9402: a check on a Forensics-tier action needs the global Forensics:Read permission. The
+// authoriser here is the PRODUCTION decision over a fake resolver, so the refusal each route sees is
+// the one the real closure returns.
+namespace {
+
+InstructionAuthority forensics_authority(ForensicsVisibility answer) {
+    const auto refusal = restricted_verdict_refusal(&yuzu::server::test::forensics_plugin_set(),
+                                                    "certificates", "discover",
+                                                    [&] { return answer; });
+    if (refusal)
+        return *refusal;
+    InstructionAuthority a;
+    a.ok = true;
+    a.status = 200;
+    a.plugin = "certificates";
+    a.action = "discover";
+    return a;
+}
+
+const ForensicsVisibility kForensicsDenied{authz::deny_all()};
+const ForensicsVisibility kForensicsUnavailable{std::unexpected(ForensicsUnknown::RbacUnavailable)};
+
+} // namespace
+
+TEST_CASE("POST /api/policy-fragments (#9402): a caller without Forensics:Read is refused 403, audited with "
+          "the reason, and nothing is stored",
+          "[compliance][admin][pg][authoring]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    REQUIRE(store.is_open());
+    PolicyAdminHarness h{&store};
+    h.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+        return forensics_authority(kForensicsDenied);
+    });
+
+    auto res = h.sink.Post("/api/policy-fragments", kFragmentYaml, "text/plain");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(h.audit_calls.back().result == "denied");
+    CHECK(last_audit_has(h, "reason=instruction_not_authorized"));
+    CHECK(last_audit_has(h, "dispatch_reason=forensics_read_required"));
+    CHECK(stored_fragment_count(store) == 0);
+}
+
+TEST_CASE("POST /api/policy-fragments (#9402): a Forensics:Read answer that could not be had is a retryable "
+          "503, audited as an error",
+          "[compliance][admin][pg][authoring]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    REQUIRE(store.is_open());
+    PolicyAdminHarness h{&store};
+    h.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+        return forensics_authority(kForensicsUnavailable);
+    });
+
+    auto res = h.sink.Post("/api/policy-fragments", kFragmentYaml, "text/plain");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->body.find("retry_after_ms") != std::string::npos);
+    CHECK(h.audit_calls.back().result == "error");
+    CHECK(last_audit_has(h, "reason=authorization_unavailable"));
+    CHECK(stored_fragment_count(store) == 0);
+}
+
+TEST_CASE("POST /api/policy-fragments/:id/reapprove (#9402): the same Forensics:Read refusals, nothing stored",
+          "[pg][policy][admin][snapshot][reapprove]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto check = r.define("i.status", "echo", "status");
+    const auto [fid, pid] = legacy_fragment_and_policy(r, db.dsn(), check);
+
+    r.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+        return forensics_authority(kForensicsDenied);
+    });
+    CHECK(reapprove_status(r, fid) == 403);
+    {
+        const auto* audit = reapprove_audit(r);
+        REQUIRE(audit != nullptr);
+        CHECK(audit->result == "denied");
+        CHECK(audit->detail.find("dispatch_reason=forensics_read_required") != std::string::npos);
+    }
+    CHECK(stored_snapshot(r, fid).empty());
+
+    r.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+        return forensics_authority(kForensicsUnavailable);
+    });
+    CHECK(reapprove_status(r, fid) == 503);
+    {
+        const auto* audit = reapprove_audit(r);
+        REQUIRE(audit != nullptr);
+        CHECK(audit->result == "error");
+        CHECK(audit->detail.find("reason=authorization_unavailable") != std::string::npos);
+    }
     CHECK(stored_snapshot(r, fid).empty());
 }
 
