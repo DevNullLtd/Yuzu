@@ -620,6 +620,21 @@ TEST_CASE("file_search windows shell: the all-volumes root lists the volume that
     const VolumePlan plan = build_plan(*all, std::string(fsr::kAllVolumesRoot), Os::windows);
     CHECK(plan.valid);
     CHECK_FALSE(plan.units.empty());
+
+    // Every volume the read listed is in the plan exactly once, as a unit or as a refused row. The layout of the host
+    // (how many volumes, which carry a letter, which are fixed) is not assumed: only that none is lost or doubled.
+    std::map<std::string, int> planned;
+    for (const Unit* tree : trees(plan))
+        ++planned[tree->mount_point];
+    for (const Refused& r : plan.refused)
+        ++planned[r.mount_point];
+    REQUIRE(all->entries.size() <= fsr::kMaxVolumes);
+    CHECK(plan.volumes_dropped == 0);
+    CHECK(planned.size() == all->entries.size());
+    for (const auto& e : all->entries) {
+        INFO(e.mount_point);
+        CHECK(planned[e.mount_point] == 1);
+    }
 }
 
 TEST_CASE("file_search windows shell: the all-volumes root reads no table once the agent is stopping",
