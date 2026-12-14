@@ -1461,6 +1461,8 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         // san_inventory
         {"san_inventory.fc_hba", "Fibre Channel adapters with port and node WWN (planned on every OS; one unsupported status row)"},
         {"san_inventory.iscsi", "iSCSI sessions with initiator name, target and portal (planned on every OS; one unsupported status row)"},
+        // imprint
+        {"imprint.configure", "Read or set Imprint's local switch and byte budget (the retained file identity index on this device)"},
         // pkg_inventory
         {"pkg_inventory.managers",
          "List package managers present on the host with manager-level config facts "

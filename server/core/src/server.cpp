@@ -52,6 +52,7 @@
 #include "rotation_warn_dedup.hpp"
 #include "approval_denial_audit.hpp"
 #include "approval_manager.hpp"
+#include "approval_probe_mapping.hpp" // #4654: TierProbe -> TierAuthority / ApprovalReadProbe
 #include "audit_store.hpp"
 #include "credential_change_owner.hpp" // #5342 — one-transaction local credential change
 #include "mfa_disable_owner.hpp"        // #6079 PR 2c: one-transaction local MFA factor clear
@@ -3497,7 +3498,7 @@ public:
         // exceptions are STATE gauges recomputed and cleared every sweep, live-actionable
         // at rung 1, whose rules ship ACTIVE: yuzu_fleet_spark_failed (`> 0 for: 30m`), and
         // yuzu_fleet_spark_mechanisms read against yuzu_fleet_spark_reporting (#2084, the
-        // Windows File and Registry mechanism alerts).
+        // Windows File and Registry mechanism alerts; #8988, the Windows and Linux Service ones).
         metrics_.describe("yuzu_fleet_spark_reporting",
                           "Agents (per `os`) whose latest heartbeat reported the SparkEngine "
                           "running (spark_running=1) - the denominator for all spark telemetry",
@@ -7654,8 +7655,9 @@ public:
             // audit row (the counter and a once-a-minute log line are its whole signal).
             metrics_.describe("yuzu_server_guardian_reconciles_total",
                               "Guardian heartbeat reconcile outcomes by result: sent (re-push "
-                              "dispatched), rate_limited (per-agent 25 s slot, or an earlier "
-                              "push still in flight), shed (admission "
+                              "dispatched), rate_limited (the agent's slot, 25 s growing to "
+                              "300 s while pushes do not bring it up to date, or an earlier push "
+                              "still in flight), shed (admission "
                               "budget or per-second ceiling exhausted, or in-flight cap reached, "
                               "nothing sent, no audit row), degraded "
                               "(a store read failed, re-push aborted, incl. the route directory), "
@@ -7731,6 +7733,13 @@ public:
                               "agent has at most one; bounded by the claim sweep)",
                               "gauge");
             metrics_.gauge("yuzu_server_guardian_reconcile_claims").set(0.0);
+            metrics_.describe("yuzu_server_guardian_agents_persistently_behind",
+                              "Agents on this replica that were re-pushed until their back-off "
+                              "reached its 300 s cap and have not caught up with the Guardian "
+                              "policy generation since (a policy edit or agent restart does "
+                              "not remove them)",
+                              "gauge");
+            metrics_.gauge("yuzu_server_guardian_agents_persistently_behind").set(0.0);
             yuzu::Histogram* const reconcile_duration = &metrics_.histogram(
                 "yuzu_server_guardian_reconcile_duration_seconds",
                 std::vector<double>{0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0,
@@ -11687,6 +11696,8 @@ public:
                         .set(guardian_reconcile_budget_.balance_ms());
                     metrics_.gauge("yuzu_server_guardian_reconcile_claims")
                         .set(static_cast<double>(guardian_reconcile_gate_.claims_size()));
+                    metrics_.gauge("yuzu_server_guardian_agents_persistently_behind")
+                        .set(static_cast<double>(guardian_reconcile_gate_.persistently_behind()));
                 } catch (const std::exception& e) {
                     spdlog::warn("Guardian reconcile gauge publish failed: {}", e.what());
                 } catch (...) {
@@ -11695,11 +11706,11 @@ public:
                 // Reap Subscribe streams for agents that missed heartbeats
                 registry_.reap_stale_sessions(cfg_.session_timeout);
                 // #5513: bound the Guardian reconcile per-agent claim map. In-memory,
-                // steady_clock cutoff over no store: a claim older than the 25 s
-                // rate-limit interval with no push in flight can no longer limit
-                // anything, so an entry older than twice that is erased unless its push
-                // is in flight (retention reasoning and the per-call erase
-                // and scan caps are in guardian_reconcile_gate.hpp). Not a retention pass
+                // steady_clock cutoff over no store: an entry is erased once older than 50 s, or,
+                // when it carries a back-off count or stuck mark, once 600 s have passed since
+                // the agent was last seen behind or could not be judged, unless its push is in
+                // flight (retention reasoning and the per-call erase and scan caps are in
+                // guardian_reconcile_gate.hpp). Not a retention pass
                 // over durable data, and it adds no thread.
                 try {
                     YUZU_ASSERT_BACKGROUND_JOB("guardian_reconcile_gate.sweep"); // WS-10 ReplicaSafe
@@ -20020,6 +20031,31 @@ private:
                 action_label, durable, &metrics_);
         };
 
+        // #4654: the approval READ TIER's request-level `Approval:Approve` answer, shared by the
+        // legacy list, the v1 list and detail, and MCP list_pending_approvals. It judges the
+        // CALLER'S CURRENT CREDENTIAL (a readonly or operator MCP token is denied the pair even
+        // when its owner holds it) and writes no audit row. An RBAC read that failed, or a probe
+        // whose own session lookup found no session (a 401), is nullopt (each surface answers
+        // 503), never collapsed into "denied". The mapping is `tier_authority_from_probe`.
+        yuzu::server::ApprovalTierFn approval_tier_fn =
+            [this](const httplib::Request& req) -> std::optional<yuzu::server::TierAuthority> {
+            return yuzu::server::tier_authority_from_probe(
+                auth_routes_->probe_permission_for_read_tier(req, "Approval", "Approve"));
+        };
+
+        // #4654 R8/R8a: the non-auditing Approval:Read answer behind OWNER ADMISSION (a submitter
+        // without the permission reads only their own tickets), shared by the legacy list and
+        // count, the v1 list, count and detail, and the two MCP tools. The SAME probe as
+        // approval_tier_fn (probe_permission_for_read_tier), asked for a different pair; the
+        // decision lives in approval_read_admission.hpp, not here. An RBAC read that failed, or a
+        // probe whose own session lookup found no session (a 401), is kUnavailable (each surface
+        // answers 503), never collapsed into "denied". The mapping is `read_probe_from_probe`.
+        yuzu::server::ApprovalReadProbeFn approval_read_probe_fn =
+            [this](const httplib::Request& req) -> yuzu::server::ApprovalReadProbe {
+            return yuzu::server::read_probe_from_probe(
+                auth_routes_->probe_permission_for_read_tier(req, "Approval", "Read"));
+        };
+
         // #2542 PR-9: the 4-route Approval API (/api/approvals,
         // /api/approvals/pending/count, /api/approvals/:id/{approve,reject}),
         // extracted onto the same inline_sink seam. Placed here rather than
@@ -20037,6 +20073,8 @@ private:
                              .step_up_fn = step_up_fn,
                              .approver_mfa_fn = approver_mfa_fn,
                              .csrf_trusted_origins = cfg_.csrf_trusted_origins,
+                             .tier_fn = approval_tier_fn,
+                             .read_probe_fn = approval_read_probe_fn,
                              .approval_manager = approval_manager_.get(),
                          });
 
@@ -20297,6 +20335,9 @@ private:
                                      httplib::Response scratch;
                                      return perm_fn(req, scratch, type, op);
                                  },
+                             // #4654: the SAME read-tier closure as the JSON surfaces (defined
+                             // above, writes no audit row); never a second probe lambda.
+                             .tier_fn = approval_tier_fn,
                              .approval_manager = approval_manager_.get(),
                              .instruction_store = instruction_store_.get(),
                          });
@@ -24935,9 +24976,12 @@ private:
         // approving keeps the stored fragment live. The approver is stored
         // (`approved_by`/`approved_at`, readable by SQL only; no API surface shows it), and nothing
         // re-checks them on demotion; a re-approve that changes the pairs replaces the record.
+        // #9402: a check on a Forensics-tier action stores a verdict over a restricted answer, so
+        // the principal also needs the global Forensics:Read permission
+        // (`restricted_verdict_refusal`, given the one production resolver unmapped).
         const AuthorizeInstructionFn authorize_instruction =
-            [this, authorize_dispatch](const httplib::Request& req,
-                                       const std::string& instruction_id) -> InstructionAuthority {
+            [this, authorize_dispatch, forensics_visibility_fn](
+                const httplib::Request& req, const std::string& instruction_id) -> InstructionAuthority {
             InstructionAuthority out;
             auto sess = auth_routes_ ? auth_routes_->resolve_session(req) : std::nullopt;
             if (!sess) {
@@ -24989,6 +25033,10 @@ private:
                               (*def)->plugin + "." + (*def)->action + "): " + text.message;
                 return out;
             }
+            if (auto refusal = yuzu::server::restricted_verdict_refusal(
+                    forensics_plugins(), (*def)->plugin, (*def)->action,
+                    [&] { return forensics_visibility_fn(req); }))
+                return *refusal;
             out.ok = true;
             out.status = 200;
             out.plugin = (*def)->plugin;
@@ -24999,6 +25047,17 @@ private:
         wf_deps.authorize_instruction_fn = authorize_instruction;
         if (policy_admin_routes_)
             policy_admin_routes_->set_authorize_instruction_fn(authorize_instruction);
+        // #9402: creating a policy that uses a fragment on a restricted action needs the same
+        // global Forensics:Read permission, asked over the fragment's stored pair snapshot (what
+        // dispatch enforces). PolicyStore has no other policy writer than the two creation sites.
+        const yuzu::server::PolicyBindingRefusalFn policy_binding_refusal =
+            [this, forensics_visibility_fn](const httplib::Request& req, const std::string& pairs) {
+                return yuzu::server::restricted_binding_refusal(
+                    forensics_plugins(), pairs, [&] { return forensics_visibility_fn(req); });
+            };
+        if (policy_admin_routes_)
+            policy_admin_routes_->set_policy_binding_refusal_fn(policy_binding_refusal);
+        wf_deps.policy_binding_refusal_fn = policy_binding_refusal;
         // The operator of a manual remediation reaches only the devices they may execute on: the
         // SAME `derive_dispatch_caller` the closure above authorises through, so the two cannot
         // disagree about who the operator is. No session means no devices (never unfiltered).
@@ -26042,6 +26101,10 @@ private:
         // register_routes() (captured by value at registration), same timing as the setters above.
         rest_api_v1_->set_forensics_plugin_set(forensics_plugins());
         rest_api_v1_->set_forensics_visibility_fn(forensics_visibility_fn);
+        // #4654 - the approval read tier's Approval:Approve answer; BEFORE register_routes()
+        // (captured by value), same timing as the setters above.
+        rest_api_v1_->set_approval_tier_fn(approval_tier_fn);
+        rest_api_v1_->set_approval_read_probe_fn(approval_read_probe_fn); // #4654 R8
         // The Echo retention-paused purge route's typed scoped gate. The route copies the function
         // by value when routes register, so this MUST stay above register_routes() (a call after
         // it leaves the purge on its fail-closed 500 for good); tests/test_echo_security_wiring_lexical.py
@@ -26303,7 +26366,7 @@ private:
                 // row (kPushAuditRefused) alike. The invalidations move the bundle cache epoch
                 // and withhold every reconcile in flight on this replica, so during an
                 // audit-store outage each refused push withholds them again, each withheld
-                // agent being admitted again when its 25 s claim expires. Nothing is sent and
+                // agent being admitted again when its claim interval expires. Nothing is sent and
                 // no per-agent state is touched by a refused push; the heartbeat reconcile
                 // converges the fleet once the store recovers. The parsed expression is used
                 // for the target resolution further down.
@@ -26322,7 +26385,7 @@ private:
                 // The REST and MCP pushes do not bump the generation but reach the same
                 // invalidations before the store reads, so a push against a degraded store also
                 // withholds the reconciles in flight on this replica; each withheld agent is
-                // admitted again when its 25 s claim expires.
+                // admitted again when its claim interval expires.
                 // Rule create/update/delete on this replica reach the same two invalidations
                 // through GuaranteedStateStore::set_on_rule_mutation, as does a policy-generation
                 // raise (only when the stored value rose), and a Baseline update,
@@ -26978,6 +27041,8 @@ private:
             mcp_server_->set_fleet_read_fn(fleet_read_fn);
             mcp_server_->set_forensics_plugin_set(forensics_plugins()); // #4990
             mcp_server_->set_forensics_visibility_fn(forensics_visibility_fn);
+            mcp_server_->set_approval_tier_fn(approval_tier_fn); // #4654
+            mcp_server_->set_approval_read_probe_fn(approval_read_probe_fn); // #4654 R8
             // Registry tools reach the REST provider closures through ToolDeps: the SAME
             // closure instances HardwareRoutes::Deps received above (roster, CI detail,
             // DEX score, quarantine list, fleet_read_fn gate, audit_fn), never a store
@@ -28360,10 +28425,11 @@ private:
     // policy bump makes a large share of the fleet eligible at once. Three bounds, all
     // decided inside `guardian_reconcile_gate_.decide()` under one mutex (the order is the
     // safety invariant, see guardian_reconcile_gate.hpp): a per-agent claim (at most one
-    // re-push per agent per 25 s, and at most one in flight: the claim is kept while it is
-    // younger than 25 s or its push is in flight even if the agent converges meanwhile, and
-    // erased on convergence after that; a genuinely-once-lagging agent still converges on its
-    // first heartbeat), an in-flight cap and a per-replica leaky-bucket budget debited by the
+    // re-push per agent per interval, 25 s doubling to 300 s while delivered pushes do not
+    // bring it up to date (#5612), and at most one in flight: the claim is kept while it is
+    // younger than its interval or its push is in flight even if the agent converges
+    // meanwhile, and erased on convergence after that; a genuinely-once-lagging agent still
+    // converges on its first push), an in-flight cap and a per-replica leaky-bucket budget debited by the
     // charged time of each admitted push (its wall time less the wait on another thread's
     // rule-set load and the time inside the send to its agent) (`guardian_reconcile_budget_`,
     // the three --guardian-reconcile-* flags). In memory and per replica: it protects per-replica

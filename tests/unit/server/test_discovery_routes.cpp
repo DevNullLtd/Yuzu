@@ -1038,6 +1038,34 @@ TEST_CASE("discover.routes: subsets the OpenAPI document, honesty fields present
     CHECK(h.last_securable_type == "Infrastructure");
 }
 
+TEST_CASE("discover.routes: the three approval reads describe the read tier, owner admission and "
+          "the 503 behaviour, not the old bare Approval:Read gate (#4654 C3)",
+          "[discovery][routes][approvals][read_tier]") {
+    const auto doc =
+        nlohmann::json::parse(yuzu::server::build_routes_catalog(yuzu::server::openapi_spec_json()).json);
+    std::map<std::string, std::string> desc;
+    for (const auto& r : doc.at("routes")) {
+        if (r.at("method") == "GET")
+            desc[r.at("path").get<std::string>()] = r.at("description").get<std::string>();
+    }
+    for (const char* path : {"/api/v1/approvals/{id}", "/api/v1/approvals",
+                             "/api/v1/approvals/pending/count"}) {
+        INFO(path);
+        REQUIRE(desc.contains(path));
+        const auto& d = desc[path];
+        CHECK(d.find("owner admission") != std::string::npos);
+        CHECK(d.find("503") != std::string::npos);
+        // The pre-tier wording: every Approval:Read holder reads everything, the bare gate.
+        CHECK(d.find("Requires Approval:Read, as") == std::string::npos);
+        CHECK(d.find("under the same Approval:Read permission") == std::string::npos);
+    }
+    CHECK(desc["/api/v1/approvals"].find("reduced") != std::string::npos);
+    CHECK(desc["/api/v1/approvals/{id}"].find("reduced row") != std::string::npos);
+    CHECK(desc["/api/v1/approvals/{id}"].find("never a false 404") != std::string::npos);
+    CHECK(desc["/api/v1/approvals/pending/count"].find("their own pending count") !=
+          std::string::npos);
+}
+
 TEST_CASE("discover.routes: an operation marked unavailable carries the marker into the catalog",
           "[discovery][routes][unavailable]") {
     const std::string spec = R"({"paths":{"/served":{"get":{"summary":"s","tags":["T"],

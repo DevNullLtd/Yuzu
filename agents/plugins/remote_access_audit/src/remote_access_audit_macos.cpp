@@ -11,6 +11,7 @@
 #include "remote_access_audit_posix_fs.hpp"
 
 #include <macos_network_mounts.hpp> // yuzu::shared::read_macos_network_mounts (agents/shared)
+#include <macos_user_home_entry.hpp> // yuzu::shared::kMinUserHomeUid (agents/shared)
 
 namespace yuzu::remote_access_audit {
 
@@ -22,7 +23,7 @@ int run_macos(yuzu::CommandContext& ctx) {
     p.home_parents = {"/Users"};
     // canonical spelling: /var is a link to private/var and a home opens hop by hop with no link followed
     p.single_homes = {"/private/var/root"};
-    p.min_uid = 500; // an account home, not Shared or a stray entry (autoruns_macos.cpp's rule)
+    p.min_uid = yuzu::shared::kMinUserHomeUid; // an account home, not Shared or a stray entry
     p.mounts = &yuzu::shared::read_macos_network_mounts;
     p.run = [](const std::vector<std::string>& args, const yuzu::agent::SubprocessOptions& opts) {
         std::vector<std::string> argv{"/bin/launchctl"};

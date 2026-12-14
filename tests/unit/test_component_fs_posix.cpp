@@ -10,15 +10,17 @@
  * directory is itself reached through a link on macOS (/var -> /private/var), and a leg that follows
  * no link would otherwise refuse the test's own root.
  *
- * The mount table is driven through read_mountinfo_stream and scan_targets(candidates, reader) with
- * scripted reads, so a read that fails part-way (EIO after a chunk of local mounts) is exercised
- * through the same code the live /proc reader runs, not just as a boolean handed to plan_targets. The
+ * The mount table is driven through the plugin's own composition (network_mounts_in: the shared reader kept to
+ * the network types, reduced and answered whole or not at all) and scan_targets(candidates, reader) with
+ * scripted reads, so a read that fails part-way (EIO after a chunk of local mounts) is exercised through the same code
+ * the live /proc reader runs, not just as a boolean handed to plan_targets. A table with a line the
+ * parser refuses is pinned in test_mount_table_read.cpp. The
  * candidate roots are injected too: the cases open directories of their own temporary tree and never
  * the host's real machine roots (only candidate_roots() itself is read, for its list).
  *
  * MUTATION NOTES (each assertion below FAILS if the named wiring is removed):
- *  - returning what read_mountinfo_stream has accumulated when a read fails (instead of nullopt) fails
- *    the part-way-failure cases: the scan would plan against a table missing the network mounts.
+ *  - returning what the reader has accumulated when a read fails (instead of nullopt) fails the
+ *    part-way-failure cases: the scan would plan against a table missing the network mounts.
  *  - dropping the S_ISLNK probe from the failing hop makes a linked root read as merely missing and
  *    fails the roots_link_skipped counts.
  *  - adding, dropping or renaming a machine root in candidate_roots() fails the exact-set case.
@@ -98,8 +100,15 @@ const std::string kLocalMount = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n";
     };
 }
 
+// The production composition of component_fs_posix.cpp's read_network_mounts over a scripted table: the shared reader
+// kept to the network types, reduced to its network mounts, and answered only when whole.
+[[nodiscard]] std::optional<std::vector<std::string>> network_mounts_in(const ReadChunk& rc) {
+    namespace fsw = yuzu::shared::fs_walk;
+    return fsw::whole_mounts(fsw::network_mounts_of(fsw::read_mount_entries_stream(rc, fsw::keeps_network_mount)));
+}
+
 [[nodiscard]] MountTableReader table_of(ReadChunk rc) {
-    return [rc = std::move(rc)] { return read_mountinfo_stream(rc); };
+    return [rc = std::move(rc)] { return network_mounts_in(rc); };
 }
 
 } // namespace
@@ -327,7 +336,7 @@ TEST_CASE("component_legs: sweep_targets reads the mount table once and plans ea
     int reads = 0;
     const auto t = sweep_targets(candidates, [&] {
         ++reads;
-        return read_mountinfo_stream(serve(table, 4096));
+        return network_mounts_in(serve(table, 4096));
     });
 
     CHECK(reads == 1);

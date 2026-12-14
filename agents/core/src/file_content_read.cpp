@@ -14,7 +14,6 @@
 #include <fs_walk_win.hpp>
 #else
 #include <fs_walk_posix.hpp>
-#include <local_path_policy.hpp>
 #endif
 #if defined(__APPLE__)
 #include <macos_dataless_off.hpp>
@@ -55,8 +54,13 @@ std::atomic<bool> g_dataless_guard_failure{false};
     if (!opened)
         return refusal(opened.error());
     const HANDLE h = opened->get();
-    return fr::stamped_chunk([h] { return fsw::content_stamp(h); },
-                             [&] { return fsw::read_range(offset, asked, fsw::read_file_once(h)); }, asked);
+    fr::ReadStatus why = fr::ReadStatus::io; // what a failed ReadFile says (fs_walk_win.hpp content_read_failure)
+    fr::Chunk c = fr::stamped_chunk([h] { return fsw::content_stamp(h); },
+                                    [&] { return fsw::read_range(offset, asked, fsw::read_file_once(h, &why)); },
+                                    asked);
+    if (c.status == fr::ReadStatus::io) // a failed stamp leaves `why` at io too
+        c.status = why;
+    return c;
 #else
 #if defined(__APPLE__)
     if (dataless_guard_failed) // nothing is opened: a dataless file could be downloaded inside a read the deadline cannot interrupt
@@ -66,13 +70,6 @@ std::atomic<bool> g_dataless_guard_failure{false};
     if (!opened)
         return refusal(opened.error());
     const int fd = opened->file.fd();
-    // The refused-mount list is a test of spelling. The filesystem the OPEN file lives on is judged too, before
-    // any stamp or read: a network, FUSE or pseudo filesystem is refused whatever path text reached it.
-    int fs_err = 0;
-    if (const auto r = yuzu::shared::local_path::posix_fd_refusal(fd, fs_err);
-        r != yuzu::shared::local_path::Refusal::none)
-        return refusal(r == yuzu::shared::local_path::Refusal::unresolvable ? fr::ReadStatus::io
-                                                                              : fr::ReadStatus::mount_refused);
     return fr::stamped_chunk([fd] { return fsw::content_stamp(fd); },
                              [&] { return fsw::pread_range(fd, offset, asked); }, asked);
 #endif

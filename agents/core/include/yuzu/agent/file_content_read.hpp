@@ -33,15 +33,21 @@
  * WHY A CHUNK WAS REFUSED, per OS (the full tables are the banners of fs_walk_posix.hpp and fs_walk_win.hpp):
  *   POSIX    mount_refused (the path is, or lies under, a refused mount; or the opened file is on a network,
  *            FUSE or pseudo filesystem), link, not_found, permission_denied, placeholder (macOS: a dataless file,
- *            EDEADLK), not_regular (a socket included; one swapped in after the typing cannot be opened and reads io), invalid (a relative path, a "." or ".." leaf, a ".." in any other component (a "." in the middle is refused by the hop opener after the hops before it are opened, unless the judged path is under a refused mount: then it is `mount_refused`), a NUL, or a
- *            kernel EINVAL), io. On macOS the read runs
+ *            EDEADLK), not_regular (a socket included; one swapped in after the typing cannot be opened and reads
+ *            io), invalid (a relative path, a "." or ".." component anywhere in the path, refused before any
+ *            directory is opened and before the mount judgement, a NUL, or a kernel EINVAL or ENAMETOOLONG),
+ *            busy (EMFILE, ENFILE, ENOMEM, ESTALE, ETIMEDOUT, EBUSY, EAGAIN, EINTR), io. On macOS the read runs
  *            with dataless materialisation switched OFF for the worker thread, from before the open until after
  *            the read; when that cannot be done the chunk is `refused` and nothing is opened.
- *   Windows  not_found, mount_refused (a volume that is not a fixed local disk), placeholder, not_regular, link
- *            (a leaf reparse point), io, and `refused` for every cause the shared opener folds together: an
- *            access denial, a reparse point at an ancestor, a directory leaf and a name the NT open cannot
- *            spell. `permission_denied` is never produced on Windows.
+ *   Windows  not_found, mount_refused (a volume that is not a fixed local disk), permission_denied (the open was
+ *            denied), busy (a sharing violation, a delete-pending file, a device not ready, or a byte-range lock
+ *            over the range read), placeholder, not_regular, link (a leaf reparse point), io, and `refused` for
+ *            every other cause of a failed open: a reparse point at an ancestor, a directory leaf and a name the
+ *            NT open cannot spell.
  * Any call that did not complete (timed out, busy, abandoned, rejected) is `unanswered` (chunk_of).
+ * A multi-chunk read (fs_read::read_bounded) that ends at its byte budget, its deadline or its stop hook before
+ * end of file keeps its bytes, answers `partial` and resumes at next_offset; only a read that reached end of file
+ * answers `ok`. No single chunk is ever `partial`.
  *
  * WINDOWS OPEN ORDER AND WHAT IT GIVES, BY CONSTRUCTION ONLY. An ATTRIBUTE-ONLY handle (FILE_READ_ATTRIBUTES |
  * SYNCHRONIZE) is opened first and must show a plain local file; no data right is requested for a file whose
@@ -60,10 +66,10 @@
  *     one timestamp tick of the volume; any rewrite on a volume that keeps no change time (FAT, exFAT), where
  *     size and mtime are all there is; a mapped write whose times have not moved yet; and, on Windows, a writer
  *     that sets the change time back (fs_read.hpp).
- *   - The refused-mount list is a test of spelling (ASCII-folded on macOS). A mount that no listed spelling and
- *     no fold reaches (a non-ASCII case or normalisation variant, a reverse firmlink spelling, an unlisted
- *     mount) is opened before the descriptor check refuses the read: a hang guard only, and a hang holds this
- *     call's slot until the OS returns (fs_walk_posix.hpp, REFUSED MOUNTS).
+ *   - The refused-mount list is a test of spelling (on macOS folded by the NFC-plus-case-fold name rule, each entry
+ *     judged in both its Data-volume spellings). A mount nobody listed, or a spelling that fold does not equate,
+ *     is opened before the descriptor check refuses the read: a hang guard only, and a hang holds this call's
+ *     slot until the OS returns (fs_walk_posix.hpp, REFUSED MOUNTS).
  *   - A multi-chunk read can run one chunk call past its own deadline (fs_read.hpp); this call is bounded by
  *     kFileContentDeadline.
  *   - Each chunk opens by full path (hop by hop; on Windows two opens, plus one thread hand-off): fine for a
