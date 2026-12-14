@@ -10,6 +10,8 @@
 ///   - a variable can land only where a position encoder handles it: a whole path segment, a
 ///     query value, part of a header value, or a whole JSON leaf of the body. It cannot reach the
 ///     method, a header name, a query name, a JSON key or any structure; those are constants.
+///   - a variable whose data class is personal cannot be a path segment or a query value; it may
+///     only be part of a header value or a body leaf.
 ///   - every constant is at most 256 bytes of text without control bytes (UTF-8 in a query value
 ///     or the body, ASCII in a header), and a path constant is plain unreserved bytes, so it
 ///     needs no encoding and cannot spell a dot segment.
@@ -57,7 +59,7 @@ enum class DefinitionFaultCode : std::uint8_t {
     BadId,                  ///< the id is not a lower-case identifier
     BadMethodForEffect,     ///< method or effect out of range, or a method the effect forbids
     BodyNotAllowed,         ///< a body on a read or on a method that takes none
-    BadVariable,            ///< a variable's name, type or data class is invalid
+    BadVariable,            ///< a variable is invalid, or personal data is in a path or query
     DuplicateVariable,      ///< two variables share a name
     TooManyVariables,       ///< more than kMaxVariablesPerDefinition
     BadConstant,            ///< a constant is too long, not clean text or breaks its position

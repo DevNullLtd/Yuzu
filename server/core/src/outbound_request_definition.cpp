@@ -129,8 +129,16 @@ Check check_constant(const Constant& c, Pos pos, const std::string& where) {
 Check check_part(const TemplatePart& part, Pos pos, const Ctx& ctx, const std::string& where) {
     if (const auto* c = std::get_if<Constant>(&part))
         return check_constant(*c, pos, where);
-    if (const auto* v = std::get_if<VariableRef>(&part))
-        return ctx.vars.contains(v->name) ? std::nullopt : fail(Code::BadPlaceholder, where);
+    if (const auto* v = std::get_if<VariableRef>(&part)) {
+        const auto it = ctx.vars.find(v->name);
+        if (it == ctx.vars.end())
+            return fail(Code::BadPlaceholder, where);
+        // Personal data may not be a path segment or a query value.
+        if (it->second->data_class == DataClass::Personal &&
+            (pos == Pos::Path || pos == Pos::Query))
+            return fail(Code::BadVariable, where);
+        return std::nullopt;
+    }
     // WireKeyRef: only as a whole path segment of a receiver-dedup mutation whose key is carried
     // in the body. Deliberately refused for the header carrier until a pack needs it.
     return (pos == Pos::Path && ctx.key_in_body) ? std::nullopt
