@@ -11,6 +11,7 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include <nlohmann/json.hpp>
 #include <sqlite3.h>
 
 #include <yuzu/agent/plugin_loader.hpp>
@@ -20,6 +21,7 @@
 
 #include "imprint_db.hpp"
 #include "imprint_exclusions.hpp"
+#include "imprint_fs.hpp"
 #include "imprint_maintenance.hpp"
 #include "local_dispatcher.hpp"
 #include "test_bounded_return.hpp"
@@ -102,16 +104,55 @@ std::optional<yuzu::agent::PluginHandle> load_plugin() {
 
 using Result = yuzu::agent::LocalDispatcher::Result;
 
+/// Every directory a baseline could start from on this host: the root of a POSIX tree, or each drive letter.
+std::vector<std::string> host_roots() {
+#if defined(_WIN32)
+    std::vector<std::string> roots;
+    for (char letter = 'A'; letter <= 'Z'; ++letter)
+        roots.push_back(std::string{letter} + ":/");
+    return roots;
+#else
+    return {"/"};
+#endif
+}
+
+/// The list the store holds once it names only the host's roots, in the stored spelling.
+std::vector<std::string> seeded_roots() {
+    const auto parsed = parse_excluded_dirs(nlohmann::json(host_roots()).dump());
+    REQUIRE(parsed.has_value());
+    return *parsed;
+}
+
+/// `dirs` and the host's roots as the JSON text `configure` takes: a list that keeps the baseline off the host.
+std::string json_with_roots(std::vector<std::string> dirs) {
+    for (auto& root : host_roots())
+        dirs.push_back(std::move(root));
+    return nlohmann::json(dirs).dump();
+}
+
+/// Names every root of the host as excluded, in the store, before the plugin loads: the baseline is on by
+/// default, and no case here may list the machine running the tests.
+void exclude_host_roots(const fs::path& store) {
+    auto db = ImprintDb::open(store);
+    REQUIRE(db.has_value());
+    SettingsChange change;
+    change.excluded_dirs = host_roots();
+    REQUIRE((*db)->update_settings(change).has_value());
+}
+
 /// One loaded plugin, initialised against a scratch data directory and shut down on scope exit.
 struct Running {
     ScratchDir dir{"yuzu_test_imprint_plugin_"};
     std::optional<yuzu::agent::PluginHandle> plugin = load_plugin();
     yuzu::agent::StandalonePluginContext ctx{"imprint", {{"agent.data_dir", dir.path.string()}}};
     bool initialised = false;
+    bool seed_roots = true; // false for the case that damages the store path itself
 
     Running() = default;
     void start() {
         REQUIRE(plugin.has_value());
+        if (seed_roots)
+            exclude_host_roots(store());
         REQUIRE(plugin->descriptor()->init(ctx.get()) == 0);
         initialised = true;
     }
@@ -224,7 +265,7 @@ TEST_CASE("imprint plugin: configure with no parameter answers the defaults and 
     CHECK(first_rows[1] == "setting|tags_enabled|true");
     CHECK(first_rows[2] == "setting|budget_bytes|4294967296");
     CHECK(first_rows[3] == "setting|free_disk_floor_bytes|1073741824");
-    CHECK(first_rows[4] == "setting|excluded_dirs|[]");
+    CHECK(first_rows[4] == "setting|excluded_dirs|" + wire_text(seeded_roots()));
 
     // The free-disk floor is the one setting that depends on the machine running the test: zero
     // it so the state row is the same on a full disk.
@@ -240,7 +281,7 @@ TEST_CASE("imprint plugin: configure with no parameter answers the defaults and 
     CHECK(rows[1] == "setting|tags_enabled|true");
     CHECK(rows[2] == "setting|budget_bytes|4294967296");
     CHECK(rows[3] == "setting|free_disk_floor_bytes|0");
-    CHECK(rows[4] == "setting|excluded_dirs|[]");
+    CHECK(rows[4] == "setting|excluded_dirs|" + wire_text(seeded_roots()));
     CHECK(rows[5] == "indexing|state|active");
     CHECK(rows[6].rfind("store|data_bytes|", 0) == 0);
     CHECK(rows[7].rfind("store|physical_bytes|", 0) == 0);
@@ -394,13 +435,16 @@ TEST_CASE("imprint plugin: the excluded directories are stored, answered and cle
     // Out of order, with a repeated separator, a trailing one and a duplicate: the stored list is
     // sorted, de-duplicated and spelled without them.
     const auto set = r.run_text({{"free_disk_floor_bytes", "0"},
-                            {"excluded_dirs", "[\"" + b + "//x/\",\"" + a + "\",\"" + a + "/\"]"}});
+                                 {"excluded_dirs", json_with_roots({b + "//x/", a, a + "/"})}});
     REQUIRE(set.rc == 0);
-    const std::vector<std::string> want = {b + "/x", a}; // sorted on the spelling, so b < a
+    // The host's roots stay in the list, so the baseline stays off the machine running the test.
     const auto stored = stored_settings(r.store()).excluded_dirs;
     CHECK(stored == [&] {
-        auto v = want;
+        auto v = seeded_roots();
+        v.push_back(b + "/x");
+        v.push_back(a);
         std::ranges::sort(v);
+        v.erase(std::ranges::unique(v).begin(), v.end());
         return v;
     }());
     CHECK(excluded_row_value(captured_rows(set.captured)) == wire_text(stored));
@@ -411,17 +455,18 @@ TEST_CASE("imprint plugin: the excluded directories are stored, answered and cle
     CHECK(stored_settings(r.store()).excluded_dirs == stored);
     CHECK(excluded_row_value(captured_rows(other.captured)) == wire_text(stored));
 
-    const auto cleared = r.run_text({{"excluded_dirs", "[]"}});
+    // Naming the roots alone drops the two directories: the list is what the last call named.
+    const auto cleared = r.run_text({{"excluded_dirs", json_with_roots({})}});
     REQUIRE(cleared.rc == 0);
-    CHECK(stored_settings(r.store()).excluded_dirs.empty());
-    CHECK(excluded_row_value(captured_rows(cleared.captured)) == "[]");
+    CHECK(stored_settings(r.store()).excluded_dirs == seeded_roots());
+    CHECK(excluded_row_value(captured_rows(cleared.captured)) == wire_text(seeded_roots()));
 }
 
 TEST_CASE("imprint plugin: a malformed excluded directory list refuses the whole request",
           "[imprint][actions]") {
     Running r;
     r.start();
-    REQUIRE(r.run_text({{"excluded_dirs", "[\"" + host_dir("/srv/keep") + "\"]"}}).rc == 0);
+    REQUIRE(r.run_text({{"excluded_dirs", json_with_roots({host_dir("/srv/keep")})}}).rc == 0);
     const auto before = stored_settings(r.store());
     std::string many = "[";
     for (int i = 0; i < 257; ++i)
@@ -455,7 +500,7 @@ TEST_CASE("imprint plugin: a directory named with a pipe keeps the row to three 
     Running r;
     r.start();
     const auto piped = host_dir("/a|b");
-    const auto set = r.run_text({{"excluded_dirs", "[\"" + piped + "\"]"}});
+    const auto set = r.run_text({{"excluded_dirs", json_with_roots({piped})}});
     REQUIRE(set.rc == 0);
     const auto rows = captured_rows(set.captured);
     const auto value = excluded_row_value(rows); // REQUIREs exactly three columns
@@ -463,13 +508,13 @@ TEST_CASE("imprint plugin: a directory named with a pipe keeps the row to three 
     const auto parsed = parse_excluded_dirs(value);
     REQUIRE(parsed.has_value());
     CHECK(*parsed == stored_settings(r.store()).excluded_dirs);
-    REQUIRE(parsed->size() == 1);
-    CHECK((*parsed)[0] == piped);
+    CHECK(std::ranges::find(*parsed, piped) != parsed->end());
 }
 
 TEST_CASE("imprint plugin: a store that cannot be opened leaves the plugin loaded and answers a failed row",
           "[imprint][actions]") {
     Running r;
+    r.seed_roots = false; // there is no store to name them in
     // A directory where the store should be: the open fails closed and moves nothing.
     REQUIRE(fs::create_directory(r.store()));
     r.start();
@@ -578,6 +623,53 @@ TEST_CASE("imprint plugin: shutting down in the middle of the work returns and l
           std::to_string(kNames));
     auto reopened = ImprintDb::open(r.store());
     CHECK(reopened.has_value()); // nothing was set aside
+}
+
+TEST_CASE("imprint plugin: shutting down in the middle of a baseline step returns and leaves a consistent store",
+          "[imprint][lifecycle]") {
+    // The switch is on and every root is excluded, so a step reads the device's volume list, lists the root of
+    // each unit once for its identity and writes the exclusions. Shutdown sets the cancel flag and the stop
+    // request and joins the thread; whether it was mid-step is the scheduler's. The wait inside a step ends on
+    // the stop request (the worker case "a tick that naps for an hour returns as soon as a stop is requested"
+    // and the baseline cases with an injected wait are the proofs); this one pins the whole plugin: the call
+    // returns within the bound and the store is whole.
+    Running r;
+    r.start();
+    REQUIRE(r.run({{"tags_enabled", "false"}}).rc == 0); // wakes the worker for another step
+    yuzu::test::must_return_within(std::chrono::seconds{10}, "imprint plugin shutdown mid-step",
+                                   [&] { r.plugin->descriptor()->shutdown(r.ctx.get()); });
+    r.initialised = false;
+
+    CHECK(scalar(r.store(), "PRAGMA integrity_check") == "ok");
+    CHECK(scalar(r.store(), "PRAGMA foreign_key_check").empty());
+    CHECK(scalar(r.store(), "SELECT count(*) FROM paths") == "0");
+    auto reopened = ImprintDb::open(r.store());
+    CHECK(reopened.has_value()); // nothing was set aside
+}
+
+TEST_CASE("imprint plugin: with every root excluded the store holds an excluded row for each unit and no entry",
+          "[imprint][lifecycle]") {
+    const ImprintPlan planned = plan_of_host();
+    REQUIRE(planned.ok);
+    REQUIRE_FALSE(planned.units.empty());
+    Running r;
+    r.start();
+    // A step begins only when the device is not busy, so the wait can come back empty on a loaded machine:
+    // what is checked after it holds at every moment, and the wait makes it likely that a sync was seen.
+    const char* excluded_rows =
+        "SELECT count(*) FROM coverage WHERE kind = 'excluded' AND reason = 'operator_excluded'";
+    (void)yuzu::test::spin_until(
+        [&] { return scalar(r.store(), excluded_rows) == std::to_string(planned.units.size()); },
+        std::chrono::seconds{30});
+    r.stop();
+
+    // No name, no file and no digest: nothing below an excluded root was listed or read.
+    CHECK(scalar(r.store(), "SELECT count(*) FROM paths") == "0");
+    CHECK(scalar(r.store(), "SELECT count(*) FROM files") == "0");
+    // Every unit that was synced carries its own excluded row.
+    CHECK(scalar(r.store(),
+                 "SELECT count(*) FROM baseline_progress p WHERE NOT EXISTS (SELECT 1 FROM coverage c "
+                 "WHERE c.volume_id = p.volume_id AND c.kind = 'excluded' AND c.reason = 'operator_excluded')") == "0");
 }
 
 TEST_CASE("imprint plugin: unloading joins the worker and a second shutdown is harmless",

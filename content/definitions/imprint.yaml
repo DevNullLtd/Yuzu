@@ -3,8 +3,11 @@
 ## Plugin: imprint | Actions: configure
 ##
 ## Imprint keeps a retained file identity index on each device. It is on by default and has its
-## own switch; this action reads or sets that switch and the budget. In this build it indexes no
-## file: it holds the store, the byte budget with its eviction, and the switch.
+## own switch; this action reads or sets that switch, the byte budget and the excluded
+## directories. With the switch on, the device builds the first complete index of its local
+## volumes by itself: it lists every directory below each volume's root, records each regular
+## file's identity and, in the background and only while the device is not busy, its SHA-256.
+## There is no pace setting and no start action; the device's own load is the only pace.
 ##
 ## Send it to one device, a device group or the whole fleet like any other instruction. The server
 ## kill switch PUT /api/v1/plugin-config/imprint/kill-switch?action=configure stops the server
@@ -23,9 +26,11 @@ metadata:
     state, the store's size and its entry count. With one or more parameters it checks every one
     first; if any is malformed the call stops with exit code 1 and an error| line
     and none of the request is stored. Otherwise all of them are stored together
-    and the maintenance worker is woken. Imprint is on by default. Setting
-    enabled to false stops all index writes and maintenance on that device (the
-    indexing state reads off); the store file and its contents stay on disk.
+    and the maintenance worker is woken. Imprint is on by default, and with the
+    switch on the device walks its local volumes and hashes their files by itself,
+    yielding to the device's load. Setting enabled to false stops all index writes,
+    walking, hashing and maintenance on that device (the indexing state reads off);
+    the store file and its contents stay on disk.
     Lowering budget_bytes below what the store holds makes the next maintenance
     passes evict the coldest directories until the store fits; the state reads
     budget_reduction_pending until it does, and evicted entries are not
@@ -100,8 +105,12 @@ spec:
           path with a drive letter, and a relative path, a UNC path, a path with a . or ..
           component and a NUL are refused. The list replaces the stored one, repeated and
           trailing separators are dropped, a path is matched on whole components and compared
-          by the device's own case rule (ASCII only on Windows). A malformed list stores
-          nothing and the call answers an error| line.
+          by the device's own case rule (ASCII only on Windows). A listed directory and
+          everything below it is never entered, is reported as excluded, and loses any entry
+          already stored under it before a new list takes effect. Network mounts, cloud
+          placeholders, pseudo filesystems and the macOS system and data duplicates are always
+          left out and have no setting. A malformed list stores nothing and the call answers
+          an error| line.
         validation:
           pattern: '^\s*\[[\s\S]*\]\s*$'
 

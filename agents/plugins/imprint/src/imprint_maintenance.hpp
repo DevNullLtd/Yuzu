@@ -5,8 +5,9 @@
  * outlives the plugin (ADR-3019 invariant 7). A tick is a bounded run of batches that checks the
  * stop request between batches, so a join returns within one batch of eviction or trim, or within
  * one coalesce of at most kMaxCoalesceNames names (the one step that deletes more than a batch).
- * In this build a tick reads the settings and enforces the byte budget; it walks nothing, hashes
- * nothing and reads no file outside the data directory.
+ * run_tick reads the settings and enforces the byte budget; it reads no file. The plugin's tick then
+ * runs one step of the baseline (imprint_baseline.hpp), which lists and hashes through the operating
+ * system's side (imprint_fs.hpp) and waits only through TickEnv::nap, so a stop request ends a wait.
  */
 #pragma once
 

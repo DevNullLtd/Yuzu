@@ -2,14 +2,16 @@
  * imprint_plugin.cpp -- Imprint, a retained file identity index (ADR-3019).
  *
  * The ABI shell. init opens the owner-only store in the agent's data directory and starts the
- * maintenance worker; shutdown destroys the worker (which joins its thread) and closes the store;
- * execute() answers `configure`, the local switch, inside one containment that no exception
- * crosses. A store that cannot be opened leaves the plugin loaded: every action then answers a
- * failed status row naming the cause, and nothing is moved or recreated.
+ * maintenance worker; shutdown sets the cancel flag, destroys the worker (which joins its thread) and
+ * closes the store; execute() answers `configure`, the local switch, inside one containment that no
+ * exception crosses. A store that cannot be opened leaves the plugin loaded: every action then answers
+ * a failed status row naming the cause, and nothing is moved or recreated.
  *
- * In this build Imprint indexes nothing: no walker, no hashing, no file read outside the data
- * directory. What it ships is the store, the byte budget with eviction and trim, and the switch
- * that later builds' index work is gated by.
+ * With the switch on, the worker's tick enforces the byte budget and then runs one step of the
+ * baseline (imprint_baseline.hpp): it lists the device's local volumes, records every file's identity
+ * and, in the background, its SHA-256. The operating system's side is imprint_fs.hpp; the one worker
+ * thread is the only thread, and a step yields to device load through the governor, so there is no
+ * pace setting. The cancel flag ends a hash in flight at its next read.
  *
  * Actions:
  *   "configure" -- reads or sets the local switch and the budget. Parameters (all optional):
@@ -24,8 +26,10 @@
  *     (figure: data_bytes, physical_bytes, or entries; `unknown` when it could not be read)
  */
 
+#include "imprint_baseline.hpp"
 #include "imprint_db.hpp"
 #include "imprint_exclusions.hpp"
+#include "imprint_fs.hpp"
 #include "imprint_maintenance.hpp"
 
 #include <yuzu/plugin.hpp>
@@ -33,6 +37,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <filesystem>
@@ -50,9 +55,21 @@ namespace imprint = yuzu::imprint;
 const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "configure",
-        /* .linux_leg   = */ {YUZU_SUPPORT_SUPPORTED, 1, "sqlite", nullptr},
-        /* .macos_leg   = */ {YUZU_SUPPORT_SUPPORTED, 1, "sqlite", nullptr},
-        /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "sqlite", nullptr},
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "sqlite; the baseline walks the local filesystems on the allow-list from /proc/self/mountinfo through "
+         "no-follow directory opens and hashes regular files under a held descriptor",
+         nullptr},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "sqlite; the baseline walks the local filesystems from the mount table through no-follow directory "
+         "opens and hashes regular files under a held descriptor, never a dataless file",
+         nullptr},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "sqlite; the baseline walks the fixed NTFS drives through handle-relative directory opens and hashes "
+         "regular files under a held handle, never a cloud placeholder",
+         nullptr},
     },
 };
 
@@ -97,6 +114,38 @@ std::optional<int64_t> free_disk_bytes(const std::filesystem::path& store) {
     return static_cast<int64_t>(info.available);
 }
 
+/// What the worker keeps between ticks, in memory only. The boundary is built on the first tick that
+/// needs it, so a throw while building it is contained by the worker like any other tick failure.
+struct BaselineRun {
+    std::optional<imprint::Boundary> boundary;
+    imprint::StepState step;
+};
+
+/// One tick: the byte budget's own maintenance, then one step of the baseline. A budget that still has
+/// batches to run, or a store error, ends the tick before the baseline starts.
+imprint::TickOutcome run_baseline_tick(imprint::ImprintDb& db, BaselineRun& run,
+                                       const std::shared_ptr<std::atomic<bool>>& cancel,
+                                       const imprint::TickEnv& env) {
+    const int64_t now = epoch_seconds_now();
+    const auto outcome = imprint::run_tick(db, env.stop_requested, now);
+    if (outcome != imprint::TickOutcome::idle || env.stop_requested())
+        return outcome;
+    if (!run.boundary) {
+        // The store's own directory is never indexed, so a store that cannot be named in the walk's
+        // spelling leaves the baseline off rather than running without that rule.
+        auto store_dir = imprint::normalise_dir(db.path().parent_path().string());
+        if (!store_dir) {
+            spdlog::warn("Imprint: the baseline is off: the store's directory cannot be named: {}",
+                         store_dir.error());
+            return imprint::TickOutcome::store_error;
+        }
+        run.boundary = imprint::make_boundary(
+            std::move(*store_dir), [env](std::chrono::milliseconds time) { (void)env.nap(time); },
+            [path = db.path()] { return free_disk_bytes(path); }, cancel);
+    }
+    return imprint::baseline_step(db, *run.boundary, run.step, env.stop_requested, now);
+}
+
 } // namespace
 
 class ImprintPlugin final : public yuzu::Plugin {
@@ -105,7 +154,8 @@ public:
     std::string_view version() const noexcept override { return "1.0.0"; }
     std::string_view description() const noexcept override {
         return "Retained file identity index kept on each device: owner-only store, byte budget "
-               "with eviction, and a local switch (indexes nothing yet)";
+               "with eviction, a local switch, and the baseline that walks the device's local "
+               "volumes and hashes their files under the governor";
     }
 
     const char* const* actions() const noexcept override {
@@ -145,9 +195,12 @@ public:
             std::lock_guard lock(mu_);
             worker = std::move(worker_);
             db = std::move(db_);
+            if (cancel_)
+                cancel_->store(true); // a hash in flight ends at its next read, before the stop request
         }
-        // The worker's destructor signals its thread and joins it: a tick is a bounded batch, so
-        // this returns well inside the agent's shutdown grace. The store closes after.
+        // The worker's destructor signals its thread and joins it: a step is bounded, a nap ends on
+        // the stop request and a hash on the cancel flag, so this returns well inside the agent's
+        // shutdown grace. The store closes after.
         worker.reset();
         db.reset();
     }
@@ -177,6 +230,8 @@ private:
         }
         auto opened = imprint::ImprintDb::open(dir / "imprint.db");
         std::lock_guard lock(mu_);
+        if (cancel_)
+            cancel_->store(true);
         worker_.reset();
         db_.reset();
         open_error_.clear();
@@ -187,9 +242,10 @@ private:
             return;
         }
         db_ = std::shared_ptr<imprint::ImprintDb>{std::move(*opened)};
+        cancel_ = std::make_shared<std::atomic<bool>>(false);
         worker_ = std::make_unique<imprint::MaintenanceWorker>(
-            [db = db_](const imprint::TickEnv& env) {
-                return imprint::run_tick(*db, env.stop_requested, epoch_seconds_now());
+            [db = db_, cancel = cancel_, run = std::make_shared<BaselineRun>()](const imprint::TickEnv& env) {
+                return run_baseline_tick(*db, *run, cancel, env);
             },
             imprint::kTickInterval);
     }
@@ -197,6 +253,8 @@ private:
     /// Drops the worker (its destructor joins the thread) and the store.
     void release() {
         std::lock_guard lock(mu_);
+        if (cancel_)
+            cancel_->store(true);
         worker_.reset();
         db_.reset();
     }
@@ -303,8 +361,9 @@ private:
                                  : std::string{"store|entries|unknown"});
     }
 
-    std::mutex mu_; // guards db_, worker_ and open_error_ against shutdown racing an action
+    std::mutex mu_; // guards db_, worker_, cancel_ and open_error_ against shutdown racing an action
     std::shared_ptr<imprint::ImprintDb> db_;
+    std::shared_ptr<std::atomic<bool>> cancel_; // set by shutdown: ends a hash in flight at its next read
     std::unique_ptr<imprint::MaintenanceWorker> worker_;
     std::string open_error_;
 };
