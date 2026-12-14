@@ -425,6 +425,44 @@ TEST_CASE("T7d query: a constant name, a clean value, no repeats", "[outbound_de
                  d.query.push_back(QueryParam{"mOdE", Constant{"x"}});
              },
              Code::DuplicateQueryName},
+            {"names a.b and a_b are a repeat",
+             [](auto& d) {
+                 d.query = {QueryParam{"a.b", Constant{"x"}}, QueryParam{"a_b", Constant{"y"}}};
+             },
+             Code::DuplicateQueryName},
+            {"names a_b and a.b are a repeat",
+             [](auto& d) {
+                 d.query = {QueryParam{"a_b", Constant{"x"}}, QueryParam{"a.b", Constant{"y"}}};
+             },
+             Code::DuplicateQueryName},
+            {"names A.b and a_B are a repeat",
+             [](auto& d) {
+                 d.query = {QueryParam{"A.b", Constant{"x"}}, QueryParam{"a_B", Constant{"y"}}};
+             },
+             Code::DuplicateQueryName},
+            {"names a.b and A_B are a repeat, not adjacent",
+             [](auto& d) {
+                 d.query.push_back(QueryParam{"a.b", Constant{"x"}});
+                 d.query.push_back(QueryParam{"other", Constant{"x"}});
+                 d.query.push_back(QueryParam{"A_B", Constant{"y"}});
+             },
+             Code::DuplicateQueryName},
+            // A space in a name is refused as a bad name before the repeat check is reached.
+            {"names a_b and 'a b' are refused",
+             [](auto& d) {
+                 d.query = {QueryParam{"a_b", Constant{"x"}}, QueryParam{"a b", Constant{"y"}}};
+             },
+             Code::BadQueryName},
+            {"names ab and a_b are not a repeat",
+             [](auto& d) {
+                 d.query = {QueryParam{"ab", Constant{"x"}}, QueryParam{"a_b", Constant{"y"}}};
+             },
+             std::nullopt},
+            {"names a-b and a_b are not a repeat",
+             [](auto& d) {
+                 d.query = {QueryParam{"a-b", Constant{"x"}}, QueryParam{"a_b", Constant{"y"}}};
+             },
+             std::nullopt},
             {"names that only share a prefix",
              [](auto& d) {
                  d.query.push_back(QueryParam{"model", Constant{"x"}});
