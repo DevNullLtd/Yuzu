@@ -501,7 +501,7 @@ inline constexpr std::string_view kUnreadableVolume = "unreadable";
         };
         const auto hidden_elsewhere = [&] {
             const auto apfs = detail::apfs_source_of(*e, os);
-            return e->hidden && !(apfs && apfs->bound && root_container && apfs->container == *root_container);
+            return e->hidden && e->fstype == "apfs" && !(apfs && apfs->bound && root_container && apfs->container == *root_container);
         };
         const bool overlay_root = os == Os::linux_os && e->fstype == "overlay" && mp == "/";
         const auto backing = overlay_root ? yuzu::shared::overlay_backing(*e, table) : yuzu::shared::OverlayBacking::unjudged;

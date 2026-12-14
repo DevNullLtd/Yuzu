@@ -1400,6 +1400,13 @@ TEST_CASE("file_search volumes: a macOS volume that is not a fixed disk is refus
     CHECK(mount_points(o) == Strs{"/"});
     CHECK(refused_at(o, "/Volumes/odd")->fstype == "nobrowse");
 
+    // the hidden-volume refusal is about APFS containers: a hidden volume of another type is not one of them
+    Mounts hfs;
+    hfs.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1").add("/Volumes/hfs", "hfs", "1:3", "/", "/dev/disk9s1");
+    const VolumePlan h = build_plan(marked(hfs.table(), "/Volumes/hfs", false, true), "/", Os::macos);
+    CHECK(mount_points(h) == Strs{"/", "/Volumes/hfs"});
+    CHECK(h.refused.empty());
+
     // another OS reads neither mark
     Mounts lin;
     lin.add("/", "ext4", "8:1").add("/data", "ext4", "8:2");
