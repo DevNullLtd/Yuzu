@@ -17,9 +17,8 @@
 /// it (`begin_request`), post-routing ends it (`detail::finish_step_up_pass`), and `TestRouteSink`
 /// opens and ends one per dispatch. Outside a scope nothing is pinned or refused, so a held-open
 /// response provider (which httplib runs after post-routing) and a background thread are not
-/// covered. The SSE event streams compare the attach credential on each recheck themselves
-/// (`stream_attach.hpp`); the MCP streams (`GET /mcp/v1/` and the streamed POST) do not. A
-/// resolution made on another thread during a request is not covered either. The pin is not keyed
+/// covered. The three SSE execution streams compare the attach credential on each recheck
+/// themselves (`stream_attach.hpp`). A resolution made on another thread during a request is not covered either. The pin is not keyed
 /// on the `httplib::Request` address: a copy of the request resolved on the same thread is held to
 /// the same credential.
 

@@ -5258,10 +5258,8 @@ reads and their MCP twin add ` now=<account>` to their `failure` row
 (`request_pin::refused_principal`, audit only). Each route's own comparison of two look-ups
 remains but the pin answers first. A route with no such row writes none.
 
-Not covered by the pin: held-open response providers (they run after post-routing; the SSE
-event streams compare the attach credential themselves, while the MCP streams, both
-`GET /mcp/v1/` and the streamed `POST /mcp/v1/`, recheck against the principal they are
-bound to), background threads, a resolution made on
+Not covered by the pin: held-open response providers (they run after post-routing; the three
+SSE execution streams compare the attach credential themselves), background threads, a resolution made on
 another thread during a request, and the credential classes that do not resolve a session
 through `resolve_session` (SCIM bearer, device tokens, agent gRPC).
 
