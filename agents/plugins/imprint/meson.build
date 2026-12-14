@@ -1,6 +1,8 @@
-# imprint -- a retained file identity index on every device (ADR-3019). This build ships the
-# plugin, its owner-only store, the byte budget with eviction and trim, the maintenance worker
-# and the local switch (imprint.configure); it reads no file outside its own data directory.
+# imprint -- a retained file identity index on every device (ADR-3019). The plugin ships its owner-only
+# store, the byte budget with eviction and trim, the maintenance worker, the local switch (imprint.configure)
+# and the baseline: the first complete index of the device's local volumes, walked and hashed under the
+# governor. The operating system's side of the baseline is src/imprint_fs_posix.cpp and
+# src/imprint_fs_win.cpp, each empty on the other family.
 
 imprint_deps = [yuzu_sdk_dep, yuzu_agent_core_dep, nlohmann_dep, spdlog_dep, sqlite3_dep]
 
@@ -8,6 +10,7 @@ imprint_sources = files(
   'src/imprint_plugin.cpp',
   'src/imprint_db.cpp',
   'src/imprint_baseline.cpp',
+  'src/imprint_fs_posix.cpp',
   'src/imprint_maintenance.cpp',
 )
 
@@ -24,8 +27,9 @@ imprint_plugin_lib = shared_library(
   'imprint',
   imprint_sources,
   name_prefix: '',
-  # ../../shared: sqlite_quarantine.hpp, win_owner_only_db_dacl.hpp
-  include_directories: include_directories('../../shared'),
+  # ../../shared: sqlite_quarantine.hpp, win_owner_only_db_dacl.hpp, the walker legs; ../../core/src:
+  # device_load_read.hpp, agent core's device load reading
+  include_directories: [include_directories('../../shared'), include_directories('../../core/src')],
   dependencies: imprint_deps,
   install: true,
   install_dir: get_option('libdir') / 'yuzu' / 'plugins',

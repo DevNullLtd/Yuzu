@@ -1,0 +1,207 @@
+/**
+ * test_imprint_fs_posix.cpp -- the POSIX shell of the Imprint baseline (imprint_fs_posix.cpp) over a real
+ * directory: what a stamp reads and refuses, the mounts a unit never opens, and the disk-priority scope.
+ * The decisions on top of it are tested over fakes in test_imprint_baseline.cpp; what is here is what the
+ * kernel says to the shell's calls, so a fake could only restate the code.
+ *
+ * Every case builds its tree under a salted yuzu_test_imprint_fs_ directory, reached by its canonical path
+ * (the shell never follows a link, and the temp root of some hosts is one). No process is started and nothing
+ * waits: a case that could block (a FIFO) runs under must_return_within.
+ *
+ * MUTATION NOTES (each case FAILS if the named production rule is removed):
+ *  - stamp: following a link at the leaf, or opening a FIFO blocking, fails the refusal case (the FIFO
+ *    would never return); reading the id from the path instead of the open descriptor fails the hard-link
+ *    case when the two names stamp differently.
+ *  - pruned mounts: listing a pruned mount point, or opening a hop below it, fails the pruned case through
+ *    the access log.
+ *  - scope: not restoring the priority on release fails the scope case.
+ */
+#ifndef _WIN32
+
+#include <catch2/catch_test_macros.hpp>
+
+#include "imprint_fs.hpp"
+#include "test_bounded_return.hpp"
+#include "test_helpers.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include <sys/stat.h>
+#if defined(__APPLE__)
+#include <sys/resource.h>
+#elif defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+using namespace std::chrono_literals;
+using namespace yuzu::imprint;
+namespace fsw = yuzu::shared::fs_walk;
+namespace stdfs = std::filesystem;
+
+/// A temp directory reached by its canonical path, with the unit that walks it.
+struct RealTree : yuzu::test::TempDir {
+    stdfs::path root;
+    RealTree() : yuzu::test::TempDir("yuzu_test_imprint_fs_") {
+        stdfs::create_directories(path);
+        root = stdfs::canonical(path);
+    }
+    [[nodiscard]] std::string walk(const stdfs::path& p) const { return p.generic_string(); }
+    [[nodiscard]] ImprintUnit unit(std::vector<std::string> prune = {}) const {
+        const std::string r = walk(root);
+        return {"test\x1f/\x1f" + r, r, "ext4", r, std::move(prune)};
+    }
+    void write(const stdfs::path& rel, std::string_view bytes = "x") const {
+        stdfs::create_directories((root / rel).parent_path());
+        std::ofstream(root / rel, std::ios::binary) << bytes;
+    }
+};
+
+fsw::DirEntry file_entry(std::string name) {
+    fsw::DirEntry e;
+    e.name = std::move(name);
+    e.type = fsw::DirEntry::Type::file;
+    return e;
+}
+
+} // namespace
+
+TEST_CASE("imprint fs posix: a regular file is stamped from its own open", "[imprint][fs]") {
+    RealTree t;
+    t.write("a.txt", "hello");
+    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const StampAnswer a = fs.stamp(t.walk(t.root), file_entry("a.txt"));
+    REQUIRE(a.kind == StampAnswer::Kind::stamped);
+    CHECK(a.stamp.size == 5);
+    CHECK(a.stamp.id != 0);
+    CHECK(a.stamp.dev != 0);
+    CHECK(a.stamp.mtime_s > 0);
+}
+
+TEST_CASE("imprint fs posix: two hard links stamp one file", "[imprint][fs]") {
+    RealTree t;
+    t.write("one", "same bytes");
+    stdfs::create_hard_link(t.root / "one", t.root / "two");
+    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const StampAnswer a = fs.stamp(t.walk(t.root), file_entry("one"));
+    const StampAnswer b = fs.stamp(t.walk(t.root), file_entry("two"));
+    REQUIRE(a.kind == StampAnswer::Kind::stamped);
+    REQUIRE(b.kind == StampAnswer::Kind::stamped);
+    CHECK(a.stamp.id == b.stamp.id);
+    CHECK(a.stamp.dev == b.stamp.dev);
+    REQUIRE(a.stamp.links);
+    CHECK(*a.stamp.links == 2);
+}
+
+TEST_CASE("imprint fs posix: a FIFO and a link leaf are not stamped and nothing blocks", "[imprint][fs]") {
+    RealTree t;
+    t.write("target", "data");
+    stdfs::create_symlink(t.root / "target", t.root / "link");
+    REQUIRE(::mkfifo((t.root / "pipe").c_str(), 0600) == 0);
+    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    // The listing said "file" for both (a swap after the listing): the stamp's own open decides.
+    yuzu::test::must_return_within(10s, "the stamps of a FIFO and a link", [&] {
+        CHECK(fs.stamp(t.walk(t.root), file_entry("pipe")).kind == StampAnswer::Kind::unreadable);
+        CHECK(fs.stamp(t.walk(t.root), file_entry("link")).kind == StampAnswer::Kind::unreadable);
+    });
+    CHECK(fs.stamp(t.walk(t.root), file_entry("missing")).kind == StampAnswer::Kind::unreadable);
+}
+
+TEST_CASE("imprint fs posix: a listing names the entries by type, in name order", "[imprint][fs]") {
+    RealTree t;
+    t.write("b.txt");
+    t.write("a.txt");
+    stdfs::create_directories(t.root / "d");
+    stdfs::create_symlink(t.root / "a.txt", t.root / "l");
+    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const fsw::ListResult r = fs.ops.list(t.walk(t.root), 100);
+    REQUIRE_FALSE(r.error);
+    std::vector<std::string> names;
+    for (const auto& e : r.entries)
+        names.push_back(e.name);
+    CHECK(names == std::vector<std::string>{"a.txt", "b.txt", "d", "l"});
+    const auto type_of = [&](std::string_view n) {
+        return std::ranges::find(r.entries, n, &fsw::DirEntry::name)->type;
+    };
+    CHECK(type_of("a.txt") == fsw::DirEntry::Type::file);
+    CHECK(type_of("d") == fsw::DirEntry::Type::dir);
+    CHECK(type_of("l") == fsw::DirEntry::Type::link);
+    CHECK(r.file_id != 0); // the directory's own identity, which the volume's continuity is judged from
+}
+
+TEST_CASE("imprint fs posix: a pruned mount point is not listed and nothing under it is opened",
+          "[imprint][fs]") {
+    RealTree t;
+    t.write("keep.txt");
+    t.write("mnt/inner.txt");
+    const std::string pruned = t.walk(t.root / "mnt");
+    std::vector<std::string> opened;
+    const UnitFs fs = make_unit_fs(t.unit({pruned}), nullptr, [&](const std::string& p) { opened.push_back(p); });
+
+    const fsw::ListResult whole = fs.ops.list(t.walk(t.root), 100);
+    const fsw::ListResult page = fs.ops.list_page(t.walk(t.root), {}, 100, [] { return false; });
+    for (const fsw::ListResult* r : {&whole, &page}) {
+        REQUIRE_FALSE(r->error);
+        REQUIRE(r->entries.size() == 1);
+        CHECK(r->entries.front().name == "keep.txt"); // the pruned point is the plan's to record, not the walk's
+    }
+    CHECK(fs.stamp(pruned, file_entry("inner.txt")).kind == StampAnswer::Kind::unreadable);
+    CHECK(std::ranges::none_of(opened, [&](const std::string& p) { return p.starts_with(pruned); }));
+}
+
+namespace {
+
+/// The calling thread's disk priority: a number whose equality is all the case needs.
+int io_priority_now() {
+#if defined(__linux__)
+    return static_cast<int>(::syscall(SYS_ioprio_get, 1, 0));
+#elif defined(__APPLE__)
+    return ::getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD);
+#else
+    return 0;
+#endif
+}
+
+} // namespace
+
+TEST_CASE("imprint fs posix: the scope lowers the disk priority and gives it back", "[imprint][fs]") {
+#if defined(__linux__) || defined(__APPLE__)
+    const int before = io_priority_now();
+    int inside = before;
+    {
+        const ScopeGuard scope = make_fs_scope();
+        inside = io_priority_now();
+    }
+    CHECK(inside != before);
+    CHECK(io_priority_now() == before);
+#else
+    SUCCEED("no disk-priority scope on this OS");
+#endif
+}
+
+TEST_CASE("imprint fs posix: the boundary plans this device and carries its own clock and load reader",
+          "[imprint][fs]") {
+    const Boundary b = make_boundary("/store", [](std::chrono::milliseconds) {}, [] { return std::optional<int64_t>{1}; },
+                                     nullptr);
+    REQUIRE(b.plan);
+    const ImprintPlan plan = b.plan();
+    CHECK(plan.ok);
+    CHECK(b.store_dir == "/store");
+    CHECK(static_cast<bool>(b.load));
+    CHECK(static_cast<bool>(b.fs_scope));
+    CHECK(b.free_disk().value_or(0) == 1);
+    CHECK(b.now() <= b.now() + 1ms);
+    for (const auto& u : plan.units) { // a unit is walked from a mount of this device, in the walk's spelling
+        CHECK(u.walk_root.starts_with('/'));
+        CHECK_FALSE(u.volume_key.empty());
+    }
+}
+
+#endif // !_WIN32
