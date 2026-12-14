@@ -264,9 +264,9 @@ namespace detail {
 
 } // namespace detail
 
-/// Resolves the certificate `b` names, in place (cert_id and resolve). `scratch` is the caller's buffer for a
-/// certificate file; it is zero-filled before this returns, by return or by a throw.
-[[nodiscard]] inline ResolveResult resolve_binding(Binding& b, const Boundaries& bd, ResolveMemo& memo, std::string& scratch) {
+/// Resolves the certificate `b` names, in place (cert_id and resolve). The certificate file is read into a wiping
+/// buffer local to the read.
+[[nodiscard]] inline ResolveResult resolve_binding(Binding& b, const Boundaries& bd, ResolveMemo& memo) {
     ResolveResult res;
     if (b.resolve == Resolve::unsupported_ref || b.ref_kind == RefKind::none)
         return res; // a reference make_binding cut, or none: nothing to read
@@ -312,7 +312,7 @@ namespace detail {
         facts.fixed = Resolve::not_attempted;
     } else {
         const std::string path = memo.macos() ? macos_private_alias(b.ref) : b.ref;
-        const detail::WipeOnExit wipe_scratch{scratch}; // it may hold a private key block
+        yuzu::shared::SecretBytes scratch; // it may hold a private key block
         const auto status = bd.read_cert_file(path, scratch);
         if (status == ReadStatus::out_of_time) {
             res.out_of_time = true;
@@ -321,7 +321,7 @@ namespace detail {
         if (status != ReadStatus::ok) {
             facts = detail::fixed_facts(map_read_status(status));
         } else {
-            auto parsed = yuzu::certificates_discover::parse_cert_file(detail::last_component(b.ref), scratch);
+            auto parsed = yuzu::certificates_discover::parse_cert_file(detail::last_component(b.ref), scratch.view());
             // every object's DER is wiped when this block ends, on every way out of it (the decoder and
             // object_id allocate, so a throw mid-loop must not leave a rejected key body behind)
             const detail::WipeObjectsOnExit wipe_objects{parsed.objects};
@@ -600,7 +600,6 @@ struct Covered {
         return result;
     }
     ResolveMemo memo(env.macos, env.windows);
-    std::string scratch;
     yuzu::shared::RowByteBudget budget;
     budget.max_bytes = env.slice_bytes - env.tail_reserve;
     std::vector<detail::Covered> covered;
@@ -653,7 +652,7 @@ struct Covered {
             Row out = row;
             bool gap = false;
             if (auto* binding = std::get_if<Binding>(&out)) {
-                const auto r = resolve_binding(*binding, bd, memo, scratch);
+                const auto r = resolve_binding(*binding, bd, memo);
                 if (r.out_of_time) {
                     stop = Stop::clock;
                     return false;

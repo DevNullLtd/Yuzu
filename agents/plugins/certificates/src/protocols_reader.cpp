@@ -49,8 +49,8 @@ ReaderCall read_chunk_call(const std::string& path, const std::vector<std::strin
 }
 
 ReadCertFileFn make_cert_file_reader(const RefusedMounts& refused_mounts, std::chrono::steady_clock::time_point deadline) {
-    return [refused_mounts, deadline](const std::string& path, std::string& out) {
-        return read_cert_object(path, refused_mounts, deadline, read_chunk_call, steady_now, out); // the caller wipes `out`
+    return [refused_mounts, deadline](const std::string& path, yuzu::shared::SecretBytes& out) {
+        return read_cert_object(path, refused_mounts, deadline, read_chunk_call, steady_now, out);
     };
 }
 

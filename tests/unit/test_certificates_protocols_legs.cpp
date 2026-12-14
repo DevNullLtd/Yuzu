@@ -73,7 +73,7 @@ struct Fake {
                 return r;
             }
             r.status = ReadStatus::ok;
-            r.text = it->second;
+            r.text = yuzu::shared::SecretBytes(std::string_view(it->second));
             return r;
         };
         b.list_dir = [this](const std::string& dir, std::size_t) {

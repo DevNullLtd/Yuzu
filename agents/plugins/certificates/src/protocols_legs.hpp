@@ -13,8 +13,8 @@
 // bound whether or not it exists, and so does the listing of an include glob and every candidate that came
 // from a listing (a wildcard leaf), whether or not it is still there; a plan candidate that was never listed
 // and is not there does not. An include glob's pattern is capped at kMaxGlobLeafBytes. Memory held by a leg is
-// the row in hand plus one file buffer per include level; that assembled buffer is wiped before it is
-// released, on a parser exception too. The reader's own chunk copies are the reader's, and are not wiped.
+// the row in hand plus one file buffer per include level; that buffer is a wiping buffer (SecretBytes), zeroed
+// when it is released, on a parser exception too. The reader's chunk buffers are wiping buffers as well.
 //
 // STOP RULES. The leg asks out_of_time() before every boundary call; when it answers true, or the
 // sink answers false, the leg makes no further call and returns `interrupted`. A call in flight is
@@ -59,6 +59,7 @@
 #include <cert_rows.hpp>
 #include <fs_read.hpp>
 #include <fs_walk.hpp>
+#include <secret_bytes.hpp>
 
 #include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/agent/win_cert_store_read.hpp>
@@ -111,7 +112,7 @@ enum class ReadStatus {
 
 struct FileRead {
     ReadStatus status = ReadStatus::unreadable;
-    std::string text;
+    yuzu::shared::SecretBytes text;
     yuzu::agent::BoundedStatus answer = yuzu::agent::BoundedStatus::Completed; ///< meaningful for `unanswered`
 };
 /// Reads one regular file whole, up to kMaxConfigBytes, following no link.
@@ -144,7 +145,7 @@ using ReadRegFn = std::function<yuzu::agent::win::RegRead(const yuzu::agent::win
 /// Reads ONE certificate file into the caller-owned `out` (at most kMaxObjectBytes, judged by the reader's
 /// budget before the bytes are held; on any status but ok `out` holds nothing). The path has been judged by
 /// path_refused already. The caller wipes `out`: a certificate file can hold a private key block.
-using ReadCertFileFn = std::function<ReadStatus(const std::string& path, std::string& out)>;
+using ReadCertFileFn = std::function<ReadStatus(const std::string& path, yuzu::shared::SecretBytes& out)>;
 /// Finds the certificate with SHA-1 thumbprint `sha1` in the machine system store `store`: one bounded
 /// agent-core call that answers the SHA-256 identity only. Bound on Windows only.
 using FindCertFn = std::function<yuzu::agent::win::CertStoreFind(const std::string& store,
@@ -395,7 +396,7 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
             out.status = ReadStatus::over_bound;
         } else {
             out.status = ReadStatus::ok;
-            out.text = std::move(r.bytes);
+            out.text = yuzu::shared::SecretBytes(std::string_view(r.bytes));
         }
         break;
     case fr::ReadStop::budget_bytes:
@@ -423,12 +424,12 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
     return out;
 }
 
-/// ONE certificate file a binding names, read through `reader` into the caller-owned `out` (the caller wipes it):
+/// ONE certificate file a binding names, read through `reader` into the caller-owned `out`, a wiping buffer:
 /// at most kMaxObjectBytes, so a file one byte past it answers over_bound. The shells bind the OS reader and the
 /// clock in make_cert_file_reader (protocols_reader.cpp); the bound is chosen here, where a test reaches it.
 [[nodiscard]] inline ReadStatus read_cert_object(const std::string& path, const RefusedMounts& refused_mounts,
                                                  std::chrono::steady_clock::time_point deadline, const ReaderFn& reader,
-                                                 const Clock& now, std::string& out) {
+                                                 const Clock& now, yuzu::shared::SecretBytes& out) {
     auto r = read_config_file(path, refused_mounts, deadline, reader, now, kMaxObjectBytes);
     out = std::move(r.text);
     return r.status;
@@ -660,8 +661,7 @@ public:
             break;
         }
         present_ = true;
-        const detail::WipeOnExit wipe_text{fr.text}; // wiped when `use` returns or throws
-        std::string_view text = fr.text;
+        std::string_view text = fr.text.view(); // the buffer wipes itself when `fr` goes out of scope
         if (decode == Decode::text) {
             if (text.starts_with("\xEF\xBB\xBF")) // a UTF-8 byte-order mark is not part of the first line
                 text.remove_prefix(3);
