@@ -1,12 +1,12 @@
 /**
- * test_outbound_transport_partb.cpp: spike plan §3B Part B (the PR 0.2 exit checks) against the
- * real transport, plus the Stage 2 / Stage 3 shapes the interface spec's trace names (T4a-d,
+ * test_outbound_transport_partb.cpp: Part B of the spike plan (the PR 0.2 exit checks) against
+ * the real transport, plus the Stage 2 / Stage 3 shapes the interface spec's trace names (T4a-d,
  * T4f-i, T5a, T5b, EF-200-big). Rows B.1 T1e, T2a-d, T6, T7a-h; checks B.3 B2, B5, B7.
  *
  * N per row is the spike's (20 for timing rows, 5 for single-shot rows), replaced by
  * YUZU_TEST_OUTBOUND_PARTB_N when set (outbound_test_support.hpp): run once with N = 1, then the
- * full pass. Positive controls are kept where §3B has them; a control that does not trigger fails
- * the case (spike rule G2: a pass needs its control triggered).
+ * full pass. Positive controls are kept where Part B has them; a control that does not trigger
+ * fails the case (spike rule G2: a pass needs its control triggered).
  *
  * Ground truth: the fake vendor's server-side record per connection (application bytes, the
  * kernel's tcpi_bytes_received, connections per listener), and `snapshot_now()` at the return for
@@ -107,7 +107,7 @@ std::string brotli_of_zeros(std::uint64_t n) {
     return out;
 }
 
-/// B5 (§3B, v5.4.1): growth from a baseline taken after the warm-up run, RSS and VmSize.
+/// B5: growth from a baseline taken after the warm-up run, RSS and VmSize.
 void check_b5(MemSampler& mem) {
     const long rss = mem.rss_growth_kb();
     const long vsz = mem.vsize_growth_kb();
@@ -415,8 +415,8 @@ TEST_CASE("partb T7a-e: over-cap answers are EffectAssumed, memory bounded (B5, 
     INFO(describe(cs));
     for (const auto& x : cs) {
         CHECK_FALSE(x.response_complete); // the client stopped reading
-        // Recorded: what the server wrote (kernel buffers included); §3B's "accepted <= C + 1 MiB"
-        // needs the client-side window, which the fixture cannot pin (open question).
+        // Recorded: what the server wrote (kernel buffers included); the Part B check "accepted <=
+        // C + 1 MiB" needs the client-side window, which the fixture cannot pin (open question).
         UNSCOPED_INFO("server wrote " << x.app_bytes_sent << " B on #" << x.index);
     }
 }

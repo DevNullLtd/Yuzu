@@ -1,9 +1,8 @@
 /**
  * fake_vendor.cpp: the fake vendor base fixture (see fake_vendor.hpp for the contract).
  *
- * Ported from the PR 0.2 spike's fake servers (pr-0.2/run-0.59.0/harness/src/harness_s1.cpp,
- * harness_s2.cpp, harness_s3.cpp: Server::accept_loop, handle_inner and its helpers). What changed
- * against the spike, and why, is listed in the PR 0.2 fixture report; the main points:
+ * Ported from the PR 0.2 spike's fake servers (their accept loop, connection handler and helpers;
+ * the spike's code is not in this repository). The main changes against the spike:
  *  - one Script per connection (the spike had one mode per server, with "connection 1 differs"
  *    hard-coded for T8): the Nth accepted connection gets the Nth script;
  *  - the head is read exactly (MSG_PEEK / SSL_peek up to the blank line), so "the body was never
@@ -432,7 +431,7 @@ bool kernel_sample(int fd, bool peer_eof, KernelSample& out) {
     return true;
 }
 
-/// Stage 2 T5a's canned TLS 1.2 ServerHello record (harness_s3.cpp), dripped byte by byte.
+/// The spike's T5a canned TLS 1.2 ServerHello record, dripped byte by byte.
 constexpr unsigned char kServerHello[] = {
     0x16, 0x03, 0x03, 0x00, 0x51, 0x02, 0x00, 0x00, 0x4d, 0x03, 0x03, 0x5a, 0x5a, 0x5a, 0x5a,
     0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a,
@@ -503,7 +502,7 @@ const char* reason_phrase(int c) {
 }
 
 /// RFC 9110 §10.1.1: 100-continue as one element of a comma-separated list, case-insensitive,
-/// across every Expect field line. Ported verbatim in behaviour from harness_s1.cpp:222-234.
+/// across every Expect field line. Ported verbatim in behaviour from the spike's fake server.
 bool expects_100(const std::string& head) {
     std::istringstream is(head);
     std::string line;
@@ -1408,7 +1407,7 @@ private:
     void handshake_fault() {
         char b[4096];
         if (script_.handshake == Handshake::DripServerHello) {
-            // Read (and discard) the ClientHello first, so the drip starts after it (harness_s3).
+            // Read (and discard) the ClientHello first, so the drip starts after it.
             pollfd p{fd_, POLLIN, 0};
             if (::poll(&p, 1, 2000) > 0) {
                 const ssize_t r = ::recv(fd_, b, sizeof(b), 0);

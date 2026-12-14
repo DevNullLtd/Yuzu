@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """PR 0.2 lexical gate: the outbound transport's include boundaries and its response-cap tie.
 
-The transport is server/core/src/outbound_transport.{hpp,cpp} (interface spec draft 2 §1-§2 with
-the draft 2.1 amendments). What it checks (comments and string literals are blanked first, offsets
-preserved; an include is read only where the blanked text still holds the `#include` directive, so
-a commented-out include neither satisfies nor trips a rule):
+The transport is server/core/src/outbound_transport.{hpp,cpp}. What it checks (comments and string
+literals are blanked first, offsets preserved; an include is read only where the blanked text still
+holds the `#include` directive, so a commented-out include neither satisfies nor trips a rule):
 
   1. N10 / A-NS6. outbound_transport.hpp does not include httplib.h, directly or through any
      server/core/src header it includes (transitive closure over quoted includes), and does not

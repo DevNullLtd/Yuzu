@@ -563,7 +563,7 @@ inline void statm_kb(long& size_kb, long& rss_kb) {
     }
 }
 
-/// The spike's MemSampler (harness_s2.cpp:134-153), with the v5.4.1 rule: the sampler thread is
+/// The spike's MemSampler, with this rule: the sampler thread is
 /// started first, then one uncounted warm-up run of the same arm, then `rebase()` before each
 /// judged run. Peak growth is from that baseline.
 class MemSampler {

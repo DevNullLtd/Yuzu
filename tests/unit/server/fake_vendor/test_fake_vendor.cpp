@@ -1,7 +1,6 @@
 /**
  * test_fake_vendor.cpp: self-tests for the fake vendor base fixture
- * (tests/unit/server/fake_vendor/fake_vendor.hpp; PR 0.2, gold plan row 0.2, spike plan §3B
- * R5.3).
+ * (tests/unit/server/fake_vendor/fake_vendor.hpp; PR 0.2, requirement R5.3).
  *
  * Each case drives one scripted behaviour with a client that is NOT the PR 0.2 transport: plain
  * sockets, a raw OpenSSL client (below), tls_probe.hpp's raw_tls_probe, or a stock
@@ -29,8 +28,8 @@
 
 #include "fake_vendor.hpp"
 
-#include "../gateway_peer_test_pki.hpp"
 #include "../../tls_probe.hpp"
+#include "../gateway_peer_test_pki.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -437,7 +436,7 @@ std::string brotli_encode(const std::string& in) {
 }
 
 /// Canned gzip bytes (a gzip member of "hello"). The fixture sends them verbatim; nothing decodes
-/// them here (this build has no zlib, spike plan §3B T7f).
+/// them here (this build has no zlib, test T7f).
 const std::string kGzipBytes{"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xcb\x48\xcd\xc9\xc9\x07\x00"
                              "\x86\xa6\x10\x36\x05\x00\x00\x00",
                              25};
@@ -1368,7 +1367,7 @@ TEST_CASE("fake_vendor: 401 and 407 Digest challenges", "[fake_vendor]") {
     CHECK(h.compare(nonce_at + 16, 15, "\", qop=\"auth\"\r\n") == 0);
 }
 
-// Spike plan §3B T6: every 3xx code with Location at L2 and at the metadata URL; L2 sees 0
+// T6: every 3xx code with Location at L2 and at the metadata URL; L2 sees 0
 // connections (B7: any SYN to L2 would be a followed redirect).
 TEST_CASE("fake_vendor: 301/302/303/307/308 to L2 and to the metadata URL", "[fake_vendor]") {
     const int code = GENERATE(301, 302, 303, 307, 308);

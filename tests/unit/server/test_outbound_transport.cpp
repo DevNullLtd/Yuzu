@@ -1,8 +1,7 @@
 /**
  * test_outbound_transport.cpp: the PR 0.2 outbound HTTP transport (server/core/src/
- * outbound_transport.hpp), one case or section per row of the interface spec's test trace (draft 2
- * §3 plus the draft 2.1 "Test trace additions"). Single runs; the repeated Part B rows of spike
- * plan §3B (N = 20 / 5) are in test_outbound_transport_partb.cpp.
+ * outbound_transport.hpp), one case or section per row of the interface spec's test trace. Single
+ * runs; the repeated Part B rows (N = 20 / 5) are in test_outbound_transport_partb.cpp.
  *
  * Ground truth is the fake vendor fixture's server-side record (tests/unit/server/fake_vendor/):
  * connections accepted, application bytes read and the kernel's tcpi_bytes_received per
@@ -354,8 +353,8 @@ TEST_CASE("outbound_transport: no descriptor to reserve is NotSent LocalResource
     } restore{old, {}};
     rlimit low = old;
     low.rlim_cur = static_cast<rlim_t>(highest) + 1;
-    restore.fds.reserve(static_cast<std::size_t>(low.rlim_cur));
     REQUIRE(::setrlimit(RLIMIT_NOFILE, &low) == 0);
+    restore.fds.reserve(static_cast<std::size_t>(low.rlim_cur));
     for (int fd; (fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC)) >= 0;)
         restore.fds.push_back(fd);
     if (free_slots == 1 && !restore.fds.empty()) {
@@ -939,7 +938,7 @@ TEST_CASE("outbound_transport: a resend is never made and never reads as NotSent
     } else {
         // The stage-1 result: OpenSSL refuses the write once the peer's close_notify has arrived,
         // so no byte of the request leaves. (The spec requires only one connection and an
-        // Ambiguous result: d2 section 3, the M4 / T8a-d row. This line is the spike's
+        // Ambiguous result: the M4 / T8a-d row of the test trace. This line is the spike's
         // observation.)
         CHECK(cs[0].app_bytes_received == 0);
         CHECK(cs[0].app_bytes_at_action == 0);

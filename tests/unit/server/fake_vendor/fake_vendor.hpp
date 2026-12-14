@@ -2,8 +2,7 @@
 
 /// @file fake_vendor.hpp
 /// Fake vendor base fixture: a scripted loopback HTTP / HTTPS server for the PR 0.2 outbound
-/// transport tests (gold plan row 0.2; spike plan §3B item R5.3). Linux only, like the server
-/// (ADR-0035).
+/// transport tests (requirement R5.3). Linux only, like the server (ADR-0035).
 ///
 /// WHAT IT IS FOR. Tests of the outbound transport point a client at a `Listener` and script what
 /// the server does on each accepted connection: how much it reads, how long it waits, and then how
@@ -15,8 +14,8 @@
 ///
 /// WHY RAW SOCKETS AND OPENSSL, NOT httplib::Server: the fault paths need control httplib::Server
 /// does not give: an RST in the middle of a request, a read that is held, a head read without the
-/// body, a dripped or endless response. The behaviour is ported from the spike's fake servers
-/// (pr-0.2/run-0.59.0/harness/src/harness_s1.cpp, harness_s2.cpp, harness_s3.cpp), not invented.
+/// body, a dripped or endless response. The behaviour is ported from the PR 0.2 spike's fake
+/// servers (the spike's code is not in this repository), not invented.
 /// This fixture does not depend on the transport under test.
 ///
 /// SIGPIPE. Every Listener constructor sets SIGPIPE to SIG_IGN process-wide
@@ -107,7 +106,7 @@ private:
 inline constexpr const char* kTestHostname = "vendor.test";
 /// The only name in the hostname-mismatch leaf (no IP SAN either).
 inline constexpr const char* kMismatchHostname = "not-the-vendor.test";
-/// The cloud metadata URL a hostile 3xx points at (spike plan §3B T6).
+/// The cloud metadata URL a hostile 3xx points at (test T6).
 inline constexpr const char* kMetadataUrl = "http://169.254.169.254/latest/meta-data/";
 
 // ── Test PKI ─────────────────────────────────────────────────────────────────
@@ -280,7 +279,7 @@ struct Script {
     /// Read per `r`, then say nothing until the client closes or the cap (T4e silent server).
     [[nodiscard]] static Script hold_after(Read r);
 
-    // Spike shapes (harness_s2.cpp / harness_s3.cpp, verbatim patterns), all after reading the
+    // Spike shapes (the spike's fake servers, verbatim patterns), all after reading the
     // whole request:
     /// T4a: "HTTP/1.1 200 OOOO..." dripped, one byte per `interval`, endlessly.
     [[nodiscard]] static Script drip_status_line(Ms interval = Ms(200));
@@ -359,7 +358,7 @@ struct ConnectionRecord {
     /// Handshake fault modes: raw bytes read from the client (the ClientHello, as TLS records).
     std::uint64_t handshake_raw_bytes_received = 0;
 
-    /// Kernel view (spike plan §0 J4: the server-side tcp_info snapshot). `tcpi_bytes_received`
+    /// Kernel view (the server-side tcp_info snapshot, spike check J4). `tcpi_bytes_received`
     /// from getsockopt(TCP_INFO) on the server socket: TCP payload bytes, so TLS record bytes on a
     /// TLS listener (compare with app_bytes_received only on plain listeners). The client's FIN is
     /// NOT included: Linux counts it as one byte of sequence space (the raw value reads payload + 1
