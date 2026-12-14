@@ -352,6 +352,14 @@ curl -H "Authorization: Bearer $YUZU_TOKEN" \
 
 **Confirm.** Read the value back with `GET /api/v1/guaranteed-state/policy-generation` (or `get_guardian_policy_generation`): `generation` must be at least H + 1. The counter is sampled at most once a minute per replica, so wait at least 3 minutes, then check that `changes(yuzu_server_guardian_agent_generation_ahead_total[3m]) == 0` on every replica and that the agents' refusal log lines have stopped. An agent in the unresolved boot re-arm state (see the detection limits above) is not covered by this check. `YuzuGuardianAgentGenerationAhead` is built on a 15 minute `increase` of the counter, so it keeps firing for about 15 minutes after the cause is fixed; confirm with the `changes()` check above rather than by waiting for the alert to clear. The same holds for an alert built on a 15 minute `increase` of the raise counter's `result="failed"` series (see [Metrics](metrics.md)): confirm with a repeated call rather than by waiting for it to clear.
 
+#### A fix write that does not finish
+
+This applies to an agent on the Spark path (`prefer_spark`, off in every agent today). A fix write (a registry write or a service control call) that is not finished after 10 seconds cannot be cancelled. The fleet gauge `yuzu_fleet_guardian_fix_writes_stalled` counts such writes but names no agent.
+
+1. **Find the agent and rule.** List events with `GET /api/v1/guaranteed-state/events` and look for `guard.unhealthy` whose `detail_json.detail` begins "fix write has not finished". The event carries `agent_id` and `rule_id`. The agent log has the matching line, "a write for rule '<id>' has not finished".
+2. **Check the registry key or service** the rule names on that host.
+3. **Restart the agent**, and confirm the old process has exited. A restart clears the count, not necessarily the cause: if the write stalls again, look at the host itself, or start the agent with `--spark-fix-disable` to stop the writes and keep the drift reports.
+
 #### Resyncing the compliance census
 
 **What it is for.** The server keeps one census row per (agent, rule) in `guardian_agent_rule_status`. After a server-side loss (a restored or rebuilt Postgres, an outbox drop, a lost row) the agents are healthy and silent: a compliant rule reports only when its state changes, so nothing rewrites the row. Since an identical re-push no longer re-sends `guard.compliant` for a rule the agent skips (see "What a full push does on the agent" above), a plain re-push does not repair it either. A push with `emit_verdicts` set to `true` does. `POST /api/v1/guaranteed-state/push` and the MCP tool `push_guardian_rules` take the field; a Baseline deploy or delete and the heartbeat reconcile never set it. It is per push and is not stored: nothing about it survives the push.

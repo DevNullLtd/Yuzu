@@ -103,6 +103,7 @@ struct OutboxEntry {
 
     bool healthy{true};          ///< Health payload: true = recovered, false = unhealthy
     std::string health_detail;   ///< Health payload: read-error detail (unhealthy)
+    bool write_stalled{false};   ///< Health payload: a fix write is past its deadline
 
     std::string lifecycle_kind;  ///< Lifecycle payload: "armed" | "disarmed" | "errored"
 
@@ -353,7 +354,7 @@ private:
     struct Key {
         OutboxDomain domain;
         std::string rule_id;
-        std::uint8_t fix{0}; ///< 0 = a verdict, 1 = a successful fix, 2 = a failed one
+        std::uint8_t fix{0}; ///< 0 = verdict or health, 1/2 = successful/failed fix, 3 = stall
         bool operator==(const Key& o) const {
             return domain == o.domain && rule_id == o.rule_id && fix == o.fix;
         }
@@ -362,6 +363,8 @@ private:
         std::uint8_t fix = 0;
         if (e.domain == OutboxDomain::Compliance && e.drift.remediation_attempted)
             fix = e.drift.remediation_success ? 1 : 2;
+        else if (e.domain == OutboxDomain::Health && e.write_stalled)
+            fix = 3;
         return Key{e.domain, e.rule_id, fix};
     }
     struct KeyHash {

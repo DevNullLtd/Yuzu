@@ -6148,8 +6148,10 @@ bool GuardianSparkRuntime::report_fix_stalled(const std::string& rule_id,
         entries.push_back(OutboxEntry::health(
             rule_id, generation, make_event_id(rule_id, ms, agent_id), ms * 1'000'000,
             /*healthy=*/false,
-            "fix write has not finished; its key is not written again until it does",
+            "fix write has not finished; its registry key or service is not written again "
+            "until it does",
             guard_type_for(it->second->assertion.kind), it->second->assertion.rule_name));
+        entries.back().write_stalled = true; // its own slot: a later health event keeps it
         {
             std::lock_guard<std::mutex> ob{outbox_mu_};
             for (auto& e : entries)

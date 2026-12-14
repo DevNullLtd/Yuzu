@@ -97,12 +97,13 @@ public:
     /// Ask for a fresh evaluation of `key`.
     virtual void request_recheck(const std::string& key) = 0;
     /// Store a fix result or drift record, stamped with the time the drift was
-    /// detected. False = not stored, the caller retries. A stale generation
-    /// returns true: the record is dropped.
+    /// detected. False = not stored, the caller retries. A record of a write already
+    /// made is stored even for a stale generation; other stale records are dropped
+    /// (returns true).
     [[nodiscard]] virtual bool report(const std::string& rule_id, std::uint64_t generation,
                                       const GuardDrift& record, std::int64_t detected_wall_ns) = 0;
-    /// The write for this rule is not finished past its deadline. Same return contract
-    /// as report().
+    /// The write for this rule is not finished past its deadline. False = not stored,
+    /// the caller retries. A stale generation returns true: nothing is stored.
     [[nodiscard]] virtual bool report_stalled(const std::string& rule_id,
                                               std::uint64_t generation) = 0;
     /// Forget the verdict last sent for this rule, so its next pass sends one again.

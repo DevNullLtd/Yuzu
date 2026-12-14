@@ -20,9 +20,9 @@
  * mutex here is held across a report, a recheck, a read or a write. One that never
  * returns holds its own key, which is not written again until it does. A write past
  * its deadline is counted in stalled_writes() and reported once through
- * IFixPort::report_stalled; after 5 s
- * that key's events are no longer dispatched to it, and one already waiting goes
- * to the recheck thread. Past max_fixers keys share one overflow thread, which is
+ * IFixPort::report_stalled. A key whose
+ * thread has been busy 5 s is no longer given its events, and one already waiting
+ * goes to the recheck thread. Past max_fixers keys share one overflow thread, which is
  * replaced if a write on it stalls while others wait, with at most 8 stalled
  * threads alive at a time.
  * While any key has a thread the policy thread wakes at least once a second: a
@@ -65,7 +65,7 @@ class YUZU_EXPORT GuardianFixCoordinator {
 public:
     struct Config {
         std::chrono::milliseconds min_write_spacing{5000}; ///< between writes of one rule
-        std::chrono::milliseconds write_deadline{10000};   ///< after it, alert without the result
+        std::chrono::milliseconds write_deadline{10000};   ///< after it, report without waiting for the pass
         std::chrono::milliseconds retry_delay{1000};       ///< refused record, failed launch
         /// Between starts of a service that is not installed. Nothing signals its
         /// installation, so the rule is re-read on a timer (the legacy guard's cadence).

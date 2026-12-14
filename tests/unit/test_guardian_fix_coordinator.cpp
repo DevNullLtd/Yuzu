@@ -128,8 +128,10 @@ struct Port : IFixPort {
     }
     bool report_stalled(const std::string& id, std::uint64_t) override {
         std::lock_guard<std::mutex> lk{mu};
-        if (refuse)
+        if (refuse) {
+            ++refusals;
             return false;
+        }
         stalls.push_back(id);
         return true;
     }
@@ -431,10 +433,124 @@ TEST_CASE("fix coordinator: a hung write alerts at its deadline, and the result 
     REQUIRE(yuzu::test::spin_until([&] { return rig.port->stall_count() == 1; }));
     rig.advance(60s); // said once per write, not on every tick
     CHECK(rig.port->stall_count() == 1);
+    CHECK(rig.port->restated_ids().empty());
     rig.actions->set_hold(false);
     rig.expect(1, 2);
     CHECK(rig.port->record(1).remediation_attempted);
     CHECK(rig.co->stalled_writes() == 0);
+    // The stall report is stamped later than the result, so the verdict is sent again.
+    CHECK(rig.port->restated_ids() == std::vector<std::string>{"a"});
+}
+
+TEST_CASE("fix coordinator: a write back after its deadline is reported while its pass hangs",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    rig.send(drift(rig, "b"));
+    rig.expect(2, 2);
+    rig.advance(10s);
+    {
+        std::lock_guard<std::mutex> lk{rig.actions->mu};
+        rig.actions->hold = true;
+        rig.actions->hold_only = "a";
+    }
+    REQUIRE(rig.co->dispatcher()("key", [](const FixPreRead&) {}));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 3; }));
+    rig.ms->fetch_add(10'000);
+    rig.co->wake_for_test();
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return rig.port->stall_count() == 1 && rig.port->record_count() == 3; }));
+    CHECK(rig.co->stalled_writes() == 1);
+    { // a returns; b, later in the same pass, hangs
+        std::lock_guard<std::mutex> lk{rig.actions->mu};
+        rig.actions->hold_only = "b";
+    }
+    rig.actions->cv.notify_all();
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return rig.actions->count() == 4 && rig.port->record_count() >= 4; }));
+    CHECK(rig.port->record(3).rule_id == "a");
+    CHECK(rig.port->record(3).remediation_attempted);
+    CHECK(rig.co->stalled_writes() == 0);
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return rig.port->restated_ids() == std::vector<std::string>{"a"}; }));
+    rig.ms->fetch_add(10'000);
+    rig.co->wake_for_test();
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->stall_count() == 2; }));
+    CHECK(rig.co->stalled_writes() == 1);
+    rig.actions->set_hold(false);
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return rig.co->stalled_writes() == 0 && rig.co->idle_for_test(); }));
+}
+
+TEST_CASE("fix coordinator: a key that left the overflow thread is not written while its write "
+          "is stuck there",
+          "[guardian][fix]") {
+    // The overflow thread counts towards the cap, so two keys must leave to free a place.
+    Rig rig{GuardianFixCoordinator::Config{.max_fixers = 2}};
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    auto x = drift(rig, "x");
+    x.key = "keyx";
+    rig.send(x);
+    rig.expect(2, 2); // "key" and "keyx" have the two threads
+    {
+        std::lock_guard<std::mutex> lk{rig.actions->mu};
+        rig.actions->hold_only = "b";
+    }
+    rig.actions->set_hold(true);
+    auto b = drift(rig, "b");
+    b.key = "key2";
+    rig.feed({b});
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 3; }));
+    rig.ms->fetch_add(10'000);
+    rig.co->wake_for_test();
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->stall_count() == 1; }));
+    { // "a" and "x" are withdrawn, so "key2" gets a thread of its own
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->current.erase("a");
+        rig.port->current.erase("x");
+    }
+    auto c = sweep(rig, "c");
+    c.key = "key2";
+    auto passed = std::make_shared<std::atomic<bool>>(false);
+    REQUIRE(yuzu::test::spin_until([&] {
+        rig.feed({c}); // never idle: a write is stuck
+        return rig.co->dispatcher()("key2",
+                                    [passed](const FixPreRead&) { passed->store(true); });
+    }));
+    REQUIRE(yuzu::test::spin_until([&] { return passed->load(); }));
+    CHECK(rig.actions->count() == 3); // nothing written over the stuck write
+    rig.actions->set_hold(false);
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return rig.co->stalled_writes() == 0 && rig.co->idle_for_test(); }));
+}
+
+TEST_CASE("fix coordinator: a drift does not fold into an unstored stall report",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a", EvalReason::Event, false));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse = true;
+    }
+    rig.advance(10s);
+    REQUIRE(yuzu::test::spin_until([&] {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        return rig.port->refusals > 0; // the stall report was offered and is waiting
+    }));
+    rig.send(sweep(rig, "a", true));
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse = false;
+    }
+    rig.advance(10s); // past the retry delay
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return rig.port->stall_count() == 1 && rig.port->record_count() == 1; }));
+    CHECK_FALSE(rig.port->record(0).remediation_attempted);
+    rig.actions->set_hold(false);
 }
 
 TEST_CASE("fix coordinator: a write that is back is not stalled by a later one of its pass",
@@ -523,7 +639,8 @@ TEST_CASE("fix coordinator: a record dropped from a full backlog still gets its 
     }
     rig.send(drift(rig, "a"));
     REQUIRE(yuzu::test::spin_until([&] {
-        return rig.co->dropped_records() > 0 && rig.port->recheck_count() > 0;
+        return rig.co->dropped_records() > 0 && rig.port->recheck_count() > 0 &&
+               !rig.port->restated_ids().empty(); // a lost result: the verdict is sent again
     }));
 }
 
@@ -558,6 +675,10 @@ TEST_CASE("fix coordinator: a stall report not yet stored is dropped once its wr
     }
     rig.advance(10s);
     CHECK(rig.co->stalled_writes() == 1);
+    REQUIRE(yuzu::test::spin_until([&] {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        return rig.port->refusals > 0; // a report is waiting
+    }));
     rig.actions->set_hold(false);
     REQUIRE(yuzu::test::spin_until([&] { return rig.co->stalled_writes() == 0; }));
     {
@@ -577,6 +698,7 @@ TEST_CASE("fix coordinator: a failed write is reported as attempted and not succ
     CHECK(rig.port->record(0).remediation_attempted);
     CHECK_FALSE(rig.port->record(0).remediation_success);
     CHECK(rig.port->record(0).remediation_action == "registry-create");
+    CHECK(rig.port->restated_ids().empty()); // only a stalled or lost result restates
 }
 
 TEST_CASE("fix coordinator: a start of an absent service is retried on a timer",

@@ -122,6 +122,10 @@ struct Record {
     std::int64_t detected_wall_ns{0};
     std::string recheck_key; ///< re-read this key once the record is stored, or empty
     bool stalled{false};     ///< report_stalled() rather than report(); `drift` is unused
+    /// The result of a write that was reported stalled: once stored, have the rule's verdict
+    /// sent again. The stall report is stamped later than the result's detection time, so on
+    /// that stamp alone the server would keep "errored".
+    bool restate{false};
 };
 
 /// Stalled overflow threads replaced and still inside their write.
@@ -155,7 +159,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
     std::atomic<bool> fail_launch{false};
     std::atomic<bool> enabled{true};
     std::atomic<std::uint64_t> dropped{0};
-    std::atomic<std::uint64_t> stalled{0}; ///< overdue entries of `jobs`
+    std::atomic<std::uint64_t> stalled{0}; ///< `jobs` marked `counted`: overdue, not back
 
     /// Guards the policy state below. Order: a key's eval_mu, then this, then anything the
     /// port takes in still_current(). Never held across report(), a recheck or a write.
@@ -394,8 +398,24 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             FixOutcome copy = out; // whole or not at all
             it->second.result = std::move(copy);
         } catch (...) {} // no result: the deadline sends the plain drift
-        if (std::exchange(it->second.counted, false))
+        Job& j = it->second;
+        if (std::exchange(j.counted, false))
             stalled.fetch_sub(1);
+        // The deadline has already passed, so fire_due() will not look at this job again.
+        if (!j.overdue || j.recorded || !j.result.attempted)
+            return;
+        try {
+            queue_result(j, j.result);
+            j.recorded = true;
+            j.owes_alert = false;
+            poke();
+        } catch (...) {} // not recorded: the pass records it when it ends
+    }
+
+    void restate(const std::string& rule_id, std::uint64_t generation) noexcept {
+        try {
+            port->restate(rule_id, generation);
+        } catch (...) {}
     }
 
     void mark_fixed(const std::string& rule_id, std::uint64_t generation) noexcept {
@@ -422,6 +442,19 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                 r.dirty = true;
                 return 0;
             }
+            const IoClass cls = r.assertion.kind == AssertionKind::RegistryEquals
+                                    ? IoClass::Registry
+                                    : IoClass::Service;
+            // A write stuck on another thread (the key has moved off the overflow thread)
+            // still holds the key. Writes of this pass are all back, so they do not count.
+            if (std::any_of(jobs.begin(), jobs.end(), [&](const auto& e) {
+                    const Job& o = e.second;
+                    return o.overdue && !o.returned && o.cls == cls && o.key == r.key;
+                })) {
+                r.waiting = true;
+                r.act_on_next_drift = true;
+                return 0;
+            }
             const TimePoint now = clock();
             if (!admit(r, now))
                 return 0;
@@ -433,9 +466,6 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             const auto wall = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                   std::chrono::system_clock::now().time_since_epoch())
                                   .count();
-            const IoClass cls = r.assertion.kind == AssertionKind::RegistryEquals
-                                    ? IoClass::Registry
-                                    : IoClass::Service;
             // Recorded before the write, so a write that hangs still alerts: the policy
             // thread sees the job at its next tick. Waking it here would delay the write.
             pass.done.push_back({0, rule_id, {}}); // before the job, so it cannot be orphaned
@@ -622,7 +652,10 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                 spdlog::warn("Guardian: fix report backlog is full; dropped the oldest record, "
                              "for rule '{}'",
                              yuzu::log_id_token(pending.front().rule_id));
-            // The record is lost; the re-read it was holding back is still owed.
+            // The record is lost; the re-read it was holding back is still owed. A lost
+            // result must not leave the server on an earlier verdict either.
+            if (pending.front().drift.remediation_attempted)
+                restate(pending.front().rule_id, pending.front().generation);
             if (!pending.front().recheck_key.empty()) {
                 try {
                     post_recheck(pending.front().recheck_key);
@@ -664,6 +697,8 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                 return;
             }
             // Only now: the record must be in the outbox before the re-read's verdict.
+            if (r.restate)
+                restate(r.rule_id, r.generation);
             if (!r.recheck_key.empty())
                 post_recheck(r.recheck_key);
         }
@@ -887,6 +922,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         rec.remediation_action = out.action;
         queue_record(j.rule_id, j.generation, std::move(rec), j.detected_wall_ns,
                      std::move(recheck_key));
+        pending.back().restate = j.overdue; // a result record never folds into an earlier one
     }
 
     void on_completion(const Completion& c) {
@@ -906,9 +942,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             std::erase_if(pending, [&j](const Record& r) {
                 return r.stalled && r.rule_id == j.rule_id && r.generation == j.generation;
             });
-            try {
-                port->restate(j.rule_id, j.generation);
-            } catch (...) {}
+            restate(j.rule_id, j.generation);
         }
         // After any write, or a value found already right, re-read: a write that raises
         // no event would otherwise leave the rule Drifted, and a later drift unfixed.
@@ -969,8 +1003,8 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             }
             try {
                 if (!j.returned)
-                spdlog::warn("Guardian: a write for rule '{}' has not finished; its key is not "
-                             "written again until it does",
+                spdlog::warn("Guardian: a write for rule '{}' has not finished; its registry key or "
+                             "service is not written again until it does",
                              yuzu::log_id_token(j.rule_id));
             } catch (...) {}
             if (j.returned && j.result.attempted) {
