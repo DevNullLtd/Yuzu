@@ -824,6 +824,50 @@ TEST_CASE("imprint db: a known incarnation replaces an unknown one, and an unkno
     }
 }
 
+TEST_CASE("imprint db: a name bound to another file leaves no orphan file row",
+          "[imprint][db][files]") {
+    // Class 4: add_path rebinding a name drops the file it displaced when that file has no name
+    // left, and keeps one that has another.
+    Store s{"yuzu_test_imprint_rebind_"};
+    const auto dir = *s.db->ensure_dir(s.volume, s.root, "d", 1, 5);
+    auto file_with_id = [&](std::uint8_t id) {
+        FileInfo f;
+        f.volume_id = s.volume;
+        f.file_id[0] = id;
+        f.incarnation_known = true;
+        f.incarnation = 1;
+        return *s.db->put_file(f);
+    };
+    const auto first = file_with_id(1);
+    const auto second = file_with_id(2);
+
+    SECTION("a file's only name rebound removes its row") {
+        REQUIRE(s.db->add_path(first, dir, "n").has_value());
+        REQUIRE(s.db->add_path(second, dir, "n").has_value());
+        CHECK(count_of(s, "SELECT count(*) FROM files WHERE file_row = " + std::to_string(first)) == "0");
+        CHECK(count_of(s, "SELECT file_row FROM paths WHERE name = 'n'") == std::to_string(second));
+    }
+    SECTION("one of two names rebound keeps the file") {
+        REQUIRE(s.db->add_path(first, dir, "n").has_value());
+        REQUIRE(s.db->add_path(first, dir, "other").has_value());
+        REQUIRE(s.db->add_path(second, dir, "n").has_value());
+        CHECK(count_of(s, "SELECT count(*) FROM files WHERE file_row = " + std::to_string(first)) == "1");
+        CHECK(count_of(s, "SELECT count(*) FROM paths WHERE file_row = " + std::to_string(first)) == "1");
+    }
+    SECTION("a name bound again to the same file changes nothing") {
+        REQUIRE(s.db->add_path(first, dir, "n").has_value());
+        REQUIRE(s.db->add_path(first, dir, "n").has_value());
+        CHECK(count_of(s, "SELECT count(*) FROM files") == "2");
+        CHECK(count_of(s, "SELECT count(*) FROM paths") == "1");
+    }
+    SECTION("two names of one file id keep one files row") {
+        REQUIRE(s.db->add_path(first, dir, "a").has_value());
+        REQUIRE(s.db->add_path(first, dir, "b").has_value());
+        CHECK(count_of(s, "SELECT count(*) FROM files WHERE file_row = " + std::to_string(first)) == "1");
+        CHECK(count_of(s, "SELECT count(*) FROM paths WHERE file_row = " + std::to_string(first)) == "2");
+    }
+}
+
 TEST_CASE("imprint db: a hard-linked file has several names and keeps the file until the last",
           "[imprint][db][schema]") {
     Store s{"yuzu_test_imprint_links_"};

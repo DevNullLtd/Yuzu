@@ -957,6 +957,15 @@ std::expected<int64_t, std::string> ImprintDb::put_file(const FileInfo& f) {
 std::expected<int64_t, std::string> ImprintDb::add_path(int64_t file_row, int64_t dir_row,
                                                         std::string_view name) {
     std::lock_guard lock(mu_);
+    auto txn = Txn::begin(db_.get());
+    if (!txn)
+        return std::unexpected(std::move(txn.error()));
+    // The file the name pointed at, if any: a name taken over by another file leaves that file
+    // with one name fewer, and a file with none is dropped (as remove_path drops it).
+    auto held = select_pairs(db_.get(), "SELECT file_row, 0 FROM paths WHERE dir_row = ?1 AND name = ?2",
+                             dir_row, name);
+    if (!held)
+        return std::unexpected(std::move(held.error()));
     auto stmt = prepare(db_.get(), "INSERT INTO paths(file_row, dir_row, name) VALUES (?1, ?2, ?3) "
                                    "ON CONFLICT(dir_row, name) DO UPDATE SET file_row = "
                                    "excluded.file_row RETURNING path_row");
@@ -969,6 +978,16 @@ std::expected<int64_t, std::string> ImprintDb::add_path(int64_t file_row, int64_
     const int64_t path_row = sqlite3_column_int64(stmt->get(), 0);
     if (sqlite3_step(stmt->get()) != SQLITE_DONE)
         return std::unexpected(std::format("add path: {}", sqlite3_errmsg(db_.get())));
+    if (!held->empty() && held->front().first != file_row) {
+        if (auto r = run_write(db_.get(),
+                               "DELETE FROM files WHERE file_row = ?1 AND NOT EXISTS "
+                               "(SELECT 1 FROM paths WHERE file_row = ?1)",
+                               held->front().first);
+            !r)
+            return std::unexpected(std::move(r.error()));
+    }
+    if (auto c = txn->commit(); !c)
+        return std::unexpected(std::move(c.error()));
     return path_row;
 }
 
