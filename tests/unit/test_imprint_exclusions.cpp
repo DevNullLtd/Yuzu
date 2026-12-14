@@ -132,6 +132,19 @@ TEST_CASE("imprint exclusions: the fold is applied to the stored directory and t
     CHECK(exact.reason_for("/Users/Alex/Cache/x") == kReasonOperator);
 }
 
+#ifdef _WIN32
+TEST_CASE("imprint exclusions: the Windows fold treats a letter outside ASCII in either case as one name",
+          "[imprint][exclusions]") {
+    const auto fold = fold_for(Os::windows);
+    const std::string lower = "C:/caf\xC3\xA9"; // ends in U+00E9
+    const std::string upper = "C:/CAF\xC3\x89"; // ends in U+00C9
+    CHECK(fold(lower) == fold(upper));
+    const ExclusionPolicy policy{{lower}, "", fold};
+    CHECK(policy.reason_for(upper + "/x") == kReasonOperator);
+    CHECK_FALSE(policy.reason_for("C:/cafe/x").has_value());
+}
+#endif
+
 TEST_CASE("imprint exclusions: Imprint's own store files in its directory are excluded, nothing else there",
           "[imprint][exclusions]") {
     const ExclusionPolicy policy{{}, "/var/agent", no_fold};

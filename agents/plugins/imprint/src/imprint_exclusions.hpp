@@ -9,7 +9,7 @@
  * of its ancestors, or it is one of Imprint's own store files.
  *
  * Matching is on component boundaries in the FOLDED spelling: the macOS name fold (NFC plus case),
- * the Windows ASCII case fold, byte-exact on Linux. A path reached through a link excludes nothing:
+ * the Windows upper-case fold, byte-exact on Linux. A path reached through a link excludes nothing:
  * only the spelling the walker lists is compared (macOS /var, /tmp and /etc are also stored as their
  * /private spelling, since the walker reaches them there).
  *
@@ -62,27 +62,34 @@ inline constexpr std::string_view kReasonOwnStore = "own_store";
 /// The spelling a path is compared in.
 using FoldFn = std::function<std::string(std::string_view)>;
 
-/// The name rule of `os`: the macOS NFC-plus-case fold, ASCII case on Windows, none on Linux.
+#if defined(_WIN32)
+/// The invariant-locale upper-case of a UTF-8 name, as the volume's own upcase table folds it. Defined in
+/// imprint_fs_win.cpp, the one file that calls the Windows string API.
+[[nodiscard]] std::string windows_upcase(std::string_view name);
+#endif
+
+/// The name rule of `os`: the macOS NFC-plus-case fold, the Windows upper-case fold, none on Linux. A fold
+/// needs its own host's library, so on any other build host ASCII case stands in for it.
 [[nodiscard]] inline FoldFn fold_for(Os os) {
+    const FoldFn ascii = [](std::string_view s) {
+        std::string out(s);
+        for (auto& c : out)
+            c = yuzu::shared::file_search::ascii_lower(c);
+        return out;
+    };
     switch (os) {
     case Os::macos:
-        return [](std::string_view s) {
 #if defined(__APPLE__)
-            return yuzu::shared::macos_canonical_name(s);
+        return [](std::string_view s) { return yuzu::shared::macos_canonical_name(s); };
 #else
-            std::string out(s); // the Apple fold needs CoreFoundation: ASCII case stands in elsewhere
-            for (auto& c : out)
-                c = yuzu::shared::file_search::ascii_lower(c);
-            return out;
+        return ascii;
 #endif
-        };
     case Os::windows:
-        return [](std::string_view s) {
-            std::string out(s);
-            for (auto& c : out)
-                c = yuzu::shared::file_search::ascii_lower(c);
-            return out;
-        };
+#if defined(_WIN32)
+        return [](std::string_view s) { return windows_upcase(s); };
+#else
+        return ascii;
+#endif
     case Os::linux_os:
         break;
     }
