@@ -160,6 +160,7 @@ device's outcome.
 
 - **Trial.** A job of up to five devices starts running; a larger one first runs on five devices as a trial.
 - **Confirmation.** A job over 100 distinct devices needs `confirm: true` on the create request, once.
+- **Root.** A job's root is a search's root: an absolute path, or `*` for every local volume of each device.
 - **Approval.** An administrator's job starts at once. Anyone else makes two requests: the first returns an
   `approval_id`, a different person approves it, and the second spends it. One approval covers the job's
   slices for the cover window stated in the REST reference.
@@ -176,8 +177,7 @@ Every field, reason token, limit and audit row is in the REST reference under
 
 **Proposed (ADR-3013 D10, not built):** a job's target set may come from a scope, a group or all
 devices. A device's search continues past the retained page and the answer reports coverage and the
-completeness of the retained matches as two separate facts. A job's root is a search's root, so it may be
-`*`.
+completeness of the retained matches as two separate facts.
 
 ## 8. From YAML
 
