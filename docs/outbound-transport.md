@@ -53,8 +53,9 @@ are all the reasons the transport reports it for:
   object is built;
 - `local_resource_unavailable`: the close guard could not reserve its descriptors, the watchdog
   thread could not start, the guard could not adopt the socket before the header writer fired, or
-  an exception was caught while no client had yet been counted for the call (see
-  `exception_during_send` below for when it is counted). No request byte left;
+  an exception was caught in an attempt before it began building its client, or at the `send`
+  boundary when no attempt of the call had begun a client (see `exception_during_send` below). No
+  request byte left;
 - `pre_write_error`: the call failed with an allow-listed pre-write error **and** the request's
   header writer never fired (and no status was read, no progress hook ran, no body was handed and
   no acknowledgement was sampled);
@@ -167,7 +168,7 @@ Two cases where the guard's own reading would mislead are handled by the transpo
   (or in `SYN_SENT`, or not a TCP socket), the socket is not offered to the guard as a clean close:
   the release is abortive with the reason `ABORT_NOT_MARKED`, and the outcome is classified as
   usual from that sample (a complete response with an empty request body, or a non-2xx one, stays
-  `definite`; a 2xx over a non-empty request body is `final_mid_body`, as above). The state used is the one the sample read, before the library closed
+  `definite`; a 2xx over a non-empty request body is `ambiguous`, normally `final_mid_body`, as above). The state used is the one the sample read, before the library closed
   its socket. A reading taken after that close cannot be used: `TCP_CLOSE` is also where an
   orderly close ends once the peer has acknowledged our FIN. A reset that arrives after the sample
   is not seen by this check.
