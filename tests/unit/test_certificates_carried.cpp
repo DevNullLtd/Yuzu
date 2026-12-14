@@ -399,7 +399,7 @@ cd::SignatureParser blob_parser() {
     return [](const std::string&, cd::BinaryFormat, std::string_view blob) {
         cd::ParsedFile out;
         cd::FileObject o;
-        o.der.assign(blob.begin(), blob.end());
+        cd::assign_der(o, blob);
         out.objects.push_back(std::move(o));
         return out;
     };
@@ -466,7 +466,7 @@ cd::SignatureParser many_objects_parser(std::size_t n) {
         for (std::size_t i = 0; i < n; ++i) {
             cd::FileObject o;
             const std::string text = std::string(blob) + "#" + std::to_string(i);
-            o.der.assign(text.begin(), text.end());
+            cd::assign_der(o, text);
             o.offset = i;
             out.objects.push_back(std::move(o));
         }

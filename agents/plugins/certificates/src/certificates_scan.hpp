@@ -301,7 +301,7 @@ inline void gap_of_end(cd::ParsedFile& out, keystore::StoreEnd end, bool foreign
         const std::string_view alias = std::string_view(e.alias).substr(0, ::yuzu::shared::cert::kMaxIdentityFieldBytes);
         for (std::size_t i = 0; i < e.certs.size(); ++i) {
             cd::FileObject o;
-            o.der.assign(e.certs[i].der.begin(), e.certs[i].der.end());
+            o.der.assign(e.certs[i].der);
             o.offset = e.certs[i].offset;
             o.index = position++;
             o.alias = alias;
@@ -428,8 +428,8 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
         role_of.emplace(bytes_view(rc.der), rc.role);
     std::unordered_set<std::string_view> held;
     for (cd::FileObject& o : out.objects) {
-        held.insert(bytes_view(o.der));
-        if (const auto it = role_of.find(bytes_view(o.der)); it != role_of.end())
+        held.insert(bytes_view(o.der.view()));
+        if (const auto it = role_of.find(bytes_view(o.der.view())); it != role_of.end())
             o.props.push_back(keystore::text_prop(std::string(kSignRoleKey), role_token(it->second)));
     }
     for (const cms::RoledCert& rc : roles.certs) {
@@ -440,7 +440,7 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
             break;
         }
         cd::FileObject o;
-        o.der.assign(rc.der.begin(), rc.der.end());
+        o.der.assign(rc.der);
         o.offset = 0;
         o.props.push_back(keystore::text_prop(std::string(kSignRoleKey), role_token(rc.role)));
         out.objects.push_back(std::move(o));
@@ -510,7 +510,7 @@ inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
         if (!room())
             return out;
         cd::FileObject o;
-        o.der.assign(key.canonical.begin(), key.canonical.end());
+        cd::assign_der(o, key.canonical);
         o.kind = shc::Kind::jwk;
         o.offset.reset();
         o.index = index++;
@@ -530,8 +530,7 @@ inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
             if (!room())
                 return out;
             cd::FileObject o;
-            o.der.assign(reinterpret_cast<const unsigned char*>(der.data()),
-                         reinterpret_cast<const unsigned char*>(der.data()) + der.size());
+            cd::assign_der(o, der.view());
             o.offset.reset();
             o.index = index++;
             out.objects.push_back(std::move(o));
@@ -753,7 +752,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         std::size_t row = 0; // the certificate rows of the database, in the order they were read
         for (const keystore::NssCert& c : nss->certs) {
             cd::FileObject o;
-            o.der.assign(c.der.begin(), c.der.end());
+            cd::assign_der(o, c.der);
             o.offset.reset(); // a row of a database image has no offset in the file
             o.index = row++;
             o.alias = c.nickname;

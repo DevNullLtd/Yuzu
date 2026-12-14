@@ -341,7 +341,7 @@ TEST_CASE("scan file source: a container's alias and key answer reach the occurr
     root.parse = [&](const std::string&, std::string_view) {
         cd::ParsedFile p;
         cd::FileObject o;
-        o.der.assign(der.begin(), der.end());
+        cd::assign_der(o, der);
         o.alias = "my|alias\nline"; // escaped by the row layer, never here
         o.key_association = "present";
         p.objects.push_back(std::move(o));
@@ -1297,7 +1297,7 @@ TEST_CASE("scan occurrences: equal bytes held twice in a container are two occur
         cd::ParsedFile p;
         for (int i = 0; i < 2; ++i) {
             cd::FileObject o;
-            o.der = {0x30, 0x03, 0x02, 0x01, 0x00};
+            cd::assign_der(o, std::vector<unsigned char>{0x30, 0x03, 0x02, 0x01, 0x00});
             o.offset.reset();
             o.index = static_cast<std::size_t>(i);
             p.objects.push_back(std::move(o));
@@ -2922,7 +2922,7 @@ TEST_CASE("scan whole file: an object that needs the whole file is not delivered
         cd::ParsedFile p;
         for (const bool marked : {true, false}) {
             cd::FileObject o;
-            o.der = {0x01, 0x02, static_cast<unsigned char>(marked ? 1 : 2)};
+            cd::assign_der(o, std::vector<unsigned char>{0x01, 0x02, static_cast<unsigned char>(marked ? 1 : 2)});
             o.needs_whole_file = marked;
             p.objects.push_back(std::move(o));
         }

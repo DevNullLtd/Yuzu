@@ -575,7 +575,7 @@ inline constexpr std::uint32_t kMaxReadTries = 3;
 
 /// One certificate found in a file: its exact bytes, where its block starts, and its properties.
 struct FileObject {
-    std::vector<unsigned char> der;
+    yuzu::shared::SecretOctets der; ///< owned in the wiping type from the first byte
     sc::Kind kind{sc::Kind::x509}; ///< which decoder reads `der`
     /// Where the object's bytes start in its file: 0 unless a reader knows better. Empty: the object has no offset
     /// in the file (it came out of a decrypted safe or a database image), and its row shows `-`.
@@ -596,6 +596,12 @@ struct ParsedFile {
     std::vector<FileObject> objects;
     std::vector<SourceStatus> gaps;
 };
+
+/// Copies the DER of `r` (any contiguous range of bytes) into the object's own wiping buffer.
+template <class Range>
+inline void assign_der(FileObject& o, const Range& r) {
+    o.der.assign(std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(std::data(r)), std::size(r)));
+}
 
 /// The discriminator of a file object's occurrence (the one thing besides its place that makes two occurrences of the
 /// same bytes two): its offset, `-` when it has none, and for a container's entry its index. A plain file object has
@@ -1438,12 +1444,12 @@ struct Located {
         for (std::size_t k = skip; k < found->parsed.objects.size(); ++k) {
             FileObject& o = found->parsed.objects[k];
             Item item;
-            item.id = sc::object_id({o.der.data(), o.der.size()});
+            item.id = sc::object_id(o.der.view());
             item.kind = o.kind;
             item.der_len = o.der.size();
             item.over_object_bound = o.der.size() > sc::kMaxObjectBytes;
             if (!item.over_object_bound)
-                item.bytes = std::move(o.der);
+                item.bytes.assign(o.der.data(), o.der.data() + o.der.size());
             item.occ.source_kind = root.kind;
             item.occ.source_id = root.id;
             item.occ.store_id = root.store_id;
@@ -1492,8 +1498,7 @@ struct Located {
                 continue;
             }
             FileObject object;
-            object.der.assign(reinterpret_cast<const unsigned char*>(o.der.data()),
-                              reinterpret_cast<const unsigned char*>(o.der.data()) + o.der.size());
+            assign_der(object, o.der.view());
             object.offset = o.offset;
             object.props = std::move(o.props);
             out.objects.push_back(std::move(object));
@@ -1521,10 +1526,10 @@ struct Located {
                     detail::push_unique(out.gaps, {"partial", "unreadable_file"});
                     continue;
                 }
-                o.der.assign(body.begin(), body.begin() + static_cast<std::ptrdiff_t>(*len));
+                o.der.assign(body.first(*len));
                 o.props = yuzu::certificates_x509::decode_trust_aux(body);
             } else {
-                o.der.assign(body_of.begin(), body_of.end());
+                o.der.assign(body_of);
             }
             out.objects.push_back(std::move(o));
         }
@@ -1534,7 +1539,7 @@ struct Located {
         const auto walk = sc::walk_certificate(as_span(bytes));
         if (walk.certificate_shaped()) { // a capped or malformed certificate is still one: it decodes as failed
             FileObject o;
-            o.der.assign(bytes.begin(), bytes.end());
+            assign_der(o, bytes);
             out.objects.push_back(std::move(o));
         }
     }

@@ -655,6 +655,10 @@ HOLDER_ROWS = {  # file -> (what, the scope it is read in (None: the whole file)
         ("RangeReader::read_into's out parameter", None, re.compile(r"\bread_into\s*\([^)]*\bSecretBytes\s*&\s*out\s*\)")),
         *((f"the signature region buffer `{blob}`", None, re.compile(rf"\bSecretBytes\s+{blob}\s*;"))
           for blob in RANGE_BLOB_NAMES),
+        ("FileObject::der", re.compile(r"\bstruct\s+FileObject\s*\{"), re.compile(r"\bSecretOctets\s+der\s*;")),
+    ),
+    KEYSTORE_FILE: (
+        ("SafeCert::der", re.compile(r"\bstruct\s+SafeCert\s*\{"), re.compile(r"\bSecretOctets\s+der\s*;")),
     ),
     LAYER_HEADER: (
         ("ReadSmall::bytes", re.compile(r"\bstruct\s+ReadSmall\s*\{"), re.compile(r"\bSecretBytes\s+bytes\s*;")),
@@ -675,7 +679,7 @@ def holder_type_findings(name: str, src: str) -> list[str]:
         if not body:
             out.append(f"{name}: holds no {what} (renamed? update this gate)")
         elif not need.search(body):
-            out.append(f"{name}: {what} is not a SecretBytes")
+            out.append(f"{name}: {what} is not held in the wiping type (SecretBytes or SecretOctets)")
     return out
 
 
@@ -1818,7 +1822,8 @@ def self_check() -> list[str]:
     holder_good = ("[[nodiscard]] bool read_into(std::uint64_t offset, std::size_t len, yuzu::shared::SecretBytes& out) {\n"
                    "  yuzu::shared::SecretBytes first;\n"
                    "  yuzu::shared::SecretBytes second;\n"
-                   "}\n")
+                   "}\n"
+                   "struct FileObject {\n  yuzu::shared::SecretOctets der;\n  sc::Kind kind{};\n};\n")
     if holder_type_findings(DISCOVER_FILE, holder_good):
         errs.append(f"self-check: flagged the good range holders: {holder_type_findings(DISCOVER_FILE, holder_good)}")
     if holder_type_findings("elsewhere.hpp", "int x;\n"):
@@ -1829,6 +1834,8 @@ def self_check() -> list[str]:
         holder_good.replace("SecretBytes second;", "std::string second;"),
         holder_good.replace("  yuzu::shared::SecretBytes first;\n", "  // yuzu::shared::SecretBytes first;\n"),  # a comment only
         "#if 0\n" + holder_good + "#endif\n",                                               # a decoy
+        holder_good.replace("SecretOctets der;", "std::vector<unsigned char> der;"),         # the object's DER a vector
+        holder_good.replace("SecretOctets der;", "SecretBytes der;"),                          # the wrong width
         "int unrelated;\n",                                                                 # the holders are gone
     )
     for bad in holder_bad:
@@ -1840,6 +1847,12 @@ def self_check() -> list[str]:
     for bad in (small_good.replace("yuzu::shared::SecretBytes bytes", "std::string bytes"), "struct Other {};\n"):
         if not holder_type_findings(LAYER_HEADER, bad):
             errs.append(f"self-check: did not flag a mutated ReadSmall: {bad!r}")
+    safe_good = "struct SafeCert {\n  yuzu::shared::SecretOctets der;\n  std::optional<std::string> friendly_name;\n};\n"
+    if holder_type_findings(KEYSTORE_FILE, safe_good):
+        errs.append(f"self-check: flagged the good SafeCert: {holder_type_findings(KEYSTORE_FILE, safe_good)}")
+    for bad in (safe_good.replace("yuzu::shared::SecretOctets der", "std::string der"), "struct Other {};\n"):
+        if not holder_type_findings(KEYSTORE_FILE, bad):
+            errs.append(f"self-check: did not flag a mutated SafeCert: {bad!r}")
     # a profile's plaintext: the unwrapped property list, each payload, the text gathered for a payload, the Decode alias
     # and the decoder parse_profile passes are all SecretBytes, and no guard of the earlier kind is named
     profile_good = {

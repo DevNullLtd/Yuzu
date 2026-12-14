@@ -125,7 +125,7 @@ namespace detail {
 [[nodiscard]] inline cd::FileObject object_of(std::string_view der, sc::Kind kind, std::optional<std::uint64_t> offset,
                                               std::optional<std::size_t> index, std::string_view format, bool whole_file) {
     cd::FileObject o;
-    o.der.assign(der.begin(), der.end());
+    cd::assign_der(o, der);
     o.kind = kind;
     o.offset = offset;
     o.index = index;

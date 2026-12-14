@@ -1919,6 +1919,13 @@ struct DirRuleTree {
     }
 };
 
+cd::FileObject object_with_der(std::initializer_list<unsigned char> der) {
+    cd::FileObject o;
+    const std::vector<unsigned char> bytes(der);
+    o.der.assign(bytes);
+    return o;
+}
+
 /// A root whose parser delivers one object for every file it is handed, so a file that was opened and parsed is one item.
 cd::FileRoot one_object_root(const std::string& root) {
     cd::FileRoot r;
@@ -1928,7 +1935,7 @@ cd::FileRoot one_object_root(const std::string& root) {
     r.store_id = root;
     r.parse = [](const std::string&, std::string_view) {
         cd::ParsedFile parsed;
-        parsed.objects.push_back(cd::FileObject{{0x30, 0x00}});
+        parsed.objects.push_back(object_with_der({0x30, 0x00}));
         return parsed;
     };
     return r;
@@ -2001,7 +2008,7 @@ TEST_CASE("file source dir_rule: the rule's names, parser and owner rule replace
     rule.parse = [&rule_parses](const std::string&, std::string_view) {
         ++rule_parses;
         cd::ParsedFile parsed;
-        parsed.objects.push_back(cd::FileObject{{0x30, 0x00}});
+        parsed.objects.push_back(object_with_der({0x30, 0x00}));
         return parsed;
     };
     cd::FileRoot root = one_object_root("/r");

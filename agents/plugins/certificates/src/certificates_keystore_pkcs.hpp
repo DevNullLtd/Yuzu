@@ -438,7 +438,7 @@ inline constexpr std::array<std::string_view, 4> kOidPbes2Legacy = {"1.2.840.113
 
 /// One certificate of a safe, with what its bag says about it.
 struct SafeCert {
-    std::string der;
+    yuzu::shared::SecretOctets der;
     std::optional<std::string> friendly_name;
     std::optional<std::string> local_key_id; ///< hex
 };
@@ -550,7 +550,7 @@ inline void read_attributes(std::span<const unsigned char> b, const der::Tlv& se
                 return true;
             }
             const auto der_bytes = der::content_of(b, *octets);
-            w.certs.push_back({std::string(der_bytes.begin(), der_bytes.end()), std::move(friendly), std::move(key_id)});
+            w.certs.push_back({yuzu::shared::SecretOctets(der_bytes), std::move(friendly), std::move(key_id)});
         }
     }
     return true;
@@ -882,7 +882,7 @@ struct PbeInfo {
     std::size_t bag = 0; // the position of each certificate among the bags of the file, in file order
     for (detail::SafeCert& c : walk.certs) {
         cd::FileObject o;
-        o.der.assign(c.der.begin(), c.der.end());
+        o.der = std::move(c.der);
         o.offset.reset(); // a decrypted safe has no offset in the file
         o.index = bag++;
         o.props.push_back(text_prop("ks.opened_with", opened_token(opened_with)));

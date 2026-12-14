@@ -322,18 +322,16 @@ namespace detail {
             facts = detail::fixed_facts(map_read_status(status));
         } else {
             auto parsed = yuzu::certificates_discover::parse_cert_file(detail::last_component(b.ref), scratch.view());
-            // every object's DER is wiped when this block ends, on every way out of it (the decoder and
-            // object_id allocate, so a throw mid-loop must not leave a rejected key body behind)
-            const detail::WipeObjectsOnExit wipe_objects{parsed.objects};
+            // every object's DER is a wiping buffer: a throw mid-loop leaves no rejected key body behind
             facts.undecodable_block = !parsed.gaps.empty();
             for (auto& object : parsed.objects) {
                 // discover's own recognition rule, by its own production decoder: an object counts as a
                 // certificate only when it walked as one, so a body framed by a label alone (a PKCS#8 key under
                 // CERTIFICATE) is handed to the decoder and rejected: never counted, its digest discarded and
                 // nothing of it in a row, and discover never lists what is not counted here
-                if (yuzu::certificates_x509::decode_x509(object.der, std::nullopt).walked_as_certificate) {
+                if (yuzu::certificates_x509::decode_x509(object.der.view(), std::nullopt).walked_as_certificate) {
                     if (facts.certificates++ == 0)
-                        facts.first_id = yuzu::shared::cert::object_id(object.der);
+                        facts.first_id = yuzu::shared::cert::object_id(object.der.view());
                 } else {
                     facts.undecodable_block = true;
                 }
