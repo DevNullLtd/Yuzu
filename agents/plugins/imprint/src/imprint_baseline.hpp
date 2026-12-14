@@ -9,12 +9,15 @@
 
 #include "imprint_db.hpp"
 
+#include <file_search_governor.hpp>
 #include <file_search_position.hpp>
 #include <fs_read.hpp>
+#include <fs_walk.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <vector>
 
@@ -111,6 +114,40 @@ inline constexpr uint8_t kContinuityVersion = 1;
     detail::put_le(out, static_cast<uint64_t>(stamp.mtime_ns));
     detail::put_le(out, static_cast<uint64_t>(stamp.ctime_s));
     detail::put_le(out, static_cast<uint64_t>(stamp.ctime_ns));
+    return out;
+}
+
+// ---- pacing ----
+
+/// `inner` with the governor in front of every directory listing. Each listing, a page included, first
+/// asks the governor to pace (it naps once a work quantum has passed and reads the device load); the
+/// time the listing took is handed to the governor's back-off while `judge` is set. The walker itself
+/// never sleeps. The stop hook of a paged listing and an interrupted page pass through unchanged, and an
+/// interrupted page is not a latency worth judging. `gov` and `judge` must outlive the result.
+[[nodiscard]] inline yuzu::shared::fs_walk::FsOps paced(yuzu::shared::fs_walk::FsOps inner,
+                                                        yuzu::shared::file_search::SliceGovernor& gov,
+                                                        std::function<yuzu::shared::file_search::Clock::time_point()> now,
+                                                        const bool& judge) {
+    namespace fsw = yuzu::shared::fs_walk;
+    const auto timed = [&gov, now, &judge](auto&& listing) {
+        gov.pace();
+        const auto before = now();
+        fsw::ListResult r = listing();
+        const auto took = now() - before;
+        if (judge && !(r.error && r.cause == fsw::ListError::interrupted))
+            gov.note_listing(took);
+        return r;
+    };
+    fsw::FsOps out = inner;
+    out.list = [list = std::move(inner.list), timed](const std::string& dir, std::size_t cap) {
+        return timed([&] { return list(dir, cap); });
+    };
+    if (inner.list_page)
+        out.list_page = [page = std::move(inner.list_page), timed](const std::string& dir, const fsw::ListFloor& floor,
+                                                                   std::size_t cap, const std::function<bool()>& stop) {
+            return timed([&] { return page(dir, floor, cap, stop); });
+        };
+    out.now = std::move(now);
     return out;
 }
 

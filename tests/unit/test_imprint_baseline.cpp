@@ -5,15 +5,20 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include "fs_walk_fixture_tree.hpp"
 #include "imprint_baseline.hpp"
 
 #include <array>
+#include <chrono>
+#include <memory>
 #include <string>
 #include <vector>
 
 using namespace yuzu::imprint;
 namespace fsr = yuzu::shared::file_search;
 namespace fsd = yuzu::shared::fs_read;
+namespace fsw = yuzu::shared::fs_walk;
+using namespace std::chrono_literals;
 
 TEST_CASE("imprint baseline: every walk gap maps to a coverage row with its own token", "[imprint][baseline]") {
     constexpr std::array<fsr::GapCause, 13> all{
@@ -114,4 +119,130 @@ TEST_CASE("imprint baseline: the continuity blob changes with the size, the time
         change(s);
         CHECK(continuity_of(s) != blob);
     }
+}
+
+// ---- pacing ----
+
+namespace {
+
+/// A walk tree on a fake clock, and a governor that sleeps by moving that clock.
+struct Pacing {
+    fsw::fixture::MemTree tree;
+    std::vector<std::chrono::milliseconds> naps;
+    fsr::GovernorLimits limits;
+    std::unique_ptr<fsr::LoadTracker> load;
+    std::unique_ptr<fsr::SliceGovernor> gov;
+    bool judge{true};
+
+    Pacing() { tree.add_dir("/r/a"); }
+    std::function<fsr::Clock::time_point()> now() {
+        return [this] { return tree.clock; };
+    }
+    void start() {
+        gov = std::make_unique<fsr::SliceGovernor>(
+            limits,
+            fsr::GovernorEnv{now(),
+                             [this](std::chrono::milliseconds d) {
+                                 naps.push_back(d);
+                                 tree.clock += d;
+                             }},
+            load.get());
+    }
+};
+
+} // namespace
+
+TEST_CASE("imprint baseline: a listing naps once the work quantum has passed, a nap as long as the work",
+          "[imprint][baseline][pacing]") {
+    Pacing p;
+    p.tree.list_step = 60ms; // each listing takes longer than the 50 ms work quantum
+    p.start();
+    const fsw::FsOps ops = paced(p.tree.ops(), *p.gov, p.now(), p.judge);
+    (void)ops.list("/r", 100);
+    CHECK(p.naps.empty()); // no work had passed before the first listing
+    (void)ops.list("/r", 100);
+    REQUIRE(p.naps.size() == 1);
+    CHECK(p.naps[0] == 60ms); // 50 percent duty: the nap equals the work before it
+    CHECK(ops.now() == p.tree.clock);
+}
+
+TEST_CASE("imprint baseline: a slow listing lengthens the next nap only while listings are judged",
+          "[imprint][baseline][pacing]") {
+    for (const bool judge : {true, false}) {
+        Pacing p;
+        p.judge = judge;
+        p.tree.list_step = 300ms; // over the 250 ms hard bound: slow by itself
+        p.start();
+        const fsw::FsOps ops = paced(p.tree.ops(), *p.gov, p.now(), p.judge);
+        (void)ops.list("/r", 100);
+        (void)ops.list("/r", 100);
+        REQUIRE(p.naps.size() == 1);
+        INFO(judge);
+        CHECK(p.naps[0] == (judge ? 350ms : 300ms));
+    }
+}
+
+TEST_CASE("imprint baseline: the device load is read after work has started, and a busy device ends the walk",
+          "[imprint][baseline][pacing]") {
+    Pacing p;
+    int reads = 0;
+    p.limits.load.interval = 100ms;
+    p.limits.load.yield_after = 1;
+    p.load = std::make_unique<fsr::LoadTracker>(
+        p.limits.load,
+        [&reads]() {
+            ++reads;
+            yuzu::shared::DeviceLoadReading r;
+            r.cpu_pct = 99.0;
+            r.disk_ms = 100.0;
+            return r;
+        },
+        0);
+    p.tree.list_step = 150ms;
+    p.start();
+    const fsw::FsOps ops = paced(p.tree.ops(), *p.gov, p.now(), p.judge);
+    (void)ops.list("/r", 100);
+    CHECK(reads == 0);
+    CHECK_FALSE(p.gov->yield_due());
+    (void)ops.list("/r", 100);
+    CHECK(reads == 1);
+    CHECK(p.gov->yield_due());
+}
+
+TEST_CASE("imprint baseline: a page is paced too, with the stop hook and an interrupted page left as they are",
+          "[imprint][baseline][pacing]") {
+    Pacing p;
+    p.tree.list_step = 60ms;
+    p.start();
+    fsw::FsOps base = p.tree.ops();
+    const std::function<bool()>* seen = nullptr;
+    const auto inner_page = base.list_page;
+    bool interrupt = false;
+    base.list_page = [&](const std::string& d, const fsw::ListFloor& f, std::size_t cap,
+                         const std::function<bool()>& stop) {
+        seen = &stop;
+        if (interrupt)
+            return fsw::interrupted_page();
+        return inner_page(d, f, cap, stop);
+    };
+    const fsw::FsOps ops = paced(std::move(base), *p.gov, p.now(), p.judge);
+    const std::function<bool()> stop = [] { return false; };
+    (void)ops.list_page("/r", {}, 10, stop);
+    CHECK(seen == &stop);
+    (void)ops.list_page("/r", {}, 10, stop);
+    CHECK(p.naps.size() == 1); // the second page waited for the first one's work
+    interrupt = true;
+    const auto cut = ops.list_page("/r", {}, 10, stop);
+    CHECK(cut.error);
+    CHECK(cut.cause == fsw::ListError::interrupted);
+    CHECK(cut.entries.empty());
+}
+
+TEST_CASE("imprint baseline: a leg without paging stays without", "[imprint][baseline][pacing]") {
+    Pacing p;
+    p.start();
+    fsw::FsOps base = p.tree.ops();
+    base.list_page = nullptr;
+    const fsw::FsOps ops = paced(std::move(base), *p.gov, p.now(), p.judge);
+    CHECK_FALSE(ops.list_page);
 }
