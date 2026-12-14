@@ -405,7 +405,7 @@ TEST_CASE("hw actions model: a definition form reads a nested enum and inline re
           "[hardware][actions]") {
     const auto form = parse_action_form_spec(
         R"({"type":"object","required":["a"],"properties":{)"
-        R"("a":{"type":"string","validation":{"enum":["x","y"],"default":"y"}},)" // not a default"
+        R"("a":{"type":"string","validation":{"enum":["x","y"],"default":"y"}},)" // not a default
         R"("b":{"type":"string","enum":["f"],"default":"f","validation":{"enum":["n"],"default":"n"}},)"
         R"("c":{"type":"string","required":true},)"
         R"("d":{"type":"string","required":false}}})");
