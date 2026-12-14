@@ -915,7 +915,7 @@ sibling is skipped (flip gate AC-18), so this applies only to a sibling the push
 that is not skip-eligible. Before #4415 the valve only delayed the onset for a healthy
 sibling: the first forced Reapply withdrew it, its expired re-arm was a counted non-wedge
 failure, and the `resolved_failed != failed_receipts.size()` check below answered Reapply on
-every later push (about one per heartbeat) for as long as the hang lasted. `[5459fu10]`
+every later push (one per heartbeat at first, one per 300 s once backed off, #5612) for as long as the hang lasted. `[5459fu10]`
 now pins the skip, not the old cascade.
 
 **Update 2026-11-24 (#5718): a flagged push (`emit_verdicts`, the census resync) is never
@@ -996,7 +996,7 @@ applied under ruling 14(b); holding the generation never discards or orphans tha
 completion. A late success on a still-wanted rule is adopted and the recovery drain
 acknowledges the generation; a late failure, or a late result that is not adopted,
 pops the claim and the next push re-arms the rule (above). Because the generation is
-never acknowledged in between, the server's `full_sync` re-push (25 s minimum
+never acknowledged in between, the server's `full_sync` re-push (25 s, backing off to 300 s since #5612; minimum
 interval, `server.cpp`) keeps arriving and is the retry owner: an unadopted late
 failure can no longer leave an acknowledged-but-unarmed rule. **The costs, stated
 plainly:** (1) the hold is UNBOUNDED, a never-returning arm holds the generation
@@ -1007,10 +1007,10 @@ apply failure also holds the generation (`can_advance()` needs `resolved_failed 
 `resolved_failed != failed_receipts.size()` check; `check_boot_inert_false_but_watch_refused_stays_failed` in
 `test_guardian_engine_spark_reconcile.cpp` holds `policy_generation() == 0` across
 retries), so corroborate with `yuzu.guardian_arm_failed`/`arm_pending`, the
-compensation age/deadline tags and the agent log before concluding wedge); (2) the server applies no back-off (none is added by #5459; FU-13 in the flip gate, tracked on #5504), so a held agent
+compensation age/deadline tags and the agent log before concluding wedge); (2) #5459 added no server back-off (FU-13 in the flip gate, tracked on #5504) and #5612 adds one, so a held agent
 costs one `guaranteed_state.reconcile` audit row per push, about one per 30 s
-heartbeat at the default (the push interval is `ceil(25 s / heartbeat) x heartbeat`, so other intervals scale), plus a forced Reapply
-about every 330 s from the safety valve (before #4415 a full teardown and re-arm of every rule;
+heartbeat at first and one per 300 s once backed off (the push interval is `ceil(25 s / heartbeat) x heartbeat`, so other intervals scale), plus a forced Reapply
+after every 10 suppressed pushes from the safety valve (about 42 minutes in, then about every 55, at the 30 s heartbeat) (before #4415 a full teardown and re-arm of every rule;
 since then only of a rule that is not healthy and unchanged, AC-18, and a healthy same-type
 sibling no longer turns every later push into a Reapply, AC-16) (re-arm recaptures only
 a Spark-first-captured `FileHashEquals` baseline that was lost, never written or overwritten, #4045: the

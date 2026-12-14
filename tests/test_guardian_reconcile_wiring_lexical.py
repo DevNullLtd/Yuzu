@@ -92,7 +92,8 @@ Invariants over the FLOW:
      `abort_degraded` and returns, an undelivered push counts `undelivered` and returns, and only
      the two delivered outcomes reach the `sent`/`sent_remote` counter and the `success` audit
      row, so a failed send is neither counted as sent nor audited as a success. `record_delivered(`
-     is called exactly once, after the undelivered arm returns (#5612).
+     is called exactly once, after the undelivered arm returns, and a newly stuck agent is
+     reported (#5612).
 
   w. A rule bundle that an invalidation overtook is never sent (the epoch check): the flow reads
      `const auto bundle_epoch = guardian_rule_bundle_cache_.epoch();` BEFORE the fresh generation
@@ -115,11 +116,12 @@ Invariants over the WIRING (server.cpp):
 
   i. `guardian_last_reconcile_` and `guardian_reconcile_mu_` no longer exist; the claim-map sweep
      (`guardian_reconcile_gate_.sweep(`) is called; and the pre-seed loop for
-     `yuzu_server_guardian_reconciles_total` includes "shed".
+     `yuzu_server_guardian_reconciles_total` includes "shed"; the persistently-behind gauge is
+     pre-seeded to 0.
   p (invalidation). The body of the `guardian_push_fn_` lambda (not merely anywhere else) invalidates the
      reconcile caches, through the wrapper of (z) (see `p (placement)` below).
-  q. The 15 s maintenance tick publishes the three saturation gauges
-     (`yuzu_server_guardian_reconcile_in_flight`, `..._budget_balance_ms`, `..._claims`) from the
+  q. The 15 s maintenance tick publishes the four reconcile gauges
+     (`yuzu_server_guardian_reconcile_in_flight`, `..._budget_balance_ms`, `..._claims`, `..._agents_persistently_behind`) from the
      gate and budget in their OWN try block with both catch arms (`std::exception`, named or not,
      and `...`, parsed from the try body's closing brace), placed after
      `publish_cohort_perf_gauges();` and before `registry_.reap_stale_sessions(` and the
@@ -667,13 +669,14 @@ def flow_problems(src):
                 out.append("the sent counter now precedes the undelivered return (s)")
 
     # (s2) the back-off advances only on a delivered push (#5612).
-    calls = list(re.finditer(r"guardian_reconcile_gate_\.record_delivered\( ?agent_id, ?fresh_generation, "
-                             r"?session_id_at_start ?\) ?;", b))
+    calls = list(re.finditer(r"if ?\( ?guardian_reconcile_gate_\.record_delivered\( ?agent_id, ?fresh_generation, "
+                             r"?session_id_at_start ?\) ?\) ?report_agent_stuck\( ?agent_id, ?agent_gen, "
+                             r"?fresh_generation ?\) ?;", b))
     gone = re.search(r"\bif \( ?\w+ ?== ?GuardianPushOutcome::undelivered ?\) ?\{.*?\breturn ?; ?\}", b)
     if len(re.findall(r"\brecord_delivered\(", b)) != 1 or len(calls) != 1 or not gone or \
             calls[0].start() < gone.end():
         out.append("record_delivered( is no longer called exactly once, after the undelivered arm "
-                   "returns, with the push's generation and session (s)")
+                   "returns, with the push's generation and session, reporting a newly stuck agent (s)")
 
     # (w) an invalidated bundle is never sent.
     epoch_read = re.search(r"\b(?:const )?(?:auto|std::uint64_t) bundle_epoch = (?:this ?-> ?)?"
@@ -1890,6 +1893,8 @@ MUTATIONS += [
      _sub("guardian_reconcile_gate_.record_delivered(agent_id, fresh_generation,", "(void)(agent_id, fresh_generation,"), "(s)"),
     ("the back-off advances before the send outcome is known",
      lambda s: _sub(SEND, "guardian_reconcile_gate_.record_delivered(agent_id, fresh_generation, session_id_at_start); " + SEND)(s), "(s)"),
+    ("a newly stuck agent is no longer reported",
+     _sub("report_agent_stuck(agent_id, agent_gen, fresh_generation);", "(void)0;"), "(s)"),
     ("sent counter label changed",
      _sub('{{"result", remote ? "sent_remote" : "sent"}})', '{{"result", remote ? "sent_remote" : "sent_"}})'), "(s)"),
 ]

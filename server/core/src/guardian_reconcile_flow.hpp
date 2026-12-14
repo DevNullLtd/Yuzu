@@ -693,8 +693,9 @@ public:
             return;
         }
         // Only a delivered push advances this agent's back-off (#5612).
-        guardian_reconcile_gate_.record_delivered(agent_id, fresh_generation,
-                                                  session_id_at_start);
+        if (guardian_reconcile_gate_.record_delivered(agent_id, fresh_generation,
+                                                      session_id_at_start))
+            report_agent_stuck(agent_id, agent_gen, fresh_generation);
         {
             const bool remote = push_outcome == GuardianPushOutcome::sent_remote;
             metrics_
@@ -731,6 +732,26 @@ public:
     }
 
 private:
+    // The gauge names no agent, so name one when it is first marked stuck. At most one line a
+    // minute per replica: with several at once this is a sample, the audit rows are the list.
+    void report_agent_stuck(const std::string& agent_id, std::uint64_t agent_gen,
+                            std::uint64_t generation) {
+        const auto now_rep = now_().time_since_epoch().count();
+        const auto interval_rep = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                      std::chrono::seconds(60))
+                                      .count();
+        auto last_rep = guardian_stuck_log_last_.load(std::memory_order_relaxed);
+        if (!((last_rep == kGuardianShedLogNever || now_rep - last_rep >= interval_rep) &&
+              guardian_stuck_log_last_.compare_exchange_strong(last_rep, now_rep,
+                                                               std::memory_order_relaxed)))
+            return;
+        spdlog::warn("Guardian heartbeat reconcile: agent_id={} is persistently behind (reports "
+                     "policy generation {}, server {}); re-pushes are now at the longest wait "
+                     "({} stuck on this replica; this line is logged at most once a minute)",
+                     ::yuzu::log_id_token(agent_id), agent_gen, generation,
+                     guardian_reconcile_gate_.persistently_behind());
+    }
+
     // An agent reports a policy generation above the server's. The agent refuses a full push
     // labelled below the highest generation it has seen, so every full push to it is refused
     // until the server generation catches up, which the heartbeat reconcile can neither fix
@@ -822,6 +843,8 @@ private:
     // The same throttle for the agent-ahead check (report_agent_ahead), independent of the shed
     // log.
     std::atomic<std::chrono::steady_clock::rep> guardian_ahead_log_last_{kGuardianShedLogNever};
+    // And for the stuck-agent warning (report_agent_stuck).
+    std::atomic<std::chrono::steady_clock::rep> guardian_stuck_log_last_{kGuardianShedLogNever};
 };
 
 }  // namespace yuzu::server

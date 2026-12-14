@@ -2169,3 +2169,32 @@ TEST_CASE("GuardianReconcileFlow: only a delivered push backs the agent off, and
     rig.run();
     CHECK(rig.count("sent") == 3.0);
 }
+
+TEST_CASE("GuardianReconcileFlow: a gateway-routed push backs off too, and a stuck agent is logged once",
+          "[guardian][reconcile_flow][backoff]") {
+    Rig rig;
+    rig.send_override = yuzu::server::GuardianPushOutcome::sent_remote;
+    yuzu::test::LogCapture log{spdlog::level::warn};
+    const auto warnings = [&] {
+        const std::string text = log.text();
+        std::size_t n = 0;
+        for (auto at = text.find("is persistently behind"); at != std::string::npos;
+             at = text.find("is persistently behind", at + 1))
+            ++n;
+        return n;
+    };
+    for (const auto wait : {25s, 50s, 100s, 200s}) {
+        rig.run();
+        rig.clock.advance(wait);
+    }
+    CHECK(rig.count("sent_remote") == 4.0);
+    CHECK(warnings() == 0);
+    rig.run();  // the fifth delivery reaches the cap
+    CHECK(warnings() == 1);
+    rig.clock.advance(25s);
+    rig.run();
+    CHECK(rig.count("rate_limited") == 1.0);  // sent_remote advanced the back-off
+    rig.clock.advance(300s);
+    rig.run();
+    CHECK(warnings() == 1);  // already marked
+}

@@ -6144,34 +6144,26 @@ groups:
             once the store recovers.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#4-push-to-agents"
 
-      # A Guardian push the server WITHHELD because the rule set in scope for an agent serializes
-      # to more than the push size limit (guardian::serialize_push_bounded). The push is never
-      # truncated, so the agent keeps the rules it has and nothing converges until the set is
-      # shrunk: it does not heal by itself, and YuzuGuardianReconcileDegraded cannot see it (it
-      # selects result="degraded", this refusal counts as result="push_too_large"). The counter
-      # moves once per withheld push, and an over-limit agent is looked at again on every
-      # heartbeat reconcile slot, so a standing condition rises continuously while a single
-      # operator push that skipped agents rises once: `for: 15m` over a [10m] window leaves that
-      # one-off pending and never firing. The counter is pre-seeded to 0 at boot, so the first
-      # refusal after boot is an increase. sum() makes a multi-replica fleet one signal.
       # #5612. Both thresholds are first guesses with no fleet data behind them: after a large
-      # policy bump shed is expected while the replica budget drains, so this waits 30 minutes.
+      # policy bump shed is expected while the replica budget drains, so the shed alert needs
+      # more than 30 sheds per 10 minutes (a lone shed every few minutes is noise) for 30.
       - alert: YuzuGuardianReconcileShedding
-        expr: sum(increase(yuzu_server_guardian_reconciles_total{result="shed"}[10m])) > 0
+        expr: sum(increase(yuzu_server_guardian_reconciles_total{result="shed"}[10m])) > 30
         for: 30m
         labels:
           severity: warning
         annotations:
           summary: "Guardian reconcile re-pushes are being shed: the server cannot keep up"
           description: >-
-            yuzu_server_guardian_reconciles_total{result="shed"} has kept rising for 30
-            minutes: replicas are declining heartbeat reconciles (admission budget or
+            More than 30 heartbeat reconciles per 10 minutes have been shed for 30 minutes
+            (yuzu_server_guardian_reconciles_total{result="shed"}: admission budget or
             per-second ceiling exhausted, or in-flight cap reached), so agents that are behind
-            the policy generation stay behind longer. A short burst after a large policy change
-            is normal; this is a sustained one. Compare
-            yuzu_server_guardian_reconcile_budget_balance_ms (negative: the budget is in debt),
-            yuzu_server_guardian_reconcile_in_flight (near 256: pushes are stuck in a store call
-            or a send) and yuzu_server_guardian_agents_persistently_behind.
+            the policy generation stay behind longer. After a policy change on a very large
+            fleet this can be the expected drain: check that result="sent" is still rising.
+            Compare yuzu_server_guardian_reconcile_budget_balance_ms (negative: the budget is
+            in debt) and yuzu_server_guardian_reconcile_in_flight (near 256: pushes are stuck
+            in a store call or a send). Add replicas, or raise the budget only if push duration
+            is flat and Postgres has headroom.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/server-admin.md#sizing-the-guardian-reconcile-budget"
 
       - alert: YuzuGuardianAgentsPersistentlyBehind
@@ -6182,18 +6174,28 @@ groups:
         annotations:
           summary: "Agents are not catching up with the Guardian policy generation"
           description: >-
-            yuzu_server_guardian_agents_persistently_behind has been above 0 for 30 minutes:
-            at least one agent has been re-pushed until the server slowed it to one push every
-            300 s, and it still reports an older Guardian policy generation, so it is not
-            enforcing the current rule set. The usual cause is a rule that fails to arm on that
-            endpoint. The gauge does not name agents: find them in the
-            guaranteed_state.reconcile success audit rows that repeat for the same agent and
-            target generation, then read that agent's log. Restarting the agent, or changing
-            policy, returns it to the 25 s cadence. The gauge is per replica and falls a few
-            minutes (up to about 10, longer on a very large claim table) after an agent
-            disconnects.
+            {{ $value }} agent(s) were re-pushed until the server slowed them to one push every
+            300 s and have not acknowledged the current rule set since. The usual cause is a
+            rule that fails to arm on the endpoint; if many gateway agents are counted at once,
+            check that the server can reach the gateway. Find agents in the server log
+            ("is persistently behind") or in the guaranteed_state.reconcile audit rows that
+            repeat for one agent, then read that agent's log and fix the rule or endpoint.
+            Restarting the agent or editing policy does not fix the cause and does not clear
+            this count; a server restart clears it until the agent is counted again. A
+            disconnected agent leaves the count after about 11 minutes (longer on a very large
+            fleet).
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#agents-that-stay-behind"
 
+      # A Guardian push the server WITHHELD because the rule set in scope for an agent serializes
+      # to more than the push size limit (guardian::serialize_push_bounded). The push is never
+      # truncated, so the agent keeps the rules it has and nothing converges until the set is
+      # shrunk: it does not heal by itself, and YuzuGuardianReconcileDegraded cannot see it (it
+      # selects result="degraded", this refusal counts as result="push_too_large"). The counter
+      # moves once per withheld push, and an over-limit agent is looked at again on every
+      # heartbeat reconcile slot, so a standing condition rises continuously while a single
+      # operator push that skipped agents rises once: `for: 15m` over a [10m] window leaves that
+      # one-off pending and never firing. The counter is pre-seeded to 0 at boot, so the first
+      # refusal after boot is an increase. sum() makes a multi-replica fleet one signal.
       - alert: YuzuGuardianPushWithheld
         expr: sum(increase(yuzu_guardian_push_refused_total{reason="too_large"}[10m])) > 0
         for: 15m

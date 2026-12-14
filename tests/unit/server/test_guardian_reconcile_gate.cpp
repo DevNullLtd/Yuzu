@@ -604,11 +604,13 @@ TEST_CASE("GuardianReconcileGate: thread-safety smoke", "[guardian][reconcile_ga
         for (int i = 0; i < kIters; ++i) {
             const std::string id = "agent-" + std::to_string((t * 7 + i) % 64);
             const std::uint64_t gen = (i % 5 == 0) ? kCurrent : kBehind;
-            const auto d = gate.decide(id, gen, kCurrent);
+            const std::string session = (i % 7 == 0) ? "s2" : "s1";
+            const auto d = gate.decide(id, gen, kCurrent, nullptr, session);
             switch (d) {
             case Decision::Admit: {
                 admits.fetch_add(1);
                 auto s = gate.begin_admitted();
+                gate.record_delivered(id, kCurrent, session);
                 clk.advance(1ms);
                 break;
             }
@@ -638,14 +640,16 @@ TEST_CASE("GuardianReconcileGate: thread-safety smoke", "[guardian][reconcile_ga
     CHECK(admits + sheds + limited + converged ==
           static_cast<std::uint64_t>(kThreads) * kIters);
     CHECK(budget.admitted_total() == admits.load());
+    CHECK(gate.persistently_behind() == gate.persistently_behind_recount_for_test());
     CHECK(budget.shed_total() == sheds.load());
-    // Once the clock is past 2x min_interval a single sweep drains whatever the concurrent
+    // Once the clock is past 2x max_backoff a single sweep drains whatever the concurrent
     // run left behind: a table corrupted by a race (a lost erase, a torn node) shows up as a
     // count mismatch.
     const std::size_t left = gate.claims_size();
-    clk.advance(60s);
+    clk.advance(601s);
     CHECK(gate.sweep() == left);
     CHECK(gate.claims_size() == 0);
+    CHECK(gate.persistently_behind() == 0);
     CHECK(admits.load() > 0);
     CHECK(converged.load() > 0);
 }
@@ -1004,9 +1008,10 @@ TEST_CASE("GuardianReconcileGate: a newer server generation returns the interval
     r.clk.advance(30s);
     CHECK(r.gate.decide("a", kBehind, kCurrent - 1, nullptr, "s1") == Decision::RateLimited);
     CHECK(r.gate.persistently_behind() == 1);
-    // A bump clears the back-off; the claim is 30 s old, past the 25 s floor.
+    // A bump clears the back-off; the claim is 30 s old, past the 25 s floor. The agent has not
+    // caught up, so it stays counted.
     CHECK(r.gate.decide("a", kBehind, kCurrent + 1, nullptr, "s1") == Decision::Admit);
-    CHECK(r.gate.persistently_behind() == 0);
+    CHECK(r.gate.persistently_behind() == 1);
 
     // A bump inside the floor is still rate-limited.
     r.gate.record_delivered("a", kCurrent + 1, "s1");
@@ -1022,7 +1027,7 @@ TEST_CASE("GuardianReconcileGate: a new agent session returns the interval to th
     r.drive_to_cap();
     r.clk.advance(10s);
     CHECK(r.gate.decide("a", kBehind, kCurrent, nullptr, "s2") == Decision::RateLimited);  // floor
-    CHECK(r.gate.persistently_behind() == 0);
+    CHECK(r.gate.persistently_behind() == 1);  // a restart does not uncount it
     r.clk.advance(15s);
     CHECK(r.gate.decide("a", kBehind, kCurrent, nullptr, "s2") == Decision::Admit);
 }
@@ -1095,15 +1100,102 @@ TEST_CASE("GuardianReconcileGate: the persistently-behind count matches the tabl
     (void)r.gate.decide("b", kCurrent, kCurrent);
     (void)r.gate.decide("b", kCurrent, kCurrent);  // converged
     check(3);
-    (void)r.gate.decide("c", kBehind, kCurrent, nullptr, "s2");  // restarted
-    check(2);
+    (void)r.gate.decide("c", kBehind, kCurrent, nullptr, "s2");  // restarted: still counted
+    check(3);
     r.clk.advance(1000s);
     (void)r.gate.sweep();
     check(0);
 }
 
+TEST_CASE("GuardianReconcileGate: an agent is counted from the fifth delivery, not before",
+          "[guardian][reconcile_gate][backoff]") {
+    BackoffRig r;
+    deliver(r.gate);
+    int delivery = 1;
+    for (const auto wait : {25s, 50s, 100s}) {
+        require_interval(r.clk, r.gate, wait);
+        deliver(r.gate);
+        ++delivery;
+        CHECK(r.gate.persistently_behind() == 0);
+    }
+    require_interval(r.clk, r.gate, 200s);
+    REQUIRE(r.gate.decide("a", kBehind, kCurrent, nullptr, "s1") == Decision::Admit);
+    CHECK(r.gate.record_delivered("a", kCurrent, "s1"));  // newly stuck
+    CHECK(r.gate.persistently_behind() == 1);
+    r.clk.advance(300s);
+    REQUIRE(r.gate.decide("a", kBehind, kCurrent, nullptr, "s1") == Decision::Admit);
+    CHECK_FALSE(r.gate.record_delivered("a", kCurrent, "s1"));  // already marked
+    CHECK_FALSE(r.gate.record_delivered("nobody", kCurrent, "s1"));
+    CHECK(delivery == 4);
+}
+
+TEST_CASE("GuardianReconcileGate: frequent policy edits do not uncount a stuck agent",
+          "[guardian][reconcile_gate][backoff]") {
+    BackoffRig r;
+    r.drive_to_cap();
+    for (std::uint64_t edit = 1; edit <= 6; ++edit) {
+        r.clk.advance(600s);
+        CHECK(r.gate.decide("a", kBehind, kCurrent + edit, nullptr, "s1") == Decision::Admit);
+        r.gate.record_delivered("a", kCurrent + edit, "s1");
+        CHECK(r.gate.persistently_behind() == 1);
+    }
+}
+
+TEST_CASE("GuardianReconcileGate: two converged reports uncount a stuck agent inside its interval",
+          "[guardian][reconcile_gate][backoff]") {
+    BackoffRig r;
+    r.drive_to_cap();
+    r.clk.advance(30s);
+    CHECK(r.gate.decide("a", kCurrent, kCurrent) == Decision::Converged);
+    CHECK(r.gate.persistently_behind() == 1);
+    r.clk.advance(30s);
+    CHECK(r.gate.decide("a", kCurrent, kCurrent) == Decision::Converged);
+    CHECK(r.gate.persistently_behind() == 0);
+    CHECK(r.gate.claims_size() == 1);  // the claim still limits
+}
+
+TEST_CASE("GuardianReconcileGate: a stuck claim survives a bump then silence until twice the cap",
+          "[guardian][reconcile_gate][backoff]") {
+    BackoffRig r;
+    r.drive_to_cap();
+    r.clk.advance(30s);
+    REQUIRE(r.gate.decide("a", kBehind, kCurrent + 1, nullptr, "s1") == Decision::Admit);
+    r.clk.advance(600s);  // nothing delivered: the count is 0, the mark holds the claim
+    CHECK(r.gate.sweep() == 0);
+    r.clk.advance(1ns);
+    CHECK(r.gate.sweep() == 1);
+    CHECK(r.gate.persistently_behind() == 0);
+}
+
+TEST_CASE("GuardianReconcileGate: a slow heartbeat keeps its back-off across sweeps",
+          "[guardian][reconcile_gate][backoff]") {
+    BackoffRig r;
+    deliver(r.gate);
+    for (const auto beat : {120s, 120s, 120s, 240s}) {
+        r.clk.advance(beat);
+        CHECK(r.gate.sweep() == 0);
+        deliver(r.gate);
+    }
+    CHECK(r.gate.persistently_behind() == 1);
+}
+
+TEST_CASE("GuardianReconcileGate: a converged report before the delivery does not count towards two",
+          "[guardian][reconcile_gate][backoff]") {
+    BackoffRig r;
+    deliver(r.gate);
+    r.clk.advance(25s);
+    REQUIRE(r.gate.decide("a", kBehind, kCurrent, nullptr, "s1") == Decision::Admit);
+    // The push is still in flight when a converged heartbeat lands, then it is delivered.
+    CHECK(r.gate.decide("a", kCurrent, kCurrent) == Decision::Converged);
+    r.gate.record_delivered("a", kCurrent, "s1");
+    r.clk.advance(50s);
+    CHECK(r.gate.decide("a", kCurrent, kCurrent) == Decision::Converged);
+    CHECK(r.gate.claims_size() == 1);  // one converged report since the delivery
+}
+
 TEST_CASE("GuardianReconcileGate: stuck agents do not starve an agent that needs one push",
           "[guardian][reconcile_gate][backoff]") {
+    // Holds while the stuck agents' demand (N / 300 s) is below the admission rate.
     // 120 stuck agents, 30 s heartbeats (4 a second), one admission a second. The newcomer
     // heartbeats LAST in its second, the worst case. `delivers` false models the pre-#5612
     // cadence (no back-off), where it is never admitted.
