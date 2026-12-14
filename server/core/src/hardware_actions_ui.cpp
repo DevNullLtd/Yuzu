@@ -101,7 +101,9 @@ std::string field_html(const ActionFormField& f) {
                           : "text";
         h += "<input type=\"" + std::string(type) + "\" name=\"" + esc(input_name) +
              "\" value=\"" + esc(f.default_value) + "\" placeholder=\"" + esc(f.description) +
-             "\" autocomplete=\"off\"" + (f.required ? " data-required" : "") + ">";
+             "\" autocomplete=\"off\"" +
+             (f.kind == ActionFormField::Kind::Integer ? " data-integer" : "") +
+             (f.required ? " data-required" : "") + ">";
     }
     if (!f.description.empty())
         h += "<div class=\"hw-hint\">" + esc(f.description) + "</div>";

@@ -1496,8 +1496,8 @@ place, **Hardware** and **Software**, each its own page:
 
     **Parameter fields.** A dropdown starts blank unless its default is one of its choices. A
     blank choice is not sent, and Run refuses a required field left blank, typed or dropdown
-    (unless blank is one of the dropdown's choices), and a number field holding text that is not
-    a number.
+    (unless blank is one of the dropdown's choices), a number field holding text that is not
+    a number, and an integer field holding anything but a whole number (such as `1e1` or `1.5`).
 
     **Actions with several instruction definitions.** When the enabled definitions for one action
     disagree on parameters (names, types, required, default or enum), the form on the Actions tab,

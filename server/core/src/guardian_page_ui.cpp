@@ -473,6 +473,8 @@ const char* const kGuardianDetailPageTemplate =
         var refused = '';
         if (inp.validity && inp.validity.badInput) refused = key + ' is not a number';
         else if (inp.value === '' && inp.hasAttribute('data-required')) refused = 'A value is required for ' + key;
+        // A number box also accepts 1e1 and 1.5, which a plugin can read as 1.
+        else if (inp.value !== '' && inp.hasAttribute('data-integer') && !/^-?[0-9]+$/.test(inp.value)) refused = key + ' must be a whole number';
         if (refused) {
           if (typeof showToast === 'function') showToast(refused, 'error');
           else window.alert(refused);

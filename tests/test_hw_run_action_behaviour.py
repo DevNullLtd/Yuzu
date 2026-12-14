@@ -69,6 +69,16 @@ refused('blank required number', 'A value is required for count');
 run([field('p_count', '', { badInput: true, attrs: ['data-required'] })]);
 refused('unreadable required number', 'count is not a number');
 
+const integer = { attrs: ['data-integer'] };
+for (const bad of ['1e1', '1.5', '1E3', '-', '.5']) {
+  run([field('p_count', bad, integer)]);
+  refused('integer box ' + bad, 'count must be a whole number');
+}
+run([field('p_count', '-3', integer), field('p_blank', '', integer), field('p_ratio', '1e1')]);
+ok(confirms === 1 && sent.length === 1 &&
+   JSON.stringify(sent[0].body.params) === JSON.stringify({ count: '-3', ratio: '1e1' }),
+   'whole and non-integer numbers: sent as typed, got ' + JSON.stringify(sent));
+
 run([field('p_count', '7'), field('p_mode', 'x', dropdown), field('p_opt', '')]);
 ok(confirms === 1, 'good values: one confirm prompt');
 ok(sent.length === 1 && sent[0].url === '/api/command', 'good values: one POST to /api/command');

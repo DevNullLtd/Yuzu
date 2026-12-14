@@ -1348,6 +1348,7 @@ TEST_CASE("hardware actions lens: required typed inputs are marked for Run", "[h
             const std::string tag = std::string("<input type=\"") + w.type +
                                     "\" name=\"p_v\" value=\"\" placeholder=\"\" "
                                     "autocomplete=\"off\"" +
+                                    (w.kind == Kind::Integer ? " data-integer" : "") +
                                     (required ? " data-required>" : ">");
             INFO(tag);
             CHECK(html.find(tag) != std::string::npos);
