@@ -8,17 +8,24 @@
 #pragma once
 
 #include "imprint_db.hpp"
+#include "imprint_exclusions.hpp"
+#include "imprint_volumes.hpp"
 
 #include <file_search_governor.hpp>
+#include <file_search_load.hpp>
 #include <file_search_position.hpp>
 #include <fs_read.hpp>
 #include <fs_walk.hpp>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace yuzu::imprint {
@@ -150,5 +157,66 @@ inline constexpr uint8_t kContinuityVersion = 1;
     out.now = std::move(now);
     return out;
 }
+
+// ---- the boundary: everything the baseline asks of the operating system ----
+
+/// What the shell answers about one directory entry it was asked to stamp: the identity and times of a
+/// regular file read from the object the leg opened, a cloud placeholder (decided from the listing's
+/// attributes or the held handle, with no data read), or an entry that could not be stamped.
+struct StampAnswer {
+    enum class Kind { stamped, placeholder, unreadable };
+    Kind kind{Kind::unreadable};
+    yuzu::shared::fs_read::FileStamp stamp;
+};
+
+/// How a hash ended. `interrupted`: a stop arrived between reads, nothing was hashed to the end.
+enum class HashKind {
+    ok,
+    interrupted,
+    timeout,
+    busy,
+    sharing_violation,
+    placeholder,
+    link,
+    not_regular,
+    mount_refused,
+    access_denied,
+    read_failure,
+};
+
+/// A hash answer: the digest and the stamps taken before and after the read (meaningful for `ok` and
+/// for the kinds that carry a stamp), so the caller proves the file did not change under it.
+struct HashAnswer {
+    HashKind kind{HashKind::read_failure};
+    Sha256Digest sha256{};
+    yuzu::shared::fs_read::FileStamp before;
+    yuzu::shared::fs_read::FileStamp after;
+};
+
+/// The filesystem one unit is read through, for the length of one slice or batch. Nothing here is held
+/// between ticks.
+struct UnitFs {
+    yuzu::shared::fs_walk::FsOps ops;
+    std::function<StampAnswer(const std::string& dir, const yuzu::shared::fs_walk::DirEntry&)> stamp;
+    /// Hashes the file at `path`; `between_reads` is asked before every read and a false answer ends
+    /// the hash as `interrupted`.
+    std::function<HashAnswer(const std::string& path, std::chrono::milliseconds deadline,
+                             const std::function<bool()>& between_reads)>
+        hash;
+};
+
+/// A guard whose destruction restores what the shell set for filesystem work (I/O priority, the
+/// cloud-placeholder view). It is held around a walk or a hash only, never across a store write.
+using ScopeGuard = std::shared_ptr<void>;
+
+struct Boundary {
+    std::function<ImprintPlan()> plan;
+    std::function<UnitFs(const ImprintUnit&)> open_unit;
+    yuzu::shared::file_search::LoadReader load;
+    std::function<yuzu::shared::file_search::Clock::time_point()> now;
+    std::function<void(std::chrono::milliseconds)> nap;
+    std::function<std::optional<int64_t>()> free_disk;
+    std::function<ScopeGuard()> fs_scope;
+};
 
 } // namespace yuzu::imprint
