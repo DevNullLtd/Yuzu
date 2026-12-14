@@ -1293,7 +1293,7 @@ public:
     std::function<void(PGconn*)> test_hook_before_mint_commit_;
 
     /// #2961 fix-round finding 2: fired once per SUCCESSFUL mint attempt of
-    /// `rotate_engine_credential`'s 1-active arm only (since #10225,
+    /// `rotate_engine_credential`'s 1-active arm only, until #10479 (since #10225,
     /// `rotate_token`'s mint arm caches under the lock, before its commit, and
     /// has no such window), AFTER `with_txn_for` has returned true — the mint's INSERT +
     /// pair-stamp UPDATE are already committed and the mint's advisory lock
@@ -1612,7 +1612,8 @@ private:
 
     /// #2961 fix-round finding 2: a fresh, OUTSIDE-the-lock re-read of a
     /// just-minted successor row, called immediately before
-    /// `store_rotation_raw` below. Its only caller since #10225 is
+    /// `store_rotation_raw` below. Its only caller since #10225 (until #10479
+    /// moves the engine arm to the human arm's pattern) is
     /// `rotate_engine_credential`'s 1-active mint arm (`rotate_token`'s mint
     /// arm now caches under the lock, before its commit, and evicts on a
     /// failed commit, which closes this window for it). That arm caches the

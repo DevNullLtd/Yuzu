@@ -1963,6 +1963,12 @@ ApiTokenStore::rotate_engine_credential(const std::string& principal_id, int64_t
     // freshly rather than caching unconditionally: see
     // successor_rotation_still_pending's doc comment for why an insert here
     // for an already-resolved group would be permanently unevictable.
+    //
+    // TEMPORARY ASYMMETRY (#10479): `rotate_token`'s human arm writes this
+    // entry under the lock before its commit and evicts it if the commit does
+    // not succeed (#10225). This arm still writes after the commit, so a
+    // same-principal rotate queued on the lock can still miss the entry and
+    // get a spurious 409; #10479 moves it to the same pattern.
     if (!grace_group_out.empty()) {
         if (test_hook_before_store_rotation_raw_)
             test_hook_before_store_rotation_raw_();
