@@ -1072,6 +1072,59 @@ TEST_CASE("T-SHP extraction: a pointer or a header, one reference at most, mutat
         read_plain);
 }
 
+TEST_CASE("T-SHP extraction: no credential-bearing response header and no root pointer",
+          "[outbound_definition]") {
+    const auto header_spec = [](std::string header, bool reference) {
+        ExtractionSpec e;
+        e.name = "got";
+        e.source = ExtractionSource::ResponseHeader;
+        e.header = std::move(header);
+        e.is_reference = reference;
+        return e;
+    };
+    const auto pointer_spec = [](std::string_view text, bool reference) {
+        ExtractionSpec e;
+        e.name = "got";
+        e.source = ExtractionSource::JsonPointer;
+        e.pointer = ptr(text);
+        e.is_reference = reference;
+        return e;
+    };
+    const auto code_with = [](ExtractionSpec e) {
+        auto d = mutation_d();
+        d.extraction = {std::move(e)};
+        return code_of(d);
+    };
+    for (const char* name :
+         {"Set-Cookie", "set-cookie", "SET-COOKIE", "Set-Cookie2", "set-cookie2", "Cookie",
+          "cOOkie", "Authorization", "AUTHORIZATION", "Proxy-Authorization", "proxy-authorization",
+          "WWW-Authenticate", "www-authenticate", "Proxy-Authenticate", "PROXY-AUTHENTICATE"}) {
+        INFO(name);
+        CHECK(code_with(header_spec(name, false)) == Code::ExtractionFault);
+        CHECK(code_with(header_spec(name, true)) == Code::ExtractionFault);
+    }
+    for (const char* name :
+         {"Location", "X-Request-Id", "X-Set-Cookie", "Cookies", "Authorization-Id"}) {
+        INFO(name);
+        CHECK(code_with(header_spec(name, false)) == std::nullopt);
+        CHECK(code_with(header_spec(name, true)) == std::nullopt);
+    }
+    // A refused spec is refused wherever it sits in the list, not only when it is the reference.
+    {
+        auto d = mutation_d();
+        auto second = header_spec("Set-Cookie", false);
+        second.name = "other";
+        d.extraction = {header_spec("Location", true), second};
+        CHECK(code_of(d) == Code::ExtractionFault);
+    }
+    // The root pointer reads the whole body, so it is no reference to a record.
+    CHECK(code_with(pointer_spec("", false)) == Code::ExtractionFault);
+    CHECK(code_with(pointer_spec("", true)) == Code::ExtractionFault);
+    CHECK(code_with(pointer_spec("/", true)) == std::nullopt);
+    CHECK(code_with(pointer_spec("/id", true)) == std::nullopt);
+    CHECK(code_with(pointer_spec("/id", false)) == std::nullopt);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Sets of definitions, and what a fault says
 // ---------------------------------------------------------------------------------------------
