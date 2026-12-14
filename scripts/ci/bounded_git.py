@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""The one bounded way the lints run git on the real repository (#9637).
+
+A lint that lists or reads files through git imports this module instead of calling
+subprocess itself. Every call made through run_git():
+
+- passes GIT_CONFIG_ARGS: `-c core.fsmonitor=false`, since `ls-files` would otherwise run a
+  configured fsmonitor hook (seen on git 2.53, with or without the index extension; a git
+  older than 2.36 reads the value as a hook path and runs `false`, which only makes it scan
+  the work tree), and `-c core.hooksPath=/dev/null`, so a tree's own hooks never run;
+- is bounded: past its timeout (GIT_TIMEOUT unless the caller passes another) git is killed,
+  its pipes are drained for at most GIT_DRAIN seconds more and it is waited for at most
+  GIT_DRAIN seconds after that, so neither a process it started that keeps the pipes open nor
+  a git that does not exit (stuck in uninterruptible I/O, say) holds the call; a git that does
+  not exit is left unreaped. One call's worst case is its timeout plus two GIT_DRAINs;
+- turns every failure into a RuntimeError naming the command, the repository and the cause:
+  git could not be started (and whether that was git's fault, the system's or the file
+  system's), git failed (its stderr kept, first line and tail), or git overran.
+
+repo_env() gives the environment to pass: the caller's, without the variables git treats as
+repository-local (`git rev-parse --local-env-vars`: GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE,
+GIT_CONFIG_PARAMETERS and the rest), so a hook or `rebase -x` that left one set cannot point the
+call at another repository or index. A checkout that works only with GIT_DIR or GIT_WORK_TREE
+set, or with `-c` settings passed through the environment (safe.directory in a container, say),
+fails instead, and the message names what was removed.
+
+ls_files() is the listing: `git ls-files -z -t` with the caller's arguments, run with
+repo_env(), refusing any entry the caller reads from the work tree that is marked
+skip-worktree (a sparse checkout, with or without a sparse index, or a bit set by hand), whose
+work-tree copy is absent or not what git tracks: a lint reading it would find the file missing
+and might pass by matching nothing.
+
+What is not bounded: the work-tree reads a caller makes after the listing, and the memory git's
+output takes (all of it is held, stderr included, for at most the call's timeout; capping stderr
+would mean replacing communicate() with readers of our own: UP-9728-6, tracked in #10183).
+
+Imported by path: callers run under `python3 -I`, so each inserts scripts/ci on sys.path.
+The self-tests are tests/test_bounded_git.py, which also checks that every lint that lists files
+with git uses this module or records why it does not.
+"""
+import errno
+import os
+import subprocess
+
+# Bound on each git call, in seconds. A listing takes milliseconds, so a call that needs more
+# than this is itself the fault worth reporting. A caller whose meson timeout is shorter than
+# its calls' worst case passes a smaller timeout (tests/test_bounded_git.py checks this).
+GIT_TIMEOUT = 10
+# After a timeout the child is killed, and its pipes are drained for at most this long: a
+# process the child started (on Windows as on POSIX) can hold them open after the kill.
+GIT_DRAIN = 2
+# Passed to every git call; see the module docstring.
+GIT_CONFIG_ARGS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+
+
+def _abandon(proc, drain):
+    """Kill proc and wait for it at most `drain` seconds; best effort (a git that does not exit stays unreaped)."""
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    if os.name != "nt":  # on Windows, communicate()'s reader threads may still own the pipes
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+    try:
+        proc.wait(timeout=drain)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def run_bounded(argv, env=None, timeout=GIT_TIMEOUT, drain=GIT_DRAIN, input=None, with_stderr=False):
+    """stdout of argv (with with_stderr, (stdout, stderr)); subprocess.TimeoutExpired past `timeout`,
+    CalledProcessError on a non-zero exit.
+
+    `input` (bytes) is written to the child's stdin, which is otherwise /dev/null.
+
+    subprocess.run() is not used: after a timeout it kills the child and then, on Windows,
+    reads its pipes with no bound, so a process the child started that still holds them
+    would block the call. Here the pipes are drained for at most `drain` seconds more. Any
+    other exception raised while the child runs (an OSError reading a pipe, an interrupt)
+    kills it and waits for it, bounded by `drain`, before it propagates.
+    """
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    try:
+        out, err = proc.communicate(input=input, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            _, err = proc.communicate(timeout=drain)
+        except subprocess.TimeoutExpired as e2:
+            # Something else holds the pipes; give up on them, keeping the stderr read so far
+            # (POSIX carries it on the exception; Windows does not).
+            err = e2.stderr or b""
+            if os.name != "nt":  # on Windows, communicate()'s reader threads still own them
+                proc.stdout.close()
+                proc.stderr.close()
+            try:
+                proc.wait(timeout=drain)
+            except subprocess.TimeoutExpired:
+                pass  # not reaped (uninterruptible I/O): best effort, see the module docstring
+        except BaseException:
+            _abandon(proc, drain)
+            raise
+        raise subprocess.TimeoutExpired(argv, timeout, stderr=err) from None
+    except BaseException:
+        _abandon(proc, drain)
+        raise
+    if proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, argv, out, err)
+    return (out, err) if with_stderr else out
+
+
+# The most of git's stderr a refusal keeps: its first line (at most STDERR_HEAD characters,
+# where a hook or wrapper often says what it is) and its tail (where git puts its `fatal:`
+# line). A call that floods stderr and then hangs would otherwise put all of it in the message
+# and the CI log.
+STDERR_TAIL = 2000
+STDERR_HEAD = 200
+# Errors from starting git that are the system's, not git's: too many open files (in this
+# process or in the system), an argument list too long, out of memory, or no process free.
+# Any other OSError is about git, as is one with no errno: git missing, not executable or not a
+# program this system can run, a link loop or a file where a directory should be on its path,
+# or a binary that is busy. On Windows a git.exe that is not a program is EINVAL (read here as
+# git's), but so are several system faults, which are therefore named by their Windows error
+# code (SYSTEM_WINERRORS); and an argument list too long is WinError 206, which Python reports as
+# ENOENT (the arguments callers pass are short, so that one does not arise).
+SYSTEM_ERRNOS = (errno.EMFILE, errno.ENFILE, errno.E2BIG, errno.ENOMEM, errno.EAGAIN)
+# Windows codes for a lack of system resources that CPython reports as EINVAL (measured on
+# Python 3.14): 14 ERROR_OUTOFMEMORY, 155 ERROR_TOO_MANY_TCBS (no more threads), 1450
+# ERROR_NO_SYSTEM_RESOURCES, 1451 ERROR_NONPAGED_SYSTEM_RESOURCES, 1452
+# ERROR_PAGED_SYSTEM_RESOURCES, 1453 ERROR_WORKING_SET_QUOTA, 1454 ERROR_PAGEFILE_QUOTA and 1455
+# ERROR_COMMITMENT_LIMIT (the paging file is too small). The others map to their own errnos
+# (8 and 1816 ENOMEM, 4 EMFILE, 89 EAGAIN), so SYSTEM_ERRNOS covers them.
+SYSTEM_WINERRORS = (14, 155, 1450, 1451, 1452, 1453, 1454, 1455)
+# Errors from starting git that are the file system's: an I/O error (a failing disk), a stale
+# network file handle, or a transport that is not connected (a dead FUSE or network mount).
+# Git is not at fault, and installing it would not help (owner decision on UP-9728-g8-2, #9637).
+# ESTALE is absent from Windows' errno module.
+STORAGE_ERRNOS = tuple(e for e in (errno.EIO, getattr(errno, "ESTALE", None), errno.ENOTCONN) if e is not None)
+
+
+def stderr_tail(raw):
+    """raw stderr bytes as text, stripped; past STDERR_TAIL characters, its first line and its tail."""
+    err = (raw or b"").decode("utf-8", "replace").strip()
+    if len(err) <= STDERR_TAIL:
+        return err
+    head = err.split("\n", 1)[0][:STDERR_HEAD]
+    rest = err[len(head):]
+    if len(rest) <= STDERR_TAIL:
+        return err
+    dropped = f"[{len(rest) - STDERR_TAIL} of {len(err)} characters dropped after the first line]"
+    return f"{head} {dropped} ...{rest[-STDERR_TAIL:]}"
+
+
+def run_git(root, *args, env=None, note="", timeout=GIT_TIMEOUT, input=None, with_stderr=False):
+    """stdout of `git -C root *args` (with with_stderr, (stdout, stderr), for a caller that shows git's
+    warnings), or RuntimeError when git cannot start, fails (its stderr kept) or overruns.
+
+    `note` (repo_env()'s account of what it removed) is appended to the message of a git that failed or
+    overran; one that could not be started gets none, as removing those variables cannot stop git starting.
+    """
+    try:
+        return run_bounded(["git", *GIT_CONFIG_ARGS, "-C", str(root), *args], env=env, timeout=timeout,
+                           input=input, with_stderr=with_stderr)
+    except subprocess.TimeoutExpired as e:
+        err = stderr_tail(e.stderr)
+        detail = f"; its stderr so far: {err}" if err else ""
+        raise RuntimeError(f"git {args[0]} did not finish within {timeout} s in {root}, or left a process "
+                           f"holding its output open; it was killed, but it or a process it started may still "
+                           f"be running{detail}{note}") from e
+    except subprocess.CalledProcessError as e:
+        err = stderr_tail(e.stderr)
+        detail = f": {err}" if err else ""
+        raise RuntimeError(f"git {args[0]} failed in {root}{detail}{note}; this lint needs a git checkout") from e
+    except OSError as e:
+        if e.errno in SYSTEM_ERRNOS or getattr(e, "winerror", None) in SYSTEM_WINERRORS:
+            raise RuntimeError(f"git could not be started for `git {args[0]}` in {root}: {e}; the system could "
+                               f"not start a process, which is not a fault of git (the error says why)") from e
+        if e.errno in STORAGE_ERRNOS:
+            raise RuntimeError(f"git could not be started for `git {args[0]}` in {root}: {e}; the file system "
+                               f"holding git failed (a failing disk, a stale network handle or a dead mount), "
+                               f"which is not a fault of git") from e
+        # git missing from PATH, not executable, or not a program this system can run
+        raise RuntimeError(f"git could not be started for `git {args[0]}` in {root}: {e}; this lint needs git") from e
+    except ValueError as e:  # an argument or environment value the OS cannot pass (a NUL, say)
+        raise RuntimeError(f"git could not be started for `git {args[0]}` in {root}: {e}; an argument or "
+                           f"environment value cannot be passed to a process") from e
+
+
+def repo_env(root):
+    """(os.environ without the variables git treats as repository-local, a note naming the ones removed).
+
+    The variables are git's own list (`git rev-parse --local-env-vars`). A GIT_DIR,
+    GIT_WORK_TREE or GIT_INDEX_FILE left set by a hook or `rebase -x` would otherwise
+    point the call at another repository or index. The list needs no repository, so
+    it is read in `root` with the caller's environment. Dropping GIT_CONFIG_PARAMETERS
+    and GIT_CONFIG_COUNT also drops `-c` settings passed through the environment
+    (safe.directory in a container, say). The note is empty when nothing was removed.
+    """
+    local = set(run_git(root, "rev-parse", "--local-env-vars").decode("utf-8", "replace").split())
+    # Windows environment names are case-insensitive; elsewhere git reads only the exact name.
+    removed = sorted(k for k in os.environ if (k.upper() if os.name == "nt" else k) in local)
+    note = f" (run without the caller's repository-local {', '.join(removed)})" if removed else ""
+    return {k: v for k, v in os.environ.items() if k not in removed}, note
+
+
+def run_repo_git(root, *args, timeout=GIT_TIMEOUT, input=None, with_stderr=False):
+    """run_git() with repo_env(): the usual call for a command on the real repository."""
+    env, note = repo_env(root)
+    return run_git(root, *args, env=env, note=note, timeout=timeout, input=input, with_stderr=with_stderr)
+
+
+# The remedy ls_files() names for skip-worktree entries. It must not discard the local edits
+# a skip-worktree bit can hide; the self-test pins what it says and what it must never say.
+SKIP_WORKTREE_REMEDY = (
+    "`git sparse-checkout disable` clears the bits, restores missing files and keeps local edits. It also "
+    "sets extensions.worktreeConfig in the repository's config and writes its sparse settings, switched "
+    "off, to the worktree's config.worktree. If no worktree of the repository needs a config.worktree of "
+    "its own, `git config --unset extensions.worktreeConfig` undoes that (unless it was set before: "
+    "`git config extensions.worktreeConfig`, run before the disable, shows whether it was). To "
+    "check, look for config.worktree files under `git rev-parse --git-common-dir` (the main worktree's at "
+    "its top, a linked worktree's under worktrees/<name>/): one holding anything but the switched-off "
+    "sparse settings is needed. In a submodule, the disable also moves core.worktree from the "
+    "repository's config into that config.worktree, so the file is then needed and "
+    "extensions.worktreeConfig must stay set")
+
+
+class SkipWorktreeError(RuntimeError):
+    """ls_files() found a skip-worktree entry the caller reads. A caller that falls back to a
+    directory walk when git fails must not fall back on this one: the walk would read the
+    absent or stale work-tree copy the refusal is about."""
+
+
+def ls_files(root, *args, reads=None, timeout=GIT_TIMEOUT):
+    """Paths `git ls-files -z -t *args` lists in root, in git's order, as str (os.fsdecode).
+
+    `reads(path)` says whether the caller reads that path from the work tree (default: every
+    path); a skip-worktree entry it reads is refused with SkipWorktreeError (a RuntimeError), and
+    any failure or overrun of git with a RuntimeError. Pass only options that keep git's one-entry-per-path `-t` output (not `-s`,
+    `-u`, `--format` or `--debug`).
+    """
+    env, note = repo_env(root)
+    out = run_git(root, "ls-files", "-z", "-t", *args, env=env, note=note, timeout=timeout)
+    # Each entry is "<status> <path>"; S marks a skip-worktree entry (a sparse checkout, or
+    # `update-index --skip-worktree`), whose work-tree copy is absent or not what git tracks.
+    entries = [(e[:1], os.fsdecode(e[2:])) for e in out.split(b"\0") if e]
+    skipped = sorted(p for status, p in entries if status == b"S" and (reads is None or reads(p)))
+    if skipped:
+        raise SkipWorktreeError(f"skip-worktree entries in {root} (a sparse checkout?): {skipped}; this lint reads "
+                           f"the work tree, so run it in a full checkout. {SKIP_WORKTREE_REMEDY}")
+    return [p for _, p in entries]

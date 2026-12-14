@@ -303,12 +303,13 @@ test_split_interlock_tripwire.py. Zero third-party dependencies (stdlib only).
 from __future__ import annotations
 
 import re
-import subprocess
 import sys
 from pathlib import Path
 from typing import Callable, NamedTuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "scripts" / "ci"))
+import bounded_git  # noqa: E402  (bounded git listing, #9637)
 SELF = Path(__file__).resolve()
 
 SEARCH_ROOTS = ["agents/core/src", "server/core/src", "common/include"]
@@ -2347,12 +2348,13 @@ def _selfcheck() -> None:
 
 
 def _scanned_files() -> list[Path]:
-    out = subprocess.run(
-        ["git", "ls-files", "--", *SEARCH_ROOTS],
-        cwd=REPO_ROOT, capture_output=True, text=True, check=True,
-    ).stdout
+    # Only the Guardian/Spark basenames are read, so only a skip-worktree one of them is refused.
+    tracked = bounded_git.ls_files(
+        REPO_ROOT, "--", *SEARCH_ROOTS,
+        reads=lambda rel: FILE_BASENAME_RE.match(rel.rsplit("/", 1)[-1]) is not None,
+    )
     files = []
-    for rel in out.splitlines():
+    for rel in tracked:
         p = REPO_ROOT / rel
         if p == SELF or not p.is_file():
             continue

@@ -42,6 +42,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts" / "ci"))
+import bounded_git  # noqa: E402  (bounded git listing, #9637)
 OPTIONS = ROOT / "meson.options"
 BUILD = ROOT / "meson.build"
 SETUP = ROOT / "scripts" / "setup.sh"
@@ -126,9 +128,10 @@ def problems(options: str, build: str, other_builds: dict) -> list:
 
 
 def other_meson_builds() -> dict:
-    out = subprocess.run(["git", "ls-files", "*meson.build"], cwd=ROOT,
-                         capture_output=True, text=True)
-    paths = out.stdout.split() if out.returncode == 0 else []
+    if not (ROOT / ".git").exists():
+        paths = []  # not a git checkout (a source tarball): no other meson.build is checked
+    else:
+        paths = bounded_git.ls_files(ROOT, "*meson.build")  # in a checkout, a failed listing fails
     return {p: (ROOT / p).read_text(encoding="utf-8") for p in paths
             if p != "meson.build" and (ROOT / p).is_file()}
 

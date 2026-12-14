@@ -639,6 +639,13 @@ jobs:
           YUZU_REQUIRE_PYYAML: '1'
         run: python3 -I tests/test_metadata_action_flavor.py
 
+      # The one bounded way the lints run git on the real repository (#9637):
+      # scripts/ci/bounded_git.py's self-tests, and the check that every lint
+      # listing files with `git ls-files` uses it or records why not. Stdlib
+      # only.
+      - name: Bounded git helper
+        run: python3 -I tests/test_bounded_git.py
+
       # Agent-bundle release verification (#7529): build-agent-bundle.sh
       # verifies SHA256SUMS' cosign signature (exact identity per signing era)
       # before use and matches each file to its own line. Offline: stub gh and

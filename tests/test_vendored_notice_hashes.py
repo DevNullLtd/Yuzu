@@ -32,13 +32,14 @@ Stdlib only; never edits the checkout (the self-tests use a scratch copy).
 import hashlib
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts" / "ci"))
+import bounded_git  # noqa: E402  (bounded git listing, #9637)
 NOTICE_ROOTS = ("server/core/static", "server/core/vendor")
 
 HEX64 = re.compile(r"\b[0-9a-f]{64}\b")
@@ -50,10 +51,11 @@ ROW = re.compile(r"^\s*([0-9a-f]{64})\s+(\d+)\s+(\S+)\s*$")
 def tracked_notices(root: Path):
     """The tracked *-NOTICE.txt files under NOTICE_ROOTS (falls back to a walk off git)."""
     try:
-        out = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--", *NOTICE_ROOTS],
-                             capture_output=True, check=True).stdout.decode()
-        names = [n for n in out.split("\0") if n]
-    except (OSError, subprocess.CalledProcessError):
+        # Only the NOTICEs are read from the listing, so only a skip-worktree one is refused.
+        names = bounded_git.ls_files(root, "--", *NOTICE_ROOTS, reads=lambda n: n.endswith("-NOTICE.txt"))
+    except bounded_git.SkipWorktreeError:
+        raise  # the walk below would read the absent or stale copy
+    except RuntimeError:
         names = [str(p.relative_to(root)) for r in NOTICE_ROOTS for p in (root / r).rglob("*")]
     return sorted(root / n for n in names if n.endswith("-NOTICE.txt"))
 

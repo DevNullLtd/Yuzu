@@ -10,11 +10,12 @@ find_program() of a python interpreter outside the single definition.
 """
 import os
 import re
-import subprocess
 import sys
 import unittest
 
 REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, os.path.join(REPO, "scripts", "ci"))
+import bounded_git  # noqa: E402  (bounded git listing, #9637)
 LOOKUP = re.compile(r"find_program\(\s*'python")
 FIND_INSTALLATION = re.compile(r"find_installation\(")
 
@@ -24,12 +25,9 @@ class MesonPythonLookup(unittest.TestCase):
         # Tracked files only: walking the tree would also scan build dirs and
         # vcpkg_installed (third-party meson.build files, minutes of I/O).
         try:
-            files = subprocess.run(
-                ["git", "-C", REPO, "ls-files", "*meson.build"],
-                capture_output=True, text=True, check=True, timeout=60,
-            ).stdout.split()
-        except (OSError, subprocess.SubprocessError):
-            self.skipTest("git unavailable: cannot list tracked meson.build files")
+            files = bounded_git.ls_files(REPO, "*meson.build")
+        except RuntimeError as e:
+            self.skipTest(f"cannot list tracked meson.build files: {e}")
         offenders, installations = [], []
         for rel in files:
             with open(os.path.join(REPO, rel), encoding="utf-8") as f:
