@@ -1419,11 +1419,24 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             }
         }
 
+        // The twins' definition-read rule. Refused or unwired: no definition is read and the
+        // forms come from the manifest. The tab says why only for a refusal.
+        std::optional<bool> definition_read; // nullopt = the rule is not wired
+        if (deps_.definition_read_fn && deps_.auth_fn) {
+            const auto session = deps_.auth_fn(req, res);
+            if (!session) return;
+            definition_read = deps_.definition_read_fn(*session);
+        }
+        HwActionSources sources = action_sources();
+        if (!definition_read.value_or(false))
+            sources.schema_fn = nullptr;
         const std::vector<HwActionRow> rows =
-            build_hw_action_rows(*plugins, agent_os, action_sources(), deps_.containment_ui);
+            build_hw_action_rows(*plugins, agent_os, sources, deps_.containment_ui);
         (void)detail::try_persist_audit(deps_.audit_fn, req, "hardware.actions.view", "success",
                                         "Agent", id, hw_action_audit_detail(rows.size()));
-        send_html(res, render_hardware_actions_lens(id, hostname, rows, HwActionsState::Ready));
+        send_html(res, render_hardware_actions_lens(
+                           id, hostname, rows, HwActionsState::Ready,
+                           /*definitions_refused=*/definition_read == false));
     });
 
     // -- Fragment: dispatch-result poll for the Actions lens --

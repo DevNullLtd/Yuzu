@@ -104,8 +104,8 @@ using HwSchemaFn = std::function<std::optional<std::unordered_map<std::string, s
 /// no manifest documents that plugin.
 using HwManifestFn = std::function<std::optional<std::string>(const std::string& plugin)>;
 
-/// May this session be shown parameters derived from an instruction definition? The twins' rule:
-/// production wires ONE closure over `may_read_hw_definition_parameters` for both of them.
+/// May this session be shown parameters derived from an instruction definition? Production wires
+/// ONE closure over `may_read_hw_definition_parameters` for the lens and both twins.
 using HwDefinitionReadFn = std::function<bool(const auth::Session&)>;
 
 /// The providers the catalogue is built from. Every member may be empty; an empty provider

@@ -1452,7 +1452,12 @@ place, **Hardware** and **Software**, each its own page:
     classification, authorization, the destructive gate, and audit all apply exactly as
     they do for every other caller of that route. Viewing the catalogue needs
     `Inventory:Read`; without `Execution:Execute` for the device you see an honest note
-    instead of a form that would only fail on submit. Audited as `hardware.actions.view`
+    instead of a form that would only fail on submit. Parameters taken from instruction
+    definitions are shown only to a caller with a global `InstructionDefinition:Read` grant
+    (a management-group role does not count; with RBAC off, a user with no role assignment
+    does not have it either). Anyone else gets forms built from the plugin's own documented
+    inputs, and the tab says that the definition details are not shown.
+    Audited as `hardware.actions.view`
     (the catalogue was viewed) and `hardware.action.result` (a dispatched action's
     result reached a terminal state — rendered, empty, failed, or timed out; the verb
     records that the *result view* was shown to the operator, not whether the

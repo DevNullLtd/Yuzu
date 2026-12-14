@@ -144,7 +144,8 @@ std::string syntax_block(const ActionFormSpec& form) {
 } // namespace
 
 std::string render_hardware_actions_lens(const std::string& agent_id, const std::string& hostname,
-                                         const std::vector<HwActionRow>& rows, HwActionsState state) {
+                                         const std::vector<HwActionRow>& rows, HwActionsState state,
+                                         bool definitions_refused) {
     std::string extra_css = R"css(<style>
   .hw-actctrl{margin:0 0 12px}
   details.hw-plugin{margin-bottom:12px;border:1px solid var(--line);border-radius:var(--rad-panel);background:var(--surface)}
@@ -196,6 +197,10 @@ std::string render_hardware_actions_lens(const std::string& agent_id, const std:
     std::string h = extra_css;
     h += "<div class=\"hw-actctrl\"><input class=\"hw-search\" placeholder=\"Filter actions&hellip;\" "
          "oninput=\"gpSearch(this)\" data-gpf=\"hwact\"></div>";
+    if (definitions_refused)
+        h += "<div class=\"hw-hint\">Parameter details from instruction definitions are not shown. "
+             "They need a fleet-wide <b>InstructionDefinition:Read</b> permission (a "
+             "management-group role does not count).</div>";
 
     std::string current_plugin;
     for (const auto& row : rows) {

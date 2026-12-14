@@ -165,8 +165,11 @@ enum class HwActionsState { Ready, Offline, NoExecute, Unavailable };
 /// session (actions dispatch to a connected agent only); `NoExecute` = the caller
 /// lacks Execution:Execute for this device (the list/CI-record Read gate already
 /// passed — this is a stricter probe, same idiom as the Live-info panel).
+/// `definitions_refused` adds a note to a Ready list: the caller may not see the parameters
+/// taken from instruction definitions.
 std::string render_hardware_actions_lens(const std::string& agent_id, const std::string& hostname,
-                                         const std::vector<HwActionRow>& rows, HwActionsState state);
+                                         const std::vector<HwActionRow>& rows, HwActionsState state,
+                                         bool definitions_refused = false);
 
 /// The Run button's dispatch result panel. Ordering here matches
 /// `device_routes.cpp`'s live-info result idiom: Pending polls again via
@@ -287,9 +290,9 @@ public:
     using AgentVersionFn = std::function<std::optional<std::string>(const std::string& agent_id)>;
     /// One plugin's plugin-docs manifest JSON (see `HwManifestFn`).
     using ManifestFn = HwManifestFn;
-    /// May this session be shown parameters derived from an instruction definition by the actions
-    /// twin? Production wires one closure in server.cpp: `may_read_hw_definition_parameters` over
-    /// the RBAC store.
+    /// May this session be shown parameters derived from an instruction definition by the Actions
+    /// lens and its twins? Production wires one closure in server.cpp:
+    /// `may_read_hw_definition_parameters` over the RBAC store.
     using DefinitionReadFn = HwDefinitionReadFn;
 
     /// The catalogue's agent-OS provider over the CI record's identity (`CiRead::RecordOnly`),
@@ -392,8 +395,8 @@ public:
         ScopedProbeFn scoped_probe_fn;
         const std::unordered_map<std::string, std::string>* action_descriptions{nullptr};
         ManifestFn manifest_fn;           // parameter hints (R2.5)
-        /// GET /api/v1/hardware/{id}/actions: empty omits the definition-derived parameters for
-        /// every caller. The lens does not ask (it shows them to whoever it shows the lens to).
+        /// Who sees definition-derived parameters, on the Actions lens and on
+        /// GET /api/v1/hardware/{id}/actions: empty omits them for every caller.
         DefinitionReadFn definition_read_fn;
         SyncDispatchFn sync_dispatch_fn;  // Sync now (R2.3)
         AgentVersionFn agent_version_fn;  // Sync now version floor (R2.3)

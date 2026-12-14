@@ -122,7 +122,7 @@ struct FakeGateRig {
     test::TestRouteSink sink;
     HardwareRoutes routes;
 
-    enum class Unwire { None, Actions, ScopedPerm, DefinitionRead };
+    enum class Unwire { None, Actions, ScopedPerm, DefinitionRead, Auth };
 
     explicit FakeGateRig(Unwire unwire = Unwire::None) {
         HardwareRoutes::Deps deps;
@@ -147,6 +147,11 @@ struct FakeGateRig {
             return ok;
         };
         deps.definition_read_fn = [this](const auth::Session&) { return allow_definition_read; };
+        // The lens's own probe for Execution:Execute.
+        deps.scoped_probe_fn = [this](const httplib::Request&, const std::string&,
+                                      const std::string&, const std::string&) {
+            return allow_execute;
+        };
         // The lens hides containment actions; the twin must not.
         deps.containment_ui = false;
         if (unwire == Unwire::Actions)
@@ -155,6 +160,8 @@ struct FakeGateRig {
             deps.scoped_perm_fn = nullptr;
         if (unwire == Unwire::DefinitionRead)
             deps.definition_read_fn = nullptr;
+        if (unwire == Unwire::Auth)
+            deps.auth_fn = nullptr;
         routes.register_routes(sink, std::move(deps));
     }
 
@@ -337,6 +344,51 @@ TEST_CASE("route: GET actions - without InstructionDefinition:Read only the mani
     CHECK(rig.fakes.schema_calls == 0);
     CHECK(param_names(data, "demo", "typed").empty());
     CHECK(param_names(data, "demo", "hinted") == std::vector<std::string>{"path"});
+}
+
+constexpr const char* kDefinitionsNote =
+    "Parameter details from instruction definitions are not shown.";
+
+TEST_CASE("route: actions lens - a permitted caller gets the definition parameters and no note",
+          "[hardware][route][actions]") {
+    FakeGateRig rig;
+    auto res = rig.get("/fragments/hardware/ci/actions?id=agent-1");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    CHECK(rig.fakes.schema_calls > 0);
+    CHECK(res->body.find("name=\"p_mode\"") != std::string::npos);
+    CHECK(res->body.find("name=\"p_path\"") != std::string::npos);
+    CHECK(res->body.find(kDefinitionsNote) == std::string::npos);
+    // The lens's containment filter is unchanged.
+    CHECK(res->body.find("data-action=\"quarantine\"") == std::string::npos);
+}
+
+TEST_CASE("route: actions lens - without InstructionDefinition:Read no definition is read",
+          "[hardware][route][actions]") {
+    FakeGateRig rig;
+    rig.allow_definition_read = false;
+    auto res = rig.get("/fragments/hardware/ci/actions?id=agent-1");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    CHECK(rig.fakes.schema_calls == 0);
+    CHECK(res->body.find("name=\"p_mode\"") == std::string::npos);
+    CHECK(res->body.find("name=\"p_path\"") != std::string::npos);
+    CHECK(res->body.find(kDefinitionsNote) != std::string::npos);
+    CHECK(res->body.find("InstructionDefinition:Read") != std::string::npos);
+}
+
+TEST_CASE("route: actions lens - an unwired definition rule or auth hook reads no definition",
+          "[hardware][route][actions]") {
+    const auto unwire = GENERATE(FakeGateRig::Unwire::DefinitionRead, FakeGateRig::Unwire::Auth);
+    FakeGateRig rig(unwire);
+    auto res = rig.get("/fragments/hardware/ci/actions?id=agent-1");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    CHECK(rig.fakes.schema_calls == 0);
+    CHECK(res->body.find("name=\"p_mode\"") == std::string::npos);
+    CHECK(res->body.find("name=\"p_path\"") != std::string::npos);
+    // Not a refused caller, so no permission note.
+    CHECK(res->body.find(kDefinitionsNote) == std::string::npos);
 }
 
 TEST_CASE("route: GET actions - a failed audit write serves the list and flags the gap",

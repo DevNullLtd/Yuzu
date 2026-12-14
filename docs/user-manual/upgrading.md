@@ -11,6 +11,14 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## The Actions tab shows definition parameters only with `InstructionDefinition:Read`
+
+**What changed.** The **Actions** tab on a device's Hardware record now takes parameters from instruction definitions only for a caller with a global `InstructionDefinition:Read` grant, the rule `GET /api/v1/hardware/{id}/actions` and the MCP tool `list_device_actions` apply. A management-group role does not count, and with RBAC off a user with no role assignment does not have the grant either.
+
+**What you see.** Without the grant, the forms come from the plugin documentation built into the server (an action it does not document gets the free-form `key=value` box), and the tab says that the definition details are not shown.
+
+**What to do.** Give a fleet-wide role with `InstructionDefinition:Read` to anyone who should keep seeing this deployment's definition parameters on the tab. Running an action is checked as before.
+
 ## ⚠️ Breaking: a group row of a built-in role other than `Operator` or `Viewer` confers nothing, and group roles and service-token minting need the fleet-wide permission (#7858)
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page). A return to an earlier build is not a supported path.

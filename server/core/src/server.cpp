@@ -23797,7 +23797,7 @@ private:
                 return std::nullopt;
             return doc->json;
         };
-        // Who the action-catalogue twins show definition-derived parameters to: the soft
+        // Who the Actions lens and its twins show definition-derived parameters to: the soft
         // InstructionDefinition:Read check /api/v1/discover/plugins makes; the helper refuses a
         // service-scoped token.
         const HardwareRoutes::DefinitionReadFn hw_definition_read_fn =
