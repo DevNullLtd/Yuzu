@@ -140,13 +140,14 @@ using Vals = VariableValues;
 /// render() with the inputs spelled out one by one.
 std::expected<RenderedRequest, RenderFault> go(const RequestDefinition& d, const Vals& v,
                                                std::string_view prefix = "",
-                                               std::string_view key = "", AuthInjection auth = {}) {
+                                               std::string_view key = "",
+                                               const AuthInjection& auth = {}) {
     return render(d, RenderInput{prefix, auth, v, key});
 }
 
 std::optional<RenderFault> fault_of(const RequestDefinition& d, const Vals& v,
                                     std::string_view prefix = "", std::string_view key = "",
-                                    AuthInjection auth = {}) {
+                                    const AuthInjection& auth = {}) {
     const auto r = go(d, v, prefix, key, auth);
     return r ? std::nullopt : std::optional<RenderFault>{r.error()};
 }
@@ -493,7 +494,7 @@ TEST_CASE("T9r render body: bad text refused without a throw", "[outbound_render
 
 TEST_CASE("T17r render bounds: rendered body, path and query", "[outbound_render]") {
     // The cap is on the RENDERED bytes: exactly 256 KiB is accepted, one more is refused.
-    constexpr std::size_t kCap = 256 * 1024;
+    constexpr std::size_t kCap = std::size_t{256} * 1024;
     const auto padded = [](std::size_t pad) {
         RequestDefinition d = bare();
         d.body_template = json::array({json(std::string(pad, 'a'))}); // ["<pad>"] is pad + 4 bytes
@@ -573,7 +574,7 @@ TEST_CASE("T17r render bounds: rendered body, path and query", "[outbound_render
     // Too many path segments, query parameters or headers for any definition.
     RequestDefinition many = bare();
     for (int i = 0; i < 33; ++i)
-        many.path_segments.push_back(Constant{"a"});
+        many.path_segments.emplace_back(Constant{"a"});
     CHECK(fault_of(many, {}) == Fault::BadDefinition);
     RequestDefinition mq = bare();
     for (int i = 0; i < 33; ++i)
@@ -723,7 +724,7 @@ TEST_CASE("T33r render wire key: refusals", "[outbound_render]") {
 
     // A wire key where the validator would refuse it is not rendered, even with a valid key.
     RequestDefinition hp = mutation_a_header(); // header carrier: no wire key in the path
-    hp.path_segments.push_back(WireKeyRef{});
+    hp.path_segments.emplace_back(WireKeyRef{});
     CHECK(validate_definition(hp).has_value());
     CHECK(fault_of(hp, kHello, "", "abc") == Fault::BadDefinition);
     RequestDefinition hb = mutation_a_header(); // header carrier: no wire key in the body
@@ -731,7 +732,7 @@ TEST_CASE("T33r render wire key: refusals", "[outbound_render]") {
     CHECK(validate_definition(hb).has_value());
     CHECK(fault_of(hb, kHello, "", "abc") == Fault::BadDefinition);
     RequestDefinition uq = mutation_d(); // unkeyed: no wire key anywhere
-    uq.path_segments.push_back(WireKeyRef{});
+    uq.path_segments.emplace_back(WireKeyRef{});
     CHECK(fault_of(uq, kHello, "", "abc") == Fault::BadDefinition);
     RequestDefinition ub = mutation_d();
     ub.body_template = json::parse(R"({"ref":{"$wire_key":true}})");
@@ -1077,7 +1078,6 @@ TEST_CASE("T-SWEEP encoder position: every position encodes", "[outbound_render]
         const auto r = encode_for(p, "a b");
         switch (p) {
         case EncoderPosition::PathSegment:
-            return r == "a%20b";
         case EncoderPosition::QueryValue:
             return r == "a%20b";
         case EncoderPosition::HeaderValue:
@@ -1258,7 +1258,7 @@ TEST_CASE("render is total: hostile unvalidated definitions", "[outbound_render]
          }},
         {"path segment of the wire key with no class",
          [](RequestDefinition& d) {
-             d.path_segments.push_back(WireKeyRef{});
+             d.path_segments.emplace_back(WireKeyRef{});
          }},
         {"body on a read",
          [](RequestDefinition& d) {
@@ -1321,7 +1321,7 @@ TEST_CASE("render is total: hostile unvalidated definitions", "[outbound_render]
          [](RequestDefinition& d) {
              d.path_segments.clear();
              for (int i = 0; i < 32; ++i)
-                 d.path_segments.push_back(VariableRef{"item"});
+                 d.path_segments.emplace_back(VariableRef{"item"});
              d.variables = {string_var("item", 4096)};
          },
          true},

@@ -74,27 +74,10 @@ TEST_CASE("T30 delta-seconds: 0, 120, leading zeros", "[outbound_retry_after]") 
 TEST_CASE("T30 delta-seconds refusals: empty, sign, decimal, hex, inner space, trailing junk, "
           "comma list, over 128 bytes",
           "[outbound_retry_after]") {
-    for (const char* bad : {"",
-                            " ",
-                            "\t",
-                            "+5",
-                            "-5",
-                            "-0",
-                            "1.5",
-                            "1.",
-                            ".5",
-                            "0x10",
-                            "1e3",
-                            "1 2",
-                            "12a",
-                            "a12",
-                            "120s",
-                            "120;",
-                            "\x01"
-                            "5",
-                            "5\r",
-                            "5\n",
-                            "\xEF\xBC\x95" /* a full-width five */}) {
+    for (const char* bad :
+         {"",     " ",    "\t",       "+5",  "-5",  "-0",          "1.5",
+          "1.",   ".5",   "0x10",     "1e3", "1 2", "12a",         "a12",
+          "120s", "120;", "\x01\x35", "5\r", "5\n", "\xEF\xBC\x95" /* a full-width five */}) {
         INFO("value: " << bad);
         CHECK_FALSE(delay_of(bad).has_value());
     }
@@ -146,7 +129,7 @@ TEST_CASE("T30 IMF-fixdate: future, past gives 0, equal gives 0, rounds up",
     CHECK(delay_of(date, kT0 - 1) == 1);
     CHECK(delay_of(date, kT0) == 0);     // equal to now
     CHECK(delay_of(date, kT0 + 1) == 0); // in the past
-    CHECK(delay_of(date, kT0 + 86400 * 365) == 0);
+    CHECK(delay_of(date, kT0 + 86400LL * 365) == 0);
     CHECK(delay_of(date, 0) == kSaturated); // 1994 seen from 1970 is far over 366 days
     // A date a day or more out is not clamped to the request life (only to 366 days).
     CHECK(delay_of(date, kT0 - 86400) == 86400);
