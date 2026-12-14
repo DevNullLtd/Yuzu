@@ -1883,6 +1883,132 @@ TEST_CASE("file_search driver: a changed unit set between slices ends the search
     CHECK(starts(row_of(two, "search|"), "search|failed|mount_table_changed|"));
 }
 
+/// Two lettered NTFS volumes, a control file on each, searched as every volume: C: is unit 0, D: unit 1.
+void two_volume_world(Rig& rig) {
+    rig.b.os = Os::windows;
+    rig.mounts = Mounts{};
+    rig.mounts.add("/C:", "NTFS", "0:5").add("/D:", "NTFS", "0:6");
+    rig.fs.add_file("/C:/yuzu-fs-control-1.bin", "");
+    rig.fs.add_file("/D:/yuzu-fs-control-2.bin", "");
+}
+
+const std::string kAllVolumes{fsr::kAllVolumesRoot};
+
+TEST_CASE("file_search driver: an all-volumes volume that appears, vanishes or is re-pointed ends the search mount_table_changed",
+          "[file_search][file_search_driver]") {
+    enum class Change { appears, vanishes, repointed, unreadable };
+    for (const Change change : {Change::appears, Change::vanishes, Change::repointed, Change::unreadable}) {
+        INFO(static_cast<int>(change));
+        Rig rig;
+        two_volume_world(rig);
+        const SliceResult one = checked_slice(make_request(kCtl, kAllVolumes), rig.b);
+        REQUIRE_FALSE(one.cursor.empty());
+        rig.mounts = Mounts{};
+        switch (change) {
+        case Change::appears:
+            rig.mounts.add("/C:", "NTFS", "0:5").add("/D:", "NTFS", "0:6").add("/E:", "NTFS", "0:7");
+            break;
+        case Change::vanishes:
+            rig.mounts.add("/C:", "NTFS", "0:5");
+            break;
+        case Change::repointed: // D: now names another volume
+            rig.mounts.add("/C:", "NTFS", "0:5").add("/D:", "NTFS", "0:60");
+            break;
+        case Change::unreadable: // D: was identified, now its facts did not answer: never read as unchanged
+            rig.mounts.add("/C:", "NTFS", "0:5").add("/D:", "unreadable", "0:6");
+            break;
+        }
+        for (int attempt = 0; attempt < 2; ++attempt) { // the old cursor stays refused
+            const SliceResult two = checked_slice(make_request(kCtl, kAllVolumes, "files", one.cursor), rig.b);
+            CHECK(two.status == Status::failed);
+            CHECK(two.reason == "mount_table_changed");
+            CHECK(two.cursor.empty());
+            CHECK(count_rows(Run{{two}}, "match|") == 0);
+        }
+    }
+}
+
+TEST_CASE("file_search driver: a refused volume appearing mid all-volumes search is re-reported and the search continues",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    two_volume_world(rig);
+    const SliceResult one = checked_slice(make_request(kCtl, kAllVolumes), rig.b);
+    REQUIRE_FALSE(one.cursor.empty());
+    rig.mounts.add("/E:", "removable", "0:7");
+    const SliceResult two = checked_slice(make_request(kCtl, kAllVolumes, "files", one.cursor), rig.b);
+    CHECK(two.status == Status::ok);
+    CHECK(count_rows(Run{{two}}, "volume|/E:|removable|not_searched|fstype_not_allowed|") == 1);
+    CHECK(count_rows(Run{{two}}, "match|") == 1);
+    CHECK_FALSE(starts(row_of(two, "coverage|"), "coverage|complete|")); // the refused volume reads partial
+}
+
+TEST_CASE("file_search driver: one of several all-volumes units flipping its source is mount_table_changed, never source_changed",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    two_volume_world(rig);
+    const SliceResult one = checked_slice(make_request(kCtl, kAllVolumes), rig.b);
+    REQUIRE_FALSE(one.cursor.empty());
+    rig.mounts = Mounts{};
+    rig.mounts.add("/C:", "NTFS", "0:5").add("/D:", "NTFS", "0:6", "/", std::string(kNtfsEnumSource)); // only D: flips
+    const SliceResult two = checked_slice(make_request(kCtl, kAllVolumes, "files", one.cursor), rig.b);
+    CHECK(two.status == Status::failed);
+    CHECK(two.reason == "mount_table_changed"); // the swapped-source hash is exact for a one-unit plan only
+    CHECK(two.cursor.empty());
+}
+
+TEST_CASE("file_search driver: a cursor issued under another key is bad_cursor for an all-volumes search",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    two_volume_world(rig);
+    const SliceResult one = checked_slice(make_request(kCtl, kAllVolumes), rig.b);
+    REQUIRE_FALSE(one.cursor.empty());
+    rig.b.cursor_key = test_key(0x43); // another process: every earlier cursor is refused before the slot
+    rig.mount_reads = 0;
+    const SliceResult two = checked_slice(make_request(kCtl, kAllVolumes, "files", one.cursor), rig.b);
+    CHECK(two.status == Status::invalid);
+    CHECK(two.reason == "bad_cursor");
+    CHECK(rig.mount_reads == 0);
+}
+
+TEST_CASE("file_search driver: a gap in the first all-volumes unit with a clean second one ends partial",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    two_volume_world(rig);
+    rig.fs.dangling_dir("/C:/bad"); // a folder of unit 0 that cannot be listed
+    const Run run = search(rig, kCtl, kAllVolumes);
+    REQUIRE(run.slices.size() == 2);
+    CHECK(found(run) == Strs{"/C:/yuzu-fs-control-1.bin", "/D:/yuzu-fs-control-2.bin"});
+    CHECK(row_of(run.slices[0], "gap|") == "gap|/C:/bad|dir_unreadable");
+    CHECK(row_of(run.slices[1], "volume|").find("volume|/D:|NTFS|complete|none|") == 0); // the clean unit
+    CHECK_FALSE(complete(run));                                                         // the gap is carried to the end
+    CHECK(row_of(run.last(), "coverage|").find("prior_gaps=1") != std::string::npos);
+}
+
+TEST_CASE("file_search driver: an unreadable or malformed mount table is a failed all-volumes search, never an empty plan",
+          "[file_search][file_search_driver]") {
+    Rig absent;
+    two_volume_world(absent);
+    absent.b.read_mounts = [](const std::string&) { return std::optional<yuzu::shared::MountTable>{}; };
+    Rig malformed;
+    two_volume_world(malformed);
+    malformed.b.read_mounts = [&malformed](const std::string&) {
+        auto table = malformed.mounts.table();
+        table.malformed = 1;
+        return std::optional<yuzu::shared::MountTable>(std::move(table));
+    };
+    Rig empty;
+    two_volume_world(empty);
+    empty.mounts = Mounts{};
+    for (Rig* rig : {&absent, &malformed, &empty}) {
+        const SliceResult r = checked_slice(make_request(kCtl, kAllVolumes), rig->b);
+        CHECK(r.status == Status::failed);
+        CHECK(r.reason == "mount_table_unreadable");
+        CHECK(r.cursor.empty());
+        CHECK(count_rows(Run{{r}}, "match|") == 0);
+        CHECK_FALSE(rig->slot.load());
+    }
+}
+
 TEST_CASE("file_search driver: a refused mount appearing between slices is reported, counted and does not end the search",
           "[file_search][file_search_driver]") {
     Rig rig;
