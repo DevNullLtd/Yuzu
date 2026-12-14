@@ -4813,7 +4813,10 @@ bool ExecutionTracker::record_dispatch_targets(const std::string& execution_id,
     for (const auto& t : targets) {
         std::string_view key = t.agent_id;
         if (key.size() > kMaxTargetIdBytes || key.find('\0') != std::string_view::npos) {
-            placeholders.push_back("invalid-id:" + std::to_string(placeholders.size()));
+            // The placeholder holds a space and angle brackets, which no enrolled agent id can
+            // (`auth::is_valid_new_agent_id`), so a device enrolled under any name can never
+            // match a stand-in row and be admitted on it.
+            placeholders.push_back("<invalid id " + std::to_string(placeholders.size()) + ">");
             key = placeholders.back();
         }
         auto [it, inserted] = unique.emplace(key, t.disposition);

@@ -8849,7 +8849,9 @@ with an empty state means no list was recorded for the run. The body never carri
 `scope_expression` or `parameter_values`.
 
 An unknown run and a run the caller cannot see answer the same `404` body. A confined caller's
-refusal is audited as `execution.targets.fetch` with `result=denied`. Every served page is audited
+refusal is audited as `execution.targets.fetch` with `result=denied`, best effort: a denial row that
+cannot be saved marks the `404` with `Sec-Audit-Failed: true` and the `404` stands. A request refused
+for a malformed parameter or cursor (`400`) writes no row, because nothing was served. Every served page is audited
 as `execution.targets.fetch`; if that row cannot be saved the call answers `503` with
 `Sec-Audit-Failed: true` and no rows. A read that cannot be served (a degraded tracker, or a
 confined caller whose identity cannot be resolved) is a `503` with `retry_after_ms` 5000, never an

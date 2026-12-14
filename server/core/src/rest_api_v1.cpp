@@ -15548,16 +15548,16 @@ void RestApiV1::register_routes(
                 statuses = std::move(*statuses_opt);
             }
 
-            std::optional<ExecutionTargetPage> page;
-            if (exec_opt) {
-                page = execution_tracker->get_targets_checked(exec_id, query, scope_arg);
-                if (!page) {
-                    res.status = 503;
-                    res.set_content(detail::a4_error(res, "execution tracker degraded",
-                                                     {.retry_after_ms = 5000}),
-                                    "application/json");
-                    return;
-                }
+            // Read for an unknown id too, so an unreadable target table answers 503 for a run
+            // that does not exist exactly as it does for one the caller cannot see: the status
+            // code must not tell the two apart (a missing run reads as an empty page).
+            auto page = execution_tracker->get_targets_checked(exec_id, query, scope_arg);
+            if (!page) {
+                res.status = 503;
+                res.set_content(detail::a4_error(res, "execution tracker degraded",
+                                                 {.retry_after_ms = 5000}),
+                                "application/json");
+                return;
             }
 
             if (!exec_opt || !execution_targets_visible(*exec_opt, statuses, page->visible_any,
@@ -15565,8 +15565,12 @@ void RestApiV1::register_routes(
                 // Audited only under an engaged scope, as the children route does: an
                 // unrestricted caller's unknown id is an ordinary 404, not a confinement decision.
                 if (gate.scope) {
-                    (void)audit_fn(req, "execution.targets.fetch", "denied", "Execution", exec_id,
-                                   "not found or outside caller's fleet-read scope cid=" + cid);
+                    // Best effort, as the children route's denial row is: nothing is served on
+                    // this path, so the 404 stands, and a row that does not persist marks the
+                    // response `Sec-Audit-Failed` so the gap is visible.
+                    (void)detail::emit_behavioral_audit(
+                        audit_fn, req, res, "execution.targets.fetch", "denied", "Execution",
+                        exec_id, "not found or outside caller's fleet-read scope cid=" + cid);
                 }
                 res.status = 404;
                 res.set_content(detail::error_json_a4(404, "execution not found", cid),
