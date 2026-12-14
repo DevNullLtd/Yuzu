@@ -50,9 +50,13 @@ A host that passes the plugin no data directory (a test harness) gets the plugin
 
 The file is owner-only (POSIX mode 0600; on Windows an owner-only access list). A link at `imprint.db` or at
 one of its three sidecar names (`-wal`, `-shm`, `-journal`) is refused, and a store that is not a regular
-file is refused. The data directory is resolved once and the store is opened through the resolved path, so a
-link at the directory itself is followed (a data directory legitimately sits behind a link on macOS). On
-Windows a file that another account owns, or that has more than one name, is refused as well.
+file is refused. On POSIX the data directory is resolved once and the store is opened through the resolved
+path, so a link at the directory itself is followed (a data directory legitimately sits behind a link on
+macOS). On Windows the directory is made absolute with no link in it resolved and the store is opened as
+given, so the store's directory is excluded from the index under that spelling only: a data directory reached
+through a junction, a directory symbolic link or another alias of the path is walked under its real spelling
+and is not excluded there. On Windows a file that another account owns, or that has more than one name, is
+refused as well.
 A store that cannot be made owner-only is not opened: on POSIX a mode that cannot be set, and on Windows
 a pass that left a file with the access list it already had or could not read a file's owner, refuse the
 open.
