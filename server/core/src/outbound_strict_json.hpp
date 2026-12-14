@@ -85,10 +85,11 @@ enum class JsonFault : std::uint8_t {
 
 /// The value at `ptr` in `doc`, or nullptr when there is none: a missing key, an array index
 /// that is out of range or not a canonical RFC 6901 index ("0" or no leading zero), the "-"
-/// token, or a path that steps into a scalar. The root pointer returns `&doc`. Never throws. A
+/// token, or a path that steps into a scalar. The root pointer returns `&doc`. Only an allocation
+/// failure throws (`std::bad_alloc`); it is never reported as "none". A
 /// malformed pointer string is refused earlier, by `json::json_pointer`'s own constructor, which
 /// is the caller's to handle. The returned pointer lives as long as `doc` is unmodified.
 [[nodiscard]] const nlohmann::json* pointer_get(const nlohmann::json& doc,
-                                                const nlohmann::json::json_pointer& ptr) noexcept;
+                                                const nlohmann::json::json_pointer& ptr);
 
 } // namespace yuzu::server::outbound
