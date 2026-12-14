@@ -695,6 +695,12 @@ private:
                 rec_.kernel_bytes_received_raw = ks.raw;
                 rec_.kernel_fin_counted = ks.fin;
                 rec_.kernel_tcp_state = ks.state;
+                // A reset after the FIN was already read: the read side saw the end of the stream
+                // and stopped, so the reset (EPIPE, the kernel's answer in CLOSE_WAIT) is only
+                // visible as the state. The server has not closed its side yet (the close is
+                // below) and sent no FIN, so TCP_CLOSE after a read EOF is taken to be a reset.
+                if (ks.state == TCP_CLOSE && rec_.peer_closed && !rec_.fin_sent)
+                    rec_.peer_reset = true;
             }
         }
         ::close(fd_);

@@ -337,7 +337,10 @@ struct ConnectionRecord {
 
     // How it ended
     bool peer_closed = false; ///< EOF from the client (FIN or close_notify)
-    bool peer_reset = false;  ///< ECONNRESET / EPIPE
+    /// ECONNRESET / EPIPE. Also set when the end sample finds TCP_CLOSE after the EOF was read and
+    /// the server sent no FIN: a reset that followed the client's FIN (`peer_closed` is then set
+    /// too).
+    bool peer_reset = false;
     /// "peer-closed", "peer-reset", "rst-sent", "cap", "stop", "drain-timeout", "write-failed",
     /// "read-error", "handshake-failed", "exception" or "done".
     std::string end_reason;
