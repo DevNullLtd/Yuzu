@@ -1407,9 +1407,9 @@ TEST_CASE("imprint baseline: a store that does not admit stores nothing and make
         const auto rows = *r.db->entry_count();
         INFO(why);
         if (std::string{why}.starts_with("a budget")) {
-            SettingsChange small;
-            small.budget_bytes = kMinBudgetBytes - kMiB;
-            REQUIRE(r.db->update_settings(small).has_value());
+            SettingsChange lowbudget;
+            lowbudget.budget_bytes = kMinBudgetBytes - kMiB;
+            REQUIRE(r.db->update_settings(lowbudget).has_value());
         } else if (std::string{why}.find("floor") != std::string::npos) {
             r.free_bytes = 0;
         } else {
@@ -1455,9 +1455,9 @@ TEST_CASE("imprint baseline: a budget under the minimum adds no eviction to the 
         r.listing_ids["/r"] = 77;
         r.add_file("/r/a", 1);
         fill_store(r, 40, 100, 3000);
-        SettingsChange small;
-        small.budget_bytes = 8 * kMiB;
-        REQUIRE(r.db->update_settings(small).has_value());
+        SettingsChange lowbudget;
+        lowbudget.budget_bytes = 8 * kMiB;
+        REQUIRE(r.db->update_settings(lowbudget).has_value());
         const std::function<bool()> go = [] { return false; };
         (void)run_tick(*r.db, go, 5);
         if (with_baseline)

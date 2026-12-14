@@ -2316,9 +2316,9 @@ TEST_CASE("imprint db: make_room reads the settings stored now, not the ones its
         CHECK(*s.db->make_room(fence, 100 * kGiB, 200, 2) == MakeRoom::stale);
     }
     SECTION("the budget moved under the minimum") {
-        SettingsChange small;
-        small.budget_bytes = kMinBudgetBytes - 1;
-        REQUIRE(s.db->update_settings(small).has_value());
+        SettingsChange lowbudget;
+        lowbudget.budget_bytes = kMinBudgetBytes - 1;
+        REQUIRE(s.db->update_settings(lowbudget).has_value());
         CHECK(*s.db->make_room(fence, 100 * kGiB, 200, 2) == MakeRoom::not_capped);
     }
     CHECK(count_of(s, "SELECT count(*) FROM paths") == names);
