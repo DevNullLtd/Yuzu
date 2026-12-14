@@ -2889,7 +2889,8 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
    - **2026-12-14 - `list_device_actions` refuses an engine credential that
      `GET /api/v1/hardware/{id}/actions` admits (#2146).** The two read the same
      list behind the same pair, `Inventory:Read` and `Execution:Execute` on the
-     device, and differ for this one caller class.
+     device. Apart from `/mcp/v1/` admission, which refuses a tierless
+     credential for every tool (#4309), they differ for this one caller class.
      - **What the code shows.** An engine credential's MCP tier is always
        `readonly` (`api_token_store.cpp`). The REST route's scoped gate decides
        an engine principal by its RBAC grants before any tier check. The MCP
