@@ -589,6 +589,16 @@ Measured with that block, all three calls answered `EPERM` with `Seccomp` 2. A d
    ExecStartPre=-/bin/rm -rf /var/lib/yuzu-agent/dmi /var/lib/yuzu-agent/dmi.tmp
    ```
 
+## New: two alerts for the Spark Service mechanism on Windows and Linux; the Linux one fires while containerised agents report (#8988)
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+**What changed.** Additive: the group `yuzu-fleet-spark-mechanism` in `docs/prometheus/yuzu-alerts.yml` gains `YuzuSparkServiceMechanismInertWindows` and `YuzuSparkServiceMechanismInertLinux`, both severity warning with a 10 minute hold. They read the same two server gauges as the File and Registry alerts, with `mechanism="service"`. No metric, agent or server behaviour changes.
+
+**What to do.** Nothing, unless you load `docs/prometheus/yuzu-alerts.yml` into Prometheus (no compose file the project ships loads it). If you do, and any Linux agent runs without a systemd system bus (typically a container), decide how to handle the Linux rule before you load the new file: see "What you may see".
+
+**What you may see.** The Linux rule counts every Linux agent that reports SparkEngine running and does not list `service`, whatever the reason. An agent with no systemd system bus (typically a container), a host with a bus but no systemd, and an agent built without libsystemd never list it, so the Linux rule starts firing 10 minutes after the rules load and stays firing while any such agent reports. You can silence `YuzuSparkServiceMechanismInertLinux` on its own (the Windows rule keeps working; the silence also hides real Linux Service failures), or start those agents with `--spark-disable`, which takes them out of the count and runs no SparkEngine on them. A Windows or Linux agent whose Service worker is dead, stalled or (Linux) without a systemd bus when you load the rules can raise the matching warning once the hold has passed. What the alerts mean, what to do about them, and their limits are in [guaranteed-state.md](guaranteed-state.md#a-dead-bus-less-or-stalled-service-worker-linux-and-windows).
+
 ## New: two alerts for the Spark File and Registry mechanisms on Windows (#2084)
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.

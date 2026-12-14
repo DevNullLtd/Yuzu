@@ -9992,6 +9992,356 @@ tests:
           - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
             value: 1
 
+  # ── YuzuSparkServiceMechanismInertWindows / YuzuSparkServiceMechanismInertLinux (#8988) ──
+  #
+  # The File and Registry query shape (cases SM1 to SM23b above) with mechanism="service", one
+  # rule per OS. The shape's own behaviour (gaps, replica moves, restarts) is pinned by the SM
+  # cases and is not repeated here; these cases pin what is specific to the Service rules: the
+  # selectors, the two OSes kept apart, macOS never selected, an all-absent Linux fleet (the
+  # container case), and the flapping limit. Unless a case isolates one OS, it feeds both OSes
+  # a deficit and selects both alerts at once.
+  #
+  # Boundaries measured with promtool 3.13.1 (the digest-pinned image) at a 1m sample and
+  # evaluation interval.
+  #
+  # Mutation-checked, each case run alone against each mutant of the rules' own text, applied to
+  # BOTH Service rules (RED cases listed); each mutation was also red with only the Windows rule
+  # mutated and with only the Linux rule mutated, except where noted:
+  #   `> 0` -> `>= 0`                 -> SV2 SV3 SV5 SV6 SV8 SV9
+  #   `> 0` -> `== 1`                 -> SV1 SV4
+  #   `for: 9m`                       -> SV1 SV3 SV4 SV6 SV10
+  #   `for: 11m`                      -> SV1 SV3 SV4 SV6 SV7 SV10
+  #   `for:` removed                  -> SV1 SV3 SV4 SV6 SV9 SV10
+  #   last_over_time -> max_over_time -> SV6 SV8 SV9
+  #   subquery window [4m:1m]         -> SV10
+  #   subquery removed (instant)      -> SV10
+  #   `or` fallback removed           -> SV4
+  #   fallback `* 0` removed          -> SV4
+  #   -> `sum by (os)`, or            -> SV1 SV3 SV4 SV6 SV7 SV8 SV10
+  #      `sum by (job, os, instance)`
+  #   mechanism="service" -> "file"   -> SV2 SV3 SV4 SV5 SV6 SV8 SV9
+  #   all os selectors removed        -> SV1 to SV8, SV10
+  #   one rule also selects darwin    -> SV2 SV5
+  #   os swapped between the rules    -> SV1 SV3 SV4 SV6 SV7 SV8 SV10
+  #   static `mechanism` label gone   -> SV1 SV3 SV4 SV6 SV7 SV8 SV10
+  #   either rule removed             -> SV1 SV3 SV4 SV6 SV7 SV8 SV10
+  #   mechanism selector removed      -> SV4 SV6 (Windows rule only)
+  # NOT caught: removing the mechanism selector from the Linux rule alone leaves every case
+  # green, because `service` is the only mechanism a Linux agent lists today, so the selector
+  # changes nothing until Linux gains another mechanism.
+  # Must-fail-before: against the rules file without the two Service rules, every case that
+  # expects a firing alert is RED (SV1 SV3 SV4 SV6 SV7 SV8 SV10); SV2, SV5 and SV9 expect silence
+  # only and pass vacuously there.
+
+  # CASE SV1 -- a deficit present from the first evaluation fires after the 10 minute hold and not
+  # before, on each OS. The label set is asserted exactly: job, os, mechanism, severity, no instance.
+  - interval: 1m
+    name: spark service mechanism inert - hold boundary, both operating systems
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="service",job="yuzu",instance="s1"}'
+        values: "9x40"
+      - series: 'yuzu_fleet_spark_reporting{os="linux",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="linux",mechanism="service",job="yuzu",instance="s1"}'
+        values: "3x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert(Windows|Linux)", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert(Windows|Linux)", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkServiceMechanismInertWindows", alertstate="firing", job="yuzu", mechanism="service", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkServiceMechanismInertLinux", alertstate="firing", job="yuzu", mechanism="service", os="linux", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert(Windows|Linux)", alertstate="firing"}'
+        eval_time: 35m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkServiceMechanismInertWindows", alertstate="firing", job="yuzu", mechanism="service", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkServiceMechanismInertLinux", alertstate="firing", job="yuzu", mechanism="service", os="linux", severity="warning"}'
+            value: 1
+
+  # CASE SV2 -- every reporting agent lists service, on both OSes, while Windows File and Registry
+  # are short and macOS reports with no mechanism: quiet, checked past the hold.
+  - interval: 1m
+    name: spark service mechanism inert - healthy service stays quiet
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="service",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "7x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "7x40"
+      - series: 'yuzu_fleet_spark_reporting{os="linux",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="linux",mechanism="service",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_reporting{os="darwin",job="yuzu",instance="s1"}'
+        values: "4x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert(Windows|Linux)", alertstate="firing"}'
+        eval_time: 0m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert(Windows|Linux)", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert(Windows|Linux)", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE SV3 -- healthy history first, then one agent per OS drops service (first deficit sample at
+  # minute 11): firing at minute 21, not at 20.
+  - interval: 1m
+    name: spark service mechanism inert - onset after healthy history
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="service",job="yuzu",instance="s1"}'
+        values: "10x10 9x29"
+      - series: 'yuzu_fleet_spark_reporting{os="linux",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="linux",mechanism="service",job="yuzu",instance="s1"}'
+        values: "5x10 4x29"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert(Windows|Linux)", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert(Windows|Linux)", alertstate="firing"}'
+        eval_time: 21m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkServiceMechanismInertWindows", alertstate="firing", job="yuzu", mechanism="service", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkServiceMechanismInertLinux", alertstate="firing", job="yuzu", mechanism="service", os="linux", severity="warning"}'
+            value: 1
+
+  # CASE SV4 -- no agent lists service, so the service series does not exist on either OS (on
+  # Linux, a fleet of agents with no systemd system bus, typically containers). The `or`
+  # fallback makes the deficit the whole reporting count; the value is pinned through the
+  # rendered summary of each alert.
+  - interval: 1m
+    name: spark service mechanism inert - service series absent on every agent
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "3x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "3x40"
+      - series: 'yuzu_fleet_spark_reporting{os="linux",job="yuzu",instance="s1"}'
+        values: "6x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert(Windows|Linux)", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert(Windows|Linux)", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkServiceMechanismInertWindows", alertstate="firing", job="yuzu", mechanism="service", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkServiceMechanismInertLinux", alertstate="firing", job="yuzu", mechanism="service", os="linux", severity="warning"}'
+            value: 1
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: YuzuSparkServiceMechanismInertWindows
+        exp_alerts:
+          - exp_labels: {job: yuzu, mechanism: service, os: windows, severity: warning}
+            exp_annotations:
+              summary: "SparkEngine service mechanism missing on about 3 windows agent(s) in job yuzu (last computed)"
+              description: >-
+                As last computed, about 3 agent(s) reported SparkEngine running without listing the service mechanism.
+                That can include a double count or a value carried after reporting stops. No endpoint and no cause
+                are named: check the windows agent logs (the runbook lists the log lines and the limits). Legacy
+                Guardian detection is unaffected by this (prefer_spark is off). A resolved alert is not proof of
+                repair: a server restart, even with only one server, can reset the 10 minute hold or resolve the
+                alert, and a worker that flaps can keep restarting the hold.
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#a-dead-bus-less-or-stalled-service-worker-linux-and-windows"
+      - eval_time: 10m
+        alertname: YuzuSparkServiceMechanismInertLinux
+        exp_alerts:
+          - exp_labels: {job: yuzu, mechanism: service, os: linux, severity: warning}
+            exp_annotations:
+              summary: "SparkEngine service mechanism missing on about 6 linux agent(s) in job yuzu (last computed)"
+              description: >-
+                As last computed, about 6 agent(s) reported SparkEngine running without listing the service mechanism.
+                That can include a double count or a value carried after reporting stops. Every agent with no
+                systemd system bus (typically a container), or built without libsystemd, is counted too, so this
+                stays firing while such agents report; silencing it also hides real Linux Service failures. No
+                endpoint and no cause are named: check the linux agent logs (the runbook lists the log lines and
+                the limits). Legacy Guardian detection is unaffected by this (prefer_spark is off). A resolved alert
+                is not proof of repair: a server restart, even with only one server, can reset the 10 minute hold
+                or resolve the alert, and a worker that flaps can keep restarting the hold.
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#a-dead-bus-less-or-stalled-service-worker-linux-and-windows"
+
+  # CASE SV5 -- macOS is never selected: macOS agents report SparkEngine running and list no
+  # mechanism (none exists there by design), with Windows and Linux healthy. Quiet past the hold.
+  - interval: 1m
+    name: spark service mechanism inert - darwin never selected
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="service",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_reporting{os="linux",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="linux",mechanism="service",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_reporting{os="darwin",job="yuzu",instance="s1"}'
+        values: "8x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert.*", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert.*", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE SV6 -- the operating systems are kept apart: only Windows Service is short (Linux and
+  # Windows File/Registry healthy) for minutes 0 to 19, then only Linux is short from minute 20. Each
+  # rule fires on its own OS's deficit only; Windows stops at the first healthy step (20), Linux
+  # fires 10 minutes after its onset (30).
+  - interval: 1m
+    name: spark service mechanism inert - each rule reads only its own operating system
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="service",job="yuzu",instance="s1"}'
+        values: "9x19 10x21"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_reporting{os="linux",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="linux",mechanism="service",job="yuzu",instance="s1"}'
+        values: "5x19 4x21"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark.*MechanismInert.*", alertstate="firing"}'
+        eval_time: 19m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkServiceMechanismInertWindows", alertstate="firing", job="yuzu", mechanism="service", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark.*MechanismInert.*", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark.*MechanismInert.*", alertstate="firing"}'
+        eval_time: 29m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark.*MechanismInert.*", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkServiceMechanismInertLinux", alertstate="firing", job="yuzu", mechanism="service", os="linux", severity="warning"}'
+            value: 1
+
+  # CASE SV7 -- two replicas: s1 holds 5 healthy agents per OS, s2 holds 5 per OS with one short.
+  # One alert per rule, with no instance label.
+  - interval: 1m
+    name: spark service mechanism inert - two replicas, one alert per rule
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="service",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s2"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="service",job="yuzu",instance="s2"}'
+        values: "4x40"
+      - series: 'yuzu_fleet_spark_reporting{os="linux",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="linux",mechanism="service",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_reporting{os="linux",job="yuzu",instance="s2"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="linux",mechanism="service",job="yuzu",instance="s2"}'
+        values: "4x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert(Windows|Linux)", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkServiceMechanismInertWindows", alertstate="firing", job="yuzu", mechanism="service", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkServiceMechanismInertLinux", alertstate="firing", job="yuzu", mechanism="service", os="linux", severity="warning"}'
+            value: 1
+
+  # CASE SV8 -- recovery: the deficit lasts minutes 0 to 15 and the fleet is healthy from minute 16.
+  # Firing at 15, gone at 16: the computed 0 replaces the carried value at once.
+  - interval: 1m
+    name: spark service mechanism inert - recovery clears at the next step
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="service",job="yuzu",instance="s1"}'
+        values: "9x15 10x24"
+      - series: 'yuzu_fleet_spark_reporting{os="linux",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="linux",mechanism="service",job="yuzu",instance="s1"}'
+        values: "4x15 5x24"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert(Windows|Linux)", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkServiceMechanismInertWindows", alertstate="firing", job="yuzu", mechanism="service", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkServiceMechanismInertLinux", alertstate="firing", job="yuzu", mechanism="service", os="linux", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert(Windows|Linux)", alertstate="firing"}'
+        eval_time: 16m
+        exp_samples: []
+
+  # CASE SV9 -- CHARACTERISATION of a limit: a flapping worker or bus. One agent per OS is out of
+  # `service` for 4 minutes, back for 1, over and over, for 40 minutes. Each healthy sample computes a
+  # 0 that restarts the hold, so neither rule ever fires although the mechanism was missing 80% of
+  # the time. This pins today's behaviour (no hysteresis, #9508); it is not an endorsement of it.
+  - interval: 1m
+    name: spark service mechanism inert - a flapping mechanism never fires (documented limit)
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="service",job="yuzu",instance="s1"}'
+        values: "9 9 9 9 10 9 9 9 9 10 9 9 9 9 10 9 9 9 9 10 9 9 9 9 10 9 9 9 9 10 9 9 9 9 10 9 9 9 9 10 9"
+      - series: 'yuzu_fleet_spark_reporting{os="linux",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="linux",mechanism="service",job="yuzu",instance="s1"}'
+        values: "4 4 4 4 5 4 4 4 4 5 4 4 4 4 5 4 4 4 4 5 4 4 4 4 5 4 4 4 4 5 4 4 4 4 5 4 4 4 4 5 4"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert(Windows|Linux)", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert(Windows|Linux)", alertstate="firing"}'
+        eval_time: 25m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert(Windows|Linux)", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples: []
+
+  # CASE SV10 -- the longest bridged gap (the File and Registry SM9c, here on both operating
+  # systems): 4 consecutive stale samples in every family (minutes 5 to 8) do not reset the hold.
+  - interval: 1m
+    name: spark service mechanism inert - a gap of 4 samples is bridged
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x4 stale stale stale stale 10x31"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="service",job="yuzu",instance="s1"}'
+        values: "9x4 stale stale stale stale 9x31"
+      - series: 'yuzu_fleet_spark_reporting{os="linux",job="yuzu",instance="s1"}'
+        values: "5x4 stale stale stale stale 5x31"
+      - series: 'yuzu_fleet_spark_mechanisms{os="linux",mechanism="service",job="yuzu",instance="s1"}'
+        values: "4x4 stale stale stale stale 4x31"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert(Windows|Linux)", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert(Windows|Linux)", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkServiceMechanismInertWindows", alertstate="firing", job="yuzu", mechanism="service", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkServiceMechanismInertLinux", alertstate="firing", job="yuzu", mechanism="service", os="linux", severity="warning"}'
+            value: 1
+
   # ── YuzuSparkRegistryVerifyLaneSaturated (#7658) ───────────────────────────────
   #
   # yuzu_fleet_spark_registry_verify_workers_active_max{os} is a server-owned MAX gauge (the largest

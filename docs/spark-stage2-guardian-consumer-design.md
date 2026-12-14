@@ -246,6 +246,15 @@ history:
     the pool waits are two per watch and the waiter threads about one per 64 waits, and neither
     depends on the path depth. The ADR-0021 amendment is owed (#9658): the opt-in cost is no longer
     O(mechanisms) threads. (#7877 was closed 2026-12-05; the live tracker is #9604.)
+  - 2026-12-14 - #8988 (status note; no design change): the Service mechanism alerts ship,
+    `YuzuSparkServiceMechanismInertWindows` and `YuzuSparkServiceMechanismInertLinux` (the File and
+    Registry query shape with `mechanism="service"`, one rule per OS, warning, 10 m hold, untuned).
+    The "No Service alert (#8988)" limits recorded in the 2026-12-03 entries above are superseded.
+    The Linux rule also counts every agent that never lists `service` (no systemd system bus, a bus
+    without systemd, or a build without libsystemd), so it stays firing where such agents report. A
+    flapping worker or bus restarts the hold on each healthy sample and may never fire (no
+    hysteresis, #9508); a worker parked in its idle wait is still not detected.
+
 ---
 
 # Spark Stage 2 — Guardian as the first SparkEngine consumer
@@ -2084,9 +2093,11 @@ consumer of `inert` needs and two further recorded limits.
    pass saw no transport failure), or one pass has run past 180 s. A bus with no systemd1 owner, at the
    worker's first check or later, is the same bus-lost cause (the ruling of 2026-12-03 as revised on
    2026-12-04, see the entries at the top): the mechanism is not boot-inert, so Guardian does not
-   reclassify its rules Unsupported. No alert reads the Service series (#8988): the shipped
-   `Yuzu*MechanismInert` rules are File and Registry only. A brief single-agent episode can be missed
-   by one-minute sampling, and the alert hold applies to the fleet deficit, not to one endpoint.
+   reclassify its rules Unsupported. `YuzuSparkServiceMechanismInertWindows` and
+   `YuzuSparkServiceMechanismInertLinux` read the Service series (#8988); the Linux rule also counts
+   every agent with no systemd system bus. A brief single-agent episode can be missed by one-minute
+   sampling, a flapping worker or bus restarts the hold on each healthy sample, and the alert hold
+   applies to the fleet deficit, not to one endpoint.
    Accepted limits: a worker that dies or wedges while parked in its idle wait is not detected;
    the wire carries no cause, so the fleet series cannot tell dead from stalled from bus-lost
    (#8987); a dead Service worker is log-only for Guardian (the rule stays supported while `watch()`
