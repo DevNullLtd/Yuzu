@@ -16,6 +16,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -312,6 +313,7 @@ TEST_CASE("fix wiring: a write past its deadline reaches the outbox as unhealthy
     j.world->hold_write.store(false);
     REQUIRE(unhealthy);
     CHECK_FALSE(sent.back().healthy);
+    CHECK(sent.back().write_stalled); // its own outbox slot
     CHECK(sent.back().rule_id == "r1");
     REQUIRE(yuzu::test::spin_until([&] { return co.stalled_writes() == 0 && co.idle_for_test(); }));
     co.stop();
@@ -329,6 +331,56 @@ TEST_CASE("fix wiring: a write past its deadline reaches the outbox as unhealthy
     RuntimeFixPort{j.rt}.restate("r1", held.back().generation);
     j.rt->evaluate_key(j.key, EvalReason::Convergence);
     CHECK(held.back().would_report);
+    j.rt->set_fix_observer({});
+}
+
+TEST_CASE("fix wiring: a write that succeeds after its deadline is followed by compliant",
+          "[guardian][fix]") {
+    Joined j;
+    GuardianFixCoordinator::Config cfg;
+    cfg.write_deadline = 200ms;
+    GuardianFixCoordinator co{std::make_shared<Actions>(j.world),
+                              std::make_shared<RuntimeFixPort>(j.rt), cfg, {}};
+    j.rt->set_fix_observer(co.observer());
+    j.rt->set_fix_dispatcher(co.dispatcher());
+    co.set_enabled(false);
+    j.rt->evaluate_key(j.key, EvalReason::Initial); // the key gets its thread
+    REQUIRE(yuzu::test::spin_until([&] { return co.idle_for_test(); }));
+    (void)drain_all(*j.rt);
+    co.set_enabled(true);
+    {
+        std::lock_guard<std::mutex> lk{j.world->mu};
+        j.world->value = "worse";
+    }
+    j.world->hold_write.store(true);
+    GuardianSparkRuntime::make_handler(j.rt)(fired(j.key));
+    std::vector<OutboxEntry> sent;
+    const auto collect = [&] {
+        for (auto& e : drain_all(*j.rt))
+            sent.push_back(std::move(e));
+    };
+    const bool unhealthy = yuzu::test::spin_until([&] {
+        collect();
+        return std::any_of(sent.begin(), sent.end(), [](const OutboxEntry& e) {
+            return e.domain == OutboxDomain::Health && !e.healthy && e.write_stalled;
+        });
+    });
+    j.world->hold_write.store(false);
+    REQUIRE(unhealthy);
+    // The stall report is the later stamp, so the success alone would not clear "errored".
+    CHECK(yuzu::test::spin_until([&] {
+        j.rt->evaluate_key(j.key, EvalReason::Convergence);
+        collect();
+        std::uint64_t result = 0;
+        for (const auto& e : sent)
+            if (e.domain == OutboxDomain::Compliance && e.drift.remediation_attempted)
+                result = e.seq;
+        return result != 0 && std::any_of(sent.begin(), sent.end(), [result](const OutboxEntry& e) {
+                   return e.domain == OutboxDomain::Compliance && e.drift.compliant &&
+                          e.seq > result;
+               });
+    }));
+    j.rt->set_fix_dispatcher({});
     j.rt->set_fix_observer({});
 }
 

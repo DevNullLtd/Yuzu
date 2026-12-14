@@ -122,9 +122,9 @@ struct Record {
     std::int64_t detected_wall_ns{0};
     std::string recheck_key; ///< re-read this key once the record is stored, or empty
     bool stalled{false};     ///< report_stalled() rather than report(); `drift` is unused
-    /// The result of a write that was reported stalled: once stored, have the rule's verdict
-    /// sent again. The stall report is stamped later than the result's detection time, so on
-    /// that stamp alone the server would keep "errored".
+    /// The successful result of a write that passed its deadline: once stored, have the
+    /// rule's verdict sent again. A stall report is stamped later than the result's
+    /// detection time, so on that stamp alone the server would keep "errored".
     bool restate{false};
 };
 
@@ -425,6 +425,13 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
     }
 
     /// The gate of a fix pass: the job to write under, or 0 for no write.
+    /// A write of this key has not come back, whichever path started it. Under state_mu.
+    [[nodiscard]] bool write_out(IoClass cls, const std::string& key) const {
+        return std::any_of(jobs.begin(), jobs.end(), [&](const auto& e) {
+            return !e.second.returned && e.second.cls == cls && e.second.key == key;
+        });
+    }
+
     std::uint64_t admit_write(const std::string& rule_id, std::uint64_t generation,
                               const FixObservation& seen, Pass& pass) noexcept {
         try {
@@ -445,12 +452,9 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             const IoClass cls = r.assertion.kind == AssertionKind::RegistryEquals
                                     ? IoClass::Registry
                                     : IoClass::Service;
-            // A write stuck on another thread (the key has moved off the overflow thread)
-            // still holds the key. Writes of this pass are all back, so they do not count.
-            if (std::any_of(jobs.begin(), jobs.end(), [&](const auto& e) {
-                    const Job& o = e.second;
-                    return o.overdue && !o.returned && o.cls == cls && o.key == r.key;
-                })) {
+            // A write still out on another thread (the key has moved off the overflow
+            // thread) holds the key. Writes of this pass are all back.
+            if (write_out(cls, r.key)) {
                 r.waiting = true;
                 r.act_on_next_drift = true;
                 return 0;
@@ -794,7 +798,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         // Admission is predicted before decide(), so a refusal does not burn an attempt.
         const IoClass cls = s.assertion.kind == AssertionKind::RegistryEquals ? IoClass::Registry
                                                                               : IoClass::Service;
-        if (enabled.load() && busy_keys.contains({cls, s.key})) {
+        if (enabled.load() && (busy_keys.contains({cls, s.key}) || write_out(cls, s.key))) {
             r.waiting = true;
             r.act_on_next_drift = true;
             alert_if_due(s);
@@ -920,9 +924,12 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         rec.remediation_success = out.success;
         rec.remediation_latency_us = out.latency_us;
         rec.remediation_action = out.action;
+        if (j.overdue && recheck_key.empty())
+            recheck_key = j.key; // the verdict sent again needs a read, pass hung or not
         queue_record(j.rule_id, j.generation, std::move(rec), j.detected_wall_ns,
                      std::move(recheck_key));
-        pending.back().restate = j.overdue; // a result record never folds into an earlier one
+        // A result record never folds into an earlier one.
+        pending.back().restate = j.overdue && out.success;
     }
 
     void on_completion(const Completion& c) {
@@ -967,6 +974,10 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             if (out.target_absent)
                 r.wake_at = clock() + cfg.absent_retry;
         }
+        // Stored while its pass ran: the pass's own evaluation, made with the values read
+        // before the write, has since taken the verdict that was to be sent again.
+        if (j.overdue && j.recorded && out.success)
+            restate(j.rule_id, j.generation);
         const std::string key = recheck ? j.key : std::string{};
         if (out.attempted && !j.recorded) {
             queue_result(j, out, key);

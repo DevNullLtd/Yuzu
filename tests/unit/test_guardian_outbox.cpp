@@ -514,4 +514,6 @@ TEST_CASE("guardian outbox: a later health event keeps an unsent stalled-write r
     REQUIRE(ob.enqueue(OutboxEntry::health("a", 1, "h1", 101, false, "io error")));
     REQUIRE(ob.enqueue(OutboxEntry::health("a", 1, "h2", 102, true, "")));
     CHECK(ob.size() == 2);
+    ob.drop_rule("a"); // a withdrawn rule sends neither
+    CHECK(ob.size() == 0);
 }

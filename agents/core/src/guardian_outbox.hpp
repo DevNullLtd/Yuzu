@@ -176,8 +176,8 @@ enum class SendResult {
 /// entry that reports a fix attempt has a slot of its own, one for success and one for
 /// failure, so neither a later verdict nor a result of the other outcome overwrites it.
 /// Two unsent results of one rule and outcome fold into the later one, which moves to
-/// the tail and counts the earlier in collapsed_count. drop_rule keeps fix results:
-/// the write they describe was made.
+/// the tail and counts the earlier in collapsed_count. A stalled-write health report has a slot of
+/// its own too. drop_rule keeps fix results: the write they describe was made.
 /// Non-thread-safe by design: the runtime serialises access under its registry
 /// mutex. A std::list preserves enqueue order with O(1) coalesce-in-place (the
 /// index maps a key to the node, whose iterator stays valid across other edits)
@@ -304,12 +304,13 @@ public:
         return true;
     }
 
-    /// Drop every pending verdict for a rule (used on disable / withdraw). Fix results
-    /// stay: they are the record of a write already made.
+    /// Drop every pending verdict and health report of a rule (used on disable /
+    /// withdraw). Fix results stay: they are the record of a write already made.
     void drop_rule(const std::string& rule_id) {
         bool removed = false;
         for (auto it = pending_.begin(); it != pending_.end();) {
-            if (it->rule_id == rule_id && key_of(*it).fix == 0) {
+            const std::uint8_t fix = key_of(*it).fix;
+            if (it->rule_id == rule_id && (fix == 0 || fix == 3)) {
                 index_.erase(key_of(*it));
                 it = pending_.erase(it);
                 removed = true;

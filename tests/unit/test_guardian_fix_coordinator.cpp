@@ -6,6 +6,7 @@
 #include "test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -487,6 +488,8 @@ TEST_CASE("fix coordinator: a key that left the overflow thread is not written w
           "is stuck there",
           "[guardian][fix]") {
     // The overflow thread counts towards the cap, so two keys must leave to free a place.
+    // 6 s: the thread has been replaced, the write is not yet past its 10 s deadline.
+    const int after_ms = GENERATE(6'000, 10'000);
     Rig rig{GuardianFixCoordinator::Config{.max_fixers = 2}};
     rig.send(drift(rig, "a"));
     rig.expect(1, 1);
@@ -503,9 +506,10 @@ TEST_CASE("fix coordinator: a key that left the overflow thread is not written w
     b.key = "key2";
     rig.feed({b});
     REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 3; }));
-    rig.ms->fetch_add(10'000);
+    rig.ms->fetch_add(after_ms);
     rig.co->wake_for_test();
-    REQUIRE(yuzu::test::spin_until([&] { return rig.port->stall_count() == 1; }));
+    if (after_ms == 10'000)
+        REQUIRE(yuzu::test::spin_until([&] { return rig.port->stall_count() == 1; }));
     { // "a" and "x" are withdrawn, so "key2" gets a thread of its own
         std::lock_guard<std::mutex> lk{rig.port->mu};
         rig.port->current.erase("a");
