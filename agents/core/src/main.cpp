@@ -634,7 +634,7 @@ int main(int argc, char* argv[]) {
         // fails them, so an out-of-range env setting would be ignored without a word.
         ->envname("YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL");
 
-    // SLE (ADR-0024 Decision 11): how the software_licensing source records a
+    // SLE (ADR-3018 Decision 11): how the software_licensing source records a
     // detected per-user licence's local profile name. hash (default) = a
     // per-agent keyed pseudonym HMAC-SHA256(k_agent, profile)/16-hex; collect =
     // the raw profile name (opt-in); omit = no identifier (user_scope still marks
@@ -987,7 +987,7 @@ int main(int argc, char* argv[]) {
                  "exec'd child processes do not inherit them",
                  *effective_caps);
 #endif
-    // SLE (ADR-0024 D11): echo the effective user_ref mode ONCE at startup — the
+    // SLE (ADR-3018 D11): echo the effective user_ref mode ONCE at startup — the
     // per-agent HMAC key (k_agent) is NEVER logged (roadmap R16), only the mode.
     spdlog::info("software_licensing user_ref mode: {}", cfg.license_scan_user_ref);
     spdlog::info("outbound destination guard: loopback destinations {}",

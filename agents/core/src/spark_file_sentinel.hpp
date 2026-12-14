@@ -435,17 +435,22 @@ constexpr void settle_detached(SentinelDebt& d) noexcept {
 
 /// What the sweep knows about one watch that is due for a check.
 struct PickKey {
-    bool sentinel_due{false}; ///< due because of sentinel debt (else: due periodically)
-    TimePoint due_at{};       ///< SentinelDebt::due_at (sentinel class only)
-    TimePoint verified_at{};  ///< last decided check (periodic class only)
+    bool sentinel_due{false};    ///< due because of sentinel debt (else: due periodically)
+    TimePoint due_at{};          ///< SentinelDebt::due_at (sentinel class only)
+    TimePoint last_attempt_at{}; ///< last check staged or harvested, whatever its verdict
+                                 ///< (DirWatch::last_verify_at; periodic class only)
 };
 
 /// Strict order of admission to the check lane: sentinel-due watches first, earliest due first;
-/// then periodic candidates, least recently verified first.
+/// then periodic candidates, least recently ATTEMPTED first (#8187 item 13). The periodic key
+/// is the last attempt, not the last decided check: a watch whose checks keep ending undecided
+/// would otherwise keep the oldest stamp and be re-picked ahead of every healthy watch. The
+/// sentinel class needs no such change: an undecided check moves its due_at to one floor after
+/// its launch (harvest_undecided).
 [[nodiscard]] constexpr bool pick_before(const PickKey& a, const PickKey& b) noexcept {
     if (a.sentinel_due != b.sentinel_due)
         return a.sentinel_due;
-    return a.sentinel_due ? a.due_at < b.due_at : a.verified_at < b.verified_at;
+    return a.sentinel_due ? a.due_at < b.due_at : a.last_attempt_at < b.last_attempt_at;
 }
 
 /// How many free lane slots each class takes in one pass.
