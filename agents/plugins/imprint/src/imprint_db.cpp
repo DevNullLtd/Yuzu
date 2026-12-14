@@ -825,8 +825,100 @@ std::expected<int64_t, std::string> ImprintDb::ensure_dir(int64_t volume_id,
     return dir_row;
 }
 
+namespace {
+
+/// The rows `sql` selects, each as its first two integer columns, with `args` bound to ?1, ?2, ...
+template <class... A>
+std::expected<std::vector<std::pair<int64_t, int64_t>>, std::string>
+select_pairs(sqlite3* db, const char* sql, const A&... args) {
+    auto stmt = prepare(db, sql);
+    if (!stmt)
+        return std::unexpected(std::move(stmt.error()));
+    if (!bind_all(stmt->get(), args...))
+        return std::unexpected(std::format("select: bind: {}", sqlite3_errmsg(db)));
+    std::vector<std::pair<int64_t, int64_t>> rows;
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(stmt->get())) == SQLITE_ROW)
+        rows.emplace_back(sqlite3_column_int64(stmt->get(), 0), sqlite3_column_int64(stmt->get(), 1));
+    if (rc != SQLITE_DONE)
+        return std::unexpected(std::format("select: {}", sqlite3_errmsg(db)));
+    return rows;
+}
+
+/// Runs one write statement that answers no row.
+template <class... A>
+std::expected<void, std::string> run_write(sqlite3* db, const char* sql, const A&... args) {
+    auto stmt = prepare(db, sql);
+    if (!stmt)
+        return std::unexpected(std::move(stmt.error()));
+    if (!bind_all(stmt->get(), args...) || sqlite3_step(stmt->get()) != SQLITE_DONE)
+        return std::unexpected(std::format("{}: {}", sql, sqlite3_errmsg(db)));
+    return {};
+}
+
+/// A file seen with a known incarnation replaces the row stored for it with an unknown one: the
+/// unknown row takes the incarnation in place (its row and names are kept), or, when a row already
+/// holds the known key, its names move to that row and it is deleted.
+std::expected<void, std::string> rekey_unknown_row(sqlite3* db, const FileInfo& known) {
+    auto unknown = select_pairs(db,
+                                "SELECT file_row, 0 FROM files WHERE volume_id = ?1 AND file_id = ?2 "
+                                "AND stream = ?3 AND incarnation_known = 0 LIMIT 1",
+                                known.volume_id, known.file_id, std::string_view{known.stream});
+    if (!unknown)
+        return std::unexpected(std::move(unknown.error()));
+    if (unknown->empty())
+        return {};
+    const int64_t unknown_row = unknown->front().first;
+    auto holder = select_pairs(db,
+                               "SELECT file_row, incarnation_known FROM files WHERE volume_id = ?1 "
+                               "AND file_id = ?2 AND incarnation = ?3 AND stream = ?4",
+                               known.volume_id, known.file_id, known.incarnation,
+                               std::string_view{known.stream});
+    if (!holder)
+        return std::unexpected(std::move(holder.error()));
+    if (holder->empty()) {
+        return run_write(db, "UPDATE files SET incarnation = ?2, incarnation_known = 1 "
+                             "WHERE file_row = ?1",
+                         unknown_row, known.incarnation);
+    }
+    const auto [holder_row, holder_known] = holder->front();
+    if (holder_row == unknown_row || holder_known == 0) {
+        // The unknown row sits at the known key's value: it only reads known from here on.
+        return run_write(db, "UPDATE files SET incarnation_known = 1 WHERE file_row = ?1",
+                         holder_row);
+    }
+    if (auto r = run_write(db, "UPDATE paths SET file_row = ?2 WHERE file_row = ?1", unknown_row,
+                           holder_row);
+        !r)
+        return r;
+    return run_write(db, "DELETE FROM files WHERE file_row = ?1", unknown_row);
+}
+
+} // namespace
+
 std::expected<int64_t, std::string> ImprintDb::put_file(const FileInfo& f) {
     std::lock_guard lock(mu_);
+    auto txn = Txn::begin(db_.get());
+    if (!txn)
+        return std::unexpected(std::move(txn.error()));
+    FileInfo seen = f;
+    if (!seen.incarnation_known) {
+        // A sighting with no incarnation of a file that has exactly one known row is that row.
+        auto known = select_pairs(db_.get(),
+                                  "SELECT file_row, incarnation FROM files WHERE volume_id = ?1 AND "
+                                  "file_id = ?2 AND stream = ?3 AND incarnation_known = 1 LIMIT 2",
+                                  f.volume_id, f.file_id, std::string_view{f.stream});
+        if (!known)
+            return std::unexpected(std::move(known.error()));
+        if (known->size() == 1) {
+            seen.incarnation = known->front().second;
+            seen.incarnation_known = true;
+        }
+    }
+    if (seen.incarnation_known) {
+        if (auto r = rekey_unknown_row(db_.get(), seen); !r)
+            return std::unexpected(std::move(r.error()));
+    }
     auto stmt = prepare(
         db_.get(),
         "INSERT INTO files(volume_id, file_id, incarnation, incarnation_known, stream, size, "
@@ -848,15 +940,17 @@ std::expected<int64_t, std::string> ImprintDb::put_file(const FileInfo& f) {
         "THEN '' ELSE files.hash_reason END RETURNING file_row");
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
-    if (!bind_all(stmt->get(), f.volume_id, f.file_id, f.incarnation,
-                  int64_t{f.incarnation_known ? 1 : 0}, std::string_view{f.stream}, f.size,
-                  f.mtime_ns, f.changed_at))
+    if (!bind_all(stmt->get(), seen.volume_id, seen.file_id, seen.incarnation,
+                  int64_t{seen.incarnation_known ? 1 : 0}, std::string_view{seen.stream},
+                  seen.size, seen.mtime_ns, seen.changed_at))
         return std::unexpected(std::format("put file: bind: {}", sqlite3_errmsg(db_.get())));
     if (sqlite3_step(stmt->get()) != SQLITE_ROW)
         return std::unexpected(std::format("put file: {}", sqlite3_errmsg(db_.get())));
     const int64_t file_row = sqlite3_column_int64(stmt->get(), 0);
     if (sqlite3_step(stmt->get()) != SQLITE_DONE)
         return std::unexpected(std::format("put file: {}", sqlite3_errmsg(db_.get())));
+    if (auto c = txn->commit(); !c)
+        return std::unexpected(std::move(c.error()));
     return file_row;
 }
 

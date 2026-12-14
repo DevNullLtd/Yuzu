@@ -746,6 +746,84 @@ TEST_CASE("imprint db: a changed refresh re-arms pending, an unchanged one keeps
     }
 }
 
+TEST_CASE("imprint db: a known incarnation replaces an unknown one, and an unknown sighting never "
+          "alters a known row",
+          "[imprint][db][files]") {
+    // Class 3 (R8): the files key is (volume, file id, incarnation, stream), so an upsert alone
+    // cannot change a stored row's incarnation.
+    Store s{"yuzu_test_imprint_rekey_"};
+    const auto a = *s.db->ensure_dir(s.volume, s.root, "a", 1, 5);
+    const auto b = *s.db->ensure_dir(s.volume, s.root, "b", 1, 5);
+    FileInfo f;
+    f.volume_id = s.volume;
+    f.file_id[0] = 3;
+    f.size = 10;
+    f.mtime_ns = 100;
+
+    SECTION("the unknown row takes the incarnation in place and keeps its names") {
+        f.incarnation_known = false;
+        const auto row = *s.db->put_file(f);
+        REQUIRE(s.db->add_path(row, a, "x").has_value());
+        REQUIRE(s.db->add_path(row, b, "y").has_value());
+        f.incarnation_known = true;
+        f.incarnation = 5;
+        CHECK(*s.db->put_file(f) == row);
+        CHECK(count_of(s, "SELECT count(*) FROM files") == "1");
+        CHECK(count_of(s, "SELECT count(*) FROM paths WHERE file_row = " + std::to_string(row)) == "2");
+        CHECK(count_of(s, "SELECT incarnation || '/' || incarnation_known FROM files") == "5/1");
+    }
+    SECTION("an unknown row at the known value only reads known from then on") {
+        f.incarnation_known = false;
+        f.incarnation = 5;
+        const auto row = *s.db->put_file(f);
+        f.incarnation_known = true;
+        CHECK(*s.db->put_file(f) == row);
+        CHECK(count_of(s, "SELECT count(*) || '/' || max(incarnation_known) FROM files") == "1/1");
+    }
+    SECTION("a known and an unknown row for one file merge into one holding every name") {
+        f.incarnation_known = true;
+        f.incarnation = 5;
+        const auto known_row = *s.db->put_file(f);
+        REQUIRE(s.db->add_path(known_row, a, "x").has_value());
+        {
+            // The API never makes the second row (an unknown sighting is the known row), so the
+            // store is given one the way a store that held it first would.
+            auto raw = raw_open(s.db_path());
+            raw_exec(raw.get(),
+                     ("INSERT INTO files(volume_id, file_id, incarnation, incarnation_known, size, "
+                      "mtime_ns, hash_state, changed_at) SELECT volume_id, file_id, 0, 0, 10, 100, "
+                      "'pending', 1 FROM files WHERE file_row = " + std::to_string(known_row))
+                         .c_str());
+            raw_exec(raw.get(), ("INSERT INTO paths(file_row, dir_row, name) VALUES (" +
+                                 std::to_string(sqlite3_last_insert_rowid(raw.get())) + ", " +
+                                 std::to_string(b) + ", 'y')")
+                                    .c_str());
+        }
+        REQUIRE(count_of(s, "SELECT count(*) FROM files") == "2");
+        CHECK(*s.db->put_file(f) == known_row);
+        CHECK(count_of(s, "SELECT count(*) FROM files") == "1");
+        CHECK(count_of(s, "SELECT count(*) FROM paths WHERE file_row = " + std::to_string(known_row)) == "2");
+    }
+    SECTION("an unknown sighting after a known one changes nothing and adds no row") {
+        f.incarnation_known = true;
+        f.incarnation = 5;
+        const auto known_row = *s.db->put_file(f);
+        f.incarnation_known = false;
+        f.incarnation = 0;
+        CHECK(*s.db->put_file(f) == known_row);
+        CHECK(count_of(s, "SELECT count(*) || '/' || incarnation || '/' || incarnation_known FROM files") ==
+              "1/5/1");
+    }
+    SECTION("a different known incarnation of the same file id is its own row") {
+        f.incarnation_known = true;
+        f.incarnation = 5;
+        const auto first = *s.db->put_file(f);
+        f.incarnation = 6;
+        CHECK(*s.db->put_file(f) != first);
+        CHECK(count_of(s, "SELECT count(*) FROM files") == "2");
+    }
+}
+
 TEST_CASE("imprint db: a hard-linked file has several names and keeps the file until the last",
           "[imprint][db][schema]") {
     Store s{"yuzu_test_imprint_links_"};
