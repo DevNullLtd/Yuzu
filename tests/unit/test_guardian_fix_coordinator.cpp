@@ -455,8 +455,20 @@ TEST_CASE("fix coordinator: a write that is back is not stalled by a later one o
     REQUIRE(yuzu::test::spin_until([&] { return rig.port->stall_count() == 1; }));
     CHECK(rig.co->stalled_writes() == 1);
     CHECK(rig.port->stalled_ids() == std::vector<std::string>{"b"});
+    // a's result and b's unfixed drift: a is not called unfixed while its pass hangs.
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->record_count() >= 4; }));
+    REQUIRE(rig.port->record_count() == 4);
+    CHECK(rig.port->record(2).rule_id == "a");
+    CHECK(rig.port->record(2).remediation_attempted);
+    CHECK(rig.port->record(3).rule_id == "b");
+    CHECK_FALSE(rig.port->record(3).remediation_attempted);
     rig.actions->set_hold(false);
-    REQUIRE(yuzu::test::spin_until([&] { return rig.co->stalled_writes() == 0; }));
+    REQUIRE(yuzu::test::spin_until([&] {
+        return rig.co->stalled_writes() == 0 && rig.port->record_count() >= 5 &&
+               rig.co->idle_for_test();
+    }));
+    CHECK(rig.port->record_count() == 5); // a's result is not sent twice
+    CHECK(rig.port->record(4).rule_id == "b");
 }
 
 TEST_CASE("fix coordinator: a stalled write that wrote nothing has its rule's verdict sent again",

@@ -45,6 +45,8 @@ struct Job {
     bool overdue{false};
     bool returned{false}; ///< its write call is back; only the completion is still to come
     bool counted{false};  ///< in `stalled`
+    FixOutcome result;    ///< set with `returned`
+    bool recorded{false}; ///< its result record is already queued
     bool owes_alert{false}; ///< a would_report signal is waiting for this write's record
     /// The policy as it was before this write was admitted: put back if the worker writes
     /// nothing, so a skipped write costs no attempt.
@@ -357,7 +359,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             }
             {
                 const std::lock_guard<std::mutex> state{state_mu};
-                write_returned(job);
+                write_returned(job, out);
             }
             const bool wrote = out.success;
             if (wrote)
@@ -383,11 +385,14 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
 
     /// A pass completes its jobs together, so one that is back must not be called stuck
     /// while a later write of the same pass hangs. Under state_mu.
-    void write_returned(std::uint64_t job) noexcept {
+    void write_returned(std::uint64_t job, const FixOutcome& out) noexcept {
         const auto it = jobs.find(job);
         if (it == jobs.end())
             return;
         it->second.returned = true;
+        try {
+            it->second.result = out;
+        } catch (...) {} // no result: the deadline sends the plain drift
         if (std::exchange(it->second.counted, false))
             stalled.fetch_sub(1);
     }
@@ -867,6 +872,16 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         return true;
     }
 
+    void queue_result(const Job& j, const FixOutcome& out, std::string recheck_key = {}) {
+        GuardDrift rec = j.drift;
+        rec.remediation_attempted = true;
+        rec.remediation_success = out.success;
+        rec.remediation_latency_us = out.latency_us;
+        rec.remediation_action = out.action;
+        queue_record(j.rule_id, j.generation, std::move(rec), j.detected_wall_ns,
+                     std::move(recheck_key));
+    }
+
     void on_completion(const Completion& c) {
         const auto jit = jobs.find(c.job);
         if (jit == jobs.end())
@@ -912,13 +927,8 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                 r.wake_at = clock() + cfg.absent_retry;
         }
         const std::string key = recheck ? j.key : std::string{};
-        if (out.attempted) {
-            GuardDrift rec = j.drift;
-            rec.remediation_attempted = true;
-            rec.remediation_success = out.success;
-            rec.remediation_latency_us = out.latency_us;
-            rec.remediation_action = out.action;
-            queue_record(j.rule_id, j.generation, std::move(rec), j.detected_wall_ns, key);
+        if (out.attempted && !j.recorded) {
+            queue_result(j, out, key);
         } else if (j.owes_alert) {
             queue_record(j.rule_id, j.generation, std::move(j.drift), j.detected_wall_ns, key);
         } else if (recheck) {
@@ -947,7 +957,12 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                              "written again until it does",
                              yuzu::log_id_token(j.rule_id));
             } catch (...) {}
-            if (std::exchange(j.owes_alert, false))
+            if (j.returned && j.result.attempted) {
+                // Back, but its pass is not: send what it did, not an unfixed drift.
+                queue_result(j, j.result);
+                j.recorded = true;
+                j.owes_alert = false;
+            } else if (std::exchange(j.owes_alert, false))
                 queue_record(j.rule_id, j.generation, j.drift, j.detected_wall_ns);
             // After the drift record, so "errored" replaces it. A later verdict of the rule
             // replaces "errored" in turn; the stalled count stays until the call returns.
