@@ -452,6 +452,31 @@ TEST_CASE("T8d headers: a token name that is not reserved, a clean value, no rep
                  d.headers[0].value = {VariableRef{"item"}, Constant{"a "}};
              },
              Code::BadConstant},
+            {"leading space behind an empty first constant",
+             [](auto& d) {
+                 d.headers[0].value = {Constant{""}, Constant{" a"}};
+             },
+             Code::BadConstant},
+            {"trailing space before an empty last constant",
+             [](auto& d) {
+                 d.headers[0].value = {Constant{"a "}, Constant{""}};
+             },
+             Code::BadConstant},
+            {"leading space behind an empty constant, then a variable",
+             [](auto& d) {
+                 d.headers[0].value = {Constant{""}, Constant{" a"}, VariableRef{"item"}};
+             },
+             Code::BadConstant},
+            {"trailing space before an empty constant, after a variable",
+             [](auto& d) {
+                 d.headers[0].value = {VariableRef{"item"}, Constant{"a "}, Constant{""}};
+             },
+             Code::BadConstant},
+            {"a space behind an empty first constant is fine inside the value",
+             [](auto& d) {
+                 d.headers[0].value = {Constant{""}, Constant{"a b"}};
+             },
+             std::nullopt},
             {"space between a constant and a variable",
              [](auto& d) {
                  d.headers[0].value = {Constant{"Token "}, VariableRef{"item"}};
