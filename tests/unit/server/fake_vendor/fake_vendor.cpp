@@ -49,6 +49,7 @@
 #include <climits>
 #include <csignal>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -60,6 +61,7 @@
 #include <map>
 #include <sstream>
 #include <stdexcept>
+#include <type_traits>
 
 namespace yuzu::test::fake_vendor {
 
@@ -400,14 +402,96 @@ struct KernelSample {
     int state = -1;            ///< tcpi_state
 };
 
-/// tcp_info of `fd`. The peer's FIN is known from the state (CLOSE_WAIT, LAST_ACK, CLOSING,
-/// TIME_WAIT) or, once the socket reads CLOSE (an RST, or a FIN that arrived after our own FIN),
-/// from `peer_eof`: the application has read the EOF. A FIN that arrived after ours and has not
-/// been read yet is not told apart from an RST and is not subtracted.
+/// A test-local, ABI-pinned prefix of the Linux kernel's uapi `struct tcp_info`
+/// (include/uapi/linux/tcp.h), through `tcpi_bytes_received`. glibc's `struct tcp_info` in
+/// <netinet/tcp.h> lags the kernel's and is reported not to reach `tcpi_bytes_received` on glibc
+/// 2.39 (Ubuntu 24.04); this struct does not depend on it. The
+/// field order and widths are the kernel's; the first eight bytes are plain bytes (the kernel packs
+/// bitfields into the last two, which are never read). The kernel appends fields only, so the
+/// prefix is stable. It follows the approach of `yuzu::agent::LinuxTcpInfo`
+/// (agents/core/include/yuzu/agent/linux_tcp_info.hpp), whose prefix ends at `tcpi_segs_out`.
+struct KernelTcpInfoPrefix {
+    std::uint8_t tcpi_state;
+    std::uint8_t tcpi_ca_state;
+    std::uint8_t tcpi_retransmits;
+    std::uint8_t tcpi_probes;
+    std::uint8_t tcpi_backoff;
+    std::uint8_t tcpi_options;
+    std::uint8_t tcpi_wscale;      // bitfields in the kernel, not read
+    std::uint8_t tcpi_app_limited; // bitfields in the kernel, not read
+
+    std::uint32_t tcpi_rto;
+    std::uint32_t tcpi_ato;
+    std::uint32_t tcpi_snd_mss;
+    std::uint32_t tcpi_rcv_mss;
+
+    std::uint32_t tcpi_unacked;
+    std::uint32_t tcpi_sacked;
+    std::uint32_t tcpi_lost;
+    std::uint32_t tcpi_retrans;
+    std::uint32_t tcpi_fackets;
+
+    std::uint32_t tcpi_last_data_sent;
+    std::uint32_t tcpi_last_ack_sent;
+    std::uint32_t tcpi_last_data_recv;
+    std::uint32_t tcpi_last_ack_recv;
+
+    std::uint32_t tcpi_pmtu;
+    std::uint32_t tcpi_rcv_ssthresh;
+    std::uint32_t tcpi_rtt;
+    std::uint32_t tcpi_rttvar;
+    std::uint32_t tcpi_snd_ssthresh;
+    std::uint32_t tcpi_snd_cwnd;
+    std::uint32_t tcpi_advmss;
+    std::uint32_t tcpi_reordering;
+
+    std::uint32_t tcpi_rcv_rtt;
+    std::uint32_t tcpi_rcv_space;
+
+    std::uint32_t tcpi_total_retrans;
+
+    std::uint64_t tcpi_pacing_rate;
+    std::uint64_t tcpi_max_pacing_rate;
+    std::uint64_t tcpi_bytes_acked;
+    std::uint64_t tcpi_bytes_received;
+};
+
+// The two fields the fixture reads, and the neighbours that fix the layout between them. A
+// compiler that lays the struct out differently fails the build here instead of reading a wrong
+// offset.
+static_assert(offsetof(KernelTcpInfoPrefix, tcpi_state) == 0, "tcpi_state offset drift");
+static_assert(offsetof(KernelTcpInfoPrefix, tcpi_rto) == 8, "tcpi_rto offset drift");
+static_assert(offsetof(KernelTcpInfoPrefix, tcpi_lost) == 32, "tcpi_lost offset drift");
+static_assert(offsetof(KernelTcpInfoPrefix, tcpi_rtt) == 68, "tcpi_rtt offset drift");
+static_assert(offsetof(KernelTcpInfoPrefix, tcpi_total_retrans) == 100,
+              "tcpi_total_retrans offset drift");
+static_assert(offsetof(KernelTcpInfoPrefix, tcpi_pacing_rate) == 104,
+              "tcpi_pacing_rate offset drift");
+static_assert(offsetof(KernelTcpInfoPrefix, tcpi_bytes_acked) == 120,
+              "tcpi_bytes_acked offset drift");
+static_assert(offsetof(KernelTcpInfoPrefix, tcpi_bytes_received) == 128,
+              "tcpi_bytes_received offset drift");
+static_assert(sizeof(KernelTcpInfoPrefix) == 136, "tcp_info prefix size drift");
+static_assert(std::is_standard_layout_v<KernelTcpInfoPrefix>,
+              "offsetof needs a standard-layout type");
+
+/// The bytes the kernel must have written for `tcpi_bytes_received` to be valid: getsockopt()
+/// stores at most the length it is given and sets the length it wrote, so a kernel older than the
+/// field returns less.
+constexpr socklen_t kTcpInfoNeeded =
+    static_cast<socklen_t>(offsetof(KernelTcpInfoPrefix, tcpi_bytes_received) +
+                           sizeof(KernelTcpInfoPrefix::tcpi_bytes_received));
+
+/// tcp_info of `fd`, read through KernelTcpInfoPrefix (not glibc's struct tcp_info). False when
+/// getsockopt fails or reports fewer bytes than `tcpi_bytes_received` needs: the sample is then
+/// unavailable, as for any other failed read. The peer's FIN is known from the state (CLOSE_WAIT,
+/// LAST_ACK, CLOSING, TIME_WAIT) or, once the socket reads CLOSE (an RST, or a FIN that arrived
+/// after our own FIN), from `peer_eof`: the application has read the EOF. A FIN that arrived after
+/// ours and has not been read yet is not told apart from an RST and is not subtracted.
 bool kernel_sample(int fd, bool peer_eof, KernelSample& out) {
-    tcp_info ti{};
+    KernelTcpInfoPrefix ti{};
     socklen_t l = sizeof(ti);
-    if (::getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &l) != 0)
+    if (::getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &l) != 0 || l < kTcpInfoNeeded)
         return false;
     out.raw = ti.tcpi_bytes_received;
     out.state = ti.tcpi_state;
@@ -1649,10 +1733,31 @@ void accept_loop(std::shared_ptr<ListenerCore> core) {
             std::this_thread::sleep_for(Ms(kSliceMs));
             continue;
         }
-        pollfd p{core->lfd.get(), POLLIN, 0};
+        // The descriptor is read under the mutex that close_listening_socket() holds while it
+        // resets it. The poll runs on a copy of the number outside the lock: it only waits and
+        // consumes nothing, so a closed or reused number costs at most one early or late wakeup.
+        // The accept runs under the lock, on the descriptor as it is at that moment: the listening
+        // socket is non-blocking (SOCK_NONBLOCK at creation), so accept4() returns at once, and no
+        // reset can run between reading the number and calling accept4(). A closed listener
+        // (-1) or a reused number therefore never reaches accept4().
+        int lfd = -1;
+        {
+            std::lock_guard lk(core->mu);
+            lfd = core->lfd.get();
+        }
+        if (lfd < 0) {
+            std::this_thread::sleep_for(Ms(kSliceMs));
+            continue;
+        }
+        pollfd p{lfd, POLLIN, 0};
         if (::poll(&p, 1, kSliceMs) <= 0)
             continue;
-        OwnedFd fd{::accept4(core->lfd.get(), nullptr, nullptr, SOCK_CLOEXEC)};
+        OwnedFd fd;
+        {
+            std::lock_guard lk(core->mu);
+            if (core->lfd.valid())
+                fd.reset(::accept4(core->lfd.get(), nullptr, nullptr, SOCK_CLOEXEC));
+        }
         if (!fd.valid())
             continue;
         spawn_connection(core, std::move(fd));

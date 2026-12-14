@@ -45,6 +45,7 @@
 #error "outbound_transport.hpp must not include httplib.h"
 #endif
 
+#include "../test_log_capture.hpp"
 #include "outbound_test_support.hpp"
 
 #include <yuzu/metrics.hpp>
@@ -771,27 +772,52 @@ TEST_CASE("outbound_transport: guard reason codes are logged; CLEAN TLS with a l
         o.rcvbuf = 16384;
         fv::Listener l{o};
         REQUIRE(l.ok());
-        LogCapture logs;
         ob::HttplibOutboundTransport t(test_config());
+        // One capture per send: LogCapture::text() is read only after stop(). The transport's
+        // only spdlog calls are in log_result(), which send() runs on the calling thread, and the
+        // fake vendor does not use spdlog, so nothing writes to the stream while it is read.
+        // Each capture holds only its own send's lines.
+        const auto says = [](const std::string& text, std::string_view needle) {
+            return text.find(needle) != std::string::npos;
+        };
 
-        const auto clean = t.send(post(l.url(), "{}"), deadline_in(3s));
+        ob::SendResult clean;
+        std::string clean_log;
+        {
+            yuzu::test::LogCapture logs;
+            clean = t.send(post(l.url(), "{}"), deadline_in(3s));
+            logs.stop();
+            clean_log = logs.text();
+        }
         YUZU_CHECK_SEND(clean, O::Definite, R::Complete);
         REQUIRE(clean.release.decision.clean());
-        CHECK(logs.says(ob::clean_reason_name(clean.release.decision.reason)));
-        CHECK(logs.says(ob::reason_name(clean.core.reason)));
-        logs.clear();
+        CHECK(says(clean_log, ob::clean_reason_name(clean.release.decision.reason)));
+        CHECK(says(clean_log, ob::reason_name(clean.core.reason)));
 
-        const auto reset = t.send(post(l.url(), "{}"), deadline_in(3s));
+        ob::SendResult reset;
+        std::string reset_log;
+        {
+            yuzu::test::LogCapture logs;
+            reset = t.send(post(l.url(), "{}"), deadline_in(3s));
+            logs.stop();
+            reset_log = logs.text();
+        }
         CHECK(reset.core.outcome == O::Ambiguous);
         CHECK(reset.release.decision.reason == ob::CleanReason::NotMarked);
-        CHECK(logs.says("ABORT_NOT_MARKED"));
-        CHECK(logs.says(ob::reason_name(reset.core.reason)));
-        logs.clear();
+        CHECK(says(reset_log, "ABORT_NOT_MARKED"));
+        CHECK(says(reset_log, ob::reason_name(reset.core.reason)));
 
-        const auto unacked = t.send(post(l.url(), body_of_size(256 * 1024)), deadline_in(3s));
+        ob::SendResult unacked;
+        std::string unacked_log;
+        {
+            yuzu::test::LogCapture logs;
+            unacked = t.send(post(l.url(), body_of_size(256 * 1024)), deadline_in(3s));
+            logs.stop();
+            unacked_log = logs.text();
+        }
         YUZU_CHECK_SEND(unacked, O::Definite, R::Complete);
         CHECK(unacked.release.decision.reason == ob::CleanReason::AbortUnackedTimeout);
-        CHECK(logs.says("ABORT_UNACKED_TIMEOUT"));
+        CHECK(says(unacked_log, "ABORT_UNACKED_TIMEOUT"));
     }
 }
 
