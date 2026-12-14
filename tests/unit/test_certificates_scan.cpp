@@ -53,6 +53,7 @@
 #include "certificates_scan.hpp"
 
 #include <base64.hpp>
+#include <mount_table_read.hpp>
 
 #include "cert_corpus_fixtures.hpp"
 #include "cert_request_fixtures.hpp"
@@ -77,6 +78,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#if !defined(_WIN32)
+#include <cstring>
+#endif
 #include <functional>
 #include <map>
 #include <new>
@@ -130,10 +134,12 @@ struct FakeTree {
     std::map<std::string, std::uint64_t> link_counts; ///< path -> the hard-link count its stamp reports (absent: none)
     std::map<std::string, std::uint64_t> dir_owners;  ///< directory -> the uid its listing reports (absent: none)
     std::set<std::string> links;                      ///< file paths a listing types as a link
+    std::vector<std::string> listed;                  ///< every directory a listing was asked for, in order
 
     [[nodiscard]] cd::FileLeg leg() {
         cd::FileLeg l;
         l.fs.list = [this](const std::string& dir, std::size_t) {
+            listed.push_back(dir);
             cd::fsw::ListResult r;
             std::vector<std::string> dirs;
             for (const auto& [path, bytes] : files) {
@@ -502,6 +508,15 @@ TEST_CASE("scan integrity: discover, which does not set the control, reads a mul
 namespace {
 
 namespace scan = yuzu::certificates_scan;
+
+/// The accounts of a Linux device whose passwd lists exactly `users`, and whose plan reads them.
+std::shared_ptr<const scan::Accounts> accounts_for(const std::vector<scan::LocalUser>& users) {
+    auto accounts = std::make_shared<scan::Accounts>();
+    accounts->scanned = users;
+    for (const scan::LocalUser& u : users)
+        accounts->homes.insert(u.home);
+    return accounts;
+}
 
 /// A root over `root` that applies the scan rules: the candidate rule and the sniff.
 cd::FileRoot scan_root(const std::string& root, std::size_t* parsed_size = nullptr, int* parse_calls = nullptr) {
@@ -1539,6 +1554,122 @@ TEST_CASE("scan roots: the local users of a passwd text, capped, filtered and co
     CHECK(shared.users[0].uid == 1001);
 }
 
+// ---- the one classifier (classify_dir): who can write the directory a file is in ----
+
+namespace {
+
+/// The Linux accounts of a passwd text, scanned as the plan scans them (uid 0 and from 1000).
+scan::Accounts accounts_of_passwd(const std::string& passwd) {
+    return scan::linux_accounts(passwd, scan::local_user_homes(passwd).users);
+}
+
+const std::string kClassifierPasswd =
+    "root:x:0:0::/root:/bin/sh\n"
+    "alice:x:1000:1000::/home/alice:/bin/sh\n"
+    "svc:x:300:300::/srv/svc:/bin/false\n"   // a service account: below the scanned uid range, its home is still its own
+    "rootfs:x:1001:1001::/:/bin/sh\n"        // an account whose home is `/` is no home
+    "nobody:x:65534:65534::/nonexistent:/bin/false\n";
+
+}  // namespace
+
+TEST_CASE("scan classifier: a directory is machine, user or key by who can write it, on Linux",
+          "[certificates_scan][classifier]") {
+    const scan::Accounts accounts = accounts_of_passwd(kClassifierPasswd);
+    REQUIRE(accounts.complete);
+    const auto cls = [&](std::string_view dir) { return scan::classify_dir(dir, accounts).cls; };
+    CHECK(cls("/opt/app") == scan::DirClass::machine);
+    CHECK(cls("/opt") == scan::DirClass::machine);
+    CHECK(cls("/srv/app") == scan::DirClass::machine);
+    CHECK(cls("/") == scan::DirClass::machine);                // an account whose home is `/` does not make the machine a home
+    CHECK(cls("/home/alice") == scan::DirClass::user);
+    CHECK(cls("/home/alice/.mozilla/firefox") == scan::DirClass::user);
+    CHECK(cls("/home/alicia") == scan::DirClass::machine);     // a component boundary, not a prefix; personal-data-ok: synthetic test path
+    CHECK(cls("/srv/svc") == scan::DirClass::user);            // a home below a machine root (#9756)
+    CHECK(cls("/srv/svc/deep/nested") == scan::DirClass::user);
+    CHECK(cls("/root") == scan::DirClass::user);
+    // a key directory: the outermost .ssh or .gnupg component, whoever's home it is under
+    const scan::DirVerdict ssh = scan::classify_dir("/home/alice/.ssh", accounts);
+    CHECK(ssh.cls == scan::DirClass::key);
+    CHECK(ssh.key_rule == 0u);
+    REQUIRE(ssh.account.has_value());
+    CHECK(accounts.scanned[*ssh.account].name == "alice");
+    CHECK(ssh.key_root == "/home/alice/.ssh");
+    CHECK_FALSE(ssh.password());
+    const scan::DirVerdict gnupg = scan::classify_dir("/home/alice/.gnupg/private-keys-v1.d", accounts);
+    CHECK(gnupg.cls == scan::DirClass::key);
+    CHECK(gnupg.key_rule == 1u);
+    CHECK(gnupg.account.has_value());
+    const scan::DirVerdict foreign = scan::classify_dir("/etc/x/.ssh", accounts); // nobody's home: not dedicated
+    CHECK(foreign.cls == scan::DirClass::key);
+    CHECK_FALSE(foreign.account.has_value());
+    CHECK(scan::classify_dir("/srv/svc/.ssh", accounts).cls == scan::DirClass::key); // a service account is not scanned
+    CHECK_FALSE(scan::classify_dir("/srv/svc/.ssh", accounts).account.has_value());
+    // the outermost component names the rule, in both nestings
+    const scan::DirVerdict nested = scan::classify_dir("/home/alice/.ssh/sub/.gnupg", accounts);
+    CHECK(nested.key_rule == 0u);
+    CHECK(nested.key_root == "/home/alice/.ssh");
+    CHECK(nested.account.has_value());
+    CHECK(scan::classify_dir("/opt/.gnupg/home/alice/.ssh", accounts).key_rule == 1u);
+    CHECK_FALSE(scan::classify_dir("/opt/.gnupg/home/alice/.ssh", accounts).account.has_value());
+    // only a machine directory is handed the password
+    CHECK(scan::classify_dir("/opt/app", accounts).password());
+    CHECK_FALSE(scan::classify_dir("/srv/svc/x", accounts).password());
+    CHECK_FALSE(scan::classify_dir("/home/alice", accounts).password());
+}
+
+TEST_CASE("scan classifier: an account table that is not whole makes no directory machine",
+          "[certificates_scan][classifier]") {
+    for (const std::string& bad : {std::string("short:x:1004\n"), std::string("nouid:x:abc:1000::/home/n:/bin/sh\n"), // personal-data-ok: synthetic test path
+                                   std::string("rel:x:1003:1003::home/rel:/bin/sh\n"),
+                                   std::string("dbl:x:1007:1007::/home//dbl:/bin/sh\n")}) {
+        INFO(bad);
+        const scan::Accounts accounts = accounts_of_passwd(kClassifierPasswd + bad);
+        CHECK_FALSE(accounts.complete);
+        CHECK(scan::classify_dir("/opt/app", accounts).cls == scan::DirClass::user);
+        CHECK_FALSE(scan::classify_dir("/opt/app", accounts).password());
+        CHECK(scan::classify_dir("/etc/x/.ssh", accounts).cls == scan::DirClass::key); // a key directory is still read by name
+    }
+    // a passwd that could not be read is the same
+    const scan::Accounts unread = scan::linux_accounts(std::nullopt, {});
+    CHECK_FALSE(unread.complete);
+    CHECK_FALSE(scan::classify_dir("/opt/app", unread).password());
+    // the control: a whole table, with a blank line, gives a machine directory
+    CHECK(scan::classify_dir("/opt/app", accounts_of_passwd(kClassifierPasswd + "\n")).password());
+}
+
+TEST_CASE("scan classifier: macOS keeps its path rule, a home below a volume included",
+          "[certificates_scan][classifier]") {
+    scan::Accounts mac;
+    mac.os = scan::fsr::Os::macos;
+    const auto cls = [&](std::string_view dir) { return scan::classify_dir(dir, mac).cls; };
+    CHECK(cls("/opt/app") == scan::DirClass::machine);
+    CHECK(cls("/Library/Application Support/x") == scan::DirClass::machine);
+    CHECK(cls("/Users/alice") == scan::DirClass::user);
+    CHECK(cls("/Users/alice/Documents") == scan::DirClass::user);
+    CHECK(cls("/Volumes/Ext/Users/alice/x") == scan::DirClass::user);
+    CHECK(cls("/private/var/root/x") == scan::DirClass::user);
+    CHECK(cls("/Users/Shared") == scan::DirClass::machine);
+    CHECK(cls("/Users/alice/.ssh") == scan::DirClass::user); // a user directory is never entered: nothing below it is a key root
+    CHECK(cls("/opt/x/.ssh") == scan::DirClass::key);
+}
+
+TEST_CASE("scan classifier: a Windows profile directory is user wherever the ProfileList keeps it",
+          "[certificates_scan][classifier]") {
+    scan::Accounts win;
+    win.os = scan::fsr::Os::windows;
+    const auto cls = [&](std::string_view dir) { return scan::classify_dir(dir, win).cls; };
+    CHECK(cls("C:/Users/bob") == scan::DirClass::user); // the label rule needs no list
+    CHECK(cls("C:/Users/bob/AppData") == scan::DirClass::user);
+    CHECK(cls("C:/Users/Public") == scan::DirClass::machine);
+    CHECK(cls("C:/ProgramData/Profiles/alice") == scan::DirClass::machine); // no list names it yet
+    win.profile_roots = {"/C:/ProgramData/Profiles/alice"};
+    CHECK(cls("C:/ProgramData/Profiles/alice") == scan::DirClass::user);
+    CHECK(cls("c:/programdata/profiles/ALICE/x") == scan::DirClass::user);
+    CHECK(cls("C:/ProgramData/Profiles/alicia") == scan::DirClass::machine);
+    CHECK(cls("C:/ProgramData/App") == scan::DirClass::machine);
+    CHECK(cls("C:/ProgramData/Profiles/alice/.ssh") == scan::DirClass::user);
+}
+
 TEST_CASE("scan roots: a per-user root's rows carry the account name, a machine root's carry none",
           "[certificates_scan][roots][rows]") {
     const std::string leaf = pem_of(raw_of(corpus::kRsaLeafHex));
@@ -1856,7 +1987,7 @@ TEST_CASE("scan rows: a changed list of local users is a changed plan, and the c
     const auto plan_for = [](const std::vector<scan::LocalUser>& users, FakeTree& tree) {
         std::vector<cd::Source> plan;
         for (const scan::ScanRoot& root : scan::linux_roots(users))
-            plan.push_back(scan::scan_source(root, tree.leg(), nullptr));
+            plan.push_back(scan::scan_source(root, tree.leg(), nullptr, accounts_for(users)));
         return plan;
     };
     const std::vector<scan::LocalUser> homes_a = {{"alice", "/home/alice"}};
@@ -2460,11 +2591,12 @@ TEST_CASE("scan throw: a stop hook that throws is a try at the position the read
 // secring.gpg skip in `candidate` and in `keyring_dir_admit`; the SSH arm of the sniff; the secret-packet and secret-blob
 // returns of the parsers; the unknown-type and walk_budget gaps of the SSH parser; the by-name `unsupported` answer; and
 // each of the four name-only admit rules; `fr.owner = root.owner` in scan_source ("scan_source gives a dedicated root the
-// owner it checks"); the key-directory rule of a root with no admit rule (`FileRoot::key_dir`: the name-only admit, the rule's parser
-// and presence answer, the owner of the CONTAINING directory, an unknown or failed directory listing refusing before any
-// read, and the outermost key-directory component deciding: "a key directory under a general root is read by file name
-// only"); the directory a dedicated root reads left to it (`ScanRoot::left_to`, `FileRoot::skip_dir`, `at_or_below`: "a
-// home under a general root is read once" and "left to a dedicated root on a component boundary"); the key-file parser chosen by a root's admit rule ("a keybox with a header and
+// owner it checks"); the key-directory rule of a root with no admit rule (the `key` arm of `scan_dir_rule`: the name-only admit, the
+// rule's parser and presence answer, the owner of the CONTAINING directory, an unknown or failed directory listing refusing
+// before any read, and the outermost key-directory component deciding, `outermost_key_dir`: "a key directory under a general
+// root is read by file name only"); the directory a dedicated root reads left to it (the `account` of the `key` verdict and
+// the skip arms of `scan_dir_rule`: "a home under a general root is read once" and "left to a dedicated root on a component
+// boundary"); the key-file parser chosen by a root's admit rule ("a keybox with a header and
 // no key blob"); a keybox that frames whole with no key blob saying nothing; the hash id and the MPI count refusals at
 // file level ("an OpenPGP signature hash outside the table"); the kind filter's mapping ("a filtered scan returns only the
 // SSH certificate by principal"); and each arm of `key_source` ("no leg"). The wipe order of a refused file's buffers is
@@ -2984,6 +3116,7 @@ constexpr std::uint64_t kBobUid = 2000; ///< another account: neither root nor t
 
 const scan::ScanRoot kSshRoot{"/home/alice/.ssh", 1, "alice", yuzu::certificates_ssh_openpgp::ssh_user_dir_admit, true, 1000};
 const scan::ScanRoot kGnupgRoot{"/home/alice/.gnupg", 1, "alice", yuzu::certificates_ssh_openpgp::gnupg_dir_admit, false, 1000};
+const auto kAliceAccounts = accounts_for({{"alice", "/home/alice", 1000}}); ///< the account both dedicated roots belong to
 
 /// Marks a file's stamp as the account's own, with one link.
 void own(FakeTree& tree, const std::string& path, std::uint64_t uid = 1000, std::uint64_t links = 1) {
@@ -3034,7 +3167,7 @@ TEST_CASE("scan passwords: the delivered password reaches every keystore reader,
     const cd::Request req = request_with({}, cd::kScanSourceKinds);
     const auto run = [&](const char* password) {
         std::vector<cd::Source> plan;
-        plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), password));
+        plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), password, accounts_for({})));
         return run_slice_rows(std::move(plan), req);
     };
     const Slice with = run(op::kPassword);
@@ -3054,11 +3187,12 @@ TEST_CASE("scan passwords: the delivered password reaches every keystore reader,
 }
 
 // One file in a fake tree at `root`, scanned through scan_source with `password` as the delivered one.
-static Slice scan_one_file(const scan::ScanRoot& root, const std::string& name, const std::string& bytes, const char* password) {
+static Slice scan_one_file(const scan::ScanRoot& root, const std::string& name, const std::string& bytes, const char* password,
+                           std::shared_ptr<const scan::Accounts> accounts) {
     FakeTree tree;
     tree.files[root.path + "/" + name] = bytes;
     std::vector<cd::Source> plan;
-    plan.push_back(scan::scan_source(root, tree.leg(), password));
+    plan.push_back(scan::scan_source(root, tree.leg(), password, std::move(accounts)));
     return run_slice_rows(std::move(plan), request_with({}, cd::kScanSourceKinds));
 }
 
@@ -3067,9 +3201,10 @@ TEST_CASE("scan passwords: a per-user root is scanned without the delivered pass
     // a PKCS#12 sealed under a password only the operator knows: locked under none, empty and changeit
     const std::string sealed = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
     // every root the Linux shell builds for two local accounts, through linux_roots itself
-    for (const scan::ScanRoot& root : scan::linux_roots({{"alice", "/home/alice"}, {"bob", "/home/bob"}})) {
+    const std::vector<scan::LocalUser> users = {{"alice", "/home/alice"}, {"bob", "/home/bob"}};
+    for (const scan::ScanRoot& root : scan::linux_roots(users)) {
         INFO(root.path << " user=" << root.user);
-        const Slice with = scan_one_file(root, "k.p12", sealed, op::kPassword);
+        const Slice with = scan_one_file(root, "k.p12", sealed, op::kPassword, accounts_for(users));
         if (root.user.empty()) {
             CHECK(any_row_has(with, "operator_password")); // a machine root opens it with the delivered password
         } else {
@@ -3090,13 +3225,131 @@ TEST_CASE("scan passwords: a per-user root tries none, empty and changeit, and r
     const std::string p12 = op::build_p12("changeit", 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
     for (const auto& [name, bytes] : {std::pair<std::string, std::string>{"b.jks", fx::kJksChangeit}, {"k.p12", p12}}) {
         INFO(name);
-        const Slice on_machine = scan_one_file(machine, name, bytes, "changeit");
+        const Slice on_machine = scan_one_file(machine, name, bytes, "changeit", accounts_for({}));
         CHECK(any_row_has(on_machine, "operator_password"));
-        const Slice on_user = scan_one_file(per_user, name, bytes, "changeit");
+        const Slice on_user = scan_one_file(per_user, name, bytes, "changeit", accounts_for({{"alice", "/home/alice"}}));
         CHECK_FALSE(any_row_has(on_user, "operator_password"));
         CHECK(any_row_has(on_user, "default_password"));
         // the certificates are still reported: only the token that names the password differs
         CHECK(on_user.rows.size() == on_machine.rows.size());
+    }
+}
+
+TEST_CASE("scan passwords: a home below a machine root is read without the delivered password, its sibling is not (#9756)",
+          "[certificates_scan][passwords][user_root][classifier]") {
+    // a service account whose home is /srv/svc, below the machine root /srv, and a directory of /srv that is nobody's home
+    const std::string sealed = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    const auto accounts = std::make_shared<const scan::Accounts>(accounts_of_passwd(kClassifierPasswd));
+    const auto scan_srv = [&](const std::string& file, std::shared_ptr<const scan::Accounts> known) {
+        FakeTree tree;
+        tree.files[file] = sealed;
+        std::vector<cd::Source> plan;
+        plan.push_back(scan::scan_source({"/srv", 4}, tree.leg(), op::kPassword, std::move(known)));
+        return run_slice_rows(std::move(plan), request_with({}, cd::kScanSourceKinds));
+    };
+    // the sibling opens with the delivered password
+    const Slice app = scan_srv("/srv/app/k.p12", accounts);
+    CHECK(any_row_has(app, "operator_password"));
+    // the account's own file stays locked: its owner can write it, so the password is not tried on it
+    const Slice svc = scan_srv("/srv/svc/k.p12", accounts);
+    CHECK_FALSE(any_row_has(svc, "operator_password"));
+    CHECK(has_coverage(coverage_of(svc), "partial", "keystore_locked"));
+    // the control: an account table that is not whole opens nothing with the password
+    const auto unread = std::make_shared<const scan::Accounts>(scan::linux_accounts(std::nullopt, {}));
+    CHECK_FALSE(any_row_has(scan_srv("/srv/app/k.p12", unread), "operator_password"));
+}
+
+TEST_CASE("scan classifier: the home of an account past the scanned limit is still a user directory with no password (#9756)",
+          "[certificates_scan][classifier][passwords]") {
+    // kMaxScanUsers + 2 accounts, each with its own home below /srv: the plan scans the first kMaxScanUsers homes, and the
+    // classifier knows every one
+    std::string passwd;
+    for (std::size_t i = 0; i < scan::kMaxScanUsers + 2; ++i)
+        passwd += "svc" + std::to_string(i) + ":x:" + std::to_string(2000 + i) + ":1::/srv/svc" + std::to_string(i) + ":/bin/sh\n";
+    const auto users = scan::local_user_homes(passwd);
+    REQUIRE(users.truncated);
+    REQUIRE(users.users.size() == scan::kMaxScanUsers);
+    const auto accounts = std::make_shared<const scan::Accounts>(scan::linux_accounts(passwd, users.users));
+    REQUIRE(accounts->complete);
+    const std::string past = "/srv/svc" + std::to_string(scan::kMaxScanUsers + 1); // not scanned, still an account's home
+    CHECK(scan::classify_dir(past, *accounts).cls == scan::DirClass::user);
+    CHECK_FALSE(scan::classify_dir(past, *accounts).password());
+    CHECK(scan::classify_dir("/srv/app", *accounts).password()); // the control: a directory that is nobody's home
+    // through a source: a sealed keystore in that home stays locked, and the sibling directory opens
+    const std::string sealed = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    const Slice home = scan_one_file({"/srv", 4}, "svc" + std::to_string(scan::kMaxScanUsers + 1) + "/k.p12", sealed, op::kPassword, accounts);
+    CHECK_FALSE(any_row_has(home, "operator_password"));
+    CHECK(has_coverage(coverage_of(home), "partial", "keystore_locked"));
+    CHECK(any_row_has(scan_one_file({"/srv", 4}, "app/k.p12", sealed, op::kPassword, accounts), "operator_password"));
+}
+
+TEST_CASE("scan passwords: a source built with no account list holds no password for any directory",
+          "[certificates_scan][passwords][classifier]") {
+    // the default of the secret seam is closed: with no accounts the delivered password reaches no directory, whatever it is
+    const std::string sealed = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    const Slice unknown = scan_one_file({"/opt", 4}, "app/k.p12", sealed, op::kPassword, nullptr);
+    CHECK_FALSE(any_row_has(unknown, "operator_password"));
+    CHECK(has_coverage(coverage_of(unknown), "partial", "keystore_locked")); // the file is read and stays locked
+    // the control: the same file under an account list known whole is a machine file and opens
+    CHECK(any_row_has(scan_one_file({"/opt", 4}, "app/k.p12", sealed, op::kPassword, accounts_for({})), "operator_password"));
+}
+
+TEST_CASE("scan passwords: the password reaches a parser only for a directory the classifier calls machine",
+          "[certificates_scan][passwords][classifier]") {
+    // the one verdict of a directory is the one every use reads: the rule the file source applies there carries the
+    // delivered password exactly when the directory is machine, and the parser that rule names opens a sealed keystore
+    // only then (the row says so: the recording is the operator_password token the parser puts on a row it opened)
+    const std::string sealed = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    const auto accounts = std::make_shared<const scan::Accounts>(accounts_of_passwd(kClassifierPasswd));
+    const scan::ScanRoot general{"/", 6};
+    const auto rule_of = scan::scan_dir_rule(general, {}, op::kPassword, accounts);
+    const auto password_opens = [&](const cd::DirRule* rule) {
+        // the parser the source uses in a directory: the rule's, or the root's own (which holds no password)
+        std::string bytes = sealed;
+        const cd::ParsedFile parsed = rule != nullptr && rule->parse ? rule->parse("k.p12", bytes)
+                                                                       : scan::scan_parser({}, nullptr)("k.p12", bytes);
+        return std::ranges::any_of(parsed.objects, [](const cd::FileObject& o) {
+            return std::ranges::any_of(o.props, [](const auto& p) { return p.key == "ks.opened_with" && p.value == "operator_password"; });
+        });
+    };
+    for (const std::string_view dir : {"/opt/app", "/opt", "/srv/app", "/", "/etc/ssl/certs", "/home/alicia"}) { // personal-data-ok: synthetic test path
+        INFO(dir);
+        CHECK(scan::classify_dir(dir, *accounts).cls == scan::DirClass::machine);
+        const cd::DirRule* rule = rule_of(dir);
+        REQUIRE(rule != nullptr);
+        CHECK_FALSE(rule->skip);
+        CHECK_FALSE(rule->admit); // the candidate set is the root's own
+        CHECK(password_opens(rule));
+    }
+    for (const std::string_view dir : {"/srv/svc", "/srv/svc/deep", "/home/alice", "/home/alice/.mozilla/firefox", "/root", "/root/x"}) {
+        INFO(dir);
+        CHECK(scan::classify_dir(dir, *accounts).cls == scan::DirClass::user);
+        const cd::DirRule* rule = rule_of(dir);
+        CHECK((rule == nullptr || !rule->parse));       // the root's own parser: no password
+        CHECK((rule == nullptr || !rule->admit));       // and the root's own candidate set
+        CHECK_FALSE(password_opens(rule));
+    }
+    for (const std::string_view dir : {"/home/alice/.ssh", "/home/alice/.gnupg/private-keys-v1.d", "/opt/app/.ssh", "/srv/svc/.ssh"}) {
+        INFO(dir);
+        CHECK(scan::classify_dir(dir, *accounts).cls == scan::DirClass::key);
+        const cd::DirRule* rule = rule_of(dir);
+        REQUIRE(rule != nullptr);
+        // a dedicated key directory is the account's own root's; any other is read by file name, never with a password
+        CHECK((rule->skip || rule->dir_owner));
+        CHECK_FALSE(password_opens(rule));
+        if (rule->skip)
+            continue;
+        // the candidate set is the one the verdict's key directory names: the files of a .ssh or a .gnupg and no others
+        const auto key_rule = scan::classify_dir(dir, *accounts).key_rule;
+        REQUIRE(key_rule.has_value());
+        REQUIRE(rule->admit);
+        for (const char* name : {"known_hosts", "authorized_keys", "id_ed25519", "id_ed25519.pub", "pubring.kbx", "trustdb.gpg", "k.p12",
+                                 "k.pem", "config"}) {
+            INFO(name);
+            const cd::Admit expected = *key_rule == 0 ? yuzu::certificates_ssh_openpgp::ssh_user_dir_admit(name)
+                                                      : yuzu::certificates_ssh_openpgp::gnupg_dir_admit(name);
+            CHECK(rule->admit(name) == expected);
+        }
     }
 }
 
@@ -3192,7 +3445,7 @@ TEST_CASE("scan nondisclosure: the recovery at the plugin ABI seam logs a fixed 
             env.request = &req;
             env.make_plan = [&] {
                 std::vector<cd::Source> plan;
-                plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), op::kPassword));
+                plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), op::kPassword, accounts_for({})));
                 return plan;
             };
             env.key.fill(0x42);
@@ -3247,7 +3500,7 @@ std::string rotation_file() {
 Slice rotation_slice(FakeTree& tree, const char* password, const std::string& cursor, std::size_t slice_bytes,
                      std::size_t tail_reserve) {
     std::vector<cd::Source> plan;
-    plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), password));
+    plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), password, accounts_for({})));
     std::map<std::string, std::string> params;
     if (!cursor.empty())
         params["cursor"] = cursor;
@@ -3312,7 +3565,7 @@ TEST_CASE("scan key directories: only the named files are opened; a private key 
         tree.files[std::string("/home/alice/.ssh/") + name] = "-----BEGIN OPENSSH PRIVATE KEY-----\n";
     for (const char* name : {"authorized_keys", "authorized_keys2", "known_hosts", "id_ed25519.pub"})
         own(tree, std::string("/home/alice/.ssh/") + name);
-    const Walked w = walk_all(scan::scan_source(kSshRoot, tree.leg(), nullptr).read);
+    const Walked w = walk_all(scan::scan_source(kSshRoot, tree.leg(), nullptr, kAliceAccounts).read);
     CHECK(w.items.size() == 4);
     CHECK(tree.reads.size() == 4);
     for (const char* never : {"id_ed25519", "id_rsa", "config", "key.ppk"})
@@ -3327,7 +3580,7 @@ TEST_CASE("scan key directories: only the named files are opened; a private key 
         gpg.files[std::string("/home/alice/.gnupg/") + name] = "x";
     for (const char* name : {"pubring.gpg", "trustedkeys.gpg", "pubring.kbx", "trustedkeys.kbx"})
         own(gpg, std::string("/home/alice/.gnupg/") + name);
-    const Walked g = walk_all(scan::scan_source(kGnupgRoot, gpg.leg(), nullptr).read);
+    const Walked g = walk_all(scan::scan_source(kGnupgRoot, gpg.leg(), nullptr, kAliceAccounts).read);
     CHECK(g.items.size() == 1 + 1 + 2 + 2);
     CHECK(gpg.reads.size() == 4);
     CHECK_FALSE(gpg.reads.contains("/home/alice/.gnupg/secring.gpg"));
@@ -3404,7 +3657,7 @@ TEST_CASE("scan key directories: scan_source gives a dedicated root the owner it
     own(ssh, "/home/alice/.ssh/authorized_keys2", kAliceUid, 2);
     own(ssh, "/home/alice/.ssh/known_hosts");
     own(ssh, "/home/alice/.ssh/id_ed25519.pub", 0, 1);
-    const Walked w = walk_all(scan::scan_source(kSshRoot, ssh.leg(), nullptr).read);
+    const Walked w = walk_all(scan::scan_source(kSshRoot, ssh.leg(), nullptr, kAliceAccounts).read);
     REQUIRE(w.items.size() == 2);
     std::set<std::string> delivered;
     for (const auto& i : w.items) {
@@ -3420,7 +3673,7 @@ TEST_CASE("scan key directories: scan_source gives a dedicated root the owner it
     gpg.owners["/home/alice/.gnupg/pubring.gpg"] = kBobUid;
     gpg.link_counts["/home/alice/.gnupg/pubring.gpg"] = 1;
     own(gpg, "/home/alice/.gnupg/trustedkeys.gpg");
-    const Walked g = walk_all(scan::scan_source(kGnupgRoot, gpg.leg(), nullptr).read);
+    const Walked g = walk_all(scan::scan_source(kGnupgRoot, gpg.leg(), nullptr, kAliceAccounts).read);
     REQUIRE(g.items.size() == 1);
     CHECK(g.items[0].occ.store_or_path == "/home/alice/.gnupg/trustedkeys.gpg");
     CHECK(has_gap(g, "partial", "owner_or_link_refused"));
@@ -3432,8 +3685,9 @@ TEST_CASE("scan roots: a home under a general root is read once, by its key dire
     // a passwd home under /srv: the general root /srv reaches the same files the dedicated roots read
     const auto run_plan = [&](FakeTree& tree) {
         Walked all;
-        for (const scan::ScanRoot& root : scan::linux_roots({{"alice", "/srv/alice", 1000}})) {
-            auto w = walk_all(scan::scan_source(root, tree.leg(), nullptr).read);
+        const std::vector<scan::LocalUser> users = {{"alice", "/srv/alice", 1000}};
+        for (const scan::ScanRoot& root : scan::linux_roots(users)) {
+            auto w = walk_all(scan::scan_source(root, tree.leg(), nullptr, accounts_for(users)).read);
             for (auto& i : w.items)
                 all.items.push_back(std::move(i));
             for (auto& g : w.gaps)
@@ -3493,37 +3747,83 @@ TEST_CASE("scan roots: a home under a general root is read once, by its key dire
     CHECK(control.reads.contains("/srv/alice/.ssh/notes"));
 }
 
+TEST_CASE("scan roots: a root that starts inside a dedicated key directory leaves it to the dedicated root (#9730)",
+          "[certificates_scan][roots][ssh][openpgp][general_root]") {
+    const std::string pub = key_line_of("ed25519") + "\n";
+    const std::vector<scan::LocalUser> users = {{"alice", "/srv/alice", 1000}};
+    const auto accounts = accounts_for(users);
+    FakeTree tree;
+    tree.files["/srv/alice/.ssh/authorized_keys"] = pub;
+    tree.files["/srv/alice/.ssh/sub/known_hosts"] = "h.example.org " + pub;
+    tree.files["/srv/alice/.gnupg/sub/trustedkeys.gpg"] = text_of(sfx::kBob.binary);
+    own_dir(tree, "/srv/alice/.ssh", kAliceUid);
+    own_dir(tree, "/srv/alice/.ssh/sub", kAliceUid);
+    own_dir(tree, "/srv/alice/.gnupg/sub", kAliceUid);
+    own(tree, "/srv/alice/.ssh/authorized_keys");
+    own(tree, "/srv/alice/.ssh/sub/known_hosts");
+    own(tree, "/srv/alice/.gnupg/sub/trustedkeys.gpg");
+    // the roots of the plan, and roots a caller can name: the key directory itself, and a directory inside each
+    std::vector<scan::ScanRoot> roots = scan::linux_roots(users);
+    for (const char* inside : {"/srv/alice/.ssh", "/srv/alice/.ssh/sub", "/srv/alice/.gnupg/sub"})
+        roots.push_back({inside, 3});
+    Walked all;
+    for (const scan::ScanRoot& root : roots) {
+        auto w = walk_all(scan::scan_source(root, tree.leg(), nullptr, accounts).read);
+        for (auto& i : w.items)
+            all.items.push_back(std::move(i));
+    }
+    REQUIRE(all.items.size() == 3);
+    for (const auto& i : all.items) {
+        CHECK(i.occ.user == "alice");
+        CHECK((i.occ.source_id.ends_with("/.ssh") || i.occ.source_id.ends_with("/.gnupg"))); // the dedicated roots made every row
+    }
+    for (const auto& [path, calls] : tree.reads)
+        CHECK(calls == 1); // one source read each file
+}
+
 TEST_CASE("scan roots: the key directory names are one table, and a directory is left to a dedicated root on a component boundary",
           "[certificates_scan][roots][ssh][openpgp][general_root]") {
     // the outermost component that names a key directory decides, in ASCII lower case
-    CHECK(scan::user_key_dir_of("/alice/.ssh") == 0u);
-    CHECK(scan::user_key_dir_of("/alice/.gnupg/private-keys-v1.d") == 1u);
-    CHECK(scan::user_key_dir_of("/.SSH") == 0u);
-    CHECK(scan::user_key_dir_of("/a/.GnuPG/b") == 1u);
-    CHECK(scan::user_key_dir_of(".ssh") == 0u);
-    CHECK(scan::user_key_dir_of("/a/.ssh/.gnupg") == 0u);
-    CHECK(scan::user_key_dir_of("/a/.gnupg/.ssh") == 1u);
-    CHECK_FALSE(scan::user_key_dir_of("").has_value());
-    CHECK_FALSE(scan::user_key_dir_of("/alice/ssh").has_value());
-    CHECK_FALSE(scan::user_key_dir_of("/alice/.sshx/keys").has_value());
-    CHECK_FALSE(scan::user_key_dir_of("/alice/x.ssh").has_value());
+    const auto key_rule_of = [](std::string_view path) {
+        const auto key = scan::outermost_key_dir(path);
+        return key ? std::optional<std::size_t>(key->rule) : std::nullopt;
+    };
+    CHECK(key_rule_of("/alice/.ssh") == 0u);
+    CHECK(key_rule_of("/alice/.gnupg/private-keys-v1.d") == 1u);
+    CHECK(key_rule_of("/.SSH") == 0u);
+    CHECK(key_rule_of("/a/.GnuPG/b") == 1u);
+    CHECK(key_rule_of(".ssh") == 0u);
+    CHECK(key_rule_of("/a/.ssh/.gnupg") == 0u);
+    CHECK(key_rule_of("/a/.gnupg/.ssh") == 1u);
+    CHECK_FALSE(key_rule_of("").has_value());
+    CHECK_FALSE(key_rule_of("/alice/ssh").has_value());
+    CHECK_FALSE(key_rule_of("/alice/.sshx/keys").has_value());
+    CHECK_FALSE(key_rule_of("/alice/x.ssh").has_value());
     for (std::size_t i = 0; i < scan::kLinuxUserKeyRoots.size(); ++i)
-        CHECK(scan::user_key_dir_of(std::string("/h/") + std::string(scan::kLinuxUserKeyRoots[i].path)) == i);
-    // at or below, on a component boundary
-    CHECK(scan::at_or_below("/srv/alice/.ssh", "/srv/alice/.ssh"));
-    CHECK(scan::at_or_below("/srv/alice/.ssh/sub", "/srv/alice/.ssh"));
-    CHECK_FALSE(scan::at_or_below("/srv/alice/.ssh2", "/srv/alice/.ssh"));
-    CHECK_FALSE(scan::at_or_below("/srv/alice", "/srv/alice/.ssh"));
-    CHECK_FALSE(scan::at_or_below("/srv/alice/.ssh", ""));
-    CHECK(scan::at_or_below("/srv", "/"));
-    // the plan: a general root leaves the dedicated roots below it to them, and no other root gets any
-    const auto roots = scan::linux_roots({{"alice", "/srv/alice", 1000}, {"bob", "/home/bob", 1001}});
-    for (const auto& r : roots) {
+        CHECK(key_rule_of(std::string("/h/") + std::string(scan::kLinuxUserKeyRoots[i].path)) == i);
+    // the plan: a general root leaves the dedicated roots below it to them, in both nestings, and no other root does
+    const std::vector<scan::LocalUser> users = {{"alice", "/srv/alice", 1000}, {"bob", "/home/bob", 1001}};
+    const auto accounts = accounts_for(users);
+    const auto verdict_of = [&](const scan::ScanRoot& root, std::string_view dir) {
+        const auto rule_of = scan::scan_dir_rule(root, {}, nullptr, accounts); // the rule points into this closure
+        const cd::DirRule* rule = rule_of(dir);
+        return rule == nullptr ? "own" : rule->skip ? "skip" : "key";
+    };
+    const scan::ScanRoot srv{"/srv", 4};
+    const scan::ScanRoot opt{"/opt", 4};
+    CHECK(std::string(verdict_of(srv, "/srv/alice/.ssh")) == "skip");
+    CHECK(std::string(verdict_of(srv, "/srv/alice/.gnupg/private-keys-v1.d")) == "skip");
+    CHECK(std::string(verdict_of(srv, "/srv/alice/.ssh2")) == "own");  // not a key directory: the user rule, no password
+    CHECK(std::string(verdict_of(srv, "/srv/app/.ssh")) == "key");     // nobody's dedicated directory
+    CHECK(std::string(verdict_of(srv, "/srv/app")) == "own");
+    CHECK(std::string(verdict_of(opt, "/opt/app/.ssh")) == "key");
+    for (const scan::ScanRoot& r : scan::linux_roots(users)) {
         CAPTURE(r.path);
-        if (r.path == "/srv")
-            CHECK(r.left_to == std::vector<std::string>{"/srv/alice/.ssh", "/srv/alice/.gnupg"});
-        else
-            CHECK(r.left_to.empty());
+        if (r.path == "/srv/alice/.ssh") {
+            CHECK(std::string(verdict_of(r, "/srv/alice/.ssh")) == "own");
+            CHECK(std::string(verdict_of(r, "/srv/alice/.ssh/sub")) == "own");
+            CHECK(std::string(verdict_of(r, "/srv/alice/.gnupg")) == "skip"); // the other key directory is the other root's
+        }
     }
 }
 
@@ -3718,7 +4018,7 @@ TEST_CASE("scan key directories: a keybox with a header and no key blob is a com
     FakeTree first_use;
     first_use.files["/home/alice/.gnupg/pubring.kbx"] = text_of(sfx::kKeyboxHeaderOnly.binary);
     own(first_use, "/home/alice/.gnupg/pubring.kbx");
-    const Walked empty = walk_all(scan::scan_source(kGnupgRoot, first_use.leg(), nullptr).read);
+    const Walked empty = walk_all(scan::scan_source(kGnupgRoot, first_use.leg(), nullptr, kAliceAccounts).read);
     CHECK(first_use.reads.size() == 1);
     CHECK(empty.items.empty());
     CHECK(empty.gaps.empty());
@@ -3726,7 +4026,7 @@ TEST_CASE("scan key directories: a keybox with a header and no key blob is a com
     FakeTree other;
     other.files["/home/alice/.gnupg/pubring.kbx"] = "this is not a keybox, it is words\n";
     own(other, "/home/alice/.gnupg/pubring.kbx");
-    const Walked refused = walk_all(scan::scan_source(kGnupgRoot, other.leg(), nullptr).read);
+    const Walked refused = walk_all(scan::scan_source(kGnupgRoot, other.leg(), nullptr, kAliceAccounts).read);
     CHECK(refused.items.empty());
     CHECK(has_gap(refused, "partial", "unreadable_file"));
 }
@@ -3739,7 +4039,7 @@ TEST_CASE("scan key directories: a public key beside its private key file says p
         tree.files["/home/alice/.ssh/id_ed25519.pub"] = pub;
         tree.files["/home/alice/.ssh/id_ed25519"] = "x";
         own(tree, "/home/alice/.ssh/id_ed25519.pub");
-        const Walked w = walk_all(scan::scan_source(kSshRoot, tree.leg(), nullptr).read);
+        const Walked w = walk_all(scan::scan_source(kSshRoot, tree.leg(), nullptr, kAliceAccounts).read);
         REQUIRE(w.items.size() == 1);
         CHECK(association_of(w.items[0]) == std::vector<std::string>{"present"});
         CHECK_FALSE(tree.reads.contains("/home/alice/.ssh/id_ed25519")); // no chunk call on the private key file
@@ -3748,7 +4048,7 @@ TEST_CASE("scan key directories: a public key beside its private key file says p
         FakeTree tree;
         tree.files["/home/alice/.ssh/id_ed25519.pub"] = pub;
         own(tree, "/home/alice/.ssh/id_ed25519.pub");
-        const Walked w = walk_all(scan::scan_source(kSshRoot, tree.leg(), nullptr).read);
+        const Walked w = walk_all(scan::scan_source(kSshRoot, tree.leg(), nullptr, kAliceAccounts).read);
         REQUIRE(w.items.size() == 1);
         CHECK(association_of(w.items[0]) == std::vector<std::string>{"unknown"});
     }
@@ -3757,7 +4057,7 @@ TEST_CASE("scan key directories: a public key beside its private key file says p
         tree.files["/home/alice/.ssh/id_ed25519.pub"] = pub;
         tree.files["/home/alice/.ssh/id_ed25519/inner.txt"] = "x";
         own(tree, "/home/alice/.ssh/id_ed25519.pub");
-        const Walked w = walk_all(scan::scan_source(kSshRoot, tree.leg(), nullptr).read);
+        const Walked w = walk_all(scan::scan_source(kSshRoot, tree.leg(), nullptr, kAliceAccounts).read);
         REQUIRE(w.items.size() == 1);
         CHECK(association_of(w.items[0]) == std::vector<std::string>{"unknown"});
     }
@@ -3766,7 +4066,7 @@ TEST_CASE("scan key directories: a public key beside its private key file says p
         tree.files["/home/alice/.ssh/id_x-cert.pub"] = std::string(sfx::kSshCerts[0].line) + "\n";
         tree.files["/home/alice/.ssh/id_x"] = "x";
         own(tree, "/home/alice/.ssh/id_x-cert.pub");
-        const Walked w = walk_all(scan::scan_source(kSshRoot, tree.leg(), nullptr).read);
+        const Walked w = walk_all(scan::scan_source(kSshRoot, tree.leg(), nullptr, kAliceAccounts).read);
         REQUIRE(w.items.size() == 1);
         CHECK(association_of(w.items[0]) == std::vector<std::string>{"present"});
     }
@@ -3787,7 +4087,7 @@ TEST_CASE("scan key directories: a public key beside its private key file says p
                 }
                 return r;
             };
-            const Walked w = walk_all(scan::scan_source(kSshRoot, leg, nullptr).read);
+            const Walked w = walk_all(scan::scan_source(kSshRoot, leg, nullptr, kAliceAccounts).read);
             REQUIRE(w.items.size() == 1);
             CHECK(association_of(w.items[0]) == std::vector<std::string>{"unknown"});
         }
@@ -4038,7 +4338,7 @@ TEST_CASE("scan secret_ref: a cursor issued under one reference is refused under
                                        cd::kScanSourceKinds);
         const char* password = scan::apply_secret_ref(req, reference, "a-secret");
         std::vector<cd::Source> plan;
-        plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), password));
+        plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), password, accounts_for({})));
         return run_slice_rows(std::move(plan), req, 24u << 10, 8u << 10);
     };
     const Slice first = slice("ref_a", {});
@@ -4052,11 +4352,81 @@ TEST_CASE("scan secret_ref: a cursor issued under one reference is refused under
     }
 }
 
+TEST_CASE("scan plan: the delivered password reaches a machine root of the plan of every OS",
+          "[certificates_scan][passwords][plan]") {
+    // the shells return inputs only and scan_plan hands the password on: a plan that dropped it reads the keystore locked
+    const std::string sealed = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    const auto run = [&](scan::ScanInputs in, const std::string& file, const char* password) {
+        FakeTree tree;
+        tree.files[file] = sealed;
+        in.make_leg = [&tree](std::vector<std::string>) { return tree.leg(); };
+        return run_slice_rows(scan::scan_plan(in, password), request_with({}, cd::kScanSourceKinds));
+    };
+    scan::ScanInputs linux_in;
+    linux_in.os = scan::fsr::Os::linux_os;
+    linux_in.network_mounts = std::vector<std::string>{};
+    linux_in.passwd = "root:x:0:0:root:/root:/bin/sh\n";
+    scan::ScanInputs macos_in;
+    macos_in.os = scan::fsr::Os::macos;
+    macos_in.network_mounts = std::vector<std::string>{};
+    scan::ScanInputs windows_in;
+    windows_in.os = scan::fsr::Os::windows;
+    windows_in.program_data = "C:/ProgramData";
+    windows_in.program_files = "C:/Program Files";
+    windows_in.program_files_x86 = "C:/Program Files (x86)";
+    windows_in.system_drive = "C:";
+    windows_in.windows = scan::WindowsFacts{{{'C', scan::DriveClass::fixed}}, {}}; // a whole, empty ProfileList
+    for (const auto& [name, in, file] : {std::tuple<const char*, scan::ScanInputs, std::string>{"linux", linux_in, "/opt/app/k.p12"},
+                                         {"macos", macos_in, "/opt/app/k.p12"},
+                                         {"windows", windows_in, "C:/ProgramData/k.p12"}}) {
+        INFO(name);
+        const Slice with = run(in, file, op::kPassword);
+        CHECK(any_row_has(with, "operator_password"));
+        const Slice without = run(in, file, nullptr);
+        CHECK_FALSE(any_row_has(without, "operator_password"));
+        CHECK(has_coverage(coverage_of(without), "partial", "keystore_locked"));
+    }
+}
+
+TEST_CASE("scan plan: a passwd with a line that cannot be read withholds the password and says so on scan:users",
+          "[certificates_scan][passwords][plan][users]") {
+    const std::string sealed = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    const std::string whole = "root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/sh\n";
+    const std::string partly = "root:x:0:0:root:/root:/bin/sh\nshort:line\nalice:x:1000:1000::/home/alice:/bin/sh\n";
+    for (const bool read_whole : {true, false}) {
+        INFO((read_whole ? "a passwd read whole" : "a passwd with a short line"));
+        FakeTree tree;
+        tree.files["/opt/app/k.p12"] = sealed;
+        const auto make_leg = [&tree](std::vector<std::string>) { return tree.leg(); };
+        std::vector<cd::Source> plan = scan::linux_scan_plan(std::vector<std::string>{}, read_whole ? whole : partly, make_leg, op::kPassword);
+        CHECK(std::ranges::count_if(plan, [](const cd::Source& src) { return src.id == "scan:users"; }) == (read_whole ? 0 : 1));
+        const Slice slice = run_slice_rows(std::move(plan), request_with({}, cd::kScanSourceKinds));
+        CHECK(any_row_has(slice, "operator_password") == read_whole); // the password reaches no directory of a list that is not whole
+        CHECK(has_coverage(coverage_of(slice), "partial", "keystore_locked") == !read_whole);
+        CHECK(has_coverage(coverage_of(slice), "partial", "walk_budget") == !read_whole); // the one scan:users row
+    }
+}
+
+#if !defined(_WIN32)
+namespace {
+// The strict mount read the Linux shell makes (read_strict_network_mounts), over a table served in one read.
+[[nodiscard]] std::optional<std::vector<std::string>> strict_mounts_of(std::string table) {
+    return yuzu::shared::fs_walk::read_strict_network_mounts_stream(
+        [table = std::move(table), pos = std::size_t{0}](char* buf, std::size_t len) mutable -> ssize_t {
+            const std::size_t n = std::min(len, table.size() - pos);
+            std::memcpy(buf, table.data() + pos, n);
+            pos += n;
+            return static_cast<ssize_t>(n);
+        });
+}
+} // namespace
+#endif
+
 TEST_CASE("scan plan: a mount table that cannot be read fails every root and both container stores",
           "[certificates_scan][roots][mount_table]") {
     // ADR-3010 D10a. The Linux plan is built from the two tables its shell read, so the rule runs here with no /proc.
     const std::string passwd = "root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/sh\n";
-    const std::string mountinfo = "36 35 0:30 / /mnt/nfs rw - nfs4 srv:/x rw\n";
+    const std::vector<std::string> nfs_mounts{"/mnt/nfs"};
     std::vector<std::vector<std::string>> mounts_seen;
     const auto make_leg = [&](std::vector<std::string> mounts) {
         mounts_seen.push_back(std::move(mounts));
@@ -4069,9 +4439,21 @@ TEST_CASE("scan plan: a mount table that cannot be read fails every root and bot
     for (const scan::LayerStore& s : scan::kLayerStores)
         expected.emplace_back(s.id);
     REQUIRE(expected.size() > scan::kLayerStores.size());
+    // every source of a plan that refuses its table: its read fails, inaccessible with read_failed; the ids it gives
+    const auto refused_ids = [](const std::vector<cd::Source>& plan) {
+        std::vector<std::string> ids;
+        for (const cd::Source& s : plan) {
+            ids.push_back(s.id);
+            const cd::Chunk c = s.read("", 256, 1u << 20);
+            CHECK_FALSE(c.ok);
+            CHECK(c.failure.state == "inaccessible");
+            CHECK(c.failure.reason == "read_failed");
+        }
+        return ids;
+    };
 
     SECTION("a table that was read gives the plan, and its network mounts reach the leg") {
-        const auto plan = scan::linux_scan_plan(mountinfo, passwd, make_leg, nullptr);
+        const auto plan = scan::linux_scan_plan(nfs_mounts, passwd, make_leg, nullptr);
         std::vector<std::string> ids;
         for (const cd::Source& s : plan)
             ids.push_back(s.id);
@@ -4082,27 +4464,37 @@ TEST_CASE("scan plan: a mount table that cannot be read fails every root and bot
 
     SECTION("a table that was not read: every root and both stores answer inaccessible, read_failed") {
         const auto plan = scan::linux_scan_plan(std::nullopt, passwd, make_leg, nullptr);
-        std::vector<std::string> ids;
-        for (const cd::Source& s : plan) {
-            ids.push_back(s.id);
-            const cd::Chunk c = s.read("", 256, 1u << 20);
-            CHECK_FALSE(c.ok);
-            CHECK(c.failure.state == "inaccessible");
-            CHECK(c.failure.reason == "read_failed");
-        }
-        CHECK(ids == expected); // the same ids as a good plan: a cursor names the plan
+        CHECK(refused_ids(plan) == expected); // the same ids as a good plan: a cursor names the plan
         REQUIRE(mounts_seen.size() == 1);
         CHECK(mounts_seen[0].empty()); // never read as "no network mounts" by a leg that is then used
     }
 
     SECTION("an unreadable passwd is one failed users source after a good table's sources") {
-        const auto plan = scan::linux_scan_plan(mountinfo, std::nullopt, make_leg, nullptr);
+        const auto plan = scan::linux_scan_plan(nfs_mounts, std::nullopt, make_leg, nullptr);
         REQUIRE_FALSE(plan.empty());
         CHECK(plan.back().id == "scan:users");
         const cd::Chunk c = plan.back().read("", 256, 1u << 20);
         CHECK_FALSE(c.ok);
         CHECK(c.failure.reason == "read_failed");
     }
+
+#if !defined(_WIN32)
+    SECTION("a table served through the strict reader: a row that does not parse refuses every source, the rest of it "
+            "hands the leg its network mounts") {
+        const std::string table = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+                                  "36 22 0:30 / /mnt/nfs rw - nfs4 srv:/x rw\n"
+                                  "40 22 0:35 / /mnt/fuse rw - fuse.unknownfs unknown rw\n"
+                                  "41 22 0:36 / /var/lib/overlay rw - overlay overlay rw,lowerdir=/mnt/nfs/lower,upperdir=/var/u,"
+                                  "workdir=/var/w\n";
+        const auto refused = scan::linux_scan_plan(strict_mounts_of(table + "no separator here\n"), passwd, make_leg, nullptr);
+        CHECK(refused_ids(refused) == expected);
+        const auto read = scan::linux_scan_plan(strict_mounts_of(table), passwd, make_leg, nullptr);
+        REQUIRE(read.size() == expected.size());
+        REQUIRE(mounts_seen.size() == 2);
+        CHECK(mounts_seen[0].empty()); // never read as "no network mounts" by a leg that is then used
+        CHECK(mounts_seen[1] == std::vector<std::string>{"/mnt/nfs", "/mnt/fuse", "/var/lib/overlay"});
+    }
+#endif
 }
 
 // ---- the relatives of the certificate: a revocation list, a request, an attribute certificate, an OCSP response, a
@@ -4556,7 +4948,7 @@ TEST_CASE("scan key directories: a relatives-extension file inside .ssh is not o
         general.files[std::string("/opt/app/.ssh/") + name] = crl;
         own(general, std::string("/opt/app/.ssh/") + name, kAliceUid, 1);
     }
-    const Walked d = walk_all(scan::scan_source(kSshRoot, dedicated.leg(), nullptr).read);
+    const Walked d = walk_all(scan::scan_source(kSshRoot, dedicated.leg(), nullptr, kAliceAccounts).read);
     CHECK(d.items.size() == 1);
     CHECK(dedicated.reads.size() == 1);
     CHECK_FALSE(has_gap(d, "unsupported", "format_unsupported"));
@@ -4597,4 +4989,216 @@ TEST_CASE("scan sniff: a card verifiable certificate is a hit by its tag, and no
     REQUIRE(w.items.size() == 1);
     CHECK(w.items[0].kind == sc::Kind::cvc);
     CHECK(w.gaps.empty());
+}
+
+// ---- the Windows plan: the profile directories and a list that is not whole ----
+
+namespace {
+
+scan::ProfileFact profile_fact(std::string sid, std::string path, scan::ProfileRoot root = scan::ProfileRoot::ok) {
+    scan::ProfileFact f;
+    f.sid = std::move(sid);
+    f.path = std::move(path);
+    f.root = root;
+    return f;
+}
+
+/// A ProfileList read whole: the system profile, and one profile kept below ProgramData (outside any `Users` directory).
+scan::ProfileListFacts whole_profile_list() {
+    scan::ProfileListFacts f;
+    f.records = {profile_fact("S-1-5-18", "C:\\WINDOWS\\system32\\config\\systemprofile"),
+                 profile_fact("S-1-5-21-1-1000", "C:\\ProgramData\\Profiles\\alice")};
+    return f;
+}
+
+scan::ScanInputs windows_inputs(const scan::ProfileListFacts& facts) {
+    scan::ScanInputs in;
+    in.os = scan::fsr::Os::windows;
+    in.program_data = "C:/ProgramData";
+    in.program_files = "C:/Program Files";
+    in.program_files_x86 = "C:/Program Files (x86)";
+    in.system_drive = "C:";
+    in.windows = scan::WindowsFacts{{{'C', scan::DriveClass::fixed}}, facts};
+    return in;
+}
+
+}  // namespace
+
+TEST_CASE("scan plan: a profile directory outside Users is not entered, and a keystore beside it gets the password",
+          "[certificates_scan][passwords][plan][windows]") {
+    const std::string sealed = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    FakeTree tree;
+    tree.files["C:/ProgramData/Profiles/alice/k.p12"] = sealed;
+    tree.files["C:/ProgramData/Profiles/alice/AppData/k.pem"] = pem_of(kOpLeaf);
+    tree.files["C:/ProgramData/App/k.p12"] = sealed;
+    scan::ScanInputs in = windows_inputs(whole_profile_list());
+    in.make_leg = [&tree](std::vector<std::string>) { return tree.leg(); };
+    const Slice slice = run_slice_rows(scan::scan_plan(in, op::kPassword), request_with({}, cd::kScanSourceKinds));
+    CHECK(any_row_has(slice, "operator_password"));
+    CHECK(std::ranges::none_of(tree.listed, [](const std::string& d) { return d.starts_with("C:/ProgramData/Profiles/alice"); }));
+    CHECK_FALSE(tree.reads.contains("C:/ProgramData/Profiles/alice/k.p12"));
+    CHECK_FALSE(tree.reads.contains("C:/ProgramData/Profiles/alice/AppData/k.pem"));
+    CHECK(tree.reads.contains("C:/ProgramData/App/k.p12"));
+    // the control: with no profile named there, the same directory is read, with the password
+    scan::ScanInputs open = windows_inputs(scan::ProfileListFacts{});
+    FakeTree control;
+    control.files = tree.files;
+    open.make_leg = [&control](std::vector<std::string>) { return control.leg(); };
+    (void)run_slice_rows(scan::scan_plan(open, op::kPassword), request_with({}, cd::kScanSourceKinds));
+    CHECK(control.reads.contains("C:/ProgramData/Profiles/alice/k.p12"));
+}
+
+TEST_CASE("scan plan: a profile directory the list names is a user directory whether the preflight found it or not",
+          "[certificates_scan][passwords][plan][windows]") {
+    // the directory is absent when the shell probes it and holds a sealed keystore when the walk reaches it
+    const std::string sealed = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    for (const scan::ProfileRoot probe : {scan::ProfileRoot::ok, scan::ProfileRoot::absent}) {
+        INFO((probe == scan::ProfileRoot::ok ? "found" : "absent at the preflight"));
+        scan::ProfileListFacts facts = whole_profile_list();
+        facts.records[1].root = probe;
+        FakeTree tree;
+        tree.files["C:/ProgramData/Profiles/alice/k.p12"] = sealed;
+        tree.files["C:/ProgramData/App/k.p12"] = sealed;
+        scan::ScanInputs in = windows_inputs(facts);
+        in.make_leg = [&tree](std::vector<std::string>) { return tree.leg(); };
+        const Slice slice = run_slice_rows(scan::scan_plan(in, op::kPassword), request_with({}, cd::kScanSourceKinds));
+        CHECK(any_row_has(slice, "operator_password")); // the control: the sibling machine directory gets the password
+        CHECK(tree.reads.contains("C:/ProgramData/App/k.p12"));
+        CHECK_FALSE(tree.reads.contains("C:/ProgramData/Profiles/alice/k.p12"));
+        CHECK(std::ranges::none_of(tree.listed, [](const std::string& d) { return d.starts_with("C:/ProgramData/Profiles/alice"); }));
+    }
+}
+
+TEST_CASE("scan source: a root that is, or lies below, a user directory is not opened on Windows or macOS",
+          "[certificates_scan][roots][windows][macos]") {
+    struct Case {
+        const char* what;
+        scan::fsr::Os os;
+        const char* root;
+        bool user;
+    };
+    const Case cases[] = {
+        {"a registered profile directory is the root", scan::fsr::Os::windows, "C:/nginx", true},
+        {"the root lies below a registered profile directory", scan::fsr::Os::windows, "C:/nginx/conf", true},
+        {"the root is below Users", scan::fsr::Os::windows, "C:/Users/bob/AppData", true},
+        {"a sibling that only starts with the profile's name", scan::fsr::Os::windows, "C:/nginx2/conf", false},
+        {"the root is below a macOS home", scan::fsr::Os::macos, "/Users/alice/Documents", true},
+        {"the root is below a macOS home on another volume", scan::fsr::Os::macos, "/Volumes/X/Users/alice", true},
+        {"the root is the macOS Users directory", scan::fsr::Os::macos, "/Users", false},
+    };
+    for (const Case& c : cases) {
+        INFO(c.what);
+        auto accounts = std::make_shared<scan::Accounts>();
+        accounts->os = c.os;
+        accounts->profile_roots = {"/C:/nginx"};
+        FakeTree tree;
+        tree.files[std::string(c.root) + "/k.pem"] = pem_of(kOpLeaf);
+        std::size_t root_states = 0;
+        cd::FileLeg leg = tree.leg();
+        leg.root_state = [&root_states](const std::string&) {
+            ++root_states;
+            return cd::fsw::RootState::ok;
+        };
+        const cd::Source source = scan::scan_source({c.root, 3}, leg, nullptr, accounts);
+        const cd::Chunk chunk = source.read("", 256, 1u << 20);
+        if (c.user) {
+            CHECK_FALSE(chunk.ok);
+            CHECK(chunk.failure.state == "not_attempted");
+            CHECK(chunk.failure.reason == "user_dir_unmeasured");
+            CHECK(root_states == 0);
+            CHECK(tree.listed.empty());
+            CHECK(tree.reads.empty());
+        } else {
+            CHECK(root_states > 0); // the control: any other root is opened, listed and read
+            CHECK(tree.reads.contains(std::string(c.root) + "/k.pem"));
+        }
+    }
+}
+
+TEST_CASE("scan plan: a ProfileList that is not whole walks no root, and each root says why",
+          "[certificates_scan][passwords][plan][windows]") {
+    const std::string sealed = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
+    struct Case {
+        const char* what;
+        std::function<void(scan::ProfileListFacts&)> change;
+        const char* state;
+        const char* reason;
+    };
+    const std::vector<Case> cases = {
+        {"the key did not open", [](scan::ProfileListFacts& f) { f.root_rc = 5; }, "inaccessible", "read_failed"},
+        {"the walk ended on another code", [](scan::ProfileListFacts& f) { f.last_rc = 5; }, "inaccessible", "read_failed"},
+        {"a SID key or a path read failed", [](scan::ProfileListFacts& f) { f.record_failures = 1; }, "inaccessible", "read_failed"},
+        {"a path could not be read", [](scan::ProfileListFacts& f) { f.records[1].unreadable = true; }, "inaccessible", "read_failed"},
+        {"a path with no label", [](scan::ProfileListFacts& f) { f.records[1].path = "alice"; }, "inaccessible", "read_failed"},
+        {"a profile directory whose state is unknown", [](scan::ProfileListFacts& f) { f.records[1].root = scan::ProfileRoot::unknown; },
+         "inaccessible", "read_failed"},
+        {"a profile directory that is a link", [](scan::ProfileListFacts& f) { f.records[1].root = scan::ProfileRoot::link; },
+         "not_attempted", "root_is_link"},
+        {"a truncated list", [](scan::ProfileListFacts& f) { f.truncated = true; }, "partial", "walk_budget"},
+        {"the cap, with a further record", [](scan::ProfileListFacts& f) {
+             f.at_cap = true;
+             f.probe_rc = scan::kErrorSuccess;
+         }, "partial", "walk_budget"},
+    };
+    for (const Case& c : cases) {
+        INFO(c.what);
+        scan::ProfileListFacts facts = whole_profile_list();
+        c.change(facts);
+        FakeTree tree;
+        tree.files["C:/ProgramData/App/k.p12"] = sealed;
+        scan::ScanInputs in = windows_inputs(facts);
+        in.make_leg = [&tree](std::vector<std::string>) { return tree.leg(); };
+        const std::vector<cd::Source> plan = scan::scan_plan(in, op::kPassword);
+        std::size_t roots = 0;
+        for (const cd::Source& s : plan) {
+            if (!s.id.starts_with("scan:C:")) // the roots: the profile and container rows of the plan are not walks
+                continue;
+            ++roots;
+            const cd::Chunk chunk = s.read("", 256, 1u << 20);
+            CHECK_FALSE(chunk.ok);
+            CHECK(chunk.failure.state == c.state);
+            CHECK(chunk.failure.reason == c.reason);
+        }
+        CHECK(roots == scan::windows_roots(in.program_data, in.program_files, in.program_files_x86, in.system_drive).size());
+        CHECK(tree.reads.empty());     // no root was walked, so no parser held the pointer
+        CHECK(tree.listed.empty());
+    }
+    // no facts at all, and a drive list that could not be read, are the same: nothing is walked
+    for (const bool no_drives : {false, true}) {
+        scan::ScanInputs in = windows_inputs(whole_profile_list());
+        if (no_drives)
+            in.windows->drives.clear();
+        else
+            in.windows.reset();
+        FakeTree tree;
+        tree.files["C:/ProgramData/App/k.p12"] = sealed;
+        in.make_leg = [&tree](std::vector<std::string>) { return tree.leg(); };
+        (void)run_slice_rows(scan::scan_plan(in, op::kPassword), request_with({}, cd::kScanSourceKinds));
+        CHECK(tree.reads.empty());
+    }
+}
+
+TEST_CASE("scan plan: a macOS user directory below a scan root is not entered, on the boot volume or another",
+          "[certificates_scan][roots][macos]") {
+    const auto accounts = std::make_shared<scan::Accounts>();
+    accounts->os = scan::fsr::Os::macos;
+    FakeTree tree;
+    tree.files["/Volumes/X/Users/alice/k.pem"] = pem_of(kOpLeaf);
+    tree.files["/Volumes/X/Users/Shared/k.pem"] = pem_of(kOpLeaf);
+    tree.files["/Volumes/X/opt/k.pem"] = pem_of(kOpLeaf);
+    std::vector<cd::Source> plan;
+    plan.push_back(scan::scan_source({"/Volumes/X", 4}, tree.leg(), nullptr, accounts));
+    (void)run_slice_rows(std::move(plan), request_with({}, cd::kScanSourceKinds));
+    CHECK_FALSE(tree.reads.contains("/Volumes/X/Users/alice/k.pem"));
+    CHECK(tree.reads.contains("/Volumes/X/Users/Shared/k.pem")); // the control: a directory beside the homes is read
+    CHECK(tree.reads.contains("/Volumes/X/opt/k.pem"));
+    CHECK(std::ranges::none_of(tree.listed, [](const std::string& d) { return d.starts_with("/Volumes/X/Users/alice"); }));
+    FakeTree boot;
+    boot.files["/Users/alice/k.pem"] = pem_of(kOpLeaf);
+    boot.files["/Users/Shared/k.pem"] = pem_of(kOpLeaf);
+    std::vector<cd::Source> boot_plan;
+    boot_plan.push_back(scan::scan_source({"/Users", 4}, boot.leg(), nullptr, accounts));
+    (void)run_slice_rows(std::move(boot_plan), request_with({}, cd::kScanSourceKinds));
+    CHECK_FALSE(boot.reads.contains("/Users/alice/k.pem")); // a scan root that is the users directory itself
+    CHECK(boot.reads.contains("/Users/Shared/k.pem"));
 }

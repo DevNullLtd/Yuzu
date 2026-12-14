@@ -236,7 +236,7 @@ const std::vector<CaptureSourceDef>& build_sources() {
                  "connection's owning process by 4-tuple."},
                 {"windows", OsSupportStatus::kSupportedConstrained, "estats",
                  "TCP ESTATS (Get/SetPerTcpConnectionEStats) over the "
-                 "ESTABLISHED table (ADR-0020). Constraints: enabling stats is "
+                 "ESTABLISHED table (ADR-3017). Constraints: enabling stats is "
                  "admin-only, so a non-elevated agent records NOTHING (status "
                  "reports netqual_capture_method=none); RTT is ms-resolution "
                  "(sub-ms LAN RTTs read 0); retrans/segs_out count since "
@@ -258,7 +258,7 @@ const std::vector<CaptureSourceDef>& build_sources() {
                  "risk — see the roadmap 2.1 spike memo)."},
             },
             .granularities = {
-                // Boot baseline (ADR-0020): ONE row per boot, written at plugin
+                // Boot baseline (ADR-3017): ONE row per boot, written at plugin
                 // init from cumulative-since-boot OS counters (Windows:
                 // GetTcpStatisticsEx2 v4+v6 + GetIfTable2 non-loopback totals).
                 // It summarizes network quality over the window BEFORE Echo was
@@ -364,7 +364,7 @@ const std::vector<CaptureSourceDef>& build_sources() {
             .granularities = {},
         },
 
-        // ── ARP / address-resolution table (ADR-0015) ─────────────────────
+        // ── ARP / address-resolution table (ADR-3016) ─────────────────────
         // Host L2 adjacency: IP<->MAC bindings per interface. Snapshot-diff
         // appeared/removed keyed on the (interface, ip_address, mac_address)
         // binding — a changing entry_type on the same binding is a value update,
@@ -400,7 +400,7 @@ const std::vector<CaptureSourceDef>& build_sources() {
             .granularities = {},
         },
 
-        // ── DNS resolution cache (ADR-0015) ───────────────────────────────
+        // ── DNS resolution cache (ADR-3016) ───────────────────────────────
         // Host DNS resolver-cache STATE (not per-process queries — the cache is
         // system-wide and carries no pid; per-process attribution via the
         // Microsoft-Windows-DNS-Client ETW provider is a deferred follow-up, so
@@ -429,7 +429,7 @@ const std::vector<CaptureSourceDef>& build_sources() {
             .granularities = {},
         },
 
-        // ── netconn (ADR-0020 — connectivity-transition timeline) ─────────
+        // ── netconn (ADR-3017 — connectivity-transition timeline) ─────────
         // One row per OS-logged network transition: network connect/disconnect
         // (NetworkProfile 10000/10001), NCSI internet-capability changes
         // (4042), Wi-Fi connect/fail/disconnect + reason (WLAN-AutoConfig
@@ -480,10 +480,14 @@ const std::vector<CaptureSourceDef>& build_sources() {
             .name = "mapdrive",
             .dollar_name = "MapDrive",
             .os_support = {
-                {"windows", OsSupportStatus::kSupported,            "wnet",
+                {"windows", OsSupportStatus::kSupportedConstrained, "wnet",
                  "Outbound live: WNetOpenEnumW/WNetEnumResourceW + WNetGetUserW "
-                 "(unprivileged). Outbound history: HKCU\\Network + Map Network "
-                 "Drive MRU + MountPoints2 across offline profiles, ts = subkey "
+                 "(unprivileged) in the agent service's own logon session, so a "
+                 "signed-in user's live connections are not seen (that user's "
+                 "on-demand answer is network_config.mapped_drives). Outbound "
+                 "history: each profile's Network key + Map Network Drive MRU + "
+                 "MountPoints2 under that user's hive (HKU\\<SID>), across "
+                 "offline profiles, ts = subkey "
                  "last-write. Inbound live: NetSessionEnum L502→L10 — needs "
                  "local-admin / Server-Operator, degrades to empty on "
                  "ERROR_ACCESS_DENIED. Inbound history: Security event log 4624 "
@@ -522,7 +526,7 @@ const std::vector<CaptureSourceDef>& build_sources() {
         // control is power_lookback_seconds (default 604800s / 7 days,
         // 0 = forward-only): it lets an operator suppress historical backfill
         // without disabling the source outright — same shape as
-        // netconn_lookback_seconds (ADR-0020).
+        // netconn_lookback_seconds (ADR-3017).
         //
         // os_support: mechanisms are the 2026-09-04 measured bindings
         // (hardware-probe measurement, Wave 6); the collector ships in this

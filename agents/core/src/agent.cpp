@@ -66,7 +66,7 @@ __declspec(allocate(".CRT$XCB"))
 #include "sync_source_installed_software.hpp" // ADR-0016 source #1
 #include "sync_source_app_perf.hpp"           // DEX app-perf-over-time B1 source
 #include "sync_source_device_ci.hpp"          // ADR-0016 device-CI inventory source
-#include "sync_source_software_licensing.hpp" // SLE (ADR-0024) software_licensing source
+#include "sync_source_software_licensing.hpp" // SLE (ADR-3018) software_licensing source
 #include "sync_source_app_usage.hpp"          // Wave 7 PR7.2 app_usage (last_used) source
 #include "dex_event.hpp" // SignalObservation -> GuaranteedStateEvent mapping (proto-aware)
 #include "dex_linux_proc.hpp" // A4 Linux heartbeat perf reads (parse_proc_stat / parse_commit_pct)
@@ -2929,7 +2929,10 @@ public:
                     // Optional fifth device_ci plugin: disk_actions (volume / partition /
                     // topology sections). Absent -> those sections report plugin_not_loaded.
                     const YuzuPluginDescriptor* diskact_descriptor = nullptr;
-                    // SLE (ADR-0024): the software_licensing source's backing plugin.
+                    // Optional sixth device_ci plugin: san_inventory (fc_hba / iscsi
+                    // sections). Absent -> those sections report plugin_not_loaded.
+                    const YuzuPluginDescriptor* san_descriptor = nullptr;
+                    // SLE (ADR-3018): the software_licensing source's backing plugin.
                     const YuzuPluginDescriptor* license_descriptor = nullptr;
                     // Wave 7 PR7.2: the app_usage source's backing plugin (last-used
                     // state, read-only over Echo's usage_daily fold).
@@ -2952,6 +2955,8 @@ public:
                             netcfg_descriptor = handle.descriptor();
                         else if (pname == "disk_actions")
                             diskact_descriptor = handle.descriptor();
+                        else if (pname == "san_inventory")
+                            san_descriptor = handle.descriptor();
                         else if (pname == "license_scan")
                             license_descriptor = handle.descriptor();
                         else if (pname == "app_usage")
@@ -2971,7 +2976,8 @@ public:
                     sync_thread_ = std::thread([this, sync_plugins, echo_descriptor, hw_descriptor,
                                                 devid_descriptor, osinfo_descriptor,
                                                 netcfg_descriptor, diskact_descriptor,
-                                                license_descriptor, app_usage_descriptor,
+                                                san_descriptor, license_descriptor,
+                                                app_usage_descriptor,
                                                 sync_stub = std::move(sync_stub)]() {
                         auto should_stop = [this]() {
                             return stop_requested_.load(std::memory_order_acquire) ||
@@ -3055,15 +3061,17 @@ public:
                         scheduler.add_source(make_app_perf_source(echo_descriptor));
                         // ADR-0016 device-CI inventory: stable hardware/OS identity (CMDB
                         // CI record). Idles unless the four identity plugins are loaded;
-                        // disk_actions is optional (its sections report plugin_not_loaded).
-                        // Its seven section actions run on `collector_workers_`, the same
-                        // agent-lifetime object as installed_software's.
+                        // disk_actions and san_inventory are optional (their sections report
+                        // plugin_not_loaded). Its nine section actions run on
+                        // `collector_workers_`, the same agent-lifetime object as
+                        // installed_software's.
                         scheduler.add_source(make_device_ci_source(hw_descriptor, devid_descriptor,
                                                                    osinfo_descriptor,
                                                                    netcfg_descriptor,
                                                                    diskact_descriptor,
+                                                                   san_descriptor,
                                                                    collector_workers_));
-                        // SLE (ADR-0024): detected software licences. Idles when the
+                        // SLE (ADR-3018): detected software licences. Idles when the
                         // license_scan plugin isn't loaded (null descriptor). The
                         // per-user user_ref knob (Decision 11) and its persisted
                         // k_agent (roadmap R16, `license_scan` KvStore namespace) are

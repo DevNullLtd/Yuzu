@@ -52,6 +52,7 @@
 #include "rotation_warn_dedup.hpp"
 #include "approval_denial_audit.hpp"
 #include "approval_manager.hpp"
+#include "approval_probe_mapping.hpp" // #4654: TierProbe -> TierAuthority / ApprovalReadProbe
 #include "audit_store.hpp"
 #include "credential_change_owner.hpp" // #5342 — one-transaction local credential change
 #include "mfa_disable_owner.hpp"        // #6079 PR 2c: one-transaction local MFA factor clear
@@ -107,6 +108,7 @@
 #include "guardian_baseline_fleet_tags.hpp" // Guardian baseline-persistence fleet gauge names + HELP (#5605)
 #include "guardian_health_fleet_tags.hpp" // Guardian M1 health-stream fleet gauge names + HELP (#2298 item 6d)
 #include "spark_file_verify_fleet_tags.hpp" // File verification set names + HELP (#7658)
+#include "spark_registry_verify_fleet_tags.hpp" // Registry verification set names + HELP (#7658)
 #include "guardian_io_ceiling_fleet_tags.hpp" // Guardian io-ceiling fleet gauge names + HELP (rung 9c PR-3)
 #include "guardian_journal_fleet_tags.hpp" // Guardian journal fleet gauge names + HELP (#2298)
 #include "instruction_definition_model.hpp" // #4029: shared row/detail/export builders
@@ -165,6 +167,7 @@
 #include <sqlite3.h> // direct include per house IWYU convention (baseline_store.cpp, ca_store.cpp, etc.), not relied on transitively via sqlite_raii.hpp
 #include "guaranteed_state_store.hpp"
 #include "baseline_store.hpp"
+#include "guardian_online_agents.hpp" // #7553 the online list GuardianApi counts against
 #include "guardian_push_builder.hpp"
 #include "guardian_rule_scope_preflight.hpp"
 #include "guardian_directory_route.hpp" // HA WS-5 (#5685) the route-directory decision for the reconcile send
@@ -1323,8 +1326,9 @@ public:
                           "audit row. TODAY origin=mcp and origin=file_search_job can move (every "
                           "MCP approval-gated recall supplies a precondition: the request match, "
                           "plus the rotation state check for confirm_engine_rotation; so does the "
-                          "spend of a file search job ticket by POST /api/v1/file-search/jobs, "
-                          "for the request match); the instruction, schedule and "
+                          "spend of a file search job ticket by POST /api/v1/file-search/jobs or "
+                          "the MCP create_file_search_job, for the request match); the "
+                          "instruction, schedule and "
                           "guardian_deploy series are pre-seeded at zero and stay there until a "
                           "redeemer for that surface exists",
                           "counter");
@@ -1824,7 +1828,8 @@ public:
         metrics_.describe(yuzu::server::instruction_execute::kApprovalRefusedMetric,
                           "Approval-gated execute calls, and file search job approval mints "
                           "(POST /api/v1/file-search/jobs by an account that is not an "
-                          "administrator), refused at the approval-submit step, by "
+                          "administrator, and the MCP create_file_search_job by any account at "
+                          "the supervised tier), refused at the approval-submit step, by "
                           "reason: approval_cap_reached (this principal already holds about 25 pending "
                           "approvals, a per-principal soft bound; HTTP 429 on REST, JSON-RPC -32004 "
                           "with error.data.reason approval_cap_reached on MCP), approval_unavailable (no "
@@ -2155,10 +2160,11 @@ public:
                           "`forbidden` authorization verdict. `POST` and `DELETE "
                           "/api/v1/quarantine` (#6065) are a third emitter: each runs the "
                           "same pre-dispatch check before writing or releasing a record. "
-                          "`secret_not_configured` and `secret_unavailable` (ADR-3011) are a "
-                          "refusal to attach the secret a dispatch named: the reference is not a "
-                          "configured secret, or the secret could not be read (or its evidence "
-                          "row could not be stored).",
+                          "`secret_not_configured`, `secret_unavailable` and `secret_not_utf8` "
+                          "(ADR-3011) are a refusal to attach the secret a dispatch named: the "
+                          "reference is not a configured secret, the secret could not be read (or "
+                          "its evidence row could not be stored), or the stored value is not "
+                          "valid UTF-8.",
                           "counter");
         for (auto reason : yuzu::server::detail::kAllDispatchDenialReasons) {
             metrics_.counter("yuzu_server_dispatch_denied_total",
@@ -2748,7 +2754,7 @@ public:
                           "get_ancestor_ids / get_descendant_ids / get_member_agents_in_subtrees "
                           "/ get_assignments_for_principal / get_visible_agents / "
                           "get_members_checked, incl. the legacy get_members() wrapper - "
-                          "#1762) that returned a degrade (nullopt/DenyAll) rather than a "
+                          "#1762 / the group-role listing) that returned a degrade (nullopt/DenyAll) rather than a "
                           "result, by reason (store_not_open/pool_acquire_timeout/query_error)",
                           "counter");
         for (const auto reason : {"store_not_open", "pool_acquire_timeout", "query_error"})
@@ -2846,16 +2852,26 @@ public:
         metrics_.describe(
             "yuzu_inventory_ingest_dropped_total",
             "Generic InventoryStore upsert calls that did not persist, by reason "
-            "(store_not_open/pool_acquire_timeout/query_error/invalid_key/stale) - the next "
-            "changed/full report re-sends the blob (weekly full floor), but a sustained "
-            "non-zero rate means writes are silently not landing",
+            "(store_not_open/pool_acquire_timeout/query_error/invalid_key/source_limit/stale). "
+            "invalid_key is permanent: a blank or over-bound key is refused on every report, and "
+            "a stored over-bound row is never refreshed. source_limit: a source name the agent "
+            "does not hold, when it holds 1000 or more, refused on every report. For the other "
+            "reasons the next changed/full "
+            "report re-sends the blob (weekly full floor), but a sustained non-zero rate means "
+            "writes are silently not landing",
             "counter");
         // Closed reason dimension: seed every reachable path so an idle or
         // newly-started server exports zeros and absent-series alerting remains
         // distinguishable from a scrape/configuration failure.
         for (const auto reason : {"store_not_open", "pool_acquire_timeout", "query_error",
-                                  "invalid_key", "stale"})
+                                  "invalid_key", "source_limit", "stale"})
             metrics_.counter("yuzu_inventory_ingest_dropped_total", {{"reason", reason}});
+        metrics_.describe(
+            "yuzu_inventory_bulk_read_excluded_devices_total",
+            "Devices left out of a fleet-wide generic inventory read (evaluate, "
+            "from-inventory-query) for holding more than 32 records or 1 MiB, summed over reads",
+            "counter");
+        metrics_.counter("yuzu_inventory_bulk_read_excluded_devices_total");
         metrics_.describe("yuzu_inventory_typed_purge_rows_total",
                           "Stray typed-source rows removed from the generic InventoryStore by the "
                           "once-per-boot background purge",
@@ -3483,7 +3499,7 @@ public:
         // exceptions are STATE gauges recomputed and cleared every sweep, live-actionable
         // at rung 1, whose rules ship ACTIVE: yuzu_fleet_spark_failed (`> 0 for: 30m`), and
         // yuzu_fleet_spark_mechanisms read against yuzu_fleet_spark_reporting (#2084, the
-        // Windows File and Registry mechanism alerts).
+        // Windows File and Registry mechanism alerts; #8988, the Windows and Linux Service ones).
         metrics_.describe("yuzu_fleet_spark_reporting",
                           "Agents (per `os`) whose latest heartbeat reported the SparkEngine "
                           "running (spark_running=1) - the denominator for all spark telemetry",
@@ -3598,6 +3614,17 @@ public:
                           detail::kSparkFileVerifyReportingHelp, "gauge");
         metrics_.describe(detail::kSparkFileVerifyTagRejectedGauge,
                           detail::kSparkFileVerifyTagRejectedHelp, "gauge");
+        // #7658 PR 3: the Registry mechanism's verification set (seven counts of agents, one fleet
+        // MAX gauge and two `{os}` meta gauges), from the SAME tables AgentHealthStore::
+        // recompute_metrics clears and publishes from.
+        for (const auto& m : detail::kSparkRegistryVerifyRows)
+            metrics_.describe(m.gauge, m.help, "gauge");
+        for (const auto& m : detail::kSparkRegistryVerifyMaxRows)
+            metrics_.describe(m.gauge, m.help, "gauge");
+        metrics_.describe(detail::kSparkRegistryVerifyReportingGauge,
+                          detail::kSparkRegistryVerifyReportingHelp, "gauge");
+        metrics_.describe(detail::kSparkRegistryVerifyTagRejectedGauge,
+                          detail::kSparkRegistryVerifyTagRejectedHelp, "gauge");
         // rung 9c PR-3 arm-ledger fleet rollup (Decision 1). Registered from the
         // SAME table AgentHealthStore::recompute_metrics clears and publishes from
         // (guardian_arm_fleet_tags.hpp). RE-STATABLE gauges, not cumulative
@@ -9606,7 +9633,7 @@ public:
             }
         }
 
-        // Typed detected-licence projection — born-on-Postgres (ADR-0024 Decision
+        // Typed detected-licence projection — born-on-Postgres (ADR-3018 Decision
         // 4, SLE `software_licensing` source). Independent of the stores above
         // (its own schema, its own fail-closed). Wires BOTH server entry points
         // (direct ReportInventory + gateway ProxyInventory) to the licensing
@@ -9680,7 +9707,7 @@ public:
         }
 
         // ProductRegistryStore — SLE canonical product identities + match links
-        // (ADR-0024 Decision 4). Sibling of the licensing store: its own schema, its
+        // (ADR-3018 Decision 4). Sibling of the licensing store: its own schema, its
         // own fail-closed open. The UCE module's compliance evaluator (ADR-1005) is
         // what writes it via the matcher pass; the server constructs it so the store
         // ladder + /readyz probe are complete (roadmap G-10) and the SLE routes can
@@ -12544,7 +12571,7 @@ public:
 
     /// Decommission an agent for good: fan `delete_agent(agent_id)` across every
     /// per-agent store this server owns, durably erasing the rows each store deletes
-    /// for the machine (ADR-0024 Decision 11, the GDPR-erasure path; the per-store
+    /// for the machine (ADR-3018 Decision 11, the GDPR-erasure path; the per-store
     /// `delete_agent` methods had no production caller before this). The Guardian store keeps
     /// its event log and DEX observations until retention expiry (see agent_decommission.hpp).
     /// Best-effort in execution, ACCOUNTABLE in result, and null-tolerant: a store that is not
@@ -12562,7 +12589,7 @@ public:
     ///
     /// PRODUCTION TRIGGER — LIVE: the operator decommission surface that calls this
     /// is `DELETE /api/v1/sle/agents/{id}` (sle_routes.cpp), gated on ONE scoped
-    /// securable, `Decommission:Delete` (ADR-0024 Decision 9, amended Wave 7
+    /// securable, `Decommission:Delete` (ADR-3018 Decision 9, amended Wave 7
     /// PR7.2) — a device-level erasure grant covering the cascade's whole blast
     /// radius — plus audit-before-erase fail-closed (Decision 11). ADDING A STORE
     /// BELOW? Add it to `AgentDecommissionStores`, `agent_decommission.cpp`'s
@@ -13074,10 +13101,11 @@ public:
         }
 
         // The file search job runner ticks on the schedule thread joined above and is called by the
-        // web handlers of the file search job routes through their ports, which hold it by raw
-        // pointer: `web_server_->stop()` only stops accepting, so an admitted handler may still be
-        // running until the listener join just done. It borrows file_search_job_store_,
-        // response_store_, rbac_store_, auth_db_ and plugin_config_store_, all torn down later.
+        // web handlers of the file search job routes and their MCP tools through their ports, which
+        // hold it by raw pointer: `web_server_->stop()` only stops accepting, so an admitted
+        // handler may still be running until the listener join just done. It borrows
+        // file_search_job_store_, response_store_, rbac_store_, auth_db_ and plugin_config_store_,
+        // all torn down later.
         file_search_job_runner_.reset();
 
         // The web listener is joined (or was never started), so nothing registers on or reads
@@ -16064,7 +16092,8 @@ private:
                                   ? yuzu::server::detail::SecretOpenError::NotConfigured
                                   : yuzu::server::detail::SecretOpenError::Unavailable);
                       })
-                : yuzu::server::detail::SecretOpenFn{});
+                : yuzu::server::detail::SecretOpenFn{},
+            caller.continuation_binding);
 
         if (!finalized) {
             // `finalize_classified_command` refuses for the kill switch (#1398 hardening: the
@@ -20005,6 +20034,31 @@ private:
                 action_label, durable, &metrics_);
         };
 
+        // #4654: the approval READ TIER's request-level `Approval:Approve` answer, shared by the
+        // legacy list, the v1 list and detail, and MCP list_pending_approvals. It judges the
+        // CALLER'S CURRENT CREDENTIAL (a readonly or operator MCP token is denied the pair even
+        // when its owner holds it) and writes no audit row. An RBAC read that failed, or a probe
+        // whose own session lookup found no session (a 401), is nullopt (each surface answers
+        // 503), never collapsed into "denied". The mapping is `tier_authority_from_probe`.
+        yuzu::server::ApprovalTierFn approval_tier_fn =
+            [this](const httplib::Request& req) -> std::optional<yuzu::server::TierAuthority> {
+            return yuzu::server::tier_authority_from_probe(
+                auth_routes_->probe_permission_for_read_tier(req, "Approval", "Approve"));
+        };
+
+        // #4654 R8/R8a: the non-auditing Approval:Read answer behind OWNER ADMISSION (a submitter
+        // without the permission reads only their own tickets), shared by the legacy list and
+        // count, the v1 list, count and detail, and the two MCP tools. The SAME probe as
+        // approval_tier_fn (probe_permission_for_read_tier), asked for a different pair; the
+        // decision lives in approval_read_admission.hpp, not here. An RBAC read that failed, or a
+        // probe whose own session lookup found no session (a 401), is kUnavailable (each surface
+        // answers 503), never collapsed into "denied". The mapping is `read_probe_from_probe`.
+        yuzu::server::ApprovalReadProbeFn approval_read_probe_fn =
+            [this](const httplib::Request& req) -> yuzu::server::ApprovalReadProbe {
+            return yuzu::server::read_probe_from_probe(
+                auth_routes_->probe_permission_for_read_tier(req, "Approval", "Read"));
+        };
+
         // #2542 PR-9: the 4-route Approval API (/api/approvals,
         // /api/approvals/pending/count, /api/approvals/:id/{approve,reject}),
         // extracted onto the same inline_sink seam. Placed here rather than
@@ -20022,6 +20076,8 @@ private:
                              .step_up_fn = step_up_fn,
                              .approver_mfa_fn = approver_mfa_fn,
                              .csrf_trusted_origins = cfg_.csrf_trusted_origins,
+                             .tier_fn = approval_tier_fn,
+                             .read_probe_fn = approval_read_probe_fn,
                              .approval_manager = approval_manager_.get(),
                          });
 
@@ -20035,12 +20091,32 @@ private:
         // `handle_create_schedule(AuthRoutes&, ...)` free function from this
         // same site — see schedule_routes.hpp's file header for the full
         // history.
+        // ADR-3011: what POST /api/schedules needs to judge a stored schedule's parameters: the
+        // definition the schedule names and the catalogue row of its (plugin, action), the two
+        // lookups the runner makes before arming. It only fetches; the decision is
+        // `schedule::decide_schedule_reference`.
+        const yuzu::server::schedule::DefinitionLookupFn schedule_definition_lookup =
+            [this](const std::string& definition_id)
+            -> yuzu::server::schedule::ScheduleDefinitionLookup {
+            using Lookup = yuzu::server::schedule::ScheduleDefinitionLookup;
+            if (!instruction_store_)
+                return {Lookup::Result::kStoreFault, std::nullopt};
+            const auto def = instruction_store_->get_definition(definition_id);
+            if (!def)
+                return {Lookup::Result::kStoreFault, std::nullopt};
+            if (!*def)
+                return {Lookup::Result::kAbsent, std::nullopt};
+            const auto cap = capability_registry_.classify((*def)->plugin, (*def)->action);
+            return {Lookup::Result::kFound,
+                    cap ? std::optional<yuzu::server::CommandCapability>(*cap) : std::nullopt};
+        };
         yuzu::server::schedule::register_schedule_routes(
             inline_sink, yuzu::server::schedule::Deps{
                              .perm_fn = perm_fn,
                              .resolve_session_fn = resolve_session_fn,
                              .audit_fn = audit_fn,
                              .schedule_engine = schedule_engine_.get(),
+                             .secret_ref_lookup_fn = schedule_definition_lookup,
                              .metrics = &metrics_,
                          });
 
@@ -20097,10 +20173,12 @@ private:
 
         // #2542 PR-11: the 3-route generic plugin-data Inventory API
         // (Issue 7.17: /api/inventory/{tables,query,:agent_id/:plugin}),
-        // extracted onto the same inline_sink seam. Only needs perm_fn.
+        // extracted onto the same inline_sink seam. Gated on the fleet-read gate
+        // (`fleet_read_fn`, defined above) behind the service-scoped deny closure.
         yuzu::server::data_inventory::register_data_inventory_routes(
             inline_sink, yuzu::server::data_inventory::Deps{
-                             .perm_fn = perm_fn,
+                             .fleet_read_fn = fleet_read_fn,
+                             .deny_service_scoped_fn = deny_service_scoped_fn,
                              .store = inventory_store_.get(),
                          });
 
@@ -20262,6 +20340,9 @@ private:
                                      httplib::Response scratch;
                                      return perm_fn(req, scratch, type, op);
                                  },
+                             // #4654: the SAME read-tier closure as the JSON surfaces (defined
+                             // above, writes no audit row); never a second probe lambda.
+                             .tier_fn = approval_tier_fn,
                              .approval_manager = approval_manager_.get(),
                              .instruction_store = instruction_store_.get(),
                          });
@@ -21389,7 +21470,8 @@ private:
                           "counter");
         metrics_.counter("yuzu_file_search_job_approval_unavailable_total");
         metrics_.describe("yuzu_file_search_job_results_total",
-                          "Answers of GET /api/v1/file-search/jobs/{id}/results by result: served, "
+                          "Answers of GET /api/v1/file-search/jobs/{id}/results and the MCP tool "
+                          "get_file_search_job_results by result: served, "
                           "or the refusal token (forensics_read_required, not_found, unavailable, "
                           "audit_unavailable), or invalid_request for a refused query; an "
                           "unwired route counts as unavailable. A refusal by the shared gate "
@@ -23060,8 +23142,11 @@ private:
         // mere absence 503 the other seven routes too).
         // `guaranteed_state_store_`/`baseline_store_` stay wired below too,
         // for the rule/baseline MUTATORS this seam does not cover.
+        // #7553: the fleet rollup counts errored rules on online agents only, and the
+        // per-agent rollup says whether its agent is online.
         auto guardian_api = make_local_guardian_api(guaranteed_state_store_.get(),
-                                                     baseline_store_.get());
+                                                    baseline_store_.get(),
+                                                    make_registry_online_agents(registry_));
         // Per-row/per-page DEX score — wraps dex_device_score against the SAME
         // fixed 7-day window the pre-rewire dashboard code used; dex_device_score
         // itself already returns -1 on a null store, so no separate null-guard is
@@ -23350,17 +23435,19 @@ private:
             if (!device_inventory_store_ || device_ci_read_gate::refuses(&collation_gate_)) {
                 detail.ci = std::unexpected(CiReadError::kDegraded);
             } else if (ci_read == CiRead::WithSections) {
-                // The v2 per-section statuses and rows (H.7): ONLY the REST record route and the
-                // MCP tool ask for them (the dashboard fragment, its sync-now poll and the actions
-                // lens do not render them). The record and its sections come from ONE
-                // REPEATABLE READ snapshot, so the scalars and the rows are always the same
-                // replace generation; the pure mapping keeps a failed sections read as the error
-                // (the REST route 503s and the MCP tool answers a retryable error on it).
+                // The v2 per-section statuses and rows (H.7): the REST record route, the MCP tool
+                // and the dashboard's overview lens ask for them (the other lenses and the actions
+                // lens do not render them; a sync-now poll tick asks once, when its record proves
+                // newer and the overview page renders). The record and its sections
+                // come from ONE REPEATABLE READ snapshot, so the scalars and the rows are always the
+                // same replace generation; the pure mapping keeps a failed sections read as the
+                // error (the REST route 503s and the MCP tool answers a retryable error on it; the
+                // overview lens renders a banner).
                 apply_ci_with_sections_read(detail, device_inventory_store_->get_device_ci_with_sections(agent_id));
                 // Count (and sample-log) every integrity fault this read SERVES, once per
                 // section per read. Here, and only here: this closure is the one composition
-                // both the REST record route and the MCP tool share, and the dashboard (which
-                // asks CiRead::RecordOnly) never reaches it.
+                // the REST record route, the MCP tool and the overview lens share, and a read that
+                // asks CiRead::RecordOnly never reaches it.
                 if (detail.ci_sections && *detail.ci_sections)
                     record_section_integrity(**detail.ci_sections, agent_id, &metrics_);
             } else {
@@ -24188,7 +24275,7 @@ private:
                              });
         }
 
-        // SleRoutes — /api/v1/sle/* SLE read surface (ADR-0024, PR1a). Gated on the
+        // SleRoutes — /api/v1/sle/* SLE read surface (ADR-3018, PR1a). Gated on the
         // NEW SoftwareLicensing securable via the FAIL-CLOSED enforcement primitive
         // (roadmap G-1 / Decision 10). The shared require_permission /
         // require_scoped_permission use the is_rbac_enabled() shape, which on a
@@ -24234,7 +24321,7 @@ private:
             return require_scoped_permission(req, res, type, op, agent_id);
         };
         sle_routes_ = std::make_unique<SleRoutes>();
-        // Per ADR-0024 "Placement under ADR-1005", only the discovery mechanism is
+        // Per ADR-3018 "Placement under ADR-1005", only the discovery mechanism is
         // in-server: the raw per-agent drill (GET) and the audited durable-erasure
         // trigger (DELETE). The posture/compliance reads and the fan-out list are the
         // SAM UCE module's interpretation surface, not built here. The discovery
@@ -24348,7 +24435,11 @@ private:
         }
 
         // Software page: the "Inventory sources" panel, the HTML twin of
-        // GET /api/v1/inventory/tables (same global Inventory:Read gate).
+        // GET /api/v1/inventory/tables. Deliberately STRICTER than that route: the panel asks a
+        // GLOBAL Inventory:Read probe (a management-group-confined caller gets the note, not a
+        // scoped list) and then reads the UNCONFINED list_tables(std::nullopt), so the nullopt
+        // below is safe only because that probe precedes it. The lexical tripwire
+        // tests/test_inventory_scope_wiring_lexical.py allow-lists exactly this site.
         {
             HttplibRouteSink sources_sink{*web_server_};
             yuzu::server::device_data::register_inventory_sources_route(
@@ -24365,7 +24456,7 @@ private:
                         [this]() -> std::optional<std::vector<yuzu::server::device_data::SourceRow>> {
                         if (!inventory_store_ || !inventory_store_->is_open())
                             return std::nullopt;
-                        auto tables = inventory_store_->list_tables();
+                        auto tables = inventory_store_->list_tables(std::nullopt);
                         if (!tables)
                             return std::nullopt;
                         std::vector<yuzu::server::device_data::SourceRow> out;
@@ -25999,6 +26090,10 @@ private:
         // register_routes() (captured by value at registration), same timing as the setters above.
         rest_api_v1_->set_forensics_plugin_set(forensics_plugins());
         rest_api_v1_->set_forensics_visibility_fn(forensics_visibility_fn);
+        // #4654 - the approval read tier's Approval:Approve answer; BEFORE register_routes()
+        // (captured by value), same timing as the setters above.
+        rest_api_v1_->set_approval_tier_fn(approval_tier_fn);
+        rest_api_v1_->set_approval_read_probe_fn(approval_read_probe_fn); // #4654 R8
         // The Echo retention-paused purge route's typed scoped gate. The route copies the function
         // by value when routes register, so this MUST stay above register_routes() (a call after
         // it leaves the purge on its fail-closed 500 for good); tests/test_echo_security_wiring_lexical.py
@@ -26708,6 +26803,10 @@ private:
         // built above, before this registration. The listener JOIN in the stop sequence, not
         // `web_server_->stop()` (which only stops accepting), keeps a handler from outliving the
         // runner and the approval manager: both are reset after it.
+        // Shared with the MCP twins (set_file_search_job_deps below): one binding, so there is
+        // one place that mints and spends.
+        const auto file_search_job_ports = yuzu::server::file_search_job_routes::make_ports(
+            file_search_job_runner_.get(), file_search_job_store_.get(), approval_manager_.get());
         {
             HttplibRouteSink file_search_job_sink{*web_server_};
             yuzu::server::file_search_job_routes::register_file_search_job_routes(
@@ -26731,9 +26830,7 @@ private:
                         },
                     .metrics = &metrics_,
                     .forensics_visibility_fn = forensics_visibility_fn,
-                    .ports = yuzu::server::file_search_job_routes::make_ports(
-                        file_search_job_runner_.get(), file_search_job_store_.get(),
-                        approval_manager_.get()),
+                    .ports = file_search_job_ports,
                 });
         }
 
@@ -26916,6 +27013,12 @@ private:
             // #2146: execute_instruction_definition runs the SAME pipeline, over the SAME
             // bindings, as POST /api/v1/instructions/{id}/execute (instr_exec_ports above).
             mcp_server_->set_instruction_execute_ports(instr_exec_ports);
+            // The file search job twins: the routes' ports, audit-as-session and event seams.
+            mcp_server_->set_file_search_job_deps(
+                {.ports = file_search_job_ports,
+                 .audit_as_session = auth_routes_->audit_as_session_fn(),
+                 .event_for_session = auth_routes_->audit_event_for_session_fn(),
+                 .metrics = &metrics_});
             // Legacy-equivalent events for cancel_execution, record_execution_rerun and
             // execute_instruction_definition (event_emit.hpp).
             mcp_server_->set_emit_event_fn(emit_event_fn);
@@ -26930,6 +27033,8 @@ private:
             mcp_server_->set_fleet_read_fn(fleet_read_fn);
             mcp_server_->set_forensics_plugin_set(forensics_plugins()); // #4990
             mcp_server_->set_forensics_visibility_fn(forensics_visibility_fn);
+            mcp_server_->set_approval_tier_fn(approval_tier_fn); // #4654
+            mcp_server_->set_approval_read_probe_fn(approval_read_probe_fn); // #4654 R8
             // Registry tools reach the REST provider closures through ToolDeps: the SAME
             // closure instances HardwareRoutes::Deps received above (roster, CI detail,
             // DEX score, quarantine list, fleet_read_fn gate, audit_fn), never a store
@@ -27398,7 +27503,7 @@ private:
                 // pointer into cfg_), and the Origin allowlist.
                 mcp_sessions_.get(), &cfg_.mcp_streaming_disable, &cfg_.mcp_streamed_post_enable,
                 cfg_.mcp_allowed_origins,
-                // ADR-0024: the SLE discovery store backs the query_software_licenses
+                // ADR-3018: the SLE discovery store backs the query_software_licenses
                 // MCP twin of GET /api/v1/sle/agents/{id} (machine-scope facts; the
                 // per-user user_ref PII stays on the audited REST drill).
                 software_licensing_store_.get(),
@@ -28645,14 +28750,14 @@ private:
     // app-perf-over-time B1). Declared after pg_pool_ so it destructs before the pool.
     std::unique_ptr<AppPerfDailyStore> app_perf_daily_store_;
     std::unique_ptr<DeviceInventoryStore> device_inventory_store_;
-    // SLE detected-licence store (ADR-0024 Decision 4). Declared after pg_pool_
+    // SLE detected-licence store (ADR-3018 Decision 4). Declared after pg_pool_
     // so it destructs before the pool.
     std::unique_ptr<SoftwareLicensingStore> software_licensing_store_;
     // Per-agent last-used app-usage store (Wave 7 PR7.2, ADR-0016 §5). Declared
     // after pg_pool_ so it destructs before the pool.
     std::unique_ptr<AppUsageStore> app_usage_store_;
     std::unique_ptr<CertificateInventoryStore> certificate_inventory_store_;
-    // SLE canonical product registry (ADR-0024 Decision 4). Declared after pg_pool_
+    // SLE canonical product registry (ADR-3018 Decision 4). Declared after pg_pool_
     // so it destructs before the pool; the /api/v1/sle/* routes read it (the UCE
     // module's evaluator writes it, out-of-server).
     std::unique_ptr<ProductRegistryStore> product_registry_store_;

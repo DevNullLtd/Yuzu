@@ -193,8 +193,9 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"diagnostics", "connection_info", kWin | kLin | kMac},
     {"discovery", "scan_subnet", kWin | kLin | kMac},
     {"disk_actions", "smart", kWin | kMac},
-    {"disk_actions", "volumes", kWin | kMac},
-    // partitions/topology: planned on every leg (applicable); the leg PRs may move some to unsupported.
+    {"disk_actions", "volumes", kWin | kLin | kMac},
+    // partitions: Windows, macOS and Linux read it. topology: macOS and Linux read it, Windows is
+    // planned. Both are applicable on every OS.
     {"disk_actions", "partitions", kWin | kLin | kMac},
     {"disk_actions", "topology", kWin | kLin | kMac},
     {"disk_space", "free", kWin | kLin | kMac},
@@ -241,11 +242,11 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"hardware", "drivers", kWin | kLin},
     {"hardware", "drivers_inventory", kWin | kLin},
     {"hardware", "system", kWin | kLin | kMac},
-    // chassis/baseboard/swap/machine_id: applicable on every leg (read on Windows, planned on Linux/macOS).
-    {"hardware", "chassis", kWin | kLin | kMac},
-    {"hardware", "baseboard", kWin | kLin | kMac},
+    // swap: applicable on every leg. chassis/baseboard/machine_id: read on Windows and Linux, unsupported on macOS.
+    {"hardware", "chassis", kWin | kLin},
+    {"hardware", "baseboard", kWin | kLin},
     {"hardware", "swap", kWin | kLin | kMac},
-    {"hardware", "machine_id", kWin | kLin | kMac},
+    {"hardware", "machine_id", kWin | kLin},
     {"http_client", "download", kWin | kLin | kMac},
     {"http_client", "get", kWin | kLin | kMac},
     {"http_client", "head", kWin | kLin | kMac},
@@ -287,6 +288,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"network_config", "dns_cache", kWin | kLin},
     {"network_config", "arp", kWin | kLin | kMac},
     {"network_config", "routes", kWin | kLin | kMac},
+    {"network_config", "mapped_drives", kWin},
     {"network_diag", "listening", kWin | kLin | kMac},
     {"network_diag", "connections", kWin | kLin | kMac},
     {"os_info", "os_name", kWin | kLin | kMac},
@@ -310,6 +312,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"printing", "printers", kWin | kLin | kMac},
     {"printing", "jobs", kWin | kLin | kMac},
     {"printing", "clear_queue", kWin | kLin | kMac},
+    {"printing", "printer_connections", kWin},
     {"privacy_permissions", "permissions", kWin | kLin | kMac},
     {"processes", "list", kWin | kLin | kMac},
     {"processes", "list_hashed", kWin | kLin | kMac},
@@ -333,6 +336,11 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"runtimes", "dotnet", kWin | kLin | kMac},
     {"runtimes", "jvm", kWin | kLin | kMac},
     {"runtimes", "python", kWin | kLin | kMac},
+    // san_inventory: planned on every leg (applicable).
+    {"san_inventory", "fc_hba", kWin | kLin | kMac},
+    {"san_inventory", "iscsi", kWin | kLin | kMac},
+    // imprint: configure is supported on every leg (the store and the switch).
+    {"imprint", "configure", kWin | kLin | kMac},
     {"sccm", "client_version", kWin},
     {"sccm", "site", kWin},
     {"script_exec", "exec", kWin | kLin | kMac},

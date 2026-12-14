@@ -37,11 +37,11 @@ effective: >-
   exists in-tree and which is out of scope here; (d) Tier A's run-as-user grant and its
   sunset onto the helper channel — an interim mechanism this ADR records and scopes but
   does not ratify, and which each consuming plugin's own change must justify; (e) whether
-  per-user session usage is attributed per-user or per-device, which ADR-0024 Decision 15
+  per-user session usage is attributed per-user or per-device, which ADR-3018 Decision 15
   pre-commits to machine scope and which belongs to the measurand's own ADR, not this one.
 scope: agent runtime, per-user session capabilities, agent packaging
 depends-on: ["3002-acquisition-ladder", "0028-agent-component-inventory-collection", "0033-access-control-spine", "0017-management-group-confinement-list-reads", "0032-use-case-admission-protocol"]
-related: ["0021-spark-reflex-architecture", "0031-engine-principal-store", "0024-software-licensing-entitlements"]
+related: ["0021-spark-reflex-architecture", "0031-engine-principal-store", "3018-software-licensing-entitlements"]
 context-refs: ["#1442", "#1455", "docs/spark-rebuild-baselines/stage0-windows-spikes.md"]
 ---
 
@@ -188,7 +188,7 @@ Two plugins are affected on **macOS only** — `wifi` and `geo_presence` — but
 `app_usage` is a special case of a different kind — not a platform gap but a definitional one — and the ADR should not be read as specifying it. The row above is an illustrative Tier B consumer: this ADR establishes that a session-resident process is *available* and how it is reached, not what it measures. Two things need settling before it can be built, and neither belongs here:
 
 - **The measurand, per-OS mechanism, and platform scope.** Foreground time, launch counts, resource consumption, and seat utilisation are different capabilities. Nothing in-tree measures foreground today on any platform. Scope is also a real decision rather than a formality — Linux endpoints in this space are predominantly headless servers where foreground time is meaningless, so a degraded or absent Linux leg may well be the right answer, but it should be a stated scope decision rather than a silent gap.
-- **Per-user versus per-device attribution — the decision that gates everything downstream.** ADR-0024 Decision 15 pre-commits the (unbuilt) usage collector as an opt-in, default-off, **machine-scope** daily-sync source reading the agent's Echo warehouse locally, with the "user dimension dropped on-device". A session-resident sampler is per-user by construction, so the two are in tension. They are reconcilable — the helper can aggregate to device inside the agent before anything leaves the endpoint — but this ADR does not resolve it and does not bind either way (`effective:` item (e)). Useful context for whoever does: the shipped Echo process sources already carry a user dimension — `process_live` is `ts/action/pid/ppid/name/user` (`agents/plugins/echo/src/echo_proc_stream.hpp`) — so per-user attribution would not be new ground, which arguably makes ADR-0024's strict machine-scope rule the side that needs revisiting.
+- **Per-user versus per-device attribution — the decision that gates everything downstream.** ADR-3018 Decision 15 pre-commits the (unbuilt) usage collector as an opt-in, default-off, **machine-scope** daily-sync source reading the agent's Echo warehouse locally, with the "user dimension dropped on-device". A session-resident sampler is per-user by construction, so the two are in tension. They are reconcilable — the helper can aggregate to device inside the agent before anything leaves the endpoint — but this ADR does not resolve it and does not bind either way (`effective:` item (e)). Useful context for whoever does: the shipped Echo process sources already carry a user dimension — `process_live` is `ts/action/pid/ppid/name/user` (`agents/plugins/echo/src/echo_proc_stream.hpp`) — so per-user attribution would not be new ground, which arguably makes ADR-3018's strict machine-scope rule the side that needs revisiting.
 
 One macOS constraint *is* settled here, because it follows from the boundary rather than the measurand: on macOS, **bundle-identifier grain needs no TCC grant, whereas window titles require Screen Recording** — a per-user prompt and an ongoing support burden. This ADR commits the helper to never reading window titles, which keeps the macOS leg TCC-free. Any measurand that needs titles is a different decision with a materially worse deployment story, and must be argued as such.
 
@@ -224,7 +224,7 @@ Each affected plugin remains responsible for its own ADR-3002 descriptor, machin
 
 ## Update (2026-11-21) -- on-demand file search lists user-profile directories from the system context
 
-The `file_search` plugin searches the local disks of a device by file or directory name, and a search from a root such as `/` lists names under every user's profile directory (`/home/<user>`, `/root`, `/var/home/<user>` and `/var/roothome` on Linux; `/Users/<user>` and `/private/var/root` on macOS). That reach belongs to the system-context agent daemon, not to the session helper, so it is recorded here as a deliberate and narrow reading of this ADR's boundary, not as a use of any tier above and not as a precedent for reading user content.
+The `file_search` plugin searches the local disks of a device by file or directory name, and a search from a root such as `/` lists names under every user's profile directory (`/home/<user>`, `/root`, `/var/home/<user>` and `/var/roothome` on Linux; `/Users/<user>` and `/private/var/root` on macOS). That reach belongs to the system-context agent daemon, not to the session helper, so it is recorded here as a deliberate and narrow reading of this ADR's boundary, not as a use of any tier above and not as a precedent for reading user content. The statements of this Update and of the next one that no file content is read or hashed are about `file_search`; Imprint's read is the Update of 2026-12-13.
 
 - The system-context agent (the root LaunchDaemon on macOS, LocalSystem on Windows, and on Linux the dedicated account with its packaged read capability) MAY list user-profile directories for file search. It reads names, types, sizes, times and extents only. No file content is read or hashed.
 - What a search stores is readable only by callers who hold `Forensics:Read` (Administrator and ForensicsAnalyst by default; Administrator only while RBAC is off). Launching a search is a separate gate: `FileRetrieval` with `AdminOrApproval`, so a non-administrator needs an approval and cannot read the stored rows without `Forensics:Read`.
@@ -239,7 +239,7 @@ The Windows leg of `file_search` lists user-profile directories from the system 
 
 - On Windows a search from a root such as `C:\` lists names under `C:\Users\<name>` and under every other profile directory the system's profile list names on the searched volume. The system-context agent (LocalSystem today; the low-privilege agent account of #1442 when it lands) MAY do so, on its own token: the search never enables or adjusts `SeBackupPrivilege`, `SeRestorePrivilege` or any other privilege, so in a walk a folder the token is refused is a `permission_denied` gap, never an empty listing (the NTFS file records of a whole-volume search list names under a refused folder while `SeBackupPrivilege` is enabled on the token: `agents/plugins/file_search/README.md`). The same record covers a search whose root is a volume GUID path.
 - The profile directories are tagged `user` in the last column of the match row. The rule on the path is `/<volume>/Users/<name>` (either label form, `Public`, `Default`, `Default User` and `All Users` excepted), and the profile list adds the profiles kept elsewhere on the searched volume, read on the search's worker and translated into that volume's label form, so one profile reads `user` whether the volume was searched by drive letter or by volume GUID path. A profile whose volume cannot be resolved is tagged by the path rule only.
-- Nothing about content changes: names, types, sizes, times and extents only, no file content read or hashed. A matched file is opened for its attributes only (no data right), so the handle can neither read nor recall a cloud placeholder; a placeholder or offline folder is never opened for use or listed, and such a file is named in its match row but never read or recalled; the one exception is the operator-named root's own path, whose components are opened (never listed) before any listing decision (tracked in #8755).
+- Nothing about content changes for `file_search`: names, types, sizes, times and extents only, no file content read or hashed. A matched file is opened for its attributes only (no data right), so the handle can neither read nor recall a cloud placeholder; a placeholder or offline folder is never opened for use or listed, and such a file is named in its match row but never read or recalled; the one exception is the operator-named root's own path, whose components are opened (never listed) before any listing decision (tracked in #8755).
 - The plugin ships on: the server seeds no kill switch for `file_search`, so it dispatches unless an operator turns it off with the plugin-config kill switch. What it stores is Forensics-tier and launching it is `FileRetrieval` with `AdminOrApproval`. The server never writes the kill-switch row; it exists only when an operator sets it.
 
 This Update changes nothing about the three-tier partition, the no-arbitrary-exec invariant or the de-escalation-only principle.
@@ -350,6 +350,14 @@ The Linux leg of the bridge is built on the seam the 2026-11-28 Update describes
 
 **Not covered.** A real X11 or Wayland desktop (whether the user's manager holds the display variables), the shipped daemon on any host and the shipped helper under a user manager older than systemd 259, a kernel below 6.5, a cgroup v1 or hybrid host, SELinux enforcing, `/proc` with `hidepid` and no `CAP_SYS_PTRACE`, and the helper's memory and wake-ups were not run; `docs/user-session-bridge.md` sections 14 and 15 say what was.
 
+## Update (2026-12-11) -- the user-session bridge: three Windows per-user reads
+
+`network_config.proxy`, `printing.printer_connections` and `network_config.mapped_drives` are on the bridge as Windows calls: each is an action its plugin flags in a Windows-only session-action table, it runs in the helper as the signed-in user, and it asks the WinHTTP, winspool and WNet APIs for what is set for that user. Their rows name the user (`user|`), and on a device where nobody is signed in they answer `status|not_reachable`. They keep the normal read permission of their plugins. A dispatch of the three reads is audited as `command.dispatch`, the plugin-enablement switch of each action stops new calls, and the stored rows are read with `Response:Read`: there is no stored-row tier for them, so no `response.forensics.read` row is written.
+
+**The consumer table.** The 2026-11-28 Update's rule stands: per-user file and registry reads stay in the daemon. These three are Windows API calls, not file or registry reads, so they are the bridge's consumers alongside `interaction`. `vuln_scan`'s per-user installs are a registry read, so they stay a daemon read of the user hives through `agents/shared/win_profiles.hpp`; the helper is not involved.
+
+`docs/user-session-bridge.md` sections 15 and 16 and `docs/user-session-overview.md` name the same three actions.
+
 ## Update (2026-11-28) -- a version or product filter reads a bounded header of a name-matched file from the system context
 
 The `file_search` plugin gains two optional filters, `version` and `product`. With either set, the system-context agent reads the head of each file whose name matched, to learn the version and product the file's own executable header declares, and reports only files that satisfy the filter. This amends the two Updates above, which said no file content is read.
@@ -360,3 +368,32 @@ The `file_search` plugin gains two optional filters, `version` and `product`. Wi
 - No new privilege is taken and no helper is involved. A per-user read of file content, or of per-session state, still needs the helper tiers decided above and is not covered by this Update.
 
 This Update changes nothing about the three-tier partition, the no-arbitrary-exec invariant or the de-escalation-only principle.
+
+## Update (2026-12-11) -- the user-session bridge: a named macOS user outside the console session
+
+This Update amends two sentences of the macOS Update of 2026-12-09. A clause not named here is as the earlier text states it.
+
+**Decision 3, "every operation is bound to a named session identity", for macOS: the third sentence is replaced.** The sentence it replaces: "The only session a call reaches is the one on the console whose login is done, and root is never one." In its place: a call reaches the session on the console whose login is done; a call whose `session_user` names the short account name of a user who is signed in off the console (login done, user id not 0, no console session of the same user id whose login is done) also reaches that user's session; a call that names nobody, and every survey, reach the console session only; root is never one. One user id has one background target, because launchd has one `gui/<uid>` domain per user id. The session id stays the audit session id and the account's identity stays the account key `uid:<decimal>`.
+
+**Context, the `interaction` bullet for macOS: its words "in the signed-in console user's session" are replaced.** In their place: in the console user's session, or, for a call that names a user signed in off the console, in that user's session. A form drawn in a session that is not on the console is not seen until that user switches back to it, and the call ends at its deadline.
+
+**What does not change.** The peer proof: the code-signing requirement refuses other code, and the daemon admits a helper only for the user id it started and only when the connection's audit session id is the target's. The helper runs as the signed-in user and the daemon acquires no privilege. There is still no primitive that runs a command as a user, and the trigger is the same `launchctl` start. Naming an account selects among sessions the daemon already lists; it adds no route to a session.
+
+## Update (2026-12-11) -- the user-session bridge: `software_actions.list_upgradable` on Windows
+
+`software_actions` is a consumer of the seam the 2026-11-28 Update describes. Its `list_upgradable` action is declared as a Windows session action (`os_mask` Windows, 120 seconds, no collector): on Windows the call runs in the helper, in each signed-in user's session, where `%LOCALAPPDATA%` is that user's and the winget App Execution Alias resolves; on Linux and macOS it runs in the daemon and a `session_user` parameter is an ordinary parameter. This Update names each clause it fills in.
+
+**The consumer table (2026-11-28).** This Update adds `software_actions` as a consumer: the table names `installed_apps`, per-user package stores, `interaction` and `app_usage`, and has no `software_actions` row. Its `list_upgradable` Windows leg runs in the helper. The table's sentence that per-user file and registry reads stay in the daemon does not cover this leg, which reads no file and no hive of the user: it starts the user's own `winget.exe` as that user.
+
+**Decision 6, the spawn.** The one spawn is `software_actions/list_upgradable_windows#1` (`docs/agent-spawn-sink-manifest.md`), a rung-2 argv spawn of the bounded runner made by the helper. The runner's child environment is a clear slate, so the user's `LOCALAPPDATA`, `APPDATA`, `USERPROFILE`, `TEMP` and `TMP` are passed by name; the child has no console window; its deadline is the smaller of 60 seconds and the call's time left minus 7 seconds (the runner's 2-second drain after a kill, and a 5-second reserve for the launch and the answer), unrounded, and none is started with 7 seconds or less left.
+
+**Identity.** The rows are the signed-in user's own winget view and carry that user's `user|` and `session|` rows; the read permission is the plugin's ordinary one. A program of the same user can answer the call, as the 2026-11-28 Update accepts for every session action; nothing decides security on this data.
+
+## Update (2026-12-13) -- Imprint hashes user-profile files from the system context
+
+The Imprint plugin (ADR-3019) keeps a retained index of file identity: the SHA-256 of the files on the device's local volumes, user-profile directories included. Like file search, that reach belongs to the system-context agent daemon, not to the session helper, and it is recorded here as a deliberate and narrow reading of this ADR's boundary, not as a use of any tier above.
+
+- The system-context agent (the root LaunchDaemon on macOS, LocalSystem on Windows, and on Linux the dedicated account with its packaged read capability) MAY open and read files in user-profile directories for Imprint, as the service account. It reads content to compute one SHA-256 per file, through a held handle, and never changes a file's permissions to read it. It never recalls a cloud placeholder.
+- What Imprint keeps is the digest, the file's identity and its metadata, in the device's own index (an owner-only file). The index never leaves the device (ADR-3019 D15); an authorised, audited search returns matches, never file content.
+- No new privilege is taken. No impersonation, no `sudo -u` hop and no helper process is involved, and nothing here changes the three-tier partition, the no-arbitrary-exec invariant or the de-escalation-only principle.
+- The statements elsewhere in this ADR that no file content is read or hashed are about `file_search`.

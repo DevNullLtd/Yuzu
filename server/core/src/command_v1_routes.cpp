@@ -2,6 +2,7 @@
 
 #include "authz_model.hpp"               // authz::to_string(Operation)
 #include "dispatch_denial_text.hpp"      // describe_dispatch_denial
+#include "dispatch_secrets.hpp"          // secret_reference_refusal
 #include "dispatch_destructive_gate.hpp" // evaluate_destructive_targeting / confine_destructive_targets
 #include "dispatch_send_progress.hpp"    // SendProgress / SendProgressScope
 #include "http_route_sink.hpp"
@@ -298,8 +299,8 @@ void handle_post(const Deps& d, const auth::Session& first, const httplib::Reque
 
     // The dispatch chokepoint's dry run (classify + authorize + kill switch), so a denial is a
     // discriminated refusal rather than an ambiguous zero-reach.
-    if (const auto decision = d.authorize_dispatch_fn(caller, plugin, action); !decision) {
-        const auto& denial = decision.error();
+    const auto decision = d.authorize_dispatch_fn(caller, plugin, action);
+    const auto refuse_denial = [&](const detail::DispatchDenial& denial) {
         const std::string_view reason = detail::to_string(denial.reason);
         auto text = describe_dispatch_denial(denial.reason, plugin, action, denial,
                                              DenialSurface::kRest);
@@ -326,6 +327,16 @@ void handle_post(const Deps& d, const auth::Session& first, const httplib::Reque
         // No `.permission`: a chokepoint denial (approval, identity, kill switch) is not cured by
         // granting one securable, so the field would claim a false self-remediation.
         refuse(status, reason, text.message, text.remediation);
+    };
+    if (!decision) {
+        refuse_denial(decision.error());
+        return;
+    }
+    // A value typed into the row's secret-reference field is stored nowhere unless it is a
+    // well-formed reference: judged here, before the `requested` row, the execution row or any
+    // detail that carries the parameters. The refusal names the parameter's class, never the value.
+    if (const auto refused = detail::secret_reference_refusal(*decision, params)) {
+        refuse_denial(*refused);
         return;
     }
 

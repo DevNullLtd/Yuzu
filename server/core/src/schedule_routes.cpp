@@ -1,4 +1,6 @@
 #include "schedule_routes.hpp"
+#include "dispatch_denial_text.hpp" // describe_dispatch_denial: the shared wording of a denial
+#include "dispatch_secrets.hpp"     // secret_reference_refusal: the one reference check
 #include "dispatch_target_shape.hpp" // count_param_key_invalid / kReasonParamKeyInvalid
 
 #include "http_route_sink.hpp"
@@ -7,6 +9,7 @@
 #include "query_int_parse.hpp"
 #include "rbac_text.hpp" // rbac_text_is_clean: the shared clean-identifier predicate
 #include "schedule_engine.hpp"
+#include "schedule_arming_params.hpp" // decode_arming_parameters: the runner's own conversion
 #include "schedule_params_parsers.hpp"
 #include "utf8_sanitize.hpp" // sanitize_utf8_strict: keeps error bodies serialisable
 
@@ -128,6 +131,36 @@ void send_store_fault(httplib::Response& res) {
 }
 
 } // namespace
+
+ScheduleReferenceDecision decide_schedule_reference(const std::string& parameter_values,
+                                                    const std::string& definition_id,
+                                                    const DefinitionLookupFn& lookup) {
+    using Verdict = ScheduleReferenceDecision::Verdict;
+    using Result = ScheduleDefinitionLookup::Result;
+    if (!lookup)
+        return {Verdict::kUnavailable, std::nullopt, {}, {}};
+    const auto params = decode_arming_parameters(parameter_values);
+    if (!params)
+        return {Verdict::kUnavailable, std::nullopt, {}, {}};
+    if (params->empty())
+        return {Verdict::kAdmit, std::nullopt, {}, {}};
+    const auto found = lookup(definition_id);
+    switch (found.result) {
+    case Result::kStoreFault:
+        return {Verdict::kUnavailable, std::nullopt, {}, {}};
+    case Result::kAbsent:
+        return {Verdict::kRefused, std::nullopt, {}, {}};
+    case Result::kFound:
+        break;
+    }
+    if (!found.capability)
+        return {Verdict::kAdmit, std::nullopt, {}, {}};
+    if (auto refused = detail::secret_reference_refusal(*found.capability, *params))
+        return {Verdict::kRefused, std::move(refused), std::string(found.capability->plugin),
+                std::string(found.capability->action)};
+    return {Verdict::kAdmit, std::nullopt, {}, {}};
+}
+
 
 void register_schedule_routes(HttpRouteSink& sink, Deps deps) {
     // -- Schedule API -----------------------------------------------------
@@ -281,6 +314,41 @@ void register_schedule_routes(HttpRouteSink& sink, Deps deps) {
                 return;
             }
             sched.parameter_values = *canon_params;
+
+            // A value typed into a secret-reference field is stored nowhere unless it is a
+            // well-formed reference (ADR-3011): judged here, before the schedule row, against the
+            // definition's own row. The refusal names the reason, never the value.
+            const auto reference = decide_schedule_reference(sched.parameter_values,
+                                                             sched.definition_id,
+                                                             deps.secret_ref_lookup_fn);
+            switch (reference.verdict) {
+            case ScheduleReferenceDecision::Verdict::kAdmit:
+                break;
+            case ScheduleReferenceDecision::Verdict::kRefused: {
+                std::string reason = "definition_unknown";
+                std::string message =
+                    "the definition this schedule names does not exist, so its parameters cannot "
+                    "be checked; nothing was stored";
+                if (reference.denial) {
+                    reason = std::string(detail::to_string(reference.denial->reason));
+                    message = describe_dispatch_denial(reference.denial->reason, reference.plugin,
+                                                       reference.action, *reference.denial,
+                                                       DenialSurface::kRest)
+                                  .message;
+                }
+                (void)deps.audit_fn(req, "schedule.create", "denied", "schedule", "",
+                                    "reason=" + reason);
+                res.status = 400;
+                res.set_content(nlohmann::json({{"error", message}, {"reason", reason}}).dump(),
+                                "application/json");
+                return;
+            }
+            case ScheduleReferenceDecision::Verdict::kUnavailable:
+                (void)deps.audit_fn(req, "schedule.create", "failure", "schedule", "",
+                                    "reason=parameters_unchecked");
+                send_store_fault(res);
+                return;
+            }
 
             // A second resolution after the permission gates (#4131). If the gate's credential
             // no longer resolves, nothing is created: a schedule with an empty `created_by` could

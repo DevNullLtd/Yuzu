@@ -22,23 +22,34 @@
  *    `firmware` with its variable and owner, or a leg whose firmware sources do not answer as they state (read on
  *    Linux; unsupported with not_supported_here for the two sources of macOS and Windows and for the TPM on every
  *    OS) fails [firmware].
+ *  - Linux store plan: a plan that reads a source through the leg of a mount table the strict reader refused (a table that
+ *    could not be had in full, or has a row the parser cannot take), or that refuses a source of a table it read, fails
+ *    [linux_plan].
  */
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <certificates_contained.hpp>
 #include <certificates_discover.hpp>
+#include <certificates_discover_linux_plan.hpp>
 #include <certificates_firmware.hpp>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <new>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <mount_table_read.hpp>
+#endif
 
 namespace cd = yuzu::certificates_discover;
 namespace sc = yuzu::shared::cert;
@@ -1842,3 +1853,278 @@ TEST_CASE("discover slices: an SSH blob its decoder refuses is not delivered and
     CHECK(col(*coverage)[3] == "partial");
     CHECK(col(*coverage)[4] == "unreadable_file");
 }
+
+// ---- the per-directory rule of a file source (FileRoot::dir_rule) ----
+
+namespace {
+
+/// A file source over an injected tree: path -> bytes, each file's stamp owner and link count, each directory's listed owner.
+struct DirRuleTree {
+    std::map<std::string, std::string> files;
+    std::map<std::string, std::uint64_t> file_owner;
+    std::map<std::string, std::uint64_t> links;
+    std::map<std::string, std::uint64_t> dir_owner;
+    std::set<std::string> opened;
+
+    [[nodiscard]] cd::FileLeg leg() {
+        cd::FileLeg l;
+        l.fs.list = [this](const std::string& dir, std::size_t) {
+            cd::fsw::ListResult r;
+            std::set<std::string> dirs;
+            for (const auto& [path, bytes] : files) {
+                if (!path.starts_with(dir + "/"))
+                    continue;
+                const std::string rest = path.substr(dir.size() + 1);
+                cd::fsw::DirEntry e;
+                if (const auto slash = rest.find('/'); slash != std::string::npos) {
+                    if (!dirs.insert(rest.substr(0, slash)).second)
+                        continue;
+                    e.name = rest.substr(0, slash);
+                    e.type = cd::fsw::DirEntry::Type::dir;
+                } else {
+                    e.name = rest;
+                    e.type = cd::fsw::DirEntry::Type::file;
+                }
+                r.entries.push_back(std::move(e));
+            }
+            if (const auto o = dir_owner.find(dir); o != dir_owner.end())
+                r.owner = o->second;
+            return r;
+        };
+        l.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
+        l.read_chunk = [this](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
+            cd::rd::Chunk c;
+            const auto it = files.find(path);
+            if (it == files.end()) {
+                c.status = cd::rd::ReadStatus::not_found;
+                return c;
+            }
+            opened.insert(path);
+            const std::size_t at = static_cast<std::size_t>(std::min<std::uint64_t>(offset, it->second.size()));
+            const std::size_t n = std::min(max_bytes, it->second.size() - at);
+            c.status = cd::rd::ReadStatus::ok;
+            c.bytes = it->second.substr(at, n);
+            c.eof = n < max_bytes;
+            c.stamp.size = it->second.size();
+            c.stamp.mtime_s = 1;
+            if (const auto o = file_owner.find(path); o != file_owner.end())
+                c.stamp.owner = o->second;
+            if (const auto k = links.find(path); k != links.end())
+                c.stamp.links = k->second;
+            return c;
+        };
+        l.now = [] { return std::chrono::steady_clock::now(); };
+        l.fs.now = l.now;
+        return l;
+    }
+};
+
+/// A root whose parser delivers one object for every file it is handed, so a file that was opened and parsed is one item.
+cd::FileRoot one_object_root(const std::string& root) {
+    cd::FileRoot r;
+    r.id = "test:" + root;
+    r.kind = "file";
+    r.root = root;
+    r.store_id = root;
+    r.parse = [](const std::string&, std::string&) {
+        cd::ParsedFile parsed;
+        parsed.objects.push_back(cd::FileObject{{0x30, 0x00}});
+        return parsed;
+    };
+    return r;
+}
+
+struct DirRuleRun {
+    std::vector<std::string> paths;
+    std::vector<cd::SourceStatus> gaps;
+};
+
+DirRuleRun run_to_end(cd::FileRoot root, DirRuleTree& tree) {
+    DirRuleRun out;
+    const cd::ReadFn read = cd::file_reader(std::move(root), tree.leg());
+    std::string position;
+    for (int guard = 0; guard < 100; ++guard) {
+        cd::Chunk c = read(position, 256, 1u << 24);
+        REQUIRE(c.ok);
+        for (const auto& item : c.items)
+            out.paths.push_back(item.occ.store_or_path);
+        for (const auto& gap : c.gaps)
+            out.gaps.push_back(gap);
+        if (c.finished)
+            return out;
+        position = c.end_position;
+    }
+    FAIL("the walk did not finish");
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("file source dir_rule: a skipped directory is neither opened nor reported, its siblings are read",
+          "[certificates_discover][dir_rule]") {
+    DirRuleTree tree;
+    tree.files = {{"/r/a.pem", "a"}, {"/r/other/b.pem", "b"}, {"/r/other/deep/c.pem", "c"}, {"/r/kept/d.pem", "d"}};
+    cd::DirRule skip;
+    skip.skip = true;
+    cd::FileRoot root = one_object_root("/r");
+    root.depth = 4;
+    root.dir_rule = [&skip](std::string_view dir) { return dir.starts_with("/r/other") ? &skip : nullptr; };
+    const DirRuleRun run = run_to_end(root, tree);
+    CHECK(std::ranges::is_sorted(run.paths));
+    CHECK(run.paths == std::vector<std::string>{"/r/a.pem", "/r/kept/d.pem"});
+    CHECK(run.gaps.empty()); // a skipped directory is another source's, not a gap
+    CHECK_FALSE(tree.opened.contains("/r/other/b.pem"));
+    CHECK_FALSE(tree.opened.contains("/r/other/deep/c.pem"));
+    // the control: the same root with no rule reads all four
+    DirRuleTree open;
+    open.files = tree.files;
+    root.dir_rule = {};
+    CHECK(run_to_end(root, open).paths.size() == 4);
+}
+
+TEST_CASE("file source dir_rule: the rule's names, parser and owner rule replace the root's for its directory only",
+          "[certificates_discover][dir_rule]") {
+    DirRuleTree tree;
+    tree.files = {{"/r/plain.pem", "p"}, {"/r/k/ok.pem", "k"}, {"/r/k/foreign.pem", "k"}, {"/r/k/second_link.pem", "k"},
+                  {"/r/k/skipme.txt", "k"}};
+    tree.dir_owner["/r/k"] = 1000;
+    for (const char* path : {"/r/k/ok.pem", "/r/k/second_link.pem"})
+        tree.file_owner[path] = 1000;
+    tree.file_owner["/r/k/foreign.pem"] = 2000;
+    for (const char* path : {"/r/k/ok.pem", "/r/k/foreign.pem"})
+        tree.links[path] = 1;
+    tree.links["/r/k/second_link.pem"] = 2;
+    int rule_parses = 0;
+    cd::DirRule rule;
+    rule.dir_owner = true;
+    rule.admit = [](const std::string& name) { return name.ends_with(".pem") ? cd::Admit::read : cd::Admit::skip; };
+    rule.parse = [&rule_parses](const std::string&, std::string&) {
+        ++rule_parses;
+        cd::ParsedFile parsed;
+        parsed.objects.push_back(cd::FileObject{{0x30, 0x00}});
+        return parsed;
+    };
+    cd::FileRoot root = one_object_root("/r");
+    root.depth = 2;
+    root.dir_rule = [&rule](std::string_view dir) { return dir == "/r/k" ? &rule : nullptr; };
+    const DirRuleRun run = run_to_end(root, tree);
+    // root or the containing directory's owner, and one link: the foreign owner and the second link are refused, never parsed
+    CHECK(run.paths == std::vector<std::string>{"/r/k/ok.pem", "/r/plain.pem"});
+    CHECK(rule_parses == 1);
+    CHECK(std::ranges::count_if(run.gaps, [](const cd::SourceStatus& g) { return g.reason == "owner_or_link_refused"; }) == 2);
+    CHECK_FALSE(tree.opened.contains("/r/k/skipme.txt")); // the rule's admit, not the root's, judged the name
+    // a directory whose owner the listing does not say refuses every file in it before any read
+    DirRuleTree unknown;
+    unknown.files = {{"/r/k/ok.pem", "k"}};
+    unknown.file_owner["/r/k/ok.pem"] = 1000;
+    unknown.links["/r/k/ok.pem"] = 1;
+    const DirRuleRun refused = run_to_end(root, unknown);
+    CHECK(refused.paths.empty());
+    REQUIRE(refused.gaps.size() == 1);
+    CHECK(refused.gaps[0].reason == "owner_or_link_refused");
+    CHECK(unknown.opened.empty());
+}
+
+// ---- the Linux store plan (ADR-3010 D10a): the mount table the shell read decides every source ----
+
+namespace {
+
+/// What one run of linux_store_plan did: the ids it planned, how many sources answered `inaccessible` / `read_failed`
+/// and how many read through the leg, the network mounts the leg was built from, and how often the leg was used.
+struct StorePlanRun {
+    std::vector<std::string> ids;
+    std::size_t refused = 0;
+    std::size_t read_ok = 0;
+    int leg_uses = 0;
+    std::vector<std::vector<std::string>> mounts_seen;
+};
+
+StorePlanRun run_store_plan(const std::optional<std::vector<std::string>>& network_mounts) {
+    StorePlanRun out;
+    DirRuleTree tree; // no file: a source that reads finishes with nothing, a refused one answers a failed chunk
+    const auto make_leg = [&](std::vector<std::string> mounts) {
+        out.mounts_seen.push_back(std::move(mounts));
+        cd::FileLeg leg = tree.leg();
+        leg.root_state = [&out](const std::string&) {
+            ++out.leg_uses;
+            return cd::fsw::RootState::ok;
+        };
+        return leg;
+    };
+    for (const cd::Source& s : cd::linux_store_plan(network_mounts, make_leg)) {
+        out.ids.push_back(s.id);
+        const cd::Chunk c = s.read("", 256, 1u << 20);
+        if (c.ok)
+            ++out.read_ok;
+        else if (c.failure.state == "inaccessible" && c.failure.reason == "read_failed")
+            ++out.refused;
+    }
+    return out;
+}
+
+#if !defined(_WIN32)
+// The strict mount read the Linux shell makes (read_strict_network_mounts), over a table served in one read.
+[[nodiscard]] std::optional<std::vector<std::string>> strict_mounts_of(std::string table) {
+    return yuzu::shared::fs_walk::read_strict_network_mounts_stream(
+        [table = std::move(table), pos = std::size_t{0}](char* buf, std::size_t len) mutable -> ssize_t {
+            const std::size_t n = std::min(len, table.size() - pos);
+            std::memcpy(buf, table.data() + pos, n);
+            pos += n;
+            return static_cast<ssize_t>(n);
+        });
+}
+#endif
+
+} // namespace
+
+TEST_CASE("linux store plan: a table that was not read refuses every source and no source reads through the leg",
+          "[certificates_discover][linux_plan][mount_table]") {
+    const StorePlanRun run = run_store_plan(std::nullopt);
+    // 13 trust roots, 4 p11-kit directories, the SSH directory and 3 keyrings
+    CHECK(run.ids.size() == 21);
+    CHECK(run.refused == run.ids.size());
+    CHECK(run.read_ok == 0);
+    CHECK(run.leg_uses == 0);
+    REQUIRE(run.mounts_seen.size() == 1);
+    CHECK(run.mounts_seen[0].empty()); // never read as "no network mounts" by a leg that is then used
+}
+
+TEST_CASE("linux store plan: a table that was read gives every source the leg built from its network mounts",
+          "[certificates_discover][linux_plan][mount_table]") {
+    const StorePlanRun run = run_store_plan(std::vector<std::string>{"/mnt/nfs"});
+    CHECK(run.ids.size() == 21);
+    CHECK(run.refused == 0);
+    CHECK(run.read_ok == run.ids.size());
+    CHECK(run.leg_uses > 0);
+    REQUIRE(run.mounts_seen.size() == 1);
+    CHECK(run.mounts_seen[0] == std::vector<std::string>{"/mnt/nfs"});
+    // a cursor names the plan: the ids are the same whether the table was read or not
+    CHECK(run.ids == run_store_plan(std::nullopt).ids);
+    CHECK(run.ids.front() == "linux:/etc/ssl/certs");
+    CHECK(std::ranges::count(run.ids, "linux:p11kit:/etc/pki/ca-trust/source") == 1);
+    CHECK(std::ranges::count(run.ids, "linux:ssh:/etc/ssh") == 1);
+    CHECK(std::ranges::count(run.ids, "linux:openpgp:/usr/share/keyrings") == 1);
+}
+
+#if !defined(_WIN32)
+TEST_CASE("linux store plan: a table served through the strict reader, a row that does not parse refuses every source and "
+          "the rest of it hands the leg its network mounts",
+          "[certificates_discover][linux_plan][mount_table]") {
+    const std::string table = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+                              "36 22 0:30 / /mnt/nfs rw - nfs4 srv:/x rw\n"
+                              "40 22 0:35 / /mnt/fuse rw - fuse.unknownfs unknown rw\n"
+                              "41 22 0:36 / /var/lib/overlay rw - overlay overlay rw,lowerdir=/mnt/nfs/lower,upperdir=/var/u,"
+                              "workdir=/var/w\n";
+    const StorePlanRun refused = run_store_plan(strict_mounts_of(table + "no separator here\n"));
+    CHECK(refused.refused == refused.ids.size());
+    CHECK(refused.read_ok == 0);
+    CHECK(refused.leg_uses == 0);
+    REQUIRE(refused.mounts_seen.size() == 1);
+    CHECK(refused.mounts_seen[0].empty());
+    const StorePlanRun read = run_store_plan(strict_mounts_of(table));
+    CHECK(read.refused == 0);
+    CHECK(read.read_ok == read.ids.size());
+    REQUIRE(read.mounts_seen.size() == 1);
+    CHECK(read.mounts_seen[0] == std::vector<std::string>{"/mnt/nfs", "/mnt/fuse", "/var/lib/overlay"});
+}
+#endif

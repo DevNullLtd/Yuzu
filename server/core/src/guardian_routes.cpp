@@ -236,6 +236,9 @@ struct StateRollup {
     // it is excluded from total(); every surface that draws a compliance figure from this
     // rollup shows it beside the figure, never a clean headline over it.
     int64_t uncertain = 0;
+    // Offline agents whose last reported state is errored (#7553). Not a bucket: those pairs are
+    // already in unk.
+    int64_t off_err = 0;
     int64_t total() const { return ok + drift + err + unk + notimpl; }
 };
 std::unordered_map<std::string, StateRollup>
@@ -249,6 +252,8 @@ rollup_by_rule(const std::vector<yuzu::server::GuardianAgentRuleStatus>& rows,
         else if (st == "drifted") ++c.drift;
         else if (st == "errored") ++c.err;
         else ++c.unk;
+        if (s.state == "errored" && !online.count(s.agent_id))
+            ++c.off_err;
         if (s.order_uncertain || s.projection_pending)
             ++c.uncertain;
     }
@@ -807,6 +812,7 @@ std::string GuardianRoutes::render_status_fragment(const std::string& view) cons
     // log), a quiet guard does not vanish from "needs attention" once its events age out.
     int64_t cc_ok = 0, cc_drift = 0, cc_err = 0, cc_unk = 0, cc_notimpl = 0, cc_uncertain = 0;
     int guards_drifting = 0, drift_instances = 0, guards_errored = 0;
+    int guards_errored_offline = 0; // errored on offline agents only (#7553)
     for (const auto& r : rules) {
         auto it = by_rule.find(r.rule_id);
         if (it == by_rule.end()) continue;
@@ -815,6 +821,7 @@ std::string GuardianRoutes::render_status_fragment(const std::string& view) cons
         cc_uncertain += c.uncertain;
         if (c.drift > 0) { ++guards_drifting; drift_instances += static_cast<int>(c.drift); }
         if (c.err > 0) ++guards_errored;
+        else if (c.off_err > 0) ++guards_errored_offline;
     }
     // notimpl is IN the denominator on purpose: you are not "100% compliant" when
     // targeted Macs/Linux boxes can't be enforced, so the headline % must drop.
@@ -968,7 +975,12 @@ std::string GuardianRoutes::render_status_fragment(const std::string& view) cons
     html += navcard(std::to_string(fail), fail ? "bad" : "good", "Enforcement failures", "last 7d",
                     "gsGoView('guard','drift')");
     html += navcard(std::to_string(guards_errored), guards_errored ? "bad" : "good", "Unhealthy Guards",
-                    "errored / watch-deaf now", "gsGoView('guard','unhealthy')");
+                    "errored / watch-deaf now" +
+                        (guards_errored_offline > 0
+                             ? " &middot; " + std::to_string(guards_errored_offline) +
+                                   " more on offline agents only"
+                             : std::string{}),
+                    "gsGoView('guard','unhealthy')");
     html += "</div>";
 
     // Last 24 hours: one more rule_activity() call with a 24 h window (the 7-day

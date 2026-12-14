@@ -204,6 +204,14 @@ its stop). The install and uninstall scripts treat both files like the agent's o
    a peer no slot expects is dropped with one warning line;
 5. sends `Hello` and requires a `HelloAck`, as on Windows.
 
+**A session that is not on the console.** A background target (section 4) is started the same way: its
+uid names the `gui/<uid>` domain the `launchctl` run addresses, and the audit session id of that
+session is the one the helper's connection must carry (`bridge:wrong_session` otherwise). Nothing in
+the accept handler or in the portable check compares the peer with the console session. A user whose
+graphical session has ended has no `gui/<uid>` domain, and the start answers `macos:no_gui_session`.
+A form the helper draws in a session that is not on the console is not seen by anyone at the screen
+until that user switches back to it, so the call ends at its deadline.
+
 **Why a start replaces a running instance (`-k`).** A launchd job is one instance. The bridge asks for
 a start only when it holds no live channel to that session, and does so at once after an idle helper
 said goodbye, while the process that said it may still be exiting. A plain `kickstart` of a running
@@ -455,19 +463,27 @@ that did not complete and an array over 256 rows each make the list **unknown**,
 an unknown list reaches nobody (`not_reachable`, fail closed). From a usable list:
 
 1. a session is a **target** only when it is on the console, its login is done and its user id is not
-   0. The login window, a session in the background under fast user switching and root are not
-   targets, so one signed-in console user is the one target;
+   0. The login window and root are not targets. A session that is not on the console (a user in the
+   background under fast user switching) whose login is done, whose user id is not 0 and whose user id
+   has no target is a **background target**: one per user id, because launchd has one `gui/<uid>`
+   domain per user id. A call that names an account with `session_user` reaches the targets and the
+   background targets of that account; a call that names nobody, and every survey, read the targets
+   alone, so one signed-in console user is the one session they reach;
 2. the bridge's **session id** is the audit session id, and the account's identity in portable code is
    one string, the account key `uid:<decimal>` (the stored survey record keeps its JSON key `user_sid`;
    its value on macOS is the account key). `session_user` is the short account name, compared without
    regard to ASCII case, and reaches no other key. The `user|` row of a stored result is the short
    name and the `session|` row the audit session id;
 3. a user id seen in two audit sessions is one survey member, asked once;
-4. more than 32 on-console rows answer `status|error|too many sessions (limit 32)`, as on Windows.
+4. more than 32 on-console rows, or a call whose selected sessions number more than 32, answer
+   `status|error|too many sessions (limit 32)`, as on Windows. Background targets are not on-console
+   rows and do not count to the first limit.
 
 The five-minute relist that starts a waiting survey member is the only way a user who signs in later
 is reached: there is no session-change notification on macOS, so a survey for a user who is not signed
-in at the send time is shown at the next relist, at most five minutes after the user signs in.
+in at the send time is shown at the next relist, at most five minutes after the user signs in. A
+survey for a user who is signed in off the console waits the same way and is shown at the first relist
+after that user's session is on the console.
 
 **Linux.** One bounded read, `read_login_sessions` (5 s, ADR-3008), asks logind (sd-login) for the sessions
 and resolves each account name through the passwd database. A session is a **target** only when its class
@@ -739,10 +755,12 @@ process.
 
 ### 8.2 macOS
 
-`message_box`, `input` and `survey` are one native AppKit panel (`NSPanel`), drawn by the helper in the
-console user's session from the same pure form model as Windows (validation, layout, identifiers,
-default button, answer cleaning, outcomes, waits and limits are one copy). `notify` is a transient
-panel from the same process. There is no `osascript` and no subprocess in any of them.
+`message_box`, `input` and `survey` are one native AppKit panel (`NSPanel`), drawn by the helper from
+the same pure form model as Windows (validation, layout, identifiers, default button, answer cleaning,
+outcomes, waits and limits are one copy). `notify` is a transient panel from the same process. The
+helper runs in the console user's session; for a `notify`, `message_box` or `input` call that names a
+user signed in off the console it runs in that user's session (section 3.2), and a survey is drawn in
+the console session only. There is no `osascript` and no subprocess in any of them.
 
 - **Event loop.** The helper's main thread runs `[NSApp run]` with the accessory activation policy
   (no Dock icon, no menu bar). A bare CoreFoundation run loop services the main queue but dispatches no
@@ -1067,6 +1085,7 @@ strong as the Windows session and pipe-ownership guarantees.
 | Can another process claim the service name first? | No: launchd registers the name for the daemon from its LaunchDaemon plist, in the system domain, which only root can load into. |
 | Can a process of that same user in that same session connect first? | Only if its code meets the requirement. In a release that means code signed by the release's Developer ID Team under the helper's identifier, so a script or other program of the user cannot. In a development build that passes `adhoc` it means any program that signs itself under the identifier: that value is for development and a test pins that no workflow, script or packaging file passes it. |
 | What does a build with no signing identity do? | It refuses every helper (`macos:peer_identity_unset`) before it opens XPC or runs anything: the four interaction actions answer `status|not_reachable` on macOS. A release built without the Team ID secret is such a build. |
+| Can a call reach a user who is not at the console? | Only a call whose `session_user` names that account's short name; a call that names nobody and every survey reach the console session. The reach changes who is asked, not how the peer is proved: the same code-signing requirement, the same user id and the same audit session id of that user's session. A form drawn in that session is not seen until the user switches back to it, so the call ends at its deadline (`status|timeout`, or `status|unavailable|dialog timed out` for a form). |
 | Can a user start or end the job in their own session? | Yes: `launchctl` lets a user kickstart or stop their own job. A helper started that way finds no wait slot and is refused; ending one ends the call that was using it (`not_reachable` or `timeout` by its phase). The user can already close any form they see. |
 | What can root do? | Root can replace the agent, the helper and the plist, so root is outside the model, as on Windows. Root cannot make a helper meet the Developer ID requirement without the Team's certificate. |
 | Does the helper check the daemon? | No. Only root can register the name in the system domain, and a helper has no secret to give a fake daemon beyond the calls the real one would send. |
@@ -1074,8 +1093,10 @@ strong as the Windows session and pipe-ownership guarantees.
 
 Residual risks on macOS: the trigger runs as root (`launchctl kickstart` into another user's login
 session needs root, `docs/agent-privilege-model.md`); a form can be spoofed by a program that draws a
-look-alike; whether `launchctl kickstart` is refused for a graphical session of **another** user is
-**unmeasured**, because the Mac that measured the topology had one signed-in account.
+look-alike; whether `launchctl kickstart` starts the helper in the graphical session of a user who is
+not on the console, and whether the helper's Mach dial from there is accepted, are not measured:
+no real-Mac run with a second signed-in user has been taken, and the unit tests do not decide them
+(section 15).
 
 **Linux, stated separately.**
 
@@ -1397,7 +1418,23 @@ agent library's own wait driven by a small program in place of the daemon, and a
   the helper's end of the pipe and the form shell. The unit suites cover their decisions; the calls
   themselves are exercised by the Windows build and the real-host run.
 - **Real-host case, not yet run:** a second standard user cannot read `kv_store.db` (section 9).
-- **macOS, unit tests on every OS.** The pure rules (account key, session resolution, the peer
+- **Windows per-user reads: `network_config.proxy`, `network_config.mapped_drives` and
+  `printing.printer_connections`.** `printer_connections` uses the plugin's frozen 5 s bounded call inside
+  the helper, so an unreachable print server is answered with a typed `unavailable` row in 5 s; a spooler call
+  that outlives that bound is still blocked when the helper unloads the plugin at idle exit, can return into
+  the unloaded `printing` library before the helper exits, and ends with the helper process. The call answers
+  `UNAVAILABLE` / `PARTIAL` as its result status and the `printer|unavailable` row names the cause. Their row parsers are unit-tested on every OS, and so is the daemon's
+  reduction of the `printing.printer_connections` rows to the bridge's row form; the
+  `network_config` rows are covered at the parser level only. The WinHTTP, WNet and winspool calls are compiled and exercised only
+  on Windows. The real-host results are in the real-host table of the pull request body, not in this
+  guide.
+- **`software_actions`, Windows `list_upgradable`.** Unit tests on every OS cover the winget path,
+  the forwarded variables, the child deadline (a fractional-second remainder stays exact, and 7 seconds
+  or less spawns nothing), the row keys and the failed-read paths, and read the session declaration
+  from the built plugin. The spawn itself is compiled and exercised only on Windows. No run of it in a
+  signed-in user's session has been taken: the worst healthy time of ten is not measured.
+- **macOS, unit tests on every OS.** The pure rules (account key, session resolution including the
+  background targets and their one-per-user-id rule, the named-call selection, the peer
   requirement, message and reply classification, the `launchctl` command lines and exit codes, the
   closed provenance set), the channel state (inbox, acknowledgement, wait slots, containment) with
   bounded waits that fail on expiry, the bounded session read through its test seam, the listed load
@@ -1413,9 +1450,10 @@ agent library's own wait driven by a small program in place of the daemon, and a
   the real LaunchAgent install, each on a native release build; the Team requirement string and the
   hardened runtime with notarization (no signing identity was available; `release.yml`'s verify step
   is the first to evaluate them); fast user switching, one user id with two audit sessions, and XPC from
-  a second user's helper (unit-tested only); `kickstart` into another user's graphical session
-  (unmeasured); uninstall with a directory account signed in (a stubbed process table only); the
-  login-window state; and any macOS other than the one measured (the floor is 13.3: the three
+  a second user's helper (unit-tested only); `kickstart` into the graphical session of a user who is
+  not on the console and that helper's Mach dial (the unit tests cover the listing, the target rule
+  and the routing; no real-Mac run with a second signed-in user has been taken); uninstall with a
+  directory account signed in (a stubbed process table only); the login-window state; and any macOS other than the one measured (the floor is 13.3: the three
   Objective-C++ binaries are inspected for a 13.3 deployment target, none was run there).
 - **Proved by unit tests only, not on a real host:** several users signed in at once, sign-out and
   sign-in, a reboot with a survey open, and DPI scales other than the test host's (the layout
@@ -1466,5 +1504,7 @@ agent library's own wait driven by a small program in place of the daemon, and a
 | macOS backend | `agents/core/src/session_bridge_mac.mm`, `session_bridge_mac_rules.hpp`, `session_bridge_mac_state.hpp`, `mac_gui_sessions.{hpp,cpp}`, `mac_session_trigger.{hpp,cpp}`, `session_helper_mac_main.mm`, `session_helper_mac.plist`; the listed load through the held descriptor is `plugin_loader.cpp` (`load_listed`) |
 | Native forms | `agents/plugins/interaction/src/interaction_form_model.hpp`, `interaction_form_win.cpp`, `interaction_form_mac.mm`, `interaction_form_tools.hpp` (the Linux tool argv, display check and classification, portable), `interaction_form_linux.cpp`, `interaction_form_run.hpp` (the settle-once state of one form, portable) |
 | Installers and CLI | `deploy/packaging/windows/yuzu-agent.iss`, `agents/core/src/main.cpp`, `deploy/packaging/macos/` (`com.yuzu.session-helper.plist`, `com.yuzu.agent.plist`, `build-pkg.sh`, `preinstall`, `postinstall`, `uninstall.sh`), `deploy/packaging/debian/` and `deploy/packaging/rpm/` (the helper, the user units and the sign-in reach scripts), `.github/workflows/release.yml` (signing, the requirement check, the Linux archive) and `pre-release.yml` (the install check) |
-| Server rows | `server/core/src/capability_decls/plugin_action_catalogue_interaction.hpp`, `enablement_units.hpp` |
+| Windows per-user reads | `agents/plugins/network_config/src/network_config_plugin.cpp` (`proxy`, `mapped_drives`), `agents/plugins/printing/src/printing_plugin.cpp` (`printer_connections`); each declares its action in a Windows-only session-action table |
+| Server rows | `server/core/src/capability_decls/plugin_action_catalogue_interaction.hpp`, `plugin_action_catalogue_c.hpp` (`network_config`), `plugin_action_catalogue_printing.hpp`, `enablement_units.hpp` |
+| Other consumers | `agents/plugins/software_actions/src/software_actions_plugin.cpp` (`kSessionActions`, the Windows leg of `do_list_upgradable`), `software_actions_parsers.hpp` (`winget_path_from`, `winget_child_env`, `winget_child_deadline`) |
 | Gates | `tests/test_session_route_wiring_lexical.py` (including the macOS rules and the release requirement), `tests/test_macos_deployment_target.py`, `tests/test_macos_app_packaging.py`, `tests/test_linux_session_units.py`, `scripts/ci/check-plugin-spawn-lexical.sh`, `tests/test_bounded_os_call_lexical.py`, `tests/test_file_search_read_tier_tripwire.py` |

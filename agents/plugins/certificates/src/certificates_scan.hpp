@@ -57,12 +57,15 @@
 
 #include <cert_cms.hpp>
 #include <cert_jwk.hpp>
-#include <network_fstype.hpp>
+#include <file_search_volume_plan.hpp>
+
+#include <user_profile_model.hpp>
 
 #include <openssl/crypto.h>
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -70,6 +73,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -88,6 +92,7 @@ namespace cms = ::yuzu::shared::cert::cms;
 namespace jwk = ::yuzu::shared::cert::jwk;
 namespace profiles = ::yuzu::certificates_profiles;
 namespace layers = ::yuzu::certificates_layers;
+namespace fsr = ::yuzu::shared::file_search;
 
 // ---- candidates ----
 
@@ -843,17 +848,13 @@ struct WipeProfileOnExit {
 struct ScanRoot {
     std::string path;
     std::size_t depth = 0;
-    std::string user{}; ///< the local account a per-user root belongs to (Linux); empty for a machine root
+    std::string user{}; ///< the local account a per-user root belongs to (Linux), which the rows say; empty for any other root
     /// A directory read by name only (ssh.hpp's key directories): the rule that opens a file, empty for the general
     /// candidate rule, which also selects the key-file parser; `key_sibling` asks for the presence answer of a `.pub`
     /// file; `owner` is the account whose files are accepted besides root's (ADR-0070 D8: owner and one link).
     std::function<cd::Admit(const std::string&)> admit{};
     bool key_sibling = false;
     std::optional<std::uint64_t> owner{};
-    /// Directories (absolute, in the walker's form) that another root of the plan reads by itself, so this root opens
-    /// nothing at or below one of them: a file is read by ONE source. A root with no `admit` rule gets the dedicated key
-    /// roots that lie below it (linux_roots); empty for every other root.
-    std::vector<std::string> left_to{};
 };
 
 struct RootSpec {
@@ -925,33 +926,33 @@ inline constexpr std::array<RootSpec, 3> kWindowsSystemDriveRoots = {{
 /// Below each local user's home (Linux only): the SSH and GnuPG directories, read by name only (never a private key
 /// file) and only for a file that root or the home's own account owns, with one link. A separate table so the browser and NSS table
 /// above keeps its two-member entries. These two names are the one spelling of the directories: linux_roots builds the
-/// dedicated roots from them, and user_key_dir_of finds them below every other root.
+/// dedicated roots from them, and outermost_key_dir finds them below every other root.
 inline constexpr std::array<RootSpec, 2> kLinuxUserKeyRoots = {{
     {".ssh", 1},
     {".gnupg", 1},
 }};
 
-static_assert(kLinuxUserKeyRoots.size() == 2, "scan_source holds one KeyDirRule per entry, in this order: .ssh, .gnupg");
+static_assert(kLinuxUserKeyRoots.size() == 2, "scan_dir_rule holds one DirRule per entry, in this order: .ssh, .gnupg");
 
-/// The key directory a directory below a root (its path from the root, `/` separated) is or sits in: the index into
-/// kLinuxUserKeyRoots of the OUTERMOST component that is one of its names, compared in ASCII lower case, or nothing. A
-/// root that reads files by the general candidate rule reads such a directory by that entry's rule instead (scan_source).
-[[nodiscard]] inline std::optional<std::size_t> user_key_dir_of(std::string_view dir_below_root) {
-    while (!dir_below_root.empty()) {
-        const std::size_t slash = dir_below_root.find('/');
-        const std::string component = lower_of(std::string(dir_below_root.substr(0, slash)));
+/// Where the OUTERMOST key directory of a path ends: `rule` indexes kLinuxUserKeyRoots and `path.substr(0, end)` is the key
+/// directory itself. The components are compared in ASCII lower case.
+struct KeyDirAt {
+    std::size_t rule;
+    std::size_t end;
+};
+[[nodiscard]] inline std::optional<KeyDirAt> outermost_key_dir(std::string_view path) {
+    for (std::size_t at = 0; at <= path.size();) {
+        const std::size_t slash = path.find('/', at);
+        const std::size_t end = slash == std::string_view::npos ? path.size() : slash;
+        const std::string component = lower_of(std::string(path.substr(at, end - at)));
         for (std::size_t i = 0; i < kLinuxUserKeyRoots.size(); ++i)
             if (component == kLinuxUserKeyRoots[i].path)
-                return i;
-        dir_below_root = slash == std::string_view::npos ? std::string_view{} : dir_below_root.substr(slash + 1);
+                return KeyDirAt{i, end};
+        at = end + 1;
     }
     return std::nullopt;
 }
 
-/// True when `path` is `base` or lies below it, on a component boundary (`/a/b` is below `/a`; `/ab` is not).
-[[nodiscard]] inline bool at_or_below(std::string_view path, std::string_view base) noexcept {
-    return !base.empty() && path.starts_with(base) && (path.size() == base.size() || path[base.size()] == '/' || base.back() == '/');
-}
 /// The most local users whose homes are scanned; the rest are a `walk_budget` gap.
 inline constexpr std::size_t kMaxScanUsers = 64;
 
@@ -990,7 +991,6 @@ struct LocalUser {
     std::vector<ScanRoot> out;
     for (const RootSpec& r : kLinuxRoots)
         out.push_back({std::string(r.path), r.depth});
-    std::vector<std::string> key_roots; // the dedicated roots: the one reading of each of those directories
     for (const LocalUser& u : users) {
         for (const RootSpec& r : kLinuxUserRoots)
             out.push_back({u.home + "/" + std::string(r.path), r.depth, u.name});
@@ -998,14 +998,42 @@ struct LocalUser {
                        ssh::ssh_user_dir_admit, true, u.uid});
         out.push_back({u.home + "/" + std::string(kLinuxUserKeyRoots[1].path), kLinuxUserKeyRoots[1].depth, u.name,
                        ssh::gnupg_dir_admit, false, u.uid});
-        key_roots.push_back(out[out.size() - 2].path);
-        key_roots.push_back(out.back().path);
     }
-    for (ScanRoot& r : out)
-        if (!r.admit)
-            for (const std::string& k : key_roots)
-                if (at_or_below(k, r.path))
-                    r.left_to.push_back(k);
+    return out;
+}
+
+/// One /etc/passwd line, split ONCE for both readers of the file (local_user_homes, the accounts the plan scans, and
+/// linux_accounts, the accounts the classifier knows): `parsed` is false for a line of fewer than seven fields or a uid that
+/// is no number (at most ten digits). `home` has ONE trailing `/` stripped and is empty for an account with no home (an empty
+/// field, `/` and `/nonexistent`).
+struct PasswdLine {
+    bool parsed = false;
+    std::string_view name{};
+    std::uint64_t uid = 0;
+    std::string_view home{};
+};
+
+[[nodiscard]] inline PasswdLine parse_passwd_line(std::string_view line) {
+    std::array<std::string_view, 7> f{};
+    std::size_t n = 0;
+    while (n < f.size()) {
+        const std::size_t colon = line.find(':');
+        f[n++] = line.substr(0, colon);
+        if (colon == std::string_view::npos)
+            break;
+        line = line.substr(colon + 1);
+    }
+    PasswdLine out;
+    if (n < 7 || f[2].empty() || f[2].size() > 10 || !std::ranges::all_of(f[2], [](char c) { return c >= '0' && c <= '9'; }))
+        return out;
+    out.parsed = true;
+    out.name = f[0];
+    out.uid = std::stoull(std::string(f[2]));
+    std::string_view home = f[5];
+    if (home.size() > 1 && home.back() == '/')
+        home.remove_suffix(1);
+    if (!home.empty() && home != "/" && home != "/nonexistent")
+        out.home = home;
     return out;
 }
 
@@ -1025,42 +1053,156 @@ struct LocalUsers {
     LocalUsers out;
     while (!passwd.empty()) {
         const std::size_t eol = passwd.find('\n');
-        std::string_view line = passwd.substr(0, eol);
+        const std::string_view line = passwd.substr(0, eol);
         passwd = eol == std::string_view::npos ? std::string_view{} : passwd.substr(eol + 1);
-        std::array<std::string_view, 7> f{};
-        std::size_t n = 0;
-        while (n < f.size()) {
-            const std::size_t colon = line.find(':');
-            f[n++] = line.substr(0, colon);
-            if (colon == std::string_view::npos)
-                break;
-            line = line.substr(colon + 1);
-        }
-        if (n < 7 || f[2].empty() || f[2].size() > 10 || !std::ranges::all_of(f[2], [](char c) { return c >= '0' && c <= '9'; }))
-            continue;
-        const unsigned long long uid = std::stoull(std::string(f[2]));
-        if (uid != 0 && uid < 1000)
-            continue;
-        std::string_view home = f[5];
-        if (home.size() > 1 && home.back() == '/')
-            home.remove_suffix(1);
-        if (home.empty() || home == "/" || home == "/nonexistent")
-            continue; // an account with no home
-        if (f[0].empty()) {
+        const PasswdLine acct = parse_passwd_line(line);
+        if (!acct.parsed || (acct.uid != 0 && acct.uid < 1000) || acct.home.empty())
+            continue; // an unreadable line, a system account, or an account with no home
+        if (acct.name.empty()) {
             ++out.dropped; // no name: its roots could not say they are a user's, so the delivered password would reach them
             continue;
         }
-        if (!valid_root(home)) {
+        if (!valid_root(acct.home)) {
             ++out.dropped;
             continue;
         }
-        if (std::ranges::any_of(out.users, [&](const LocalUser& u) { return u.home == home; }))
+        if (std::ranges::any_of(out.users, [&](const LocalUser& u) { return u.home == acct.home; }))
             continue;
         if (out.users.size() >= max_users) {
             out.truncated = true;
             break;
         }
-        out.users.push_back({std::string(f[0]), std::string(home), uid});
+        out.users.push_back({std::string(acct.name), std::string(acct.home), acct.uid});
+    }
+    return out;
+}
+
+// ---- who can write where: the one classifier (ADR-3010 D10c) ----
+//
+// One question decides the keystore password, the parser, the owner rule and the user-directory prune of every file the scan
+// and the walk read: WHO CAN WRITE THE DIRECTORY the file is in. A directory below an account's home is that account's;
+// a `.ssh` or `.gnupg` directory is read by name under the owner rule; anything else is the machine's, and only a machine
+// directory is handed the delivered password. The answer is by the directory, never by the table a root came from.
+
+/// What a directory is. `key`: the outermost component of its path is a `.ssh` or `.gnupg`. `user`: it is, or lies below,
+/// the home of a local account. `machine`: everything else, and only when the accounts of the device are known whole.
+enum class DirClass { machine, user, key };
+
+/// The accounts of this device as the OS's own list says, the one input of classify_dir that is not a path. Linux: every
+/// /etc/passwd account's home, a service account's included, and the accounts whose roots the plan reads. Windows: the
+/// profile directories of the ProfileList (labels, `/D:/Profiles/alice`). macOS: nothing; a home is a path rule.
+struct Accounts {
+    fsr::Os os = fsr::Os::linux_os;
+    /// False when the list could not be had whole (an unreadable, truncated or partly unparsed passwd): no directory is
+    /// machine, so the delivered password reaches none.
+    bool complete = true;
+    std::set<std::string, std::less<>> homes{};  ///< Linux: absolute, normalised, never `/`
+    std::vector<std::string> profile_roots{};    ///< Windows: the labels of the profile directories
+    std::vector<LocalUser> scanned{};            ///< Linux: the accounts the plan reads: each has a dedicated root per key directory
+};
+
+/// A macOS path below a volume mounted at `/Volumes/<name>`, spelled as that volume spells it (its own root is `/`):
+/// `/Volumes/X/Users/jsmith` is `/Users/jsmith`. The path itself when it is not below such a volume, or is the volume's
+/// own root.
+[[nodiscard]] constexpr std::string_view without_volume(std::string_view path) noexcept {
+    constexpr std::string_view kVolumes = "/Volumes/";
+    if (!path.starts_with(kVolumes))
+        return path;
+    const std::size_t slash = path.find('/', kVolumes.size());
+    return slash == std::string_view::npos || slash == kVolumes.size() ? path : path.substr(slash);
+}
+
+struct DirVerdict {
+    DirClass cls = DirClass::machine;
+    std::optional<std::size_t> key_rule{}; ///< key: the index into kLinuxUserKeyRoots of the outermost key directory
+    std::string_view key_root{};           ///< key: that directory's path, a view into the classified path
+    /// key: the index into Accounts::scanned of the account whose dedicated root reads this directory, when the outermost
+    /// key directory is that account's own `.ssh` or `.gnupg`. No other root reads it.
+    std::optional<std::size_t> account{};
+    /// The delivered keystore password is tried in a machine directory and nowhere else.
+    [[nodiscard]] bool password() const noexcept { return cls == DirClass::machine; }
+};
+
+/// A path in a user profile directory of Windows or macOS (never Linux: a Linux home is read, so it is the accounts list that
+/// names one). macOS: the path rule (`/Users/<name>`, `/private/var/root`), applied to the path and to the path below its
+/// `/Volumes/<name>` volume, so a home on a mounted volume counts (`/Volumes/X/Users/alice`; the volume itself and
+/// `/Volumes/X/Users/Shared` do not). Windows: the walker's path `D:/Profiles/alice` is the label `/D:/Profiles/alice`, compared
+/// with the `/<volume>/Users/<name>` rule and with the profile directories the ProfileList named (`profile_roots`, as labels).
+/// The ONE rule behind the classifier's user class and the walk's user-directory prune.
+[[nodiscard]] inline bool in_user_profile(std::string_view dir, fsr::Os os, std::span<const std::string> profile_roots) {
+    switch (os) {
+    case fsr::Os::linux_os: return false;
+    case fsr::Os::macos: return fsr::is_user_profile_path(dir, os) || fsr::is_user_profile_path(without_volume(dir), os);
+    case fsr::Os::windows: {
+        const std::string label = "/" + std::string(dir);
+        return fsr::is_user_profile_path(label, os) || fsr::under_user_root(label, profile_roots);
+    }
+    }
+    return false;
+}
+
+/// Whether `dir` is, or lies below, a user's home under the rule of `accounts.os`. Linux: below the home of any account the
+/// list names. macOS and Windows: in_user_profile.
+[[nodiscard]] inline bool in_home(std::string_view dir, const Accounts& accounts) {
+    if (accounts.os != fsr::Os::linux_os)
+        return in_user_profile(dir, accounts.os, accounts.profile_roots);
+    for (std::size_t at = dir.find('/', 1); at != std::string_view::npos; at = dir.find('/', at + 1))
+        if (accounts.homes.contains(dir.substr(0, at)))
+            return true;
+    return accounts.homes.contains(dir);
+}
+
+/// The one classifier. `dir` is absolute, in the walker's form. A user directory of Windows or macOS is never entered, so
+/// nothing below one is a key directory there: user first. On Linux a home is read, and a key directory in it is read by
+/// name under its owner rule: key first.
+[[nodiscard]] inline DirVerdict classify_dir(std::string_view dir, const Accounts& accounts) {
+    DirVerdict v;
+    const bool home = in_home(dir, accounts);
+    if (home && accounts.os != fsr::Os::linux_os) {
+        v.cls = DirClass::user;
+        return v;
+    }
+    if (const auto key = outermost_key_dir(dir)) {
+        v.cls = DirClass::key;
+        v.key_rule = key->rule;
+        v.key_root = dir.substr(0, key->end);
+        const std::string_view name = kLinuxUserKeyRoots[key->rule].path;
+        for (std::size_t i = 0; i < accounts.scanned.size() && !v.account; ++i) {
+            const LocalUser& u = accounts.scanned[i];
+            if (v.key_root.size() == u.home.size() + 1 + name.size() && v.key_root.starts_with(u.home) &&
+                v.key_root[u.home.size()] == '/' && v.key_root.substr(u.home.size() + 1) == name)
+                v.account = i;
+        }
+        return v;
+    }
+    // an incomplete list cannot say a directory is the machine's: it is read, but never with the password
+    v.cls = home || !accounts.complete ? DirClass::user : DirClass::machine;
+    return v;
+}
+
+/// The Linux accounts of an /etc/passwd text, every one whatever its uid (a service account's home is its own: #9756):
+/// each home once, `/`, `/nonexistent` and an empty home left out as no home. A line that cannot be read (fewer than seven
+/// fields, a uid that is no number) or a home that is no valid root leaves the list incomplete; so does a passwd that could
+/// not be read (`nullopt`). `scanned` are the accounts the plan reads (local_user_homes).
+[[nodiscard]] inline Accounts linux_accounts(const std::optional<std::string>& passwd, std::vector<LocalUser> scanned) {
+    Accounts out;
+    out.scanned = std::move(scanned);
+    if (!passwd) {
+        out.complete = false;
+        return out;
+    }
+    std::string_view rest = *passwd;
+    while (!rest.empty()) {
+        const std::size_t eol = rest.find('\n');
+        const std::string_view line = rest.substr(0, eol);
+        rest = eol == std::string_view::npos ? std::string_view{} : rest.substr(eol + 1);
+        if (line.empty())
+            continue;
+        const PasswdLine acct = parse_passwd_line(line);
+        if (!acct.parsed || (!acct.home.empty() && !valid_root(acct.home)))
+            out.complete = false;
+        else if (!acct.home.empty())
+            out.homes.emplace(acct.home);
     }
     return out;
 }
@@ -1090,50 +1232,80 @@ struct LocalUsers {
     return status_source("scan:user_profiles", {"not_attempted", "user_dir_unmeasured"});
 }
 
-/// FileRoot::key_dir of a root that reads files by the general candidate rule (a `scan` root with no `admit` rule and
-/// every `walk` disk unit): a directory named `.ssh` or `.gnupg` (compared in ASCII lower case) at or below it, or a
-/// directory inside one, is read as the dedicated roots read theirs, by file name only, never by the candidate rule or
-/// the sniff, and under the owner and one-link rule with the owner of the file's own directory (ADR-3010 D4). The
-/// root's own path counts: a root that is itself in or below such a directory (a disk mounted there) reads every
-/// directory under that directory's rule, since its components are the outermost. The one definition of that rule for
-/// both actions.
-[[nodiscard]] inline std::function<const cd::KeyDirRule*(std::string_view)> general_key_dir(std::string_view root) {
-    return [at_root = user_key_dir_of(root),
-            rules = std::array<cd::KeyDirRule, 2>{{{ssh::ssh_user_dir_admit, ssh::key_dir_parser(), ssh::ssh_key_sibling},
-                                                  {ssh::gnupg_dir_admit, ssh::key_dir_parser(), {}}}}](
-               std::string_view below) -> const cd::KeyDirRule* {
-        const auto i = at_root ? at_root : user_key_dir_of(below);
-        return i ? &rules[*i] : nullptr;
+/// `leg` with `retype` applied to every listing it gives (a directory and its entries): the way a walk keeps out of a
+/// directory is to type its entry `other`, which the walker completes by name with no visit, no listing and no gap.
+[[nodiscard]] inline cd::FileLeg
+retyped_listings(cd::FileLeg leg, std::function<void(const std::string& dir, std::vector<cd::fsw::DirEntry>&)> retype) {
+    if (leg.fs.list)
+        leg.fs.list = [inner = std::move(leg.fs.list), retype](const std::string& dir, std::size_t cap) {
+            cd::fsw::ListResult r = inner(dir, cap);
+            retype(dir, r.entries);
+            return r;
+        };
+    if (leg.fs.list_page)
+        leg.fs.list_page = [inner = std::move(leg.fs.list_page), retype](const std::string& dir, const cd::fsw::ListFloor& floor,
+                                                                        std::size_t cap, const std::function<bool()>& stop) {
+            cd::fsw::ListResult r = inner(dir, floor, cap, stop);
+            retype(dir, r.entries);
+            return r;
+        };
+    return leg;
+}
+
+/// FileRoot::dir_rule of a scan root and of a walk unit: the verdict of classify_dir for the directory, turned into what
+/// the file source does there, in ONE place for candidate selection, the parser, the delivered password, the owner and
+/// link rule and the skip.
+///  - key: a dedicated root reads only a directory of its own account's key directory (`account` is that account and the
+///    key directory is the root); every other directory of a dedicated root is skipped. A general root skips a key
+///    directory a dedicated root reads (so a file is read by one source, in either nesting) and reads any other key
+///    directory by file name under the owner of its containing directory (ADR-3010 D4).
+///  - user: read with no password on Linux (a home is read: ADR-3010 D10a); never entered on Windows and macOS.
+///  - machine: a dedicated root reads nothing here; a general root reads by the candidate rule, with the delivered password
+///    when there is one (`operator_password`; none for a container layer and for the walk).
+/// `accounts` null: an account list that is not known, so no directory is machine and the delivered password reaches none
+/// (the seam fails closed by default). Without a password the rule is the same either way.
+[[nodiscard]] inline std::function<const cd::DirRule*(std::string_view)>
+scan_dir_rule(const ScanRoot& root, const std::function<bool()>& stop, const char* operator_password,
+              std::shared_ptr<const Accounts> accounts) {
+    if (!accounts)
+        accounts = std::make_shared<const Accounts>(Accounts{.complete = false});
+    cd::DirRule with_password;
+    if (operator_password != nullptr)
+        with_password.parse = scan_parser(stop, operator_password);
+    return [path = root.path, dedicated = static_cast<bool>(root.admit), accounts = std::move(accounts), skip = cd::DirRule{.skip = true},
+            with_password = std::move(with_password), password = operator_password != nullptr,
+            keys = std::array<cd::DirRule, 2>{{{false, ssh::ssh_user_dir_admit, ssh::key_dir_parser(), ssh::ssh_key_sibling, true},
+                                               {false, ssh::gnupg_dir_admit, ssh::key_dir_parser(), {}, true}}}](
+               std::string_view dir) -> const cd::DirRule* {
+        const DirVerdict v = classify_dir(dir, *accounts);
+        switch (v.cls) {
+        case DirClass::key:
+            if (dedicated)
+                return v.account && v.key_root == path ? nullptr : &skip;
+            return v.account ? &skip : &keys[*v.key_rule];
+        case DirClass::user: return dedicated || accounts->os != fsr::Os::linux_os ? &skip : nullptr;
+        case DirClass::machine: return dedicated ? &skip : password ? &with_password : nullptr;
+        }
+        return &skip;
     };
 }
 
 /// The file source of one root: the shared file source with the scan's candidate rule, sniff, parser and the #9364
-/// control, under the id `scan:<path>`. A root with no `admit` rule reads a per-user key directory below it by file name
-/// only and under the owner and one-link rule (FileRoot::key_dir), and leaves to a dedicated root of the plan the key
-/// directory that root reads (ScanRoot::left_to). The root's path must be valid (valid_root): the callers check it.
-[[nodiscard]] inline cd::FileRoot scan_file_root(const ScanRoot& root, const cd::FileLeg& leg, const char* operator_password) {
+/// control, under the id `scan:<path>`. The parser holds no password: only a directory the classifier calls machine is
+/// handed the delivered one (scan_dir_rule). A dedicated root (an `admit` rule: a per-user `.ssh` or `.gnupg`) reads its
+/// key files by name. The root's path must be valid (valid_root): the callers check it.
+[[nodiscard]] inline cd::FileRoot scan_file_root(const ScanRoot& root, const cd::FileLeg& leg, const char* operator_password,
+                                                 std::shared_ptr<const Accounts> accounts = nullptr) {
     cd::FileRoot fr;
     fr.id = "scan:" + root.path;
     fr.kind = std::string(cd::kScanSourceKinds[0]);
     fr.root = root.path;
     fr.store_id = root.path;
-    // A per-user root (a non-empty `user`; local_user_homes admits no account without a name) never gets the delivered
-    // password (ADR-3010 D10c): its owner can plant a keystore there and time the rejection.
-    fr.parse = root.admit ? ssh::key_dir_parser()
-                          : scan_parser(leg.stop, root.user.empty() ? operator_password : nullptr);
+    fr.parse = root.admit ? ssh::key_dir_parser() : scan_parser(leg.stop, nullptr);
     fr.depth = root.depth;
     fr.user = root.user;
     fr.admit = root.admit ? root.admit : std::function<cd::Admit(const std::string&)>(candidate);
-    if (!root.admit) {
-        // a directory a dedicated root of the plan reads is left to it: each file is read by one source
-        if (!root.left_to.empty())
-            fr.skip_dir = [base = root.path, left = root.left_to](std::string_view below) {
-                const std::string dir = base + std::string(below);
-                return std::ranges::any_of(left, [&](const std::string& k) { return at_or_below(dir, k); });
-            };
-        // any other key directory below it is read as the dedicated roots read theirs (general_key_dir)
-        fr.key_dir = general_key_dir(root.path);
-    }
+    fr.dir_rule = scan_dir_rule(root, leg.stop, operator_password, std::move(accounts));
     fr.owner = root.owner;
     if (root.key_sibling)
         fr.key_sibling = ssh::ssh_key_sibling;
@@ -1145,15 +1317,29 @@ struct LocalUsers {
 
 /// The source of one root: a walk over scan_file_root. A root that is not a valid root (a `..` component, a relative
 /// path) opens nothing: it is a failed source, never a walk of wherever it resolves.
-[[nodiscard]] inline cd::Source scan_source(const ScanRoot& root, const cd::FileLeg& leg, const char* operator_password) {
+[[nodiscard]] inline cd::Source scan_source(const ScanRoot& root, const cd::FileLeg& leg, const char* operator_password,
+                                            std::shared_ptr<const Accounts> accounts = nullptr) {
     const std::string id = "scan:" + root.path;
     if (!valid_root(root.path))
         return status_source(id, {"inaccessible", "read_failed"});
-    cd::FileRoot fr = scan_file_root(root, leg, operator_password);
+    // a user directory of Windows or macOS is never entered, whatever root reaches it (ADR-3010 D10a): not as a child of a
+    // root, and not as the root itself
+    cd::FileLeg walked = leg;
+    if (accounts && accounts->os != fsr::Os::linux_os) {
+        if (classify_dir(root.path, *accounts).cls == DirClass::user)
+            return status_source(id, {"not_attempted", "user_dir_unmeasured"});
+        walked = retyped_listings(std::move(walked), [accounts](const std::string& dir, std::vector<cd::fsw::DirEntry>& entries) {
+            for (cd::fsw::DirEntry& e : entries)
+                if (e.type == cd::fsw::DirEntry::Type::dir && !e.gap &&
+                    classify_dir(cd::fsw::walk_detail::join(dir, e.name), *accounts).cls == DirClass::user)
+                    e.type = cd::fsw::DirEntry::Type::other;
+        });
+    }
+    cd::FileRoot fr = scan_file_root(root, walked, operator_password, std::move(accounts));
     cd::Source s;
     s.id = id;
     s.kind = fr.kind;
-    s.read = cd::file_reader(std::move(fr), leg);
+    s.read = cd::file_reader(std::move(fr), walked);
     return s;
 }
 
@@ -1198,8 +1384,8 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
 /// file_reader classifies its own second read (the first read before the second, the second before the compare), and a
 /// difference is `changed`: nothing of the file is delivered. The second read is asked for one byte past the first, and
 /// is made only when both fit in `room`; when they do not, the file is `over`. `read_bytes` is every byte a chunk call
-/// delivered, a read that then failed included, plus the size asked by a chunk call that failed `changed`, `io` or
-/// `unanswered` (it may have read bytes it did not hand back).
+/// delivered, a read that then failed included, plus the size asked by a chunk call that failed `changed`, `io`,
+/// `busy` or `unanswered` (it may have read bytes it did not hand back).
 [[nodiscard]] inline layers::StoreFs layer_store_fs(const cd::FileLeg& leg, std::function<bool()> stop) {
     layers::StoreFs fs;
     fs.stop = stop;
@@ -1218,10 +1404,11 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
                     if (c.status == cd::rd::ReadStatus::ok && !c.bytes.empty())
                         ++chunk_calls;
                     // counted here: a failed read hands back none of its bytes. A chunk call that itself failed in a
-                    // way the OS may already have read (`changed`, `io`, `unanswered`) delivers none, so it is charged
+                    // way the OS may already have read (`changed`, `io`, `busy`, `unanswered`) delivers none, so it is charged
                     // the size it asked for (ADR-3010 D10a: each byte read is charged).
                     const bool may_have_read = c.status == cd::rd::ReadStatus::changed ||
                                                c.status == cd::rd::ReadStatus::io ||
+                                               c.status == cd::rd::ReadStatus::busy ||
                                                c.status == cd::rd::ReadStatus::unanswered;
                     out.read_bytes += may_have_read ? (std::max)(n, c.bytes.size()) : c.bytes.size();
                     return c;
@@ -1433,36 +1620,190 @@ inline void add_layer_props(cd::Item& item, const layers::LayerRoot& layer) {
     return s;
 }
 
-/// The Linux plan over the two tables its shell read, each as text or `nullopt` for a read that failed (ADR-3010 D10a).
-/// Platform-neutral: the shell owns every OS read and `make_leg` builds the leg from the network mounts. A mount table
-/// that cannot be had in full refuses every root and both container stores (`inaccessible` / `read_failed`) rather than
-/// read as "no network mounts"; a passwd that cannot be read is one failed `scan:users` source.
+// ---- Windows: the drives and the profile list, judged whole ----
+
+/// Win32 codes of the profile list walk (the shell static_asserts them against the SDK values).
+inline constexpr long kErrorSuccess = 0;
+inline constexpr long kErrorNoMoreItems = 259;
+
+enum class DriveClass { fixed, not_fixed, unknown };
+struct WinDrive {
+    char letter = 'C'; ///< upper case, 'A' to 'Z': judge_profile_list compares it with the upper-cased letter of a profile path
+    DriveClass cls = DriveClass::unknown;
+};
+
+/// What the shell found when it opened one profile's directory without following a reparse point and listed nothing.
+enum class ProfileRoot { ok, absent, link, unknown };
+
+struct ProfileFact {
+    std::string sid;
+    std::string path;      ///< ProfileImagePath, expanded; empty when the value is absent
+    bool unreadable = false;
+    ProfileRoot root = ProfileRoot::unknown;
+};
+
+/// The ProfileList read as the shell made it, copied whole with no filter: the registry codes (win_profiles.hpp,
+/// ProfileListEnumeration), the cap and truncated flags, the count of failed SID-key or ProfileImagePath reads, and
+/// every record.
+struct ProfileListFacts {
+    long root_rc = kErrorSuccess;
+    long last_rc = kErrorNoMoreItems;
+    long probe_rc = kErrorNoMoreItems;
+    bool at_cap = false;
+    bool truncated = false;
+    std::size_t record_failures = 0;
+    std::vector<ProfileFact> records;
+};
+
+/// `C:\Users\jsmith` as the label `/C:/Users/jsmith`, the spelling the walker gives the same directory. nullopt for a path
+/// with no drive letter or no component, and for one with an empty, `.` or `..` component (`C:\Users\\jsmith`,
+/// `C:\Users\.\jsmith`): such a label is not the walker's, so the profile it names would be walked while a note says it is
+/// not. A trailing separator is trimmed.
+[[nodiscard]] inline std::optional<std::string> profile_label(std::string_view path) {
+    std::string label = "/";
+    for (const char c : path)
+        label += c == '\\' ? '/' : c;
+    while (label.size() > 1 && label.back() == '/')
+        label.pop_back();
+    const bool drive = label.size() >= 5 && ((label[1] >= 'A' && label[1] <= 'Z') || (label[1] >= 'a' && label[1] <= 'z')) &&
+                       label[2] == ':' && label[3] == '/';
+    if (!drive)
+        return std::nullopt;
+    for (std::size_t at = 4; at <= label.size();) { // the components below the drive: each one a name
+        const std::size_t end = (std::min)(label.find('/', at), label.size());
+        const std::string_view part = std::string_view(label).substr(at, end - at);
+        if (part.empty() || part == "." || part == "..")
+            return std::nullopt;
+        at = end + 1;
+    }
+    return label;
+}
+
+/// One ProfileList judged whole, as the walk's drive plan (windows_volumes) and the scan plan both judge it: the ONE
+/// function that decides whether the profile directories are known. The list is judged BEFORE any record is dropped: a list
+/// that could not be read in full, or one whose profile directory is, or is reached through, a link or a mount point (its
+/// label does not name where it is, so another root would walk it), is not whole. The records on a drive that is not a fixed
+/// drive of `drives` are not part of the judgement (no root of the plan reaches them).
+enum class ProfileListState { whole, failed, linked, cut };
+
+struct ProfileJudgement {
+    ProfileListState state = ProfileListState::whole;
+    /// whole: the labels of the profile directories on a fixed drive (`/D:/Profiles/alice`), one the shell found absent
+    /// included: the list names it, so a directory made there before a walk reaches it is a user directory
+    std::vector<std::string> roots;
+    /// The coverage of a list that is not whole (the same wording on every use), nothing for a whole one.
+    [[nodiscard]] std::optional<cd::SourceStatus> status() const {
+        switch (state) {
+        case ProfileListState::whole: return std::nullopt;
+        case ProfileListState::failed: return cd::SourceStatus{"inaccessible", "read_failed"};
+        case ProfileListState::linked: return cd::SourceStatus{"not_attempted", "root_is_link"};
+        case ProfileListState::cut: return cd::SourceStatus{"partial", "walk_budget"};
+        }
+        return cd::SourceStatus{"inaccessible", "read_failed"};
+    }
+};
+
+[[nodiscard]] inline ProfileJudgement judge_profile_list(std::span<const WinDrive> drives, const ProfileListFacts& facts) {
+    bool failed = facts.root_rc != kErrorSuccess || facts.record_failures != 0 ||
+                  (!facts.at_cap && facts.last_rc != kErrorNoMoreItems) ||
+                  (facts.at_cap && facts.probe_rc != kErrorNoMoreItems && facts.probe_rc != kErrorSuccess) ||
+                  std::ranges::any_of(facts.records, [](const ProfileFact& r) { return r.unreadable; });
+    const bool cut = facts.truncated || (facts.at_cap && facts.probe_rc == kErrorSuccess);
+    bool linked = false;
+    ProfileJudgement out;
+    for (const ProfileFact& rec : facts.records) {
+        if (yuzu::profiles::is_system_sid(rec.sid) || rec.path.empty())
+            continue; // a `.bak` entry is not dropped: its folder can hold a user's data
+        const auto label = profile_label(rec.path);
+        if (!label) {
+            failed = true;
+            continue;
+        }
+        const char letter = static_cast<char>(std::toupper(static_cast<unsigned char>((*label)[1])));
+        if (!std::ranges::any_of(drives, [&](const WinDrive& d) { return d.cls == DriveClass::fixed && d.letter == letter; }))
+            continue; // no root of this plan reaches it
+        switch (rec.root) {
+        case ProfileRoot::ok:
+        case ProfileRoot::absent: out.roots.push_back(*label); break; // an absent directory can appear before a walk reaches it
+        case ProfileRoot::link: linked = true; break;
+        case ProfileRoot::unknown: failed = true; break;
+        }
+    }
+    out.state = failed ? ProfileListState::failed : linked ? ProfileListState::linked : cut ? ProfileListState::cut : ProfileListState::whole;
+    if (out.state != ProfileListState::whole)
+        out.roots.clear();
+    return out;
+}
+
+/// The drives and the ProfileList of a Windows device as the ONE shell function (read_windows_facts) reads them: the walk's
+/// drive plan (windows_volumes) and the scan plan judge the same facts, through judge_profile_list.
+struct WindowsFacts {
+    std::vector<WinDrive> drives;
+    ProfileListFacts profiles;
+};
+
+/// Where a plan gets the Windows facts when it is built inside a walk: the snapshot the walk already read, so one slice reads
+/// the ProfileList once. Empty: the shell reads them itself. Returning nothing: the facts could not be had.
+using WindowsFactsFn = std::function<std::optional<WindowsFacts>()>;
+
+/// What the shell of an OS read for a scan plan, and nothing it decided: every decision (which roots, which are refused,
+/// which accounts, the delivered password) is `scan_plan`'s (ADR-3010 D10a). A field another OS reads stays empty.
+struct ScanInputs {
+    fsr::Os os = fsr::Os::linux_os;
+    /// Builds the plan's leg from the network mount points the plan found (a leg that reads no mount list ignores them). It
+    /// may name the shell's own context: `scan_plan` calls it while the shell's call is still running, and the leg it
+    /// returns is what the sources keep.
+    std::function<cd::FileLeg(std::vector<std::string>)> make_leg;
+    /// Linux: /etc/passwd as text, `nullopt` for a read that failed.
+    std::optional<std::string> passwd;
+    /// Linux and macOS: the network mount points the OS reports (on Linux the strict reading), `nullopt` for a table
+    /// that could not be had in full or, on Linux, has a row the parser cannot take.
+    std::optional<std::vector<std::string>> network_mounts;
+    /// Windows: the known folders, each `nullopt` for a lookup that failed.
+    std::optional<std::string> program_data;
+    std::optional<std::string> program_files;
+    std::optional<std::string> program_files_x86;
+    std::optional<std::string> system_drive;
+    /// Windows: the drives and the ProfileList. The plan requires them: without them no root is walked.
+    std::optional<WindowsFacts> windows;
+};
+
+/// The sources of `roots` over `leg`, appended to `plan`: the ONE place the delivered password reaches a source. A `refusal`
+/// (the mount table could not be had in full, or the profile list is not whole) walks no root and reports each with that state
+/// and reason, never as "no network mounts" or "no profiles".
+inline void push_root_sources(std::vector<cd::Source>& plan, const std::vector<ScanRoot>& roots,
+                              const std::optional<cd::SourceStatus>& refusal, const cd::FileLeg& leg, const char* operator_password,
+                              const std::shared_ptr<const Accounts>& accounts) {
+    for (const ScanRoot& root : roots)
+        plan.push_back(refusal ? status_source("scan:" + root.path, *refusal) : scan_source(root, leg, operator_password, accounts));
+}
+
+/// The Linux plan over the network mounts and the passwd its shell read, each `nullopt` for a read that failed (ADR-3010
+/// D10a). Platform-neutral: the shell owns every OS read and `make_leg` builds the leg from the network mounts. A mount
+/// table that cannot be had in full, or has a row the parser cannot take (`nullopt`), refuses every root and both
+/// container stores (`inaccessible` / `read_failed`) rather than read as "no network mounts"; a passwd that cannot be
+/// read is one failed `scan:users` source.
 [[nodiscard]] inline std::vector<cd::Source>
-linux_scan_plan(const std::optional<std::string>& mountinfo, const std::optional<std::string>& passwd,
+linux_scan_plan(const std::optional<std::vector<std::string>>& network_mounts, const std::optional<std::string>& passwd,
                 const std::function<cd::FileLeg(std::vector<std::string>)>& make_leg, const char* operator_password) {
     std::vector<cd::Source> plan;
 
-    const bool table_ok = mountinfo.has_value();
-    std::vector<std::string> mounts;
-    if (table_ok)
-        mounts = yuzu::shared::network_mount_points(*mountinfo, /*strict=*/true);
-    const cd::FileLeg leg = make_leg(std::move(mounts));
+    const bool table_ok = network_mounts.has_value();
+    const cd::FileLeg leg = make_leg(table_ok ? *network_mounts : std::vector<std::string>{});
 
-    // The local users (uid 0 and from 1000, at most kMaxScanUsers). A file that cannot be read is one failed source;
-    // past the limit, or for a home whose path cannot be used, the rest is a gap on a source of its own.
-    LocalUsers users;
+    // The local users (uid 0 and from 1000, at most kMaxScanUsers), and the accounts every root is classified against: every
+    // passwd account, a service account's home included. A passwd that is not whole makes no directory machine, so the delivered
+    // password reaches none: the `scan:users` row says so. A file that cannot be read is one failed source; past the limit, for
+    // a home whose path cannot be used, or for a line that cannot be read, the rest is a gap on a source of its own.
+    const LocalUsers users = passwd ? local_user_homes(*passwd) : LocalUsers{};
+    const auto accounts = std::make_shared<const Accounts>(linux_accounts(passwd, users.users));
     std::optional<cd::Source> users_gap;
-    if (passwd) {
-        users = local_user_homes(*passwd);
-        if (users.truncated || users.dropped != 0)
-            users_gap = status_source("scan:users", {"partial", "walk_budget"}, /*finished_gap=*/true);
-    } else {
+    if (!passwd)
         users_gap = status_source("scan:users", {"inaccessible", "read_failed"});
-    }
-
-    for (const ScanRoot& root : linux_roots(users.users))
-        plan.push_back(table_ok ? scan_source(root, leg, operator_password)
-                                : status_source("scan:" + root.path, {"inaccessible", "read_failed"}));
+    else if (users.truncated || users.dropped != 0 || !accounts->complete)
+        users_gap = status_source("scan:users", {"partial", "walk_budget"}, /*finished_gap=*/true);
+    push_root_sources(plan, linux_roots(users.users), table_ok ? std::nullopt : std::optional<cd::SourceStatus>(cd::SourceStatus{"inaccessible", "read_failed"}),
+                      leg, operator_password, accounts);
     // The two container stores, always: their ids do not depend on what a store holds (a cursor names the plan), and the
     // stores' own metadata is read under the leg's mount rule like every other root.
     for (const LayerStore& store : kLayerStores)
@@ -1473,9 +1814,77 @@ linux_scan_plan(const std::optional<std::string>& mountinfo, const std::optional
     return plan;
 }
 
-/// The sources of this OS, in plan order. Defined by the one shell compiled for it
-/// (certificates_scan_{linux,macos,win}.cpp). Reads no object: names and listings only, plus the size-capped
-/// /etc/passwd read on Linux and the known-folder lookups on Windows, neither with a deadline of its own (ADR-3008 D7).
-[[nodiscard]] std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx, const char* operator_password);
+/// The macOS plan over the network mount points its shell read (`nullopt`: the table could not be read, which refuses every
+/// root). The per-user profile directories are not read (ADR-3010 D10a): one coverage row, and so are the container stores.
+[[nodiscard]] inline std::vector<cd::Source>
+macos_scan_plan(const std::optional<std::vector<std::string>>& network_mounts,
+                const std::function<cd::FileLeg(std::vector<std::string>)>& make_leg, const char* operator_password) {
+    std::vector<cd::Source> plan;
+    const bool table_ok = network_mounts.has_value();
+    const cd::FileLeg leg = make_leg(table_ok ? *network_mounts : std::vector<std::string>{});
+    const auto accounts = std::make_shared<Accounts>(); // a macOS home is a path rule: no account list
+    accounts->os = fsr::Os::macos;
+    std::vector<ScanRoot> roots;
+    for (const RootSpec& spec : kMacosRoots)
+        roots.push_back({std::string(spec.path), spec.depth});
+    push_root_sources(plan, roots, table_ok ? std::nullopt : std::optional<cd::SourceStatus>(cd::SourceStatus{"inaccessible", "read_failed"}),
+                      leg, operator_password, accounts);
+    plan.push_back(container_layers_unsupported_source());
+    plan.push_back(user_profiles_source());
+    return plan;
+}
+
+/// The Windows plan over the known folders and the drives and ProfileList its shell read. A lookup that failed walks nothing
+/// and says so, once, never as "no certificates there". The per-user profile directories are not read (ADR-3010 D10a): a
+/// profile directory is user class wherever the ProfileList keeps it, and is not entered. The list is judged whole before
+/// any root is walked (judge_profile_list, the walk's judgement): a list that is not whole, or facts that were not read,
+/// walk no root, and each root reports the state and reason the walk reports for that list.
+[[nodiscard]] inline std::vector<cd::Source>
+windows_scan_plan(const ScanInputs& in, const std::function<cd::FileLeg(std::vector<std::string>)>& make_leg, const char* operator_password) {
+    std::vector<cd::Source> plan;
+    const cd::FileLeg leg = make_leg({});
+    const auto accounts = std::make_shared<Accounts>();
+    accounts->os = fsr::Os::windows;
+    std::optional<cd::SourceStatus> refusal = cd::SourceStatus{"inaccessible", "read_failed"}; // no facts: no root is walked
+    if (in.windows && !in.windows->drives.empty()) { // no drive letter is a drive list that could not be read
+        ProfileJudgement judged = judge_profile_list(in.windows->drives, in.windows->profiles);
+        refusal = judged.status();
+        accounts->profile_roots = std::move(judged.roots);
+    }
+    push_root_sources(plan, windows_roots(in.program_data, in.program_files, in.program_files_x86, in.system_drive), refusal, leg,
+                      operator_password, accounts);
+    if (!in.program_data || !in.program_files || !in.program_files_x86 || !in.system_drive)
+        plan.push_back(status_source("scan:known_folders", {"inaccessible", "read_failed"}));
+    plan.push_back(container_layers_unsupported_source());
+    plan.push_back(user_profiles_source());
+    return plan;
+}
+
+/// The sources of a scan, in plan order, from what the shell of this OS read. The ONE function that decides the plan, and
+/// the one that hands `operator_password` (the delivered keystore password, or null) on: a shell returns inputs only.
+[[nodiscard]] inline std::vector<cd::Source> scan_plan(const ScanInputs& in, const char* operator_password) {
+    switch (in.os) {
+    case fsr::Os::macos: return macos_scan_plan(in.network_mounts, in.make_leg, operator_password);
+    case fsr::Os::windows: return windows_scan_plan(in, in.make_leg, operator_password);
+    case fsr::Os::linux_os: break;
+    }
+    return linux_scan_plan(in.network_mounts, in.passwd, in.make_leg, operator_password);
+}
+
+/// The drives and the ProfileList of this device, read once: the ONE Windows shell function the walk (read_walk_volumes) and the
+/// scan (read_scan_inputs) both call. Copies the facts over whole and filters nothing. Defined by the Windows shell only.
+[[nodiscard]] WindowsFacts read_windows_facts();
+
+/// What the shell compiled for this OS reads for a scan plan: names and listings only, plus the size-capped /etc/passwd
+/// read on Linux and the known-folder lookups and the Windows facts on Windows (neither with a deadline of its own, ADR-3008
+/// D7). Defined by certificates_scan_{linux,macos,win}.cpp. It decides nothing. `facts` is the snapshot of a walk that
+/// already read the Windows facts (see WindowsFactsFn); only the Windows shell asks it.
+[[nodiscard]] ScanInputs read_scan_inputs(const cd::PlatformCtx& ctx, const WindowsFactsFn& facts);
+
+/// The sources of this OS, in plan order.
+[[nodiscard]] inline std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx, const char* operator_password,
+                                                             const WindowsFactsFn& facts = {}) {
+    return scan_plan(read_scan_inputs(ctx, facts), operator_password);
+}
 
 } // namespace yuzu::certificates_scan

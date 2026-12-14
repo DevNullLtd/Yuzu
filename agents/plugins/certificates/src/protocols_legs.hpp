@@ -32,7 +32,7 @@
 //
 // PATHS. A path a config file names (an include, a certificate) is host data: it is read only through
 // the boundary. A path with a `..` component, one that names a secret store (the spellings names_secret
-// lists: ipsec.secrets, *.key, the private and key directories, ssh host keys) or, on Windows, a `:` past
+// lists: ipsec.secrets, *.key and the keystore extensions, the private and key directories, ssh host keys) or, on Windows, a `:` past
 // the drive prefix (a data stream: a config may not name one) is refused before any call
 // (partial|include_path_refused). On macOS a path goes through the one alias table macos_private_alias()
 // because the reader follows no link. A listing names every matching entry it does not enter (a link, a
@@ -59,7 +59,6 @@
 #include <cert_rows.hpp>
 #include <fs_read.hpp>
 #include <fs_walk.hpp>
-#include <network_fstype.hpp>
 
 #include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/agent/win_cert_store_read.hpp>
@@ -242,7 +241,8 @@ struct SourceSpec {
 }
 
 /// True when any component of the path names a secret store the report never opens: `ipsec.secrets`, any
-/// `*.key` file, a `private` directory under `swanctl`, `ssl`, `tls` or `ipsec.d` (so `/etc/swanctl/private`,
+/// `*.key` file or key-file extension (`*.p12`, `*.pfx`, `*.pkcs12`, `*.p8`, `*.jks`, `*.keystore`: a keystore holds
+/// private keys whatever certificate is also in it), a `private` directory under `swanctl`, `ssl`, `tls` or `ipsec.d` (so `/etc/swanctl/private`,
 /// `/etc/ssl/private`, `/etc/pki/tls/private`, `/etc/ipsec.d/private` and their `/private/etc` and Homebrew
 /// forms all match), the swanctl key directories (`rsa`, `ecdsa`, `bliss`, `pkcs8`, `pkcs12`), and a leaf
 /// named `ssh_host_*_key` or `privkey*.pem`. Every component is judged, not only the leaf; `fold_case`
@@ -253,6 +253,7 @@ struct SourceSpec {
 /// copies only named settings and follows no key directive, and the reader's refusals; this list only stops
 /// the report from asking for the stores whose names give them away.
 [[nodiscard]] inline bool names_secret(std::string_view path, bool fold_case) {
+    static constexpr std::array<std::string_view, 7> kKeyFileExtensions = {".key", ".p12", ".pfx", ".pkcs12", ".p8", ".jks", ".keystore"};
     std::string prev;
     std::size_t i = 0;
     while (i <= path.size()) {
@@ -264,7 +265,8 @@ struct SourceSpec {
         const bool private_dir = part == "private" && (prev == "swanctl" || prev == "ssl" || prev == "tls" || prev == "ipsec.d");
         const bool key_leaf = leaf && ((part.starts_with("ssh_host_") && part.ends_with("_key")) ||
                                        (part.starts_with("privkey") && part.ends_with(".pem")));
-        if (part == "ipsec.secrets" || part.ends_with(".key") || private_dir || key_dir || key_leaf)
+        const bool key_file = std::ranges::any_of(kKeyFileExtensions, [&](std::string_view ext) { return part.ends_with(ext); });
+        if (part == "ipsec.secrets" || key_file || private_dir || key_dir || key_leaf)
             return true;
         if (!part.empty() && part != ".")
             prev = part;
@@ -363,14 +365,6 @@ using Clock = std::function<std::chrono::steady_clock::time_point()>;
 /// The network mounts the reader and the walker must refuse; nullopt when the host's mount table could not
 /// be read in full. An unreadable table is NOT an empty host: nothing is read or listed without one.
 using RefusedMounts = std::optional<std::vector<std::string>>;
-
-/// Linux: the strict reading of /proc/self/mountinfo `text` (every FUSE client the list does not know to be
-/// local, and an overlay over a network mount, are refused too); nullopt when the table was not read in full.
-[[nodiscard]] inline RefusedMounts linux_refused_mounts(bool table_read, std::string_view text) {
-    if (!table_read)
-        return std::nullopt;
-    return yuzu::shared::network_mount_points(text, /*strict=*/true);
-}
 
 /// One regular file, read whole through `reader` up to `max_bytes` (kMaxConfigBytes for a config file), every chunk against `deadline`;
 /// the assembled bytes of a read that did not complete are wiped, never returned (the reader's per-chunk
@@ -487,6 +481,8 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
         return out;
     case fr::ReadStatus::placeholder:
     case fr::ReadStatus::io:
+    case fr::ReadStatus::busy: // a transient lack reads as its io answer here
+    case fr::ReadStatus::partial: // never a chunk's answer (read_bounded refuses it as invalid)
     case fr::ReadStatus::unanswered:
     case fr::ReadStatus::changed:
         out.status = ListStatus::unreadable;

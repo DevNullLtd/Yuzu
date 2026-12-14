@@ -1,0 +1,1401 @@
+/**
+ * test_imprint_db.cpp -- Imprint's store (ADR-3019): the open path (owner-only file, quarantine on
+ * positive corruption only, fail closed on every other failure), schema v1, and the byte budget
+ * with admission, eviction, coalescing and trim.
+ *
+ * Real temp files (yuzu_test_ prefix): the open path is about the file. The budget cases use the
+ * smallest workable budget and padded names, so a full store is a few thousand rows.
+ */
+#include <catch2/catch_test_macros.hpp>
+
+#include "imprint_db.hpp"
+#include "imprint_maintenance.hpp"
+#include "test_bounded_return.hpp"
+#include "test_helpers.hpp"
+#include "win_acl_test_helpers.hpp" // empty off Windows
+
+#include <sqlite3.h>
+
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <limits>
+#include <memory>
+#include <semaphore>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
+namespace fs = std::filesystem;
+using namespace yuzu::imprint;
+
+namespace {
+
+/// A temp directory that exists (TempDir only names it).
+struct ScratchDir : yuzu::test::TempDir {
+    explicit ScratchDir(std::string_view prefix) : yuzu::test::TempDir(prefix) {
+        std::error_code ec;
+        fs::create_directories(path, ec);
+    }
+};
+
+struct RawCloser {
+    void operator()(sqlite3* d) const { sqlite3_close(d); }
+};
+using RawDb = std::unique_ptr<sqlite3, RawCloser>;
+
+RawDb raw_open(const fs::path& p) {
+    sqlite3* d = nullptr;
+    REQUIRE(sqlite3_open_v2(p.string().c_str(), &d, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                            nullptr) == SQLITE_OK);
+    return RawDb{d};
+}
+
+void raw_exec(sqlite3* d, const char* sql) {
+    char* err = nullptr;
+    const int rc = sqlite3_exec(d, sql, nullptr, nullptr, &err);
+    INFO(sql << " -> " << (err ? err : ""));
+    sqlite3_free(err);
+    REQUIRE(rc == SQLITE_OK);
+}
+
+std::string raw_text(sqlite3* d, const char* sql) {
+    sqlite3_stmt* s = nullptr;
+    REQUIRE(sqlite3_prepare_v2(d, sql, -1, &s, nullptr) == SQLITE_OK);
+    std::string out;
+    if (sqlite3_step(s) == SQLITE_ROW) {
+        const auto* t = sqlite3_column_text(s, 0);
+        out = t ? reinterpret_cast<const char*>(t) : "";
+    }
+    sqlite3_finalize(s);
+    return out;
+}
+
+std::string read_bytes(const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+void write_bytes(const fs::path& p, const std::string& bytes) {
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    out << bytes;
+}
+
+/// Quarantined copies of `db` in its directory (`imprint.db.corrupt-<epoch>`, sidecars excluded).
+std::vector<fs::path> quarantined_copies(const fs::path& db) {
+    std::vector<fs::path> out;
+    for (const auto& e : fs::directory_iterator(db.parent_path())) {
+        const auto name = e.path().filename().string();
+        if (name.starts_with(db.filename().string() + ".corrupt-") && !name.ends_with("-wal") &&
+            !name.ends_with("-shm") && !name.ends_with("-journal"))
+            out.push_back(e.path());
+    }
+    return out;
+}
+
+/// A change that names all four settings.
+SettingsChange change_to(const Settings& s) {
+    return {s.enabled, s.tags_enabled, s.budget_bytes, s.free_disk_floor_bytes};
+}
+
+/// A healthy foreign-built store at `p` carrying a marker row, closed again.
+void plant_healthy_store(const fs::path& p) {
+    auto d = raw_open(p);
+    raw_exec(d.get(), "PRAGMA journal_mode=WAL");
+    raw_exec(d.get(), "CREATE TABLE marker(v TEXT); INSERT INTO marker VALUES ('healthy')");
+}
+
+} // namespace
+
+TEST_CASE("imprint db: a fresh open creates schema v1 with the ruled defaults, owner-only",
+          "[imprint][db][open]") {
+    ScratchDir dir{"yuzu_test_imprint_open_"};
+    const auto path = dir.path / "imprint.db";
+    {
+        auto db = ImprintDb::open(path);
+        REQUIRE(db.has_value());
+        const auto s = (*db)->settings();
+        REQUIRE(s.has_value());
+        CHECK(*s == Settings{});
+        CHECK(s->enabled);
+        CHECK(s->tags_enabled);
+        CHECK(s->budget_bytes == 4294967296LL);
+        CHECK(s->free_disk_floor_bytes == 1073741824LL);
+    }
+    auto d = raw_open(path);
+    CHECK(raw_text(d.get(), "SELECT value FROM config WHERE key='schema_version'") == "1");
+#ifndef _WIN32
+    // POSIX mode 0600: the owner reads and writes, nobody else does.
+    struct stat st {};
+    REQUIRE(::stat(path.c_str(), &st) == 0);
+    CHECK((st.st_mode & 0777) == 0600);
+#endif
+}
+
+TEST_CASE("imprint db: settings round-trip and a bad row is an error, never a default",
+          "[imprint][db][open]") {
+    ScratchDir dir{"yuzu_test_imprint_settings_"};
+    const auto path = dir.path / "imprint.db";
+    {
+        auto db = ImprintDb::open(path);
+        REQUIRE(db.has_value());
+        const Settings changed{false, false, 123 * kMiB, 7};
+        REQUIRE((*db)->update_settings(change_to(changed)).has_value());
+        CHECK(*(*db)->settings() == changed);
+    }
+    {
+        // A reopen keeps what was saved: the defaults are inserted only where a row is absent.
+        auto db = ImprintDb::open(path);
+        REQUIRE(db.has_value());
+        CHECK((*db)->settings()->budget_bytes == 123 * kMiB);
+    }
+    auto d = raw_open(path);
+    raw_exec(d.get(), "UPDATE config SET value='2' WHERE key='enabled'");
+    auto db = ImprintDb::open(path);
+    REQUIRE(db.has_value());
+    const auto bad = (*db)->settings();
+    REQUIRE_FALSE(bad.has_value());
+    CHECK(bad.error().find("enabled") != std::string::npos);
+}
+
+TEST_CASE("imprint db: a settings change writes only the keys it names and answers what it stored",
+          "[imprint][db][open]") {
+    // A request that names no `enabled` must never put one back: a switch another call turned off
+    // stays off, and the answer reports the stored switch, not a value read before the write.
+    ScratchDir dir{"yuzu_test_imprint_settings_keys_"};
+    const auto path = dir.path / "imprint.db";
+    auto db = ImprintDb::open(path);
+    REQUIRE(db.has_value());
+    REQUIRE((*db)->update_settings(change_to(Settings{false, false, 123 * kMiB, 7})).has_value());
+
+    auto raw = raw_open(path);
+    raw_exec(raw.get(), "CREATE TABLE written(key TEXT);"
+                        "CREATE TRIGGER log_write AFTER INSERT ON config "
+                        "BEGIN INSERT INTO written VALUES (new.key); END");
+
+    SettingsChange budget_only;
+    budget_only.budget_bytes = 256 * kMiB;
+    const auto answer = (*db)->update_settings(budget_only);
+    REQUIRE(answer.has_value());
+    CHECK(*answer == Settings{false, false, 256 * kMiB, 7}); // enabled stays off
+    CHECK(raw_text(raw.get(), "SELECT group_concat(key) FROM written") == "budget_bytes");
+    CHECK(*(*db)->settings() == *answer);
+
+    // A change that names nothing writes nothing and answers the stored settings.
+    CHECK(*(*db)->update_settings({}) == *answer);
+    CHECK(raw_text(raw.get(), "SELECT count(*) FROM written") == "1");
+
+    // A stored row that cannot be read keeps the whole change out: nothing is half written.
+    raw_exec(raw.get(), "UPDATE config SET value='2' WHERE key='tags_enabled'");
+    SettingsChange enable;
+    enable.enabled = true;
+    CHECK_FALSE((*db)->update_settings(enable).has_value());
+    CHECK(raw_text(raw.get(), "SELECT value FROM config WHERE key='enabled'") == "0");
+    // Naming the unreadable key replaces it, and the answer is readable again.
+    SettingsChange repair;
+    repair.tags_enabled = true;
+    CHECK((*db)->update_settings(repair).has_value());
+}
+
+TEST_CASE("imprint db: positive corruption is set aside and a fresh store is built",
+          "[imprint][db][open][corruption]") {
+    ScratchDir dir{"yuzu_test_imprint_corrupt_"};
+    const auto path = dir.path / "imprint.db";
+    const std::string garbage(8192, 'x'); // not a SQLite header: SQLITE_NOTADB
+    write_bytes(path, garbage);
+
+    auto db = ImprintDb::open(path);
+    REQUIRE(db.has_value());
+    CHECK((*db)->settings().has_value());
+    const auto moved = quarantined_copies(path);
+    REQUIRE(moved.size() == 1);
+    CHECK(read_bytes(moved[0]) == garbage);
+}
+
+TEST_CASE("imprint db: an open that fails for any other reason moves nothing",
+          "[imprint][db][open][corruption]") {
+    // Class 13 (never move aside on a failed read). A database that could not be READ says
+    // nothing about its health: each of these refuses the open and leaves the file as found.
+    ScratchDir dir{"yuzu_test_imprint_failclosed_"};
+    const auto path = dir.path / "imprint.db";
+    plant_healthy_store(path);
+    const std::string before = read_bytes(path);
+
+    for (const int rc : {SQLITE_IOERR, SQLITE_CANTOPEN, SQLITE_PERM, SQLITE_FULL, SQLITE_READONLY,
+                         SQLITE_PROTOCOL, SQLITE_NOMEM, SQLITE_BUSY, SQLITE_LOCKED,
+                         SQLITE_IOERR_SHORT_READ}) {
+        INFO("sqlite rc " << rc);
+        OpenSeams seams;
+        seams.integrity_rc = [rc] { return std::optional<int>{rc}; };
+        auto refused = ImprintDb::open(path, seams);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error().find("not quarantined") != std::string::npos);
+        CHECK(read_bytes(path) == before);
+        CHECK(quarantined_copies(path).empty());
+    }
+
+    // The same through SQLite itself: another connection holds the file in rollback mode, so the
+    // check waits out the busy timeout and reads busy, not corrupt.
+    ScratchDir busy_dir{"yuzu_test_imprint_busy_"};
+    const auto busy_path = busy_dir.path / "imprint.db";
+    {
+        auto d = raw_open(busy_path);
+        raw_exec(d.get(), "CREATE TABLE marker(v TEXT); INSERT INTO marker VALUES ('healthy')");
+    }
+    const std::string busy_before = read_bytes(busy_path);
+    auto holder = raw_open(busy_path);
+    raw_exec(holder.get(), "BEGIN EXCLUSIVE");
+    OpenSeams quick;
+    quick.busy_timeout_ms = 50;
+    auto busy = ImprintDb::open(busy_path, quick);
+    REQUIRE_FALSE(busy.has_value());
+    CHECK(busy.error().find("busy") != std::string::npos);
+    raw_exec(holder.get(), "ROLLBACK"); // cutover-ok: the SQL statement
+    CHECK(read_bytes(busy_path) == busy_before);
+    CHECK(quarantined_copies(busy_path).empty());
+
+    // The healthy file is still readable by this build afterwards.
+    auto reopened = ImprintDb::open(path);
+    REQUIRE(reopened.has_value());
+    auto d = raw_open(path);
+    CHECK(raw_text(d.get(), "SELECT v FROM marker") == "healthy");
+}
+
+TEST_CASE("imprint db: a file carrying another schema version is refused and left in place",
+          "[imprint][db][open]") {
+    ScratchDir dir{"yuzu_test_imprint_version_"};
+    const auto path = dir.path / "imprint.db";
+    { REQUIRE(ImprintDb::open(path).has_value()); }
+    {
+        auto d = raw_open(path);
+        raw_exec(d.get(), "UPDATE config SET value='2' WHERE key='schema_version'");
+    }
+    auto refused = ImprintDb::open(path);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("schema version 2") != std::string::npos);
+    CHECK(quarantined_copies(path).empty());
+}
+
+#ifndef _WIN32
+TEST_CASE("imprint db: a planted symbolic link at the store is refused and its target untouched",
+          "[imprint][db][open][hardening]") {
+    ScratchDir dir{"yuzu_test_imprint_link_"};
+    const auto target = dir.path / "elsewhere.db";
+    plant_healthy_store(target);
+    const std::string before = read_bytes(target);
+    const auto path = dir.path / "imprint.db";
+    std::error_code ec;
+    fs::create_symlink(target, path, ec);
+    REQUIRE_FALSE(ec);
+
+    auto refused = ImprintDb::open(path);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("symbolic link") != std::string::npos);
+    CHECK(read_bytes(target) == before);
+    CHECK(quarantined_copies(path).empty());
+}
+#else
+TEST_CASE("imprint db (Windows): a hard-linked store refuses the open",
+          "[imprint][db][open][hardening]") {
+    ScratchDir dir{"yuzu_test_imprint_hardlink_"};
+    const auto path = dir.path / "imprint.db";
+    { REQUIRE(ImprintDb::open(path).has_value()); }
+    const auto alias = dir.path / "alias.db";
+    std::error_code ec;
+    fs::create_hard_link(path, alias, ec);
+    if (ec)
+        SKIP("the temp directory's volume has no hard links");
+
+    auto refused = ImprintDb::open(path);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("hard link") != std::string::npos);
+
+    REQUIRE(fs::remove(alias)); // one name again: the next open works
+    CHECK(ImprintDb::open(path).has_value());
+}
+
+namespace {
+namespace wa = yuzu::test::win_acl;
+
+/// A directory carrying the inheritable Users ACE (as C:\ProgramData does), and the imprint.db
+/// path inside it: a file SQLite created itself would inherit that ACE.
+struct AclStore : wa::AclDbDir {
+    AclStore() : wa::AclDbDir{"yuzu_test_imprint_acl_", "imprint.db"} {}
+};
+} // namespace
+
+TEST_CASE("imprint db (Windows): a fresh store and its sidecars are created owner-only",
+          "[imprint][db][open][hardening]") {
+    AclStore d;
+    auto opened = ImprintDb::open(d.db);
+    REQUIRE(opened.has_value());
+    REQUIRE((*opened)->upsert_volume("vol-a", "/vol/a", "ntfs", false, 1).has_value()); // log live
+    for (const char* sfx : wa::kFiles)
+        wa::assert_owner_only(d.file(sfx)); // exists (REQUIRE), so the sidecar half is not vacuous
+}
+
+TEST_CASE("imprint db (Windows): a world-readable store is re-secured on open",
+          "[imprint][db][open][hardening]") {
+    AclStore d;
+    { REQUIRE(ImprintDb::open(d.db).has_value()); } // created, then closed
+    wa::seed_users_ace(d.db, false);                // unprotected, Users can read
+    REQUIRE_FALSE(wa::dacl_facts(d.db).dacl_protected);
+
+    auto reopened = ImprintDb::open(d.db);
+    REQUIRE(reopened.has_value());
+    REQUIRE((*reopened)->upsert_volume("vol-a", "/vol/a", "ntfs", false, 1).has_value());
+    for (const char* sfx : wa::kFiles)
+        wa::assert_owner_only(d.file(sfx));
+}
+
+TEST_CASE("imprint db (Windows): a foreign-owned store refuses the open and nothing is moved",
+          "[imprint][db][open][hardening]") {
+    AclStore d;
+    { REQUIRE(ImprintDb::open(d.db).has_value()); } // created, then closed
+    if (!wa::set_foreign_owner(d.db, wa::kUsers))
+        SKIP("SeRestorePrivilege unavailable");
+
+    auto refused = ImprintDb::open(d.db);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("owner") != std::string::npos);
+    CHECK(refused.error().find("imprint.db at ") != std::string::npos); // the label of the shared pass
+    CHECK(quarantined_copies(d.db).empty());                           // refused, never set aside
+    CHECK(fs::exists(d.db));
+
+    REQUIRE(wa::hand_back(d.db)); // ours again: the next open works
+    CHECK(ImprintDb::open(d.db).has_value());
+}
+#endif
+
+TEST_CASE("imprint db: a volume takes exactly the six D6 states and `partial` is not one",
+          "[imprint][db][schema]") {
+    ScratchDir dir{"yuzu_test_imprint_volumes_"};
+    const auto path = dir.path / "imprint.db";
+    auto db = ImprintDb::open(path);
+    REQUIRE(db.has_value());
+    const auto id = (*db)->upsert_volume("vol-a", "/vol/a", "apfs", true, 100);
+    REQUIRE(id.has_value());
+
+    for (const auto state : {VolumeState::building, VolumeState::current, VolumeState::reconciling,
+                             VolumeState::capped, VolumeState::unsupported, VolumeState::detached}) {
+        INFO(to_string(state));
+        REQUIRE((*db)->set_volume_state(*id, state, 200).has_value());
+        CHECK((*db)->volume(*id)->state == state);
+        CHECK(parse_volume_state(to_string(state)) == state);
+    }
+    CHECK_FALSE(parse_volume_state("partial").has_value());
+
+    // The table itself refuses it too, whoever writes: the CHECK is the guard line.
+    auto raw = raw_open(path);
+    char* err = nullptr;
+    const int rc = sqlite3_exec(
+        raw.get(), "UPDATE volumes SET state = 'partial' WHERE volume_key = 'vol-a'", nullptr,
+        nullptr, &err);
+    sqlite3_free(err);
+    CHECK(rc == SQLITE_CONSTRAINT);
+    CHECK(raw_text(raw.get(), "SELECT state FROM volumes") == "detached");
+}
+
+TEST_CASE("imprint db: a new volume reads unset until the plugin sets a flag", "[imprint][db][schema]") {
+    // Class 8: zero is a valid position and identity, so "unset" is its own flag, never 0.
+    ScratchDir dir{"yuzu_test_imprint_unset_"};
+    auto db = ImprintDb::open(dir.path / "imprint.db");
+    REQUIRE(db.has_value());
+    const auto id = (*db)->upsert_volume("vol-a", "/vol/a", "ext4", false, 100);
+    REQUIRE(id.has_value());
+    const auto v = (*db)->volume(*id);
+    REQUIRE(v.has_value());
+    CHECK(v->state == VolumeState::building);
+    CHECK_FALSE(v->identity_established);
+    CHECK_FALSE(v->notify_position_set);
+    CHECK_FALSE(v->tag_capable);
+    CHECK(v->state_changed_at == 100);
+
+    // A second report of the same volume refreshes the facts and keeps the state and the id.
+    REQUIRE((*db)->set_volume_state(*id, VolumeState::current, 150).has_value());
+    const auto again = (*db)->upsert_volume("vol-a", "/mnt/a", "ext4", true, 300);
+    REQUIRE(again.has_value());
+    CHECK(*again == *id);
+    const auto refreshed = (*db)->volume(*id);
+    CHECK(refreshed->mount_path == "/mnt/a");
+    CHECK(refreshed->tag_capable);
+    CHECK(refreshed->state == VolumeState::current);
+    CHECK(refreshed->state_changed_at == 150);
+    CHECK_FALSE((*db)->volume(999).has_value());
+    CHECK_FALSE((*db)->set_volume_state(999, VolumeState::current, 1).has_value());
+}
+
+TEST_CASE("imprint db: coverage rows are one per volume, scope and kind", "[imprint][db][schema]") {
+    ScratchDir dir{"yuzu_test_imprint_coverage_"};
+    auto db = ImprintDb::open(dir.path / "imprint.db");
+    REQUIRE(db.has_value());
+    const auto id = (*db)->upsert_volume("vol-a", "/vol/a", "ext4", false, 1);
+    REQUIRE(id.has_value());
+    REQUIRE((*db)->record_coverage(*id, "/vol/a/x", CoverageKind::excluded, "operator", 0, 10).has_value());
+    REQUIRE((*db)->record_coverage(*id, "/vol/a/x", CoverageKind::evicted, "", 5, 11).has_value());
+    REQUIRE((*db)->record_coverage(*id, "/vol/a/x", CoverageKind::evicted, "", 9, 12).has_value());
+    const auto rows = (*db)->coverage(*id);
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 2);
+    CHECK((*rows)[0].kind == "evicted");
+    CHECK((*rows)[0].entries == 9); // the same scope and kind is refreshed, not duplicated
+    CHECK((*rows)[0].recorded_at == 12);
+    CHECK((*rows)[1].kind == "excluded");
+    CHECK((*rows)[1].reason == "operator");
+    CHECK((*db)->coverage(777)->empty());
+}
+
+namespace {
+
+struct Store {
+    ScratchDir dir;
+    std::unique_ptr<ImprintDb> db;
+    int64_t volume{0};
+    int64_t root{0};
+    explicit Store(std::string_view prefix, const OpenSeams& seams = {}) : dir(prefix) {
+        auto opened = ImprintDb::open(dir.path / "imprint.db", seams);
+        REQUIRE(opened.has_value());
+        db = std::move(*opened);
+        volume = *db->upsert_volume("vol-a", "/vol/a", "ext4", false, 1);
+        root = *db->ensure_dir(volume, std::nullopt, "", 0, 0);
+    }
+    fs::path db_path() const { return dir.path / "imprint.db"; }
+};
+
+std::string count_of(const Store& s, const std::string& sql) {
+    auto raw = raw_open(s.db_path());
+    return raw_text(raw.get(), sql.c_str());
+}
+
+/// Fills the store through a second connection in ONE transaction (no per-row commit): `dirs`
+/// directories under the root, each `files_per_dir` files whose names are padded to `name_bytes`.
+/// Directory i has newest_change_at base + i, so a lower i is colder. The second connection has no
+/// page ceiling: the fill is how a test reaches the cap.
+void fill(const Store& s, int dirs, int files_per_dir, int name_bytes, int64_t base = 1000,
+          int first_dir = 0) {
+    auto raw = raw_open(s.db_path());
+    raw_exec(raw.get(), "PRAGMA foreign_keys=ON; BEGIN IMMEDIATE");
+    sqlite3_stmt* dir_stmt = nullptr;
+    sqlite3_stmt* file_stmt = nullptr;
+    sqlite3_stmt* path_stmt = nullptr;
+    REQUIRE(sqlite3_prepare_v2(raw.get(), "INSERT INTO dirs(volume_id, parent_dir_row, name, depth, newest_change_at) VALUES (?1, ?2, ?3, 1, ?4)", -1, &dir_stmt, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_prepare_v2(raw.get(), "INSERT INTO files(volume_id, file_id, incarnation, incarnation_known, size, mtime_ns, hash_state, changed_at) VALUES (?1, ?2, 1, 1, 1, 1, 'pending', 1)", -1, &file_stmt, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_prepare_v2(raw.get(), "INSERT INTO paths(file_row, dir_row, name) VALUES (?1, ?2, ?3)", -1, &path_stmt, nullptr) == SQLITE_OK);
+    const std::string pad(static_cast<std::size_t>(name_bytes), 'p');
+    for (int d = first_dir; d < first_dir + dirs; ++d) {
+        const std::string dname = "d" + std::to_string(d);
+        sqlite3_bind_int64(dir_stmt, 1, s.volume);
+        sqlite3_bind_int64(dir_stmt, 2, s.root);
+        sqlite3_bind_text(dir_stmt, 3, dname.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(dir_stmt, 4, base + d);
+        if (sqlite3_step(dir_stmt) != SQLITE_DONE)
+            FAIL("fill: " << sqlite3_errmsg(raw.get()));
+        sqlite3_reset(dir_stmt);
+        const auto dir_row = sqlite3_last_insert_rowid(raw.get());
+        for (int f = 0; f < files_per_dir; ++f) {
+            std::uint8_t id[16] = {};
+            id[0] = static_cast<std::uint8_t>(d & 0xff);
+            id[1] = static_cast<std::uint8_t>((d >> 8) & 0xff);
+            id[2] = static_cast<std::uint8_t>(f & 0xff);
+            id[3] = static_cast<std::uint8_t>((f >> 8) & 0xff);
+            id[4] = 0xAB; // not the all-zero identity
+            sqlite3_bind_int64(file_stmt, 1, s.volume);
+            sqlite3_bind_blob(file_stmt, 2, id, 16, SQLITE_TRANSIENT);
+            if (sqlite3_step(file_stmt) != SQLITE_DONE)
+            FAIL("fill: " << sqlite3_errmsg(raw.get()));
+            sqlite3_reset(file_stmt);
+            sqlite3_bind_int64(path_stmt, 1, sqlite3_last_insert_rowid(raw.get()));
+            sqlite3_bind_int64(path_stmt, 2, dir_row);
+            const std::string name = pad + std::to_string(f);
+            sqlite3_bind_text(path_stmt, 3, name.c_str(), -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(path_stmt) != SQLITE_DONE)
+            FAIL("fill: " << sqlite3_errmsg(raw.get()));
+            sqlite3_reset(path_stmt);
+        }
+    }
+    sqlite3_finalize(dir_stmt);
+    sqlite3_finalize(file_stmt);
+    sqlite3_finalize(path_stmt);
+    raw_exec(raw.get(), "COMMIT");
+}
+
+} // namespace
+
+TEST_CASE("imprint db: the volume root is stored once and a directory only gets newer",
+          "[imprint][db][schema]") {
+    Store s{"yuzu_test_imprint_dirs_"};
+    const auto again = s.db->ensure_dir(s.volume, std::nullopt, "", 0, 0);
+    REQUIRE(again.has_value());
+    CHECK(*again == s.root);
+    const auto child = s.db->ensure_dir(s.volume, s.root, "docs", 1, 50);
+    REQUIRE(child.has_value());
+    REQUIRE(s.db->ensure_dir(s.volume, s.root, "docs", 1, 20).has_value()); // an older change
+    CHECK(count_of(s, "SELECT newest_change_at FROM dirs WHERE name='docs'") == "50");
+    REQUIRE(s.db->ensure_dir(s.volume, s.root, "docs", 1, 90).has_value());
+    CHECK(count_of(s, "SELECT newest_change_at FROM dirs WHERE name='docs'") == "90");
+    CHECK(count_of(s, "SELECT count(*) FROM dirs") == "2");
+}
+
+TEST_CASE("imprint db: a zero file id and a zero incarnation are known values, not unset",
+          "[imprint][db][schema]") {
+    // Class 8: file id of sixteen zero bytes, incarnation 0 and incarnation_known=1 round-trip and
+    // read apart from an incarnation that was never read.
+    Store s{"yuzu_test_imprint_zero_"};
+    FileInfo zero;
+    zero.volume_id = s.volume;
+    zero.incarnation = 0;
+    zero.incarnation_known = true;
+    zero.size = 10;
+    const auto zero_row = s.db->put_file(zero);
+    REQUIRE(zero_row.has_value());
+
+    FileInfo unread;
+    unread.volume_id = s.volume;
+    unread.file_id[15] = 1;
+    unread.incarnation_known = false;
+    unread.size = 11;
+    const auto unread_row = s.db->put_file(unread);
+    REQUIRE(unread_row.has_value());
+    CHECK(*unread_row != *zero_row);
+
+    CHECK(count_of(s, "SELECT hex(file_id) || '/' || incarnation || '/' || incarnation_known FROM "
+                      "files WHERE size = 10") == "00000000000000000000000000000000/0/1");
+    CHECK(count_of(s, "SELECT incarnation_known FROM files WHERE size = 11") == "0");
+    CHECK(count_of(s, "SELECT hash_state FROM files WHERE size = 10") == "pending");
+
+    // The same identity again is the same row, refreshed.
+    zero.size = 99;
+    CHECK(*s.db->put_file(zero) == *zero_row);
+    CHECK(count_of(s, "SELECT size FROM files WHERE file_row = " + std::to_string(*zero_row)) == "99");
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "2");
+
+    // The table refuses an identity that is not sixteen bytes.
+    auto raw = raw_open(s.db_path());
+    CHECK(sqlite3_exec(raw.get(),
+                       "INSERT INTO files(volume_id, file_id, incarnation, incarnation_known, size, "
+                       "mtime_ns, hash_state, changed_at) VALUES (1, x'0102', 0, 1, 1, 1, 'pending', 1)",
+                       nullptr, nullptr, nullptr) == SQLITE_CONSTRAINT);
+}
+
+TEST_CASE("imprint db: a hard-linked file has several names and keeps the file until the last",
+          "[imprint][db][schema]") {
+    Store s{"yuzu_test_imprint_links_"};
+    const auto a = *s.db->ensure_dir(s.volume, s.root, "a", 1, 5);
+    const auto b = *s.db->ensure_dir(s.volume, s.root, "b", 1, 5);
+    FileInfo f;
+    f.volume_id = s.volume;
+    f.file_id[0] = 7;
+    f.incarnation_known = true;
+    f.incarnation = 3;
+    const auto file = s.db->put_file(f);
+    REQUIRE(file.has_value());
+    const auto first = s.db->add_path(*file, a, "x.bin");
+    const auto second = s.db->add_path(*file, b, "link.bin");
+    REQUIRE(first.has_value());
+    REQUIRE(second.has_value());
+    CHECK(count_of(s, "SELECT count(*) FROM paths") == "2");
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "1");
+
+    REQUIRE(s.db->remove_path(*first).has_value());
+    CHECK(count_of(s, "SELECT count(*) FROM paths") == "1");
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "1"); // the other name keeps the file
+    REQUIRE(s.db->remove_path(*second).has_value());
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "0");
+    CHECK(s.db->remove_path(*second).has_value()); // a name that is already gone is not an error
+}
+
+TEST_CASE("imprint db: a named stream is its own row beside the default stream of the same file id",
+          "[imprint][db][schema]") {
+    Store s{"yuzu_test_imprint_streams_"};
+    FileInfo f;
+    f.volume_id = s.volume;
+    f.file_id[0] = 9;
+    f.incarnation_known = true;
+    const auto data = s.db->put_file(f);
+    f.stream = "Zone.Identifier";
+    const auto named = s.db->put_file(f);
+    REQUIRE(data.has_value());
+    REQUIRE(named.has_value());
+    CHECK(*data != *named);
+    CHECK(count_of(s, "SELECT count(*) FROM files WHERE hex(file_id) LIKE '09%'") == "2");
+    CHECK(count_of(s, "SELECT stream FROM files WHERE file_row = " + std::to_string(*named)) ==
+          "Zone.Identifier");
+}
+
+TEST_CASE("imprint db: the store is opened with incremental auto_vacuum, a capped log and memory "
+          "temp storage",
+          "[imprint][db][budget]") {
+    Store s{"yuzu_test_imprint_pragmas_"};
+    CHECK(*s.db->pragma_value("auto_vacuum") == 2); // INCREMENTAL
+    CHECK(*s.db->pragma_value("journal_size_limit") == kWalAllowanceBytes);
+    CHECK(*s.db->pragma_value("temp_store") == 2); // MEMORY
+    CHECK(*s.db->pragma_value("foreign_keys") == 1);
+    CHECK_FALSE(s.db->pragma_value("page_count; DROP TABLE config").has_value());
+}
+
+TEST_CASE("imprint db: the page ceiling follows the budget and never drops below the file",
+          "[imprint][db][budget]") {
+    Store s{"yuzu_test_imprint_ceiling_"};
+    const int64_t page_size = *s.db->pragma_value("page_size");
+    const auto limit = s.db->apply_budget(128 * kMiB);
+    REQUIRE(limit.has_value());
+    CHECK(*limit == hard_ceiling_pages(128 * kMiB, page_size));
+    CHECK(*s.db->pragma_value("max_page_count") == *limit);
+
+    // A budget that cannot hold what the file already holds is clamped to the file: the reduction
+    // is pending until trim brings the file down.
+    const auto tiny = s.db->apply_budget(kMiB);
+    REQUIRE(tiny.has_value());
+    CHECK(*tiny == s.db->storage_bytes().page_count);
+}
+
+TEST_CASE("imprint db: the largest budget an operator can state is applied, never wrapped",
+          "[imprint][db][budget]") {
+    // The budget is a 64-bit byte count; `PRAGMA max_page_count` takes SQLite's own maximum. The
+    // limit read back is above the default's and the store keeps admitting.
+    Store s{"yuzu_test_imprint_maxbudget_"};
+    const int64_t page_size = *s.db->pragma_value("page_size");
+    constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+    const auto limit = s.db->apply_budget(kMax);
+    REQUIRE(limit.has_value());
+    CHECK(*limit > hard_ceiling_pages(kDefaultBudgetBytes, page_size));
+    CHECK(*limit == *s.db->pragma_value("max_page_count"));
+    Settings settings;
+    settings.budget_bytes = kMax;
+    CHECK(s.db->indexing_state_now(settings, 100 * kGiB) == IndexingState::active);
+    CHECK(*s.db->admit(s.volume, settings, 100 * kGiB, 1) == IndexingState::active);
+}
+
+TEST_CASE("imprint db: byte accounting reads used pages plus the log, and a failed read is not zero",
+          "[imprint][db][budget]") {
+    Store s{"yuzu_test_imprint_bytes_"};
+    const auto b = s.db->storage_bytes();
+    REQUIRE(b.ok);
+    CHECK(b.page_size == *s.db->pragma_value("page_size"));
+    CHECK(b.page_count == *s.db->pragma_value("page_count"));
+    CHECK(b.used_pages() == b.page_count - b.freelist_count);
+    CHECK(b.physical_bytes() == b.page_count * b.page_size + b.wal_bytes);
+
+    // The log is counted: a store that has written has a -wal file beside it.
+    FileInfo f;
+    f.volume_id = s.volume;
+    REQUIRE(s.db->put_file(f).has_value());
+    const auto written = s.db->storage_bytes();
+    REQUIRE(written.ok);
+    CHECK(written.wal_bytes > 0);
+
+    // A log size that cannot be read leaves the measurement failed: ok=false, never an empty store.
+    ScratchDir dir{"yuzu_test_imprint_bytes_fail_"};
+    OpenSeams seams;
+    seams.wal_bytes = [](const fs::path&) { return std::optional<int64_t>{}; };
+    auto db = ImprintDb::open(dir.path / "imprint.db", seams);
+    REQUIRE(db.has_value());
+    const auto failed = (*db)->storage_bytes();
+    CHECK_FALSE(failed.ok);
+    CHECK(failed.physical_bytes() == 0);
+    CHECK(indexing_state({.enabled = true, .bytes = failed}) == IndexingState::measurement_failed);
+}
+
+TEST_CASE("imprint db: admission refuses at the admission target and the volume reads capped",
+          "[imprint][db][budget]") {
+    Store s{"yuzu_test_imprint_admit_"};
+    Settings settings;
+    settings.budget_bytes = kMinBudgetBytes; // the smallest workable store: 16 MiB admission target
+    settings.free_disk_floor_bytes = kGiB;
+    const int64_t plenty = 100 * kGiB;
+    REQUIRE(s.db->apply_budget(settings.budget_bytes).has_value());
+
+    CHECK(*s.db->admit(s.volume, settings, plenty, 10) == IndexingState::active);
+    CHECK(s.db->volume(s.volume)->state == VolumeState::building);
+
+    // 40 directories x 100 names of 3000 bytes: past the 4096-page admission target.
+    fill(s, 40, 100, 3000);
+    const auto bytes = s.db->storage_bytes();
+    REQUIRE(bytes.ok);
+    REQUIRE(bytes.used_pages() >= admission_target_pages(settings.budget_bytes, bytes.page_size));
+    REQUIRE(bytes.page_count <= hard_ceiling_pages(settings.budget_bytes, bytes.page_size));
+
+    CHECK(*s.db->admit(s.volume, settings, plenty, 20) == IndexingState::capped);
+    CHECK(s.db->volume(s.volume)->state == VolumeState::capped);
+
+    // Maintenance writes still succeed in the headroom: a coverage row and a directory.
+    CHECK(s.db->record_coverage(s.volume, "/vol/a/d0", CoverageKind::unadmitted, "cap", 0, 21).has_value());
+    CHECK(s.db->ensure_dir(s.volume, s.root, "extra", 1, 5000).has_value());
+}
+
+TEST_CASE("imprint db: the free-disk floor pauses admission and sets no volume state",
+          "[imprint][db][budget]") {
+    Store s{"yuzu_test_imprint_floor_"};
+    Settings settings;
+    settings.budget_bytes = kMinBudgetBytes;
+    REQUIRE(s.db->apply_budget(settings.budget_bytes).has_value());
+    CHECK(*s.db->admit(s.volume, settings, settings.free_disk_floor_bytes - 1, 10) ==
+          IndexingState::paused_low_disk);
+    CHECK(*s.db->admit(s.volume, settings, std::nullopt, 10) == IndexingState::paused_low_disk);
+    CHECK(s.db->volume(s.volume)->state == VolumeState::building);
+    settings.enabled = false;
+    CHECK(*s.db->admit(s.volume, settings, 100 * kGiB, 10) == IndexingState::off);
+    settings.enabled = true;
+    settings.budget_bytes = kMinBudgetBytes - 1;
+    CHECK(*s.db->admit(s.volume, settings, 100 * kGiB, 10) == IndexingState::disabled_budget_too_small);
+    CHECK_FALSE(s.db->admit(12345, settings, 100 * kGiB, 10).has_value()); // no such volume
+}
+
+namespace {
+
+std::string scope_of(const char* name) { return (fs::path("/vol/a") / name).string(); }
+
+std::string explain(const Store& s, const char* sql) {
+    auto raw = raw_open(s.db_path());
+    sqlite3_stmt* stmt = nullptr;
+    const std::string text = std::string{"EXPLAIN QUERY PLAN "} + sql;
+    REQUIRE(sqlite3_prepare_v2(raw.get(), text.c_str(), -1, &stmt, nullptr) == SQLITE_OK);
+    std::string plan;
+    while (sqlite3_step(stmt) == SQLITE_ROW)
+        plan += reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3)) + std::string{"\n"};
+    sqlite3_finalize(stmt);
+    return plan;
+}
+
+} // namespace
+
+TEST_CASE("imprint db: eviction removes the coldest directory first and writes one evicted row",
+          "[imprint][db][eviction]") {
+    Store s{"yuzu_test_imprint_evict_"};
+    fill(s, 4, 3, 20, 1000); // d0 is the coldest (newest_change_at 1000), d3 the warmest
+    const auto first = s.db->evict_coldest(s.volume, 100, 50);
+    REQUIRE(first.has_value());
+    CHECK(first->evicted);
+    CHECK(first->scope == scope_of("d0"));
+    CHECK(first->entries == 3);
+    CHECK(count_of(s, "SELECT count(*) FROM paths WHERE dir_row = (SELECT dir_row FROM dirs WHERE name='d0')") == "0");
+    CHECK(count_of(s, "SELECT count(*) FROM paths") == "9"); // d1..d3 untouched
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "9"); // d0's files went with their last name
+
+    const auto cov = s.db->coverage(s.volume);
+    REQUIRE(cov.has_value());
+    REQUIRE(cov->size() == 1);
+    CHECK((*cov)[0].scope_path == scope_of("d0"));
+    CHECK((*cov)[0].kind == "evicted");
+    CHECK((*cov)[0].entries == 3);
+
+    // The next batch takes the next directory: d0 holds nothing now.
+    const auto second = s.db->evict_coldest(s.volume, 100, 51);
+    CHECK(second->scope == scope_of("d1"));
+    CHECK(second->entries == 3);
+}
+
+TEST_CASE("imprint db: eviction ties are broken by directory row, and a batch is bounded",
+          "[imprint][db][eviction]") {
+    Store s{"yuzu_test_imprint_evict_ties_"};
+    fill(s, 3, 5, 20, 1000);
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "UPDATE dirs SET newest_change_at = 7 WHERE name IN ('d1', 'd2')");
+        raw_exec(raw.get(), "UPDATE dirs SET newest_change_at = 99 WHERE name = 'd0'");
+    }
+    // d1 and d2 tie on time; d1 has the lower row.
+    const auto a = s.db->evict_coldest(s.volume, 2, 50);
+    CHECK(a->scope == scope_of("d1"));
+    CHECK(a->entries == 2); // bounded: five names, two per batch
+    const auto b = s.db->evict_coldest(s.volume, 2, 51);
+    CHECK(b->scope == scope_of("d1")); // the remainder of the same directory first
+    const auto c = s.db->evict_coldest(s.volume, 2, 52);
+    CHECK(c->scope == scope_of("d1"));
+    CHECK(c->entries == 1);
+    CHECK(s.db->evict_coldest(s.volume, 2, 53)->scope == scope_of("d2"));
+
+    // One coverage row per directory; its entries count grows with each batch.
+    const auto cov = s.db->coverage(s.volume);
+    REQUIRE(cov->size() == 2);
+    CHECK((*cov)[0].scope_path == scope_of("d1"));
+    CHECK((*cov)[0].entries == 5);
+    CHECK((*cov)[0].recorded_at == 52);
+}
+
+TEST_CASE("imprint db: evicting one directory keeps a hard-linked file named elsewhere",
+          "[imprint][db][eviction]") {
+    Store s{"yuzu_test_imprint_evict_links_"};
+    const auto cold = *s.db->ensure_dir(s.volume, s.root, "cold", 1, 10);
+    const auto warm = *s.db->ensure_dir(s.volume, s.root, "warm", 1, 20);
+    FileInfo f;
+    f.volume_id = s.volume;
+    f.file_id[0] = 5;
+    f.incarnation_known = true;
+    const auto file = *s.db->put_file(f);
+    REQUIRE(s.db->add_path(file, cold, "a").has_value());
+    REQUIRE(s.db->add_path(file, warm, "b").has_value());
+
+    const auto r = s.db->evict_coldest(s.volume, 10, 1);
+    CHECK(r->scope == scope_of("cold"));
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "1");
+    CHECK(count_of(s, "SELECT name FROM paths") == "b");
+    CHECK_FALSE(s.db->evict_coldest(s.volume, 10, 2)->scope.empty()); // warm now
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "0");
+    const auto none = s.db->evict_coldest(s.volume, 10, 3);
+    REQUIRE(none.has_value());
+    CHECK_FALSE(none->evicted);
+}
+
+TEST_CASE("imprint db: a name directly in a volume root is never evicted and no row names the volume",
+          "[imprint][db][eviction]") {
+    // ADR-3019 D8 item 3: a volume root is never named by a coverage row. The root directory row is
+    // the coldest by time here, so a selection that did not exclude it would evict its names under
+    // a row naming the mount path.
+    Store s{"yuzu_test_imprint_root_names_"};
+    for (int i = 0; i < 2; ++i) {
+        FileInfo f;
+        f.volume_id = s.volume;
+        f.file_id[0] = static_cast<std::uint8_t>(0x90 + i);
+        f.incarnation_known = true;
+        REQUIRE(s.db->add_path(*s.db->put_file(f), s.root, "rootfile" + std::to_string(i)).has_value());
+    }
+    const auto sub = *s.db->ensure_dir(s.volume, s.root, "sub", 1, 50);
+    FileInfo g;
+    g.volume_id = s.volume;
+    g.file_id[0] = 0xA0;
+    g.incarnation_known = true;
+    REQUIRE(s.db->add_path(*s.db->put_file(g), sub, "inside").has_value());
+
+    const auto first = s.db->evict_coldest(s.volume, 100, 1);
+    REQUIRE(first.has_value());
+    CHECK(first->evicted);
+    CHECK(first->scope == scope_of("sub")); // the directory below the root goes first
+    const auto second = s.db->evict_coldest(s.volume, 100, 2);
+    REQUIRE(second.has_value());
+    CHECK_FALSE(second->evicted); // only the root's own names are left, and they stay
+    CHECK_FALSE(second->blocked);
+    CHECK(count_of(s, "SELECT count(*) FROM paths WHERE dir_row = " + std::to_string(s.root)) == "2");
+
+    const auto cov = s.db->coverage(s.volume);
+    REQUIRE(cov.has_value());
+    REQUIRE(cov->size() == 1);
+    CHECK((*cov)[0].scope_path == scope_of("sub"));
+    CHECK((*cov)[0].scope_path != "/vol/a");
+
+    // A store over its budget with nothing but root names reads stuck: it keeps what it holds.
+    Settings tiny;
+    tiny.budget_bytes = 1;
+    REQUIRE(s.db->update_settings(change_to(tiny)).has_value());
+    const auto step = s.db->enforce_budget(100, 100, 3);
+    REQUIRE(step.has_value());
+    CHECK(step->pending);
+    CHECK(step->stuck);
+    CHECK(count_of(s, "SELECT count(*) FROM paths") == "2");
+    CHECK(s.db->coverage(s.volume)->size() == 1);
+}
+
+TEST_CASE("imprint db: the eviction selections use no temporary b-tree", "[imprint][db][eviction]") {
+    // temp_store=MEMORY keeps a temp structure off the disk; the statements are also written to
+    // need none, so temporary space is zero by construction. The plan is the proof.
+    Store s{"yuzu_test_imprint_plan_"};
+    fill(s, 3, 2, 20);
+    for (const char* sql : {kColdestDirSql, kEvictBatchSql, kCoalesceEvictedSql, kCoalesceNameCountSql}) {
+        std::string text = sql;
+        for (const char* param : {"?1", "?2"}) {
+            const auto at = text.find(param);
+            if (at != std::string::npos)
+                text.replace(at, 2, "1");
+        }
+        const auto plan = explain(s, text.c_str());
+        INFO(sql << "\n" << plan);
+        CHECK(plan.find("TEMP B-TREE") == std::string::npos);
+        CHECK(plan.find("SEARCH") != std::string::npos);
+    }
+}
+
+namespace {
+
+/// One directory `name` under `parent` holding `files` names; coldest first by `when`.
+int64_t add_dir_with_files(Store& s, std::optional<int64_t> parent, const char* name, int depth,
+                           int64_t when, int files) {
+    const auto dir = *s.db->ensure_dir(s.volume, parent, name, depth, when);
+    for (int i = 0; i < files; ++i) {
+        FileInfo f;
+        f.volume_id = s.volume;
+        f.file_id[0] = static_cast<std::uint8_t>(dir & 0xff);
+        f.file_id[1] = static_cast<std::uint8_t>(i);
+        f.file_id[2] = 0x77;
+        f.incarnation_known = true;
+        if (!s.db->add_path(*s.db->put_file(f), dir, "n" + std::to_string(i)))
+            FAIL("add_dir_with_files");
+    }
+    return dir;
+}
+
+} // namespace
+
+TEST_CASE("imprint db: at the coverage ceiling a sibling group becomes one row for its parent",
+          "[imprint][db][eviction][coalescing]") {
+    OpenSeams seams;
+    seams.max_coverage_rows = 4;
+    Store s{"yuzu_test_imprint_coalesce_", seams};
+    const auto p = add_dir_with_files(s, s.root, "p", 1, 5, 2);
+    add_dir_with_files(s, p, "a", 2, 10, 2);
+    add_dir_with_files(s, p, "b", 2, 11, 2);
+    add_dir_with_files(s, p, "c", 2, 12, 2);
+    add_dir_with_files(s, p, "d", 2, 100, 3); // warm: not evicted yet, below p
+    add_dir_with_files(s, s.root, "q", 1, 13, 1);
+    add_dir_with_files(s, s.root, "r", 1, 14, 1);
+    // p is touched last, so the three children are the coldest directories that hold names.
+    REQUIRE(s.db->ensure_dir(s.volume, s.root, "p", 1, 200).has_value());
+
+    for (const char* expect : {"a", "b", "c"}) {
+        const auto r = s.db->evict_coldest(s.volume, 100, 1);
+        REQUIRE(r.has_value());
+        CHECK(r->scope == (fs::path("/vol/a") / "p" / expect).string());
+    }
+    const auto q = s.db->evict_coldest(s.volume, 100, 2);
+    CHECK(q->scope == scope_of("q"));
+    CHECK(count_of(s, "SELECT count(*) FROM coverage") == "4"); // at the ceiling
+
+    // The next eviction needs a row: p/a, p/b and p/c are folded into one row for p, and p's
+    // remaining entries (its own names and everything under p/d) go in the same transaction.
+    const auto r = s.db->evict_coldest(s.volume, 100, 3);
+    REQUIRE(r.has_value());
+    CHECK(r->scope == scope_of("r"));
+    const auto cov = s.db->coverage(s.volume);
+    REQUIRE(cov.has_value());
+    std::vector<std::string> scopes;
+    for (const auto& row : *cov)
+        scopes.push_back(row.scope_path);
+    CHECK(scopes == std::vector<std::string>{scope_of("p"), scope_of("q"), scope_of("r")});
+    for (const auto& row : *cov) {
+        CHECK(row.kind == "evicted");
+        CHECK(row.scope_path != "/vol/a"); // never a row for the volume root
+    }
+    // 6 evicted by a, b, c + p's 2 own names + p/d's 3 names.
+    CHECK((*cov)[0].entries == 6 + 2 + 3);
+    CHECK(count_of(s, "SELECT count(*) FROM paths WHERE dir_row IN (SELECT dir_row FROM dirs "
+                      "WHERE name IN ('p', 'a', 'b', 'c', 'd'))") == "0");
+}
+
+namespace {
+
+/// `count` names in directory `dir_row`, each its own file, inserted through a second connection in
+/// ONE transaction (a per-name commit would cost seconds).
+void bulk_names(const Store& s, int64_t dir_row, int count) {
+    auto raw = raw_open(s.db_path());
+    raw_exec(raw.get(), "PRAGMA foreign_keys=ON; BEGIN IMMEDIATE");
+    const std::string tag = std::to_string(1000000 + dir_row); // the incarnation marks these files
+    raw_exec(raw.get(),
+             ("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < " +
+              std::to_string(count) + ") INSERT INTO files(volume_id, file_id, incarnation, "
+              "incarnation_known, size, mtime_ns, hash_state, changed_at) SELECT " +
+              std::to_string(s.volume) + ", CAST(printf('%016d', i) AS BLOB), " + tag +
+              ", 1, 1, 1, 'pending', 1 FROM n").c_str());
+    raw_exec(raw.get(), ("INSERT INTO paths(file_row, dir_row, name) SELECT file_row, " +
+                         std::to_string(dir_row) + ", 'n' || file_row FROM files WHERE incarnation = " +
+                         tag).c_str());
+    raw_exec(raw.get(), "COMMIT");
+}
+
+} // namespace
+
+TEST_CASE("imprint db: a group holding more names than one coalesce may remove is refused untouched",
+          "[imprint][db][eviction][coalescing]") {
+    // ADV-C5: the names a coalesce deletes are counted before any is deleted, against a budget of
+    // kMaxCoalesceNames for the whole call. Over it nothing is deleted, no row is merged, and the
+    // volume reads capped, exactly as for the directory bound.
+    OpenSeams seams;
+    seams.max_coverage_rows = 2;
+    Store s{"yuzu_test_imprint_coalesce_names_", seams};
+    const auto p = add_dir_with_files(s, s.root, "p", 1, 5, 0);
+    add_dir_with_files(s, p, "a", 2, 10, 2);
+    add_dir_with_files(s, p, "b", 2, 11, 2);
+    const auto warm = add_dir_with_files(s, p, "d", 2, 100, 1); // warm: not evicted before the others
+    bulk_names(s, warm, static_cast<int>(kMaxCoalesceNames)); // 4097 names below p with the one above
+    add_dir_with_files(s, s.root, "q", 1, 13, 1);
+    REQUIRE(s.db->ensure_dir(s.volume, s.root, "p", 1, 200).has_value()); // p is touched last
+    REQUIRE(s.db->evict_coldest(s.volume, 100, 1)->evicted); // p/a
+    REQUIRE(s.db->evict_coldest(s.volume, 100, 2)->evicted); // p/b: two rows, the ceiling
+
+    // q needs a row, the only group is p's two rows, and p holds one name over the budget.
+    const auto refused = s.db->evict_coldest(s.volume, 100, 3);
+    REQUIRE(refused.has_value());
+    CHECK(refused->blocked);
+    CHECK_FALSE(refused->evicted);
+    CHECK(s.db->volume(s.volume)->state == VolumeState::capped);
+    CHECK(count_of(s, "SELECT count(*) FROM coverage") == "2"); // p/a and p/b: nothing merged
+    CHECK(count_of(s, "SELECT count(*) FROM paths WHERE dir_row = " + std::to_string(warm)) ==
+          std::to_string(kMaxCoalesceNames + 1));
+    CHECK(count_of(s, "SELECT count(*) FROM paths WHERE dir_row = (SELECT dir_row FROM dirs "
+                      "WHERE name = 'q')") == "1");
+
+    // One name fewer is exactly the budget: the group is merged, p's row is true, q gets its row.
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "DELETE FROM paths WHERE path_row = (SELECT min(path_row) FROM paths WHERE "
+                            "dir_row = (SELECT dir_row FROM dirs WHERE name = 'd'))");
+    }
+    const auto merged = s.db->evict_coldest(s.volume, 100, 4);
+    REQUIRE(merged.has_value());
+    CHECK(merged->evicted);
+    CHECK(merged->scope == scope_of("q"));
+    const auto cov = s.db->coverage(s.volume);
+    REQUIRE(cov.has_value());
+    REQUIRE(cov->size() == 2);
+    CHECK((*cov)[0].scope_path == scope_of("p"));
+    CHECK((*cov)[0].entries == 4 + kMaxCoalesceNames); // a and b's four, and the names removed now
+    CHECK((*cov)[1].scope_path == scope_of("q"));
+    CHECK(count_of(s, "SELECT count(*) FROM paths WHERE dir_row IN (SELECT dir_row FROM dirs "
+                      "WHERE name IN ('p', 'a', 'b', 'd'))") == "0");
+}
+
+TEST_CASE("imprint db: only depth-1 rows at the ceiling stops admission and reads capped",
+          "[imprint][db][eviction][coalescing]") {
+    OpenSeams seams;
+    seams.max_coverage_rows = 2;
+    Store s{"yuzu_test_imprint_blocked_", seams};
+    add_dir_with_files(s, s.root, "x", 1, 10, 2);
+    add_dir_with_files(s, s.root, "y", 1, 11, 2);
+    add_dir_with_files(s, s.root, "z", 1, 12, 2);
+    REQUIRE(s.db->evict_coldest(s.volume, 100, 1)->evicted);
+    REQUIRE(s.db->evict_coldest(s.volume, 100, 2)->evicted);
+
+    const auto blocked = s.db->evict_coldest(s.volume, 100, 3);
+    REQUIRE(blocked.has_value());
+    CHECK(blocked->blocked);
+    CHECK_FALSE(blocked->evicted);
+    CHECK(s.db->volume(s.volume)->state == VolumeState::capped);
+    // Nothing was merged into a volume-root row and z keeps its names.
+    CHECK(count_of(s, "SELECT count(*) FROM coverage") == "2");
+    CHECK(count_of(s, "SELECT count(*) FROM paths WHERE dir_row = (SELECT dir_row FROM dirs WHERE name='z')") == "2");
+}
+
+namespace {
+
+/// Grows the store through the unlimited second connection until it holds `pages` pages.
+void fill_to_pages(Store& s, int64_t pages) {
+    int next_dir = 0;
+    while (s.db->storage_bytes().page_count < pages) {
+        fill(s, 1, 100, 3000, 1000, next_dir); // about 200 pages a directory
+        ++next_dir;
+    }
+}
+
+/// Grows the store until SQLite itself refuses the next page, so the file holds exactly `ceiling`
+/// pages: the store is full, not merely near its cap. The second connection is given the store's own
+/// page limit, then names are added to one directory until it answers SQLITE_FULL.
+void fill_until_full(Store& s, int64_t ceiling) {
+    fill_to_pages(s, ceiling - 300);
+    auto raw = raw_open(s.db_path());
+    raw_exec(raw.get(), ("PRAGMA max_page_count=" + std::to_string(ceiling)).c_str());
+    raw_exec(raw.get(), "BEGIN IMMEDIATE");
+    sqlite3_stmt* stmt = nullptr;
+    REQUIRE(sqlite3_prepare_v2(raw.get(),
+                               "INSERT INTO paths(file_row, dir_row, name) "
+                               "SELECT file_row, dir_row, ?1 FROM paths LIMIT 1",
+                               -1, &stmt, nullptr) == SQLITE_OK);
+    int rc = SQLITE_DONE;
+    for (int i = 0; rc == SQLITE_DONE; ++i) {
+        const std::string name = "full" + std::to_string(i);
+        sqlite3_bind_text(stmt, 1, name.c_str(), -1, SQLITE_TRANSIENT);
+        rc = sqlite3_step(stmt);
+        sqlite3_reset(stmt);
+    }
+    sqlite3_finalize(stmt);
+    REQUIRE(rc == SQLITE_FULL);
+    raw_exec(raw.get(), "COMMIT");
+}
+
+} // namespace
+
+TEST_CASE("imprint db: at the cap with the disk under its floor, eviction and trim still run and "
+          "admission stays paused",
+          "[imprint][db][budget][eviction]") {
+    // The headroom is what lets maintenance run at the cap: a store at the hard page ceiling must
+    // still delete, write a coverage row and return pages. SQLITE_FULL here means the headroom is
+    // too small, never that this test should be loosened.
+    Store s{"yuzu_test_imprint_atcap_"};
+    Settings settings;
+    settings.budget_bytes = kMinBudgetBytes;
+    const int64_t low_disk = settings.free_disk_floor_bytes - 1;
+    const int64_t ceiling = *s.db->apply_budget(settings.budget_bytes);
+    fill_until_full(s, ceiling);
+    REQUIRE(s.db->storage_bytes().page_count == ceiling); // full: SQLite refused the next page
+
+    REQUIRE(*s.db->admit(s.volume, settings, low_disk, 1) == IndexingState::capped);
+    const auto used_before = s.db->storage_bytes().data_bytes();
+
+    // Evict until the store is under its admission target again; every call must succeed.
+    const int64_t target = admission_target_pages(settings.budget_bytes, 4096);
+    for (int i = 0; i < 2000 && s.db->storage_bytes().used_pages() >= target; ++i) {
+        const auto r = s.db->evict_coldest(s.volume, 200, 10 + i);
+        REQUIRE(r.has_value());
+        REQUIRE(r->evicted);
+    }
+    CHECK(s.db->storage_bytes().data_bytes() < used_before);
+    CHECK(s.db->storage_bytes().used_pages() < target);
+
+    // Trim returns the pages eviction freed.
+    const int64_t file_before = s.db->storage_bytes().page_count;
+    const auto freed = s.db->trim(100000);
+    REQUIRE(freed.has_value());
+    CHECK(*freed > 0);
+    CHECK(s.db->storage_bytes().page_count == file_before - *freed);
+
+    // Below the cap but under the floor: admission is paused, never active.
+    CHECK(*s.db->admit(s.volume, settings, low_disk, 2) == IndexingState::paused_low_disk);
+    CHECK(*s.db->admit(s.volume, settings, 100 * kGiB, 3) == IndexingState::active);
+}
+
+TEST_CASE("imprint db: lowering the budget reports a pending reduction until the file complies",
+          "[imprint][db][budget]") {
+    Store s{"yuzu_test_imprint_lower_"};
+    Settings settings;
+    settings.budget_bytes = 256 * kMiB; // roomy while the store fills
+    REQUIRE(s.db->apply_budget(settings.budget_bytes).has_value());
+    const int64_t small_ceiling = hard_ceiling_pages(kMinBudgetBytes, 4096);
+    fill_to_pages(s, small_ceiling + 800); // larger than a 64 MiB budget allows
+    CHECK(s.db->indexing_state_now(settings, 100 * kGiB) != IndexingState::budget_reduction_pending);
+
+    settings.budget_bytes = kMinBudgetBytes;
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
+    CHECK(s.db->indexing_state_now(settings, 100 * kGiB) == IndexingState::budget_reduction_pending);
+    bool freed_pages = false;
+    bool evicted = false;
+    int steps = 0;
+    for (; steps < 500; ++steps) {
+        const auto step = s.db->enforce_budget(300, 500, 100 + steps);
+        REQUIRE(step.has_value());
+        CHECK_FALSE(step->stuck);
+        freed_pages = freed_pages || step->freed_pages > 0;
+        evicted = evicted || step->evicted_names > 0;
+        if (!step->pending)
+            break;
+    }
+    CHECK(steps < 500);
+    CHECK(evicted);
+    CHECK(freed_pages);
+    CHECK(s.db->storage_bytes().page_count <= small_ceiling);
+    CHECK(*s.db->pragma_value("max_page_count") == small_ceiling);
+    CHECK(s.db->indexing_state_now(settings, 100 * kGiB) != IndexingState::budget_reduction_pending);
+    CHECK_FALSE(s.db->coverage(s.volume)->empty()); // what was evicted is named
+
+    // A budget under the smallest workable store is accepted and reports indexing disabled.
+    settings.budget_bytes = kMinBudgetBytes - 1;
+    CHECK(s.db->indexing_state_now(settings, 100 * kGiB) == IndexingState::disabled_budget_too_small);
+
+    // A step with nothing over the ceiling changes nothing.
+    settings.budget_bytes = 256 * kMiB;
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
+    const auto idle = s.db->enforce_budget(300, 500, 999);
+    REQUIRE(idle.has_value());
+    CHECK_FALSE(idle->pending);
+    CHECK(idle->evicted_names == 0);
+    CHECK(idle->freed_pages == 0);
+}
+
+TEST_CASE("imprint db: a budget under the minimum stops admission and still trims to it, so at 16 MiB or "
+          "less every directory below a volume root is evicted",
+          "[imprint][db][budget]") {
+    // The wording operators read (docs/imprint.md section 4): the state reads
+    // disabled_budget_too_small for every budget under 64 MiB, and eviction still brings the store
+    // down to that budget less the 16 MiB log allowance. At 16 MiB or less that ceiling is no
+    // pages, so every directory below a volume root goes. `enabled=false` is how to stop indexing
+    // and keep the index.
+    Store s{"yuzu_test_imprint_undermin_"};
+    add_dir_with_files(s, s.root, "x", 1, 10, 3);
+    add_dir_with_files(s, s.root, "y", 1, 11, 3);
+    const auto names = [&] { return count_of(s, "SELECT count(*) FROM paths"); };
+    Settings settings;
+
+    // 40 MiB: under the minimum, so nothing is admitted; the ceiling (24 MiB) holds this store.
+    settings.budget_bytes = 40 * kMiB;
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
+    CHECK(s.db->indexing_state_now(settings, 100 * kGiB) == IndexingState::disabled_budget_too_small);
+    const auto held = s.db->enforce_budget(300, 500, 1);
+    REQUIRE(held.has_value());
+    CHECK_FALSE(held->pending);
+    CHECK(held->evicted_names == 0);
+    CHECK(names() == "6");
+
+    // 16 MiB with the switch off: the state reads off and a step writes nothing.
+    settings.budget_bytes = 16 * kMiB;
+    settings.enabled = false;
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
+    CHECK(s.db->indexing_state_now(settings, 100 * kGiB) == IndexingState::off);
+    const auto off = s.db->enforce_budget(300, 500, 2);
+    REQUIRE(off.has_value());
+    CHECK_FALSE(off->pending);
+    CHECK(names() == "6");
+
+    // 16 MiB with the switch on: every name is evicted, each directory named in coverage, and the
+    // state reads disabled_budget_too_small throughout.
+    settings.enabled = true;
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
+    CHECK(s.db->indexing_state_now(settings, 100 * kGiB) == IndexingState::disabled_budget_too_small);
+    int steps = 0;
+    for (; steps < 100; ++steps) {
+        const auto step = s.db->enforce_budget(300, 500, 3 + steps);
+        REQUIRE(step.has_value());
+        if (!step->pending || step->stuck)
+            break;
+    }
+    CHECK(steps < 100);
+    CHECK(names() == "0");
+    CHECK(count_of(s, "SELECT sum(entries) FROM coverage WHERE kind = 'evicted'") == "6");
+    CHECK(s.db->indexing_state_now(settings, 100 * kGiB) == IndexingState::disabled_budget_too_small);
+}
+
+namespace {
+
+bool never_stop() { return false; }
+
+struct Snapshot {
+    StorageBytes bytes;
+    std::string rows;
+    bool operator==(const Snapshot& o) const {
+        return bytes.page_count == o.bytes.page_count && bytes.freelist_count == o.bytes.freelist_count &&
+               bytes.wal_bytes == o.bytes.wal_bytes && rows == o.rows;
+    }
+};
+
+Snapshot snapshot_of(Store& s) {
+    return {s.db->storage_bytes(),
+            count_of(s, "SELECT (SELECT count(*) FROM paths) || '/' || (SELECT count(*) FROM files) "
+                        "|| '/' || (SELECT count(*) FROM coverage) || '/' || (SELECT count(*) FROM dirs)")};
+}
+
+} // namespace
+
+TEST_CASE("imprint tick: with the switch off it performs no write, and on it enforces the budget",
+          "[imprint][db][worker]") {
+    // Class 17: the plugin honours its own switch. Off, a store that is over its budget is left
+    // exactly as found (row counts and storage bytes); on, the same store is trimmed.
+    Store s{"yuzu_test_imprint_tick_"};
+    const int64_t small_ceiling = hard_ceiling_pages(kMinBudgetBytes, 4096);
+    REQUIRE(s.db->apply_budget(256 * kMiB).has_value());
+    fill_to_pages(s, small_ceiling + 800);
+    Settings settings;
+    settings.budget_bytes = kMinBudgetBytes;
+    settings.enabled = false;
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
+
+    const Snapshot before = snapshot_of(s);
+    CHECK(run_tick(*s.db, never_stop, 100) == TickOutcome::idle);
+    CHECK(run_tick(*s.db, never_stop, 101) == TickOutcome::idle);
+    CHECK(snapshot_of(s) == before);
+
+    settings.enabled = true;
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
+    CHECK(run_tick(*s.db, never_stop, 102) == TickOutcome::more);
+    CHECK_FALSE(snapshot_of(s) == before);
+    int ticks = 0;
+    while (run_tick(*s.db, never_stop, 103) == TickOutcome::more && ++ticks < 200) {
+    }
+    CHECK(ticks < 200);
+    CHECK(s.db->storage_bytes().page_count <= small_ceiling);
+    CHECK(run_tick(*s.db, never_stop, 104) == TickOutcome::idle);
+}
+
+TEST_CASE("imprint tick: a stop request ends the tick between batches", "[imprint][db][worker]") {
+    Store s{"yuzu_test_imprint_tick_stop_"};
+    const int64_t small_ceiling = hard_ceiling_pages(kMinBudgetBytes, 4096);
+    REQUIRE(s.db->apply_budget(256 * kMiB).has_value());
+    fill_to_pages(s, small_ceiling + 3000);
+    Settings settings;
+    settings.budget_bytes = kMinBudgetBytes;
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
+
+    int checks = 0;
+    const auto stop_after_two = [&checks] { return ++checks > 2; };
+    CHECK(run_tick(*s.db, stop_after_two, 1) == TickOutcome::more);
+    CHECK(checks == 3); // two batches ran; the third check stopped the tick
+}
+
+TEST_CASE("imprint tick: a switch turned off between batches ends the work at once",
+          "[imprint][db][worker]") {
+    // The tick reads the stored settings for every batch under the lock that runs the batch, so a
+    // configure that has answered `off` cannot be followed by another batch of eviction.
+    Store s{"yuzu_test_imprint_tick_off_"};
+    const int64_t small_ceiling = hard_ceiling_pages(kMinBudgetBytes, 4096);
+    REQUIRE(s.db->apply_budget(256 * kMiB).has_value());
+    fill_to_pages(s, small_ceiling + 3000);
+    Settings settings;
+    settings.budget_bytes = kMinBudgetBytes;
+    REQUIRE(s.db->update_settings(change_to(settings)).has_value());
+
+    int checks = 0;
+    std::optional<Snapshot> at_off;
+    const auto switch_off_after_the_first_batch = [&] {
+        if (++checks == 2) { // between batch 1 and batch 2, as a configure on another thread would land
+            SettingsChange off;
+            off.enabled = false;
+            REQUIRE(s.db->update_settings(off).has_value());
+            at_off = snapshot_of(s);
+        }
+        return false;
+    };
+    CHECK(run_tick(*s.db, switch_off_after_the_first_batch, 1) == TickOutcome::idle);
+    CHECK(checks == 2);
+    REQUIRE(at_off.has_value());
+    CHECK(snapshot_of(s) == *at_off); // the second batch found the switch off and wrote nothing
+}
+
+TEST_CASE("imprint worker: a stop request returns within the batch in flight",
+          "[imprint][db][worker]") {
+    // The tick below stands for a batch of eviction: it blocks on a gate the test controls. A stop
+    // request must end the thread after that batch and not start another.
+    using namespace std::chrono_literals;
+    std::counting_semaphore<64> gate{0};
+    std::binary_semaphore entered{0};
+    std::atomic<int> batches{0};
+    MaintenanceWorker worker{
+        [&](const std::function<bool()>& stop) {
+            while (!stop()) {
+                ++batches;
+                entered.release();
+                gate.acquire();
+            }
+            return TickOutcome::idle;
+        },
+        1h};
+    yuzu::test::must_return_within(10s, "the worker enters its first batch", [&] { entered.acquire(); });
+    worker.request_stop();
+    gate.release(32); // room for many more batches: none may start
+    yuzu::test::must_return_within(10s, "the worker joins", [&] { worker.join(); });
+    CHECK(batches == 1);
+}
+
+TEST_CASE("imprint worker: it ticks at once, again when woken, and the destructor joins",
+          "[imprint][db][worker]") {
+    using namespace std::chrono_literals;
+    std::counting_semaphore<64> ran{0};
+    std::atomic<int> ticks{0};
+    {
+        MaintenanceWorker worker{[&](const std::function<bool()>&) {
+                                     ++ticks;
+                                     ran.release();
+                                     return TickOutcome::idle;
+                                 },
+                                 1h};
+        yuzu::test::must_return_within(10s, "the first tick", [&] { ran.acquire(); });
+        worker.wake();
+        yuzu::test::must_return_within(10s, "the woken tick", [&] { ran.acquire(); });
+        CHECK(ticks == 2);
+    } // the destructor signals the thread out of its hour-long wait and joins it
+    CHECK(ticks == 2);
+}
+
+TEST_CASE("imprint worker: a tick that throws is contained and the worker keeps its place",
+          "[imprint][db][worker]") {
+    using namespace std::chrono_literals;
+    std::counting_semaphore<64> ran{0};
+    MaintenanceWorker worker{[&](const std::function<bool()>&) -> TickOutcome {
+                                 ran.release();
+                                 throw std::runtime_error("injected");
+                             },
+                             1h};
+    yuzu::test::must_return_within(10s, "the throwing tick", [&] { ran.acquire(); });
+    worker.wake();
+    yuzu::test::must_return_within(10s, "the next tick", [&] { ran.acquire(); });
+}

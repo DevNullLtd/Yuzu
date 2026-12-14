@@ -71,12 +71,20 @@ covers the wait for the slot and the call together.
   immediate `Busy`: its documented `call_in_progress` answer does not change.
 - Update (2026-11-28, #8071): the same function also serves the Windows leg (one process handle),
   with the same slot, the same constant and the same immediate `Busy`.
+- Update (2026-12-13): `hash_file_handle_bounded` answers `Busy` at once and does not wait, like
+  `read_proc_snapshot_bounded`. One hash can run for minutes on a deadline sized for its own file, so a
+  wait behind another file's hash would spend the caller's budget and mark a healthy slot abandoned.
+  Reversal: switch the call to `SlotWait::within_deadline`.
 
 ### D3. The worker owns every resource
 
 - The worker allocates and frees every OS buffer, COM pointer, COM apartment and handle on its own
   thread. Its arguments are its own copies.
 - The caller receives copied plain data, so after a deadline there is nothing for it to release.
+- A caller-held handle is duplicated on the calling thread, the only thread on which the source is known to
+  be open. The duplicate is the worker's own copy: the worker closes it and the data handle on its own
+  thread, inside its body, before it frees the slot. A call that is never admitted (`Busy`, `Abandoned`,
+  `Rejected`, a spent budget) closes its unused duplicate on the calling thread.
 - This covers COM (the VSS walk). It applies unchanged to a future `DeviceIoControl`, `ioctl` or
   IOKit call, each of which gets its own core function.
 
@@ -99,6 +107,10 @@ covers the wait for the slot and the call together.
   page bound is `Completed` with `truncated` or `no_progress` set, and it is partial: reporting
   actions write the rows and mark them `CONSTRAINED` + `PARTIAL`, and Echo skips the tick and keeps
   its baseline.
+- A multi-chunk content read (`yuzu::shared::fs_read::read_bounded`) that ends at its byte budget, its
+  deadline or its stop hook before end of file answers `partial`, keeping its bytes and its resume offset;
+  only a read that reached end of file answers `ok`. A consumer that needs the whole file takes `ok`, never
+  the absence of a failure.
 - `local_admins` and `group_members` write no member rows when a NetAPI call failed.
 - `shares.list` pages inside the plugin (`read_share_page` answers one page and carries neither
   flag). Its paging rule predates this decision and is unchanged: the row cap keeps the rows; a
@@ -119,9 +131,10 @@ covers the wait for the slot and the call together.
 
 ### D5. The plugin boundary
 
-- Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`
-  (which itself includes only `bounded_status.hpp` of this decision's headers), `file_content_read.hpp`,
-  `efi_variable_read.hpp` and the `win_*.hpp` headers only. It does not include `bounded_single_flight.hpp`.
+- Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`,
+  `process_detail_read.hpp` and `open_descriptor_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
+  `file_content_read.hpp`, `efi_variable_read.hpp` and the `win_*.hpp` headers only. It does not include
+  `bounded_single_flight.hpp`.
 - One transitive exception: `process_introspect` includes `proc_snapshot_read.hpp` for its status
   type, and that header includes the driver. Instantiating the driver there does not compile
   (`YUZU_AGENT_CORE_CONSUMER`).
@@ -173,7 +186,8 @@ covers the wait for the slot and the call together.
 | `register_session_task`, `unregister_session_task` | `win_session_task.hpp` (same) | `kSessionTaskRegisterDeadline` | 30000 ms | `g_register_slot` | one registration or one removal of the task |
 | `read_cert_store_names` | `win_cert_store_read.hpp` | `kCertStoreNamesDeadline` | 5000 ms | `g_cert_names_slot` | one `CertEnumSystemStore` of one location, up to 1,024 names |
 | `read_cert_store_page` | `win_cert_store_read.hpp` | `kCertStorePageDeadline` | 15000 ms | `g_cert_page_slot` | the open of one system store (read-only, existing-only) and both enumeration passes of one page: every identity into the page selector, then the bytes and the properties of the selected contexts, up to 256 items |
-| `read_cert_store_item_by_sha1` | `win_cert_store_read.hpp` | `kCertStoreFindDeadline` | 5000 ms | `g_cert_find_slot` | the read-only, existing-only open of one system store and one find by SHA-1 thumbprint; only the SHA-256 identity of the certificate found comes back (the protocols action's binding resolver, ADR-3010 D11). The store name is host data (the HTTP.sys `SslCertStoreName` value, an IIS store name), so a name that is not `valid_cert_store_name` (1 to 64 bytes of ASCII letters, digits, space, `_`, `-` and `.`: no computer prefix, path, colon or control byte) is refused before the worker starts, on every OS, as `open_error` 123. The open and the find keep their own errors (`open_error`, `find_error`): not found is only no such store (2) or `CRYPT_E_NOT_FOUND` from the find, and any other failure of either is a read that could not find out |
+| `read_cert_store_item_by_sha1` | `win_cert_store_read.hpp` | `kCertStoreFindDeadline` | 5000 ms | `g_cert_find_slot` | the read-only, existing-only open of one system store and one find by SHA-1 thumbprint; only the SHA-256 identity of the certificate found comes back (the protocols action's binding resolver, ADR-3010 D11). The store name is host data (the HTTP.sys `SslCertStoreName` value, an IIS store name), so a name that is not `valid_cert_store_name` (valid UTF-8 of 1 to 255 UTF-16 units, the length of a registry key name, with no backslash (so no computer prefix and no path), no control byte below 0x20, no DEL, no NUL and not a name made only of dots) is refused before the worker starts, on every OS, as `open_error` 123. The open and the find keep their own errors (`open_error`, `find_error`): not found is only no such store (2) or `CRYPT_E_NOT_FOUND` from the find, and any other failure of either is a read that could not find out |
+| `hash_file_handle_bounded` | `win_file_hash.hpp` | `kHandleHashBaseDeadline`, `kHandleHashFloorBytesPerSecond`, `kHandleHashDeadlineCeiling`, through `handle_hash_deadline(size)` | 2000 ms plus the file size at 4 MiB/s, at most 1,800,000 ms | `g_hash_slot` | one SHA-256 of a file the caller holds open: the duplicate of the handle (made on the calling thread, then the worker's own), one re-open with the data right (a separate file object, so the caller's position and the file's bytes do not move), the stamp before and after, and the reads of up to `max_bytes` in 64 KiB chunks. A second call while one is in flight answers `Busy` at once and does not wait: one hash runs as long as its own file needs, so a wait behind another file's hash would spend the caller's deadline. The worker takes its own stop point before the driver does and checks it, and the caller's cancel flag, before the data-right open and between two chunks (the flag also before the first query); a cancel after the last chunk does not discard a finished digest. The worker closes the duplicate and the data handle on its own thread, inside its body, before it frees the slot, however late the OS returns; a call whose worker never runs (`Busy`, `Abandoned`, `Rejected`, a spent budget) closes its unused duplicate on the calling thread. A directory, a device, a placeholder and a link are refused on the held handle before any data-right open, and a data handle that is not the same file, a stamp that moved or a file that ended short is `changed`, never a digest. The call enables no privilege and logs nothing per failure |
 
 Three macOS reads of the certificates `discover` action (`yuzu::agent`, `keychain_read.hpp`, ADR-3010) run on the same driver, each on its own slot, beside the older `read_keychain_bounded`, which stays on `bounded_call_ex` and is not touched:
 
@@ -220,9 +234,10 @@ chunk deadline early. What one call reads is confined: a regular file only, with
 followed, none on a refused mount or on a network, FUSE or pseudo filesystem, none the OS marks as a cloud
 placeholder or offline file at the open (a file that becomes one between that check and the read is read: the
 residual is stated in the `file_content_read.hpp` banner), and on macOS only with dataless materialisation switched off, else the call is
-refused. The refused-mount list is a test of spelling, so the reader reintroduces the D7 residual: a hang on a
-mount nothing refused abandons the worker and holds `g_content_slot` until the OS returns, and every call in
-between answers `Abandoned`.
+refused. The refused-mount list is a test of spelling (on macOS folded by the NFC-plus-case-fold name rule, each
+entry judged in both its Data-volume spellings), so the reader keeps the D7 residual for a mount nobody listed and
+for a spelling that fold does not equate: a hang on a mount nothing refused abandons the worker and holds
+`g_content_slot` until the OS returns, and every call in between answers `Abandoned`.
 
 `yuzu::agent::read_efi_variable` (`agents/core/include/yuzu/agent/efi_variable_read.hpp`, `kEfiVariableDeadline` 5000 ms,
 `g_efi_slot`) bounds one read of one UEFI firmware variable of a closed set of six (`PK`, `KEK`, `db`, `dbx`,
@@ -243,6 +258,29 @@ consumer, ADR-3010) and polices its `_for_test` seams. `O_NONBLOCK` keeps a FIFO
 open. A hang inside an open that the filesystem itself blocks abandons the worker and holds `g_efi_slot` until the OS
 returns, and every call in between answers `Abandoned`.
 
+`yuzu::agent::read_process_details` (`agents/core/include/yuzu/agent/process_detail_read.hpp`,
+`kProcessDetailDeadline` 10000 ms, `g_process_detail_slot`) bounds one listing of every process on every OS, up to
+16,384 rows. One deadline covers, on Linux, the `/proc` walk and for each process the directory open, the two `stat`
+reads, `status`, `io` and the descriptor count; on macOS, the one pid listing and for each process the bracketing
+resource-usage reads, the task and BSD info, the descriptor list and the architecture; on Windows, the one system
+snapshot and for each process one limited open, its times, its token queries and its machine query. A listing that
+stops at the row cap is `Completed` with `truncated` set and its rows; a listing whose OS enumeration did not finish
+is `Completed` with `listed` false and no rows. The measured worst healthy time is reported in the pull request.
+
+`yuzu::agent::read_open_descriptors` (`agents/core/include/yuzu/agent/open_descriptor_read.hpp`,
+`kOpenDescriptorsDeadline` 30000 ms, `g_open_descriptor_slot`) bounds one listing of what one process, or every
+process up to 16,384, has open, on Linux and macOS; on Windows it answers `Completed` with `unsupported` and starts
+no worker. One deadline covers the wait for the slot and, on Linux, the `/proc` walk, the agent's own four network
+tables once, for a named pid whose directory is absent one read of this process's own mount table (1 MiB at most),
+and for each process the two directory opens, two `stat` reads and, for each descriptor, one
+`readlinkat` and one `statx`; on macOS, the one pid listing and for each process the two resource-usage reads, the
+descriptor list and one libproc record per descriptor. The worker takes no new process or descriptor after three
+quarters of the deadline, so a listing the budget cut returns `Completed` with `cut_time_budget` and the rows it
+has, while a call that did not complete returns an empty list with outcome `failed`. Its test seam is declared in
+`agents/core/src/open_descriptor_read_seam.hpp`; no plugin may name the seam or the reader, and
+`tests/test_open_descriptors_lexical.py` fails on any plugin text that does. The measured worst healthy
+time is reported in the pull request. What a listing proves, and what it does not, is ADR-3012.
+
 The time of `read_usn_enum_page` grows with the unused records one call passes, not with its buffer,
 so its constant covers a limited gap only: the header states how large, and a caller that must cover
 more passes a longer deadline.
@@ -262,6 +300,10 @@ Measurement for `read_efi_variable` (2026-12-10, one arm64 UEFI virtual machine:
 A cold file, and a network or spinning disk, are not covered by these figures; D6 needs the deadline at least four times the worst healthy read on a real host, so a host that measures a chunk over 1,250 ms raises the constant.
 
 Measurement for `read_volumes` (2026-12-10, one Windows 11 host, an elevated administrator token, MSVC debug build, idle, three fixed volumes, one with a drive letter, none removable, none on a network and none unreadable; a throwaway test case in a scratch tree, not committed): ten consecutive calls each answered Completed with all three volumes. The calls took 0.274 ms at the fastest, 0.286 ms at the median and 0.834 ms at the slowest, the slowest being the first (cold) call. `kVolumesDeadline` is 15,000 ms, about 17,985 times the slowest, so D6's four-times rule holds with a wide margin. The three `volume` rows of the device record were 96, 91 and 92 bytes against the server's 144-byte row budget. The figures cover a healthy host with three volumes only: a host with many volumes, a removable or network volume, a slow disk, a non-administrator service account (where a volume open can be refused) and a wedged device are not measured, and a host whose healthy walk exceeds 3,750 ms raises the constant.
+
+Measurement for `hash_file_handle_bounded` (2026-12-13, one Windows host, native MSVC debug build, idle apart from the run, a solid-state disk; the hidden case `[win_file_hash_measure]` in `tests/unit/test_win_file_hash.cpp`, run as a user token and again as LocalSystem, both I/O modes, two passes each, on files the case had just written, in a directory inside the antivirus exclusion, so their pages were warm): the 1 MiB file took 0.014 to 0.021 s per call, the 64 MiB file 0.903 to 0.915 s (69.9 to 70.9 MiB/s), the 1 GiB file 14.55 to 20.05 s (51.1 to 70.4 MiB/s) and the 4 GiB file 58.46 to 64.35 s (63.7 to 70.1 MiB/s); every call answered `Completed` with outcome `ok`. The hash is CPU-bound at about 70 MiB/s in a debug build. `kHandleHashBaseDeadline` holds only if it is at least four times the slowest healthy 1 MiB call (4 x 0.021 s = 84 ms; 2000 ms is about 95 times), `kHandleHashFloorBytesPerSecond` only if it is at most a quarter of the slowest healthy large-file rate (51.1 / 4 = 12.8 MiB/s; 4 MiB/s is about 12 times below), and `kHandleHashDeadlineCeiling` only if a 4 GiB file at the floor rate fits under it (1024 s plus the base is 17.1 minutes against the 30-minute ceiling; the slowest measured 4 GiB call took 64.35 s), so the three constants stay. The caller sizes its deadline with `handle_hash_deadline(size)` and the call clamps it to the ceiling. `ReOpenFile` with the open-reparse-point flag added the data right to a handle opened with attribute-read and synchronize only, under both tokens. Not covered by these figures: a release build, a spinning disk, a network share and ReFS. The hidden case writes each file with no cache, so its first pass is cold, and takes its directory from `YUZU_TEST_FILE_HASH_RATE_DIR`: run on a directory outside the exclusion, idle and under a saturating load, it measures a cold file, a path outside the exclusion and a loaded disk. A host that measures a healthy rate under 16 MiB/s or a healthy 1 MiB call over 500 ms raises the constant. A disk that stalls in the middle of a file is not a healthy rate: the call returns `TimedOut` at the deadline and the worker stays abandoned until the OS returns.
+
+Measurement for `hash_file_handle_bounded`, cold and loaded (2026-12-14, the same Windows host and build, on a renamed copy of the test binary and a data directory that Defender's `Get-MpPreference` does not exclude; no exclusion setting was changed). Idle host, cold and warm passes, both I/O modes: the slowest 1 MiB call took 0.023 s (the base deadline is 87 times that), the slowest healthy rate was 34.3 MiB/s on a cold 4 GiB read (the floor of 4 MiB/s has an 8.6x margin) and the slowest 4 GiB call took 119 s (four times that is 8 minutes, under the 30-minute ceiling), so all three constants hold at the D6 margin on an idle host. Known limit: under a saturating load made by another process on the same volume, a cold 1 GiB read took about 910 s (1.13 MiB/s), which is below the floor, and four times that exceeds the ceiling, so a saturated disk times out. The call answers a retryable `TimedOut` at its deadline and never a wrong digest. The loaded figure comes from a run cut short and reconstructed from a two-second sampler; it is not repeated on a release build, a spinning disk, a network share, ReFS or a milder load. Owner ruling 2026-12-14: the idle result is the healthy time the constants are set from, and the loaded limit stays recorded here.
 
 ### D7. Not covered; stays in #3925
 

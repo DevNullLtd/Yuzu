@@ -1108,6 +1108,37 @@ std::expected<int, StoreReadError> ApprovalManager::pending_count_checked() cons
 }
 
 std::expected<int, StoreReadError>
+ApprovalManager::pending_count_by_submitter_checked(const std::string& submitted_by) const {
+    if (!open_) {
+        spdlog::warn("ApprovalManager::pending_count_by_submitter_checked degraded: store not open");
+        return std::unexpected(StoreReadError{"database not open"});
+    }
+    if (submitted_by.empty())
+        return std::unexpected(
+            StoreReadError{"pending approval count by submitter: empty submitter", ""});
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        spdlog::warn(
+            "ApprovalManager::pending_count_by_submitter_checked degraded: pool exhausted");
+        return std::unexpected(
+            StoreReadError{"approval store temporarily unavailable (pool exhausted)"});
+    }
+
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "SELECT COUNT(*) FROM approval_manager.approvals "
+        "WHERE status = 'pending' AND submitted_by = $1",
+        std::vector<std::string>{submitted_by});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::warn("ApprovalManager::pending_count_by_submitter_checked degraded: query failed: {}",
+                     PQresultErrorMessage(res.get()));
+        return std::unexpected(StoreReadError{
+            std::string("read failed: ") + PQresultErrorMessage(res.get()), result_sqlstate(res)});
+    }
+    return static_cast<int>(to_i64(col(res.get(), 0, 0)));
+}
+
+std::expected<int, StoreReadError>
 ApprovalManager::pending_count_for_checked(const std::string& submitted_by) const {
     if (!open_) {
         spdlog::warn("ApprovalManager::pending_count_for_checked degraded: store not open");

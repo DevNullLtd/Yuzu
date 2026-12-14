@@ -95,6 +95,71 @@ TEST_CASE("mac rules: a session that is not a target is not one", "[session_brid
     REQUIRE(r.targets.size() == 1);
     CHECK(r.targets[0].account == "kit");
     CHECK(r.targets[0].user_key == "uid:503");
+    // kim is signed in off the console: a background target, never a target.
+    REQUIRE(r.background.size() == 1);
+    CHECK(r.background[0].account == "kim");
+}
+
+TEST_CASE("mac rules: a signed-in user off the console is a background target",
+          "[session_bridge][mac_rules]") {
+    SECTION("the account key is uid:<decimal> and the session id is the audit session id") {
+        const auto r = resolve_mac_sessions(read_of({session(501, 100015, "kim", false)}));
+        REQUIRE(r.state == ListingState::usable);
+        CHECK(r.targets.empty());
+        REQUIRE(r.background.size() == 1);
+        CHECK(r.background[0].session_id == 100015);
+        CHECK(r.background[0].account == "kim");
+        CHECK(r.background[0].user_key == "uid:501");
+    }
+    SECTION("login not done, or root, is in neither list") {
+        const auto r = resolve_mac_sessions(read_of({
+            session(502, 100016, "sam", /*on_console=*/false, /*login_done=*/false),
+            session(0, 100017, "root", false),
+        }));
+        REQUIRE(r.state == ListingState::usable);
+        CHECK(r.targets.empty());
+        CHECK(r.background.empty());
+    }
+    SECTION("a uid with a console row and a background row is one console target") {
+        const auto r = resolve_mac_sessions(
+            read_of({session(501, 100015, "kim", true), session(501, 100099, "kim", false)}));
+        REQUIRE(r.state == ListingState::usable);
+        REQUIRE(r.targets.size() == 1);
+        CHECK(r.targets[0].session_id == 100015);
+        CHECK(r.background.empty());
+    }
+    SECTION("a uid is one background target however many rows it has") {
+        const auto r = resolve_mac_sessions(
+            read_of({session(501, 100015, "kim", false), session(501, 100099, "kim", false)}));
+        REQUIRE(r.background.size() == 1);
+        CHECK(r.background[0].session_id == 100015);
+    }
+    SECTION("a malformed account name in a background row makes the whole list unavailable") {
+        for (const auto& name : {std::string{}, std::string(257, 'a'), std::string{"a\nb"}}) {
+            const auto r = resolve_mac_sessions(
+                read_of({session(501, 100015, "kim", true), session(502, 100016, name, false)}));
+            CHECK(r.state == ListingState::unavailable);
+            CHECK(r.targets.empty());
+            CHECK(r.background.empty());
+        }
+    }
+    SECTION("the limit counts on-console rows only") {
+        std::vector<GuiSession> rows{session(500, 100000, "u0", true)};
+        for (std::uint32_t i = 0; i <= kMaxCallSessions; ++i)
+            rows.push_back(session(600 + i, 200000 + i, "b" + std::to_string(i), false));
+        const auto r = resolve_mac_sessions(read_of(rows));
+        REQUIRE(r.state == ListingState::usable);
+        CHECK(r.targets.size() == 1);
+        CHECK(r.background.size() == kMaxCallSessions + 1);
+    }
+    SECTION("too many on-console rows leaves no background target") {
+        std::vector<GuiSession> rows{session(900, 300000, "bg", false)};
+        for (std::uint32_t i = 0; i <= kMaxCallSessions; ++i)
+            rows.push_back(session(500 + i, 100000 + i, "u" + std::to_string(i), true));
+        const auto r = resolve_mac_sessions(read_of(rows));
+        CHECK(r.state == ListingState::too_many);
+        CHECK(r.background.empty());
+    }
 }
 
 TEST_CASE("mac rules: an unknown list is unavailable, never an empty usable one",

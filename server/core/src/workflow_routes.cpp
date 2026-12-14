@@ -6,6 +6,7 @@
 #include "query_int_parse.hpp" // strict_stoi/strict_stoll (#4644)
 #include "stream_authority_api.hpp" // #7815: the stream authority seam of GET /sse/executions/{id}
 #include "dispatch_denial_text.hpp" // describe_dispatch_denial: the shared wording of a build-time denial (ADR-3011)
+#include "dispatch_secrets.hpp"     // secret_reference_refusal: the one reference check (ADR-3011)
 #include "dispatch_destructive_gate.hpp" // BR-001: evaluate_destructive_targeting / requires_explicit_targets
 #include "dispatch_target_shape.hpp" // check_targeting_shape — the omitted-vs-supplied rule (#2500)
 #include "dispatch_zero_reach.hpp"   // #2673: the shared no-targets wording
@@ -3897,6 +3898,46 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                                          "instruction's parameter schema and "
                                                          "re-call; nothing was dispatched and no "
                                                          "approval ticket was created."}),
+                        "application/json");
+                    return;
+                }
+            }
+        }
+
+        // A value typed into the row's secret-reference field is stored nowhere unless it is a
+        // well-formed reference (ADR-3011): judged BEFORE the approval gate and the execution
+        // row, which carry the parameters. The refusal names the class, never the value. An
+        // unwired registry is answered 503 below, after the gate, as for every other pair.
+        if (capability_registry) {
+            if (const auto cap = capability_registry->classify(def.plugin, def.action)) {
+                if (const auto refused = detail::secret_reference_refusal(*cap, params)) {
+                    const auto text = describe_dispatch_denial(
+                        refused->reason, def.plugin, def.action, *refused, DenialSurface::kRest);
+                    const std::string_view reason_label = detail::to_string(refused->reason);
+                    // Counted and logged as the chokepoint would count and log it, so the
+                    // refusal reads the same here as on every other execute surface; the line
+                    // names the pair, the reason and the caller, never a parameter value.
+                    spdlog::warn("dispatch denied: {}:{} reason={} securable={} caller={}",
+                                 audit_token(def.plugin), audit_token(def.action), reason_label,
+                                 audit_token(refused->securable), audit_token(session->username));
+                    if (metrics) {
+                        try {
+                            metrics
+                                ->counter("yuzu_server_dispatch_denied_total",
+                                          {{"reason", std::string(reason_label)}})
+                                .increment();
+                        } catch (...) { // NOLINT(bugprone-empty-catch)
+                            // observability must never fail the request
+                        }
+                    }
+                    if (audit_fn)
+                        audit_fn(req, "instruction.execute", "denied", "instruction", def_id,
+                                 "reason=" + std::string(reason_label));
+                    res.status = denial_http_status(text.cls);
+                    res.set_content(
+                        detail::a4_error(res, text.message,
+                                         {.remediation = text.remediation,
+                                          .reason = detail::to_string(refused->reason)}),
                         "application/json");
                     return;
                 }

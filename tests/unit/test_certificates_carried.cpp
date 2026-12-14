@@ -532,10 +532,15 @@ std::vector<std::string> slice_rows(const cd::ReadFn& read) {
     return rows_of({cd::Source{"test:/r", "file", read}});
 }
 
+/// The accounts of a device whose account list is known whole and names no account: every directory is the machine's.
+std::shared_ptr<const scan::Accounts> known_accounts() {
+    return std::make_shared<const scan::Accounts>();
+}
+
 /// A slice over the real source of a scan root over `tree`, with the keystore password the action delivered (or none).
 std::vector<std::string> scan_rows(Tree& tree, const char* operator_password = nullptr) {
     std::vector<cd::Source> plan;
-    plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), operator_password));
+    plan.push_back(scan::scan_source({"/r", 2}, tree.leg(), operator_password, known_accounts()));
     return rows_of(std::move(plan));
 }
 
@@ -1907,7 +1912,7 @@ TEST_CASE("carried layers: a layer root never receives the delivered secret", "[
     docker_image(tree, 1, {{"opt/k.p12", sealed}});
     // the control: a machine root opens the keystore with the delivered password
     std::vector<cd::Source> machine;
-    machine.push_back(scan::scan_source({"/r", 2}, tree.leg(), op::kPassword));
+    machine.push_back(scan::scan_source({"/r", 2}, tree.leg(), op::kPassword, known_accounts()));
     CHECK(any_row_has(run_plan(std::move(machine)).rows, "operator_password"));
     // the same keystore in a layer stays locked: the store source is built with no password to hold
     const Paged layered = run_plan(layer_plan(tree));
@@ -2131,9 +2136,11 @@ TEST_CASE("carried layers: a metadata file of several chunk calls is read twice 
             return offset == 0 && before == 1 ? std::optional{answer} : std::nullopt;
         };
         CHECK(fs.read_small(file, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes).state == layers::ReadState::permission_denied);
-        tree.per_offset.clear();
-        answer = cd::rd::ReadStatus::io;
-        CHECK(fs.read_small(file, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes).state == layers::ReadState::failed);
+        for (const auto other : {cd::rd::ReadStatus::io, cd::rd::ReadStatus::busy}) {
+            answer = other;
+            tree.per_offset.clear();
+            CHECK(fs.read_small(file, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes).state == layers::ReadState::failed);
+        }
     }
     SECTION("a second read the stop cuts is stopped, never a change") {
         Tree tree;
@@ -2176,7 +2183,8 @@ TEST_CASE("carried layers: a metadata file of several chunk calls is read twice 
     }
     SECTION("a read that fails after a chunk counts that chunk, and the failed chunk call is charged what it asked") {
         // the failed call delivers no byte but may have read them (ADR-3010 D10a): it is charged its asked size
-        for (const auto status : {cd::rd::ReadStatus::io, cd::rd::ReadStatus::changed, cd::rd::ReadStatus::unanswered}) {
+        for (const auto status : {cd::rd::ReadStatus::io, cd::rd::ReadStatus::busy, cd::rd::ReadStatus::changed,
+                                  cd::rd::ReadStatus::unanswered}) {
             Tree tree;
             const layers::StoreFs fs = make(tree);
             tree.fail = [status](std::uint64_t offset, std::size_t) -> std::optional<cd::rd::ReadStatus> {

@@ -1050,9 +1050,10 @@ workers, gated SOLELY by `AuthRoutes::require_fleet_read` (#3290 Phase 2):
   out-of-scope devices within the scanned window(s), a bounded and audited signal that
   out-of-scope matches exist. A page there can be empty with a non-null `next_cursor`: keep
   paging until it is `null`. This is distinct from the generic
-  `query_inventory` / `get_agent_inventory` tools, which read a *separate*
-  generic blob store on `Infrastructure:Read` and do **not** surface this typed
-  software data.
+  `query_inventory` / `list_inventory_tables` / `get_agent_inventory` tools, which
+  read a *separate* generic blob store on `Inventory:Read` (also through the
+  fleet-read check, so a management-group-confined caller reads only its own
+  devices) and do **not** surface this typed software data.
 - **On store degradation (authoritative reads, ADR-0016 §7):** if the Postgres
   store cannot be read (pool-acquire timeout or query error), the tool returns a
   JSON-RPC error (`kInternalError`) rather than an empty result. Treat any error
@@ -1191,6 +1192,20 @@ same class as the `install_id` churn noted for a concurrent resync). A continuat
 a position count, so a long run of out-of-scope rows costs proportionally more to resume, and
 a statement timeout there degrades the page to a 503 (tracked in #5698). A continuation that would pass over more than 100 000 out-of-scope rows since the last row served is refused (the dashboard shows the same text as a notice) (`cursor refused: more than 100000 rows outside the caller's scope were passed since the last row served; narrow the filter (name, version or agent_id) and restart from the first page, or page with a scope of at most 10000 devices`): in page mode that is 25 consecutive empty pages of the maximum size, and an export, which reads up to 10 000 rows per request, reaches it after a few continuations. The limit is checked when a cursor is presented, so a `next_cursor` the server handed out can itself be refused on use; narrow the filter and restart from the first page, or page with a scope of at most 10 000 devices. Keep paging until
 `next_cursor` is `null`.
+
+### Generic inventory blobs, and why the store is usually empty
+
+The generic blob store (`InventoryStore`) holds one stored JSON text per device and source for sources that have no typed store of their own. It is read by `GET /api/v1/inventory/tables`, `GET /api/v1/inventory/{agent_id}/{plugin}`, `POST /api/v1/inventory/query` and `/evaluate`, the legacy `/api/inventory/*` routes, the MCP tools `query_inventory`, `list_inventory_tables` and `get_agent_inventory`, and the `from-inventory-query` result-set producer.
+
+Confinement of these reads to a caller's own devices applies only while RBAC enforcement is on (it is off by default); with it off, every authenticated non-engine caller reads unconfined. A service-scoped token is refused in both states.
+
+**On a stock deployment this store is empty, and an empty answer from those reads is normal, not a fault.** The agent's daily sync registers five sources (`installed_software`, `app_perf`, `device_ci`, `software_licensing` and `app_usage`), and every one of them is a typed source that is skipped by this store. The only writer of the generic store is the gateway-proxied inventory report (`ProxyInventory`), and it stores only a report key that is not a typed source (the direct `ReportInventory` path has no generic write). So rows appear only when a source outside the typed set reports through a gateway. Typed software data is read through the software routes and `query_installed_software`, not these.
+
+Reads of this store are confined to the caller's own devices (the scope is applied inside the query, on every page and before `limit`), the MCP tools are gated on `Inventory:Read`, and a row whose stored text nests deeper than the shared depth bound is left out of a read and counted (see Troubleshooting below).
+
+**Per-device limit on the fleet-wide reads.** In `POST /api/v1/inventory/evaluate` and in a result set created from an inventory query, a device whose generic records visible to that read are more than 32, or more than 1 MiB (each record counting its data, both ids and 8 bytes, the same measure the 8 MiB read budget uses), is left out of the read whole and named in the response (`excluded_agents`, at most 100, and `excluded_agent_count`). The limits are fixed; there is no server flag. Left-out devices also count in the new result set's `agents_unanswered`, so it reads `partial`: all of them with no `parent_id`, only the members of the parent with one (all of them when more than 100 were left out). `excluded_agents` and `excluded_agent_count` in the response are those of the read, which is made before `conditions` and `parent_id` apply. This read limit refuses and deletes nothing, and the paged reads return the device's rows. The limit stops one device from filling the read budget, not several together. See "Generic inventory per-device read limit" in the server administration guide.
+
+**Sources per device.** Ingest refuses a new generic source name from a device that already holds 1,000 (entries written at the same moment can pass that by the number in flight). The refused entry is dropped and counted (`reason="source_limit"`); a name already held is still written.
 
 ### Exporting the installed-software inventory
 
@@ -1358,7 +1373,35 @@ place, **Hardware** and **Software**, each its own page:
     manufacturer, model, serial, system UUID, domain/OU, BIOS, CPU, memory, primary/all
     MAC addresses (each now its own wrapping chip, not one comma-joined line that used
     to run off the page), NIC count, OS name/version/build, architecture, and
-    first/last-synced times. Audited `inventory.device.ci` (behavioural-PII tier). A
+    first/last-synced times. Audited `inventory.device.ci` (behavioural-PII tier). Between
+    the Firmware and Network grids sit the **Identity** block (chassis type and serial, asset tag, board
+    vendor, product and serial, machine-ID hash and algorithm, each group with its source and
+    its status) and one table per stored section in registry order: **Processors**,
+    **Memory**, **Disks**, **Swap**, **Volumes**, **Partitions**, **Storage topology**,
+    **Fibre Channel adapters** and **iSCSI sessions**.
+    They are the sections, statuses, reasons, sources and rows that
+    `GET /api/v1/hardware/{id}` serves, and every status is written in words: **OK**,
+    **Constrained** (rows shown, with the reason), **Unavailable** or **Permission denied**
+    (the reason, no table), **Status not reported**, **Unrecognised status** (the value shown
+    verbatim) and **Rows withheld**. A reason the page has words for is written in words; any
+    other reason is shown as its token: the plugin's own tokens are listed in the Result status
+    table of the hardware plugin README (`agents/plugins/hardware/README.md`), and a server or
+    agent integrity token the section's own verdict does not back is shown verbatim (the server's
+    tokens are described under Versioned record (v2) below). A section whose stored rows fail the server's integrity
+    check (a row-count or content-digest mismatch) reads **Rows withheld** and shows no rows;
+    one the server could not verify shows its rows with the note **Integrity not verified**.
+    **No rows reported** is printed only for an OK or Constrained section with an empty row
+    list, never for a section that is unavailable or denied. An empty cell is a dash, and a
+    row value the device reported, including `unknown`, is shown as reported. A device with
+    no stored sections reads **No stored sections for this device.** A failed read
+    of the stored sections shows one **Stored sections could not be read** banner and keeps
+    the Identity values. A line under the tables states that SAN is not part of the device
+    record in this build. Opening the Overview lens reads the record and its sections in one
+    snapshot and counts section integrity faults in `yuzu_hardware_section_integrity_total`
+    as a REST record read does; the other lenses, and each **Sync now** poll tick while it waits
+    for a newer record, read the record alone, and the tick that sees the newer record reads the
+    sections once and renders the page. The **Stored data…** entry point is the last element of
+    the lens. A
     **Sync now** button (new) requests an immediate out-of-cycle daily sync — a source
     picker (or "all") — instead of waiting for the ~24h cadence; the panel then polls
     until the CI store's freshness stamp passes the request time, with an honest note if
@@ -1719,7 +1762,7 @@ and its stored record is deleted 37 days after its last contact.
 
 Inventory reads are governed by the **`Inventory`** RBAC securable
 (`Inventory:Read`), granted by default to the Administrator, ITServiceOwner,
-PlatformEngineer, Viewer, and Operator roles. (The gate applies to the
+PlatformEngineer, Viewer, Operator and ForensicsAnalyst roles. (The gate applies to the
 inventory REST/MCP surfaces; direct database access is governed by your Postgres
 credentials.)
 
@@ -1881,6 +1924,8 @@ parse, so a syntactically malformed but shallow blob passes it untouched, is
 stored, and is caught only at read time as `parse_error_excluded` - there is
 no write-time signal for that shape.
 
+**A generic inventory read is missing a row, `results_excluded_by_poison` or `results_excluded_by_size` is non-zero, or `GET /api/v1/inventory/{agent_id}/{plugin}` answers `404` for a device that reported.** The row was left out on read, and the counts say so: `results_excluded_by_poison` is the number of rows whose stored text nests deeper than the shared depth bound (the single-record read answers `404` for such a row, the same as for an absent one), and `results_excluded_by_size` is the number of rows too large for the response budget on their own. Ingest rejects an over-depth blob (the `rejected_depth` outcome above, with the `YuzuInventoryGenericBlobRejectedDepth` alert), so a row that is excluded on read was written to the database directly. There is no metric for the read-side exclusion. On the versioned REST routes and the MCP tools the count in the response is the only signal; the legacy `/api/inventory/*` routes and the evaluator (`POST /api/v1/inventory/evaluate`, `from-inventory-query`) also write a WARN log line naming the agent and plugin (`excluding agent=<id> plugin=<name> - data_json nests too deeply`). To clear it, find the row in the database (`inventory_store` schema) and delete it; a replacement with a valid depth is served on the next read. A row outside the caller's management-group scope also reads as `404` or as no row, with no count: check the caller's scope before suspecting the data.
+
 **A `need_full` spike right after deploying the blob-v2 release is expected.**
 The v2 contract reformats the canonical content hash (12 fields instead of 4),
 so every agent's first post-upgrade report mismatches its stored v1 hash and the
@@ -1952,16 +1997,27 @@ ingest is failing. Four further series sharpen the picture:
   rollout, or in a mixed-version fleet) contributes zero even when its collector is
   skipping, so a zero gauge does not establish that all collectors are healthy.
 - `yuzu_inventory_ingest_dropped_total{reason}` (counter, reason ∈ `store_not_open` /
-  `pool_acquire_timeout` / `query_error` / `invalid_key` / `stale`) — generic-store
-  (ADR-0037) upsert calls that did not persist. Ingest is fail-soft (the next
+  `pool_acquire_timeout` / `query_error` / `invalid_key` / `source_limit` / `stale`) — generic-store
+  (ADR-0037) upsert calls that did not persist. `invalid_key` is a blank key, or a
+  plugin name over 128 bytes (or an agent id over 256 bytes), which is dropped with a
+  sampled `WARN` while the report's other entries are stored. That refusal is permanent: an
+  over-bound key is refused on every report. An `invalid_key` refusal is not fail-soft: nothing
+  repairs it until the entry changes, and `YuzuInventoryReportEntriesRefused` fires on one.
+  `source_limit` is a new source name from a device that already holds 1,000 generic records;
+  it is refused on every report the same way, and the same alert fires on one.
+  For the other reasons ingest is fail-soft (the next
   changed/full report re-sends the blob, bounded by the weekly full floor), so alert on a
   **sustained rate**, never on presence;
   `reason="stale"` in particular spikes benignly for the duration of a server clock
   step-back and self-heals (the stale-overwrite guard compares receipt-clamped
   timestamps).
-  `YuzuGenericInventoryPersistenceDropped` warns only after a non-`stale` reason's rate
-  remains non-zero for 15 minutes, avoiding alerts for a single self-healing report or
-  expected clock-step stale suppression.
+  `YuzuGenericInventoryPersistenceDropped` warns only after the rate of a reason other
+  than `stale`, `invalid_key` or `source_limit` remains non-zero for 15 minutes, avoiding alerts
+  for a single self-healing report or expected clock-step stale suppression;
+  `invalid_key` and `source_limit` refusals are left to `YuzuInventoryReportEntriesRefused`.
+- `yuzu_inventory_bulk_read_excluded_devices_total` (counter): devices the fleet-wide reads
+  (evaluate and from-inventory-query) left out for the per-device limit, summed over reads, so
+  one device counts once per read. Present at 0 on every boot.
 - `yuzu_inventory_typed_purge_rows_total` (counter) — stray typed-source rows removed from the
   generic store by the background boot purge. Present at 0 on every boot; it rises only after
   an upgrade or rollback that left such rows. The pass runs once per boot and then stops, so a
@@ -1973,10 +2029,12 @@ ingest is failing. Four further series sharpen the picture:
   stray rows stay unreadable meanwhile. Any non-zero value after a boot is worth a look at the
   Postgres pool, not a page. Readiness does not depend on the pass.
 - `yuzu_inventory_query_truncated_total` (counter) — generic-store reads that hit their
-  row cap or 8 MiB aggregate payload cap. A non-zero rate on the result-set
-  producer path pairs with 503s from
+  row limit (which includes an ordinary full page of the paged query) or the 8 MiB
+  aggregate payload cap. On the result-set producer path a cut read pairs with 503s
+  (`INVENTORY_QUERY_TRUNCATED: row_cap` or `byte_cap`) from
   `POST /api/v1/result-sets/from-inventory-query` (see #2633); on
-  `/inventory/evaluate` it pairs with `result_truncated_by_cap: true` responses.
+  `/inventory/evaluate` it pairs with `truncated: true` and `truncated_reason`
+  (and `result_truncated_by_cap: true`) responses.
 
 
 The **catalogue rollup** (the `/software` page's precomputed counts, refreshed
@@ -2200,11 +2258,18 @@ and levels the agent sends.
 - **Versioned record (v2).** The server also stores a versioned record that adds
   chassis (type, serial, asset tag), baseboard (vendor, product, serial) and a hashed
   machine-id, each with its source, plus typed per-device rows for CPUs, DIMMs, disks,
-  swap, volumes, partitions and storage topology, each section with its own status.
-  Partitions are read on Windows only so far (Linux and macOS report `<os>:planned`, meaning
-  not read; storage topology is planned everywhere). The stored sections are served by
-  `GET /api/v1/hardware/{id}` and the MCP `get_hardware_ci` tool (they are not rendered in the
-  dashboard Hardware pages yet).
+  swap, volumes, partitions, storage topology, Fibre Channel adapters and iSCSI sessions, each section with its own
+  status.
+  Volumes and partitions are read on Linux from the mount table and sysfs (partitions also on
+  Windows and macOS), storage topology on macOS (APFS containers on internal physical disks) and
+  on Linux from sysfs, where it reads `constrained` whenever it lists a layer or meets an LVM
+  layer it cannot list; Windows reports `windows:planned` for topology, meaning not read; Fibre
+  Channel adapters and iSCSI sessions are planned everywhere. A Mac reports chassis, baseboard and
+  machine-id as unsupported (`macos:public_smbios_api:absent`, `macos:os_machine_id:absent`),
+  and its one DIMM row is the memory total, constrained `macos:per_dimm_api:absent`; its swap
+  row is what macOS has allocated at collection time, so the total moves. The stored sections are served by
+  `GET /api/v1/hardware/{id}` and the MCP `get_hardware_ci` tool, and the Overview lens of the
+  device's Hardware page renders them.
   `blob_version` says which format an agent last sent. A device whose agent is still on
   the original format has **no** section rows stored — read that as "not stored", not
   "the device has none". A section reported `constrained` with reason `server_cap:<n>`
@@ -2220,8 +2285,8 @@ and levels the agent sends.
   rows read are **not** the values the agent reported. This holds even when the agent's own level
   was already `constrained` (for example `server_cap:<n>`). Only a full device-record sync
   repairs either. A damaged stored digest alone, with intact rows, is withheld the same way. The
-  stored rows stay in the database (read them with SQL if you need to inspect them; neither REST
-  nor MCP shows them). A lost row
+  stored rows stay in the database (read them with SQL if you need to inspect them; none of the
+  Hardware page, REST and MCP shows them). A lost row
   reports `server:row_count_mismatch` alone. A third token, `server:content_digest_unverifiable`,
   means this **server** could not compute the digest to compare (its digest provider failed, an
   OpenSSL fault): the section is served `constrained` and incomplete with the rows that were read,
@@ -2259,7 +2324,7 @@ and levels the agent sends.
   token). A section
   whose row count already disagrees reports the count token alone, and an `unavailable` or
   `permission_denied` section is never compared.
-  Chassis, board and DIMM serial numbers are personal data on the same footing as the
+  Chassis, board and DIMM serial numbers, the Fibre Channel port and node WWNs and the iSCSI initiator, target and portal values (declared, and read on no OS in this build) are personal data on the same footing as the
   device serial and system UUID. Agents keep working unchanged; upgrade the server
   before the agents.
 - **Bulk pull.** To read every stored record without one call per device, page through

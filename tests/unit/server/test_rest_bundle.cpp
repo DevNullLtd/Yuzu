@@ -95,6 +95,9 @@ struct BundleHarness {
     /// step whose `plugin.action` equals `deny_step` is refused Forbidden (a missing grant or the
     /// ceiling); `wire_authorizer=false` leaves it unwired (the route then fails CLOSED).
     std::string deny_step;
+    /// A step whose `plugin.action` equals this declares `secret_ref` as its secret parameter
+    /// (ADR-3011): the dry run returns that row, so the route can judge the reference.
+    std::string secret_ref_step;
     bool wire_authorizer = true; ///< set by the constructor (routes are registered there)
     std::vector<std::string> authorized; ///< every `plugin.action` the authorizer was asked about
     int dispatch_sent = 1;
@@ -218,7 +221,7 @@ struct BundleHarness {
                                           return std::unexpected(yuzu::server::detail::DispatchDenial{
                                               yuzu::server::detail::DispatchDenialReason::Forbidden,
                                               "UserManagement", yuzu::server::authz::Operation::Read});
-                                      return yuzu::server::CommandCapability{
+                                      yuzu::server::CommandCapability cap{
                                           .plugin = "unused",
                                           .action = "unused",
                                           .dispatch_class = yuzu::server::DispatchClass::ReadOnly,
@@ -228,6 +231,10 @@ struct BundleHarness {
                                           .risk_tier = yuzu::server::authz::RiskTier::Low,
                                           .system_reserved = false,
                                           .execute_gate = yuzu::server::ExecuteGate::None};
+                                      if (!secret_ref_step.empty() &&
+                                          authorized.back() == secret_ref_step)
+                                          cap.secret_param = "secret_ref";
+                                      return cap;
                                   }}
                                 : RestApiV1::AuthorizeDispatchFn{});
     }
@@ -435,6 +442,36 @@ TEST_CASE("POST /api/v1/bundles refuses the WHOLE bundle when the dry run refuse
         CHECK(status == 500);
         CHECK(unwired.calls.empty());
     }
+}
+
+// The REST twin of the MCP execute_bundle check (ADR-3011): a value typed into a step's
+// secret-reference field is refused with the whole bundle, before any step is sent or recorded.
+TEST_CASE("POST /api/v1/bundles refuses the whole bundle when a step's secret reference is "
+          "malformed: nothing is sent and the value is stored nowhere",
+          "[pg][bundle][rest][dispatch_secrets][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BundleHarness h(pool);
+    h.secret_ref_step = "users.logged_on";
+    int status = 0;
+    auto j = h.post("/api/v1/bundles",
+                    R"({"agent_id":"agent-1","steps":[{"plugin":"os_info","action":"uptime"},)"
+                    R"({"plugin":"users","action":"logged_on","params":{"secret_ref":"Hunter2 Sentinel-LITERAL"}}]})",
+                    status);
+    CHECK(status == 400);
+    CHECK(h.calls.empty()); // the first, admitted step was NOT sent either
+    CHECK(j["error"]["reason"] == "secret_not_configured");
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].verb == "bundle.dispatch");
+    CHECK(h.audits[0].result == "denied");
+    CHECK(h.audits[0].detail.find("reason=secret_not_configured users:logged_on") !=
+          std::string::npos);
+    CHECK(h.metrics.counter("yuzu_server_dispatch_denied_total",
+                            {{"reason", "secret_not_configured"}}).value() == 1.0);
+    for (const auto& a : h.audits)
+        CHECK(a.detail.find("Sentinel-LITERAL") == std::string::npos);
+    CHECK(j.dump().find("Sentinel-LITERAL") == std::string::npos);
+    CHECK(j.dump().find("Hunter2") == std::string::npos);
 }
 
 TEST_CASE("POST /api/v1/bundles holds a service-scoped token to the ITServiceOwner ceiling through the REAL chokepoint (#9162)",

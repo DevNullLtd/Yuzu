@@ -957,6 +957,7 @@ yuzu_server_core_lib = static_library(
     'src/dex_app_version_failures_owner.cpp',
     'src/inventory_ingestion.cpp',
     'src/inventory_store.cpp',
+    'src/inventory_model.cpp', # pure shared generic-inventory read model (REST v1, legacy and MCP reads)
     'src/software_inventory_store.cpp',
     'src/vuln_finding_store.cpp',
     'src/product_normalize.cpp',
@@ -1154,6 +1155,7 @@ yuzu_server_routes_lib = static_library(
     'src/settings_pki_ui.cpp',
     'src/execution_mutation.cpp', # cancel/rerun REST v1 + MCP twins: one admit-audit-effect sequence
     'src/mcp_instruction_execute.cpp', # MCP twin of POST /api/instructions/{id}/execute: bounds + JSON-RPC rendering over instruction_execute
+    'src/mcp_file_search_job.cpp', # MCP twins of the four file search job routes: gate order + audit rows over the routes' ports
     'src/mcp_instruction_authoring.cpp', # MCP twins of the instruction-definition / instruction-set authoring routes (#2146 batch C): store sequences + JSON-RPC rendering
     'src/command_v1_routes.cpp', # POST /api/v1/commands: the REST v1 twin of /api/command + MCP execute_instruction (#2146)
     'src/instruction_execute_routes.cpp', # POST /api/v1/instructions/{id}/execute

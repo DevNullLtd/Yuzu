@@ -2068,7 +2068,7 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyInventory(grpc::ServerContext* con
     // (kTypedInventorySources, typed_inventory_sources.hpp) are persisted via their
     // own normalized stores + shared seams below — skip them here, or they
     // double-store into the generic InventoryStore. That generic store is read on
-    // Infrastructure:Read (query_inventory/get_agent_inventory), so a typed source
+    // Inventory:Read (query_inventory/get_agent_inventory), so a typed source
     // leaking into it bypasses its own securable AND breaks direct/gateway parity
     // (the direct ReportInventory path has no generic loop). is_typed_inventory_source
     // is the single skip-list — a new typed source registers there (ADR-0016 §5).
@@ -2170,7 +2170,7 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyInventory(grpc::ServerContext* con
                          agent_id);
         }
     }
-    // Typed software_licensing via its shared seam (ADR-0024 Decision 5) —
+    // Typed software_licensing via its shared seam (ADR-3018 Decision 5) —
     // byte-identical to the direct ReportInventory path, independently guarded
     // + isolated.
     if (software_licensing_store_ && software_licensing_store_->is_open()) {

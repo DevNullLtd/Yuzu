@@ -95,22 +95,27 @@ private:
 /// Bulk-inserts `count` pending approvals directly via SQL (bypassing `submit()`'s own
 /// cap, which would refuse past 1000) so cap-boundary tests stay fast: one INSERT instead
 /// of `count` round-trips through submit(). Every row is `definition_id = 'def-seeded'`,
-/// `submitted_by = 'operator1'`, id `<id_prefix><n>`, aged `age_seconds`.
-inline void seed_pending(yuzu::server::pg::PgPool& pool, const std::string& id_prefix, int count,
-                         int64_t age_seconds) {
+/// id `<id_prefix><n>`, aged `age_seconds`, submitted by `submitter`.
+inline void seed_pending_for(yuzu::server::pg::PgPool& pool, const std::string& id_prefix,
+                             const std::string& submitter, int count, int64_t age_seconds) {
     auto lease = pool.acquire();
     REQUIRE(lease);
-    auto sql = std::string("INSERT INTO approval_manager.approvals "
-                           "(id, definition_id, status, submitted_by, submitted_at) "
-                           "SELECT '") +
-               id_prefix +
-               "' || gs, 'def-seeded', 'pending', 'operator1', "
-               "extract(epoch from now())::bigint - $1 "
-               "FROM generate_series(1, $2) AS gs";
+    const std::string sql = "INSERT INTO approval_manager.approvals "
+                            "(id, definition_id, status, submitted_by, submitted_at) "
+                            "SELECT $3::text || gs, 'def-seeded', 'pending', $4::text, "
+                            "extract(epoch from now())::bigint - $1::bigint "
+                            "FROM generate_series(1, $2::int) AS gs";
     yuzu::server::pg::PgResult res = yuzu::server::pg::exec_params(
         lease.get(), sql.c_str(),
-        std::vector<std::string>{std::to_string(age_seconds), std::to_string(count)});
+        std::vector<std::string>{std::to_string(age_seconds), std::to_string(count), id_prefix,
+                                 submitter});
     REQUIRE(res.status() == PGRES_COMMAND_OK);
+}
+
+/// `seed_pending_for` with the submitter `operator1`.
+inline void seed_pending(yuzu::server::pg::PgPool& pool, const std::string& id_prefix, int count,
+                         int64_t age_seconds) {
+    seed_pending_for(pool, id_prefix, "operator1", count, age_seconds);
 }
 
 } // namespace yuzu::test

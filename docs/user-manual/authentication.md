@@ -545,7 +545,7 @@ Every OIDC sign-in also records the outcome of this decision on the principal's 
 
 Admin via OIDC is granted **only** through explicit membership in the configured admin group. Email and display name are **never** used to elevate privileges — they are attacker-controllable values, so a match against a local admin account's name does **not** grant admin (enforced in `create_oidc_session`).
 
-> **Note:** Only a single admin group mapping is currently supported via the `--oidc-admin-group` CLI flag. Multi-role group mapping (e.g., mapping different groups to ITServiceOwner or Operator) is planned for a future release and will use the RBAC store's group-scoped role assignments.
+> **Note:** Only a single admin group mapping is currently supported via the `--oidc-admin-group` CLI flag. Multi-role group mapping (e.g., mapping different groups to Operator or Viewer) is planned for a future release and will use the RBAC store's group-scoped role assignments.
 
 ### RBAC Group Provisioning (#1832)
 
@@ -990,10 +990,10 @@ Service-scoped tokens:
 - Cannot access any `/api/v1/admin/*` routes (403 Forbidden)
 - Require RBAC to be enabled; rejected if RBAC is disabled (403 Forbidden)
 - Can be minted only by a caller holding the global `ManagementGroup:Write`
-  permission or `ITServiceOwner` on the `Service: <scope_service>` management
-  group; the `ITServiceOwner` arm is refused for an engine-classed session
-  and, on REST, for any MCP-tier session (those callers need the global
-  permission), and a service-scoped token cannot mint a token at all
+  permission (a role held on a management group, `Service: <scope_service>`
+  included, does not admit the caller; the refusal reads `minting a
+  service-scoped token requires the ManagementGroup:Write permission`), and a
+  service-scoped token cannot mint a token at all
 - Carry a session role floored to the base `user` level regardless of the
   minting principal's own role — an `ITServiceOwner` RBAC grant is the
   authority ceiling for a service-scoped token, never the minter's role, and
@@ -1481,11 +1481,11 @@ MCP (Model Context Protocol) tokens are API tokens with an additional `mcp_tier`
 |---|---|
 | `readonly` | Read-only tools only (list agents, query audit log, check compliance, etc.) |
 | `operator` | Read-only tools + tag writes + auto-approved instruction executions |
-| `supervised` | All operations, but destructive actions require admin approval via the approval workflow, except the closed exempt list of MCP tools (currently only `cancel_execution`; see "Tier details" in `mcp.md`) |
+| `supervised` | All operations, but destructive actions require admin approval via the approval workflow, except the closed exempt list of MCP tools (`cancel_execution`, `create_file_search_job` and `cancel_file_search_job`; see "Tier details" in `mcp.md`) |
 
 Tier enforcement happens *before* RBAC checks. A tier can block an operation even when RBAC would permit it; conversely, if the tier permits but RBAC denies, the request is still blocked. Both layers must allow.
 
-The `supervised` tier marks destructive operations as approval-gated, except for a closed list of exempt MCP tools (currently only `cancel_execution`, which only marks a tracker record cancelled and sends nothing to a device; the exemption is MCP only, and "Tier details" in `mcp.md` explains it), and the behaviour now depends on the transport. On the MCP `/mcp/v1/` transport these run through the **ticket-then-recall** approval flow: the first call mints a pending approval, and after an admin approves it, a recall carrying the `approval_id` executes the operation. On a non-MCP transport (the REST API) an approval-gated operation is denied with an `auth.approval_required` audit; only Reads and trivially-allowed operations succeed there.
+The `supervised` tier marks destructive operations as approval-gated, except for a closed list of exempt MCP tools (`cancel_execution`, which only marks a tracker record cancelled and sends nothing to a device, `create_file_search_job`, which asks for the file search job's own approval instead, and `cancel_file_search_job`; the exemption is MCP only, and "Tier details" in `mcp.md` explains it), and the behaviour now depends on the transport. On the MCP `/mcp/v1/` transport these run through the **ticket-then-recall** approval flow: the first call mints a pending approval, and after an admin approves it, a recall carrying the `approval_id` executes the operation. On a non-MCP transport (the REST API) an approval-gated operation is denied with an `auth.approval_required` audit; only Reads and trivially-allowed operations succeed there.
 
 ### Creating an MCP Token
 

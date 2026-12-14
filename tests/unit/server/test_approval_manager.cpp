@@ -1668,9 +1668,9 @@ TEST_CASE("approval_row_json: the list shape is unchanged by settling a schedule
                          "procs", "list");
     REQUIRE(id.has_value());
     REQUIRE(mgr.approve(*id, "boss", "ok").has_value());
-    const auto before = approval_row_json(*mgr.get(*id));
+    const auto before = approval_row_json(*mgr.get(*id), ApprovalReadTier::kFull);
     REQUIRE(mgr.retire_schedule_tickets("sched-a", "sched-a:1", {*id}).has_value());
-    const auto after = approval_row_json(*mgr.get(*id));
+    const auto after = approval_row_json(*mgr.get(*id), ApprovalReadTier::kFull);
     CHECK(before == after);
     CHECK(after.size() == 9);
     CHECK_FALSE(after.contains("consumed_at"));
@@ -2743,6 +2743,72 @@ TEST_CASE("ApprovalManager: pending_count_for_checked fails closed when the stor
             REQUIRE(res.status() == PGRES_COMMAND_OK);
         }
         auto checked = mgr.pending_count_for_checked("alice");
+        REQUIRE_FALSE(checked.has_value());
+        CHECK(checked.error().message.find("read failed") != std::string::npos);
+        CHECK(!checked.error().sqlstate.empty());
+    }
+}
+
+TEST_CASE("ApprovalManager: pending_count_by_submitter_checked is the fleet count's predicate "
+          "narrowed by submitter, with no row cap and a fault kept apart from zero (#4654 C1)",
+          "[pg][approval_manager][approval][owner_admission]") {
+    SECTION("no row cap, other submitters and decided rows excluded") {
+        yuzu::test::ApprovalManagerPg mgr_bundle;
+        ApprovalManager& mgr = *mgr_bundle;
+        // 101 is past the 100-row list cap.
+        yuzu::test::seed_pending_for(mgr_bundle.pool(), "fresh-", "carol", 101, 60);
+        yuzu::test::seed_pending_for(mgr_bundle.pool(), "other-", "dave", 3, 60);
+        auto decided = mgr.submit("d1", "carol", "s1", "", ApprovalOrigin::kInstruction);
+        REQUIRE(decided.has_value());
+        REQUIRE(mgr.approve(*decided, "reviewer9", "ok").has_value());
+
+        auto carol = mgr.pending_count_by_submitter_checked("carol");
+        REQUIRE(carol.has_value());
+        CHECK(*carol == 101);
+        auto dave = mgr.pending_count_by_submitter_checked("dave");
+        REQUIRE(dave.has_value());
+        CHECK(*dave == 3);
+        auto none = mgr.pending_count_by_submitter_checked("erin");
+        REQUIRE(none.has_value());
+        CHECK(*none == 0);
+    }
+    SECTION("an expired-but-pending row counts, exactly like pending_count_checked") {
+        yuzu::test::ApprovalManagerPg mgr_bundle;
+        ApprovalManager& mgr = *mgr_bundle;
+        yuzu::test::seed_pending_for(mgr_bundle.pool(), "stale-", "carol", 5,
+                                     yuzu::server::kApprovalTicketTtlSeconds + 60);
+        yuzu::test::seed_pending_for(mgr_bundle.pool(), "fresh-", "carol", 2, 60);
+        // No submit has run, so nothing has been swept: all 7 are `pending`.
+        auto owner = mgr.pending_count_by_submitter_checked("carol");
+        auto fleet = mgr.pending_count_checked();
+        REQUIRE(owner.has_value());
+        REQUIRE(fleet.has_value());
+        CHECK(*owner == 7);
+        CHECK(*owner == *fleet);
+        // ... and it is NOT the admission-cap count, which excludes the stale rows.
+        auto cap = mgr.pending_count_for_checked("carol");
+        REQUIRE(cap.has_value());
+        CHECK(*cap == 2);
+    }
+    SECTION("an empty submitter is an error, never the fleet count") {
+        yuzu::test::ApprovalManagerPg mgr_bundle;
+        ApprovalManager& mgr = *mgr_bundle;
+        REQUIRE(mgr.submit("d1", "alice", "s1", "", ApprovalOrigin::kInstruction).has_value());
+        auto empty = mgr.pending_count_by_submitter_checked("");
+        REQUIRE_FALSE(empty.has_value());
+    }
+    SECTION("a query failure is an error") {
+        yuzu::test::ApprovalManagerPg mgr_bundle;
+        ApprovalManager& mgr = *mgr_bundle;
+        REQUIRE(mgr.is_open());
+        {
+            auto lease = mgr_bundle.pool().acquire();
+            REQUIRE(lease);
+            pg::PgResult res = pg::exec_params(lease.get(), "DROP TABLE approval_manager.approvals",
+                                               std::vector<std::string>{});
+            REQUIRE(res.status() == PGRES_COMMAND_OK);
+        }
+        auto checked = mgr.pending_count_by_submitter_checked("alice");
         REQUIRE_FALSE(checked.has_value());
         CHECK(checked.error().message.find("read failed") != std::string::npos);
         CHECK(!checked.error().sqlstate.empty());

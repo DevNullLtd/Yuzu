@@ -1,6 +1,6 @@
 /**
  * licensing_parsers.hpp — PURE parsers/classifiers for the license_scan
- * plugin (SLE roadmap §5 PR1 file-table row 5; ADR-0024 Decision 2).
+ * plugin (SLE roadmap §5 PR1 file-table row 5; ADR-3018 Decision 2).
  *
  * Deliberately platform-free (no windows.h, no POSIX, no subprocesses) so
  * tests/unit/test_licensing_parsers.cpp exercises the exact code the plugin
@@ -13,7 +13,7 @@
  * on every platform and trivially unit-testable.
  *
  * SHA-256 comes from agents/shared/sha256.hpp (dependency-free): key_hint derivation must never
- * echo raw key material (ADR-0024 Decision 2) and this file stays free of
+ * echo raw key material (ADR-3018 Decision 2) and this file stays free of
  * an external crypto dependency — pinned against NIST's "abc" vector in the
  * tests. "Platform-free" (above) is the invariant this header actually
  * protects; it DOES include licensing_record.hpp for ProbeOutcome/LicRecord
@@ -86,7 +86,7 @@ inline std::string sha256_hex12(std::string_view data) {
     return parse_detail::sha256_hex(data).substr(0, 12);
 }
 
-// ── key_hint derivation (ADR-0024 Decision 2) ──────────────────────────────
+// ── key_hint derivation (ADR-3018 Decision 2) ──────────────────────────────
 
 /// OS-provided partial key verbatim when present; otherwise a 12-hex SHA-256
 /// prefix of the raw key material. The raw material is NEVER echoed — the
@@ -146,14 +146,14 @@ inline long long epoch_from_civil(long long year, unsigned month, unsigned day) 
 /// YYYY-MM-DD string). "" for epoch <= 0 (no expiry / perpetual / unknown —
 /// e.g. the FlexLM parser's `expiry_epoch == 0` sentinel). Truncating to
 /// midnight keeps a grace countdown converted to an absolute time stable
-/// across collects on a fixed collection day (ADR-0024 D3 blob-stability).
+/// across collects on a fixed collection day (ADR-3018 D3 blob-stability).
 inline std::string expiry_wire_from_epoch(long long epoch) {
     if (epoch <= 0)
         return {};
     return std::to_string(epoch - (epoch % 86400));
 }
 
-/// Grace countdown → the ABSOLUTE `expires_at` wire value (ADR-0024 D3
+/// Grace countdown → the ABSOLUTE `expires_at` wire value (ADR-3018 D3
 /// blob-stability rule): expires_at = collection_time + remaining_minutes,
 /// truncated to UTC midnight. Deterministic for a fixed collection_epoch —
 /// two calls with the same collection_time yield the identical midnight-epoch
@@ -185,7 +185,7 @@ inline std::string parse_wmi_datetime_to_expiry(std::string_view cim) {
         epoch_from_civil(year, static_cast<unsigned>(month), static_cast<unsigned>(day)));
 }
 
-// ── SLP LicenseStatus → §3.2 status (ADR-0024 D2; surface table row 1) ─────
+// ── SLP LicenseStatus → §3.2 status (ADR-3018 D2; surface table row 1) ─────
 
 /// WMI SoftwareLicensingProduct.LicenseStatus:
 ///   0 = Unlicensed                → unlicensed
@@ -589,7 +589,7 @@ surface_result_status(const std::vector<ProbeOutcome>& outcomes) {
 /// hive_unload_failed > profile_list_truncated > ok. `rows` is carried on every branch -- the
 /// loaded/live-hive records already gathered are never discarded because one profile degraded.
 /// The aggregate reason names only the generic `hive_file_refused`; the per-profile sid + its
-/// specific guard token go to the agent log only (ADR-0024 D3/R15: one ProbeOutcome per surface).
+/// specific guard token go to the agent log only (ADR-3018 D3/R15: one ProbeOutcome per surface).
 [[nodiscard]] inline ProbeOutcome per_user_hives_outcome(bool privilege_missing,
                                                           bool file_refused, bool unload_failed,
                                                           bool truncated, std::size_t rows) {
@@ -602,6 +602,27 @@ surface_result_status(const std::vector<ProbeOutcome>& outcomes) {
     if (truncated)
         return ProbeOutcome{"per_user_hives", false, rows, "profile_list_truncated"};
     return ProbeOutcome{"per_user_hives", true, rows, {}};
+}
+
+/// True when `name` is a package name dpkg itself accepts: non-empty, first
+/// character a letter or digit, the rest letters, digits or one of `-+._`
+/// (dpkg 1.23 `pkg_name_is_illegal`, checked with `dpkg --validate-pkgname`).
+/// Used before a package name from dpkg-query output is spliced into a
+/// filesystem path: no separator, NUL or leading dot can pass, so the result
+/// cannot leave its directory.
+inline bool is_valid_dpkg_package_name(std::string_view name) {
+    if (name.empty())
+        return false;
+    const auto alnum = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    };
+    if (!alnum(name.front()))
+        return false;
+    for (const char c : name) {
+        if (!alnum(c) && c != '-' && c != '+' && c != '.' && c != '_')
+            return false;
+    }
+    return true;
 }
 
 } // namespace yuzu::license_scan

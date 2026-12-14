@@ -1,9 +1,11 @@
 ## Network Configuration Definitions
-## Reports network adapter configuration, IP addresses, DNS, and proxy settings.
-## Plugin: network_config | Actions: adapters, ip_addresses, dns_servers, proxy, dns_cache, arp, routes
+## Reports network adapter configuration, IP addresses, DNS, proxy settings, and mapped network drives.
+## Plugin: network_config | Actions: adapters, ip_addresses, dns_servers, proxy, dns_cache, arp, routes, mapped_drives
 ##
 ## Sources by platform:
-##   Windows: IP Helper API (GetAdaptersAddresses), WinHTTP proxy API, dnsapi.dll
+##   Windows: IP Helper API (GetAdaptersAddresses), WinHTTP proxy API, dnsapi.dll, WNet
+##            enumeration (mapped_drives); proxy and mapped_drives run in each signed-in user's
+##            session through the agent's user-session bridge
 ##   Linux:   rtnetlink (RTM_GETLINK/RTM_GETADDR/RTM_GETROUTE), /proc/net/arp,
 ##            /etc/resolv.conf, sysfs, environment variables, resolvectl (dns_cache only)
 ##   macOS:   getifaddrs, SIOCGIFMEDIA, PF_ROUTE sysctl, SCDynamicStore
@@ -244,11 +246,18 @@ kind: InstructionDefinition
 metadata:
   id: device.network_config.proxy
   displayName: Proxy Configuration
-  version: 1.0.0
+  version: 1.1.0
   description: >
     Returns the system proxy configuration including proxy type, proxy
-    address, and bypass list. On Windows reads WinHTTP IE proxy config and
-    reports a normalized proxy_type (none, http, pac, auto_detect). On Linux
+    address, and bypass list. On Windows it runs in each signed-in user's
+    session through the agent's user-session bridge (it needs the
+    installer-registered task and helper) and reads that user's WinHTTP IE
+    proxy config, so each signed-in user answers with their own setting, in
+    a user row and a session row before that user's rows; it answers
+    status|not_reachable when nobody is signed in or the task is absent. It
+    reports a normalized proxy_type (none, http, pac, auto_detect), or
+    unavailable when the read itself failed, which is not the same answer as
+    none. On Linux
     checks the http_proxy/HTTP_PROXY/https_proxy/HTTPS_PROXY/all_proxy/
     ALL_PROXY/no_proxy/NO_PROXY environment variables and reports the
     LITERAL variable name as proxy_type (not a normalized type), emitting
@@ -272,13 +281,40 @@ spec:
 
   parameters:
     type: object
-    properties: {}
+    properties:
+      session_user:
+        type: string
+        description: >
+          Windows only: reach only the signed-in account with this name, as the device names it
+          (usually DOMAIN\name), compared without regard to ASCII case. Omit to reach every active
+          session, so the answer holds one set of rows per signed-in user. An account that is not
+          signed in is answered status|not_reachable. Linux and macOS read the agent's own view
+          and ignore it.
+        maxLength: 256
 
   result:
     columns:
+      - name: user
+        type: string
+        description: >-
+          The account of each session the call reached, one user row per session, written by the agent and never by the plugin; the session row after it names the session and the rows after that are that session's answer. Windows only. Values: account name (usually DOMAIN\name).
+        example: "CORP\\alice"
+        platforms: [windows]
+      - name: session
+        type: int64
+        description: >-
+          The id of the session named by the user row before it. Windows only. Values: integer.
+        example: "2"
+        platforms: [windows]
+      - name: status
+        type: string
+        description: >-
+          Present only when a session could not be answered: not_reachable (nobody signed in, or the installer task is absent), busy (four calls already run on that helper, try again later), or timeout (the call was sent and its time ran out). Windows only. Values: not_reachable, busy, timeout.
+        example: "not_reachable"
+        platforms: [windows]
       - name: proxy_type
         type: string
-        description: "Proxy mode. Windows and macOS emit a normalized type; Linux instead emits the literal environment-variable name it read (e.g. 'http_proxy', 'HTTPS_PROXY'), and can emit several proxy_type/proxy_address row pairs in one response if more than one variable is set — see Caveats. Values: none, http, pac, auto_detect (Windows); none, http, pac (macOS); none, or a literal *_proxy/ALL_PROXY variable name (Linux)."
+        description: "Proxy mode. Windows and macOS emit a normalized type; Linux instead emits the literal environment-variable name it read (e.g. 'http_proxy', 'HTTPS_PROXY'), and can emit several proxy_type/proxy_address row pairs in one response if more than one variable is set — see Caveats. Values: none, http, pac, auto_detect, unavailable (Windows; unavailable means WinHttpGetIEProxyConfigForCurrentUser failed, with the typed status UNAVAILABLE/PARTIAL and provenance windows:winhttp:ie_proxy_config_failed); none, http, pac (macOS); none, or a literal *_proxy/ALL_PROXY variable name (Linux)."
         example: "auto_detect"
         platforms: [windows, linux, darwin]
       - name: proxy_address
@@ -568,6 +604,112 @@ spec:
         - count
 
   readablePayload: "Get routing table"
+
+  gather:
+    ttlSeconds: 120
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 1.0.0
+    requiredPlugins: [network_config]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: device.network_config.mapped_drives
+  displayName: Mapped Network Drives
+  version: 1.0.0
+  description: >
+    Lists the network drives connected for each signed-in user: the drive
+    letter, the remote UNC path and the network provider. On Windows it runs
+    in each signed-in user's session through the agent's user-session
+    bridge (it needs the installer-registered task and helper), so each
+    signed-in user answers with their own connections, in a user row and a
+    session row before that user's rows, and it answers status|not_reachable
+    when nobody is signed in or the task is absent. A user with no connected
+    drive answers a single drive|none row. A read that failed answers
+    drive|unavailable|windows:wnet:open_failed or
+    drive|unavailable|windows:wnet:enum_failed with the typed status
+    UNAVAILABLE/PARTIAL; more than 256 drives for one user answers the first
+    256 with the typed status CONSTRAINED/PARTIAL and provenance
+    windows:wnet:row_cap. Linux and macOS answer a single drive|unsupported
+    row. The remote paths are share names a user chose and can name
+    internal servers; the rows name the user.
+  tags: [network, inventory, user]
+
+spec:
+  type: question
+  platforms: [windows]
+
+  execution:
+    plugin: network_config
+    action: mapped_drives
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties:
+      session_user:
+        type: string
+        description: >
+          Reach only the signed-in account with this name, as the device names it (usually
+          DOMAIN\name), compared without regard to ASCII case. Omit to reach every active session,
+          so the answer holds one set of rows per signed-in user. An account that is not signed in
+          is answered status|not_reachable.
+        maxLength: 256
+
+  result:
+    columns:
+      - name: user
+        type: string
+        description: >-
+          The account of each session the call reached, one user row per session, written by the agent and never by the plugin; the session row after it names the session and the rows after that are that session's answer. Values: account name (usually DOMAIN\name).
+        example: "CORP\\alice"
+        platforms: [windows]
+      - name: session
+        type: int64
+        description: >-
+          The id of the session named by the user row before it. Values: integer.
+        example: "2"
+        platforms: [windows]
+      - name: local
+        type: string
+        description: "The local drive name of a drive|<local>|<remote>|<provider> row, or '-' for a connection with no drive letter. The rows drive|none (no connected drive), drive|unavailable|<token> (the read failed; token is windows:wnet:open_failed or windows:wnet:enum_failed) and drive|unsupported|<reason> (Linux and macOS) carry no further columns. Values: a drive letter and colon such as Z:, or '-'."
+        example: "Z:"
+        platforms: [windows]
+      - name: remote
+        type: string
+        description: "The remote path the drive is connected to, as the user connected it; a pipe, CR or LF in it is escaped, and a trailing backslash is shown as '/'. Values: UNC path, free text."
+        example: "\\\\fileserver\\projects"
+        platforms: [windows]
+      - name: provider
+        type: string
+        description: "The name of the network provider that holds the connection, or '-' when the OS gave none. Values: free text."
+        example: "Microsoft Windows Network"
+        platforms: [windows]
+      - name: status
+        type: string
+        description: >-
+          Present only when a session could not be answered: not_reachable (nobody signed in, or the installer task is absent), busy (four calls already run on that helper, try again later), or timeout (the call was sent and its time ran out). Values: not_reachable, busy, timeout.
+        example: "not_reachable"
+        platforms: [windows]
+    aggregation:
+      groupBy:
+        - provider
+      operations:
+        - count
+
+  readablePayload: "List mapped network drives"
 
   gather:
     ttlSeconds: 120
