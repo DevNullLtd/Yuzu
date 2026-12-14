@@ -2068,7 +2068,9 @@ consumer of `inert` needs and two further recorded limits.
    `YuzuSparkFileMechanismInert` and `YuzuSparkRegistryMechanismInert` (group
    `yuzu-fleet-spark-mechanism`), each against its one series with `for: 10m`. Against the
    requirement above: they are severity warning, not paging; their threshold and hold are not
-   tuned on fleet data; and they cover neither Service nor another operating system. Owner
+   tuned on fleet data; and they cover neither Service nor another operating system (the Service
+   mechanism gained its own Windows and Linux rules on 2026-12-14, #8988, see the entry at the top;
+   macOS has no mechanism). Owner
    ruling (Dave, 2026-11-29): the untuned threshold, window and hold and the missing Service,
    Linux and macOS alerts are tracked in one ordinary follow-up issue (#8988),
    which does not block the flip. Their

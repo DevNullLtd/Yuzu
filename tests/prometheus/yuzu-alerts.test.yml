@@ -9995,43 +9995,51 @@ tests:
   # ── YuzuSparkServiceMechanismInertWindows / YuzuSparkServiceMechanismInertLinux (#8988) ──
   #
   # The File and Registry query shape (cases SM1 to SM23b above) with mechanism="service", one
-  # rule per OS. The shape's own behaviour (gaps, replica moves, restarts) is pinned by the SM
-  # cases and is not repeated here; these cases pin what is specific to the Service rules: the
-  # selectors, the two OSes kept apart, macOS never selected, an all-absent Linux fleet (the
-  # container case), and the flapping limit. Unless a case isolates one OS, it feeds both OSes
-  # a deficit and selects both alerts at once.
+  # rule per OS. The SM cases select only the File and Registry alerts, so they pin nothing in
+  # the Service rules' text. These cases pin the Service rules' own selectors, threshold, hold,
+  # subquery and aggregation, the two OSes kept apart, macOS never selected, an all-absent
+  # Linux fleet (the container case) and the flapping limit. Replica moves, a server restart and
+  # a partial gap are pinned for File and Registry only (SM10 to SM12, SM21, SM23a, SM23b).
+  # Unless a case isolates one OS, it feeds both OSes a deficit and selects both alerts at once.
   #
   # Boundaries measured with promtool 3.13.1 (the digest-pinned image) at a 1m sample and
   # evaluation interval.
   #
-  # Mutation-checked, each case run alone against each mutant of the rules' own text, applied to
-  # BOTH Service rules (RED cases listed); each mutation was also red with only the Windows rule
-  # mutated and with only the Linux rule mutated, except where noted:
+  # Mutation-checked, each case run alone against each mutant of the rules' own text. RED cases
+  # listed are for the mutation applied to BOTH Service rules; each was also red with only the
+  # Windows rule mutated and with only the Linux rule mutated, except where noted:
   #   `> 0` -> `>= 0`                 -> SV2 SV3 SV5 SV6 SV8 SV9
   #   `> 0` -> `== 1`                 -> SV1 SV4
-  #   `for: 9m`                       -> SV1 SV3 SV4 SV6 SV10
-  #   `for: 11m`                      -> SV1 SV3 SV4 SV6 SV7 SV10
-  #   `for:` removed                  -> SV1 SV3 SV4 SV6 SV9 SV10
+  #   `for: 9m`                       -> SV1 SV3 SV4 SV6 SV10 SV11
+  #   `for: 11m`                      -> SV1 SV3 SV4 SV6 SV7 SV10 SV11
+  #   `for:` removed                  -> SV1 SV3 SV4 SV6 SV9 SV10 SV11
   #   last_over_time -> max_over_time -> SV6 SV8 SV9
   #   subquery window [4m:1m]         -> SV10
+  #   subquery window [6m:1m]         -> SV11
+  #   subquery window [1m:1m]         -> SV10
+  #   subquery step [5m:2m]           -> SV3 SV10
   #   subquery removed (instant)      -> SV10
+  #   max_over_time[5m] per operand,  -> SV3 SV6
+  #   no subquery
   #   `or` fallback removed           -> SV4
   #   fallback `* 0` removed          -> SV4
-  #   -> `sum by (os)`, or            -> SV1 SV3 SV4 SV6 SV7 SV8 SV10
+  #   -> `sum by (os)`, or            -> SV1 SV3 SV4 SV6 SV7 SV8 SV10 SV11
   #      `sum by (job, os, instance)`
   #   mechanism="service" -> "file"   -> SV2 SV3 SV4 SV5 SV6 SV8 SV9
-  #   all os selectors removed        -> SV1 to SV8, SV10
+  #   all os selectors removed        -> SV1 to SV8, SV10, SV11
   #   one rule also selects darwin    -> SV2 SV5
-  #   os swapped between the rules    -> SV1 SV3 SV4 SV6 SV7 SV8 SV10
-  #   static `mechanism` label gone   -> SV1 SV3 SV4 SV6 SV7 SV8 SV10
-  #   either rule removed             -> SV1 SV3 SV4 SV6 SV7 SV8 SV10
+  #   os swapped between the rules    -> SV1 SV3 SV4 SV6 SV7 SV8 SV10 SV11
+  #   static `mechanism` label gone   -> SV1 SV3 SV4 SV6 SV7 SV8 SV10 SV11
+  #   either rule removed             -> SV1 SV3 SV4 SV6 SV7 SV8 SV10 SV11
   #   mechanism selector removed      -> SV4 SV6 (Windows rule only)
-  # NOT caught: removing the mechanism selector from the Linux rule alone leaves every case
-  # green, because `service` is the only mechanism a Linux agent lists today, so the selector
-  # changes nothing until Linux gains another mechanism.
+  # NOT caught, and not expected to be: removing the mechanism selector from the Linux rule alone
+  # (`service` is the only mechanism a Linux agent lists today, so the selector changes nothing
+  # until Linux gains another mechanism); removing `os` from the mechanisms selector of one rule
+  # alone (vector matching against the other operand drops the extra operating systems again, the
+  # SM block's same limit); changing [5m:1m] to [5m:] (no step).
   # Must-fail-before: against the rules file without the two Service rules, every case that
-  # expects a firing alert is RED (SV1 SV3 SV4 SV6 SV7 SV8 SV10); SV2, SV5 and SV9 expect silence
-  # only and pass vacuously there.
+  # expects a firing alert is RED (SV1 SV3 SV4 SV6 SV7 SV8 SV10 SV11); SV2, SV5 and SV9 expect
+  # silence only and pass vacuously there.
 
   # CASE SV1 -- a deficit present from the first evaluation fires after the 10 minute hold and not
   # before, on each OS. The label set is asserted exactly: job, os, mechanism, severity, no instance.
@@ -10171,8 +10179,9 @@ tests:
                 systemd system bus (typically a container), or built without libsystemd, is counted too, so this
                 stays firing while such agents report; silencing it also hides real Linux Service failures. No
                 endpoint and no cause are named: check the linux agent logs (the runbook lists the log lines and
-                the limits). Legacy Guardian detection is unaffected by this (prefer_spark is off). A resolved alert
-                is not proof of repair: a server restart, even with only one server, can reset the 10 minute hold
+                the limits). Legacy Guardian does not enforce through Spark (prefer_spark is off), but its Linux
+                service guard uses the same system bus, so a missing or lost bus, or a build without libsystemd,
+                affects it too. A resolved alert is not proof of repair: a server restart, even with only one server, can reset the 10 minute hold
                 or resolve the alert, and a worker that flaps can keep restarting the hold.
               runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#a-dead-bus-less-or-stalled-service-worker-linux-and-windows"
 
@@ -10336,6 +10345,35 @@ tests:
         exp_samples: []
       - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert(Windows|Linux)", alertstate="firing"}'
         eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkServiceMechanismInertWindows", alertstate="firing", job="yuzu", mechanism="service", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkServiceMechanismInertLinux", alertstate="firing", job="yuzu", mechanism="service", os="linux", severity="warning"}'
+            value: 1
+
+  # CASE SV11 -- 5 consecutive stale samples in every family (minutes 5 to 9) reset the hold (the
+  # File and Registry SM9d, on both operating systems): the deficit is seen again at minute 10 and
+  # fires at minute 20, not 19.
+  - interval: 1m
+    name: spark service mechanism inert - a gap of 5 samples resets the hold
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x4 stale stale stale stale stale 10x30"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="service",job="yuzu",instance="s1"}'
+        values: "9x4 stale stale stale stale stale 9x30"
+      - series: 'yuzu_fleet_spark_reporting{os="linux",job="yuzu",instance="s1"}'
+        values: "5x4 stale stale stale stale stale 5x30"
+      - series: 'yuzu_fleet_spark_mechanisms{os="linux",mechanism="service",job="yuzu",instance="s1"}'
+        values: "4x4 stale stale stale stale stale 4x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert(Windows|Linux)", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert(Windows|Linux)", alertstate="firing"}'
+        eval_time: 19m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSparkServiceMechanismInert(Windows|Linux)", alertstate="firing"}'
+        eval_time: 20m
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuSparkServiceMechanismInertWindows", alertstate="firing", job="yuzu", mechanism="service", os="windows", severity="warning"}'
             value: 1

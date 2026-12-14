@@ -8302,7 +8302,7 @@ groups:
   # never registered). Both are server gauges rebuilt each sweep on each core replica.
   #
   # WHY THIS QUERY SHAPE (cases SM1 to SM23b in tests/prometheus/yuzu-alerts.test.yml; the
-  # Service rules copy the shape and carry their own cases, SV1 to SV10):
+  # Service rules copy the shape and carry their own cases, SV1 to SV11):
   #  - The deficit is computed from one evaluation instant, THEN carried. A max_over_time on
   #    each operand instead subtracts peaks taken at different times: while one inert agent's
   #    counts move between two replicas it reads 0 and the alert does not fire (SM10).
@@ -8463,8 +8463,9 @@ groups:
             stops. Every agent with no systemd system bus (typically a container), or built without libsystemd,
             is counted too, so this stays firing while such agents report; silencing it also hides
             real Linux Service failures. No endpoint and no cause are named: check the {{ $labels.os }} agent logs (the
-            runbook lists the log lines and the limits). Legacy Guardian detection is unaffected
-            by this (prefer_spark is off). A resolved alert is not proof of repair: a server restart, even
+            runbook lists the log lines and the limits). Legacy Guardian does not enforce through
+            Spark (prefer_spark is off), but its Linux service guard uses the same system bus, so a
+            missing or lost bus, or a build without libsystemd, affects it too. A resolved alert is not proof of repair: a server restart, even
             with only one server, can reset the 10 minute hold or resolve the alert, and a worker
             that flaps can keep restarting the hold.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#a-dead-bus-less-or-stalled-service-worker-linux-and-windows"

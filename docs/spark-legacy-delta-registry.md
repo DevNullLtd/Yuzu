@@ -589,9 +589,10 @@ doc just makes sure they're findable rather than rediscovered from scratch.
   The alert's 15-minute `for:` and 5-minute window are untuned and are revisited at the flip
   (`docs/spark-flip-gate.md`, section 3a).
 - **#2084's mechanism-alert sentence about legacy detection.** The `description` annotations of
-  `YuzuSparkFileMechanismInert`, `YuzuSparkRegistryMechanismInert`,
-  `YuzuSparkServiceMechanismInertWindows` and `YuzuSparkServiceMechanismInertLinux` (#8988) in
-  `docs/prometheus/yuzu-alerts.yml` say "Legacy Guardian detection is unaffected by this
+  `YuzuSparkFileMechanismInert`, `YuzuSparkRegistryMechanismInert` and
+  `YuzuSparkServiceMechanismInertWindows` (#8988) in `docs/prometheus/yuzu-alerts.yml` (and
+  `YuzuSparkServiceMechanismInertLinux`, which says "Legacy Guardian does not enforce through Spark
+  (prefer_spark is off)" and adds that the legacy Linux service guard shares the system bus) say "Legacy Guardian detection is unaffected by this
   (prefer_spark is off).", and the "What it means" bullet under "Diagnosing an inert File worker or Registry
   sweeper (Windows)" in `docs/user-manual/guaranteed-state.md` says "Guardian does not enforce
   through Spark in production (`prefer_spark` is off), so legacy detection is unaffected by
