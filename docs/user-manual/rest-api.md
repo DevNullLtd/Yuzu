@@ -1717,6 +1717,8 @@ Self-service overlap-pair rotation of a human-owned API token (P2 #11, SOC 2 CC6
 
 **Success audit:** `action=api_token.reveal` — the reveal itself is the success event, mirroring the engine-principal route's `engine_principal.credential.reveal`; a grace-window re-serve gets its own row too, since every time the raw secret leaves the server is independently on the audit chain.
 
+**Grace-window re-serve:** a repeat `rotate` of the same predecessor by the same owner inside the grace window, including an overlapping or retried call, returns the same successor secret (each reveal is audited, see above) rather than a second token; it never mints a third credential. A repeat by a different operator is refused with 409 (see Errors).
+
 **Errors:**
 
 | Condition | Response |

@@ -1212,9 +1212,10 @@ public:
     /// #2961 fix-round finding 4: count of `resolve_rotation_initiator`
     /// RAM-vs-durable DISAGREEMENTS. Both sources are written from the SAME
     /// `requesting_user` in the SAME mint call, and the durable column is
-    /// stamped inside the same locked transaction the RAM entry is only
-    /// ever populated FROM after (`store_rotation_raw` runs strictly after
-    /// that mint commits) — so this branch is not reachable through any
+    /// stamped inside the same locked transaction (`store_rotation_raw` runs
+    /// under that lock before the commit for the human arm since #10225,
+    /// evicted if the commit fails, and after the commit for the engine arm)
+    /// — so this branch is not reachable through any
     /// live code path in this store; the only way to produce it is an
     /// out-of-band write to `api_tokens.rotation_initiator` (direct SQL, a
     /// restored/edited backup) or a future bug. A non-zero count is
@@ -1238,9 +1239,10 @@ public:
     /// mirrors `cache_size()`'s role for the validated-token cache. Exists so
     /// a test can assert the cache is EMPTY after a rejected rotate/confirm
     /// (in particular a mint whose transaction failed to commit AFTER the
-    /// callback itself returned true — `store_rotation_raw` must never run
-    /// ahead of that outcome being known, see `rotate_token`'s ordering
-    /// comment) — a leaked entry here is invisible to LeakSanitizer (it stays
+    /// callback itself returned true — no entry may outlive that outcome: the
+    /// human arm writes before the commit and evicts on failure
+    /// (`evict_uncommitted_grace`), the engine arm writes only after a
+    /// successful commit) — a leaked entry here is invisible to LeakSanitizer (it stays
     /// reachable from this live member map), so this accessor is the only
     /// detector.
     std::size_t rotation_grace_cache_size() const;
@@ -1291,7 +1293,7 @@ public:
     std::function<void(PGconn*)> test_hook_before_mint_commit_;
 
     /// #2961 fix-round finding 2: fired once per SUCCESSFUL mint attempt of
-    /// `rotate_engine_credential`'s 1-active arm (only: since #10225
+    /// `rotate_engine_credential`'s 1-active arm only (since #10225,
     /// `rotate_token`'s mint arm caches under the lock, before its commit, and
     /// has no such window), AFTER `with_txn_for` has returned true — the mint's INSERT +
     /// pair-stamp UPDATE are already committed and the mint's advisory lock

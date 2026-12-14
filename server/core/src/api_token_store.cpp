@@ -1520,9 +1520,10 @@ ApiTokenStore::resolve_rotation_initiator(const ApiToken& successor) const {
             // Not reachable through any live code path in this store: both
             // sources are written from the SAME requesting_user in the SAME
             // mint call (the durable column is stamped inside the mint's
-            // own locked transaction; store_rotation_raw only ever runs
-            // AFTER that same transaction commits — see its call sites'
-            // #2961 fix-round comments). A disagreement can only arise from
+            // own locked transaction; store_rotation_raw runs inside that
+            // transaction under the same lock for the human arm since
+            // #10225, evicted if the commit fails, and after the commit for
+            // the engine arm — see their call sites). A disagreement can only arise from
             // an out-of-band write to api_tokens.rotation_initiator (direct
             // SQL, a restored/edited backup) or a future bug — i.e. this is
             // a tamper/corruption signal on an authorization input, not an
@@ -3810,9 +3811,10 @@ ApiTokenStore::revoke_for_principal(const std::string& principal_id) {
     // principal was just revoked. `evict_rotation_raw` scrubs
     // (`yuzu::secure_zero`) the raw value before erasing — never a bare
     // erase. See this function's own .hpp doc comment for what this does
-    // NOT close (a genuinely concurrent in-flight mint's own post-commit
-    // cache write — bounded by `successor_rotation_still_pending` instead,
-    // #2961 residual B, out of scope here).
+    // NOT close (a genuinely concurrent in-flight ENGINE mint's own
+    // post-commit cache write — bounded by `successor_rotation_still_pending`
+    // instead, #2961 residual B; the human arm writes under the lock before
+    // its commit since #10225 and has no such window).
     std::sort(rotation_groups.begin(), rotation_groups.end());
     rotation_groups.erase(std::unique(rotation_groups.begin(), rotation_groups.end()),
                           rotation_groups.end());
