@@ -24958,9 +24958,12 @@ private:
         // approving keeps the stored fragment live. The approver is stored
         // (`approved_by`/`approved_at`, readable by SQL only; no API surface shows it), and nothing
         // re-checks them on demotion; a re-approve that changes the pairs replaces the record.
+        // #9402: a check on a Forensics-tier action stores a verdict over a restricted answer, so
+        // the principal also needs the global Forensics:Read permission
+        // (`restricted_verdict_refusal`, given the one production resolver unmapped).
         const AuthorizeInstructionFn authorize_instruction =
-            [this, authorize_dispatch](const httplib::Request& req,
-                                       const std::string& instruction_id) -> InstructionAuthority {
+            [this, authorize_dispatch, forensics_visibility_fn](
+                const httplib::Request& req, const std::string& instruction_id) -> InstructionAuthority {
             InstructionAuthority out;
             auto sess = auth_routes_ ? auth_routes_->resolve_session(req) : std::nullopt;
             if (!sess) {
@@ -25012,6 +25015,10 @@ private:
                               (*def)->plugin + "." + (*def)->action + "): " + text.message;
                 return out;
             }
+            if (auto refusal = yuzu::server::restricted_verdict_refusal(
+                    forensics_plugins(), (*def)->plugin, (*def)->action,
+                    [&] { return forensics_visibility_fn(req); }))
+                return *refusal;
             out.ok = true;
             out.status = 200;
             out.plugin = (*def)->plugin;
@@ -25022,6 +25029,17 @@ private:
         wf_deps.authorize_instruction_fn = authorize_instruction;
         if (policy_admin_routes_)
             policy_admin_routes_->set_authorize_instruction_fn(authorize_instruction);
+        // #9402: creating a policy that uses a fragment on a restricted action needs the same
+        // global Forensics:Read permission, asked over the fragment's stored pair snapshot (what
+        // dispatch enforces). PolicyStore has no other policy writer than the two creation sites.
+        const yuzu::server::PolicyBindingRefusalFn policy_binding_refusal =
+            [this, forensics_visibility_fn](const httplib::Request& req, const std::string& pairs) {
+                return yuzu::server::restricted_binding_refusal(
+                    forensics_plugins(), pairs, [&] { return forensics_visibility_fn(req); });
+            };
+        if (policy_admin_routes_)
+            policy_admin_routes_->set_policy_binding_refusal_fn(policy_binding_refusal);
+        wf_deps.policy_binding_refusal_fn = policy_binding_refusal;
         // The operator of a manual remediation reaches only the devices they may execute on: the
         // SAME `derive_dispatch_caller` the closure above authorises through, so the two cannot
         // disagree about who the operator is. No session means no devices (never unfiltered).
