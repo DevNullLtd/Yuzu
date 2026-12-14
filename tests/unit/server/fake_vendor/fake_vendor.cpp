@@ -1527,6 +1527,12 @@ void close_listening_socket(ListenerCore& core) {
 }
 
 void spawn_connection(const std::shared_ptr<ListenerCore>& core, int fd) {
+    // The response head and body are separate writes. With Nagle on, the body waits for the
+    // client's delayed ACK (about 40 ms on Linux), which makes every timed script run late and
+    // lets a later write (a "late" close_notify) overtake the client's own close. Observed on the
+    // R8 case: the late close_notify arrived with the body, before the client closed.
+    const int one = 1;
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     std::unique_lock lk(core->mu);
     if (core->records.size() >= core->opts.max_connections) {
         ++core->rejected;
