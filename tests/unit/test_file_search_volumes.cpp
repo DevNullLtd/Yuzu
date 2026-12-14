@@ -936,3 +936,66 @@ TEST_CASE("file_search volumes: a unit takes the NTFS source on Windows only, an
     u.source = UnitSource::ntfs_enum;
     CHECK(units_hash({u}) == "db6f6df351ce15c0"); // the same fields, then the source
 }
+
+// ---- the all-volumes root ----
+
+TEST_CASE("file_search volumes: the all-volumes root plans on Linux and macOS exactly as the root `/`",
+          "[file_search][file_search_volumes]") {
+    Mounts m;
+    m.add("/", "ext4", "8:1").add("/data", "xfs", "8:3").add("/proc", "proc", "0:5", "/", "proc").add("/mnt/nfs", "nfs4", "0:40");
+    for (const Os os : {Os::linux_os, Os::macos}) {
+        const VolumePlan all = build_plan(m.table(), std::string(fsr::kAllVolumesRoot), os);
+        const VolumePlan slash = build_plan(m.table(), "/", os);
+        REQUIRE(all.valid);
+        CHECK(mount_points(all) == mount_points(slash));
+        CHECK(all.units[0].walk_root == "/");
+        CHECK(all.units_hash == slash.units_hash);
+        CHECK(all.refused_hash == slash.refused_hash);
+        CHECK(all.refused.size() == slash.refused.size());
+    }
+    Mounts none;
+    none.add("/data", "xfs", "8:3");
+    CHECK_FALSE(build_plan(none.table(), std::string(fsr::kAllVolumesRoot), Os::linux_os).valid);
+}
+
+TEST_CASE("file_search volumes: on Windows every listed volume is a unit walked from its own mount point",
+          "[file_search][file_search_volumes]") {
+    Mounts m;
+    m.add("/Volume{0f1e2d3c-1111-2222-3333-44445555aaaa}", "NTFS", "0:9").add("/D:", "NTFS", "0:8").add("/C:", "NTFS", "0:7")
+        .add("/E:", "removable", "0:10");
+    const VolumePlan p = build_plan(m.table(), std::string(fsr::kAllVolumesRoot), Os::windows);
+    REQUIRE(p.valid);
+    CHECK(mount_points(p) == Strs{"/C:", "/D:", "/Volume{0f1e2d3c-1111-2222-3333-44445555aaaa}"});
+    for (const auto& u : p.units) {
+        CHECK(u.walk_root == u.mount_point); // no mount contains the root: each volume is its own root
+        CHECK(u.prune.empty());
+    }
+    CHECK(reason_at(p, "/E:") == fsr::Reason::fstype_not_allowed);
+
+    // a table with no volume does not describe the search
+    const Mounts empty;
+    CHECK_FALSE(build_plan(empty.table(), std::string(fsr::kAllVolumesRoot), Os::windows).valid);
+}
+
+TEST_CASE("file_search volumes: past kMaxVolumes an all-volumes plan keeps units before refused rows",
+          "[file_search][file_search_volumes]") {
+    const auto volume = [](int i) { return "/Volume{" + std::string(i < 10 ? "0" : "") + std::to_string(i) + "}"; };
+    Mounts many;
+    for (int i = 0; i < 70; ++i)
+        many.add(volume(i), "NTFS", "0:" + std::to_string(100 + i));
+    many.add("/X:", "removable", "0:300").add("/Y:", "cdrom", "0:301");
+    const VolumePlan a = build_plan(many.table(), std::string(fsr::kAllVolumesRoot), Os::windows);
+    CHECK(a.units.size() == kMaxVolumes);
+    CHECK(a.refused.empty());
+    CHECK(a.volumes_dropped == 70 - kMaxVolumes + 2); // the dropped units and both refused rows are counted
+
+    Mounts fewer;
+    for (int i = 0; i < 60; ++i)
+        fewer.add(volume(i), "NTFS", "0:" + std::to_string(100 + i));
+    for (int i = 0; i < 10; ++i)
+        fewer.add("/R" + std::to_string(i) + ":", "removable", "0:" + std::to_string(300 + i));
+    const VolumePlan b = build_plan(fewer.table(), std::string(fsr::kAllVolumesRoot), Os::windows);
+    CHECK(b.units.size() == 60);
+    CHECK(b.refused.size() == kMaxVolumes - 60);
+    CHECK(b.volumes_dropped == 10 - (kMaxVolumes - 60));
+}

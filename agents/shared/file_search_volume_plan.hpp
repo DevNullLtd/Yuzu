@@ -51,6 +51,12 @@
  * CAPS. At most kMaxVolumes volumes are planned, units first and then refused rows; the rest are counted
  * in volumes_dropped and make the verdict partial. A mount point longer than kMaxVolumePathBytes cannot
  * be a row and is counted the same way. Prune sets are computed before the cap.
+ *
+ * ALL VOLUMES. The root `*` (kAllVolumesRoot) names every local volume of the host. It is not a path on any
+ * OS, so one spelling serves all three. On Linux and macOS it plans exactly as root `/`, which already
+ * plans every mount. On Windows every listed volume is in scope, none contains another and there is no
+ * containing mount: each is a unit walked from its own mount point, in byte order, and the plan is valid
+ * only with at least one entry.
  */
 #pragma once
 
@@ -77,6 +83,9 @@ enum class Os { linux_os, macos, windows };
 
 /// Volumes (units, then refused rows) one search plans; the rest are counted, never silently lost.
 inline constexpr std::size_t kMaxVolumes = 64;
+
+/// The root that names every local volume. Not a path on any OS; the request parser accepts exactly this text.
+inline constexpr std::string_view kAllVolumesRoot = "*";
 
 /// Bounds on what a plan can name: a mount point and a filesystem type.
 inline constexpr std::size_t kMaxVolumePathBytes = 4'096;
@@ -303,26 +312,31 @@ inline constexpr const char* kMacosDataVolume = "/System/Volumes/Data";
 /// fstype_token): not on the allow-list, and the one drive-type token the plan reads as a network mount.
 inline constexpr std::string_view kWindowsRemoteDrive = "remote";
 
-/// Plans the search of `root` over `table`. `root` is absolute and normalised (request parser).
-[[nodiscard]] inline VolumePlan build_plan(const yuzu::shared::MountTable& table, const std::string& root, Os os) {
+/// Plans the search of `requested` over `table`. `requested` is absolute and normalised (request parser), or
+/// kAllVolumesRoot.
+[[nodiscard]] inline VolumePlan build_plan(const yuzu::shared::MountTable& table, const std::string& requested, Os os) {
     using yuzu::shared::MountEntry;
     VolumePlan plan;
+
+    const bool token = requested == kAllVolumesRoot;
+    const bool every_volume = token && os == Os::windows; // no containing mount: every volume is a root of its own
+    const std::string root = token && !every_volume ? "/" : requested;
 
     // In scope: at or under the root, or containing it. One entry per mount point, the last one wins.
     std::map<std::string, const MountEntry*> by_point; // byte order
     for (const auto& e : table.entries) {
         if (e.mount_point.empty() || e.mount_point.front() != '/' || e.mount_point.find('\0') != std::string::npos)
             continue;
-        if (under(e.mount_point, root) || under(root, e.mount_point))
+        if (every_volume || under(e.mount_point, root) || under(root, e.mount_point))
             by_point[e.mount_point] = &e;
     }
 
     const MountEntry* containing = nullptr;
     for (const auto& point : by_point)
-        if (under(root, point.first) &&
+        if (!every_volume && under(root, point.first) &&
             (containing == nullptr || point.first.size() > containing->mount_point.size()))
             containing = point.second;
-    if (containing == nullptr)
+    if (every_volume ? by_point.empty() : containing == nullptr)
         return plan; // the table does not describe the root
     plan.valid = true;
 
@@ -339,7 +353,7 @@ inline constexpr std::string_view kWindowsRemoteDrive = "remote";
         const std::string& mp = point.first;
         const MountEntry* e = point.second;
         const bool is_containing = e == containing;
-        if (!under(mp, root) && !is_containing)
+        if (!every_volume && !under(mp, root) && !is_containing)
             continue; // an ancestor of the root that does not contain it: never searched, never reported
         if (mp.size() > kMaxVolumePathBytes) {
             ++plan.volumes_dropped;
