@@ -256,7 +256,7 @@ inline constexpr std::size_t kComponentKindCount = 4;
 /// Which of the kinds a sweep is asked for, indexed as components_kinds().
 using ComponentKindSet = std::array<bool, kComponentKindCount>;
 
-/// The single dispatch of the facet, (plugin, action, time limit) = (component_inventory, sweep,
+/// The single dispatch of the facet, (plugin, action, time limit) = (components, sweep,
 /// 60 s): the hard stop of the sync thread for a walk whose own budget is 45 s. For the descriptor
 /// pin test (test_inventory_sync_action_table.cpp).
 YUZU_EXPORT std::tuple<std::string_view, std::string_view, std::chrono::seconds>

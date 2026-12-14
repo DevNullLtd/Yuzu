@@ -5,7 +5,7 @@
  * Header-only (agents/shared is header-only by rule, docs/cpp-conventions.md): every function is inline,
  * the private helpers are in fs_walk::posix_detail, and the whole body is compiled out on Windows, whose
  * leg is fs_walk_win.hpp. The choice of what to walk (candidate roots, mount-table planning, the scan and
- * sweep targets) stays in the component_inventory plugin (component_legs.hpp, component_fs_posix.cpp).
+ * sweep targets) stays in the components plugin (component_legs.hpp, component_fs_posix.cpp).
  *
  * Read-only: no write, no subprocess, no network.
  *

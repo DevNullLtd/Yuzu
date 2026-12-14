@@ -1466,7 +1466,7 @@ YUZU_FAKE_DESC(kFakeMiddleware, "middleware", kFakeMiddlewareActions, 5);
 YUZU_FAKE_DESC(kFakeHw, "hardware", kFakeHwActions, 6);
 #undef YUZU_FAKE_DESC
 
-// The component_inventory fake: ONE `sweep` answer, built from the request the way the plugin
+// The components fake: ONE `sweep` answer, built from the request the way the plugin
 // builds it (a status row for the sweep and one per requested kind, then the rows of the requested
 // kinds), and a record of what the sync asked.
 struct FakeComponent {

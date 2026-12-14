@@ -344,7 +344,7 @@ public:
             // Pruning package source trees is the design of python and node, not a gap: the count is
             // logged once per dispatch and never reaches the status row.
             const auto log_pruned = [](std::string_view act, std::size_t pruned) {
-                spdlog::info("component_inventory: {} pruned {} package-internal directories by design", act, pruned);
+                spdlog::info("components: {} pruned {} package-internal directories by design", act, pruned);
             };
             if (action == ci::kSweepAction) {
                 std::optional<std::string_view> value;
@@ -393,7 +393,7 @@ public:
             }
             const ci::Targets t = ci::scan_targets();
             const ci::Answer a = ci::answer_scan(kOs, t, make_fs, ci::WalkLimits{}, scan_policy(t));
-            // The cost of this scan, published by the agent as yuzu.plugin.component_inventory.* tags.
+            // The cost of this scan, published by the agent as yuzu.plugin.components.* tags.
             yuzu::PluginContext pctx{plugin_ctx_};
             ci::emit_answer(ctx, plugin_ctx_ != nullptr ? &pctx : nullptr, a, wrote);
             return 0; // a degraded read is never a failed command

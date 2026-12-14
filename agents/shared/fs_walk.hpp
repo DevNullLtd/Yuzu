@@ -10,7 +10,7 @@
  *
  * It depends on agents/shared only (file_search_position.hpp for the resume Position) and on no plugin.
  * The OS legs that fill FsOps are fs_walk_posix.hpp and fs_walk_win.hpp; the Java-specific breadth-first
- * walk and its candidate rules stay in the component_inventory plugin (component_walk.hpp), which
+ * walk and its candidate rules stay in the components plugin (component_walk.hpp), which
  * re-exports the seam types and owns its own Stop, WalkLimits and WalkStats.
  *
  * COMPLETENESS RULE. Nothing that hides rows may read as complete. Every directory the ordered walk

@@ -1,7 +1,7 @@
 #pragma once
 
 /**
- * component_sweep.hpp -- the `sweep` action of the component_inventory plugin: ONE walk for all
+ * component_sweep.hpp -- the `sweep` action of the components plugin: ONE walk for all
  * four component kinds, so the time and entry bounds hold per collection cycle instead of per kind.
  *
  * Portable: no OS header. It goes through the FsOps seam, so the unit test

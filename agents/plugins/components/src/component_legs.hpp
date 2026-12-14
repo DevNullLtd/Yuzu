@@ -1,5 +1,5 @@
 /**
- * component_legs.hpp -- what the POSIX leg of the component_inventory plugin walks, and the
+ * component_legs.hpp -- what the POSIX leg of the components plugin walks, and the
  * filesystem it walks it through (fs_walk_posix.hpp, bound by component_fs_posix.cpp).
  *
  * Everything below `struct Targets` is POSIX only: it is compiled out on Windows, whose leg is

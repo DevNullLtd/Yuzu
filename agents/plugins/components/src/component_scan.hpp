@@ -1,7 +1,7 @@
 #pragma once
 
 /**
- * component_scan.hpp -- the portable scan of the component_inventory plugin: the walk's candidates
+ * component_scan.hpp -- the portable scan of the components plugin: the walk's candidates
  * become Java component rows, outer archives and the libraries nested in them.
  *
  * Portable: no OS header. Every directory listing, every byte of every archive and every clock read
@@ -533,7 +533,7 @@ struct ScanVerdict {
 }
 
 /// Writes the six cost keys through `kv` (yuzu::PluginContext in the plugin, a recorder in tests); the
-/// agent publishes each as yuzu.plugin.component_inventory.<suffix>. `roots_skipped` is the targets'
+/// agent publishes each as yuzu.plugin.components.<suffix>. `roots_skipped` is the targets'
 /// dropped roots (links plus network); the other five come from the scan.
 template <class Kv>
 inline void write_heartbeat(Kv& kv, const ScanResult& r, std::size_t roots_skipped) {

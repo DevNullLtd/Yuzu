@@ -1,5 +1,5 @@
 /**
- * component_fs_win.cpp -- the Windows binding of the component_inventory plugin: the known-folder lookup
+ * component_fs_win.cpp -- the Windows binding of the components plugin: the known-folder lookup
  * of the two Program Files roots, and the scan and sweep targets built from them (component_legs_win.hpp).
  *
  * This file consumes the shared Windows leg (agents/shared/fs_walk_win.hpp: one WinDirLeg per volume, built

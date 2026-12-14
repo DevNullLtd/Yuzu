@@ -1,4 +1,4 @@
-# component_inventory -- installed software components found in application trees (Java archives
+# components -- installed software components found in application trees (Java archives
 # and the libraries nested in them, native shared libraries: ELF, Mach-O and PE, Python distributions and
 # Node packages; nlohmann reads package.json). Read-only, zero
 # subprocess. Multi-TU shape follows

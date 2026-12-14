@@ -1,5 +1,5 @@
 /**
- * component_native_scan.hpp -- the `native` action of the component_inventory plugin: versioned shared
+ * component_native_scan.hpp -- the `native` action of the components plugin: versioned shared
  * libraries (ELF .so on Linux, Mach-O .dylib on macOS, PE .dll on Windows) shipped inside applications.
  *
  * Portable: no OS header. Like scan() it goes through the FsOps seam, so the unit test drives it over

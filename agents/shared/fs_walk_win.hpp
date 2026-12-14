@@ -1,6 +1,6 @@
 /**
  * fs_walk_win.hpp -- the Windows no-reparse leg of the filesystem seam (FsOps in fs_walk.hpp): the shared
- * Windows leg, beside fs_walk_posix.hpp. The component_inventory, certificates and file_search plugins
+ * Windows leg, beside fs_walk_posix.hpp. The components, certificates and file_search plugins
  * list through its WinDirLeg (one per volume, over agent-core confined_fs; `ReparseDirs` is the one policy
  * a consumer chooses: refuse every reparse point, or list a populated cloud folder). Reading file content
  * is the second half of this header, through a handle it opened and checked.

@@ -1,7 +1,7 @@
 #pragma once
 
 /**
- * component_pkg_scan.hpp -- the `python` and `node` actions of the component_inventory plugin:
+ * component_pkg_scan.hpp -- the `python` and `node` actions of the components plugin:
  * installed Python distributions (a `METADATA` file inside `<name>-<version>.dist-info`, a `PKG-INFO`
  * inside `*.egg-info`, or a single-file `*.egg-info`) and Node packages (`package.json` of a package
  * under `node_modules`).

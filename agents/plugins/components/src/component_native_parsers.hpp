@@ -1,6 +1,6 @@
 /**
  * component_native_parsers.hpp -- the adapter and the name and version rules behind the `native`
- * action of the component_inventory plugin.
+ * action of the components plugin.
  *
  * PARSING IS NOT DONE HERE. The ELF SONAME, the Mach-O LC_ID_DYLIB and the PE fixed file version come
  * from the shared, bounded, fuzz-tested readers in agents/shared (binary_header_elf.hpp,

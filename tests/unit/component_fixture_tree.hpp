@@ -1,7 +1,7 @@
 #pragma once
 
 /**
- * component_fixture_tree.hpp -- test fixtures for the component_inventory scan.
+ * component_fixture_tree.hpp -- test fixtures for the components scan.
  *
  *   build_zip   a ZIP archive as bytes (stored or deflated entries, optional prepended bytes such as
  *               an executable jar's launch script), so no fixture is ever captured from a host.

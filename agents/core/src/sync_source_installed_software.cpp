@@ -1228,10 +1228,10 @@ struct CollectorState {
             c.rows = std::move(a.rows);
             break;
         case AdaptedRows::Status::unsupported:
-            spdlog::debug("sync: component_inventory unsupported on this OS — reported not_collected");
+            spdlog::debug("sync: components unsupported on this OS — reported not_collected");
             break;
         default:
-            spdlog::warn("sync: component_inventory.sweep reported constrained ({}) — its stored "
+            spdlog::warn("sync: components.sweep reported constrained ({}) — its stored "
                          "rows are kept and read as unconfirmed",
                          c.token);
             c.status = V3Status::constrained;
@@ -1239,7 +1239,7 @@ struct CollectorState {
         }
         if (a.completeness_unknown) {
             kv_set(unknown_total_key, std::to_string(++unknown_total));
-            spdlog::warn("sync: component_inventory.sweep declared no result completeness — never "
+            spdlog::warn("sync: components.sweep declared no result completeness — never "
                          "read as full");
         }
         return c;
@@ -1273,12 +1273,12 @@ struct CollectorState {
         ComponentCollected c;
         if (awaiting_acknowledgement()) {
             if (!std::exchange(k.held, true))
-                spdlog::info("sync: component_inventory is held until an installed-software section "
+                spdlog::info("sync: components is held until an installed-software section "
                              "is acknowledged — reported not_collected:awaiting_settings");
             c.token = "awaiting_settings";
         } else {
             if (std::exchange(k.held, false))
-                spdlog::info("sync: component_inventory hold released — an installed-software "
+                spdlog::info("sync: components hold released — an installed-software "
                              "section was acknowledged");
             c = dispatch_components(requested);
         }
@@ -1308,11 +1308,11 @@ struct CollectorState {
             ComponentPlan cp = plan_component_section(c.rows, f.acked, f.need_full, c.token,
                                                       component.token_known);
             if (cp.path_refused != 0)
-                spdlog::info("sync: component_inventory dropped {} row(s) whose path is outside a "
+                spdlog::info("sync: components dropped {} row(s) whose path is outside a "
                              "machine root",
                              cp.path_refused);
             if (cp.duplicate_path != 0)
-                spdlog::warn("sync: component_inventory: {} row(s) shared a kind and path with "
+                spdlog::warn("sync: components: {} row(s) shared a kind and path with "
                              "another row; the kind is marked partial",
                              cp.duplicate_path);
             plan = std::move(cp.plan);

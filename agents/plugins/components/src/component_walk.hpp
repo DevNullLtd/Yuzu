@@ -1,5 +1,5 @@
 /**
- * component_walk.hpp -- the bounded breadth-first walk of the component_inventory plugin.
+ * component_walk.hpp -- the bounded breadth-first walk of the components plugin.
  *
  * Pure header: no OS header, no filesystem library, no I/O of its own. Every directory listing and
  * every clock read goes through FsOps (the seam in agents/shared/fs_walk.hpp, re-exported below), so

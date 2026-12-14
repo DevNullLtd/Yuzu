@@ -3,7 +3,7 @@
 /**
  * zip_directory.hpp - bounded ZIP central-directory reader.
  *
- * Shared since SAM-47 (agents/shared): the consumers are component_inventory
+ * Shared since SAM-47 (agents/shared): the consumers are components
  * and, later, middleware.
  *
  * Pure: no file I/O, no inflate. The caller reads the last

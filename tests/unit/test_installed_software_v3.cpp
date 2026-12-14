@@ -1091,7 +1091,7 @@ TEST_CASE("the acked value round-trips and anything torn reads as no acked set",
     CHECK(acked_decode(over.substr(0, over.size() - 64)).has_value()); // exactly kV3MaxRows reads
 }
 
-// ── The component_inventory planner (plan_component_section) ─────────────────────────────
+// ── The components planner (plan_component_section) ─────────────────────────────
 
 namespace {
 

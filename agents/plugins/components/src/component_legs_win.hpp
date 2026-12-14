@@ -1,5 +1,5 @@
 /**
- * component_legs_win.hpp -- the decisions of the Windows leg of the component_inventory plugin: what it
+ * component_legs_win.hpp -- the decisions of the Windows leg of the components plugin: what it
  * walks (the two Program Files trees), what it keeps out, and the declarations of the functions
  * component_fs_win.cpp defines. The filesystem seam it walks through (WTF-8 names, the walk's path form,
  * the volume rule, directory records, ranged reads, and the no-reparse listing and open) is the shared
