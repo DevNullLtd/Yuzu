@@ -252,6 +252,29 @@ TEST_CASE("file_search matcher: worst-case work is bounded", "[file_search][quer
     CHECK(m("aaa*?", head + "aaa\xf0"));          // a stray lead byte is the last byte
 }
 
+TEST_CASE("file_search matcher: the free function and the pattern agree on result and work",
+          "[file_search][query]") {
+    // glob_match_counted is the matcher the pattern's evaluate_counted runs: same answer, same step count.
+    const std::array<std::string_view, 5> pats = {"*.txt", "ab?cd", "*abc*d*", "caf\xc3\xa9*", "abc?"};
+    const std::array<std::string_view, 5> names = {"notes.txt", "abXcd", "xabcxd", "caf\xc3\xa9", "abc\xf0\x9f\x98\x80"};
+    for (const auto pat : pats) {
+        const auto p = fs::Pattern::compile(pat, fs::byte_exact());
+        REQUIRE(p);
+        for (const auto name : names) {
+            std::size_t member_steps = 0;
+            std::size_t free_steps = 0;
+            CHECK(p->evaluate_counted(name, member_steps) ==
+                  fs::glob_match_counted(p->canonical(), name, free_steps));
+            CHECK(member_steps == free_steps);
+        }
+    }
+    // A name over the cap is not evaluated and costs nothing, through either entry point.
+    const std::string over(fs::kMaxCanonicalNameBytes + 1, 'a');
+    std::size_t steps = 0;
+    CHECK(fs::glob_match_counted("a*", over, steps) == fs::Match::not_evaluated);
+    CHECK(steps == 0);
+}
+
 TEST_CASE("file_search query_hash: stable, field-sensitive, length-prefixed", "[file_search][query]") {
     const auto base = fs::query_hash(q("*.log", fs::Kinds::files, "/var"));
     CHECK(base == fs::query_hash(q("*.log", fs::Kinds::files, "/var")));

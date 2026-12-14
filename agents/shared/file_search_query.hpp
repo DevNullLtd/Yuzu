@@ -88,6 +88,48 @@ struct NameSemantics {
             }};
 }
 
+/// The matcher of the pattern language above, over a canonical pattern and a canonical name. `steps` grows by one per
+/// (pattern byte, name offset) cell visited, at most (pattern bytes) * (name bytes + 1). not_evaluated for a name over
+/// kMaxCanonicalNameBytes (it costs no steps): the caller says so, it is not a non-match. The pattern is the caller's to
+/// bound (Pattern::compile bounds a name pattern, valid_product_filter a product pattern).
+[[nodiscard]] inline Match glob_match_counted(std::string_view pattern, std::string_view name, std::size_t& steps) {
+    if (name.size() > kMaxCanonicalNameBytes)
+        return Match::not_evaluated;
+    // rows[r][n]: the pattern bytes consumed so far can end exactly at name offset n.
+    std::array<std::array<bool, kMaxCanonicalNameBytes + 1>, 2> rows{};
+    auto* cur = &rows[0];
+    auto* nxt = &rows[1];
+    (*cur)[0] = true;
+    const std::size_t cells = name.size() + 1;
+    for (const char pc : pattern) {
+        steps += cells;
+        if (pc == '*') {
+            // Any run of bytes, including none: every offset at or after a reachable one.
+            for (std::size_t n = 1; n < cells; ++n)
+                (*cur)[n] = (*cur)[n] || (*cur)[n - 1];
+            continue;
+        }
+        std::fill_n(nxt->begin(), cells, false);
+        bool any = false;
+        for (std::size_t n = 0; n < name.size(); ++n) {
+            if (!(*cur)[n])
+                continue;
+            if (pc == '?') {
+                const std::size_t len = utf8_scalar_len(name, n);
+                (*nxt)[n + (len == 0 ? 1 : len)] = true;
+                any = true;
+            } else if (pc == name[n]) {
+                (*nxt)[n + 1] = true;
+                any = true;
+            }
+        }
+        if (!any)
+            return Match::no;
+        std::swap(cur, nxt);
+    }
+    return (*cur)[name.size()] ? Match::yes : Match::no;
+}
+
 class Pattern {
 public:
     [[nodiscard]] static std::expected<Pattern, PatternError> compile(std::string_view raw,
@@ -141,41 +183,7 @@ public:
     /// evaluate(), also reporting the matcher's work (see matches_counted).
     [[nodiscard]] Match evaluate_counted(std::string_view raw_name, std::size_t& steps) const {
         const std::string name = canon_fn_ ? canon_fn_(raw_name) : std::string(raw_name);
-        if (name.size() > kMaxCanonicalNameBytes)
-            return Match::not_evaluated;
-        // rows[r][n]: the pattern bytes consumed so far can end exactly at name offset n.
-        std::array<std::array<bool, kMaxCanonicalNameBytes + 1>, 2> rows{};
-        auto* cur = &rows[0];
-        auto* nxt = &rows[1];
-        (*cur)[0] = true;
-        const std::size_t cells = name.size() + 1;
-        for (const char pc : canonical_) {
-            steps += cells;
-            if (pc == '*') {
-                // Any run of bytes, including none: every offset at or after a reachable one.
-                for (std::size_t n = 1; n < cells; ++n)
-                    (*cur)[n] = (*cur)[n] || (*cur)[n - 1];
-                continue;
-            }
-            std::fill_n(nxt->begin(), cells, false);
-            bool any = false;
-            for (std::size_t n = 0; n < name.size(); ++n) {
-                if (!(*cur)[n])
-                    continue;
-                if (pc == '?') {
-                    const std::size_t len = utf8_scalar_len(name, n);
-                    (*nxt)[n + (len == 0 ? 1 : len)] = true;
-                    any = true;
-                } else if (pc == name[n]) {
-                    (*nxt)[n + 1] = true;
-                    any = true;
-                }
-            }
-            if (!any)
-                return Match::no;
-            std::swap(cur, nxt);
-        }
-        return (*cur)[name.size()] ? Match::yes : Match::no;
+        return glob_match_counted(canonical_, name, steps);
     }
 
     [[nodiscard]] const std::string& canonical() const noexcept { return canonical_; }
