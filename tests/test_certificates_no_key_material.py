@@ -1097,7 +1097,7 @@ def fs_read_type_findings(src: str) -> list[str]:
     for what, header, need in FS_READ_ROWS:
         body = _function_body(code, header)
         if not body:
-            out.append(f"{FS_READ_FILE.name}: no longer holds {what} (renamed? update this gate)")
+            out.append(f"{FS_READ_FILE.name}: holds no {what} (renamed? update this gate)")
         elif not need.search(body):
             out.append(f"{FS_READ_FILE.name}: {what} is not a SecretBytes")
     return out
