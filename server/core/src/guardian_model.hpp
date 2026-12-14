@@ -48,16 +48,28 @@ class GuaranteedStateStore;
 class BaselineStore;
 
 /// `agent_scope`: nullopt = whole fleet; engaged (including empty, ADR-0017
-/// INV-2) = confine `errored_rules` to exactly these agents, applied in SQL
+/// INV-2) = confine both errored figures to these agents, applied in SQL
 /// by `errored_rule_count` (INV-3) — never a C++ post-filter. `total_rules`
 /// is the global rule-catalogue size and is NEVER confined (a rule has no
-/// agent/management-group dimension of its own). Returns `nullopt` on a
-/// degraded `rule_names()`/`errored_rule_count()`/`uncertain_rule_count()`/`unordered_agents()` read.
-/// `unordered_agents`/`unordered_agent_ids` (the stored emit-order pair state, UP-14) are confined by
-/// the same `agent_scope`, in SQL: a hidden agent is in neither the count nor the ids.
+/// agent/management-group dimension of its own).
+/// `online_agent_ids` (#7553) splits the errored census: `errored_rules` counts rules errored on an
+/// agent that is both in scope and online, `offline_errored_rules` the rules errored in scope on no
+/// online agent. The two come from two reads, not one snapshot. `uncertain_rules` and
+/// `unordered_agents` ignore it (#7150). Returns `nullopt` on a
+/// degraded `rule_names()`/`errored_rule_count()`/`uncertain_rule_count()`/`unordered_agents()`
+/// read. `unordered_agents`/`unordered_agent_ids` (the stored emit-order pair state, UP-14) are
+/// confined by the same `agent_scope`, in SQL: a hidden agent is in neither the count nor the ids.
 std::optional<GuardianStatusRollup>
 guardian_status_rollup(GuaranteedStateStore& store,
-                       const std::optional<std::vector<std::string>>& agent_scope);
+                       const std::optional<std::vector<std::string>>& agent_scope,
+                       const std::vector<std::string>& online_agent_ids);
+
+/// The online part of a visibility scope: `online_agent_ids` when `agent_scope` is nullopt, else
+/// their intersection. A plain vector on purpose: the caller engages it, so an empty result means
+/// "no agents" (ADR-0017 INV-2) and can never read as "no filter".
+std::vector<std::string>
+guardian_online_scope(const std::optional<std::vector<std::string>>& agent_scope,
+                      const std::vector<std::string>& online_agent_ids);
 
 /// Per-agent Guaranteed State status rollup — shared by
 /// `GET /api/v1/guaranteed-state/status/{agent_id}` and MCP
@@ -87,10 +99,9 @@ guardian_agent_status_rollup(GuaranteedStateStore& store, const std::string& age
 ///
 /// Deliberately does NOT apply the dashboard fragment's own
 /// online-folds-to-unknown rollup (an offline agent's LAST reported state
-/// forced to "unknown") or its not-implemented-platform augmentation — same
-/// "raw census, not the dashboard's offline-agent-folds-to-unknown rollup"
-/// posture `GET /guaranteed-state/status` already established
-/// (rest_api_v1.cpp) for the identical class of data. A caller wanting
+/// forced to "unknown") or its not-implemented-platform augmentation: this is
+/// the raw census, unlike the fleet `errored_rules` of
+/// `guardian_status_rollup`, which counts online agents only (#7553). A caller wanting
 /// online/offline or hostname context correlates `agent_id` against
 /// `list_agents`/`GET /api/v1/agents` separately.
 ///

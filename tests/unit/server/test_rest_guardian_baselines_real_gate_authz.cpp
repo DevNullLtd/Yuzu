@@ -137,7 +137,9 @@ struct Rig {
             return audit_store.log(ev);
         };
         std::shared_ptr<const GuardianApi> guardian_api =
-            make_local_guardian_api(&gs, &baselines);
+            make_local_guardian_api(&gs, &baselines, [] {
+                return std::optional{std::vector<std::string>{}};
+            });
         api.register_routes(sink, auth_fn, perm_fn, audit_fn, &rig.rbac, &rig.mgmt,
                             /*token_store=*/nullptr, /*quarantine_store=*/nullptr,
                             /*response_store=*/nullptr, /*instruction_store=*/nullptr,
