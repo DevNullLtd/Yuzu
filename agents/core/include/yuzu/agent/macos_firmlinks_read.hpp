@@ -14,10 +14,12 @@
  *
  * ONE READ, ONE THREAD, ONE IN FLIGHT
  * -----------------------------------
- * A process-wide slot admits one read at a time. While a read is in flight the next call answers at once instead of
- * stacking another thread: Busy when the read is healthy, Abandoned when an earlier call hit its deadline and its
- * worker is still blocked. The slot and the driver are the shared ones (bounded_single_flight.hpp). The worker owns a
- * COPY of the mount points it is given and every descriptor it opens (RAII on the worker); the caller receives copies.
+ * A process-wide slot admits one read at a time. A call that finds a read in flight waits behind it inside its own
+ * deadline (SlotWait::within_deadline, ADR-3008 D2), so a healthy overlap is an answer, never a degraded one, and no
+ * second thread is stacked. When the deadline passes first the call answers Busy while the read is healthy and
+ * Abandoned when an earlier call hit its deadline and its worker is still blocked; a call that was never admitted
+ * starts no read. The slot and the driver are the shared ones (bounded_single_flight.hpp). The worker owns a COPY of
+ * the mount points it is given and every descriptor it opens (RAII on the worker); the caller receives copies.
  *
  * WHAT IS READ AND WHAT IS ANSWERED
  * ---------------------------------

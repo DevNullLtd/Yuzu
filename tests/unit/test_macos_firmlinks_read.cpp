@@ -4,8 +4,9 @@
  * Load-bearing cases: a completed reader's verified pairs come back as copies; a reader that throws, or that
  * answers no list, leaves no list (never an empty verified one); a reader that NEVER returns still gives the caller
  * its thread back inside the deadline (TimedOut), a second call while it is blocked is Abandoned without a second
- * reader being started, and once the reader returns the next call completes; the worker is handed a copy of the
- * mount points.
+ * reader being started, and once the reader returns the next call completes; a second call while a HEALTHY reader
+ * is in flight waits for it inside its own deadline (ADR-3008 D2), answers Busy only when that deadline passes, and
+ * reads normally once the first finishes; the worker is handed a copy of the mount points.
  *
  * The reader is injected, so nothing here opens a file or names a host path. No sleep is used as synchronisation:
  * ordering comes from promises, and recovery is awaited with yuzu::test::spin_until. Anything an abandonable reader
@@ -25,6 +26,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -37,6 +39,50 @@ namespace {
 using Pairs = std::optional<std::vector<Firmlink>>;
 
 const std::vector<std::string> kMounts{"/", "/System/Volumes/Data"};
+
+/// A healthy read held in flight on the test slot until release(). The destructor releases and joins, so a failing
+/// REQUIRE never leaves a worker wedged. Everything the abandonable reader touches is captured BY VALUE.
+class HeldRead {
+public:
+    HeldRead() : gate_f_(gate_.get_future().share()), finished_(std::make_shared<std::atomic<bool>>(false)) {
+        auto entered = std::make_shared<std::promise<void>>();
+        running_ = entered->get_future();
+        thread_ = std::thread([this, entered] {
+            result = read_macos_firmlinks_for_test(
+                kMounts, 30000ms, [gate = gate_f_, entered, done = finished_](const std::vector<std::string>&) -> Pairs {
+                    entered->set_value();
+                    gate.wait();
+                    done->store(true);
+                    return std::vector<Firmlink>{};
+                });
+        });
+        REQUIRE(running_.wait_for(5s) == std::future_status::ready);
+    }
+    ~HeldRead() { release(); }
+    HeldRead(const HeldRead&) = delete;
+    HeldRead& operator=(const HeldRead&) = delete;
+
+    void release() {
+        if (!open_) {
+            open_ = true;
+            gate_.set_value();
+        }
+        if (thread_.joinable())
+            thread_.join();
+    }
+    /// True once the held reader has returned (set before the slot is released).
+    std::shared_ptr<std::atomic<bool>> finished() const { return finished_; }
+
+    yuzu::agent::FirmlinksRead result;
+
+private:
+    std::promise<void> gate_;
+    std::shared_future<void> gate_f_;
+    std::future<void> running_;
+    std::shared_ptr<std::atomic<bool>> finished_;
+    std::thread thread_;
+    bool open_ = false;
+};
 
 } // namespace
 
@@ -166,4 +212,38 @@ TEST_CASE("a blocked reader times out, blocks a second call (Abandoned), then re
     }));
     CHECK(st == BoundedStatus::Completed);
     CHECK(count == 1);
+}
+
+TEST_CASE("a second caller waits behind a healthy read for its own deadline", "[firmlinks][agent]") {
+    HeldRead held;
+    const auto began = std::chrono::steady_clock::now();
+    const auto second = read_macos_firmlinks_for_test(
+        kMounts, 100ms, [](const std::vector<std::string>&) -> Pairs { return std::nullopt; });
+    // Busy, not Abandoned (the holder is healthy), and only after this caller's own deadline: a lower bound, which
+    // a loaded host cannot fail. A call that answered at once would be the degraded answer D2 rules out.
+    CHECK(second.status == BoundedStatus::Busy);
+    CHECK_FALSE(second.verified.has_value());
+    CHECK(std::chrono::steady_clock::now() - began >= 100ms);
+    held.release();
+    CHECK(held.result.status == BoundedStatus::Completed);
+}
+
+TEST_CASE("a second caller is answered once the healthy read before it finishes", "[firmlinks][agent]") {
+    HeldRead held;
+    auto first_done_when_run = std::make_shared<std::atomic<bool>>(false);
+    yuzu::agent::FirmlinksRead second;
+    std::thread caller([&second, first_done = held.finished(), first_done_when_run] {
+        second = read_macos_firmlinks_for_test(
+            kMounts, 30000ms, [first_done, first_done_when_run](const std::vector<std::string>&) -> Pairs {
+                first_done_when_run->store(first_done->load());
+                return std::vector<Firmlink>{{"/Library", "Library"}};
+            });
+    });
+    held.release();
+    caller.join();
+    REQUIRE(second.status == BoundedStatus::Completed);
+    REQUIRE(second.verified.has_value());
+    CHECK(second.verified->size() == 1);
+    // The second reader ran only after the first had returned: it never overlapped it.
+    CHECK(first_done_when_run->load());
 }

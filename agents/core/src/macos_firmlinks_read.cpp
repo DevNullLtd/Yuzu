@@ -63,12 +63,13 @@ Verified read_verified_firmlinks(const std::vector<std::string>&) {
 
 #endif
 
-/// One bounded call through `slot`: the worker owns copies of what it reads from, a reader that throws yields no
-/// list, and any status but Completed keeps nothing.
+/// One bounded call through `slot`: the call waits behind a healthy read inside its own deadline (ADR-3008 D2), the
+/// worker owns copies of what it reads from, a reader that throws yields no list, and any status but Completed keeps
+/// nothing.
 FirmlinksRead run(SingleFlightSlot& slot, const std::vector<std::string>& mount_points, std::chrono::milliseconds deadline,
                   std::function<Verified(const std::vector<std::string>&)> reader) {
     auto flight = detail::bounded_single_flight(
-        slot, deadline, SlotWait::none,
+        slot, deadline, SlotWait::within_deadline,
         [mounts = mount_points, reader = std::move(reader)]() -> Verified {
             try {
                 return reader(mounts);
